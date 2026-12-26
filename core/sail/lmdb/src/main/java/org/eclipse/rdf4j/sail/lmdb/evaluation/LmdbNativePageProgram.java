@@ -77,15 +77,22 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private LmdbNativeStringMatcher.Recipe candidateRecipe;
 	private KernelRuntime.MemoryAccount candidateMemory;
 	private LmdbNativeLexicalCandidates.PageCandidates candidates;
+	private boolean reduceCandidates;
 
 	void candidates(long predicate, LmdbNativeStringMatcher.Recipe recipe, KernelRuntime.MemoryAccount memory) {
+		candidates(predicate, recipe, memory, false);
+	}
+
+	void candidates(long predicate, LmdbNativeStringMatcher.Recipe recipe, KernelRuntime.MemoryAccount memory,
+			boolean reduceCandidates) {
+		this.reduceCandidates = reduceCandidates;
 		candidatePredicate = predicate;
 		candidateRecipe = recipe;
 		candidateMemory = memory;
 	}
 
 	private void openCandidates() {
-		// Defer opening until the first ambiguous, non-reducing page. Page-wide proofs
+		// Defer opening until the first ambiguous page. Page-wide proofs
 		// and exact learned masks retain priority, including under a short LIMIT.
 		if (candidateRecipe != null) {
 			var recipe = candidateRecipe;
@@ -368,7 +375,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 		boolean folded = foldedRecipe != null && mask != null && page.rowCount() > 0
 				&& page.rowCount() <= mask.length * Long.SIZE;
-		int hits = mask == null || scanFilter == null || rowOnly && (!folded || trigram == 0) ? -1
+		boolean exactKey = !rowOnly || trigram != 0 && (folded || reduceCandidates);
+		int hits = mask == null || scanFilter == null || !exactKey ? -1
 				: loadMatches(pageOrdinal, page.rowCount(), false);
 		if (hits >= 0) {
 			int rows = page.rowCount();
@@ -388,6 +396,17 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			scanFilter.recordPageOutcome(true, weight);
 			scanFilter.recordPageOutcome(false, quads - weight);
 			return weight;
+		}
+		// A posting cannot supply a weight. After a learned-mask miss, a priced complete
+		// stream can narrow the ordinary root loop, which still verifies each survivor
+		// and contributes its own visible quad count. Refusal retains the full reducer.
+		if (reduceCandidates) {
+			openCandidates();
+			if (candidates != null) {
+				return -1;
+			}
+		} else {
+			candidateRecipe = null;
 		}
 		if (folded) {
 			long weight = scanFoldedRows(pageOrdinal, page.rowCount(), false);

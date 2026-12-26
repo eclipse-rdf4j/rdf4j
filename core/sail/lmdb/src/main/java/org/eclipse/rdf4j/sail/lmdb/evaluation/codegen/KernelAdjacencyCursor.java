@@ -597,7 +597,9 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 							? pageProgram.matchingRows(pageOrdinal - 1, pageRows)
 							: null;
 					exactRows = matchingRows != null;
-					if (!exactRows && pageDecision == 0 && !reducePage && pageProgram != null) {
+					// A declined reduction may still prune roots. Candidate bits never
+					// bypass the original filter or replace the current root's weight.
+					if (!exactRows && pageDecision == 0 && pageProgram != null) {
 						matchingRows = pageProgram.candidateRows(pages, pageRows);
 					}
 					if (!selectPageRow(0)) {

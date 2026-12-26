@@ -614,16 +614,20 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				program.dictionary(this, scan);
 			}
 		}
-		if (program != null && filter >= 0 && tree == null && membershipKey == 0
-				&& !adjacencyRequests[adjacency].bySubject) {
+		if (program != null && filter >= 0 && tree == null && !adjacencyRequests[adjacency].bySubject) {
 			var hook = filters[filter];
-			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], scratch,
-					adjacencyRequests[adjacency].predicate);
+			long id = adjacencyRequests[adjacency].predicate;
+			boolean priced = scan != null && LmdbNativeLexicalCandidates.Start.fixedIncoming(hook.source.filter,
+					hook.argSlots[0], scratch, id) != null;
+			if (membershipKey != 0 && !priced) {
+				return program;
+			}
+			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], scratch, id);
 			if (recipe != null) {
 				if (LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
 					program.foldedMembership(matchingRows(), recipe, this, hook.source.filter);
 				}
-				program.candidates(adjacencyRequests[adjacency].predicate, recipe, memory);
+				program.candidates(id, recipe, memory, priced);
 			}
 		}
 		return program;

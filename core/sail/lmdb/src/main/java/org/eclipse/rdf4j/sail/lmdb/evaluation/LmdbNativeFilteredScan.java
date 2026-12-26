@@ -139,13 +139,15 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		}
 		double subjectCost = forward.price(Math.max(rows, seenInputs), forwardInputs, requested);
 		double objectCost = reverse.price(rows, inputs, requested);
-		// Unbounded wildcard IR can also consume corrected streams. Discount only the filter
-		// evaluations avoided on the priced incoming planes, leaving all other predicates untouched.
-		if (subjectCost <= objectCost && use == Use.STANDALONE && !demand.bounded() && !pattern.p.isConstant()
+		// Discount only filter evaluations avoided by the incoming page program. An unpriced
+		// fixed predicate or wildcard plane retains its ordinary scan cost.
+		if (subjectCost <= objectCost && use == Use.STANDALONE && !demand.bounded()
 				&& reverse.rootFilters == 1 && both.size() == 1 && both.getFirst().mask == 1L << pattern.o.slot
 				&& LmdbNativeStructuralPlan.cleanInput(row)) {
 			var filter = both.getFirst().filter;
-			var posting = LmdbNativeLexicalCandidates.Start.incoming(filter, pattern.o.slot, row, false);
+			var posting = pattern.p.isConstant()
+					? LmdbNativeLexicalCandidates.Start.fixedIncoming(filter, pattern.o.slot, row, pattern.p.constant)
+					: LmdbNativeLexicalCandidates.Start.incoming(filter, pattern.o.slot, row, false);
 			if (posting != null) {
 				var prior = LmdbNativeStaticPrior.DEFAULT;
 				double saved = Math.min(Math.ceil(rows / reverse.run), posting.savedRoots());

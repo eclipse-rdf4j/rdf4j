@@ -2038,6 +2038,34 @@ final class LmdbNativeLexicalCandidates {
 			return incoming(start.filter, start.labels.o.slot, row, false) != null;
 		}
 
+		// A fixed incoming page program can use one necessary posting on a miss in the learned masks.
+		// Keep bounded consumers, order-sensitive scans and compound predicates on their original paths.
+		static PostingWork fixedIncoming(NativeBooleanFilter filter, int objectSlot, RowState row, long predicate) {
+			if (row.remainingDemand().bounded() || row.encounterOrderRequired || row.directLmdbSweep
+					|| !filter.capabilities().replaySafe() || filter.capabilities().effects() != EffectClass.PURE
+					|| !LmdbNativeStructuralPlan.cleanInput(row) || conjunction(filter)) {
+				return null;
+			}
+			var search = anchors(filter, objectSlot);
+			if (search == null || search.size != 1 || search.options[0].mode() != CaseMode.NONE) {
+				return null;
+			}
+			var metadata = row.source.accessMetadata();
+			var profile = metadata == null ? null
+					: metadata.lexicalPostings(predicate, search.options[0].needle(), false);
+			var setup = LmdbNativeCostVector.builder();
+			long saved = accumulate(profile, row, false, predicate, setup);
+			if (saved == 0) {
+				return null;
+			}
+			// PageCandidates sorts the final unsigned IDs even when the source stream was already ordered.
+			long ids = profile.maximumIds();
+			if (ids > 1) {
+				setup.add(Feature.SORT_N_LOG2_N, ids * (Long.SIZE - Long.numberOfLeadingZeros(ids - 1)));
+			}
+			return profitable(filter, search, saved, setup.build());
+		}
+
 		static PostingWork incoming(NativeBooleanFilter filter, int objectSlot, RowState row, boolean batch) {
 			var search = anchors(filter, objectSlot);
 			var metadata = row.source.accessMetadata();
@@ -2069,10 +2097,14 @@ final class LmdbNativeLexicalCandidates {
 		private static long accumulate(Anchors search, RowState row, boolean batch,
 				NativeLmdbQuerySource.AccessMetadata metadata, long id, LmdbNativeCostVector.Builder work) {
 			var posting = search.choose(metadata, id, profile -> !batch || smallPosting(profile));
-			if (posting == null || posting.profile.maximumIds() > PageCandidates.CAPACITY) {
+			return posting == null ? 0 : accumulate(posting.profile, row, batch, id, work);
+		}
+
+		private static long accumulate(LexicalPostingProfile profile, RowState row, boolean batch, long id,
+				LmdbNativeCostVector.Builder work) {
+			if (profile == null || profile.maximumIds() < 0 || profile.maximumIds() > PageCandidates.CAPACITY) {
 				return 0;
 			}
-			var profile = posting.profile;
 			long keys = row.source.adjacencyKeyDomainCardinality(id, false).orElse(0);
 			long saved = keys - profile.maximumIds();
 			if (saved <= 0) {

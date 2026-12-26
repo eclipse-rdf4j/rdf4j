@@ -992,6 +992,96 @@ final class LmdbNativePageFilterCursorTest {
 	}
 
 	@Test
+	void fixedIncomingPriceRequiresUsableCoverageAndAnUnrestrictedConsumer() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(262144L));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var condition = containsFilter("東1京");
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).isNull();
+		when(metadata.lexicalPostings(11, "東1京", false)).thenReturn(
+				new NativeLmdbQuerySource.LexicalPostingProfile(16385, 1, 0, 0, 0),
+				new NativeLmdbQuerySource.LexicalPostingProfile(3, 1, 0, 0, Long.MAX_VALUE),
+				new NativeLmdbQuerySource.LexicalPostingProfile(3, 1, 0, 0, 4096, false));
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as("oversize").isNull();
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as("expensive").isNull();
+		var work = LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11);
+		assertThat(work.savedRoots()).isEqualTo(262141);
+		assertThat(work.setup().expected(LmdbNativeCostVector.Feature.MEMBERSHIP_TEST)).isEqualTo(4096);
+		// The final complete-page workspace sorts the three unsigned IDs even when the provider did no sorting.
+		assertThat(work.setup().expected(LmdbNativeCostVector.Feature.SORT_N_LOG2_N)).isEqualTo(6);
+		row.encounterOrderRequired = true;
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).isNull();
+		row.encounterOrderRequired = false;
+		row.demand = NativeRowDemand.FIRST;
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).isNull();
+		verify(source, never()).newProbe(any());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "priced", "refused", "cancelled", "unavailable" })
+	void fixedAggregatePrefersExactMasksAndOnlyPrunesWithCompletePostings(String path) {
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(2);
+		when(page.quadCount()).thenReturn(5L);
+		when(page.rowQuadCount(1)).thenReturn(4L);
+		when(page.rowAt(0)).thenReturn(23L);
+		when(page.rowAt(1)).thenReturn(31L);
+		var operation = NativeLexicalOps.contains("東1京");
+		long key = operation.membershipKey(true);
+		when(view.copyTrigramMatches(eq(0L), eq(key), any(long[].class), eq(2))).thenAnswer(call -> {
+			call.<long[]>getArgument(2)[0] = 2;
+			return true;
+		});
+		when(view.reduceLexicalRuns(eq(1L), any())).thenReturn(-1L);
+		when(view.lexicalCandidates("東1京", false)).thenAnswer(call -> {
+			if (path.equals("cancelled")) {
+				throw new CancellationException();
+			}
+			return path.equals("unavailable") ? null : new long[] { 31L };
+		});
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		long bytes = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		when(memory.tryReserve(bytes)).thenReturn(!path.equals("refused"));
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			var filter = containsFilter("東1京");
+			program.membership(key, new long[16]);
+			program.scan(operation, filter);
+			program.candidates(11, LmdbNativeLexicalCandidates.recipe(filter, 1), memory, true);
+			assertThat(program.reducedWeight(0, page)).isEqualTo(4);
+			verify(memory, never()).tryReserve(anyLong());
+			if (path.equals("cancelled")) {
+				assertThatThrownBy(() -> program.reducedWeight(1, page)).isInstanceOf(CancellationException.class);
+			} else {
+				assertThat(program.reducedWeight(1, page)).isEqualTo(-1);
+				if (path.equals("priced")) {
+					assertThat(program.candidateRows(page, 2)[0]).isEqualTo(2L);
+					verify(view, never()).reduceLexicalRuns(anyLong(), any());
+				} else {
+					assertThat(program.candidateRows(page, 2)).isNull();
+					verify(view).reduceLexicalRuns(eq(1L), any());
+				}
+			}
+		}
+		verify(memory).tryReserve(bytes);
+		if (path.equals("refused")) {
+			verify(memory, never()).release(anyLong());
+			verify(view, never()).lexicalCandidates("東1京", false);
+		} else {
+			verify(memory).release(bytes);
+		}
+	}
+
+	@Test
 	void pricesOneNecessaryConjunctPerPredicateWithoutOpeningEither() {
 		var source = mock(NativeLmdbQuerySource.class);
 		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
