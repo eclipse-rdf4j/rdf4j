@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.SplittableRandom;
@@ -173,6 +174,61 @@ class LmdbRecordIteratorChunkReuseTest {
 			}
 		}
 		assertThat(tripleStore.mapSizeBytes()).isGreaterThan(initialMapSize);
+	}
+
+	/** Existence checks use the parked chunks as well, so they are mixed with iterators, commits and other planes. */
+	@Test
+	void existenceChecksMatchTheModel() throws Exception {
+		SplittableRandom random = new SplittableRandom(6366);
+		fill(random, 3000);
+		int[] found = new int[2];
+		try (Txn tracked = tripleStore.getTxnManager().createReadTxn()) {
+			for (int round = 0; round < 15; round++) {
+				try (Txn untracked = tripleStore.getTxnManager().createReadTxnUntracked()) {
+					TreeSet<long[]> before = new TreeSet<>(model);
+					assertExistence(tracked, random, model, found);
+					assertExistence(untracked, random, before, found);
+
+					tripleStore.startTransaction();
+					for (int i = 0; i < 40; i++) {
+						addRandom(random);
+					}
+					// the uncommitted rows are visible to the writer only
+					assertExistence(tripleStore.getTxnManager().createTxn(tripleStore.writeTxn), random, model,
+							found);
+					assertExistence(untracked, random, before, found);
+					tripleStore.commit();
+
+					assertExistence(tracked, random, model, found);
+				}
+			}
+		}
+		assertThat(found[0]).as("absent").isGreaterThan(2_000);
+		assertThat(found[1]).as("present").isGreaterThan(2_000);
+	}
+
+	private void assertExistence(Txn txn, SplittableRandom random, TreeSet<long[]> expected, int[] found)
+			throws Exception {
+		long[] pattern = { 1, 1, 1, 0 };
+		for (int i = 0; i < 200; i++) {
+			pattern = randomPattern(random, pattern);
+			if (i % 3 == 0) {
+				// a row that exists, with its last fields unbound: the bound ones are a prefix of index spoc
+				pattern = expected.higher(new long[] { random.nextInt(SUBJECTS), 0, 0, 0 }).clone();
+				Arrays.fill(pattern, 1 + random.nextInt(4), 4, -1);
+			}
+			boolean exists = !matching(expected, pattern, "spoc").isEmpty();
+			assertThat(tripleStore.hasTriples(txn, pattern[0], pattern[1], pattern[2], pattern[3], true))
+					.as(Arrays.toString(pattern))
+					.isEqualTo(exists);
+			assertThat(tripleStore.hasTriples(txn, pattern[0], pattern[1], pattern[2], pattern[3], false))
+					.as("nothing is inferred")
+					.isFalse();
+			found[exists ? 1 : 0]++;
+			if (i % 5 == 0 && (pattern[0] != -1 || pattern[1] != -1 || pattern[2] != -1)) {
+				assertRows(txn, expected, pattern);
+			}
+		}
 	}
 
 	private void assertRandomLookups(Txn txn, SplittableRandom random, TreeSet<long[]> expected) throws Exception {
