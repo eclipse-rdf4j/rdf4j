@@ -88,6 +88,16 @@ class LmdbNativeValueAllocationTest {
 		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.STORED_FILTER, directory);
 	}
 
+	/**
+	 * C1 allocates every object that the code creates, so the stored filter must create none. A zero that depends on C2
+	 * removing an object changes with the compiler's timing and inlining decisions.
+	 */
+	@Test
+	void storedFilterDoesNotRelyOnC2ToRemoveAllocations() throws Exception {
+		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.STORED_FILTER, directory,
+				"-XX:TieredStopAtLevel=1");
+	}
+
 	static void assertStoredFilterAllocation(File directory) throws Exception {
 		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
 		var bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();

@@ -18,6 +18,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -32,15 +33,18 @@ final class LmdbAllocationTestFork {
 		STORED_FILTER
 	}
 
-	static void verify(Probe probe, File directory) throws IOException, InterruptedException {
+	static void verify(Probe probe, File directory, String... jvmOptions) throws IOException, InterruptedException {
 		Path outputFile = directory.toPath().resolve(probe.name() + ".log");
 		Path dataDirectory = Files.createTempDirectory(directory.toPath(), "allocation-store-");
 		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
 		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-		ProcessBuilder builder = new ProcessBuilder(java, "-ea", "-cp", classpath,
-				LmdbAllocationTestFork.class.getName(), probe.name(), dataDirectory.toAbsolutePath().toString())
-						.redirectErrorStream(true)
-						.redirectOutput(outputFile.toFile());
+		List<String> command = new ArrayList<>(List.of(java, "-ea"));
+		command.addAll(List.of(jvmOptions));
+		command.addAll(List.of("-cp", classpath, LmdbAllocationTestFork.class.getName(), probe.name(),
+				dataDirectory.toAbsolutePath().toString()));
+		ProcessBuilder builder = new ProcessBuilder(command)
+				.redirectErrorStream(true)
+				.redirectOutput(outputFile.toFile());
 		List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS").forEach(builder.environment()::remove);
 
 		Process child = builder.start();
