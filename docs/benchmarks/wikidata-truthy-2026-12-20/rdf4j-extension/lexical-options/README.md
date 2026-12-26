@@ -15,6 +15,10 @@ these two samples, with separate results for fresh imports and reuse of verified
 Each restart uses the original files on which that checkpoint was created. Cloning a
 store changes file identities, so create the checkpoint **after** cloning the seed.
 
+Keep each completed checkpoint with its original repository until a checkpoint format
+change makes it incompatible. Use the [reuse checks](checkpoint-reuse.md) to confirm
+that the next session restored the same image and skipped the adjacency scans.
+
 The [structural build comparison](workspace-346.md) checks what happens when
 one more SPOC worker would displace every POSC worker. On two synthetic
 fixtures the revised scheduler kept all twelve workers busy at the first
