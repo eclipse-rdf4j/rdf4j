@@ -17,16 +17,50 @@ import static org.mockito.Mockito.mockStatic;
 
 import java.io.IOException;
 import java.util.concurrent.CancellationException;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NodeDomainSynopsis.RootCursor;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbNodeDomainSynopsisTest {
 
 	private static final int ROOT_COUNT = 100_000;
 	private static final long PREDICATE = uri(10);
 	private static final long MAXIMUM_SYNOPSIS_BYTES = 200_000L;
+
+	@ParameterizedTest
+	@CsvSource({ "true, 0, 1", "false, 0, 10000", "false, 1, 0" })
+	void sparsePresenceCountsPollAfterEntry(boolean dense, int shift, int expected) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		int plane = dense ? LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT : LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SparseIncomingScanner(),
+				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 17);
+				var presence = LmdbNodeDomainPresence.build(base, plane, account, MAXIMUM_SYNOPSIS_BYTES)) {
+			assertThat(presence).isNotNull();
+			int type = ValueIds.T_URI;
+			assertThat(presence.intersectionDensePresence()[type] != null).isEqualTo(dense);
+			// Outgoing ordinals are 0..9999. Incoming ordinals are multiples of one million.
+			long[][] sparse = new long[64][];
+			sparse[type] = new long[SparseIncomingScanner.ROOTS];
+			for (int i = 0; i < sparse[type].length; i++) {
+				sparse[type][i] = uri(i * SparseIncomingScanner.STRIDE + shift);
+			}
+			LongSupplier count = () -> presence.intersectionCardinality(new long[64], new int[64],
+					new long[64][], sparse, new long[0]);
+			var cancelled = new CancellationException();
+			try (var source = mockStatic(NativeLmdbQuerySource.class)) {
+				source.when(NativeLmdbQuerySource::checkpointCancellation)
+						.thenAnswer(call -> null)
+						.thenThrow(cancelled);
+				assertThatThrownBy(count::getAsLong).isSameAs(cancelled);
+			}
+			assertThat(count.getAsLong()).isEqualTo(expected);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void shiftedDensePresenceCountsClippedStripes() throws IOException {
