@@ -196,7 +196,18 @@ final class LmdbSnapshotFiles {
 		hash.update(bytes);
 	}
 
+	// Private to one attempt. Lengths include framing and alignment, independent of OS cache hits.
+	static final class Work {
+		String phase = "journal";
+		long descriptorBytes;
+		long payloadBytes;
+	}
+
 	byte[] save(LmdbInMemoryAdjacencyIndex base, byte[] configuration) throws IOException {
+		return save(base, configuration, new Work());
+	}
+
+	byte[] save(LmdbInMemoryAdjacencyIndex base, byte[] configuration, Work work) throws IOException {
 		try (var meta = new Staged(descriptor, Role.DESCRIPTOR);
 				var body = new Staged(payload, Role.PAYLOAD)) {
 			var disk = new DiskHeadroom(body.temporary.getParent());
@@ -217,6 +228,8 @@ final class LmdbSnapshotFiles {
 				buffer.flush();
 				data.force(true);
 				index.force(true);
+				work.descriptorBytes = index.position();
+				work.payloadBytes = data.position();
 			}
 			LmdbSnapshotCodec.checkCancelled();
 			meta.publish();
@@ -232,23 +245,40 @@ final class LmdbSnapshotFiles {
 
 	LmdbInMemoryAdjacencyIndex load(byte[] expected, byte[] configuration, long revision,
 			LmdbAdjacencyCoverage coverage, long regionBytes, LmdbNodePredicateOptions projection) throws IOException {
+		return load(expected, configuration, revision, coverage, regionBytes, projection, new Work());
+	}
+
+	LmdbInMemoryAdjacencyIndex load(byte[] expected, byte[] configuration, long revision,
+			LmdbAdjacencyCoverage coverage, long regionBytes, LmdbNodePredicateOptions projection, Work work)
+			throws IOException {
 		LmdbInMemoryAdjacencyIndex result = null;
 		boolean success = false;
+		work.phase = "open";
 		try {
 			try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS,
 					MAX_HASH_BYTES + 2L * FRAME);
 					var meta = open(descriptor);
 					var data = open(payload)) {
-				var input = new LmdbSnapshotInput(new FrameReader(meta, expected), data);
-				LmdbSnapshotCodec.check(input.readLong() == Role.DESCRIPTOR.marker && input.readInt() == FORMAT
-						&& MessageDigest.isEqual(input.readNBytes(HASH), configuration));
+				work.phase = "descriptor";
+				var frames = new FrameReader(meta, expected);
+				var input = new LmdbSnapshotInput(frames, data);
+				LmdbSnapshotCodec.check(input.readLong() == Role.DESCRIPTOR.marker && input.readInt() == FORMAT);
+				var stored = input.readNBytes(HASH);
+				LmdbSnapshotCodec.check(stored.length == HASH);
+				work.phase = "configuration";
+				LmdbSnapshotCodec.check(MessageDigest.isEqual(stored, configuration));
+				work.phase = "payload";
 				LmdbSnapshotCodec.check(Role.PAYLOAD.matches(data, false));
 				var padding = ByteBuffer.allocate(HEADER - Long.BYTES);
 				read(data, padding);
 				for (byte value : padding.array()) {
 					LmdbSnapshotCodec.check(value == 0);
 				}
+				work.phase = "decode";
 				result = LmdbSnapshotCodec.read(input, revision, coverage, account, regionBytes, projection);
+				// The codec requires exact EOF on both streams, including the authenticated frame directory.
+				work.descriptorBytes = frames.size;
+				work.payloadBytes = data.position();
 			}
 			success = true;
 			return result;
@@ -458,13 +488,14 @@ final class LmdbSnapshotFiles {
 		private final MessageDigest digest = LmdbSnapshotCodec.sha256();
 		private final FileChannel input;
 		private final ByteBuffer hashes;
+		private final long size;
 		private long remaining;
 		private int offset;
 		private int end;
 
 		private FrameReader(FileChannel input, byte[] expected) throws IOException {
 			this.input = input;
-			long size = input.size();
+			size = input.size();
 			long count = Math.ceilDiv(size, FRAME + HASH);
 			LmdbSnapshotCodec.check(count > 0 && count <= MAX_HASH_BYTES / HASH);
 			hashes = ByteBuffer.allocate((int) count * HASH);

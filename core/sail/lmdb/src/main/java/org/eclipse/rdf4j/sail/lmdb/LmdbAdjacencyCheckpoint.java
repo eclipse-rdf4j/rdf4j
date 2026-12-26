@@ -95,14 +95,24 @@ final class LmdbAdjacencyCheckpoint {
 			return null;
 		}
 		long start = System.nanoTime();
+		var work = new LmdbSnapshotFiles.Work();
 		var suffix = new LmdbSnapshotJournal(account, 0, maxBytes);
 		LmdbInMemoryAdjacencyIndex index = null;
 		boolean installed = false;
 		try {
 			var digest = Arrays.copyOf(seal, 32);
 			files.loadJournal(Arrays.copyOfRange(seal, 32, 64), suffix);
-			index = files.load(digest, configuration, 0, coverage, regionBytes, projection);
-			if (suffix.size() > 0) {
+			int replayBytes = suffix.size();
+			long imageStart = System.nanoTime();
+			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
+			long imageNanos = System.nanoTime() - imageStart;
+			// Capture the image before replay can replace it or the live journal can advance.
+			String restoredProjection = index.nodePredicateIndexOrNull() == null ? "absent" : "restored";
+			String restoredLexical = index.lexicalDiagnostics();
+			long replayNanos = 0;
+			if (replayBytes > 0) {
+				work.phase = "replay";
+				long replayStart = System.nanoTime();
 				try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, suffix.size() + 512L);
 						var delta = SealedDirectDelta.fromCheckpoint(suffix.contents(), 0)) {
 					var replacement = replay.apply(index, delta);
@@ -113,10 +123,15 @@ final class LmdbAdjacencyCheckpoint {
 					}
 					index.lexicalFinished("restored+replay");
 				}
+				replayNanos = System.nanoTime() - replayStart;
 			}
 			// Folding the suffix invalidates statistics on edited predicates. Build them once on the
 			// final private index, using the same admission limits as an ordinary scan.
+			work.phase = "synopsis";
+			long synopsisStart = System.nanoTime();
 			LmdbPagedCsfBaseBuilder.buildDegreeSynopses(index, account);
+			long synopsisNanos = System.nanoTime() - synopsisStart;
+			work.phase = "validation";
 			source.primary().ensureSnapshotValid();
 			var csf = index.csfBase();
 			LmdbSnapshotCodec.check(csf.totalQuadCount(0) == source.planeStatementCount(0)
@@ -135,8 +150,12 @@ final class LmdbAdjacencyCheckpoint {
 				descriptorDigest = digest;
 				installed = true;
 			}
-			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms",
-					account.repositoryId(), suffix.size(), elapsed(start));
+			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms: "
+					+ "descriptorBytes={}, payloadBytes={}, projection={}{}, replayBytes={}, journalNanos={}, "
+					+ "imageNanos={}, replayNanos={}, synopsisNanos={}",
+					account.repositoryId(), replayBytes, elapsed(start), work.descriptorBytes, work.payloadBytes,
+					restoredProjection, restoredLexical, replayBytes, imageStart - start, imageNanos, replayNanos,
+					synopsisNanos);
 			return index;
 		} catch (LmdbAdjacencyBuildInvalidatedException invalidated) {
 			throw invalidated;
@@ -145,8 +164,8 @@ final class LmdbAdjacencyCheckpoint {
 			if (Thread.currentThread().isInterrupted()) {
 				throw new IOException("Interrupted while restoring LMDB adjacency checkpoint", rejected);
 			}
-			logger.info("Discarding LMDB adjacency checkpoint for {} and rebuilding after {} ms: {}",
-					account.repositoryId(), elapsed(start), rejected.toString());
+			logger.info("Discarding LMDB adjacency checkpoint for {} and rebuilding after {} ms: phase={}, {}",
+					account.repositoryId(), elapsed(start), work.phase, rejected.toString());
 			return null;
 		} finally {
 			if (!installed) {
@@ -203,9 +222,12 @@ final class LmdbAdjacencyCheckpoint {
 		long start = System.nanoTime();
 		byte[] written = null;
 		try (base) {
-			written = files.save(base, configuration);
-			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms",
-					account.repositoryId(), base.baseRevision(), elapsed(start));
+			var work = new LmdbSnapshotFiles.Work();
+			written = files.save(base, configuration, work);
+			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms: "
+					+ "descriptorBytes={}, payloadBytes={}, statements={}",
+					account.repositoryId(), base.baseRevision(), elapsed(start), work.descriptorBytes,
+					work.payloadBytes, base.statementCount());
 		} catch (IOException | UncheckedIOException | UnsupportedOperationException failure) {
 			if (!Thread.currentThread().isInterrupted()) {
 				logger.warn("Cannot save optional LMDB adjacency checkpoint for {}", account.repositoryId(), failure);
