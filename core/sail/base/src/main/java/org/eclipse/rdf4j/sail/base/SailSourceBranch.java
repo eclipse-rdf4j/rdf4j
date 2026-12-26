@@ -106,6 +106,10 @@ class SailSourceBranch implements RootBranch {
 	 * If this {@link SailSource} should be flushed to the backing {@link SailSource} when it is not in use.
 	 */
 	private final boolean autoFlush;
+	/** The root whose buffered changes have to reach the store before those of this one, or null. */
+	private SailSourceBranch publishesAfter;
+	/** The root that waits for this one, or null. */
+	private SailSourceBranch publishesBefore;
 	private volatile boolean closed;
 	private volatile boolean abandoned;
 	private final AtomicInteger abandoningDatasets = new AtomicInteger();
@@ -217,6 +221,16 @@ class SailSourceBranch implements RootBranch {
 		this.autoFlush = autoFlush;
 		this.semaphore = semaphore;
 		this.snapshotAcquisition = snapshotAcquisition;
+	}
+
+	/**
+	 * Makes the automatic flush of another root wait while this one has changes buffered. Both roots must share one
+	 * lock, and neither may be in use yet.
+	 */
+	void publishBefore(SailSourceBranch other) {
+		assert semaphore == other.semaphore;
+		publishesBefore = other;
+		other.publishesAfter = this;
 	}
 
 	/**
@@ -1621,7 +1635,20 @@ class SailSourceBranch implements RootBranch {
 			} finally {
 				endPublicationAttempt(attemptOwned);
 			}
+			autoFlushSuccessor();
 		}
+	}
+
+	/** Publishes what another root held back while this one had changes buffered. */
+	private void autoFlushSuccessor() {
+		if (publishesBefore != null) {
+			publishesBefore.autoFlush();
+		}
+	}
+
+	/** Whether an automatic flush may publish now. Caller holds the branch guard. */
+	private boolean mayAutoFlush() {
+		return observers.isEmpty() && (publishesAfter == null || publishesAfter.changes.isEmpty());
 	}
 
 	/** Caller owns the publication attempt. */
@@ -1919,7 +1946,7 @@ class SailSourceBranch implements RootBranch {
 			boolean eligible = false;
 			if (semaphore.tryLock()) {
 				try {
-					eligible = observers.isEmpty() && !changes.isEmpty();
+					eligible = mayAutoFlush() && !changes.isEmpty();
 				} finally {
 					semaphore.unlock();
 				}
@@ -1940,6 +1967,7 @@ class SailSourceBranch implements RootBranch {
 				opportunisticPublications[0]--;
 				endPublicationAttempt(attempt == ATTEMPT_OWNED);
 			}
+			autoFlushSuccessor();
 		}
 	}
 
@@ -1953,7 +1981,7 @@ class SailSourceBranch implements RootBranch {
 				preparation = prepareForPublication(false, true);
 				if (!preparation.isEmpty() && semaphore.tryLock()) {
 					try {
-						if (observers.isEmpty()) {
+						if (mayAutoFlush()) {
 							preparation.validate(true);
 							applicationStarted = true;
 							try {

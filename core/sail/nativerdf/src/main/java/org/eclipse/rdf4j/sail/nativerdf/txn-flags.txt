@@ -20,3 +20,26 @@ Current  ae    ai    re    ri
 1001    1001  1001  1101  1001
 
 11??    1001  1000  11??  11??
+
+Commit and rollback leave no flag set but explicit
+--------------------------------------------------
+
+Current  commit  rollback
+000?     000?    000?
+0010     0001    0000
+0011     0000    0001
+01??     -       000?
+10??     000?    -
+11??     -       -
+
+Bits in the flag byte
+---------------------
+
+0x01 explicit
+0x02 added
+0x04 removed
+0x08 retired: the toggle flag of earlier versions, which did not clear it on
+     commit. It is ignored in committed triples (0x09 is explicit, 0x08 is
+     inferred) and dropped when a triple is written again. While an
+     interrupted commit is completed, a triple with this bit becomes explicit.
+0x10 toggle
