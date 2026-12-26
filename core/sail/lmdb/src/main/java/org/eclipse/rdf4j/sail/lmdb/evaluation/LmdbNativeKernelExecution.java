@@ -1021,6 +1021,11 @@ final class LmdbNativeKernelExecution {
 			if (hooks != null) {
 				// MIN/MAX extrema must order under the consumer's strict/extended mode, like AggContext's comparator
 				hooks.orderComparatorStrict(lowered.strictOrderCompare);
+				// Only the serial aggregate owns this domain after the parallel attempt.
+				var restriction = hooks.restrictLexicalJoin(lowered.kernel, domains.count(), probe, row);
+				if (restriction != null) {
+					domains = restriction.afterBinding(domains);
+				}
 			}
 			scanner = lowered.kernel.requirements.scans > 0
 					? new LmdbNativeKernelScanner(row, lowered.bindings.scanSites, lowered.kernel,

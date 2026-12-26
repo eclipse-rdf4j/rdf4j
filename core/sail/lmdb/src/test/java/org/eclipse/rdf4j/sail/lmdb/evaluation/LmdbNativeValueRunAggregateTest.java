@@ -963,6 +963,97 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irAggregateInterpreted", "irAggregate" })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	void learnedPairRestrictsAggregateJoin(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			var member = vf.createIRI("urn:member");
+			connection.begin();
+			for (int i = 0; i < 12288; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				if (i < 8192) {
+					connection.add(subject, type, company);
+					connection.add(subject, member, company);
+				}
+				connection.add(subject, label, vf.createLiteral((i == 8191 ? "가붷" : "other") + i, "ko"));
+			}
+			connection.add(vf.createIRI("urn:i8191"), member, company, vf.createIRI("urn:graph"));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'가붷'))";
+			var seed = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
+			seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			assertPositionCount(seed, 1);
+			assertThat(seed.explain(Explanation.Level.Telemetry).toString()).contains("lexicalMembershipPagesActual=");
+
+			String text = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:type> <urn:company> . " + body + " }";
+			var join = (SailTupleQuery) connection.prepareTupleQuery(text);
+			join.setLmdbResultCacheRequested(false);
+			join.setForcedLmdbExecutionStrategy(strategy);
+			assertPositionCount(join, 1);
+			var plan = join.explain(Explanation.Level.Telemetry);
+			assertThat(plan.toString()).contains("nativeExecutionPath=" + strategy + ",");
+			String work = plan.toJson();
+
+			// Streaming GROUP BY ?s requires unique domain keys. With both contexts present the
+			// automatic route must preserve their weight even if the streaming kernel declines.
+			String repeated = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:member> <urn:company> . "
+					+ body + " } GROUP BY ?s";
+			var automatic = (SailTupleQuery) connection.prepareTupleQuery(repeated);
+			automatic.setLmdbResultCacheRequested(false);
+			assertPairGroup(automatic, 2);
+
+			// Exercise streaming on a unique driver and hashed grouping on the repeated driver.
+			for (boolean duplicate : List.of(false, true)) {
+				String query = duplicate ? repeated + " ?o" : repeated.replace("<urn:member>", "<urn:type>");
+				var grouped = (SailTupleQuery) connection.prepareTupleQuery(query);
+				grouped.setLmdbResultCacheRequested(false);
+				grouped.setForcedLmdbExecutionStrategy(strategy);
+				assertPairGroup(grouped, duplicate ? 2 : 1);
+				var explanation = grouped.explain(Explanation.Level.Telemetry);
+				assertThat(explanation.toString()).contains("nativeExecutionPath=" + strategy + ",");
+				assertThat(explanation.toJson())
+						.containsPattern("\"lexicalPairMaskPagesActual\"\\s*:\\s*[1-9]")
+						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*1\\b");
+			}
+
+			// Reusing the prepared count must not allow a stale mask to hide a new matching object.
+			connection.add(vf.createIRI("urn:i0"), label, vf.createLiteral("가붷", "ko"));
+			assertPositionCount(join, 2);
+
+			// On the original snapshot only the last company needs a label check.
+			assertThat(work).as(strategy)
+					.containsPattern("\"lexicalPairMaskPagesActual\"\\s*:\\s*[1-9]")
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*1\\b")
+					.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*1\\b");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void assertPairGroup(SailTupleQuery query, int expected) {
+		try (var rows = query.evaluate()) {
+			var result = rows.next();
+			assertThat(result.getValue("s")).isEqualTo(Values.iri("urn:i8191"));
+			assertThat(result.getValue("n").stringValue()).isEqualTo(Integer.toString(expected));
+			assertThat(rows.hasNext()).isFalse();
+		}
+	}
+
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
