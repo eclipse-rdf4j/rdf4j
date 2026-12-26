@@ -19,6 +19,7 @@ import static org.eclipse.rdf4j.model.util.Values.iri;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockserver.model.HttpRequest.request;
 import static org.mockserver.model.HttpResponse.response;
 
@@ -311,6 +312,32 @@ public class RDFLoaderTest {
 				System.getProperties().remove("http.maxRedirects");
 			}
 		}
+	}
+
+	@Test
+	public void testRedirectToNonHttpProtocolIsRejected(MockServerClient client, @TempDir Path tempDir)
+			throws Exception {
+		Path local = tempDir.resolve("local.ttl");
+		Files.writeString(local, "<urn:local> <urn:p> \"local file contents\" .", StandardCharsets.UTF_8);
+		client.when(
+				request()
+						.withMethod("GET")
+						.withPath("/redirect-to-file")
+		)
+				.respond(
+						response()
+								.withStatusCode(302)
+								.withHeader("Location", local.toUri().toURL().toExternalForm())
+				);
+
+		RDFLoader rdfLoader = new RDFLoader(new ParserConfig(), getValueFactory());
+		RDFHandler rdfHandler = mock(RDFHandler.class);
+		URL url = new URL("http://localhost:" + client.getPort() + "/redirect-to-file");
+
+		assertThatThrownBy(() -> rdfLoader.load(url, null, RDFFormat.TURTLE, rdfHandler))
+				.isInstanceOf(ProtocolException.class)
+				.hasMessageContaining("file");
+		verifyNoInteractions(rdfHandler);
 	}
 
 	@Test
