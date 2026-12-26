@@ -254,10 +254,13 @@ final class LmdbSnapshotFiles {
 
 	// Configuration is a compatibility check, never authority for the contents. Do not persist arbitrary properties.
 	static Configuration configuration(byte[] generation, LmdbNodePredicateOptions projection) {
+		return configuration(generation, projection, Locale.getDefault().toLanguageTag());
+	}
+
+	static Configuration configuration(byte[] generation, LmdbNodePredicateOptions projection, String locale) {
 		var scoped = LmdbSnapshotCodec.sha256();
 		var legacy = LmdbSnapshotCodec.sha256();
 		var core = LmdbSnapshotCodec.sha256();
-		String locale = Locale.getDefault().toLanguageTag();
 		for (var hash : new MessageDigest[] { scoped, legacy, core }) {
 			hash.update(generation);
 			// No legal plane mask has this value. Only a separately framed projection may be

@@ -76,6 +76,38 @@ class LmdbSnapshotTuningTest {
 		open(directory, false, false);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.LOCALE)
+	void changingLocaleDuringUseOnlyPreservesCompatibleSeals(boolean changePolicy, @TempDir File directory)
+			throws Exception {
+		Locale previous = Locale.getDefault();
+		Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+		Locale format = Locale.getDefault(Locale.Category.FORMAT);
+		try {
+			Locale.setDefault(Locale.US);
+			seed(directory);
+			var meta = directory.toPath().resolve("adjacency.snapshot.meta");
+			var key = LmdbSnapshotFileKey.read(meta);
+			open(directory, true, false, () -> {
+				Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+				if (changePolicy) {
+					System.setProperty("rdf4j.lmdb.adjacency.futureSetting", "changed");
+				}
+			});
+			// Undo policy drift before reopen. Only the close guard can prevent an invalid reseal.
+			System.clearProperty("rdf4j.lmdb.adjacency.futureSetting");
+			open(directory, !changePolicy, false);
+			if (!changePolicy) {
+				assertThat(LmdbSnapshotFileKey.read(meta)).isEqualTo(key);
+			}
+		} finally {
+			Locale.setDefault(previous);
+			Locale.setDefault(Locale.Category.DISPLAY, display);
+			Locale.setDefault(Locale.Category.FORMAT, format);
+		}
+	}
+
 	private static LmdbStoreConfig config(boolean enabled) {
 		return new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(enabled)
@@ -96,6 +128,11 @@ class LmdbSnapshotTuningTest {
 	}
 
 	private static void open(File directory, boolean restore, boolean save) throws Exception {
+		open(directory, restore, save, () -> {
+		});
+	}
+
+	private static void open(File directory, boolean restore, boolean save, Runnable beforeClose) throws Exception {
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -123,6 +160,7 @@ class LmdbSnapshotTuningTest {
 						&& Files.isRegularFile(meta) && direct.snapshotMetrics().buildCounterBytes == 0,
 						5, TimeUnit.SECONDS)).isTrue();
 			}
+			beforeClose.run();
 		} finally {
 			repo.shutDown();
 		}

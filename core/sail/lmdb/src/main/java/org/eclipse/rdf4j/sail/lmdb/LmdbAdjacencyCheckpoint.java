@@ -17,6 +17,7 @@ import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -43,6 +44,7 @@ final class LmdbAdjacencyCheckpoint {
 	private final ValueStore values;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final LmdbNodePredicateOptions projection;
+	private final String openingLocale = Locale.getDefault().toLanguageTag();
 	private final LmdbSnapshotFiles.Configuration configuration;
 
 	// A concurrent discard or commit must win over a late allocation refusal from the restore worker.
@@ -97,6 +99,7 @@ final class LmdbAdjacencyCheckpoint {
 	private Thread writer;
 	private LmdbSnapshotJournal journal;
 	private byte[] descriptorDigest;
+	private boolean stamped;
 	private byte[] recovered;
 	private WeakReference<LmdbInMemoryAdjacencyIndex> recoverable;
 
@@ -124,7 +127,7 @@ final class LmdbAdjacencyCheckpoint {
 		this.account = account;
 		this.projection = projection;
 		this.configuration = files
-				.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+				.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection, openingLocale));
 	}
 
 	@FunctionalInterface
@@ -254,6 +257,7 @@ final class LmdbAdjacencyCheckpoint {
 				lastStart = System.nanoTime();
 				journal = suffix;
 				descriptorDigest = digest;
+				stamped = work.stamped;
 				if (work.stalePostings && replayBytes == 0) {
 					recovered = reference;
 					recoverable = reference == null ? new WeakReference<>(index) : null;
@@ -535,6 +539,7 @@ final class LmdbAdjacencyCheckpoint {
 						}
 					} else if (written != null) {
 						descriptorDigest = written;
+						stamped = work.stamped;
 					} else {
 						discard();
 					}
@@ -579,6 +584,7 @@ final class LmdbAdjacencyCheckpoint {
 			journal.close();
 			journal = null;
 			descriptorDigest = null;
+			stamped = false;
 			recovered = null;
 			recoverable = null;
 		}
@@ -630,9 +636,16 @@ final class LmdbAdjacencyCheckpoint {
 			return null;
 		}
 		try {
-			if (descriptorDigest == null || !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()
-					|| !Arrays.equals(configuration.legacy(), files.bindFiles(
-							LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection)).legacy())) {
+			if (descriptorDigest == null || !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()) {
+				return null;
+			}
+			// Only stamped descriptors are locale-independent. Recheck all other inputs, including
+			// worker and projection settings omitted from the structural key, against this opening.
+			var locale = stamped ? openingLocale : Locale.getDefault().toLanguageTag();
+			var current = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection,
+					locale));
+			if (!Arrays.equals(configuration.legacy(), current.legacy())
+					|| stamped && !Arrays.equals(configuration.structural(), current.structural())) {
 				return null;
 			}
 			var suffixDigest = finalRevision == 0 && recovered != null && journal.size() == 0
