@@ -841,8 +841,18 @@ final class MinusCursor implements FactorizedRowCursor {
 			// bound shared values is therefore an exact MINUS compatibility test, unlike a UNION/OPTIONAL arm that may
 			// emit a row with those variables unbound. Use the cheap existence probe while membership admission warms
 			// up; only the eventual membership build performs the unbound sweep.
-			try (PatternCursor cursor = ((PatternPlan) right).openRawForExistence(row)) {
-				boolean matched = cursor.next() != null;
+			PatternPlan pattern = (PatternPlan) right;
+			try (PatternCursor cursor = pattern.openRawForExistence(row)) {
+				boolean matched = false;
+				long[] quad;
+				// The raw cursor applies neither the named-graph scope nor a repeated variable; binding a quad does.
+				while (!matched && (quad = cursor.next()) != null) {
+					// a GRAPH ?g probe can read every default-graph statement of the pattern before it finds a match
+					LmdbNativeProbeDeadline.poll(++probePollTick);
+					int mark = row.mark();
+					matched = pattern.bind(quad, row);
+					row.rollback(mark);
+				}
 				membershipProbe.recordDirectResult(matched);
 				return matched;
 			}
