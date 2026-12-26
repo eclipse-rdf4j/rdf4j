@@ -49,11 +49,12 @@ class LmdbCheckpointShutdownTest {
 			seed.shutDown();
 		}
 
-		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
-				.setDirectAdjacencyMaxBytes(256L << 20));
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(directory, config);
 		var logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
 		Level previous = logger.getLevel();
 		var saved = new CountDownLatch(1);
@@ -99,6 +100,24 @@ class LmdbCheckpointShutdownTest {
 			assertThat(saved.await(30, TimeUnit.SECONDS)).as("writer still owns the completed image").isTrue();
 			var backing = store.getBackingStore();
 			var direct = backing.directAdjacencyStore();
+			var triples = backing.getTripleStore();
+			long savedRevision = triples.getDataRevision();
+			try (var writer = store.getConnection()) {
+				writer.begin();
+				writer.removeStatements(RDF.BAG, RDF.TYPE, RDF.PROPERTY);
+				writer.addStatement(RDF.BAG, RDF.TYPE, RDF.BAG);
+				writer.commit();
+				long revision = triples.getDataRevision();
+				assertThat(revision).isGreaterThan(savedRevision);
+				long nativeTxn = triples.trustedTransactionId();
+				writer.begin();
+				writer.setNamespace("retry", "urn:retry:");
+				writer.commit();
+				assertThat(triples.getDataRevision()).isEqualTo(revision);
+				assertThat(triples.trustedTransactionId()).isGreaterThan(nativeTxn);
+				direct.awaitCommitCleanupForTest();
+				assertThat(direct.applierStateForTest().appliedRevision()).isEqualTo(revision);
+			}
 			closer.start();
 			assertThat(interrupted.await(10, TimeUnit.SECONDS)).as("shutdown interrupted the writer").isTrue();
 			// The checkpoint writer has five seconds to stop. The longer wait only bounds test teardown.
@@ -135,6 +154,28 @@ class LmdbCheckpointShutdownTest {
 				assertThat(closer.join(Duration.ofSeconds(35))).as("close returned after gate release").isTrue();
 			}
 			store.shutDown();
+		}
+
+		var reopened = new LmdbStore(directory, config);
+		var repo = new SailRepository(reopened);
+		try (var c = repo.getConnection()) {
+			assertThat(reopened.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var backing = reopened.getBackingStore();
+			var base = backing.directAdjacencyStore().applierStateForTest().base();
+			var values = backing.valueStore();
+			long ordinal = base.predicateCatalog().ordinalForRaw(values.getId(RDF.TYPE));
+			assertThat(base.csfBase().totalQuadCount(0)).isOne();
+			assertThat(base.csfBase().findLocalReference(ordinal, 1, values.getId(RDF.BAG))).isNotZero();
+			assertThat(c.getNamespace("retry")).isEqualTo("urn:retry:");
+			assertThat(c.size()).isOne();
+			assertThat(c.hasStatement(RDF.BAG, RDF.TYPE, RDF.PROPERTY, false)).isFalse();
+			try (var rows = c.prepareTupleQuery("SELECT ?o WHERE { <" + RDF.BAG + "> a ?o "
+					+ "FILTER(STRENDS(STR(?o), 'Bag')) }").evaluate()) {
+				assertThat(rows.next().getValue("o")).isEqualTo(RDF.BAG);
+				assertThat(rows.hasNext()).isFalse();
+			}
+		} finally {
+			repo.shutDown();
 		}
 	}
 }

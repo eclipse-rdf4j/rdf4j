@@ -466,8 +466,7 @@ class LmdbAdjacencySnapshotTest {
 		}
 	}
 
-	@Test
-	void reusedIdWithAnIdenticalQuadCannotRestoreTheOldLiteral(@TempDir File directory) throws Exception {
+	private static LmdbStoreConfig createReclaimableSnapshot(File directory) throws Exception {
 		var config = config(true).setValueOverlayEnabled(false)
 				.setInlineLiterals(false)
 				.setAsyncValueCleanup(false);
@@ -483,30 +482,79 @@ class LmdbAdjacencySnapshotTest {
 		} finally {
 			repo.shutDown();
 		}
+		return config;
+	}
+
+	private static long reclaimFirstLabel(LmdbStore store, RepositoryConnection c) throws Exception {
+		var direct = ready(store);
+		assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+		var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+		var vf = c.getValueFactory();
+		var original = vf.createLiteral("Helmet 0", "en");
+		long id = values.getId(original);
+		assertThat(id).isPositive();
+		var subject = vf.createIRI("urn:s:0");
+		c.remove(subject, RDF.FIRST, original, RDF.BAG);
+		direct.awaitCommitCleanupForTest();
+		LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
+		LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
+		// See LmdbLexicalReadinessTest. The Cleaner releases the cohort once the last value has gone away.
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+		while (values.hasCleanupValueProtection() && System.nanoTime() < deadline) {
+			System.gc();
+			Thread.yield();
+		}
+		assertThat(values.hasCleanupValueProtection()).isFalse();
+		assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
+		assertThat(values.getData(id)).as("deleted label physically reclaimed").isNull();
+		return id;
+	}
+
+	@Test
+	void reclaimedLabelWithoutIdReuseStaysAbsentOnReopen(@TempDir File directory) throws Exception {
+		var config = createReclaimableSnapshot(directory);
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		long removed;
+		try (var c = repo.getConnection()) {
+			removed = reclaimFirstLabel(store, c);
+		} finally {
+			repo.shutDown();
+		}
 		store = new LmdbStore(directory, config);
 		repo = new SailRepository(store);
 		try (var c = repo.getConnection()) {
-			var direct = ready(store);
-			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
-			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
-			var vf = c.getValueFactory();
-			var original = vf.createLiteral("Helmet 0", "en");
-			var replacement = vf.createLiteral("Another label", "en");
-			long id = values.getId(original);
-			assertThat(id).isPositive();
-			var subject = vf.createIRI("urn:s:0");
-			c.remove(subject, RDF.FIRST, original, RDF.BAG);
-			direct.awaitCommitCleanupForTest();
-			LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
-			LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
-			// See LmdbLexicalReadinessTest. The Cleaner releases the cohort once the last value has gone away.
-			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-			while (values.hasCleanupValueProtection() && System.nanoTime() < deadline) {
-				System.gc();
-				Thread.yield();
+			var base = ready(store).applierStateForTest().base();
+			var values = store.getBackingStore().valueStore();
+			assertThat(values.getData(removed)).isNull();
+			long ordinal = base.predicateCatalog().ordinalForRaw(values.getId(RDF.FIRST));
+			long surviving = values.getId(c.getValueFactory().createLiteral("Helmet 2", "en"));
+			assertThat(c.size()).isEqualTo(12290);
+			assertThat(base.csfBase().totalQuadCount(0)).isEqualTo(12290);
+			assertThat(base.csfBase().findLocalReference(ordinal, 1, removed)).isZero();
+			assertThat(base.csfBase().findLocalReference(ordinal, 1, surviving)).isNotZero();
+			try (var results = c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g {?s <" + RDF.FIRST
+					+ "> ?o} FILTER(CONTAINS(STR(?o), 'Helmet')) }").evaluate()) {
+				assertThat(results.next().getValue("n").stringValue()).isEqualTo("2048");
+				assertThat(results.hasNext()).isFalse();
 			}
-			assertThat(values.hasCleanupValueProtection()).isFalse();
-			assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	void reusedIdWithAnIdenticalQuadCannotRestoreTheOldLiteral(@TempDir File directory) throws Exception {
+		var config = createReclaimableSnapshot(directory);
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			long id = reclaimFirstLabel(store, c);
+			var direct = store.getBackingStore().directAdjacencyStore();
+			var values = store.getBackingStore().valueStore();
+			var vf = c.getValueFactory();
+			var subject = vf.createIRI("urn:s:0");
+			var replacement = vf.createLiteral("Another label", "en");
 			c.add(subject, RDF.FIRST, replacement, RDF.BAG);
 			direct.awaitCommitCleanupForTest();
 			assertThat(values.getId(replacement)).isEqualTo(id);
