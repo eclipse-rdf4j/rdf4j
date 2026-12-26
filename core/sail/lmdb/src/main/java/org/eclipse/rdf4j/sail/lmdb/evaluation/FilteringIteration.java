@@ -1847,7 +1847,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				return openDirectScalarFilterAttempt(row, () -> acceptNested(row, listed, multiJoin));
 			}
 			var start = LmdbNativeLexicalCandidates.Start.match(arg);
-			if (start != null && !distinct) {
+			// Price the join before DISTINCT. A small subject set can avoid an entire posting intersection.
+			if (start != null && (!distinct || start.probe() == LmdbNativeLexicalCandidates.Probe.JOIN)) {
 				lexical = start.offer(row);
 			}
 			if (start != null && (lexical == null || lexical.useDirect(row))) {
@@ -2351,7 +2352,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (forcedExecutionStrategyName() == null && (arg.producedMask() & row.boundMask()) == 0L
 					&& orderSlots.length == 0 && !row.encounterOrderRequired) {
 				var start = LmdbNativeLexicalCandidates.Start.match(arg);
-				if (start != null && !distinct) {
+				if (start != null && (!distinct || start.probe() == LmdbNativeLexicalCandidates.Probe.JOIN)) {
 					lexical = start.offer(row);
 				}
 				if (lexical != null && lexical.preferDirect()) {
