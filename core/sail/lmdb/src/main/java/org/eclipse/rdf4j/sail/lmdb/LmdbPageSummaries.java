@@ -165,7 +165,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// Store one replacement per physical index, including when the borrowers have different page cuts.
 	private boolean postingOwner(int slot) {
 		var plane = planes[slot];
-		return plane != null && plane.characters != null && plane.changes == null
+		return plane != null && LmdbLexicalChanges.postings(plane) != null
 				&& (plane.postingOrigin() < 0 || plane.postingOrigin() == slot);
 	}
 
@@ -174,11 +174,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 		for (int slot = 0; slot < planes.length; slot++) {
 			LmdbSnapshotCodec.checkCancelled();
 			var p = planes[slot];
-			if (!postingOwner(slot) || !p.characters.hasTrigrams()) {
+			if (!postingOwner(slot) || !LmdbLexicalChanges.postings(p).hasTrigrams()) {
 				continue;
 			}
 			out.writeInt(slot);
-			p.characters.writeRecovered(out);
+			LmdbLexicalChanges.postings(p).writeRecovered(out);
 			any = true;
 		}
 		LmdbSnapshotCodec.check(any);
@@ -186,7 +186,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private boolean needsPostingRepair(int slot) {
-		return postingOwner(slot) && planes[slot].characters.needsPostings();
+		return postingOwner(slot) && LmdbLexicalChanges.postings(planes[slot]).needsPostings();
 	}
 
 	// Count physical owners before the first wave can consume headroom. A borrower may
@@ -235,8 +235,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (target == null) {
 					return false;
 				}
-				target.characters = source.characters.copyForPostingRepair(account);
-				if (target.characters == null || !repair.add(base.keyDomain(slot / 4, slot % 4), target.characters)) {
+				if (source.changes == null) {
+					target.characters = source.characters.copyForPostingRepair(account, false);
+				} else {
+					target.changes = source.changes.copyForPostingRepair(account);
+				}
+				var index = LmdbLexicalChanges.postings(target);
+				if (index == null || !repair.add(base.keyDomain(slot / 4, slot % 4), index, target.changes)) {
 					return false;
 				}
 			}
@@ -249,7 +254,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (source == null) {
 					continue;
 				}
-				if (source.characters == null || !source.characters.needsPostings()) {
+				var index = LmdbLexicalChanges.postings(source);
+				if (index == null || !index.needsPostings()) {
 					table.share(slot, source);
 					continue;
 				}
@@ -257,7 +263,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					table.shareEquivalent(slot, source.firstSlot);
 					continue;
 				}
-				if (table.refused || LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.changes != null
+				if (table.refused || LmdbAdjacencyPlane.isOutgoing(slot % 4)
 						|| source.known != source.pages || !repair.current()) {
 					return false;
 				}
@@ -269,17 +275,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 				long retained = 0;
 				if (source.sharesCharacters()) {
 					int owner = source.characterSource;
-					if (owner >= slot || planes[owner].characters != source.characters
+					if (source.changes != null || owner >= slot || planes[owner].characters != source.characters
 							|| table.planes[owner].characters == null
 							|| !table.planes[owner].characters.hasTrigrams()) {
 						return false;
 					}
 					target.retainCharacters(table.planes[owner], owner);
 				} else {
-					if (target.characters == null || !target.characters.hasTrigrams()) {
+					var repaired = LmdbLexicalChanges.postings(target);
+					if (repaired == null || !repaired.hasTrigrams()) {
 						return false;
 					}
-					retained = target.characters.bytes();
+					retained = target.changes == null ? repaired.bytes() : target.changes.bytes();
 				}
 				target.firstSlot = source.firstSlot;
 				target.min = source.min;
@@ -325,7 +332,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					LmdbSnapshotCodec.check(slot > last && slot < planes.length);
 					var plane = planes[slot];
 					LmdbSnapshotCodec.check(postingOwner(slot));
-					plane.characters.verifyRecovered(in);
+					LmdbLexicalChanges.postings(plane).verifyRecovered(in);
 					int at = slot;
 					in.postings.read(section -> pending[at] = LmdbTrigramIndex.readSnapshot(section, account));
 					long size = pending[at].bytes();
@@ -345,7 +352,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					}
 					if (pending[i] != null) {
 						planes[i].bytes += pending[i].bytes();
-						planes[i].characters.adoptRecovered(pending[i]);
+						LmdbLexicalChanges.postings(planes[i]).adoptRecovered(pending[i]);
 						pending[i] = null;
 					}
 				}
@@ -381,7 +388,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					result.shareEquivalent(slot, origin);
 				} else {
 					LmdbSnapshotCodec.check(in.readInt() == pages);
-					result.readPlane(in, slot, pages, base.csfBase().quadCount(slot / 4, slot % 4));
+					result.readPlane(in, slot, pages, base);
 				}
 			}
 			return result;
@@ -391,7 +398,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	private void readPlane(LmdbSnapshotInput in, int slot, long pages, long quads) throws IOException {
+	private void readPlane(LmdbSnapshotInput in, int slot, long pages, LmdbInMemoryAdjacencyIndex base)
+			throws IOException {
+		long quads = base.csfBase().quadCount(slot / 4, slot % 4);
 		LmdbSnapshotCodec.check(pages > 0 && pages <= Integer.MAX_VALUE - GROUP);
 		Plane p;
 		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, planeBytes(pages))) {
@@ -470,9 +479,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 			long size;
 			if (in.readBoolean()) {
 				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index);
-				index.excludeCorrectedPostings();
+				// Reconstruct only an independent literal index with a verified resource exception list.
+				if (index.needsPostings() && (original != null || !LmdbTrigramIndex.unicodeEnabled()
+						|| p.known != p.pages || p.literals == 0 || p.literals == p.pages
+						|| !p.changes.coversResources(base.keyDomain(slot / 4, slot % 4), quads))) {
+					index.excludeCorrectedPostings();
+				}
 				size = p.changes.bytes();
 			} else {
+				if (original != null && original.changes != null) {
+					index.excludeCorrectedPostings();
+				}
 				LmdbSnapshotCodec.check(index.covers(quads));
 				p.characters = index.retain();
 				size = index.bytes();

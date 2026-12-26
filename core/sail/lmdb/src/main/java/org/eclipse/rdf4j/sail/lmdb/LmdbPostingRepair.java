@@ -110,7 +110,11 @@ final class LmdbPostingRepair {
 	}
 
 	boolean add(KeyDomain domain, LmdbCharacterSummary target) throws IOException {
-		owners.add(new Owner(domain, target));
+		return add(domain, target, null);
+	}
+
+	boolean add(KeyDomain domain, LmdbCharacterSummary target, LmdbLexicalChanges changes) throws IOException {
+		owners.add(new Owner(domain, target, changes));
 		return owners.size() < capacity || finish();
 	}
 
@@ -262,14 +266,16 @@ final class LmdbPostingRepair {
 	private static final class Owner {
 		final KeyDomain domain;
 		final LmdbCharacterSummary target;
+		final LmdbLexicalChanges changes;
 		final long keys;
 		int count = 1;
 		long weight;
 		long length;
 
-		Owner(KeyDomain domain, LmdbCharacterSummary target) {
+		Owner(KeyDomain domain, LmdbCharacterSummary target, LmdbLexicalChanges changes) {
 			this.domain = domain;
 			this.target = target;
+			this.changes = changes;
 			keys = domain.keyCount();
 		}
 
@@ -386,9 +392,16 @@ final class LmdbPostingRepair {
 				for (int i = 0; i < size; i++) {
 					long id = batch[i];
 					long count = batch[BATCH + i];
-					if (count <= 0 || count > Long.MAX_VALUE - weight
-							|| ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL) {
+					if (count <= 0 || count > Long.MAX_VALUE - weight) {
 						return false;
+					}
+					if (ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL) {
+						// Only certified resource exceptions may bypass the literal index. They remain candidates.
+						if (owner.changes == null || !owner.changes.contains(id)) {
+							return false;
+						}
+						position++;
+						continue;
 					}
 					int points = reader.collectPostings(id, count, postings);
 					if (points < 0 && resume < 0 && reader.unavailable() && !reader.stopped()

@@ -72,6 +72,48 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
+	// A mixed base can re-index its literals without resolving any correction through the new dictionary.
+	// Decline signed literal changes and stale exception sets, even if the original had the same cardinality.
+	boolean coversResources(KeyDomain domain, long quads) {
+		if (keys.length == 0) {
+			return false;
+		}
+		for (long key : keys) {
+			int kind = ValueIds.termKind(key);
+			if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE) {
+				return false;
+			}
+			long rank = domain.lowerBoundOrdinal(key);
+			if (rank == domain.keyCount() || domain.keyAt(rank) != key) {
+				return false;
+			}
+			quads -= domain.quadsBeforeKey(rank + 1) - domain.quadsBeforeKey(rank);
+		}
+		return original.covers(quads);
+	}
+
+	boolean contains(long key) {
+		return Arrays.binarySearch(keys, key) >= 0;
+	}
+
+	LmdbLexicalChanges copyForPostingRepair(LmdbAdjacencyMemoryAccount account) {
+		try (var index = original.copyForPostingRepair(account, true)) {
+			if (index == null) {
+				return null;
+			}
+			var reservation = account.tryChargeSearch(192L + keys.length * Long.BYTES);
+			if (reservation == null) {
+				return null;
+			}
+			try {
+				return new LmdbLexicalChanges(index, keys.clone(), reservation);
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
+			}
+		}
+	}
+
 	// Borrowed for candidate traversal and physical accounting. Counts may exclude corrected keys.
 	static LmdbCharacterSummary postings(Plane source) {
 		return source.changes == null ? source.characters : source.changes.original;

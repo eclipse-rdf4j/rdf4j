@@ -137,8 +137,8 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		return pendingPostingRepair;
 	}
 
-	LmdbCharacterSummary copyForPostingRepair(LmdbAdjacencyMemoryAccount account) {
-		return pendingPostingRepair && trigrams == null && mixedRoots == 0 && weight > 0
+	LmdbCharacterSummary copyForPostingRepair(LmdbAdjacencyMemoryAccount account, boolean mixed) {
+		return pendingPostingRepair && trigrams == null && (mixed || mixedRoots == 0) && weight > 0
 				? copyForFold(account)
 				: null;
 	}
