@@ -1001,6 +1001,15 @@ final class LmdbNativePredicateProof {
 			return type == ValueIds.T_DATETIME || type == ValueIds.T_DATETIMESTAMP;
 		}
 
+		// Dates supply civil date fields but have no time of day.
+		private boolean supportsCivilField(CalendarField field) {
+			return switch (field) {
+			case YEAR, MONTH, DAY -> LmdbNativePackedCalendar.supportsType(type);
+			case HOURS, MINUTES, SECONDS -> dateTime();
+			default -> false;
+			};
+		}
+
 		private boolean compatibleZones(PairDomain other) {
 			if (zone == CIVIL_ONLY || other.zone == CIVIL_ONLY) {
 				return false;
@@ -1156,22 +1165,11 @@ final class LmdbNativePredicateProof {
 		}
 		var calendar = domains[civil.firstArg()];
 		var peer = domains[civil.secondArg()];
-		boolean validPeer = civil.integerPeer() ? peer.numeric()
-				: LmdbNativePackedCalendar.supportsType(peer.type);
-		if (!validPeer || !LmdbNativePackedCalendar.supportsType(calendar.type)) {
+		boolean validPeer = civil.numericPeer() ? peer.numeric() : peer.supportsCivilField(civil.peerField());
+		if (!validPeer || !calendar.supportsCivilField(civil.field())) {
 			return null;
 		}
-		// Dates lack time fields. Require a time on every operand from which one is extracted.
-		boolean supported = switch (civil.field()) {
-		case YEAR, MONTH, DAY -> true;
-		case HOURS, MINUTES -> calendar.dateTime() && (civil.integerPeer() || peer.dateTime());
-		case SECONDS -> !civil.integerPeer() && calendar.dateTime() && peer.dateTime();
-		default -> false;
-		};
-		if (!supported) {
-			return null;
-		}
-		if (civil.integerPeer() && peer.type != ValueIds.T_ORD_INTEGER) {
+		if (civil.numericPeer() && (peer.type != ValueIds.T_ORD_INTEGER || civil.field() == CalendarField.SECONDS)) {
 			return new KernelScalar.BoundedIntegerPair(civil.field(), civil.op(), civil.firstArg(), civil.secondArg(),
 					peer.type, peer.scales);
 		}

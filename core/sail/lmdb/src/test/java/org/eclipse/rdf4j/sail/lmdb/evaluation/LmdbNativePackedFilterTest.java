@@ -962,7 +962,7 @@ class LmdbNativePackedFilterTest {
 							route, true);
 				}
 				// 30.999 is below 1999.0001, but its unscaled millisecond key 30999 is above it.
-				checkPair(actual, generic, input + "SECONDS(?x) < ?y) }", route, false);
+				checkPair(actual, generic, input + "SECONDS(?x) < ?y) }", route, true);
 				checkPair(actual, generic, input.replace("FILTER", ". ?s <urn:mixed> ?y FILTER")
 						+ "YEAR(?x) < ?y) }", route, false);
 			}
@@ -1029,7 +1029,7 @@ class LmdbNativePackedFilterTest {
 				}
 				checkPair(actual, generic, select + input.replace("urn:timestamp", "urn:mixed") + "YEAR(?x) < ?y) }",
 						route, false);
-				checkPair(actual, generic, select + input + "SECONDS(?x) < ?y) }", route, false);
+				checkPair(actual, generic, select + input + "SECONDS(?x) < ?y) }", route, true);
 				checkPair(actual, generic, select + " WHERE { ?s <urn:limit> ?y . ?s <urn:timestamp> ?x "
 						+ "FILTER (?y > YEAR(?x)) }", route, true);
 				// The year-sized bounds alone cannot distinguish month, day, hour and minute extraction.
@@ -1040,7 +1040,7 @@ class LmdbNativePackedFilterTest {
 				}
 				// 1 > 0.999, but 1 is not greater than the extracted millisecond key 999.
 				checkPair(actual, generic, fields.replace("urn:timestamp", "urn:fraction")
-						+ "?y > SECONDS(?x)) }", route, false);
+						+ "?y > SECONDS(?x)) }", route, true);
 				checkPair(actual, generic, select + " WHERE { ?s <urn:alternate> ?y . ?s <urn:limit> ?y . "
 						+ "?s <urn:timestamp> ?x FILTER (?y > YEAR(?x)) }", route, false);
 				if (route.startsWith("irAggregate")) {
@@ -1105,8 +1105,19 @@ class LmdbNativePackedFilterTest {
 					String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
 					assertThat(plan).as(condition).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]");
 				}
+				// The row with x=.999 and y minute 30 passes as seconds but fails as raw 999.
+				// The rows with y minute zero keep this comparison selective.
+				checkPair(actual, generic, select + inputs + "FILTER(SECONDS(?x) < MINUTES(?y)) }", route, false);
+				checkPair(actual, generic, select + inputs + "FILTER(MINUTES(?y) > SECONDS(?x)) }", route, false);
 				checkPair(actual, generic, select + inputs + "FILTER(TZ(?x) < TZ(?y)) }", route, false);
-				checkPair(actual, generic, select + inputs + "FILTER(YEAR(?x) > MONTH(?y)) }", route, false);
+				checkPair(actual, generic, select + inputs + "FILTER(YEAR(?x) > MONTH(?y)) }", route, true);
+				String datePeer = select + " WHERE { ?s <urn:x> ?x . ?s <urn:date> ?y FILTER(";
+				checkPair(actual, generic, datePeer + "HOURS(?x) >= DAY(?y)) }", route, true);
+				if (route.startsWith("irAggregate")) {
+					// A date lacks HOURS. Treating it as midnight would incorrectly retain every row.
+					checkPair(actual, generic, datePeer + "MONTH(?x) > HOURS(?y)) }", route, false);
+					checkPair(actual, generic, datePeer + "HOURS(?y) < MONTH(?x)) }", route, false);
+				}
 				checkPair(actual, generic, select + " WHERE { ?s <urn:x> ?x . ?s <urn:date> ?y "
 						+ "FILTER(YEAR(?x) = YEAR(?y)) }", route, true);
 			}
@@ -1168,6 +1179,147 @@ class LmdbNativePackedFilterTest {
 			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
 				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
 				checkPair(actual, generic, select + inputs + "FILTER(SECONDS(?x) < SECONDS(?y)) }", route, false);
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void differentCivilFieldsUseTheirOwnCertifiedSlots(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = VF.createIRI("urn:left");
+		var right = VF.createIRI("urn:right");
+		var mixed = VF.createIRI("urn:mixed");
+		// Rows 0 and 1 match locally. UTC conversion moves row 0 into December and changes its peer's day.
+		// Rows 2 and 3 distinguish accidental month/month and day/day comparisons respectively.
+		String[] dates = { "2000-01-01T05:00:00+05:30", "1999-12-31T23:30:00Z", "2000-02-29T01:30:00",
+				"2000-04-11T23:59:00-03:30" };
+		String[] peers = { "2000-02-01T01:30:00+05:30", "2001-10-12T00:00:00", "2000-02-28T01:00:00Z",
+				"2000-08-11T00:00:00Z" };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					var subject = VF.createIRI("urn:row" + i);
+					var peer = VF.createLiteral(peers[i % 4], CoreDatatype.XSD.DATETIME);
+					con.add(subject, left, VF.createLiteral(dates[i % 4], CoreDatatype.XSD.DATETIME));
+					con.add(subject, right, peer);
+					con.add(subject, mixed, peer);
+				}
+				var invalid = VF.createIRI("urn:invalid");
+				con.add(invalid, left, VF.createLiteral(dates[0], CoreDatatype.XSD.DATETIME));
+				con.add(invalid, mixed, VF.createLiteral("not a calendar"));
+				con.add(VF.createIRI("urn:absent"), left, VF.createLiteral(dates[1], CoreDatatype.XSD.DATETIME));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String join = " WHERE { ?s <urn:left> ?a . ?s <urn:right> ?b FILTER(";
+			String eq = "MONTH(?a) = DAY(?b)";
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?a ?b" : "SELECT (COUNT(*) AS ?n)";
+				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				for (String condition : List.of(eq, "MONTH(?a) = MONTH(?b)", eq, "DAY(?b) = MONTH(?a)",
+						"MONTH(?a) < DAY(?b)", "DAY(?b) > MONTH(?a)")) {
+					String plan = checkPair(actual, generic, select + join + condition + ") }", route, true);
+					assertThat(plan).as(condition)
+							.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+							.containsPattern("packedDirectComparisonsActual=[1-9]");
+				}
+				checkPair(actual, generic, select + join.replace("urn:right", "urn:mixed") + eq + ") }", route, false);
+			}
+			// The invalid and absent peer both give FILTER errors, including under negation.
+			for (String condition : List.of(eq, "!(" + eq + ")")) {
+				String optional = "SELECT ?s ?a ?b WHERE { ?s <urn:left> ?a OPTIONAL { ?s <urn:mixed> ?b } FILTER("
+						+ condition + ") }";
+				try (var rows = actual.prepareTupleQuery(optional).evaluate();
+						var expected = generic.prepareTupleQuery(optional).evaluate()) {
+					assertThat(QueryResults.asList(rows)).hasSize(128)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void fractionalSecondsRespectThePeerScale(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var when = VF.createIRI("urn:when");
+		var uncertified = VF.createIRI("urn:uncertified");
+		String[] times = { "00.100Z", "01.250+05:30", "30.999", "59.999-03:30", "00.00Z", "00", "01.000Z",
+				"01.250Z" };
+		String[] decimal = { "0.10", "1.2500", "30.9991", "59.9989", "0.0", "0.000", "1.00", "1.2499" };
+		long[] integer = { 0, 1, 31, 60, 0, -(1L << 54), 1, 1L << 54 };
+		double[] floating = { 0.10, 1.250, 31, Double.NaN, -0.0, Double.NEGATIVE_INFINITY, 1,
+				Double.POSITIVE_INFINITY };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					int row = i % times.length;
+					var s = VF.createIRI("urn:row" + i);
+					var value = VF.createLiteral("2000-02-29T23:45:" + times[row], CoreDatatype.XSD.DATETIME);
+					con.add(s, when, value);
+					con.add(s, uncertified, value);
+					con.add(s, VF.createIRI("urn:d"), VF.createLiteral(new BigDecimal(decimal[row])));
+					con.add(s, VF.createIRI("urn:tenths"), VF.createLiteral(new BigDecimal("1.2")));
+					con.add(s, VF.createIRI("urn:i"), VF.createLiteral(integer[row]));
+					con.add(s, VF.createIRI("urn:f"), VF.createLiteral((float) floating[row]));
+					// A float can inline negative zero. A double must preserve it in the dictionary.
+					con.add(s, VF.createIRI("urn:b"), VF.createLiteral(floating[row] == 0 ? 0.0 : floating[row]));
+					con.add(s, VF.createIRI("urn:signedZero"), VF.createLiteral(floating[row]));
+				}
+				// Only the three-place form of a nonzero fraction is inline. The other producer
+				// eliminates both unsupported values but either producer may bind ?x first.
+				for (String fraction : List.of("00.10", "00.1001")) {
+					con.add(VF.createIRI("urn:row0"), uncertified,
+							VF.createLiteral("2000-02-29T23:45:" + fraction + "Z", CoreDatatype.XSD.DATETIME));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				for (String peer : List.of("d", "tenths", "i", "f", "b")) {
+					String a = "?s <urn:when> ?x";
+					String b = "?s <urn:" + peer + "> ?y";
+					String body = select + " WHERE { " + a + " . " + b + " FILTER (";
+					String plan = checkPair(actual, generic, body + "SECONDS(?x) < ?y) }", route, true);
+					assertThat(plan).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+							.containsPattern("packedDirectComparisonsActual=[1-9]");
+					String reverse = select + " WHERE { " + b + " . " + a + " FILTER (";
+					checkPair(actual, generic, reverse + "?y > SECONDS(?x)) }", route, true);
+					if (!peer.equals("tenths")) {
+						checkPair(actual, generic, reverse + "?y = SECONDS(?x)) }", route, true);
+					}
+				}
+				checkPair(actual, generic, select + " WHERE { ?s <urn:when> ?x . ?s <urn:signedZero> ?y "
+						+ "FILTER (SECONDS(?x) < ?y) }", route, false);
+				checkPair(actual, generic, select + " WHERE { ?s <urn:uncertified> ?x . ?s <urn:d> ?y "
+						+ "FILTER (SECONDS(?x) = ?y) }", route, false);
+				checkPair(actual, generic, select + " WHERE { ?s <urn:when> ?x . ?s <urn:uncertified> ?x . "
+						+ "?s <urn:d> ?y FILTER (SECONDS(?x) = ?y) }", route, false);
 			}
 		} finally {
 			repo.shutDown();

@@ -472,26 +472,31 @@ final class NativeScalarPlan {
 		boolean reverse = compare.getLeftArg() instanceof Var;
 		var component = reverse ? compare.getRightArg() : compare.getLeftArg();
 		var peer = reverse ? compare.getLeftArg() : compare.getRightArg();
-		var field = calendarField(component, first);
+		var field = civilField(component, first);
 		boolean forward = field != null;
 		if (!forward) {
-			field = calendarField(component, second);
+			field = civilField(component, second);
 		}
 		int peerSlot = forward ? second : first;
-		boolean variablePeer = readsSlot(peer, peerSlot);
-		if (field == null || !variablePeer && field != calendarField(peer, peerSlot)) {
+		var peerField = civilField(peer, peerSlot);
+		if (field == null || peerField == null && !readsSlot(peer, peerSlot)) {
 			return null;
 		}
-		// Seconds use millisecond keys, comparable directly only to another seconds extraction.
-		if (variablePeer && field == CalendarField.SECONDS) {
+		// Civil extractions must share units. A numeric peer is promoted separately after certification.
+		if (peerField != null && (field == CalendarField.SECONDS) != (peerField == CalendarField.SECONDS)) {
 			return null;
 		}
 		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
 				: compare.getOperator();
+		return new KernelScalar.CivilPair(field, peerField, op,
+				forward ? firstArg : secondArg, forward ? secondArg : firstArg);
+	}
+
+	private CalendarField civilField(ValueExpr expression, int slot) {
+		var field = calendarField(expression, slot);
 		return switch (field) {
-		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS -> new KernelScalar.CivilPair(field, op,
-				forward ? firstArg : secondArg, forward ? secondArg : firstArg, variablePeer);
-		default -> null;
+		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS -> field;
+		case null, default -> null;
 		};
 	}
 

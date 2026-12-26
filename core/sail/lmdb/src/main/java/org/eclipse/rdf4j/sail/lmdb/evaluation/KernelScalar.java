@@ -607,13 +607,18 @@ final class KernelScalar {
 		}
 	}
 
-	record CivilPair(CalendarField field, CompareOp op, int firstArg, int secondArg, boolean integerPeer)
+	/** A null peer field denotes a numeric variable, certified separately before lowering. */
+	record CivilPair(CalendarField field, CalendarField peerField, CompareOp op, int firstArg, int secondArg)
 			implements PackedInstruction {
+		boolean numericPeer() {
+			return peerField == null;
+		}
+
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {
 			long left = field.extract(argument(firstArg, first, second, third));
 			long id = argument(secondArg, first, second, third);
-			long right = integerPeer ? ValueIds.orderedIntegerValue(id) : field.extract(id);
+			long right = numericPeer() ? ValueIds.orderedIntegerValue(id) : peerField.extract(id);
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), op);
 		}
 
@@ -621,15 +626,17 @@ final class KernelScalar {
 		public String javaExpression() {
 			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
 			String id = "a" + secondArg;
-			String right = integerPeer ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
-					: field.expression(id);
+			String right = numericPeer() ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
+					: peerField.expression(id);
 			return "(" + field.expression("a" + firstArg) + " " + symbol + " " + right + ")";
 		}
 
 		@Override
 		public void key(StringBuilder key) {
-			key.append(integerPeer ? "civilIntegerPair(" : "civilPair(")
+			key.append("civilPair(")
 					.append(field.name())
+					.append(',')
+					.append(numericPeer() ? "integer" : peerField.name())
 					.append(',')
 					.append(op.name())
 					.append(',')
@@ -645,9 +652,8 @@ final class KernelScalar {
 		}
 	}
 
-	// A null field denotes STRLEN of a certified short string. Integer calendar
-	// components (up to year 8191) and these lengths (0..6) are exact at every
-	// packed decimal scale and in either floating precision.
+	// A null field denotes STRLEN. All extracted keys are bounded integers, but
+	// SECONDS represents a decimal at scale three, including whole seconds.
 	record BoundedIntegerPair(CalendarField field, CompareOp op, int firstArg, int secondArg, int secondType,
 			int scales)
 			implements PackedInstruction {
@@ -655,8 +661,15 @@ final class KernelScalar {
 			this(null, op, firstArg, secondArg, ValueIds.T_SHORTSTRING, 0);
 		}
 
+		private static final int MILLIS_SCALE = 3;
+
+		private int comparisonScales() {
+			return field == CalendarField.SECONDS ? scales | (1 << MILLIS_SCALE) : scales;
+		}
+
 		private int decimalFactor() {
-			return PackedDecimal.POWERS[Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales)];
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(comparisonScales());
+			return PackedDecimal.POWERS[target - (field == CalendarField.SECONDS ? MILLIS_SCALE : 0)];
 		}
 
 		@Override
@@ -665,14 +678,22 @@ final class KernelScalar {
 			long left = field == null ? PackedLength.length(input) : field.extract(input);
 			long id = argument(secondArg, first, second, third);
 			if (floating(secondType)) {
-				return LmdbNativeExpressionOps.compareDoubleValues(left, floatingValue(secondType, id), op);
+				double value = left;
+				if (field == CalendarField.SECONDS) {
+					// Both the millisecond key and divisor are exactly representable in either precision.
+					value = secondType == ValueIds.T_FLOAT ? left / 1000.0f : left / 1000.0;
+				}
+				return LmdbNativeExpressionOps.compareDoubleValues(value, floatingValue(secondType, id), op);
 			}
 			long right = switch (secondType) {
 			case ValueIds.T_SHORTSTRING -> PackedLength.length(id);
-			case ValueIds.T_ORD_INTEGER -> ValueIds.orderedIntegerValue(id);
+			// Clamp before scaling. Even the largest seconds key is strictly inside the sentinels.
+			case ValueIds.T_ORD_INTEGER -> field == CalendarField.SECONDS
+					? PackedDecimal.integerKey(comparisonScales(), id)
+					: ValueIds.orderedIntegerValue(id);
 			case ValueIds.T_DECIMAL -> {
 				left *= decimalFactor();
-				yield PackedDecimal.orderKey(scales, id);
+				yield PackedDecimal.orderKey(comparisonScales(), id);
 			}
 			default -> throw new IllegalStateException("Invalid comparison operand " + secondType);
 			};
@@ -687,12 +708,19 @@ final class KernelScalar {
 			String id = "a" + secondArg;
 			String right = switch (secondType) {
 			case ValueIds.T_SHORTSTRING -> PackedLength.lengthExpression(id);
-			case ValueIds.T_ORD_INTEGER -> "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)";
+			case ValueIds.T_ORD_INTEGER -> field == CalendarField.SECONDS
+					? PackedDecimal.integerExpression(comparisonScales(), id)
+					: "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)";
 			case ValueIds.T_DECIMAL -> {
 				left += " * " + decimalFactor() + "L";
-				yield PackedDecimal.coefficient(scales, id);
+				yield PackedDecimal.coefficient(comparisonScales(), id);
 			}
-			case ValueIds.T_FLOAT, ValueIds.T_DOUBLE -> javaOperand(secondType, op, id);
+			case ValueIds.T_FLOAT, ValueIds.T_DOUBLE -> {
+				if (field == CalendarField.SECONDS) {
+					left = "(" + left + (secondType == ValueIds.T_FLOAT ? " / 1000.0F)" : " / 1000.0)");
+				}
+				yield javaOperand(secondType, op, id);
+			}
 			default -> throw new IllegalStateException("Invalid comparison operand " + secondType);
 			};
 			return "(" + left + " " + symbol + " " + right + ")";
