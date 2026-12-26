@@ -17,6 +17,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.federated.endpoint.Endpoint;
 import org.eclipse.rdf4j.federated.evaluation.TripleSource;
+import org.eclipse.rdf4j.federated.evaluation.iterator.FilteringIteration;
 import org.eclipse.rdf4j.federated.evaluation.iterator.InsertBindingsIteration;
 import org.eclipse.rdf4j.federated.evaluation.iterator.SingleBindingSetIteration;
 import org.eclipse.rdf4j.federated.exception.IllegalQueryException;
@@ -75,7 +76,6 @@ public class ExclusiveStatement extends FedXStatementPattern implements Exclusiv
 					preparedQuery = QueryStringUtil.selectQueryString(this, bindings, filterExpr, isEvaluated,
 							getExecutionDataset());
 				} catch (IllegalQueryException e1) {
-					// TODO there might be an issue with filters being evaluated => investigate
 					/* all vars are bound, this must be handled as a check query, can occur in joins */
 					if (t.hasStatements(this, bindings, queryInfo, getExecutionDataset())) {
 						res = new SingleBindingSetIteration(bindings);
@@ -84,7 +84,8 @@ public class ExclusiveStatement extends FedXStatementPattern implements Exclusiv
 							// bound in this expression
 							res = new InsertBindingsIteration(res, boundFilters);
 						}
-						return res;
+						return filterExpr == null ? res
+								: new FilteringIteration(filterExpr, res, queryInfo.getStrategy());
 					}
 					return new EmptyIteration<>();
 				}
