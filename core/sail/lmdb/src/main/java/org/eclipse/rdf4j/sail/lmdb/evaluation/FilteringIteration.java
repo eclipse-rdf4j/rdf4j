@@ -812,6 +812,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		boolean forced = forcedExecutionStrategyName() != null;
 		// Prefer a bounded set of direct key probes over filtering an entire integer population.
 		var input = arg;
+		// An unordered root LIMIT may stop after any matching prefix. Keep its demand on the joined rows,
+		// never on the projected label input. Inherited bounds still require the original producer.
+		if (arg instanceof JoinPlan join && !distinct && !snapshotRows && orderSlots.length == 0
+				&& offset == 0 && (limit < 0 ? !row.remainingDemand().bounded() : rootEvaluationScoped)) {
+			input = NativeSubqueryPlan.lexicalJoin(join, row);
+		}
 		if (!forced && orderSlots.length == 0 && offset == 0 && limit < 0 && !row.encounterOrderRequired
 				&& LmdbRuntimeProperties.active().nativeRangePushdown()) {
 			input = LmdbNativeIntegerSummary.specializeRows(input, row);
@@ -1824,7 +1830,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		// Keep all ordinary offers available if the snapshot or the lookup cannot prove coverage.
 		if (forcedStrategy == null && !correlatedEntry && orderSlots.length == 0 && !row.encounterOrderRequired
 				&& !LmdbNativeStrategyPreview.active()) {
-			if (!distinct && (multiJoin != null || arg instanceof JoinPlan)) {
+			if (!distinct && (multiJoin != null || arg instanceof JoinPlan
+					|| arg instanceof FilterPlan filter && filter.arg instanceof LeftJoinPlan)) {
 				var needles = LmdbNativeLexicalCandidates.NeedleValues.open(arg, row);
 				if (needles != null) {
 					try {

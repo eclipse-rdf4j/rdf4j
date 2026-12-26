@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -74,7 +75,17 @@ class LmdbJoinedNeedlePayloadTest {
 		checkExpansion(mode, true);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "gap", "cancel", "overflow", "missingSibling", "cancelSibling", "alias" })
+	void declinesIncompleteChainsBeforeExposingAnyPosting(String mode) throws Exception {
+		checkExpansion(mode, true, true);
+	}
+
 	private static void checkExpansion(String mode, boolean byRequest) throws Exception {
+		checkExpansion(mode, byRequest, false);
+	}
+
+	private static void checkExpansion(String mode, boolean byRequest, boolean chain) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		var request = mock(NativeAdjacency.class);
@@ -107,13 +118,15 @@ class LmdbJoinedNeedlePayloadTest {
 			when(request.find(41)).thenReturn(4L);
 			when(request.find(42)).thenReturn(5L);
 			when(request.size(4)).thenReturn(1L);
-			when(request.size(5)).thenReturn(mode.equals("overflow") ? Long.MAX_VALUE : 1L);
+			when(request.size(5)).thenReturn(!chain && mode.equals("overflow") ? Long.MAX_VALUE : 1L);
 			when(request.neighborAt(4, 0)).thenReturn(needle);
 			when(request.neighborAt(5, 0)).thenReturn(needle);
 		}
-		var slots = Map.of("s", 0, "o", 1, "needle", 2, "request", 3, "owner", 4);
+		var slots = chain ? Map.of("s", 0, "o", 1, "needle", 2, "request", 3, "owner", 4, "team", 5)
+				: Map.of("s", 0, "o", 1, "needle", 2, "request", 3, "owner", 4);
 		var layout = new NativeSlotLayout(slots, null);
-		layout.freeze(List.of("s", "o", "needle", "request", "owner"));
+		layout.freeze(chain ? List.of("s", "o", "needle", "request", "owner", "team")
+				: List.of("s", "o", "needle", "request", "owner"));
 		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
 		when(owner.find(41)).thenReturn(2L);
@@ -122,10 +135,10 @@ class LmdbJoinedNeedlePayloadTest {
 			when(owner.neighborAt(2, i)).thenReturn(100L + i);
 		}
 		when(owner.find(42)).thenAnswer(call -> {
-			if (mode.equals("cancel")) {
+			if (!chain && mode.equals("cancel")) {
 				row.cancellation.requestCancellation();
 			}
-			return mode.equals("gap") || mode.equals("cancel") ? NativeAdjacency.NOT_COVERED : 3L;
+			return !chain && (mode.equals("gap") || mode.equals("cancel")) ? NativeAdjacency.NOT_COVERED : 3L;
 		});
 		when(owner.size(3)).thenReturn(mode.equals("oversize") ? 2L : 1L);
 		when(owner.neighborAt(3, 0)).thenReturn(163L);
@@ -139,11 +152,39 @@ class LmdbJoinedNeedlePayloadTest {
 		var plan = NativeScalarPlan.create(expr, slots::get, NativeScalarPlan.ResultKind.BOOLEAN, false, 6L,
 				false, false);
 		var filter = new LmdbNativeCompiledBoolean(6L, input -> LmdbNativeTruth.TRUE, plan);
-		var join = new MultiJoinPlan(new SlotPlan[] { pattern(0, 11, 1), pattern(3, 12, 2),
-				pattern(3, 13, mode.equals("alias") ? 0 : 4, byRequest ? 64 : 262144) },
-				new MaskedFilter[] { new MaskedFilter(filter, 6L) });
+		var children = new SlotPlan[] { pattern(0, 11, 1), pattern(3, 12, 2),
+				pattern(3, 13, !chain && mode.equals("alias") ? 0 : 4, byRequest ? 64 : 262144) };
+		var team = mock(NativeAdjacency.class);
+		if (chain) {
+			children = new SlotPlan[] { pattern(4, 14, mode.equals("alias") ? 0 : 5), children[0], children[1],
+					children[2] };
+			when(probe.adjacency(14, true)).thenReturn(team);
+			when(team.find(anyLong())).thenReturn(7L);
+			when(team.size(7)).thenReturn(1L);
+			when(team.neighborAt(7, 0)).thenReturn(99L);
+			when(team.find(163)).thenAnswer(call -> {
+				if (mode.equals("cancel")) {
+					row.cancellation.requestCancellation();
+				}
+				return mode.equals("gap") || mode.equals("cancel") ? NativeAdjacency.NOT_COVERED : 8L;
+			});
+			when(team.size(8)).thenReturn(mode.equals("overflow") ? Long.MAX_VALUE : 1L);
+			when(team.neighborAt(8, 0)).thenReturn(98L);
+			long other = ValueIds.createId(ValueIds.T_SHORTSTRING, 0x7175617204L);
+			when(request.neighborAt(5, 0)).thenReturn(other);
+			when(source.lazyValue(other)).thenReturn(Values.literal("quar"));
+			when(metadata.lexicalPostings(11, "quar", false))
+					.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 0, 1, 0, 0));
+			when(label.lexicalCandidates("quar", false)).thenAnswer(call -> {
+				if (mode.equals("cancelSibling")) {
+					row.cancellation.requestCancellation();
+				}
+				return null;
+			});
+		}
+		var join = new MultiJoinPlan(children, new MaskedFilter[] { new MaskedFilter(filter, 6L) });
 		var before = row.slots.clone();
-		if (mode.equals("cancel")) {
+		if (mode.equals("cancel") || mode.equals("cancelSibling")) {
 			assertThatThrownBy(() -> LmdbNativeLexicalCandidates.NeedleValues.open(join, row))
 					.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 							signal -> assertThat(row.cancellation.owns(signal)).isTrue());
@@ -163,12 +204,21 @@ class LmdbJoinedNeedlePayloadTest {
 				}
 			}
 		}
-		if (!mode.equals("full")) {
+		if (mode.endsWith("Sibling")) {
+			verify(label).find(201);
+			verify(label).lexicalCandidates("quar", false);
+			verify(label).close();
+			verify(postings).close();
+		} else if (!mode.equals("full")) {
 			verify(postings, never()).adjacency(11, false);
 		}
 		if (mode.equals("alias")) {
 			verify(source, never()).newProbe(any());
 		} else {
+			if (chain) {
+				verify(team).find(163);
+				verify(team).close();
+			}
 			verify(owner).find(42);
 			verify(owner).close();
 			verify(request).close();
@@ -254,6 +304,11 @@ class LmdbJoinedNeedlePayloadTest {
 				c.add(vf.createIRI("urn:idle"), mixed, b);
 				c.add(third, vf.createIRI("urn:excluded"), a);
 				c.add(vf.createIRI("urn:empty"), owner, a);
+				var team = vf.createIRI("urn:team");
+				c.add(a, team, vf.createIRI("urn:x"));
+				c.add(a, team, vf.createIRI("urn:x"), graph);
+				c.add(a, team, vf.createIRI("urn:y"));
+				c.add(b, team, vf.createIRI("urn:z"));
 				c.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
@@ -268,6 +323,33 @@ class LmdbJoinedNeedlePayloadTest {
 			check(actual, generic, "?owner <urn:submits> ?request . " + broad + LABEL, 29, true);
 			check(actual, generic, OWNER.replace("urn:owner", "urn:mixed") + broad + LABEL, 6, false);
 			String selected = OWNER + broad + LABEL;
+			// urn:empty has an owner but no needle. The outer CONTAINS rejects the unbound RHS.
+			String optionalNeedle = OWNER + "OPTIONAL { " + broad + "} " + LABEL;
+			check(actual, generic, optionalNeedle, 29, true);
+			check(actual, generic, optionalNeedle.replace("urn:owner", "urn:mixed"), 6, false);
+			// The same unbound needle is observable when the outer filter can recover from an error.
+			String recover = "SELECT * WHERE { " + optionalNeedle
+					+ " FILTER(CONTAINS(LCASE(STR(?o)), ?needle) || (!BOUND(?needle) && STR(?o) = 'Quartz only')) }";
+			try (var a = actual.prepareTupleQuery(recover).evaluate();
+					var b = generic.prepareTupleQuery(recover).evaluate()) {
+				var rows = QueryResults.asList(a);
+				assertThat(rows).hasSize(30).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				assertThat(rows).filteredOn(row -> !row.hasBinding("needle")).hasSize(1);
+			}
+			// The optional condition suppresses quartz, including all matches of the third request.
+			check(actual, generic, optionalNeedle.replace("} ", "FILTER(?needle != 'quar') } "), 21, false);
+			String team = "?owner <urn:team> ?team . ";
+			// 17 helm occurrences x 3 labels, plus four quar occurrences x 4 labels.
+			check(actual, generic, team + selected, 67, true);
+			check(actual, generic, team + selected.replace("urn:owner", "urn:mixed"), 18, false);
+			String optional = "SELECT * WHERE { " + selected + FILTER
+					+ " OPTIONAL { " + team + " FILTER(?team != <urn:z>) } }";
+			try (var a = actual.prepareTupleQuery(optional).evaluate();
+					var b = generic.prepareTupleQuery(optional).evaluate()) {
+				var rows = QueryResults.asList(a);
+				assertThat(rows).hasSize(67).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				assertThat(rows).filteredOn(row -> !row.hasBinding("team")).hasSize(10);
+			}
 			String clipped = "SELECT * WHERE { " + selected + FILTER + " }"
 					+ " ORDER BY ?request ?owner ?needle ?s ?o LIMIT 7";
 			try (var a = actual.prepareTupleQuery(clipped).evaluate();
@@ -286,6 +368,8 @@ class LmdbJoinedNeedlePayloadTest {
 				var budget = LmdbQueryMemoryManager.createForTesting(1024, 1024);
 				LmdbNativeHashJoin.queryMemoryOverride = budget;
 				check(actual, generic, selected, 29, false);
+				assertThat(budget.usedBytes()).isZero();
+				check(actual, generic, optionalNeedle, 29, false);
 				assertThat(budget.usedBytes()).isZero();
 			} finally {
 				LmdbNativeHashJoin.queryMemoryOverride = previous;

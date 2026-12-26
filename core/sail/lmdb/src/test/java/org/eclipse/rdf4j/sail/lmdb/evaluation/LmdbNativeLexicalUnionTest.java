@@ -748,6 +748,82 @@ final class LmdbNativeLexicalUnionTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "full", "cancel", "pressure", "skew", "limit", "invalid" })
+	void intersectsCompleteStreamsOnlyWhenFunded(String reason) throws Exception {
+		var original = start();
+		var plan = NativeScalarPlan.create(new Or(contains("quartz"), contains("jacket")), name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var other = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, plan);
+		var both = new BooleanCombinationFilter(original.filter(), other, true);
+		var driver = new LmdbNativeLexicalCandidates.Start(original.labels(), both, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(16384));
+		when(metadata.lexicalPostings(11, "quartz", false)).thenReturn(new LexicalPostingProfile(1, 0, 1, 0, 0));
+		when(view.lexicalCandidates("quartz", false)).thenReturn(new long[] { 35 });
+		var early = new AtomicInteger();
+		var late = new AtomicInteger();
+		stream("widget", 4500, batches(early, new long[] { 33, 32 }));
+		// The prefix and first batch are disjoint from the retained set, but a later batch hits.
+		stream("jacket", reason.equals("skew") ? 14000 : 5300,
+				batches(late, new long[] { 36, 35 }, new long[] { 34, 32 }, new long[] { 33 }));
+		if (reason.equals("cancel")) {
+			stream("widget", 4500, output -> {
+				row.cancellation.requestCancellation();
+				return 0;
+			});
+		}
+		if (reason.equals("invalid")) {
+			stream("widget", 4500, output -> output.length + 1);
+		}
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			if (reason.equals("pressure")) {
+				LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(425984L, 425984L);
+			}
+			if (reason.equals("limit")) {
+				row.demand = NativeRowDemand.FIRST;
+			}
+			if (reason.equals("cancel")) {
+				assertThatThrownBy(() -> LmdbNativePageFilterCursor.open(driver, row))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+				assertThat(late.get()).isZero();
+			} else if (reason.equals("invalid")) {
+				assertThat(LmdbNativePageFilterCursor.open(driver, row)).isNull();
+				verify(view, never()).find(anyLong());
+				assertThat(late.get()).isZero();
+			} else {
+				try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+					assertThat(cursor).isNotNull();
+					assertThat(late.get()).isZero();
+					assertThat(cursor.next()).isTrue();
+					assertThat(row.slots[0]).isEqualTo(132);
+					if (reason.equals("full")) {
+						assertThat(early.get()).isEqualTo(2);
+						assertThat(late.get()).isEqualTo(2);
+						assertThat(cursor.next()).isTrue();
+						assertThat(row.slots[0]).isEqualTo(132);
+						assertThat(cursor.next()).isTrue();
+						assertThat(row.slots[0]).isEqualTo(133);
+						assertThat(cursor.next()).isFalse();
+						assertThat(late.get()).isEqualTo(4);
+						verify(view, never()).find(35);
+						verify(view, never()).find(36);
+					} else {
+						assertThat(early.get()).isZero();
+						assertThat(late.get()).isZero();
+					}
+				}
+				verify(view).close();
+				verify(probe).close();
+			}
+			assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
 	@Test
 	void firstResultDoesNotDrainEitherStreamOrLoseTheSecondOpen() throws Exception {
 		var start = start();

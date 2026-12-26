@@ -703,6 +703,9 @@ final class LmdbNativeLexicalPageBounds {
 	}
 
 	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+		if (input.arg instanceof LeftJoinPlan) {
+			return joinedCount(input, aggregates, row);
+		}
 		var pattern = countPattern(input, aggregates, row);
 		if (pattern == null) {
 			return null;

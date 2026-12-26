@@ -290,6 +290,65 @@ final class NativeSubqueryPlan implements SlotPlan {
 		if (rows == null || !(rows.arg instanceof PatternPlan pattern) || !portablePatternTerms(pattern, rows.source)) {
 			return null;
 		}
+		return remapPatternProbe(row, rows, pattern, -1);
+	}
+
+	// Only an independent full projection of (subject, object) can move below the subject probe.
+	// A fresh object alias still denotes the original object in the child layout.
+	private PatternPlan projectedLabels(RowState row) {
+		var execution = executionContextOrNull(row);
+		if (execution == null || !execution.queryBase().isEmpty() || outSlots.length != 2
+				|| physicalBindings != null && !physicalBindings.isEmpty()) {
+			return null;
+		}
+		var prepared = step instanceof NativeBindingAssignmentGuardStep guard
+				&& !guard.occupied(execution.queryBase()) ? guard.compiledNativeStep() : step;
+		var rows = plainProjection(row, prepared);
+		if (rows == null || rows.prefixRunPlan != null) {
+			return null;
+		}
+		if (rows.arg instanceof PatternPlan) {
+			return compatiblePatternProbe(row);
+		}
+		if (!(rows.arg instanceof ExtensionPlan extension) || !(extension.arg instanceof PatternPlan pattern)
+				|| extension.copies.length != 1 || !portablePatternTerms(pattern, rows.source)) {
+			return null;
+		}
+		int alias = extension.copies[0].targetSlot;
+		return wholeObjectPopulation(extension, alias, row) == pattern
+				? remapPatternProbe(row, rows, pattern, alias)
+				: null;
+	}
+
+	static SlotPlan lexicalJoin(JoinPlan join, RowState row) {
+		if (!(join.left instanceof FilterPlan filter) || !(filter.arg instanceof NativeSubqueryPlan subquery)
+				|| !(join.right instanceof PatternPlan driver) || !driver.plainPredicate() || !driver.o.isConstant()
+				|| !driver.s.hasSlot() || driver.o.hasSlot() || row.boundMask() != 0 || !row.base.isEmpty()
+				|| row.lexicalInputMask != 0
+				|| row.encounterOrderRequired) {
+			return join;
+		}
+		var labels = subquery.projectedLabels(row);
+		if (labels == null || !labels.plainPredicate() || !LmdbNativeValueRunExtrema.unrestricted(labels)
+				|| !labels.s.hasSlot()
+				|| driver.s.slot != labels.s.slot || filter.filterMask != 1L << labels.o.slot) {
+			return join;
+		}
+		var recipe = LmdbNativeLexicalCandidates.recipe(filter.filter, labels.o.slot);
+		if (recipe == null || !LmdbNativeLexicalCandidates.directFoldedStr(filter.filter, recipe)) {
+			return join;
+		}
+		// Do not trade a single scan for more estimated work on high fan-out probes.
+		double probes = LmdbNativeWork.rowsOut(driver, row, 0L);
+		double fanOut = LmdbNativeWork.rowsOut(labels, row, driver.producedMask());
+		if (!(probes * Math.max(1D, fanOut) < LmdbNativeWork.rowsOut(labels, row, 0L))) {
+			return join;
+		}
+		return new MultiJoinPlan(new SlotPlan[] { driver, labels },
+				new MaskedFilter[] { MultiJoinPlan.compiledFilter(filter.filter, filter.filterMask, 1) });
+	}
+
+	private PatternPlan remapPatternProbe(RowState row, NativeRowsStep rows, PatternPlan pattern, int alias) {
 		NativeExecutionContext execution = executionContextOrNull(row);
 		BindingSet queryBase = execution == null ? row.base : execution.queryBase();
 		int[] remap = new int[rows.layout.slotNames().length];
@@ -297,6 +356,9 @@ final class NativeSubqueryPlan implements SlotPlan {
 		long projected = 0L;
 		for (int column = 0; column < rows.sourceSlots.length; column++) {
 			int childSlot = rows.sourceSlots[column];
+			if (alias >= 0 && childSlot == alias) {
+				childSlot = pattern.o.slot;
+			}
 			int output = Arrays.asList(outNames).indexOf(rows.targetNames[column]);
 			if (childSlot < 0 || output < 0 || remap[childSlot] >= 0) {
 				return null;
