@@ -4993,7 +4993,7 @@ class TripleStore implements Closeable {
 			return null;
 		}
 		char[] fields = plan.index().getFieldSeq();
-		int rankWidth = fields[0] == 'p' && fields[1] == 'o' ? tupleLength : 0;
+		int rankWidth = fields[0] == 'p' && (fields[1] == 'o' || fields[1] == 's') ? tupleLength : 0;
 		List<byte[]> splitKeys = planBalancedSplitKeys(txnRef, plan.index(), subj, pred, obj, context, explicit,
 				targetPartitions, rankWidth);
 		if (splitKeys.isEmpty()) {
@@ -5150,8 +5150,8 @@ class TripleStore implements Closeable {
 					return result;
 				}
 
-				// Object IDs can span distant encoding families. A numeric midpoint can land on
-				// the last key even when thousands of distinct rows precede it.
+				// Subject and object IDs can have large gaps within one predicate. A numeric midpoint
+				// can land on the last key even when thousands of distinct rows precede it.
 				if (rankWidth > 0 && targetSplits < MAX_RANK_PARTITIONS) {
 					List<RankedRange> ranked = rankedPartitions(txnRef, index, explicit, firstKey, lastKey,
 							targetSplits + 1);
