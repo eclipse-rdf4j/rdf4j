@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource.StatementObjectTerms;
 import org.eclipse.rdf4j.sail.SailException;
 import org.junit.jupiter.api.Test;
 
@@ -143,6 +144,30 @@ class SailDatasetTripleTermSourceTest {
 				.as("a statement the subclass does not return must not be found by the existence probe")
 				.isFalse();
 		assertThat(datasetProbes).hasValue(1);
+	}
+
+	@Test
+	void statementObjectChecksBothTermSnapshotsOnDemand() {
+		AtomicInteger checks = new AtomicInteger();
+		class TermDataset extends MutableSailDataset implements StatementObjectTerms {
+			@Override
+			public Runnable statementObjectTermValidator() {
+				return checks::incrementAndGet;
+			}
+		}
+		SailDataset left = new StatementPreservingSailDataset(new TermDataset()) {
+		};
+		SailDataset union = UnionSailDataset.getInstance(left, new TermDataset());
+		Runnable validate = new SailDatasetTripleTermSource(VF, union).statementObjectTermValidator();
+		assertThat(checks).hasValue(0);
+		validate.run();
+		assertThat(checks).hasValue(2);
+
+		SailDataset mixed = UnionSailDataset.getInstance(left, new MutableSailDataset());
+		assertThat(new SailDatasetTripleTermSource(VF, mixed).statementObjectTermValidator()).isNull();
+		SailDatasetTripleTermSource custom = new SailDatasetTripleTermSource(VF, union) {
+		};
+		assertThat(custom.statementObjectTermValidator()).isNull();
 	}
 
 	private static class MutableSailDataset implements SailDataset {

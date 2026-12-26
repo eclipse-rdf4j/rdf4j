@@ -78,6 +78,7 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -99,6 +100,8 @@ import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.rio.helpers.NTriplesUtil;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Tests to monitor QueryJoinOptimizer behaviour.
@@ -225,6 +228,27 @@ public class QueryJoinOptimizerTest extends QueryOptimizerTest {
 
 		new QueryJoinOptimizer(new EvaluationStatistics(), new EmptyTripleSource())
 				.optimize(parsed.getTupleExpr(), null, EmptyBindingSet.getInstance());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"?y ?r <<( ?a ?b ?c )>> . ?x <urn:p> <<( ?a ?b ?c )>>",
+			"?x <urn:p> <<( ?a ?b ?c )>> . ?y ?r <<( ?a ?b ?c )>>",
+			"?x ?q <<( ?a ?b ?c )>> . ?y <urn:p> <<( ?a ?b ?c )>> . <urn:s> <urn:p> 1" })
+	void everyStatementKeepsItsTripleTermPattern(String patterns) {
+		List<TupleExpr> order = getJoinOrder(optimize("SELECT * WHERE { " + patterns + " }").getArg());
+
+		List<String> termVariables = order.stream()
+				.filter(TripleRef.class::isInstance)
+				.map(terms -> ((TripleRef) terms).getExprVar().getName())
+				.toList();
+		List<String> objectVariables = order.stream()
+				.filter(StatementPattern.class::isInstance)
+				.map(statements -> ((StatementPattern) statements).getObjectVar())
+				.filter(object -> !object.hasValue())
+				.map(Var::getName)
+				.toList();
+		assertThat(termVariables).hasSize(2).containsExactlyInAnyOrderElementsOf(objectVariables);
 	}
 
 	@Test
