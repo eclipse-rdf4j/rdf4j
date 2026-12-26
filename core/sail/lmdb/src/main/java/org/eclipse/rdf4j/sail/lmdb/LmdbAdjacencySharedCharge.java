@@ -44,6 +44,11 @@ final class LmdbAdjacencySharedCharge implements AutoCloseable {
 		return charge.bytes();
 	}
 
+	// Only for a joined worker whose owner can exclude any new borrowers.
+	boolean exclusive() {
+		return references.get() == 1;
+	}
+
 	void retain() {
 		if (!tryRetain()) {
 			throw new IllegalStateException("shared memory charge already released");
