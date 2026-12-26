@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -701,6 +702,48 @@ class LmdbNativeWildcardPredicateBatchTest {
 		assertWildcardExecutionParity(payload, genericPayload);
 		assertWildcardExecutionParity(constrainedPayload, genericConstrainedPayload);
 		assertWildcardExecutionParity(exists, genericExists);
+	}
+
+	/** A batch of prefix rows may leave its last row in the shared row, which must not restrict the wildcard stage. */
+	@ParameterizedTest
+	@CsvSource({ "1, ex:s ex:has ?n .", "2, ex:s ex:has ?n .", "256, ex:s ex:has ?n .",
+			"1, ex:s ?p ?n . FILTER(?p != ex:k1 && ?p != ex:k2)", "2, ex:s ?p ?n . FILTER(?p != ex:k1 && ?p != ex:k2)",
+			"256, ex:s ?p ?n . FILTER(?p != ex:k1 && ?p != ex:k2)" })
+	void lastPrefixRowOfABatchDoesNotRestrictTheWildcardStage(int batchRows, String prefix, @TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(NATIVE_BATCH_ROWS_PROPERTY, Integer.toString(batchRows));
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			connection.prepareUpdate("PREFIX ex: <urn:> INSERT DATA { ex:s ex:has ex:n1, ex:n2, ex:n3, ex:n4 ."
+					+ " ex:n1 ex:k1 ex:v . ex:n2 ex:k2 ex:v . ex:n3 ex:k3 ex:v . ex:n4 ex:k1 ex:v, ex:w }").execute();
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String body = "{ " + prefix + " ?n ?q ?v }";
+
+		for (boolean workers : new boolean[] { false, true }) {
+			System.setProperty(PARALLEL_PROPERTY, Boolean.toString(workers));
+			System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+			System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+			assertAll(
+					() -> assertWildcardExecutionParity("PREFIX ex: <urn:> SELECT DISTINCT ?q " + body,
+							List.of("q=urn:k1", "q=urn:k2", "q=urn:k3")),
+					() -> assertWildcardExecutionParity("PREFIX ex: <urn:> SELECT DISTINCT ?n " + body,
+							List.of("n=urn:n1", "n=urn:n2", "n=urn:n3", "n=urn:n4")),
+					() -> assertWildcardExecutionParity("PREFIX ex: <urn:> SELECT DISTINCT ?n ?q " + body,
+							List.of("n=urn:n1|q=urn:k1", "n=urn:n2|q=urn:k2", "n=urn:n3|q=urn:k3",
+									"n=urn:n4|q=urn:k1")),
+					() -> assertWildcardExecutionParity(
+							"PREFIX ex: <urn:> SELECT ?q (COUNT(*) AS ?c) " + body + " GROUP BY ?q",
+							List.of("c=1|q=urn:k2", "c=1|q=urn:k3", "c=3|q=urn:k1")),
+					() -> assertWildcardExecutionParity(
+							"PREFIX ex: <urn:> SELECT ?q (COUNT(*) AS ?c) { " + prefix + " ?n ?q ex:v } GROUP BY ?q",
+							List.of("c=1|q=urn:k2", "c=1|q=urn:k3", "c=2|q=urn:k1")),
+					() -> assertWildcardExecutionParity("PREFIX ex: <urn:> SELECT ?n ?q ?v " + body,
+							List.of("n=urn:n1|q=urn:k1|v=urn:v", "n=urn:n2|q=urn:k2|v=urn:v",
+									"n=urn:n3|q=urn:k3|v=urn:v",
+									"n=urn:n4|q=urn:k1|v=urn:v", "n=urn:n4|q=urn:k1|v=urn:w")));
+		}
 	}
 
 	@Test

@@ -1142,6 +1142,32 @@ final class LmdbWildcardPredicateBatch {
 		return slots;
 	}
 
+	/**
+	 * A stage that reads its roots from batches of a prefix. The prefix, this stage and its reader share one row. A
+	 * row-backed or filtered prefix batch leaves its last solution there, and so can the reader between two fills,
+	 * while the stage reads the row as the bindings it was opened with.
+	 */
+	private abstract static class PrefixedExecution {
+		private final RowState entryRow;
+		private final long[] entrySlots;
+
+		PrefixedExecution(RowState row) {
+			this.entryRow = row;
+			this.entrySlots = row.slots.clone();
+		}
+
+		final int fillPrefix(BatchCursor prefix, NativeBatch batch) throws IOException {
+			int rows = entryRow.fill(prefix, batch);
+			restoreEntryRow();
+			return rows;
+		}
+
+		final void restoreEntryRow() {
+			System.arraycopy(entrySlots, 0, entryRow.slots, 0, entrySlots.length);
+			entryRow.recomputeBoundMask();
+		}
+	}
+
 	/** Reusable NODE_ANY kernel for a batched EXISTS/NOT EXISTS statement-pattern filter. */
 	static final class ExistenceBatch implements AutoCloseable {
 		private final ContextSpan contextSpan = new ContextSpan();
@@ -3500,7 +3526,7 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	/** One-dimensional existence bitmap expressed as an unresolved sorted node vector that shrinks per plane. */
-	private static final class NodeAnyCursor implements BatchCursor {
+	private static final class NodeAnyCursor extends PrefixedExecution implements BatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -3526,6 +3552,7 @@ final class LmdbWildcardPredicateBatch {
 				NativeLmdbQuerySource.NodePredicates nodePredicates, BatchCursor prefixCursor, NativeBatch prefixBatch,
 				long[] unresolved, long[] runHandles, long[] resolved,
 				LmdbFusedSipFactorizedRuntime.Session memory, long claimedBytes) {
+			super(row);
 			this.shape = shape;
 			this.row = row;
 			this.probe = probe;
@@ -3588,6 +3615,7 @@ final class LmdbWildcardPredicateBatch {
 				close();
 				return 0;
 			}
+			restoreEntryRow();
 			int output = 0;
 			while (output < target.capacity) {
 				while (emitIndex < resolvedCount && output < target.capacity) {
@@ -3731,7 +3759,7 @@ final class LmdbWildcardPredicateBatch {
 		private boolean loadNodes() throws IOException {
 			resolvedCount = 0;
 			emitIndex = 0;
-			while (row.fill(prefixCursor, prefixBatch) > 0) {
+			while (fillPrefix(prefixCursor, prefixBatch) > 0) {
 				int count = copyRoots(shape, prefixBatch, unresolved);
 				if (count == 0) {
 					continue;
@@ -3757,6 +3785,7 @@ final class LmdbWildcardPredicateBatch {
 					try {
 						prefixCursor.close();
 					} finally {
+						restoreEntryRow();
 						try {
 							adjacency.close();
 						} finally {
@@ -3773,7 +3802,7 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	/** Predicate-major distinct node-predicate presence without decoding unused neighbor or context payload. */
-	private static final class PairPresenceCursor implements BatchCursor {
+	private static final class PairPresenceCursor extends PrefixedExecution implements BatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -3807,6 +3836,7 @@ final class LmdbWildcardPredicateBatch {
 				NativeLmdbQuerySource.NodePredicates nodePredicates, BatchCursor prefixCursor, NativeBatch prefixBatch,
 				long[] nodes, long[] runHandles, long[] bitmap, int wordsPerBatch, int tileWidth,
 				LmdbFusedSipFactorizedRuntime.Session memory, long claimedBytes) {
+			super(row);
 			this.shape = shape;
 			this.row = row;
 			this.probe = probe;
@@ -3877,6 +3907,7 @@ final class LmdbWildcardPredicateBatch {
 				close();
 				return 0;
 			}
+			restoreEntryRow();
 			int output = 0;
 			while (output < target.capacity) {
 				if (nodeCount == 0 && !loadNodes()) {
@@ -4056,7 +4087,7 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private boolean loadNodes() throws IOException {
-			while (row.fill(prefixCursor, prefixBatch) > 0) {
+			while (fillPrefix(prefixCursor, prefixBatch) > 0) {
 				int count = copyRoots(shape, prefixBatch, nodes);
 				if (count == 0) {
 					continue;
@@ -4096,6 +4127,7 @@ final class LmdbWildcardPredicateBatch {
 					try {
 						prefixCursor.close();
 					} finally {
+						restoreEntryRow();
 						try {
 							adjacency.close();
 						} finally {
@@ -4115,7 +4147,7 @@ final class LmdbWildcardPredicateBatch {
 	 * One weighted row per input-node/predicate pair. Unrestricted contexts use the exact run size; constrained runs
 	 * are counted in place without retaining or exposing dead neighbor/context payload.
 	 */
-	private static final class PairMultiplicityCursor implements WeightedBatchCursor {
+	private static final class PairMultiplicityCursor extends PrefixedExecution implements WeightedBatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -4158,6 +4190,7 @@ final class LmdbWildcardPredicateBatch {
 				long[] roots, long[] uniqueRoots, int[] inputRows, int[] groupOffsets, int[] predicateOrdinals,
 				long[] runHandles, long[] uniqueRunHandles, long[] weights,
 				LmdbFusedSipFactorizedRuntime.Session memory, long claimedBytes) {
+			super(row);
 			this.shape = shape;
 			this.row = row;
 			this.probe = probe;
@@ -4226,6 +4259,7 @@ final class LmdbWildcardPredicateBatch {
 				close();
 				return 0;
 			}
+			restoreEntryRow();
 			int output = 0;
 			while (output < target.capacity) {
 				if (row.cancellation.isCancellationRequested()) {
@@ -4379,7 +4413,7 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private boolean loadRoots() throws IOException {
-			while (row.fill(prefixCursor, prefixBatch) > 0) {
+			while (fillPrefix(prefixCursor, prefixBatch) > 0) {
 				int count = 0;
 				Term rootTerm = shape.bySubject ? shape.wildcard.s : shape.wildcard.o;
 				for (int selected = 0; selected < prefixBatch.selectedCount; selected++) {
@@ -4562,6 +4596,7 @@ final class LmdbWildcardPredicateBatch {
 					try {
 						prefixCursor.close();
 					} finally {
+						restoreEntryRow();
 						try {
 							adjacency.close();
 						} finally {
@@ -4578,7 +4613,7 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	/** Persistent predicate bitmap plus a batch-at-a-time unsigned merge against every still-unmatched plane. */
-	private static final class PredicateAnyCursor implements BatchCursor {
+	private static final class PredicateAnyCursor extends PrefixedExecution implements BatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -4603,6 +4638,7 @@ final class LmdbWildcardPredicateBatch {
 				NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.WildcardAdjacency adjacency,
 				BatchCursor seedCursor, NativeBatch seedBatch, long[] nodes, long[] runHandles,
 				long[] matchedPredicates, LmdbFusedSipFactorizedRuntime.Session memory, long claimedBytes) {
+			super(row);
 			this.shape = shape;
 			this.row = row;
 			this.capacity = capacity;
@@ -4666,6 +4702,7 @@ final class LmdbWildcardPredicateBatch {
 				close();
 				return 0;
 			}
+			restoreEntryRow();
 			int outputRows = 0;
 			while (outputRows < target.capacity && !closed) {
 				if (matchedCount == adjacency.predicateCount()) {
@@ -4768,7 +4805,7 @@ final class LmdbWildcardPredicateBatch {
 
 		private boolean loadNodes() throws IOException {
 			for (;;) {
-				int rows = row.fill(seedCursor, seedBatch);
+				int rows = fillPrefix(seedCursor, seedBatch);
 				if (rows == 0) {
 					return false;
 				}
@@ -4842,6 +4879,7 @@ final class LmdbWildcardPredicateBatch {
 					try {
 						seedCursor.close();
 					} finally {
+						restoreEntryRow();
 						try {
 							adjacency.close();
 						} finally {
@@ -4861,7 +4899,7 @@ final class LmdbWildcardPredicateBatch {
 	 * Predicate-major payload expansion over one arbitrary prefix batch. Root ids are sorted together with physical
 	 * input-row ordinals, so one plane merge serves duplicate and unordered upstream rows without losing bag identity.
 	 */
-	private static final class PayloadCursor implements WeightedBatchCursor {
+	private static final class PayloadCursor extends PrefixedExecution implements WeightedBatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -4918,6 +4956,7 @@ final class LmdbWildcardPredicateBatch {
 				long[] runHandles, long[] uniqueRunHandles, long[] neighbors, long[] contexts, long[] weights,
 				LmdbFusedSipFactorizedRuntime.Session memory,
 				long claimedBytes) {
+			super(row);
 			this.shape = shape;
 			this.row = row;
 			this.probe = probe;
@@ -4993,6 +5032,7 @@ final class LmdbWildcardPredicateBatch {
 				close();
 				return 0;
 			}
+			restoreEntryRow();
 			int outputRows = 0;
 			while (outputRows < target.capacity) {
 				if (rootCount == 0 && !loadPrefixBatch()) {
@@ -5351,7 +5391,7 @@ final class LmdbWildcardPredicateBatch {
 
 		private boolean loadPrefixBatch() throws IOException {
 			for (;;) {
-				if (row.fill(prefixCursor, prefixBatch) == 0) {
+				if (fillPrefix(prefixCursor, prefixBatch) == 0) {
 					return false;
 				}
 				Term rootTerm = shape.bySubject ? shape.wildcard.s : shape.wildcard.o;
@@ -5438,6 +5478,7 @@ final class LmdbWildcardPredicateBatch {
 					try {
 						prefixCursor.close();
 					} finally {
+						restoreEntryRow();
 						try {
 							adjacency.close();
 						} finally {
