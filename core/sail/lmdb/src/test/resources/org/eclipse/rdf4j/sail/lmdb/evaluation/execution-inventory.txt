@@ -108,6 +108,7 @@ adapter LmdbNativeKernelScanner.ReusableCursor
 adapter LmdbNativeLeapfrogJoin.FrontierCursor
 adapter LmdbNativeLeapfrogJoin.LeapfrogCursor
 adapter LmdbNativeLeapfrogJoin.RunCursor
+adapter LmdbNativeLexicalCandidates.NeedleValues
 adapter LmdbNativeLexicalCandidates.PredicateValues
 adapter LmdbNativeMorselExecutor.RangeWorker
 adapter LmdbNativeMorselExecutor.Worker

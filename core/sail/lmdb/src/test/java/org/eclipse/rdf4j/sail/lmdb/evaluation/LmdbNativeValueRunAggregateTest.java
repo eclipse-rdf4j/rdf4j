@@ -1740,6 +1740,149 @@ class LmdbNativeValueRunAggregateTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedLanguageScreensRepeatedNestedLabels(@TempDir File dir) throws IOException {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var expected = new ArrayList<BindingSet>();
+			// Reuse the factorized language fixture. Each gated object now occurs in four contexts.
+			for (int start = 0; start < 8257; start += 512) {
+				connection.begin();
+				for (int i = start; i < Math.min(start + 512, 8257); i++) {
+					var subject = vf.createIRI("urn:s" + (i % 32));
+					boolean french = i < 2048 || i >= 4096 && i % 64 < 32;
+					var value = vf.createLiteral((french ? "French " : "English ") + i, french ? "fr" : "en");
+					if (i < 4) {
+						connection.add(subject, vf.createIRI("urn:gate"), vf.createIRI("urn:g"));
+					}
+					connection.add(subject, label, value);
+					if (i % 32 < 4) {
+						for (int g = 1; g <= 3; g++) {
+							connection.add(subject, label, value, vf.createIRI("urn:graph" + g));
+						}
+						if (french) {
+							expected.addAll(
+									Collections.nCopies(4, new ListBindingSet(List.of("s", "o"), subject, value)));
+						}
+					}
+				}
+				connection.commit();
+			}
+			assertThat(expected).hasSize(2068);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?s <urn:label> ?o FILTER(LANG(?o) = 'fr')";
+			var seed = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?o WHERE { " + body + " }");
+			seed.setLmdbResultCacheRequested(false);
+			seed.setForcedLmdbExecutionStrategy("nestedLoop");
+			// A decisive first language page publishes a complete mask before its first binding.
+			// Closing here leaves the rest of the incoming domain untrained.
+			try (var rows = seed.evaluate()) {
+				assertThat(rows.next().getValue("o").stringValue()).startsWith("French ");
+			}
+
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String query = "SELECT ?s ?o WHERE { ?s <urn:gate> ?g . " + body + " }";
+			var join = (SailTupleQuery) connection.prepareTupleQuery(query);
+			join.setLmdbResultCacheRequested(false);
+			join.setForcedLmdbExecutionStrategy("nestedLoop");
+			assertPostingResult(join, false, expected);
+			var partial = join.explain(Explanation.Level.Telemetry);
+			assertThat(partial.toString()).contains("nativeExecutionPath=nestedLoop,");
+			var work = new ObjectMapper().readTree(partial.toJson());
+			// Require actual misses and avoid at least half the 1,033 object probes. Do not pin
+			// the exact split of hits and misses to a particular page or subject order.
+			assertThat(work.findValues("lexicalMembershipProbesActual")).singleElement()
+					.satisfies(value -> assertThat(value.asLong()).isBetween(64L, 516L));
+			assertThat(work.findValues("lexicalMembershipMissesActual")).singleElement()
+					.satisfies(value -> assertThat(value.asLong()).isPositive());
+			assertThat(budget.usedBytes()).isZero();
+
+			try (var rows = seed.evaluate()) {
+				assertThat(rows.stream().count()).isEqualTo(5680);
+			}
+			assertThat(seed.explain(Explanation.Level.Telemetry).toString())
+					.contains("direction=object-to-subject")
+					.containsPattern("lexicalMembershipPagesActual=[1-9]");
+			assertPostingResult(join, false, expected);
+			var plan = join.explain(Explanation.Level.Telemetry);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(plan.toString()).contains("nativeExecutionPath=nestedLoop,")
+					.doesNotContain("lexicalCandidateScansActual=", "lexicalMembershipPagesActual=");
+			// 4 * 256 labels plus nine from the suffix. Every object has four adjacent context rows.
+			assertThat(plan.toJson()).containsPattern("\"lexicalMembershipProbesActual\"\\s*:\\s*1033\\b");
+			assertThat(plan.toJson()).containsPattern("\"lexicalMembershipRowsActual\"\\s*:\\s*4132\\b");
+			assertThat(plan.toString()).doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]")
+					.doesNotContainPattern("nativeIrValueFilterEvaluationsActual=[1-9]");
+
+			var graph = (SailTupleQuery) connection.prepareTupleQuery(
+					query.replace("?s <urn:label> ?o", "GRAPH <urn:graph1> { ?s <urn:label> ?o }"));
+			graph.setForcedLmdbExecutionStrategy("nestedLoop");
+			graph.setLmdbResultCacheRequested(false);
+			var once = expected.stream().distinct().toList();
+			assertThat(once).hasSize(517);
+			assertPostingResult(graph, false, once);
+			assertThat(graph.explain(Explanation.Level.Telemetry).toString())
+					.contains("nativeExecutionPath=nestedLoop,")
+					.doesNotContain("lexicalMembershipProbesActual=", "lexicalMembershipRowsActual=");
+			assertThat(budget.usedBytes()).isZero();
+
+			try (var rows = join.evaluate()) {
+				assertThat(rows.hasNext()).isTrue();
+				assertThat(expected).contains(rows.next());
+			}
+			assertThat(budget.usedBytes()).isZero();
+			var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			LmdbNativeHashJoin.queryMemoryOverride = refused;
+			assertPostingResult(join, false, expected);
+			assertThat(join.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalMembershipProbesActual=");
+			assertThat(refused.usedBytes()).isZero();
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+
+			var residual = (SailTupleQuery) connection.prepareTupleQuery(
+					query.replace("'fr'", "'fr' && CONTAINS(STR(?o), 'English')"));
+			residual.setForcedLmdbExecutionStrategy("nestedLoop");
+			residual.setLmdbResultCacheRequested(false);
+			assertPostingResult(residual, false, List.of());
+
+			try (var pinned = repo.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				var old = (SailTupleQuery) pinned.prepareTupleQuery(query);
+				old.setForcedLmdbExecutionStrategy("nestedLoop");
+				old.setLmdbResultCacheRequested(false);
+				assertPostingResult(old, false, expected);
+				var extra = vf.createIRI("urn:s0");
+				var value = vf.createLiteral("French new", "fr");
+				connection.begin();
+				connection.add(extra, label, value);
+				connection.add(extra, label, vf.createIRI("urn:nonliteral"));
+				connection.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				var updated = new ArrayList<>(expected);
+				updated.add(new ListBindingSet(List.of("s", "o"), extra, value));
+				assertPostingResult(join, false, updated);
+				AdjacencyEngagementTestAccess.foldHead(store);
+				assertPostingResult(join, false, updated);
+				assertPostingResult(old, false, expected);
+				pinned.rollback();
+			}
+			assertThat(budget.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void learnedLanguageScreensFactorizedTailAcrossSnapshots(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

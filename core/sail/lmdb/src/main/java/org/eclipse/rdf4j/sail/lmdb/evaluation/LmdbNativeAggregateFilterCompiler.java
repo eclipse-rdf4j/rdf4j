@@ -34,6 +34,7 @@ import java.util.function.Supplier;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.And;
@@ -497,6 +498,10 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		// unintrospectable generic predicate, hiding both its ordinary local conditions and its witness sub-plan.
 		if (!syntheticVarNames.isEmpty() && !containsExists(expr)
 				&& !Collections.disjoint(VarNameCollector.process(expr), syntheticVarNames)) {
+			var contains = decodedNeedle(expr, assuredMask);
+			if (contains != null) {
+				return contains;
+			}
 			// raw-id shortcuts (IN, sameTerm, = against constants) must never compare a plan-local
 			// synthetic id against a real store id; the generic path materializes values instead
 			return compileSemanticBoolean(expr);
@@ -582,6 +587,43 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 
 		return guardConstantFalse(expr, fragmentBacked(expr, compileSemanticBoolean(expr)));
+	}
+
+	// A bare RHS variable uses decoded RDF values, including the plan's synthetic string literals.
+	// Keep this outside the raw-ID and fragment paths. Only specialize the complete two-slot call.
+	private LmdbNativeCompiledBoolean decodedNeedle(ValueExpr expr, long assuredMask) {
+		if (!(expr instanceof FunctionCall call) || !FN.CONTAINS.stringValue().equals(call.getURI())
+				|| call.getArgs().size() != 2 || LmdbNativeFunctionLibrary.entry(call) == null
+				|| !(call.getArgs().get(1) instanceof Var needle) || needle.hasValue()
+				|| !syntheticVarNames.contains(needle.getName())) {
+			return null;
+		}
+		ValueExpr input = call.getArgs().getFirst();
+		if (input instanceof FunctionCall lower) {
+			if (!FN.LOWER_CASE.stringValue().equals(lower.getURI()) || lower.getArgs().size() != 1
+					|| LmdbNativeFunctionLibrary.entry(lower) == null) {
+				return null;
+			}
+			input = lower.getArgs().getFirst();
+		}
+		if (input instanceof Str str) {
+			input = str.getArg();
+		}
+		if (!(input instanceof Var object) || object.hasValue() || syntheticVarNames.contains(object.getName())) {
+			return null;
+		}
+		int left = existingSlot(object.getName());
+		int right = existingSlot(needle.getName());
+		if (left < 0 || right < 0 || left >= Long.SIZE - 1 || right >= Long.SIZE - 1 || left == right) {
+			return null;
+		}
+		var compiled = LmdbNativeExpressionCompiler.compileBoolean(expr, source, this::existingSlot, strictCompare(),
+				assuredMask);
+		long mask = (1L << left) | (1L << right);
+		return compiled != null && compiled.requiredMask() == mask && compiled.scalarPlan() != null
+				&& compiled.scalarPlan().dependencyMask() == mask && compiled.scalarPlan().effect() == EffectClass.PURE
+						? compiled
+						: null;
 	}
 
 	/** Keep a dedicated ID comparison available when it is a leaf in the planner's Boolean tree. */

@@ -1683,8 +1683,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			var total = extensionTotal != null ? extensionTotal.value()
 					: !grouped && arg instanceof FilterPlan filter
 							? LmdbNativeLexicalPageBounds.count(filter, aggregates, row)
-							: !grouped && arg instanceof MultiJoinPlan join
-									? LmdbNativeLexicalPageBounds.joinedCount(join, aggregates, row)
+							: !grouped && (arg instanceof MultiJoinPlan || arg instanceof JoinPlan)
+									? LmdbNativeLexicalPageBounds.joinedCount(arg, aggregates, row)
 									: null;
 			if (total != null) {
 				String tag = extensionTotal == null ? LmdbNativeStructuralCount.SERIAL : extensionTotal.path();

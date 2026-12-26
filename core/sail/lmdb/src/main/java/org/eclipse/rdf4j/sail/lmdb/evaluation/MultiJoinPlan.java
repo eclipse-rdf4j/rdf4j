@@ -128,12 +128,21 @@ final class MultiJoinPlan implements SlotPlan {
 			return cursor;
 		}
 		OrderedPlan plan = derivedPlan(row);
-		// Only the complete serial chain owns this screen. Suffix probes and worker
-		// partitions would otherwise reopen a whole posting for each prefix.
-		var screen = FilterCursor.JoinedPosting.prepare(this, plan, row);
+		// Only the complete serial chain owns a screen. Never reopen one per suffix or partition.
+		boolean terminalFilter = children.length == 2 && filters.length == 1 && plan.filterDepth[0] == 1
+				&& !row.encounterOrderRequired && !row.directLmdbSweep && !row.hashedExpressionDomains
+				&& !row.remainingDemand().bounded() && LmdbNativeStructuralPlan.cleanInput(row);
+		var screen = terminalFilter ? FilterCursor.JoinedPosting.prepare(this, plan) : null;
 		RowCursor result = openChain(plan, children.length, row);
-		if (screen != null && result instanceof FilterCursor terminal) {
+		if (terminalFilter && result instanceof FilterCursor terminal) {
 			terminal.joinedPosting = screen;
+			if (plan.order[0] instanceof PatternPlan driver && plan.order[1] instanceof PatternPlan labels
+					&& LmdbNativeValueRunExtrema.unrestricted(labels) && labels.s.hasSlot()
+					&& (driver.producedMask() & (1L << labels.s.slot)) != 0
+					&& (driver.producedMask() & (1L << labels.o.slot)) == 0
+					&& filters[0].mask == (1L << labels.o.slot)) {
+				terminal.membershipLabels = labels;
+			}
 		}
 		return result;
 	}

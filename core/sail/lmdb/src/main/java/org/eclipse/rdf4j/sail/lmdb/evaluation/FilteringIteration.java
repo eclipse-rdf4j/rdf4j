@@ -1823,6 +1823,17 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		// Keep all ordinary offers available if the snapshot or the lookup cannot prove coverage.
 		if (forcedStrategy == null && !correlatedEntry && orderSlots.length == 0 && !row.encounterOrderRequired
 				&& !LmdbNativeStrategyPreview.active()) {
+			if (!distinct && (multiJoin != null || arg instanceof JoinPlan)) {
+				var needles = LmdbNativeLexicalCandidates.NeedleValues.open(arg, row);
+				if (needles != null) {
+					try {
+						return openDirectScalarFilterAttempt(row, () -> acceptNested(row, needles, multiJoin));
+					} catch (IOException | RuntimeException | Error failure) {
+						KernelRuntime.closeResource(needles, failure);
+						throw failure;
+					}
+				}
+			}
 			var listed = LmdbNativeLexicalCandidates.PredicateValues.match(arg, row);
 			if (listed != null) {
 				return openDirectScalarFilterAttempt(row, () -> acceptNested(row, listed, multiJoin));

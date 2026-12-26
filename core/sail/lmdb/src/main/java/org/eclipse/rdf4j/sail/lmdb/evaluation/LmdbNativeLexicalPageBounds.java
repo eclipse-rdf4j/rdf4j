@@ -421,11 +421,18 @@ final class LmdbNativeLexicalPageBounds {
 	}
 
 	/** A selective label posting can also drive a count over a fixed-object subject join. */
-	static BigInteger joinedCount(MultiJoinPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+	static BigInteger joinedCount(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		if (aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
 				|| !aggregates[0].isWildcardCount() || row.pageProgram != null
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
+		}
+		try (var needles = LmdbNativeLexicalCandidates.NeedleValues.open(input, row)) {
+			if (needles != null) {
+				var total = needles.count();
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
+				return total;
+			}
 		}
 		var start = LmdbNativeLexicalCandidates.Start.match(input);
 		if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.JOIN

@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.HashMap;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 
@@ -333,6 +334,8 @@ final class FilterCursor implements FactorizedRowCursor {
 	final RowState row;
 	final NativeScalarFilterAttempt scalarFilterAttempt;
 	JoinedPosting joinedPosting;
+	PatternPlan membershipLabels;
+	private MembershipFilter membership;
 	boolean closed;
 	long scalarFilterCalls;
 	// The probe deadline is cooperative: a low-selectivity filter can reject rows for arbitrarily long without the
@@ -352,6 +355,28 @@ final class FilterCursor implements FactorizedRowCursor {
 			LmdbNativeProbeDeadline.poll(++probePollTick);
 			if (row != null) {
 				row.cancellation.poll(probePollTick);
+			}
+			if (membershipLabels != null) {
+				// The first joined row establishes demand. A refused open leaves the posting path intact.
+				membership = MembershipFilter.openJoined(membershipLabels, filter, row);
+				membershipLabels = null;
+			}
+			if (membership != null) {
+				int decision = membership.decision(row);
+				if (membership.unproductive()) {
+					// Leave the ordinary posting filter available for unknown IDs.
+					var retired = membership;
+					membership = null;
+					retired.close();
+				}
+				if (decision != 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", 1);
+					filter.recordPageOutcome(decision > 0, 1);
+					if (decision > 0) {
+						return true;
+					}
+					continue;
+				}
 			}
 			if (joinedPosting != null && joinedPosting.rejects(row, filter, arg)) {
 				filter.recordPageOutcome(false, 1);
@@ -384,6 +409,8 @@ final class FilterCursor implements FactorizedRowCursor {
 		}
 		closed = true;
 		Throwable failure = null;
+		failure = KernelRuntime.closeResource(membership, failure);
+		membership = null;
 		failure = KernelRuntime.closeResource(arg, failure);
 		failure = KernelRuntime.closeResource(filter::close, failure);
 		if (joinedPosting != null) {
@@ -429,12 +456,7 @@ final class FilterCursor implements FactorizedRowCursor {
 			this.choices = choices;
 		}
 
-		static JoinedPosting prepare(MultiJoinPlan join, MultiJoinPlan.OrderedPlan plan, RowState row) {
-			if (join.children.length != 2 || join.filters.length != 1 || plan.filterDepth[0] != 1
-					|| row.encounterOrderRequired || row.directLmdbSweep || row.hashedExpressionDomains
-					|| row.remainingDemand().bounded() || !LmdbNativeStructuralPlan.cleanInput(row)) {
-				return null;
-			}
+		static JoinedPosting prepare(MultiJoinPlan join, MultiJoinPlan.OrderedPlan plan) {
 			var start = LmdbNativeLexicalCandidates.Start.match(join);
 			if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.JOIN
 					|| start.check() != plan.order[0] || start.labels() != plan.order[1]
