@@ -373,6 +373,10 @@ public interface NativeLmdbQuerySource {
 		return false;
 	}
 
+	/** Preserve the term scan's snapshot check when a bound value proves the result empty without a cursor. */
+	default void requireTripleTermSnapshot() {
+	}
+
 	/**
 	 * All triple terms of the store matching the bound component ids ({@link #UNKNOWN_ID} = wildcard), as quad records
 	 * whose subject/predicate/object fields carry the component ids and whose context field carries the triple term's

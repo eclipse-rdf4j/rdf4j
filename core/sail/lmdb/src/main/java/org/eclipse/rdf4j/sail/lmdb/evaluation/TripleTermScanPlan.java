@@ -85,6 +85,7 @@ final class TripleTermScanPlan implements SlotPlan {
 		if (term != UNKNOWN) {
 			// The known triple term names the one entry that can match, so the others need not be enumerated.
 			if (!(row.source.lazyValue(term) instanceof TripleTerm known)) {
+				row.source.requireTripleTermSnapshot();
 				return EmptyCursor.INSTANCE;
 			}
 			Value subject = known.getSubject();
@@ -93,6 +94,7 @@ final class TripleTermScanPlan implements SlotPlan {
 			if (subj != UNKNOWN && !subject.equals(row.source.lazyValue(subj))
 					|| pred != UNKNOWN && !predicate.equals(row.source.lazyValue(pred))
 					|| obj != UNKNOWN && !object.equals(row.source.lazyValue(obj))) {
+				row.source.requireTripleTermSnapshot();
 				return EmptyCursor.INSTANCE;
 			}
 			subj = subj == UNKNOWN ? row.source.idOf(subject) : subj;

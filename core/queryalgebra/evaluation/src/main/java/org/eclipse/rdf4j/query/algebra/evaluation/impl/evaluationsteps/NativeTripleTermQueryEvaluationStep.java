@@ -36,6 +36,7 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 	private final Var objVar;
 	private final Var subjVar;
 	private final NativeTripleTermSource tripleSource;
+	private final Runnable validateStatementTerm;
 	private final QueryEvaluationContext context;
 	/** A variable used for two components matches only triple terms in which these are equal. */
 	private final boolean predicateIsSubject;
@@ -49,6 +50,9 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		this.objVar = objVar;
 		this.subjVar = subjVar;
 		this.tripleSource = tripleSource;
+		this.validateStatementTerm = tripleSource instanceof NativeTripleTermSource.StatementObjectTerms source
+				? source.statementObjectTermValidator()
+				: null;
 		this.context = context;
 		this.predicateIsSubject = isSameVariable(predVar, subjVar);
 		this.objectIsSubject = isSameVariable(objVar, subjVar);
@@ -62,6 +66,7 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 	QueryEvaluationStep withStatementObject(StatementPatternQueryEvaluationStep scan, StatementPattern statement) {
 		// A matching variable name alone cannot establish that the prepared scan read this source.
 		if (extVar == null || extVar.hasValue() || extVar.getName() == null
+				|| validateStatementTerm == null
 				|| !scan.producesObject(statement, tripleSource, extVar.getName())) {
 			return null;
 		}
@@ -82,7 +87,7 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		// Evaluates a TripleRef or a ReifiedTripleRef. extVar stands for the triple term itself. The rdf:reifies
 		// statement that links a reifier to the triple term is a separate statement pattern, so no reifier is
 		// looked up here. Nothing can match if extVar is already bound to a value that is not a triple term.
-		if (extValue != null && !(extValue instanceof TripleTerm)) {
+		if (extValue != null && !(extValue instanceof TripleTerm) && !(extValue instanceof Resource)) {
 			return EMPTY_ITERATION;
 		}
 
@@ -94,10 +99,16 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		CloseableIteration<? extends TripleTerm> sourceIter;
 		if (extValue != null) {
 			// The known triple term names the one entry that can match, so the others need not be enumerated.
-			TripleTerm known = (TripleTerm) extValue;
-			if (!matchesComponents(known, subjValue, predValue, objValue)) {
+			boolean matches = extValue instanceof TripleTerm term
+					&& matchesComponents(term, subjValue, predValue, objValue);
+			if ((witnessed || !matches) && validateStatementTerm != null) {
+				// Even a rejected resource used to open the term cursor, which can trigger snapshot replay.
+				validateStatementTerm.run();
+			}
+			if (!matches) {
 				return EMPTY_ITERATION;
 			}
+			TripleTerm known = (TripleTerm) extValue;
 			if (witnessed) {
 				// The statement scan of this source just produced the term as its object.
 				return new SingletonIteration<>(

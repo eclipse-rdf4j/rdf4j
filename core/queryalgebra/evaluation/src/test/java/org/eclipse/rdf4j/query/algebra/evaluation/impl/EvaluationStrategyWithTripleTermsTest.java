@@ -355,7 +355,7 @@ public class EvaluationStrategyWithTripleTermsTest {
 	 */
 	private TripleSource createSource(boolean nativeSupport) {
 		if (nativeSupport) {
-			return new NativeTripleTermSource() {
+			class Source implements NativeTripleTermSource, NativeTripleTermSource.StatementObjectTerms {
 
 				@Override
 				public ValueFactory getValueFactory() {
@@ -375,7 +375,8 @@ public class EvaluationStrategyWithTripleTermsTest {
 						throws QueryEvaluationException {
 					return baseSource.getTripleTerms(subj, pred, obj);
 				}
-			};
+			}
+			return new Source();
 		} else {
 			return new TripleSource() {
 				@Override
@@ -647,6 +648,31 @@ public class EvaluationStrategyWithTripleTermsTest {
 		assertThat(lookups).as("nothing in the store can match").isEmpty();
 	}
 
+	@Test
+	void statementObjectDoesNotBypassSourceMembershipChecks() {
+		IRI says = vf.createIRI("urn:says");
+		TripleTerm term = triples.get(vf.createIRI("urn:2"));
+		List<TripleTerm> lookups = new ArrayList<>();
+		class Source extends EmptyTripleSource implements NativeTripleTermSource {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) {
+				return new SingletonIteration<>(vf.createStatement(vf.createIRI("urn:claim"), says, term));
+			}
+
+			@Override
+			public CloseableIteration<? extends TripleTerm> getTripleTerms(Resource subj, IRI pred, Value obj) {
+				lookups.add(vf.createTripleTerm(subj, pred, obj));
+				return new EmptyIteration<>();
+			}
+		}
+		Join join = new Join(new StatementPattern(Var.of("claim"), Var.of("says", says),
+				tripleRefNode.getExprVar().clone()), tripleRefNode);
+		QueryEvaluationStep step = new DefaultEvaluationStrategy(new Source(), null).precompile(join);
+		assertThat(rows(step, EmptyBindingSet.getInstance())).isEmpty();
+		assertThat(lookups).containsExactly(term);
+	}
+
 	@ParameterizedTest(name = "differentSource={0}")
 	@ValueSource(booleans = { false, true })
 	void statementObjectCannotBypassPreparedTripleTermStep(boolean differentSource) {
@@ -661,7 +687,8 @@ public class EvaluationStrategyWithTripleTermsTest {
 		};
 		NativeTripleTermSource source = (NativeTripleTermSource) createSource(true);
 		List<TripleTerm> lookups = new ArrayList<>();
-		class OtherSource extends EmptyTripleSource implements NativeTripleTermSource {
+		class OtherSource extends EmptyTripleSource
+				implements NativeTripleTermSource, NativeTripleTermSource.StatementObjectTerms {
 			@Override
 			public CloseableIteration<? extends TripleTerm> getTripleTerms(Resource subj, IRI pred, Value obj) {
 				lookups.add(vf.createTripleTerm(subj, pred, obj));
