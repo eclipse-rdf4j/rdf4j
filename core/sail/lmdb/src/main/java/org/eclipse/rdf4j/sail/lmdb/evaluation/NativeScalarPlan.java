@@ -543,6 +543,35 @@ final class NativeScalarPlan {
 				: null;
 	}
 
+	KernelScalar.ArithmeticComparison arithmeticComparison(long mask, int decimals, int scales) {
+		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
+			return null;
+		}
+		boolean reverse = compare.getRightArg() instanceof MathExpr;
+		if (!((reverse ? compare.getRightArg() : compare.getLeftArg()) instanceof MathExpr math)
+				|| math.getOperator() != MathExpr.MathOp.PLUS && math.getOperator() != MathExpr.MathOp.MINUS) {
+			return null;
+		}
+		int left = argument(math.getLeftArg(), mask);
+		int right = argument(math.getRightArg(), mask);
+		int peer = argument(reverse ? compare.getLeftArg() : compare.getRightArg(), mask);
+		if (left < 0 || right < 0 || peer < 0 || left == right || left == peer || right == peer) {
+			return null;
+		}
+		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: compare.getOperator();
+		return new KernelScalar.ArithmeticComparison(op, math.getOperator() == MathExpr.MathOp.MINUS,
+				left, right, peer, decimals, scales);
+	}
+
+	private int argument(ValueExpr value, long mask) {
+		if (!(value instanceof Var var) || var.hasValue()) {
+			return -1;
+		}
+		int slot = slotMapping.getOrDefault(var.getName(), -1);
+		return slot < 0 || (mask & (1L << slot)) == 0 ? -1 : Long.bitCount(mask & ((1L << slot) - 1));
+	}
+
 	CompareOp magnitudeComparison(long mask, int firstSlot, int secondSlot) {
 		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
 			return null;

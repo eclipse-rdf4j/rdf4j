@@ -1125,6 +1125,26 @@ final class LmdbNativePredicateProof {
 			return null;
 		}
 		long reads = node.batchReadMask();
+		if (reads == mask && Long.bitCount(reads) == 3) {
+			int decimals = 0;
+			int scales = 0;
+			if (domains != null) {
+				for (int i = 0; i < domains.length; i++) {
+					if (domains[i].type == ValueIds.T_DECIMAL) {
+						decimals |= 1 << i;
+						scales |= domains[i].scales;
+					} else if (domains[i].type != ValueIds.T_ORD_INTEGER) {
+						return null;
+					}
+				}
+				// Two signed 48-bit coefficients fit even scaled by 10^4. Signed 56-bit integers
+				// allow a common scale of at most two (2^56 * 100 < 2^63). Never clamp a summand.
+				if (decimals != 7 && scales >= (1 << 3)) {
+					return null;
+				}
+			}
+			return compiled.scalarPlan().arithmeticComparison(reads, decimals, scales);
+		}
 		if (Long.bitCount(reads) != 2 || (reads & ~mask) != 0) {
 			return null;
 		}

@@ -1470,6 +1470,83 @@ class LmdbNativePackedFilterTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesExactThreeSlotArithmetic(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var amounts = List.of("-14073748835532.8", "-1.20", "1.2000", "0.0001", "0.0", "-1", "1.0001",
+				"14073748835532.7", "0.0000");
+		var integers = List.of(-(1L << 55), -1L, 0L, 1L, (1L << 55) - 1L);
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					var s = VF.createIRI("urn:s" + i);
+					for (int k = 0; k < 3; k++) {
+						var amount = VF.createLiteral(new BigDecimal(amounts.get((i + k) % amounts.size())));
+						con.add(s, VF.createIRI("urn:d" + k), amount);
+						con.add(s, VF.createIRI("urn:i" + k),
+								VF.createLiteral(integers.get((i + k) % integers.size()).longValue()));
+						if (k == 0) {
+							con.add(s, VF.createIRI("urn:mixed"), amount);
+							con.add(s, VF.createIRI("urn:low"), VF.createLiteral(BigDecimal.valueOf(i - 128L, 2)));
+							con.add(s, VF.createIRI("urn:float"), VF.createLiteral(i % 2 == 0 ? -0.0d : -2.0d));
+						}
+					}
+				}
+				var s = VF.createIRI("urn:s0");
+				con.add(s, VF.createIRI("urn:mixed"), VF.createLiteral("invalid"));
+				con.add(s, VF.createIRI("urn:d0"), VF.createLiteral(new BigDecimal("-14073748835532.8")),
+						VF.createIRI("urn:g"));
+				var tie = VF.createIRI("urn:tie");
+				con.add(tie, VF.createIRI("urn:d0"), VF.createLiteral(new BigDecimal("0.1")));
+				con.add(tie, VF.createIRI("urn:d1"), VF.createLiteral(new BigDecimal("0.20")));
+				con.add(tie, VF.createIRI("urn:d2"), VF.createLiteral(new BigDecimal("0.3000")));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String decimal = " WHERE { ?s <urn:d0> ?x . ?s <urn:d1> ?y . ?s <urn:d2> ?z FILTER (";
+			for (String select : List.of("SELECT ?s ?x ?y ?z", "SELECT (COUNT(*) AS ?n)")) {
+				String text = select + decimal + "?x + ?y < ?z) }";
+				var query = actual.prepareTupleQuery(text);
+				try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(a)).isNotEmpty()
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("packedFusedValuesActual=[1-9]")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			}
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y ?z" : "SELECT (COUNT(*) AS ?n)";
+				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				String integersOnly = decimal.replace("urn:d", "urn:i");
+				for (var join : List.of(decimal, integersOnly, integersOnly.replace("urn:i2", "urn:low"))) {
+					for (var condition : List.of("?x + ?y < ?z", "?z < ?x + ?y", "?x - ?z > ?y", "?x >= ?y - ?z")) {
+						String plan = checkPair(actual, generic, select + join + condition + ") }", route, true);
+						assertThat(plan).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+								.containsPattern("packedDirectComparisonsActual=[1-9]");
+					}
+				}
+				checkPair(actual, generic, select + decimal + "?x + ?y = ?z) }", route, true);
+				for (String other : List.of("urn:mixed", "urn:float", "urn:i0")) {
+					checkPair(actual, generic, select + decimal.replace("urn:d0", other) + "?x + ?y < ?z) }",
+							route, false);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private static String checkPair(RepositoryConnection actual, RepositoryConnection generic, String text,
 			String route,
 			boolean packed) {

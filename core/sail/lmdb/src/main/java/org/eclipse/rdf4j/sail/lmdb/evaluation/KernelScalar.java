@@ -249,6 +249,63 @@ final class KernelScalar {
 		}
 	}
 
+	/** Compare an exact sum or difference at the common scale certified for all three inputs. */
+	record ArithmeticComparison(CompareOp op, boolean subtract, int left, int right, int peer,
+			int decimals, int scales) implements PackedInstruction {
+		private int multiplier() {
+			return scales == 0 ? 1 : PackedDecimal.POWERS[Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales)];
+		}
+
+		private long operand(int position, long first, long second, long third) {
+			long id = argument(position, first, second, third);
+			return (decimals & (1 << position)) != 0 ? PackedDecimal.orderKey(scales, id)
+					: ValueIds.orderedIntegerValue(id) * multiplier();
+		}
+
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long a = operand(left, first, second, third);
+			long b = operand(right, first, second, third);
+			long bound = operand(peer, first, second, third);
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(subtract ? a - b : a + b, bound), op);
+		}
+
+		private String operand(int position) {
+			String id = "a" + position;
+			return (decimals & (1 << position)) != 0 ? PackedDecimal.coefficient(scales, id)
+					: "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L) * " + multiplier() + "L";
+		}
+
+		@Override
+		public String javaExpression() {
+			String operator = op == CompareOp.EQ ? "==" : op.getSymbol();
+			return "((" + operand(left) + (subtract ? " - " : " + ") + operand(right) + ") "
+					+ operator + " " + operand(peer) + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(subtract ? "difference(" : "sum(")
+					.append(left)
+					.append(',')
+					.append(right)
+					.append(',')
+					.append(peer)
+					.append(',')
+					.append(op.name())
+					.append(',')
+					.append(decimals)
+					.append(',')
+					.append(scales)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// All inputs come from certified producer columns.
+		}
+	}
+
 	record IndexedOperand(int index, PackedExpression test) implements PackedInstruction {
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {

@@ -2059,7 +2059,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		boolean allowFixedContexts = singleAuthority || forcedExecutionStrategy != null
 				|| !orderedDistinctSpecialist;
 		// Global reductions need the original expression for rank and metadata lookups. Only
-		// specialize the remaining IR proposals, with one snapshot proof shared by both backends.
+		// specialize the remaining IR proposals and the plain sequential join with one snapshot proof.
 		SlotPlan kernelInput = groupSlots.length == 0 && replaySafe && !opaque && (compiledIr || interpretedIr)
 				&& !LmdbNativeStrategyPreview.active() ? LmdbNativePredicateProof.specialize(arg, row, true) : arg;
 		SlotPlan directKernelInput = compiledIr || interpretedIr
@@ -2194,9 +2194,15 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					&& NativeAggregateCostQuotes.describe(planned, row, row.boundMask()) != null ? planned : arg;
 			// This terminal reducer opens its input once. If there is no selected recipe, keep the ordinary RDF
 			// adapter and its quote, but avoid publishing the independent child to a cache with no other reader.
-			SlotPlan sequentialInput = terminalResultHandoff && quotedInput == arg && !opaque
+			SlotPlan selectedInput = terminalResultHandoff && quotedInput == arg && !opaque
 					? NativeSubqueryPlan.forRowRoot(arg)
 					: quotedInput;
+			// The ordinary join can consume the same certified predicates as the IR. Preserve any
+			// separately selected physical recipe, child handoff and the original input for replay.
+			SlotPlan sequentialInput = selectedInput == arg && (arg instanceof MultiJoinPlan
+					|| arg instanceof FilterPlan filter && filter.arg instanceof MultiJoinPlan)
+							? kernelInput
+							: selectedInput;
 			boolean reserveStartup = !LmdbNativeForceableStrategies.forces(forcedExecutionStrategy,
 					LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 			arbiter.offer(() -> estimatedProposal(
