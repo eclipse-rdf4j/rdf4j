@@ -1151,9 +1151,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void trimPausedPostings() {
-		anchors.trimPausedPostings();
-		if (mixedRegions != null) {
-			mixedRegions.trimPausedPostings();
+		if (!anchors.trimPausedPostings() || (mixedRegions != null && !mixedRegions.trimPausedPostings())) {
+			return;
+		}
+		for (int b = 0; b < blocks.length; b++) {
+			if (!borrowed[b] && blocks[b] != null && !blocks[b].trimPrivateTails()) {
+				return;
+			}
 		}
 	}
 
@@ -1387,6 +1391,55 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
+		// Keep small tails and nearly full arrays. Repeated pauses should not copy a large
+		// list just to recover a few slots. Refusal leaves the old capacity usable on resume.
+		private boolean trimPrivateTails() {
+			for (int slot = 0; slot < postings.length; slot++) {
+				Posting old = postings[slot];
+				if (old != null && old.owner == owner && old.sealed == null
+						&& old.ids.length == POSTING_LIMIT && old.size <= 3 * POSTING_LIMIT / 4
+						&& !resize(slot, old, old.size, old.size, false)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private boolean resize(int slot, Posting old, int size, int capacity, boolean seal) {
+			var reservation = reserve(account, 256L + capacity * Long.BYTES);
+			if (reservation == null) {
+				return false;
+			}
+			try {
+				var copy = new Posting(reservation, capacity, owner);
+				if (seal) {
+					copy.sealed = LmdbLexicalPostingBlock.seal(account, old.ids, old.sealed);
+					if (copy.sealed == null) {
+						reservation.close();
+						return false;
+					}
+				} else {
+					System.arraycopy(old == null ? ids : old.ids, old == null ? slot * LIMIT : 0, copy.ids, 0,
+							size);
+					copy.size = size;
+					if (old != null && old.sealed != null) {
+						old.sealed.retain();
+						copy.sealed = old.sealed;
+					}
+				}
+				postings[slot] = copy;
+				postingBytes += copy.bytes();
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
+			}
+			if (old != null) {
+				postingBytes -= old.bytes();
+				old.release();
+			}
+			return true;
+		}
+
 		private void append(int slot, long id, int batches) {
 			Posting old = postings[slot];
 			int size = old == null ? LIMIT : old.size;
@@ -1395,7 +1448,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			if (old == null || old.owner != owner || size == old.ids.length) {
 				int capacity = old == null || size == old.ids.length ? size * 2 : old.ids.length;
-				boolean seal = capacity > POSTING_LIMIT;
+				// A trimmed tail need not have a power-of-two capacity.
+				boolean seal = size == POSTING_LIMIT;
 				if (seal) {
 					if (batches <= 1 || old.sealed != null && old.sealed.count >= batches - 1) {
 						invalidate(slot);
@@ -1403,38 +1457,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 					capacity = LIMIT * 2;
 				}
-				var reservation = reserve(account, 256L + capacity * Long.BYTES);
-				if (reservation == null) {
+				if (!resize(slot, old, size, Math.min(capacity, POSTING_LIMIT), seal)) {
 					invalidate(slot);
 					return;
-				}
-				try {
-					var copy = new Posting(reservation, capacity, owner);
-					if (seal) {
-						copy.sealed = LmdbLexicalPostingBlock.seal(account, old.ids, old.sealed);
-						if (copy.sealed == null) {
-							reservation.close();
-							invalidate(slot);
-							return;
-						}
-					} else {
-						System.arraycopy(old == null ? ids : old.ids, old == null ? slot * LIMIT : 0, copy.ids, 0,
-								size);
-						copy.size = size;
-						if (old != null && old.sealed != null) {
-							old.sealed.retain();
-							copy.sealed = old.sealed;
-						}
-					}
-					postings[slot] = copy;
-					postingBytes += copy.bytes();
-				} catch (RuntimeException | Error failure) {
-					reservation.close();
-					throw failure;
-				}
-				if (old != null) {
-					postingBytes -= old.bytes();
-					old.release();
 				}
 			}
 			var list = postings[slot];

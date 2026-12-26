@@ -736,14 +736,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	// Keep heads writable and in insertion order. The owning worker has finished its
 	// page and cannot resume until the copy and refund are complete.
-	void trimPausedPostings() {
+	boolean trimPausedPostings() {
 		for (var entry : groups.entrySet()) {
 			checkBuild();
 			Segment head = entry.getValue();
 			if (!head.sealed && head.slack() >= 256 && !trimHead(entry)) {
-				return;
+				return false;
 			}
 		}
+		return true;
 	}
 
 	void sealWorker() {

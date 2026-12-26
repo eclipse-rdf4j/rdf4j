@@ -16,6 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.BitSet;
+
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 import org.junit.jupiter.api.Test;
@@ -26,6 +28,58 @@ class LmdbLexicalPauseTest {
 	private static final int FIRST = 513;
 	private static final char[] HELMET = "helmet".toCharArray();
 	private static final char[] HELMER = "helmer".toCharArray();
+
+	@Test
+	void pausedTrigramsRegrowUntilTheExactBatchBoundary() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		char[] abc = "abc".toCharArray();
+		try (var index = LmdbTrigramIndex.create(account)) {
+			for (int i = 1; i <= 2049; i++) {
+				index.add(i, abc, 3, 2);
+			}
+			long before = account.totalChargedBytes();
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				index.trimPausedPostings();
+				assertEquals(before, account.totalChargedBytes());
+				assertEquals(2049, index.candidates("abc", true).length);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			index.trimPausedPostings();
+			// The folded posting and its three wildcard variants have the same unused tail.
+			long trimmed = before - 4L * (4096 - 2049) * Long.BYTES;
+			assertEquals(trimmed, account.totalChargedBytes());
+			assertEquals(trimmed, index.bytes());
+			index.trimPausedPostings();
+			assertEquals(trimmed, account.totalChargedBytes());
+			for (int i = 2050; i <= 4096; i++) {
+				index.add(i, abc, 3, 2);
+			}
+			long[] result = index.candidates("abc", true);
+			assertEquals(4096, result.length);
+			for (int i = 0; i < result.length; i++) {
+				assertEquals(i + 1, result[i]);
+			}
+			index.add(4097, abc, 3, 2);
+			assertNull(index.candidates("abc", true));
+			var batches = index.candidateBatches("abc", true, null);
+			assertNotNull(batches);
+			BitSet remaining = new BitSet();
+			remaining.set(1, 4098);
+			for (int n; (n = batches.applyAsInt(result)) != 0;) {
+				assertTrue(n > 0);
+				for (int i = 0; i < n; i++) {
+					int id = Math.toIntExact(result[i]);
+					assertTrue(remaining.get(id));
+					remaining.clear(id);
+				}
+			}
+			assertTrue(remaining.isEmpty());
+			assertEquals(8194, index.count(((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
