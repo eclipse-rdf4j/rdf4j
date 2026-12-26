@@ -1357,6 +1357,13 @@ final class LmdbNativeFactorizedRows {
 						&& Arrays.binarySearch(keySlots, Long.numberOfTrailingZeros(prefix)) >= 0
 						&& filters[0].batchReadMask() == reads) {
 					pairMask = reads;
+				} else if (scalar.requiredMask() == 1L << pattern.o.slot
+						&& filters[0].batchReadMask() == scalar.requiredMask() && scalar.scalarPlan() != null
+						&& scalar.scalarPlan().dependencyMask() == scalar.requiredMask()
+						&& scalar.scalarPlan().canReuseAcrossSolutions()
+						&& scalar.scalarWork().textSlots() == scalar.requiredMask()) {
+					// Different subjects can share an object. Only the final FILTER decision is reusable.
+					pairMask = scalar.requiredMask();
 				}
 			}
 		}
@@ -1786,7 +1793,8 @@ final class LmdbNativeFactorizedRows {
 		private boolean acceptPair(RowState row) {
 			var filter = filters[0];
 			int left = Long.numberOfTrailingZeros(pairMask);
-			int right = Long.numberOfTrailingZeros(pairMask & (pairMask - 1));
+			// A unary label occupies both coordinates of the same bounded, branch-local table.
+			int right = Long.SIZE - 1 - Long.numberOfLeadingZeros(pairMask);
 			if (row.encounterOrderRequired || row.remainingDemand().bounded() || row.hashedExpressionDomains
 					|| row.summaryCell(left) != null || row.summaryCell(right) != null
 					|| (row.boundMask() & pairMask) != pairMask) {

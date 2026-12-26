@@ -23,10 +23,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -55,6 +57,16 @@ class LmdbFactorizedNeedleResidualTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "reuse", "collision", "distinct", "limited", "refused" })
 	void tailKeepsLogicalFilterCountsAndRestoresBindings(String mode) {
+		checkTail(mode, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "reuse", "distinct", "limited", "refused" })
+	void oneObjectSlotKeepsLogicalCountsAndRestoresBindings(String mode) {
+		checkTail(mode, true);
+	}
+
+	private static void checkTail(String mode, boolean unary) {
 		var slots = Map.of("item", 0, "object", 1, "needle", 2);
 		var layout = new NativeSlotLayout(slots, null);
 		layout.freeze(List.of("item", "object", "needle"));
@@ -64,13 +76,18 @@ class LmdbFactorizedNeedleResidualTest {
 		if (mode.equals("limited")) {
 			row.demand = NativeRowDemand.FIRST;
 		}
-		var expr = new FunctionCall(FN.CONTAINS.stringValue(), Var.of("object"), Var.of("needle"));
-		var plan = NativeScalarPlan.create(expr, slots::get, NativeScalarPlan.ResultKind.TRUTH, false, 6L,
+		var expr = unary
+				? new FunctionCall(FN.CONTAINS.stringValue(), Var.of("needle"),
+						new ValueConstant(SimpleValueFactory.getInstance().createLiteral("match")))
+				: new FunctionCall(FN.CONTAINS.stringValue(), Var.of("object"), Var.of("needle"));
+		long mask = unary ? 4L : 6L;
+		var plan = NativeScalarPlan.create(expr, slots::get, NativeScalarPlan.ResultKind.TRUTH, false, mask,
 				false, false);
 		var evaluations = new AtomicInteger();
-		var scalar = new LmdbNativeCompiledBoolean(6L, reader -> {
+		var scalar = new LmdbNativeCompiledBoolean(mask, reader -> {
 			evaluations.incrementAndGet();
-			return reader.id(1) == reader.id(2) ? LmdbNativeTruth.TRUE : LmdbNativeTruth.ERROR;
+			boolean match = unary ? (reader.id(2) & 1L) != 0 : reader.id(1) == reader.id(2);
+			return match ? LmdbNativeTruth.TRUE : LmdbNativeTruth.ERROR;
 		}, plan);
 		var statistics = mock(EvaluationStatistics.class);
 		var expression = new Filter();
@@ -88,7 +105,9 @@ class LmdbFactorizedNeedleResidualTest {
 			for (int i = 0; i < 256; i++) {
 				long object = 41 + (mode.equals("distinct") ? i : i & 1);
 				long needle = object + (((i >>> 1) ^ i) & 1);
-				if (mode.equals("collision")) {
+				if (unary) {
+					needle = object;
+				} else if (mode.equals("collision")) {
 					// All keys have the mixer input of (41, 41), but only half pass.
 					needle = 41 + (i & 1);
 					object = 41 ^ Long.rotateLeft(41 ^ needle, 31);
@@ -96,7 +115,7 @@ class LmdbFactorizedNeedleResidualTest {
 				assertThat(row.bind(0, 1000 + i)).isTrue();
 				assertThat(row.bind(1, object)).isTrue();
 				assertThat(branch.acceptFilters(row, new long[] { 1000 + i, 7, needle, 0 }, 0))
-						.isEqualTo(object == needle);
+						.isEqualTo(unary ? (i & 1) == 0 : object == needle);
 				assertThat(row.boundMask()).isEqualTo(3L);
 				row.rollback(0);
 			}
