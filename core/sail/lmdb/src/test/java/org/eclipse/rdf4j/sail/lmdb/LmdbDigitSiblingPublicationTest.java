@@ -14,10 +14,14 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -86,6 +90,15 @@ class LmdbDigitSiblingPublicationTest {
 		check(directory, Digits.ON, 15L << 20, Catalogue.MIXED_WITHOUT_TEXT);
 	}
 
+	@Test
+	@DefaultLocale("en")
+	@RestoreSystemProperties
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	void mixedDigitSupplementSurvivesRollbackAndRecycledId(@TempDir File directory) throws Exception {
+		seed(directory, true);
+		check(directory, Digits.ON, 15L << 20, Catalogue.MIXED_WITHOUT_TEXT, true);
+	}
+
 	private static LmdbStoreConfig config() {
 		return new LmdbStoreConfig("spoc,posc").setInlineLiterals(false).setValueOverlayEnabled(false);
 	}
@@ -122,12 +135,21 @@ class LmdbDigitSiblingPublicationTest {
 	}
 
 	private static void check(File directory, Digits digits, long room, Catalogue catalogue) throws Exception {
+		check(directory, digits, room, catalogue, false);
+	}
+
+	private static void check(File directory, Digits digits, long room, Catalogue catalogue, boolean recycle)
+			throws Exception {
 		boolean mixed = catalogue != Catalogue.LITERALS;
 		// Increase the initial run estimate before the same hold. Neither domain then qualifies
 		// for priority text when the actual posting forecast runs.
 		boolean withoutText = catalogue == Catalogue.MIXED_WITHOUT_TEXT;
 		System.setProperty("rdf4j.lmdb.adjacency.digitPostings", Boolean.toString(digits != Digits.OFF));
-		var store = new LmdbStore(directory, config().setNativeEvaluationEnabled(true)
+		var options = config();
+		if (recycle) {
+			options.setAsyncValueCleanup(false);
+		}
+		var store = new LmdbStore(directory, options.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
@@ -213,6 +235,9 @@ class LmdbDigitSiblingPublicationTest {
 				assertThat(numeric.toString()).contains("LEXICAL_CANDIDATES");
 				assertThat(root.getLongMetricActual("lexicalDigitPostingIdsActual")).isEqualTo(2L);
 				assertThat(root.getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo(mixed ? 4L : 2L);
+				if (recycle) {
+					checkMixedReuse(repository, store, connection);
+				}
 			} else {
 				assertThat(numeric.toString()).doesNotContain("lexicalDigitPosting");
 				if (digits == Digits.REFUSE_SUPPLEMENT) {
@@ -225,6 +250,136 @@ class LmdbDigitSiblingPublicationTest {
 				assertThat(account.totalChargedBytes()).isZero();
 			}
 		}
+	}
+
+	private static void checkMixedReuse(SailRepository repository, LmdbStore store, SailRepositoryConnection writer)
+			throws Exception {
+		var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+		var backing = store.getBackingStore();
+		var direct = backing.directAdjacencyStore();
+		var vf = writer.getValueFactory();
+		var predicate = vf.createIRI(CATALOGUE);
+		// This subject keeps its label, so deleting the last reference retires only the literal.
+		var subject = vf.createIRI("urn:s:1");
+		var before = vf.createLiteral("id-7773x");
+		var after = vf.createLiteral("id-8888-real");
+		long id = values.getId(before);
+		assertThat(id).isPositive();
+		assertMixedSubjects(writer, false);
+		writer.begin();
+		try {
+			writer.remove(subject, predicate, before);
+			writer.add(subject, predicate, vf.createLiteral(HIT));
+			assertSubjects(writer, CATALOGUE, "-7773x", List.of("urn:iri:miss"));
+		} finally {
+			writer.rollback();
+		}
+		assertMixedSubjects(writer, false);
+		var restored = query(writer, CATALOGUE, "-7773x", List.of("urn:iri:miss", "urn:s:1")).toGenericPlanNode();
+		assertThat(restored.getLongMetricActual("lexicalDigitPostingOpensActual")).isEqualTo(1L);
+		assertThat(restored.getLongMetricActual("lexicalDigitPostingIdsActual")).isEqualTo(2L);
+		assertThat(restored.getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo(4L);
+
+		var triples = backing.getTripleStore();
+		long initial = triples.getDataRevision();
+		direct.eagerFoldingForTest(false);
+		direct.pauseApplierForTest(true);
+		try {
+			try (var history = repository.getConnection()) {
+				history.begin(IsolationLevels.SNAPSHOT);
+				try {
+					assertMixedSubjects(history, false);
+					writer.remove(subject, predicate, before);
+					assertThat(triples.getDataRevision()).isEqualTo(initial + 1);
+					assertMixedSubjects(history, false);
+				} finally {
+					history.rollback();
+				}
+			}
+			// The historical reader is closed before retirement and physical reclamation.
+			LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
+			LmdbGcTestMaintenance.drainRetirements(backing);
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+			while (values.hasCleanupValueProtection() && System.nanoTime() < deadline) {
+				System.gc();
+				Thread.yield();
+			}
+			assertThat(values.hasCleanupValueProtection()).isFalse();
+			assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
+			assertThat(values.lastBoundedUnusedReclamationMadeProgress()).isTrue();
+			writer.add(subject, predicate, after);
+			var fresh = SimpleValueFactory.getInstance().createLiteral("id-8888-real");
+			assertThat(values.getId(fresh, false)).isEqualTo(id);
+			assertThat(triples.getDataRevision()).isEqualTo(initial + 2);
+			assertThat(direct.awaitHeadSealedForTest(10, TimeUnit.SECONDS)).isTrue();
+			var log = triples.adjacencyCommitLog();
+			var deletion = log.record(initial + 1);
+			var insertion = log.record(initial + 2);
+			assertThat(deletion).isNotNull();
+			assertThat(insertion).isNotNull();
+			assertThat(deletion.sharesValueAssociation(insertion)).isFalse();
+		} finally {
+			direct.pauseApplierForTest(false);
+		}
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		long catalogue = values.getId(predicate, false);
+		long iriHit = values.getId(vf.createIRI("urn:id-7773-real"), false);
+		long iriMiss = values.getId(vf.createIRI("urn:id-7773x"), false);
+		long other = values.getId(vf.createLiteral(HIT), false);
+		try (var view = direct.acquire(initial + 2)) {
+			assertThat(view.fullyApplied()).isTrue();
+			// The applier must not coalesce across reclamation even though the raw quads match.
+			var rows = view.state().overlays();
+			assertThat(rows).isNotNull();
+			assertThat(rows.generationCount()).isEqualTo(2);
+			for (int i = 0; i < 2; i++) {
+				assertThat(rows.generation(i).firstRevision()).isEqualTo(initial + 1 + i);
+				assertThat(rows.generation(i).revision()).isEqualTo(initial + 1 + i);
+			}
+			assertCorrection(view, catalogue, "-8888-", 0, iriHit, iriMiss, id);
+			assertCorrection(view, catalogue, "-7773x", 2, iriHit, iriMiss, id, other);
+		}
+		assertMixedSubjects(writer, true);
+		direct.consolidateNowForTest();
+		assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+		try (var view = direct.acquire(initial + 2)) {
+			assertThat(view.fullyApplied()).isTrue();
+			assertCorrection(view, catalogue, "-8888-", 0, iriHit, iriMiss, id);
+			assertCorrection(view, catalogue, "-7773x", 2, iriHit, iriMiss, id, other);
+		}
+		assertMixedSubjects(writer, true);
+	}
+
+	// Check the funded access path independently of query strategy pricing.
+	private static void assertCorrection(LmdbAdjacencyReadView view, long catalogue, String needle,
+			int baseIds, Long... expected) throws Exception {
+		var plane = view.base().eager(view.base().bindPredicate(catalogue), INCOMING);
+		assertThat(plane).isNotNull();
+		assertThat(plane.changes).isNotNull();
+		var opened = new ArrayList<Integer>();
+		var seen = new HashSet<Long>();
+		try (var scope = new LmdbRuntimeProperties(opened::add).activate()) {
+			var batches = LmdbLexicalChanges.batches(plane, view.state().overlays(), catalogue, needle, true, () -> {
+			});
+			assertThat(batches).isNotNull();
+			long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+			for (int n; (n = batches.applyAsInt(ids)) != 0;) {
+				assertThat(n).isBetween(1, ids.length);
+				for (int i = 0; i < n; i++) {
+					assertThat(seen.add(ids[i])).isTrue();
+				}
+			}
+		}
+		assertThat(opened).containsExactly(baseIds);
+		assertThat(seen).containsExactlyInAnyOrder(expected);
+	}
+
+	private static void assertMixedSubjects(SailRepositoryConnection writer, boolean replaced) {
+		assertSubjects(writer, CATALOGUE, "-7773x",
+				replaced ? List.of("urn:iri:miss") : List.of("urn:iri:miss", "urn:s:1"));
+		assertSubjects(writer, CATALOGUE, "-8888-", replaced ? List.of("urn:s:1") : List.of());
+		assertSubjects(writer, CATALOGUE, "-7773-", List.of("urn:also:a", "urn:also:b", "urn:iri:hit", "urn:s:0"));
 	}
 
 	private static void checkReplacement(SailRepository repository, LmdbStore store, SailRepositoryConnection writer) {
