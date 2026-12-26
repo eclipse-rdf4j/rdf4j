@@ -182,7 +182,7 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 	}
 
 	// COUNT reports access metrics on its group and segment counters on the projection.
-	private static long work(GenericPlanNode node, String metric) {
+	static long work(GenericPlanNode node, String metric) {
 		Long value = node.getLongMetricActual(metric);
 		long total = value == null ? 0 : value;
 		if (node.getPlans() != null) {

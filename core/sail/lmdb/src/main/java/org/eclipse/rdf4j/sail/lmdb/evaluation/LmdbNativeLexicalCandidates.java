@@ -1457,12 +1457,34 @@ final class LmdbNativeLexicalCandidates {
 			return conjunction(input.filter) ? match(input) : null;
 		}
 
+		private boolean canCombine(RowState row) {
+			return probe == Probe.NONE && conjunction(filter) && !row.remainingDemand().bounded()
+					&& !row.encounterOrderRequired && filter.capabilities().replaySafe()
+					&& filter.capabilities().effects() == EffectClass.PURE;
+		}
+
+		// An unpriced conjunct may need a stream to repair missing coverage. A bounded,
+		// complete union is also sufficient. The original filter still verifies every survivor.
+		private Union repairAlternative(RowState row, Recipe driver) {
+			if (!canCombine(row)) {
+				return null;
+			}
+			var either = requiredUnion(filter, labels.o.slot, row, labels.p.constant);
+			if (either == null || either.streaming() || !smallPosting(either.profile())) {
+				return null;
+			}
+			var metadata = row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null || metadata.lexicalPostings(labels.p.constant,
+					driver.needle(), driver.mode() == CaseMode.LOWER) != null) {
+				return null;
+			}
+			return either;
+		}
+
 		// The winning driver is already paid for. Only an unbounded, independent drain can
 		// amortize another complete posting before resolving handles and the full residual.
 		private long[] narrow(NativeAdjacency view, RowState row, Recipe driver, long[] ids) {
-			if (probe != Probe.NONE || !conjunction(filter) || row.remainingDemand().bounded()
-					|| row.encounterOrderRequired || !filter.capabilities().replaySafe()
-					|| filter.capabilities().effects() != EffectClass.PURE) {
+			if (!canCombine(row)) {
 				return ids;
 			}
 			var choices = anchors(filter, labels.o.slot);
@@ -2354,6 +2376,13 @@ final class LmdbNativeLexicalCandidates {
 		private record SmallUnion(long[] ids, int size) {
 		}
 
+		private LmdbNativeLexicalCandidates tryResolve(NativeAdjacency view, RowState row) {
+			try (var scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+					.reserveIfAvailable(BYTES)) {
+				return scratch == null ? null : resolve(view, row);
+			}
+		}
+
 		private SmallUnion smallUnion(NativeAdjacency view, RowState row) {
 			var cancellation = row.cursorCancellation();
 			cancellation.checkpointNow();
@@ -2758,8 +2787,22 @@ final class LmdbNativeLexicalCandidates {
 		int count;
 		int limit = LIMIT;
 		if (ids == null) {
+			// Without a repair cardinality, compare union setup and probes to a single stream open.
+			// Defer a costly union until the stream declines. Neither provider is restarted.
+			var either = start != null && joinMemory == null ? start.repairAlternative(row, recipe) : null;
+			if (either != null && Anchors.price(either.profile(), 0, false) < LmdbNativeStaticPrior.DEFAULT
+					.coefficient(Feature.OPEN)) {
+				var alternative = either.tryResolve(view, row);
+				if (alternative != null) {
+					return alternative;
+				}
+				either = null;
+			}
 			var batches = openBatches(view, recipe, row);
 			if (batches == null) {
+				if (either != null) {
+					return either.tryResolve(view, row);
+				}
 				return pair == null ? null : pair.resolve(view, row, checkRows);
 			}
 			if (start != null && batches instanceof NativeAdjacency.LexicalPostingBatches postings
