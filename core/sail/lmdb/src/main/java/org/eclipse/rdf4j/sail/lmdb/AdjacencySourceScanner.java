@@ -17,12 +17,12 @@ import java.io.IOException;
 /**
  * Ordered source streams for one pinned base-build snapshot (plan 27).
  * <p>
- * A scanner exposes the four logical streams the builder consumes: outgoing and incoming, explicit and inferred. An
- * outgoing stream produces {@code (subject, predicate)} groups in ascending unsigned subject-then-predicate order (the
- * {@code spoc} shape); an incoming stream produces {@code (predicate, object)} groups whose keys are objects, in
- * ascending unsigned predicate-then-object order (the {@code posc} shape). Within a group, pairs are strictly unsigned
- * {@code (neighbor, rawContext)} ascending. The production scanner wraps pinned-transaction LMDB iterators and is
- * thread-confined; tests provide primitive synthetic scanners.
+ * A scanner exposes the four logical streams the builder consumes: outgoing and incoming, explicit and inferred. A
+ * stream groups each predicate's roots in ascending unsigned order. Outgoing roots are subjects, grouped either by
+ * subject then predicate ({@code spoc}) or predicate then subject ({@code psoc}). Incoming roots are objects, grouped
+ * by predicate then object ({@code posc}). Within a group, pairs are strictly unsigned {@code (neighbor, rawContext)}
+ * ascending. The production scanner wraps pinned-transaction LMDB iterators and is thread-confined; tests provide
+ * primitive synthetic scanners.
  */
 interface AdjacencySourceScanner extends AutoCloseable {
 

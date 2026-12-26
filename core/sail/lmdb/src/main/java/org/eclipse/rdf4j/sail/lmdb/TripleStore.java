@@ -4896,6 +4896,11 @@ class TripleStore implements Closeable {
 		});
 	}
 
+	/** Look up the exact physical order on the reader's side of a background reindex cutover. */
+	TripleIndex indexNamed(Txn txn, String name) {
+		return selectGeneration(txn, selected -> indexNamed(selected, name));
+	}
+
 	private static TripleIndex indexNamed(IndexGeneration generation, String name) {
 		for (TripleIndex index : generation.indexes) {
 			if (index.toString().equals(name)) {
