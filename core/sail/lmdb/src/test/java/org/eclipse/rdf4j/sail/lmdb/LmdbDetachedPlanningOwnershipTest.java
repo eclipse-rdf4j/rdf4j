@@ -90,6 +90,8 @@ class LmdbDetachedPlanningOwnershipTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI P = VF.createIRI("urn:owned:p");
 	private static final String MEDICAL_Q10 = ThemeQueryCatalog.queryFor(Theme.MEDICAL_RECORDS, 10);
+	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
+	private static final String MAX_PLANNING_MILLIS = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis";
 	private static final String PIPELINE_CACHE_HIT = "optimizer.pipelinePlanCacheHit";
 	private static final List<String> EXPLANATION_DIAGNOSTICS = List.of("optimizer.packedExplanation",
 			"optimizer.packedExplanationJson", "optimizer.cascadesTraceJson");
@@ -171,10 +173,11 @@ class LmdbDetachedPlanningOwnershipTest {
 	 * The AUTO search stops by a wall-clock budget; a planning whose search the clock cut is refused publication
 	 * (PLANNING_NOT_REPRODUCIBLE: another invocation may complete it), so under load the first preparation was not
 	 * resident and the second did not hit. The work-unit pin makes the search outcome a function of the query, not of
-	 * the machine, like the other cache-hit tests of this suite.
+	 * the machine, like the other cache-hit tests of this suite. The maximum planning time is a real clock even then,
+	 * and on a slow machine it cut every preparation of this query after two seconds. The limit of a foreground filter
+	 * sample is the other clock that refuses publication. Both are out of reach here.
 	 */
 	@Test
-	@org.junitpioneer.jupiter.SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	void repeatedFreshMedicalQ10QueriesHitThePipelineCacheForBothInferenceModes(@TempDir Path directory)
 			throws Exception {
 		var config = new LmdbStoreConfig("spoc,ospc,posc")
@@ -183,12 +186,17 @@ class LmdbDetachedPlanningOwnershipTest {
 				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL);
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setOptimizerSamplingMaxMillis(2_000L);
 		config.setExperimentalQueryOptimizations(true);
+		String previousWorkUnitPrice = System.getProperty(PLANNING_NANOS_PER_WORK_UNIT);
+		String previousMaximum = System.getProperty(MAX_PLANNING_MILLIS);
 		SailRepository repository = new SailRepository(
 				new LmdbStore(directory.resolve("medical-q10").toFile(), config));
-		repository.init();
 		try {
+			System.setProperty(PLANNING_NANOS_PER_WORK_UNIT, "1000");
+			System.setProperty(MAX_PLANNING_MILLIS, "60000");
+			repository.init();
 			seedMedicalQ10(repository);
 			LmdbTestUtil.awaitPostReadyInitialization((LmdbStore) repository.getSail(), 30L,
 					java.util.concurrent.TimeUnit.SECONDS);
@@ -225,6 +233,10 @@ class LmdbDetachedPlanningOwnershipTest {
 								.append(optimized.getStringMetricPlanned("optimizer.planCacheReplanReason"))
 								.append(" moved=")
 								.append(optimized.getStringMetricPlanned("optimizer.planCacheRevisionMoved"))
+								.append(" autoStop=")
+								.append(optimized.getStringMetricPlanned("optimizer.cascadesAutoStop"))
+								.append(" autoElapsedNanos=")
+								.append(optimized.getDoubleMetricPlanned("optimizer.cascadesAutoElapsedNanos"))
 								.append(']');
 						if (previousPublished) {
 							assertEquals("true", hit,
@@ -250,7 +262,12 @@ class LmdbDetachedPlanningOwnershipTest {
 				}
 			}
 		} finally {
-			repository.shutDown();
+			try {
+				repository.shutDown();
+			} finally {
+				restoreProperty(PLANNING_NANOS_PER_WORK_UNIT, previousWorkUnitPrice);
+				restoreProperty(MAX_PLANNING_MILLIS, previousMaximum);
+			}
 		}
 	}
 
@@ -657,6 +674,14 @@ class LmdbDetachedPlanningOwnershipTest {
 			}
 		});
 		return elements;
+	}
+
+	private static void restoreProperty(String property, String previousValue) {
+		if (previousValue == null) {
+			System.clearProperty(property);
+		} else {
+			System.setProperty(property, previousValue);
+		}
 	}
 
 	private static void seedMedicalQ10(SailRepository repository) {

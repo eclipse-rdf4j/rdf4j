@@ -52,13 +52,23 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 	private static final Theme THEME = Theme.PHARMA;
 	private static final int[] QUERY_INDEXES = { 0, 5 };
 	private static final String NATIVE_ENGINE_PROPERTY = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
+	private static final String MAX_PLANNING_MILLIS = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis";
 	private static final String PHARMA_NS = "http://example.com/theme/pharma/";
 
 	@Test
 	void pharmaQ0Q5UseDevelopFiniteAnchorsWithFrontierDisabled(@TempDir Path tempDir) throws Exception {
 		String previousNativeEngineProperty = System.getProperty(NATIVE_ENGINE_PROPERTY);
+		String previousWorkUnitPrice = System.getProperty(PLANNING_NANOS_PER_WORK_UNIT);
+		String previousMaximum = System.getProperty(MAX_PLANNING_MILLIS);
 		List<QueryEvidence> evidence = new ArrayList<>();
 
+		// The default search measures its allowance on the clock, so one stall of a few seconds right after the bulk
+		// load
+		// ended it before it had compared a second join order. Counted work makes the order depend on the prices alone;
+		// the maximum planning time is a real clock even then.
+		System.setProperty(PLANNING_NANOS_PER_WORK_UNIT, "1000");
+		System.setProperty(MAX_PLANNING_MILLIS, "60000");
 		try (StoreFixture fixture = StoreFixture.create(tempDir)) {
 			for (boolean nativeEngineEnabled : new boolean[] { false, true }) {
 				System.setProperty(NATIVE_ENGINE_PROPERTY, Boolean.toString(nativeEngineEnabled));
@@ -70,6 +80,8 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 			}
 		} finally {
 			restoreProperty(NATIVE_ENGINE_PROPERTY, previousNativeEngineProperty);
+			restoreProperty(PLANNING_NANOS_PER_WORK_UNIT, previousWorkUnitPrice);
+			restoreProperty(MAX_PLANNING_MILLIS, previousMaximum);
 		}
 
 		List<Executable> checks = evidence.stream()

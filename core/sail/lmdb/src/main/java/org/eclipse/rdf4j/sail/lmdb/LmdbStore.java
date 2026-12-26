@@ -1023,7 +1023,9 @@ public class LmdbStore extends AbstractNotifyingSail
 	/**
 	 * Waits for the configured direct-adjacency maintenance work to publish an exact view of the current LMDB data
 	 * revision. Returns {@code false} when direct adjacency is disabled, refused, failed, has no scheduled build, or
-	 * the timeout expires.
+	 * the timeout expires. It also returns {@code false}, without waiting further, when that revision is served while a
+	 * write transaction of this store is open that adjacency does not read through: one with changes, or any when clean
+	 * transaction reads are off.
 	 */
 	@InternalUseOnly
 	public boolean awaitDirectAdjacencyReady(long timeout, TimeUnit unit) throws InterruptedException {

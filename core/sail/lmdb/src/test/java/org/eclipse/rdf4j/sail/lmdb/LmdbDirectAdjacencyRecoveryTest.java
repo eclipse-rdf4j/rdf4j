@@ -150,6 +150,8 @@ class LmdbDirectAdjacencyRecoveryTest {
 
 		AtomicReference<Throwable> writeFailure = new AtomicReference<>();
 		TripleStore triples = sail.getBackingStore().getTripleStore();
+		// A new store's revision starts at the native transaction ID its own set-up reached, not at zero.
+		long revisionBefore = triples.getDataRevision();
 		// The build pins the empty store and finishes its scan; its candidate waits in the paused applier's inbox.
 		ApplierStepping.holdBuildAfterScan(direct);
 		// The commit lands in the log above the pin. The committer itself waits for a new store's startup build.
@@ -162,9 +164,16 @@ class LmdbDirectAdjacencyRecoveryTest {
 			}
 		}, "post-snapshot-writer");
 		thread.start();
-		assertThat(ApplierStepping.awaitCondition(() -> triples.getDataRevision() >= 1L, 30, TimeUnit.SECONDS))
-				.as("the write committed natively while the build was held")
-				.isTrue();
+		// The revision advances inside the write transaction. Adjacency answers no one while that transaction is open,
+		// so
+		// the commit has landed only once the transaction has ended as well.
+		assertThat(ApplierStepping.awaitCondition(
+				() -> triples.getDataRevision() > revisionBefore && !direct.storeTxnStartedFlag().get(), 30,
+				TimeUnit.SECONDS))
+						.as("the write committed natively while the build was held, write failure: %s",
+								writeFailure.get())
+						.isTrue();
+		assertThat(triples.getDataRevision()).isEqualTo(revisionBefore + 1);
 		assertThat(thread.isAlive()).as("the committer waits for the startup build to publish").isTrue();
 		ApplierStepping.releaseBuild(direct);
 		assertThat(sail.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS))

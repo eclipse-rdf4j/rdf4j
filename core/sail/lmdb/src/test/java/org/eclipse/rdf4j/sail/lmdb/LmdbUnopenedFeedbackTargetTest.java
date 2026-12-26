@@ -19,6 +19,8 @@ import static org.mockito.Mockito.mock;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -38,10 +40,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -64,6 +69,14 @@ class LmdbUnopenedFeedbackTargetTest {
 	private static final PhysicalResidualKey PHYSICAL = PhysicalResidualKey.of("streaming-correlated",
 			"statement-pattern", "spoc", "dependent-reopen", "none", "none", "none", "bound");
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
+	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
+	private static final String UNION_WITH_AN_UNREAD_ARM = "SELECT * WHERE { { ?s <urn:p> ?o } UNION "
+			+ "{ ?s <urn:q> ?o FILTER(STRLEN(STR(?o)) < 2) ";
+
+	/** Gives the store something learned before the evaluation that is looked at. */
+	private static final String LEARNED_BEFORE = "SELECT * WHERE { ?s <urn:p> ?o . ?o <urn:q> ?x }";
+
+	private static String previousPlanningNanos;
 
 	/** How a prepared operator ends that no evaluation opened. */
 	private enum End {
@@ -115,6 +128,22 @@ class LmdbUnopenedFeedbackTargetTest {
 		private PlanningState withLifecycleOf(PlanningState planned) {
 			return new PlanningState(clock, revision, modelRevision, modelKeys, planned.lifecycle,
 					planned.lifecycleInputs, legacy, physical);
+		}
+	}
+
+	/** A query is planned in several stores here, so its plan must not depend on the speed of the machine. */
+	@BeforeAll
+	static void countPlanningTimeInWorkUnits() {
+		previousPlanningNanos = System.getProperty(PLANNING_NANOS_PER_WORK_UNIT);
+		System.setProperty(PLANNING_NANOS_PER_WORK_UNIT, "1000");
+	}
+
+	@AfterAll
+	static void restorePlanningTime() {
+		if (previousPlanningNanos == null) {
+			System.clearProperty(PLANNING_NANOS_PER_WORK_UNIT);
+		} else {
+			System.setProperty(PLANNING_NANOS_PER_WORK_UNIT, previousPlanningNanos);
 		}
 	}
 
@@ -231,18 +260,19 @@ class LmdbUnopenedFeedbackTargetTest {
 
 	static Stream<Arguments> unopenedOperands() {
 		String emptyLeft = "SELECT * WHERE { ?s <urn:q> ?o FILTER(STRLEN(STR(?o)) < 2) ";
-		String union = "SELECT * WHERE { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o FILTER(STRLEN(STR(?o)) < 2) ";
 		String join = "SELECT * WHERE { { SELECT ?s ?o WHERE { ?s <urn:q> ?o FILTER(STRLEN(STR(?o)) < 2) } LIMIT 5 } ";
+		String table = UNION_WITH_AN_UNREAD_ARM + "OPTIONAL { SELECT ?o ?x WHERE ";
 		return Stream.of(
 				Arguments.of("the right side of an OPTIONAL that is never probed",
 						emptyLeft + "OPTIONAL { ?o <urn:p> ?x } }",
 						emptyLeft + "OPTIONAL { ?o <urn:p> ?x . ?x <urn:q> ?y } }"),
 				Arguments.of("the right side of a MINUS that is never read", emptyLeft + "MINUS { ?o <urn:p> ?x } }",
 						emptyLeft + "MINUS { ?o <urn:p> ?x . ?x <urn:q> ?y } }"),
-				// A UNION opens both of its arms, but the second one is never read.
+				// A UNION opens both of its arms, but the second one is never read. The LIMIT inside the OPTIONAL makes
+				// its right side a table whatever it costs, so both queries run the same way.
 				Arguments.of("the operand of a UNION arm behind a satisfied LIMIT",
-						union + "OPTIONAL { ?o <urn:p> ?x } } } LIMIT 1",
-						union + "OPTIONAL { ?o <urn:p> ?x . ?x <urn:q> ?y } } } LIMIT 1"),
+						table + "{ ?o <urn:p> ?x } LIMIT 50 } } } LIMIT 1",
+						table + "{ ?o <urn:p> ?x . ?x <urn:q> ?y } LIMIT 50 } } } LIMIT 1"),
 				Arguments.of("the side of a join that is never opened",
 						join + "{ SELECT ?o ?x WHERE { ?o <urn:p> ?x } LIMIT 50 } }",
 						join + "{ SELECT ?o ?x WHERE { ?o <urn:p> ?x . ?x <urn:q> ?y } LIMIT 50 } }"));
@@ -256,15 +286,59 @@ class LmdbUnopenedFeedbackTargetTest {
 	@MethodSource("unopenedOperands")
 	void theSizeOfAnOperandThatIsNeverOpenedDoesNotMatter(String shape, String small, String large,
 			@TempDir File smallDirectory, @TempDir File largeDirectory) throws Exception {
-		assertEquals(learnedFrom(small, smallDirectory), learnedFrom(large, largeDirectory), shape);
+		Learned fromSmall = learnedFrom(small, smallDirectory);
+		Learned fromLarge = learnedFrom(large, largeDirectory);
+
+		assertEquals(fromSmall.operators().opened(), fromLarge.operators().opened(),
+				"COVERAGE_PREREQUISITE: both queries open the same operators");
+		assertTrue(0 < fromSmall.operators().unopened()
+				&& fromSmall.operators().unopened() < fromLarge.operators().unopened(),
+				() -> "COVERAGE_PREREQUISITE: the larger operand has more operators that could teach: " + fromSmall
+						+ ", " + fromLarge);
+		assertEquals(fromSmall.growth(), fromLarge.growth(), shape);
+		assertOnlyOpenedOperatorsTaught(fromSmall);
+		assertOnlyOpenedOperatorsTaught(fromLarge);
+	}
+
+	/**
+	 * The planner may run the OPTIONAL of the unread arm with a table for one of these operands and row by row for the
+	 * other, which opens different operators. Whichever plan runs, only the operators that it opens teach.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "?o <urn:p> ?x", "?o <urn:p> ?x . ?x <urn:q> ?y" })
+	void onlyTheOpenedOperatorsOfAnUnreadArmTeach(String operand, @TempDir File directory) throws Exception {
+		assertOnlyOpenedOperatorsTaught(
+				learnedFrom(UNION_WITH_AN_UNREAD_ARM + "OPTIONAL { " + operand + " } } } LIMIT 1", directory));
+	}
+
+	/**
+	 * The operators that these queries open are all different and new to the store. Each of them is one observation and
+	 * takes three places in the learned evidence: one for its rows and two for its work, of which one is for the rows
+	 * that it reads from an index. Whatever is learned beyond that comes from an operator that was not opened.
+	 */
+	private static void assertOnlyOpenedOperatorsTaught(Learned learned) {
+		int opened = learned.operators().opened().size();
+		assertEquals(new Growth(opened, 3 * opened, 2 * opened, 0), learned.growth(), learned::toString);
 	}
 
 	private record Growth(long clock, int modelKeys, int physicalCells, int leasedCells) {
 	}
 
-	private static Growth learnedFrom(String query, File directory) throws Exception {
+	/** The operators of an evaluation that can teach: those that it opened, in plan order, and how many it did not. */
+	private record Operators(List<String> opened, int unopened) {
+	}
+
+	private record Learned(Growth growth, Operators operators) {
+	}
+
+	private static Learned learnedFrom(String query, File directory) throws Exception {
+		return new Learned(growthFrom(query, new File(directory, "evaluated")),
+				operatorsOf(query, new File(directory, "explained")));
+	}
+
+	private static Growth growthFrom(String query, File directory) throws Exception {
 		try (Store store = new Store(directory, false)) {
-			store.rows("SELECT * WHERE { ?s <urn:p> ?o . ?o <urn:q> ?x }");
+			store.rows(LEARNED_BEFORE);
 			PlanningState before = PlanningState.of(store.statistics());
 			store.rows(query);
 			PlanningState after = PlanningState.of(store.statistics());
@@ -272,6 +346,32 @@ class LmdbUnopenedFeedbackTargetTest {
 			return new Growth(after.clock() - before.clock(), after.modelKeys() - before.modelKeys(),
 					after.physical().cells() - before.physical().cells(), after.physical().leasedCells());
 		}
+	}
+
+	/** Explains the executed plan in a store of its own, in the state in which the query is evaluated. */
+	private static Operators operatorsOf(String query, File directory) throws Exception {
+		try (Store store = new Store(directory, false)) {
+			store.rows(LEARNED_BEFORE);
+			List<String> opened = new ArrayList<>();
+			int unopened = collectOperators(store.executedPlan(query), opened);
+			return new Operators(opened, unopened);
+		}
+	}
+
+	private static int collectOperators(GenericPlanNode node, List<String> opened) {
+		int unopened = 0;
+		Long opens = node.getLongMetricActual(EvaluationStatistics.OPEN_COUNT);
+		if (opens != null && opens > 0L) {
+			opened.add(node.getType());
+		} else if (opens != null) {
+			unopened++;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				unopened += collectOperators(child, opened);
+			}
+		}
+		return unopened;
 	}
 
 	private static final class Store implements AutoCloseable {
@@ -312,6 +412,12 @@ class LmdbUnopenedFeedbackTargetTest {
 				try (TupleQueryResult rows = query.evaluate()) {
 					return rows.stream().count();
 				}
+			}
+		}
+
+		private GenericPlanNode executedPlan(String sparql) {
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				return connection.prepareTupleQuery(sparql).explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			}
 		}
 
