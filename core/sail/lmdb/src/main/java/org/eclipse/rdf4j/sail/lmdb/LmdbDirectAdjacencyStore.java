@@ -2073,16 +2073,25 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				if (Integer.bitCount(tick) > 1) {
 					continue;
 				}
-				try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS,
-						LmdbLexicalAccumulator.WORKER_BYTES + 1024);
-						var snapshot = scratch == null ? null : valueStore.tryLexicalBuildSnapshot();
-						var worker = snapshot == null || log.headRevision() != revision
-								? null
-								: snapshot.openWorker(thread::isInterrupted)) {
-					if (worker != null) {
-						base.completeSummaries(worker, account);
-						if (!worker.unavailable()) {
-							return base.lacksSummaries() ? "partial" : "ready";
+				try (var snapshot = valueStore.tryLexicalBuildSnapshot()) {
+					if (snapshot == null || log.headRevision() != revision) {
+						continue;
+					}
+					// Page repair preserves existing predicate facts. A structural-only restore has none to copy.
+					if (base.summaries() == null) {
+						String status = LmdbLexicalBuildCoordinator.rebuild(base, snapshot, account);
+						if (status != null) {
+							return status;
+						}
+					}
+					try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS,
+							LmdbLexicalAccumulator.WORKER_BYTES + 1024);
+							var worker = scratch == null ? null : snapshot.openWorker(thread::isInterrupted)) {
+						if (worker != null) {
+							base.completeSummaries(worker, account);
+							if (!worker.unavailable()) {
+								return base.lacksSummaries() ? "partial" : "ready";
+							}
 						}
 					}
 				}

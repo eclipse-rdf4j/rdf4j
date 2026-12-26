@@ -151,6 +151,46 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		return job;
 	}
 
+	/**
+	 * Rebuild a missing table from the final sealed geometry. The publisher owns the dictionary guard and waits for
+	 * this work before retiring the base. A refused workspace leaves the cheaper page repair available.
+	 */
+	static String rebuild(LmdbInMemoryAdjacencyIndex base, ValueStore.LexicalBuildSnapshot snapshot,
+			LmdbAdjacencyMemoryAccount account) throws IOException {
+		var index = base.csfBase();
+		int predicates = index.predicateCount();
+		try (var job = new LmdbLexicalBuildCoordinator(snapshot, account, 1, LmdbAdjacencyPlane.PLANE_COUNT,
+				predicates, System.nanoTime())) {
+			if (!job.enabled()) {
+				return null;
+			}
+			// Scan fragments each cover one plane. This index contains all the planes in one owner.
+			for (int plane = 0; plane < job.fragments.length; plane++) {
+				int count = 0;
+				for (int p = 0; p < predicates; p++) {
+					if (Thread.currentThread().isInterrupted()) {
+						return "cancelled";
+					}
+					count = Math.addExact(count, Math.toIntExact(index.keyDomain(p, plane).pageCount()));
+				}
+				if (count > (Integer.MAX_VALUE - 8) / WORDS) {
+					return null;
+				}
+				job.register(plane, plane, index, count);
+				if (job.mapIncomplete) {
+					return null;
+				}
+			}
+			if (job.pages != index.pageCount()) {
+				throw new IllegalStateException("Sealed lexical domain page count mismatch");
+			}
+			job.deferred = true;
+			job.finish(index);
+			job.install(base, predicates);
+			return base.summaries() == null ? null : job.result;
+		}
+	}
+
 	boolean enabled() {
 		return overhead != null;
 	}
@@ -199,10 +239,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					estimated, visits, pairs, index.pageCount(), first, last, account.highWaterBytes(), idle,
 					completedRanges);
 		}
-		if (discarded || stop || index.pageCount() == 0) {
+		register(ordinal, plane, index, index.pageCount());
+	}
+
+	private synchronized void register(int ordinal, int plane, ImmutablePagedQuadCsfIndex index, int pageCount) {
+		if (discarded || stop || pageCount == 0) {
 			return;
 		}
-		long bytes = 96L + (long) index.pageCount() * (WORDS * Long.BYTES + Long.BYTES);
+		long bytes = 96L + (long) pageCount * (WORDS * Long.BYTES + Long.BYTES);
 		var charge = account.tryReserveLexicalFragment(bytes, scratch + bytes);
 		if (charge == null) {
 			// Never compact away a gap in the physical ordinal map.
@@ -213,12 +257,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		try {
-			Fragment fragment = new Fragment(index, plane, charge);
+			Fragment fragment = new Fragment(index, plane, charge, pageCount);
 			charge.allocated();
 			index.retain();
 			fragments[ordinal] = fragment;
 			scratch += bytes;
-			pages += index.pageCount();
+			pages += pageCount;
 			notifyAll();
 		} catch (RuntimeException | Error e) {
 			charge.close();
@@ -330,12 +374,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 		long page;
 
-		Fragment(ImmutablePagedQuadCsfIndex index, int plane, LexicalFragmentCharge charge) {
+		Fragment(ImmutablePagedQuadCsfIndex index, int plane, LexicalFragmentCharge charge, int pageCount) {
 			this.index = index;
 			this.plane = plane;
 			this.charge = charge;
-			data = new long[index.pageCount() * WORDS];
-			runs = LmdbAdjacencyPlane.isOutgoing(plane) ? null : new LmdbLexicalRuns[index.pageCount()];
+			data = new long[pageCount * WORDS];
+			runs = LmdbAdjacencyPlane.isOutgoing(plane) ? null : new LmdbLexicalRuns[pageCount];
 		}
 
 		// Complete small predicates are cheap to scan. A boundary can be a tiny tail of a
@@ -424,7 +468,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	// A deferred build has one pinned dictionary and sealed page boundaries. Only lexical facts
 	// depend solely on the weighted object sequence. Subjects and graphs remain predicate-specific.
 	private void findLiteralSources() {
-		if (!transferred || sealed == null) {
+		if (!deferred || sealed == null) {
 			return;
 		}
 		int count = winners.length / 4;
@@ -873,7 +917,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	// Limit contention from paused readers on dense predicates. The timed claim wait also
 	// covers external memory releases and the last partial batch.
 	private void signalProgress() {
-		if (!transferred || processed >= nextWake || processed + plannedSharedPages >= pages) {
+		if (!deferred || processed >= nextWake || processed + plannedSharedPages >= pages) {
 			nextWake = processed + 256;
 			notifyAll();
 		}
@@ -896,7 +940,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			// reduced cohort can keep working and grow again when headroom returns.
 			// Never park the last reader, even if other requested readers failed to open.
 			int peers = writers - (window.writing ? 1 : 0);
-			if (transferred && limit > 1 && peers > 0 && (window.writing || window.paused)
+			if (deferred && limit > 1 && peers > 0 && (window.writing || window.paused)
 					&& processed + plannedSharedPages < pages) {
 				long minimum = limit * LmdbLexicalAccumulator.WORKER_BYTES;
 				var forecast = account.searchGrowth(launched, peers, minimum);
@@ -926,8 +970,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					return null;
 				}
 			}
-			int capacity = transferred ? limit : Math.min(limit, idle);
-			if (active < (transferred ? capacity
+			int capacity = deferred ? limit : Math.min(limit, idle);
+			if (active < (deferred ? capacity
 					: controller.target(System.nanoTime(), keys, capacity, account.availableBytes()))) {
 				Chunk next = window.collect(nextQueue());
 				if (next != null) {
@@ -1010,7 +1054,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		minimumDigitKeys = Math.max(MIN_POSTING_KEYS, keys - available / 64);
 		// A single writer can reclaim its own optional digits. A peer cannot. Even one
 		// large predicate may span several writers when the full forecast exceeds room.
-		deferParallelDigits = transferred && keys > available / 64;
+		deferParallelDigits = deferred && keys > available / 64;
 		long sampleBytes = available / 2;
 		if (keys > sampleBytes / 64) {
 			// The run cache is shared. Even when every domain fits individually, their
@@ -1356,6 +1400,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private Thread publisher;
 	private long generationStart;
 	private boolean transferred;
+	// A rebuild also runs after publication, but borrows the publisher's guard without an ownership transfer.
+	private boolean deferred;
 	private String result = "refused";
 
 	void transferTo(LmdbInMemoryAdjacencyIndex base) {
@@ -1367,6 +1413,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		snapshot.retain();
 		transferred = true;
+		deferred = true;
 		base.deferLexical(this);
 	}
 
@@ -1460,7 +1507,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (!enabled()) {
 			return;
 		}
-		if (!transferred) {
+		if (!deferred) {
 			sampling = postingSampling(index);
 		}
 		sealed = index;
@@ -1468,7 +1515,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (idle == 0 && !discarded && !mapIncomplete) {
 			prepareMerge();
 		}
-		if (transferred) {
+		if (deferred) {
 			// The merge has now proved which predicates need only one physical posting index.
 			sampling = postingSampling(index);
 			launchDeferredWorkers();
@@ -1642,7 +1689,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 		}
-		if (table != null && transferred && primaryDigitKeys() > MIN_POSTING_KEYS && LmdbTrigramIndex.digitsEnabled()) {
+		if (table != null && deferred && primaryDigitKeys() > MIN_POSTING_KEYS && LmdbTrigramIndex.digitsEnabled()) {
 			trigramIndexes += completeDeferredDigits(base, table, predicateCount);
 		}
 		for (int i = 0; i < planes.length; i++) {
@@ -1658,7 +1705,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		for (int i = 0; i < fragments.length; i++) {
 			Fragment f = fragments[i];
-			if (f == null || f.completed != f.index.pageCount() || (f.completed < 1024 && !logger.isDebugEnabled())) {
+			if (f == null || f.completed != f.data.length / WORDS || (f.completed < 1024 && !logger.isDebugEnabled())) {
 				continue;
 			}
 			long continuations = f.roots;
@@ -1844,6 +1891,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					stop = true;
 					notifyAll();
 				}
+				// A repair borrows the publisher thread. Its workers can be blocked before the first claim.
+				executor.shutdownNow();
 			}
 		}
 		runsBudget.releaseCandidates();
