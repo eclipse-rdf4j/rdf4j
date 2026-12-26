@@ -1316,6 +1316,11 @@ final class LmdbNativeFactorizedRows {
 		private LmdbNativeStructuralFilter.MaskTree membership;
 		private NativeLmdbQuerySource.NativeAdjacency incoming;
 		private LmdbQueryMemoryManager.Reservation membershipMemory;
+		private long pairMask;
+		private int sampledPairs;
+		private long pairSketch;
+		private long[] pairAnswers;
+		private LmdbQueryMemoryManager.Reservation pairMemory;
 		final HashMap<GroupKey, TailResult> memo = new HashMap<>();
 		final GroupKey probeKey;
 		FactorizedTail.MemoBudget memoBudget;
@@ -1343,6 +1348,17 @@ final class LmdbNativeFactorizedRows {
 			this.filters = filters;
 			this.rejectNullContext = rejectNullContext;
 			this.probeKey = new GroupKey(new long[keySlots.length]);
+			if (pattern != null && filters.length == 1 && pattern.o.hasSlot()
+					&& Arrays.binarySearch(freshSlots, pattern.o.slot) >= 0
+					&& LmdbNativeStructuralPlan.inspect(filters[0]) instanceof LmdbNativeCompiledBoolean scalar) {
+				long reads = scalar.lexicalPairMask();
+				long prefix = reads & ~(1L << pattern.o.slot);
+				if (Long.bitCount(prefix) == 1
+						&& Arrays.binarySearch(keySlots, Long.numberOfTrailingZeros(prefix)) >= 0
+						&& filters[0].batchReadMask() == reads) {
+					pairMask = reads;
+				}
+			}
 		}
 
 		private void openProbe(RowState row) throws IOException {
@@ -1753,6 +1769,9 @@ final class LmdbNativeFactorizedRows {
 						return decision > 0;
 					}
 				}
+				if (ok && pairMask != 0) {
+					return acceptPair(row);
+				}
 				for (int f = 0; f < filters.length && ok; f++) {
 					ok = filters[f].accept(row);
 				}
@@ -1760,6 +1779,56 @@ final class LmdbNativeFactorizedRows {
 			} finally {
 				row.rollback(mark);
 			}
+		}
+
+		// Tail results depend on the subject too. Only reuse the pure FILTER outcome, never the
+		// matching bindings or their multiplicity. The first 32 actual pairs price the optional table.
+		private boolean acceptPair(RowState row) {
+			var filter = filters[0];
+			int left = Long.numberOfTrailingZeros(pairMask);
+			int right = Long.numberOfTrailingZeros(pairMask & (pairMask - 1));
+			if (row.encounterOrderRequired || row.remainingDemand().bounded() || row.hashedExpressionDomains
+					|| row.summaryCell(left) != null || row.summaryCell(right) != null
+					|| (row.boundMask() & pairMask) != pairMask) {
+				pairMask = 0;
+				return filter.accept(row);
+			}
+			long x = row.slots[left];
+			long y = row.slots[right];
+			int bucket = LmdbNativeCompiledBoolean.pairBucket(x, y);
+			if (pairAnswers == null) {
+				if (sampledPairs++ < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
+					pairSketch |= 1L << bucket;
+					if (!LmdbNativeCompiledBoolean.worthGroupingPairs(pairSketch)) {
+						pairMask = 0;
+					}
+					return filter.accept(row);
+				}
+				pairMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(32L + 3L * Long.SIZE * Long.BYTES);
+				if (pairMemory == null) {
+					pairMask = 0;
+					return filter.accept(row);
+				}
+				pairAnswers = new long[3 * Long.SIZE];
+			}
+			for (int probe = 1; pairAnswers[3 * bucket + 2] != 0; probe++) {
+				if (pairAnswers[3 * bucket] == x && pairAnswers[3 * bucket + 1] == y) {
+					NativeExpressionDomain.checkReader(row);
+					boolean accepted = pairAnswers[3 * bucket + 2] > 0;
+					filter.recordPageOutcome(accepted, 1);
+					return accepted;
+				}
+				if (probe == 4) {
+					break;
+				}
+				bucket = (bucket + 1) & (Long.SIZE - 1);
+			}
+			boolean accepted = filter.accept(row);
+			pairAnswers[3 * bucket] = x;
+			pairAnswers[3 * bucket + 1] = y;
+			pairAnswers[3 * bucket + 2] = accepted ? 1 : -1;
+			return accepted;
 		}
 
 		private void dropEnumScratch() {
@@ -1795,6 +1864,8 @@ final class LmdbNativeFactorizedRows {
 			failure = KernelRuntime.closeResource(postingFilter, failure);
 			postingFilter = null;
 			failure = KernelRuntime.closeResource(membershipMemory, failure);
+			pairAnswers = null;
+			failure = KernelRuntime.closeResource(pairMemory, failure);
 			failure = closeFilters(filters, failure);
 			int ownedReservedEntries = reservedEntries;
 			long ownedReservedValues = reservedValues;

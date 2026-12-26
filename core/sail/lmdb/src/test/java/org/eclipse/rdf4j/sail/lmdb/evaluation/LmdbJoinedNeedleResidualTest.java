@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -50,6 +51,39 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @DefaultLocale("en")
 class LmdbJoinedNeedleResidualTest {
+	static final String JOINED_QUERY = "SELECT * WHERE { ?item <urn:label> ?object . ?item <urn:search> ?needle "
+			+ "FILTER(CONTAINS(LCASE(STR(?object)), ?needle)) }";
+
+	static void seedJoinedNeedles(RepositoryConnection actual, RepositoryConnection generic) {
+		for (var connection : List.of(actual, generic)) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var search = vf.createIRI("urn:search");
+			var graph = vf.createIRI("urn:graph");
+			var helmet = vf.createLiteral("Helmet and 東京", "en");
+			var quartz = vf.createLiteral("Quartz", "en");
+			var prefix = vf.createLiteral("helm");
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				var item = vf.createIRI("urn:i" + i);
+				connection.add(item, label, helmet);
+				connection.add(item, label, quartz);
+				if (i < 4088) {
+					connection.add(item, search, prefix);
+					connection.add(item, search, vf.createLiteral("quar"));
+					if (i % 64 == 0) {
+						connection.add(item, search, vf.createLiteral(42));
+					}
+				}
+				if (i == 0) {
+					connection.add(item, label, helmet, graph);
+					connection.add(item, search, prefix, graph);
+				}
+			}
+			connection.commit();
+		}
+	}
+
 	@Test
 	@SetSystemProperty(key = LmdbNativeSpecialization.ENABLED_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeSpecialization.THRESHOLD_ROWS_PROPERTY, value = "1")
@@ -196,36 +230,9 @@ class LmdbJoinedNeedleResidualTest {
 		var repository = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
 		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
-			for (var connection : List.of(actual, generic)) {
-				var vf = connection.getValueFactory();
-				var label = vf.createIRI("urn:label");
-				var search = vf.createIRI("urn:search");
-				var graph = vf.createIRI("urn:graph");
-				var helmet = vf.createLiteral("Helmet and 東京", "en");
-				var quartz = vf.createLiteral("Quartz", "en");
-				var prefix = vf.createLiteral("helm");
-				connection.begin();
-				for (int i = 0; i < 4096; i++) {
-					var item = vf.createIRI("urn:i" + i);
-					connection.add(item, label, helmet);
-					connection.add(item, label, quartz);
-					if (i < 4088) {
-						connection.add(item, search, prefix);
-						connection.add(item, search, vf.createLiteral("quar"));
-						if (i % 64 == 0) {
-							connection.add(item, search, vf.createLiteral(42));
-						}
-					}
-					if (i == 0) {
-						connection.add(item, label, helmet, graph);
-						connection.add(item, search, prefix, graph);
-					}
-				}
-				connection.commit();
-			}
+			seedJoinedNeedles(actual, generic);
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			String text = "SELECT * WHERE { ?item <urn:label> ?object . ?item <urn:search> ?needle "
-					+ "FILTER(CONTAINS(LCASE(STR(?object)), ?needle)) }";
+			String text = JOINED_QUERY;
 			try (var reference = generic.prepareTupleQuery(text).evaluate()) {
 				var expected = QueryResults.asList(reference);
 				assertThat(expected).hasSize(4088 * 2 + 3);

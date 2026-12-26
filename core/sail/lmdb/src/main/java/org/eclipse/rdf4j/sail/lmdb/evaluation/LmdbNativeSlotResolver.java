@@ -159,6 +159,7 @@ enum LmdbNativeTruth {
 
 @Experimental
 final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
+	static final int PAIR_SAMPLE = 32;
 	private static final int INDEX_BITS = 10;
 	private static final int WINDOW = 1 << INDEX_BITS;
 	private final long requiredMask;
@@ -250,17 +251,26 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 		if (Long.bitCount(requiredMask) != 2) {
 			return scalarPlan.unaryTextFilter(requiredMask);
 		}
-		if (scalarPlan.dependencyMask() != requiredMask || !scalarPlan.canReuseAcrossSolutions()) {
-			return false;
+		return lexicalPairMask() != 0 && repeatedPairs(batch, sel, row);
+	}
+
+	long lexicalPairMask() {
+		if (scalarPlan == null || Long.bitCount(requiredMask) != 2 || scalarPlan.dependencyMask() != requiredMask
+				|| !scalarPlan.canReuseAcrossSolutions()) {
+			return 0L;
 		}
 		return switch (scalarPlan.scalarOperation()) {
-		case CONTAINS, STARTS_WITH, ENDS_WITH -> repeatedPairs(batch, sel, row);
-		default -> false;
+		case CONTAINS, STARTS_WITH, ENDS_WITH -> requiredMask;
+		default -> 0L;
 		};
 	}
 
-	private static int pairBucket(long left, long right) {
+	static int pairBucket(long left, long right) {
 		return (int) PrimitiveHashJoinTable.mix(left ^ Long.rotateLeft(right, 31)) & (Long.SIZE - 1);
+	}
+
+	static boolean worthGroupingPairs(long seen) {
+		return Long.bitCount(seen) <= PAIR_SAMPLE / 2;
 	}
 
 	// Sample before displacing a warmed kernel. Wrappers can repeat this fixed probe at selection
@@ -270,11 +280,11 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 		int left = Long.numberOfTrailingZeros(requiredMask);
 		int right = Long.numberOfTrailingZeros(requiredMask & (requiredMask - 1));
 		long seen = 0;
-		for (int i = 0; i < 32; i++) {
+		for (int i = 0; i < PAIR_SAMPLE; i++) {
 			int lane = sel[i];
 			seen |= 1L << pairBucket(batch.get(left, lane), batch.get(right, lane));
 		}
-		return Long.bitCount(seen) <= 16;
+		return worthGroupingPairs(seen);
 	}
 
 	// Batch columns are immutable while the selection is compacted. Borrow the representative's
