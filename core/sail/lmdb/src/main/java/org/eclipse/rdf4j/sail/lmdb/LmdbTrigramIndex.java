@@ -1472,6 +1472,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 				}
 			}
+			// A sealed worker will never read this block again. Release its posting lists
+			// before the next block grows. Transferred or pinned blocks keep their own reference.
+			if (consume && source != null && source.postingBytes != 0) {
+				part.discard(b);
+			}
 		}
 	}
 
