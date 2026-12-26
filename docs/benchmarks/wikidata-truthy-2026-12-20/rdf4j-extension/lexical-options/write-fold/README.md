@@ -1,5 +1,7 @@
 # Lexical posting maintenance under pinned reads
 
+For the subsequent whole-subject samples, see [reopening after edits and merging parallel postings](sample-recovery.md). The 1% and 10% checks cover reader visibility and replay. The separate 1% worker comparison checks candidate coverage against all label rows.
+
 These synthetic runs do not establish a write-speed improvement or regression. They expose a measurement problem. A fold can lose an optional lexical summary and retain two correction IDs while a query still returns the expected count. In one control the route continued to decline and the original candidate check missed this change in maintenance work.
 
 ## What ran
