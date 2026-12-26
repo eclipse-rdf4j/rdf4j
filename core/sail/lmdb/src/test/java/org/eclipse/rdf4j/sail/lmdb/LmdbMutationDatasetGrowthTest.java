@@ -53,7 +53,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 class LmdbMutationDatasetGrowthTest {
 
 	private static final long INITIAL_MAP_SIZE = 1L << 20;
-	private static final int GROWTH_STATEMENTS = 20_000;
+	// Chunked indexes pack short monotone keys densely; the peer must still exhaust real triple-map capacity.
+	private static final int GROWTH_STATEMENTS = 80_000;
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI PREDICATE = VF.createIRI("urn:predicate");
 	private static final IRI SEEDED = VF.createIRI("urn:seeded");
@@ -291,9 +292,13 @@ class LmdbMutationDatasetGrowthTest {
 		try (NotifyingSailConnection writer = store.getConnection()) {
 			writer.begin(level);
 			for (int i = 0; i < GROWTH_STATEMENTS; i++) {
-				writer.addStatement(VF.createIRI("urn:growth:" + i), PREDICATE, VF.createLiteral("value " + i));
+				// A constant context compresses these ascending rows below 1 MiB with fixed-width chunks.
+				// Reuse the subject as its graph to force TripleStore growth without extra dictionary values.
+				IRI subject = VF.createIRI("urn:growth:" + i);
+				writer.addStatement(subject, PREDICATE, VF.createLiteral("value " + i), subject);
 			}
 			assertDoesNotThrow(writer::commit, "an idle write transaction must not fail another commit's map growth");
+			assertEquals(1L + GROWTH_STATEMENTS, writer.size());
 		}
 		assertTrue(triples.mapSizeBytes() > before, "the commit must have grown the TripleStore map");
 	}

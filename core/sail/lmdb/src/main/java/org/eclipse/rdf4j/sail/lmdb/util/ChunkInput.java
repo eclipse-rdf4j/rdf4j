@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.util;
 
 import static org.eclipse.rdf4j.sail.lmdb.Chunks.compareTuples;
 
+import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Objects;
@@ -43,9 +44,10 @@ import org.lwjgl.system.MemoryUtil;
  * </p>
  * <p>
  * Decoding never moves the position of either buffer, and ignores its byte order. It reads native memory by address,
- * which is much faster than one bounds-checked buffer access per element. The extent of the value section is therefore
- * checked once, when its header is decoded. Heap buffers are copied to native memory first. As with any view of LMDB
- * memory, the caller must not use the decoder after the transaction that owns the buffers has ended.
+ * which is much faster than one bounds-checked buffer access per element. Header fields are bounded before they are
+ * read, and the extent of each packed column is checked once, before reading any tuple. Heap buffers are copied to
+ * native memory first. As with any view of LMDB memory, the caller must not use the decoder after the transaction that
+ * owns the buffers has ended.
  * </p>
  */
 public final class ChunkInput {
@@ -205,7 +207,12 @@ public final class ChunkInput {
 			pending = false;
 			return tuple;
 		}
-		return advance();
+		try {
+			return advance();
+		} finally {
+			// Raw addresses do not keep the direct buffers (or our copies of heap buffers) alive.
+			Reference.reachabilityFence(this);
+		}
 	}
 
 	// Keep buffer decoding separate so the pending path in next() can inline into callers.
@@ -240,53 +247,95 @@ public final class ChunkInput {
 	 * every tuple of the chunk has it, so handing out a tuple only fills in the suffix elements.
 	 */
 	private void init() {
-		initialised = true;
 		final int n = elements;
 		final int sp = splitPoint;
 		if (keyLength == 0) {
 			empty = true;
+			initialised = true;
 			return;
 		}
 		final long[] key = keyTuple;
 		long address = keyAddress;
+		final long keyEnd = address + keyLength;
 		for (int e = 0; e < n; e++) {
-			final int first = MemoryUtil.memGetByte(address) & 0xFF;
+			final int first = checkedVarintLead(address, keyEnd);
 			key[e] = Varint.readUnsigned(address, first);
 			address += Varint.firstToLength(first);
 			tuple[e] = key[e];
 		}
 
 		if (valueLength == 0) {
+			initialised = true;
 			return;
+		}
+		if (valueLength < ChunkOutput.MIN_VALUE_LENGTH) {
+			throw new IllegalStateException("Corrupt chunk: truncated value section");
 		}
 		address = valueAddress;
 		final long end = address + valueLength;
 		lastLoadAddress = end - Long.BYTES;
-		final int firstOfCount = MemoryUtil.memGetByte(address) & 0xFF;
-		final int count = (int) Varint.readUnsigned(address, firstOfCount);
+		final int firstOfCount = checkedVarintLead(address, end);
+		final int count = checkedValueCount(Varint.readUnsigned(address, firstOfCount));
 		address += Varint.firstToLength(firstOfCount);
 		for (int e = sp; e < n; e++) {
-			final int width = MemoryUtil.memGetByte(address++);
-			final int flags = MemoryUtil.memGetByte(address++);
-			final int first = MemoryUtil.memGetByte(address) & 0xFF;
+			if (end - address < 2) {
+				throw new IllegalStateException("Corrupt chunk: truncated column header");
+			}
+			final int width = MemoryUtil.memGetByte(address++) & 0xFF;
+			final int flags = MemoryUtil.memGetByte(address++) & 0xFF;
+			final int shift = checkedColumnShift(width, flags);
+			final int first = checkedVarintLead(address, end);
 			final long keyDistance = Varint.readUnsigned(address, first);
 			address += Varint.firstToLength(first);
 			bitWidths[e] = width;
 			masks[e] = width == 0 ? 0 : -1L >>> (Long.SIZE - width);
-			shifts[e] = flags & ChunkOutput.SHIFT_MASK;
+			shifts[e] = shift;
 			minimums[e] = (flags & ChunkOutput.FLAG_MINIMUM_BELOW_KEY) != 0 ? key[e] - keyDistance
 					: key[e] + keyDistance;
 		}
 		for (int e = sp; e < n; e++) {
+			final long bits = (long) bitWidths[e] * count;
+			final long bytes = (bits + 7) >>> 3;
+			// The fast paths treat each bit offset as an unsigned int.
+			if (bits > (1L << Integer.SIZE) || bytes > end - address) {
+				throw new IllegalStateException("Corrupt chunk: packed column out of bounds");
+			}
 			columnAddresses[e] = address;
-			address += ((long) bitWidths[e] * count + 7) >>> 3;
-		}
-		if (count < 0 || address > end || valueLength < ChunkOutput.MIN_VALUE_LENGTH) {
-			initialised = false;
-			throw new IllegalStateException("Corrupt chunk: its value section has " + valueLength
-					+ " bytes, but its columns end at byte " + (address - valueAddress));
+			address += bytes;
 		}
 		valueCount = count;
+		initialised = true;
+	}
+
+	/** Including the key, the tuples must be addressable in a stride-four Java array. */
+	static int checkedValueCount(long count) {
+		if (count <= 0 || count >= Integer.MAX_VALUE / TUPLE_STRIDE) {
+			throw new IllegalStateException("Corrupt chunk: invalid tuple count");
+		}
+		return (int) count;
+	}
+
+	/** Packed offsets occupy at most 63 bits, including the low bits omitted by the writer. */
+	static int checkedColumnShift(int width, int flags) {
+		final int shift = flags & ChunkOutput.SHIFT_MASK;
+		if ((flags & ~(ChunkOutput.SHIFT_MASK | ChunkOutput.FLAG_MINIMUM_BELOW_KEY)) != 0
+				|| width + shift >= Long.SIZE || (width == 0 && shift != 0)) {
+			throw new IllegalStateException("Corrupt chunk: invalid column width or shift");
+		}
+		return shift;
+	}
+
+	/** Checks the complete varint within the logical buffer view before its unchecked native decoder runs. */
+	private static int checkedVarintLead(long address, long end) {
+		final long remaining = end - address;
+		if (remaining <= 0) {
+			throw new IllegalStateException("Corrupt chunk: missing varint");
+		}
+		final int first = MemoryUtil.memGetByte(address) & 0xFF;
+		if (Varint.firstToLength(first) > remaining) {
+			throw new IllegalStateException("Corrupt chunk: truncated varint");
+		}
+		return first;
 	}
 
 	/** Copies a heap buffer to native memory, reusing {@code copy} if it is large enough. */
@@ -337,6 +386,14 @@ public final class ChunkInput {
 	 */
 	@InternalUseOnly
 	public int readAll(long[] target, int offset) {
+		try {
+			return readAllTuples(target, offset);
+		} finally {
+			Reference.reachabilityFence(this);
+		}
+	}
+
+	private int readAllTuples(long[] target, int offset) {
 		if (!initialised) {
 			init();
 		}
@@ -428,6 +485,14 @@ public final class ChunkInput {
 	 * @throws IllegalStateException if tuples were already read since the last reset
 	 */
 	public long countMatchingRows(long[] pattern) {
+		try {
+			return countMatches(pattern);
+		} finally {
+			Reference.reachabilityFence(this);
+		}
+	}
+
+	private long countMatches(long[] pattern) {
 		if (position != 0 || pending) {
 			throw new IllegalStateException("countMatchingRows must directly follow reset");
 		}
@@ -486,6 +551,14 @@ public final class ChunkInput {
 	 * @return the result of comparing the current tuple with {@code targetTuple}, or {@code -1} if no such tuple exists
 	 */
 	public int seek(long[] targetTuple, Consumer<long[]> output) {
+		try {
+			return seekToTuple(targetTuple, output);
+		} finally {
+			Reference.reachabilityFence(this);
+		}
+	}
+
+	private int seekToTuple(long[] targetTuple, Consumer<long[]> output) {
 		if (!initialised) {
 			init();
 		}
@@ -549,6 +622,14 @@ public final class ChunkInput {
 	 */
 	@InternalUseOnly
 	public int compareFirstTo(long[] targetTuple) {
+		try {
+			return compareFirstTuple(targetTuple);
+		} finally {
+			Reference.reachabilityFence(this);
+		}
+	}
+
+	private int compareFirstTuple(long[] targetTuple) {
 		if (valueCount == 0) {
 			return compareKeyTo(targetTuple);
 		}

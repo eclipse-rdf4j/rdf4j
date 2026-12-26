@@ -236,6 +236,55 @@ class ChunkInputRoundTripTest {
 		}
 	}
 
+	@Test
+	void honorsKeyAndHeaderViewLimitsAndRecoversOnReset() {
+		// All backing buffers contain a complete, writer-produced record. Only their visible limits change.
+		// Reuse the decoder so its native copies, when used, already have room for the complete record.
+		long[][] tuples = generate(new SplittableRandom(2318), 257, 0);
+		for (boolean direct : new boolean[] { false, true }) {
+			for (ByteOrder order : ORDERS) {
+				ByteBuffer[] encoded = encode(tuples, 0, order, direct);
+				ByteBuffer key = encoded[0], value = encoded[1];
+				ChunkInput input = new ChunkInput(key, value, ELEMENTS, 0);
+				assertArrayEquals(tuples[0], input.next());
+				ByteBuffer header = value.duplicate();
+				Varint.readUnsigned(header);
+				for (int e = 0; e < ELEMENTS; e++) {
+					header.position(header.position() + 2); // width and flags
+					Varint.readUnsigned(header);
+				}
+				for (int end = 1; end < key.limit(); end++) {
+					input.reset(key.duplicate().limit(end), value, ELEMENTS, 0);
+					assertThrows(IllegalStateException.class, input::next);
+					assertThrows(IllegalStateException.class, () -> input.seek(tuples[0]));
+				}
+				for (int end = 1; end < header.position(); end++) {
+					input.reset(key, value.duplicate().limit(end), ELEMENTS, 0);
+					assertThrows(IllegalStateException.class, input::next);
+					assertThrows(IllegalStateException.class, () -> input.seek(tuples[0]));
+				}
+				input.reset(key, value, ELEMENTS, 0);
+				verifyIteration(input, tuples);
+				assertEquals(0, key.position());
+				assertEquals(0, value.position());
+			}
+		}
+	}
+
+	@Test
+	void validatesCountsAndColumnDescriptorsBeforeUsingThemAsOffsets() {
+		assertEquals(70, ChunkInput.checkedValueCount(70)); // not limited to the store's normal chunk size
+		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedValueCount(0));
+		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedValueCount(Integer.MAX_VALUE / 4));
+		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedValueCount((1L << 32) + 1));
+		assertEquals(0, ChunkInput.checkedColumnShift(0, ChunkOutput.FLAG_MINIMUM_BELOW_KEY));
+		assertEquals(62, ChunkInput.checkedColumnShift(1, 62));
+		assertEquals(0, ChunkInput.checkedColumnShift(63, 0));
+		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedColumnShift(63, 1));
+		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedColumnShift(0, 1));
+		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedColumnShift(1, 0x80));
+	}
+
 	/** One decoder is given chunks as addresses, native buffers and heap buffers in turn, and must not mix them up. */
 	@Test
 	void readsChunksGivenByAddressLikeBuffers() {

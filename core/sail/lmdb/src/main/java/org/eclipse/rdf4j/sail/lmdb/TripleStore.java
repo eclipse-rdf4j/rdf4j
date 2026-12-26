@@ -3702,6 +3702,10 @@ class TripleStore implements Closeable {
 			int boundFields = Integer.bitCount(mask);
 			if (plan.partialIndex() == null && txn.isReadOnly()
 					&& index.getRangePrefixLength(s, p, o, context) == boundFields) {
+				// Admission may have blocked after the initial checkpoint. Preserve the iterator's first-row check.
+				if (scanCancellation != null) {
+					scanCancellation.checkpointPublishedStops();
+				}
 				return LmdbRecordIterator.prefixExists(txn, index, boundFields, s, p, o, context, explicit);
 			}
 			try (RecordIterator records = plan.iterator(txn, s, p, o, context, explicit, scanCancellation)) {

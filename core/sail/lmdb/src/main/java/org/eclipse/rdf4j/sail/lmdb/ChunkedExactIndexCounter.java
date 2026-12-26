@@ -60,6 +60,21 @@ final class ChunkedExactIndexCounter {
 	private ChunkedExactIndexCounter() {
 	}
 
+	/** Only the first {@code keyLength} bytes of the reusable key array belong to this record. */
+	static int groupPrefixBytes(byte[] key, int keyLength, int fields) throws IOException {
+		int length = 0;
+		for (int i = 0; i < fields; i++) {
+			if (length >= keyLength) {
+				throw new IOException("Truncated statement chunk key prefix");
+			}
+			length += Varint.firstToLength(key[length]);
+		}
+		if (length > keyLength) {
+			throw new IOException("Truncated statement chunk key field");
+		}
+		return length;
+	}
+
 	/** The exact number of rows with a key in {@code [lower, upper)}. */
 	static ExactCount count(long txn, TripleIndex index, boolean explicit, byte[] lower, byte[] upper,
 			BooleanSupplier cancelled) throws IOException {
@@ -184,11 +199,14 @@ final class ChunkedExactIndexCounter {
 				return false;
 			}
 			currentLength = LmdbUtil.mdbValSize(key);
+			if (currentLength < 4 || currentLength > currentKey.length) {
+				throw new IOException("Invalid statement chunk key length: " + currentLength);
+			}
 			long address = LmdbUtil.mdbValDataAddress(key);
 			for (int i = 0; i < currentLength; i++) {
 				currentKey[i] = MemoryUtil.memGetByte(address + i);
 			}
-			currentPrefixBytes = groupPrefixBytes(currentKey);
+			currentPrefixBytes = groupPrefixBytes(currentKey, currentLength, prefixLength);
 			return true;
 		}
 
@@ -231,7 +249,7 @@ final class ChunkedExactIndexCounter {
 		 * Counts the rows of the current chunk one by one, honouring group boundaries and those bounds that the chunk
 		 * may cross. Rows are only encoded to compare them with a bound or to represent a new group.
 		 */
-		private void decodeCurrent(boolean checkLower, boolean checkUpper) {
+		private void decodeCurrent(boolean checkLower, boolean checkUpper) throws IOException {
 			chunk.reset(LmdbUtil.mdbValDataAddress(key), LmdbUtil.mdbValSize(key), LmdbUtil.mdbValDataAddress(value),
 					LmdbUtil.mdbValSize(value), 4, splitPoint);
 			long rows = 0L; // rows of the current group in this chunk, whose first row is encoded in groupKey
@@ -252,14 +270,16 @@ final class ChunkedExactIndexCounter {
 						rows++;
 						continue;
 					}
-					accept(groupKey.array(), groupLength, groupPrefixBytes(groupKey.array()), rows);
+					accept(groupKey.array(), groupLength, groupPrefixBytes(groupKey.array(), groupLength, prefixLength),
+							rows);
 				}
 				groupLength = encode(tuple, groupKey);
 				System.arraycopy(tuple, 0, group, 0, prefixLength);
 				rows = 1L;
 			}
 			if (rows > 0L) {
-				accept(groupKey.array(), groupLength, groupPrefixBytes(groupKey.array()), rows);
+				accept(groupKey.array(), groupLength, groupPrefixBytes(groupKey.array(), groupLength, prefixLength),
+						rows);
 			}
 		}
 
@@ -297,15 +317,6 @@ final class ChunkedExactIndexCounter {
 			}
 			runRepresentative = null;
 			runEntries = 0L;
-		}
-
-		/** Byte length of the first {@code prefixLength} varint fields of an encoded key. */
-		private int groupPrefixBytes(byte[] encodedKey) {
-			int length = 0;
-			for (int i = 0; i < prefixLength; i++) {
-				length += Varint.firstToLength(encodedKey[length]);
-			}
-			return length;
 		}
 
 		@Override
