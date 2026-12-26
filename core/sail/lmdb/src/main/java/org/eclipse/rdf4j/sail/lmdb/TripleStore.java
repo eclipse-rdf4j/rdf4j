@@ -354,14 +354,17 @@ class TripleStore implements Closeable {
 		T run(IndexGeneration generation) throws IOException;
 	}
 
-	private <T> T withGeneration(Txn txn, IndexRead<T> read) throws IOException {
-		long stamp;
+	private static long lockGenerations(Txn txn) throws IOException {
 		try {
-			stamp = txn.lockManager().readLock();
+			return txn.lockManager().readLock();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			throw new IOException("Interrupted while selecting statement index generation", e);
 		}
+	}
+
+	private <T> T withGeneration(Txn txn, IndexRead<T> read) throws IOException {
+		long stamp = lockGenerations(txn);
 		try {
 			synchronized (txn) {
 				txn.ensureSnapshotValid();
@@ -3696,6 +3699,11 @@ class TripleStore implements Closeable {
 				return tripleExistsUsingIndex(txn, s, p, o, context, explicit, index,
 						selectedGeneration.range[mask], scanCancellation);
 			}
+			int boundFields = Integer.bitCount(mask);
+			if (plan.partialIndex() == null && txn.isReadOnly()
+					&& index.getRangePrefixLength(s, p, o, context) == boundFields) {
+				return LmdbRecordIterator.prefixExists(txn, index, boundFields, s, p, o, context, explicit);
+			}
 			try (RecordIterator records = plan.iterator(txn, s, p, o, context, explicit, scanCancellation)) {
 				return records.next() != null;
 			}
@@ -4262,11 +4270,17 @@ class TripleStore implements Closeable {
 	/** Re-aims a retained iterator at the next probe pattern, re-selecting the index by boundness. */
 	void resetTriples(Txn txn, RecordIterator.Retainable<IndexResolutionPlan> iterator, long subj, long pred, long obj,
 			long context, boolean explicit) throws IOException {
-		withGeneration(txn, selectedGeneration -> {
-			int mask = boundMask(subj, pred, obj, context);
-			iterator.reset(selectedGeneration.plans[mask], 0, subj, pred, obj, context, explicit);
-			return null;
-		});
+		// Joins call this for every probe, so select the generation without an IndexRead, which would be a new object.
+		long stamp = lockGenerations(txn);
+		try {
+			synchronized (txn) {
+				txn.ensureSnapshotValid();
+				IndexResolutionPlan plan = generation(txn).plans[boundMask(subj, pred, obj, context)];
+				iterator.reset(plan, 0, subj, pred, obj, context, explicit);
+			}
+		} finally {
+			txn.lockManager().unlockRead(stamp);
+		}
 	}
 
 	/** Keep index selection, physical bounds and weight estimates on the same snapshot generation. */
