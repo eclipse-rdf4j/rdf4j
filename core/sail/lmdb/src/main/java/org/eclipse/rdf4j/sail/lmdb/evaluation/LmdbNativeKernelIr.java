@@ -3921,36 +3921,51 @@ final class LmdbNativeKernelIr {
 		final BindHook[] slicedBinds;
 		private final String shapeKey;
 
-		/** Each hook reads only a producer register. Only the row sink may observe its result. */
+		/** Direct inputs are saved at their producer. Dependent hooks read the earlier result at emission. */
+		int slicedInputColumn(BindHook bind) {
+			EnumerateAdjKeys keys = (EnumerateAdjKeys) pipeline.getFirst();
+			int input = bind.args[0].index;
+			return input == keys.keyCol || input == keys.valueCol ? bind.dstCol : input;
+		}
+
+		/** Every hook feeds the row sink, directly or through later pure unary hooks. */
 		private BindHook[] slicedOutputBinds() {
 			if (!resumable || !(terminal instanceof Emit emit) || emit.distinct || emit.mods.orderKeys != null
 					|| emit.mods.offset == 0 || pipeline.size() < 2 || pipeline.size() > Long.SIZE + 1
 					|| !(pipeline.getFirst() instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.ctxActive()
-					|| keys.sipDriven || keys.valueCol < 0 || !(pipeline.getLast() instanceof BindHook)) {
+					|| keys.sipDriven || keys.keyCol < 0 || keys.keyCol >= Long.SIZE
+					|| keys.valueCol < 0 || keys.valueCol >= Long.SIZE || !(pipeline.getLast() instanceof BindHook)) {
 				return null;
 			}
-			long available = 0L;
+			long needed = 0L;
 			for (int col : emit.cols) {
 				if (col >= 0 && col < Long.SIZE) {
-					available |= 1L << col;
+					needed |= 1L << col;
 				}
 			}
+			long written = 0L;
 			BindHook[] binds = new BindHook[pipeline.size() - 1];
-			for (int i = 0; i < binds.length; i++) {
+			for (int i = binds.length - 1; i >= 0; i--) {
 				if (!(pipeline.get(i + 1) instanceof BindHook bind) || bind.effectful || !bind.pureInline
 						|| bind.args.length != 1 || bind.args[0].kind != Operand.COL
 						|| bind.dstCol == keys.keyCol || bind.dstCol == keys.valueCol
-						|| bind.dstCol < 0 || bind.dstCol >= Long.SIZE || (available & (1L << bind.dstCol)) == 0L) {
+						|| bind.dstCol < 0 || bind.dstCol >= Long.SIZE || (needed & (1L << bind.dstCol)) == 0L) {
 					return null;
 				}
+				long target = 1L << bind.dstCol;
+				written |= target;
+				needed &= ~target;
 				int input = bind.args[0].index;
 				if (input != keys.keyCol && input != keys.valueCol) {
-					return null;
+					if (input < 0 || input >= Long.SIZE || (written & (1L << input)) != 0L) {
+						return null;
+					}
+					needed |= 1L << input;
 				}
-				available &= ~(1L << bind.dstCol);
 				binds[i] = bind;
 			}
-			return binds;
+			long producer = (1L << keys.keyCol) | (1L << keys.valueCol);
+			return (needed & ~producer) == 0L ? binds : null;
 		}
 
 		private static boolean boundedGroupShape(Terminal terminal, AggregateStateMode mode, boolean boundedOrder) {

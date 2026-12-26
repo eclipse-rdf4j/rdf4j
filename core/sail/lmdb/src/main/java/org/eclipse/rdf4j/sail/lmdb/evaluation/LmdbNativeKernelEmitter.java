@@ -2895,7 +2895,7 @@ final class LmdbNativeKernelEmitter {
 								.append(" = hooks.computeBind(")
 								.append(bind.bindId)
 								.append(", slicedValue")
-								.append(col)
+								.append(kernel.slicedInputColumn(bind))
 								.append(", -1L);\n")
 								.append("            slicedPending")
 								.append(col)
@@ -11109,13 +11109,15 @@ final class LmdbNativeKernelEmitter {
 			} else if (node instanceof BindHook) {
 				BindHook bind = (BindHook) node;
 				if (kernel.slicedBinds != null) {
+					if (kernel.slicedInputColumn(bind) == bind.dstCol) {
+						body.append(indent)
+								.append("slicedValue")
+								.append(bind.dstCol)
+								.append(" = ")
+								.append(bind.args[0].token())
+								.append(";\n");
+					}
 					body.append(indent)
-							.append("slicedValue")
-							.append(bind.dstCol)
-							.append(" = ")
-							.append(bind.args[0].token())
-							.append(";\n")
-							.append(indent)
 							.append("slicedPending")
 							.append(bind.dstCol)
 							.append(" = true;\n")

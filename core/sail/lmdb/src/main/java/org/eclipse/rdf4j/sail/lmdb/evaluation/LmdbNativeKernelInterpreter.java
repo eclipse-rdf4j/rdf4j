@@ -801,7 +801,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					int col = bind.dstCol;
 					if ((slicedPending & (1L << col)) != 0L) {
 						workCounters.recordBind();
-						slicedValues[col] = hooks.computeBind(bind.bindId, slicedValues[col], -1L);
+						int source = kernel.slicedInputColumn(bind);
+						slicedValues[col] = hooks.computeBind(bind.bindId, slicedValues[source], -1L);
 						slicedPending &= ~(1L << col);
 					}
 					v[col] = slicedValues[col];
@@ -3320,6 +3321,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (node instanceof BindHook) {
 			BindHook bind = (BindHook) node;
 			if (kernel.slicedBinds != null) {
+				if (kernel.slicedInputColumn(bind) != bind.dstCol) {
+					return () -> {
+						slicedPending |= 1L << bind.dstCol;
+						return next.run();
+					};
+				}
 				// Advancing a neighbor must not invalidate a result already computed for its root.
 				return () -> {
 					slicedValues[bind.dstCol] = read(bind.args[0]);

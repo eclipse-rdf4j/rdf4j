@@ -2121,7 +2121,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (!distinct && !correlatedEntry && direct == null && offset > 0 && limit > 0
 					&& !row.encounterOrderRequired && !row.directLmdbSweep && arg instanceof ExtensionPlan
 					&& LmdbNativeKernelLowering.outputModsEnabled() && LmdbNativeKernelIr.resumableEnabled()) {
-				var extension = independentOutputBinds();
+				var extension = slicedOutputBinds();
 				if (extension != null) {
 					arbiter.offer(() -> proposeSlicedBind(row, extension, false));
 					arbiter.offer(() -> proposeSlicedBind(row, extension, true));
@@ -2651,25 +2651,30 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	private record SlicedExtension(PatternPlan input, LmdbNativeCostVector copies) {
 	}
 
-	/** Adjacent BIND clauses can wrap each other. Require every input to come from the underlying pattern. */
-	private SlicedExtension independentOutputBinds() {
+	/** Trace projected unary expressions back through fresh BIND targets to the underlying pattern. */
+	private SlicedExtension slicedOutputBinds() {
 		long projected = 0L;
 		for (int slot : sourceSlots) {
 			projected |= 1L << slot;
 		}
 		long required = 0L;
+		long written = 0L;
 		SlotPlan input = arg;
 		while (input instanceof ExtensionPlan extension) {
-			for (var copy : extension.copies) {
+			for (int i = extension.copies.length - 1; i >= 0; i--) {
+				var copy = extension.copies[i];
 				long target = 1L << copy.targetSlot;
 				if (copy.computed == null || !copy.encounterOrderReplaySafe || !copy.computed.workerBindable()
 						|| copy.computed.scalarPlan().effect() != EffectClass.PURE
-						|| Long.bitCount(copy.computed.requiredMask()) != 1 || (projected & target) == 0L
-						|| (extension.arg.producedMask() & target) != 0L) {
+						|| Long.bitCount(copy.computed.requiredMask()) != 1 || ((projected | required) & target) == 0L
+						|| ((extension.arg.producedMask() | written) & target) != 0L) {
 					return null;
 				}
-				required |= copy.computed.requiredMask();
-				projected &= ~target;
+				written |= target;
+				required = (required & ~target) | copy.computed.requiredMask();
+				if ((required & written) != 0L) {
+					return null;
+				}
 			}
 			input = extension.arg;
 		}
