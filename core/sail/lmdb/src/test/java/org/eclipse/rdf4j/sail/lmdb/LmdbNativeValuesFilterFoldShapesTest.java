@@ -42,6 +42,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Pins where the LMDB native planner must fold a multi-row {@code VALUES} table that is consumed only by an equality
@@ -298,6 +299,145 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		assertThat(values).as("one VALUES copy per UNION arm, none hoisted above the UNION:\n" + algebra).isEqualTo(2);
 		assertThat(algebra.indexOf("Union")).as("the UNION must sit above both VALUES copies:\n" + algebra)
 				.isLessThan(algebra.indexOf("BindingSetAssignment ("));
+	}
+
+	/**
+	 * Under a duplicate-insensitive head a value table may shrink to a plain restriction, but never to nothing: each of
+	 * two restrictions on one statement pattern has to keep its own variable.
+	 */
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("restrictionPairs")
+	void everyRestrictionOnOnePatternIsApplied(String body, List<String> expected) {
+		String query = PREFIXES + body;
+		assertThat(rows(memoryRepository, query)).as("MemoryStore:\n%s", query).isEqualTo(expected);
+		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query)).isEqualTo(expected);
+	}
+
+	static Stream<Arguments> restrictionPairs() {
+		List<String> coded = List.of("{e=" + EX + "c1}", "{e=" + EX + "c4}", "{e=" + EX + "c5}", "{e=" + EX + "c6}",
+				"{e=" + EX + "m1}");
+		String pattern = "?e ?p ?v ";
+		String in = "FILTER(?p IN (ex:code, ex:altCode)) FILTER(?v IN (\"DX-200\", \"DX-203\")) ";
+		String values = "VALUES ?p { ex:code ex:altCode } VALUES ?v { \"DX-200\" \"DX-203\" } ";
+		String count = "\"5\"^^<" + XSD.INTEGER + ">";
+		return Stream.of(
+				Arguments.of("SELECT DISTINCT ?e { " + pattern + in + "}", coded),
+				Arguments.of("SELECT DISTINCT ?e { " + values + pattern + "}", coded),
+				Arguments.of("SELECT DISTINCT ?e { " + pattern + values + "}", coded),
+				Arguments.of("SELECT ?e { " + pattern + in + "} GROUP BY ?e", coded),
+				Arguments.of("SELECT (COUNT(DISTINCT ?e) AS ?n) { " + pattern + in + "}", List.of("{n=" + count + "}")),
+				Arguments.of("SELECT (COUNT(*) AS ?n) { " + pattern + in + "}", List.of("{n=" + count + "}")),
+				Arguments.of("SELECT (COUNT(?e) AS ?n) (COUNT(DISTINCT ?e) AS ?d) { " + values + pattern + "}",
+						List.of("{d=" + count + ", n=" + count + "}")),
+				Arguments.of("SELECT DISTINCT ?p { " + pattern + "FILTER(?e = ex:c4) FILTER(?v = \"DX-201\") }",
+						List.of("{p=" + EX + "code}")),
+				Arguments.of("SELECT DISTINCT ?p { " + pattern + "FILTER(?e = ex:c4 && ?v = \"DX-200\") }", List.of()),
+				Arguments.of("SELECT DISTINCT ?e { " + pattern + "FILTER(?p IN (ex:severity)) FILTER(?v > 4) }",
+						List.of("{e=" + EX + "c5}")),
+				Arguments.of("SELECT DISTINCT ?e { " + pattern
+						+ "FILTER(?p = ex:category) FILTER(?v = ex:cat1 || ?v = ex:cat3) }",
+						List.of("{e=" + EX + "c1}", "{e=" + EX + "c3}", "{e=" + EX + "c4}")));
+	}
+
+	/** A range filter on an OPTIONAL is moved into its statement pattern, past the other restrictions in there. */
+	@Test
+	void restrictionsInsideAnOptionalSurviveARangeFilterOnIt() {
+		SailRepository nativeStore = new SailRepository(new LmdbStore(new File(directory, "range-over-optional"),
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+						.setDirectAdjacencyEnabled(true)));
+		SailRepository genericStore = new SailRepository(new MemoryStore());
+		try {
+			for (Repository repository : List.of(nativeStore, genericStore)) {
+				try (RepositoryConnection connection = repository.getConnection()) {
+					// only a predicate whose objects are all small xsd:integer values gets an ordered range scan
+					connection.prepareUpdate(PREFIXES + """
+							INSERT DATA {
+							  ex:a ex:size 1 ; ex:kind ex:k1 . ex:b ex:size 2 ; ex:kind ex:k2 .
+							  ex:c ex:size 3 ; ex:kind ex:k3 . ex:d ex:size 4 ; ex:kind ex:k1 .
+							  ex:box ex:holds ex:a , ex:b , ex:c , ex:d .
+							}
+							""").execute();
+				}
+			}
+			for (String optional : List.of(
+					"?e ex:size ?n FILTER(?e IN (ex:c, ex:d))",
+					"?e ex:size ?n VALUES ?e { ex:c ex:d }",
+					"?e ex:size ?n ; ex:kind ?k VALUES ?t { ex:k2 ex:k3 } FILTER(?k = ?t)",
+					"?e ex:size ?n . ?f ex:kind ?k VALUES ?t { ex:k2 ex:k3 } FILTER(?k != ?t)")) {
+				String query = PREFIXES + "SELECT DISTINCT ?n WHERE { ?box ex:holds ?x OPTIONAL { " + optional
+						+ " } FILTER(?n <= 3) }";
+				List<String> expected = rows(genericStore, query);
+				assertThat(expected).as("MemoryStore:\n%s", query).isNotEmpty();
+				String plan = explain(nativeStore, query);
+				assertThat(plan).as("the range must be part of the scan:\n%s", query).contains("range=posc[");
+				assertThat(rows(nativeStore, query)).as("%s\n%s", query, plan).isEqualTo(expected);
+			}
+		} finally {
+			nativeStore.shutDown();
+			genericStore.shutDown();
+		}
+	}
+
+	/** The folded VALUES variable is also bound by the other side of the join, so it has to agree there as well. */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = {
+			"VALUES ?t { \"DX-200\" \"RX-1\" } { ?e ex:code ?v . "
+					+ "{ ?e ex:altCode ?t } UNION { ?e ex:severity ?n FILTER(?n != 4) } } FILTER(?v = ?t)",
+			"?e ex:code ?v OPTIONAL { ?e ex:altCode ?t } VALUES ?t { \"DX-200\" \"RX-1\" } FILTER(?v = ?t)",
+			"?e ex:code ?v . VALUES ?t { \"DX-200\" \"DX-203\" } FILTER(?v = ?t) VALUES ?t { \"DX-200\" \"DX-201\" }",
+			"?e ex:code ?v . VALUES ?t { \"DX-200\" \"DX-203\" } FILTER(?v = ?t || ?v = \"DX-203\") "
+					+ "VALUES ?t { \"DX-200\" } FILTER(?v != \"DX-203\")" })
+	void foldedValuesVariableKeepsItsOtherBindings(String body) {
+		List<String> expected = List.of("{e=" + EX + "c1}", "{e=" + EX + "c5}", "{e=" + EX + "m1}");
+		String query = PREFIXES + "SELECT DISTINCT ?e { " + body + " }";
+		assertThat(rows(memoryRepository, query)).as("MemoryStore:\n%s", query).isEqualTo(expected);
+		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query)).isEqualTo(expected);
+	}
+
+	/** Moving the restricted operand to the front must not evaluate its filter before {@code ?t} has a value. */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = {
+			"FILTER(?e IN (ex:c1, ex:c6, ex:m3))",
+			"VALUES ?u { ex:c1 ex:c6 ex:m3 } FILTER(?e = ?u)" })
+	void filterOfARestrictedOperandStillSeesTheOtherOperand(String restriction) {
+		String query = PREFIXES + "SELECT DISTINCT ?e { VALUES ?t { \"DX-200\" \"DX-203\" } "
+				+ "OPTIONAL { ?e ex:altCode ?a } FILTER(?v != ?t) " + restriction + " ?e ex:code ?v }";
+		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query))
+				.containsExactly("{e=" + EX + "c6}", "{e=" + EX + "m3}");
+	}
+
+	/** An operand can only read a name whose slot exists, so the operand that binds it has to be compiled first. */
+	@Test
+	void filterBetweenTwoPatternsOfAnOptionalSurvivesARestrictionOnTheSecondOne() {
+		String query = PREFIXES + "SELECT DISTINCT ?b { ?p a ex:Patient OPTIONAL { ?x ex:category ?a . "
+				+ "?y ex:category ?b FILTER(?a != ?b) } FILTER(?b IN (ex:cat1, ex:cat2)) }";
+		assertThat(rows(lmdbRepository, query)).as("%s\n%s", query, explain(query))
+				.containsExactly("{b=" + EX + "cat1}", "{b=" + EX + "cat2}");
+	}
+
+	/**
+	 * The filter of the nested group does not see the {@code ?d} of the group around it, so the restriction on
+	 * {@code ?p} can still make the nested group run first. No row has a {@code ?d} inside the nested group.
+	 */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = { "", " UNION { ?b ex:none ?c . ?c ?p ?c }" })
+	void restrictedNestedGroupDoesNotReadTheOtherOperand(String otherArm) {
+		String exists = "EXISTS { ?a ?d ?c . FILTER(?p = ex:knows) { ?b ?p ?b . FILTER(?d != ex:x) "
+				+ "{ ?b ?p ?d } UNION { ?c ex:tag ?c } { ?b ?d ?c } UNION { ?b ?p ?b } }" + otherArm + " }";
+		SailRepository store = new SailRepository(new LmdbStore(new File(directory, "nested-" + otherArm.length()),
+				new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)));
+		try {
+			try (RepositoryConnection connection = store.getConnection()) {
+				connection.prepareUpdate(PREFIXES + "INSERT DATA { ex:a ex:knows ex:b ; ex:tag ex:a . "
+						+ "ex:b ex:knows ex:b }").execute();
+			}
+			String query = PREFIXES + "SELECT ?a ?b { ?a ?p ?b . FILTER " + exists + " }";
+			assertThat(rows(store, query)).as("%s\n%s", query, explain(store, query)).isEmpty();
+			query = PREFIXES + "SELECT ?a ?b { ?a ?p ?b . FILTER NOT " + exists + " }";
+			assertThat(rows(store, query)).as("%s\n%s", query, explain(store, query)).hasSize(3);
+		} finally {
+			store.shutDown();
+		}
 	}
 
 	static Stream<Arguments> shapes() {
