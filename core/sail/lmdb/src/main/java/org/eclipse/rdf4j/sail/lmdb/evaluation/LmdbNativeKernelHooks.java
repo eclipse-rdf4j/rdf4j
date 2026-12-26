@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.NO_INLINE_INTEGER;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
@@ -392,6 +394,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	// cannot prove provenance across a union, optional arm or correlated subplan.
 	LmdbNativeLexicalCandidates.SubjectRestriction restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
 			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row) {
+		return restrictLexicalJoin(kernel, domainCount, probe, row, adjacencyRequests, filters, memory);
+	}
+
+	private static LmdbNativeLexicalCandidates.SubjectRestriction restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
+			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row,
+			LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests,
+			LmdbNativeKernelBindings.FilterHook[] filters, KernelRuntime.MemoryAccount memory) {
 		if (domainCount != 1 || kernel.pipeline.size() != 2
 				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)
 				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.FilterValue filter)
@@ -419,6 +428,76 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		return new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe,
 				adjacencyRequests[join.probeAdjacency].predicate, memory, pairKey);
+	}
+
+	// Reduce the coordinator's validated input once. Workers borrow slices of this array, so its
+	// reservation must outlive both the coordinator probe and any individual worker's hooks.
+	static SharedDomain sharedLexicalDomain(LmdbNativeKernelLowering.Lowered lowered, BoundDomains domains,
+			NativeLmdbQuerySource.NativeProbe probe, RowState row, int workers) throws IOException {
+		if (probe == null || domains.count() != 1 || lowered.kernel.pipeline.size() != 2
+				|| !(lowered.kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe)) {
+			return null;
+		}
+		var owner = new SharedDomain(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+		boolean accepted = false;
+		try {
+			var restriction = restrictLexicalJoin(lowered.kernel, 1, probe, row, lowered.bindings.adjacencies,
+					lowered.bindings.filterHooks, owner);
+			if (restriction == null) {
+				return null;
+			}
+			var reduced = restriction.afterBinding(domains);
+			// Preserve parallel eligibility for very small outputs. The original domain is untouched.
+			if (reduced == domains || reduced.length(0) < 2L * workers) {
+				return null;
+			}
+			owner.domains = reduced;
+			accepted = true;
+			return owner;
+		} finally {
+			if (!accepted) {
+				owner.close();
+			}
+		}
+	}
+
+	static final class SharedDomain implements KernelRuntime.MemoryAccount, AutoCloseable {
+		private final LmdbQueryMemoryManager.QueryLedger ledger;
+		private LmdbQueryMemoryManager.Reservation reservation;
+		private BoundDomains domains;
+
+		private SharedDomain(LmdbQueryMemoryManager.QueryLedger ledger) {
+			this.ledger = ledger;
+		}
+
+		BoundDomains domains() {
+			return domains;
+		}
+
+		LmdbQueryMemoryManager.Reservation reservation() {
+			return reservation;
+		}
+
+		@Override
+		public boolean tryReserve(long bytes) {
+			if (reservation != null) {
+				return reservation.tryGrowIfAvailable(bytes);
+			}
+			reservation = ledger.reserveIfAvailable(bytes);
+			return reservation != null;
+		}
+
+		@Override
+		public void release(long bytes) {
+			reservation.release(bytes);
+		}
+
+		@Override
+		public void close() {
+			if (reservation != null) {
+				reservation.close();
+			}
+		}
 	}
 
 	@Override

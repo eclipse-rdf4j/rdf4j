@@ -991,12 +991,19 @@ final class LmdbNativeKernelExecution {
 									: LmdbNativeKernelInterpreter.forAggregate(variant),
 							compiledParallelRoute);
 			parallelAttempt = parallelExecution != ParallelExecution.DISABLE;
-			List<BindingSet> parallel = parallelExecution == ParallelExecution.DISABLE ? null
-					: LmdbNativeParallelKernelAggregate.tryEvaluate(lowered, views, variableViews,
-							nodeDomainIntersections, typeMatrices, domains, arg, row,
-							emitter, explainTarget,
-							workers, parallelAggregateRoute(interpretedTier, lowered.kernel.requirements),
-							quotedReservation);
+			List<BindingSet> parallel = null;
+			if (parallelAttempt) {
+				int width = quotedReservation == null ? LmdbNativeParallelPipelines.configuredThreads()
+						: quotedReservation.grantedWorkers();
+				// The aggregate joins all workers before returning, including on width retries.
+				try (var shared = LmdbNativeKernelHooks.sharedLexicalDomain(lowered, domains, probe, row, width)) {
+					parallel = LmdbNativeParallelKernelAggregate.tryEvaluate(lowered, views, variableViews,
+							nodeDomainIntersections, typeMatrices, shared == null ? domains : shared.domains(), arg,
+							row,
+							emitter, explainTarget, workers,
+							parallelAggregateRoute(interpretedTier, lowered.kernel.requirements), quotedReservation);
+				}
+			}
 			parallelAttempt = false;
 			if (parallel != null) {
 				String parallelRoute = parallelAggregateRoute(workers.interpreted, lowered.kernel.requirements);
@@ -2177,7 +2184,7 @@ final class LmdbNativeKernelExecution {
 							LmdbNativeKernelInterpreter::forRows, compiledParallelRoute);
 			RowCursor parallel = parallelExecution == ParallelExecution.DISABLE ? null
 					: LmdbNativeParallelKernelRows.tryOpen(lowered, views, variableViews, domains, arg, row,
-							originalExpr, workers, quotedReservation, rank);
+							originalExpr, workers, quotedReservation, rank, probe);
 			parallelAttempt = false;
 			if (parallel != null) {
 				String parallelRoute = parallelRowRoute(workers.interpreted, distinctSlots != null);

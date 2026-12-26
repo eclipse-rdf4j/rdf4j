@@ -302,7 +302,7 @@ final class LmdbNativeParallelKernelRows {
 			LmdbNativeKernelBindings.BoundDomains domains, SlotPlan arg, RowState row,
 			TupleExpr explainTarget, Function<LmdbNativeKernelIr.Kernel, JaninoKernel> kernelFactory) {
 		return tryOpen(lowered, queryViews, queryVariableViews, domains, arg, row, explainTarget, kernelFactory, null,
-				null);
+				null, null);
 	}
 
 	static RowCursor tryOpen(LmdbNativeKernelLowering.Lowered lowered,
@@ -310,7 +310,8 @@ final class LmdbNativeParallelKernelRows {
 			LmdbNativeKernelBindings.VariablePredicateViews queryVariableViews,
 			LmdbNativeKernelBindings.BoundDomains domains, SlotPlan arg, RowState row,
 			TupleExpr explainTarget, Function<LmdbNativeKernelIr.Kernel, JaninoKernel> kernelFactory,
-			LmdbNativeParallelPipelines.TaskReservation quotedReservation, NativeParallelRank rank) {
+			LmdbNativeParallelPipelines.TaskReservation quotedReservation, NativeParallelRank rank,
+			NativeLmdbQuerySource.NativeProbe probe) {
 		if (!enabled() || !LmdbNativeParallelPipelines.enabled()) {
 			return null;
 		}
@@ -500,6 +501,7 @@ final class LmdbNativeParallelKernelRows {
 			return debugDecline(explainTarget, "worker-kernel-unavailable");
 		}
 		boolean transferred = false;
+		LmdbNativeKernelHooks.SharedDomain shared = null;
 		try {
 			LmdbNativeParallelPipelines.TaskReservation reservation = quotedReservation == null
 					? LmdbNativeParallelPipelines.tryReserveTasks(false, desiredWorkers)
@@ -524,6 +526,16 @@ final class LmdbNativeParallelKernelRows {
 				// Page windows expose complete shard bounds. Ranked or bounded streams retain key order.
 				pageWindows = false;
 				ranges = null;
+				// A plain domain probe has neither a composed source nor private hash/page buffers.
+				// Hand the reduced array's charge to the same owner as those buffers on success.
+				if (rootDomain == 0 && rank == null && composedWork == null && subquery == null
+						&& hashBytesPerWorker == 0L && unrestrictedRows(row, emit)) {
+					shared = LmdbNativeKernelHooks.sharedLexicalDomain(lowered, domains, probe, row, threads);
+					if (shared != null) {
+						domains = shared.domains();
+						rootKeys = domains.length(0);
+					}
+				}
 				if (rootScan < 0 && composedWork == null) {
 					var view = rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency];
 					if (view != null && hashBytesPerWorker == 0L && unrestrictedRows(row, emit)
@@ -538,10 +550,16 @@ final class LmdbNativeParallelKernelRows {
 								view);
 					}
 				}
-				sources = row.source.openParallelSources(threads);
+				try {
+					sources = row.source.openParallelSources(threads);
+				} catch (IOException unavailable) {
+					// Only opening sibling snapshots is optional. Propagate failures reading the query snapshot.
+					reservation.close();
+					return debugDecline(explainTarget, "snapshot-unavailable-" + unavailable);
+				}
 			} catch (IOException e) {
 				reservation.close();
-				return debugDecline(explainTarget, "snapshot-unavailable-" + e);
+				throw new QueryEvaluationException(e);
 			} catch (RuntimeException | Error failure) {
 				reservation.close();
 				throw failure;
@@ -552,7 +570,8 @@ final class LmdbNativeParallelKernelRows {
 			}
 			// Hash-build kernels replicate the table per worker. Reserve the conservative physical ceiling for every
 			// replica before starting a worker, so an underestimated input cannot exceed the shared ledger later.
-			Reservation workerMemory = subquery == null ? null : subquery.memory();
+			Reservation workerMemory = shared != null ? shared.reservation()
+					: subquery == null ? null : subquery.memory();
 			if (pageWindows) {
 				// A worker that is refused its buffer enumerates keys instead, which a page window cannot do, and by
 				// then other workers have delivered rows. Hold one buffer per worker, or hand out key windows.
@@ -592,6 +611,9 @@ final class LmdbNativeParallelKernelRows {
 			transferred = cursor != null;
 			return cursor;
 		} finally {
+			if (!transferred && shared != null) {
+				shared.close();
+			}
 			if (!transferred && subquery != null) {
 				subquery.close();
 			}
