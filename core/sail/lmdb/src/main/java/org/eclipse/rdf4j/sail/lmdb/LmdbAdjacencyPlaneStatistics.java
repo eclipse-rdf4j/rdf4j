@@ -19,6 +19,7 @@ import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -44,7 +45,7 @@ final class LmdbAdjacencyPlaneStatistics {
 	private final long[] basePredicates;
 	private final long[] baseQuadCounts;
 	private final long[] baseKeyCounts;
-	private final Column<long[]> baseSquares;
+	private Column<long[]> baseSquares; // fixed before publication
 	private final Column<long[][]> baseIntegers;
 	private static final long UNKNOWN = Long.MIN_VALUE;
 	private final Update[] summaryLevels;
@@ -553,6 +554,77 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	boolean tracksFanout() {
 		return baseSquares != null;
+	}
+
+	/** Called only on the private, flattened base after successful verification and replay. */
+	boolean rebuildMissingMoments(LmdbInMemoryAdjacencyIndex base, LmdbAdjacencyMemoryAccount account)
+			throws IOException {
+		if (base.planeStatistics() != this || baseSquares != null || summaryLevels.length != 0 || this == EMPTY) {
+			throw new IllegalStateException("moment repair requires a flat private base without moments");
+		}
+		long bytes = 16L + Long.BYTES * (long) baseQuadCounts.length;
+		// One cursor (including its continuation reader) and two 256-entry columns in a shared buffer.
+		long scratch = 8192;
+		if (!LmdbAdjacencyMemoryAccount.fitsHeap(bytes + scratch)) {
+			return false;
+		}
+		try (var column = account.tryCharge(MemoryKind.EDGE_FANOUT, bytes);
+				var workspace = account.tryCharge(MemoryKind.BUILD_COUNTERS, scratch)) {
+			if (column == null || workspace == null) {
+				return false;
+			}
+			var sums = new long[baseQuadCounts.length];
+			var batch = new long[512];
+			for (int p = 0; p < basePredicates.length; p++) {
+				LmdbSnapshotCodec.checkCancelled();
+				// Replay can append predicates in a different order from the flattened statistics.
+				long ordinal = base.predicateCatalog().ordinalForRaw(basePredicates[p]);
+				for (int plane = 0; plane < PLANE_COUNT; plane++) {
+					int slot = p * PLANE_COUNT + plane;
+					long keys = baseKeyCounts[slot];
+					long rows = baseQuadCounts[slot];
+					if (rows == keys) {
+						sums[slot] = rows;
+					} else if (keys == 1) {
+						sums[slot] = square(rows);
+					} else {
+						LmdbSnapshotCodec.check(ordinal >= 0 && keys > 1 && rows > keys);
+						sums[slot] = sumSquares(base.csfBase(), ordinal, plane, keys, rows, batch);
+					}
+				}
+			}
+			var restored = Column.of(sums);
+			restored.attach(column, MemoryKind.EDGE_FANOUT);
+			baseSquares = restored;
+			return true;
+		}
+	}
+
+	private static long sumSquares(ImmutablePagedQuadCsfIndex csf, long ordinal, int plane, long keys, long rows,
+			long[] batch) throws IOException {
+		var domain = csf.keyDomain(ordinal, plane);
+		LmdbSnapshotCodec.check(domain.keyCount() == keys);
+		var cursor = domain.cursor();
+		cursor.setCancellationPoll(() -> {
+			if (Thread.currentThread().isInterrupted()) {
+				throw new CancellationException("moment repair interrupted");
+			}
+		});
+		long sum = 0;
+		int width = batch.length / 2;
+		while (keys > 0) {
+			int count = (int) Math.min(keys, width);
+			LmdbSnapshotCodec.check(cursor.fillRootCounts(batch, 0, batch, width, count) == count);
+			for (int i = 0; i < count; i++) {
+				long degree = batch[width + i];
+				LmdbSnapshotCodec.check(degree > 0 && degree <= rows);
+				rows -= degree;
+				sum = combine(sum, square(degree));
+			}
+			keys -= count;
+		}
+		LmdbSnapshotCodec.check(rows == 0);
+		return sum;
 	}
 
 	static long square(long degree) {

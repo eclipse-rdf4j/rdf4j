@@ -25,9 +25,9 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Per-open owner of the optional derived checkpoint. Normal commits do not perform file I/O. They supply the
- * already-confirmed events in the same order as the direct applier. Old seals expire on the next native write, even if
- * an application opens the store with this feature disabled. The caller must drain all writers and close the applier
- * before sealing the current generation.
+ * already-confirmed events in the same order as the direct applier. An unchanged open that never uses the image or
+ * defers it under memory pressure can carry its seal through a clean close. The native pair must still match. Drain all
+ * writers and close the applier before sealing the current generation.
  */
 final class LmdbAdjacencyCheckpoint {
 	static final String PREFIX = "rdf4j.lmdb.directAdjacency.snapshot.";
@@ -40,7 +40,16 @@ final class LmdbAdjacencyCheckpoint {
 	private final LmdbAdjacencyMemoryAccount account;
 	private final LmdbNodePredicateOptions projection;
 	private final byte[] configuration;
-	private boolean tried;
+
+	// A concurrent discard or commit must win over a late allocation refusal from the restore worker.
+	private enum StartupSeal {
+		UNUSED,
+		ATTEMPTED,
+		DEFERRED,
+		SUPERSEDED
+	}
+
+	private StartupSeal startupSeal = StartupSeal.UNUSED;
 	private boolean stopping;
 	private boolean started;
 	private long lastStart;
@@ -85,10 +94,11 @@ final class LmdbAdjacencyCheckpoint {
 	LmdbInMemoryAdjacencyIndex restore(LmdbAdjacencyBuildTxnFamily source, LmdbAdjacencyCoverage coverage,
 			long regionBytes, Replay replay) throws IOException {
 		synchronized (this) {
-			if (tried || stopping || source.snapshotRevision() != 0 || !coverage.isFull() || journal != null) {
+			if (startupSeal != StartupSeal.UNUSED || stopping || source.snapshotRevision() != 0
+					|| !coverage.isFull() || journal != null) {
 				return null;
 			}
-			tried = true;
+			startupSeal = StartupSeal.ATTEMPTED;
 		}
 		byte[] seal = values.verifiedAdjacencyDigest(source.primary().snapshotId());
 		if (seal == null) {
@@ -138,6 +148,35 @@ final class LmdbAdjacencyCheckpoint {
 					&& csf.totalQuadCount(2) == source.planeStatementCount(2)
 					&& csf.totalQuadCount(0) == csf.totalQuadCount(1) && csf.totalQuadCount(2) == csf.totalQuadCount(3)
 					&& values.allowsAdjacencyCheckpoint());
+			// A previous build may have lacked room. Give verified image data and private replay precedence
+			// over reconstructing the optional projection from the final CSF root keys.
+			String projectionRepair = "skipped";
+			long projectionNanos = 0;
+			if (projection.enabled() && index.nodePredicateIndexOrNull() == null) {
+				work.phase = "projection";
+				long projectionStart = System.nanoTime();
+				try {
+					index.rebuildMissingProjection(account, projection, source.workerScannerCount());
+					projectionRepair = "rebuilt";
+				} catch (LmdbAdjacencyMemoryRefusedException refused) {
+					// Continue serving this exact base with the ordinary bound-node fallback.
+					projectionRepair = "refused";
+				}
+				projectionNanos = System.nanoTime() - projectionStart;
+				source.primary().ensureSnapshotValid();
+				LmdbSnapshotCodec.check(values.allowsAdjacencyCheckpoint());
+			}
+			String momentRepair = "skipped";
+			long momentNanos = 0;
+			if (!index.planeStatistics().tracksFanout()
+					&& Boolean.parseBoolean(System.getProperty(LmdbPagedCsfBaseBuilder.EDGE_FANOUT_PROPERTY, "true"))) {
+				work.phase = "moments";
+				long momentStart = System.nanoTime();
+				momentRepair = index.planeStatistics().rebuildMissingMoments(index, account) ? "rebuilt" : "refused";
+				momentNanos = System.nanoTime() - momentStart;
+				source.primary().ensureSnapshotValid();
+				LmdbSnapshotCodec.check(values.allowsAdjacencyCheckpoint());
+			}
 			synchronized (this) {
 				if (stopping) {
 					return null;
@@ -152,10 +191,11 @@ final class LmdbAdjacencyCheckpoint {
 			}
 			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, projection={}{}, replayBytes={}, journalNanos={}, "
-					+ "imageNanos={}, replayNanos={}, synopsisNanos={}",
+					+ "imageNanos={}, replayNanos={}, synopsisNanos={}, projectionRepair={}, projectionNanos={}, "
+					+ "momentRepair={}, momentNanos={}",
 					account.repositoryId(), replayBytes, elapsed(start), work.descriptorBytes, work.payloadBytes,
 					restoredProjection, restoredLexical, replayBytes, imageStart - start, imageNanos, replayNanos,
-					synopsisNanos);
+					synopsisNanos, projectionRepair, projectionNanos, momentRepair, momentNanos);
 			return index;
 		} catch (LmdbAdjacencyBuildInvalidatedException invalidated) {
 			throw invalidated;
@@ -163,6 +203,18 @@ final class LmdbAdjacencyCheckpoint {
 				| UnsupportedOperationException rejected) {
 			if (Thread.currentThread().isInterrupted()) {
 				throw new IOException("Interrupted while restoring LMDB adjacency checkpoint", rejected);
+			}
+			if (rejected instanceof LmdbSnapshotCodec.LexicalHeapRefusedException) {
+				synchronized (this) {
+					// Do not replace a potentially much better image with a pressure-limited build.
+					// Preserve only its old seal. Reopening still checks all bytes, including unread ones.
+					if (startupSeal == StartupSeal.ATTEMPTED && !stopping && journal == null) {
+						startupSeal = StartupSeal.DEFERRED;
+					}
+				}
+				logger.info("Deferring LMDB adjacency checkpoint for {} and rebuilding after {} ms: phase={}, {}",
+						account.repositoryId(), elapsed(start), work.phase, rejected.toString());
+				return null;
 			}
 			logger.info("Discarding LMDB adjacency checkpoint for {} and rebuilding after {} ms: phase={}, {}",
 					account.repositoryId(), elapsed(start), work.phase, rejected.toString());
@@ -182,8 +234,9 @@ final class LmdbAdjacencyCheckpoint {
 	 * builder visits dictionary values. A refresh only starts on an overlay-free immutable publication.
 	 */
 	synchronized Runnable published(LmdbInMemoryAdjacencyIndex base, long confirmed) {
-		if (stopping || writer != null || !base.coverage().isFull() || base.incidenceCount() == 0
-				|| confirmed != base.baseRevision() || !values.allowsAdjacencyCheckpoint()) {
+		if (stopping || writer != null || startupSeal == StartupSeal.DEFERRED && confirmed == 0
+				|| !base.coverage().isFull() || base.incidenceCount() == 0 || confirmed != base.baseRevision()
+				|| !values.allowsAdjacencyCheckpoint()) {
 			return null;
 		}
 		long now = System.nanoTime();
@@ -253,6 +306,7 @@ final class LmdbAdjacencyCheckpoint {
 	void confirmed(long firstRevision, SealedDirectDelta delta) {
 		IOException failure;
 		synchronized (this) {
+			startupSeal = StartupSeal.SUPERSEDED;
 			if (journal == null) {
 				return;
 			}
@@ -268,7 +322,12 @@ final class LmdbAdjacencyCheckpoint {
 				delta.revision(), failure);
 	}
 
+	synchronized boolean keepStartupSeal() {
+		return startupSeal == StartupSeal.DEFERRED;
+	}
+
 	synchronized void discard() {
+		startupSeal = StartupSeal.SUPERSEDED;
 		if (journal != null) {
 			journal.close();
 			journal = null;
@@ -311,6 +370,12 @@ final class LmdbAdjacencyCheckpoint {
 
 	/** The existing clean marker will bind these two digests to the final native pair in the very same transaction. */
 	synchronized byte[] finish(long finalRevision) {
+		if (finalRevision == 0 && (startupSeal == StartupSeal.UNUSED || startupSeal == StartupSeal.DEFERRED)) {
+			// Until clean close an unused checkpoint still owns the right to try restoring the image.
+			// The paired store must verify the native commit before carrying forward the startup seal.
+			startupSeal = StartupSeal.DEFERRED;
+			return null;
+		}
 		try {
 			if (descriptorDigest == null || !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()
 					|| !Arrays.equals(configuration,

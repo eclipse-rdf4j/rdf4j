@@ -344,8 +344,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return workspaceRegionBytes;
 	}
 
-	boolean checkpointConfiguredForTest() {
-		return checkpoint != null;
+	boolean ownsCheckpointSeal() {
+		return checkpoint != null && !checkpoint.keepStartupSeal();
 	}
 
 	LmdbAdjacencyPublishedState publishedStateForTest() {

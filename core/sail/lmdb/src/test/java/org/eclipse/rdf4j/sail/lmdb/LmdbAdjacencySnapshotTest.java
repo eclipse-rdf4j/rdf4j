@@ -306,6 +306,61 @@ class LmdbAdjacencySnapshotTest {
 	}
 
 	@Test
+	void checkpointOptOutPreservesAnUneditedImageForTheNextReader(@TempDir File directory) throws Exception {
+		create(directory);
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			var direct = ready(store);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			substitute(c, 1, 7000);
+			direct.awaitCommitCleanupForTest();
+		} finally {
+			repo.shutDown();
+		}
+		var redo = directory.toPath().resolve("adjacency.snapshot.redo");
+		var suffix = Files.readAllBytes(redo);
+		assertThat(suffix).hasSize(8 + 2 * 33);
+		var journal = fileIdentity(redo);
+		var payload = fileIdentity(image(directory));
+		var metadata = directory.toPath().resolve("adjacency.snapshot.meta");
+		var descriptor = fileIdentity(metadata);
+		var property = LmdbAdjacencyCheckpoint.PREFIX + "enabled";
+		String previous = System.setProperty(property, "false");
+		try {
+			verifyOpen(directory, config(true), false, 12291, 8397655);
+		} finally {
+			System.setProperty(property, previous);
+		}
+		assertThat(fileIdentity(image(directory))).isEqualTo(payload);
+		assertThat(fileIdentity(metadata)).isEqualTo(descriptor);
+		assertThat(fileIdentity(redo)).isEqualTo(journal);
+		assertThat(Files.readAllBytes(redo)).isEqualTo(suffix);
+		verifyOpen(directory, config(true), true, 12291, 8397655);
+	}
+
+	@Test
+	void disabledAdjacencyKeepsTheImageAcrossARolledBackRemoval(@TempDir File directory) throws Exception {
+		create(directory);
+		var store = new LmdbStore(directory, config(false));
+		var repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			assertThat(backing.directAdjacencyStore()).isNull();
+			long before = backing.getTripleStore().trustedTransactionId();
+			c.begin();
+			c.remove(c.getValueFactory().createIRI("urn:s:1"), RDF.VALUE, null);
+			assertThat(c.size()).isEqualTo(12290);
+			c.rollback();
+			assertThat(c.size()).isEqualTo(12291);
+			assertThat(backing.getTripleStore().trustedTransactionId()).isEqualTo(before);
+		} finally {
+			repo.shutDown();
+		}
+		verifyOpen(directory, config(true), true, 12291, 8390656);
+	}
+
+	@Test
 	void optedOutUpdateWithSameTripleCountCannotResurrectTheOldImage(@TempDir File directory) throws Exception {
 		create(directory);
 		var repo = new SailRepository(new LmdbStore(directory, config(false)));
@@ -552,6 +607,11 @@ class LmdbAdjacencySnapshotTest {
 	private static long reclaimFirstLabel(LmdbStore store, RepositoryConnection c) throws Exception {
 		var direct = ready(store);
 		assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+		return reclaimFirstLabel(store, c, direct);
+	}
+
+	private static long reclaimFirstLabel(LmdbStore store, RepositoryConnection c, LmdbDirectAdjacencyStore direct)
+			throws Exception {
 		// Warm-up opens several short-lived datasets. A gap between them is not completion.
 		assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
 		var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
@@ -606,6 +666,34 @@ class LmdbAdjacencySnapshotTest {
 		} finally {
 			repo.shutDown();
 		}
+	}
+
+	@Test
+	void checkpointOptOutCannotResealAnIdenticalQuadWithARecycledLabel(@TempDir File directory) throws Exception {
+		var config = createReclaimableSnapshot(directory);
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		var property = LmdbAdjacencyCheckpoint.PREFIX + "enabled";
+		String previous = System.setProperty(property, "false");
+		try (var c = repo.getConnection()) {
+			var direct = ready(store);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isPositive();
+			var backing = store.getBackingStore();
+			long before = backing.getTripleStore().trustedTransactionId();
+			long id = reclaimFirstLabel(store, c, direct);
+			var vf = c.getValueFactory();
+			var replacement = vf.createLiteral("Another label", "en");
+			c.add(vf.createIRI("urn:s:0"), RDF.FIRST, replacement, RDF.BAG);
+			direct.awaitCommitCleanupForTest();
+			assertThat(backing.valueStore().getId(replacement)).isEqualTo(id);
+			assertThat(backing.valueStore().allowsAdjacencyCheckpoint()).isFalse();
+			assertThat(backing.getTripleStore().trustedTransactionId()).isGreaterThan(before);
+		} finally {
+			// Changing the option before shutdown must not change which owner ran.
+			System.setProperty(property, previous);
+			repo.shutDown();
+		}
+		verifyOpen(directory, config, false, 12291, 8390656);
 	}
 
 	@Test
@@ -1231,6 +1319,7 @@ class LmdbAdjacencySnapshotTest {
 	void explicitlyDisabledLeavesExistingImageUnusedAndUnchanged(@TempDir File directory) throws Exception {
 		create(directory);
 		var paths = List.of(image(directory), directory.toPath().resolve("adjacency.snapshot.meta"));
+		var identities = paths.stream().map(LmdbAdjacencySnapshotTest::fileIdentity).toList();
 		var payload = Files.readAllBytes(paths.get(0));
 		var meta = Files.readAllBytes(paths.get(1));
 		String property = "rdf4j.lmdb.directAdjacency.snapshot.enabled";
@@ -1247,7 +1336,11 @@ class LmdbAdjacencySnapshotTest {
 		assertThat(Files.readAllBytes(paths.get(0))).isEqualTo(payload);
 		assertThat(Files.readAllBytes(paths.get(1))).isEqualTo(meta);
 		assertThat(directory.toPath().resolve("adjacency.snapshot.redo")).doesNotExist();
-		verifyOpen(directory, config(true), false, 12291, 8390656);
+		assertThat(paths.stream().map(LmdbAdjacencySnapshotTest::fileIdentity).toList())
+				.as("opting out leaves the original files in place for the next enabled reader")
+				.isEqualTo(identities);
+		// Only the opted-out open must scan. Re-enabling must reuse the unchanged, verified pair.
+		verifyOpen(directory, config(true), true, 12291, 8390656);
 	}
 
 	@ParameterizedTest
@@ -1270,7 +1363,7 @@ class LmdbAdjacencySnapshotTest {
 				assertThat(c.size()).isOne();
 			}
 			ready(store);
-			assertThat(direct.checkpointConfiguredForTest()).isEqualTo(!temporary);
+			assertThat(direct.ownsCheckpointSeal()).isEqualTo(!temporary);
 			if (temporary) {
 				assertThat(actual.resolve("adjacency.snapshot")).doesNotExist();
 				assertThat(actual.resolve("adjacency.snapshot.meta")).doesNotExist();

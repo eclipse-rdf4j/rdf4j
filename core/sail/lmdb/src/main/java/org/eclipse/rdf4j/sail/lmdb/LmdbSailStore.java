@@ -9787,10 +9787,14 @@ class LmdbSailStore implements SailStore {
 						// mode.
 						tripleStore.syncEnvironment();
 					}
-					valueStore.prepareCleanClose(tripleStore.trustedTransactionId());
-					if (directAdjacency != null) {
-						valueStore.prepareAdjacencyCheckpoint(directAdjacency.closedCheckpoint());
-					}
+					long triples = tripleStore.trustedTransactionId();
+					valueStore.prepareCleanClose(triples);
+					// Only an unused checkpoint or an explicitly deferred restore may carry forward the
+					// authenticated startup seal. The native triple commit must still be unchanged.
+					valueStore
+							.prepareAdjacencyCheckpoint(directAdjacency != null && directAdjacency.ownsCheckpointSeal()
+									? directAdjacency.closedCheckpoint()
+									: valueStore.verifiedAdjacencyDigest(triples));
 					if (durableSpool) {
 						valueStore.requestDurableCleanupClose();
 					}

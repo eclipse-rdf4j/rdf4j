@@ -64,12 +64,21 @@ final class LmdbSnapshotCodec {
 		}
 	}
 
+	// A live allocation refusal says nothing about the validity of the sealed image.
+	static final class LexicalHeapRefusedException extends IOException {
+		private static final long serialVersionUID = 1L;
+
+		private LexicalHeapRefusedException() {
+			super("insufficient lexical heap headroom to load checkpoint");
+		}
+	}
+
 	// Protect the interval between the heap check and materialization across concurrent lexical builders.
 	// Retained structures have separate charges in the shared adjacency account.
 	static LexicalScratchCharge reserveLexicalHeap(LmdbAdjacencyMemoryAccount account, long bytes) throws IOException {
 		var reservation = account.tryReserveLexicalScratch(bytes);
 		if (reservation == null) {
-			throw new IOException("insufficient lexical heap headroom to load checkpoint");
+			throw new LexicalHeapRefusedException();
 		}
 		return reservation;
 	}
@@ -169,7 +178,9 @@ final class LmdbSnapshotCodec {
 							try (var reservation = reserveLexicalHeap(account, LmdbPageSummaries.directoryBytes(np))) {
 								result.attachSummaries(LmdbPageSummaries.readSnapshot(in, result, account));
 							}
-							check(LmdbAdjacencyMemoryAccount.fitsLexicalHeap(0));
+							if (!LmdbAdjacencyMemoryAccount.fitsLexicalHeap(0)) {
+								throw new LexicalHeapRefusedException();
+							}
 						}
 						check(in.read() == -1 && in.payload().position() == in.payload().size());
 						result.lexicalFinished("restored");

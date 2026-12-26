@@ -493,7 +493,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (lookupRc == MDB_SUCCESS && metadataValue.mv_size() == ReferenceCountProof.GENERATION_BYTES) {
 					referenceCountGeneration = copyValue(metadataValue);
 				}
-				if (!format.isLegacy() && LmdbAdjacencyCheckpoint.enabled()) {
+				// Even an opted-out open must carry the native seal across its own clean marker writes.
+				if (!format.isLegacy()) {
 					metadataKey.mv_data(stack.bytes(ADJACENCY_KEY));
 					if (E(mdb_get(txn, metadataHandle.get(0), metadataKey, metadataValue)) == MDB_SUCCESS
 							&& metadataValue.mv_size() == ADJACENCY_SEAL_BYTES) {

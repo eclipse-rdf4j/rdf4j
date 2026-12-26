@@ -43,6 +43,7 @@ import ch.qos.logback.core.read.ListAppender;
 class LmdbAdjacencySnapshotDefaultTest {
 
 	private static final String ENABLED = "rdf4j.lmdb.directAdjacency.snapshot.enabled";
+	private static final String WARN_FREE = "rdf4j.query.breaker.warn.free.mb";
 
 	@Test
 	@ClearSystemProperty(key = ENABLED)
@@ -50,6 +51,74 @@ class LmdbAdjacencySnapshotDefaultTest {
 		seed(directory);
 		checkOpen(directory, 6, true);
 		assertImage(directory);
+		checkOpen(directory, 0, false);
+	}
+
+	@Test
+	@ClearSystemProperty(key = ENABLED)
+	void openingWithoutStartingABuildKeepsTheCleanImageReusable(@TempDir File directory) throws Exception {
+		seed(directory);
+		checkOpen(directory, 6, true);
+		Path payload = directory.toPath().resolve("adjacency.snapshot");
+		Path metadata = directory.toPath().resolve("adjacency.snapshot.meta");
+		var imageKey = LmdbSnapshotFileKey.read(payload);
+		var descriptorKey = LmdbSnapshotFileKey.read(metadata);
+		var store = new LmdbStore(directory, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repository = new SailRepository(store);
+		try {
+			repository.init();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.snapshotMetrics().buildsStarted).isZero();
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(LmdbSnapshotFileKey.read(payload)).isEqualTo(imageKey);
+		assertThat(LmdbSnapshotFileKey.read(metadata)).isEqualTo(descriptorKey);
+		checkOpen(directory, 0, false);
+	}
+
+	@Test
+	@ClearSystemProperty(key = ENABLED)
+	@ClearSystemProperty(key = WARN_FREE)
+	void transientHeapRefusalKeepsTheCleanImageReusable(@TempDir File directory) throws Exception {
+		seed(directory);
+		checkOpen(directory, 6, true);
+		Path payload = directory.toPath().resolve("adjacency.snapshot");
+		Path metadata = directory.toPath().resolve("adjacency.snapshot.meta");
+		Object imageKey = LmdbSnapshotFileKey.read(payload);
+		Object descriptorKey = LmdbSnapshotFileKey.read(metadata);
+		var log = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		var events = new ListAppender<ILoggingEvent>();
+		var previous = log.getLevel();
+		var store = new LmdbStore(directory, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repository = new SailRepository(store);
+		try {
+			events.start();
+			log.addAppender(events);
+			log.setLevel(Level.INFO);
+			// Bind the configuration before reducing live headroom. Changing WARN before init would
+			// exercise an incompatible fingerprint instead of a refused allocation in the decoder.
+			repository.init();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.snapshotMetrics().buildsStarted).isZero();
+			System.setProperty(WARN_FREE, Integer.toString(Integer.MAX_VALUE));
+			assertThat(LmdbAdjacencyMemoryAccount.fitsLexicalHeap(1)).isFalse();
+			assertThat(direct.buildNowForTest()).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(6);
+			try (var connection = repository.getConnection()) {
+				assertThat(connection.size(RDF.ALT)).isEqualTo(2);
+			}
+		} finally {
+			System.clearProperty(WARN_FREE);
+			log.detachAppender(events);
+			log.setLevel(previous);
+			events.stop();
+			repository.shutDown();
+		}
+		assertThat(events.list).extracting(ILoggingEvent::getFormattedMessage)
+				.anyMatch(line -> line.contains("insufficient lexical heap headroom"));
+		assertThat(LmdbSnapshotFileKey.read(payload)).isEqualTo(imageKey);
+		assertThat(LmdbSnapshotFileKey.read(metadata)).isEqualTo(descriptorKey);
 		checkOpen(directory, 0, false);
 	}
 
@@ -113,7 +182,7 @@ class LmdbAdjacencySnapshotDefaultTest {
 		try (var connection = repository.getConnection()) {
 			var backing = store.getBackingStore();
 			assertThat(backing.valueStore().getFormat().isLegacy()).isTrue();
-			assertThat(backing.directAdjacencyStore().checkpointConfiguredForTest()).isFalse();
+			assertThat(backing.directAdjacencyStore().ownsCheckpointSeal()).isFalse();
 			assertThat(connection.size()).isPositive();
 		} finally {
 			repository.shutDown();
@@ -156,6 +225,7 @@ class LmdbAdjacencySnapshotDefaultTest {
 			repository.shutDown();
 		}
 		assertThat(Files.readAllBytes(payload)).isEqualTo(initial);
+		checkOpen(directory, 0, false);
 	}
 
 	@Test

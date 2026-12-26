@@ -53,7 +53,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final LmdbAdjacencyContextCatalog contextCatalog; // owning; suffix overlays may retain copied extensions
 	private final LmdbAdjacencyCoverage coverage;
 	private final ImmutablePagedQuadCsfIndex csfBase; // non-owning; retained by arenaCatalog
-	private final LmdbNodePredicateIndex nodePredicateIndex; // owning, FULL bases only
+	private LmdbNodePredicateIndex nodePredicateIndex; // owning, FULL bases only, fixed before publication
 	private final LmdbAdjacencySharedCharge sharedBaseCharge;
 	private final Charge[] ownedNativeCharges;
 	private final Charge metadataCharge;
@@ -209,6 +209,15 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	private record DegreeDirection(long predicateOrdinal, int plane) {
+	}
+
+	/** Only the restore worker may fill a missing projection on its private, fully replayed base. */
+	void rebuildMissingProjection(LmdbAdjacencyMemoryAccount account, LmdbNodePredicateOptions options, int workers) {
+		if (!coverage.isFull() || nodePredicateIndex != null || refs.get() != 1) {
+			throw new IllegalStateException("projection repair requires an unshared FULL base without a projection");
+		}
+		nodePredicateIndex = LmdbNodePredicateIndex.build(csfBase, predicateCatalog, account, options, bytes -> {
+		}, workers);
 	}
 
 	/** Optional build-time metadata. The immutable base owns every synopsis until its final lease closes. */
