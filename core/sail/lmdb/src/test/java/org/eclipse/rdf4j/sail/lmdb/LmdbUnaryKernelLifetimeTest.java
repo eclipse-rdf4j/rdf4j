@@ -51,6 +51,10 @@ class LmdbUnaryKernelLifetimeTest {
 
 	private record Probe(SailTupleQuery actual, TupleQuery reference, String route) {
 		void verify(int matches) {
+			assertThat(verifiedFilterWork(matches)).as(route).isBetween(1L, 36L);
+		}
+
+		long verifiedFilterWork(int matches) {
 			boolean count = route.startsWith("irAggregate");
 			try (var oracle = reference.evaluate(); var rows = actual.evaluate()) {
 				var expected = oracle.stream().toList();
@@ -66,8 +70,7 @@ class LmdbUnaryKernelLifetimeTest {
 			assertThat(plan.toString()).contains("strategy: " + route);
 			String engine = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
 			assertThat(work(plan.toGenericPlanNode(), "nativeIr" + engine + "FillEntriesActual")).isPositive();
-			long evaluations = work(plan.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual");
-			assertThat(evaluations).as(route).isBetween(1L, 36L);
+			return work(plan.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual");
 		}
 	}
 
@@ -79,6 +82,57 @@ class LmdbUnaryKernelLifetimeTest {
 		query.setForcedLmdbExecutionStrategy(route);
 		query.setLmdbResultCacheRequested(false);
 		return new Probe(query, oracle.prepareTupleQuery(text), route);
+	}
+
+	// Keep the two hot labels as single physical roots. Parallel range cuts can split their fibers.
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void sharesBoundObjectsAtIndependentJoinFilters(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var db = repo.getConnection(); var generic = oracle.getConnection()) {
+			var alias = VF.createIRI("urn:alias");
+			var helmet = VF.createLiteral("blue helmet");
+			var boots = VF.createLiteral("red boots");
+			var error = VF.createBNode("not-a-string");
+			for (var c : List.of(db, generic)) {
+				c.begin();
+				for (int i = 0; i < 512; i++) {
+					var s = VF.createIRI("urn:s:" + i);
+					c.add(s, TYPE, SELECTED);
+					c.add(s, LABEL, (i & 1) == 0 ? helmet : boots);
+					c.add(s, alias, (i & 2) == 0 ? boots : error);
+					if (i == 0) {
+						c.add(s, LABEL, helmet, LABEL);
+						c.add(s, alias, boots, alias);
+					}
+				}
+				c.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = JOIN + ". ?s <urn:alias> ?a FILTER(CONTAINS(?o, 'helmet')) FILTER(CONTAINS(?a, 'boots'))";
+			// 128 subjects match. One of those contributes four rows across two contexts per predicate.
+			for (String route : ROUTES) {
+				assertThat(probe(db, generic, body, route).verifiedFilterWork(131)).as(route).isBetween(1L, 68L);
+			}
+			// Both arms use the same slot and IDs but have opposite answers. Include the extra label occurrence.
+			String union = "?s <urn:type> <urn:selected> "
+					+ "{ ?s <urn:label> ?o FILTER(CONTAINS(?o, 'helmet')) } UNION "
+					+ "{ ?s <urn:label> ?o FILTER(CONTAINS(?o, 'boots')) }";
+			for (String route : List.of("irKernel", "irKernelInterpreted")) {
+				// Plain CONTAINS needs no scalar evaluations. LCASE visits both IDs in each arm.
+				assertThat(probe(db, generic, union, route).verifiedFilterWork(513)).as(route).isZero();
+				String folded = union.replace("CONTAINS(?o,", "CONTAINS(LCASE(?o),");
+				assertThat(probe(db, generic, folded, route).verifiedFilterWork(513)).as(route).isEqualTo(4L);
+			}
+		} finally {
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
 	}
 
 	@Test
@@ -187,7 +241,11 @@ class LmdbUnaryKernelLifetimeTest {
 			String en = "FILTER(CONTAINS(?o, 'helm'@en)) ";
 			String fr = "FILTER(CONTAINS(?o, 'helm'@fr)) ";
 			// Both arms bind the same slot and have the same predicate shape. Their accepted IDs differ.
-			check(db, generic, prefix + "{ " + labels + en + "} UNION { " + labels + fr + "}", 512);
+			var union = check(db, generic, prefix + "{ " + labels + en + "} UNION { " + labels + fr + "}", 512);
+			// Either arm can filter before joining the selected subjects, visiting every unique decoy.
+			long distinctLabels = 4096 - 512 + terms.size();
+			assertThat(work(union.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+					.isBetween(1L, 2 * (distinctLabels + 32));
 			check(db, generic, prefix + "OPTIONAL { " + labels + en + "}", 641);
 			check(db, generic, prefix + "OPTIONAL { " + labels + "} FILTER(!BOUND(?o) || CONTAINS(?o, 'helm'@fr))",
 					257);
@@ -202,7 +260,7 @@ class LmdbUnaryKernelLifetimeTest {
 		}
 	}
 
-	private static void check(RepositoryConnection db, RepositoryConnection oracle, String body, int matches) {
+	private static Explanation check(RepositoryConnection db, RepositoryConnection oracle, String body, int matches) {
 		String text = "SELECT ?s ?o ?g WHERE { " + body + " }";
 		var query = (SailTupleQuery) db.prepareTupleQuery(text);
 		query.setIncludeInferred(false);
@@ -215,5 +273,6 @@ class LmdbUnaryKernelLifetimeTest {
 		var plan = query.explain(Explanation.Level.Telemetry);
 		assertThat(plan.toString()).contains("strategy: irKernel");
 		assertThat(work(plan.toGenericPlanNode(), "nativeIrGeneratedFillEntriesActual")).isPositive();
+		return plan;
 	}
 }

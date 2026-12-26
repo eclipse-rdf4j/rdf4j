@@ -73,7 +73,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
 	private final KernelScalarInput scalarInput;
-	private boolean samplePairs;
+	// Keep site zero inline. Even a large UNION can sample at most four filters per worker.
+	private static final int MAX_PAIR_SITES = 4;
+	private int pairSites;
+	private ExtraSite[] extraSites;
 	private int sampledPairs;
 	private long pairSketch;
 	private long[] pairAnswers;
@@ -214,7 +217,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.scalarInput = new KernelScalarInput(scratch);
 			this.adjacencyRequests = bindings.adjacencies;
 			this.filters = filterHooks;
-			this.samplePairs = filterHooks.length == 1 && pairCandidate(filterHooks[0], liveRow);
+			initPairSites(liveRow);
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
 			this.bindPrevious = new long[binds.length][];
@@ -713,10 +716,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return testFilter(filterId, a0, a1, a2);
 		}
 		try {
-			if (samplePairs && hook.argSlots.length == 2 && a0 != UNKNOWN && a1 != UNKNOWN) {
+			if (samples(filterId) && hook.argSlots.length == 2 && a0 != UNKNOWN && a1 != UNKNOWN) {
 				int bucket = LmdbNativeCompiledBoolean.pairBucket(a0, a1);
-				if (admitPair(bucket)) {
-					return testPair(hook, bucket, a0, a1, null);
+				var answers = admitPair(filterId, bucket);
+				if (answers != null) {
+					return testPair(hook, answers, bucket, a0, a1, null);
 				}
 			}
 			return hook.scalar.evaluate().test(scalarInput);
@@ -747,51 +751,106 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				&& row.summaryCell(first) == null && row.summaryCell(second) == null;
 	}
 
-	// Only one scalar site is admitted. Register IDs and outcomes never cross workers or evaluations.
+	// A filter ID identifies its own expression and binding, even when two UNION arms read the same register.
+	private static final class ExtraSite {
+		private int sampled;
+		private long sketch;
+		private long[] answers;
+	}
+
+	private void initPairSites(RowState row) {
+		int limit = Math.min(filters.length, MAX_PAIR_SITES);
+		for (int site = 0; site < limit; site++) {
+			if (pairCandidate(filters[site], row)) {
+				pairSites |= 1 << site;
+			}
+		}
+		int extra = Integer.bitCount(pairSites & ~1);
+		if (extra == 0) {
+			return;
+		}
+		if (!memory.tryGrowIfAvailable(arrayBytes(limit - 1, Long.BYTES) + 48L * extra)) {
+			pairSites &= 1;
+			return;
+		}
+		extraSites = new ExtraSite[limit - 1];
+		for (int site = 1; site < limit; site++) {
+			if (samples(site)) {
+				extraSites[site - 1] = new ExtraSite();
+			}
+		}
+	}
+
+	private boolean samples(int site) {
+		return site < MAX_PAIR_SITES && (pairSites & (1 << site)) != 0;
+	}
+
 	@Override
 	public int tryUnaryFilter(int filterId, long id, KernelWorkCounters work) {
-		if (!samplePairs || id == UNKNOWN || filters[filterId].argSlots.length != 1) {
+		if (!samples(filterId) || id == UNKNOWN || filters[filterId].argSlots.length != 1) {
 			return KernelTermKindProof.ALL_OUTCOMES;
 		}
 		// Sample before switching away from a generated tree. Both key coordinates use the same ID.
 		int bucket = LmdbNativeCompiledBoolean.pairBucket(id, id);
 		var hook = filters[filterId];
-		if (!admitPair(bucket) || !scalarInput.enter(hook.argSlots, id, UNKNOWN, UNKNOWN)) {
+		var answers = admitPair(filterId, bucket);
+		if (answers == null || !scalarInput.enter(hook.argSlots, id, UNKNOWN, UNKNOWN)) {
 			return KernelTermKindProof.ALL_OUTCOMES;
 		}
 		try {
-			return testPair(hook, bucket, id, id, work) ? KernelTermKindProof.TRUE_BIT : KernelTermKindProof.FALSE_BIT;
+			return testPair(hook, answers, bucket, id, id, work) ? KernelTermKindProof.TRUE_BIT
+					: KernelTermKindProof.FALSE_BIT;
 		} finally {
 			scalarInput.leave();
 		}
 	}
 
-	private boolean admitPair(int bucket) {
-		if (pairAnswers == null) {
-			if (sampledPairs++ < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
-				pairSketch |= 1L << bucket;
-				samplePairs = LmdbNativeCompiledBoolean.worthGroupingPairs(pairSketch);
-				return false;
-			}
-			if (!memory.tryGrowIfAvailable(NativeLexicalPairMemo.BYTES)) {
-				samplePairs = false;
-				return false;
-			}
-			pairAnswers = new long[NativeLexicalPairMemo.WORDS];
+	private long[] admitPair(int site, int bucket) {
+		var extra = site == 0 ? null : extraSites[site - 1];
+		long[] answers = extra == null ? pairAnswers : extra.answers;
+		if (answers != null) {
+			return answers;
 		}
-		return true;
+		int sampled;
+		long sketch;
+		if (extra == null) {
+			sampled = sampledPairs++;
+			pairSketch |= 1L << bucket;
+			sketch = pairSketch;
+		} else {
+			sampled = extra.sampled++;
+			extra.sketch |= 1L << bucket;
+			sketch = extra.sketch;
+		}
+		if (sampled < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
+			if (!LmdbNativeCompiledBoolean.worthGroupingPairs(sketch)) {
+				pairSites &= ~(1 << site);
+			}
+			return null;
+		}
+		if (!memory.tryGrowIfAvailable(NativeLexicalPairMemo.BYTES)) {
+			pairSites &= ~(1 << site);
+			return null;
+		}
+		answers = new long[NativeLexicalPairMemo.WORDS];
+		if (extra == null) {
+			pairAnswers = answers;
+		} else {
+			extra.answers = answers;
+		}
+		return answers;
 	}
 
-	private boolean testPair(LmdbNativeKernelBindings.FilterHook hook, int bucket, long left, long right,
-			KernelWorkCounters work) {
-		int at = NativeLexicalPairMemo.locate(pairAnswers, bucket, left, right);
+	private boolean testPair(LmdbNativeKernelBindings.FilterHook hook, long[] answers, int bucket, long left,
+			long right, KernelWorkCounters work) {
+		int at = NativeLexicalPairMemo.locate(answers, bucket, left, right);
 		if (at >= 0) {
-			return NativeLexicalPairMemo.replay(pairAnswers, at, scalarInput, hook.source.filter);
+			return NativeLexicalPairMemo.replay(answers, at, scalarInput, hook.source.filter);
 		}
 		if (work != null) {
 			work.recordValueFilter();
 		}
-		return NativeLexicalPairMemo.store(pairAnswers, at, left, right, hook.scalar.evaluate().test(scalarInput));
+		return NativeLexicalPairMemo.store(answers, at, left, right, hook.scalar.evaluate().test(scalarInput));
 	}
 
 	@Override
@@ -1897,7 +1956,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	void closeState() {
 		stringExtremaIncumbent = null;
 		pairAnswers = null;
-		samplePairs = false;
+		extraSites = null;
+		pairSites = 0;
 		Throwable failure = null;
 		try {
 			scratch.closeDecodedInputs();

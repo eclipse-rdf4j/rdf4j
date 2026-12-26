@@ -70,6 +70,11 @@ class LmdbKernelNeedleResidualTest {
 	}
 
 	private static void checkRegisters(String mode, boolean unary) {
+		checkRegisters(mode, unary, 0);
+		checkRegisters(mode, unary, 1);
+	}
+
+	private static void checkRegisters(String mode, boolean unary, int site) {
 		var slots = Map.of("label", 0, "needle", 1);
 		var layout = new NativeSlotLayout(slots, null);
 		layout.freeze(List.of("label", "needle"));
@@ -102,9 +107,13 @@ class LmdbKernelNeedleResidualTest {
 		var recording = new RecordingNativeBooleanFilter(scalar, expression, stats);
 		var hook = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(recording, mask),
 				unary ? new int[] { 0 } : new int[] { 0, 1 });
+		var sites = new LmdbNativeKernelBindings.FilterHook[site + 1];
+		if (site != 0) {
+			sites[0] = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(scalar, mask), hook.argSlots);
+		}
+		sites[site] = hook;
 		var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[0], new long[0],
-				new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
-				new LmdbNativeKernelBindings.FilterHook[] { hook }, new int[0], List.of());
+				new int[0], new LmdbNativeKernelBindings.DomainRequest[0], sites, new int[0], List.of());
 		var previous = LmdbNativeHashJoin.queryMemoryOverride;
 		var budget = LmdbQueryMemoryManager.createForTesting(65536, 65536);
 		try {
@@ -134,10 +143,10 @@ class LmdbKernelNeedleResidualTest {
 					}
 					if (unary) {
 						long id = mode.equals("distinct") ? left : right;
-						assertThat(unaryResult(hooks, id, work)).isEqualTo((i & 1) == 0);
+						assertThat(unaryResult(hooks, site, id, work)).isEqualTo((i & 1) == 0);
 						assertThat(work.valueFilterEvaluations()).isEqualTo(calls.get());
 					} else {
-						assertThat(hooks.testScalar(0, left, right, -1)).isEqualTo((i & 1) == 0);
+						assertThat(hooks.testScalar(site, left, right, -1)).isEqualTo((i & 1) == 0);
 					}
 				}
 				if (mode.equals("collision") || mode.equals("reuse")) {
@@ -146,9 +155,9 @@ class LmdbKernelNeedleResidualTest {
 					row.cancellation.requestCancellation();
 					assertThatThrownBy(() -> {
 						if (unary) {
-							unaryResult(hooks, 41, work);
+							unaryResult(hooks, site, 41, work);
 						} else {
-							hooks.testScalar(0, 41, 41, -1);
+							hooks.testScalar(site, 41, 41, -1);
 						}
 					})
 							.isInstanceOfSatisfying(KernelQueryCancelledException.class,
@@ -167,11 +176,76 @@ class LmdbKernelNeedleResidualTest {
 		assertThat(budget.usedBytes()).isZero();
 	}
 
-	private static boolean unaryResult(LmdbNativeKernelHooks hooks, long id, KernelWorkCounters work) {
-		int outcome = hooks.tryUnaryFilter(0, id, work);
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1, 2, 8 })
+	void boundsIndependentSitesAndRetainsEarlierHitsOnRefusal(int funded) {
+		var slots = Map.of("label", 0);
+		var layout = new NativeSlotLayout(slots, null);
+		layout.freeze(List.of("label"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var sites = new LmdbNativeKernelBindings.FilterHook[12];
+		var calls = new int[sites.length];
+		for (int i = 0; i < sites.length; i++) {
+			int site = i;
+			var call = new FunctionCall(FN.CONTAINS.stringValue(), Var.of("label"),
+					new ValueConstant(SimpleValueFactory.getInstance().createLiteral("site" + site)));
+			var plan = NativeScalarPlan.create(call, slots::get, NativeScalarPlan.ResultKind.TRUTH, false, 1L,
+					false, false);
+			var scalar = new LmdbNativeCompiledBoolean(1L, reader -> {
+				calls[site]++;
+				return (reader.id(0) & 1) == (site & 1) ? LmdbNativeTruth.TRUE : LmdbNativeTruth.ERROR;
+			}, plan);
+			sites[i] = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(scalar, 1L), new int[] { 0 });
+		}
+		var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[0], new long[0],
+				new int[0], new LmdbNativeKernelBindings.DomainRequest[0], sites, new int[0], List.of());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var budget = LmdbQueryMemoryManager.createForTesting(65536, 65536);
+		try {
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			var hooks = new LmdbNativeKernelHooks(row, bindings);
+			var ledger = row.memoryScope.ledger(budget);
+			long remaining = ledger.regularRemainingBytes() - funded * NativeLexicalPairMemo.BYTES;
+			try (var block = ledger.reserveIfAvailable(remaining)) {
+				assertThat(block).isNotNull();
+				block.evictCacheOnPressure(() -> {
+					throw new AssertionError("Auxiliary filters displaced a resident cache");
+				});
+				var work = new KernelWorkCounters();
+				long before = budget.usedBytes();
+				for (int i = 0; i < 128; i++) {
+					for (int site = 0; site < sites.length; site++) {
+						assertThat(unaryResult(hooks, site, 40 + (i & 1), work)).isEqualTo((site & 1) == (i & 1));
+					}
+				}
+				int admitted = Math.min(funded, 4);
+				assertThat(budget.usedBytes() - before).isEqualTo(admitted * NativeLexicalPairMemo.BYTES);
+				for (int site = 0; site < sites.length; site++) {
+					assertThat(calls[site]).as("site %d", site).isEqualTo(site < admitted ? 34 : 128);
+					assertThat(hooks.tryUnaryFilter(site, NativeLmdbQuerySource.UNKNOWN_ID, work))
+							.isEqualTo(KernelTermKindProof.ALL_OUTCOMES);
+				}
+				assertThat(work.valueFilterEvaluations()).isEqualTo(34 * admitted + 128 * (sites.length - admitted));
+				if (admitted != 0) {
+					row.cancellation.requestCancellation();
+					assertThatThrownBy(() -> unaryResult(hooks, admitted - 1, 40, work))
+							.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+									signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+				}
+			} finally {
+				hooks.closeFilters();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+		assertThat(budget.usedBytes()).isZero();
+	}
+
+	private static boolean unaryResult(LmdbNativeKernelHooks hooks, int site, long id, KernelWorkCounters work) {
+		int outcome = hooks.tryUnaryFilter(site, id, work);
 		if (outcome == KernelTermKindProof.ALL_OUTCOMES) {
 			work.recordValueFilter();
-			return hooks.testScalar(0, id, -1, -1);
+			return hooks.testScalar(site, id, -1, -1);
 		}
 		return outcome == KernelTermKindProof.TRUE_BIT;
 	}
