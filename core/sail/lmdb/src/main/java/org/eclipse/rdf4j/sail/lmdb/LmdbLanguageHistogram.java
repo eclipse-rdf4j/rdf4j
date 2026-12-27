@@ -608,6 +608,17 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			}
 		}
 
+		// Retirement ends only this writer's contribution. Its linked peers can still be active.
+		void retirePostings() {
+			if (characters != null) {
+				for (var summary : characters) {
+					if (summary != null) {
+						summary.retirePostings();
+					}
+				}
+			}
+		}
+
 		void sealPostings() {
 			if (characters != null) {
 				for (var summary : characters) {

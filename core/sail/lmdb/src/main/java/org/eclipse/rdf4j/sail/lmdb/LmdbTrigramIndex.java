@@ -1798,6 +1798,21 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	// Unlike a pause, retirement leaves no need for append capacity. Keep the sealed
+	// prefixes and their charges in place. Only the private mutable ends can shrink.
+	void retireWorker() {
+		sealWorker();
+		for (int b = foldedBase >>> SHIFT; b < blocks.length; b++) {
+			Block block = blocks[b];
+			if (block != null && !borrowed[b] && block.charge.exclusive()) {
+				LmdbLexicalIdSort.checkpoint();
+				if (!block.trimRetiredTails()) {
+					return;
+				}
+			}
+		}
+	}
+
 	void sealWorker() {
 		releaseSaturatedPostings();
 		detachSaturation();
@@ -2538,6 +2553,22 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				Posting old = postings[slot];
 				if (old != null && old.owner == owner && !old.multiBatch()
 						&& old.capacity() == POSTING_LIMIT && old.size <= 3 * POSTING_LIMIT / 4
+						&& !resize(slot, old, old.size, old.size, 0, old.common)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private boolean trimRetiredTails() {
+			for (int slot = 0; slot < postings.length; slot++) {
+				Posting old = postings[slot];
+				if (old == null || old.owner != owner || old.capacity() == old.size || !old.charge.exclusive()) {
+					continue;
+				}
+				// A smaller replacement may still fit even if this one cannot. The actual
+				// resize reserves both arrays until the copy succeeds, including compact tails.
+				if (account.fitsSearchGrowth(Posting.bytes(old.size, old.common))
 						&& !resize(slot, old, old.size, old.size, 0, old.common)) {
 					return false;
 				}

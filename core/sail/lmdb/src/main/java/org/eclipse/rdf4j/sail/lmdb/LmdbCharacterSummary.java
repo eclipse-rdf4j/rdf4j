@@ -554,6 +554,12 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
+	void retirePostings() {
+		if (trigrams != null && charge.exclusive()) {
+			trigrams.retireWorker();
+		}
+	}
+
 	// No subsequent writes by this worker. Other workers still own independent lists.
 	void sealPostings() {
 		if (trigrams != null) {
