@@ -414,8 +414,16 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests,
 			LmdbNativeKernelBindings.FilterHook[] filters, KernelRuntime.MemoryAccount memory) {
 		if (domainCount != 1 || kernel.pipeline.size() < 2
-				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)
-				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)) {
+			return null;
+		}
+		// Lowering can schedule a pure filter as soon as its label is available, before another
+		// mandatory probe. Validate the entire chain below without moving the filter.
+		int filterAt = kernel.pipeline.size() - 1;
+		while (filterAt > 1 && kernel.pipeline.get(filterAt) instanceof LmdbNativeKernelIr.Probe) {
+			filterAt--;
+		}
+		if (!(kernel.pipeline.get(filterAt) instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| !filter.reusable || filter.args.length != 1
 				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
@@ -424,14 +432,17 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		int producer = value == join.valueCol ? join.probeAdjacency : -1;
 		// A slot number alone cannot prove provenance across an optional arm, union or correlated
 		// subplan. Admit only uninterrupted mandatory probes on the same unmodified domain key.
-		for (int i = 1; i < kernel.pipeline.size() - 1; i++) {
+		for (int i = 1; i < kernel.pipeline.size(); i++) {
+			if (i == filterAt) {
+				continue;
+			}
 			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.Probe step)
 					|| step.key.kind != LmdbNativeKernelIr.Operand.COL || step.key.index != join.keyCol
 					|| step.valueCol == join.keyCol || join.ctxActive() || step.ctxActive()) {
 				return null;
 			}
 			if (step.valueCol == value) {
-				if (producer >= 0) {
+				if (i > filterAt || producer >= 0) {
 					return null;
 				}
 				producer = step.adjacency;

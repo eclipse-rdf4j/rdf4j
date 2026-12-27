@@ -178,6 +178,26 @@ class LmdbNativeLearnedDomainLifetimeTest {
 		}
 	}
 
+	// A worker with an active read lease can defer cursor retirement past result.close().
+	static BindingSet firstAfterRefund(SailTupleQuery query) throws InterruptedException {
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var meter = new Meter(false);
+		try {
+			LmdbNativeHashJoin.queryMemoryOverride = meter.authority();
+			BindingSet first;
+			try (var result = query.evaluate()) {
+				first = result.next();
+				assertThat(meter.copy.bytes()).isPositive();
+			}
+			assertThat(meter.ledgerClosed.await(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(meter.copy.bytes()).isZero();
+			assertThat(meter.manager.usedBytes()).isZero();
+			return first;
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
 	private static int freeTasks() {
 		try (var quote = LmdbNativeParallelPipelines.quoteTasks(false,
 				LmdbNativeParallelPipelines.configuredMaxTasks())) {
