@@ -435,18 +435,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 					retained += target.languages.bytes();
 				}
 				if (source.prefixes != null) {
-					source.prefixes.charge.retain();
+					retained += source.prefixes.retain();
 					target.prefixes = source.prefixes;
-					retained += target.prefixes.charge.bytes();
-					if (source.prefixes.groups != null) {
-						source.prefixes.groups.charge.retain();
-						retained += source.prefixes.groups.charge.bytes();
-						var pairs = source.prefixes.groups.pairs;
-						if (pairs != null) {
-							pairs.charge.retain();
-							retained += pairs.charge.bytes();
-						}
-					}
 				}
 				target.bytes += retained;
 				table.bytes += retained;
@@ -1094,6 +1084,39 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return lo;
 		}
 
+		private long retain() {
+			charge.retain();
+			long bytes = charge.bytes();
+			if (groups != null) {
+				groups.charge.retain();
+				bytes += groups.charge.bytes();
+				if (groups.pairs != null) {
+					groups.pairs.charge.retain();
+					bytes += groups.pairs.charge.bytes();
+				}
+			}
+			return bytes;
+		}
+
+		private void release() {
+			if (groups != null) {
+				groups.close();
+			}
+			charge.close();
+		}
+
+		private int pairGap(long page, int left, int right, int limit) {
+			if (groups == null || groups.pairs == null) {
+				return 0;
+			}
+			int shard = shard(page);
+			int bit = ScalarPairs.hash(left, right);
+			int word = shard * ScalarPairs.WORDS + (bit >>> 6);
+			return (groups.pairs.bits[word] & (1L << bit)) == 0
+					? (int) Math.min(limit, data[shard * STRIDE] + 1 - page)
+					: 0;
+		}
+
 		private int absent(long page, int point, int limit) {
 			int high = scalarPrefix(point);
 			int at = shard(page) * STRIDE;
@@ -1101,6 +1124,51 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if ((data[at + 1 + (high >>> 6)] & (1L << high)) == 0
 					|| (data[at + 5 + (hash >>> 6)] & (1L << hash)) == 0) {
 				return (int) Math.min(limit, data[at] + 1 - page);
+			}
+			return 0;
+		}
+	}
+
+	// Folded planes can retain immutable masks without retaining the previous plane. Each triple
+	// maps [first, end) to its first original page. Unrepresented pages remain unknown, including
+	// any excess fragments. Only native page geometry is serialized, never these runtime mappings.
+	private static final class SharedMasks {
+		private static final int WORDS = 32 * 3;
+		private final int[] ranges = new int[WORDS];
+		private final Charge charge;
+		private final Prefixes origin;
+		private int used;
+
+		private SharedMasks(Charge charge, Prefixes origin) {
+			this.charge = charge;
+			this.origin = origin;
+		}
+
+		private void append(int from, int to, int count) {
+			if (used > 0 && ranges[used - 2] == to && from - ranges[used - 1] == to - ranges[used - 3]) {
+				ranges[used - 2] += count;
+			} else if (used < WORDS) {
+				ranges[used++] = to;
+				ranges[used++] = to + count;
+				ranges[used++] = from;
+			}
+		}
+
+		private int gap(int page, int left, int right, int limit, boolean pair) {
+			for (int i = 0; i < used && ranges[i] <= page; i += 3) {
+				if (page < ranges[i + 1]) {
+					int old = ranges[i + 2] + (page - ranges[i]);
+					int bound = Math.min(limit, ranges[i + 1] - page);
+					if (pair) {
+						return origin.pairGap(old, left, right, bound);
+					}
+					int absent = origin.absent(old, left, bound);
+					if (absent == 0 && origin.groups != null && origin.groups.excludes(old, left)) {
+						return Math.min(bound, GROUP - old % GROUP);
+					}
+					// Page slices also require their original block's band layout.
+					return absent;
+				}
 			}
 			return 0;
 		}
@@ -1326,18 +1394,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final Charge directory;
 		private final Block[] blocks;
 		private Prefixes prefixes;
+		private SharedMasks sharedMasks;
 
 		int pairGap(long page, int left, int right, int limit) {
-			if (prefixes == null || prefixes.groups == null || prefixes.groups.pairs == null
-					|| page < 0 || limit <= 0 || page > pages - limit) {
+			if (page < 0 || limit <= 0 || page > pages - limit) {
 				return 0;
 			}
-			int shard = prefixes.shard(page);
-			int bit = ScalarPairs.hash(left, right);
-			int word = shard * ScalarPairs.WORDS + (bit >>> 6);
-			return (prefixes.groups.pairs.bits[word] & (1L << bit)) == 0
-					? (int) Math.min(limit, prefixes.data[shard * Prefixes.STRIDE] + 1 - page)
-					: 0;
+			if (prefixes != null) {
+				return prefixes.pairGap(page, left, right, limit);
+			}
+			return sharedMasks == null ? 0 : sharedMasks.gap((int) page, left, right, limit, true);
 		}
 
 		int prefixGap(long page, int point, int limit) {
@@ -1347,6 +1413,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return 0;
 			}
 			int count = prefixes == null ? 0 : prefixes.absent(page, point, limit);
+			if (sharedMasks != null) {
+				count = sharedMasks.gap((int) page, point, 0, limit, false);
+			}
 			int band = 31 - Integer.numberOfLeadingZeros(Math.min(point, 0x10000));
 			int bin = scalarBin(point, band);
 			while (count < limit) {
@@ -1488,10 +1557,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 					runsDirectory.close();
 				}
 				if (prefixes != null) {
-					if (prefixes.groups != null) {
-						prefixes.groups.close();
-					}
-					prefixes.charge.close();
+					prefixes.release();
+				}
+				if (sharedMasks != null) {
+					sharedMasks.origin.release();
+					sharedMasks.charge.close();
 				}
 				directory.close();
 			}
@@ -2118,8 +2188,54 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
+		private boolean masksDeclined;
+
+		// copy receives only identical page spans after excluding changed IDs and their continuations.
+		// Flatten previous mappings to avoid pinning a chain of generations or reviving earlier holes.
+		private void copyMasks(Plane source, int from, int to, int count) {
+			if (count == 0 || target.prefixes != null || masksDeclined) {
+				return;
+			}
+			if (source.prefixes != null) {
+				shareMasks(source.prefixes, from, to, count);
+			} else if (source.sharedMasks != null) {
+				var shared = source.sharedMasks;
+				int[] ranges = shared.ranges;
+				for (int i = 0; i < shared.used && ranges[i] < from + count && !masksDeclined; i += 3) {
+					int start = Math.max(from, ranges[i]);
+					int end = Math.min(from + count, ranges[i + 1]);
+					if (start < end) {
+						shareMasks(shared.origin, ranges[i + 2] + (start - ranges[i]), to + (start - from),
+								end - start);
+					}
+				}
+			}
+		}
+
+		private void shareMasks(Prefixes origin, int from, int to, int count) {
+			if (target.sharedMasks == null) {
+				var charge = account.tryChargeLexicalMetadata(128L + SharedMasks.WORDS * Integer.BYTES);
+				if (charge == null) {
+					masksDeclined = true;
+					return;
+				}
+				try {
+					var shared = new SharedMasks(charge, origin);
+					long retained = charge.bytes() + origin.retain();
+					target.sharedMasks = shared;
+					target.bytes += retained;
+					bytes += retained;
+				} catch (RuntimeException | Error failure) {
+					charge.close();
+					throw failure;
+				}
+			}
+			target.sharedMasks.append(from, to, count);
+		}
+
 		void copy(Plane source, int from, int to, int count) {
 			fill(from, to);
+			copyMasks(source, from, to, count);
 			oldPosition = from + count;
 			if (source.runs != null) {
 				for (int i = 0; i < count; i++) {
