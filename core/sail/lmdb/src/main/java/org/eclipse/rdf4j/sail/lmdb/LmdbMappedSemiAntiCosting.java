@@ -89,7 +89,7 @@ final class LmdbMappedSemiAntiCosting {
 		double rightRows = finiteNonNegative(context.rightInputRows()) ? context.rightInputRows() : 1.0d;
 		PackedCostEstimate independent = context.independentRightCost();
 		double accessWork = independent == null ? rightRows : independent.workRows();
-		double rowDemand = query.rowDemand(relationId);
+		double rowDemand = query.expectedRowDemand(relationId);
 		IndependentComparisonDomain domain = comparisonDomains.computeIfAbsent(relationId,
 				ignored -> Optional.ofNullable(costModel.independentComparisonDomain(difference))).orElse(null);
 		if (domain != null && domain.disjoint()) {
@@ -243,7 +243,12 @@ final class LmdbMappedSemiAntiCosting {
 		LmdbPackedCostModel.MappedDistinctProfile rhsDistinctProfile = cachedExpressionDistinct(
 				rightRelationId, rhs, correlationNames, rhsRows);
 		double rhsDistinctKeys = rhsDistinctProfile.hasPoint() ? rhsDistinctProfile.point() : rhsRows;
-		double memoizedCostingDistinctKeys = distinctProfile.upper();
+		// A LIMIT above a filter whose pass ratio has no usable lower bound is priced as if every outer row were read.
+		// The memoized form then stands for the lookup: it reads the right side once per key however many rows the
+		// filter drops, so the expected number of keys is its price here and not their upper bound, the outer rows.
+		double memoizedCostingDistinctKeys = query.isRowDemandUncertain(relationId) && distinctProfile.hasPoint()
+				? distinctProfile.point()
+				: distinctProfile.upper();
 		double boundAccessWorkRows = rhsRows == 0.0d
 				? 0.0d
 				: Math.max(1.0d, rhsRows / Math.max(1.0d, rhsDistinctKeys));
@@ -283,7 +288,7 @@ final class LmdbMappedSemiAntiCosting {
 				? independent.outputRows()
 				: rhsRows;
 		// A consumer that stops early reads only part of the left side: probes are paid per row read, a build in full.
-		double rowDemand = query.rowDemand(relationId);
+		double rowDemand = query.expectedRowDemand(relationId);
 		double readRows = LmdbSemiAntiPhysicalCost.outerRowsRead(outerRows, resultRows, rowDemand);
 		double producedRows = Math.min(resultRows, rowDemand);
 		LmdbSemiAntiPhysicalCost physical = LmdbSemiAntiPhysicalCost.estimate(readRows, memoizedCostingDistinctKeys,

@@ -12,8 +12,11 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
@@ -34,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -132,6 +136,108 @@ class PackedRowDemandTest {
 		assertEquals(10.0d, demand(query, PackedRelOp.UNION));
 		assertEquals(10.0d, demand(query, PackedRelOp.FILTER));
 		assertEquals(10.0d, demand(query, PackedRelOp.DISTINCT));
+	}
+
+	@Test
+	void aFilterIsExpectedToReadTheRowsTheLowerBoundOfItsPassRatioNeeds() {
+		PackedQuery query = limited(passing(existsFilter(), 0.5d, 0.25d));
+		int existsFilter = inputOfThePassingFilter(query);
+		PackedQueryView view = new PackedQueryView(query);
+
+		assertEquals(40.0d, view.expectedRowDemand(existsFilter));
+		assertFalse(view.isRowDemandUncertain(existsFilter));
+		assertEquals(ALL, view.expectedRowDemand(query.relChild(existsFilter, 0)), "its pass ratio is not known");
+		assertEquals(ALL, view.rowDemand(existsFilter), "an expectation is no bound");
+	}
+
+	@Test
+	void aPassRatioWithoutALowerBoundIsNoReasonToExpectAnEarlyStop() {
+		for (double lower : new double[] { 0.0d, Double.NaN }) {
+			PackedQuery query = limited(passing(existsFilter(), 0.5d, lower));
+			int existsFilter = inputOfThePassingFilter(query);
+			PackedQueryView view = new PackedQueryView(query);
+
+			assertEquals(ALL, view.expectedRowDemand(existsFilter));
+			assertTrue(view.isRowDemandUncertain(existsFilter));
+		}
+	}
+
+	@Test
+	void theRowDemandIsCertainWithoutAPassRatioAboveIt() {
+		PackedQuery nothingPasses = limited(passing(existsFilter(), 0.0d, 0.0d));
+		PackedQuery noFilterAbove = limited(existsFilter());
+
+		assertFalse(new PackedQueryView(nothingPasses).isRowDemandUncertain(inputOfThePassingFilter(nothingPasses)));
+		for (int relationId = 1; relationId <= noFilterAbove.relationCount(); relationId++) {
+			assertFalse(new PackedQueryView(noFilterAbove).isRowDemandUncertain(relationId));
+		}
+	}
+
+	@Test
+	void eitherInputOfAUnionBelowAFilterCanSupplyAllRowsItNeeds() {
+		PackedQuery query = limited(
+				passing(new Union(existsFilter(), new Distinct(pattern("s", "urn:label", "o"))), 0.5d, 0.5d));
+		int union = inputOfThePassingFilter(query);
+		PackedQueryView view = new PackedQueryView(query);
+
+		assertEquals(20.0d, view.expectedRowDemand(union));
+		assertEquals(20.0d, view.expectedRowDemand(query.relChild(union, 0)));
+		assertEquals(20.0d, view.expectedRowDemand(query.relChild(union, 1)));
+	}
+
+	@Test
+	void onlyTheLeftSideOfAnOptionalBelowAFilterGetsItsDemand() {
+		PackedQuery query = limited(
+				passing(new LeftJoin(existsFilter(), new Distinct(pattern("s", "urn:label", "l"))), 0.5d, 0.5d));
+		int optional = inputOfThePassingFilter(query);
+		PackedQueryView view = new PackedQueryView(query);
+
+		assertEquals(20.0d, view.expectedRowDemand(optional));
+		assertEquals(20.0d, view.expectedRowDemand(query.relChild(optional, 0)));
+		assertEquals(ALL, view.expectedRowDemand(query.relChild(optional, 1)));
+	}
+
+	@Test
+	void aWindowBelowAFilterBoundsTheRowsTheFilterNeeds() {
+		PackedQuery query = limited(passing(new Slice(projection(existsFilter()), 2, 10), 0.5d, 0.5d));
+		int window = inputOfThePassingFilter(query);
+		PackedQueryView view = new PackedQueryView(query);
+
+		assertEquals(20.0d, view.expectedRowDemand(window));
+		assertEquals(12.0d, view.expectedRowDemand(query.relChild(window, 0)), "ten rows after skipping two");
+	}
+
+	@Test
+	void aDistinctBelowAFilterStopsTheDemand() {
+		PackedQuery query = limited(passing(new Distinct(projection(existsFilter())), 0.5d, 0.5d));
+		int distinct = inputOfThePassingFilter(query);
+		PackedQueryView view = new PackedQueryView(query);
+
+		assertEquals(20.0d, view.expectedRowDemand(distinct));
+		assertEquals(ALL, view.expectedRowDemand(query.relChild(distinct, 0)));
+	}
+
+	private static PackedQuery limited(TupleExpr input) {
+		return encode(new QueryRoot(new Slice(projection(input), 0, 10)));
+	}
+
+	private static Filter passing(TupleExpr input, double ratio, double lower) {
+		Filter filter = new Filter(input, new Bound(new Var("o")));
+		filter.setDoubleMetricPlanned(TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO, ratio);
+		if (lower >= 0.0d) {
+			filter.setDoubleMetricPlanned(TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO_LOWER, lower);
+		}
+		return filter;
+	}
+
+	/** The relation read by the only filter that has a planned pass ratio. */
+	private static int inputOfThePassingFilter(PackedQuery query) {
+		for (int relationId = 1; relationId <= query.relationCount(); relationId++) {
+			if (query.relPlannedDoubleMetric(relationId, TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO) >= 0.0d) {
+				return query.relChild(relationId, 0);
+			}
+		}
+		throw new AssertionError("no filter with a pass ratio");
 	}
 
 	private static PackedQuery encode(TupleExpr expression) {

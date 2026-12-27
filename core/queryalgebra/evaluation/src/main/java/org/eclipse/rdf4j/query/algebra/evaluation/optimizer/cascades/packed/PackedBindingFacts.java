@@ -178,6 +178,14 @@ final class PackedBindingFacts {
 		return masks.intern(scratch, 0);
 	}
 
+	boolean takeOverMaskNumbers(PackedBindingFacts other) {
+		boolean same = true;
+		for (int maskId = 1; maskId <= other.masks.size(); maskId++) {
+			same &= maskOf(other, maskId) == maskId;
+		}
+		return same;
+	}
+
 	int intersection(int leftMaskId, int rightMaskId) {
 		clearScratch();
 		for (int symbolId = 1; symbolId <= symbolCount; symbolId++) {

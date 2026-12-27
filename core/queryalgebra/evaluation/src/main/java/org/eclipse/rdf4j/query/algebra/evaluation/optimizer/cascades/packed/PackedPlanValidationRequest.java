@@ -46,6 +46,7 @@ public final class PackedPlanValidationRequest {
 	private final double[] candidateChildCosts;
 	private final PackedCostingTrace costingTrace;
 	private final long decisionFamilyFingerprint;
+	private final PackedQuery plannedQuery;
 
 	PackedPlanValidationRequest(PackedQueryView query, PackedPlanRecipe recipe,
 			PackedPlanCache.Context cachedContext, PackedPlanCache.Context currentContext) {
@@ -53,10 +54,16 @@ public final class PackedPlanValidationRequest {
 	}
 
 	static PackedPlanValidationRequest detachedContinuation(PackedQueryView query, PackedPlanRecipe recipe) {
+		return detachedContinuation(query, recipe, null);
+	}
+
+	/** @param plannedQuery the query the recipe was made for, or null when that is the query of the view */
+	static PackedPlanValidationRequest detachedContinuation(PackedQueryView query, PackedPlanRecipe recipe,
+			PackedQuery plannedQuery) {
 		// Construction fingerprints cached phases, so validate them before constructing the replay request.
 		recipe.costingTrace().validateReplayInputs();
 		return new PackedPlanValidationRequest(query, recipe, DETACHED_CONTINUATION_CONTEXT,
-				DETACHED_CONTINUATION_CONTEXT);
+				DETACHED_CONTINUATION_CONTEXT, null, plannedQuery);
 	}
 
 	/** The recipe was made for other parameter values, so nothing it recorded counts as made for this invocation. */
@@ -69,7 +76,15 @@ public final class PackedPlanValidationRequest {
 	PackedPlanValidationRequest(PackedQueryView query, PackedPlanRecipe recipe,
 			PackedPlanCache.Context cachedContext, PackedPlanCache.Context currentContext,
 			PackedPlanCache.Fingerprint queryFingerprint) {
+		this(query, recipe, cachedContext, currentContext, queryFingerprint, null);
+	}
+
+	/** @param plannedQuery the query the recipe was made for, or null when that is the query of the view */
+	PackedPlanValidationRequest(PackedQueryView query, PackedPlanRecipe recipe,
+			PackedPlanCache.Context cachedContext, PackedPlanCache.Context currentContext,
+			PackedPlanCache.Fingerprint queryFingerprint, PackedQuery plannedQuery) {
 		this.query = Objects.requireNonNull(query, "query");
+		this.plannedQuery = plannedQuery;
 		evidenceBundle = Objects.requireNonNull(recipe, "recipe").frontierEvidenceBundle();
 		this.cachedContext = Objects.requireNonNull(cachedContext, "cachedContext");
 		this.currentContext = Objects.requireNonNull(currentContext, "currentContext");
@@ -124,6 +139,11 @@ public final class PackedPlanValidationRequest {
 
 	public PackedQueryView query() {
 		return query;
+	}
+
+	/** The query that numbered the recorded variable sets, or null when that is {@link #query()}. */
+	PackedQuery plannedQuery() {
+		return plannedQuery;
 	}
 
 	public FrontierEvidenceBundle evidenceBundle() {

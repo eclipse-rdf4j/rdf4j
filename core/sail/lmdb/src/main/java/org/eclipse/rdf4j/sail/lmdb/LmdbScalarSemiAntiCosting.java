@@ -65,7 +65,10 @@ final class LmdbScalarSemiAntiCosting {
 		// Without projected distinct evidence, one key per outer row is the conservative reuse bound. A genuinely
 		// uncorrelated repeatable RHS observes the same empty binding frame on every invocation.
 		// A consumer that stops early reads only part of the left side: probes are paid per row read, a build in full.
-		double rowDemand = query.rowDemand(relationId);
+		// Nothing here prices the Difference form of a MINUS for a demand, so a MINUS gets no estimated one either.
+		double rowDemand = query.semiAntiKind(relationId) == PackedQueryView.SEMI_ANTI_MINUS_ASSURED_SHARED
+				? query.rowDemand(relationId)
+				: query.expectedRowDemand(relationId);
 		double readRows = LmdbSemiAntiPhysicalCost.outerRowsRead(outerRows, resultRows, rowDemand);
 		double distinctKeys = names.length == 0 ? Math.min(1.0d, readRows) : readRows;
 		LmdbSemiAntiPhysicalCost physical = LmdbSemiAntiPhysicalCost.estimate(readRows, distinctKeys, hitProbability,

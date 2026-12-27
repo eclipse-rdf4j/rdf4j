@@ -54,6 +54,11 @@ final class PackedMaskInterner {
 		resizeThreshold = PackedPrimitiveHash.maximumFill(tableCapacity);
 	}
 
+	/** The number of variable sets that have a number; the empty set has number 0 and does not count. */
+	int size() {
+		return size;
+	}
+
 	int intern(long[] words, int wordOffset) {
 		checkWordSlice(words, wordOffset);
 		if (isEmpty(words, wordOffset)) {

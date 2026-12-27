@@ -477,7 +477,7 @@ public final class PackedCascadesPlanner {
 					&& costModel instanceof PackedStalePlanValidator validator) {
 				validationRequest = new PackedPlanValidationRequest(
 						new PackedQueryView(query),
-						structural.recipe(), structural.context(), context, fingerprint);
+						structural.recipe(), structural.context(), context, fingerprint, structural.query());
 				PackedStalePlanValidation validation;
 				try {
 					validation = Objects.requireNonNull(validator.validateStalePlan(validationRequest),
@@ -498,6 +498,10 @@ public final class PackedCascadesPlanner {
 						}
 						shadowAudit = shouldShadowAudit(validation, context);
 						if (!shadowAudit) {
+							if (!query.takeOverMaskNumbers(structural.query())) {
+								// The recorded prices and a stopped search name variable sets by the old numbers.
+								throw new IllegalArgumentException("certified-validation-other-variable-set-numbers");
+							}
 							PackedQuery cachedQuery = query.withoutOriginalBindingSets();
 							PackedPlanCache.QueryEntry publishedQuery = new PackedPlanCache.QueryEntry(fingerprint,
 									context, tupleExpr, sourceIdentity, cachedQuery);
@@ -524,8 +528,8 @@ public final class PackedCascadesPlanner {
 							? null
 							: structural.optimizationDecision().searchCheckpoint();
 			if (checkpoint != null && familyIdentity != null && checkpoint.matches(familyIdentity)) {
-				computation = resumeComputation(checkpoint, familyIdentity, independentAttempt(budget, limits),
-						costModel);
+				computation = resumeComputation(checkpoint.plannedFor(structural.query()), familyIdentity,
+						independentAttempt(budget, limits), costModel);
 			}
 			if (computation == null) {
 				computation = optimize(query, budget, exploreReorderings, costModel, encodeNanos, cacheNanos,
@@ -1330,7 +1334,8 @@ public final class PackedCascadesPlanner {
 						 * deadline or a stopped strategy request) is the guard: it rejects the checkpoint below.
 						 */
 						PackedPlanValidationRequest replayRequest = PackedPlanValidationRequest
-								.detachedContinuation(new PackedQueryView(query), continuationRecipe);
+								.detachedContinuation(new PackedQueryView(query), continuationRecipe,
+										checkpoint.plannedQuery());
 						PackedCostingReplay.Result replay = PackedCostingReplay.replay(replayRequest,
 								new ReplayProviderBoundary(costSession));
 						checkpointReplayWorkUnits = replay.workUnits();

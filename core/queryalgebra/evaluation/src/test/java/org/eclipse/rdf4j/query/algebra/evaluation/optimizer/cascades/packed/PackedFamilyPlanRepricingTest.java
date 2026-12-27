@@ -75,8 +75,30 @@ class PackedFamilyPlanRepricingTest {
 		assertEquals("urn:also-few", firstPredicate(alsoFew));
 	}
 
+	/** The marks of an operator are passed to the prices in the same way as the variable sets, and are not one. */
+	@Test
+	void anotherConstantOfAJoinWithItsOwnInputScopeReusesThePlan() {
+		Join few = join("urn:few");
+		few.setIndependentInputScope(true);
+		assertFalse(plan(few).metrics().planCacheHit());
+		Join alsoFew = join("urn:also-few");
+		alsoFew.setIndependentInputScope(true);
+
+		PackedPlanningResult other = plan(alsoFew);
+
+		assertTrue(other.metrics().planCacheHit(), "every price of the cached plan is the same for this constant");
+		assertEquals("urn:also-few", firstPredicate(other));
+	}
+
 	private PackedPlanningResult plan(String predicate) {
-		TupleExpr query = new Join(pattern("urn:outer", "value"), pattern(predicate, "other"));
+		return plan(join(predicate));
+	}
+
+	private static Join join(String predicate) {
+		return new Join(pattern("urn:outer", "value"), pattern(predicate, "other"));
+	}
+
+	private PackedPlanningResult plan(TupleExpr query) {
 		return PackedCascadesPlanner.optimize(query, OptimizationGoal.root(), cache, context, new PredicateCosts());
 	}
 

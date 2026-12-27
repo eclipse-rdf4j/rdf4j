@@ -31,7 +31,7 @@ public final class PackedCostingReplay {
 	 *                                   decline reuse and may start a fresh search
 	 */
 	public static Result replay(PackedPlanValidationRequest request, PackedCostSession currentSession) {
-		return replay(request, currentSession, null);
+		return replay(request, currentSession, request.plannedQuery(), false);
 	}
 
 	/**
@@ -43,12 +43,12 @@ public final class PackedCostingReplay {
 	 */
 	static void requireRecordedPrices(PackedPlanValidationRequest request, PackedCostSession currentSession,
 			PackedQuery plannedQuery) {
-		replay(request, currentSession, Objects.requireNonNull(plannedQuery, "plannedQuery"));
+		replay(request, currentSession, Objects.requireNonNull(plannedQuery, "plannedQuery"), true);
 	}
 
-	/** With a {@code plannedQuery} the recorded prices are only compared, and there is no result. */
+	/** With {@code compareOnly} the recorded prices are only compared, and there is no result. */
 	private static Result replay(PackedPlanValidationRequest request, PackedCostSession currentSession,
-			PackedQuery plannedQuery) {
+			PackedQuery plannedQuery, boolean compareOnly) {
 		Objects.requireNonNull(request, "request");
 		Objects.requireNonNull(currentSession, "currentSession");
 		PackedCostingTrace trace = request.costingTrace();
@@ -59,6 +59,11 @@ public final class PackedCostingReplay {
 		}
 		int stateHandleCount = trace.stateHandleCount(cachedEvidence.stateCount());
 		trace.validateReplayInputs();
+		if (plannedQuery != null && !compareOnly) {
+			// The replayed trace is compared with the recorded one, numbers included, before a stopped search is
+			// resumed. Without the same numbers that comparison fails and an ordinary search follows.
+			request.query().takeOverMaskNumbers(plannedQuery);
+		}
 		PackedCostSession proofAware = new ProofAwarePackedCostSession(request.query(), currentSession);
 		EventSourcingPackedCostSession replaySession = EventSourcingPackedCostSession.replaying(proofAware);
 		try (replaySession) {
@@ -148,7 +153,7 @@ public final class PackedCostingReplay {
 				case PHYSICAL_JOIN -> replaySession.refinePhysicalJoin(trace.relationId(eventId), context, estimate);
 				}
 				double objective = replaySession.objectiveScore(estimate);
-				if (plannedQuery != null && !trace.sameRecordedPrice(eventId, estimate, objective)) {
+				if (compareOnly && !trace.sameRecordedPrice(eventId, estimate, objective)) {
 					throw new PackedCheckpointRejectedException(
 							"the recorded price of costing event " + eventId + " does not hold for this invocation");
 				}
@@ -188,7 +193,7 @@ public final class PackedCostingReplay {
 						currentStateByCachedOrdinal, currentRowsByCachedOrdinal, eventId);
 			}
 
-			if (plannedQuery != null) {
+			if (compareOnly) {
 				return null;
 			}
 			double[] candidateCosts = new double[request.candidateCount()];

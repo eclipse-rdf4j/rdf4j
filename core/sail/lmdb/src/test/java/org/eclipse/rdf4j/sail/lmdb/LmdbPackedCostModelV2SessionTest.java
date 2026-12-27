@@ -373,6 +373,7 @@ class LmdbPackedCostModelV2SessionTest {
 		var query = mock(org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView.class);
 		// No OFFSET/LIMIT window above the relation: every result row is read.
 		when(query.rowDemand(anyInt())).thenReturn(Double.POSITIVE_INFINITY);
+		when(query.expectedRowDemand(anyInt())).thenReturn(Double.POSITIVE_INFINITY);
 		StatementPattern left = new StatementPattern(
 				Var.of("node"), Var.of("leftPredicate", VF.createIRI("urn:test:left")), Var.of("value"));
 		StatementPattern right = new StatementPattern(
@@ -508,6 +509,7 @@ class LmdbPackedCostModelV2SessionTest {
 		var query = mock(org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView.class);
 		// No OFFSET/LIMIT window above the relation: every result row is read.
 		when(query.rowDemand(anyInt())).thenReturn(Double.POSITIVE_INFINITY);
+		when(query.expectedRowDemand(anyInt())).thenReturn(Double.POSITIVE_INFINITY);
 		StatementPattern outer = new StatementPattern(
 				Var.of("node"), Var.of("outerPredicate", VF.createIRI("urn:test:rhs-work:outer")), Var.of("value"));
 		StatementPattern blocker = new StatementPattern(

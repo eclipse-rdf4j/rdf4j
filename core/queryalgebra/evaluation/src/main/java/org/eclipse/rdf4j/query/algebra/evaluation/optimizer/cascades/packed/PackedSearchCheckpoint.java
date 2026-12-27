@@ -41,6 +41,8 @@ final class PackedSearchCheckpoint {
 	private final long[] costPruningEvidenceGenerations;
 	private final double[] costPruningMargins;
 	private final long cumulativeWorkUnits;
+	/** Known only while the checkpoint is resumed. */
+	private final PackedQuery plannedQuery;
 
 	private PackedSearchCheckpoint(PackedQueryFamilyIdentity familyIdentity, Phase phase,
 			PackedSearchCompletionStatus completionStatus, PackedPlanRecipe continuationRecipe, int[] phaseCursors,
@@ -68,6 +70,33 @@ final class PackedSearchCheckpoint {
 			throw new IllegalArgumentException("checkpoint generations and work must be nonnegative");
 		}
 		this.cumulativeWorkUnits = cumulativeWorkUnits;
+		plannedQuery = null;
+	}
+
+	private PackedSearchCheckpoint(PackedSearchCheckpoint source, PackedQuery plannedQuery) {
+		familyIdentity = source.familyIdentity;
+		phase = source.phase;
+		completionStatus = source.completionStatus;
+		continuationRecipe = source.continuationRecipe;
+		phaseCursors = source.phaseCursors;
+		retainedCandidateFingerprints = source.retainedCandidateFingerprints;
+		continuationKeys = source.continuationKeys;
+		openWorklist = source.openWorklist;
+		structuralPruningRecords = source.structuralPruningRecords;
+		costPruningRecords = source.costPruningRecords;
+		costPruningEvidenceGenerations = source.costPruningEvidenceGenerations;
+		costPruningMargins = source.costPruningMargins;
+		cumulativeWorkUnits = source.cumulativeWorkUnits;
+		this.plannedQuery = plannedQuery;
+	}
+
+	/** This checkpoint for a resumed search, with the query whose search numbered the recorded variable sets. */
+	PackedSearchCheckpoint plannedFor(PackedQuery query) {
+		return new PackedSearchCheckpoint(this, query);
+	}
+
+	PackedQuery plannedQuery() {
+		return plannedQuery;
 	}
 
 	static PackedSearchCheckpoint incomplete(PackedQueryFamilyIdentity familyIdentity,

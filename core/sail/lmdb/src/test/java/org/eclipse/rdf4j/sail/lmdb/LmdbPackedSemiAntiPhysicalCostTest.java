@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -363,6 +364,20 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 				() -> assertEquals(streaming.outputRows(), materialized.outputRows()));
 	}
 
+	/** The Difference form of a MINUS is not priced for an estimated demand, so its typed form must not be either. */
+	@ParameterizedTest
+	@EnumSource(Semantic.class)
+	void anEstimatedRowDemandPricesExistsButNoFormOfAMinus(Semantic semantic) {
+		Fixture fixture = new Fixture(semantic, 100.0d, 50.0d, 50.0d, 1.0d, 1.0d, false);
+		PackedQueryView limited = spy(fixture.query);
+		doReturn(3.0d).when(limited).expectedRowDemand(anyInt());
+
+		PackedCostEstimate typed = fixture.cost(limited, PackedQueryView.SEMI_ANTI_STREAMING);
+
+		assertEquals(semantic == Semantic.ASSURED_SHARED_MINUS ? 100.0d : 6.0d,
+				typed.plannedDoubleMetric("plannedCorrelationOuterRowsRead", 100.0d));
+	}
+
 	@Test
 	void globalLimitMinusDeclinesTypedProbesAndRetainsIndependentLimit(@TempDir Path dataDirectory) {
 		BindingSetAssignment left = finiteValues("first", "second", "third");
@@ -472,6 +487,10 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 		}
 
 		private PackedCostEstimate cost(int algorithm) {
+			return cost(query, algorithm);
+		}
+
+		private PackedCostEstimate cost(PackedQueryView query, int algorithm) {
 			int implementation = 0;
 			for (int relation = 1; relation <= query.relationCount(); relation++) {
 				if ((query.isSemiJoin(relation) || query.isAntiJoin(relation))

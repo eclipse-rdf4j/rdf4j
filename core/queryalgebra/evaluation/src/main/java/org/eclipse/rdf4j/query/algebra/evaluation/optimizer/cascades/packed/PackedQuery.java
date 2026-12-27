@@ -416,6 +416,14 @@ final class PackedQuery {
 		return bindingFacts.maskOf(other.bindingFacts, otherMaskId);
 	}
 
+	/**
+	 * Numbers the variable sets of another query with the same symbols in the order in which that query met them.
+	 * Returns whether each of them has the same number here, which is not so when this query has already met others.
+	 */
+	boolean takeOverMaskNumbers(PackedQuery other) {
+		return bindingFacts.takeOverMaskNumbers(other.bindingFacts);
+	}
+
 	int intersectMasks(int leftMaskId, int rightMaskId) {
 		return bindingFacts.intersection(leftMaskId, rightMaskId);
 	}
@@ -845,7 +853,18 @@ final class PackedQuery {
 				: Double.POSITIVE_INFINITY;
 	}
 
-	private double[] computeRowDemands() {
+	/**
+	 * The rows of each group that its consumers are expected to read, negative where nothing reads it. In contrast to
+	 * {@link #rowDemand(int)} these are estimates: a filter whose pass ratio is known hands the demand on, for the rows
+	 * it is expected to read.
+	 *
+	 * @param passRatioMetrics the planned metrics that can hold the pass ratio; the first valid one is used
+	 */
+	double[] expectedRowDemands(String... passRatioMetrics) {
+		return computeRowDemands(passRatioMetrics);
+	}
+
+	private double[] computeRowDemands(String... passRatioMetrics) {
 		int count = relationCount();
 		int groups = 0;
 		for (int relId = 1; relId <= count; relId++) {
@@ -862,23 +881,49 @@ final class PackedQuery {
 		}
 		double[] demands = new double[groups + 1];
 		Arrays.fill(demands, -1.0d);
-		raiseRowDemand(relGroup(rootRelId), Double.POSITIVE_INFINITY, demands, firstMember, nextMember);
+		raiseRowDemand(relGroup(rootRelId), Double.POSITIVE_INFINITY, demands, firstMember, nextMember,
+				passRatioMetrics.length == 0 ? null : new boolean[groups + 1], passRatioMetrics);
 		return demands;
 	}
 
 	/** A group read by several consumers keeps the largest demand; an unvisited group is unbounded. */
-	private void raiseRowDemand(int group, double demand, double[] demands, int[] firstMember, int[] nextMember) {
+	private void raiseRowDemand(int group, double demand, double[] demands, int[] firstMember, int[] nextMember,
+			boolean[] expectedPath, String[] passRatioMetrics) {
 		if (group <= 0 || group >= demands.length || demand <= demands[group]) {
 			return;
+		}
+		if (expectedPath != null) {
+			if (expectedPath[group]) {
+				// A filter raises the demand, so a group that is read below itself would never settle.
+				return;
+			}
+			expectedPath[group] = true;
 		}
 		demands[group] = demand;
 		for (int relId = firstMember[group]; relId != 0; relId = nextMember[relId]) {
 			int children = relChildCount(relId);
 			for (int ordinal = 0; ordinal < children; ordinal++) {
-				raiseRowDemand(relChild(relId, ordinal), inputRowDemand(relId, ordinal, demand), demands,
-						firstMember, nextMember);
+				double inputDemand = expectedPath != null && ordinal == 0 && relOperator(relId) == PackedRelOp.FILTER
+						? expectedFilterInput(relId, demand, passRatioMetrics)
+						: inputRowDemand(relId, ordinal, demand);
+				raiseRowDemand(relChild(relId, ordinal), inputDemand, demands, firstMember, nextMember, expectedPath,
+						passRatioMetrics);
 			}
 		}
+		if (expectedPath != null) {
+			expectedPath[group] = false;
+		}
+	}
+
+	/** The input rows a filter reads for {@code demand} result rows; any number when its pass ratio is not known. */
+	private double expectedFilterInput(int relId, double demand, String[] passRatioMetrics) {
+		for (String metric : passRatioMetrics) {
+			double ratio = relPlannedDoubleMetric(relId, metric);
+			if (ratio >= 0.0d && ratio <= 1.0d) {
+				return ratio > 0.0d ? demand / ratio : Double.POSITIVE_INFINITY;
+			}
+		}
+		return Double.POSITIVE_INFINITY;
 	}
 
 	private double inputRowDemand(int relId, int childOrdinal, double demand) {

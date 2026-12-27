@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Read-only primitive-ID view supplied to packed cost and implementation providers. */
@@ -75,6 +76,8 @@ public final class PackedQueryView {
 	private int materializedPrefixResizeThreshold = PackedPrimitiveHash.maximumFill(materializedPrefixSlots.length);
 	private int materializedPrefixCount;
 	private int[] canonicalContextualOperatorRelationIds;
+	private double[] expectedRowDemands;
+	private double[] likelyRowDemands;
 
 	PackedQueryView(PackedQuery query) {
 		this.query = query;
@@ -1018,6 +1021,42 @@ public final class PackedQueryView {
 		return query.rowDemand(relationId);
 	}
 
+	/**
+	 * The number of this relation's output rows that its consumer is expected to read before it stops, or positive
+	 * infinity when that is not known. Unlike {@link #rowDemand(int)} this is an estimate and no bound: a filter above
+	 * the relation reads as many rows as the lower bound of its pass ratio needs for the rows it has to return. Without
+	 * a lower bound above zero, as for a ratio that is only a heuristic, it may read every row: a probe per row that is
+	 * priced for a few of them costs any multiple of that price when the ratio is wrong.
+	 */
+	@InternalUseOnly
+	public double expectedRowDemand(int relationId) {
+		if (expectedRowDemands == null) {
+			expectedRowDemands = query.expectedRowDemands(TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO_LOWER);
+		}
+		return groupDemand(relationId, expectedRowDemands);
+	}
+
+	/**
+	 * Whether {@link #expectedRowDemand(int)} is unknown only because a filter above this relation has a planned pass
+	 * ratio without a usable lower bound. The consumer may then stop early, but a price has no evidence to rely on it.
+	 */
+	@InternalUseOnly
+	public boolean isRowDemandUncertain(int relationId) {
+		if (likelyRowDemands == null) {
+			likelyRowDemands = query.expectedRowDemands(TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO_RAW,
+					TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO);
+		}
+		return expectedRowDemand(relationId) == Double.POSITIVE_INFINITY
+				&& groupDemand(relationId, likelyRowDemands) < Double.POSITIVE_INFINITY;
+	}
+
+	private double groupDemand(int relationId, double[] demands) {
+		int group = query.relGroup(relationId);
+		return group > 0 && group < demands.length && demands[group] >= 0.0d
+				? demands[group]
+				: Double.POSITIVE_INFINITY;
+	}
+
 	public boolean isSlice(int relationId) {
 		return query.relOperator(relationId) == PackedRelOp.SLICE;
 	}
@@ -1172,6 +1211,10 @@ public final class PackedQueryView {
 	/** The mask of this query for a variable set of another invocation of the same query family. */
 	int maskOf(PackedQuery other, int otherMaskId) {
 		return query.maskOf(other, otherMaskId);
+	}
+
+	boolean takeOverMaskNumbers(PackedQuery other) {
+		return query.takeOverMaskNumbers(other);
 	}
 
 	/** Returns the deterministic binding names represented by one query-local planner mask. */
