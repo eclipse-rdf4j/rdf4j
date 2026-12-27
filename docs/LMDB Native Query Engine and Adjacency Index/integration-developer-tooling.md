@@ -37,8 +37,8 @@ and [PR verification](../../../.github/workflows/pr-verify.yml).
 
 ## Maven workspace isolation
 
-The new [`mvn-agent.py`](../../../scripts/mvn-agent.py) uses the shared
-[`maven_workspace.py`](../../../.codex/skills/mvnf/scripts/maven_workspace.py)
+[`mvn-agent.py`](../../scripts/mvn-agent.py) uses the shared
+[`maven_workspace.py`](../../.codex/skills/mvnf/scripts/maven_workspace.py)
 helpers also used by the Maven test-runner skill. It requires a workspace ID
 (`--workspace` or `MVNF_WORKSPACE`) and a literal `--` separating runner
 options from Maven arguments; it validates inherited and forwarded Maven
@@ -47,13 +47,65 @@ output/log paths, records the run, and writes Maven output there. This is a
 cooperative isolation scheme for multiple local worker runs, not a separate
 Maven implementation or a promise that all external tools honor the same
 workspace. It is integrated with the root
-[`workspace-build-root` profile](../../../pom.xml), whose output roots are
+[`workspace-build-root` profile](../../pom.xml), whose output roots are
 covered in [build and packaging](integration-build-and-packaging.md).
 
 The source-level `test_maven_workspace_pom.py` protects the POM/profile
 contract and the existence of the runner; `test_token_efficient_output.py`
 protects output summarization behavior. These tests document regression
 coverage; their presence is not a current test result.
+
+## Rerunning focused tests
+
+Run [`mvnf`](../../.codex/skills/mvnf/SKILL.md) from the checkout root. Keep the
+same workspace ID for successive edits. Give concurrent workers distinct IDs.
+Omit `--workspace` and `--threads` for the ordinary local build directory.
+
+```sh
+python3 .codex/skills/mvnf/scripts/mvnf.py --workspace mychecks --threads 4 LmdbSnapshotForkReuseTest --retain-logs
+```
+
+The runner records which installed dependencies and compiled outputs it verified.
+Every request clears old reports and executes the selected tests again. Check
+the install decision, Maven goals and new Surefire reports to distinguish
+reuse from a skipped test. The direct path below applies to recognized unit
+test lifecycles on Maven 3.10.0 and JDK 27, compiling for Java 25.
+
+| Change since the last verified run | Expected work |
+| --- | --- |
+| Same inputs, same or different eligible method in the module | Run test setup and Surefire directly, with zero installation and compilation |
+| Only the selected module's test sources changed | Keep production classes, regenerate test outputs and execute the tests |
+| A prerequisite changed | Reinstall the affected dependency chain and verify the target |
+| Another named worker needs identical prerequisites | Copy a verified dependency snapshot into the worker's private repository |
+| The runner cannot establish compatibility | Run the normal Maven lifecycle and rebuild any unverified inputs |
+
+The test-only path rebuilds **all** test sources in the target. A deleted
+test, a generated helper, or a backdated edit can otherwise leave stale
+classes. Changes to another module's tests can affect an installed test JAR
+or an inherited packaging step. Use `--clean` for a fresh integrated root
+installation and verification. Keep the full CI checks for release qualification.
+
+### Why the original build compiled LMDB twice
+
+In a Maven 3.10.0 reproduction, the compiler reported a changed dependency
+during module verification immediately after a root quick install.
+Comparing the compiler's `dependencies.lst` files showed that 32 of 62 main
+classpath entries and 51 of 132 test entries switched from reactor build
+paths to local repository paths. Their JAR bytes, timestamps, sizes and
+classpath positions matched. Examples included `rdf4j-sail-base`,
+`rdf4j-queryalgebra-evaluation` and the `rdf4j-queryrender` tests JAR.
+Recompiling main sources also changed the main output directory on the
+test classpath.
+
+For a supported cold build, `mvnf` installs prerequisites with the target
+excluded. Verification compiles the target once against those installed
+paths. Subsequent runs check the build inputs, compiler and runtime settings,
+installed artifacts and compiled files before reusing them.
+
+LMDB data has a separate lifecycle. The [fixture guide](../../scripts/lmdb_fixture.md)
+describes how to use verified seeds and check that a compatible adjacency
+snapshot actually restored. Keep the same private native files across the
+checkpoint save and reopen. Recovery and mutation tests still own their stores.
 
 ## Compliance and report helpers
 
