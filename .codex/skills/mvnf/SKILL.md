@@ -67,9 +67,11 @@ with reliable file identities and change times and cooperative ownership of the 
 - On a recognized unit test lifecycle, a confirmed zero-test result returns an error. Check the selector
   and filters. An all-skipped selection is reported separately. Neither outcome authorizes direct reruns.
 - A failed normal verification of a recognized core module can retain independently checked prerequisites.
-  The retry always runs the verification lifecycle. It cleans the target unless verified main classes
-  survived the failed attempt unchanged, in which case it discards the partial test outputs. Failed targets
-  never publish shared snapshots. An explicit JVM `-Duser.home` override disables reuse because it can
+  The retry runs the full verification lifecycle. After a confirmed LMDB assertion failure on POSIX,
+  both compilers can reuse unchanged output when the runner proves it predates test execution.
+  Otherwise it discards the partial test outputs or cleans the target if production output is uncertain.
+  A failed verification never authorizes direct goals or a shared snapshot.
+- An explicit JVM `-Duser.home` override disables reuse because it can
   redirect Maven settings and toolchains outside the checked directories. External JVM argument files,
   custom compiler executables and free-form compiler arguments in a POM also disable reuse. They can
   reference files outside the tracked sources and dependencies. A startup script such as `~/.mavenrc` can run commands

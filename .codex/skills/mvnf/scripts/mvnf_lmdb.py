@@ -169,7 +169,7 @@ class EmptySelection(MavenWorkspaceError):
 
 
 def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, named: bool,
-                   failed: bool = False) -> int | None:
+                   failed: bool = False, require_clean: bool = False) -> int | None:
     """Validate the requested outcome and return executed tests, or None if the evidence is incomplete."""
     try:
         if not (build / "test-classes").is_dir():
@@ -181,25 +181,27 @@ def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, 
         return None
     expected = profile.setup if direct else profile.verify
     if failed:
-        # Only a previously verified direct invocation can carry its proof across
-        # a failed assertion. Maven stops at Surefire, before the final Spotless check.
+        # Maven stops at Surefire. A normal lifecycle has not passed packaging
+        # or the final Spotless check and may never grant a direct-test proof.
         failure = ("[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test "
                    f"(default-test) on project {profile.artifact}: There are test failures.")
-        if not direct or [line for line in lines if line.startswith("[ERROR] Failed to execute goal ")] != [failure]:
+        if [line for line in lines if line.startswith("[ERROR] Failed to execute goal ")] != [failure]:
             return None
-        if not named:
-            expected = expected[:-1]
+        expected = expected[:expected.index(_SETUP[-1]) + 1]
     observed = [line for line in lines if line.startswith("[INFO] --- ")]
     # The initial prerequisite install can request clean verify on the selected target.
     if not direct and observed[:1] == [f"[INFO] --- clean:3.5.0:clean (default-clean) @ {profile.artifact} ---"]:
         observed = observed[1:]
+    elif require_clean:
+        return None
     if observed != [f"[INFO] --- {goal} @ {profile.artifact} ---" for goal in expected]:
         return None
     if not direct:
         rules = [line for line in lines if line.startswith("[INFO] Rule ")]
         if rules != [f"[INFO] Rule 0: {rule} passed" for rule in _RULES]:
             return None
-        if named and ("[INFO] Spotless apply skipped" not in lines or "[INFO] Spotless check skipped" not in lines):
+        if named and ("[INFO] Spotless apply skipped" not in lines
+                      or (not failed and "[INFO] Spotless check skipped" not in lines)):
             return None
     statuses = {"[INFO] BUILD SUCCESS", "[INFO] BUILD FAILURE", "[ERROR] BUILD FAILURE"}
     outcome = "[ERROR] BUILD FAILURE" if failed else "[INFO] BUILD SUCCESS"
@@ -210,7 +212,7 @@ def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, 
     reports = build / "surefire-reports"
     tests = skipped = failures = 0
     try:
-        if reports.is_symlink():
+        if reports.is_symlink() or (failed and any(reports.glob("*.dump*"))):
             return None
         for path in reports.glob("TEST-*.xml"):
             if path.is_symlink() or not path.is_file():

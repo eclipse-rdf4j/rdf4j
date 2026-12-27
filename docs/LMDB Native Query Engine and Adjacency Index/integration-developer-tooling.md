@@ -75,6 +75,7 @@ test lifecycles on Maven 3.10.0 and JDK 27, compiling for Java 25.
 | --- | --- |
 | Same inputs, same or different eligible method in the module | Run test setup and Surefire directly, with zero installation and compilation |
 | Only the selected module's test sources changed | Keep production classes, regenerate test outputs and execute the tests |
+| An LMDB assertion failed during normal verification | Run verification again and reuse compilation when output checks pass |
 | A prerequisite changed | Reinstall the affected dependency chain and verify the target |
 | Another named worker needs identical prerequisites | Copy a verified dependency snapshot into the worker's private repository |
 | The runner cannot establish compatibility | Run the normal Maven lifecycle and rebuild any unverified inputs |
@@ -84,6 +85,14 @@ test, a generated helper, or a backdated edit can otherwise leave stale
 classes. Changes to another module's tests can affect an installed test JAR
 or an inherited packaging step. Use `--clean` for a fresh integrated root
 installation and verification. Keep the full CI checks for release qualification.
+
+On POSIX, an LMDB assertion failure can leave reusable compiled classes in
+the same workspace. The runner checks Maven's execution sequence, fresh
+Surefire results and the compiler outputs, including whether any class
+changed during the test. The failed run still returns a failure. It cannot
+publish a dependency snapshot or authorize direct Surefire goals. If you
+edit the test again, the runner checks the production classes independently
+before deciding which outputs to regenerate.
 
 ### Sharing prerequisites between workers
 

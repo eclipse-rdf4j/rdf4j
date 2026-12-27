@@ -781,8 +781,11 @@ def main() -> int:
                     _delete_logs([log_paths[1]])
                 return 0
 
-            if reusable and direct and rc == 1 and mvnf_lmdb.verified_tests(
-                    log_paths[1], module_build_directory, profile, direct=True, named=named, failed=True):
+            assertions = (reusable and rc == 1 and profile is not None and (direct or module == "core/sail/lmdb")
+                          and mvnf_lmdb.verified_tests(log_paths[1], module_build_directory, profile,
+                                                      direct=direct, named=named, failed=True,
+                                                      require_clean=choice.verify_flags == ("clean",)))
+            if direct and assertions:
                 # The failed assertions do not certify any build. Preserve the previous
                 # successful verify only if all its input and output checks still pass.
                 verify_install(
@@ -795,6 +798,7 @@ def main() -> int:
                     choice, repo_root, workspace_paths, module, module_build_directory,
                     install_cmd, verify_cmd, version_output,
                     workspace_paths.run_id if workspace_paths else registration.run_id, retry=True,
+                    assertions=bool(assertions),
                 )
             print("\n[mvnf] Tests failed.")
             _print_report_summary(

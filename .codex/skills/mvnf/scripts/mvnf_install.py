@@ -343,6 +343,8 @@ class BuildChoice:
     previous: str = ""
     publish: bool = False
     direct_verified: str = ""
+    compiled_retry: bool = False
+    test_only: bool = False
     reused_outputs: dict[str, str] | None = None
     source_keys: dict[str, str] | None = None
     source_start: int = 0
@@ -664,15 +666,22 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                 return choice
             # Every change outside selected tests is in a proven unrelated module.
         choice.install = False
-        # A failed verification cannot authorize its target outputs. Only
-        # retain main classes when they came from a previous successful run
-        # and were checked both before and after the failed verification.
-        if retry and retry != "main":
+        # Re-run the entire verification lifecycle on unchanged assertion retries.
+        # Both compilers can check their existing outputs. No direct goals or sharing.
+        choice.compiled_retry = (retry in ("compiled", "compiled-tests") and not changed and module == "core/sail/lmdb"
+                                 and previous["sourceKeys"] == keys)
+        verified_main = retry in ("main", "compiled-tests")
+        if retry and not verified_main and not choice.compiled_retry:
             choice.verify_flags = ("clean",)
             choice.reason = "retry target with verified prerequisites"
             return choice
-        refresh_tests = bool(test_changes) or retry == "main"
+        # A failed refresh can keep both the previously verified production classes
+        # and its fresh test compilation. A subsequent test edit invalidates only the latter.
+        choice.test_only = bool(test_changes) or verified_main
+        refresh_tests = choice.test_only and not choice.compiled_retry
         choice.reason = "selected tests changed" if refresh_tests else "verified inputs unchanged"
+        if choice.compiled_retry:
+            choice.reason = "retry assertions with unchanged compiled outputs"
         protected = ("repository", "classes") if refresh_tests else ("repository", "classes", "test-classes")
         choice.reused_outputs = {name: previous[name] for name in protected}
         if choice.direct_verified:
@@ -695,8 +704,49 @@ def _independent_install(choice: BuildChoice, root: Path, paths: WorkspacePaths 
             and (not choice.install or bool(choice.install_flags)) and _default_model(root, verify))
 
 
+def _compiled_before_tests(root: Path, paths: WorkspacePaths | None, build: Path) -> bool:
+    """Only the pinned LMDB lifecycle writes this Ant file between javac and Surefire."""
+    if os.name != "posix":
+        return False
+    try:
+        marker = build / "antrun/build-main.xml"
+        device, _, _, _, boundary = _stamp(marker)
+        manifest = build / "maven-status/maven-compiler-plugin/testCompile/default-testCompile/createdFiles.lst"
+        compiled = _stamp(manifest)[-1]
+        if compiled >= boundary:
+            return False
+        # Check inode change times, including directories for removed files. A
+        # backdated edit or an ambiguous timestamp must not survive the retry.
+        for name in ("classes", "test-classes", "maven-status/maven-compiler-plugin",
+                     "generated-sources", "generated-test-sources"):
+            folder = build / name
+            directories = {}
+            cutoff = boundary if name.startswith("maven-status/") else compiled
+            for item in _files(folder, directories=directories):
+                stamp = _stamp(item)
+                # Both compilers and JMH must have finished before testCompile
+                # recorded its outputs, even if a test touched the Ant file.
+                generated = item.name.endswith(".class") or item.name in {"CompilerHints", "BenchmarkList"}
+                if stamp[0] != device or stamp[-1] >= (compiled if generated else boundary):
+                    return False
+            if any(stamp[0] != device or stamp[-1] >= cutoff for stamp in directories.values()):
+                return False
+        if paths:
+            # Mockito is staged after Ant. Check the copy against the protected dependency.
+            agent, = (build / "test-agents").glob("mockito-core-*.jar")
+            version = agent.stem.removeprefix("mockito-core-")
+            jar = Path("org/mockito/mockito-core") / version / agent.name
+            origin = paths.repository / jar
+            if _source_digest(agent) != _source_digest(origin if origin.exists() else root / ".m2_repo" / jar):
+                return False
+        return _stamp(marker)[-1] == boundary
+    except (OSError, ValueError):
+        return False
+
+
 def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None, module: str, module_build: Path,
-                   install: list[str], verify: list[str], version: str, run_id: str, *, retry: bool = False) -> None:
+                   install: list[str], verify: list[str], version: str, run_id: str, *, retry: bool = False,
+                   assertions: bool = False) -> None:
     if choice.sources is None:
         return
     try:
@@ -734,13 +784,17 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
                 print("[mvnf] Build inputs changed during this run. No install receipt saved.")
                 return
         # Check a new direct proof before trusting its first set of outputs.
-        # A failed test-only edit can reuse main outputs only, never its test resources.
+        # A pristine named producer begins with an empty build. A later producer
+        # needs the observed clean goal or an unchanged guarded local retry.
+        compiled = (retry and assertions and module == "core/sail/lmdb"
+                    and (choice.verify_flags == ("clean",) or choice.compiled_retry
+                         or choice.test_only or choice.publish))
         check_copies = module.startswith("core/") and (
-            choice.direct_verified == run_id or (retry and "classes" in choice.reused_outputs))
+            compiled or choice.direct_verified == run_id or (retry and "classes" in choice.reused_outputs))
         resources = {} if check_copies else None
         data = dict(context=choice.context, module=module, sources=sources, run=run_id, sourceKeys=keys,
                     sourceStart=started, **_outputs(root, paths, module_build, resources=resources))
-        if retry and resources is not None:
+        if retry and not compiled and resources is not None:
             prefix = str(module_build / "classes") + os.sep
             resources = {p: digest for p, digest in resources.items() if p.startswith(prefix)}
         protected = choice.reused_outputs or {}
@@ -755,11 +809,14 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
             print("[mvnf] Keeping verified prerequisites only. Rechecking the clean target next time.")
             data["retry"] = "prerequisites"
         elif resources is not None and not _core_resources_match(
-                root, module, module_build, sources, resources, main_only=retry):
+                root, module, module_build, sources, resources, main_only=retry and not compiled):
             print("[mvnf] Resource copies diverged. Rechecking the clean target next time.")
             data["retry"] = "prerequisites"
+        elif compiled and _compiled_before_tests(root, paths, module_build):
+            data["retry"] = "compiled-tests" if choice.test_only else "compiled"
         elif retry:
-            data["retry"] = "main" if "classes" in choice.reused_outputs else "prerequisites"
+            data["retry"] = ("main" if (choice.test_only or not choice.compiled_retry)
+                             and "classes" in choice.reused_outputs else "prerequisites")
         elif choice.direct_verified:
             data["direct_verified"] = choice.direct_verified
         data["checksum"] = _digest(data)
