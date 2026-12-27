@@ -1294,6 +1294,7 @@ final class LmdbNativeFactorizedRows {
 		private long driverRows = -1;
 		private int probesBeforeFilter;
 		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
+		private LmdbNativeLexicalCandidates.MembershipFilter coldMembership;
 		private LmdbNativeStructuralFilter.MaskTree membership;
 		private NativeLmdbQuerySource.NativeAdjacency incoming;
 		private LmdbQueryMemoryManager.Reservation membershipMemory;
@@ -1383,6 +1384,11 @@ final class LmdbNativeFactorizedRows {
 					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.open(pattern, filters[0], row);
 					if (postingFilter != null) {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+					} else {
+						// Leave the learned and posting routes first choice. Only a sustained
+						// run of actual probes can justify a second, independent incoming cursor.
+						coldMembership = LmdbNativeLexicalCandidates.MembershipFilter.openJoined(pattern, filters[0],
+								row);
 					}
 				}
 				return;
@@ -1779,6 +1785,18 @@ final class LmdbNativeFactorizedRows {
 						return decision > 0;
 					}
 				}
+				if (ok && coldMembership != null) {
+					int decision = coldMembership.decision(row);
+					if (coldMembership.unproductive()) {
+						var retired = coldMembership;
+						coldMembership = null;
+						retired.close();
+					}
+					if (decision != 0) {
+						filters[0].recordPageOutcome(decision > 0, 1);
+						return decision > 0;
+					}
+				}
 				if (ok && pairMask != 0) {
 					return acceptPair(row);
 				}
@@ -1860,6 +1878,8 @@ final class LmdbNativeFactorizedRows {
 			incoming = null;
 			failure = KernelRuntime.closeResource(postingFilter, failure);
 			postingFilter = null;
+			failure = KernelRuntime.closeResource(coldMembership, failure);
+			coldMembership = null;
 			failure = KernelRuntime.closeResource(membershipMemory, failure);
 			pairAnswers = null;
 			failure = KernelRuntime.closeResource(pairMemory, failure);

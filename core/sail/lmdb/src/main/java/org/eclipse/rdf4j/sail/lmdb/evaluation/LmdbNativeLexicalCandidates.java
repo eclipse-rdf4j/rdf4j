@@ -127,6 +127,7 @@ final class LmdbNativeLexicalCandidates {
 	static final class MembershipFilter implements AutoCloseable {
 		private static final int SAMPLE = 64;
 		private final MaskTree mask;
+		private final boolean exclusionsOnly;
 		private final Reservation memory;
 		private final NativeProbe probe;
 		private final NativeAdjacency view;
@@ -140,8 +141,9 @@ final class LmdbNativeLexicalCandidates {
 		private int outcome;
 
 		private MembershipFilter(MaskTree mask, Reservation memory, NativeProbe probe, NativeAdjacency view,
-				int capacity, int slot) {
+				int capacity, int slot, boolean exclusionsOnly) {
 			this.mask = mask;
+			this.exclusionsOnly = exclusionsOnly;
 			this.memory = memory;
 			this.probe = probe;
 			this.view = view;
@@ -171,6 +173,12 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			MaskTree mask = LmdbNativeStructuralFilter.learnedMask(pattern, filter, row);
+			// Joined rows retain the original FILTER for individual misses. Batch screens
+			// require complete decisions and have their own admission policy.
+			boolean exclusionsOnly = mask == null && capacity == 0;
+			if (exclusionsOnly) {
+				mask = LmdbNativeStructuralFilter.evidenceMask(pattern, filter, row);
+			}
 			if (mask == null) {
 				return null;
 			}
@@ -190,7 +198,7 @@ final class LmdbNativeLexicalCandidates {
 				view = probe.adjacency(pattern.p.constant, false);
 				cancellation.checkpointNow();
 				if (view != null) {
-					return new MembershipFilter(mask, memory, probe, view, capacity, pattern.o.slot);
+					return new MembershipFilter(mask, memory, probe, view, capacity, pattern.o.slot, exclusionsOnly);
 				}
 			} catch (IOException | RuntimeException | Error failure) {
 				KernelRuntime.rethrowCloseFailureIfNotPrimary(release(view, probe, memory, failure), failure);
@@ -215,6 +223,10 @@ final class LmdbNativeLexicalCandidates {
 					return outcome;
 				}
 				int result = mask.probe(view, id);
+				if (exclusionsOnly && result > 0) {
+					// A partially learned subtree never authorizes acceptance on the cold path.
+					result = 0;
+				}
 				row.cursorCancellation().checkpointNow();
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual", 1);
 				if (result == 0) {

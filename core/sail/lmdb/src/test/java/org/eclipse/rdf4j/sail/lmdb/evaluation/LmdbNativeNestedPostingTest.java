@@ -37,6 +37,8 @@ import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -48,6 +50,45 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbNativeNestedPostingTest {
 	private static final String SELECT = "SELECT ?item ?label WHERE { ?item <urn:member> <urn:company> . "
 			+ "?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+
+	@ParameterizedTest
+	@ValueSource(strings = { "factorizedRows", "nestedLoop" })
+	void coldJoinedTailSkipsImpossibleLabelsBeforeDecoding(String route, @TempDir File directory,
+			TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			seed(actual, generic);
+			var vf = actual.getValueFactory();
+			var subject = vf.createIRI("urn:i128");
+			var label = vf.createIRI("urn:label");
+			for (var connection : List.of(actual, generic)) {
+				connection.add(subject, label, vf.createLiteral("Ж߆", "en"));
+				connection.add(subject, label, vf.createLiteral("Ж߆", "en"), vf.createIRI("urn:graph"));
+				connection.add(subject, label, vf.createLiteral("߆Ж", "en"));
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String text = SELECT.replace("LCASE(STR(?label)), 'helmet'", "STR(?label), 'Ж߆'");
+			var expected = reference(generic, text);
+			assertThat(expected).hasSize(4);
+			var work = verifyLate(actual, text, expected, route, reporter);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(work.toString()).contains("strategy: " + route);
+			assertThat(metric(work.toGenericPlanNode(), "lexicalMembershipProbesActual")).isGreaterThan(1000L);
+			assertThat(metric(work.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 512L);
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
