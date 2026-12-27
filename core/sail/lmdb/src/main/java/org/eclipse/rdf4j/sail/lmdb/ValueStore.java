@@ -1084,6 +1084,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private int unusedDbi;
 	/** The last revision in {@code unused_ids} that dates from before this store was opened, 0 if there is none. */
 	private long inheritedUnusedRevision;
+	// A reverse-only parent no longer owns its component reference counts. A bare lookup must not
+	// interpret a recycled component ID as part of the original term. No per-value history is retained.
+	private volatile long physicallyReclaimedThrough;
 	// database with free IDs
 	private int freeDbi;
 	// database with internal reference counts for IRIs and namespaces
@@ -8043,7 +8046,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 			}
 			return !hasDictionaryRecord(stack, txn, id) ? RawIdState.MISSING
-					: unused ? RawIdState.RETIRED : RawIdState.LIVE;
+					: unused ? historicalRawState(stack, txn, id, true, -1L) : RawIdState.LIVE;
 		}
 		MDBVal key = MDBVal.malloc(stack).mv_data(id2data(idBuffer(stack), id).flip());
 		MDBVal data = MDBVal.malloc(stack);
@@ -8059,15 +8062,45 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			// An exact seek per distinct retirement cohort avoids hashing every byte of a long lexical just
 			// to issue a shell. Bound seeks as a function of payload size, never of backlog size.
 			int budget = Math.min(128, 1 + (record.remaining() >>> 13));
-			RawIdState state = findRawRetirement(stack, txn, id, budget);
-			if (state != null) {
-				return state;
+			long cohort = rawRetirementCohort(stack, txn, id, budget);
+			if (cohort == 0L) {
+				return RawIdState.LIVE;
+			}
+			if (cohort > 0L) {
+				// A repaired dependency may leave an obsolete hint for a still-active forward owner.
+				return hasActiveValueMapping(stack, txn, id, record) ? RawIdState.LIVE
+						: historicalRawState(stack, txn, id, rawRecordHasDependencies(id, record), cohort);
 			}
 		}
-		return hasActiveValueMapping(stack, txn, id, record) ? RawIdState.LIVE : RawIdState.RETIRED;
+		return hasActiveValueMapping(stack, txn, id, record) ? RawIdState.LIVE
+				: historicalRawState(stack, txn, id, rawRecordHasDependencies(id, record), -1L);
 	}
 
-	private RawIdState findRawRetirement(MemoryStack stack, long txn, long id, int budget) throws IOException {
+	private boolean rawRecordHasDependencies(long id, ByteBuffer record) {
+		return ValueIds.getIdType(id) == ValueIds.T_URI
+				|| record.get(record.position()) == LITERAL_VALUE
+						&& Varint.readUnsigned(record, record.position() + 1) > 0L;
+	}
+
+	private RawIdState historicalRawState(MemoryStack stack, long txn, long id, boolean hasDependencies,
+			long knownCohort) throws IOException {
+		if (hasDependencies) {
+			// While the parent was live, its reference counts kept its children live. Thus all descendants
+			// retire in the same or a later cohort. After that cohort has been touched we cannot distinguish
+			// an original child from a new owner of the same numeric ID, even when every reverse lookup succeeds.
+			// On reopen the prior physical-reclamation history is unknown for inherited cohorts. An aborted
+			// reclamation can also make this conservative, but cannot authorize reconstructing a hybrid RDF term.
+			long unsafeThrough = Math.max(physicallyReclaimedThrough, inheritedUnusedRevision);
+			if (unsafeThrough != 0
+					&& (knownCohort > 0 ? knownCohort : rawRetirementCohort(stack, txn, id, 128)) <= unsafeThrough) {
+				return RawIdState.MISSING;
+			}
+		}
+		return RawIdState.RETIRED;
+	}
+
+	/** First matching retirement revision; zero if absent, negative if the bounded proof did not finish. */
+	private long rawRetirementCohort(MemoryStack stack, long txn, long id, int budget) throws IOException {
 		PointerBuffer handle = stack.mallocPointer(1);
 		E(mdb_cursor_open(txn, unusedDbi, handle));
 		long cursor = handle.get(0);
@@ -8082,14 +8115,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				Varint.writeUnsigned(bytes, revision);
 				key.mv_data(id2data(bytes, id).flip());
 				if (E(mdb_get(txn, unusedDbi, key, data)) == MDB_SUCCESS) {
-					return RawIdState.RETIRED;
+					return revision;
 				}
 				bytes.clear();
 				Varint.writeUnsigned(bytes, revision + 1L);
 				key.mv_data(bytes.flip());
 				rc = E(mdb_cursor_get(cursor, key, data, MDB_SET_RANGE));
 			}
-			return rc == MDB_NOTFOUND ? RawIdState.LIVE : null;
+			return rc == MDB_NOTFOUND ? 0L : -1L;
 		} finally {
 			mdb_cursor_close(cursor);
 		}
@@ -8475,7 +8508,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Gets the value for the specified ID.
+	 * Gets the value for the specified ID. A reverse-only record cannot be returned if the original identities of its
+	 * referenced namespace, datatype or triple components can no longer be established.
 	 *
 	 * @param id A value ID.
 	 * @return The value for the ID, or <tt>null</tt> no such value could be found.
@@ -16853,6 +16887,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							if (!freeIds && txn == writeTxn) {
 								ensurePendingValueAssociation();
 								nativeMutation = true;
+							}
+							// Publish the conservative horizon before any native reuse can become visible. The
+							// single writer advances it only once per newly reached retirement cohort.
+							if (revisionOfId > physicallyReclaimedThrough) {
+								physicallyReclaimedThrough = revisionOfId;
 							}
 							// Keep the same key width. The successor replaces ID_KEY with a seekable family.
 							if (format.isLegacy()) {

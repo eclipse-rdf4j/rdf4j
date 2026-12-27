@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -135,6 +136,12 @@ class ValueStoreAsyncCleanupTest {
 	void retiredTripleAndItsIndependentlyRecycledChildrenKeepTheirPayload(@TempDir Path directory) throws Exception {
 		try (ClosingValueStore values = new ClosingValueStore(directory,
 				config(true).setValueCacheSize(0).setInlineLiterals(false))) {
+			// An older, unrelated physically reclaimed cohort must not exclude newer complete terms.
+			long previous = store(values, VF.createBNode("earlier-cohort"));
+			values.startTransaction(true);
+			values.gcIds(Set.of(previous), new HashSet<>());
+			values.commit();
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(16) > 0);
 			IRI predicate = VF.createIRI("urn:nested:predicate");
 			Literal leaf = VF.createLiteral("old leaf", VF.createIRI("urn:nested:datatype"));
 			Value original = VF.createTripleTerm(VF.createBNode("parent"), predicate,
@@ -167,8 +174,10 @@ class ValueStoreAsyncCleanupTest {
 		}
 	}
 
-	@Test
-	void incompleteRetiredTripleCannotEscapeAsFutureLookup(@TempDir Path directory) throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void incompleteRetiredTripleCannotEscapeAsFutureLookup(boolean inspectWhileMissing, @TempDir Path directory)
+			throws Exception {
 		try (ClosingValueStore values = new ClosingValueStore(directory, config(true).setValueCacheSize(0))) {
 			Value child = VF.createBNode("removed-child");
 			Value term = VF.createTripleTerm(VF.createBNode("retained-subject"), VF.createIRI("urn:retained:p"), child);
@@ -184,9 +193,44 @@ class ValueStoreAsyncCleanupTest {
 			values.completeStoreInitialization(ids -> ids.remove(termId));
 			assertTrue(values.reclaimPersistedUnusedIdsBatch(32) > 0);
 			assertNull(values.getValue(childId));
-			assertNull(values.getLazyValue(termId));
-			assertNull(values.getValue(termId));
+			if (inspectWhileMissing) {
+				assertNull(values.getLazyValue(termId));
+				assertNull(values.getValue(termId));
+			}
 			assertEquals(childId, store(values, VF.createBNode("replacement-child")));
+			assertNull(values.getLazyValue(termId), "the replacement must not manufacture a hybrid parent");
+			assertNull(values.getValue(termId));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void retiredIriOrTypedLiteralCannotCaptureARecycledDependency(boolean typed, @TempDir Path directory)
+			throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory,
+				config(true).setValueCacheSize(64).setInlineLiterals(false))) {
+			IRI datatype = VF.createIRI("urn:original:", "datatype");
+			Value original = typed ? VF.createLiteral("value", datatype) : VF.createIRI("urn:original:", "local");
+			long owner = store(values, original);
+			long dependency = Varint.readUnsigned(ByteBuffer.wrap(values.getData(owner)), 1);
+			values.startTransaction(true);
+			Set<Long> children = new HashSet<>();
+			values.gcIds(Set.of(owner), children);
+			assertTrue(children.contains(dependency));
+			values.gcIds(Set.of(dependency), new HashSet<>());
+			values.commit();
+			values.completeStoreInitialization(ids -> ids.remove(owner));
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(16) > 0);
+			IRI replacementDatatype = VF.createIRI("urn:replacement:", "type");
+			if (typed) {
+				assertEquals(dependency, store(values, replacementDatatype));
+			} else {
+				long iri = store(values, replacementDatatype);
+				assertEquals(dependency, Varint.readUnsigned(ByteBuffer.wrap(values.getData(iri)), 1),
+						"namespace ID actually reused");
+			}
+			assertNull(values.getValue(owner, ValuePosition.OBJECT));
+			assertNull(values.getLazyValue(owner, ValuePosition.PREDICATE));
 		}
 	}
 
