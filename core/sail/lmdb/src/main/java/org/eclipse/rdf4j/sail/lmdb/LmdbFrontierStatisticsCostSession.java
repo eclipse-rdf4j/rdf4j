@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateAr
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateDisposition;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateKey;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 
@@ -296,6 +297,12 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 				completePhysical(PhysicalEventKey.OPERATOR, relationId, context, output);
 				return;
 			}
+		}
+		int joinedProof = innerJoin ? learnableJoinProof(input, right, context, output) : 0;
+		if (bindingSource == 0) {
+			bindingSource = joinedProof;
+		}
+		if (bindingSource == 0 && canAttachState(output) && input != null) {
 			bindingSource = innerJoin
 					? right == null ? 0 : bindings.join(input.bindingSource(), right.bindingSource(), context)
 					: bindings.selection(relationId, input.bindingSource(), context);
@@ -305,8 +312,22 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 				&& semanticProofs.describes(input.semanticProof(), input.relations());
 		semiAntiCosting.refine(relationId, inputInventoryComplete ? input.relations() : EMPTY_RELATIONS,
 				inputInventoryComplete ? input.summary() : null, context, output, populationQualified);
-		learning.applyOperator(relationId, inputInventoryComplete ? input.relations() : EMPTY_RELATIONS,
-				context, output, populationQualified);
+		if (joinedProof != 0) {
+			/*
+			 * The last join of a region is the same bag as any other join of these operands. Its execution teaches the
+			 * bag's identity, so its rows are looked up there too: whatever order the region was joined in, and also
+			 * when a finite domain stands in for one of the relation's own operands.
+			 */
+			learning.applyIntermediateJoin(union(input.relations(), right.relations()), context, output,
+					semanticProofs.semanticAtoms(joinedProof), true);
+			if (proof == 0 && output.evidenceGuarantee() == EvidenceGuarantee.LEARNED_CALIBRATED) {
+				// The rows are now those of the whole bag, and the physical event that follows has to keep them.
+				proof = joinedProof;
+			}
+		} else {
+			learning.applyOperator(relationId, inputInventoryComplete ? input.relations() : EMPTY_RELATIONS,
+					context, output, populationQualified);
+		}
 		if (innerJoin) {
 			int[] relations = input != null && right != null ? union(input.relations(), right.relations()) : null;
 			boolean complete = inputInventoryComplete && right != null
@@ -323,6 +344,21 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 			clearEvidenceState(output);
 		}
 		completePhysical(PhysicalEventKey.OPERATOR, relationId, context, output);
+	}
+
+	/** The bag of both operands, or zero when they do not certify one that is read without any outer binding. */
+	private int learnableJoinProof(MappedEvidenceState left, MappedEvidenceState right, PackedCostContext context,
+			PackedCostEstimate output) {
+		// Until its access is priced, a finite domain that replaces a FILTER keeps the FILTER's rows and work ceiling.
+		if (left == null || right == null || !canAttachState(output)
+				|| TelemetryMetricNames.ESTIMATE_FUSION_FINITE_FILTER_SEMANTIC_FALLBACK
+						.equals(output.estimateFusion())) {
+			return 0;
+		}
+		int joined = semanticProofs.join(left.semanticProof(), right.semanticProof());
+		return semanticProofs.unconditioned(joined) && semanticProofs.compatibleContext(joined, context, output)
+				? joined
+				: 0;
 	}
 
 	@Override

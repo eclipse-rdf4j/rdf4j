@@ -174,6 +174,9 @@ class LmdbMedicalQ9PlanStabilityIT {
 				String learnedQ9Plan = benchmark.explainOptimizedPlan(q9);
 				Set<LearningIdentity> q9Identities = learningIdentities(learnedQ9Plan);
 				assertTrue(!q9Identities.isEmpty(), learnedQ9Plan);
+				assertTrue(!learnedLogicalIdentities(learnedQ9Plan).isEmpty(),
+						() -> "The trained q9 plan must use learned evidence that q10 could take over:\n"
+								+ learnedQ9Plan);
 
 				String q10AfterQ9 = benchmark.explainOptimizedPlan(q10);
 				Set<LearningIdentity> q10ReusedEvidence = learnedLogicalIdentities(q10AfterQ9);
