@@ -35,6 +35,7 @@ import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -218,6 +219,82 @@ class LmdbUnicodeQueryAccessTest {
 						var oracleRows = generic.prepareTupleQuery(query).evaluate()) {
 					assertThat(all.stream().toList()).containsExactlyInAnyOrderElementsOf(oracleRows.stream().toList());
 				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "128, qxzy, 25, 4, 3", "8192, qxzy, 25, 4, 3", "128, qxzv, 2, 0, 0" })
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void boundedFoldedSearchUsesACompleteRarePostingBeforeReadingTheDictionary(int subjects,
+			String needle, int limit, int matches, int ids, @TempDir File directory) throws Exception {
+		String predicate = "http://www.w3.org/2000/01/rdf-schema#label";
+		String query = """
+				SELECT ?item ?label WHERE {
+				  ?item <http://www.w3.org/2000/01/rdf-schema#label> ?label .
+				  FILTER(CONTAINS(LCASE(STR(?label)), "%s"))
+				}
+				""".formatted(needle);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			seedFolded(directory, generic, subjects, predicate, i -> VF.createLiteral(switch (i) {
+			case 0 -> "QxZy";
+			case 1 -> "qxz-xzy";
+			case LOWER_KEYS - 1 -> "another qxzy";
+			default -> "label " + i;
+			}, "en"));
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection(); var rows = generic.prepareTupleQuery(query).evaluate()) {
+				var expected = rows.stream().toList();
+				assertThat(expected).hasSize(matches);
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				var base = direct.publishedStateForTest().base();
+				var plane = base.eager(base.bindPredicate(backing.valueStore().getId(VF.createIRI(predicate))),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				var profile = plane.characters.profile(needle, true);
+				assertThat(profile).isNotNull();
+				assertThat(profile.maximumIds()).isEqualTo(ids);
+				assertThat(profile.minimumReads()).isZero();
+				var checks = new ArrayList<Executable>();
+				for (var route : List.of("auto", "irKernel", "irKernelInterpreted")) {
+					checks.add(() -> {
+						var actual = (SailTupleQuery) db.prepareTupleQuery(query + "LIMIT " + limit);
+						actual.setLmdbResultCacheRequested(false);
+						if (!route.equals("auto")) {
+							actual.setForcedLmdbExecutionStrategy(route);
+						}
+						var report = actual.explain(Explanation.Level.Telemetry);
+						try (var answers = actual.evaluate()) {
+							assertThat(answers.stream().toList()).as(route)
+									.containsExactlyInAnyOrderElementsOf(expected);
+						}
+						var root = report.toGenericPlanNode();
+						assertThat(work(root, "lexicalCandidateScansActual")).as("%s %s", route, report).isOne();
+						assertThat(work(root, "lexicalCandidateIdsActual")).as(route).isEqualTo(ids);
+						assertThat(work(root, "dictionaryBatchRootsActual")).as(route).isZero();
+						if (route.equals("auto")) {
+							assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isEqualTo(ids);
+						} else {
+							String engine = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+							assertThat(work(root, "nativeIr" + engine + "FillEntriesActual")).as(route).isPositive();
+							assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).as(route).isEqualTo(ids);
+						}
+					});
+				}
+				assertAll(checks);
 			} finally {
 				repository.shutDown();
 			}

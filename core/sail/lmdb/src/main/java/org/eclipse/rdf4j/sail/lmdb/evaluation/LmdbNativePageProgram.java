@@ -90,7 +90,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		// Enumeration can open an unpriced posting even when reduction declined it. Keep folded
 		// dictionary and exact-mask evaluation available without opening one for a restricted consumer.
 		candidateRecipe = recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER
-				&& !LmdbNativeLexicalCandidates.Start.unrestricted(row) ? null : recipe;
+				&& (!LmdbNativeLexicalCandidates.Start.reorderable(row)
+						|| row.remainingDemand().bounded() && !reduceCandidates) ? null : recipe;
 		candidateMemory = memory;
 	}
 

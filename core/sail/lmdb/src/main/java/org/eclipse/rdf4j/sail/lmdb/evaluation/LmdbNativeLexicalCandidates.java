@@ -2063,14 +2063,18 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		static boolean unrestricted(RowState row) {
-			return !row.remainingDemand().bounded() && !row.encounterOrderRequired && !row.preserveScanDirection
-					&& !row.directLmdbSweep;
+			return !row.remainingDemand().bounded() && reorderable(row);
+		}
+
+		static boolean reorderable(RowState row) {
+			return !row.encounterOrderRequired && !row.preserveScanDirection && !row.directLmdbSweep;
 		}
 
 		// A fixed incoming page program can use one necessary posting on a miss in the learned masks.
-		// Keep bounded consumers, order-sensitive scans and compound predicates on their original paths.
+		// Only price a bounded consumer when the window must exhaust the predicate.
 		static PostingWork fixedIncoming(NativeBooleanFilter filter, int objectSlot, RowState row, long predicate) {
-			if (!unrestricted(row) || !filter.capabilities().replaySafe()
+			var demand = row.remainingDemand();
+			if (!reorderable(row) || demand.bounded() && demand.rows() <= 1 || !filter.capabilities().replaySafe()
 					|| filter.capabilities().effects() != EffectClass.PURE
 					|| !LmdbNativeStructuralPlan.cleanInput(row) || conjunction(filter)) {
 				return null;
@@ -2086,13 +2090,24 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var metadata = row.source.accessMetadata();
 			var profile = metadata == null ? null : metadata.lexicalPostings(predicate, recipe.needle(), lower);
+			if (demand.bounded() && (!smallPosting(profile) || !Union.valid(profile))) {
+				return null;
+			}
 			var setup = LmdbNativeCostVector.builder();
 			long saved = accumulate(profile, row, false, predicate, setup);
 			if (saved == 0) {
 				return null;
 			}
-			// PageCandidates sorts the final unsigned IDs even when the source stream was already ordered.
 			long ids = profile.maximumIds();
+			if (demand.bounded()) {
+				// Each excluded object saves at least one quad. Assign every extra quad to
+				// the candidates if there are any. This estimate never replaces verification.
+				long statements = row.source.exactPredicateCount(predicate).orElse(-1L);
+				if (statements < saved + ids || ids > 0 && statements - saved >= demand.rows()) {
+					return null;
+				}
+			}
+			// PageCandidates sorts the final unsigned IDs even when the source stream was already ordered.
 			if (ids > 1) {
 				setup.add(Feature.SORT_N_LOG2_N, ids * (Long.SIZE - Long.numberOfLeadingZeros(ids - 1)));
 			}

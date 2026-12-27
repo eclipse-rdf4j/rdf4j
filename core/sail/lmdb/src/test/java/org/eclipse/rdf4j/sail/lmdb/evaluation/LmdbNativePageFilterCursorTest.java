@@ -1023,6 +1023,44 @@ final class LmdbNativePageFilterCursorTest {
 		verify(source, never()).newProbe(any());
 	}
 
+	@Test
+	@DefaultLocale("en")
+	void boundedFoldedPriceRequiresAffordableSetupAndFewerPossibleRowsThanDemand() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(8192));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.demand = new NativeRowDemand(25);
+		var condition = lowerCaseFilter("qxzy");
+		var small = new NativeLmdbQuerySource.LexicalPostingProfile(3, 0, 6, 12, 0);
+		when(metadata.lexicalPostings(11, "qxzy", true)).thenReturn(small);
+		when(source.exactPredicateCount(11)).thenReturn(OptionalLong.empty(), OptionalLong.of(8191),
+				OptionalLong.of(8214), OptionalLong.of(8213));
+		for (var reason : List.of("missing cardinality", "inconsistent cardinality", "one heavy label can fill")) {
+			assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as(reason).isNull();
+		}
+		// Three candidates plus all 21 extra occurrences together cannot fill the unordered window.
+		var quote = LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11);
+		assertThat(quote).isNotNull();
+		assertThat(quote.savedRoots()).isEqualTo(8189);
+		when(metadata.lexicalPostings(11, "qxzy", true)).thenReturn(
+				new NativeLmdbQuerySource.LexicalPostingProfile(3, 0, 6, 12, Long.MAX_VALUE),
+				new NativeLmdbQuerySource.LexicalPostingProfile(3, 1, 0, 0, 0));
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as("expensive").isNull();
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as("stream").isNull();
+		// No surviving object can own the extra quads when the posting is empty.
+		when(source.exactPredicateCount(11)).thenReturn(OptionalLong.of(20_000));
+		when(metadata.lexicalPostings(11, "qxzy", true)).thenReturn(
+				new NativeLmdbQuerySource.LexicalPostingProfile(0, 0, 0, 0, 0));
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as("empty").isNotNull();
+		verify(source, never()).newProbe(any());
+	}
+
 	private static NativeBooleanFilter lowerCaseFilter(String needle) {
 		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
 		var contains = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal(needle)));

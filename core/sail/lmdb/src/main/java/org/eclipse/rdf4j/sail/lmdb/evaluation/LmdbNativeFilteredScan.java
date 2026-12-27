@@ -141,7 +141,7 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		double objectCost = reverse.price(rows, inputs, requested);
 		// Discount only filter evaluations avoided by the incoming page program. An unpriced
 		// fixed predicate or wildcard plane retains its ordinary scan cost.
-		if (subjectCost <= objectCost && use == Use.STANDALONE && !demand.bounded()
+		if (subjectCost <= objectCost && use == Use.STANDALONE && (!demand.bounded() || pattern.p.isConstant())
 				&& reverse.rootFilters == 1 && both.size() == 1 && both.getFirst().mask == 1L << pattern.o.slot
 				&& LmdbNativeStructuralPlan.cleanInput(row)) {
 			var filter = both.getFirst().filter;
@@ -149,6 +149,12 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 					? LmdbNativeLexicalCandidates.Start.fixedIncoming(filter, pattern.o.slot, row, pattern.p.constant)
 					: LmdbNativeLexicalCandidates.Start.incoming(filter, pattern.o.slot, row, false);
 			if (posting != null) {
+				if (demand.bounded()) {
+					// The fixed posting cannot fill the slice. Compare two full traversals
+					// before discounting incoming work, never a full saving against a prefix.
+					subjectCost = forward.price(rows, rows, requested);
+					objectCost = reverse.price(rows, rows, requested);
+				}
 				var prior = LmdbNativeStaticPrior.DEFAULT;
 				double saved = Math.min(Math.ceil(rows / reverse.run), posting.savedRoots());
 				objectCost += prior.expected(posting.setup()) - saved * (prior.coefficient(Feature.INTERPRETED_ROW)
