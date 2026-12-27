@@ -168,6 +168,29 @@ class ValueStoreAsyncCleanupTest {
 	}
 
 	@Test
+	void incompleteRetiredTripleCannotEscapeAsFutureLookup(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true).setValueCacheSize(0))) {
+			Value child = VF.createBNode("removed-child");
+			Value term = VF.createTripleTerm(VF.createBNode("retained-subject"), VF.createIRI("urn:retained:p"), child);
+			long termId = store(values, term);
+			long childId = values.getId(child);
+			values.startTransaction(true);
+			Set<Long> candidates = new HashSet<>();
+			values.gcIds(Set.of(termId), candidates);
+			assertTrue(candidates.contains(childId));
+			values.gcIds(Set.of(childId), new HashSet<>());
+			values.commit();
+			// The conservative checker retains the reverse parent while another eligible numeric ID is freed.
+			values.completeStoreInitialization(ids -> ids.remove(termId));
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(32) > 0);
+			assertNull(values.getValue(childId));
+			assertNull(values.getLazyValue(termId));
+			assertNull(values.getValue(termId));
+			assertEquals(childId, store(values, VF.createBNode("replacement-child")));
+		}
+	}
+
+	@Test
 	void cleanupIdentityAllowsForwardRetirementButPreventsNumericReuse(@TempDir Path directory) throws Exception {
 		try (ClosingValueStore values = new ClosingValueStore(directory, config(true))) {
 			Value original = VF.createBNode("old-identity");
