@@ -30,13 +30,27 @@ import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 class LmdbLexicalAskBindingTest {
+	private static final String UNICODE_POSTINGS = "rdf4j.lmdb.adjacency.unicodePostings";
+
 	@Test
-	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void preparedAskRechecksBothEndpointsAfterLearning(@TempDir File dir, TestReporter reporter) {
+		checkBindings(dir, reporter, false);
+	}
+
+	@Test
+	@ClearSystemProperty(key = UNICODE_POSTINGS)
+	void preparedAskRechecksBothEndpointsWithDefaultPostings(@TempDir File dir, TestReporter reporter) {
+		checkBindings(dir, reporter, true);
+	}
+
+	private static void checkBindings(File dir, TestReporter reporter, boolean postings) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -94,6 +108,13 @@ class LmdbLexicalAskBindingTest {
 				if (c.o() != null) {
 					// An exact object probe or early refusal needs no predicate-wide posting scan.
 					assertThat(work).as(c.name()).doesNotContainPattern("lexicalCandidateScansActual=[1-9]");
+				} else if (c.s() == null && postings) {
+					// The small default posting supplies the candidates, but ASK verifies just the first hit.
+					assertThat(work).as(c.name())
+							.contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+							.containsPattern("lexicalCandidateScansActual=1\\b")
+							.containsPattern("lexicalCandidateIdsActual=32\\b")
+							.containsPattern("nativeRowTermDomainEvaluationsActual=1\\b");
 				} else if (c.s() == null) {
 					assertThat(work).as(c.name())
 							.containsPattern("lexicalMembershipPagesActual=[1-9]")
