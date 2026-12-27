@@ -27,6 +27,35 @@ import org.junit.jupiter.api.Test;
 
 class LmdbNodeDomainIntersectionTest {
 	@Test
+	void denseStripesUseAvailableReductionInBothDirections() {
+		int width = 16 * 257 * Long.SIZE + 17;
+		var left = domain(0, 3, width / 3 + 1, true);
+		for (int shift : new int[] { 0, 1, 37, 63, 64, 65 }) {
+			var right = domain(shift, 5, width / 5 + 2, true);
+			long expected = LongStream.rangeClosed(shift, width)
+					.filter(i -> i % 3 == 0 && (i - shift) % 5 == 0)
+					.count();
+			checkReduction(left, right, expected);
+			checkReduction(right, left, expected);
+		}
+	}
+
+	private static void checkReduction(LmdbNodeDomainPresence left, LmdbNodeDomainPresence right, long expected) {
+		var intersection = LmdbNodeDomainIntersection.create(left, right);
+		long before = LmdbVectorSupport.denseCalls();
+		long count = 0;
+		for (int p = 0; p < intersection.partitionCount(); p++) {
+			count += intersection.countPartition(p);
+		}
+		assertThat(count).isEqualTo(expected);
+		if (Boolean.getBoolean("rdf4j.lmdb.vector.diagnostics")) {
+			boolean enabled = Boolean.getBoolean("rdf4j.lmdb.vector.enabled")
+					&& ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
+			assertThat(LmdbVectorSupport.denseCalls() > before).isEqualTo(enabled);
+		}
+	}
+
+	@Test
 	void shiftedDenseCountKeepsTailAcrossTiles() {
 		for (int shift : new int[] { 0, 1, 37, 63 }) {
 			for (int tail : new int[] { 1, 63, 64, 65 }) {

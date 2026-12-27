@@ -278,6 +278,15 @@
 				<artifactId>maven-compiler-plugin</artifactId>
 				<executions>
 					<execution>
+						<id>default-compile</id>
+						<configuration>
+							<!-- Only the isolated vector implementations link to this module. -->
+							<compilerArgs>
+								<arg>--add-modules=jdk.incubator.vector</arg>
+							</compilerArgs>
+						</configuration>
+					</execution>
+					<execution>
 						<id>default-testCompile</id>
 						<configuration>
 							<annotationProcessorPaths>

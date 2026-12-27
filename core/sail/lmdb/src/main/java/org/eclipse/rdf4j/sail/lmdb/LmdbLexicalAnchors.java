@@ -2935,6 +2935,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// Positions sort by group ordinal then ID offset. Seek all probes to the largest
 	// position seen so far, leaving the next matching position ready across batch cuts.
 	private final class PackedMatches extends PinnedMatches {
+		private static final boolean VECTOR = LmdbVectorSupport.probe("packed",
+				() -> LmdbPackedVectorKernel.probe());
+
 		private final int[] keys;
 		private final int[] at;
 		private final int[] ends;
@@ -2986,6 +2989,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return lo;
 		}
 
+		private boolean balancedTile(int left, int right) {
+			int a = ends[0] - at[0];
+			int b = ends[1] - at[1];
+			if (Math.min(a, b) < 6 || Math.max(a, b) > 4 * Math.min(a, b)) {
+				return false;
+			}
+			return left == right || block.read(at[left < right ? 0 : 1] + 3) >= Math.max(left, right);
+		}
+
 		// Untagged positions are unique. Keep the leading head across gaps and consume
 		// both on equality, so a full batch never leaves a decoded head behind.
 		private int readPair(long[] ids, int used, int limit, boolean opening) {
@@ -3005,6 +3017,27 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					if (!proceed()) {
 						return -1;
 					}
+				}
+				// Two untagged lists from a single run. Keep the scalar seek for
+				// disjoint tiles and skew, and never load across a bucket end.
+				if (VECTOR && limit - used >= 4 && balancedTile(left, right)) {
+					int tile = LmdbPackedVectorKernel.intersect(block.offsets,
+							block.nativeOffsets == null ? null : block.nativeOffsets.data, at[0], at[1]);
+					LmdbVectorSupport.recordPacked();
+					for (int hits = tile & 15; hits != 0; hits &= hits - 1) {
+						int index = at[0] + Integer.numberOfTrailingZeros(hits);
+						ids[used++] = block.restoreId(block.read(index));
+					}
+					at[0] += (tile >>> 4) & 15;
+					at[1] += tile >>> 8;
+					work += 8;
+					if (used == limit) {
+						return used;
+					}
+					// Both lists had at least six entries and consumed at most four.
+					left = block.read(at[0]);
+					right = block.read(at[1]);
+					continue;
 				}
 				work += 2;
 				if (left == right) {

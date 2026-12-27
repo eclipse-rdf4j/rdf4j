@@ -1020,6 +1020,24 @@ final class LmdbNativeKernelIr {
 			return best;
 		}
 
+		/** A range on either member of an equal pair can be checked on the first column. */
+		FilterRangeUnsigned pairedRange(long region) {
+			if (Long.bitCount(region) != 2) {
+				return null;
+			}
+			int i = Long.numberOfTrailingZeros(region);
+			int j = Long.numberOfTrailingZeros(region & (region - 1));
+			int eq = guards[i] instanceof FilterCompareId ? i : j;
+			int other = eq == i ? j : i;
+			if (guards[eq] instanceof FilterCompareId compare && !compare.negated
+					&& Long.bitCount(dependencies[eq]) == 2
+					&& guards[other] instanceof FilterRangeUnsigned range && dependencies[other] != 0
+					&& (dependencies[eq] & dependencies[other]) != 0) {
+				return range;
+			}
+			return null;
+		}
+
 		/** With one varying column, unbounded cross-column inequalities benefit from separate mask passes. */
 		boolean fuseUnary(long region, int position) {
 			if (Long.bitCount(region) > 1 && finiteDomain(region, position) == null) {

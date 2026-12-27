@@ -22,6 +22,7 @@ import java.util.TreeMap;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.*;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelIdMasks;
 
 /**
  * Generic source emitter for kernel IR trees (plan: plans/lmdb-native-engine/19-kernel-ir-primitives.md). Turns any
@@ -9934,6 +9935,29 @@ final class LmdbNativeKernelEmitter {
 				if (mask.isEmpty()) {
 					mask.append("0L");
 				}
+			}
+			if (KernelIdMasks.vectorEnabled() && candidates != null && candidates.length > 0) {
+				source.append("        if (KernelIdMasks.vectorWindow(size)) return KernelIdMasks.vectorFinite(a")
+						.append(varyingPosition)
+						.append(", weights, size");
+				for (int i = 0; i < 4; i++) {
+					int key = i < candidates.length ? i : 0;
+					source.append(", ").append(candidates[key]).append(", pick").append(key);
+				}
+				source.append(");\n");
+			} else if (KernelIdMasks.vectorEnabled()
+					&& ((Long.bitCount(region) == 1 && !ranges.isEmpty() && varyingPosition >= 0)
+							|| (Integer.bitCount(layout) == 2 && spec.pairedRange(region) != null))) {
+				String[] bounds = ranges.get("r0");
+				source.append("        if (KernelIdMasks.vectorWindow(size)) return KernelIdMasks.vectorRange(a")
+						.append(positions[0])
+						.append(", ")
+						.append(varyingPosition < 0 ? "a" + positions[1] : "null")
+						.append(", weights, size, ")
+						.append(bounds[0])
+						.append(", ")
+						.append(bounds[1])
+						.append(");\n");
 			}
 			source.append("        long total = 0L;\n        for (int i = 0; i < size; i++) {\n");
 			for (int i = 0; i < positions.length; i++) {

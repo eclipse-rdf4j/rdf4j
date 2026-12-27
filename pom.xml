@@ -1434,6 +1434,8 @@
 						<doclint>none</doclint>
 						<additionalOptions>
 							<additionalOption>-html5</additionalOption>
+							<!-- Release and aggregate documentation parse the optional LMDB kernels. -->
+							<additionalOption>--add-modules=jdk.incubator.vector</additionalOption>
 						</additionalOptions>
 					</configuration>
 				</plugin>

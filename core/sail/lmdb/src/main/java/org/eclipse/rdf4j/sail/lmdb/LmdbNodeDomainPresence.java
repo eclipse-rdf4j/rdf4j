@@ -239,32 +239,7 @@ final class LmdbNodeDomainPresence implements NativeLmdbQuerySource.NodeDomainPr
 			long otherFirstOrdinal, int otherSpan, long[] otherWords) {
 		long start = Math.max(firstOrdinal, otherFirstOrdinal);
 		long end = Math.min(Math.addExact(firstOrdinal, span), Math.addExact(otherFirstOrdinal, otherSpan));
-		long count = 0L;
-		// Match the partitioned intersection's 256-word cancellation interval outside the reduction loop.
-		for (long block = start; block < end; block += 256L * Long.SIZE) {
-			NativeLmdbQuerySource.checkpointCancellation();
-			long limit = Math.min(end, block + 256L * Long.SIZE);
-			for (long ordinal = block; ordinal < limit; ordinal += Long.SIZE) {
-				int width = Math.toIntExact(Math.min(Long.SIZE, end - ordinal));
-				long intersection = shiftedWord(words, ordinal - firstOrdinal)
-						& shiftedWord(otherWords, ordinal - otherFirstOrdinal);
-				if (width != Long.SIZE) {
-					intersection &= (1L << width) - 1L;
-				}
-				count += Long.bitCount(intersection);
-			}
-		}
-		return count;
-	}
-
-	private static long shiftedWord(long[] words, long bitOffset) {
-		int wordIndex = Math.toIntExact(bitOffset >>> 6);
-		int shift = (int) bitOffset & 63;
-		long word = words[wordIndex] >>> shift;
-		if (shift != 0 && wordIndex + 1 < words.length) {
-			word |= words[wordIndex + 1] << (Long.SIZE - shift);
-		}
-		return word;
+		return LmdbNodeDomainIntersection.countDense(words, firstOrdinal, otherWords, otherFirstOrdinal, start, end);
 	}
 
 	private static long sparseDenseIntersectionCardinality(long[] sparse, long firstOrdinal, int span,

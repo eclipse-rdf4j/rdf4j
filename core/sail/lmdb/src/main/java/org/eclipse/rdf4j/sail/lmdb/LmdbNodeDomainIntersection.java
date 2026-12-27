@@ -19,6 +19,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 /** Primitive, snapshot-bound intersection of two compressed all-predicate node domains. */
 final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDomainIntersection {
 
+	private static final boolean VECTOR = LmdbVectorSupport.probe("dense", () -> LmdbDenseVectorKernel.probe());
+	private static final int VECTOR_MIN_WORDS = 64;
 	private static final int TYPE_SLOTS = 64;
 	private static final int MAX_PARTITIONS_PER_TYPE = 16;
 	private static final int DENSE_DENSE = 0;
@@ -216,9 +218,36 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 	}
 
 	private long countDenseDense(int type, long start, long end) {
+		return countDense(leftDense[type], leftFirst[type], rightDense[type], rightFirst[type], start, end);
+	}
+
+	// Both callers start at the later origin plus a whole number of words. Keep that input aligned.
+	static long countDense(long[] left, long leftOrigin, long[] right, long rightOrigin, long start, long end) {
+		if (leftOrigin < rightOrigin) {
+			return countDense(right, rightOrigin, left, leftOrigin, start, end);
+		}
 		long count = 0L;
-		for (long ordinal = start; ordinal < end; ordinal += Long.SIZE) {
-			count += Long.bitCount(intersectionWord(type, ordinal, start, end));
+		int shift = (int) (start - rightOrigin) & 63;
+		for (long block = start; block < end; block += 256L * Long.SIZE) {
+			NativeLmdbQuerySource.checkpointCancellation();
+			long limit = Math.min(end, block + 256L * Long.SIZE);
+			long ordinal = block;
+			int words = (int) ((limit - block) >>> 6);
+			if (VECTOR && words >= VECTOR_MIN_WORDS) {
+				int aligned = Math.toIntExact((block - leftOrigin) >>> 6);
+				int peer = Math.toIntExact((block - rightOrigin) >>> 6);
+				int length = LmdbDenseVectorKernel.loopBound(words);
+				count += LmdbDenseVectorKernel.count(left, aligned, right, peer, shift, length);
+				if (block == start) {
+					LmdbVectorSupport.recordDense();
+				}
+				ordinal += (long) length * Long.SIZE;
+			}
+			for (; ordinal < limit; ordinal += Long.SIZE) {
+				long word = shiftedWord(left, ordinal - leftOrigin) & shiftedWord(right, ordinal - rightOrigin);
+				long remaining = limit - ordinal;
+				count += Long.bitCount(remaining >= Long.SIZE ? word : word & ((1L << remaining) - 1L));
+			}
 		}
 		return count;
 	}

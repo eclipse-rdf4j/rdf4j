@@ -4920,6 +4920,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					if (Long.compareUnsigned(low, high) > 0) {
 						return 0L;
 					}
+					if (KernelIdMasks.vectorWindow(size)) {
+						return KernelIdMasks.vectorRange(x, null, weights, size, low, high);
+					}
 					long width = high - low;
 					long total = 0L;
 					for (int i = 0; i < size; i++) {
@@ -4945,6 +4948,15 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		int second = other == 0L ? first : Long.numberOfTrailingZeros(other);
 		long[] y = columns[second];
+		if (other != 0L && KernelIdMasks.vectorWindow(size)) {
+			var range = kernel.factorCountGuards.pairedRange(guards);
+			if (range != null) {
+				long low = context.constants[range.lowConstant];
+				long high = context.constants[range.highConstant];
+				return Long.compareUnsigned(low, high) > 0 ? 0
+						: KernelIdMasks.vectorRange(x, y, weights, size, low, high);
+			}
+		}
 		if (other != 0L && Long.bitCount(guards) == 1
 				&& kernel.factorCountGuards.guards[Long
 						.numberOfTrailingZeros(guards)] instanceof FilterCompareId compare) {
@@ -5005,6 +5017,10 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			return 0L;
 		}
 		long a = factorIds[0];
+		if (KernelIdMasks.vectorWindow(size)) {
+			return KernelIdMasks.vectorFinite(column, weights, size, a, -1L, kept > 1 ? factorIds[1] : a, -1L,
+					kept > 2 ? factorIds[2] : a, -1L, kept > 3 ? factorIds[3] : a, -1L);
+		}
 		long total = 0L;
 		if (kept == 1) {
 			for (int i = 0; i < size; i++) {
