@@ -1501,6 +1501,7 @@ class LmdbNativePackedFilterTest {
 		var decimal = VF.createIRI("urn:decimal");
 		var floating = VF.createIRI("urn:floating");
 		var mixed = VF.createIRI("urn:mixed");
+		var wide = VF.createIRI("urn:wide");
 		var amounts = List.of("-14073748835532.8", "-1.20", "1.2000", "0.0001", "0.0", "-1", "1.0001");
 		var integers = List.of(-(1L << 55), -1L, 0L, 1L, (1L << 55) - 1L);
 		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
@@ -1513,10 +1514,13 @@ class LmdbNativePackedFilterTest {
 						var value = VF.createLiteral(new BigDecimal(amounts.get((i + k) % amounts.size())));
 						con.add(s, decimal, value);
 						con.add(s, mixed, value);
-						con.add(s, integer, VF.createLiteral(integers.get((i + k) % integers.size()).longValue()));
+						var signed = VF.createLiteral(integers.get((i + k) % integers.size()).longValue());
+						con.add(s, integer, signed);
+						con.add(s, wide, signed);
 					}
 				}
 				var s = VF.createIRI("urn:s0");
+				con.add(s, wide, VF.createLiteral(Long.MIN_VALUE));
 				con.add(s, mixed, VF.createLiteral("invalid"));
 				con.add(s, mixed, VF.createLiteral(-0.0d));
 				con.add(s, decimal, VF.createLiteral(new BigDecimal("-1.20")), VF.createIRI("urn:g"));
@@ -1529,25 +1533,37 @@ class LmdbNativePackedFilterTest {
 				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
 				for (var join : List.of(body, body.replace("urn:integer", "urn:decimal"),
 						body.replace("urn:decimal", "urn:integer"))) {
-					for (var condition : List.of("ABS(?x) < ABS(?y)", "ABS(?y) < ABS(?x)", "ABS(?x) = ABS(?y)")) {
+					// Same domains and operator, but distinct generated kernels for each signed side.
+					for (var condition : List.of("ABS(?x) < ABS(?y)", "ABS(?y) < ABS(?x)", "ABS(?x) = ABS(?y)",
+							"ABS(?x) < ?y", "?x < ABS(?y)", "?y >= ABS(?x)", "ABS(?y) != ?x")) {
 						String plan = checkPair(actual, generic, select + join + condition + ") }", route, true);
 						assertThat(plan).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
-								.containsPattern("packedDirectComparisonsActual=[1-9]");
+								.containsPattern("packedDirectComparisonsActual=[1-9]")
+								.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 					}
 				}
 				checkPair(actual, generic, select + body.replace("urn:decimal", "urn:mixed")
 						+ "ABS(?x) < ABS(?y)) }", route, false);
 				checkPair(actual, generic, select + body.replace("urn:decimal", "urn:floating")
 						+ "ABS(?x) < ABS(?y)) }", route, false);
-				checkPair(actual, generic, select + body + "ABS(?x) < ?y) }", route, false);
+				for (String unsupported : List.of("urn:mixed", "urn:floating", "urn:wide")) {
+					var fallback = select + body.replace("urn:decimal", unsupported);
+					checkPair(actual, generic, fallback + "ABS(?x) >= ?y) }", route, false);
+					checkPair(actual, generic, fallback + "?x >= ABS(?y)) }", route, false);
+				}
 				checkPair(actual, generic, select + body + "?x < ?y) }", route, true);
 			}
 			for (String select : List.of("SELECT ?s", "SELECT (COUNT(*) AS ?n)")) {
-				String text = select + body + "ABS(?x) < ABS(?y)) }";
-				try (var a = actual.prepareTupleQuery(text).evaluate();
-						var b = generic.prepareTupleQuery(text).evaluate()) {
-					assertThat(QueryResults.asList(a)).isNotEmpty()
-							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				for (String condition : List.of("ABS(?x) < ABS(?y)", "ABS(?x) < ?y", "?x < ABS(?y)")) {
+					String text = select + body + condition + ") }";
+					var query = actual.prepareTupleQuery(text);
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).isNotEmpty()
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).containsPattern("packedFusedValuesActual=[1-9]")
+							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 				}
 			}
 		} finally {

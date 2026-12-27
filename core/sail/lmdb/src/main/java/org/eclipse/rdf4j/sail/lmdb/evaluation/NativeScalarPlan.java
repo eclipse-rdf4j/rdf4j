@@ -577,16 +577,27 @@ final class NativeScalarPlan {
 		return slot < 0 || (mask & (1L << slot)) == 0 ? -1 : Long.bitCount(mask & ((1L << slot) - 1));
 	}
 
-	CompareOp magnitudeComparison(long mask, int firstSlot, int secondSlot) {
+	KernelScalar.MagnitudePair magnitudeComparison(long mask, int firstSlot, int secondSlot) {
 		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
 			return null;
 		}
-		if (absoluteSlot(compare.getLeftArg(), firstSlot) && absoluteSlot(compare.getRightArg(), secondSlot)) {
-			return compare.getOperator();
+		// Keep ABS on its own operand when normalizing the comparison to hook order.
+		var left = compare.getLeftArg();
+		var right = compare.getRightArg();
+		boolean reverse = readsSlot(left, secondSlot) || absoluteSlot(left, secondSlot);
+		var first = reverse ? right : left;
+		var second = reverse ? left : right;
+		boolean firstAbs = absoluteSlot(first, firstSlot);
+		boolean secondAbs = absoluteSlot(second, secondSlot);
+		if (!firstAbs && !secondAbs) {
+			return null;
 		}
-		return absoluteSlot(compare.getLeftArg(), secondSlot) && absoluteSlot(compare.getRightArg(), firstSlot)
-				? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
-				: null;
+		if (!firstAbs && !readsSlot(first, firstSlot) || !secondAbs && !readsSlot(second, secondSlot)) {
+			return null;
+		}
+		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: compare.getOperator();
+		return new KernelScalar.MagnitudePair(new KernelScalar.OrderedPair(op), firstAbs, secondAbs);
 	}
 
 	private boolean absoluteSlot(ValueExpr expression, int slot) {

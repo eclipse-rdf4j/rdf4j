@@ -212,35 +212,43 @@ final class KernelScalar {
 	}
 
 	/** ABS needs signed values. Only mixed integer/decimal pairs may saturate integers outside the decimal range. */
-	record MagnitudePair(OrderedPair pair) implements PackedInstruction {
-		private long magnitude(int type, long id) {
-			// Both the signed 56-bit integer and the common-scale decimal key are strictly inside long bounds.
-			return Math.abs(pair.scales == 0 ? ValueIds.orderedIntegerValue(id) : pair.key(type, id));
+	record MagnitudePair(OrderedPair pair, boolean firstAbs, boolean secondAbs) implements PackedInstruction {
+		MagnitudePair bind(int firstType, int secondType, int scales, int firstArg, int secondArg) {
+			return new MagnitudePair(
+					new OrderedPair(pair.op, firstType, secondType, scales, false, firstArg, secondArg),
+					firstAbs, secondAbs);
+		}
+
+		private long operand(int type, long id, boolean absolute) {
+			// The unwrapped peer also needs its signed value. Both the signed 56-bit integer and
+			// the common-scale decimal key are strictly inside long bounds, so ABS is exact.
+			long value = pair.scales == 0 ? ValueIds.orderedIntegerValue(id) : pair.key(type, id);
+			return absolute ? Math.abs(value) : value;
 		}
 
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {
-			long left = magnitude(pair.firstType, argument(pair.firstArg, first, second, third));
-			long right = magnitude(pair.secondType, argument(pair.secondArg, first, second, third));
+			long left = operand(pair.firstType, argument(pair.firstArg, first, second, third), firstAbs);
+			long right = operand(pair.secondType, argument(pair.secondArg, first, second, third), secondAbs);
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), pair.op);
 		}
 
-		private String magnitude(int type, String id) {
+		private String operand(int type, String id, boolean absolute) {
 			String value = pair.scales == 0 ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
 					: pair.operand(type, id);
-			return "Math.abs(" + value + ")";
+			return absolute ? "Math.abs(" + value + ")" : value;
 		}
 
 		@Override
 		public String javaExpression() {
 			String op = pair.op == CompareOp.EQ ? "==" : pair.op.getSymbol();
-			return "(" + magnitude(pair.firstType, "a" + pair.firstArg) + " " + op + " "
-					+ magnitude(pair.secondType, "a" + pair.secondArg) + ")";
+			return "(" + operand(pair.firstType, "a" + pair.firstArg, firstAbs) + " " + op + " "
+					+ operand(pair.secondType, "a" + pair.secondArg, secondAbs) + ")";
 		}
 
 		@Override
 		public void key(StringBuilder key) {
-			pair.key(key.append("magnitude:"));
+			pair.key(key.append("magnitude:").append(firstAbs).append(':').append(secondAbs).append(':'));
 		}
 
 		@Override
