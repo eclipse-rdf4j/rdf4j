@@ -53,7 +53,8 @@ final class FrontierLearningModel {
 	 * counted. The default is FACT. OFF: every one is another sample (the behaviour before the rule). SATURATE: they
 	 * add evidence until the cell holds the gate's minimum of them, then are absorbed: no value, count or counter of
 	 * the cell moves. FACT: as SATURATE, and from then on the cell's planning-readable estimate is the observed fact
-	 * itself, still inside the evidence clamp.
+	 * itself, still inside the evidence clamp. A logical cell's clamp then keeps at least the weight of the run,
+	 * however much is observed for other keys: repeats are absorbed, so nothing else would keep it.
 	 * <p>
 	 * An absorbed repeat is still an execution in its applicability. It counts toward
 	 * {@link #MIN_CALIBRATION_OBSERVATIONS}, and only that far: otherwise a query repeated on unchanged data would
@@ -758,7 +759,7 @@ final class FrontierLearningModel {
 				? null
 				: new LogicalPosteriorKey(key, applicability);
 		PosteriorSnapshot snapshot = posteriorKey == null ? null
-				: exactPosterior(logicalExact.get(posteriorKey), dimension);
+				: exactPosterior(logicalExact.get(posteriorKey), dimension, true);
 		boolean exactKnown = posteriorKey != null && logicalExact.containsKey(posteriorKey);
 		LearningGateDecision gate = gateDecision(applicability, features,
 				snapshot == null ? 0L : snapshot.exactEvidenceCount(), exactKnown,
@@ -778,7 +779,7 @@ final class FrontierLearningModel {
 		if (key == null || applicability == null || dimension == null) {
 			return null;
 		}
-		return exactPosterior(logicalExact.get(new LogicalPosteriorKey(key, applicability)), dimension);
+		return exactPosterior(logicalExact.get(new LogicalPosteriorKey(key, applicability)), dimension, true);
 	}
 
 	/**
@@ -957,16 +958,34 @@ final class FrontierLearningModel {
 	}
 
 	private PosteriorSnapshot exactPosterior(DimensionCounts counts, FrontierCostDimension dimension) {
+		return exactPosterior(counts, dimension, false);
+	}
+
+	/**
+	 * @param logical whether the cell holds observed row counts or rates, which are properties of the data. A physical
+	 *                cell holds the error of a prediction, which may change on unchanged data, so its facts age.
+	 */
+	private PosteriorSnapshot exactPosterior(DimensionCounts counts, FrontierCostDimension dimension, boolean logical) {
 		if (dimension == null) {
 			return null;
 		}
 		SufficientStatistics exactStatistics = statistics(counts, dimension, revision);
+		double fact = counts != null && exactRepeatMode() == ExactRepeatMode.FACT
+				? counts.executedFact(dimension)
+				: Double.NaN;
+		if (logical && !Double.isNaN(fact) && exactStatistics.weight() < MIN_EXACT_GATE_OBSERVATIONS) {
+			// The key names the statements the run was observed on: after a store change planning asks for another
+			// cell. What other queries observe does not make the run older, and its repeats are absorbed and cannot
+			// refresh it: without this floor the fact would fade back to the raw estimate. Only the run's own
+			// observations are kept: older, different ones in the cell still age.
+			SufficientStatistics unaged = counts.statistics(dimension);
+			exactStatistics = unaged.withWeight(MIN_EXACT_GATE_OBSERVATIONS / unaged.weight());
+		}
 		if (exactStatistics.count == 0L) {
 			return null;
 		}
 		Posterior posterior = Posterior.base().update(exactStatistics);
 		double correctionCap = MAX_LOG_CORRECTION_PER_EVIDENCE_WEIGHT * exactStatistics.weight();
-		double fact = exactRepeatMode() == ExactRepeatMode.FACT ? counts.executedFact(dimension) : Double.NaN;
 		if (!Double.isNaN(fact)) {
 			// The cell holds the gate's minimum of identical complete exact observations: the estimate is the fact,
 			// still limited by the evidence envelope (correctionCap) every estimate passes through.

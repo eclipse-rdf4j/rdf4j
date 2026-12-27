@@ -45,6 +45,7 @@ class FrontierLearningModelExactRepeatTest {
 
 	private static final String PROPERTY = FrontierLearningModel.EXACT_REPEAT_PROPERTY;
 	private static final FrontierCostDimension ROWS = FrontierCostDimension.OUTPUT_ROWS;
+	private static final FrontierCostDimension HIT_RATE = FrontierCostDimension.SEMI_ANTI_HIT_RATE;
 	private static final LearningFeatureEnvelope FEATURES = LearningFeatureEnvelope.conventionalRows(100.0d);
 	private static final LearningApplicability REVISION_1 = applicability(1L);
 	private static final LearningApplicability REVISION_2 = applicability(2L);
@@ -52,6 +53,9 @@ class FrontierLearningModelExactRepeatTest {
 	private static final double FACT = 18.0d;
 	private static final double PREDICTED = 100.0d;
 	private static final int GATE = FrontierLearningModel.minimumExactObservations();
+	private static final long HALF_LIFE = 4096L;
+	/** The precision of a posterior without evidence (BASE_PRECISION of the model). */
+	private static final double BASE_PRECISION = 0.05d;
 
 	private static LearningApplicability applicability(long dataRevision) {
 		return new LearningApplicability(1L, 0L, "input:unbound", dataRevision, 1L, 1L);
@@ -87,6 +91,18 @@ class FrontierLearningModelExactRepeatTest {
 			model.observeLogical(KEY, REVISION_1, ROWS, FEATURES, FACT, epoch++, true);
 		}
 		return epoch;
+	}
+
+	/** One observation of a key that no test reads, which moves the model's clock on by whole half-lives. */
+	private static void ageByAnotherKey(FrontierLearningModel model, long halfLives) {
+		long revision = model.revision();
+		model.observeLogical(key("other"), REVISION_1, ROWS, FEATURES, 5.0d, revision + halfLives * HALF_LIFE);
+		assertEquals(revision + halfLives * HALF_LIFE, model.revision(), "COVERAGE_PREREQUISITE: the clock moved");
+	}
+
+	/** The effective number of observations an estimate rests on. */
+	private static double evidenceWeight(FrontierLearningModel.DimensionEstimate estimate) {
+		return estimate.posteriorPrecision() - BASE_PRECISION;
 	}
 
 	@Test
@@ -149,6 +165,127 @@ class FrontierLearningModelExactRepeatTest {
 		assertTrue(clamped.executedExactFact(), "COVERAGE_PREREQUISITE: the cell is a fact");
 		assertTrue(clamped.correctedValue() > FACT * 10.0d,
 				"the ln(4) x evidence clamp bounds how far one fact moves the estimate: " + clamped);
+	}
+
+	@Test
+	@SetSystemProperty(key = PROPERTY, value = "fact")
+	void observationsOfOtherKeysDoNotAgeAFact() {
+		FrontierLearningModel model = calibratedModel();
+		observeComplete(model, 10, 1000L);
+		FrontierLearningModel.DimensionEstimate fresh = estimate(model, REVISION_1, 1000.0d);
+		assertEquals(FACT, fresh.correctedValue(), 1.0e-9d);
+		assertTrue(fresh.executedExactFact(), "COVERAGE_PREREQUISITE: the cell is a fact");
+		FrontierLearningModel.PosteriorSnapshot freshPosterior = model.logicalPosterior(KEY, REVISION_1, ROWS);
+
+		for (long halfLives : new long[] { 1L, 3L, 2000L }) {
+			ageByAnotherKey(model, halfLives);
+
+			assertEquals(fresh, estimate(model, REVISION_1, 1000.0d),
+					"nothing was observed for the key on this data, " + halfLives + " half-lives of others");
+			assertEquals(freshPosterior, model.logicalPosterior(KEY, REVISION_1, ROWS));
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = PROPERTY, value = "fact")
+	void observationsOfOtherKeysDoNotAgeASemiAntiHitRateFact() {
+		FrontierLearningModel model = calibratedModel();
+		for (long epoch = 1000L; epoch < 1010L; epoch++) {
+			model.observeLogical(KEY, REVISION_1, HIT_RATE, FEATURES, 0.0d, epoch, true);
+		}
+		FrontierLearningModel.DimensionEstimate fresh = model
+				.logicalDecision(KEY, REVISION_1, HIT_RATE, FEATURES, 1.0d)
+				.estimate();
+		assertEquals(0.0d, fresh.correctedValue(), 0.0d);
+		assertTrue(fresh.executedExactFact(), "COVERAGE_PREREQUISITE: the cell is a fact");
+
+		ageByAnotherKey(model, 3L);
+
+		assertEquals(fresh, model.logicalDecision(KEY, REVISION_1, HIT_RATE, FEATURES, 1.0d).estimate());
+	}
+
+	@Test
+	@SetSystemProperty(key = PROPERTY, value = "fact")
+	void olderDifferentObservationsOfAFactsCellStillAgeButTheRunKeepsItsOwnWeight() {
+		FrontierLearningModel model = calibratedModel();
+		int older = 20;
+		for (int index = 0; index < older; index++) {
+			model.observeLogical(KEY, REVISION_1, ROWS, FEATURES, 40.0d + index % 2, 900L + index, true);
+		}
+		observeComplete(model, 10, 1000L);
+		double predicted = 1.0e12d;
+		FrontierLearningModel.DimensionEstimate fresh = estimate(model, REVISION_1, predicted);
+		assertTrue(fresh.executedExactFact(), "COVERAGE_PREREQUISITE: the cell is a fact");
+		assertEquals(older + GATE, evidenceWeight(fresh), 1.0e-9d);
+		assertEquals(FACT, fresh.correctedValue(), 1.0e-9d, "the license of 23 observations reaches the fact");
+
+		ageByAnotherKey(model, 2L);
+		FrontierLearningModel.DimensionEstimate aged = estimate(model, REVISION_1, predicted);
+		assertEquals((older + GATE) / 4.0d, evidenceWeight(aged), 1.0e-9d, "two half-lives: a quarter");
+		assertEquals(Math.log1p(predicted) - Math.log(4.0d) * (older + GATE) / 4.0d,
+				Math.log1p(aged.correctedValue()), 1.0e-9d, "the older observations license less than before");
+
+		ageByAnotherKey(model, 8L);
+		FrontierLearningModel.DimensionEstimate old = estimate(model, REVISION_1, predicted);
+		assertTrue(old.executedExactFact());
+		assertEquals(GATE, evidenceWeight(old), 1.0e-9d, "never less than the run's own observations");
+		assertEquals(Math.log1p(predicted) - Math.log(4.0d) * GATE, Math.log1p(old.correctedValue()), 1.0e-9d,
+				"and never more: the older ones have faded");
+		assertEquals(FACT, estimate(model, REVISION_1, 1000.0d).correctedValue(), 1.0e-9d);
+	}
+
+	@Test
+	@SetSystemProperty(key = PROPERTY, value = "fact")
+	void aStoreChangeEndsTheFactAndItsEvidenceAgesAgain() {
+		FrontierLearningModel model = calibratedModel();
+		observeComplete(model, 10, 1000L);
+		assertTrue(estimate(model, REVISION_1, PREDICTED).executedExactFact(), "COVERAGE_PREREQUISITE: a fact");
+
+		model.decay(0.9d);
+
+		FrontierLearningModel.DimensionEstimate decayed = estimate(model, REVISION_1, PREDICTED);
+		assertFalse(decayed.executedExactFact(), "the run ended with the store change");
+		assertEquals(0.9d * GATE, evidenceWeight(decayed), 1.0e-9d);
+
+		ageByAnotherKey(model, 3L);
+
+		assertEquals(0.9d * GATE / 8.0d, evidenceWeight(estimate(model, REVISION_1, PREDICTED)), 1.0e-9d,
+				"an ordinary posterior ages with the model's clock");
+	}
+
+	@Test
+	@SetSystemProperty(key = PROPERTY, value = "saturate")
+	void saturatedEvidenceStillAges() {
+		FrontierLearningModel model = calibratedModel();
+		observeComplete(model, 10, 1000L);
+		assertEquals(GATE, evidenceWeight(estimate(model, REVISION_1, PREDICTED)), 1.0e-9d);
+
+		ageByAnotherKey(model, 3L);
+
+		assertEquals(GATE / 8.0d, evidenceWeight(estimate(model, REVISION_1, PREDICTED)), 1.0e-9d);
+	}
+
+	@Test
+	@SetSystemProperty(key = PROPERTY, value = "fact")
+	void aPhysicalFactStillAges() {
+		FrontierLearningModel model = calibratedModel();
+		PhysicalResidualKey physical = PhysicalResidualKey.of("lookup", "statement-range-scan", "spoc", "single-open",
+				"none", "none", "none", "layout:test");
+		for (long epoch = 1000L; epoch < 1010L; epoch++) {
+			model.observePhysical(KEY, physical, REVISION_1, FrontierCostDimension.RESULT_ROWS, FEATURES, PREDICTED,
+					FACT, epoch, true);
+		}
+		FrontierLearningModel.DimensionEstimate fresh = model.physicalDecision(KEY, physical, REVISION_1,
+				FrontierCostDimension.RESULT_ROWS, FEATURES, PREDICTED).estimate();
+		assertTrue(fresh.executedExactFact(), "COVERAGE_PREREQUISITE: the cell is a fact");
+		assertEquals(GATE, evidenceWeight(fresh), 1.0e-9d);
+
+		ageByAnotherKey(model, 3L);
+
+		assertEquals(GATE / 8.0d,
+				evidenceWeight(model.physicalDecision(KEY, physical, REVISION_1, FrontierCostDimension.RESULT_ROWS,
+						FEATURES, PREDICTED).estimate()),
+				1.0e-9d, "it is the error of a prediction, not a property of the data");
 	}
 
 	@Test
