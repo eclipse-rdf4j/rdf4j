@@ -75,12 +75,22 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// A mixed base can re-index its literals without resolving any correction through the new dictionary.
 	// Decline signed literal changes and stale exception sets, even if the original had the same cardinality.
 	boolean coversResources(KeyDomain domain, long quads) {
+		return coversExceptions(domain, quads, false);
+	}
+
+	int exceptionCount() {
+		return keys.length;
+	}
+
+	boolean coversExceptions(KeyDomain domain, long quads, boolean compact) {
 		if (keys.length == 0) {
 			return false;
 		}
 		for (long key : keys) {
 			int kind = ValueIds.termKind(key);
-			if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE) {
+			if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE
+					&& !(compact && kind == ValueIds.TERM_KIND_LITERAL
+							&& LmdbCompactLiteralPostings.inlineException(key))) {
 				return false;
 			}
 			long rank = domain.lowerBoundOrdinal(key);
@@ -244,12 +254,28 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// Only the candidate stream can use the result. Counts still require complete coverage.
 	static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbLanguageHistogram.Worker workers,
 			int slot, LmdbAdjacencyMemoryAccount account) {
-		return mixedPages(plane, domain, account, covered -> workers.combineCharacters(slot, covered));
+		boolean compact = LmdbCompactLiteralPostings.eligible(domain.keyCount());
+		if (compact && !workers.hasPostingSource(slot)) {
+			return null;
+		}
+		return mixedPages(plane, domain, account, compact,
+				(covered, resources) -> workers.combineCharacters(slot, covered, resources));
 	}
 
 	static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbAdjacencyMemoryAccount account,
 			LongFunction<LmdbCharacterSummary> completeLiterals) {
-		if (plane.literals == 0 || plane.pages - plane.literals > BATCH_SIZE || plane.known != plane.pages) {
+		return mixedPages(plane, domain, account, false, (covered, resources) -> completeLiterals.apply(covered));
+	}
+
+	@FunctionalInterface
+	private interface LiteralSummary {
+		LmdbCharacterSummary combine(long quads, int resources);
+	}
+
+	private static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbAdjacencyMemoryAccount account,
+			boolean compact, LiteralSummary completeLiterals) {
+		if (plane.literals == 0 && !compact || plane.pages - plane.literals > BATCH_SIZE
+				|| plane.known != plane.pages) {
 			return null;
 		}
 		var charge = account.tryChargeSearch(192L + 2L * BATCH_SIZE * Long.BYTES);
@@ -270,15 +296,23 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					continue;
 				}
 				var cursor = domain.pageCursor(page, page + 1L);
-				if (!cursor.advance() || cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads()) {
-					// A failed literal page could have contributed a partial set of weights.
+				if (!cursor.advance()) {
 					return null;
 				}
-				covered -= cursor.quads() - cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
+				long excluded = cursor.quads() - cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
+				if (excluded == 0 && !compact) {
+					return null;
+				}
 				for (int i = 0; i < cursor.roots(); i++) {
 					long id = cursor.rootAt(i);
-					if (ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL
-							|| used > 0 && keys[used - 1] == id) {
+					if (ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL) {
+						if (!compact || !LmdbCompactLiteralPostings.inlineException(id)) {
+							continue;
+						}
+						// Charge the weight of every fragment, but schedule the physical ID just once.
+						excluded += cursor.rootQuadCount(i);
+					}
+					if (used > 0 && keys[used - 1] == id) {
 						continue;
 					}
 					if (used == keys.length) {
@@ -286,9 +320,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					}
 					keys[used++] = id;
 				}
+				if (excluded == 0) {
+					// A failed all-text page cannot certify the absence of any posting.
+					return null;
+				}
+				covered -= excluded;
 			}
-			try (var index = completeLiterals.apply(covered)) {
-				if (index == null || !index.hasTrigrams()) {
+			try (var index = completeLiterals.combine(covered, used)) {
+				if (index == null || !index.hasTrigrams() && !(compact && index.hasCompactPostings())) {
 					return null;
 				}
 				// The correction stream uses signed binary search even for unsigned CSF keys.
@@ -308,7 +347,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	static LmdbLexicalChanges fold(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
 			LmdbAdjacencyMemoryAccount account) {
 		var index = postings(source);
-		if (index == null || !index.hasTrigrams()) {
+		if (index == null || !index.hasTrigrams() && !index.hasCompactPostings()) {
 			return null;
 		}
 		// A lagging fold cannot consult the current dictionary. An unchanged set of visible IDs

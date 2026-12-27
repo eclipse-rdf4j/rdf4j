@@ -191,7 +191,7 @@ final class LmdbPostingRepair {
 					return false;
 				}
 				owner.target.finishPublication();
-				if (!owner.target.hasTrigrams()) {
+				if (!owner.target.hasTrigrams() && !owner.target.hasCompactPostings()) {
 					return false;
 				}
 				if (owner.count > 1) {
@@ -207,6 +207,9 @@ final class LmdbPostingRepair {
 			for (var part : parts) {
 				if (part.postings != null) {
 					part.postings.close();
+				}
+				if (part.compact != null) {
+					part.compact.close();
 				}
 			}
 		}
@@ -331,6 +334,18 @@ final class LmdbPostingRepair {
 		}
 
 		boolean accept(Part part) {
+			// Compact owners are smaller than two minimum slices, so one part owns the entire domain.
+			if (target.needsCompactRepair()) {
+				if (count != 1 || part.compact == null
+						|| !part.compact.seal(changes == null ? 0 : changes.exceptionCount())) {
+					return false;
+				}
+				weight = part.weight;
+				length = part.length;
+				target.adoptCompact(part.compact);
+				part.compact = null;
+				return true;
+			}
 			if (part.postings == null || part.weight > Long.MAX_VALUE - weight
 					|| part.length > Long.MAX_VALUE - length) {
 				return false;
@@ -350,6 +365,7 @@ final class LmdbPostingRepair {
 		final long to;
 		long resume = -1;
 		LmdbTrigramIndex postings;
+		LmdbCompactLiteralPostings compact;
 		long weight;
 		long length;
 
@@ -394,7 +410,17 @@ final class LmdbPostingRepair {
 
 		private boolean scan(LmdbLexicalAccumulator reader) throws IOException {
 			// Feature selection depends on the size of the whole predicate, including when split.
-			if (postings == null) {
+			if (owner.target.needsCompactRepair()) {
+				if (owner.count != 1) {
+					return false;
+				}
+				if (compact == null) {
+					compact = LmdbCompactLiteralPostings.create(account, owner.keys);
+					if (compact == null) {
+						return false;
+					}
+				}
+			} else if (postings == null) {
 				postings = LmdbTrigramIndex.create(account, owner.offer, owner.keys, alphabet, true);
 				if (postings == null) {
 					return false;
@@ -403,7 +429,8 @@ final class LmdbPostingRepair {
 			long position = resume < 0 ? from : resume;
 			// A busy wave can give even a large owner a single reader. Limit supplemental
 			// stripes across the whole owner, including its physical reader partitions.
-			int stripes = (int) Math.max(1, Math.min(MAX_STRIPES / owner.count, Math.ceilDiv(to - from, STRIPE_KEYS)));
+			int stripes = compact != null ? 1
+					: (int) Math.max(1, Math.min(MAX_STRIPES / owner.count, Math.ceilDiv(to - from, STRIPE_KEYS)));
 			int stripe = 1;
 			long end = stripeEnd(stripe, stripes);
 			// A reader refusal can occur on the very first lookup of a new stripe. It
@@ -444,15 +471,17 @@ final class LmdbPostingRepair {
 					if (count <= 0 || count > Long.MAX_VALUE - weight) {
 						return false;
 					}
-					if (ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL) {
-						// Only certified resource exceptions may bypass the literal index. They remain candidates.
+					if (ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL
+							|| compact != null && LmdbCompactLiteralPostings.inlineException(id)) {
+						// Only authenticated exceptions may bypass the literal index. They remain candidates.
 						if (owner.changes == null || !owner.changes.contains(id)) {
 							return false;
 						}
 						position++;
 						continue;
 					}
-					int points = reader.collectPostings(id, count, postings);
+					int points = compact == null ? reader.collectPostings(id, count, postings)
+							: reader.collectCompact(id, compact);
 					if (points < 0 && resume < 0 && reader.unavailable() && !reader.stopped()
 							&& snapshot.availableWorkers() == 0) {
 						progress(pending);

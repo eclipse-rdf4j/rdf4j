@@ -28,6 +28,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -39,6 +40,30 @@ class LmdbLexicalAdmissionBoundaryTest {
 	private static final long GRAPH = ValueIds.createId(ValueIds.T_URI, 2);
 
 	@Test
+	@ClearSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS)
+	void automaticCollectionKeepsBoundariesAndCompactInteriors() throws Exception {
+		int[] keys = { 1, 63, 64, 1000, 1023, 1024, 1 };
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var summaries = new LmdbCharacterSummary[keys.length];
+		long[] weights = new long[keys.length];
+		try (var fragment = fragment(keys);
+				var coordinator = coordinator(account, summaries, weights)) {
+			coordinator.completed(0, INCOMING, fragment, 0, System.nanoTime(), 0, 0, 0, 0, 1, keys.length);
+			coordinator.finish(fragment);
+			assertThat(weights).containsExactly(2, 95, 96, 1500, 1535, 1536, 2);
+			assertThat(summaries[1]).isNull();
+			for (int predicate : new int[] { 0, 2, 3, 4, 5, 6 }) {
+				var summary = summaries[predicate];
+				assertThat(summary).isNotNull();
+				assertThat(summary.sum('h', CharacterMeasure.STARTS)).isEqualTo(weights[predicate]);
+				assertThat(summary.hasTrigrams()).isFalse();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
 	void interiorCollectionUsesKeysButKeepsBothBoundaryFragments() throws Exception {
 		// Same 1000 keys and 1500 quads as mixedPageSummaryAvoidsResidualScans. At the left
 		// boundary this may be a continuation. The identical-sized interior domain is complete.

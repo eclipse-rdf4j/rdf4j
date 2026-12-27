@@ -399,7 +399,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		// Complete small predicates are cheap to scan. A boundary can be a tiny tail of a
 		// large predicate split across build ranges, so include it even for one root.
 		private static boolean collect(ImmutablePagedQuadCsfIndex.KeyDomain domain, int first, int words) {
-			return domain.keyCount() >= 1024 || first == 0 || first + domain.pageCount() * WORDS == words;
+			return domain.keyCount() >= 1024 || first == 0 || first + domain.pageCount() * WORDS == words
+					|| LmdbCompactLiteralPostings.eligible(domain.keyCount());
 		}
 
 		Chunk next() {
@@ -728,7 +729,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		boolean advance(LmdbLexicalAccumulator source) throws IOException {
 			var cursor = chunk.cursor;
 			boolean accepted = source != null ? accumulator.acceptSharedIri(key, source)
-					: iri ? accumulator.acceptIri(key) : accumulator.accept(key, cursor.rootQuadCount(row));
+					: iri ? accumulator.acceptIri(key) : acceptLiteral(accumulator, key, cursor.rootQuadCount(row));
 			row++;
 			if (accepted && row < cursor.roots()) {
 				key = cursor.rootAt(row);
@@ -740,6 +741,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				return false;
 			}
 			var fragment = chunk.fragment;
+			accepted &= !accumulator.hasInlineExceptions();
 			if (accepted && !iri && fragment.runs != null) {
 				runs.finish(fragment.runs, chunk.offset / WORDS);
 			}
@@ -1143,8 +1145,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
 		// A bounded digit sample can qualify a medium domain independently of text anchors.
 		return keys >= minimumPostingKeys || keys >= primaryDigitKeys() && LmdbTrigramIndex.digitsEnabled()
-				? keys
-				: 0;
+				|| LmdbCompactLiteralPostings.eligible(keys)
+						? keys
+						: 0;
 	}
 
 	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {
@@ -1355,6 +1358,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
+	private static boolean acceptLiteral(LmdbLexicalAccumulator acc, long id, long weight) throws IOException {
+		if (LmdbCompactLiteralPostings.inlineException(id) && acc.deferInlineException()) {
+			return true;
+		}
+		return acc.accept(id, weight);
+	}
+
 	// Return the visited root count, complemented for an unproven page. An IRI pass also visits blank
 	// nodes without fetching their dictionary records. The adaptive controller measures all visits.
 	private static int reducePage(ImmutablePagedQuadCsfIndex.PageCursor cursor, LmdbLexicalAccumulator acc,
@@ -1372,7 +1382,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				if (iri && ValueIds.termKind(id) != ValueIds.TERM_KIND_IRI) {
 					continue;
 				}
-				if (!(iri ? acc.acceptIri(id) : acc.accept(id, cursor.rootQuadCount(i)))) {
+				if (!(iri ? acc.acceptIri(id) : acceptLiteral(acc, id, cursor.rootQuadCount(i)))) {
 					compatible = false;
 					missing = acc.missingRecord();
 					break;
@@ -1382,6 +1392,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (acc.unavailable()) {
 			return ~visited;
 		}
+		compatible &= !acc.hasInlineExceptions();
 		writePage(cursor, acc, target, offset, iris, resources, compatible, missing);
 		return compatible ? visited : ~visited;
 	}

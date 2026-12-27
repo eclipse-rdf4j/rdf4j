@@ -64,6 +64,8 @@ final class LmdbSnapshotFiles {
 	private static final int LEGACY_POSTING_VERSION = 1;
 	private static final int POSTING_VERSION = 2;
 	private static final int UNICODE_POSTING_VERSION = 3;
+	// A typed repair companion. Primary descriptors retain the existing ordinary posting ABI.
+	private static final int COMPACT_COMPANION_VERSION = 0x434d5002;
 	static final int HEADER = 16 << 10;
 
 	// Independent binary markers identify files the repository may replace, even across format changes.
@@ -357,6 +359,10 @@ final class LmdbSnapshotFiles {
 		boolean stamped;
 		boolean hasReplay;
 		boolean stalePostings;
+		boolean typedCompanion;
+		boolean staleRegularStamp;
+		boolean repairCompact;
+		boolean refusedCompact;
 		LmdbRoutingResidency lexical;
 		long descriptorBytes;
 		long payloadBytes;
@@ -402,8 +408,9 @@ final class LmdbSnapshotFiles {
 				output.writeLong(account.maxBytes());
 				output.write(configuration);
 				boolean stamped = work.stamped || metadata == Role.POSTING_META;
-				try (var postings = new LmdbSnapshotSection.Writer(output, account,
-						stamped ? postingVersion() : LEGACY_POSTING_VERSION)) {
+				boolean typed = metadata == Role.POSTING_META && base.summaries().hasCompactPostings();
+				int version = typed ? COMPACT_COMPANION_VERSION : stamped ? postingVersion() : LEGACY_POSTING_VERSION;
+				try (var postings = new LmdbSnapshotSection.Writer(output, account, version)) {
 					if (stamped) {
 						output.write(PostingSemantics.STAMP);
 					}
@@ -411,7 +418,7 @@ final class LmdbSnapshotFiles {
 					if (metadata == Role.DESCRIPTOR) {
 						LmdbSnapshotCodec.write(base, output, work.handover, split);
 					} else {
-						base.summaries().writeRecovered(output);
+						base.summaries().writeRecovered(output, typed ? PostingSemantics.COMPACT_STAMP : null);
 					}
 				}
 				digest = frames.finish();
@@ -645,9 +652,9 @@ final class LmdbSnapshotFiles {
 		return null;
 	}
 
-	boolean loadRecovered(byte[] parent, byte[] reference, LmdbPageSummaries summaries,
-			Work work) throws IOException {
-		try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, MAX_HASH_BYTES + 2L * FRAME);
+	boolean loadRecovered(byte[] parent, byte[] reference, LmdbInMemoryAdjacencyIndex base,
+			Work work, LmdbAdjacencyMemoryAccount budget) throws IOException {
+		try (var scratch = LmdbSnapshotCodec.charge(budget, MemoryKind.BUILD_COUNTERS, MAX_HASH_BYTES + 2L * FRAME);
 				var meta = open(descriptor.resolveSibling(Role.POSTING_META.name));
 				var data = open(payload.resolveSibling(Role.POSTINGS.name))) {
 			var input = new LmdbSnapshotInput(new FrameReader(meta, reference), data, work.lexical);
@@ -660,15 +667,24 @@ final class LmdbSnapshotFiles {
 			for (byte value : padding.array()) {
 				LmdbSnapshotCodec.check(value == 0);
 			}
-			try (var reader = new LmdbSnapshotSection.Reader(input, account,
-					version -> compatible(input, version, work.stamped, true))) {
+			var summaries = base.summaries();
+			try (var reader = new LmdbSnapshotSection.Reader(input, budget, version -> {
+				work.typedCompanion = version == COMPACT_COMPANION_VERSION;
+				if (work.typedCompanion && LmdbTrigramIndex.unicodeEnabled()) {
+					// Each compact section has its own fingerprint. Only ordinary sections depend
+					// on this outer stamp. Their skipped bytes still pass through the verifier.
+					work.staleRegularStamp = !compatible(input, UNICODE_POSTING_VERSION, work.stamped, true);
+					return true;
+				}
+				return compatible(input, version, work.stamped, true);
+			})) {
 				// A compatible primary can still have a sealed alternate for another reader.
-				if (!work.stalePostings && !reader.supported()) {
+				if (!reader.supported() && (!work.stalePostings || work.typedCompanion && !summaries.needsPostings())) {
 					return false;
 				}
 				LmdbSnapshotCodec.check(reader.supported());
 				input.postings = reader;
-				summaries.readRecovered(input);
+				summaries.readRecovered(input, base, work, work.typedCompanion ? PostingSemantics.COMPACT_STAMP : null);
 				return true;
 			}
 		}
@@ -696,6 +712,17 @@ final class LmdbSnapshotFiles {
 	// by recording only deviations from identity and transitions in letter membership.
 	private static final class PostingSemantics {
 		private static final byte[] STAMP = fingerprint();
+		private static final byte[] COMPACT_STAMP = compactFingerprint();
+
+		private static byte[] compactFingerprint() {
+			// A compact owner includes contextual whole-string mappings as well as scalar windows.
+			var hash = LmdbSnapshotCodec.sha256();
+			hash.update(STAMP);
+			add(hash, "RDF4J compact scalar trigrams raw and Locale.ROOT lowercase ordinal 16-18 v2");
+			add(hash, Runtime.version().toString());
+			add(hash, System.getProperty("java.vendor", ""));
+			return hash.digest();
+		}
 
 		private static byte[] fingerprint() {
 			var hash = LmdbSnapshotCodec.sha256();

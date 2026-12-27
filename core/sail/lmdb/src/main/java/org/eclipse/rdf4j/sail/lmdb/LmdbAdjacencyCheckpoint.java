@@ -103,7 +103,7 @@ final class LmdbAdjacencyCheckpoint {
 	private PostingReference recovered;
 	private WeakReference<LmdbInMemoryAdjacencyIndex> recoverable;
 
-	private record PostingReference(byte[] parent, byte[] digest) {
+	private record PostingReference(byte[] parent, byte[] digest, boolean fresh) {
 	}
 
 	static boolean enabled() {
@@ -176,9 +176,11 @@ final class LmdbAdjacencyCheckpoint {
 			long imageStart = System.nanoTime();
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
 			boolean supplement = !work.hasReplay && index.summaries() != null && index.summaries().hasMissingOwners();
-			if ((work.stalePostings || supplement) && reference != null && index.summaries() != null) {
+			boolean compact = work.stamped && !work.hasReplay && LmdbTrigramIndex.unicodeEnabled();
+			if ((work.stalePostings || supplement || compact) && reference != null && index.summaries() != null) {
 				try {
-					if (files.loadRecovered(digest, reference, index.summaries(), work)) {
+					if (files.loadRecovered(digest, reference, index, work, account)) {
+						supplement &= !work.refusedCompact;
 						logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
 					} else {
 						supplement = false;
@@ -190,7 +192,8 @@ final class LmdbAdjacencyCheckpoint {
 							unavailable.toString());
 					// Keep the authenticated reference on a live refusal. Future opens still verify every byte.
 					if (unavailable instanceof LmdbSnapshotCodec.AdmissionRefusedException
-							|| unavailable instanceof LmdbAdjacencyMemoryRefusedException) {
+							|| unavailable instanceof LmdbAdjacencyMemoryRefusedException
+							|| !work.stalePostings && !supplement) {
 						supplement = false;
 					} else {
 						reference = null;
@@ -277,9 +280,12 @@ final class LmdbAdjacencyCheckpoint {
 					// A compatible primary may leave its companion unused. Keep only the reference authenticated
 					// by this parent's clean seal. A future reader must still verify the companion before use.
 					if (reference != null) {
-						recovered = new PostingReference(digest, reference);
+						recovered = new PostingReference(digest, reference, false);
 					}
-					if (extend || work.stalePostings && reference == null) {
+					// Restoring one compact owner says nothing about the stale regular owners.
+					boolean regular = work.stalePostings && (reference == null
+							|| work.typedCompanion && !work.refusedCompact && LmdbTrigramIndex.unicodeEnabled());
+					if (extend || work.repairCompact || regular) {
 						recoverable = new WeakReference<>(index);
 					}
 				}
@@ -411,7 +417,7 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	private void offerMapping(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] written,
-			long payloadBytes) {
+			byte[] compact, long payloadBytes) {
 		var target = mapping;
 		long cut = base.baseRevision();
 		if (target == null || !current(pending, cut)) {
@@ -423,13 +429,21 @@ final class LmdbAdjacencyCheckpoint {
 			return;
 		}
 		var budget = account.mappingBudget(target.headroom());
+		var restored = new LmdbSnapshotFiles.Work();
 		try (var mapped = files.load(written, configuration, cut, base.coverage(), target.regionBytes(),
-				projection, new LmdbSnapshotFiles.Work(), budget)) {
+				projection, restored, budget)) {
 			LmdbSnapshotCodec.check(mapped.statementCount() == base.statementCount()
 					&& (base.nodePredicateIndexOrNull() == null) == (mapped.nodePredicateIndexOrNull() == null)
 					&& (base.summaries() == null ? mapped.summaries() == null
 							: mapped.summaries() != null
 									&& mapped.summaries().knownPages() == base.summaries().knownPages()));
+			// A whole-base exchange must retain the complete serving coverage. If its just-written
+			// companion is absent, stale or declined, keep the existing scanned index instead.
+			if (base.summaries() != null && base.summaries().hasCompactPostings()) {
+				LmdbSnapshotCodec.check(compact != null && !restored.stalePostings
+						&& files.loadRecovered(written, compact, mapped, restored, budget)
+						&& restored.typedCompanion && !restored.refusedCompact && !restored.repairCompact);
+			}
 			LmdbPagedCsfBaseBuilder.buildDegreeSynopses(mapped, budget);
 			LmdbSnapshotCodec.checkCancelled();
 			budget.finishMapping();
@@ -530,6 +544,7 @@ final class LmdbAdjacencyCheckpoint {
 	private void save(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent) {
 		long start = System.nanoTime();
 		byte[] written = null;
+		byte[] compact = null;
 		// A posting-only refresh keeps the authenticated primary and cannot offer a structural replacement.
 		var target = parent == null ? mapping : null;
 		var work = new LmdbSnapshotFiles.Work();
@@ -542,12 +557,22 @@ final class LmdbAdjacencyCheckpoint {
 				return;
 			}
 			written = files.saveCurrent(base, configuration, work);
+			if (base.baseRevision() == 0 && base.summaries() != null && base.summaries().hasCompactPostings()) {
+				try {
+					compact = files.saveRecovered(base, written);
+				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
+						| UnsupportedOperationException unavailable) {
+					LmdbSnapshotCodec.checkCancelled();
+					logger.info("Cannot save optional compact postings for {}: {}", account.repositoryId(),
+							unavailable.toString());
+				}
+			}
 			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, statements={}",
 					account.repositoryId(), base.baseRevision(), elapsed(start), work.descriptorBytes,
 					work.payloadBytes, base.statementCount());
 			if (receipts == null) {
-				offerMapping(base, pending, written, work.payloadBytes);
+				offerMapping(base, pending, written, compact, work.payloadBytes);
 			} else {
 				advance(pin, pending, target, work);
 			}
@@ -561,12 +586,17 @@ final class LmdbAdjacencyCheckpoint {
 					if (parent != null) {
 						if (written != null && parent == descriptorDigest && pending.current(0)
 								&& pending.size() == 0 && startupSeal == StartupSeal.ATTEMPTED) {
-							recovered = new PostingReference(parent, written);
+							recovered = new PostingReference(parent, written, false);
 							recoverable = null;
 						}
 					} else if (written != null) {
 						descriptorDigest = written;
 						stamped = work.stamped;
+						// A fresh primary superseded the opening seal before its writer started.
+						if (compact != null && pending.current(0) && pending.size() == 0
+								&& startupSeal == StartupSeal.SUPERSEDED) {
+							recovered = new PostingReference(written, compact, true);
+						}
 					} else {
 						discard();
 					}
@@ -675,8 +705,9 @@ final class LmdbAdjacencyCheckpoint {
 					|| stamped && !Arrays.equals(configuration.structural(), current.structural())) {
 				return null;
 			}
-			boolean keepReference = finalRevision == 0 && journal.size() == 0 && startupSeal == StartupSeal.ATTEMPTED
-					&& recovered != null && recovered.parent == descriptorDigest;
+			boolean keepReference = finalRevision == 0 && journal.size() == 0 && recovered != null
+					&& recovered.parent == descriptorDigest
+					&& (startupSeal == StartupSeal.ATTEMPTED || recovered.fresh);
 			var suffixDigest = keepReference ? files.saveReference(recovered.digest)
 					: files.saveJournal(journal.contents());
 			return ByteBuffer.allocate(64).put(descriptorDigest).put(suffixDigest).array();

@@ -772,9 +772,10 @@ final class LmdbNativeLexicalPageBounds {
 							while (candidates.advance(view, row, slot, input.filter)) {
 								total = Math.addExact(total, candidates.weight());
 							}
-							// A complete streamed reduction replaces the scan that used to teach the exact
-							// literal count. Publish only after the full filter has checked every candidate.
-							if (union == null && candidates.streamed() && trigram != 0) {
+							// The unrestricted direct count has drained the complete candidate superset.
+							// Teach the exact expression only after checking every survivor and its weight.
+							if (union == null && trigram != 0 && !bySubject && input.filterMask == (1L << slot)
+									&& (candidates.streamed() || LmdbNativeLexicalCandidates.Start.unrestricted(row))) {
 								row.cancellation.check();
 								view.publishTrigramCount(trigram, total);
 							}

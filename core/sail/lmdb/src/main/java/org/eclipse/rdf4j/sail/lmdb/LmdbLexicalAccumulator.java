@@ -80,6 +80,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	private LmdbLanguageHistogram languages;
 	private LmdbCharacterSummary characters;
+	private boolean inlineExceptions;
 
 	void collectCharacters(LmdbCharacterSummary characters) {
 		this.characters = characters;
@@ -94,6 +95,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	void reset() {
+		inlineExceptions = false;
 		if (runs != null) {
 			runs.reset();
 		}
@@ -144,6 +146,13 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return -1;
 		}
 		postings.add(id, current, units, weight);
+		return points;
+	}
+
+	int collectCompact(long id, LmdbCompactLiteralPostings postings) throws IOException {
+		if (!prepare(id, false) || units > current.length || !postings.add(id, current, units)) {
+			return -1;
+		}
 		return points;
 	}
 
@@ -314,6 +323,20 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		int a = tag[0] - 'a';
 		int b = tag[1] - 'a';
 		return a >= 0 && a < 26 && b >= 0 && b < 26 ? a * 26 + b : -1;
+	}
+
+	// Keep collecting the other literal roots, but never publish page facts across a skipped value.
+	boolean deferInlineException() {
+		if (characters != null && characters.hasCompactPostings() && characters.admitMixedPage(1)) {
+			inlineExceptions = true;
+			missingRecord = false;
+			return !unavailable && !stopped();
+		}
+		return false;
+	}
+
+	boolean hasInlineExceptions() {
+		return inlineExceptions;
 	}
 
 	boolean accept(long id, long weight) throws IOException {

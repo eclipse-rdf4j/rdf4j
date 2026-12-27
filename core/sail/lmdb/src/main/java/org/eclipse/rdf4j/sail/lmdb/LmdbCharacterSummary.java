@@ -36,10 +36,12 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private int mixedRoots;
 	private final LmdbAdjacencySharedCharge charge;
 	private LmdbTrigramIndex trigrams;
+	private LmdbCompactLiteralPostings compact;
 	// Private restore state, shared by all borrowers of the physical index.
 	private static final byte DECLINED = 1;
 	private static final byte UNFUNDED = 2;
 	private static final byte RECOVERED = 3;
+	private static final byte STALE_COMPACT = 4;
 	private byte postingRepair;
 	private long weight;
 	private long length;
@@ -62,7 +64,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	long bytes() {
-		return charge.bytes() + (trigrams == null ? 0 : trigrams.bytes());
+		return charge.bytes() + (trigrams == null ? 0 : trigrams.bytes()) + (compact == null ? 0 : compact.bytes());
 	}
 
 	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
@@ -152,13 +154,32 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	boolean needsPostings() {
-		return postingRepair == DECLINED || missingPostings();
+		return postingRepair == DECLINED || missingPostings() || needsCompactRepair();
 	}
 
 	LmdbCharacterSummary copyForPostingRepair(LmdbAdjacencyMemoryAccount account, boolean mixed) {
-		return needsPostings() && trigrams == null && (mixed || mixedRoots == 0) && weight > 0
-				? copyForFold(account)
-				: null;
+		if (!needsPostings() || trigrams != null || compact != null || !mixed && mixedRoots != 0 || weight <= 0) {
+			return null;
+		}
+		var copy = copyForFold(account);
+		if (copy != null && needsCompactRepair()) {
+			copy.requestCompactRepair();
+		}
+		return copy;
+	}
+
+	// Only an authenticated compact slot with a mismatched stamp may ask for reconstruction.
+	void requestCompactRepair() {
+		postingRepair = STALE_COMPACT;
+	}
+
+	boolean needsCompactRepair() {
+		return postingRepair == STALE_COMPACT;
+	}
+
+	void adoptCompact(LmdbCompactLiteralPostings owned) {
+		compact = owned;
+		postingRepair = RECOVERED;
 	}
 
 	// Price each physical owner once. The ordinary sample spends up to 64 bytes per key in
@@ -207,11 +228,43 @@ final class LmdbCharacterSummary implements AutoCloseable {
 
 	// Limit speculative work on heterogeneous predicates to one correction batch per worker.
 	boolean admitMixedPage(int roots) {
-		if (trigrams == null || roots > LmdbLexicalChanges.BATCH_SIZE - mixedRoots) {
+		if (trigrams == null && compact == null || roots > LmdbLexicalChanges.BATCH_SIZE - mixedRoots) {
 			return false;
 		}
 		mixedRoots += roots;
 		return true;
+	}
+
+	void enableCompact(LmdbAdjacencyMemoryAccount account, long keys) {
+		if (weight == 0 && trigrams == null && compact == null) {
+			compact = LmdbCompactLiteralPostings.fragment(account, keys);
+		}
+	}
+
+	boolean hasCompactPostings() {
+		return compact != null;
+	}
+
+	LmdbCompactLiteralPostings compactPostings() {
+		return compact;
+	}
+
+	void mergeCompact(LmdbAdjacencyMemoryAccount account, LmdbCompactLiteralPostings[] parts, int resources) {
+		compact = LmdbCompactLiteralPostings.merge(account, parts, resources);
+	}
+
+	void takeCompact(LmdbCharacterSummary part, int resources) {
+		if (part.compact != null && part.compact.seal(resources)) {
+			compact = part.compact;
+			part.compact = null;
+		}
+	}
+
+	void discardCompact() {
+		if (compact != null) {
+			compact.close();
+			compact = null;
+		}
 	}
 
 	boolean hasTrigrams() {
@@ -319,10 +372,16 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {
+		if (compact != null && weight >= 0) {
+			return compact.profile(needle, lower);
+		}
 		return trigrams == null || weight < 0 ? null : trigrams.profile(needle, lower);
 	}
 
 	long[] candidates(String needle, boolean lower) {
+		if (compact != null && weight >= 0) {
+			return compact.candidates(needle, lower);
+		}
 		return trigrams == null || weight < 0 ? null : trigrams.candidates(needle, lower);
 	}
 
@@ -331,6 +390,9 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint, VisibleRange visible) {
+		if (compact != null && weight >= 0) {
+			return compact.candidateBatches(needle, lower, checkpoint);
+		}
 		return trigrams == null || weight < 0 ? null : trigrams.candidateBatches(needle, lower, checkpoint, visible);
 	}
 
@@ -357,6 +419,16 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		} catch (RuntimeException | Error failure) {
 			copy.close();
 			throw failure;
+		}
+	}
+
+	// Called after the gap merger proves identical logical keys. The sealed compact
+	// membership has no weights. Keep this summary's own adjusted character counts.
+	void retainReweightedPostings(LmdbCharacterSummary source) {
+		if (source.compact != null) {
+			compact = source.compact.retain();
+		} else {
+			retainReweightedDigits(source);
 		}
 	}
 
@@ -403,6 +475,9 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 		weight += delta;
 		length += points * delta;
+		if (compact != null && (!recordId || !compact.add(id, text, units))) {
+			discardCompact();
+		}
 		if (trigrams != null) {
 			trigrams.adjust(id, text, units, delta, recordId, interiorRoot);
 		}
@@ -484,6 +559,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	void merge(LmdbCharacterSummary part) {
+		discardCompact();
 		if (weight < 0 || part.weight < 0 || part.weight > Long.MAX_VALUE - weight
 				|| part.length > Long.MAX_VALUE - length) {
 			weight = -1;
@@ -553,8 +629,11 @@ final class LmdbCharacterSummary implements AutoCloseable {
 
 	@Override
 	public void close() {
-		if (charge.releaseLast() && trigrams != null) {
-			trigrams.close();
+		if (charge.releaseLast()) {
+			discardCompact();
+			if (trigrams != null) {
+				trigrams.close();
+			}
 		}
 	}
 }

@@ -531,9 +531,24 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 					}
 				} else if (keys > 0 && keys >= minimumDigitKeys) {
 					characters[slot].enableDigits(account, keys, alphabet);
+				} else if (LmdbCompactLiteralPostings.eligible(keys)) {
+					characters[slot].enableCompact(account, keys);
 				}
 			}
 			return characters[slot];
+		}
+
+		// A compact publication needs at least one dictionary literal across all workers.
+		// Checking this cheaply avoids a second page walk for a resource-only predicate.
+		boolean hasPostingSource(int slot) {
+			for (Worker w = this; w != null; w = w.next) {
+				var part = w.characters == null ? null : w.characters[slot];
+				if (part != null && (part.hasTrigrams()
+						|| part.hasCompactPostings() && part.compactPostings().hasDictionaryRoots())) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		void trimPausedPostings() {
@@ -559,11 +574,18 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		// Publication is terminal for this slot. Check the complete population before taking
 		// any worker index. An incomplete attempt leaves the builders intact.
 		LmdbCharacterSummary combineCharacters(int slot, long quads) {
-			if (quads < 1024) {
+			return combineCharacters(slot, quads, 0);
+		}
+
+		LmdbCharacterSummary combineCharacters(int slot, long quads, int resources) {
+			if (quads < 1024 && !LmdbCompactLiteralPostings.eligible(trigramKeys.applyAsLong(slot))) {
 				return null;
 			}
+			LmdbCharacterSummary single = null;
+			int parts = 0;
 			LmdbCharacterSummary result = null;
 			boolean complete = true;
+			boolean compact = true;
 			boolean retained = false;
 			try {
 				for (Worker w = this; w != null; w = w.next) {
@@ -579,8 +601,39 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 					}
 					result.merge(part);
 					complete &= part.hasTrigrams();
+					compact &= part.hasCompactPostings();
+					single = part;
+					parts++;
 				}
 				if (result == null || !result.covers(quads)) {
+					return null;
+				}
+				if (compact && parts == 1) {
+					result.takeCompact(single, resources);
+				} else if (compact) {
+					try (var scratch = account.tryChargeSearch(32L + parts * Long.BYTES)) {
+						if (scratch != null) {
+							var inputs = new LmdbCompactLiteralPostings[parts];
+							int at = 0;
+							for (Worker w = this; w != null; w = w.next) {
+								if (w.characters != null && w.characters[slot] != null) {
+									inputs[at++] = w.characters[slot].compactPostings();
+								}
+							}
+							result.mergeCompact(account, inputs, resources);
+							if (result.hasCompactPostings()) {
+								// The merge has its own arrays. Retire the private fragments before
+								// reducing the next predicate, leaving refused attempts retryable.
+								for (Worker w = this; w != null; w = w.next) {
+									if (w.characters != null && w.characters[slot] != null) {
+										w.characters[slot].discardCompact();
+									}
+								}
+							}
+						}
+					}
+				}
+				if (quads < 1024 && !result.hasCompactPostings()) {
 					return null;
 				}
 				if (complete) {

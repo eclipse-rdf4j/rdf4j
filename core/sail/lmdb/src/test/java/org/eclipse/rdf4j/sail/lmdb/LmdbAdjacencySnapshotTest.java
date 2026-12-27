@@ -985,6 +985,72 @@ class LmdbAdjacencySnapshotTest {
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void recycledNonmatchCannotBeRejectedByTheRestoredCompactIndex(@TempDir File directory) throws Exception {
+		var config = config(true).setValueOverlayEnabled(false).setInlineLiterals(false).setAsyncValueCleanup(false);
+		seed(directory,
+				config(false).setValueOverlayEnabled(false).setInlineLiterals(false).setAsyncValueCleanup(false));
+		var companion = directory.toPath().resolve("adjacency.snapshot.postings.meta");
+		var initial = new LmdbStore(directory, config);
+		var seedRepo = new SailRepository(initial);
+		try {
+			seedRepo.init();
+			var direct = ready(initial);
+			assertThat(ApplierStepping.awaitCondition(() -> Files.exists(companion) && direct.checkpointIdleForTest(),
+					30, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			seedRepo.shutDown();
+		}
+		var oldKey = fileIdentity(companion);
+		for (int pass = 0; pass < 3; pass++) {
+			var store = new LmdbStore(directory, config);
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repository.getConnection()) {
+				direct = ready(store);
+				var backing = store.getBackingStore();
+				var values = backing.valueStore();
+				var vf = c.getValueFactory();
+				var replacement = vf.createLiteral("Another label", "en");
+				if (pass == 1) {
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isPositive();
+					assertThat(ApplierStepping.awaitCondition(() -> !fileIdentity(companion).equals(oldKey)
+							&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
+				} else {
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				}
+				long p = values.getId(RDF.FIRST);
+				try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+					var base = pin.base();
+					var chars = base.eager(base.bindPredicate(p),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).characters;
+					assertThat(chars.hasCompactPostings()).isTrue();
+					if (pass == 0) {
+						long label = reclaimFirstLabel(store, c, direct);
+						assertThat(chars.candidates("Another", false)).doesNotContain(label);
+						c.add(vf.createIRI("urn:s:0"), RDF.FIRST, replacement, RDF.BAG);
+						direct.awaitCommitCleanupForTest();
+						assertThat(values.getId(replacement)).isEqualTo(label);
+						assertThat(values.allowsAdjacencyCheckpoint()).isFalse();
+						direct.consolidateNowForTest();
+						assertThat(chars.candidates("Another", false)).doesNotContain(label);
+					} else {
+						assertThat(chars.candidates("Another", false)).contains(values.getId(replacement));
+					}
+				}
+				String query = "SELECT ?s WHERE { GRAPH ?g { ?s <" + RDF.FIRST
+						+ "> ?o } FILTER(CONTAINS(STR(?o),'Another')) }";
+				try (var rows = c.prepareTupleQuery(query).evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("s").stringValue())).containsExactly("urn:s:0");
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+		}
+	}
+
 	private static void assertLabelLength(LmdbInMemoryAdjacencyIndex base, long first, long labelId, long expected) {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		long ordinal = base.bindPredicate(first);

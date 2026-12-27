@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.Nativ
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
@@ -169,12 +170,35 @@ final class LmdbPageSummaries implements AutoCloseable {
 				&& (plane.postingOrigin() < 0 || plane.postingOrigin() == slot);
 	}
 
-	void writeRecovered(LmdbSnapshotOutput out) throws IOException {
+	boolean hasCompactPostings() {
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (postingOwner(slot) && LmdbLexicalChanges.postings(planes[slot]).hasCompactPostings()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void writeRecovered(LmdbSnapshotOutput out, byte[] compactStamp) throws IOException {
 		boolean any = false;
 		for (int slot = 0; slot < planes.length; slot++) {
 			LmdbSnapshotCodec.checkCancelled();
 			var p = planes[slot];
-			if (!postingOwner(slot) || !LmdbLexicalChanges.postings(p).hasTrigrams()) {
+			if (!postingOwner(slot)) {
+				continue;
+			}
+			var owner = LmdbLexicalChanges.postings(p);
+			if (owner.hasCompactPostings()) {
+				LmdbSnapshotCodec.check(compactStamp != null && !owner.hasTrigrams());
+				out.writeInt(slot);
+				out.writeByte(1);
+				out.write(compactStamp);
+				out.postings.write(owner.compactPostings()::writeSnapshot);
+				any = true;
+				continue;
+			}
+			// On a fresh save all ordinary owners are in the primary descriptor.
+			if (!owner.hasTrigrams() || replaced == null && compactStamp != null) {
 				continue;
 			}
 			// Do not duplicate compatible primary owners. Keep previously loaded companion owners
@@ -184,7 +208,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 				continue;
 			}
 			out.writeInt(slot);
-			LmdbLexicalChanges.postings(p).writeRecovered(out);
+			if (compactStamp != null) {
+				out.writeByte(0);
+			}
+			owner.writeRecovered(out);
 			any = true;
 		}
 		LmdbSnapshotCodec.check(any);
@@ -241,7 +268,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 		for (int slot = 0; slot < planes.length; slot++) {
 			if (needsPostingRepair(slot)) {
 				long count = base.keyDomain(slot / 4, slot % 4).keyCount();
-				keys = Math.addExact(keys, count);
+				// Compact builders use no ordinary anchor sampling budget.
+				if (!LmdbLexicalChanges.postings(planes[slot]).needsCompactRepair()) {
+					keys = Math.addExact(keys, count);
+				}
 				lanes += Math.max(1, count / LmdbPostingRepair.MIN_SLICE_KEYS);
 			}
 		}
@@ -321,13 +351,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 					int owner = source.characterSource;
 					if (source.changes != null || owner >= slot || planes[owner].characters != source.characters
 							|| table.planes[owner].characters == null
-							|| !table.planes[owner].characters.hasTrigrams()) {
+							|| !table.planes[owner].characters.hasTrigrams()
+									&& !table.planes[owner].characters.hasCompactPostings()) {
 						return false;
 					}
 					target.retainCharacters(table.planes[owner], owner);
 				} else {
 					var repaired = LmdbLexicalChanges.postings(target);
-					if (repaired == null || !repaired.hasTrigrams()) {
+					if (repaired == null || !repaired.hasTrigrams() && !repaired.hasCompactPostings()) {
 						return false;
 					}
 					retained = target.changes == null ? repaired.bytes() : target.changes.bytes();
@@ -363,11 +394,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	// Stage each owner once. Keep the primary proofs on any failure.
-	void readRecovered(LmdbSnapshotInput in) throws IOException {
-		long staging = 32L + 8L * planes.length;
+	void readRecovered(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base, LmdbSnapshotFiles.Work work,
+			byte[] compactStamp) throws IOException {
+		boolean typed = compactStamp != null;
+		long staging = typed ? 128L + 17L * planes.length : 32L + 8L * planes.length;
 		try (var charge = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, staging);
 				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging)) {
 			var pending = new LmdbTrigramIndex[planes.length];
+			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
+			var stale = typed ? new boolean[planes.length] : null;
 			try {
 				int last = -1;
 				long total = bytes;
@@ -376,10 +411,48 @@ final class LmdbPageSummaries implements AutoCloseable {
 					LmdbSnapshotCodec.check(slot > last && slot < planes.length);
 					var plane = planes[slot];
 					LmdbSnapshotCodec.check(postingOwner(slot));
-					LmdbLexicalChanges.postings(plane).verifyRecovered(in);
+					var owner = LmdbLexicalChanges.postings(plane);
 					int at = slot;
-					in.postings.read(section -> pending[at] = LmdbTrigramIndex.readSnapshot(section, account));
-					long size = pending[at].bytes();
+					int kind = typed ? in.readUnsignedByte() : 0;
+					long size;
+					if (kind == 1) {
+						var domain = base.keyDomain(slot / 4, slot % 4);
+						LmdbSnapshotCodec.check(!LmdbAdjacencyPlane.isOutgoing(slot % 4)
+								&& LmdbCompactLiteralPostings.supportsDomain(domain.keyCount())
+								&& !owner.hasTrigrams() && !owner.hasCompactPostings() && !owner.needsPostings()
+								&& plane.known == plane.pages
+								&& (plane.changes == null ? plane.literals == plane.pages
+										: plane.changes.coversExceptions(domain,
+												base.csfBase().quadCount(slot / 4, slot % 4), true)));
+						byte[] saved = in.readNBytes(compactStamp.length);
+						if (!MessageDigest.isEqual(saved, compactStamp)) {
+							in.postings.skip();
+							stale[slot] = true;
+							last = slot;
+							continue;
+						}
+						in.postings.readOptional(section -> {
+							compact[at] = LmdbCompactLiteralPostings.readSnapshot(section, account, domain,
+									plane.changes);
+							return true;
+						});
+						if (compact[slot] == null) {
+							work.refusedCompact = true;
+							last = slot;
+							continue;
+						}
+						size = compact[slot].bytes();
+					} else {
+						LmdbSnapshotCodec.check(kind == 0);
+						owner.verifyRecovered(in);
+						if (work.staleRegularStamp) {
+							in.postings.skip();
+							last = slot;
+							continue;
+						}
+						in.postings.read(section -> pending[at] = LmdbTrigramIndex.readSnapshot(section, account));
+						size = pending[at].bytes();
+					}
 					LmdbSnapshotCodec.check(size > 0 && total <= Long.MAX_VALUE - size);
 					total += size;
 					last = slot;
@@ -390,11 +463,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 				// ownership so each distinct plane includes the index in its local size exactly once.
 				for (int i = planes.length - 1; i >= 0; i--) {
 					var plane = planes[i];
-					if (plane != null && plane.sharesCharacters() && (plane.firstSlot < 0 || plane.firstSlot == i)
-							&& pending[plane.characterSource] != null) {
-						plane.bytes += pending[plane.characterSource].bytes();
+					if (plane != null && plane.sharesCharacters() && (plane.firstSlot < 0 || plane.firstSlot == i)) {
+						int source = plane.characterSource;
+						if (pending[source] != null) {
+							plane.bytes += pending[source].bytes();
+						} else if (typed && compact[source] != null) {
+							plane.bytes += compact[source].bytes();
+						}
 					}
-					if (pending[i] != null) {
+					if (typed && compact[i] != null) {
+						plane.bytes += compact[i].bytes();
+						LmdbLexicalChanges.postings(plane).adoptCompact(compact[i]);
+						compact[i] = null;
+					} else if (typed && stale[i] && !work.refusedCompact) {
+						// Never overwrite a better image after this reader refused a different slot.
+						LmdbLexicalChanges.postings(plane).requestCompactRepair();
+						work.repairCompact = true;
+					} else if (pending[i] != null) {
 						planes[i].bytes += pending[i].bytes();
 						LmdbLexicalChanges.postings(planes[i]).adoptRecovered(pending[i]);
 						pending[i] = null;
@@ -402,6 +487,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				bytes = total;
 			} finally {
+				if (typed) {
+					for (var recovered : compact) {
+						if (recovered != null) {
+							recovered.close();
+						}
+					}
+				}
 				for (var recovered : pending) {
 					if (recovered != null) {
 						recovered.close();
@@ -1127,7 +1219,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					long quads = domain.quadsBeforeKey(domain.keyCount());
 					if (target.characters != null) {
 						if (target.characters.covers(quads)) {
-							target.characters.retainReweightedDigits(source.characters);
+							target.characters.retainReweightedPostings(source.characters);
 							target.bytes += target.characters.bytes();
 							bytes += target.characters.bytes();
 						} else {

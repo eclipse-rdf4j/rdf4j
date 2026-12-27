@@ -243,8 +243,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int size = (n * n * (n + 1) + f * f * (f + 3) + MIXED_BUCKETS + WIDTH - 1) >>> SHIFT;
 		// On large multilingual predicates supplemental windows saturate the shared
 		// directory. Allow at most 128 input keys per bucket on average at build time.
+		boolean unicode = offerUnicode(account, keys, sampling);
 		var index = allocate(account, extra, size, sampling, keys <= 128L * MIXED_BUCKETS);
-		boolean unicode = unicodeEnabled();
 		if (index != null && sampling.anchors() > 0 && (unicode || !index.outsideLetters && extra.length == 0
 				&& Boolean.getBoolean("rdf4j.lmdb.adjacency.mixedLexicalRegions"))) {
 			try {
@@ -263,7 +263,21 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	static final String UNICODE_POSTINGS = "rdf4j.lmdb.adjacency.unicodePostings";
 
 	static boolean unicodeEnabled() {
-		return Boolean.getBoolean(UNICODE_POSTINGS);
+		return Boolean.parseBoolean(System.getProperty(UNICODE_POSTINGS, "true"));
+	}
+
+	private static boolean offerUnicode(LmdbAdjacencyMemoryAccount account, long keys, Sampling sampling) {
+		String configured = System.getProperty(UNICODE_POSTINGS);
+		if (configured != null) {
+			return Boolean.parseBoolean(configured);
+		}
+		// Match the coordinator's two 64-byte forecasts per key. A small sample still needs a
+		// separate directory and live heads. Keep at least one minimum domain's headroom before
+		// offering this optional family. Exact allocations continue to use the shared account.
+		long capacity = account.availableBytes() / 128;
+		return keys >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
+				&& capacity >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
+				&& (double) keys * sampling.anchors() <= (double) capacity * LmdbLexicalAnchors.ALL;
 	}
 
 	static boolean digitsEnabled() {

@@ -224,6 +224,10 @@ final class LmdbSnapshotSection {
 		// The projection's own tag selects its codec, independently of the posting ABI. A requested
 		// shape change or clean allocation refusal still requires a verified drain of both streams.
 		void readProjection(Attempt decoder) throws IOException {
+			readOptional(decoder);
+		}
+
+		void readOptional(Attempt decoder) throws IOException {
 			transfer(input -> {
 				try {
 					return decoder.decode(input);

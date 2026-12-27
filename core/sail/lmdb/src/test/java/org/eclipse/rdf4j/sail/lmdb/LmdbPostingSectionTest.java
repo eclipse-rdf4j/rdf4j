@@ -1440,4 +1440,93 @@ class LmdbPostingSectionTest {
 		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
 		return LmdbSnapshotFileKey.read(side);
 	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void staleRegularRepairKeepsCompatibleCompact() throws Exception {
+		verifyTypedCompanion(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void staleOrdinaryStampDoesNotInvalidateAnIndependentCompactSlot() throws Exception {
+		verifyTypedCompanion(true);
+	}
+
+	private void verifyTypedCompanion(boolean staleStamp) throws Exception {
+		seed();
+		var root = dir.toPath();
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		var source = new LmdbStore(dir, config(false));
+		var repo = new SailRepository(source);
+		var metadata = root.resolve("adjacency.snapshot.meta");
+		try (var c = repo.getConnection()) {
+			var vf = c.getValueFactory();
+			var p = vf.createIRI("urn:small");
+			c.begin();
+			for (int i = 0; i < 16; i++) {
+				c.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(i == 0 ? "Tromsø" : "word " + i, "en"));
+			}
+			c.commit();
+			var backing = source.getBackingStore();
+			var values = backing.valueStore();
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			var files = new LmdbSnapshotFiles(root, account);
+			var lineage = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1);
+					var dictionary = values.tryLexicalBuildSnapshot();
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, 1, null, projection, values::literalDatatypeIds)) {
+				assertTrue(LmdbLexicalBuildCoordinator.rebuild(base, dictionary, account).startsWith("ready"));
+				byte[] parent = otherVersion(metadata, files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work()));
+				byte[] companion = files.saveRecovered(base, parent);
+				if (staleStamp) {
+					companion = differentPostings(root.resolve("adjacency.snapshot.postings.meta"), companion, true, 4);
+				}
+				byte[] reference = files.saveReference(companion);
+				values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+		var primaryKey = LmdbSnapshotFileKey.read(metadata);
+		var side = root.resolve("adjacency.snapshot.postings.meta");
+		var image = LmdbSnapshotFileKey.read(side);
+		for (boolean repair : new boolean[] { true, false }) {
+			var store = new LmdbStore(dir, config(true));
+			var reader = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = reader.getConnection()) {
+				assertTrue(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
+				direct = store.getBackingStore().directAdjacencyStore();
+				assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+				var base = direct.applierStateForTest().base();
+				base.awaitLexicalForTest();
+				assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+				var values = store.getBackingStore().valueStore();
+				var vf = c.getValueFactory();
+				long large = base.bindPredicate(values.getId(vf.createIRI("urn:label")));
+				long small = base.bindPredicate(values.getId(vf.createIRI("urn:small")));
+				int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+				assertTrue(base.eager(large, incoming).characters.hasTrigrams(), base.lexicalDiagnostics());
+				assertArrayEquals(new long[] { values.getId(vf.createLiteral("Tromsø", "en")) },
+						base.eager(small, incoming).characters.candidates("msø", false));
+				if (repair) {
+					assertTrue(base.lexicalDiagnostics().contains("postingRepairKeys=" + (N + 2) + ","),
+							base.lexicalDiagnostics());
+				} else {
+					assertFalse(base.lexicalDiagnostics().contains("postingRepairReads="));
+				}
+				assertTrue(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS));
+			} finally {
+				reader.shutDown();
+			}
+			assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+			assertEquals(primaryKey, LmdbSnapshotFileKey.read(metadata));
+			var next = LmdbSnapshotFileKey.read(side);
+			assertEquals(!repair, image.equals(next));
+			image = next;
+		}
+	}
 }
