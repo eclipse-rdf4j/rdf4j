@@ -373,7 +373,26 @@ def _receipt(root: Path, paths: WorkspacePaths | None) -> Path:
     return install_receipt(paths)
 
 
-def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path) -> dict[str, str]:
+def _core_resources(root: Path, module: str, build: Path, sources: dict[str, str], *,
+                    main_only: bool) -> dict[str, str]:
+    # Ordinary core JARs inherit unfiltered resource copies from the root POM.
+    # A passing test can still have consumed or overwritten the output copy.
+    expected = {}
+    for name in ("LICENSE", "NOTICE.md"):
+        if (root / name).is_file():
+            expected[str(build / "classes/META-INF" / name)] = _source_digest(root / name)
+    for scope, target in (("main", "classes"), ("test", "test-classes")):
+        if scope == "test" and main_only:
+            continue
+        prefix = f"{module}/src/{scope}/resources/"
+        for name, digest in sources.items():
+            if name.startswith(prefix):
+                expected[str(build / target / name[len(prefix):])] = digest
+    return expected
+
+
+def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path, *,
+             resources: dict[str, str] | None = None) -> dict[str, str]:
     repository = paths.repository if paths else root / ".m2_repo"
     tree = paths.build_root if paths else module_build
     # Only LMDB regenerates project properties during direct execution.
@@ -392,6 +411,8 @@ def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path) -> di
         # Its identity must still match the one verified before running the tests.
         if (path == properties and not lmdb) or (paths is not None and path.startswith(agents)):
             resource_stamps.update(record)
+        if path == properties and resources is not None:
+            resources[path] = _source_digest(Path(path))
         if path != properties:
             for prefix, digest in prefixes.items():
                 if path.startswith(prefix):
@@ -401,7 +422,10 @@ def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path) -> di
                         # Maven can recopy identical resources during verify. Direct
                         # runs omit that phase, so also protect the file identities.
                         resource_stamps.update(record)
-                        digest.update(os.fsencode(path) + b"\0" + bytes.fromhex(_source_digest(Path(path))))
+                        content = _source_digest(Path(path))
+                        if resources is not None:
+                            resources[path] = content
+                        digest.update(os.fsencode(path) + b"\0" + bytes.fromhex(content))
     outputs = {
         "resourceStamps": resource_stamps.hexdigest(),
         "repository": _repository_digest(repository),
@@ -620,9 +644,21 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
             # could have been compiled even if the final digests match.
             print("[mvnf] Build inputs changed during this run. No install receipt saved.")
             return
+        # Check a new direct proof before trusting its first set of outputs.
+        # A failed test-only edit can reuse main outputs only, never its test resources.
+        check_copies = module.startswith("core/") and module != "core/sail/lmdb" and (
+            choice.direct_verified == run_id or (retry and "classes" in choice.reused_outputs))
+        resources = {} if check_copies else None
         data = dict(context=choice.context, module=module, sources=choice.sources, run=run_id, sourceKeys=keys,
-                    sourceStart=started, **_outputs(root, paths, module_build))
-        if retry:
+                    sourceStart=started, **_outputs(root, paths, module_build, resources=resources))
+        if retry and resources is not None:
+            prefix = str(module_build / "classes") + os.sep
+            resources = {p: digest for p, digest in resources.items() if p.startswith(prefix)}
+        if resources is not None and resources != _core_resources(
+                root, module, module_build, choice.sources, main_only=retry):
+            print("[mvnf] Resource copies diverged. Rechecking the clean target next time.")
+            data["retry"] = "prerequisites"
+        elif retry:
             data["retry"] = "main" if "classes" in choice.reused_outputs else "prerequisites"
         elif choice.direct_verified:
             data["direct_verified"] = choice.direct_verified

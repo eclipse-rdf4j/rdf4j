@@ -207,6 +207,40 @@ class DirectCoreTest(DirectFixture):
     module_path = "core/model"
     artifact = "rdf4j-model"
 
+    def test_changed_copied_resource_cannot_promote_full_verify(self):
+        resource = self.module / "src/test/resources/logback-test.xml"
+        resource.parent.mkdir(parents=True)
+        resource.write_text("expected")
+        marker = self.root / "mutate-resource"
+        for named in (False, True):
+            with self.subTest(named=named):
+                marker.write_text("changed by the fixture")
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                marker.unlink()
+                args = self.invoke(named=named, selector="ExampleTest#another")
+                self.assertEqual(["clean", "verify"], args[-2:])
+                target = (self.workspace / "build/org.eclipse.rdf4j/rdf4j-model/1" if named
+                          else self.module / "target")
+                self.assertEqual("expected", (target / "test-classes/logback-test.xml").read_text())
+
+    def test_added_generated_resource_cannot_promote_changed_tests(self):
+        self.assertEqual("verify", self.invoke()[-1])
+        self.test.write_text("class ExampleTest { int changed; }")
+        marker = self.root / "mutate-properties"
+        marker.touch()
+        self.assertEqual("verify", self.invoke()[-1])
+        marker.unlink()
+        self.assertEqual(["clean", "verify"], self.invoke()[-2:])
+
+    def test_added_generated_resource_cannot_promote_failed_tests(self):
+        self.assertEqual("verify", self.invoke()[-1])
+        self.test.write_text("class ExampleTest { int changed; }")
+        marker = self.root / "mutate-properties"
+        marker.touch()
+        self.assertEqual("verify", self.invoke(selector="ExampleTest#failure", status=1)[-1])
+        marker.unlink()
+        self.assertEqual(["clean", "verify"], self.invoke()[-2:])
+
     def test_core_direct_failure_preserves_verified_classes(self):
         for named, goals in ((True, GOALS[-2:]), (False, [LEGACY_GOALS[1], *LEGACY_GOALS[-2:]])):
             with self.subTest(named=named):
