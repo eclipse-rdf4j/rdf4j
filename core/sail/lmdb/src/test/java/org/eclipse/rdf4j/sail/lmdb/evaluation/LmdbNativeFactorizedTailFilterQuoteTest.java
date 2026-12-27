@@ -43,11 +43,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
 class LmdbNativeFactorizedTailFilterQuoteTest {
 
 	private static final String NS = "urn:factorized-filter-quote:";
+	private static final String UNICODE_POSTINGS = "rdf4j.lmdb.adjacency.unicodePostings";
 	private static final int DOCUMENTS = 128;
 	private static final int REFERENCES = 3;
 	private static final int PREFIX_ROWS = 6;
@@ -91,16 +94,30 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void learnedIncomingMaskReducesOnlyExpectedSerialFilterWork(@TempDir Path dir) throws Exception {
-		checkLearnedPrefix(dir, 4096);
+		checkFoldedPrefix(dir, 4096, false);
 	}
 
 	@Test
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void learnedDenseBlockPricesEverySurvivingBatch(@TempDir Path dir) throws Exception {
-		checkLearnedPrefix(dir, 64 * 1024);
+		checkFoldedPrefix(dir, 64 * 1024, false);
 	}
 
-	private static void checkLearnedPrefix(Path dir, int objects) throws Exception {
+	@Test
+	@ClearSystemProperty(key = UNICODE_POSTINGS)
+	void defaultPostingsDriveFoldedPrefix(@TempDir Path dir) throws Exception {
+		checkFoldedPrefix(dir, 4096, true);
+	}
+
+	@Test
+	@ClearSystemProperty(key = UNICODE_POSTINGS)
+	void defaultPostingsDriveDenseFoldedPrefix(@TempDir Path dir) throws Exception {
+		checkFoldedPrefix(dir, 64 * 1024, true);
+	}
+
+	private static void checkFoldedPrefix(Path dir, int objects, boolean postings) throws Exception {
 		var store = new LmdbStore(dir.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -129,7 +146,19 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 			try (var rows = train.evaluate()) {
 				assertThat(rows.stream().count()).isEqualTo(222L);
 			}
-			assertThat(train.explain(Explanation.Level.Telemetry).toString()).contains("lexicalMembershipPagesActual=");
+			String telemetry = train.explain(Explanation.Level.Telemetry).toString();
+			// The default driver visits only the 111 matching IDs. Learning an exhaustive mask requires
+			// a complete scan, so exercise it separately with Unicode postings unavailable.
+			if (postings) {
+				assertThat(telemetry).contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalCandidateIdsActual=111\\b")
+						.doesNotContain("lexicalMembershipPagesActual=");
+				countQuote(connection, body);
+				return;
+			}
+			assertThat(telemetry).contains("lexicalMembershipPagesActual=")
+					.doesNotContain("lexicalCandidateScansActual=");
 			Captured learned = countQuote(connection, body);
 			int dispatch = Feature.INTERPRETED_ROW.ordinal();
 			assertThat(first.expectedFeatures()[dispatch]).isPositive();
