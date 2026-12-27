@@ -1045,7 +1045,7 @@ final class LmdbNativePredicateProof {
 		// Dates supply civil date fields but have no time of day.
 		private boolean supportsCivilField(CalendarField field) {
 			return switch (field) {
-			case YEAR, QUARTER, MONTH, WEEK, DAY, DAY_OF_WEEK, DAY_OF_YEAR, TZ ->
+			case YEAR, QUARTER, MONTH, WEEK, DAY, DAY_OF_WEEK, DAY_OF_YEAR, TZ, EPOCH_MILLIS ->
 				LmdbNativePackedCalendar.supportsType(type);
 			case HOURS, MINUTES, SECONDS -> dateTime();
 			default -> false;
@@ -1240,6 +1240,11 @@ final class LmdbNativePredicateProof {
 		}
 		var calendar = domains[civil.firstArg()];
 		var peer = domains[civil.secondArg()];
+		// Packed epoch milliseconds fit signed 49 bits, even at the largest offset. Decimal peers
+		// require at most four extra digits. A float could round the integer before comparison.
+		if (civil.field() == CalendarField.EPOCH_MILLIS && KernelScalar.floating(peer.type)) {
+			return null;
+		}
 		boolean validPeer = civil.numericPeer() ? peer.numeric() : peer.supportsCivilField(civil.peerField());
 		if (!validPeer || !calendar.supportsCivilField(civil.field())) {
 			return null;

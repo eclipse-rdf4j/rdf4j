@@ -1415,6 +1415,78 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesSignedEpochMillisAcrossSlots(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		String[] times = { "1969-12-31T23:59:59.999Z", "1970-01-01T05:30:00+05:30",
+				"1970-01-01T00:00:00.001", "8191-12-31T23:59:59.999-14:00" };
+		long[] numbers = { -1, 2, 1, 1L << 54 };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					int k = i % times.length;
+					var s = VF.createIRI("urn:row" + i);
+					var value = VF.createLiteral(times[k], CoreDatatype.XSD.DATETIME);
+					con.add(s, VF.createIRI("urn:when"), value);
+					con.add(s, VF.createIRI("urn:date"), VF.createLiteral("1970-01-01", CoreDatatype.XSD.DATE));
+					con.add(s, VF.createIRI("urn:peer"),
+							VF.createLiteral("1970-01-01T00:00:01.001Z", CoreDatatype.XSD.DATETIMESTAMP));
+					con.add(s, VF.createIRI("urn:i"), VF.createLiteral(numbers[k]));
+					con.add(s, VF.createIRI("urn:d"), VF.createLiteral(new BigDecimal("0.0001")));
+					con.add(s, VF.createIRI("urn:f"), VF.createLiteral(1.0f));
+					if (k != 3) {
+						con.add(s, VF.createIRI("urn:mixed"), k == 2 ? VF.createLiteral("invalid") : value);
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String millis = "<" + DTF.epochMillis + ">(?x)";
+			String epoch = "<" + DTF.epoch + ">(?x)";
+			String peer = "<" + DTF.epochMillis + ">(?y)";
+			String join = " WHERE { ?s <urn:when> ?x . ?s <urn:i> ?y FILTER(";
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				String body = select + join;
+				for (String filter : List.of(millis + " = ?y", "?y > " + millis)) {
+					String plan = checkPair(actual, generic, body + filter + ") }", route, true);
+					assertThat(plan).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+							.containsPattern("packedDirectComparisonsActual=[1-9]");
+				}
+				checkPair(actual, generic, body.replace("urn:i", "urn:d") + millis + " < ?y) }", route, true);
+				checkPair(actual, generic, body.replace("urn:i", "urn:date") + peer + " = " + millis + ") }",
+						route, true);
+				for (String filter : List.of(millis + " = DAY(?y)", millis + " < SECONDS(?y)",
+						"SECONDS(?y) > " + millis, peer + " > " + millis)) {
+					checkPair(actual, generic, body.replace("urn:i", "urn:peer") + filter + ") }", route, true);
+				}
+				checkPair(actual, generic, body.replace("urn:i", "urn:f") + millis + " < ?y) }", route, false);
+				checkPair(actual, generic, body + epoch + " < ?y) }", route, false);
+				checkPair(actual, generic, body.replace("urn:when", "urn:mixed") + millis + " = ?y) }", route, false);
+			}
+			String optional = "SELECT ?s WHERE { ?s <urn:i> ?y OPTIONAL { ?s <urn:mixed> ?x } FILTER(!("
+					+ millis + " = ?y)) }";
+			try (var a = actual.prepareTupleQuery(optional).evaluate();
+					var b = generic.prepareTupleQuery(optional).evaluate()) {
+				assertThat(QueryResults.asList(a)).hasSize(64)
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
 	void fractionalSecondsRespectThePeerScale(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

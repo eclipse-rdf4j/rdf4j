@@ -717,7 +717,7 @@ final class KernelScalar {
 			return peerField == null;
 		}
 
-		// Only civil integers (at most 8191) can be scaled here. Numeric variables have a separate proof.
+		// Even epoch milliseconds (magnitude below 2^48) fit after scaling. Numeric peers have a separate proof.
 		private static boolean scaleToMillis(CalendarField part, CalendarField other) {
 			return part != null && part != CalendarField.SECONDS && other == CalendarField.SECONDS;
 		}
