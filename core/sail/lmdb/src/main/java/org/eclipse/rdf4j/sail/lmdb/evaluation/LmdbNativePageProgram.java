@@ -33,6 +33,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private int scalarBand;
 	private IntUnaryOperator scalarGap;
 	private int[] literalProbe;
+	private NativeLexicalProbe.WordTest wordTest;
 	private long nextScalarPage;
 	private long skippedPrefixPages;
 	private AdjacencyPageCursor learning;
@@ -451,14 +452,18 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				scalarBand |= 1 << (10 + (probe[i] >>> 20 & 7));
 			}
 			literalProbe = probe;
-			scalarGap = limit -> view.lexicalMaskGap(nextScalarPage, literalProbe, limit);
+			wordTest = null;
+			scalarGap = limit -> wordTest == null ? view.lexicalMaskGap(nextScalarPage, literalProbe, limit)
+					: view.lexicalMaskGap(nextScalarPage, literalProbe, limit, wordTest);
 		}
 	}
 
 	@Override
-	public void specializeLiteral(int[] probe) {
+	public void specializeLiteral(int[] probe, NativeLexicalProbe.WordTest compiled) {
+		wordTest = null;
 		if (probe != null && Arrays.equals(probe, literalProbe)) {
 			literalProbe = probe;
+			wordTest = compiled;
 		}
 	}
 

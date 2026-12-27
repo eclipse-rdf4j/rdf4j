@@ -2401,10 +2401,10 @@ final class LmdbNativePageFilterCursorTest {
 			for (int i = 0; i < expected.length; i++) {
 				int[] changed = expected.clone();
 				changed[i] ^= 1;
-				program.specializeLiteral(changed);
+				program.specializeLiteral(changed, mock(NativeLexicalProbe.WordTest.class));
 				assertThat(program.tryAdvanceShard(pages, false, 42L)).isEqualTo(-1);
 			}
-			program.specializeLiteral(generated);
+			program.specializeLiteral(generated, null);
 			assertThat(program.tryAdvanceShard(pages, false, 42L)).isEqualTo(-2);
 			verify(view, times(expected.length + 1)).lexicalMaskGap(42L, expected, 3);
 		} finally {

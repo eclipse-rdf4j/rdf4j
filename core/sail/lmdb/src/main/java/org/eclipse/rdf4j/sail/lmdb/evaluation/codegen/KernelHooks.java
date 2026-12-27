@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -66,7 +67,7 @@ public interface KernelHooks {
 		}
 
 		/** The bound operation must validate all words before using a generated literal probe. */
-		default void specializeLiteral(int[] probe) {
+		default void specializeLiteral(int[] probe, NativeLexicalProbe.WordTest compiled) {
 		}
 
 		/** Keep the interpreter unless the worker confirms the generated expression's shape. */

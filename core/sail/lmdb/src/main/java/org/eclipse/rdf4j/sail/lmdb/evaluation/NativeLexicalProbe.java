@@ -24,6 +24,14 @@ public final class NativeLexicalProbe {
 	// Cap the generated constant payload per site, independent of script and leaf count.
 	static final int MAX_GENERATED_WORDS = 64;
 
+	/** Generated tests on borrowed read-only mask words. The owner validates coverage and page coordinates. */
+	@InternalUseOnly
+	public interface WordTest {
+		boolean excludesShard(long[] words, int base, long[] pairs, int pairBase);
+
+		boolean excludesGroup(long[] words, int base);
+	}
+
 	private NativeLexicalProbe() {
 	}
 

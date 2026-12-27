@@ -1468,6 +1468,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 		// One precomputed probe per expression: scalar count, packed scalar words, then ordered
 		// pair hashes. A scalar packs 8 prefix, 12 hash, 3 band and 5 bin bits, low to high.
 		int maskGap(long page, int[] probe, int limit) {
+			return maskGap(page, probe, limit, null);
+		}
+
+		int maskGap(long page, int[] probe, int limit, NativeLexicalProbe.WordTest compiled) {
 			if (probe == null || probe.length < 2 || probe[0] < 0 || probe[0] >= probe.length
 					|| page < 0 || limit <= 0 || page > pages - limit) {
 				return 0;
@@ -1487,7 +1491,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (origin != null) {
 				int shard = origin.shard(old);
 				limit = Math.min(limit, (int) origin.data[shard * Prefixes.STRIDE] + 1 - old);
-				if (origin.excludesShard(shard, probe)) {
+				var pairs = origin.groups == null ? null : origin.groups.pairs;
+				if (compiled == null ? origin.excludesShard(shard, probe)
+						: compiled.excludesShard(origin.data, shard * Prefixes.STRIDE + 1,
+								pairs == null ? null : pairs.bits, shard * ScalarPairs.WORDS)) {
 					return limit;
 				}
 			}
@@ -1506,7 +1513,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (groups != null) {
 					end = Math.min(end, count + GROUP - original % GROUP);
 				}
-				if (excludesGroup(groups, original, block, probe)) {
+				if (excludesGroup(groups, original, block, probe, compiled)) {
 					count = end;
 				} else {
 					while (count < end && prefixes != null && prefixes.excludes(block, first + count, probe)) {
@@ -1520,8 +1527,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return count;
 		}
 
-		private static boolean excludesGroup(ScalarGroups groups, int original, Block block, int[] probe) {
+		private static boolean excludesGroup(ScalarGroups groups, int original, Block block, int[] probe,
+				NativeLexicalProbe.WordTest compiled) {
+			if (groups != null && compiled != null) {
+				if (compiled.excludesGroup(groups.bits, original / GROUP * ScalarGroups.WIDTH)) {
+					return true;
+				}
+				groups = null;
+			}
 			boolean complete = block != null && block.literals == GROUP && block.hasBandWords();
+			if (groups == null && !complete) {
+				return false;
+			}
 			for (int i = 1; i <= probe[0]; i++) {
 				int word = probe[i];
 				if (groups != null && groups.excludesHash(original, word >>> 8 & 4095)

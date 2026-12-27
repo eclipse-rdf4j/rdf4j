@@ -18,6 +18,7 @@ import java.util.function.Predicate;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -740,10 +741,10 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	/** Generated kernels supply a read-only probe, never a snapshot or dictionary identity. */
 	@InternalUseOnly
 	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
-			boolean reduce, int[] probe) {
+			boolean reduce, int[] probe, NativeLexicalProbe.WordTest compiled) {
 		PlaneSource source = pageSource(view, hooks, adjacency, filter, bind, reduce);
 		if (source.pageProgram != null) {
-			source.pageProgram.specializeLiteral(probe);
+			source.pageProgram.specializeLiteral(probe, compiled);
 		}
 		return source;
 	}

@@ -1627,6 +1627,12 @@ public interface NativeLmdbQuerySource {
 			return 0;
 		}
 
+		/** Optional constant-specific word comparisons. Views without direct access use their ordinary proofs. */
+		@InternalUseOnly
+		default int lexicalMaskGap(long page, int[] probe, int limit, NativeLexicalProbe.WordTest compiled) {
+			return lexicalMaskGap(page, probe, limit);
+		}
+
 		/** Complete aligned group of consecutive pages. No individual winner IDs are implied. */
 		@InternalUseOnly
 		default boolean readLexicalGroup(long firstPage, long[] target) {

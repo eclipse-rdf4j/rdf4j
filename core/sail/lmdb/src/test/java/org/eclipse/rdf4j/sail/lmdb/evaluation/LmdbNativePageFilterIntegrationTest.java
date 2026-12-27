@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -172,6 +173,10 @@ final class LmdbNativePageFilterIntegrationTest {
 				for (var file : files.toList()) {
 					String code = Files.readString(file);
 					assertThat(code).doesNotContain("ЖQabc", "urn:labels", "urn:first", "urn:second");
+					if (code.contains("private static final int[] LITERAL_")) {
+						assertThat(code).contains("boolean excludesShard(", "boolean excludesGroup(")
+								.doesNotContain("scalarHash(", "pairHash(");
+					}
 					code.lines()
 							.filter(line -> line.contains("private static final int[] LITERAL_"))
 							.forEach(declarations::add);
@@ -237,7 +242,8 @@ final class LmdbNativePageFilterIntegrationTest {
 					String code = Files.readString(file);
 					assertThat(code).doesNotContain("ЖQ", "ЖZ", "漢文", "urn:labels");
 					if (code.contains("new KernelHooks.MaskReducer()")) {
-						assertThat(code).contains("void reduce(long[][]", "int gap(", ".lexicalMaskGap(");
+						assertThat(code).contains("void reduce(long[][]", "int gap(", ".lexicalMaskGap(",
+								"boolean excludesShard(", "boolean excludesGroup(");
 						checkCompositeGap(file, code);
 						code.lines()
 								.filter(line -> line.contains("private static final int[][] PROBES_"))
@@ -248,6 +254,37 @@ final class LmdbNativePageFilterIntegrationTest {
 			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	// Deliberately non-zero offsets catch confusion between shard, group and pair word coordinates.
+	private static void checkWordTest(int[] words, NativeLexicalProbe.WordTest test) {
+		long[] shard = new long[68 + 3];
+		long[] pairs = new long[2048 + 5];
+		long[] group = new long[32 + 7];
+		for (int i = 1; i <= words[0]; i++) {
+			int prefix = words[i] & 255;
+			int hash = words[i] >>> 8 & 4095;
+			shard[3 + (prefix >>> 6)] |= 1L << prefix;
+			shard[7 + (hash >>> 6)] |= 1L << hash;
+			group[7 + (hash >>> 7)] |= 1L << (hash >>> 1);
+		}
+		for (int i = words[0] + 1; i < words.length; i++) {
+			pairs[5 + (words[i] >>> 6)] |= 1L << words[i];
+		}
+		assertThat(test.excludesShard(shard, 3, pairs, 5)).isFalse();
+		assertThat(test.excludesShard(shard, 3, null, 0)).isFalse();
+		assertThat(test.excludesGroup(group, 7)).isFalse();
+		for (var data : List.of(shard, pairs, group)) {
+			for (int i = 0; i < data.length; i++) {
+				for (long remaining = data[i]; remaining != 0; remaining &= remaining - 1) {
+					long bit = Long.lowestOneBit(remaining);
+					data[i] ^= bit;
+					assertThat(data == group ? test.excludesGroup(group, 7)
+							: test.excludesShard(shard, 3, pairs, 5)).isTrue();
+					data[i] ^= bit;
+				}
+			}
 		}
 	}
 
@@ -275,10 +312,16 @@ final class LmdbNativePageFilterIntegrationTest {
 		assertThat(words.length).isEqualTo(3);
 		assertThat(words[1]).containsExactly(NativeLexicalProbe.compile(NativeLexicalOps.contains("abc")));
 		assertThat(words[2]).containsExactly(NativeLexicalProbe.compile(NativeLexicalOps.contains("漢文")));
+		when(view.lexicalMaskGap(anyLong(), any(), anyInt(), any())).thenCallRealMethod();
 		when(view.lexicalMaskGap(5L, words[0], 7)).thenReturn(2);
 		when(view.lexicalMaskGap(5L, words[1], 7)).thenReturn(4);
 		when(view.lexicalMaskGap(5L, words[2], 4)).thenReturn(3);
 		assertThat(reducer.getValue().gap(view, 5L, 7)).isEqualTo(3);
+		for (int i = 0; i < words.length; i++) {
+			var test = ArgumentCaptor.forClass(NativeLexicalProbe.WordTest.class);
+			verify(view).lexicalMaskGap(eq(5L), eq(words[i]), anyInt(), test.capture());
+			checkWordTest(words[i], test.getValue());
+		}
 		when(view.lexicalMaskGap(6L, words[0], 7)).thenReturn(7);
 		when(view.lexicalMaskGap(6L, words[2], 7)).thenReturn(6);
 		assertThat(reducer.getValue().gap(view, 6L, 7)).isEqualTo(6);

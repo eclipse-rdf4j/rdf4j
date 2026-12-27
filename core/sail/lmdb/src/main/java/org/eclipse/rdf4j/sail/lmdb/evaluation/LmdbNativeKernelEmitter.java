@@ -17,6 +17,8 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.*;
@@ -703,6 +705,7 @@ final class LmdbNativeKernelEmitter {
 				source.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRunCounts;\n");
 			}
 			source.append("import org.eclipse.rdf4j.sail.lmdb.ValueIds;\n")
+					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;\n")
@@ -4805,7 +4808,7 @@ final class LmdbNativeKernelEmitter {
 				String name = "LITERAL_" + site.id;
 				methods.add("    private static final int[] " + name + " = new int[] "
 						+ Arrays.toString(probe).replace('[', '{').replace(']', '}') + ";\n");
-				return ", " + name;
+				return ", " + name + ", " + wordTest(name, probe);
 			}
 			if (filterId < 0) {
 				return "";
@@ -4833,7 +4836,13 @@ final class LmdbNativeKernelEmitter {
 			if (probes != null) {
 				methods.add("    private static final int[][] " + constants + " = new int[][] "
 						+ Arrays.deepToString(probes).replace('[', '{').replace(']', '}') + ";\n");
-				gap = new MaskGap(shape, constants, probes).method();
+				String[] tests = new String[probes.length];
+				for (int i = 0; i < probes.length; i++) {
+					if (probes[i] != null) {
+						tests[i] = wordTest(constants + "_" + i, probes[i]);
+					}
+				}
+				gap = new MaskGap(shape, constants, tests).method();
 			}
 			methods.add("    private static final KernelHooks.MaskReducer " + name
 					+ " = new KernelHooks.MaskReducer() {\n"
@@ -4843,20 +4852,71 @@ final class LmdbNativeKernelEmitter {
 			return ", \"" + shape + "\", " + name + (probes == null ? "" : ", " + constants);
 		}
 
+		// The generated class holds no view. Each test borrows the validated extent for this call only.
+		// Collapse repeated word addresses, including collisions, into a single required-bit comparison.
+		private String wordTest(String name, int[] probe) {
+			var shard = new TreeMap<Integer, Long>();
+			var group = new TreeMap<Integer, Long>();
+			var pairs = new TreeMap<Integer, Long>();
+			for (int i = 1; i <= probe[0]; i++) {
+				int hash = probe[i] >>> 8 & 4095;
+				requireBit(shard, probe[i] & 255);
+				requireBit(shard, 256 + hash);
+				requireBit(group, hash >>> 1);
+			}
+			for (int i = probe[0] + 1; i < probe.length; i++) {
+				requireBit(pairs, probe[i]);
+			}
+			String field = name + "_WORDS";
+			var source = new StringBuilder("    private static final NativeLexicalProbe.WordTest ")
+					.append(field)
+					.append(" = new NativeLexicalProbe.WordTest() {\n")
+					.append("        public boolean excludesShard(long[] w, int b, long[] p, int a) {\n");
+			emitRequiredWords(source, shard, "w[b");
+			if (!pairs.isEmpty()) {
+				source.append("            if (p == null) return false;\n");
+				emitRequiredWords(source, pairs, "p[a");
+			}
+			source.append("            return false;\n        }\n")
+					.append("        public boolean excludesGroup(long[] w, int b) {\n");
+			emitRequiredWords(source, group, "w[b");
+			methods.add(source.append("            return false;\n        }\n    };\n").toString());
+			return field;
+		}
+
+		private static void requireBit(Map<Integer, Long> words, int bit) {
+			words.merge(bit >>> 6, 1L << bit, (a, b) -> a | b);
+		}
+
+		private static void emitRequiredWords(StringBuilder source, Map<Integer, Long> words, String access) {
+			for (var entry : words.entrySet()) {
+				String bits = "0x" + Long.toHexString(entry.getValue()) + "L";
+				source.append("            if ((")
+						.append(access)
+						.append(" + ")
+						.append(entry.getKey())
+						.append("] & ")
+						.append(bits)
+						.append(") != ")
+						.append(bits)
+						.append(") return true;\n");
+			}
+		}
+
 		// Lower the same bounded, fully parenthesized shape as the word reducer. Assign one
 		// local per operand. An OR passes its smaller proven prefix to the right branch.
 		private static final class MaskGap {
 			private final String shape;
 			private final String constants;
-			private final int[][] probes;
+			private final String[] tests;
 			private final StringBuilder body = new StringBuilder();
 			private int token;
 			private int operand;
 
-			MaskGap(String shape, String constants, int[][] probes) {
+			MaskGap(String shape, String constants, String[] tests) {
 				this.shape = shape;
 				this.constants = constants;
-				this.probes = probes;
+				this.tests = tests;
 			}
 
 			String method() {
@@ -4871,7 +4931,7 @@ final class LmdbNativeKernelEmitter {
 					int index = operand++;
 					String local = "g" + index;
 					body.append(indent).append("int ").append(local).append(" = ");
-					if (probes[index] == null) {
+					if (tests[index] == null) {
 						body.append("0");
 					} else {
 						body.append("view.lexicalMaskGap(page, ")
@@ -4880,6 +4940,8 @@ final class LmdbNativeKernelEmitter {
 								.append(index)
 								.append("], ")
 								.append(limit)
+								.append(", ")
+								.append(tests[index])
 								.append(")");
 					}
 					body.append(";\n");

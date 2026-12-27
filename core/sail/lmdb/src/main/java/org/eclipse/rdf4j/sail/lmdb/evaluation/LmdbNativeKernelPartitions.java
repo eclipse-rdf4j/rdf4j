@@ -1479,6 +1479,13 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public int lexicalMaskGap(long page, int[] probe, int limit, NativeLexicalProbe.WordTest compiled) {
+			return page >= 0 && limit > 0 && page <= pageCount() - limit
+					? delegate.lexicalMaskGap(fromPage + page, probe, limit, compiled)
+					: 0;
+		}
+
+		@Override
 		public boolean readLexicalGroup(long page, long[] target) {
 			return page >= 0 && page <= pageCount() - LEXICAL_GROUP_PAGES
 					&& (fromPage + page) % LEXICAL_GROUP_PAGES == 0

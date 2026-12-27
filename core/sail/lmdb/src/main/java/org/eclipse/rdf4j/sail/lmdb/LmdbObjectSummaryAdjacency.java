@@ -19,6 +19,7 @@ import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 
 /** Shared logical publication proofs and physical range reductions over the original CSF keys. */
@@ -194,12 +195,17 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 
 	@Override
 	public int lexicalMaskGap(long page, int[] probe, int limit) {
+		return lexicalMaskGap(page, probe, limit, null);
+	}
+
+	@Override
+	public int lexicalMaskGap(long page, int[] probe, int limit, NativeLexicalProbe.WordTest compiled) {
 		if (base == null || limit <= 0 || LmdbAdjacencyPlane.isOutgoing(plane)) {
 			return 0;
 		}
 		long physical = physicalPage(page, limit);
 		var facts = physical < 0 ? null : base.eager(summaryOrdinal(), plane);
-		return facts != null && facts.pages == basePages() ? facts.maskGap(physical, probe, limit) : 0;
+		return facts != null && facts.pages == basePages() ? facts.maskGap(physical, probe, limit, compiled) : 0;
 	}
 
 	@Override
