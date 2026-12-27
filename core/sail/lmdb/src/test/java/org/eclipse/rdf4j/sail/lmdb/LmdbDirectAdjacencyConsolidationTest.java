@@ -954,6 +954,11 @@ class LmdbDirectAdjacencyConsolidationTest {
 		}
 	}
 
+	/**
+	 * A rebuild answers every request made before it started; a request made later needs a base pinned after it, so it
+	 * starts one more. How many rebuilds a burst starts therefore depends on how many finish while it lasts. The three
+	 * tests below fix that and expect the exact number.
+	 */
 	@Test
 	void burstOfQuiescentRebuildRequestsIsCoalesced() throws Exception {
 		commitAdd(S1, P1, O_BASE);
@@ -962,13 +967,54 @@ class LmdbDirectAdjacencyConsolidationTest {
 		long buildsBefore = store.snapshotMetrics().buildsStarted;
 		try (LmdbAdjacencyReadView held = store.acquire(tripleStore.getDataRevision())) {
 			assertThat(held.isExact()).isTrue();
-			// a burst of requests while one rebuild runs collapses into at most one more rebuild
+			ApplierStepping.holdBuildAfterScan(store);
+			assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).as("the held rebuild").isEqualTo(1);
+			// a burst of requests while one rebuild runs collapses into exactly one more rebuild
+			for (int i = 0; i < 20; i++) {
+				store.scheduleQuiescentRebuild();
+			}
+			assertThat(store.buildInFlightForTest()).as("the first rebuild outlasts the burst").isTrue();
+			ApplierStepping.releaseBuild(store);
+		}
+
+		assertThat(store.awaitApplierIdleForTest(60, TimeUnit.SECONDS)).isTrue();
+		assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isEqualTo(2);
+	}
+
+	@Test
+	void burstOfQuiescentRebuildRequestsBeforeTheRebuildStartsIsOneRebuild() throws Exception {
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+
+		long buildsBefore = store.snapshotMetrics().buildsStarted;
+		try (LmdbAdjacencyReadView held = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(held.isExact()).isTrue();
+			store.pauseApplierForTest(true);
 			for (int i = 0; i < 21; i++) {
 				store.scheduleQuiescentRebuild();
 			}
+			store.pauseApplierForTest(false);
 		}
 
-		store.awaitCompactionForTest();
-		assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isLessThanOrEqualTo(2);
+		assertThat(store.awaitApplierIdleForTest(60, TimeUnit.SECONDS)).isTrue();
+		assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isEqualTo(1);
+	}
+
+	@Test
+	void eachQuiescentRebuildRequestAfterAFinishedRebuildPublishesAFreshBase() throws Exception {
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+
+		long buildsBefore = store.snapshotMetrics().buildsStarted;
+		try (LmdbAdjacencyReadView held = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(held.isExact()).isTrue();
+			for (int request = 1; request <= 3; request++) {
+				LmdbInMemoryAdjacencyIndex previous = store.publishedStateForTest().base();
+				store.scheduleQuiescentRebuild();
+				assertThat(store.awaitApplierIdleForTest(60, TimeUnit.SECONDS)).isTrue();
+				assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isEqualTo(request);
+				assertThat(store.publishedStateForTest().base()).isNotSameAs(previous);
+			}
+		}
 	}
 }
