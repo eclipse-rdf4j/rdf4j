@@ -36,6 +36,26 @@ class LmdbDeferredWidthTest {
 	private static final long KEYS = 7_362_751;
 
 	@Test
+	void compactOnlyLaunchPricesPrivatePostingBatches() throws IOException {
+		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() > 1);
+		// Rebuild has one reserved accumulator. After a second one, the forecast has room
+		// for only one 4096-root compact fragment, even though the shared account is roomy.
+		assertThat(opens(140, 2, 8192, 400L << 10, true)).isOne();
+		assertThat(opens(140, 2, 8192, 1024L << 10, true)).isEqualTo(2);
+		assertThat(opens(140, 2, 8192, 400L << 10, false)).isEqualTo(2);
+		// A smaller domain allocates shorter arrays. A larger one still starts at one batch.
+		assertThat(opens(140, 2, 2048, 400L << 10, true)).isEqualTo(2);
+		assertThat(opens(140, 2, 65_536, 1024L << 10, true)).isEqualTo(2);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void disabledCompactPostingsDoNotLimitLaunch() throws IOException {
+		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() > 1);
+		assertThat(opens(140, 2, 8192, 400L << 10, true)).isEqualTo(2);
+	}
+
+	@Test
 	void tightLaunchProtectsFoldedPostingTails() throws IOException {
 		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() > 1);
 		assertThat(opens(140, 12, KEYS)).isOne();

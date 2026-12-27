@@ -73,6 +73,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private Throwable failure;
 	private int idle;
 	private int launched;
+	private int refusedReaders;
 	private int active;
 	// Unlike active, a writer slot stays assigned between completing a page and claiming its successor.
 	private int writers;
@@ -358,7 +359,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	synchronized void workerFinished() {
 		idle++;
-		if (!discarded && !stop && launched < limit) {
+		// A refused reader consumes its attempt, but not a later writer's reserved slot.
+		if (!discarded && !stop && launched - refusedReaders < limit) {
 			launchWorker();
 		}
 		notifyAll();
@@ -404,13 +406,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	// adjacency account, but parallel writers each retain private heap directories and tails.
 	// This is a forecast only. The account still admits every allocation independently.
 	private int initialPostingWidth(int target) {
-		if (target < 2 || sealed == null || noPostingDemand) {
+		if (target < 2 || sealed == null) {
 			return target;
 		}
 		// A positive partial offer fixes the list below MAX_BATCHES. Such writers
 		// keep full IDs and cannot move sealed batches to native storage.
 		boolean compact = LmdbTrigramIndex.Alphabet.configuration().isEmpty()
 				&& (sampling.folded() == LmdbLexicalAnchors.ALL || sampling.considersFoldedOffer());
+		// Small Unicode domains can allocate private fragments even without a regular posting offer.
+		long[] fragmentBytes = new long[target + 1];
+		long fragmentOwners = 0;
+		long fragmentKeys = 0;
 		long sparseKeys = 0;
 		long sparseOwners = 0;
 		long compactKeys = 0;
@@ -425,6 +431,18 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				var domain = sealed.keyDomain(p, plane);
 				long count = Math.min(domain.keyCount(), domain.pageCount() * LmdbLexicalMembership.MAX_ROWS);
 				if (count < minimumPostingKeys) {
+					if (LmdbCompactLiteralPostings.eligible(domain.keyCount())) {
+						long text = sampledTextKeys(domain, count);
+						if (text > 0) {
+							// Only writers that visit a text page need the initial batch. Growth
+							// beyond that batch is admitted separately and can spill to native slabs.
+							long textPages = Math.ceilDiv(domain.pageCount() * text, count);
+							int copies = (int) Math.min(target, textPages);
+							fragmentBytes[copies] += LmdbCompactLiteralPostings.initialBytes(domain.keyCount());
+							fragmentOwners++;
+							fragmentKeys += text;
+						}
+					}
 					continue;
 				}
 				long text = sampledTextKeys(domain, count);
@@ -444,7 +462,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 		}
-		long owners = sparseOwners + ordinaryOwners + compactOwners;
+		long owners = sparseOwners + ordinaryOwners + compactOwners + fragmentOwners;
 		if (owners == 0) {
 			return target;
 		}
@@ -459,6 +477,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			long extra = (Math.max(0, width - limit) + (long) lanes * width) * LmdbLexicalAccumulator.WORKER_BYTES;
 			long heads = sparseKeys * Long.BYTES + writerHeads(compactOwners, compactKeys, width, Integer.BYTES)
 					+ writerHeads(ordinaryOwners, ordinaryKeys, width, Long.BYTES);
+			for (int copies = 1; copies <= target; copies++) {
+				heads += fragmentBytes[copies] * Math.min(width, copies);
+			}
 			long total = heads + keys * STREAM_BYTES_PER_KEY;
 			long heap = heads + heapKeys * STREAM_BYTES_PER_KEY;
 			if (heap <= room - extra && account.fitsSearchGrowth(total, heap)) {
@@ -467,7 +488,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			width--;
 		}
 		logger.info("Adjacency lexical launch: requested={} selected={} owners={} sampledTextKeys={} heapRoom={}",
-				target, width, owners, keys, room);
+				target, width, owners, keys + fragmentKeys, room);
 		return width;
 	}
 
@@ -1276,7 +1297,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			int peers = writers - (window.writing ? 1 : 0);
 			if (deferred && limit > 1 && peers > 0 && processed + plannedSharedPages < pages) {
 				long minimum = limit * LmdbLexicalAccumulator.WORKER_BYTES;
-				var forecast = account.searchGrowth(launched, peers, minimum);
+				var forecast = account.searchGrowth(launched - refusedReaders, peers, minimum);
 				if (!account.fitsSearchGrowth(forecast.bytes(), forecast.heapBytes())) {
 					// One shortage can wake every parked writer. Give the retiring reader time
 					// to seal and close, and require new page progress before another permanent
@@ -1726,6 +1747,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			if (acc == null) {
 				synchronized (this) {
 					refusals++;
+					refusedReaders++;
+					limit--;
+					// A retiring reader has already lowered the limit but still owns its
+					// scratch until close. Refund exactly the unopened reader here.
+					releaseWriters(reservedWriters - 1);
 				}
 				return;
 			}

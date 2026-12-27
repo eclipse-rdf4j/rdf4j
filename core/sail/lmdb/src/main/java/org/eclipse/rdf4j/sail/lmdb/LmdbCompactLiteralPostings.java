@@ -85,8 +85,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (!eligible(keys)) {
 			return false;
 		}
+		return account.fitsSearchGrowth(initialBytes(keys));
+	}
+
+	static long initialBytes(long keys) {
 		int initial = initialKeys(keys);
-		return account.fitsSearchGrowth(allocationBytes(initial, initial * 4));
+		return allocationBytes(initial, initial * 4);
 	}
 
 	private static int initialKeys(long keys) {

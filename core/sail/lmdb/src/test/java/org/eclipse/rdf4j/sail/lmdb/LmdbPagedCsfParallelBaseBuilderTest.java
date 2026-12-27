@@ -844,19 +844,29 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			if (refuseGrowth) {
 				account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
 			}
-			var atOpen = new AtomicLong();
+			int expected = Math.min(readers, Math.min(refuseGrowth ? 2 : 4, LmdbLexicalBuildCoordinator.workerLimit()));
+			var opened = new CountDownLatch(expected);
+			var release = new CountDownLatch(1);
 			when(snapshot.openWorker(any())).thenAnswer(call -> {
-				atOpen.set(account.totalChargedBytes());
+				opened.countDown();
+				assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
 				return null;
 			});
 			coordinator.start(base);
-			coordinator.awaitForTest();
-			int expected = Math.min(readers, Math.min(refuseGrowth ? 2 : 4, LmdbLexicalBuildCoordinator.workerLimit()));
-			verify(snapshot, times(expected)).openWorker(any());
-			if (expected > 0) {
-				assertThat(atOpen.get())
-						.isEqualTo(reserved + Math.max(0, expected - 2) * LmdbLexicalAccumulator.WORKER_BYTES);
+			try {
+				if (expected > 0) {
+					assertThat(opened.await(10, TimeUnit.SECONDS)).isTrue();
+					// Worker scratch is a heap reservation, separate from the publication charge.
+					assertThat(coordinator.reservedWriterBytes())
+							.isEqualTo(expected * LmdbLexicalAccumulator.WORKER_BYTES);
+					assertThat(account.totalChargedBytes()).isEqualTo(reserved);
+				}
+			} finally {
+				release.countDown();
+				coordinator.awaitForTest();
 			}
+			verify(snapshot, times(expected)).openWorker(any());
+			assertThat(coordinator.reservedWriterBytes()).isZero();
 			verify(snapshot).close();
 			verify(fragment).close();
 			verify(base, never()).attachSummaries(any());
@@ -1340,19 +1350,27 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	@RestoreSystemProperties
 	void samplingForecastRespectsHeapReservedByConcurrentLexicalBuild() throws Exception {
 		var sibling = new LmdbAdjacencyMemoryAccount(4096);
+		// Call the sampling calculation without a writer so only the sibling can activate the heap guard.
+		var repair = new LmdbAdjacencyMemoryAccount(128L << 20);
 		String warn = "rdf4j.query.breaker.warn.free.mb";
+		Runnable raiseWarn = () -> System.setProperty(warn, Integer.toString(Integer.MAX_VALUE));
 		System.setProperty(warn, "1");
 		try (var fragment = sibling.tryReserveLexicalFragment(1024, 1024)) {
 			assertThat(fragment).isNotNull();
-			Runnable raiseWarn = () -> System.setProperty(warn, Integer.toString(Integer.MAX_VALUE));
 			assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0, raiseWarn)).isZero();
+			assertThat(LmdbLexicalBuildCoordinator.repairSampling(repair, 1L << 20).anchors()).isZero();
 			System.setProperty(warn, "1");
 			fragment.allocated();
 			assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0, raiseWarn)).isZero();
+			assertThat(LmdbLexicalBuildCoordinator.repairSampling(repair, 1L << 20).anchors()).isZero();
 		}
+		assertThat(LmdbLexicalBuildCoordinator.repairSampling(repair, 1L << 20).anchors()).isPositive();
+
+		// A live coordinator still has its own writer reservation after the sibling closes.
 		System.setProperty(warn, "1");
-		assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0,
-				() -> System.setProperty(warn, Integer.toString(Integer.MAX_VALUE)))).isPositive();
+		assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0, raiseWarn)).isZero();
+		System.setProperty(warn, "1");
+		assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0)).isPositive();
 	}
 
 	@Test

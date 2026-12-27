@@ -184,6 +184,9 @@ class LmdbAdaptiveRetirementTest {
 			var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
 			when(domain.pageCount()).thenReturn(plane == IN ? (long) pages : 0L);
 			when(domain.keyCount()).thenReturn(plane == IN ? (long) pages * ROWS : 0L);
+			if (plane == IN) {
+				stubLiteralSample(domain);
+			}
 			when(sealed.keyDomain(0, plane)).thenReturn(domain);
 			when(base.keyDomain(0, plane)).thenReturn(domain);
 		}
@@ -456,9 +459,14 @@ class LmdbAdaptiveRetirementTest {
 			return null;
 		});
 		var visited = new AtomicInteger();
+		var processing = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
 		when(admitted.accept(anyLong(), anyLong())).thenAnswer(call -> {
 			if ((long) call.getArgument(1) > 0) {
-				visited.incrementAndGet();
+				if (visited.incrementAndGet() == 1) {
+					processing.countDown();
+					await(release);
+				}
 			}
 			return true;
 		});
@@ -472,10 +480,64 @@ class LmdbAdaptiveRetirementTest {
 			try (var pressure = account.tryCharge(MemoryKind.BASE, hold)) {
 				assertThat(pressure).isNotNull();
 				build.start(base);
-				build.awaitForTest();
+				try {
+					await(processing);
+					assertThat(ApplierStepping.awaitCondition(
+							() -> build.reservedWriterBytes() == LmdbLexicalAccumulator.WORKER_BYTES,
+							5, TimeUnit.SECONDS))
+									.as("reserved bytes while survivor is processing: %s", build.reservedWriterBytes())
+									.isTrue();
+				} finally {
+					release.countDown();
+					build.awaitForTest();
+				}
 				assertThat(attempts.get()).isEqualTo(2);
 				assertThat(visited.get()).isEqualTo(3 * ROWS);
 			}
+		}
+	}
+
+	@Test
+	void refusalBeforeNextLaunchKeepsTheSecondReservation(TestInfo test) throws Exception {
+		if (executedInChild(test, 2)) {
+			return;
+		}
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var worker = mock(LmdbLexicalAccumulator.class);
+		when(snapshot.openWorker(any())).thenReturn(null, worker);
+		try (var build = new LmdbLexicalBuildCoordinator(snapshot, account, 3, 1, 1, System.nanoTime())) {
+			addPage(build, 0);
+			build.workerFinished();
+			assertThat(ApplierStepping.awaitCondition(
+					() -> build.reservedWriterBytes() == LmdbLexicalAccumulator.WORKER_BYTES,
+					5, TimeUnit.SECONDS)).isTrue();
+			var reductions = new AtomicInteger();
+			when(worker.accept(anyLong(), anyLong())).thenAnswer(call -> {
+				if ((long) call.getArgument(1) == 0) {
+					assertThat(build.reservedWriterBytes()).isEqualTo(LmdbLexicalAccumulator.WORKER_BYTES);
+					reductions.incrementAndGet();
+				}
+				return true;
+			});
+			doAnswer(call -> {
+				long[] words = call.getArgument(0);
+				words[0] = words[1] = literal(1);
+				return null;
+			}).when(worker).write(any(), anyInt());
+			build.finish();
+			verify(snapshot, times(2)).openWorker(any());
+			verify(worker).close();
+			assertThat(reductions.get()).isEqualTo(2);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void refusalWhileRetiringKeepsClosingAndSurvivingReadersFunded(TestInfo test) throws Exception {
+		if (!executedInChild(test, 3)) {
+			checkRetirement(2, false, false, true);
 		}
 	}
 
@@ -508,7 +570,14 @@ class LmdbAdaptiveRetirementTest {
 	// This fixture forces regular writable anchor lists in collectCharacters. Automatic
 	// compact postings use a different cursor and deliberately decline all-hit needles.
 	private static void checkRetirement(int readers, boolean heapPressure, boolean transientPressure) throws Exception {
+		checkRetirement(readers, heapPressure, transientPressure, false);
+	}
+
+	private static void checkRetirement(int readers, boolean heapPressure, boolean transientPressure, boolean refuse)
+			throws Exception {
 		int width = Math.min(readers, LmdbLexicalBuildCoordinator.workerLimit());
+		int attempts = width + (refuse ? 1 : 0);
+		var refusal = new CountDownLatch(1);
 		assumeTrue(width >= 2, "needs two permitted lexical workers");
 		int survivors = Math.min(2, width - 1);
 		int retiring = width - survivors;
@@ -528,7 +597,7 @@ class LmdbAdaptiveRetirementTest {
 			}).when(account).fitsSearchGrowth(anyLong(), anyLong());
 		}
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
-		when(snapshot.availableWorkers()).thenReturn(readers);
+		when(snapshot.availableWorkers()).thenReturn(attempts);
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
 		var sealed = mock(ImmutablePagedQuadCsfIndex.class);
 		when(base.csfBase()).thenReturn(sealed);
@@ -536,13 +605,16 @@ class LmdbAdaptiveRetirementTest {
 			var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
 			when(domain.pageCount()).thenReturn(plane == IN ? (long) pages : 0L);
 			when(domain.keyCount()).thenReturn(plane == IN ? (long) pages * ROWS : 0L);
+			if (plane == IN) {
+				stubLiteralSample(domain);
+			}
 			when(sealed.keyDomain(0, plane)).thenReturn(domain);
 			when(base.keyDomain(0, plane)).thenReturn(domain);
 		}
 		when(sealed.predicateCount()).thenReturn(1);
 		when(sealed.quadCount(0, IN)).thenReturn((long) pages * ROWS);
 
-		var firstWave = new CountDownLatch(width);
+		var firstWave = new CountDownLatch(attempts);
 		var secondClaims = new CountDownLatch(survivors);
 		var secondWave = new CountDownLatch(survivors);
 		var releaseSurvivors = new CountDownLatch(1);
@@ -569,6 +641,11 @@ class LmdbAdaptiveRetirementTest {
 
 		when(snapshot.openWorker(any())).thenAnswer(open -> {
 			int lane = opened.getAndIncrement();
+			if (refuse && lane == width) {
+				firstWave.countDown();
+				await(refusal);
+				return null;
+			}
 			var acc = mock(LmdbLexicalAccumulator.class);
 			var current = new AtomicReference<LmdbCharacterSummary>();
 			var claims = new AtomicInteger();
@@ -623,7 +700,7 @@ class LmdbAdaptiveRetirementTest {
 			}).when(acc).write(any(long[].class), anyInt());
 			doAnswer(call -> {
 				decisions.add("closed " + lane);
-				if (transientPressure && lane == 0) {
+				if ((transientPressure || refuse) && lane == 0) {
 					await(finishClose);
 				}
 				return null;
@@ -639,7 +716,7 @@ class LmdbAdaptiveRetirementTest {
 			coordinator.start(base);
 			try {
 				await(firstWave);
-				assertThat(opened.get()).isEqualTo(width);
+				assertThat(opened.get()).isEqualTo(attempts);
 				for (var part : summaries) {
 					assertTail(part, (1024 - ROWS) * Integer.BYTES);
 				}
@@ -654,6 +731,16 @@ class LmdbAdaptiveRetirementTest {
 						releases[i].countDown();
 						// Both a wrong re-claim and a correct retirement signal immediately.
 						assertThat(decisions.poll(15, TimeUnit.SECONDS)).isEqualTo("closed " + i);
+						if (refuse) {
+							refusal.countDown();
+							assertThat(ApplierStepping.awaitCondition(
+									() -> coordinator.reservedWriterBytes() == 2 * LmdbLexicalAccumulator.WORKER_BYTES,
+									5, TimeUnit.SECONDS)).isTrue();
+							finishClose.countDown();
+							assertThat(ApplierStepping.awaitCondition(
+									() -> coordinator.reservedWriterBytes() == LmdbLexicalAccumulator.WORKER_BYTES,
+									5, TimeUnit.SECONDS)).isTrue();
+						}
 						assertTail(summaries[i], heapPressure ? (1024 - ROWS) * Integer.BYTES : 0);
 						if (!heapPressure) {
 							// A retired writer now returns tail capacity immediately. Keep the
@@ -689,7 +776,7 @@ class LmdbAdaptiveRetirementTest {
 				releaseLast.countDown();
 				await(finished);
 				coordinator.awaitForTest();
-				verify(snapshot, times(width)).openWorker(any());
+				verify(snapshot, times(attempts)).openWorker(any());
 				verify(snapshot).close();
 				verify(base).attachSummaries(any());
 				assertThat(reductions.get()).isEqualTo(2 * pages);
@@ -715,6 +802,7 @@ class LmdbAdaptiveRetirementTest {
 				assertThat(size).isZero();
 				assertThat(seen.cardinality()).isEqualTo(pages * ROWS);
 			} finally {
+				refusal.countDown();
 				finishClose.countDown();
 				for (var gate : releases) {
 					gate.countDown();
@@ -743,6 +831,18 @@ class LmdbAdaptiveRetirementTest {
 
 	private static void await(CountDownLatch gate) throws InterruptedException {
 		assertThat(gate.await(30, TimeUnit.SECONDS)).isTrue();
+	}
+
+	private static void stubLiteralSample(ImmutablePagedQuadCsfIndex.KeyDomain domain) {
+		when(domain.pageCursor(anyLong(), anyLong())).thenAnswer(call -> {
+			int page = Math.toIntExact(call.getArgument(0, Long.class));
+			var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+			when(cursor.advance()).thenReturn(true, false);
+			when(cursor.firstRoot()).thenReturn(literal(page * ROWS + 1));
+			when(cursor.lastRoot()).thenReturn(literal((page + 1) * ROWS));
+			when(cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).thenReturn((long) ROWS);
+			return cursor;
+		});
 	}
 
 	private static void addPage(LmdbLexicalBuildCoordinator coordinator, int page) throws IOException {
