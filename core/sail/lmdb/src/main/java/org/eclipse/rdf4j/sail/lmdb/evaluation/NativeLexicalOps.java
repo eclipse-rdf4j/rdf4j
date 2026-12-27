@@ -54,6 +54,7 @@ final class NativeLexicalOps {
 	private final long asciiPattern;
 	private final Kind kind;
 	private final int[] needle;
+	private final int[] probe;
 	private final int[] prefix;
 	private final byte[] startsBytes;
 	private final String startsText;
@@ -75,6 +76,7 @@ final class NativeLexicalOps {
 		for (int i = 1; prefix != null && i < needle.length; i++) {
 			prefix[i] = advance(prefix[i - 1], needle[i]);
 		}
+		probe = NativeLexicalProbe.encode(this);
 	}
 
 	NativeLexicalOps(Stage pipeline) {
@@ -86,6 +88,11 @@ final class NativeLexicalOps {
 		startsBytes = null;
 		startsText = null;
 		asciiPattern = -1;
+		probe = NativeLexicalProbe.encode(this);
+	}
+
+	int[] probe() {
+		return probe;
 	}
 
 	int packed(long payload) {
@@ -307,7 +314,7 @@ final class NativeLexicalOps {
 					return null;
 				}
 			}
-			return dots ? new NativeLexicalOps(() -> new Prefix(literal.needle, true)) : literal;
+			return dots ? new NativeLexicalOps(new DottedPrefix(literal.needle)) : literal;
 		}
 		if (pattern.length() < 3 || pattern.length() > 5 || pattern.codePointCount(0, pattern.length()) != 3) {
 			return null;
@@ -317,6 +324,32 @@ final class NativeLexicalOps {
 			return null;
 		}
 		return syntax.indexOf(op.needle[0]) < 0 && syntax.indexOf(op.needle[2]) < 0 ? op : null;
+	}
+
+	// Keep wildcard positions so a pair proof can never bridge them. Only a direct prefix
+	// stage describes the original label. A composed stage can change or introduce scalars.
+	private record DottedPrefix(int[] points) implements Stage {
+		@Override
+		public Sink open() {
+			return new Prefix(points, true);
+		}
+	}
+
+	int literalWidth() {
+		if (pipeline instanceof DottedPrefix prefix) {
+			return prefix.points.length;
+		}
+		return kind == Kind.CONTAINS || kind == Kind.STARTS || kind == Kind.ENDS || kind == Kind.DOT
+				? needle.length
+				: 0;
+	}
+
+	int literalPoint(int index) {
+		if (pipeline instanceof DottedPrefix prefix) {
+			int point = prefix.points[index];
+			return point == '.' ? -1 : point;
+		}
+		return kind == Kind.DOT && index == 1 ? -1 : needle[index];
 	}
 
 	/** Only direct constant operands apply to the validated page bytes. */

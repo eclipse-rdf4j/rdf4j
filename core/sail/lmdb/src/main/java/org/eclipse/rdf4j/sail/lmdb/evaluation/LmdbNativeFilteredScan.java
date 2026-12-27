@@ -194,8 +194,9 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 			var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(both.getFirst().filter),
 					pattern.o.slot);
 			var operation = filter == null ? null : filter.pageOperation();
-			if (operation != null && operation.kind() == NativeLexicalOps.Kind.CONTAINS.ordinal()
-					&& (operation.width() > 1 || operation.width() == 1 && operation.point(0) >= 0x400)
+			boolean simple = operation != null && operation.kind() == NativeLexicalOps.Kind.CONTAINS.ordinal()
+					&& (operation.width() > 1 || operation.width() == 1 && operation.point(0) >= 0x400);
+			if ((simple || filter != null && filter.tree() != null && filter.tree().canSkipPrefix())
 					&& LmdbNativePageFilterCursor.eligible(pattern, both.getFirst().filter, both.getFirst().mask,
 							row)) {
 				return reverse;

@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -4797,7 +4798,14 @@ final class LmdbNativeKernelEmitter {
 			emitEarlyPhysicalProofMethod(site);
 		}
 
-		private String maskReducer(ProjectionSite site, int filterId) {
+		private String pageSpecialization(ProjectionSite site, int filterId) {
+			int[] probe = site.schedule.literalProbe(kernel);
+			if (probe != null) {
+				String name = "LITERAL_" + site.id;
+				methods.add("    private static final int[] " + name + " = new int[] "
+						+ Arrays.toString(probe).replace('[', '{').replace(']', '}') + ";\n");
+				return ", " + name;
+			}
 			if (filterId < 0) {
 				return "";
 			}
@@ -4835,7 +4843,7 @@ final class LmdbNativeKernelEmitter {
 				if (pageSite != null) {
 					return "KernelProjectionCursor.fixed(a" + keys.adjacency + ", hooks, " + keys.adjacency + ", "
 							+ pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce()
-							+ maskReducer(site, pageSite.filter()) + ")";
+							+ pageSpecialization(site, pageSite.filter()) + ")";
 				}
 				if (keys.wildcard) {
 					int filter = schedule.wildcardFilter();

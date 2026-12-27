@@ -112,6 +112,35 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				&& LmdbNativeStructuralPlan.cleanInput(row) && LmdbAdjacencyAggregatePlan.enabled();
 	}
 
+	// Price a complete learned tree before opening an implicit posting driver. This is only a cost hint.
+	// matchingRows still checks every leaf on the pinned page and falls back to the original filter on a miss.
+	private static boolean preferMasks(LmdbNativeStructuralFilter.MaskTree tree, RowState row, long predicate,
+			LmdbNativeStringMatcher.Recipe recipe, LmdbNativeLexicalCandidates.Union union) {
+		if (row.remainingDemand().bounded() || recipe == null && union == null) {
+			return false;
+		}
+		var metadata = union == null ? row.source.accessMetadata() : null;
+		var posting = union != null ? union.profile()
+				: metadata == null || metadata.scope() == null ? null
+						: metadata.lexicalPostings(predicate, recipe.needle(),
+								recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER);
+		if (posting == null) {
+			return false;
+		}
+		long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+		// One word per leaf plus one per combine. Ignore the additional expense of verifying candidates.
+		double words = Math.ceilDiv(keys, Long.SIZE) * (2D * tree.leaves() - 1);
+		return keys > 0 && words < posting.minimumReads() + (double) posting.smallListEntries()
+				&& fullySampled(tree, row.source, predicate);
+	}
+
+	private static boolean fullySampled(LmdbNativeStructuralFilter.MaskTree tree, NativeLmdbQuerySource source,
+			long predicate) {
+		return tree.left() == null
+				? tree.key() != 0 && source.estimatedTrigramWork(predicate, tree.key()).covered() == 1
+				: fullySampled(tree.left(), source, predicate) && fullySampled(tree.right(), source, predicate);
+	}
+
 	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
 			LmdbNativeLexicalCandidates.Start start, LmdbNativeStringMatcher.Recipe folded,
 			LmdbNativeLexicalCandidates.Union prefix) throws IOException {
@@ -132,6 +161,11 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				: tryPostings && recipe == null
 						? LmdbNativeLexicalCandidates.union(filter, pattern.o.slot, row, pattern.p.constant)
 						: start != null && recipe != null ? start.preferredUnion(row, recipe) : null;
+		if (learned != null && learned.tree() != null && folded == null
+				&& preferMasks(learned.tree(), row, pattern.p.constant, recipe, union)) {
+			recipe = null;
+			union = null;
+		}
 		boolean canScanPages = folded != null && recipe != null
 				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
 						: predicate != null || learned != null);
@@ -189,6 +223,20 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				cursor.program = LmdbNativePageProgram.create(cursor.view, row, predicate);
 				if (cursor.program == null) {
 					return null;
+				}
+				// A learned mask can be available even when there is no lexical range predicate.
+				if (!bySubject && driver == null && !postingsOnly
+						&& (learned != null || predicate != null && predicate.requiresLexicalBounds())) {
+					var single = learned != null ? learned
+							: LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(filter),
+									pattern.o.slot);
+					if (single != null) {
+						if (single.tree() == null) {
+							cursor.program.requireLexicalEvidence(single.pageOperation());
+						} else {
+							cursor.program.requireCompositeEvidence(single.tree());
+						}
+					}
 				}
 				if (driver != null) {
 					if (!cursor.program.foldedDriver(driver, filter, memory)) {

@@ -978,6 +978,25 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public boolean lexicalMaskExcludesRun(long handle, int[] probe) {
+		ensureOpen();
+		if (probe == null || !baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				|| sourceIndexOf(handle) != 0) {
+			return false;
+		}
+		long page = baseKeys.pageOfRunHandle(localOf(handle));
+		return page >= 0 && lexicalMaskGap(page, probe, 1) > 0;
+	}
+
+	@Override
+	public boolean lexicalMaskExcludesAt(long position, int[] probe) {
+		ensureOpen();
+		return position >= 0 && probe != null && baseOnly && baseKeys != null
+				&& plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				&& lexicalMaskGap(position >>> 32, probe, 1) > 0;
+	}
+
+	@Override
 	long summaryOrdinal() {
 		return basePredicateOrdinal;
 	}

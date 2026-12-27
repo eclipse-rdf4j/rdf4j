@@ -60,6 +60,10 @@ public interface KernelHooks {
 			return tryAdvanceShard(pages, reduce);
 		}
 
+		/** The bound operation must validate all words before using a generated literal probe. */
+		default void specializeLiteral(int[] probe) {
+		}
+
 		/** Keep the interpreter unless the worker confirms the generated expression's shape. */
 		default void specializeMask(String shape, MaskReducer reducer) {
 		}

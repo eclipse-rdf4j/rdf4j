@@ -2426,6 +2426,7 @@ final class LmdbNativeKernelIr {
 		final KernelScalar.PackedInstruction packed;
 		final KernelFilterTree tree;
 		final String maskShape;
+		final int[] literalProbe;
 		final boolean observed;
 
 		FilterValue(int filterId, Operand[] args) {
@@ -2452,6 +2453,13 @@ final class LmdbNativeKernelIr {
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
 				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape) {
+			this(filterId, args, reusable, pageProof, binding, packed, maskShape, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape,
+				int[] literalProbe) {
+			this.literalProbe = reusable && maskShape == null ? literalProbe : null;
 			this.maskShape = reusable ? maskShape : null;
 			this.packed = packed;
 			this.scalar = binding == null ? null : binding.operation();
@@ -4233,7 +4241,7 @@ final class LmdbNativeKernelIr {
 			if (slicedBinds != null) {
 				key.append("sliceBind").append(slicedBinds.length).append(';');
 			}
-			producerSchedules.key(key);
+			producerSchedules.key(key, this);
 			if (wildcardMultiplicityTail != null) {
 				key.append("wm1;");
 			}

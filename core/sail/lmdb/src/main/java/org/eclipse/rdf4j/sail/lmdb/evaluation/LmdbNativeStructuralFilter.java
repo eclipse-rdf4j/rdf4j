@@ -89,7 +89,12 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 	static MaskTree learnedMask(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
 		var learned = learnedFilter(pattern, filter, row);
 		if (learned != null) {
-			return learned.tree != null ? learned.tree : MaskTree.leaf(learned.singleKey());
+			if (learned.tree != null) {
+				return learned.tree;
+			}
+			var op = learned.pageOperation();
+			return new MaskTree(op.rowMembershipKey(learned.str), null, null, 1, false, "x",
+					NativeLexicalProbe.compile(op));
 		}
 		// A join can accept a row on this evidence alone. A required language inside
 		// a conjunction would only prove rejection, so match the whole filter here.
@@ -139,9 +144,41 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 	// For positive FILTER trees, TRUE is the union or intersection of the operands' TRUE sets.
 	// FALSE and ERROR are both rejected. This representation cannot be negated or projected as a value.
-	record MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape) {
+	record MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape,
+			int[] probe) {
+		MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape) {
+			this(key, left, right, leaves, union, shape, null);
+		}
+
 		// The current immutable page block admits four learned conditions. Bound both recursion and worker scratch.
 		static final int MAX_LEAVES = 4;
+
+		// Long or mixed-script constants can be probed for absence even when there is no
+		// lossless learned key. Never use a gap-only leaf as an exact row mask.
+		boolean hasKeys() {
+			return left == null ? key != 0 : left.hasKeys() && right.hasKeys();
+		}
+
+		boolean canSkipPrefix() {
+			if (left != null) {
+				return union ? left.canSkipPrefix() && right.canSkipPrefix()
+						: left.canSkipPrefix() || right.canSkipPrefix();
+			}
+			return probe != null;
+		}
+
+		// Only the possible-TRUE set matters in FILTER. Either absent side rules out an AND,
+		// while OR is absent only on the prefix proved absent by both sides.
+		int gap(NativeLmdbQuerySource.NativeAdjacency view, long page, int limit) {
+			if (left == null) {
+				return probe == null ? 0 : view.lexicalMaskGap(page, probe, limit);
+			}
+			int first = left.gap(view, page, limit);
+			if (union) {
+				return first == 0 ? 0 : Math.min(first, right.gap(view, page, first));
+			}
+			return first == limit ? limit : Math.max(first, right.gap(view, page, limit));
+		}
 
 		static MaskTree compile(NativeScalarPlan plan, int slot, ValueExpr expression, int budget) {
 			if (expression instanceof And || expression instanceof Or) {
@@ -160,8 +197,16 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				return new MaskTree(0, left, right, left.leaves + right.leaves, expression instanceof Or,
 						"(" + left.shape + (expression instanceof Or ? "|" : "&") + right.shape + ")");
 			}
-			long key = leafKey(plan, slot, expression);
-			return key == 0 ? null : leaf(key);
+			var leaf = lexical(plan, slot, expression);
+			if (leaf == null) {
+				return null;
+			}
+			var op = leaf.stored == null && expression instanceof Regex regex
+					? NativeLexicalInteger.regexOperation(regex)
+					: leaf.pageOperation();
+			long key = op == null ? 0 : op.membershipKey(leaf.str);
+			int[] probe = NativeLexicalProbe.compile(op);
+			return key == 0 && probe == null ? null : new MaskTree(key, null, null, 1, false, "x", probe);
 		}
 
 		private static MaskTree leaf(long key) {
@@ -169,7 +214,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 
 		boolean promising(NativeLmdbQuerySource source, long predicate) {
-			return key != 0 ? source.hasTrigramMembership(predicate, key)
+			return left == null ? key != 0 && source.hasTrigramMembership(predicate, key)
 					: left.promising(source, predicate) && right.promising(source, predicate);
 		}
 
@@ -180,8 +225,10 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 		// A known match settles OR and a known rejection settles AND even if the other leaf lacks coverage.
 		private int decision(NativeLmdbQuerySource.NativeAdjacency view, long position) {
-			if (key != 0) {
-				return view.trigramDecisionAt(key, position);
+			if (left == null) {
+				int exact = key == 0 ? 0 : view.trigramDecisionAt(key, position);
+				// A missing learned bit may still have a page proof. A possible hit proves nothing.
+				return exact == 0 && probe != null && view.lexicalMaskExcludesAt(position, probe) ? -1 : exact;
 			}
 			int first = left.decision(view, position);
 			if (union ? first > 0 : first < 0) {
@@ -192,8 +239,8 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 
 		boolean load(NativeLmdbQuerySource.NativeAdjacency view, long page, int rows, long[][] masks, int base) {
-			if (key != 0) {
-				return view.copyTrigramMatches(page, key, masks[base], rows);
+			if (left == null) {
+				return key != 0 && view.copyTrigramMatches(page, key, masks[base], rows);
 			}
 			return left.load(view, page, rows, masks, base)
 					&& right.load(view, page, rows, masks, base + left.leaves);
@@ -201,7 +248,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 		// Each subtree reduces in place into its first operand, after all leaves have proved coverage.
 		void combine(long[][] masks, int base, int words) {
-			if (key != 0) {
+			if (left == null) {
 				return;
 			}
 			left.combine(masks, base, words);
@@ -218,17 +265,6 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				}
 			}
 		}
-	}
-
-	private static long leafKey(NativeScalarPlan plan, int slot, ValueExpr expression) {
-		var leaf = lexical(plan, slot, expression);
-		if (leaf == null) {
-			return 0;
-		}
-		var op = leaf.stored == null && expression instanceof Regex regex
-				? NativeLexicalInteger.regexOperation(regex)
-				: leaf.pageOperation();
-		return op == null ? 0 : op.membershipKey(leaf.str);
 	}
 
 	private static LmdbNativeStructuralFilter lexical(NativeScalarPlan plan, int slot, ValueExpr expression) {
@@ -322,7 +358,21 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 		private final NativeLexicalOps.PageReducer reducer;
 		private final long trigram;
-		private final long[][] masks = tree == null ? null : new long[tree.leaves][16];
+		private final int[] probe;
+		private final long[][] masks = tree != null && tree.hasKeys() ? new long[tree.leaves][16] : null;
+
+		@Override
+		public boolean hasLexicalMask() {
+			return tree == null ? probe != null : tree.canSkipPrefix();
+		}
+
+		@Override
+		public int lexicalMaskGap(NativeLmdbQuerySource.NativeAdjacency view, long firstPage, int limit) {
+			if (tree != null) {
+				return tree.gap(view, firstPage, limit);
+			}
+			return probe == null ? 0 : view.lexicalMaskGap(firstPage, probe, limit);
+		}
 
 		@Override
 		public boolean filterMembership(NativeLmdbQuerySource.NativeAdjacency view, long page, long[] weights,
@@ -330,7 +380,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 			if (tree == null) {
 				return StructuralCountCursor.PageFilter.super.filterMembership(view, page, weights, rows);
 			}
-			if (rows <= 0 || rows > 1024 || !tree.load(view, page, rows, masks, 0)) {
+			if (masks == null || rows <= 0 || rows > 1024 || !tree.load(view, page, rows, masks, 0)) {
 				return false;
 			}
 			tree.combine(masks, 0, (rows + 63) >>> 6);
@@ -417,6 +467,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		private Bound(RowState scratch, LmdbNativeCompiledBoolean exact, LmdbNativeValueCodec codec,
 				NativeLmdbQuerySource.NativeAdjacency view) {
 			var operation = pageOperation();
+			probe = NativeLexicalProbe.compile(operation);
 			reducer = operation == null ? null : operation.pageReducer();
 			trigram = operation == null ? 0
 					: NativeLexicalOps.learnRowKeyOnReduction(view) ? operation.rowMembershipKey(str)

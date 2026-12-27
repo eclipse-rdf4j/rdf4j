@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 
 /**
  * Immutable after publication. A snapshot owns a directory of predicate directions. Unchanged directions retain one
@@ -442,6 +443,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				table.bytes += retained;
 				// Identity copy of complete pages never needs a dictionary reader or gap scratch.
 				table.new Merger(target, domain, null, null).copy(source, 0, 0, source.pages);
+				table.bytes -= table.sharedMaskBytes(slot, target);
 				if (table.refused || target.known != source.known || target.runPages != source.runPages) {
 					return false;
 				}
@@ -813,7 +815,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// The eight surrogate high bytes cannot occur in valid UTF-8. Use them as a
 	// conservative hash of supplementary prefixes without colliding with any BMP prefix.
 	static int scalarPrefix(int point) {
-		return point < 0x10000 ? point >>> 8 : 0xd8 | ((point >>> 8) & 7);
+		return NativeLexicalProbe.scalarPrefix(point);
 	}
 
 	static final int SCALAR_HASH_WORDS = 64;
@@ -821,13 +823,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	// Hash the full scalar, including its plane. A collision can only require residual verification.
 	static int scalarHash(int point) {
-		return (point * 0x9e3779b9) >>> 20;
+		return NativeLexicalProbe.scalarHash(point);
 	}
 
 	// Each nonempty band has 32 provisional bins. At page close we know which
 	// bands occur, so the 12 available bits can be distributed among them equally.
 	static int scalarBin(int point, int band) {
-		return band == 16 ? (point - 0x10000) >>> 15 : (point >>> (band - 5)) & 31;
+		return NativeLexicalProbe.scalarBin(point, band);
 	}
 
 	static int sliceBit(int active, int band, int bin) {
@@ -849,10 +851,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final int[] ends;
 
 		static int hash(int left, int right) {
-			long x = ((long) left << 21) | right;
-			x = (x ^ (x >>> 30)) * 0xbf58476d1ce4e5b9L;
-			x = (x ^ (x >>> 27)) * 0x94d049bb133111ebL;
-			return (int) ((x ^ (x >>> 31)) >>> 47);
+			return NativeLexicalProbe.pairHash(left, right);
 		}
 
 		static ScalarPairs create(LmdbAdjacencyMemoryAccount account, int count, KeyDomain domain) {
@@ -967,7 +966,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		private boolean excludes(int page, int point) {
-			int bit = scalarHash(point) >>> 1;
+			return excludesHash(page, scalarHash(point));
+		}
+
+		private boolean excludesHash(int page, int hash) {
+			int bit = hash >>> 1;
 			return (bits[page / GROUP * WIDTH + (bit >>> 6)] & (1L << bit)) == 0;
 		}
 
@@ -1048,11 +1051,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
-		private boolean excludes(Block block, int page, int band, int bin) {
+		private int pageMask(Block block, int page) {
 			// The packed bits are meaningful only together with this very page's band layout.
 			// A refusal can be followed by successful allocations in the same group.
 			if (block == null || !block.literal(block.offset(page))) {
-				return false;
+				return 0;
 			}
 			int absentBands;
 			if (page >= pages - pages % GROUP) {
@@ -1060,14 +1063,33 @@ final class LmdbPageSummaries implements AutoCloseable {
 			} else if (block.hasBandWords()) {
 				absentBands = block.absentBands(page) >>> 10;
 			} else {
-				return false;
-			}
-			if ((absentBands & (1 << band)) != 0) {
-				return true;
+				return 0;
 			}
 			int absent = (slices[page] & 255)
 					| ((slices[pages + (page >>> 1)] >>> ((page & 1) * 4)) & 15) << 8;
-			return (absent & sliceBit(~absentBands & 127, band, bin)) != 0;
+			return (absentBands << 12) | absent;
+		}
+
+		private boolean excludes(Block block, int page, int band, int bin) {
+			int mask = pageMask(block, page);
+			return mask != 0 && missing(mask >>> 12, mask & 4095, band, bin);
+		}
+
+		private boolean excludes(Block block, int page, int[] probe) {
+			int mask = pageMask(block, page);
+			if (mask == 0) {
+				return false;
+			}
+			for (int i = 1; i <= probe[0]; i++) {
+				if (missing(mask >>> 12, mask & 4095, probe[i] >>> 20 & 7, probe[i] >>> 23)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		private static boolean missing(int absentBands, int absent, int band, int bin) {
+			return (absentBands & (1 << band)) != 0 || (absent & sliceBit(~absentBands & 127, band, bin)) != 0;
 		}
 
 		private int shard(long page) {
@@ -1084,18 +1106,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return lo;
 		}
 
+		private long bytes() {
+			return charge.bytes() + (groups == null ? 0
+					: groups.charge.bytes()
+							+ (groups.pairs == null ? 0 : groups.pairs.charge.bytes()));
+		}
+
 		private long retain() {
 			charge.retain();
-			long bytes = charge.bytes();
 			if (groups != null) {
 				groups.charge.retain();
-				bytes += groups.charge.bytes();
 				if (groups.pairs != null) {
 					groups.pairs.charge.retain();
-					bytes += groups.pairs.charge.bytes();
 				}
 			}
-			return bytes;
+			return bytes();
 		}
 
 		private void release() {
@@ -1103,6 +1128,28 @@ final class LmdbPageSummaries implements AutoCloseable {
 				groups.close();
 			}
 			charge.close();
+		}
+
+		private boolean excludesShard(int shard, int[] probe) {
+			int offset = shard * STRIDE;
+			for (int i = 1; i <= probe[0]; i++) {
+				int high = probe[i] & 255;
+				int hash = probe[i] >>> 8 & 4095;
+				if ((data[offset + 1 + (high >>> 6)] & (1L << high)) == 0
+						|| (data[offset + 5 + (hash >>> 6)] & (1L << hash)) == 0) {
+					return true;
+				}
+			}
+			if (groups != null && groups.pairs != null) {
+				int first = shard * ScalarPairs.WORDS;
+				for (int i = 1 + probe[0]; i < probe.length; i++) {
+					int bit = probe[i];
+					if ((groups.pairs.bits[first + (bit >>> 6)] & (1L << bit)) == 0) {
+						return true;
+					}
+				}
+			}
+			return false;
 		}
 
 		private int pairGap(long page, int left, int right, int limit) {
@@ -1137,11 +1184,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final int[] ranges = new int[WORDS];
 		private final Charge charge;
 		private final Prefixes origin;
+		private final int firstSlot;
 		private int used;
 
-		private SharedMasks(Charge charge, Prefixes origin) {
+		private SharedMasks(Charge charge, Plane source) {
 			this.charge = charge;
-			this.origin = origin;
+			origin = source.maskOrigin();
+			firstSlot = source.firstMaskSlot();
 		}
 
 		private void append(int from, int to, int count) {
@@ -1154,23 +1203,31 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
-		private int gap(int page, int left, int right, int limit, boolean pair) {
+		private int range(int page) {
 			for (int i = 0; i < used && ranges[i] <= page; i += 3) {
 				if (page < ranges[i + 1]) {
-					int old = ranges[i + 2] + (page - ranges[i]);
-					int bound = Math.min(limit, ranges[i + 1] - page);
-					if (pair) {
-						return origin.pairGap(old, left, right, bound);
-					}
-					int absent = origin.absent(old, left, bound);
-					if (absent == 0 && origin.groups != null && origin.groups.excludes(old, left)) {
-						return Math.min(bound, GROUP - old % GROUP);
-					}
-					// Page slices also require their original block's band layout.
-					return absent;
+					return i;
 				}
 			}
-			return 0;
+			return -1;
+		}
+
+		private int gap(int page, int left, int right, int limit, boolean pair) {
+			int i = range(page);
+			if (i < 0) {
+				return 0;
+			}
+			int old = ranges[i + 2] + (page - ranges[i]);
+			int bound = Math.min(limit, ranges[i + 1] - page);
+			if (pair) {
+				return origin.pairGap(old, left, right, bound);
+			}
+			int absent = origin.absent(old, left, bound);
+			if (absent == 0 && origin.groups != null && origin.groups.excludes(old, left)) {
+				return Math.min(bound, GROUP - old % GROUP);
+			}
+			// Page slices also require their original block's band layout.
+			return absent;
 		}
 	}
 
@@ -1314,7 +1371,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return false;
 			}
 			int band = 31 - Integer.numberOfLeadingZeros(Math.min(point, 0x10000));
-			if ((data[summary()] & (1L << (8 + (scalarBin(point, band) >>> 2)))) == 0) {
+			return excludes(band, scalarBin(point, band));
+		}
+
+		private boolean excludes(int band, int bin) {
+			if ((data[summary()] & (1L << (8 + (bin >>> 2)))) == 0) {
 				return false;
 			}
 			// Only the lowest nonempty band was refined. All earlier bands
@@ -1395,6 +1456,81 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final Block[] blocks;
 		private Prefixes prefixes;
 		private SharedMasks sharedMasks;
+
+		private Prefixes maskOrigin() {
+			return sharedMasks == null ? prefixes : sharedMasks.origin;
+		}
+
+		private int firstMaskSlot() {
+			return sharedMasks == null ? firstSlot : sharedMasks.firstSlot;
+		}
+
+		// One precomputed probe per expression: scalar count, packed scalar words, then ordered
+		// pair hashes. A scalar packs 8 prefix, 12 hash, 3 band and 5 bin bits, low to high.
+		int maskGap(long page, int[] probe, int limit) {
+			if (probe == null || probe.length < 2 || probe[0] < 0 || probe[0] >= probe.length
+					|| page < 0 || limit <= 0 || page > pages - limit) {
+				return 0;
+			}
+			int first = (int) page;
+			int old = first;
+			if (sharedMasks != null) {
+				int i = sharedMasks.range(first);
+				if (i < 0) {
+					return 0;
+				}
+				int[] ranges = sharedMasks.ranges;
+				old = ranges[i + 2] + (first - ranges[i]);
+				limit = Math.min(limit, ranges[i + 1] - first);
+			}
+			var origin = maskOrigin();
+			if (origin != null) {
+				int shard = origin.shard(old);
+				limit = Math.min(limit, (int) origin.data[shard * Prefixes.STRIDE] + 1 - old);
+				if (origin.excludesShard(shard, probe)) {
+					return limit;
+				}
+			}
+			if (probe[0] == 0) {
+				return 0;
+			}
+			var groups = origin == null ? null : origin.groups;
+			int count = 0;
+			while (count < limit) {
+				int current = first + count;
+				int original = old + count;
+				var block = block(current);
+				int end = count + Math.min(limit - count, GROUP - current % GROUP);
+				// A shifted group can straddle two original group hashes. Intersect their
+				// extents before using either proof. Never pair old slices with new band words.
+				if (groups != null) {
+					end = Math.min(end, count + GROUP - original % GROUP);
+				}
+				if (excludesGroup(groups, original, block, probe)) {
+					count = end;
+				} else {
+					while (count < end && prefixes != null && prefixes.excludes(block, first + count, probe)) {
+						count++;
+					}
+					if (count < end) {
+						break;
+					}
+				}
+			}
+			return count;
+		}
+
+		private static boolean excludesGroup(ScalarGroups groups, int original, Block block, int[] probe) {
+			boolean complete = block != null && block.literals == GROUP && block.hasBandWords();
+			for (int i = 1; i <= probe[0]; i++) {
+				int word = probe[i];
+				if (groups != null && groups.excludesHash(original, word >>> 8 & 4095)
+						|| complete && block.excludes(10 + (word >>> 20 & 7), word >>> 23)) {
+					return true;
+				}
+			}
+			return false;
+		}
 
 		int pairGap(long page, int left, int right, int limit) {
 			if (page < 0 || limit <= 0 || page > pages - limit) {
@@ -1946,6 +2082,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				target.repairExtrema(worker, endpoints);
 				incomingFoldReads += worker.dictionaryReads() - reads;
 			}
+			bytes -= sharedMaskBytes(slot, target);
 			missingPages += pages - target.known;
 		}
 	}
@@ -2067,6 +2204,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					merger.position = page;
 				}
 			}
+			bytes -= sharedMaskBytes(slot, target);
 			missingPages += target.pages - target.known;
 		}
 	}
@@ -2097,6 +2235,29 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return 0;
 	}
 
+	// Detached aliases retain one immutable mask allocation. Only a redirected reference is
+	// omitted on disk, so never discount a second independently serialized direct payload.
+	private long sharedMaskBytes(int slot, Plane source) {
+		var origin = source.maskOrigin();
+		if (origin == null) {
+			return 0;
+		}
+		boolean redirected = false;
+		for (int i = source.firstMaskSlot(); i >= 0 && i < slot; i += 4) {
+			var earlier = planes[i];
+			if (earlier != null && earlier.maskOrigin() == origin) {
+				if (source.sharedMasks != null) {
+					return origin.bytes();
+				}
+				if (earlier.sharedMasks == null) {
+					return 0;
+				}
+				redirected = true;
+			}
+		}
+		return redirected ? origin.bytes() : 0;
+	}
+
 	private void share(int slot, Plane source) {
 		source.refs.incrementAndGet();
 		planes[slot] = source;
@@ -2108,7 +2269,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return;
 			}
 		}
-		bytes += source.bytes - sharedCharacterBytes(slot, source);
+		bytes += source.bytes - sharedCharacterBytes(slot, source) - sharedMaskBytes(slot, source);
 		runBytes += source.runBytes;
 		runPages += source.runPages;
 	}
@@ -2197,7 +2358,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return;
 			}
 			if (source.prefixes != null) {
-				shareMasks(source.prefixes, from, to, count);
+				shareMasks(source, from, to, count);
 			} else if (source.sharedMasks != null) {
 				var shared = source.sharedMasks;
 				int[] ranges = shared.ranges;
@@ -2205,14 +2366,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 					int start = Math.max(from, ranges[i]);
 					int end = Math.min(from + count, ranges[i + 1]);
 					if (start < end) {
-						shareMasks(shared.origin, ranges[i + 2] + (start - ranges[i]), to + (start - from),
+						shareMasks(source, ranges[i + 2] + (start - ranges[i]), to + (start - from),
 								end - start);
 					}
 				}
 			}
 		}
 
-		private void shareMasks(Prefixes origin, int from, int to, int count) {
+		private void shareMasks(Plane source, int from, int to, int count) {
 			if (target.sharedMasks == null) {
 				var charge = account.tryChargeLexicalMetadata(128L + SharedMasks.WORDS * Integer.BYTES);
 				if (charge == null) {
@@ -2220,8 +2381,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 					return;
 				}
 				try {
-					var shared = new SharedMasks(charge, origin);
-					long retained = charge.bytes() + origin.retain();
+					var shared = new SharedMasks(charge, source);
+					long retained = charge.bytes() + shared.origin.retain();
 					target.sharedMasks = shared;
 					target.bytes += retained;
 					bytes += retained;

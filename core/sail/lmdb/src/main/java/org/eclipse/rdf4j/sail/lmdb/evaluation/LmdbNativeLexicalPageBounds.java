@@ -859,8 +859,19 @@ final class LmdbNativeLexicalPageBounds {
 					long languagePages = 0;
 					long[] tags = predicate.test() instanceof LmdbNativePagePredicate.Language ? new long[12] : null;
 					long[] group = new long[2];
-					while (pages.advance()) {
+					while (true) {
 						row.cancellation.check();
+						if (operation != null) {
+							int consumed = program.tryAdvanceShard(pages, false, ordinal);
+							if (consumed < 0) {
+								ordinal -= consumed;
+								input.filter.recordPageOutcome(false, pages.quadCount());
+								continue;
+							}
+						}
+						if (!pages.advance()) {
+							break;
+						}
 						if (compound == null && predicate.iriPrefix() != null
 								&& ordinal % NativeAdjacency.LEXICAL_GROUP_PAGES == 0
 								&& view.iriPrefixGroup(ordinal, predicate.iriPrefix(), group)) {

@@ -857,10 +857,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				program.rowMembership(key, matchingRows());
 			}
 		} else if (program != null && tree != null) {
-			if (maskInputs == null && memory.tryReserve(64L + 160L * LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES)) {
+			program.requireCompositeEvidence(tree);
+			if (tree.hasKeys() && maskInputs == null
+					&& memory.tryReserve(64L + 160L * LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES)) {
 				maskInputs = new long[LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES][16];
 			}
-			if (maskInputs != null) {
+			if (tree.hasKeys() && maskInputs != null) {
 				program.membership(tree, maskInputs, filters[filter].source.filter);
 			}
 		} else if (program != null && scan != null) {

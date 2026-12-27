@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongConsumer;
 import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
@@ -2195,5 +2196,148 @@ final class LmdbNativePageFilterCursorTest {
 		verify(pages).close();
 		verify(view).close();
 		verify(probe).close();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "projection", "limit", "count", "learned" })
+	void skipsCertifiedPairsBeforePayloadAccess(String path) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11L, false)).thenReturn(view);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(view.pageCount()).thenReturn(3L);
+		when(view.lexicalPageCount()).thenReturn(2L);
+		when(view.keyCount()).thenReturn(3L);
+		when(view.openPageCursor()).thenReturn(pages);
+		when(view.reduceLexicalRuns(anyLong(), any())).thenReturn(-1L);
+		when(view.readLexicalBounds(anyLong(), any())).thenAnswer(call -> {
+			long ordinal = call.getArgument(0);
+			long[] bounds = call.getArgument(1);
+			if (ordinal == 2L) {
+				return false;
+			}
+			bounds[2] = bounds[3] = LmdbNativeLexicalPageBounds.prefix(ordinal == 0 ? "Ax" : "Ca");
+			bounds[4] = 2L << 32 | 2L;
+			return true;
+		});
+		var position = new AtomicInteger(-1);
+		var skipped = new AtomicInteger();
+		when(view.lexicalMaskGap(0L, new int[] { 0, NativeLexicalProbe.pairHash('C', 'a') }, 1)).thenReturn(1);
+		when(pages.trySkipShardPages(any())).thenAnswer(call -> {
+			if (position.get() >= 2) {
+				return 0;
+			}
+			int count = call.<IntUnaryOperator>getArgument(0).applyAsInt(1);
+			position.addAndGet(count);
+			skipped.addAndGet(count);
+			return count;
+		});
+		when(pages.advance()).thenAnswer(call -> position.incrementAndGet() < 3);
+		when(pages.quadCount()).thenReturn(2L);
+		when(pages.rowCount()).thenReturn(1);
+		when(pages.rowQuadCount(0)).thenReturn(2L);
+		when(pages.rowAt(0)).thenAnswer(call -> {
+			assertThat(position.get()).as("rejected page payload").isPositive();
+			return position.get() + 20L;
+		});
+		when(pages.rowFiberCount(0)).thenReturn(1);
+		when(pages.neighborAt(0, 0)).thenAnswer(call -> position.get() + 100L);
+		when(pages.fiberContextCount(0, 0)).thenReturn(2L);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 6D);
+		boolean learned = path.equals("learned");
+		if (learned) {
+			long key = NativeLexicalOps.contains("Ca").rowMembershipKey(false);
+			when(source.hasTrigramMembership(11L, key)).thenReturn(true);
+			when(view.copyTrigramMatches(anyLong(), eq(key), any(), eq(1))).thenAnswer(call -> {
+				long ordinal = call.getArgument(0);
+				long[] matches = call.getArgument(2);
+				matches[0] = ordinal == 1 ? 1 : 0;
+				return ordinal < 2;
+			});
+		}
+		var scalar = NativeScalarPlan.create(learned
+				? new FunctionCall(FN.CONTAINS.stringValue(), Var.of("o"), new ValueConstant(Values.literal("Ca")))
+				: new Regex(Var.of("o"), new ValueConstant(Values.literal("^Ca")), null),
+				name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var calls = new AtomicInteger();
+		var compiled = new LmdbNativeCompiledBoolean(2L, input -> {
+			assertThat(input.id(1)).isEqualTo(22L);
+			calls.incrementAndGet();
+			return LmdbNativeTruth.TRUE;
+		}, scalar);
+		var stats = mock(EvaluationStatistics.class);
+		var algebra = mock(Filter.class);
+		var lease = new NativeFilterLease();
+		var filter = lease.borrow(new RecordingNativeBooleanFilter(compiled, algebra, stats));
+		var plan = new FilterPlan(pattern, filter, 2L);
+		if (path.equals("count")) {
+			assertThat(LmdbNativeLexicalPageBounds.count(plan, new AggregateSpec[] { AggregateSpec.star("n") }, row))
+					.isEqualTo(4);
+		} else {
+			var subjects = new ArrayList<Long>();
+			try (var cursor = plan.open(row)) {
+				while (cursor.next()) {
+					subjects.add(row.id(0));
+					if (path.equals("limit")) {
+						break;
+					}
+				}
+			}
+			assertThat(subjects).isEqualTo(path.equals("limit") ? List.of(101L) : List.of(101L, 101L, 102L, 102L));
+		}
+		lease.commit();
+		verify(stats).recordFilterOutcome(algebra, path.equals("limit") ? 2L : 4L, 2L);
+		assertThat(row.boundMask()).isZero();
+		assertThat(calls.get()).isEqualTo(path.equals("limit") ? 0 : 1);
+		assertThat(skipped.get()).as("pages skipped before decoding").isOne();
+		verify(pages).close();
+		verify(view).close();
+		verify(probe).close();
+	}
+
+	@Test
+	void literalSpecializationChecksEveryWordAgainstTheWorkerOperation() {
+		var view = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class);
+		when(pages.trySkipShardPages(any())).thenAnswer(call -> call.<IntUnaryOperator>getArgument(0).applyAsInt(3));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var operation = NativeLexicalOps.contains("ЖQ");
+		int[] expected = NativeLexicalProbe.compile(operation);
+		assertThat(expected).hasSize(3);
+		int[] generated = expected.clone();
+		when(view.lexicalMaskGap(eq(42L), any(), eq(3))).thenAnswer(call -> {
+			int[] words = call.getArgument(1);
+			if (words == generated) {
+				return 2;
+			}
+			assertThat(words).isSameAs(expected);
+			return 1;
+		});
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.requireLexicalEvidence(operation);
+			for (int i = 0; i < expected.length; i++) {
+				int[] changed = expected.clone();
+				changed[i] ^= 1;
+				program.specializeLiteral(changed);
+				assertThat(program.tryAdvanceShard(pages, false, 42L)).isEqualTo(-1);
+			}
+			program.specializeLiteral(generated);
+			assertThat(program.tryAdvanceShard(pages, false, 42L)).isEqualTo(-2);
+			verify(view, times(expected.length + 1)).lexicalMaskGap(42L, expected, 3);
+		} finally {
+			row.closeDecodedInputs();
+		}
 	}
 }

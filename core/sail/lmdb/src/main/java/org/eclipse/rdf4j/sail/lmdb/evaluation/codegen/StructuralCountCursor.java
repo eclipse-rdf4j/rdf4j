@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 
 import java.math.BigInteger;
 import java.util.Arrays;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -100,6 +101,16 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public interface PageFilter extends LongPredicate {
 		String iriPrefix();
 
+		/** Only mandatory, exact-expression evidence on the filtered root is eligible. */
+		default boolean hasLexicalMask() {
+			return false;
+		}
+
+		/** Number of leading pages proved unable to pass, clipped to the cursor offer. */
+		default int lexicalMaskGap(NativeAdjacency view, long firstPage, int limit) {
+			return 0;
+		}
+
 		/** Classify the IRI subset only. Zero leaves the original filter in control. */
 		default int iriEndpointProof(NativeAdjacency view, long ordinal, String prefix) {
 			return 0;
@@ -124,6 +135,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 
 	private final PageFilter pageFilter;
 	private final String iriPrefix;
+	private final IntUnaryOperator maskGap;
+	private boolean maskOffered;
 	private long pageOrdinal;
 	private int observed;
 	private long matched;
@@ -190,6 +203,10 @@ public final class StructuralCountCursor implements AutoCloseable {
 		this.filterRoot = filterRoot;
 		this.pageFilter = filterRoot && !diagonal && filter instanceof PageFilter root ? root : null;
 		this.iriPrefix = pageFilter == null ? null : pageFilter.iriPrefix();
+		this.maskGap = pageFilter != null && pageFilter.hasLexicalMask() ? limit -> {
+			maskOffered = true;
+			return pageFilter.lexicalMaskGap(adjacency, pageOrdinal + 1, limit);
+		} : null;
 		this.acceptedKinds = acceptedKinds;
 		this.cancellation = cancellation;
 		moveToRange(lower, upper);
@@ -668,7 +685,23 @@ public final class StructuralCountCursor implements AutoCloseable {
 	}
 
 	private void advancePage() {
-		while (pages.advance()) {
+		while (true) {
+			// A finite worker range has no physical end fence. Read its first key before
+			// rejecting a page so a long run of misses cannot scan into the next worker.
+			maskOffered = false;
+			if (maskGap != null && upper == -1L) {
+				KernelRuntime.checkCancelled(cancellation);
+				int skipped = pages.trySkipShardPages(maskGap);
+				if (skipped > 0) {
+					pageOrdinal += skipped;
+					pagesVisited += skipped;
+					pagesSkipped += skipped;
+					continue;
+				}
+			}
+			if (!pages.advance()) {
+				break;
+			}
 			pagesVisited++;
 			if (pageCopies != null) {
 				pageCopies.scanHeaders++;
@@ -682,6 +715,12 @@ public final class StructuralCountCursor implements AutoCloseable {
 			long first = pages.firstRow();
 			if (Long.compareUnsigned(first, upper) >= 0) {
 				break;
+			}
+			// Providers without shard offers still know the exact page ordinal. A zero
+			// returned by the proof itself is already a decline for this leading page.
+			if (maskGap != null && !maskOffered && pageFilter.lexicalMaskGap(adjacency, pageOrdinal, 1) == 1) {
+				pagesSkipped++;
+				continue;
 			}
 			disjoint = diagonal
 					&& (pages.headerDisjointIds() || (LmdbNativePageProof.possibleTermKinds(pages, TermKindColumn.ROW)

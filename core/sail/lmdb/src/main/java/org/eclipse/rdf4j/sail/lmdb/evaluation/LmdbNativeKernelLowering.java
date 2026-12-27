@@ -4566,8 +4566,19 @@ final class LmdbNativeKernelLowering {
 				instruction = pair.proof().lower(this::constantIndex);
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
-					delegate.pageProof(argSlots), binding, instruction, maskShape(delegate, argSlots)), filterDepth);
+					delegate.pageProof(argSlots), binding, instruction, maskShape(delegate, argSlots),
+					literalProbe(delegate, argSlots)), filterDepth);
 			return true;
+		}
+
+		private static int[] literalProbe(NativeBooleanFilter filter, int[] slots) {
+			if (slots.length != 1) {
+				return null;
+			}
+			var single = LmdbNativeStructuralFilter.tryCreate(filter, slots[0]);
+			var operation = single == null ? null : single.pageOperation();
+			// Bound both generated source and specialization of otherwise reusable shapes.
+			return operation != null && operation.literalWidth() <= 8 ? NativeLexicalProbe.compile(operation) : null;
 		}
 
 		private static String maskShape(NativeBooleanFilter filter, int[] slots) {
@@ -6201,7 +6212,7 @@ final class LmdbNativeKernelLowering {
 			filterHooks.add(new LmdbNativeKernelBindings.FilterHook(masked, argSlots));
 			pipeline.add(new LmdbNativeKernelIr.FilterValue(filterHooks.size() - 1, args,
 					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar, null,
-					maskShape(delegate, argSlots)));
+					maskShape(delegate, argSlots), literalProbe(delegate, argSlots)));
 			return true;
 		}
 

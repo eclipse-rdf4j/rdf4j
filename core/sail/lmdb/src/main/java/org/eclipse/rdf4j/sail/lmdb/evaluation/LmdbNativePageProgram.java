@@ -32,6 +32,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long[] bounds;
 	private int scalarBand;
 	private IntUnaryOperator scalarGap;
+	private int[] literalProbe;
 	private long nextScalarPage;
 	private long skippedPrefixPages;
 	private AdjacencyPageCursor learning;
@@ -71,6 +72,12 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long generatedWords;
 	private long membershipPages;
 
+	void requireCompositeEvidence(LmdbNativeStructuralFilter.MaskTree expression) {
+		if (expression.canSkipPrefix()) {
+			scalarGap = limit -> expression.gap(view, nextScalarPage, limit);
+		}
+	}
+
 	void membership(LmdbNativeStructuralFilter.MaskTree tree, long[][] inputs,
 			NativeBooleanFilter filter) {
 		scanFilter = filter;
@@ -109,6 +116,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				&& (!LmdbNativeLexicalCandidates.Start.reorderable(row)
 						|| row.remainingDemand().bounded() && !reduceCandidates) ? null : recipe;
 		candidateMemory = memory;
+		if (foldedRecipe != null) {
+			scalarGap = this::foldedGap;
+		}
 	}
 
 	// Borrow the sibling only to open its complete list. Learned masks, the residual
@@ -162,6 +172,27 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private static final long FOLDED_SCAN_BYTES = 6144;
 	private LmdbNativeStringMatcher.Recipe foldedRecipe;
 	private NativeLexicalOps.PageReducer foldedScan;
+	private NativeFoldedProbe foldedProbe;
+
+	// Defer the optional charge until an actual shard boundary. Exact learned masks and a
+	// candidate seek may discharge the request without opening any folded evidence.
+	private int foldedGap(int limit) {
+		if (foldedProbe == null) {
+			if (foldedRecipe == null || !candidateMemory.tryReserve(NativeFoldedProbe.BYTES)) {
+				scalarGap = null;
+				return 0;
+			}
+			try {
+				foldedProbe = NativeFoldedProbe.compile(foldedRecipe);
+			} finally {
+				if (foldedProbe == null) {
+					scalarGap = null;
+					candidateMemory.release(NativeFoldedProbe.BYTES);
+				}
+			}
+		}
+		return foldedProbe == null ? 0 : foldedProbe.gap(view, nextScalarPage, limit);
+	}
 
 	private AdjacencyPageCursor scanPage;
 
@@ -186,6 +217,14 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			return false;
 		}
 		foldedMembership(new long[16], recipe, null, filter);
+		if (foldedRecipe != null && reservation.tryGrowIfAvailable(NativeFoldedProbe.BYTES)) {
+			foldedProbe = NativeFoldedProbe.compile(foldedRecipe);
+			if (foldedProbe == null) {
+				reservation.release(NativeFoldedProbe.BYTES);
+			} else {
+				scalarGap = this::foldedGap;
+			}
+		}
 		var codec = row.source.nativeValueCodec();
 		var store = codec == null ? null : codec.storeForSource(row.source);
 		if (store != null && !store.getFormat().isLegacy()
@@ -373,39 +412,29 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	void scan(NativeLexicalOps operation, NativeBooleanFilter filter) {
 		scan = operation.pageReducer();
-		if (filter != null && (operation.kind() == NativeLexicalOps.Kind.CONTAINS.ordinal()
-				|| operation.kind() == NativeLexicalOps.Kind.STARTS.ordinal()
-				|| operation.kind() == NativeLexicalOps.Kind.ENDS.ordinal())) {
-			for (int i = 0; i < operation.width(); i++) {
-				int point = operation.point(i);
-				if (point >= 0x400) {
-					scalarBand |= Integer.highestOneBit(Math.min(0x10000, point));
-				}
-			}
-			if (scalarBand != 0 || operation.width() > 1) {
-				scalarGap = limit -> missingPrefix(operation, limit);
-			}
+		if (filter != null) {
+			requireLexicalEvidence(operation);
 		}
 		scanFilter = filter;
 	}
 
-	// A necessary pair may exclude a whole shard. Individual scalars can still exclude smaller
-	// ranges. Combine only proofs of absence, and leave positive bits to the original matcher.
-	private int missingPrefix(NativeLexicalOps operation, int limit) {
-		int skip = 0;
-		for (int i = 1; i < operation.width() && skip < limit; i++) {
-			skip = Math.max(skip,
-					view.lexicalPairGap(nextScalarPage, operation.point(i - 1), operation.point(i), limit));
-		}
-		if (scalarBand != 0) {
-			for (int i = 0; i < operation.width() && skip < limit; i++) {
-				int point = operation.point(i);
-				if (point >= 0x400) {
-					skip = Math.max(skip, view.lexicalPrefixGap(nextScalarPage, point, limit));
-				}
+	// A row cursor needs the same necessary conditions without adopting a weighted page reducer.
+	void requireLexicalEvidence(NativeLexicalOps operation) {
+		int[] probe = NativeLexicalProbe.compile(operation);
+		if (probe != null) {
+			for (int i = 1; i <= probe[0]; i++) {
+				scalarBand |= 1 << (10 + (probe[i] >>> 20 & 7));
 			}
+			literalProbe = probe;
+			scalarGap = limit -> view.lexicalMaskGap(nextScalarPage, literalProbe, limit);
 		}
-		return skip;
+	}
+
+	@Override
+	public void specializeLiteral(int[] probe) {
+		if (probe != null && Arrays.equals(probe, literalProbe)) {
+			literalProbe = probe;
+		}
 	}
 
 	private long batchWeight(AdjacencyPageCursor page, long[] matches) {
@@ -911,6 +940,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		scanPage = null;
 		learning = null;
 		iriPage = null;
+		if (foldedProbe != null) {
+			scalarGap = null;
+			foldedProbe = null;
+			if (candidateMemory != null) {
+				candidateMemory.release(NativeFoldedProbe.BYTES);
+			}
+		}
 		if (foldedScan != null) {
 			foldedScan = null;
 			if (candidateMemory != null) {

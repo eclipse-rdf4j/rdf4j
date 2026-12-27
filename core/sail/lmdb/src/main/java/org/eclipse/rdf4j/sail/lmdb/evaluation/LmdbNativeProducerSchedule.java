@@ -245,9 +245,14 @@ final class LmdbNativeProducerSchedule {
 			}
 		}
 
-		void key(StringBuilder key) {
+		void key(StringBuilder key, Kernel kernel) {
 			for (LmdbNativeProducerSchedule schedule : ordered) {
 				schedule.key(key);
+				// Only the selected incoming page site emits constants. Include every word, even on hash collisions.
+				int[] probe = schedule.literalProbe(kernel);
+				if (probe != null) {
+					key.append("lp1").append(Arrays.toString(probe)).append(';');
+				}
 			}
 		}
 	}
@@ -512,6 +517,14 @@ final class LmdbNativeProducerSchedule {
 			return filter.filterId;
 		}
 		return -1;
+	}
+
+	int[] literalProbe(Kernel kernel) {
+		if (!(producer instanceof EnumerateAdjKeys keys) || keys.bySubject) {
+			return null;
+		}
+		var site = pageSite(kernel);
+		return site != null && site.filter() >= 0 ? ((FilterValue) programs.get(ROOT).getFirst()).literalProbe : null;
 	}
 
 	PageSite pageSite(Kernel kernel) {

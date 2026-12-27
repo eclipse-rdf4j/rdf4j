@@ -6413,6 +6413,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return ((long) page << 32) | unpackLocalRow(reference);
 		}
 
+		/** Partition-local head page of an already resolved CSF run, or -1 outside this partition. */
+		@InternalUseOnly
+		public long pageOfRunHandle(long handle) {
+			owner.ensureOpen();
+			long global = rootPageToken(handle) - 1;
+			int start = owner.partitionStart(partition);
+			int first = pageStart(start);
+			return global >= first && global < pageStart(start + owner.partitionSize(partition)) ? global - first : -1;
+		}
+
 		/** Partition-local head page for a distinct key ordinal, without opening the payload. */
 		@InternalUseOnly
 		public long pageAtKeyOrdinal(long ordinal) {

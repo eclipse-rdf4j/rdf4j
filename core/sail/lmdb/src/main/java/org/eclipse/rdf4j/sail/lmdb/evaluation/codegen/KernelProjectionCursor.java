@@ -734,17 +734,34 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	/** Generated and interpreted sites both bind a new worker-local program for each physical scan. */
 	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
 			boolean reduce) {
-		return fixed(view, hooks, adjacency, filter, bind, reduce, null, null);
+		return pageSource(view, hooks, adjacency, filter, bind, reduce);
+	}
+
+	/** Generated kernels supply a read-only probe, never a snapshot or dictionary identity. */
+	@InternalUseOnly
+	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
+			boolean reduce, int[] probe) {
+		PlaneSource source = pageSource(view, hooks, adjacency, filter, bind, reduce);
+		if (source.pageProgram != null) {
+			source.pageProgram.specializeLiteral(probe);
+		}
+		return source;
 	}
 
 	/** Generated kernels may supply one fused word loop for this projection site. */
 	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
 			boolean reduce, String shape, KernelHooks.MaskReducer reducer) {
-		PlaneSource source = new PlaneSource(view, null, null, null, -1L, -1L, false);
-		source.pageProgram = hooks == null ? null : hooks.pageProgram(view, adjacency, filter, bind);
+		PlaneSource source = pageSource(view, hooks, adjacency, filter, bind, reduce);
 		if (reducer != null && source.pageProgram != null) {
 			source.pageProgram.specializeMask(shape, reducer);
 		}
+		return source;
+	}
+
+	private static PlaneSource pageSource(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
+			boolean reduce) {
+		PlaneSource source = new PlaneSource(view, null, null, null, -1L, -1L, false);
+		source.pageProgram = hooks == null ? null : hooks.pageProgram(view, adjacency, filter, bind);
 		source.reduce = reduce;
 		return source;
 	}

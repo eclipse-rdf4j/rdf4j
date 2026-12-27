@@ -1216,6 +1216,7 @@ final class LmdbNativeLexicalCandidates {
 	private ProbeWork probes;
 	private boolean checkedBatch;
 	private long languageKey;
+	private int[] literalProbe;
 	private int size;
 	private int index = -1;
 	private long weight;
@@ -4135,7 +4136,8 @@ final class LmdbNativeLexicalCandidates {
 			}
 			if (joinMemory == null) {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
-				return new LmdbNativeLexicalCandidates(new long[LIMIT], new long[LIMIT], batches);
+				return requireLiteral(new LmdbNativeLexicalCandidates(new long[LIMIT], new long[LIMIT], batches),
+						recipe);
 			}
 			// Beyond the small-list path, decline if even the candidate IDs outnumber the
 			// statements on the fixed-object side. Never evaluate a partial candidate set.
@@ -4175,7 +4177,17 @@ final class LmdbNativeLexicalCandidates {
 				count = ids.length;
 			}
 		}
-		return resolveHandles(view, row, ids, count, limit, joinMemory != null);
+		var result = resolveHandles(view, row, ids, count, limit, joinMemory != null);
+		return restriction == null ? requireLiteral(result, recipe) : result;
+	}
+
+	// Only a mandatory raw posting supplies these necessary literals. A union can succeed
+	// through a different arm, and case conversion can introduce scalars absent from the source.
+	private static LmdbNativeLexicalCandidates requireLiteral(LmdbNativeLexicalCandidates result, Recipe recipe) {
+		if (result != null && recipe.mode() == CaseMode.NONE) {
+			result.literalProbe = NativeLexicalProbe.compile(NativeLexicalOps.contains(recipe.needle()));
+		}
+		return result;
 	}
 
 	private static LmdbNativeLexicalCandidates resolveHandles(NativeAdjacency view, RowState row, long[] ids,
@@ -4647,6 +4659,11 @@ final class LmdbNativeLexicalCandidates {
 				probes.visit(view.rootPageToken(handles[index]));
 			}
 			if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
+				continue;
+			}
+			if (literalProbe != null && view.lexicalMaskExcludesRun(handles[index], literalProbe)) {
+				filter.recordPageOutcome(false, feedbackRows(copies));
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingMaskRejectsActual", 1);
 				continue;
 			}
 			if (languageKey != 0) {

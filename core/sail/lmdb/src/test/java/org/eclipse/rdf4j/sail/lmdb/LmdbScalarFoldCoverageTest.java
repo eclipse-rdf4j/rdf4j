@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -35,6 +37,8 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.SharedPageRangeConsumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbScalarFoldCoverageTest {
 	private static final int LEFT = 0x07ff;
@@ -206,11 +210,63 @@ class LmdbScalarFoldCoverageTest {
 		result.fold(next, previous, source, rows, null);
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 3 })
+	void splitAliasesChargeMasksOnceInEitherOrder(int changed) {
+		try (var folded = LmdbPageSummaries.create(2, account)) {
+			try (var source = original(2)) {
+				source.shareEquivalent(5, 1);
+				foldAliases(source, folded, changed);
+			}
+			assertThat(folded.plane(1)).isNotSameAs(folded.plane(5));
+			assertThat(folded.plane(1).pairGap(0, LEFT, RIGHT, 192)).isEqualTo((changed & 1) == 0 ? 128 : 127);
+			assertThat(folded.plane(5).pairGap(0, LEFT, RIGHT, 192)).isEqualTo((changed & 2) == 0 ? 128 : 127);
+			assertThat(folded.bytes).isEqualTo(account.totalChargedBytes());
+			try (var carried = LmdbPageSummaries.create(2, account)) {
+				foldAliases(folded, carried, 0);
+				assertThat(carried.bytes).isEqualTo(folded.bytes);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void foldAliases(LmdbPageSummaries source, LmdbPageSummaries target, int changed) {
+		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
+		var next = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		var rows = mock(LmdbAdjacencyOverlaySet.class);
+		var empty = mock(KeyDomain.class);
+		var before = mock(KeyDomain.class);
+		var after = mock(KeyDomain.class);
+		when(next.predicateCatalog()).thenReturn(catalog);
+		when(next.keyDomain(anyLong(), anyInt())).thenReturn(empty);
+		when(before.pageCount()).thenReturn(192L);
+		when(after.pageCount()).thenReturn(192L);
+		for (int ordinal = 0; ordinal < 2; ordinal++) {
+			long predicate = 1L + ordinal;
+			when(catalog.rawForOrdinal(ordinal)).thenReturn(predicate);
+			when(rows.hasApplicableRows(0, 1, predicate)).thenReturn((changed & (1 << ordinal)) != 0);
+			when(previous.keyDomain(ordinal, 1)).thenReturn(before);
+			when(next.keyDomain(ordinal, 1)).thenReturn(after);
+		}
+		doAnswer(call -> {
+			// Shift all retained pages so that no shared Block contributes to the estimate.
+			SharedPageRangeConsumer consumer = call.getArgument(1);
+			consumer.accept(1, 0, 191);
+			return null;
+		}).when(after).forEachSharedPageRange(same(before), any());
+		target.fold(next, previous, source, rows, null);
+	}
+
 	private LmdbPageSummaries original() {
+		return original(1);
+	}
+
+	private LmdbPageSummaries original(int predicates) {
 		var domain = mock(KeyDomain.class);
 		when(domain.pageCount()).thenReturn(192L);
 		when(domain.shardStartPage(191)).thenReturn(128L);
-		var table = LmdbPageSummaries.create(1, account);
+		var table = LmdbPageSummaries.create(predicates, account);
 		var prefixes = table.beginPrefixes(1, domain);
 		var groups = ScalarGroups.create(account, 192);
 		groups.preparePairs(account, domain);

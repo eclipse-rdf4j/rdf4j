@@ -1621,15 +1621,9 @@ public interface NativeLmdbQuerySource {
 		@InternalUseOnly
 		int LEXICAL_GROUP_PAGES = 64;
 
-		/** Leading pages proved not to contain this Unicode scalar. Unknown coverage returns zero. */
+		/** Leading pages proved to lack at least one required literal feature. Unknown evidence returns zero. */
 		@InternalUseOnly
-		default int lexicalPrefixGap(long page, int scalar, int limit) {
-			return 0;
-		}
-
-		/** Leading pages certified to lack this adjacent ordered pair. Zero leaves all pages eligible. */
-		@InternalUseOnly
-		default int lexicalPairGap(long page, int left, int right, int limit) {
+		default int lexicalMaskGap(long page, int[] probe, int limit) {
 			return 0;
 		}
 
@@ -1887,6 +1881,18 @@ public interface NativeLmdbQuerySource {
 		/** Offer a complete page of FILTER acceptance bits. Implementations must not retain the scratch array. */
 		@InternalUseOnly
 		default void publishTrigramMatches(long page, long key, long[] mask, int rows) {
+		}
+
+		/** Certified absence only, using a positive run handle from find on this same binding. */
+		@InternalUseOnly
+		default boolean lexicalMaskExcludesRun(long handle, int[] probe) {
+			return false;
+		}
+
+		/** Certified absence only, using a position from trigramPosition on this same binding. */
+		@InternalUseOnly
+		default boolean lexicalMaskExcludesAt(long position, int[] probe) {
+			return false;
 		}
 
 		/** Copy exact FILTER acceptance bits for the current page. A miss leaves the caller's mask untouched. */

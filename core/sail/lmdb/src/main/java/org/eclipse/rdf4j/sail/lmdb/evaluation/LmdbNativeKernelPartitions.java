@@ -1472,16 +1472,9 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
-		public int lexicalPairGap(long page, int left, int right, int limit) {
+		public int lexicalMaskGap(long page, int[] probe, int limit) {
 			return page >= 0 && limit > 0 && page <= pageCount() - limit
-					? delegate.lexicalPairGap(fromPage + page, left, right, limit)
-					: 0;
-		}
-
-		@Override
-		public int lexicalPrefixGap(long page, int scalar, int limit) {
-			return page >= 0 && limit > 0 && page <= pageCount() - limit
-					? delegate.lexicalPrefixGap(fromPage + page, scalar, limit)
+					? delegate.lexicalMaskGap(fromPage + page, probe, limit)
 					: 0;
 		}
 

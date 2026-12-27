@@ -27,9 +27,11 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbBoundLexicalProofTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -50,6 +52,7 @@ class LmdbScalarPairPageProofTest {
 	private static final String HIT = "Title-Ж߆🧪🧪-hit";
 
 	@Test
+	@DefaultLocale("en")
 	void rejectsOnlyShardsMissingTheOrderedPair(@TempDir File dir) throws Exception {
 		var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
 		try (var loader = seed.getConnection()) {
@@ -94,8 +97,36 @@ class LmdbScalarPairPageProofTest {
 				}
 				check(store, db, backend, true);
 				check(store, db, backend, false);
+				if (restored) {
+					checkOverlay(store, db);
+				}
 			} finally {
 				repo.shutDown();
+			}
+		}
+	}
+
+	private static void checkOverlay(LmdbStore store, RepositoryConnection db) throws Exception {
+		var direct = store.getBackingStore().directAdjacencyStore();
+		direct.eagerFoldingForTest(false);
+		var ids = store.getBackingStore().valueStore();
+		var property = VF.createIRI("urn:absent");
+		long predicate = ids.getId(property);
+		long decoy = ids.getId(VF.createLiteral("Title-߆Ж-0", "ru"));
+		long revision = direct.publishedStateForTest().baseRevision();
+		try (var old = direct.acquire(revision);
+				var pinned = direct.adjacency(old, predicate, false, true)) {
+			db.add(VF.createIRI("urn:extra"), property, VF.createLiteral(HIT, "ru"));
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision);
+			try (var current = direct.acquire(direct.publishedStateForTest().appliedRevision());
+					var overlay = direct.adjacency(current, predicate, false, true)) {
+				LmdbBoundLexicalProofTest.assertPostingHit(overlay, ids.getId(VF.createLiteral(HIT, "ru")));
+				assertThat(overlay.trigramPosition(decoy)).isNegative();
+				assertThat(LmdbBoundLexicalProofTest.probe(overlay, decoy, "Ж߆")).isZero();
+				assertThat(LmdbBoundLexicalProofTest.probe(overlay, ids.getId(VF.createLiteral(HIT, "ru")), "Ж߆"))
+						.isZero();
+				assertThat(LmdbBoundLexicalProofTest.probe(pinned, decoy, "Ж߆")).isEqualTo(-1);
 			}
 		}
 	}
@@ -112,9 +143,32 @@ class LmdbScalarPairPageProofTest {
 		assertThat(domain.keyCount()).isEqualTo(positive ? COUNT + 1 : COUNT);
 		assertThat(domain.shardStartPage(pages - 1)).isPositive();
 
+		var direct = backing.directAdjacencyStore();
+		var ids = backing.valueStore();
+		try (var pin = direct.acquire(base.baseRevision());
+				var incoming = direct.adjacency(pin, ids.getId(property), false, true)) {
+			long decoy = ids.getId(VF.createLiteral("Title-߆Ж-0", "ru"));
+			LmdbBoundLexicalProofTest.assertPostingMiss(incoming, decoy);
+			if (positive) {
+				LmdbBoundLexicalProofTest.assertPostingHit(incoming, ids.getId(VF.createLiteral(HIT, "ru")));
+			}
+			long coordinate = incoming.trigramPosition(decoy);
+			assertThat(coordinate).isNotNegative();
+			assertThat(incoming.lexicalMaskGap(coordinate >>> 32,
+					new int[] { 0, LmdbPageSummaries.ScalarPairs.hash('Ж', '߆') }, 1)).isOne();
+			assertThat(LmdbBoundLexicalProofTest.probe(incoming, decoy, "Ж߆")).isEqualTo(-1);
+			assertThat(LmdbBoundLexicalProofTest.probe(incoming, decoy, "߆Ж")).isZero();
+			assertThat(LmdbBoundLexicalProofTest.probe(incoming, decoy, "ЖЖ")).isZero();
+		}
+
 		String pattern = " WHERE { ?s <" + property.stringValue() + "> ?o FILTER(";
-		checkScan(db, backend, positive, pages, pattern, "Ж߆");
-		checkScan(db, backend, positive, pages, pattern, "߆🧪🧪");
+		checkNested(db, backend, positive, pages, pattern, "Ж߆");
+		checkNested(db, backend, positive, pages, pattern, HIT);
+		checkScan(db, backend, positive, pages, pattern, "CONTAINS(STR(?o),'Ж߆')");
+		checkScan(db, backend, positive, pages, pattern, "CONTAINS(STR(?o),'߆🧪🧪')");
+		if (positive) {
+			checkScan(db, backend, true, pages, pattern, "CONTAINS(LCASE(STR(?o)),'ж߆')");
+		}
 
 		var facts = base.eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 		assertThat(facts.pairGap(0, 'Ж', 'Ж', 1)).isZero();
@@ -123,6 +177,39 @@ class LmdbScalarPairPageProofTest {
 		checkCount(db, backend, pattern, "STRENDS(STR(?o),'🧪🧪-hit')", positive ? 2 : 0);
 		// The stored pair is uppercase. A raw absence cannot reject its case-transformed match.
 		checkCount(db, backend, pattern, "CONTAINS(LCASE(STR(?o)),'ж߆')", positive ? 2 : 0);
+	}
+
+	private static void checkNested(RepositoryConnection db, String backend, boolean positive, long pages,
+			String pattern, String needle) {
+		// ЖЖ collides in each full shard. Its conjunction cannot match without 🧪🧪. The
+		// other disjunct supplies both real rows, even though ЖЖ itself never matches.
+		String collision = "CONTAINS(STR(?o),'ЖЖ')";
+		String hit = "CONTAINS(STR(?o),'" + needle + "')";
+		String compound = "(" + collision + " && CONTAINS(STR(?o),'🧪🧪')) || " + hit;
+		var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?s ?o" + pattern + compound + ") }");
+		query.setLmdbResultCacheRequested(false);
+		query.setForcedLmdbExecutionStrategy(backend);
+		var trace = query.explain(Explanation.Level.Telemetry);
+		var root = trace.toGenericPlanNode();
+		try (var rows = query.evaluate()) {
+			var actual = rows.stream().toList();
+			if (positive) {
+				assertThat(actual).extracting(row -> row.getValue("s"))
+						.containsExactlyInAnyOrder(VF.createIRI("urn:hit:1"), VF.createIRI("urn:hit:2"));
+				assertThat(actual).allSatisfy(row -> assertThat(row.getValue("o"))
+						.isEqualTo(VF.createLiteral(HIT, "ru")));
+			} else {
+				assertThat(actual).isEmpty();
+			}
+		}
+		String tier = backend.equals("irKernel") ? "Generated" : "Interpreted";
+		assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as("%s", trace).isPositive();
+		long skipped = work(root, "lexicalPrefixPagesSkippedActual");
+		assertThat(skipped).as("%s", trace).isBetween(positive ? pages - 8 : pages, positive ? pages - 1 : pages);
+		long residuals = work(root, "nativeIrValueFilterEvaluationsActual");
+		assertThat(residuals).as("%s", trace).isBetween(positive ? 1L : 0L, positive ? 8192L : 0L);
+		checkCount(db, backend, pattern, "CONTAINS(STR(?o),'߆߆') || REGEX(STR(?o),'Ж.🧪')", positive ? 2 : 0);
+		checkCount(db, backend, pattern, collision + " || " + hit, positive ? 2 : 0);
 	}
 
 	private static void checkCount(RepositoryConnection db, String backend, String pattern, String filter,
@@ -138,9 +225,8 @@ class LmdbScalarPairPageProofTest {
 	}
 
 	private static void checkScan(RepositoryConnection db, String backend, boolean positive, long pages, String pattern,
-			String needle) {
-		var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?s ?o" + pattern
-				+ "CONTAINS(STR(?o),'" + needle + "')) }");
+			String filter) {
+		var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?s ?o" + pattern + filter + ") }");
 		query.setLmdbResultCacheRequested(false);
 		query.setForcedLmdbExecutionStrategy(backend);
 		// Explain drains the first execution. A learned membership must not hide the initial scan.

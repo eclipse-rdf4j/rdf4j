@@ -14,6 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.QueryResults;
@@ -27,6 +31,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 final class LmdbNativePageFilterIntegrationTest {
 	private static final String LABELS = "?s <urn:labels> ?o FILTER STRSTARTS(?o, 'sha')";
@@ -96,5 +101,69 @@ final class LmdbNativePageFilterIntegrationTest {
 		var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
 		prepared.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 		return prepared;
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, value = "")
+	void literalProbeIsBoundedAndCacheSafe(@TempDir File directory, @TempDir Path dump) throws Exception {
+		System.setProperty(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, dump.toString());
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.prepareUpdate("""
+						INSERT DATA {
+							<urn:first> <urn:labels> "ЖQabc1284" .
+							<urn:second> <urn:labels> "ЖQabc1295" .
+						}
+						""").execute();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				for (String needle : List.of("ЖQabc128", "ЖQabc129", "ЖQabc128", "ЖQabc1295")) {
+					for (String backend : List.of("irKernelInterpreted", "irKernel")) {
+						var query = (SailTupleQuery) connection.prepareTupleQuery(
+								"SELECT ?s ?o WHERE { ?s <urn:labels> ?o FILTER(CONTAINS(STR(?o), '" + needle
+										+ "')) }");
+						query.setLmdbResultCacheRequested(false);
+						query.setForcedLmdbExecutionStrategy(backend);
+						try (var rows = query.evaluate()) {
+							assertThat(QueryResults.asList(rows)).extracting(row -> row.getValue("s").stringValue())
+									.containsExactly(needle.endsWith("8") ? "urn:first" : "urn:second");
+						}
+						String trace = query.explain(Explanation.Level.Telemetry).toString();
+						assertThat(trace).containsPattern(backend.equals("irKernel")
+								? "nativeIrGeneratedFillEntriesActual=[1-9]"
+								: "nativeIrInterpretedFillEntriesActual=[1-9]");
+					}
+				}
+			}
+			try (var files = Files.list(dump)) {
+				var declarations = new HashSet<String>();
+				for (var file : files.toList()) {
+					String code = Files.readString(file);
+					assertThat(code).doesNotContain("ЖQabc", "urn:labels", "urn:first", "urn:second");
+					code.lines()
+							.filter(line -> line.contains("private static final int[] LITERAL_"))
+							.forEach(declarations::add);
+				}
+				assertThat(declarations).hasSize(2);
+				for (String shortNeedle : List.of("ЖQabc128", "ЖQabc129")) {
+					int[] probe = NativeLexicalProbe.compile(NativeLexicalOps.contains(shortNeedle));
+					String words = Arrays.toString(probe).replace('[', '{').replace(']', '}');
+					assertThat(declarations).anyMatch(line -> line.endsWith("new int[] " + words + ";"));
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 }
