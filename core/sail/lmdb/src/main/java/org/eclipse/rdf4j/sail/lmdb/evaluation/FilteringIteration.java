@@ -2469,6 +2469,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				: LmdbWildcardPredicateBatch.propose(batchJoin,
 						row, capacity, distinct, sourceSlots, orderSlots);
 		if (proposal == null && (multiJoin == null || batchJoin == null)) {
+			// A grouped filter delegates to its child's batch cursor. Subqueries only expose rows.
+			// Keep the ordered row wrapper for filters with a negative read mask.
+			if (scan == null && arg instanceof FilterPlan filter && filter.arg instanceof NativeSubqueryPlan
+					&& filter.groupedReadMask() >= 0L) {
+				return null;
+			}
 			boolean directPatternBatch = arg instanceof PatternPlan pattern && pattern.p.isConstant();
 			LmdbNativeStrategyProposal<NativeUnorderedInput> direct = planProposal(
 					() -> openDirectBatch(row, capacity, scan), LmdbNativeAttemptMetrics.PATH_BATCH, arg,

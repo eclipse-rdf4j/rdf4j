@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -32,6 +33,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.SetSystemProperty;
+
+import tools.jackson.databind.json.JsonMapper;
 
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
@@ -77,6 +80,9 @@ class LmdbNativeProjectionComparisonTest {
 			}
 			String pair = "{ SELECT ?y (?x AS ?alias) ?s WHERE { " + INPUT + "} }";
 			String other = "{ SELECT ?s ?x (?y AS ?alias) WHERE { " + INPUT + "} }";
+			// A volatile condition can wrap ordered rows in a batch. A grouped condition delegates to the subquery.
+			checkBatch(actual, generic, pair, "RAND() >= 0.0", "batch");
+			checkBatch(actual, generic, pair, "?alias < ?y", null);
 			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
 				String head = route.startsWith("irKernel") ? "SELECT *" : "SELECT (COUNT(*) AS ?n)";
 				String prefix = head + " WHERE { ";
@@ -124,16 +130,49 @@ class LmdbNativeProjectionComparisonTest {
 		}
 	}
 
-	private static void check(RepositoryConnection actual, RepositoryConnection generic, String text,
-			String route, boolean packed) {
+	private static void checkBatch(RepositoryConnection actual, RepositoryConnection generic, String input,
+			String expression, String forced) {
+		String text = "SELECT ?s ?alias ?y WHERE { " + input + " FILTER(" + expression + ") }";
+		var query = matchingQuery(actual, generic, text, forced);
+		var mapper = JsonMapper.builder().build();
+		var explanation = mapper.readTree(query.explain(Explanation.Level.Telemetry).toJson());
+		var requests = new ArrayList<String>();
+		// An inner projection can have its own executed trace. Inspect the outer filter's attempts.
+		for (var receipt : explanation.findValues(LmdbNativeExplain.PHYSICAL_ACCESS_TRACE)) {
+			var trace = mapper.readTree(receipt.asString());
+			assertThat(trace.path("truncated").asBoolean()).isFalse();
+			for (var attempt : trace.path("attempts")) {
+				if (attempt.path("operators").path(0).path("logical").asString().equals("FilterPlan")) {
+					requests.add(attempt.path("requested").asString() + "/" + attempt.path("terminal").asString());
+				}
+			}
+		}
+		if (forced == null) {
+			assertThat(requests).as(text).noneMatch(request -> request.startsWith("batch/"));
+		} else {
+			assertThat(requests).as(text).containsExactly("batch/EXHAUSTED");
+		}
+		assertThat(requests).as(text).anyMatch(request -> request.endsWith("/EXHAUSTED"));
+	}
+
+	private static SailTupleQuery matchingQuery(RepositoryConnection actual, RepositoryConnection generic, String text,
+			String route) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
-		query.setForcedLmdbExecutionStrategy(route);
+		if (route != null) {
+			query.setForcedLmdbExecutionStrategy(route);
+		}
 		query.setLmdbResultCacheRequested(false);
 		try (var rows = query.evaluate(); var expected = generic.prepareTupleQuery(text).evaluate()) {
 			assertThat(QueryResults.asList(rows)).as("%s %s", route, text)
 					.isNotEmpty()
 					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
 		}
+		return query;
+	}
+
+	private static void check(RepositoryConnection actual, RepositoryConnection generic, String text,
+			String route, boolean packed) {
+		var query = matchingQuery(actual, generic, text, route);
 		String plan = query.explain(Explanation.Level.Telemetry).toString();
 		assertThat(plan).as(text).contains("nativeExecutionPath=" + route + ",");
 		String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
