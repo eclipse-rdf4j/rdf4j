@@ -758,6 +758,17 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		return source;
 	}
 
+	/** Generated mask constants are in the same left-to-right order as the learned operands. */
+	@InternalUseOnly
+	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
+			boolean reduce, String shape, KernelHooks.MaskReducer reducer, int[][] probes) {
+		PlaneSource source = pageSource(view, hooks, adjacency, filter, bind, reduce);
+		if (reducer != null && source.pageProgram != null) {
+			source.pageProgram.specializeMask(shape, reducer, probes);
+		}
+		return source;
+	}
+
 	private static PlaneSource pageSource(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
 			boolean reduce) {
 		PlaneSource source = new PlaneSource(view, null, null, null, -1L, -1L, false);

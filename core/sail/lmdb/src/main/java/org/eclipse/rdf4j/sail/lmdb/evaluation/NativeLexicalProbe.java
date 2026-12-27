@@ -21,6 +21,9 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
  */
 @InternalUseOnly
 public final class NativeLexicalProbe {
+	// Cap the generated constant payload per site, independent of script and leaf count.
+	static final int MAX_GENERATED_WORDS = 64;
+
 	private NativeLexicalProbe() {
 	}
 

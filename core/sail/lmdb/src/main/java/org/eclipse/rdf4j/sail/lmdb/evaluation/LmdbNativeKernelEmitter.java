@@ -4799,7 +4799,8 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private String pageSpecialization(ProjectionSite site, int filterId) {
-			int[] probe = site.schedule.literalProbe(kernel);
+			var incoming = site.schedule.incomingFilter(kernel);
+			int[] probe = incoming == null ? null : incoming.literalProbe;
 			if (probe != null) {
 				String name = "LITERAL_" + site.id;
 				methods.add("    private static final int[] " + name + " = new int[] "
@@ -4826,12 +4827,85 @@ final class LmdbNativeKernelEmitter {
 				}
 			}
 			String name = "MASK_" + site.id;
+			int[][] probes = incoming == null ? null : incoming.maskProbes;
+			String constants = "PROBES_" + site.id;
+			String gap = "";
+			if (probes != null) {
+				methods.add("    private static final int[][] " + constants + " = new int[][] "
+						+ Arrays.deepToString(probes).replace('[', '{').replace(']', '}') + ";\n");
+				gap = new MaskGap(shape, constants, probes).method();
+			}
 			methods.add("    private static final KernelHooks.MaskReducer " + name
 					+ " = new KernelHooks.MaskReducer() {\n"
 					+ "        public void reduce(long[][] m, int words) {\n"
 					+ "            for (int i = 0; i < words; i++) m[0][i] = " + expression + ";\n"
-					+ "        }\n    };\n");
-			return ", \"" + shape + "\", " + name;
+					+ "        }\n" + gap + "    };\n");
+			return ", \"" + shape + "\", " + name + (probes == null ? "" : ", " + constants);
+		}
+
+		// Lower the same bounded, fully parenthesized shape as the word reducer. Assign one
+		// local per operand. An OR passes its smaller proven prefix to the right branch.
+		private static final class MaskGap {
+			private final String shape;
+			private final String constants;
+			private final int[][] probes;
+			private final StringBuilder body = new StringBuilder();
+			private int token;
+			private int operand;
+
+			MaskGap(String shape, String constants, int[][] probes) {
+				this.shape = shape;
+				this.constants = constants;
+				this.probes = probes;
+			}
+
+			String method() {
+				body.append(
+						"        public int gap(NativeLmdbQuerySource.NativeAdjacency view, long page, int limit) {\n");
+				String result = emit("limit", "            ");
+				return body.append("            return ").append(result).append(";\n        }\n").toString();
+			}
+
+			private String emit(String limit, String indent) {
+				if (shape.charAt(token++) == 'x') {
+					int index = operand++;
+					String local = "g" + index;
+					body.append(indent).append("int ").append(local).append(" = ");
+					if (probes[index] == null) {
+						body.append("0");
+					} else {
+						body.append("view.lexicalMaskGap(page, ")
+								.append(constants)
+								.append("[")
+								.append(index)
+								.append("], ")
+								.append(limit)
+								.append(")");
+					}
+					body.append(";\n");
+					return local;
+				}
+				String left = emit(limit, indent);
+				boolean union = shape.charAt(token++) == '|';
+				body.append(indent)
+						.append("if (")
+						.append(left)
+						.append(union ? " != 0" : " != " + limit)
+						.append(") {\n");
+				String right = emit(union ? left : limit, indent + "    ");
+				body.append(indent)
+						.append("    ")
+						.append(left)
+						.append(union ? " = Math.min(" : " = Math.max(")
+						.append(left)
+						.append(", ")
+						.append(right)
+						.append(");\n")
+						.append(indent)
+						.append("}\n");
+				token++;
+				return left;
+			}
 		}
 
 		private String projectionSourceExpression(ProjectionSite site) {

@@ -69,13 +69,28 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private LmdbNativeStructuralFilter.MaskTree tree;
 	private long[][] inputs;
 	private KernelHooks.MaskReducer generated;
+	// A necessary condition can be available even when exact membership masks are absent.
+	private LmdbNativeStructuralFilter.MaskTree evidenceTree;
+	private KernelHooks.MaskReducer generatedGap;
 	private long generatedWords;
 	private long membershipPages;
 
 	void requireCompositeEvidence(LmdbNativeStructuralFilter.MaskTree expression) {
 		if (expression.canSkipPrefix()) {
-			scalarGap = limit -> expression.gap(view, nextScalarPage, limit);
+			evidenceTree = expression;
+			generatedGap = null;
+			scalarGap = this::compositeGap;
 		}
+	}
+
+	private int compositeGap(int limit) {
+		if (generatedGap != null) {
+			int gap = generatedGap.gap(view, nextScalarPage, limit);
+			if (gap >= 0) {
+				return gap;
+			}
+		}
+		return evidenceTree.gap(view, nextScalarPage, limit);
 	}
 
 	void membership(LmdbNativeStructuralFilter.MaskTree tree, long[][] inputs,
@@ -294,8 +309,15 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public void specializeMask(String shape, KernelHooks.MaskReducer reducer) {
-		if (tree != null && tree.shape().equals(shape)) {
-			generated = reducer;
+		generated = tree != null && tree.shape().equals(shape) ? reducer : null;
+		generatedGap = null;
+	}
+
+	@Override
+	public void specializeMask(String shape, KernelHooks.MaskReducer reducer, int[][] probes) {
+		specializeMask(shape, reducer);
+		if (evidenceTree != null && evidenceTree.shape().equals(shape) && evidenceTree.matchesProbes(probes)) {
+			generatedGap = reducer;
 		}
 	}
 
@@ -420,7 +442,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	// A row cursor needs the same necessary conditions without adopting a weighted page reducer.
 	void requireLexicalEvidence(NativeLexicalOps operation) {
-		int[] probe = NativeLexicalProbe.compile(operation);
+		requireLiteralProbe(NativeLexicalProbe.compile(operation));
+	}
+
+	void requireLiteralProbe(int[] probe) {
 		if (probe != null) {
 			for (int i = 1; i <= probe[0]; i++) {
 				scalarBand |= 1 << (10 + (probe[i] >>> 20 & 7));

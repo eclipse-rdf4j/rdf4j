@@ -22,11 +22,53 @@ import static org.mockito.Mockito.when;
 
 import java.util.function.IntUnaryOperator;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralFilter.MaskTree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks.MaskReducer;
 import org.junit.jupiter.api.Test;
 
 class LmdbPrecomputedProbeTest {
+	@Test
+	void compositeWorkerAcceptsOnlyMatchingOrderedConstants() {
+		int[] first = NativeLexicalProbe.compile(NativeLexicalOps.contains("Ж߆"));
+		int[] second = NativeLexicalProbe.compile(NativeLexicalOps.contains("Tromsø"));
+		var left = new MaskTree(0, null, null, 1, false, "x", first);
+		var right = new MaskTree(0, null, null, 1, false, "x", second);
+		var tree = new MaskTree(0, left, right, 2, true, "(x|x)");
+		var pages = mock(AdjacencyPageCursor.class);
+		when(pages.trySkipShardPages(any())).thenAnswer(call -> call.<IntUnaryOperator>getArgument(0).applyAsInt(64));
+		var view = mock(NativeAdjacency.class);
+		when(view.lexicalMaskGap(82, first, 64)).thenReturn(19);
+		when(view.lexicalMaskGap(82, second, 19)).thenReturn(8);
+		var reducer = mock(MaskReducer.class);
+		when(reducer.gap(view, 82, 64)).thenReturn(8);
+		int[][] constants = { first.clone(), second.clone() };
+		try (var program = LmdbNativePageProgram.create(view, mock(RowState.class), null)) {
+			program.requireCompositeEvidence(tree);
+			clearInvocations(view);
+			program.specializeMask(tree.shape(), reducer, constants);
+			assertThat(program.tryAdvanceShard(pages, false, 82)).isEqualTo(-8);
+			verifyNoInteractions(view);
+			assertThat(mockingDetails(reducer).getInvocations()).hasSize(1);
+
+			int[] changed = second.clone();
+			changed[changed.length - 1] ^= 1;
+			clearInvocations(reducer);
+			for (int[][] stale : new int[][][] { { second, first }, { first }, { first, null }, { first, changed },
+					null }) {
+				program.specializeMask(tree.shape(), reducer, stale);
+				assertThat(program.tryAdvanceShard(pages, false, 82)).isEqualTo(-8);
+			}
+			program.specializeMask("(x&x)", reducer, constants);
+			assertThat(program.tryAdvanceShard(pages, false, 82)).isEqualTo(-8);
+			verifyNoInteractions(reducer);
+			program.specializeMask(tree.shape(), (inputs, words) -> {
+			}, constants);
+			assertThat(program.tryAdvanceShard(pages, false, 82)).isEqualTo(-8);
+		}
+	}
+
 	@Test
 	void oneCompiledProbePerSpanAcrossRepeatedSeeks() {
 		var needle = spy(NativeLexicalOps.contains("Tromsø Ж߆🧪Ж߆🧪"));

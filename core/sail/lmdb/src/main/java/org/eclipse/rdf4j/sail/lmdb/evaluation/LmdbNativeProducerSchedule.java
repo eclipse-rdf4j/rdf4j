@@ -249,9 +249,11 @@ final class LmdbNativeProducerSchedule {
 			for (LmdbNativeProducerSchedule schedule : ordered) {
 				schedule.key(key);
 				// Only the selected incoming page site emits constants. Include every word, even on hash collisions.
-				int[] probe = schedule.literalProbe(kernel);
-				if (probe != null) {
-					key.append("lp1").append(Arrays.toString(probe)).append(';');
+				var filter = schedule.incomingFilter(kernel);
+				if (filter != null && filter.literalProbe != null) {
+					key.append("lp1").append(Arrays.toString(filter.literalProbe)).append(';');
+				} else if (filter != null && filter.maskProbes != null) {
+					key.append("mp1").append(Arrays.deepToString(filter.maskProbes)).append(';');
 				}
 			}
 		}
@@ -519,12 +521,12 @@ final class LmdbNativeProducerSchedule {
 		return -1;
 	}
 
-	int[] literalProbe(Kernel kernel) {
+	FilterValue incomingFilter(Kernel kernel) {
 		if (!(producer instanceof EnumerateAdjKeys keys) || keys.bySubject) {
 			return null;
 		}
 		var site = pageSite(kernel);
-		return site != null && site.filter() >= 0 ? ((FilterValue) programs.get(ROOT).getFirst()).literalProbe : null;
+		return site != null && site.filter() >= 0 ? (FilterValue) programs.get(ROOT).getFirst() : null;
 	}
 
 	PageSite pageSite(Kernel kernel) {

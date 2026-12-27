@@ -34,6 +34,11 @@ public interface KernelHooks {
 	@InternalUseOnly
 	interface MaskReducer {
 		void reduce(long[][] inputs, int words);
+
+		/** A negative result asks the worker to evaluate its bound tree instead. */
+		default int gap(NativeAdjacency view, long page, int limit) {
+			return -1;
+		}
 	}
 
 	/** Worker-local pruning on the currently bound plane. Never replaces the original filter. */
@@ -66,6 +71,11 @@ public interface KernelHooks {
 
 		/** Keep the interpreter unless the worker confirms the generated expression's shape. */
 		default void specializeMask(String shape, MaskReducer reducer) {
+		}
+
+		/** The optional gap method requires separate agreement on every literal probe. */
+		default void specializeMask(String shape, MaskReducer reducer, int[][] probes) {
+			specializeMask(shape, reducer);
 		}
 
 		/** Observe the sole pure root test, before any neighbor or context expansion. */

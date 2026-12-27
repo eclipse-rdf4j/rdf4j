@@ -151,7 +151,10 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		boolean bySubject = mask == (1L << pattern.s.slot);
 		var predicate = postingsOnly ? null
 				: LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
-		var learned = bySubject || postingsOnly ? null : LmdbNativeStructuralFilter.learnedFilter(pattern, filter, row);
+		var incoming = bySubject || postingsOnly ? null
+				: LmdbNativeStructuralFilter.incomingFilter(pattern, filter, row);
+		var learned = incoming != null && incoming.hasMembership(row.source, pattern.p.constant) ? incoming : null;
+		var evidence = incoming == null ? null : incoming.evidenceMask();
 		boolean tryPostings = !bySubject && prefix == null && (postingsOnly || row.pricedLexicalPattern != pattern);
 		var recipe = !tryPostings ? null
 				: folded != null ? folded
@@ -168,7 +171,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		}
 		boolean canScanPages = folded != null && recipe != null
 				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
-						: predicate != null || learned != null);
+						: predicate != null || learned != null || evidence != null);
 		if (recipe == null && union == null && !canScanPages) {
 			return null;
 		}
@@ -224,18 +227,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				if (cursor.program == null) {
 					return null;
 				}
-				// A learned mask can be available even when there is no lexical range predicate.
-				if (!bySubject && driver == null && !postingsOnly
-						&& (learned != null || predicate != null && predicate.requiresLexicalBounds())) {
-					var single = learned != null ? learned
-							: LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(filter),
-									pattern.o.slot);
-					if (single != null) {
-						if (single.tree() == null) {
-							cursor.program.requireLexicalEvidence(single.pageOperation());
-						} else {
-							cursor.program.requireCompositeEvidence(single.tree());
-						}
+				// A cold necessary condition can eliminate whole spans before learning any row masks.
+				if (driver == null && evidence != null) {
+					if (evidence.left() == null) {
+						cursor.program.requireLiteralProbe(evidence.probe());
+					} else {
+						cursor.program.requireCompositeEvidence(evidence);
 					}
 				}
 				if (driver != null) {

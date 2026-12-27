@@ -325,14 +325,13 @@ final class NativeScalarPlan {
 	}
 
 	/** Keep compilation of unrelated scalar filters independent of lexical page proofs. */
-	String lexicalMaskShape(int slot) {
+	LmdbNativeStructuralFilter.MaskTree lexicalMask(int slot) {
 		if (!(expression instanceof And || expression instanceof Or) || effect != EffectClass.PURE
 				|| dependencyMask != 1L << slot) {
 			return null;
 		}
-		var tree = LmdbNativeStructuralFilter.MaskTree.compile(this, slot, expression,
+		return LmdbNativeStructuralFilter.MaskTree.compile(this, slot, expression,
 				LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES);
-		return tree == null ? null : tree.shape();
 	}
 
 	record ConstantComparison(Value constant, Compare.CompareOp operator) {

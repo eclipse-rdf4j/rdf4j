@@ -4566,7 +4566,7 @@ final class LmdbNativeKernelLowering {
 				instruction = pair.proof().lower(this::constantIndex);
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
-					delegate.pageProof(argSlots), binding, instruction, maskShape(delegate, argSlots),
+					delegate.pageProof(argSlots), binding, instruction, lexicalMask(delegate, argSlots),
 					literalProbe(delegate, argSlots)), filterDepth);
 			return true;
 		}
@@ -4576,12 +4576,11 @@ final class LmdbNativeKernelLowering {
 				return null;
 			}
 			var single = LmdbNativeStructuralFilter.tryCreate(filter, slots[0]);
-			var operation = single == null ? null : single.pageOperation();
-			// Bound both generated source and specialization of otherwise reusable shapes.
-			return operation != null && operation.literalWidth() <= 8 ? NativeLexicalProbe.compile(operation) : null;
+			int[] probe = single == null ? null : NativeLexicalProbe.compile(single.pageOperation());
+			return probe != null && probe.length <= NativeLexicalProbe.MAX_GENERATED_WORDS ? probe : null;
 		}
 
-		private static String maskShape(NativeBooleanFilter filter, int[] slots) {
+		private static LmdbNativeStructuralFilter.MaskTree lexicalMask(NativeBooleanFilter filter, int[] slots) {
 			if (slots.length != 1) {
 				return null;
 			}
@@ -4589,7 +4588,7 @@ final class LmdbNativeKernelLowering {
 				filter = fragment.exactFilter();
 			}
 			return filter instanceof LmdbNativeCompiledBoolean scalar && scalar.scalarPlan() != null
-					? scalar.scalarPlan().lexicalMaskShape(slots[0])
+					? scalar.scalarPlan().lexicalMask(slots[0])
 					: null;
 		}
 
@@ -6212,7 +6211,7 @@ final class LmdbNativeKernelLowering {
 			filterHooks.add(new LmdbNativeKernelBindings.FilterHook(masked, argSlots));
 			pipeline.add(new LmdbNativeKernelIr.FilterValue(filterHooks.size() - 1, args,
 					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar, null,
-					maskShape(delegate, argSlots), literalProbe(delegate, argSlots)));
+					lexicalMask(delegate, argSlots), literalProbe(delegate, argSlots)));
 			return true;
 		}
 

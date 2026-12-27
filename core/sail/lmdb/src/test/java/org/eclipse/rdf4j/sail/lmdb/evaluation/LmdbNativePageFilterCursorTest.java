@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Str;
@@ -2303,6 +2304,76 @@ final class LmdbNativePageFilterCursorTest {
 		verify(pages).close();
 		verify(view).close();
 		verify(probe).close();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "single", "or", "and" })
+	void coldBatchPrunesWithoutLearnedMembership(String variant) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11L, false)).thenReturn(view);
+		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.pageCount()).thenReturn(64L);
+		when(view.lexicalPageCount()).thenReturn(64L);
+		when(view.openPageCursor()).thenReturn(pages);
+		when(pages.trySkipShardPages(any())).thenAnswer(call -> call.<IntUnaryOperator>getArgument(0).applyAsInt(64))
+				.thenReturn(0);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 5000D);
+		String a = "Title-Ж߆🧪🧪-hit";
+		String b = "Tromsø-南極圏";
+		var left = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(Values.literal(a)));
+		var right = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(Values.literal(b)));
+		var expression = switch (variant) {
+		case "and" -> new And(left, right);
+		case "or" -> new Or(left, right);
+		default -> left;
+		};
+		var scalar = NativeScalarPlan.create(expression, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> {
+			throw new AssertionError("A certified absent page must not be decoded");
+		}, scalar);
+		assertThat(LmdbNativePageFilterCursor.eligible(pattern, filter, 2L, row)).isTrue();
+		int[] first = NativeLexicalProbe.compile(NativeLexicalOps.contains(a));
+		int[] second = NativeLexicalProbe.compile(NativeLexicalOps.contains(b));
+		when(view.lexicalMaskGap(0L, first, 64)).thenReturn(64);
+		when(view.lexicalMaskGap(0L, second, 64)).thenReturn(64);
+		try (var cursor = LmdbNativePageFilterCursor.tryOpen(pattern, filter, 2L, row)) {
+			assertThat(cursor).isNotNull();
+			assertThat(cursor.next()).isFalse();
+			verify(view).lexicalMaskGap(0L, first, 64);
+			verify(view, times(variant.equals("or") ? 1 : 0)).lexicalMaskGap(0L, second, 64);
+			verify(pages, times(1)).advance();
+		} finally {
+			row.closeDecodedInputs();
+		}
+	}
+
+	@Test
+	void rawPageOperationIsCompiledOncePerStructuralFilter() {
+		var contains = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(Values.literal("Tromsø-南極圏")));
+		var plan = NativeScalarPlan.create(contains, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, plan);
+		var proof = LmdbNativeStructuralFilter.tryCreate(filter, 1);
+		assertThat(proof).isNotNull();
+		var operation = proof.pageOperation();
+		assertThat(operation).isNotNull();
+		proof.singleKey();
+		assertThat(proof.pageOperation()).isSameAs(operation);
 	}
 
 	@Test

@@ -2427,6 +2427,7 @@ final class LmdbNativeKernelIr {
 		final KernelFilterTree tree;
 		final String maskShape;
 		final int[] literalProbe;
+		final int[][] maskProbes;
 		final boolean observed;
 
 		FilterValue(int filterId, Operand[] args) {
@@ -2453,12 +2454,41 @@ final class LmdbNativeKernelIr {
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
 				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape) {
-			this(filterId, args, reusable, pageProof, binding, packed, maskShape, null);
+			this(filterId, args, reusable, pageProof, binding, packed, maskShape, null, null);
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed,
+				LmdbNativeStructuralFilter.MaskTree mask, int[] literalProbe) {
+			this(filterId, args, reusable, pageProof, binding, packed, mask == null ? null : mask.shape(),
+					literalProbe, mask);
+		}
+
+		// Keep only the proof words. The membership keys stay in the bound worker.
+		private static void collectProbes(LmdbNativeStructuralFilter.MaskTree mask, int[][] probes, int index) {
+			if (mask.left() == null) {
+				probes[index] = mask.probe();
+			} else {
+				collectProbes(mask.left(), probes, index);
+				collectProbes(mask.right(), probes, index + mask.left().leaves());
+			}
+		}
+
+		private FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
 				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape,
-				int[] literalProbe) {
+				int[] literalProbe, LmdbNativeStructuralFilter.MaskTree mask) {
+			if (reusable && mask != null && mask.canSkipPrefix()) {
+				int[][] probes = new int[mask.leaves()][];
+				collectProbes(mask, probes, 0);
+				int words = 0;
+				for (int[] probe : probes) {
+					words += probe == null ? 0 : probe.length;
+				}
+				// Bound the whole generated site, allowing one longer leaf beside short anchors.
+				maskProbes = words <= NativeLexicalProbe.MAX_GENERATED_WORDS ? probes : null;
+			} else {
+				maskProbes = null;
+			}
 			this.literalProbe = reusable && maskShape == null ? literalProbe : null;
 			this.maskShape = reusable ? maskShape : null;
 			this.packed = packed;

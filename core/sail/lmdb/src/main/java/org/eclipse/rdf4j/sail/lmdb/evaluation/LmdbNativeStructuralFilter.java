@@ -30,7 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** A pure, single-slot restriction. Only the immutable recipe can cross a worker boundary. */
 record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedKinds, StoredString stored,
-		MaskTree tree, boolean str) {
+		MaskTree tree, boolean str, NativeLexicalOps pageOperation) {
 	// Scratch row, bounded compiled expression and the direct-mapped ID cache. Decoded values are charged separately.
 	static final long WORKSPACE_BYTES = 32768L;
 
@@ -56,12 +56,13 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				var expression = plan.expression();
 				if (expression instanceof And || expression instanceof Or) {
 					var tree = MaskTree.compile(plan, slot, expression, MaskTree.MAX_LEAVES);
-					return tree == null ? null : new LmdbNativeStructuralFilter(slot, plan, -1, null, tree, false);
+					return tree == null ? null
+							: new LmdbNativeStructuralFilter(slot, plan, -1, null, tree, false, null);
 				}
 				return lexical(plan, slot, expression);
 			}
 		}
-		return new LmdbNativeStructuralFilter(slot, plan, accepted, null, null, false);
+		return new LmdbNativeStructuralFilter(slot, plan, accepted, null, null, false, null);
 	}
 
 	private static boolean canProbe(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
@@ -69,21 +70,38 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				&& filter.capabilities().replaySafe();
 	}
 
+	static LmdbNativeStructuralFilter incomingFilter(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+		return canProbe(pattern, filter, row)
+				? tryCreate(LmdbNativeStructuralPlan.inspect(filter), pattern.o.slot)
+				: null;
+	}
+
 	/** Probe eligibility only. The reader still needs an exact membership decision at every position. */
 	static LmdbNativeStructuralFilter learnedFilter(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
-		if (!canProbe(pattern, filter, row)) {
-			return null;
+		var single = incomingFilter(pattern, filter, row);
+		return single != null && single.hasMembership(row.source, pattern.p.constant) ? single : null;
+	}
+
+	boolean hasMembership(NativeLmdbQuerySource source, long predicate) {
+		if (tree != null) {
+			return tree.promising(source, predicate);
 		}
-		var single = tryCreate(LmdbNativeStructuralPlan.inspect(filter), pattern.o.slot);
-		if (single == null) {
-			return null;
+		long key = singleKey();
+		return key != 0 && source.hasTrigramMembership(predicate, key);
+	}
+
+	// Necessary conditions for a cold scan or probe. No learned row key is required or implied.
+	static MaskTree evidenceMask(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+		var single = incomingFilter(pattern, filter, row);
+		return single == null ? null : single.evidenceMask();
+	}
+
+	MaskTree evidenceMask() {
+		if (tree != null) {
+			return tree.canSkipPrefix() ? tree : null;
 		}
-		long predicate = pattern.p.constant;
-		if (single.tree != null) {
-			return single.tree.promising(row.source, predicate) ? single : null;
-		}
-		long key = single.singleKey();
-		return key != 0 && row.source.hasTrigramMembership(predicate, key) ? single : null;
+		int[] probe = NativeLexicalProbe.compile(pageOperation());
+		return probe == null ? null : new MaskTree(0, null, null, 1, false, "x", probe);
 	}
 
 	static MaskTree learnedMask(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
@@ -123,12 +141,12 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return operation == null ? 0 : operation.rowMembershipKey(str);
 	}
 
-	NativeLexicalOps pageOperation() {
-		if (!lexical()) {
-			return null;
-		}
+	private static NativeLexicalOps compileOperation(StoredString stored, ValueExpr expression) {
 		if (stored == null || stored.recipe() == null) {
-			return plan.expression() instanceof Regex regex ? NativeLexicalInteger.regexOperation(regex) : null;
+			return expression instanceof Regex regex ? NativeLexicalInteger.regexOperation(regex) : null;
+		}
+		if (stored.operation() != null) {
+			return stored.operation();
 		}
 		var recipe = stored.recipe();
 		return switch (recipe.kind()) {
@@ -157,6 +175,15 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		// lossless learned key. Never use a gap-only leaf as an exact row mask.
 		boolean hasKeys() {
 			return left == null ? key != 0 : left.hasKeys() && right.hasKeys();
+		}
+
+		boolean matchesProbes(int[][] probes) {
+			return probes != null && probes.length == leaves && matchesProbes(probes, 0);
+		}
+
+		private boolean matchesProbes(int[][] probes, int offset) {
+			return left == null ? Arrays.equals(probe, probes[offset])
+					: left.matchesProbes(probes, offset) && right.matchesProbes(probes, offset + left.leaves);
 		}
 
 		boolean canSkipPrefix() {
@@ -201,9 +228,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 			if (leaf == null) {
 				return null;
 			}
-			var op = leaf.stored == null && expression instanceof Regex regex
-					? NativeLexicalInteger.regexOperation(regex)
-					: leaf.pageOperation();
+			var op = leaf.pageOperation();
 			long key = op == null ? 0 : op.membershipKey(leaf.str);
 			int[] probe = NativeLexicalProbe.compile(op);
 			return key == 0 && probe == null ? null : new MaskTree(key, null, null, 1, false, "x", probe);
@@ -307,7 +332,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				|| plan.frozenSlotResolver().slot(var.getName()) != slot) {
 			return null;
 		}
-		return new LmdbNativeStructuralFilter(slot, plan, -1, stored, null, str);
+		return new LmdbNativeStructuralFilter(slot, plan, -1, stored, null, str, compileOperation(stored, expression));
 	}
 
 	/** Only unflagged fixed-width patterns with optional start anchor and dot wildcards. */

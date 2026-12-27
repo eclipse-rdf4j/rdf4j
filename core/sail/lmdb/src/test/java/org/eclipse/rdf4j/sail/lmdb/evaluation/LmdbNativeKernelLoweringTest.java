@@ -4445,4 +4445,23 @@ class LmdbNativeKernelLoweringTest {
 		assertNotNull(lowered);
 		assertEquals(1, lowered.bindings.kernelResiduals.length);
 	}
+
+	@Test
+	void compositeSiteCapsAllWordsAndSupportsUnkeyedLeaves() {
+		var left = new LmdbNativeStructuralFilter.MaskTree(0, null, null, 1, false, "x", new int[31]);
+		for (int size : List.of(33, 34)) {
+			var right = new LmdbNativeStructuralFilter.MaskTree(0, null, null, 1, false, "x", new int[size]);
+			var mask = new LmdbNativeStructuralFilter.MaskTree(0, left, right, 2, true, "(x|x)");
+			var filter = new LmdbNativeKernelIr.FilterValue(0, new LmdbNativeKernelIr.Operand[0], true, null, null,
+					null, mask, null);
+			assertEquals("(x|x)", filter.maskShape);
+			if (size == 33) {
+				assertNotNull(filter.maskProbes);
+				assertEquals(31, filter.maskProbes[0].length);
+				assertEquals(33, filter.maskProbes[1].length);
+			} else {
+				assertNull(filter.maskProbes);
+			}
+		}
+	}
 }
