@@ -1,6 +1,7 @@
 """Opt-in, single-owner LMDB seed and checkpoint reuse for synchronous, focused benchmark programs."""
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,9 @@ if any(Path(mod.__file__).resolve().parent != _HELPERS for mod in (seeds, sample
 _PREFIX = '-Drdf4j.lmdb.directAdjacency.snapshot.'
 _PAIR = ('triples/data.mdb', 'values/data.mdb')
 _IMAGE = ('adjacency.snapshot', 'adjacency.snapshot.meta')
+_REFERENCE = 'adjacency.snapshot.redo'
+_COMPANION = ('adjacency.snapshot.postings', 'adjacency.snapshot.postings.meta', _REFERENCE)
+_CLEAN_POSTINGS = bytes.fromhex('89524446344a520a89524446344a430a')
 _DIGEST = re.compile('[a-f0-9]{64}')
 _FLOOR = 256 * seeds.GIB
 
@@ -45,7 +49,7 @@ class Seed:
 
 def _stopped(db):
     # Include this process as a positive control. Unknown status, extra open handles or failed lsof all deny use.
-    paths = [db / name for name in (*_PAIR, 'triples/lock.mdb', 'values/lock.mdb', *_IMAGE)
+    paths = [db / name for name in (*_PAIR, 'triples/lock.mdb', 'values/lock.mdb', *_IMAGE, *_COMPANION)
              if os.path.lexists(db / name)]
     with ExitStack() as handles:
         for path in paths:
@@ -70,18 +74,49 @@ def _state(db, mapped):
             seeds.require(name in ('triples', 'values'), 'unknown fixture directory')
             continue
         seeds.require(not name.endswith(('.part', '.incomplete', '.csf'))
-                      and ('adjacency' not in name.lower() or (mapped and name in _IMAGE)),
+                      and ('adjacency' not in name.lower() or (mapped and name in _IMAGE + _COMPANION)),
                       'unexpected sidecar or unfinished writes')
         state[name] = (*seeds.identity(path), path.stat().st_ctime_ns)
     seeds.require(all(k in state and state[k][2] > 0 for k in (*seeds.KEYS, *(_IMAGE if mapped else ()))),
                   'missing required native file or image')
+    if any(name in state for name in _COMPANION):
+        seeds.require(all(name in state and state[name][2] > 0 for name in _COMPANION),
+                      'incomplete posting companion')
+        _check_reference(db, state)
     return state
 
 
-def _proof(log, store, restore, count):
-    opened, saved, built = [], [], []
+def _check_reference(db, state):
+    # LmdbSnapshotFiles uses the redo filename for a 48-byte clean reference, never a replay event.
+    # Bind it to the descriptor trailer, leaving frame and parent validation to the required JVM restore.
+    seeds.require(state[_REFERENCE][2] == 48, 'unexpected replay journal')
+    descriptor = _COMPANION[1]
+    size = state[descriptor][2]
+    frame = 1 << 20
+    count = (size + frame + 31) // (frame + 32)
+    tail = count * 32
+    seeds.require(tail <= 4 << 20 and size - tail > (count - 1) * frame, 'invalid posting descriptor size')
+    with (db / descriptor).open('rb') as data:
+        data.seek(size - tail)
+        trailer = data.read(tail)
+    with (db / _REFERENCE).open('rb') as data:
+        seeds.require(len(trailer) == tail and data.read(49) == _CLEAN_POSTINGS + hashlib.sha256(trailer).digest(),
+                      'unrelated posting reference')
+
+
+def _image(db, state):
+    names = _IMAGE + _COMPANION if _REFERENCE in state else _IMAGE
+    return {name: seeds.sha(db / name) for name in names}
+
+
+def _proof(log, store, restore, count, companion):
+    opened, saved, built, postings = [], [], [], []
     with log.open(errors='replace') as output:
         for line in output:
+            if 'Restored LMDB adjacency posting repair for ' in line:
+                postings.append(line)
+            seeds.require('Saved LMDB adjacency posting repair for ' not in line,
+                          'unexpected posting rebuild')
             if 'Restored LMDB adjacency checkpoint for ' in line:
                 opened.append(line)
             if 'Saved LMDB adjacency checkpoint for ' in line:
@@ -91,6 +126,8 @@ def _proof(log, store, restore, count):
     seeds.require(len(built) == 1 and f'repository={store},' in built[0], 'missing unique build evidence')
     visits = re.findall(r'\bpass3SourceVisits=(\d+)\b', built[0])
     seeds.require(len(visits) == 1 and (int(visits[0]) == 0) == restore, 'unexpected base scan')
+    seeds.require(len(postings) == int(restore and companion)
+                  and all(line.rstrip().endswith(f'for {store}') for line in postings), 'posting restore unproven')
     if restore:
         seeds.require(not saved and len(opened) == 1 and f'for {store} with 0 replay bytes' in opened[0],
                       'required restore unproven')
@@ -174,7 +211,7 @@ class _Arm:
         _room(db)
         seeds.require(_state(db, restore) == expected, 'fixture changed between opens')
         if restore:
-            seeds.require(tuple(seeds.sha(db / f) for f in _IMAGE) == self.image, 'checkpoint digest changed')
+            seeds.require(_image(db, expected) == self.image, 'checkpoint digest changed')
         flags = [_PREFIX + 'enabled=' + str(mode != 'seed').lower(),
                  _PREFIX + 'requireRestore=' + str(restore).lower()]
         args = [x for token in argv for x in (flags if token == '{snapshot}'
@@ -215,9 +252,11 @@ class _Arm:
         seeds.require(all(current[k][:2] == expected[k][:2] for k in ('.', *_PAIR)), 'native identity changed')
         if mode == 'seed':
             return
-        _proof(log, db, restore, self.seed.stored)
-        image = tuple(seeds.sha(db / f) for f in _IMAGE)
-        seeds.require(not restore or (image == self.image and all(current[k] == expected[k] for k in _IMAGE)),
+        _proof(log, db, restore, self.seed.stored, _REFERENCE in current)
+        image = _image(db, current)
+        # Shutdown can atomically re-seal the identical clean reference. All four bodies stay immutable.
+        seeds.require(not restore or (image == self.image
+                                      and all(current[k] == expected[k] for k in image if k != _REFERENCE)),
                       'reopen rewrote checkpoint')
         seeds.require(current == _state(db, True), 'changed while hashing')
         self.state, self.key, self.image = current, key, image

@@ -34,6 +34,42 @@ print(f'Built in-memory adjacency structures: repository={db}, pass3SourceVisits
 """
 ARGS = (sys.executable, '-I', '-B', '-c', RUN, 'ok', '{snapshot}', '{store}')
 
+COMPANION = RUN + """
+from hashlib import sha256
+payload = db / 'adjacency.snapshot.postings'
+descriptor = db / 'adjacency.snapshot.postings.meta'
+ref = db / 'adjacency.snapshot.redo'
+if not restore:
+    payload.write_bytes(bytes.fromhex('89524446344a580a') + bytes(16376))
+    frame = bytes.fromhex('89524446344a590a') + bytes(128)
+    trailer = sha256(frame).digest()
+    descriptor.write_bytes(frame + trailer)
+    ref.write_bytes(bytes.fromhex('89524446344a520a89524446344a430a') + sha256(trailer).digest())
+    if action == 'orphan':
+        descriptor.unlink()
+    if action == 'replay':
+        ref.write_bytes(ref.read_bytes()[:8] + bytes(33))
+    if action == 'wrong-reference':
+        ref.write_bytes(ref.read_bytes()[:16] + bytes(32))
+else:
+    if action != 'decline':
+        print(f'Restored LMDB adjacency posting repair for {db}')
+    if action == 'rewrite':
+        copy = db / 'new'
+        copy.write_bytes(payload.read_bytes())
+        copy.replace(payload)
+    if action == 'repair':
+        print(f'Saved LMDB adjacency posting repair for {db} at revision 0')
+    # A clean shutdown atomically replaces the tiny reference on every open.
+    fresh = db / 'clean'
+    fresh.write_bytes(ref.read_bytes())
+    fresh.replace(ref)
+"""
+
+
+def companion(action):
+    return (*ARGS[:4], COMPANION, action, '{snapshot}', '{store}')
+
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -85,6 +121,28 @@ class Reuse(Setup):
 
 @unittest.skipUnless(sys.platform == 'darwin', 'APFS clonefile required')
 class Lease(Setup):
+    def test_reuses_clean_posting_companion_across_two_reopens(self):
+        with fixture(self.cache, self.work, self.seed) as arm:
+            for index, mode in enumerate(('build', 'restore', 'restore')):
+                arm.run(companion('ok'), self.root / f'run-{index}', mode=mode, runtime=self.runtime, timeout=10)
+        self.assertEqual([], list(self.work.iterdir()))
+
+    def test_refuses_partial_companion_and_journal(self):
+        for action in ('orphan', 'replay', 'wrong-reference'):
+            with self.subTest(action=action), fixture(self.cache, self.work, self.seed) as arm:
+                with self.assertRaises(ValueError):
+                    arm.run(companion(action), self.root / action, mode='build', runtime=self.runtime, timeout=10)
+        self.assertEqual([], list(self.work.iterdir()))
+
+    def test_rejects_declined_rebuilt_or_replaced_postings(self):
+        for action in ('decline', 'repair', 'rewrite'):
+            with self.subTest(action=action), fixture(self.cache, self.work, self.seed) as arm:
+                cmd = companion(action)
+                arm.run(cmd, self.root / action, mode='build', runtime=self.runtime, timeout=10)
+                with self.assertRaises(ValueError):
+                    arm.run(cmd, self.root / (action + '-restore'), mode='restore', runtime=self.runtime, timeout=10)
+        self.assertEqual([], list(self.work.iterdir()))
+
     def test_reopens_same_native_pair_with_no_scan(self):
         before = sha(self.source / 'values/data.mdb')
         with fixture(self.cache, self.work, self.seed) as first:

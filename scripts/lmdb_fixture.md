@@ -54,8 +54,12 @@ stream its Java logs and await every fork. Ordinary tests do not consume this fi
 * Use fresh absolute log paths outside the cache and the private trial. Enable INFO logs for
   `LmdbDirectAdjacencyStore` and `LmdbAdjacencyCheckpoint`. Wait for publication and save before
   shutting down. Require a zero exit code. Test query answers independently. Keep the seed content
-  unchanged in paired runs. The helper accepts only a base image and descriptor with zero replay.
-  Repaired posting companions, write workloads and permanent full-dataset pairs need separate supervisors.
+  unchanged in paired runs. The helper accepts a base image and descriptor with zero replay. A fresh
+  build can also seal a posting payload and descriptor. In that case the helper requires both files,
+  their matching 48-byte clean reference, and a confirmed posting restore on each subsequent open.
+  LMDB stores the clean reference under the redo filename and can replace it atomically on shutdown.
+  Its contents must stay identical. Replay events, missing or rewritten posting files and background
+  repairs invalidate the trial. Use separate supervisors for write workloads and permanent full datasets.
 * A successful first process yields only a candidate image. The next open requires the engine's own
   clean-close proof, matching file identities, settings, descriptor and payload hashes, one restore
   and zero source visits. Any failed command ends reuse. No checkpoint is copied between native pairs.
