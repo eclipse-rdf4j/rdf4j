@@ -269,8 +269,13 @@ final class NativeSubqueryPlan implements SlotPlan {
 	}
 
 	private NativeRowsStep objectProjection(RowState row, int slot) {
+		var rows = outSlots.length == 1 && outSlots[0] == slot ? independentProjection(row) : null;
+		return rows != null && outNames[0].equals(rows.targetNames[0]) ? rows : null;
+	}
+
+	private NativeRowsStep independentProjection(RowState row) {
 		NativeExecutionContext execution = executionContextOrNull(row);
-		if (execution == null || !execution.queryBase().isEmpty() || outSlots.length != 1 || outSlots[0] != slot
+		if (execution == null || !execution.queryBase().isEmpty()
 				|| physicalBindings != null && !physicalBindings.isEmpty()) {
 			return null;
 		}
@@ -278,7 +283,41 @@ final class NativeSubqueryPlan implements SlotPlan {
 		QueryEvaluationStep prepared = step instanceof NativeBindingAssignmentGuardStep guard
 				&& !guard.occupied(execution.queryBase()) ? guard.compiledNativeStep() : step;
 		var rows = plainProjection(row, prepared);
-		return rows != null && rows.prefixRunPlan == null && outNames[0].equals(rows.targetNames[0]) ? rows : null;
+		return rows != null && rows.prefixRunPlan == null ? rows : null;
+	}
+
+	/** Child slots in outer comparison order. This carries no cardinality or distinctness proof. */
+	record ProjectedPair(SlotPlan input, int first, int second) {
+	}
+
+	ProjectedPair projectedPair(RowState row, long mask) {
+		var rows = independentProjection(row);
+		if (rows == null || rows.requiresPhysicalResults() || Long.bitCount(mask) != 2) {
+			return null;
+		}
+		var input = rows.arg instanceof ExtensionPlan extension ? extension.arg : rows.arg;
+		if (!(input instanceof MultiJoinPlan join)) {
+			return null;
+		}
+		for (var child : join.children) {
+			if (!(child instanceof PatternPlan pattern) || !portablePatternTerms(pattern, rows.source)) {
+				return null;
+			}
+		}
+		int first = projectedSource(rows, Long.numberOfTrailingZeros(mask));
+		int second = projectedSource(rows, Long.numberOfTrailingZeros(mask & (mask - 1)));
+		return first < 0 || second < 0 || first == second ? null : new ProjectedPair(rows.arg, first, second);
+	}
+
+	private int projectedSource(NativeRowsStep rows, int slot) {
+		for (int i = 0; i < outSlots.length; i++) {
+			if (outSlots[i] == slot) {
+				var targets = Arrays.asList(rows.targetNames);
+				int column = targets.indexOf(outNames[i]);
+				return column < 0 || targets.lastIndexOf(outNames[i]) != column ? -1 : rows.sourceSlots[column];
+			}
+		}
+		return -1;
 	}
 
 	/**

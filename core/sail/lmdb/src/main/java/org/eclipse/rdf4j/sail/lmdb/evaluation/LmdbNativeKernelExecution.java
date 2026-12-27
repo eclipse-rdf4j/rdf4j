@@ -810,7 +810,10 @@ final class LmdbNativeKernelExecution {
 				}
 				return null;
 			}
-			final LmdbNativeKernelLowering.Lowered lowered = semantic.forExecution(row.runtimePlan != null);
+			// A composed group can request kernel metrics on its logical target without owning a
+			// runtime-plan recorder. Count actual fills even when the physical input is transferred.
+			final LmdbNativeKernelLowering.Lowered lowered = semantic.forExecution(row.runtimePlan != null
+					|| LmdbNativeExplain.recordsRuntimeTelemetry(explainTarget));
 			if (assigned && !lowered.bindings.canPreflight(accesses)) {
 				return null;
 			}

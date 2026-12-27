@@ -707,7 +707,7 @@ final class LmdbNativePredicateProof {
 			MaskedFilter[] replacements = null;
 			for (int i = 0; i < join.filters.length; i++) {
 				var prior = join.filters[i];
-				var fused = provePair(join, row, prior.filter, prior.mask, null);
+				var fused = provePair(join, row, prior.filter, prior.mask, null, null);
 				if (fused != null) {
 					if (replacements == null) {
 						replacements = join.filters.clone();
@@ -732,6 +732,15 @@ final class LmdbNativePredicateProof {
 		} else {
 			return input;
 		}
+		NativeSubqueryPlan.ProjectedPair projection = null;
+		if (Long.bitCount(mask) == 2 && producers instanceof NativeSubqueryPlan subquery
+				&& LmdbAdjacencyAggregatePlan.enabled() && LmdbNativeStructuralPlan.cleanInput(row)) {
+			projection = subquery.projectedPair(row, mask);
+			if (projection == null) {
+				return input;
+			}
+			producers = projection.input();
+		}
 		CopyBinding alias = null;
 		if (Long.bitCount(mask) == 2 && producers instanceof ExtensionPlan extension
 				&& extension.copies.length == 1 && extension.arg instanceof MultiJoinPlan) {
@@ -743,7 +752,7 @@ final class LmdbNativePredicateProof {
 			if (input != join && join.filters.length != 0) {
 				return input;
 			}
-			var fused = provePair(join, row, filter, mask, alias);
+			var fused = provePair(join, row, filter, mask, alias, projection);
 			return fused == null ? input : replaceFilter(input, filter, fused, mask, row, false);
 		}
 		if (Long.bitCount(mask) != 1 || !LmdbAdjacencyAggregatePlan.enabled()
@@ -1250,7 +1259,8 @@ final class LmdbNativePredicateProof {
 	}
 
 	private static OrderedPairFilter provePair(MultiJoinPlan join, RowState row,
-			NativeBooleanFilter original, long mask, CopyBinding alias) throws IOException {
+			NativeBooleanFilter original, long mask, CopyBinding alias,
+			NativeSubqueryPlan.ProjectedPair projection) throws IOException {
 		var root = LmdbNativeStructuralPlan.inspect(original);
 		if (!(root instanceof OrderedSlotCompareFilter || root instanceof BooleanCombinationFilter
 				|| scalarPair(root, mask, null) != null)
@@ -1259,7 +1269,7 @@ final class LmdbNativePredicateProof {
 		}
 		// A fresh ID copy preserves the source domain. Trace only its proof through the BIND.
 		// The filter, its operand order and its evaluation depth still refer to the target slot.
-		long sources = mask;
+		long sources = projection == null ? mask : (1L << projection.first()) | (1L << projection.second());
 		if (alias != null) {
 			if (alias.sourceSlot < 0 || alias.targetSlot < 0 || alias.computed != null || alias.computedValue != null
 					|| alias.semanticValue != null || alias.termChecked || alias.setNullOnError) {
@@ -1267,10 +1277,10 @@ final class LmdbNativePredicateProof {
 			}
 			long target = 1L << alias.targetSlot;
 			long source = 1L << alias.sourceSlot;
-			if ((mask & target) == 0 || (mask & source) != 0 || (join.producedMask & target) != 0) {
+			if ((sources & target) == 0 || (sources & source) != 0 || (join.producedMask & target) != 0) {
 				return null;
 			}
-			sources = (mask ^ target) | source;
+			sources = (sources ^ target) | source;
 		}
 		if (mask < 0 || (Long.bitCount(mask) != 2 && Long.bitCount(mask) != 3)
 				|| (join.producedMask & sources) != sources) {
@@ -1306,6 +1316,10 @@ final class LmdbNativePredicateProof {
 					row.cancellation.check();
 					var pattern = (PatternPlan) child;
 					int slot = alias != null && pattern.o.slot == alias.sourceSlot ? alias.targetSlot : pattern.o.slot;
+					// Translate only the domain evidence. Keep the actual filter above the subquery.
+					if (projection != null) {
+						slot = slot == projection.first() ? first : second;
+					}
 					int index = argumentIndex(mask, slot);
 					try (var view = probe.adjacency(pattern.p.constant, false)) {
 						var domain = view == null ? null : PairDomain.from(view);

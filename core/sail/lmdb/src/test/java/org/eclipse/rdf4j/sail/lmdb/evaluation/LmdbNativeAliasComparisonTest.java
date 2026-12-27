@@ -84,6 +84,8 @@ class LmdbNativeAliasComparisonTest {
 				check(actual, generic, prefix + "BIND(?y AS ?alias) FILTER(?x < ?alias) }", route, true);
 				check(actual, generic, prefix + "BIND(?x AS ?alias) FILTER(?alias <= ?x) }", route, false);
 			}
+			String count = "SELECT (COUNT(*) AS ?n) WHERE { " + INPUT + "BIND(?x AS ?alias) FILTER(?alias < ?y) }";
+			checkSequentialCount(actual, generic, count);
 			var exceptional = VF.createLiteral("not numeric");
 			var subject = VF.createIRI("urn:s0");
 			for (boolean insert : List.of(true, false)) {
@@ -123,6 +125,19 @@ class LmdbNativeAliasComparisonTest {
 				oracle.shutDown();
 			}
 		}
+	}
+
+	private static void checkSequentialCount(RepositoryConnection actual, RepositoryConnection generic, String text) {
+		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+		query.setForcedLmdbExecutionStrategy("nestedLoop");
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate(); var expected = generic.prepareTupleQuery(text).evaluate()) {
+			assertThat(QueryResults.asList(rows)).containsExactlyElementsOf(QueryResults.asList(expected));
+		}
+		String plan = query.explain(Explanation.Level.Telemetry).toString();
+		assertThat(plan).contains("nativeExecutionPath=aggState,")
+				.contains("packedFusedFiltersActual=1,")
+				.containsPattern("packedFusedValuesActual=[1-9]");
 	}
 
 	private static void check(RepositoryConnection actual, RepositoryConnection generic, String text,

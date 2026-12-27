@@ -2197,12 +2197,13 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			SlotPlan selectedInput = terminalResultHandoff && quotedInput == arg && !opaque
 					? NativeSubqueryPlan.forRowRoot(arg)
 					: quotedInput;
-			// The ordinary join can consume the same certified predicates as the IR. Preserve any
-			// separately selected physical recipe, child handoff and the original input for replay.
-			SlotPlan sequentialInput = selectedInput == arg && (arg instanceof MultiJoinPlan
-					|| arg instanceof FilterPlan filter && filter.arg instanceof MultiJoinPlan)
-							? kernelInput
-							: selectedInput;
+			// Share certified comparisons through an ordinary join or its plain alias. Specialization
+			// already checks the copy. Keep separately selected recipes, handoffs and replay unchanged.
+			boolean joinFilter = arg instanceof FilterPlan filter && (filter.arg instanceof MultiJoinPlan
+					|| filter.arg instanceof ExtensionPlan extension && extension.arg instanceof MultiJoinPlan);
+			SlotPlan sequentialInput = selectedInput == arg && (arg instanceof MultiJoinPlan || joinFilter)
+					? kernelInput
+					: selectedInput;
 			boolean reserveStartup = !LmdbNativeForceableStrategies.forces(forcedExecutionStrategy,
 					LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 			arbiter.offer(() -> estimatedProposal(
