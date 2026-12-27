@@ -1472,6 +1472,11 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		}
 
 		@Override
+		public boolean lastRowComplete() {
+			return overlay == null && delegate.lastRootComplete();
+		}
+
+		@Override
 		public long headerMaxRowDegree() {
 			return replacement != null ? replacement.size : delegate.maxRowDegree();
 		}

@@ -68,7 +68,14 @@ class CsfDegreeRankAccessTest {
 			var page = keys.pageCursor();
 			assertThat(page.advance()).isTrue();
 			assertThat(page.rootRangeQuadCount(ROWS - 1, ROWS)).isEqualTo(2);
+			assertThat(page.lastRootComplete()).isFalse();
+			var clipped = keys.pageCursor(0, 1);
+			assertThat(clipped.advance()).isTrue();
+			assertThat(clipped.lastRootComplete()).isFalse();
+			assertThat(clipped.advance()).isFalse();
+			assertThat(clipped.payloadOpens()).isZero();
 			assertThat(page.advance()).isTrue();
+			assertThat(page.lastRootComplete()).isTrue();
 			assertThat(page.rootRangeQuadCount(0, 1)).isOne();
 			assertThat(page.advance()).isFalse();
 			assertThat(keys.quadsBeforeKey(ROWS) - keys.quadsBeforeKey(ROWS - 1)).isEqualTo(3);

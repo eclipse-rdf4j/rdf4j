@@ -7134,6 +7134,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return copyRow(rowIndex, fromQuad, length, neighbors, 0, contexts, 0);
 		}
 
+		/** The following physical page, even beyond a cursor clip, cannot extend this page's last root. */
+		@InternalUseOnly
+		public boolean lastRootComplete() {
+			ensurePageReady();
+			return !continuesOnNextPage();
+		}
+
 		private boolean continuesOnNextPage() {
 			return localPage < current.pageCount() ? current.pageIsContinuation(localPage)
 					: shardIndex + 1 < shardEnd && owner.shardAt(shardIndex + 1).pageIsContinuation(0);

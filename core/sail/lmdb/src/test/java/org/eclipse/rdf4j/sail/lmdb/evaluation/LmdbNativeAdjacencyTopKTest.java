@@ -127,6 +127,56 @@ class LmdbNativeAdjacencyTopKTest {
 	}
 
 	@Test
+	void degreeTopKSkipsNonuniformPageTailsWithoutReadingWeights() throws IOException {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:p");
+			connection.begin();
+			for (int group = 0; group < 8192; group++) {
+				var key = vf.createIRI("urn:group:" + group);
+				int weight = group == 0 ? 10 : 1 + group % 2;
+				for (int i = 0; i < weight; i++) {
+					connection.add(vf.createIRI("urn:subject:" + i), predicate, key);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			long losingPages;
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				try (var probe = source.newProbe();
+						var view = probe.adjacency(source.idOf(predicate), false);
+						var pages = view.openPageCursor()) {
+					losingPages = view.pageCount() - 1;
+					assertThat(losingPages).isGreaterThanOrEqualTo(7);
+					assertThat(pages.advance()).isTrue();
+					assertThat(pages.headerMaxRowDegree()).isEqualTo(10);
+					while (pages.advance()) {
+						assertThat(pages.headerMaxRowDegree()).isEqualTo(2);
+						assertThat(pages.quadCount()).isLessThan(2L * pages.rowCount());
+					}
+				}
+			}
+			var query = connection.prepareTupleQuery(
+					"SELECT ?g (COUNT(?s) AS ?n) { ?s <urn:p> ?g } GROUP BY ?g ORDER BY DESC(?n) LIMIT 1");
+			assertThat(QueryResults.asList(query.evaluate())).singleElement().satisfies(result -> {
+				assertThat(result.getValue("g").stringValue()).isEqualTo("urn:group:0");
+				assertThat(((Literal) result.getValue("n")).longValue()).isEqualTo(10);
+			});
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(metric(plan, "adjacencyDegreePagesSkippedActual")).isEqualTo(losingPages);
+			assertThat(metric(plan, "adjacencyDegreeBoundaryReadsAvoidedActual")).isEqualTo(losingPages);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void degreeTopKPrunesLosingPages() throws IOException {
 		verifyRankedCounts(false, "adjacency-degree-pruning");
 	}
