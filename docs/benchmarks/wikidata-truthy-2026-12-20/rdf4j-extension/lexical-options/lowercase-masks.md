@@ -35,6 +35,50 @@ The fourth list fit the cost threshold. At least one shorter list did
 not satisfy the strict order check required for the four-way merge.
 Both the fresh build and the mapped reopen showed this behavior.
 
+## Keeping ID lists under heap pressure
+
+On the same 1% sample, `7dcd9241de` let the engine test an affordable
+fourth list even when it could not merge all four lists in order. This
+reduced verification from 291 IDs to 77 with the 16 GiB heap. All 77
+rows still matched the POSC reference.
+
+The next experiment varied the Java heap while keeping the shared
+adjacency allowance at 90 GiB. Each build requested 12 lexical writers
+unless marked fixed. The table counts distinct label IDs offered for
+verification by the chosen route, or roots visited for the full scan.
+Each row held across fresh build and mapped reopen.
+
+| Revision | Subjects | Heap | Writers launched | Heap refusals | IDs examined | Rows |
+|---|---:|---:|---:|---:|---:|---:|
+| `2fb3455aec` | 1% | 1.5 GiB | 12 | 490,989 | 7,362,751 | 77 |
+| `2fb3455aec` | 1% | 1.5 GiB | 1 fixed | 0 | 77 | 77 |
+| `ec263be4e1` | 1% | 1.5 GiB | 1 | 0 | 77 | 77 |
+| `ec263be4e1` | 1% | 16 GiB | 12 | 0 | 77 | 77 |
+| `2fb3455aec` | 10% | 4 GiB | 1 | 0 | 2,868 | 899 |
+| `2fb3455aec` | 10% | 16 GiB | 12 | 0 | 893 | 899 |
+| `ec263be4e1` | 10% | 16 GiB | 12 | 0 | 893 | 899 |
+
+In the first run, ten writers had already retired before the first
+recorded refusal. Their finished postings still occupied memory. All
+four lists for `hel`, `elm`, `lme` and `met` were unavailable even though
+the build had installed every eligible page. Refusals count allocation
+attempts. Many can affect a single posting.
+
+The revised launch estimate includes medium text predicates and scratch
+for overlapping input streams. It counts shared label lists once. The
+1.5 GiB automatic run and its fresh-JVM repeat both kept all four lists
+with zero missing blocks or incomplete buckets. A separate check against each surviving value
+remains necessary. With 4 GiB on the 10% sample, 2,868 candidates yielded
+893 matching IDs and 899 rows.
+
+Use the settings below with `-Xmx1536m`, `-Xmx4g` or `-Xmx16g` and
+`-Drdf4j.lmdb.adjacency.lexicalWorkers=12` (1 for the fixed control).
+Record the launch and completion logs, `searchHeapRefusals`,
+`lexicalProbeValuesVerifiedActual` and `nativeIrRootsVisitedActual`.
+Available heap and the initial sampling fraction varied across JVMs.
+These are observations of query work under concurrent load. They do
+not isolate a timing effect or establish full-store coverage.
+
 ## What a scan could skip
 
 These counts come from a separate probe of every physical label page.
