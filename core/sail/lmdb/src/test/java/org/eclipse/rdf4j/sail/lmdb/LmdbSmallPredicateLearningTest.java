@@ -12,12 +12,15 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.io.IOException;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -27,18 +30,31 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+@ClearSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS)
 class LmdbSmallPredicateLearningTest {
+	private static final int INTERIOR = 4;
 	private static final int INCOMING = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
 	@ParameterizedTest
 	@ValueSource(strings = { "automatic", "structuralCount(serial)", "irAggregateInterpreted" })
 	void reusesCompletePositionsWithoutCharacterSummary(String strategy, @TempDir File dir) throws IOException {
+		check(strategy, dir, true);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "automatic", "structuralCount(serial)", "irAggregateInterpreted" })
+	void usesFreshCompactPositions(String strategy, @TempDir File dir) throws IOException {
+		check(strategy, dir, false);
+	}
+
+	private static void check(String strategy, File dir, boolean folded) throws IOException {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -46,26 +62,27 @@ class LmdbSmallPredicateLearningTest {
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
-			// One builder plans at most four incoming ranges. Nine predicates leave at least one
-			// interior domain even if none of the ranges coalesce. Give each a different set of labels.
+			// The same 1,000 keys / 1,500 quads can be funded on fresh build, or lack a
+			// character summary after growth from below the 64-key compact admission floor.
+			// Keep the other predicates unchanged, including a funded boundary fragment.
 			var predicates = new IRI[9];
 			connection.begin();
 			for (int p = 0; p < predicates.length; p++) {
-				var predicate = vf.createIRI("urn:p" + p);
-				predicates[p] = predicate;
-				for (int i = 0; i < 1000; i++) {
-					var subject = vf.createIRI("urn:s" + i);
-					String text = i == 0 || i == 1 || i == 998 ? "helmet" : "other";
-					var label = vf.createLiteral(text + "-" + p + "-" + i);
-					connection.add(subject, predicate, label);
-					if (i % 2 == 0) {
-						connection.add(subject, predicate, label, predicate);
-					}
-				}
+				predicates[p] = vf.createIRI("urn:p" + p);
+				add(connection, predicates[p], p, 0, folded && p == INTERIOR ? 63 : 1000);
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			var interior = interiorPredicate(store, predicates);
+			var interior = predicates[INTERIOR];
+			if (folded) {
+				checkOwner(store, interior, 63, 95, false);
+				connection.begin();
+				add(connection, interior, INTERIOR, 63, 1000);
+				connection.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				AdjacencyEngagementTestAccess.foldHead(store);
+			}
+			checkOwner(store, interior, 1000, 1500, !folded);
 			String body = " WHERE { ?s <" + interior + "> ?o FILTER(CONTAINS(STR(?o),'helmet')) }";
 			var count = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
 			count.setIncludeInferred(false);
@@ -74,27 +91,49 @@ class LmdbSmallPredicateLearningTest {
 				count.setForcedLmdbExecutionStrategy(strategy);
 			}
 
-			String first = count.explain(Explanation.Level.Telemetry).toString();
-			assertThat(first).as(strategy)
-					.containsPattern("(lexicalScanPagesActual|dictionaryBatchRootsActual)=[1-9]")
-					.doesNotContain("lexicalMembershipPagesActual=", "predicateLearnedLiteralCountsActual=");
-			String repeated = count.explain(Explanation.Level.Telemetry).toString();
+			var first = count.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			var repeated = count.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			try (var rows = count.evaluate()) {
 				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("5");
 				assertThat(rows.hasNext()).isFalse();
 			}
-			assertThat(repeated).as(strategy)
-					.contains("lexicalMembershipPagesActual=")
-					.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
 
-			// A count must have learned the three positions independently of their five visible statements.
+			// Structural reduction and every unfunded route learn exact positions. A compact
+			// count may instead learn just the weight. Projection still needs the three IDs.
+			boolean learnsPositions = folded || strategy.equals("structuralCount(serial)");
+			assertThat(work(first, "lexicalMembershipPagesActual")).as(strategy).isZero();
+			assertThat(work(first, "predicateLearnedLiteralCountsActual")).as(strategy).isZero();
+			if (learnsPositions) {
+				assertThat(work(first, "lexicalScanPagesActual") + work(first, "dictionaryBatchRootsActual"))
+						.as(strategy)
+						.isPositive();
+				assertMembership(repeated);
+			} else {
+				assertPosting(first);
+				if (strategy.equals("automatic")) {
+					assertThat(work(first, "predicatePostingCountsActual")).isOne();
+					assertThat(work(repeated, "predicateLearnedLiteralCountsActual")).isOne();
+					assertThat(work(repeated, "lexicalCandidateIdsActual")).isZero();
+					assertNoScan(repeated);
+				} else {
+					assertPosting(repeated);
+				}
+			}
+
 			var projection = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s" + body);
 			projection.setIncludeInferred(false);
 			projection.setLmdbResultCacheRequested(false);
 			projection.setForcedLmdbExecutionStrategy("irKernelInterpreted");
-			assertThat(projection.explain(Explanation.Level.Telemetry).toString())
-					.contains("lexicalMembershipPagesActual=")
-					.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
+			var access = projection.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(access, "nativeIrInterpretedFillEntriesActual")).isPositive();
+			if (learnsPositions) {
+				assertMembership(access);
+				assertThat(work(access, "lexicalMembershipAcceptedRootsActual")).isEqualTo(3);
+				assertThat(work(access, "lexicalMembershipRejectedRootsActual")).isEqualTo(997);
+			} else {
+				assertPosting(access);
+				assertThat(work(access, "nativeIrValueFilterEvaluationsActual")).isEqualTo(3);
+			}
 			try (var rows = projection.evaluate()) {
 				assertThat(rows.stream().map(row -> row.getValue("s").stringValue()).toList())
 						.containsExactlyInAnyOrder("urn:s0", "urn:s0", "urn:s1", "urn:s998", "urn:s998");
@@ -104,20 +143,52 @@ class LmdbSmallPredicateLearningTest {
 		}
 	}
 
-	private static IRI interiorPredicate(LmdbStore store, IRI[] predicates) throws IOException {
+	private static void assertPosting(GenericPlanNode plan) {
+		assertThat(work(plan, "lexicalCandidateScansActual")).isOne();
+		assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(3);
+		assertNoScan(plan);
+	}
+
+	private static void assertMembership(GenericPlanNode plan) {
+		assertThat(work(plan, "lexicalMembershipPagesActual")).isOne();
+		assertThat(work(plan, "lexicalCandidateIdsActual")).isZero();
+		assertNoScan(plan);
+	}
+
+	private static void assertNoScan(GenericPlanNode plan) {
+		assertThat(work(plan, "lexicalScanPagesActual")).isZero();
+		assertThat(work(plan, "dictionaryBatchRootsActual")).isZero();
+	}
+
+	private static void add(RepositoryConnection connection, IRI predicate, int p, int from, int to) {
+		var vf = connection.getValueFactory();
+		for (int i = from; i < to; i++) {
+			var subject = vf.createIRI("urn:s" + i);
+			String text = i == 0 || i == 1 || i == 998 ? "helmet" : "other";
+			var label = vf.createLiteral(text + "-" + p + "-" + i);
+			connection.add(subject, predicate, label);
+			if (i % 2 == 0) {
+				connection.add(subject, predicate, label, predicate);
+			}
+		}
+	}
+
+	private static void checkOwner(LmdbStore store, IRI predicate, int keys, int quads, boolean compact)
+			throws IOException {
 		var backing = store.getBackingStore();
 		var base = backing.directAdjacencyStore().applierStateForTest().base();
 		assertThat(base.characters(0, INCOMING)).as("boundary fragment").isNotNull();
-		for (var predicate : predicates) {
-			long ordinal = base.bindPredicate(backing.valueStore().getId(predicate));
-			if (ordinal > 0 && ordinal < predicates.length - 1 && base.characters(ordinal, INCOMING) == null) {
-				var domain = base.keyDomain(ordinal, INCOMING);
-				assertThat(domain.keyCount()).isEqualTo(1000);
-				assertThat(base.csfBase().quadCount(ordinal, INCOMING)).isEqualTo(1500);
-				assertThat(domain.pageCount()).isEqualTo(base.eager(ordinal, INCOMING).literals);
-				return predicate;
-			}
+		long ordinal = base.bindPredicate(backing.valueStore().getId(predicate));
+		assertThat(ordinal).isBetween(1L, 7L);
+		var domain = base.keyDomain(ordinal, INCOMING);
+		assertThat(domain.keyCount()).isEqualTo(keys);
+		assertThat(base.csfBase().quadCount(ordinal, INCOMING)).isEqualTo(quads);
+		assertThat(domain.pageCount()).isEqualTo(base.eager(ordinal, INCOMING).literals);
+		if (compact) {
+			assertThat(base.characters(ordinal, INCOMING)).isNotNull();
+			assertThat(base.characters(ordinal, INCOMING).hasCompactPostings()).isTrue();
+		} else {
+			assertThat(base.characters(ordinal, INCOMING)).isNull();
 		}
-		throw new AssertionError("Expected an interior predicate without a character summary");
 	}
 }

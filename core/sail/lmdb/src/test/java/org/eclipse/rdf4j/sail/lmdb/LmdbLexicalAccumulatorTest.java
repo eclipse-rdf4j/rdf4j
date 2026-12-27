@@ -3937,19 +3937,30 @@ class LmdbLexicalAccumulatorTest {
 			}
 			try (var result = worker.combineCharacters(1, 1024L * 1536);
 					var fold = result.copyForFold(account)) {
+				// A buffered group is polled for cancellation on every resume. Measure traversal
+				// in one uninterrupted read, then account for each resume across the same IDs.
+				String needle = "東" + (char) 0x5000;
 				int[] checks = { 0 };
-				var batch = fold.candidateBatches("東" + (char) 0x5000, true, () -> checks[0]++);
+				var full = fold.candidateBatches(needle, true, () -> checks[0]++);
+				assertNotNull(full);
+				long[] expected = new long[1537];
+				assertEquals(1536, full.applyAsInt(expected));
+				assertEquals(0, full.applyAsInt(expected));
+				assertTrue(checks[0] > 0 && checks[0] <= 16, "posting traversal checks " + checks[0]);
+				int[] resumed = { 0 };
+				var batch = fold.candidateBatches(needle, true, () -> resumed[0]++);
 				assertNotNull(batch);
 				long[] ids = new long[65];
 				int seen = 0;
 				for (int n; (n = batch.applyAsInt(ids)) != 0;) {
-					assertTrue(n > 0);
+					assertEquals(Math.min(ids.length, 1536 - seen), n);
 					for (int i = 0; i < n; i++) {
-						assertEquals(((long) seen++ << 8) | 9, ids[i]);
+						assertEquals(((long) seen << 8) | 9, ids[i]);
+						assertEquals(expected[seen++], ids[i]);
 					}
 				}
 				assertEquals(1536, seen);
-				assertTrue(checks[0] > 0 && checks[0] <= 16, "posting groups visited " + checks[0]);
+				assertEquals(checks[0] + (seen - 1) / ids.length, resumed[0]);
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());
