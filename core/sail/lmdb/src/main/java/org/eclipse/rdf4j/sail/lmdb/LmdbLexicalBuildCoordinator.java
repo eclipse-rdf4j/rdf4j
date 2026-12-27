@@ -1574,6 +1574,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			} else {
 				acc.collectPageWinners();
 				acc.write(target, offset);
+				// The temporary IRI tag has an int-sized nonzero quad count. For literals its
+				// low half stays zero and seven absence bits travel only as far as installation.
+				target[offset + WORDS - 1] = (long) acc.absentBands() << 32;
 			}
 		} else if (!missing) {
 			target[offset + 5] = -1;
@@ -1599,7 +1602,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					int end = f.offset + WORDS * Math.toIntExact(f.index.keyDomain(predicate, plane).pageCount());
 					for (int i = f.offset; i < end && exact; i += WORDS) {
 						any = true;
-						exact = f.data[i + WORDS - 1] == 0 && f.data[i] != 0 && acc.accept(f.data[i], 0)
+						exact = (int) f.data[i + WORDS - 1] == 0 && f.data[i] != 0 && acc.accept(f.data[i], 0)
 								&& acc.accept(f.data[i + 1], 0);
 					}
 					f.offset = end;
@@ -1824,7 +1827,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 							throw new CancellationException("lexical publication interrupted");
 						}
 						int i = f.offset;
-						boolean iri = f.data[i + WORDS - 1] != 0;
+						boolean iri = (int) f.data[i + WORDS - 1] != 0;
 						boolean eligiblePage = iri || f.data[i + 1] != 0;
 						if (!table.install(slot, expected, page, f.data, i)) {
 							if (eligiblePage) {

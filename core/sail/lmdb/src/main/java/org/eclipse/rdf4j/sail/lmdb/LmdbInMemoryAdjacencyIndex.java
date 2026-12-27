@@ -1021,6 +1021,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 					int copied = Math.min(bounds.length, block.literalWidth());
 					System.arraycopy(block.data, at, bounds, 0, copied);
 					Arrays.fill(bounds, copied, bounds.length, 0L);
+					if (bounds.length > LmdbPageSummaries.LITERAL_WORDS) {
+						bounds[LmdbPageSummaries.LITERAL_WORDS] = block.absentBands(page);
+					}
 				}
 				return true;
 			}

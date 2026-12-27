@@ -60,6 +60,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private boolean directional;
 	private long languageMin, languageMax;
 	private long firstUnits, lastUnits;
+	private int termBands, pageBands;
+
 	private final int[] tagWeights = new int[26 * 26];
 	private final short[] seenTags = new short[tagWeights.length];
 	private int tagCount;
@@ -96,6 +98,13 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		runs = builder;
 	}
 
+	// Each absent bit certifies a whole Unicode scalar range. Bits 10 through 15 are the highest
+	// set bit of a BMP scalar. Bit 16 covers every supplementary scalar. Keep the current term
+	// across reset so a continuation contributes to every page on which it occurs.
+	int absentBands() {
+		return ~pageBands & 0x1fc00;
+	}
+
 	void reset() {
 		incompletePage = false;
 		if (runs != null) {
@@ -105,6 +114,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			tagWeights[seenTags[--tagCount]] = 0;
 		}
 		firstUnits = Long.MIN_VALUE;
+		pageBands = 0;
 		lastUnits = 0;
 		languageMin = languageMax = 0;
 		shortest = Integer.MAX_VALUE;
@@ -362,6 +372,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			characters.add(id, current, units, points, weight);
 			return true;
 		}
+		pageBands |= termBands;
 		boolean first = shortest == Integer.MAX_VALUE;
 		if (units != 0) {
 			firstUnits |= 1L << current[0];
@@ -740,6 +751,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 		int count = 0;
 		int point = 0;
+		int bands = 0;
 		int pending = 0;
 		int minimum = 0;
 		for (int base = 0; base < size;) {
@@ -780,6 +792,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 							|| point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE) {
 						return false;
 					}
+					bands |= Integer.highestOneBit(Math.min(point, 0x10000));
 				} else if (b < 0x80) {
 					point = b;
 				} else if (b >= 0xc2 && b <= 0xf4) {
@@ -812,6 +825,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			}
 		}
 		units = length;
+		termBands = bands;
 		points = count;
 		prefix = 0;
 		for (int i = 0; i < Math.min(length, 4); i++) {

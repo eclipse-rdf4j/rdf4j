@@ -28,7 +28,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private final NativeAdjacency view;
 	private final RowState row;
 	private final LmdbNativePagePredicate predicate;
-	private final long[] bounds = new long[12];
+	private long[] bounds;
+	private int scalarBand;
 	private AdjacencyPageCursor learning;
 	private AdjacencyPageCursor iriPage;
 	private long iriWeight;
@@ -347,6 +348,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	void scan(NativeLexicalOps operation, NativeBooleanFilter filter) {
 		scan = operation.pageReducer();
+		if (filter != null && operation.kind() == NativeLexicalOps.Kind.CONTAINS.ordinal()
+				&& operation.width() == 1 && operation.point(0) >= 0x400) {
+			scalarBand = Integer.highestOneBit(Math.min(0x10000, operation.point(0)));
+		}
 		scanFilter = filter;
 	}
 
@@ -585,6 +590,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	private int classify(long pageOrdinal, AdjacencyPageCursor page) {
+		if (bounds == null) {
+			// Only the scalar scan requests the extra absence word from a complete group.
+			bounds = new long[scalarBand == 0 ? 12 : 13];
+		}
 		if (predicate != null && predicate.iriPrefix() != null
 				&& LmdbNativePageProof.iriPrefixRoots(page)) {
 			int proof = view.iriPrefixDecision(pageOrdinal, predicate.iriPrefix());
@@ -635,7 +644,15 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (pageOrdinal < groupEnd) {
 			return groupDecision;
 		}
+		// Only complete literal pages can certify an absent scalar. A positive band or a
+		// shorter bounds implementation still requires the original expression.
+		if (scalarBand != 0) {
+			bounds[12] = 0;
+		}
 		if (view.readLexicalBounds(pageOrdinal, bounds)) {
+			if (scalarBand != 0 && (bounds[12] & scalarBand) != 0) {
+				return -1;
+			}
 			return predicate == null ? 0 : predicate.test().evaluate(bounds, page);
 		}
 		if (view.incompatibleLexicalPage(pageOrdinal)) {

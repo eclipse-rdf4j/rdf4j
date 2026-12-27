@@ -795,6 +795,33 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return GROUP * width;
 		}
 
+		// The group header already reserves twelve words for a literal block. Only the first
+		// five describe the range. Each remaining word records one absent scalar band per page.
+		// Older images, repacked pages and short blocks supply no negative evidence.
+		private boolean hasBandWords() {
+			return width == LITERAL_WORDS && data.length > summary();
+		}
+
+		private void recordAbsent(int page, int absent) {
+			if (hasBandWords()) {
+				while (absent != 0) {
+					int band = Integer.numberOfTrailingZeros(absent);
+					data[summary() + 5 + band - 10] |= 1L << page;
+					absent &= absent - 1;
+				}
+			}
+		}
+
+		int absentBands(long page) {
+			int mask = 0;
+			if (hasBandWords()) {
+				for (int band = 10; band <= 16; band++) {
+					mask |= (int) (data[summary() + 5 + band - 10] >>> page & 1) << band;
+				}
+			}
+			return mask;
+		}
+
 		boolean literal(int at) {
 			return width != 0 && data[at + 1] != 0 && (width < IRI_WORDS || data[at + IRI_WORDS - 1] == 0);
 		}
@@ -1156,11 +1183,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private boolean write(Plane p, int page, long[] words, int source) {
-		int width = words[source + IRI_WORDS - 1] != 0 ? IRI_WORDS : words[source + 1] != 0 ? LITERAL_WORDS : 0;
+		long tag = words[source + IRI_WORDS - 1];
+		int width = (int) tag != 0 ? IRI_WORDS : words[source + 1] != 0 ? LITERAL_WORDS : 0;
 		if (width == 0 && words[source + 5] != -1) {
 			return false;
 		}
-		return write(p, page, words, source, width);
+		if (!write(p, page, words, source, width)) {
+			return false;
+		}
+		if (width == LITERAL_WORDS && tag != 0) {
+			p.block(page).recordAbsent(page, (int) (tag >>> 32) & 0x1fc00);
+		}
+		return true;
 	}
 
 	private boolean write(Plane p, int page, long[] words, int source, int width) {
