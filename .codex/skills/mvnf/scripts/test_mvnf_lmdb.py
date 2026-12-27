@@ -187,12 +187,14 @@ print('[INFO] BUILD SUCCESS')
 """)
         self.maven.chmod(0o700)
 
-    def invoke(self, *args, selector="ExampleTest", status=0, named=True, options=""):
+    def invoke(self, *args, selector="ExampleTest", status=0, named=True, options="", skip_rc=None):
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], HOME=str(self.root))
         for key in ("MAVEN_ARGS", "MAVEN_OPTS", "_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"):
             env.pop(key, None)
         if options:
             env["MAVEN_OPTS"] = options
+        if skip_rc is not None:
+            env["MAVEN_SKIP_RC"] = skip_rc
         workspace = ["--workspace", "probe"] if named else []
         result = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), *workspace, *(
@@ -541,6 +543,36 @@ class DirectLmdbTest(DirectFixture):
                     self.assertIn("clean", installs[0])
                     self.assertNotIn("-pl", installs[0])
                     self.assertEqual(goals, rerun[-len(goals):])
+
+    @unittest.skipIf(os.name == "nt", "Unix Maven startup files")
+    def test_clean_successor_declines_untracked_maven_startup_flags(self):
+        startup = self.root / ".mavenrc"
+        for named in (False, True):
+            with self.subTest(named=named):
+                startup.unlink(missing_ok=True)
+                self.assertEqual("verify", self.invoke("--clean", named=named, skip_rc="")[-1])
+                startup.write_text("MAVEN_ARGS=-Pother\n")
+                self.assertEqual("verify", self.invoke(named=named, skip_rc="")[-1])
+                self.assertIn("clean", json.loads(self.calls.read_text().splitlines()[-2]))
+                # The startup script can source other, independently mutable files.
+                self.assertEqual("verify", self.invoke(named=named, skip_rc="")[-1])
+
+    @unittest.skipIf(os.name == "nt", "Unix Maven startup files")
+    def test_disabled_maven_startup_preserves_clean_successor(self):
+        (self.root / ".mavenrc").write_text("MAVEN_ARGS=-Pother\n")
+        for named, goals, value in ((False, LEGACY_GOALS, "0"), (True, GOALS, "1")):
+            with self.subTest(named=named):
+                self.assertEqual("verify", self.invoke("--clean", named=named, skip_rc=value)[-1])
+                self.assertEqual(goals, self.invoke(named=named, skip_rc=value)[-len(goals):])
+
+    @unittest.skipIf(os.name == "nt", "Unix Maven startup files")
+    def test_custom_launcher_does_not_source_maven_startup(self):
+        (self.root / ".mavenrc").write_text("MAVEN_ARGS=-Pother\n")
+        launcher = self.maven.rename(self.root / "custom-runner")
+        self.assertEqual("verify", self.invoke("--clean", "--mvn", str(launcher), skip_rc="")[-1])
+        before = len(self.calls.read_text().splitlines())
+        self.assertEqual("verify", self.invoke("--mvn", str(launcher), skip_rc="")[-1])
+        self.assertEqual(before + 2, len(self.calls.read_text().splitlines()))
 
     def test_incomplete_clean_verification_requires_normal_verification(self):
         marker = self.root / "skip-enforcer"

@@ -220,6 +220,72 @@ elif args[-1] == "verify":
         self.assertNotIn("-pl", install)
         self.assertEqual("verify", verify[-1])
 
+    def assert_prerequisite_retry(self):
+        self.assertTrue(self.receipt.is_file(), "keep the independently checked dependencies")
+        evidence = json.loads(self.receipt.read_text())
+        self.assertEqual("prerequisites", evidence["retry"])
+        self.assertNotIn("direct_verified", evidence)
+        repeat = self.invoke(standard=True)
+        self.assertEqual(["verify"], [c[-1] for c in repeat])
+        self.assertIn("clean", repeat[0], "never certify uncertain target classes")
+
+    def test_successful_test_edit_keeps_dependencies_when_verify_recompiled_main(self):
+        self.invoke(standard=True)
+        test = self.root / "core/first/src/test/java/Edited.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("new test")
+        # The fixture rewrites Example.class, as Maven does after touching an unchanged source.
+        self.assertEqual(["verify"], [c[-1] for c in self.invoke(standard=True)])
+        self.assert_prerequisite_retry()
+
+    def test_concurrent_unrelated_edit_keeps_dependencies_without_promoting_the_target(self):
+        changed = self.root / "core/unrelated/src/main/java/Other.java"
+        changed.parent.mkdir(parents=True)
+        self.maven.write_text(self.maven.read_text() + """
+    if Path("once").exists():
+        Path("core/unrelated/src/main/java/Other.java").write_text("unrelated")
+        Path("once").unlink()
+""")
+        (self.root / "once").touch()
+        self.invoke(standard=True)
+        self.assertEqual("unrelated", changed.read_text())
+        self.assertFalse((self.root / ".mvnf/shared-installs-v1").exists())
+        self.assert_prerequisite_retry()
+
+    def test_concurrent_target_or_dependency_edits_never_certify_prerequisites(self):
+        self.maven.write_text(self.maven.read_text() + """
+    edit = Path("edit")
+    if edit.exists():
+        target = Path(edit.read_text())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("temporary")
+        target.write_text("original")
+""")
+        for module in ("first", "api"):
+            with self.subTest(module=module):
+                path = self.root / "core" / module / "src/main/java/Change.java"
+                path.parent.mkdir(parents=True)
+                path.write_text("original")
+                os.utime(path, (1, 1))
+                (self.root / "edit").write_text(str(path))
+                self.invoke(standard=True)
+                self.assertFalse(self.receipt.exists())
+
+    def test_changed_dependency_during_test_edit_still_requires_reinstall(self):
+        self.maven.write_text(self.maven.read_text() + """
+    if Path("replace-dependency").exists():
+        (path("maven.repo.local.head") / "example/api/1/api-1.jar").write_bytes(b"stale")
+""")
+        self.invoke(standard=True)
+        test = self.root / "core/first/src/test/java/Edited.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("new test")
+        (self.root / "replace-dependency").touch()
+        self.invoke(standard=True)
+        self.assertFalse(self.receipt.exists())
+        (self.root / "replace-dependency").unlink()
+        self.assert_rebuilt(self.invoke(standard=True), "first")
+
     def test_failed_test_edit_cannot_promote_changed_main_bytecode(self):
         self.invoke()
         test = self.root / "core/first/src/test/java/Edited.java"

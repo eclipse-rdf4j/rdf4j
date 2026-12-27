@@ -57,6 +57,8 @@ with reliable file identities and change times and cooperative ownership of the 
 - An invalid or missing receipt, an unsupported input layout, a failed verification or a detected edit during
   verification cannot authorize a direct rerun. Use `--clean` for a clean integrated root install and normal
   verification. A supported clean focused run also validates its outputs for the next ordinary rerun.
+  If a source edit during a normal named build affects only unrelated projects, the runner can retain
+  the checked prerequisites. It still rebuilds the target on retry and publishes no shared snapshot.
   Keep the full CI checks for release qualification.
 - A direct rerun that finishes with assertion failures still returns failure. When the exact Surefire
   failure, execution goals and fresh report counts agree, the earlier successful build remains eligible
@@ -69,7 +71,9 @@ with reliable file identities and change times and cooperative ownership of the 
   survived the failed attempt unchanged, in which case it discards the partial test outputs. Failed targets
   never publish shared snapshots. An explicit JVM `-Duser.home` override disables reuse because it can
   redirect Maven settings and toolchains outside the checked directories. External JVM argument files
-  also disable reuse.
+  also disable reuse. An active Maven startup script such as `~/.mavenrc` can run arbitrary commands
+  and change the effective build settings. On POSIX, `mvnf` uses a clean build when it detects one.
+  Missing or unreadable inputs invalidate the proof, including entries deep in a source or output tree.
 - Fresh named workspaces can borrow identical installed prerequisites from a verified local snapshot under
   `.mvnf`. Concurrent producers coordinate per build identity. The receiving workspace gets a private copy
   with independent writable files. Edits to the excluded target's own Java or resource files leave those

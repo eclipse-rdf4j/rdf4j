@@ -239,17 +239,24 @@ def validate_reused_workspace_trees(paths: WorkspacePaths) -> None:
     workspace_root = paths.root.resolve()
     for tree in (paths.repository, paths.build_root):
         validate_workspace_owned_path(tree, paths.root)
-        for current, directory_names, file_names in os.walk(tree, topdown=True, followlinks=False):
-            current_path = Path(current)
-            for name in tuple(directory_names):
-                candidate = current_path / name
-                if candidate.is_symlink():
-                    _validate_nested_symlink_target(candidate, workspace_root)
-                    directory_names.remove(name)
-            for name in file_names:
-                candidate = current_path / name
-                if candidate.is_symlink():
-                    _validate_nested_symlink_target(candidate, workspace_root)
+        # Validation only needs the entry type. The separate fingerprint scans still
+        # stat every file before and after Maven to detect even backdated edits.
+        pending = [str(tree)]
+        try:
+            while pending:
+                current = pending.pop()
+                # A queued directory may have been replaced after its parent was read.
+                if os.path.islink(current):
+                    _validate_nested_symlink_target(Path(current), workspace_root)
+                    continue
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            _validate_nested_symlink_target(Path(entry.path), workspace_root)
+                        elif entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+        except OSError as exc:
+            raise MavenWorkspaceError(f"Cannot inspect reusable workspace tree {tree}: {exc}") from exc
 
 
 def _validate_nested_symlink_target(candidate: Path, workspace_root: Path) -> None:

@@ -39,17 +39,28 @@ def _digest(value: object) -> str:
 
 def _files(root: Path, exclude: frozenset[Path] = frozenset()):
     """Walk actual files, including untracked and ignored sources. Never follow a substituted tree."""
-    if root.is_symlink():
-        raise OSError(f"Symlink in build inputs: {root}")
-    with os.scandir(root) as entries:
-        for entry in sorted(entries, key=lambda item: item.name):
-            if entry.is_dir(follow_symlinks=False):
-                if Path(entry.path) not in exclude:
-                    yield from _files(Path(entry.path), exclude)
-            elif entry.is_file(follow_symlinks=False):
-                yield entry
-            else:
-                raise OSError(f"Unsupported build input: {entry.path}")
+    excluded = {os.path.normcase(str(path)) for path in exclude}
+
+    def children(directory: str):
+        if os.path.islink(directory):
+            raise OSError(f"Symlink in build inputs: {directory}")
+        with os.scandir(directory) as entries:
+            return iter(sorted(entries, key=lambda entry: entry.name))
+
+    # Keep the same depth-first digest order without a generator and an open
+    # directory handle per ancestor. Recheck each directory at descent.
+    stack = [children(str(root))]
+    while stack:
+        entry = next(stack[-1], None)
+        if entry is None:
+            stack.pop()
+        elif entry.is_dir(follow_symlinks=False):
+            if os.path.normcase(entry.path) not in excluded:
+                stack.append(children(entry.path))
+        elif entry.is_file(follow_symlinks=False):
+            yield entry
+        else:
+            raise OSError(f"Unsupported build input: {entry.path}")
 
 
 def _stamp(path: Path | os.DirEntry) -> tuple[int, ...]:
@@ -61,8 +72,9 @@ def _stamp(path: Path | os.DirEntry) -> tuple[int, ...]:
 
 def _records(directory: Path, exclude: frozenset[Path]):
     # Local output and repository identity includes change time, even when a copy preserves mtime.
+    prefix = len(str(directory))
     for entry in _files(directory, exclude):
-        yield entry.path, os.fsencode(entry.path[len(str(directory)) :]) + str(_stamp(entry)).encode()
+        yield entry.path, os.fsencode(entry.path[prefix:]) + str(_stamp(entry)).encode()
 
 
 def _tree(directory: Path, exclude: frozenset[Path] = frozenset()) -> str:
@@ -250,6 +262,13 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
     command = shutil.which(install[0])
     if command is None:
         raise OSError("Unresolved Maven executable")
+    # The POSIX Maven launcher sources shell code after the environment is captured.
+    # Hashing an rc file alone cannot account for the commands or files it consults.
+    if os.name == "posix" and Path(command).name == "mvn" and not environment.get("MAVEN_SKIP_RC"):
+        startup = (Path.home() / ".mavenrc", Path("/etc/mavenrc"), Path("/usr/local/etc/mavenrc"),
+                   Path("/opt/homebrew/etc/mavenrc"))
+        if any(path.is_file() for path in startup):
+            raise OSError("Active Maven startup script")
     files = [root / "LICENSE", root / "NOTICE.md", root / "mvnw", Path(command).resolve()]
     if module == "assembly":
         files.append(root / "about.md")
@@ -643,6 +662,16 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         return BuildChoice(clean=True, reason=f"cannot verify inputs ({exc})")
 
 
+def _independent_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None,
+                         module: str, verify: list[str], retry: bool) -> bool:
+    # A successful named lifecycle can retain its independently checked dependencies.
+    # Never relax the guards on a failed run, a direct test or a full reactor install.
+    outputs = choice.reused_outputs or {}
+    return (paths is not None and not retry and not choice.clean and module.startswith("core/")
+            and "repository" in outputs and "resourceStamps" not in outputs
+            and (not choice.install or bool(choice.install_flags)) and _default_model(root, verify))
+
+
 def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None, module: str, module_build: Path,
                    install: list[str], verify: list[str], version: str, run_id: str, *, retry: bool = False) -> None:
     if choice.sources is None:
@@ -658,25 +687,44 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
         keys = {}
         started = time.time_ns()
         observed = dict(sources=choice.sources, sourceKeys=choice.source_keys or {}, sourceStart=choice.source_start)
-        if (choice.context != _context(root, module, install, verify, version, named=paths is not None)
-                or choice.sources != _sources(root, previous=observed, keys=keys, started_ns=started)
-                or choice.source_keys != keys):
-            # Also reject an edit reverted while Maven ran. Intermediate bytes
-            # could have been compiled even if the final digests match.
+        if choice.context != _context(root, module, install, verify, version, named=paths is not None):
             print("[mvnf] Build inputs changed during this run. No install receipt saved.")
             return
+        sources = _sources(root, previous=observed, keys=keys, started_ns=started)
+        changed_inputs = choice.sources != sources or choice.source_keys != keys
+        if changed_inputs:
+            # Include reverted edits. A changed target or prerequisite could have
+            # supplied intermediate bytes even when final contents match.
+            before = choice.source_keys or {}
+            changed = frozenset(name for name in before.keys() | keys.keys() if before.get(name) != keys.get(name))
+            if (not changed or not _independent_install(choice, root, paths, module, verify, retry)
+                    or any(name.startswith(module + "/") for name in changed)
+                    or selective_install_flags(root, module, changed) != ()):
+                print("[mvnf] Build inputs changed during this run. No install receipt saved.")
+                return
         # Check a new direct proof before trusting its first set of outputs.
         # A failed test-only edit can reuse main outputs only, never its test resources.
         check_copies = module.startswith("core/") and (
             choice.direct_verified == run_id or (retry and "classes" in choice.reused_outputs))
         resources = {} if check_copies else None
-        data = dict(context=choice.context, module=module, sources=choice.sources, run=run_id, sourceKeys=keys,
+        data = dict(context=choice.context, module=module, sources=sources, run=run_id, sourceKeys=keys,
                     sourceStart=started, **_outputs(root, paths, module_build, resources=resources))
         if retry and resources is not None:
             prefix = str(module_build / "classes") + os.sep
             resources = {p: digest for p, digest in resources.items() if p.startswith(prefix)}
-        if resources is not None and not _core_resources_match(
-                root, module, module_build, choice.sources, resources, main_only=retry):
+        protected = choice.reused_outputs or {}
+        changed_outputs = {key for key, value in protected.items() if data[key] != value}
+        if changed_outputs and not (changed_outputs == {"classes"} and protected.keys() == {"repository", "classes"}
+                                    and _independent_install(choice, root, paths, module, verify, retry)):
+            print("[mvnf] Reused artifacts changed during verify. No install receipt saved.")
+            return
+        if changed_inputs or changed_outputs:
+            # Even a test-only edit can trigger javac when main source timestamps advanced.
+            # Treat all target outputs as unverified and never publish this run to peers.
+            print("[mvnf] Keeping verified prerequisites only. Rechecking the clean target next time.")
+            data["retry"] = "prerequisites"
+        elif resources is not None and not _core_resources_match(
+                root, module, module_build, sources, resources, main_only=retry):
             print("[mvnf] Resource copies diverged. Rechecking the clean target next time.")
             data["retry"] = "prerequisites"
         elif retry:
@@ -684,15 +732,12 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
         elif choice.direct_verified:
             data["direct_verified"] = choice.direct_verified
         data["checksum"] = _digest(data)
-        if choice.reused_outputs and any(data[k] != v for k, v in choice.reused_outputs.items()):
-            print("[mvnf] Reused artifacts changed during verify. No install receipt saved.")
-            return
         receipt = _receipt(root, paths)
         temporary = receipt.with_name(f".{run_id}.tmp")
         with temporary.open("x", encoding="utf-8") as out:
             json.dump(data, out, sort_keys=True, separators=(",", ":"))
         temporary.replace(receipt)
-        if paths and choice.publish and choice.install and not retry:
+        if paths and choice.publish and choice.install and "retry" not in data:
             publish_shared_install(
                 root, paths, module,
                 _prerequisite_identity(choice, module), choice.install_flags,
