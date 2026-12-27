@@ -971,7 +971,9 @@ final class LmdbNativeLexicalCandidates {
 
 		@Override
 		public void specializeLiteral(int[] probe, NativeLexicalProbe.WordTest compiled) {
-			wordTest = probe != null && Arrays.equals(probe, literalProbe) ? compiled : null;
+			boolean matches = folded != null ? folded.matches(probe)
+					: probe != null && Arrays.equals(probe, literalProbe);
+			wordTest = matches ? compiled : null;
 		}
 
 		@Override
@@ -1012,7 +1014,7 @@ final class LmdbNativeLexicalCandidates {
 			// Generated scans may skip callbacks after earlier proofs. Use the positioned cursor,
 			// never a callback count or a worker-local page number.
 			var plane = wildcard.lexicalPlane();
-			if (plane != null && (folded != null ? folded.excludesPage(plane, page)
+			if (plane != null && (folded != null ? folded.excludesPage(plane, page, wordTest)
 					: wordTest == null ? plane.lexicalMaskExcludesPage(page, literalProbe)
 							: plane.lexicalMaskExcludesPage(page, literalProbe, wordTest))) {
 				skippedPages++;

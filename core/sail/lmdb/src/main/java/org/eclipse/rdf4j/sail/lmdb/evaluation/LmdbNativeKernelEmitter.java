@@ -4814,7 +4814,34 @@ final class LmdbNativeKernelEmitter {
 				return "";
 			}
 			int[] probe = site.schedule.wildcardProbe();
-			return ", hooks, " + filter + (probe == null ? "" : literalSpecialization(site, probe));
+			String arguments = ", hooks, " + filter;
+			if (probe != null) {
+				return arguments + literalSpecialization(site, probe);
+			}
+			int[] folded = site.schedule.wildcardFoldedProbe();
+			if (folded == null) {
+				return arguments;
+			}
+			String name = foldedConstant(site, folded);
+			var group = new TreeMap<Integer, Long>();
+			var pairs = new TreeMap<Integer, Long>();
+			int first = NativeFoldedProbe.rawEnd(folded) + 3;
+			int firstPair = first + folded[first - 1];
+			for (int i = first; i < folded.length; i++) {
+				int offset = i < firstPair ? NativeLexicalProbe.LOWER_SCALAR_WORD : NativeLexicalProbe.LOWER_PAIR_WORD;
+				requireBit(pairs, offset * Long.SIZE + folded[i]);
+				if (i < firstPair) {
+					requireBit(group, NativeLexicalProbe.LOWER_GROUP_WORD * Long.SIZE + (folded[i] >>> 1));
+				}
+			}
+			return arguments + ", " + name + ", " + wordTest(name, Map.of(), group, pairs);
+		}
+
+		private String foldedConstant(ProjectionSite site, int[] words) {
+			String name = "FOLDED_" + site.id;
+			methods.add("    private static final int[] " + name + " = new int[] "
+					+ Arrays.toString(words).replace('[', '{').replace(']', '}') + ";\n");
+			return name;
 		}
 
 		private String pageSpecialization(ProjectionSite site, int filterId) {
@@ -4880,6 +4907,11 @@ final class LmdbNativeKernelEmitter {
 			for (int i = NativeLexicalProbe.scalarCount(probe) + 1; i < probe.length; i++) {
 				requireBit(pairs, probe[i]);
 			}
+			return wordTest(name, shard, group, pairs);
+		}
+
+		private String wordTest(String name, Map<Integer, Long> shard, Map<Integer, Long> group,
+				Map<Integer, Long> pairs) {
 			String field = name + "_WORDS";
 			var source = new StringBuilder("    private static final NativeLexicalProbe.WordTest ")
 					.append(field)
@@ -4992,9 +5024,7 @@ final class LmdbNativeKernelEmitter {
 				if (pageSite != null) {
 					var incoming = schedule.incomingFilter(kernel);
 					if (incoming != null && incoming.foldedProbe != null) {
-						String name = "FOLDED_" + site.id;
-						methods.add("    private static final int[] " + name + " = new int[] "
-								+ Arrays.toString(incoming.foldedProbe).replace('[', '{').replace(']', '}') + ";\n");
+						String name = foldedConstant(site, incoming.foldedProbe);
 						return "KernelProjectionCursor.fixedFolded(a" + keys.adjacency + ", hooks, " + keys.adjacency
 								+ ", " + pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce() + ", "
 								+ name + ")";

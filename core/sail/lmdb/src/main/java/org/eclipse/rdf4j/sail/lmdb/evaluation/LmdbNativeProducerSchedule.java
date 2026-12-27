@@ -260,6 +260,8 @@ final class LmdbNativeProducerSchedule {
 					int[] wildcard = schedule.wildcardProbe();
 					if (wildcard != null) {
 						key.append("wp1").append(Arrays.toString(wildcard)).append(';');
+					} else if (schedule.wildcardFoldedProbe() != null) {
+						key.append("wf1").append(Arrays.toString(schedule.wildcardFoldedProbe())).append(';');
 					}
 				}
 			}
@@ -526,6 +528,10 @@ final class LmdbNativeProducerSchedule {
 			return filter.filterId;
 		}
 		return -1;
+	}
+
+	int[] wildcardFoldedProbe() {
+		return wildcardFilter() < 0 ? null : ((FilterValue) programs.get(ROOT).getFirst()).foldedProbe;
 	}
 
 	/** A wildcard changes planes at runtime. Only mandatory tests may be combined across conjuncts. */

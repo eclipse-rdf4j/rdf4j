@@ -1818,10 +1818,17 @@ final class LmdbNativePageFilterCursorTest {
 			long[] bits = new long[NativeLexicalProbe.LOWER_SCALAR_WORD + 64];
 			bits[NativeLexicalProbe.LOWER_SCALAR_WORD + (hash >>> 6)] = 1L << hash;
 			return test.excludesShard(null, 0, bits, 0);
-		}).thenThrow(new CancellationException());
+		}).thenReturn(false).thenThrow(new CancellationException());
 		try (var program = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, choices, row, memory, null)) {
 			assertThat(program.bindFolded(filter, 1, stale)).isTrue();
+			var compiled = mock(NativeLexicalProbe.WordTest.class);
+			program.specializeLiteral(stale.words(), compiled);
 			assertThat(program.candidateRows(page, 1)).isNull();
+			verify(view, never()).lexicalMaskExcludesPage(eq(page), any(), eq(compiled));
+			var current = NativeFoldedProbe.generatedWords(LmdbNativeLexicalCandidates.foldedPageRecipe(filter, 1));
+			program.specializeLiteral(current, compiled);
+			assertThat(program.candidateRows(page, 1)).isNull();
+			verify(view).lexicalMaskExcludesPage(eq(page), any(), eq(compiled));
 			assertThatThrownBy(() -> program.candidateRows(page, 1)).isInstanceOf(CancellationException.class);
 		}
 		verify(memory).release(NativeFoldedProbe.BYTES);

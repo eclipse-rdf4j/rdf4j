@@ -37,6 +37,19 @@ final class NativeFoldedProbe {
 				: new Lowercase(words);
 	}
 
+	// Both the emitter and the worker must skip every raw spelling window before reading lower hashes.
+	static int rawEnd(int[] words) {
+		int end = 0;
+		while (words[end] != 0) {
+			end += 1 + Math.abs(words[end]);
+		}
+		return end;
+	}
+
+	boolean matches(int[] generated) {
+		return Arrays.equals(words, generated);
+	}
+
 	// Share the immutable array with the generated kernel. The length and the lowercase
 	// scalar and pair hashes follow the terminator of the raw spelling alternatives.
 	private static final class Lowercase implements NativeLexicalProbe.WordTest {
@@ -46,10 +59,7 @@ final class NativeFoldedProbe {
 		private final int firstPair;
 
 		Lowercase(int[] words) {
-			int end = 0;
-			while (words[end] != 0) {
-				end += 1 + Math.abs(words[end]);
-			}
+			int end = rawEnd(words);
 			header = new int[] { words[end + 1] };
 			hashes = words;
 			first = end + 3;
@@ -271,8 +281,9 @@ final class NativeFoldedProbe {
 
 	// A wildcard may switch planes or skip physical pages between callbacks. Test the
 	// lowercase hashes together against the current cursor, without an ordinal counter.
-	boolean excludesPage(NativeAdjacency view, AdjacencyPageCursor page) {
-		return recipe.supportsDefaultLocale() && view.lexicalMaskExcludesPage(page, lower.header, lower);
+	boolean excludesPage(NativeAdjacency view, AdjacencyPageCursor page, NativeLexicalProbe.WordTest compiled) {
+		return recipe.supportsDefaultLocale()
+				&& view.lexicalMaskExcludesPage(page, lower.header, compiled == null ? lower : compiled);
 	}
 
 	int gap(NativeAdjacency view, long page, int limit) {

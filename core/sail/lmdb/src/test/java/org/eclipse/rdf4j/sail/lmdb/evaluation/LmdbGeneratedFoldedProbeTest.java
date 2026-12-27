@@ -46,19 +46,22 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @DefaultLocale("en")
 class LmdbGeneratedFoldedProbeTest {
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, value = "")
-	void embedsOnlyStableFoldedWindows(@TempDir File directory, @TempDir Path dump) throws Exception {
+	void embedsOnlyStableFoldedWindows(boolean wildcard, @TempDir File directory, @TempDir Path dump) throws Exception {
 		System.setProperty(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, dump.toString());
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -72,6 +75,7 @@ class LmdbGeneratedFoldedProbeTest {
 							<urn:first> <urn:labels> "ЖQabc1284" .
 							<urn:second> <urn:labels> "ЖZabc1295" .
 							<urn:long> <urn:labels> "ABCDEFGHIJKLMNOPQRSTUVWXYZ" .
+							<urn:single> <urn:other> "Ȣ" .
 							<urn:third> <urn:labels> "common" .
 							<urn:fourth> <urn:labels> "common" .
 						}
@@ -79,26 +83,36 @@ class LmdbGeneratedFoldedProbeTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			try (var connection = repository.getConnection()) {
-				for (String needle : List.of("жq", "жz", "abcdefghijklmnopqrstuvwxyz", "жq")) {
-					for (String backend : List.of("irKernelInterpreted", "irKernel")) {
+				String backend = wildcard ? "irKernelWildcard" : "irKernel";
+				String pattern = wildcard ? "?s ?p ?o WHERE { ?s ?p ?o" : "?s ?o WHERE { ?s <urn:labels> ?o";
+				// Dumping happens on compilation only. Keep the single-letter probe distinct from
+				// the wildcard page coverage test, which can warm the same kernel cache.
+				var needles = wildcard ? List.of("жq", "жz", "ȣ", "abcdefghijklmnopqrstuvwxyz", "жq")
+						: List.of("жq", "жz", "abcdefghijklmnopqrstuvwxyz", "жq");
+				for (String needle : needles) {
+					for (String route : List.of(backend + "Interpreted", backend)) {
 						var query = (SailTupleQuery) connection.prepareTupleQuery(
-								"SELECT ?s ?o WHERE { ?s <urn:labels> ?o FILTER(CONTAINS(LCASE(STR(?o)), '" + needle
-										+ "')) }");
+								"SELECT " + pattern + " FILTER(CONTAINS(LCASE(STR(?o)), '" + needle + "')) }");
 						query.setLmdbResultCacheRequested(false);
-						query.setForcedLmdbExecutionStrategy(backend);
+						query.setForcedLmdbExecutionStrategy(route);
 						try (var rows = query.evaluate()) {
 							String expected = switch (needle) {
 							case "жq" -> "urn:first";
 							case "жz" -> "urn:second";
+							case "ȣ" -> "urn:single";
 							default -> "urn:long";
 							};
 							assertThat(QueryResults.asList(rows)).extracting(row -> row.getValue("s").stringValue())
 									.containsExactly(expected);
 						}
 						String trace = query.explain(Explanation.Level.Telemetry).toString();
-						assertThat(trace).containsPattern(backend.equals("irKernel")
-								? "nativeIrGeneratedFillEntriesActual=[1-9]"
-								: "nativeIrInterpretedFillEntriesActual=[1-9]");
+						String metric = switch (route) {
+						case "irKernelWildcard" -> "nativeIrFusedWildcardScansActual";
+						case "irKernelWildcardInterpreted" -> "nativeIrInterpretedWildcardScansActual";
+						case "irKernel" -> "nativeIrGeneratedFillEntriesActual";
+						default -> "nativeIrInterpretedFillEntriesActual";
+						};
+						assertThat(trace).containsPattern(metric + "=[1-9]");
 					}
 				}
 			}
@@ -108,14 +122,21 @@ class LmdbGeneratedFoldedProbeTest {
 					String code = Files.readString(file);
 					assertThat(code).doesNotContain("жq", "жz", "urn:labels", "abcdefghijklmnopqrstuvwxyz");
 					if (code.contains("private static final int[] FOLDED_")) {
-						assertThat(code).contains("KernelProjectionCursor.fixedFolded(");
+						if (wildcard) {
+							assertThat(code).contains("KernelProjectionCursor.wildcard(", "_WORDS",
+									"boolean excludesShard(",
+									"boolean excludesGroup(");
+						} else {
+							assertThat(code).contains("KernelProjectionCursor.fixedFolded(");
+						}
 						code.lines()
 								.filter(line -> line.contains("private static final int[] FOLDED_"))
 								.forEach(declarations::add);
 					}
 				}
-				assertThat(declarations).hasSize(2);
-				for (String needle : List.of("жq", "жz")) {
+				var expected = wildcard ? List.of("жq", "жz", "ȣ") : List.of("жq", "жz");
+				assertThat(declarations).hasSize(expected.size());
+				for (String needle : expected) {
 					var recipe = LmdbNativeStringMatcher.compile(needle, Kind.CONTAINS, CaseMode.LOWER);
 					String words = Arrays.toString(NativeFoldedProbe.encode(recipe))
 							.replace('[', '{')
