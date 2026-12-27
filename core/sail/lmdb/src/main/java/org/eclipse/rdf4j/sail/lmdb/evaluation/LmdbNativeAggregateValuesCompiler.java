@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -206,7 +207,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 				return guardedValuesFold(data, filter, folded.valuesVariable);
 			}
 			NativeBooleanFilter valueSet = new ValueSetFilter(source, slot(folded.filteredVariable), folded.ids,
-					folded.values);
+					folded.values, true, folded.strictEquality);
 			return guardedValuesFold(SlotPlan.filter(data,
 					recordFoldedValuesFilterOutcomes(feedbackFilterForValuesFold(filter), valueSet, filter),
 					1L << slot(folded.filteredVariable)), filter, folded.valuesVariable);
@@ -590,7 +591,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			}
 			if (wrapperFold != null && !wrapperPushed[0]) {
 				NativeBooleanFilter valueSet = new ValueSetFilter(source, slot(wrapperFold.filteredVariable),
-						wrapperFold.ids, wrapperFold.values);
+						wrapperFold.ids, wrapperFold.values, true, wrapperFold.strictEquality);
 				Filter feedback = new Filter(join.clone(), leaf.wrapper().getCondition().clone());
 				feedback.setConditionBindingScope(FilterBindingScope.resolve(leaf.wrapper()));
 				PlanningGraphDomains.compose(feedback.getArg());
@@ -651,7 +652,12 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return true;
 		}
 		if (expr instanceof Join join) {
-			return collectValuesObservers(join.getLeftArg(), leaf, values, valuesVariable, folds)
+			// Every observer is folded into a membership test of its own. Two of them in one joined row could then be
+			// satisfied by different VALUES rows, so only one operand may observe the variable. The arms of a UNION
+			// never contribute to the same row and can each have an observer.
+			return !(observesValues(join.getLeftArg(), leaf, valuesVariable)
+					&& observesValues(join.getRightArg(), leaf, valuesVariable))
+					&& collectValuesObservers(join.getLeftArg(), leaf, values, valuesVariable, folds)
 					&& collectValuesObservers(join.getRightArg(), leaf, values, valuesVariable, folds);
 		}
 		if (expr instanceof org.eclipse.rdf4j.query.algebra.Union union) {
@@ -673,6 +679,18 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return true;
 		}
 		return false;
+	}
+
+	/** Whether an operand reads the VALUES variable; the table itself only does so through the FILTER wrapping it. */
+	private static boolean observesValues(TupleExpr expr, ValuesLeaf leaf, String valuesVariable) {
+		if (expr == leaf.node()) {
+			return leaf.wrapper() != null;
+		}
+		if (expr instanceof Join join) {
+			return observesValues(join.getLeftArg(), leaf, valuesVariable)
+					|| observesValues(join.getRightArg(), leaf, valuesVariable);
+		}
+		return references(expr, valuesVariable);
 	}
 
 	private static boolean references(TupleExpr expr, String variable) {
@@ -777,7 +795,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 				return null;
 			}
 			NativeBooleanFilter valueSet = new ValueSetFilter(source, slot(fold.filteredVariable), fold.ids,
-					fold.values);
+					fold.values, true, fold.strictEquality);
 			Filter feedback = new Filter(new Join(filter.getArg().clone(), values.clone()),
 					filter.getCondition().clone());
 			feedback.setConditionBindingScope(FilterBindingScope.resolve(filter));
@@ -907,7 +925,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return null;
 		}
 		NativeBooleanFilter valueSet = new ValueSetFilter(source, slot(folded.filteredVariable), folded.ids,
-				folded.values);
+				folded.values, true, folded.strictEquality);
 		return guardedValuesFold(SlotPlan.filter(data,
 				recordFoldedValuesFilterOutcomes(feedbackFilterForValuesFold(dataExpr, filter), valueSet, filter),
 				1L << slot(folded.filteredVariable)), original, folded.valuesVariable);
@@ -1070,12 +1088,21 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return null;
 		}
 		ConstantFilter unique = uniqueConstantFilter(filteredVariable, ids, queryValues);
-		if (containsSameTerm(condition) && !allValueProbeSafeIds(unique.ids, unique.values)) {
+		if (containsOperator(condition, SameTerm.class) && !allValueProbeSafeIds(unique.ids, unique.values)) {
 			// sameTerm is term identity; the folded domain is enforced by id probes or by value equality
 			// (ValueSetFilter), and only term-exact probe-safe ids make those coincide with sameTerm
 			return null;
 		}
-		return new FoldedValueSet(filteredVariable, valuesVariable, unique.ids, unique.values);
+		boolean strictEquality = strictCompare();
+		if (!strictEquality && containsOperator(condition, ListMemberOperator.class)) {
+			// The list operator compares strictly in every evaluation mode, '=' only in the strict one. One filter has
+			// one equality, so a condition with both needs values for which the two agree.
+			if (containsOperator(condition, Compare.class) && anyEqualityDependsOnMode(unique.values)) {
+				return null;
+			}
+			strictEquality = true;
+		}
+		return new FoldedValueSet(filteredVariable, valuesVariable, unique.ids, unique.values, strictEquality);
 	}
 
 	String collectFoldedValueSet(ValueExpr expr, BindingSetAssignment values, String valuesVariable,
@@ -1159,11 +1186,29 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		return filteredVariable;
 	}
 
-	private static boolean containsSameTerm(ValueExpr expr) {
-		if (expr instanceof SameTerm) {
-			return true;
+	/** Whether a disjunct of a condition that {@link #collectFoldedValueSet} accepted uses the given operator. */
+	private static boolean containsOperator(ValueExpr expr, Class<? extends ValueExpr> operator) {
+		return operator.isInstance(expr) || expr instanceof Or or
+				&& (containsOperator(or.getLeftArg(), operator) || containsOperator(or.getRightArg(), operator));
+	}
+
+	/**
+	 * Only the standard mode compares durations by length and dates with dateTimes. A triple term is compared by its
+	 * components, which can be such literals.
+	 */
+	private static boolean anyEqualityDependsOnMode(Value[] values) {
+		for (Value value : values) {
+			if (value.isTripleTerm()) {
+				return true;
+			}
+			CoreDatatype.XSD datatype = value instanceof Literal literal
+					? literal.getCoreDatatype().asXSDDatatypeOrNull()
+					: null;
+			if (datatype != null && (datatype.isDurationDatatype() || datatype.isCalendarDatatype())) {
+				return true;
+			}
 		}
-		return expr instanceof Or or && (containsSameTerm(or.getLeftArg()) || containsSameTerm(or.getRightArg()));
+		return false;
 	}
 
 	long[] toLongArray(ArrayList<Long> ids) {

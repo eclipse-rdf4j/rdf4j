@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
@@ -1646,12 +1647,9 @@ final class ValueSetFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		boolean result = false;
-		Value value;
-		try {
-			value = source.lazyValue(id, positionMask);
-		} catch (RuntimeException e) {
-			value = null;
-		}
+		// A term that cannot be read fails the query: neither this read nor the lazy one inside the comparison says
+		// anything about membership.
+		Value value = source.lazyValue(id, positionMask);
 		if (value != null) {
 			for (int i = 0; i < accepted.length; i++) {
 				// IN is an OR chain: a type error against one candidate must not mask a later TRUE, so each
@@ -1662,8 +1660,8 @@ final class ValueSetFilter implements NativeBooleanFilter {
 						result = true;
 						break;
 					}
-				} catch (RuntimeException e) {
-					// this candidate errored; keep testing the rest
+				} catch (ValueExprEvaluationException e) {
+					// this candidate has no comparable value; keep testing the rest
 				}
 			}
 		}

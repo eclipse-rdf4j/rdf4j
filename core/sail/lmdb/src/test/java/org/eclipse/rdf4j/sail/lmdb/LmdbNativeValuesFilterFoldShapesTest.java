@@ -71,6 +71,7 @@ class LmdbNativeValuesFilterFoldShapesTest {
 	private static final String EX = "http://example.com/";
 	private static final String PREFIXES = "PREFIX ex: <" + EX + ">\n"
 			+ "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";
+	private static final String WINDOW_PREFIX = "PREFIX winf: <http://rdf4j.org/function/window#>\n";
 	private static final String EXACT_DOMAIN_DRIVE = "ExactDomainDrive(";
 	private static final String VALUES_TABLE = "Values(rows=";
 	private static final String USER_VALUES_TABLE = "Values(rows=2)";
@@ -344,6 +345,68 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		// c6 has both codes but no single ?t agrees with both.
 		assertThat(rows(memoryRepository, query)).isEmpty();
 		assertThat(rows(lmdbRepository, query)).as("%s%n%s", query, explain(query)).isEmpty();
+	}
+
+	/**
+	 * The packed planner declines a query with a window function, so the filters stay where the static optimizer put
+	 * them: below the VALUES join, one in each operand that binds a filtered variable. All of them read one ?t. The
+	 * native engine folds the table where the window function reads the groups of a COUNT(DISTINCT).
+	 */
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("filtersOnOneValuesVariable")
+	void filtersBelowTheValuesJoinNeedTheSameValuesRow(String body, List<String> expected) {
+		String distinct = PREFIXES + WINDOW_PREFIX + "SELECT ?e (winf:rowNumber(winf:orderBy(?e)) AS ?r) WHERE { "
+				+ "{ SELECT DISTINCT ?e WHERE { " + body + " } } }";
+		List<String> numbered = new ArrayList<>();
+		for (int i = 0; i < expected.size(); i++) {
+			numbered.add("{e=" + EX + expected.get(i) + ", r=\"" + (i + 1) + "\"^^<" + XSD.INTEGER + ">}");
+		}
+		assertThat(rows(memoryRepository, distinct)).as("MemoryStore:\n%s", distinct).isEqualTo(numbered);
+		assertThat(rows(lmdbRepository, distinct)).as(distinct).isEqualTo(numbered);
+
+		String count = countBelowAWindow(body);
+		List<String> counted = List.of(
+				"{n=\"" + expected.size() + "\"^^<" + XSD.INTEGER + ">, r=\"1\"^^<" + XSD.INTEGER + ">}");
+		assertThat(rows(memoryRepository, count)).as("MemoryStore:\n%s", count).isEqualTo(counted);
+		assertThat(rows(lmdbRepository, count)).as(count).isEqualTo(counted);
+	}
+
+	static Stream<Arguments> filtersOnOneValuesVariable() {
+		String values = "VALUES ?t { \"DX-200\" \"RX-1\" } ";
+		String codes = "?e ex:code ?code ; ex:altCode ?alt . ";
+		return Stream.of(
+				// c6 has both codes but no single ?t agrees with both
+				Arguments.of(values + codes + "FILTER(?code = ?t) FILTER(?alt = ?t)", List.of()),
+				Arguments.of(codes + values + "FILTER(?code = ?t) FILTER(?alt = ?t)", List.of()),
+				Arguments.of(values + codes + "FILTER(?code = ?t && ?alt = ?t)", List.of()),
+				Arguments.of(values + codes + "FILTER(?code IN (?t, \"DX-203\")) FILTER(?alt IN (?t, \"DX-202\"))",
+						List.of()),
+				Arguments.of(values + "{ ?e ex:code ?code } UNION { ?e ex:name ?code } ?e ex:altCode ?alt . "
+						+ "FILTER(?code = ?t) FILTER(?alt = ?t)", List.of()),
+				// the second pattern has a match for "DX-200" only, so c6 with its "RX-1" is not a solution
+				Arguments.of(values + "?e ex:code ?code . ?f ex:altCode ?alt . "
+						+ "FILTER(?code = ?t) FILTER(?alt = ?t)", List.of("c1", "c5", "m1")),
+				Arguments.of(values + "?e ex:code ?code . ?f ex:altCode ?alt . ?g ex:code ?other . "
+						+ "FILTER(?code = ?t) FILTER(?alt = ?t) FILTER(?other = ?t)", List.of("c1", "c5", "m1")),
+				// one observer in every joined row
+				Arguments.of(values + "?e ex:code ?code . FILTER(?code = ?t)", List.of("c1", "c5", "c6", "m1")),
+				Arguments.of(values + "{ ?e ex:code ?code } UNION { ?e ex:altCode ?code } FILTER(?code = ?t)",
+						List.of("c1", "c5", "c6", "m1")));
+	}
+
+	/** Without this route the test above would only repeat the shapes of the packed planner. */
+	@Test
+	void aCountBelowAWindowFunctionStillFoldsOneFilter() {
+		// not a query of the test above, whose plan could already be cached
+		String query = countBelowAWindow("VALUES ?t { \"RX-1\" \"DX-201\" } ?e ex:code ?code . FILTER(?code = ?t)");
+		long before = LmdbCascadesOptimizer.cascadesFallbackCount();
+		assertThat(explain(query)).contains(EXACT_DOMAIN_DRIVE);
+		assertThat(LmdbCascadesOptimizer.cascadesFallbackCount()).isGreaterThan(before);
+	}
+
+	private static String countBelowAWindow(String body) {
+		return PREFIXES + WINDOW_PREFIX + "SELECT (COUNT(DISTINCT ?e) AS ?n) (winf:rank() AS ?r) WHERE { " + body
+				+ " }";
 	}
 
 	@Test

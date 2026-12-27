@@ -1754,12 +1754,16 @@ final class FoldedValueSet {
 	final String valuesVariable;
 	final long[] ids;
 	final Value[] values;
+	/** Whether the folded condition compares strictly, see {@link ValueSetFilter}. */
+	final boolean strictEquality;
 
-	FoldedValueSet(String filteredVariable, String valuesVariable, long[] ids, Value[] values) {
+	FoldedValueSet(String filteredVariable, String valuesVariable, long[] ids, Value[] values,
+			boolean strictEquality) {
 		this.filteredVariable = filteredVariable;
 		this.valuesVariable = valuesVariable;
 		this.ids = ids;
 		this.values = values;
+		this.strictEquality = strictEquality;
 	}
 }
 

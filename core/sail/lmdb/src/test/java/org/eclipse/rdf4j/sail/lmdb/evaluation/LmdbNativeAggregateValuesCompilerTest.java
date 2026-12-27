@@ -764,6 +764,70 @@ class LmdbNativeAggregateValuesCompilerTest {
 		}
 	}
 
+	/** Each observer becomes a membership test of its own, so a joined row may only pass through one of them. */
+	@Test
+	void valuesFoldBelowAJoinAllowsOneObserverInEachRow() {
+		assertAll(
+				() -> assertThat(foldBelow(new Join(names("target"), equalToTarget("first"))))
+						.as("one observer")
+						.isInstanceOf(NativeValuesFoldPlan.class),
+				() -> assertThat(foldBelow(new Join(names("target"),
+						new Union(equalToTarget("first"), equalToTarget("first")))))
+								.as("one observer in each UNION arm")
+								.isInstanceOf(NativeValuesFoldPlan.class),
+				() -> assertThat(foldBelow(new Join(linked("first"), new Filter(names("target"),
+						new Compare(Var.of("first"), Var.of("target"))))))
+								.as("the filter around the table")
+								.isInstanceOf(NativeValuesFoldPlan.class),
+				() -> assertThat(
+						foldBelow(new Join(new Join(names("target"), equalToTarget("first")), equalToTarget("second"))))
+								.as("two operands of a left-deep join")
+								.isNull(),
+				() -> assertThat(
+						foldBelow(new Join(names("target"), new Join(equalToTarget("first"), equalToTarget("second")))))
+								.as("two operands of a bushy join")
+								.isNull(),
+				() -> assertThat(foldBelow(new Join(names("target"),
+						new Join(new Union(equalToTarget("first"), linked("first")), equalToTarget("second")))))
+								.as("a UNION arm and another operand")
+								.isNull(),
+				() -> assertThat(foldBelow(new Join(names("target"),
+						new Union(new Join(equalToTarget("first"), equalToTarget("second")), equalToTarget("first")))))
+								.as("two operands inside one UNION arm")
+								.isNull(),
+				() -> assertThat(foldBelow(new Join(new Join(linked("first"), new Filter(names("target"),
+						new Compare(Var.of("first"), Var.of("target")))), equalToTarget("second"))))
+								.as("the filter around the table and another operand")
+								.isNull());
+	}
+
+	private static SlotPlan foldBelow(Join join) {
+		LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null,
+				null, 0L, new EvaluationStatistics(), false);
+		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(
+				new QueryEvaluationContext.Minimal((Dataset) null), strategy, new SingleStatementSource());
+		return planner.compileJoinWithValuesObservedBelow(join, true);
+	}
+
+	private static BindingSetAssignment names(String name) {
+		MapBindingSet first = new MapBindingSet(1);
+		first.addBinding(name, NAME_1);
+		MapBindingSet second = new MapBindingSet(1);
+		second.addBinding(name, NAME_2);
+		BindingSetAssignment assignment = new BindingSetAssignment();
+		assignment.setBindingNames(Set.of(name));
+		assignment.setBindingSets(List.of(first, second));
+		return assignment;
+	}
+
+	private static Filter equalToTarget(String object) {
+		return new Filter(linked(object), new Compare(Var.of(object), Var.of("target")));
+	}
+
+	private static StatementPattern linked(String object) {
+		return new StatementPattern(Var.of("subject"), Var.of("link", LINK, true), Var.of(object));
+	}
+
 	@Test
 	void unusedDeclaredLateralInputsDoNotConsumeNativeSlots() {
 		MapBindingSet valuesRow = new MapBindingSet(60);
