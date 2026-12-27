@@ -1,5 +1,10 @@
 # RDF4J extension
 
+The [format-7 checkpoint measurement](checkpoint-24dc978f/README.md) compares a fresh
+adjacency build with a verified mapped reopen on full Truthy. It breaks down the 90 GiB
+budget, explains which mapped pages received the 25% charge and checks the ID lists
+used by the case-insensitive `helmet` search.
+
 The [27 December checkpoint comparison](checkpoint-d72192ce/README.md) covers two more
 complete runs of the 105 queries and 18 extension queries. It also reports the separate
 ordered searches, including an initial 160.431 s title search for `Ж` that finished in
