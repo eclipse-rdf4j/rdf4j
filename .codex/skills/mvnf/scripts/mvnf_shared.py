@@ -60,6 +60,29 @@ def _directory(parent: int | None, name: str, *, create: bool = False):
         os.close(fd)
 
 
+def _lock_pristine(fd: int, root: Path, paths: WorkspacePaths) -> bool:
+    trees = (paths.repository, paths.build_root, paths.log_dir, paths.tmp_dir)
+    before = [tree.lstat() for tree in trees]
+    waited = False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        waited = True
+        print("[mvnf] Waiting for prerequisite installation.", flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        intact = all(
+            stat.S_ISDIR(original.st_mode)
+            and os.path.samestat(original, validate_workspace_owned_path(tree, root).lstat())
+            for original, tree in zip(before, trees)
+        ) and not any(paths.repository.iterdir()) and not any(paths.build_root.iterdir())
+    except OSError:
+        intact = False
+    if not intact:
+        raise MavenWorkspaceError("Pristine workspace changed while waiting for prerequisites")
+    return waited
+
+
 @contextlib.contextmanager
 def prerequisite_producer(root: Path, paths: WorkspacePaths, identity: str):
     """Hold a cold producer slot until verified publication or failure.
@@ -77,26 +100,7 @@ def prerequisite_producer(root: Path, paths: WorkspacePaths, identity: str):
             info = os.fstat(directory)
             if info.st_uid != os.geteuid() or info.st_mode & 0o022:
                 raise OSError("unsafe prerequisite lock directory")
-        trees = (paths.repository, paths.build_root, paths.log_dir, paths.tmp_dir)
-        before = [tree.lstat() for tree in trees]
-        waited = False
-        try:
-            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            waited = True
-            print("[mvnf] Waiting for prerequisite installation.", flush=True)
-            fcntl.flock(slot, fcntl.LOCK_EX)
-        try:
-            intact = all(
-                stat.S_ISDIR(original.st_mode)
-                and os.path.samestat(original, validate_workspace_owned_path(tree, root).lstat())
-                for original, tree in zip(before, trees)
-            ) and not any(paths.repository.iterdir()) and not any(paths.build_root.iterdir())
-        except OSError:
-            intact = False
-        if not intact:
-            raise MavenWorkspaceError("Pristine workspace changed while waiting for prerequisites")
-        yield waited
+        yield _lock_pristine(slot, root, paths)
 
 
 def _copy(source: int, destination: int, name: str) -> None:
@@ -272,7 +276,12 @@ def _transfer(root: Path, paths: WorkspacePaths, module: str, identity: str,
         info = os.fstat(cache)
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             return False
-        fcntl.flock(cache, fcntl.LOCK_EX)
+        if publish:
+            fcntl.flock(cache, fcntl.LOCK_EX)
+        elif _lock_pristine(cache, root, paths) and source_current is not None and not source_current():
+            # Other identities share this lock. Inputs can change here even
+            # after the producer slot was acquired without contention.
+            return False
         existing = key in os.listdir(cache)
         _collect(cache, reserve=publish and not existing)
         stage = "stage-" + uuid.uuid4().hex
@@ -325,11 +334,13 @@ def _transfer(root: Path, paths: WorkspacePaths, module: str, identity: str,
 
 
 def prepare_shared_install(repo_root: Path, paths: WorkspacePaths, module: str, identity: str,
-                           install_flags: tuple[str, ...] = ()) -> bool:
+                           install_flags: tuple[str, ...] = (), *,
+                           source_current: Callable[[], bool] | None = None) -> bool:
     """Restore a matching snapshot or leave this workspace for ordinary installation."""
     try:
-        return _transfer(repo_root, paths, module, identity, install_flags, publish=False)
-    except (OSError, ValueError, MavenWorkspaceError, ET.ParseError):
+        return _transfer(repo_root, paths, module, identity, install_flags, publish=False,
+                         source_current=source_current)
+    except (OSError, ValueError, ET.ParseError):
         return False
 
 

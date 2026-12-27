@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -75,9 +77,24 @@ elif args[-1] == "verify":
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.addCleanup(self.pool.shutdown)
 
-    def start(self, name):
+    def start(self, name, *, observe_cache=False):
+        launcher = [sys.executable, "-B", "-u"]
+        if observe_cache:
+            # Observe entry to the real global cache lock in this subprocess.
+            # An unrelated transfer can hold it after the per-identity lock.
+            launcher.extend(["-c", """
+import fcntl, os, runpy, sys
+cache = os.stat('.mvnf/shared-installs-v1')
+def observe(event, args):
+    if event == 'fcntl.flock' and args[1] == fcntl.LOCK_EX and os.path.samestat(cache, os.fstat(args[0])):
+        print('[mvnf] Waiting for cache lock (observed)', flush=True)
+sys.addaudithook(observe)
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""])
         worker = subprocess.Popen(
-            [sys.executable, "-B", "-u", str(Path(__file__).with_name("mvnf.py")), "--workspace", name,
+            [*launcher, str(Path(__file__).with_name("mvnf.py")), "--workspace", name,
              "core/target", "--mvn", str(self.fake), "--retain-logs", "--", "-Dtest=Test#" + name],
             cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
@@ -94,9 +111,10 @@ elif args[-1] == "verify":
 
         def decision():
             output = ""
+            waiting = "cache lock (observed)" if observe_cache else "[mvnf] Waiting"
             for line in worker.stdout:
                 output += line
-                if "[mvnf] Install decision:" in line or "[mvnf] Waiting" in line:
+                if "[mvnf] Install decision:" in line or waiting in line:
                     return line
             raise AssertionError(output)
 
@@ -178,6 +196,44 @@ elif args[-1] == "verify":
         self.assertIn("shared snapshot", self.finish(third))
         jar = self.workspaces / "third/repository/example/dependency/1/dependency-1.jar"
         self.assertEqual("second", jar.read_text())
+
+    @contextmanager
+    def waiting_cache_reader(self):
+        producer, _ = self.start("producer")
+        self.finish(producer)
+        cache = os.open(self.root / ".mvnf/shared-installs-v1", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(cache, fcntl.LOCK_EX)
+            reader, line = self.start("consumer", observe_cache=True)
+            self.assertIn("cache lock (observed)", line)
+            yield reader
+        finally:
+            os.close(cache)
+
+    def test_shared_cache_waiter_rechecks_changed_inputs(self):
+        with self.waiting_cache_reader() as reader:
+            source = self.root / "core/dependency/src/New.java"
+            source.parent.mkdir()
+            source.write_text("class New {}")
+        output = self.finish(reader)
+        self.assertNotIn("shared snapshot", output)
+        self.assertTrue((self.root / "consumer.installed").exists())
+        dependency = self.workspaces / "consumer/repository/example/dependency/1/dependency-1.jar"
+        self.assertEqual("consumer", dependency.read_text())
+
+    def test_shared_cache_waiter_rejects_a_changed_workspace(self):
+        with self.waiting_cache_reader() as reader:
+            build = self.workspaces / "consumer/build"
+            build.rename(self.root / "original-build")
+            build.mkdir()
+            marker = build / "foreign.class"
+            marker.write_text("foreign")
+        output = self.finish(reader, 2)
+        self.assertIn("workspace changed", output)
+        self.assertFalse((self.root / "consumer.installed").exists())
+        self.assertEqual([marker], list(build.iterdir()))
+        self.assertEqual("foreign", marker.read_text())
+        self.assertEqual([], list((self.workspaces / "consumer/repository").iterdir()))
 
     def test_waiter_rechecks_changed_inputs(self):
         first, _ = self.start("first")

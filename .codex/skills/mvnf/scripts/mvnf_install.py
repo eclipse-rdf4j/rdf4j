@@ -501,19 +501,34 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                     choice.install_flags = flags
                     choice.reason = "initial prerequisite install" if flags else "no reactor prerequisites"
             identity = _prerequisite_identity(choice, module)
+            inputs_changed = False
+
+            def current_inputs() -> bool:
+                nonlocal inputs_changed
+                try:
+                    now = _context(repo_root, module, install_cmd, verify_cmd, version_output, named=True)
+                    inputs_changed = context != now or sources != _sources(repo_root)
+                except (OSError, ValueError):
+                    # An unverified prerequisite selection requires a full install too.
+                    inputs_changed = True
+                return not inputs_changed
+
             if admission is not None and choice.install_flags and module.startswith("core/"):
                 waited = admission.enter_context(prerequisite_producer(repo_root, paths, identity))
-                if waited and (context != _context(repo_root, module, install_cmd, verify_cmd, version_output, named=True)
-                               or sources != _sources(repo_root)):
-                    admission.close()
-                    return BuildChoice(clean=True, reason="inputs changed while waiting for prerequisites")
-            if choice.install and prepare_shared_install(repo_root, paths, module, identity, choice.install_flags):
+                if waited:
+                    current_inputs()
+            if not inputs_changed and choice.install and prepare_shared_install(
+                    repo_root, paths, module, identity, choice.install_flags, source_current=current_inputs):
                 if admission is not None:
                     admission.close()  # Each borrower can run its own verify concurrently.
                 choice.publish = False
                 choice.install = False
                 choice.previous = "shared snapshot"
                 choice.reason = "restored dependencies into pristine workspace"
+            if inputs_changed:
+                if admission is not None:
+                    admission.close()
+                return BuildChoice(clean=True, reason="inputs changed while waiting for prerequisites")
             return choice
         if previous.get("context") != context:
             old = previous.get("module")

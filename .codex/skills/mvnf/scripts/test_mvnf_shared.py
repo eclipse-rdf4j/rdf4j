@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -134,6 +135,27 @@ class SharedInstallTest(unittest.TestCase):
                 self.hit()
         self.assertEqual(list(self.reader.repository.iterdir()), [])
         self.assertTrue(self.hit())
+
+    def test_interrupted_publisher_leaves_only_an_unreadable_stage(self):
+        self.publish()
+        other = hashlib.sha256(b"other prerequisite source").hexdigest()
+        # Stop after the copy, before publication. No finally blocks execute.
+        child = subprocess.run([sys.executable, "-B", "-c", """
+import os, sys
+from pathlib import Path
+from maven_workspace import create_workspace_paths
+from mvnf_shared import publish_shared_install
+root = Path(sys.argv[1])
+publish_shared_install(root, create_workspace_paths(root, "writer"), sys.argv[2], sys.argv[3],
+                       source_current=lambda: os._exit(37))
+""", str(self.root), self.module, other], cwd=Path(__file__).parent, timeout=10)
+        self.assertEqual(37, child.returncode)
+        self.assertEqual(1, len(list(self.cache.glob("stage-*"))))
+        self.assertFalse(self.hit(other))
+        self.assertEqual([], list(self.cache.glob("stage-*")))
+        self.assertTrue(self.hit())
+        self.borrowed.write_bytes(b"private change")
+        self.assertEqual(b"published", self.produced.read_bytes())
 
     def test_uncommitted_publish_is_invisible_to_other_workspaces(self):
         from concurrent.futures import ThreadPoolExecutor
