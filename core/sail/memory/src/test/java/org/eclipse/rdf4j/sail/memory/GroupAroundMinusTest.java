@@ -26,8 +26,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * A MINUS does not split its group: a FILTER written before it still applies to the whole group, and a pattern written
- * after it still belongs to the active graph.
+ * A MINUS or an OPTIONAL does not split its group: a FILTER written before it still applies to the whole group, and a
+ * pattern written after it still belongs to the active graph.
  */
 class GroupAroundMinusTest {
 
@@ -54,6 +54,36 @@ class GroupAroundMinusTest {
 	void filterBeforeMinusReadsAPatternAfterIt() {
 		assertThat(values("s", "?s :p ?o FILTER(BOUND(?z)) MINUS { ?s :none ?n } ?s :q ?z")).containsExactly("s1");
 		assertThat(values("s", "?s :p ?o FILTER(?z != :other) MINUS { ?s :none ?n } ?s :q ?z"))
+				.containsExactly("s1");
+	}
+
+	@Test
+	void filterBeforeOptionalAndMinusReadsAPatternAfterThem() {
+		String between = "OPTIONAL { ?s :none ?x } MINUS { ?s :none ?n }";
+		assertThat(values("s", "?s :p ?o FILTER(BOUND(?z)) " + between + " ?s :q ?z")).containsExactly("s1");
+		assertThat(values("s", "?s :p ?o FILTER(?z != :other) " + between + " ?s :q ?z")).containsExactly("s1");
+		assertThat(values("s", "?s :p ?o FILTER(!BOUND(?z)) " + between + " ?s :q ?z")).isEmpty();
+	}
+
+	@Test
+	void filterBeforeOptionalReadsAPatternAfterIt() {
+		String between = "OPTIONAL { ?s :none ?x }";
+		assertThat(values("s", "?s :p ?o FILTER(BOUND(?z)) " + between + " ?s :q ?z")).containsExactly("s1");
+		assertThat(values("s", "?s :p ?o FILTER(!BOUND(?z)) " + between + " ?s :q ?z")).isEmpty();
+		assertThat(values("c", "GRAPH ?g { ?a :in ?b FILTER(BOUND(?c)) OPTIONAL { ?a :none ?n } ?b :r ?c }"))
+				.containsExactly("c1");
+	}
+
+	@Test
+	void filterBeforeOptionalReadsALaterOptional() {
+		String optionals = "OPTIONAL { ?s :none ?x } OPTIONAL { ?s :q ?z }";
+		assertThat(values("s", "?s :p ?o FILTER(BOUND(?z)) " + optionals)).containsExactly("s1");
+		assertThat(values("s", "?s :p ?o FILTER(!BOUND(?z)) " + optionals)).containsExactly("s2");
+	}
+
+	@Test
+	void filterBeforeOptionalReadsALaterBind() {
+		assertThat(values("s", "?s :p ?o FILTER(?b = :s1) OPTIONAL { ?s :none ?x } BIND(?s AS ?b)"))
 				.containsExactly("s1");
 	}
 

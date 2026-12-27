@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.HasLang;
 import org.eclipse.rdf4j.query.algebra.HasLangDir;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LangDir;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Order;
@@ -748,6 +749,55 @@ public class TupleExprBuilderTest {
 	}
 
 	@Test
+	public void filterAppliesToItsWholeGroupWhateverFollowsIt() throws Exception {
+		String optional = "OPTIONAL { ?s <urn:none> ?x } ";
+		String minus = "MINUS { ?s <urn:none> ?n } ";
+		for (String between : List.of("", optional, minus, optional + minus, minus + optional, optional + optional,
+				optional + "LATERAL { ?s <urn:none> ?l } ")) {
+			for (String last : List.of("?s <urn:q> ?z", "OPTIONAL { ?s <urn:q> ?z }", "BIND(?o AS ?z)")) {
+				String group = "?s <urn:p> ?o FILTER(BOUND(?z)) " + between + last;
+				TupleExpr expression = builder.visit(SyntaxTreeBuilder.parseQuery("SELECT ?s { " + group + " }"), null);
+				Projection projection = findNode(expression, Projection.class);
+				assertThat(projection.getArg()).as(group).isInstanceOf(Filter.class);
+				TupleExpr filtered = ((Filter) projection.getArg()).getArg();
+				assertThat(filtered.getBindingNames()).as(group).contains("z");
+				assertThat(findNode(filtered, Filter.class)).as(group).isNull();
+			}
+		}
+	}
+
+	@Test
+	public void filtersAroundAnOptionalKeepTheirOrder() throws Exception {
+		TupleExpr expression = builder.visit(SyntaxTreeBuilder.parseQuery(
+				"SELECT ?s { ?s <urn:p> ?o FILTER(?o > 1) OPTIONAL { ?s <urn:x> ?x } FILTER(?z > 2) ?s <urn:q> ?z }"),
+				null);
+		Filter second = (Filter) findNode(expression, Projection.class).getArg();
+		Filter first = (Filter) second.getArg();
+		assertThat(findNode(second.getCondition(), Var.class).getName()).isEqualTo("z");
+		assertThat(findNode(first.getCondition(), Var.class).getName()).isEqualTo("o");
+		assertThat(findNode(first.getArg(), Filter.class)).isNull();
+	}
+
+	@Test
+	public void filterBeforeAnOptionalStaysInItsNestedGroup() throws Exception {
+		TupleExpr expression = builder.visit(SyntaxTreeBuilder.parseQuery("SELECT ?s { ?s <urn:p> ?o "
+				+ "{ ?s <urn:q> ?z FILTER(BOUND(?o)) OPTIONAL { ?s <urn:x> ?x } ?s <urn:r> ?y } }"), null);
+		assertThat(findNode(expression, Projection.class).getArg()).isInstanceOf(Join.class);
+		Filter filter = findNode(expression, Filter.class);
+		assertThat(filter.getArg().getBindingNames()).contains("y", "z").doesNotContain("o");
+	}
+
+	@Test
+	public void filterBeforeANestedOptionalIsTheConditionOfItsOptional() throws Exception {
+		TupleExpr expression = builder.visit(SyntaxTreeBuilder.parseQuery("SELECT * { ?a a ?t OPTIONAL { "
+				+ "?c <urn:val> ?v FILTER(?a = <urn:a1>) OPTIONAL { ?c <urn:x> ?x } MINUS { ?c <urn:none> ?n } "
+				+ "?c <urn:q> ?z } }"), null);
+		LeftJoin optional = findNode(expression, LeftJoin.class);
+		assertThat(optional.getCondition()).isInstanceOf(Compare.class);
+		assertThat(findNode(optional.getRightArg(), Filter.class)).isNull();
+	}
+
+	@Test
 	public void patternAfterMinusStaysInItsGraph() throws Exception {
 		TupleExpr expression = builder.visit(SyntaxTreeBuilder.parseQuery(
 				"SELECT * { GRAPH ?g { ?a <urn:p> ?b MINUS { ?a <urn:q> ?b } ?b <urn:r> ?c } }"), null);
@@ -759,7 +809,7 @@ public class TupleExprBuilderTest {
 		});
 	}
 
-	private <T> T findNode(TupleExpr tupleExpr, Class<T> type) {
+	private <T> T findNode(QueryModelNode tupleExpr, Class<T> type) {
 		class Finder extends AbstractQueryModelVisitor<RuntimeException> {
 			private T result;
 

@@ -1870,10 +1870,13 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		boolean optionalPatternInGroup = false;
 		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
 			if (optionalPatternInGroup) {
-				// building the LeftJoin and resetting the graphPattern.
+				// building the LeftJoin and resetting the graphPattern. The FILTERs seen so far apply to the whole
+				// group, so they also see the patterns that follow.
+				List<ValueExpr> groupConstraints = graphPattern.removeAllConstraints();
 				TupleExpr te = graphPattern.buildTupleExpr();
 				graphPattern = new GraphPattern(parentGP);
 				graphPattern.addRequiredTE(te);
+				graphPattern.addConstraints(groupConstraints);
 				optionalPatternInGroup = false;
 			}
 
