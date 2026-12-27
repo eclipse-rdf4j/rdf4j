@@ -314,15 +314,24 @@ final class LmdbNativeLexicalCandidates {
 	static final class PostingFilter implements AutoCloseable {
 		private static final int WORDS = 4096;
 		private static final int MASK = WORDS * Long.SIZE - 1;
-		private final long[] bits = new long[WORDS];
+		// Shared hash keys use an owned sorted ID prefix instead of a lossy bit set.
+		private final long[] storage;
+		private final int sortedSize;
+		private int occupied;
 		private final Reservation memory;
 
 		private static final int WINDOW = 1024;
 		private final long[] memo;
 
 		private PostingFilter(Reservation memory, long[] memo) {
+			this(memory, memo, new long[WORDS], -1);
+		}
+
+		private PostingFilter(Reservation memory, long[] memo, long[] storage, int sortedSize) {
 			this.memory = memory;
 			this.memo = memo;
+			this.storage = storage;
+			this.sortedSize = sortedSize;
 		}
 
 		private static boolean bounded(NativeLmdbQuerySource.LexicalPostingProfile profile) {
@@ -338,6 +347,154 @@ final class LmdbNativeLexicalCandidates {
 		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row, NativeBatch first)
 				throws IOException {
 			return open(pattern, filter, row, first, null, 0);
+		}
+
+		private static boolean sharedCandidate(LexicalPostingProfile profile) {
+			return Union.valid(profile) && profile.maximumIds() <= LIMIT && profile.minimumReads() <= LIMIT
+					&& profile.smallListEntries() <= LIMIT;
+		}
+
+		// The entire first predicate is enumerated before the mandatory incoming probe.
+		// Pay for a lookup per statement, but credit at most one saved evaluation per distinct
+		// object. A match in the second predicate alone cannot certify the expression.
+		static long[] sharedRows(long first, long second, NativeBooleanFilter filter, int slot, RowState row)
+				throws IOException {
+			if (!Start.unrestricted(row) || !filter.capabilities().replaySafe()
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)
+					|| !LmdbAdjacencyAggregatePlan.enabled()) {
+				return null;
+			}
+			var choices = anchors(filter, slot);
+			var metadata = row.source.accessMetadata();
+			if (choices == null || metadata == null || metadata.scope() == null) {
+				return null;
+			}
+			long distinct = row.source.adjacencyKeyDomainCardinality(first, false).orElse(0);
+			long rows = row.source.exactPredicateCount(first).orElse(0);
+			if (distinct == 0 || rows < distinct) {
+				return null;
+			}
+			var left = choices.choose(metadata, first, PostingFilter::sharedCandidate);
+			var right = choices.choose(metadata, second, PostingFilter::sharedCandidate);
+			double residual = LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.INTERPRETED_ROW)
+					+ LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
+			double scan = sharedCost(left, rows, distinct, residual, false);
+			double probe = sharedCost(right, rows, distinct, residual, false);
+			if (Math.min(scan, probe) >= distinct * residual) {
+				return null;
+			}
+			boolean fromProbe = probe < scan;
+			var ids = copyShared(fromProbe ? right : left, fromProbe ? second : first, row);
+			if (ids != null) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+						fromProbe ? "lexicalIrProbePostingIdsActual" : "lexicalIrScanPostingIdsActual", ids.length);
+			}
+			return ids;
+		}
+
+		private static long[] copyShared(Posting selected, long predicate, RowState row) throws IOException {
+			var cancellation = row.cursorCancellation();
+			cancellation.checkpointNow();
+			long[] ids = new long[(int) selected.profile.maximumIds()];
+			int count;
+			try (var lookup = row.source.newProbe(cancellation);
+					var view = lookup.adjacency(predicate, false)) {
+				if (view == null) {
+					return null;
+				}
+				count = selected.append(view, row, ids, 0,
+						selected.profile.minimumReads() == 0 ? null : new long[LIMIT]);
+				if (count < 0) {
+					return null;
+				}
+			}
+			Arrays.sort(ids, 0, count);
+			cancellation.checkpointNow();
+			return ids.length == count ? ids : Arrays.copyOf(ids, count);
+		}
+
+		// Both mandatory inputs bound this object ID. Either complete incoming list can reject
+		// a key, irrespective of the ranks it occupies in the two predicate domains.
+		static PostingFilter openShared(PatternPlan probe, PatternPlan build, NativeBooleanFilter filter,
+				RowState row, NativeBatch first) throws IOException {
+			if (!LmdbNativeValueRunExtrema.unrestricted(probe) || !LmdbNativeValueRunExtrema.unrestricted(build)
+					|| probe.o.slot != build.o.slot || !filter.capabilities().replaySafe()
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source) || row.remainingDemand().bounded()
+					|| row.encounterOrderRequired || row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()) {
+				return null;
+			}
+			var choices = anchors(filter, probe.o.slot);
+			var metadata = row.source.accessMetadata();
+			if (choices == null || metadata == null || metadata.scope() == null) {
+				return null;
+			}
+			var left = choices.choose(metadata, probe.p.constant, PostingFilter::sharedCandidate);
+			var right = choices.choose(metadata, build.p.constant, PostingFilter::sharedCandidate);
+			if (left == null && right == null) {
+				return null;
+			}
+			long bytes = Union.BYTES + 256L + 2L * WINDOW * Long.BYTES;
+			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
+			if (memory == null) {
+				return null;
+			}
+			boolean retained = false;
+			try {
+				long[] memo = new long[2 * WINDOW];
+				int distinct = sampleDistinct(first, probe.o.slot, row, memo);
+				double residual = LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.INTERPRETED_ROW)
+						+ LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
+				double probeCost = sharedCost(left, first.selectedCount, distinct, residual, true);
+				double buildCost = sharedCost(right, first.selectedCount, distinct, residual, true);
+				if (Math.min(probeCost, buildCost) >= distinct * residual) {
+					return null;
+				}
+				boolean fromBuild = buildCost < probeCost;
+				var selected = fromBuild ? right : left;
+				long predicate = (fromBuild ? build : probe).p.constant;
+				long[] ids = copyShared(selected, predicate, row);
+				if (ids == null) {
+					return null;
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+						fromBuild ? "lexicalHashBuildPostingIdsActual" : "lexicalHashProbePostingIdsActual",
+						ids.length);
+				// After closing the posting, reuse its workspace allowance only when repeated
+				// keys were observed. Keep complete decisions across hash batches, never ranks.
+				if (distinct < Math.min(first.selectedCount, WINDOW)) {
+					memo = new long[4 * LIMIT];
+				} else {
+					Arrays.fill(memo, 0);
+				}
+				memory.release(bytes - 256L - (ids.length + (long) memo.length) * Long.BYTES);
+				var result = new PostingFilter(memory, memo, ids, ids.length);
+				retained = true;
+				return result;
+			} finally {
+				if (!retained) {
+					memory.close();
+				}
+			}
+		}
+
+		// The joined distribution may be unrelated to either predicate. Credit only distinct
+		// sampled keys, allow every candidate to hit, and price all unobserved lanes as new.
+		private static double sharedCost(Posting posting, long rows, long distinct, double residual, boolean sampled) {
+			if (posting == null || posting.profile.maximumIds() >= distinct) {
+				return Double.POSITIVE_INFINITY;
+			}
+			var profile = posting.profile;
+			long ids = profile.maximumIds();
+			int depth = Long.SIZE - Long.numberOfLeadingZeros(ids);
+			long sample = Math.min(WINDOW, rows);
+			double lookups = sampled ? sample + (double) rows + (distinct + rows - sample) * (double) depth
+					: rows * (double) depth;
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			return prior.coefficient(Feature.OPEN)
+					+ (profile.smallListEntries() + profile.minimumReads()) * prior.coefficient(Feature.SCANNED_ROW)
+					+ (profile.sortUnits() + (double) ids * depth) * prior.coefficient(Feature.SORT_N_LOG2_N)
+					+ (profile.searchSteps() + lookups) * prior.coefficient(Feature.MEMBERSHIP_TEST)
+					+ ids * residual;
 		}
 
 		static PostingFilter openNested(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
@@ -417,10 +574,22 @@ final class LmdbNativeLexicalCandidates {
 				return false;
 			}
 			int sample = Math.min(WINDOW, first.selectedCount);
+			int distinct = sampleDistinct(first, pattern.o.slot, row, memo);
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double test = prior.coefficient(Feature.MEMBERSHIP_TEST);
+			double cost = prior.coefficient(Feature.OPEN) + ids * (prior.coefficient(Feature.SCANNED_ROW) + test)
+					+ (sample + 2D * first.selectedCount) * test;
+			double residual = prior.coefficient(Feature.INTERPRETED_ROW)
+					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
+			return cost < residual * distinct * first.selectedCount / sample * (1D - (double) ids / keys);
+		}
+
+		private static int sampleDistinct(NativeBatch first, int column, RowState row, long[] memo) {
+			int sample = Math.min(WINDOW, first.selectedCount);
 			int distinct = 0;
 			for (int i = 0; i < sample; i++) {
 				row.cancellation.poll(i);
-				long id = first.get(pattern.o.slot, first.selection[i]);
+				long id = first.get(column, first.selection[i]);
 				if (id > 0) {
 					int slot = find(memo, id);
 					if (memo[slot] == 0) {
@@ -429,13 +598,7 @@ final class LmdbNativeLexicalCandidates {
 					}
 				}
 			}
-			var prior = LmdbNativeStaticPrior.DEFAULT;
-			double test = prior.coefficient(Feature.MEMBERSHIP_TEST);
-			double cost = prior.coefficient(Feature.OPEN) + ids * (prior.coefficient(Feature.SCANNED_ROW) + test)
-					+ (sample + 2D * first.selectedCount) * test;
-			double residual = prior.coefficient(Feature.INTERPRETED_ROW)
-					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
-			return cost < residual * distinct * first.selectedCount / sample * (1D - (double) ids / keys);
+			return distinct;
 		}
 
 		// A window fills at most half the slots. Signed full keys memoize only the posting
@@ -452,7 +615,7 @@ final class LmdbNativeLexicalCandidates {
 			int kept = 0;
 			int probes = 0;
 			for (int i = 0; i < batch.selectedCount; i++) {
-				if ((i & (WINDOW - 1)) == 0) {
+				if (sortedSize < 0 && (i & (WINDOW - 1)) == 0) {
 					Arrays.fill(memo, 0);
 				}
 				row.cancellation.poll(i);
@@ -461,6 +624,11 @@ final class LmdbNativeLexicalCandidates {
 				if (id > 0) {
 					int index = find(memo, id);
 					if (memo[index] == 0) {
+						if (sortedSize >= 0 && occupied++ == memo.length / 2) {
+							Arrays.fill(memo, 0);
+							occupied = 1;
+							index = find(memo, id);
+						}
 						memo[index] = rejects(id) ? -id : id;
 						probes++;
 					}
@@ -484,7 +652,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private void add(long id) {
-			add(bits, id);
+			add(storage, id);
 		}
 
 		private static void add(long[] bits, long id) {
@@ -496,7 +664,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		boolean rejects(long id) {
-			return rejects(bits, id);
+			return sortedSize < 0 ? rejects(storage, id) : Arrays.binarySearch(storage, 0, sortedSize, id) < 0;
 		}
 
 		private static boolean rejects(long[] bits, long id) {
@@ -2238,6 +2406,39 @@ final class LmdbNativeLexicalCandidates {
 	// A posting can only reject an object. Even a complete posting does not certify
 	// the other conjuncts, so leave the original expression and its evaluation order intact.
 	record Posting(Recipe recipe, LexicalPostingProfile profile) {
+		private int append(NativeAdjacency view, RowState row, long[] ids, int count, long[] batch) {
+			var cancellation = row.cursorCancellation();
+			cancellation.checkpointNow();
+			if (profile.minimumReads() == 0) {
+				var list = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
+				cancellation.checkpointNow();
+				if (list == null || list.length > profile.maximumIds()) {
+					return -1;
+				}
+				System.arraycopy(list, 0, ids, count, list.length);
+				count += list.length;
+				return count;
+			}
+			// A small corrected posting emits changed IDs first, then the remaining base.
+			// Every part must fit its own ceiling and reach EOF before it can reject an ID.
+			var stream = openBatches(view, recipe, row);
+			cancellation.checkpointNow();
+			if (stream == null) {
+				return -1;
+			}
+			long end = count + profile.maximumIds();
+			int n;
+			while ((n = stream.applyAsInt(batch)) != 0) {
+				cancellation.checkpointNow();
+				if (n < 0 || n > batch.length || n > end - count) {
+					return -1;
+				}
+				System.arraycopy(batch, 0, ids, count, n);
+				count += n;
+			}
+			cancellation.checkpointNow();
+			return count;
+		}
 	}
 
 	static final class Anchors {
@@ -2908,38 +3109,13 @@ final class LmdbNativeLexicalCandidates {
 			int count = 0;
 			for (int i = 0; i < (third == null ? 2 : 3); i++) {
 				var arm = i == 0 ? left : i == 1 ? right : third;
-				cancellation.checkpointNow();
-				if (arm.profile.minimumReads() == 0) {
-					var list = view.lexicalCandidates(arm.recipe.needle(), arm.recipe.mode() == CaseMode.LOWER);
-					cancellation.checkpointNow();
-					if (list == null || list.length > arm.profile.maximumIds()) {
-						return null;
-					}
-					System.arraycopy(list, 0, ids, count, list.length);
-					count += list.length;
-					continue;
-				}
-				// A small corrected posting emits changed IDs first, then the remaining base.
-				// Every part must fit its own ceiling and reach EOF before it can reject an ID.
-				var stream = openBatches(view, arm.recipe, row);
-				cancellation.checkpointNow();
-				if (stream == null) {
-					return null;
-				}
-				if (batch == null) {
+				if (batch == null && arm.profile.minimumReads() != 0) {
 					batch = new long[LIMIT];
 				}
-				long end = count + arm.profile.maximumIds();
-				int n;
-				while ((n = stream.applyAsInt(batch)) != 0) {
-					cancellation.checkpointNow();
-					if (n < 0 || n > batch.length || n > end - count) {
-						return null;
-					}
-					System.arraycopy(batch, 0, ids, count, n);
-					count += n;
+				count = arm.append(view, row, ids, count, batch);
+				if (count < 0) {
+					return null;
 				}
-				cancellation.checkpointNow();
 			}
 			Arrays.sort(ids, 0, count);
 			cancellation.checkpointNow();

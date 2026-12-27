@@ -80,6 +80,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private int sampledPairs;
 	private long pairSketch;
 	private long[] pairAnswers;
+	private SharedRows sharedRows;
 	/** Lazy and worker-local. A query owns every matcher and its reservation. */
 	private LmdbNativeStringMatcher[][] storedMatchers;
 	private final KernelArithmetic.Operand[] arithmetic;
@@ -405,8 +406,71 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	// A mandatory probe rooted at the driver can only match a subject in the reverse posting.
 	// Keep the original probes and filter to verify candidates and emit the full bag.
 	LmdbNativeLexicalCandidates.SubjectRestriction restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
-			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row) {
+			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row) throws IOException {
+		if (domainCount == 0) {
+			restrictSharedObject(kernel, row);
+			return null;
+		}
 		return restrictLexicalJoin(kernel, domainCount, probe, row, adjacencyRequests, filters, memory);
+	}
+
+	// Only a serial, uninterrupted enumeration -> unary filter -> incoming inner probe.
+	// The same object column must survive unchanged into the mandatory probe.
+	private void restrictSharedObject(LmdbNativeKernelIr.Kernel kernel, RowState row) throws IOException {
+		if (kernel.pipeline.size() != 3 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
+				|| emit.distinct || emit.mods.limit >= 0 || emit.mods.offset != 0 || emit.mods.orderKeys != null
+				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan)
+				|| scan.wildcard || scan.ctxActive() || scan.sipDriven || scan.valueCol < 0
+				|| scan.keyCol == scan.valueCol
+				|| !(kernel.pipeline.get(1) instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
+				|| filter.args[0].index != scan.valueCol
+				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()
+				|| probe.key.kind != LmdbNativeKernelIr.Operand.COL || probe.key.index != scan.valueCol
+				|| probe.valueCol == scan.keyCol || probe.valueCol == scan.valueCol
+				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return;
+		}
+		var first = adjacencyRequests[scan.adjacency];
+		var second = adjacencyRequests[probe.adjacency];
+		var hook = filters[filter.filterId];
+		long workspace = LmdbNativeLexicalCandidates.Union.BYTES;
+		if (!first.bySubject || second.bySubject || hook.argSlots.length != 1
+				|| !memory.tryGrowIfAvailable(workspace)) {
+			return;
+		}
+		long retained = 0;
+		try {
+			var ids = LmdbNativeLexicalCandidates.PostingFilter.sharedRows(first.predicate, second.predicate,
+					hook.source.filter, hook.argSlots[0], row);
+			if (ids != null) {
+				sharedRows = new SharedRows(filter.filterId, ids);
+				retained = 64L + arrayBytes(ids.length, Long.BYTES);
+			}
+		} finally {
+			memory.release(workspace - retained);
+		}
+	}
+
+	private static final class SharedRows {
+		private final int filterId;
+		private final long[] ids;
+		private long probes;
+		private long rejected;
+
+		private SharedRows(int filterId, long[] ids) {
+			this.filterId = filterId;
+			this.ids = ids;
+		}
+
+		private boolean rejects(long id) {
+			probes++;
+			if (Arrays.binarySearch(ids, id) >= 0) {
+				return false;
+			}
+			rejected++;
+			return true;
+		}
 	}
 
 	private static LmdbNativeLexicalCandidates.SubjectRestriction restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
@@ -826,6 +890,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public int tryUnaryFilter(int filterId, long id, KernelWorkCounters work) {
+		// A missing probe-side candidate only rules out this joined row. Never record it as
+		// expression truth in the scalar memo or the filter's selectivity observations.
+		if (sharedRows != null && sharedRows.filterId == filterId && id > 0 && sharedRows.rejects(id)) {
+			return KernelTermKindProof.FALSE_BIT;
+		}
 		if (!samples(filterId) || id == UNKNOWN || filters[filterId].argSlots.length != 1) {
 			return KernelTermKindProof.ALL_OUTCOMES;
 		}
@@ -1998,10 +2067,21 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		extraSites = null;
 		pairSites = 0;
 		Throwable failure = null;
+		if (sharedRows != null) {
+			var rows = sharedRows;
+			sharedRows = null;
+			try {
+				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalPostingProbesActual", rows.probes);
+				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalPostingRejectsActual",
+						rows.rejected);
+			} catch (RuntimeException | Error problem) {
+				failure = problem;
+			}
+		}
 		try {
 			scratch.closeDecodedInputs();
 		} catch (RuntimeException | Error problem) {
-			failure = problem;
+			failure = retainCloseFailure(failure, problem);
 		}
 		for (AggState[] states : rowStates) {
 			if (states != null) {

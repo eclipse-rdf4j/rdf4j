@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
@@ -35,12 +36,156 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 final class LmdbNativeHashMembershipTest {
+	@ParameterizedTest
+	@ValueSource(strings = { "complete", "repeated", "cancel", "unknown", "overflow", "streamOverflow", "streamCancel",
+			"unpriced", "sweep", "limited",
+			"ordered" })
+	void sharedHashKeyRequiresCompleteCheapCandidates(String path) throws Exception {
+		checkSharedKey(path, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "complete", "repeated", "cancel", "unknown", "overflow", "streamOverflow", "streamCancel",
+			"unpriced", "sweep", "limited", "ordered", "unknownCount", "expensive" })
+	void sharedKernelRequiresCompleteCheapCandidates(String path) throws Exception {
+		checkSharedKey(path, true);
+	}
+
+	private static void checkSharedKey(String path, boolean kernel) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(metadata.lexicalPostings(11, "helmet", false)).thenReturn(
+				new LexicalPostingProfile(2, path.startsWith("stream") ? 1 : 0, 2, 0,
+						path.equals("unpriced") ? -1 : 2));
+		when(source.newProbe(any())).thenReturn(lookup);
+		when(lookup.adjacency(11, false)).thenReturn(view);
+
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1, "a", 2), null);
+		layout.freeze(List.of("s", "o", "a"));
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance(), target);
+		row.encounterOrderRequired = path.equals("ordered");
+		row.directLmdbSweep = path.equals("sweep");
+		row.demand = path.equals("limited") ? NativeRowDemand.FIRST : NativeRowDemand.ALL;
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		var probe = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 8192D, null,
+				new PatternPlan.Population(8192, -1, -1));
+		var build = new PatternPlan(Term.slot(2), Term.constant(12), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 4096D, null,
+				new PatternPlan.Population(4096, -1, -1));
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(Values.literal("helmet")));
+		var scalar = NativeScalarPlan.create(expr, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> {
+			throw new AssertionError("Posting membership cannot decide the original expression");
+		}, scalar);
+		long[] ids = { 1026, 1024 };
+		when(view.lexicalCandidates("helmet", false)).thenAnswer(call -> {
+			if (path.equals("cancel")) {
+				row.cancellation.requestCancellation();
+			}
+			return switch (path) {
+			case "unknown" -> null;
+			case "overflow" -> new long[] { 1024, 1025, 1026 };
+			default -> ids;
+			};
+		});
+		if (path.startsWith("stream")) {
+			int[] calls = new int[1];
+			when(view.lexicalCandidateBatches(eq("helmet"), eq(false), any())).thenReturn(output -> {
+				if (calls[0]++ == 0) {
+					output[0] = ids[0];
+					return 1;
+				}
+				if (path.equals("streamCancel")) {
+					row.cancellation.requestCancellation();
+					return 0;
+				}
+				return 2; // exceeds the total bound, despite fitting this batch
+			});
+		}
+		if (kernel) {
+			when(source.adjacencyKeyDomainCardinality(11, false))
+					.thenReturn(OptionalLong.of(path.equals("repeated") ? 1 : 8192));
+			when(source.exactPredicateCount(11)).thenReturn(path.equals("unknownCount") ? OptionalLong.empty()
+					: OptionalLong.of(path.equals("expensive") ? Long.MAX_VALUE : 16384));
+			if (path.equals("cancel") || path.equals("streamCancel")) {
+				assertThatThrownBy(() -> LmdbNativeLexicalCandidates.PostingFilter.sharedRows(11, 12, filter, 1, row))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else {
+				var candidates = LmdbNativeLexicalCandidates.PostingFilter.sharedRows(11, 12, filter, 1, row);
+				if (path.equals("complete")) {
+					assertThat(ids).containsExactly(1026, 1024);
+					Arrays.fill(ids, 0);
+					assertThat(candidates).containsExactly(1024, 1026);
+				} else {
+					assertThat(candidates).isNull();
+				}
+			}
+			verifySharedRead(path, view, lookup, source);
+			return;
+		}
+		var batch = new NativeBatch(3, 1024);
+		batch.finishRows(1024);
+		for (int i = 0; i < batch.selectedCount; i++) {
+			batch.set(1, i, path.equals("repeated") ? 1024 : 1024 + i / 2);
+		}
+		int[] before = batch.selection.clone();
+		if (path.equals("cancel") || path.equals("streamCancel")) {
+			assertThatThrownBy(
+					() -> LmdbNativeLexicalCandidates.PostingFilter.openShared(probe, build, filter, row, batch))
+							.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+									signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+		} else {
+			try (var mask = LmdbNativeLexicalCandidates.PostingFilter.openShared(probe, build, filter, row, batch)) {
+				if (path.equals("complete")) {
+					assertThat(mask).isNotNull();
+					assertThat(ledger.usedBytes()).isPositive();
+					// Borrowed storage can disappear as soon as the incoming view closes.
+					assertThat(ids).containsExactly(1026, 1024);
+					Arrays.fill(ids, 0);
+					mask.screen(batch, 1, row, filter);
+					assertThat(Arrays.copyOf(batch.selection, batch.selectedCount)).containsExactly(0, 1, 4, 5);
+					assertThat(target.getLongMetricActual("lexicalPostingProbesActual")).isEqualTo(512L);
+				} else {
+					assertThat(mask).isNull();
+				}
+			}
+		}
+		assertThat(ledger.usedBytes()).isZero();
+		if (!path.equals("complete")) {
+			assertThat(batch.selectedCount).isEqualTo(1024);
+			assertThat(batch.selection).containsExactly(before);
+		}
+		verifySharedRead(path, view, lookup, source);
+	}
+
+	private static void verifySharedRead(String path, NativeAdjacency view, NativeLmdbQuerySource.NativeProbe lookup,
+			NativeLmdbQuerySource source) throws IOException {
+		if (List.of("complete", "cancel", "unknown", "overflow", "streamOverflow", "streamCancel").contains(path)) {
+			verify(view).close();
+			verify(lookup).close();
+		} else {
+			verify(source, never()).newProbe(any());
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "covered", "missingPosition", "unknownDecision", "cancelLast", "cancelUnknown", "ordered",
 			"limited", "lateUnknown",

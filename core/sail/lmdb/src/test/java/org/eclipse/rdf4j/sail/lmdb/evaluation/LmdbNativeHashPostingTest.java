@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -44,6 +45,193 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbNativeHashPostingTest {
 	private static final String SELECT = "SELECT ?item ?label WHERE { ?item <urn:member> <urn:company> . "
 			+ "?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void screensSharedObjectFromEitherHashSide(@TempDir File directory, TestReporter reporter) {
+		checkSharedObject(directory, reporter, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.scanAggregates.enabled", value = "false")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void sharedObjectsRespectPostingOptOut(@TempDir File directory, TestReporter reporter) {
+		checkSharedObject(directory, reporter, false);
+	}
+
+	private static void checkSharedObject(File directory, TestReporter reporter, boolean enabled) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var mirror = vf.createIRI("urn:mirror");
+			var graph = vf.createIRI("urn:g");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 8192; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					String prefix = i == 0 || i == 4097 ? "Qxzy FFZZ " : i == 3 ? "qxz xzy ffz fzz " : "other ";
+					var value = vf.createLiteral(prefix + i, "en");
+					connection.add(item, label, value);
+					connection.add(item, mirror, value);
+					connection.add(vf.createIRI("urn:j" + i), mirror, value);
+					if (i == 0) {
+						connection.add(item, label, value, graph);
+						connection.add(item, mirror, value, graph);
+					}
+					// Broaden only one of the two incoming lists for each needle.
+					if (i < 2048) {
+						connection.add(item, label, vf.createLiteral("ffzz only " + i));
+						connection.add(item, mirror, vf.createLiteral("qxzy only " + i));
+					}
+				}
+				var bad = vf.createBNode();
+				connection.add(graph, label, bad);
+				connection.add(graph, mirror, bad);
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String query = "SELECT ?item ?other ?label WHERE { ?item <urn:label> ?label . "
+					+ "?other <urn:mirror> ?label FILTER(CONTAINS(LCASE(STR(?label)), '%s')) }";
+			for (String needle : List.of("qxzy", "ffzz")) {
+				String text = query.formatted(needle);
+				var expected = reference(generic, text);
+				assertThat(expected).hasSize(8);
+				assertThat(expected).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i0")
+						&& row.getValue("other").stringValue().equals("urn:i0")).hasSize(4);
+				if (!enabled) {
+					for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
+						var original = measuredSharedRows(actual, text, expected, route, reporter);
+						assertThat(original.toString()).doesNotContain("lexicalPostingProbesActual=");
+						assertThat(metric(original.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+								.isGreaterThan(8000L);
+						assertThat(budget.usedBytes()).isZero();
+					}
+					continue;
+				}
+				var telemetry = measuredHash(actual, text, expected);
+				reporter.publishEntry(needle, telemetry.toJson());
+				String work = telemetry.toString();
+				var plan = telemetry.toGenericPlanNode();
+				boolean fromBuild = needle.equals("qxzy");
+				assertThat(metric(plan,
+						fromBuild ? "lexicalHashBuildPostingIdsActual" : "lexicalHashProbePostingIdsActual"))
+								.isBetween(4L, 64L);
+				assertThat(metric(plan,
+						fromBuild ? "lexicalHashProbePostingIdsActual" : "lexicalHashBuildPostingIdsActual"))
+								.isNull();
+				assertThat(metric(plan, "lexicalPostingProbesActual")).isBetween(8192L, 9000L);
+				assertThat(budget.usedBytes()).isZero();
+				assertThat(work).as(needle)
+						.containsPattern("lexicalPostingFiltersActual=1\\b")
+						.containsPattern("lexicalPostingRejectsActual=1[56][.][0-9]+K")
+						.containsPattern("nativeRowTermDomainEvaluationsActual=[1-9][0-9]?\\b");
+
+				var early = (SailTupleQuery) actual.prepareTupleQuery(text);
+				early.setForcedLmdbExecutionStrategy("batch");
+				try (var rows = early.evaluate()) {
+					assertThat(expected).contains(rows.next());
+				}
+				assertThat(budget.usedBytes()).isZero();
+				// Hash byte admission is off. Refuse only the optional posting storage.
+				var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+				LmdbNativeHashJoin.queryMemoryOverride = refused;
+				var fallback = measuredHash(actual, text, expected);
+				reporter.publishEntry(needle + "-refused", fallback.toJson());
+				assertThat(fallback.toString()).doesNotContain("lexicalPostingFiltersActual=",
+						"lexicalPostingRejectsActual=");
+				assertThat(metric(fallback.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+						.isGreaterThan(8000L);
+				assertThat(refused.usedBytes()).isZero();
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
+					var workIr = measuredSharedRows(actual, text, expected, route, reporter);
+					String path = workIr.toString();
+					assertThat(path).containsPattern("nativeExecutionPath=irKernel(Interpreted)?,");
+					if (!route.equals("auto")) {
+						assertThat(path).contains("nativeExecutionPath=" + route + ",");
+					}
+					var ir = workIr.toGenericPlanNode();
+					boolean interpreted = path.contains("nativeExecutionPath=irKernelInterpreted,");
+					assertThat(metric(ir, interpreted ? "nativeIrInterpretedFillEntriesActual"
+							: "nativeIrGeneratedFillEntriesActual")).isPositive();
+					assertThat(metric(ir, "nativeIrValueFilterEvaluationsActual")).as(needle + " " + route)
+							.isBetween(1L, 128L);
+					assertThat(
+							metric(ir, fromBuild ? "lexicalIrScanPostingIdsActual" : "lexicalIrProbePostingIdsActual"))
+									.isBetween(4L, 64L);
+					assertThat(
+							metric(ir, fromBuild ? "lexicalIrProbePostingIdsActual" : "lexicalIrScanPostingIdsActual"))
+									.isNull();
+					assertThat(metric(ir, "lexicalPostingRejectsActual")).isGreaterThan(8000L);
+					assertThat(metric(ir, "lexicalPostingProbesActual")).isGreaterThan(8000L);
+					assertThat(budget.usedBytes()).isZero();
+					if (!route.equals("auto")) {
+						var first = (SailTupleQuery) actual.prepareTupleQuery(text);
+						first.setForcedLmdbExecutionStrategy(route);
+						first.setLmdbResultCacheRequested(false);
+						try (var result = first.evaluate()) {
+							assertThat(expected).contains(result.next());
+						}
+						assertThat(budget.usedBytes()).isZero();
+					}
+				}
+				// Leave room for the kernel while refusing the optional posting workspace.
+				long capacity = LmdbNativeLexicalCandidates.Union.BYTES - 1;
+				var limited = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
+				LmdbNativeHashJoin.queryMemoryOverride = limited;
+				var residual = measuredSharedRows(actual, text, expected, "irKernelInterpreted", reporter);
+				assertThat(residual.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
+						.doesNotContain("lexicalPostingProbesActual=");
+				assertThat(metric(residual.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+						.isGreaterThan(8000L);
+				assertThat(limited.usedBytes()).isZero();
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+			}
+			if (!enabled) {
+				return;
+			}
+			// A label accepted by the filter can lack a mirror. Preserve those rows under OPTIONAL.
+			String optional = query.formatted("ffzz")
+					.replace("?other <urn:mirror> ?label",
+							"OPTIONAL { ?other <urn:mirror> ?label }");
+			var unmatched = reference(generic, optional);
+			assertThat(unmatched).filteredOn(row -> !row.hasBinding("other")).hasSize(2048);
+			measuredSharedRows(actual, optional, unmatched, "auto", reporter);
+			assertThat(budget.usedBytes()).isZero();
+			// Changes on both inputs must be included or force the ordinary residual.
+			for (var connection : List.of(actual, generic)) {
+				var added = vf.createLiteral("qxzy post-commit", "en");
+				connection.add(graph, label, added);
+				connection.add(graph, mirror, added);
+			}
+			var updated = query.formatted("qxzy");
+			var fresh = reference(generic, updated);
+			assertThat(fresh).hasSize(9);
+			verifyHash(actual, updated, fresh);
+			measuredSharedRows(actual, updated, fresh, "auto", reporter);
+			assertThat(budget.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
 
 	@Test
 	void recordsAutomaticJoinedLabels(@TempDir File directory, TestReporter reporter) {
@@ -562,6 +750,22 @@ class LmdbNativeHashPostingTest {
 		return List.of(select.formatted(member, label), select.formatted(label, member));
 	}
 
+	private static Explanation measuredSharedRows(SailRepositoryConnection actual, String text,
+			List<BindingSet> expected,
+			String route, TestReporter reporter) {
+		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		if (!route.equals("auto")) {
+			query.setForcedLmdbExecutionStrategy(route);
+		}
+		try (var rows = query.evaluate()) {
+			assertThat(QueryResults.asList(rows)).as(route).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		var work = query.explain(Explanation.Level.Telemetry);
+		reporter.publishEntry(route, text + " " + work.toJson());
+		return work;
+	}
+
 	private static void recordAutomatic(SailRepositoryConnection actual, String text, List<BindingSet> expected,
 			TestReporter reporter) {
 		var query = actual.prepareTupleQuery(text);
@@ -587,6 +791,10 @@ class LmdbNativeHashPostingTest {
 	}
 
 	private static String verifyHash(SailRepositoryConnection actual, String text, List<BindingSet> expected) {
+		return measuredHash(actual, text, expected).toString();
+	}
+
+	private static Explanation measuredHash(SailRepositoryConnection actual, String text, List<BindingSet> expected) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 		query.setForcedLmdbExecutionStrategy("batch");
 		long builds = LmdbNativeHashJoin.BUILDS.get();
@@ -598,8 +806,21 @@ class LmdbNativeHashPostingTest {
 		assertThat(LmdbNativeHashJoin.BUILDS.get()).isGreaterThan(builds);
 		assertThat(LmdbNativeHashJoin.PROBE_BATCHES.get()).isGreaterThan(probes + 1);
 		assertThat(LmdbNativeHashJoin.CAP_FALLBACKS.get()).isEqualTo(fallbacks);
-		String work = query.explain(Explanation.Level.Telemetry).toString();
-		assertThat(work).contains("nativeExecutionPath=batch,");
+		var work = query.explain(Explanation.Level.Telemetry);
+		assertThat(work.toString()).contains("nativeExecutionPath=batch,");
 		return work;
+	}
+
+	private static Long metric(GenericPlanNode node, String name) {
+		Long value = node.getLongMetricActual(name);
+		if (value == null && node.getPlans() != null) {
+			for (var child : node.getPlans()) {
+				value = metric(child, name);
+				if (value != null) {
+					break;
+				}
+			}
+		}
+		return value;
 	}
 }

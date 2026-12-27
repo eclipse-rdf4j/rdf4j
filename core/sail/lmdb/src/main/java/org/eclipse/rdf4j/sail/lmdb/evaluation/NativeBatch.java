@@ -513,6 +513,10 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 				membership = LmdbNativeLexicalCandidates.MembershipFilter.open(labels, filter, row, batch);
 				if (membership == null && sharedLabels != null) {
 					membership = LmdbNativeLexicalCandidates.MembershipFilter.open(sharedLabels, filter, row, batch);
+					if (membership == null && arg instanceof HashJoinBatchCursor) {
+						posting = LmdbNativeLexicalCandidates.PostingFilter.openShared(labels, sharedLabels, filter,
+								row, batch);
+					}
 				}
 			}
 			if (membership != null) {
@@ -531,9 +535,9 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			}
 			if (first && sharedLabels == null) {
 				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
-				if (posting != null) {
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
-				}
+			}
+			if (first && posting != null) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 			}
 			if (posting != null) {
 				posting.screen(batch, labels.o.slot, row, filter);
