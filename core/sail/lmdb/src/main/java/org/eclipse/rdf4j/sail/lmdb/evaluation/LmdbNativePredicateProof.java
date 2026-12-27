@@ -1045,7 +1045,8 @@ final class LmdbNativePredicateProof {
 		// Dates supply civil date fields but have no time of day.
 		private boolean supportsCivilField(CalendarField field) {
 			return switch (field) {
-			case YEAR, QUARTER, MONTH, DAY, TZ -> LmdbNativePackedCalendar.supportsType(type);
+			case YEAR, QUARTER, MONTH, WEEK, DAY, DAY_OF_WEEK, DAY_OF_YEAR, TZ ->
+				LmdbNativePackedCalendar.supportsType(type);
 			case HOURS, MINUTES, SECONDS -> dateTime();
 			default -> false;
 			};

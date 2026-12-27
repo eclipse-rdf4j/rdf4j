@@ -1260,6 +1260,75 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesIsoDateFieldsAcrossSlots(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		// Friday in ISO week 53 of 2020, a leap-year end, leap day, and a Monday in week 1.
+		String[] dates = { "2021-01-01T00:30:00+14:00", "2020-12-31T23:30:00-08:00",
+				"2024-02-29T12:00:00", "2024-01-01T00:00:00Z" };
+		String[] peers = { "05T12:00:52.999", "04T12:00:53.000", "03T12:00:09.250", "02T12:00:01.001" };
+		String[] numbers = { "1.0", "365.999", "60.0000", "1.01" };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					int k = i % dates.length;
+					var subject = VF.createIRI("urn:row" + i);
+					var date = VF.createLiteral(dates[k], CoreDatatype.XSD.DATETIME);
+					con.add(subject, VF.createIRI("urn:when"), date);
+					con.add(subject, VF.createIRI("urn:date"),
+							VF.createLiteral(dates[k].substring(0, 10), CoreDatatype.XSD.DATE));
+					con.add(subject, VF.createIRI("urn:peer"),
+							VF.createLiteral("2001-01-" + peers[k] + "Z", CoreDatatype.XSD.DATETIMESTAMP));
+					con.add(subject, VF.createIRI("urn:number"), VF.createLiteral(new BigDecimal(numbers[k])));
+					if (k != 3) {
+						con.add(subject, VF.createIRI("urn:mixed"), k == 2 ? VF.createLiteral("invalid") : date);
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String weekday = "<" + DTF.dayOfWeek + ">(?x)";
+			String ordinal = "<" + DTF.dayOfYear + ">(?x)";
+			String week = "<" + DTF.week + ">(?x)";
+			String join = " WHERE { ?s <urn:when> ?x . ?s <urn:peer> ?y FILTER(";
+			String match = weekday + " = DAY(?y)";
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				for (String filter : List.of(match, week + " < SECONDS(?y)", "SECONDS(?y) > " + week,
+						ordinal + " < DAY(?y)", match)) {
+					String plan = checkPair(actual, generic, select + join + filter + ") }", route, true);
+					assertThat(plan).as(filter).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]");
+				}
+				checkPair(actual, generic, select + join.replace("urn:when", "urn:date")
+						+ "DAY(?y) = " + weekday + ") }", route, true);
+				checkPair(actual, generic, select + join.replace("urn:peer", "urn:number")
+						+ "?y = " + ordinal + ") }", route, true);
+				checkPair(actual, generic, select + join.replace("urn:when", "urn:mixed") + match + ") }",
+						route, false);
+			}
+			String optional = "SELECT ?s WHERE { ?s <urn:peer> ?y OPTIONAL { ?s <urn:mixed> ?x } FILTER(!("
+					+ weekday + " != DAY(?y))) }";
+			try (var a = actual.prepareTupleQuery(optional).evaluate();
+					var b = generic.prepareTupleQuery(optional).evaluate()) {
+				assertThat(QueryResults.asList(a)).hasSize(128)
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
 	void comparesLocalQuarterWithAnotherInput(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
