@@ -35,7 +35,18 @@ class LmdbRepairOwnerSamplingTest {
 	private static final List<String> PREDICATES = List.of("urn:label", "urn:alias", "urn:second", "urn:third");
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
 	void sharedOwnersUseOneForecastAcrossWaves(@TempDir File dir) throws Exception {
+		checkOwners(dir, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void sharedOwnersAlsoIndexNumericAndPunctuationWindows(@TempDir File dir) throws Exception {
+		checkOwners(dir, true);
+	}
+
+	private void checkOwners(File dir, boolean unicode) throws Exception {
 		var seed = new SailRepository(new LmdbStore(dir, LmdbPostingSectionTest.config(false)));
 		try (var c = seed.getConnection()) {
 			var vf = c.getValueFactory();
@@ -101,7 +112,17 @@ class LmdbRepairOwnerSamplingTest {
 				var layout = new LmdbLexicalAnchors.Layout();
 				plane.characters.recordAnchorLayout(layout);
 				assertThat(layout.refusedBuckets).isZero();
-				assertThat(layout.events).as(name).isOne();
+				if (unicode) {
+					// The filler itself contributes digit triples and punctuation windows.
+					assertThat(layout.events).as(name).isGreaterThan(N);
+					String filter = "SELECT ?s WHERE { ?s <" + name + "> ?o FILTER(CONTAINS(STR(?o), 'x!123456')) }";
+					try (var rows = c.prepareTupleQuery(filter).evaluate()) {
+						assertThat(rows.next().getValue("s").stringValue()).isEqualTo(name);
+						assertThat(rows.hasNext()).isFalse();
+					}
+				} else {
+					assertThat(layout.events).as(name).isOne();
+				}
 			}
 			assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(
 					dir.toPath().resolve("adjacency.snapshot.postings")), 30, TimeUnit.SECONDS)).isTrue();
