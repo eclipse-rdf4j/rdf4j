@@ -1,8 +1,15 @@
 # Copyright (c) 2026 Eclipse RDF4J contributors.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Command-only tests. No runtime or fixture access."""
+"""Synthetic probes only. No JDK or sample required."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
+import zipfile
 
 import verify_adjacency as verify
 
@@ -57,3 +64,159 @@ class SampleJvmTest(unittest.TestCase):
                      release.replace('.vector', '.vectorExtra'), release.replace(' jdk.incubator.vector', '')):
             with self.subTest(release=data), self.assertRaises(ValueError):
                 verify._check_521n_release(data)
+
+
+class ProbeCompilationTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.seed = self.root / 'inputs'
+        self.seed.mkdir()
+        self.jdk = self.root / 'jdk'
+        for name in ('release', 'bin/java', 'lib/modules', 'lib/ct.sym',
+                     'lib/server/libjvm.dylib', 'lib/server/libjvm.so'):
+            path = self.jdk / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(name.encode())
+        self.compiler = self.jdk / 'bin/javac'
+        self.runs = self.jdk / 'calls'
+        self.compiler.write_text(f'#!{sys.executable}\n' + """
+from pathlib import Path
+import sys
+jdk = Path(__file__).parent.parent
+with (jdk / 'calls').open('ab') as tally:
+    tally.write(b'x')
+args = sys.argv
+root = Path(args[args.index('-d')+1]) / 'org/eclipse/rdf4j/sail/lmdb'
+for name in args[args.index('-d')+2:]:
+    src = Path(name)
+    dest = root / 'evaluation' if src.stem == 'MixedRoutes' else root
+    dest.mkdir(exist_ok=True, parents=True)
+    content = bytes.fromhex('cafebabe00000045') + src.read_bytes()
+    (dest / (src.stem + '.class')).write_bytes(content)
+    if src.stem == 'SampleMixed':
+        (dest / 'SampleMixed$Case.class').write_bytes(content + b'Case')
+if (jdk / 'mutate').exists():
+    src.write_bytes(b'changed')
+if (jdk / 'fail').exists():
+    sys.exit(1)
+""")
+        self.compiler.chmod(0o700)
+        self.probes = [self.root / (name + '.java') for name in
+                       ('SampleAdjacency', 'SamplePostingExtension', 'MixedRoutes', 'SampleMixed')]
+        for source in self.probes:
+            source.write_bytes(source.name.encode())
+
+    def trial(self, dose, jars=('one.jar', 'two.jar'), *, source_count=4, dependency=b'lib', manifest=None,
+              shadow=False):
+        folder = self.root / dose / 'reader'
+        folder.mkdir(parents=True)
+        if shadow:
+            (folder / 'shadow.class').write_bytes(b'stale')
+        libs = [folder / name for name in jars]
+        for path in libs:
+            with zipfile.ZipFile(path, 'w') as jar:
+                jar.writestr(zipfile.ZipInfo('A.class'), dependency)
+                if manifest:
+                    jar.writestr(zipfile.ZipInfo('META-INF/MANIFEST.MF'), manifest)
+        probes = self.probes[:source_count]
+        runtime = {p: verify.seeds.sha(p) for p in [*libs, *probes]}
+        classes, stats = verify._compile_probes(folder, self.jdk, libs, probes, runtime, self.seed)
+        self.assertEqual({p: runtime[p] for p in classes}, {p: verify.seeds.sha(p) for p in classes})
+        return classes, stats
+
+    def test_fresh_reader_reuses_only_matching_helper_bytes(self):
+        one, cold = self.trial('one')
+        self.assertGreater(cold['compileNs'], 0)
+        self.assertEqual(5, len(one))
+        original = {p.name: p.read_bytes() for p in one}
+        one[0].write_bytes(b'changed after trial')
+        ten, hot = self.trial('ten')
+        self.assertEqual(b'x', self.runs.read_bytes())
+        self.assertEqual(0, hot['compileNs'])
+        self.assertEqual('hit', hot['probeCache'])
+        self.assertEqual(cold['probeKey'], hot['probeKey'])
+        self.assertGreaterEqual(cold['probePreparationNs'], cold['compileNs'])
+        self.assertEqual(original, {p.name: p.read_bytes() for p in ten})
+        self.assertTrue(all(p.stat().st_nlink == 1 for p in ten))
+        self.assertFalse(list(self.seed.iterdir()))
+
+    def test_changed_inputs_and_failed_compile_cannot_lend(self):
+        self.trial('first', source_count=1)
+        self.trial('different-probes')
+        self.trial('order', ('two.jar', 'one.jar'))
+        self.trial('content', dependency=b'new')
+        for index, path in enumerate([self.probes[0], self.compiler, self.jdk / 'lib/modules',
+                                     self.jdk / 'release', self.jdk / 'lib/ct.sym']):
+            path.write_bytes(path.read_bytes() + b'\n')
+            self.trial(str(index))
+        self.assertEqual(9, len(self.runs.read_bytes()))
+        (self.jdk / 'fail').touch()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.trial('bad', source_count=2)
+        (self.jdk / 'fail').unlink()
+        self.trial('good', source_count=2)
+        self.assertEqual(11, len(self.runs.read_bytes()))
+
+    def test_corrupt_or_linked_payload_is_never_used(self):
+        self.trial('first')
+        entry, = (self.root / '.sample-probes').iterdir()
+        entry.chmod(0o600)
+        entry.write_bytes(b'corrupt')
+        entry.chmod(0o400)
+        with self.assertRaisesRegex(ValueError, 'probe cache'):
+            self.trial('second')
+        entry.unlink()
+        entry.symlink_to(self.compiler)
+        with self.assertRaisesRegex(ValueError, 'probe cache'):
+            self.trial('third')
+        self.assertEqual(b'x', self.runs.read_bytes())
+
+    def test_parallel_first_users_share_one_compiler(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(self.trial, ('one', 'ten')))
+        self.assertEqual(b'x', self.runs.read_bytes())
+        self.assertEqual(['hit', 'miss'], sorted(stats['probeCache'] for _, stats in results))
+
+    def test_external_manifest_classpath_disables_reuse(self):
+        for dose in ('one', 'ten'):
+            _, stats = self.trial(dose, manifest=b'Manifest-Version: 1.0\r\nClass-Path: ../other.jar\r\n')
+            self.assertEqual('bypass', stats['probeCache'])
+        self.assertEqual(b'xx', self.runs.read_bytes())
+
+    def test_untracked_class_in_trial_cannot_shadow_a_hit(self):
+        self.trial('first')
+        with self.assertRaisesRegex(ValueError, 'probe classpath'):
+            self.trial('second', shadow=True)
+
+    def test_changed_source_during_compilation_cannot_publish(self):
+        (self.jdk / 'mutate').touch()
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            self.trial('first')
+        self.assertFalse(list((self.root / '.sample-probes').iterdir()))
+
+    def test_compiler_settings_are_not_injected_on_a_hit(self):
+        self.trial('first')
+        command = [sys.executable, '-B', '-c',
+                   'from pathlib import Path; '
+                   'from verify_adjacency import _compile_probes; '
+                   '_compile_probes(Path("reader"), Path("jdk"), [], [], {}, Path("inputs"))']
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent), JDK_JAVAC_OPTIONS='@injected')
+        result = subprocess.run(command, cwd=self.root, capture_output=True, env=env)
+        self.assertIn(b'unexpected compiler option override', result.stderr)
+
+    def test_input_directory_is_never_used_as_a_cache(self):
+        self.seed = self.root / '.sample-probes'
+        self.seed.mkdir()
+        for dose in ('one', 'ten'):
+            _, stats = self.trial(dose)
+            self.assertEqual('bypass', stats['probeCache'])
+        self.assertEqual(b'xx', self.runs.read_bytes())
+        self.assertFalse(list(self.seed.iterdir()))
+
+    def test_compiler_must_still_be_executable(self):
+        self.trial('first')
+        self.compiler.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'compiler'):
+            self.trial('second')

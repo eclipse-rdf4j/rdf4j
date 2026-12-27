@@ -7,6 +7,8 @@ for tiny synthetic checks. The clone test requires macOS and APFS.
 The [1% and 10% checkpoint trials](compact-checkpoint-d4486b7.md) report
 source visits, posting repairs, coverage gaps and verified query results
 for an initial build followed by two mapped reopens on the same native files.
+The [mixed-language comparison](mixed-checkpoint-d72192ce.md) adds first-use
+author and title searches on the final reopen, with a separate work trace.
 
 ## Reuse a sample
 
@@ -148,7 +150,7 @@ Review the two JSON keys printed and merge them into the profile above, replacin
 from that same capture. The command checks the workspace and prints pins without building
 or opening a store. Run `python3 -B "$samples/prepare.py"` from the same directory
 with the usual arguments. It rechecks the pins and archive compatibility, replaces only the temporary LMDB
-classes and compiles the probes. A mismatch stops the run. In schema 2, `checkpoint.json`
+classes and prepares the probes. A mismatch stops the run. In schema 2, `checkpoint.json`
 identifies the effective classpath in `reader` and records the base and module digests in
 `verifiedLmdb`. Schema 1 continues to use the original reader.
 
@@ -164,7 +166,7 @@ from the independently verified capture. No gzip is regenerated. For `ten` suppl
 pins, counts and appropriate limits. Keep the new report directory separate from the cache.
 A stale reader, incompatible seed or failed restore ends the check without an import retry.
 
-The command extracts the pinned package libraries into scratch and compiles the local
+The command extracts the pinned package libraries into scratch and prepares the local
 [probe](SampleAdjacency.java) for Java 25. By default two JVMs with the configured processor count (default two) run
 sequentially on the same disposable pair. The probe checks the statement count, a nonempty
 ASK result, and one source visit per statement in each direction on the initial build.
@@ -182,8 +184,20 @@ A successful reopen verifies the preceding close. The final close is unproven, s
 keeps `lastSealVerified` false. All stores, images and extracted libraries are disposable.
 This is a correctness check. Preparation and hashing can warm the cache.
 
-The receipt separates the supervisor's verification work in `validation`. `compileNs` covers
-one probe compilation. `seed.logicalBytes` counts the files hashed on the private clone,
+For consecutive 1% and 10% trials, use sibling report directories under a directory you
+own that other users cannot write. The first successful probe compile can populate a
+private `.sample-probes` directory there. Reuse checks the probe sources, ordered library
+hashes, compiler settings and JDK files. The cached class bytes are verified and copied into
+each fresh reader directory. Every trial still checks the seed, runs the requested JVMs
+and verifies the restored image. Leave `JDK_JAVAC_OPTIONS` unset. An unsafe or damaged
+matching entry stops the trial. Use a fresh report parent to compile independently.
+
+The receipt separates the supervisor's verification work in `validation`. `probeCache` reports
+`miss`, `hit` or `bypass`. A hit and its original miss share a `probeKey`. `compileNs` is
+zero on a hit. `probePreparationNs` includes cache checks, any compilation and copying.
+A full cache (16 entries up to 1 MiB each), an unsupported toolchain layout or an external
+manifest classpath bypasses new additions. Existing verified entries remain available.
+`seed.logicalBytes` counts the files hashed on the private clone,
 and `seed.validationAndCloneNs` includes inventory checks and cloning. Each entry in
 `opens` identifies the phase and reports `runtimeBeforeNs` and `runtimeAfterNs`. Each of these
 checks processes `runtimeBytesPerCheck` bytes of pinned files. `imageAfter` covers the closed

@@ -1,12 +1,14 @@
 # Copyright (c) 2026 Eclipse RDF4J contributors.
 # SPDX-License-Identifier: BSD-3-Clause
 """Optional stopped-pair qualification for sample-cache/prepare.py."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -122,6 +124,128 @@ def _extract(boot, folder, *, require_unicode_option=False, mixed=False, replace
     return jars
 
 
+def _closed_classpath(jars):
+    # Javac follows manifest Class-Path. Simple sibling names stay in the fresh, pinned library directory.
+    for jar in jars:
+        with zipfile.ZipFile(jar) as archive:
+            for info in archive.infolist():
+                if info.filename.upper() == 'META-INF/MANIFEST.MF':
+                    raw = re.sub(rb'(?:\r\n?|\n) ', b'', archive.read(info))
+                    for line in raw.splitlines():
+                        if line.lower().startswith(b'class-path:') and any(
+                                not re.fullmatch(rb'[a-zA-Z0-9_.+-]+\.jar', name) for name in line[11:].split()):
+                            return False
+    return True
+
+
+@contextmanager
+def _probe_lock(out, seed):
+    if os.name != 'posix':
+        yield None
+        return
+    import fcntl
+
+    parent = out.parent.stat()
+    cache = out.parent / '.sample-probes'
+    if parent.st_uid != os.geteuid() or parent.st_mode & 0o022 or not samples.disjoint(seed, cache):
+        yield None
+        return
+    cache.mkdir(mode=0o700, exist_ok=True)
+    info = cache.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
+            and not cache.samefile(out), 'unsafe probe cache')
+    fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        require(os.path.samestat(info, os.fstat(fd)) and os.path.samestat(info, cache.lstat()), 'changed probe cache')
+        yield cache
+    finally:
+        os.close(fd)
+
+
+def _load_probes(entry, key):
+    info = entry.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o400 and 0 < info.st_size <= 1 << 20,
+            'unsafe probe cache payload')
+    with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+        require(os.path.samestat(os.fstat(f.fileno()), info), 'changed probe cache entry')
+        payload = f.read((1 << 20) + 1)
+    require(entry.name == key + '.' + hashlib.sha256(key.encode() + payload).hexdigest()
+            and len(payload) == info.st_size, 'corrupt probe cache payload')
+    return [bytes.fromhex(row.decode('ascii')) for row in payload.splitlines()]
+
+
+def _compile_probes(folder, jdk, jars, probes, runtime, seed):
+    started = time.monotonic_ns()
+    out = folder.parent
+    package = folder / 'org/eclipse/rdf4j/sail/lmdb'
+    classes = [(package / 'evaluation' if p.stem == 'MixedRoutes' else package) / (p.stem + '.class')
+               for p in probes]
+    if (package / 'SampleMixed.class') in classes:
+        classes.append(package / 'SampleMixed$Case.class')
+    flags = ['--release', '25', '-proc:none', '-J-XX:ActiveProcessorCount=2']
+    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE') if k in os.environ}
+    require(not any(os.getenv(k) for k in ('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS',
+                                           'JDK_JAVAC_OPTIONS')), 'unexpected compiler option override')
+    require(os.access(jdk / 'bin/javac', os.X_OK), 'unavailable probe compiler')
+    vm = 'lib/server/libjvm.dylib' if sys.platform == 'darwin' else 'lib/server/libjvm.so'
+    toolchain = [jdk / name for name in ('release', 'bin/java', 'bin/javac', 'lib/modules', 'lib/ct.sym', vm)]
+    elapsed = 0
+    status = 'bypass'
+    with (out / 'compile.log').open('xb') as log, _probe_lock(out, seed) as cache:
+        require(set(folder.iterdir()) == set(jars), 'unexpected entry in probe classpath')
+        if cache and all(p.is_file() and p.resolve() == p for p in toolchain):
+            # Extraction has already pinned the ordered classpath, including any verified LMDB substitution.
+            inputs = {p: runtime[p] for p in [*probes, *jars]}
+            inputs.update((p, seeds.sha(p)) for p in toolchain)
+            require(all(runtime.get(p, digest) == digest for p, digest in inputs.items()), 'probe toolchain changed')
+            key = hashlib.sha256(json.dumps([1, str(jdk), flags, env, [(p.name, h) for p, h in inputs.items()],
+                                             [p.name for p in classes]]).encode()).hexdigest()
+            entries = list(cache.iterdir())
+            matches = [p for p in entries if p.name.startswith(key + '.')]
+            require(len(matches) <= 1, 'ambiguous probe cache entry')
+            if matches:
+                entry, = matches
+                data = _load_probes(entry, key)
+                require(len(data) == len(classes), 'incomplete probe cache')
+                status = 'hit'
+                log.write(b'Reused verified Java 25 probe classes.\n')
+            elif len(entries) < 16 and _closed_classpath(jars):
+                status = 'miss'
+        if status != 'hit':
+            cp = os.pathsep.join(map(str, [folder, *jars]))
+            start = time.monotonic_ns()
+            subprocess.run([jdk / 'bin/javac', *flags, '-J-Djava.io.tmpdir=' + str(folder),
+                            '-cp', cp, '-d', folder, *probes], env=dict(env, HOME=str(folder), TMPDIR=str(folder)),
+                           check=True, timeout=90, stdout=log, stderr=subprocess.STDOUT)
+            elapsed = time.monotonic_ns() - start
+            data = [p.read_bytes() for p in classes]
+        require(all(blob.startswith(bytes.fromhex('cafebabe00000045')) for blob in data), 'invalid Java 25 probe')
+        for path, blob in zip(classes, data):
+            if status == 'hit':
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open('xb') as dest:
+                    dest.write(blob)
+            runtime[path] = hashlib.sha256(blob).hexdigest()
+            require(seeds.sha(path) == runtime[path], 'probe class changed')
+        require(set(folder.rglob('*.class')) == set(classes), 'unexpected probe class inventory')
+        if status == 'miss':
+            require(all(seeds.sha(p) == h for p, h in inputs.items()), 'inputs changed during probe compilation')
+            payload = b'\n'.join(blob.hex().encode() for blob in data)
+            require(len(payload) <= 1 << 20, 'oversized probe cache entry')
+            entry = cache / (key + '.' + hashlib.sha256(key.encode() + payload).hexdigest())
+            with tempfile.TemporaryDirectory(dir=cache) as work:
+                stage = Path(work) / 'classes'
+                stage.write_bytes(payload)
+                stage.chmod(0o400)
+                stage.rename(entry)
+    stats = dict(compileNs=elapsed, probeCache=status, probePreparationNs=time.monotonic_ns() - started)
+    if status != 'bypass':
+        stats['probeKey'] = key
+    return classes, stats
+
+
 def _coverage(log):
     with log.open(errors='replace') as stream:
         publications = [line for line in stream if 'Published in-memory adjacency structures:' in line]
@@ -233,18 +357,7 @@ def verify(args, sample, loader):
         jars = _extract(boot, folder, require_unicode_option=extend or 'unicodePostings' in plan, mixed=mixed,
                         replacement=replacement, runtime=runtime)
         cp = os.pathsep.join(map(str, [folder, *jars]))
-        with (out / 'compile.log').open('xb') as log:
-            start = time.monotonic_ns()
-            subprocess.run([jdk / 'bin/javac', '--release', '25', '-proc:none', '-J-XX:ActiveProcessorCount=2',
-                            '-J-Djava.io.tmpdir=' + tmp, '-cp', cp, '-d', folder, *probes],
-                           check=True, timeout=90, stdout=log, stderr=subprocess.STDOUT)
-            compile_ns = time.monotonic_ns() - start
-        package = folder / 'org/eclipse/rdf4j/sail/lmdb'
-        for probe in probes:
-            parent = package / 'evaluation' if probe.stem == 'MixedRoutes' else package
-            require((parent / (probe.stem + '.class')).is_file(), 'missing probe class')
-        compiled = list(folder.rglob('*.class'))
-        runtime.update((p, seeds.sha(p)) for p in compiled)
+        compiled, preparation = _compile_probes(folder, jdk, jars, probes, runtime, args.cache)
         reader = plan['bootSha256']
         if replacement is not None:
             reader, reader_proof = verified_reader.evidence(plan, jars, runtime, compiled, folder)
@@ -258,7 +371,9 @@ def verify(args, sample, loader):
         if 'jvmPreset' in plan:
             extra.update(jvmPreset=plan['jvmPreset'], jvmOptions=jvm_options)
         with fixture(args.cache, out, seed) as arm:
-            validation = _validation(arm.root / (seed.dose + '-load') / 'seed.json', runtime, compile_ns)
+            receipt = arm.root / (seed.dose + '-load') / 'seed.json'
+            validation = _validation(receipt, runtime, preparation.pop('compileNs'))
+            validation.update(preparation)
             for mode in ('build', 'restore'):
                 prep = out / 'prepare.log' if extend and mode == 'restore' else None
                 proof = arm.run(command, out / (mode + '.log'), mode=mode, runtime=runtime,
