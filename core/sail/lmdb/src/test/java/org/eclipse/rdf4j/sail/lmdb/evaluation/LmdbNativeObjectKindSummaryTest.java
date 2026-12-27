@@ -16,6 +16,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -30,6 +32,111 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeObjectKindSummaryTest {
+	@Test
+	void bareContainsRejectsNonStringDomainsWithoutReadingTheirValues(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:kind");
+			var graph = vf.createIRI("urn:g");
+			var broken = vf.createLiteral("needle", XSD.DECIMAL);
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.begin();
+				con.add(s, p, broken);
+				con.add(s, p, broken, graph);
+				con.add(s, p, vf.createLiteral("+01.00000", XSD.DECIMAL));
+				con.add(s, p, vf.createLiteral("Point(1 2)", CoreDatatype.GEO.WKT_LITERAL.getIri()));
+				con.add(s, p, vf.createBNode("needle"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = query("isLiteral").replace("isLiteral(?o)", "CONTAINS(?o, 'needle')");
+			checkMixed(actual, expected, query);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void typedContainsRetainsErrorsAndUnprovedValues(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:kind");
+			var graph = vf.createIRI("urn:g");
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, vf.createLiteral("needle", XSD.DECIMAL));
+				con.add(s, p, vf.createLiteral("needle", CoreDatatype.GEO.WKT_LITERAL.getIri()));
+				con.add(s, p, vf.createLiteral("5.0", XSD.DECIMAL));
+				con.add(s, p, vf.createIRI("urn:needle"));
+				con.add(s, p, vf.createTripleTerm(s, p, vf.createLiteral("needle")));
+				con.add(s, p, vf.createBNode("needle"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String contains = "CONTAINS(?o, 'needle')";
+			String query = query("isLiteral").replace("isLiteral(?o)", contains);
+			String negated = query.replace(contains, "!" + contains);
+			checkMixed(actual, expected, negated);
+			String lexical = query.replace(contains, "CONTAINS(STR(?o), 'needle')");
+			String bound = "SELECT (COUNT(?v) AS ?n) WHERE { ?s <urn:kind> ?o "
+					+ "BIND(sameTerm(" + contains + ", false) AS ?v) }";
+			for (String variant : new String[] { lexical, bound,
+					query.replace(contains, "COALESCE(" + contains + ", true)"),
+					query.replace(contains, contains + " || isBlank(?o)"),
+					query.replace(contains, "sameTerm(" + contains + ", false)") }) {
+				assertThat(one(actual, variant)).as(variant).isEqualTo(one(expected, variant));
+			}
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			BindingSet original = one(pinned, query);
+			for (var term : new Literal[] { vf.createLiteral("needle"), vf.createLiteral("needle", "no"),
+					vf.createLiteral("needle", "en", Literal.BaseDirection.LTR),
+					vf.createLiteral("needle", vf.createIRI("urn:custom")) }) {
+				for (var con : connections) {
+					con.begin();
+					con.add(s, p, term);
+					if (term.getCoreDatatype() == CoreDatatype.XSD.STRING) {
+						con.add(s, p, vf.createLiteral("needle", XSD.STRING), graph);
+					}
+					con.commit();
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				for (String variant : new String[] { query, negated, lexical, bound }) {
+					assertThat(one(actual, variant)).as(variant).isEqualTo(one(expected, variant));
+				}
+				assertThat(one(pinned, query)).isEqualTo(original);
+				for (var con : connections) {
+					con.remove(s, p, term);
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			}
+			AdjacencyEngagementTestAccess.foldHead(store);
+			checkMixed(actual, expected, query);
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
 	@Test
 	void taggedReferencesDoNotEvictSparseCustomDatatypes(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)

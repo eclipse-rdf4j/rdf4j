@@ -265,7 +265,11 @@ final class LmdbNativePredicateProof {
 		return new InputProof(null, null, null, null, new LengthTest(accepted), null);
 	}
 
-	private record TextTest(NativePackedLexical text) implements PackedCondition {
+	private record TextTest(NativePackedLexical text, boolean bareContains) implements PackedCondition {
+		private static final long STRING_TAGS = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.STRING)
+				| 1L << ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING)
+				| 1L << ValueIds.coreDatatypeTag(CoreDatatype.RDF.DIRLANGSTRING);
+
 		@Override
 		public boolean matches(long id) {
 			return KernelScalar.PackedString.matches(text.kind(), text.width(), text.needle(), id);
@@ -409,10 +413,25 @@ final class LmdbNativePredicateProof {
 	}
 
 	record InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
-			LmdbNativeValueCodec.DecodedValue scalar, Logic logic, NativePackedLexical text) {
+			LmdbNativeValueCodec.DecodedValue scalar, Logic logic, TextTest text) {
 		private InputProof(KernelTermKindProof kinds, LmdbNativePackedCalendar.ComparisonKey constant, CompareOp op,
 				LmdbNativeValueCodec.DecodedValue scalar) {
 			this(kinds, constant, op, scalar, null, null);
+		}
+
+		// A non-string left operand of bare CONTAINS is an error even for ill-typed values.
+		// Negation preserves ERROR. Only a complete FILTER may turn it into rejection.
+		Selection textErrors(NativeAdjacency view) {
+			if (logic instanceof Negation negation) {
+				return negation.operand.textErrors(view);
+			}
+			if (text == null || !text.bareContains) {
+				return null;
+			}
+			var histogram = view.literalHistogram();
+			return histogram != null && (histogram.tags() & TextTest.STRING_TAGS) == 0
+					? new Selection(0, histogram, 0)
+					: null;
 		}
 
 		PackedCondition bind(NativeAdjacency view) {
@@ -470,7 +489,7 @@ final class LmdbNativePredicateProof {
 				return null;
 			}
 			if (text != null) {
-				return type == CoreDatatype.XSD.STRING ? new TextTest(text) : null;
+				return type == CoreDatatype.XSD.STRING ? text : null;
 			}
 			if (type == CoreDatatype.XSD.STRING && scalar.coreDatatype() == CoreDatatype.XSD.STRING) {
 				String label = scalar.label();
@@ -631,10 +650,13 @@ final class LmdbNativePredicateProof {
 		return true;
 	}
 
-	static InputProof textProof(NativeLexicalOps.Kind kind, String needle) {
-		return encodable(needle)
-				? new InputProof(null, null, null, null, null, NativePackedLexical.compile(kind, needle))
-				: null;
+	static InputProof textProof(NativeLexicalOps.Kind kind, String needle, boolean direct) {
+		if (!encodable(needle)) {
+			return null;
+		}
+		var test = new TextTest(NativePackedLexical.compile(kind, needle),
+				direct && kind == NativeLexicalOps.Kind.CONTAINS);
+		return new InputProof(null, null, null, null, null, test);
 	}
 
 	static InputProof comparisonProof(LmdbNativeValueCodec.DecodedValue value, CompareOp op) {
@@ -811,6 +833,10 @@ final class LmdbNativePredicateProof {
 						}
 						test = new PackedTest(bounds.type(), proof.op(), proof.constant().key());
 					} else {
+						var errors = forced ? null : proof.textErrors(view);
+						if (errors != null) {
+							return simplify(input, producers, row, view, errors);
+						}
 						test = proof.bind(view, true);
 						var zones = forced ? null : timezoneCount(test, view);
 						if (zones != null && (zones.statements == 0 || zones.statements == zones.population)) {

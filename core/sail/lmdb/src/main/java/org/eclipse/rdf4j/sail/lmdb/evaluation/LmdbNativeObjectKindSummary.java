@@ -124,7 +124,7 @@ final class LmdbNativeObjectKindSummary {
 							return null;
 						}
 						selection = proof.classifyCalendar(bounds, row);
-					} else {
+					} else if ((selection = proof.textErrors(view)) == null) {
 						var test = proof.bind(view);
 						if (test == null) {
 							return null;

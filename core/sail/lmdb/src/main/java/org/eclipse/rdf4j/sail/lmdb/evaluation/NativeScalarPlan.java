@@ -365,7 +365,8 @@ final class NativeScalarPlan {
 			}
 			String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
 			var kind = stringPredicate(call.getURI());
-			return needle == null || kind == null ? null : LmdbNativePredicateProof.textProof(kind, needle);
+			return needle == null || kind == null ? null
+					: LmdbNativePredicateProof.textProof(kind, needle, call.getArgs().getFirst() instanceof Var);
 		}
 		if (value instanceof ListMemberOperator list) {
 			var args = list.getArguments();

@@ -501,6 +501,44 @@ class LmdbNativePredicateProofTest {
 	}
 
 	@Test
+	void containsRechecksTheTypedDomainForPreparedRows(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String query = "SELECT ?s ?o WHERE { ?s <urn:kind> ?o FILTER(CONTAINS(?o, 'needle')) }";
+		String lexical = query.replace("CONTAINS(?o,", "CONTAINS(STR(?o),");
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:kind");
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, vf.createLiteral("1.00", XSD.DECIMAL));
+				con.add(s, p, vf.createLiteral("needle", XSD.DECIMAL));
+				con.add(s, p, vf.createBNode("needle"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			var prepared = actual.prepareTupleQuery(query);
+			check(prepared, expected, query, 0, "predicateInputsRejectedActual=1");
+			check(actual.prepareTupleQuery(lexical), expected, lexical, 1, null);
+			for (var con : connections) {
+				con.add(s, p, vf.createLiteral("needle", "no"));
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			check(prepared, expected, query, 1, null);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
 	void filtersAreSpecializedPerInvocationBeforeOpeningScansAndJoins(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
