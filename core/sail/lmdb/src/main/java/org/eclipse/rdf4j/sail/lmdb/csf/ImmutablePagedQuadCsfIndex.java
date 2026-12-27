@@ -6413,6 +6413,21 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return ((long) page << 32) | unpackLocalRow(reference);
 		}
 
+		/** Bound page in this domain, even when the scan started in a clipped window. */
+		@InternalUseOnly
+		public long pageOfCursor(PageCursor cursor) {
+			owner.ensureOpen();
+			if (cursor.owner != owner || !cursor.ready) {
+				return -1;
+			}
+			int first = owner.partitionStart(partition);
+			int shard = cursor.shardIndex;
+			return shard >= first && shard < first + owner.partitionSize(partition)
+					&& cursor.current == owner.shardAt(shard)
+							? pageStart(shard) - pageStart(first) + cursor.page
+							: -1;
+		}
+
 		/** Partition-local head page of an already resolved CSF run, or -1 outside this partition. */
 		@InternalUseOnly
 		public long pageOfRunHandle(long handle) {

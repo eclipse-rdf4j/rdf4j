@@ -283,6 +283,19 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(unindexed.explain(Explanation.Level.Telemetry).toString())
 						.doesNotContain("lexicalCandidateScansActual=");
 			}
+			// The folded posting still proposes Bergen. Its raw spelling lacks the required uppercase pairs.
+			for (String strategy : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
+				var uppercase = (SailTupleQuery) connection.prepareTupleQuery(query.replace("Bergen", "BERGEN"));
+				uppercase.setForcedLmdbExecutionStrategy(strategy);
+				try (var result = uppercase.evaluate()) {
+					assertThat(result.hasNext()).isFalse();
+				}
+				assertThat(uppercase.explain(Explanation.Level.Telemetry).toString()).as(strategy)
+						.containsPattern("lexicalCandidateIdsActual=1\\b")
+						.containsPattern("nativeIrRootsVisitedActual=2\\b")
+						.containsPattern("nativeIrValueFilterEvaluationsActual=2\\b")
+						.contains("lexicalPrefixPagesSkippedActual=");
+			}
 			String ask = query.replace("SELECT ?s ?p ?o", "ASK");
 			var missing = connection.prepareBooleanQuery(ask.replace("Bergen", "zzz"));
 			assertThat(missing.evaluate()).isFalse();

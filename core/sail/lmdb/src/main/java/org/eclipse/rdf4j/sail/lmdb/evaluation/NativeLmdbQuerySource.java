@@ -1889,6 +1889,12 @@ public interface NativeLmdbQuerySource {
 		default void publishTrigramMatches(long page, long key, long[] mask, int rows) {
 		}
 
+		/** Certified absence only for the current page of a cursor belonging to this same binding. */
+		@InternalUseOnly
+		default boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe) {
+			return false;
+		}
+
 		/** Certified absence only, using a positive run handle from find on this same binding. */
 		@InternalUseOnly
 		default boolean lexicalMaskExcludesRun(long handle, int[] probe) {

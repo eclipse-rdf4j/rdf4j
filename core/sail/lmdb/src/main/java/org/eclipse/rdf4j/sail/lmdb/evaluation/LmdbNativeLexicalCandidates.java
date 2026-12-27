@@ -854,6 +854,9 @@ final class LmdbNativeLexicalCandidates {
 		private final Anchors choices;
 		private final RowState row;
 		private final KernelRuntime.MemoryAccount memory;
+		private static final long[] EMPTY_ROWS = new long[16];
+		private final int[] literalProbe;
+		private long skippedPages;
 		private final SharedPosting shared;
 		private int ordinal = -1;
 		private PageCandidates candidates;
@@ -872,6 +875,15 @@ final class LmdbNativeLexicalCandidates {
 				KernelRuntime.MemoryAccount memory, SharedPosting shared) {
 			this.shared = shared;
 			this.wildcard = wildcard;
+			// The choices are mandatory conjuncts. A case conversion may introduce absent raw text.
+			int[] probe = null;
+			for (int i = 0; i < choices.size && probe == null; i++) {
+				var option = choices.options[i];
+				if (option.mode() == CaseMode.NONE) {
+					probe = NativeLexicalProbe.compile(NativeLexicalOps.contains(option.needle()));
+				}
+			}
+			this.literalProbe = probe;
 			this.choices = choices;
 			this.row = row;
 			this.memory = memory;
@@ -906,7 +918,20 @@ final class LmdbNativeLexicalCandidates {
 					}
 				}
 			}
-			return candidates == null ? null : candidates.select(page, count);
+			// Retain the selected posting. Only pages with possible survivors need another check.
+			long[] possible = candidates == null ? null : candidates.select(page, count);
+			if (literalProbe == null || current < 0 || count > EMPTY_ROWS.length * Long.SIZE
+					|| possible != null && Arrays.equals(possible, EMPTY_ROWS)) {
+				return possible;
+			}
+			// Generated scans may skip callbacks after earlier proofs. Use the positioned cursor,
+			// never a callback count or a worker-local page number.
+			var plane = wildcard.lexicalPlane();
+			if (plane != null && plane.lexicalMaskExcludesPage(page, literalProbe)) {
+				skippedPages++;
+				return EMPTY_ROWS;
+			}
+			return possible;
 		}
 
 		@Override
@@ -925,6 +950,8 @@ final class LmdbNativeLexicalCandidates {
 		@Override
 		public void close() {
 			release();
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPrefixPagesSkippedActual", skippedPages);
+			skippedPages = 0;
 		}
 	}
 

@@ -978,6 +978,17 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe) {
+		ensureOpen();
+		if (probe == null || !baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				|| !(cursor instanceof DirectPageCursor direct) || direct.overlay != null) {
+			return false;
+		}
+		long page = baseKeys.pageOfCursor(direct.delegate);
+		return page >= 0 && lexicalMaskGap(page, probe, 1) > 0;
+	}
+
+	@Override
 	public boolean lexicalMaskExcludesRun(long handle, int[] probe) {
 		ensureOpen();
 		if (probe == null || !baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT

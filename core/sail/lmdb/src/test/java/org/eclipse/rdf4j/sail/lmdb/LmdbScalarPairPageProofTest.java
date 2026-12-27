@@ -76,6 +76,7 @@ class LmdbScalarPairPageProofTest {
 			var hit = VF.createLiteral(HIT, "ru");
 			loader.add(VF.createIRI("urn:hit:1"), positive, hit);
 			loader.add(VF.createIRI("urn:hit:2"), positive, hit);
+			loader.add(VF.createIRI("urn:link"), VF.createIRI("urn:resource"), VF.createIRI("urn:東京"));
 			loader.commit();
 		} finally {
 			seed.shutDown();
@@ -98,6 +99,13 @@ class LmdbScalarPairPageProofTest {
 				}
 				check(store, db, backend, true);
 				check(store, db, backend, false);
+				checkWildcard(db, restored ? "irKernelWildcard" : "irKernelWildcardInterpreted");
+				var base = direct.publishedStateForTest().base();
+				try (var pin = direct.acquire(base.baseRevision());
+						var planes = direct.bindWildcardAdjacency(pin, false, true, null)) {
+					LmdbBoundLexicalProofTest.assertWildcardWindow(planes,
+							store.getBackingStore().valueStore().getId(VF.createIRI("urn:positive")));
+				}
 				if (restored) {
 					checkOverlay(store, db);
 				}
@@ -184,6 +192,36 @@ class LmdbScalarPairPageProofTest {
 		checkCount(db, backend, pattern, "CONTAINS(LCASE(STR(?o)),'߆жi汗')", 0);
 		// The stored pair is uppercase. A raw absence cannot reject its case-transformed match.
 		checkCount(db, backend, pattern, "CONTAINS(LCASE(STR(?o)),'ж߆')", positive ? 2 : 0);
+	}
+
+	private static void checkWildcard(RepositoryConnection db, String backend) {
+		var query = (SailTupleQuery) db.prepareTupleQuery(
+				"SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o),'Ж߆')) }");
+		query.setLmdbResultCacheRequested(false);
+		query.setForcedLmdbExecutionStrategy(backend);
+		var trace = query.explain(Explanation.Level.Telemetry);
+		var root = trace.toGenericPlanNode();
+		try (var rows = query.evaluate()) {
+			var actual = rows.stream().toList();
+			assertThat(actual).extracting(row -> row.getValue("s"))
+					.containsExactlyInAnyOrder(VF.createIRI("urn:hit:1"), VF.createIRI("urn:hit:2"));
+			assertThat(actual).allSatisfy(row -> {
+				assertThat(row.getValue("o")).isEqualTo(VF.createLiteral(HIT, "ru"));
+				assertThat(row.getValue("p")).isEqualTo(VF.createIRI("urn:positive"));
+			});
+		}
+		String route = backend.equals("irKernelWildcard") ? "nativeIrFusedWildcardScansActual"
+				: "nativeIrInterpretedWildcardScansActual";
+		assertThat(work(root, route)).as("%s", trace).isPositive();
+		assertThat(work(root, "lexicalPrefixPagesSkippedActual")).as("%s", trace).isGreaterThan(64L);
+		assertThat(work(root, "nativeIrRootsVisitedActual")).as("%s", trace).isBetween(1L, 12000L);
+		var iri = (SailTupleQuery) db.prepareTupleQuery(
+				"SELECT ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o),'東京')) }");
+		iri.setLmdbResultCacheRequested(false);
+		iri.setForcedLmdbExecutionStrategy(backend);
+		try (var rows = iri.evaluate()) {
+			assertThat(rows.stream().map(row -> row.getValue("o")).toList()).containsExactly(VF.createIRI("urn:東京"));
+		}
 	}
 
 	private static void checkNested(RepositoryConnection db, String backend, boolean positive, long pages,

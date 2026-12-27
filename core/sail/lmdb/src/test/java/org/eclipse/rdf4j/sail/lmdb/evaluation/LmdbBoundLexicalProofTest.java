@@ -41,6 +41,34 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.Test;
 
 public final class LmdbBoundLexicalProofTest {
+	public static void assertWildcardWindow(NativeLmdbQuerySource.WildcardAdjacency planes, long predicate) {
+		int ordinal = planes.predicateOrdinal(predicate);
+		assertThat(ordinal).isNotNegative();
+		planes.bind(ordinal);
+		long last = planes.pageCount() - 1;
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var recipe = new LmdbNativeStringMatcher.Recipe("Ж߆", 2, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		var window = new LmdbNativeKernelPartitions.WildcardPageWindow(planes, ordinal, 1, last + 1);
+		try (var pages = window.openPageCursor();
+				var program = new LmdbNativeLexicalCandidates.WildcardCandidates(window, recipe, row, null)) {
+			assertThat(pages.advance()).isTrue();
+			assertThat(program.candidateRows(pages, pages.rowCount())).containsOnly(0L);
+			var folded = new LmdbNativeStringMatcher.Recipe("ж߆", 2, LmdbNativeStringMatcher.Kind.CONTAINS,
+					LmdbNativeStringMatcher.CaseMode.LOWER);
+			try (var unsupported = new LmdbNativeLexicalCandidates.WildcardCandidates(window, folded, row, null)) {
+				assertThat(unsupported.candidateRows(pages, pages.rowCount())).isNull();
+			}
+			// Prior pages may have been skipped by a generated context/header proof.
+			for (long i = 2; i <= last; i++) {
+				assertThat(pages.advance()).isTrue();
+			}
+			assertThat(program.candidateRows(pages, pages.rowCount())).isNull();
+		}
+	}
+
 	@Test
 	void fillsAnUnknownLearnedLeafWithAnAbsenceOnly() throws IOException {
 		var source = mock(NativeLmdbQuerySource.class);
