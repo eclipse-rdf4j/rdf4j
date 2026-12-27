@@ -321,6 +321,137 @@ class LmdbMixedOwnerRestoreTest {
 	}
 
 	@Test
+	void guardedPackedRepairProtectsAndThenReleasesAnIdForAnEqualSizeRewrite(@TempDir File dir) throws Exception {
+		saveWithUnfundedOwner(dir, Fixture.PACKED);
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+		var started = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		var store = LmdbRestoredLexicalBuildTest.gated(dir, LmdbPostingSectionTest.config(true)
+				.setInlineLiterals(true)
+				.setValueOverlayEnabled(false)
+				.setAsyncValueCleanup(false), started, release);
+		var repository = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var prior = repository.getConnection(); var writer = repository.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(started.await(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			var vf = writer.getValueFactory();
+			var subject = vf.createIRI("urn:s");
+			var label = vf.createIRI("urn:label");
+			long p = values.getId(label);
+			var decoy = vf.createLiteral(LmdbPostingSectionTest.letters(7777), "en");
+			var first = vf.createLiteral("xhelmet1", "en");
+			var last = vf.createLiteral("yhelmet2", "en");
+			long id = values.getId(decoy);
+			assertThat(id).isPositive();
+			var base = direct.publishedStateForTest().base();
+			var original = base.summaries();
+			int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			var domain = base.keyDomain(base.bindPredicate(p), incoming);
+			long position = domain.lowerBoundOrdinal(id);
+			assertThat(domain.keyAt(position)).isEqualTo(id);
+			assertThat(base.planeStatistics().inlineLiteralRoots(p)).isEqualTo(4097);
+			var plane = base.eager(base.bindPredicate(p), incoming);
+			assertThat(plane.changes.exceptionCount()).isEqualTo(2);
+			assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isFalse();
+			long size = writer.size();
+			try (var pin = direct.acquire(base.baseRevision())) {
+				// Keep both edits pending so a competing fold cannot open a second gated worker.
+				direct.pauseApplierForTest(true);
+				try {
+					try (var scope = values.openValueResolutionScope(); var active = scope.activate()) {
+						prior.begin(IsolationLevels.SNAPSHOT);
+						checkPackedAnswers(prior);
+						writer.begin();
+						writer.remove(subject, label, decoy);
+						writer.add(subject, label, first);
+						writer.commit();
+						assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+						assertThat(values.getId(first)).isPositive().isNotEqualTo(id);
+						assertThat(writer.size()).isEqualTo(size);
+						checkPackedAnswers(prior);
+						assertThat(hits(writer, "?v")).containsExactly("urn:peer/blue helmet", "urn:peer/helmet",
+								"urn:s/blue helmet", "urn:s/helmet", "urn:s/xhelmet1");
+						prior.rollback();
+					}
+					// With the reader gone only the lexical job should keep the retired ID unavailable.
+					LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
+					LmdbGcTestMaintenance.drainRetirements(backing);
+					assertThat(values.hasCleanupValueProtection()).isFalse();
+					assertThat(values.estimatePersistedUnusedBatchWriteBytes(64)).isPositive();
+					assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isZero();
+					assertThat(values.getData(id)).isNotNull();
+					assertThat(base.lexicalPending()).isTrue();
+					release.countDown();
+					base.awaitLexicalForTest();
+					assertThat(base.summaries()).isSameAs(original);
+					assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isFalse();
+					assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
+					assertThat(values.getData(id)).isNull();
+					writer.begin();
+					writer.remove(subject, label, first);
+					writer.add(subject, label, last);
+					writer.commit();
+					assertThat(values.getId(last)).isEqualTo(id);
+					assertThat(values.allowsAdjacencyCheckpoint()).isFalse();
+					assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				} finally {
+					release.countDown();
+					direct.pauseApplierForTest(false);
+				}
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				direct.awaitCommitCleanupForTest();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(writer.size()).isEqualTo(size);
+				checkRecycledPackedAnswers(writer);
+				direct.consolidateNowForTest();
+				var folded = direct.publishedStateForTest().base();
+				assertThat(folded.baseRevision()).isEqualTo(base.baseRevision() + 2);
+				assertThat(pin.base()).isSameAs(base);
+				var current = folded.keyDomain(folded.bindPredicate(p), incoming);
+				assertThat(current.keyCount()).isEqualTo(domain.keyCount());
+				assertThat(current.keyAt(position)).isEqualTo(id);
+				assertThat(folded.planeStatistics().inlineLiteralRoots(p)).isEqualTo(4097);
+				checkRecycledPackedAnswers(writer);
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			}
+		} finally {
+			release.countDown();
+			repository.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore");
+		var reopened = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
+				.setInlineLiterals(true)
+				.setValueOverlayEnabled(false)
+				.setAsyncValueCleanup(false));
+		var after = new SailRepository(reopened);
+		LmdbDirectAdjacencyStore fresh;
+		try (var connection = after.getConnection()) {
+			assertThat(reopened.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			fresh = reopened.getBackingStore().directAdjacencyStore();
+			assertThat(fresh.snapshotMetrics().pass3SourceVisits).isPositive();
+			fresh.publishedStateForTest().base().awaitLexicalForTest();
+			checkRecycledPackedAnswers(connection);
+		} finally {
+			after.shutDown();
+		}
+		assertThat(fresh.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static void checkRecycledPackedAnswers(RepositoryConnection c) {
+		assertThat(hits(c, "?v")).containsExactly("urn:peer/blue helmet", "urn:peer/helmet",
+				"urn:s/blue helmet", "urn:s/helmet", "urn:s/yhelmet2");
+		assertThat(hits(c, "STR(?v)")).containsExactly("urn:peer/blue helmet", "urn:peer/helmet",
+				"urn:peer/urn:helmet", "urn:s/blue helmet", "urn:s/helmet", "urn:s/urn:helmet", "urn:s/yhelmet2");
+	}
+
+	@Test
 	void unrelatedReplayCannotRetainUnfundedMixedOwner(@TempDir File dir) throws Exception {
 		saveWithUnfundedOwner(dir, Fixture.PLAIN);
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
