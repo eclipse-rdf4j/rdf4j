@@ -678,21 +678,21 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return null;
 		}
 		return new ToIntFunction<>() {
-			private boolean pending = true;
+			private boolean pending = changed.length > 0;
 			private long[] single = first;
 
 			@Override
 			public int applyAsInt(long[] ids) {
-				if (pending) {
-					pending = false;
-					if (changed.length > 0) {
-						System.arraycopy(changed, 0, ids, 0, changed.length);
-						return changed.length;
-					}
-				}
-				while (single != null || batches != null) {
+				while (pending || single != null || batches != null) {
 					if (checkpoint != null) {
 						checkpoint.run();
+					} else if (Thread.currentThread().isInterrupted()) {
+						return -1;
+					}
+					if (pending) {
+						System.arraycopy(changed, 0, ids, 0, changed.length);
+						pending = false;
+						return changed.length;
 					}
 					long[] input = single == null ? ids : single;
 					int n = single == null ? batches.applyAsInt(ids) : single.length;
