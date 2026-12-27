@@ -1113,12 +1113,31 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			a = b;
 			b = last;
 		}
-		// Selection is by increasing batch count. With an extended driver every peer is
-		// strictly unsigned ordered too. An unordered driver must never rescan such a peer.
-		while (anchors > 1 && !large[0].extended() && large[anchors - 1].extended()) {
-			anchors--;
+		if (anchors < 2 || large[0].extended() || !large[anchors - 1].extended()) {
+			return anchors;
 		}
-		return anchors;
+		// An extended peer must never enter the bounded rescan loop. Only pay for one
+		// ordered pass if it fits the estimated repeated reads of existing bounded peers.
+		int bounded = 1;
+		long saved = 0;
+		while (!large[bounded].extended()) {
+			saved += large[bounded++].entries();
+		}
+		saved *= large[0].batches() - 1L;
+		int include = bounded;
+		while (include < anchors && large[include].entries() <= saved) {
+			saved -= large[include++].entries();
+		}
+		if (include > bounded) {
+			// Sealed blocks certify their entire prefix, splices require strict order,
+			// and each bounded posting only needs a check of its live tail.
+			for (int i = 0; i < bounded; i++) {
+				if (!large[i].ordered()) {
+					return bounded;
+				}
+			}
+		}
+		return include;
 	}
 
 	private record SmallLists(int first, int scratch, int bound, long entries, long sorting) {
@@ -1214,7 +1233,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		for (int i = 1; i < anchors; i++) {
 			probes += large[i].entries();
 		}
-		if (anchors > 1 && driver.extended()) {
+		if (anchors > 1 && large[anchors - 1].extended()) {
+			for (int i = 0; !large[i].extended(); i++) {
+				probes += large[i].size;
+			}
 			// Each comparison advances a peer or finishes one driver ID for that peer.
 			// Only driver reads are mandatory. A peer may stop at its first value.
 			return new LexicalPostingProfile(ids, ids, 0, 0, probes + (anchors - 1L) * ids);
@@ -1348,7 +1370,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			this.count = count;
 			this.checkpoint = checkpoint;
 			driver.reset(lists[0]);
-			if (count > 1 && lists[0].extended()) {
+			if (count > 1 && lists[count - 1].extended()) {
 				hits = null;
 				peers = new Frames[count - 1];
 				for (int i = 0; i < peers.length; i++) {
@@ -1412,13 +1434,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		@Override
 		public long minimumPostingReads() {
-			return lists[0].minimumReads();
+			return peers != null ? lists[0].entries() : lists[0].minimumReads();
 		}
 
 		@Override
 		public int applyAsInt(long[] batch) {
 			while (driver.remaining > 0) {
-				boolean extended = lists[0].extended();
+				boolean extended = peers != null || lists[0].extended();
 				if (extended) {
 					if (checkpoint != null) {
 						checkpoint.run();

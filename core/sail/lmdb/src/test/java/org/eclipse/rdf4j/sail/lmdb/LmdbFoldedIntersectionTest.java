@@ -39,6 +39,88 @@ class LmdbFoldedIntersectionTest {
 			"hel lme met", "hel elm met", "hel elm lme");
 
 	@Test
+	void orderedShortDriverIncludesAffordableExtendedPeer() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = mixed(account, 105_250, 0)) {
+			var profile = index.profile("helmet", true);
+			assertNotNull(profile);
+			int[] checks = { 0 };
+			var stream = assertInstanceOf(LexicalPostingBatches.class,
+					index.candidateBatches("helmet", true, () -> checks[0]++));
+			var batch = new long[4096];
+			var seen = new BitSet();
+			int n;
+			while ((n = stream.applyAsInt(batch)) != 0) {
+				assertTrue(n > 0);
+				for (int i = 0; i < n; i++) {
+					int row = Math.toIntExact(batch[i] - BASE);
+					assertFalse(seen.get(row));
+					seen.set(row);
+				}
+			}
+			assertEquals(77, seen.cardinality(), "met should eliminate 214 first-three-only candidates");
+			assertEquals(77, seen.nextClearBit(0));
+			assertEquals(8605, profile.maximumIds());
+			assertEquals(8605, profile.minimumReads());
+			assertEquals(profile.minimumReads(), stream.minimumPostingReads());
+			assertEquals(0, profile.sortUnits());
+			assertTrue(profile.searchSteps() >= 105_250);
+			assertEquals(3 + 4 + 16 + 26, checks[0]);
+			assertThrows(CancellationException.class, () -> index.candidateBatches("helmet", true, () -> {
+				throw new CancellationException();
+			}).applyAsInt(batch));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void unorderedOrOversizedMixedStreamsRetainBoundedIntersection() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		for (int variant = 0; variant < 3; variant++) {
+			try (var index = mixed(account, variant == 0 ? 220_000 : 105_250, variant)) {
+				var profile = index.profile("helmet", true);
+				assertTrue(profile.sortUnits() > 0);
+				var stream = index.candidateBatches("helmet", true, null);
+				var batch = new long[4096];
+				var seen = new BitSet();
+				int n;
+				while ((n = stream.applyAsInt(batch)) != 0) {
+					assertTrue(n > 0);
+					for (int i = 0; i < n; i++) {
+						int row = Math.toIntExact(batch[i] - BASE);
+						assertFalse(seen.get(row));
+						seen.set(row);
+					}
+				}
+				assertEquals(291, seen.cardinality());
+				assertEquals(291, seen.nextClearBit(0));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	private static LmdbTrigramIndex mixed(LmdbAdjacencyMemoryAccount account, int extended, int variant) {
+		var index = LmdbTrigramIndex.create(account, new LmdbTrigramIndex.Sampling(1024, LmdbLexicalAnchors.ALL),
+				86_235 + extended, LmdbTrigramIndex.Alphabet.of(""), false);
+		// 77 hits, 291 first-three candidates. The four postings have 63,765, 14,447,
+		// 8,605 and extended entries, with a signed boundary inside the hel list.
+		var labels = List.of("HelMet", "hel elm lme", "lme", "elm", "hel", "met")
+				.stream()
+				.map(String::toCharArray)
+				.toList();
+		for (int i = 0; i < 86_235 + extended - 77; i++) {
+			int slot = i < 77 ? 0 : i < 291 ? 1 : i < 8605 ? 2 : i < 22_761 ? 3 : i < 86_235 ? 4 : 5;
+			var label = labels.get(slot);
+			// Repeat an ID beyond the inline duplicate check on the driver or its bounded peer.
+			boolean recycled = variant == 1 && i == 8000 || variant == 2 && i == 19_000;
+			index.add(BASE + (recycled ? 50 : i), label, label.length, 1);
+		}
+		index.sealWorker();
+		index.finishPublication();
+		return index;
+	}
+
+	@Test
 	void fourExtendedStreamsIntersectOnceAcrossSignBoundary(@TempDir Path dir) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		var descriptor = new ByteArrayOutputStream();
