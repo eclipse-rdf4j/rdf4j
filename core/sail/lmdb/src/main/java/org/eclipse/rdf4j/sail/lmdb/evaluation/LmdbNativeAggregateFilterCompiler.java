@@ -1091,11 +1091,11 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			} else {
 				return null;
 			}
-			long id = idOf(value);
-			if (id == UNKNOWN) {
-				return null;
-			}
-			accepted[acceptedSize] = id;
+			// A constant that the store does not hold keeps the UNKNOWN id and stays in the list. The filter decides a
+			// stored IRI or blank node by its id alone, so an absent resource costs no term read. An absent literal is
+			// compared by value: an equal number, boolean, date or language-tagged string can be stored in another
+			// spelling, and an absent term of any kind can still be produced by the query itself.
+			accepted[acceptedSize] = idOf(value);
 			acceptedValues[acceptedSize] = value;
 			acceptedSize++;
 		}
@@ -1106,7 +1106,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				acceptedSize == accepted.length ? accepted : Arrays.copyOf(accepted, acceptedSize),
 				acceptedSize == acceptedValues.length ? acceptedValues
 						: Arrays.copyOf(acceptedValues, acceptedSize),
-				(assuredMask & 1L << slot) == 0L);
+				(assuredMask & 1L << slot) == 0L, true);
 	}
 
 	NativeBooleanFilter compileCompare(Compare compare) {

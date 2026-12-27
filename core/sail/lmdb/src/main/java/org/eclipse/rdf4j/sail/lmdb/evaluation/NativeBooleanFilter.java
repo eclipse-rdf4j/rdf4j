@@ -1537,6 +1537,8 @@ final class ValueSetFilter implements NativeBooleanFilter {
 	final long[] accepted;
 	final Value[] queryValues;
 	final boolean checkBound;
+	/** The equality of an IN list: the generic list operator compares strictly in every evaluation mode. */
+	private final boolean strictEquality;
 	/** Present only for a domain built from the stored statement keys of exact probes. */
 	private final LongHashSet storedIds;
 	/** Worker-confined fallback for raw worker sources that do not carry a NativeExecutionContext. */
@@ -1547,19 +1549,22 @@ final class ValueSetFilter implements NativeBooleanFilter {
 	}
 
 	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues) {
-		this(source, slot, accepted, queryValues, true);
+		this(source, slot, accepted, queryValues, true, false);
 	}
 
-	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues, boolean checkBound) {
-		this(slot, accepted, queryValues, checkBound, false, null);
+	/** An accepted id may be {@code UNKNOWN}: the store does not hold that constant, and its query value decides. */
+	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues, boolean checkBound,
+			boolean strictEquality) {
+		this(slot, accepted, queryValues, checkBound, strictEquality, false, null);
 	}
 
 	private ValueSetFilter(int slot, long[] accepted, Value[] queryValues, boolean checkBound,
-			boolean workerConfined, LongHashSet storedIds) {
+			boolean strictEquality, boolean workerConfined, LongHashSet storedIds) {
 		this.slot = slot;
 		this.accepted = accepted;
 		this.queryValues = queryValues;
 		this.checkBound = checkBound;
+		this.strictEquality = strictEquality;
 		this.storedIds = storedIds;
 		this.workerState = workerConfined && storedIds == null ? new State(accepted.length) : null;
 	}
@@ -1572,7 +1577,7 @@ final class ValueSetFilter implements NativeBooleanFilter {
 				return null;
 			}
 		}
-		return new ValueSetFilter(slot, keys, null, true, false, ids);
+		return new ValueSetFilter(slot, keys, null, true, false, false, ids);
 	}
 
 	boolean matchesStoredIds() {
@@ -1609,7 +1614,8 @@ final class ValueSetFilter implements NativeBooleanFilter {
 
 	@Override
 	public ValueSetFilter forkForParallelWorker() {
-		return storedIds != null ? this : new ValueSetFilter(slot, accepted, queryValues, checkBound, true, null);
+		return storedIds != null ? this
+				: new ValueSetFilter(slot, accepted, queryValues, checkBound, strictEquality, true, null);
 	}
 
 	@Override
@@ -1629,6 +1635,11 @@ final class ValueSetFilter implements NativeBooleanFilter {
 				return true;
 			}
 		}
+		if (safeResourceId(id) && isStoredId(id, source)) {
+			// Two stored IRIs or blank nodes with different ids are different terms, no literal equals one, and a
+			// constant without an id is not in this view. Only a term of the query itself can still be equal.
+			return false;
+		}
 		State state = state(source);
 		Boolean cached = state == null ? null : state.memo.memoGet(id);
 		if (cached != null) {
@@ -1647,7 +1658,7 @@ final class ValueSetFilter implements NativeBooleanFilter {
 				// candidate gets its own error boundary (error || true = true)
 				try {
 					Value acceptedValue = acceptedValue(i, source, state);
-					if (acceptedValue != null && QueryEvaluationUtil.compareEQ(value, acceptedValue, false)) {
+					if (acceptedValue != null && QueryEvaluationUtil.compareEQ(value, acceptedValue, strictEquality)) {
 						result = true;
 						break;
 					}
@@ -1660,6 +1671,15 @@ final class ValueSetFilter implements NativeBooleanFilter {
 			state.memo.memoPut(id, result);
 		}
 		return result;
+	}
+
+	/** A plan-local or runtime id can carry the type bits of a resource by chance, so its authority decides. */
+	private static boolean isStoredId(long id, NativeLmdbQuerySource source) {
+		if (source instanceof SyntheticValueSource synthetic) {
+			NativeTermAuthority authority = synthetic.authority();
+			return authority != null && authority.kind(id) == NativeIdKind.STORE;
+		}
+		return true;
 	}
 
 	private State state(NativeLmdbQuerySource source) {

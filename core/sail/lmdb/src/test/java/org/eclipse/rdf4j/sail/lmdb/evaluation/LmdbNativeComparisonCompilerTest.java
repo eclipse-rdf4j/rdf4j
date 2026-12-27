@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -146,6 +147,19 @@ class LmdbNativeComparisonCompilerTest {
 				new ValueConstant(SimpleValueFactory.getInstance().createLiteral(10)), Compare.CompareOp.LT));
 
 		assertThat(filter).isInstanceOf(CachedCompareFilter.class);
+	}
+
+	@Test
+	void membershipWithAnAbsentConstantStaysAnIdFilter() {
+		var vf = SimpleValueFactory.getInstance();
+		Value absent = vf.createIRI("urn:absent");
+		assertThat(compiler.idOf(absent)).as("the IRI has no id").isEqualTo(LmdbNativeAggregateCompiler.UNKNOWN);
+		ListMemberOperator list = new ListMemberOperator();
+		list.addArgument(new Var("a"));
+		list.addArgument(new ValueConstant(vf.createLiteral(10)));
+		list.addArgument(new ValueConstant(absent));
+
+		assertThat(compiler.compileListMember(list)).isInstanceOf(ValueSetFilter.class);
 	}
 
 	@Test
