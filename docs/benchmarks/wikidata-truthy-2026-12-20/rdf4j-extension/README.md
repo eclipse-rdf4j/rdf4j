@@ -1,5 +1,10 @@
 # RDF4J extension
 
+The [two cold checkpoint starts on c20f11a1](checkpoint-c20f11a1/README.md) compare
+the same executable and the same five checkpoint files. They include the original 105
+queries, all 18 extension queries and separate multilingual searches. The report
+distinguishes the first request from warm repeats and records the searches that timed out.
+
 The [two checkpoint starts on f66eceaff4](checkpoint-f66eceaf/README.md) include
 the original 105 queries and all 18 extension queries. The separate
 [multilingual substring panel](contains/README.md) tests Unicode coverage,
