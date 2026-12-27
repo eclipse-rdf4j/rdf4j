@@ -47,6 +47,21 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	private final long unprovedFrom;
 	private final long unprovedTo;
 
+	// Allow wide references and 16-byte alignment. The two rank bounds are present on every owner.
+	private static long retainedBytes(int count) {
+		// Correction, shared charge, reference counter and account reservation.
+		return 64L + 48 + 32 + 48 + keyArrayBytes(count);
+	}
+
+	private static long keyArrayBytes(int count) {
+		// Array header plus possible alignment padding.
+		return 32L + (long) count * Long.BYTES;
+	}
+
+	private static long stagingBytes(int capacity) {
+		return retainedBytes(capacity) + keyArrayBytes(capacity);
+	}
+
 	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge) {
 		this(original, keys, charge, 0, 0);
 	}
@@ -126,7 +141,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (count == 0 || literals >= 0 && count != distinct) {
 			return null;
 		}
-		var charge = account.tryChargeSearch(192L + count * Long.BYTES);
+		var charge = account.tryChargeSearch(retainedBytes(count));
 		if (charge == null) {
 			return null;
 		}
@@ -187,7 +202,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			LmdbCharacterSummary original) throws IOException {
 		int count = in.readInt();
 		LmdbSnapshotCodec.check(count >= 0 && count <= BATCH_SIZE);
-		var charge = account.tryChargeLexicalMetadata(192L + count * Long.BYTES);
+		var charge = account.tryChargeLexicalMetadata(retainedBytes(count));
 		LmdbSnapshotCodec.admit(charge != null);
 		try {
 			long[] keys = new long[count];
@@ -254,7 +269,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			if (index == null) {
 				return null;
 			}
-			var reservation = account.tryChargeSearch(192L + keys.length * Long.BYTES);
+			var reservation = account.tryChargeSearch(retainedBytes(keys.length));
 			if (reservation == null) {
 				return null;
 			}
@@ -421,7 +436,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				|| plane.known != plane.pages) {
 			return null;
 		}
-		var charge = account.tryChargeSearch(192L + 2L * BATCH_SIZE * Long.BYTES);
+		var charge = account.tryChargeSearch(stagingBytes(BATCH_SIZE));
 		if (charge == null) {
 			return null;
 		}
@@ -474,7 +489,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				// The correction stream uses signed binary search even for unsigned CSF keys.
 				Arrays.sort(keys, 0, used);
 				var changes = new LmdbLexicalChanges(index, Arrays.copyOf(keys, used), charge);
-				charge.adjustTo(192L + (long) used * Long.BYTES);
+				charge.adjustTo(retainedBytes(used));
 				retained = true;
 				return changes;
 			}
@@ -512,7 +527,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		// Include the temporary array as well as the sorted, deduplicated result.
 		long scratch = capacity > BATCH_SIZE ? 64L + BATCH_SIZE / Byte.SIZE : 0;
-		var charge = account.tryChargeSearch(192L + 2L * Math.min(capacity, BATCH_SIZE) * Long.BYTES + scratch);
+		var charge = account.tryChargeSearch(stagingBytes(Math.min(capacity, BATCH_SIZE)) + scratch);
 		if (charge == null) {
 			return null;
 		}
@@ -522,7 +537,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				charge.close();
 				return null;
 			}
-			charge.adjustTo(192L + (long) keys.length * Long.BYTES);
+			charge.adjustTo(retainedBytes(keys.length));
 			return source.changes != null && source.changes.derived()
 					? new LmdbLexicalChanges(index, keys, charge, source.changes.unprovedFrom,
 							source.changes.unprovedTo)

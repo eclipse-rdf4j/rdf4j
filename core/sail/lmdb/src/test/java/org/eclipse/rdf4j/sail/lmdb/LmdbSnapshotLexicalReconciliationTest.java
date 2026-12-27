@@ -172,7 +172,7 @@ class LmdbSnapshotLexicalReconciliationTest {
 					assertThat(changes.exceptionCount()).isEqualTo(keys.length);
 					assertThat(account.chargedBytes(MemoryKind.LEXICAL_SEARCH)).isZero();
 					assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA))
-							.isEqualTo(before + 192 + Long.BYTES * keys.length);
+							.isEqualTo(before + 224 + Long.BYTES * keys.length);
 				} finally {
 					account.clearRefusalForTest();
 				}
