@@ -1,5 +1,10 @@
 # RDF4J extension
 
+The [27 December checkpoint comparison](checkpoint-d72192ce/README.md) covers two more
+complete runs of the 105 queries and 18 extension queries. It also reports the separate
+ordered searches, including an initial 160.431 s title search for `Ж` that finished in
+428.905 ms on repeat. All three JVMs reused the same five files. Filesystem cache state varied.
+
 The [two cold checkpoint starts on c20f11a1](checkpoint-c20f11a1/README.md) compare
 the same executable and the same five checkpoint files. They include the original 105
 queries, all 18 extension queries and separate multilingual searches. The report
