@@ -91,7 +91,7 @@ elif args[-1] == "verify":
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.addCleanup(self.pool.shutdown)
 
-    def start(self, name, *, observe_cache=False, edit_during_copy=None, edit_staged=False):
+    def start(self, name, *, observe_cache=False, edit_during_copy=None, edit_staged=False, edit_published=False):
         launcher = [sys.executable, "-B", "-u"]
         if observe_cache:
             # Observe entry to the real global cache lock in this subprocess.
@@ -124,6 +124,27 @@ sys.argv.pop(0)
 sys.path.insert(0, os.path.dirname(sys.argv[0]))
 runpy.run_path(sys.argv[0], run_name='__main__')
 """, str(edit_during_copy)])
+        if edit_published:
+            # Alter only the producer's private stage, after the copy but before its first hash.
+            launcher.extend(["-c", """
+import os, runpy, sys
+from pathlib import Path
+def observe(event, args):
+    if event != 'os.chmod' or not isinstance(args[0], int) or args[1] != 0o400:
+        return
+    for path in Path('.mvnf/shared-installs-v1').glob('stage-*/files/example/dependency/1/dependency-1.*'):
+        before = path.stat()
+        if not os.path.samestat(os.fstat(args[0]), before):
+            continue
+        assert path.read_text() == 'producer'
+        path.write_text('replaced')
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        Path('overwritten' + path.suffix).touch()
+sys.addaudithook(observe)
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""])
         if edit_staged:
             # A real borrower rechecks its inputs after the stage was hashed.
             launcher.extend(["-c", """
@@ -244,6 +265,17 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         worker, _ = self.start("changed")
         self.finish(worker)
         self.assertTrue((self.root / "changed.installed").exists())
+
+    def test_producer_must_publish_only_the_verified_dependency_bytes(self):
+        producer, _ = self.start("producer", edit_published=True)
+        self.finish(producer)
+        jar = "repository/example/dependency/1/dependency-1.jar"
+        self.assertTrue((self.root / "overwritten.jar").exists())
+        self.assertEqual("producer", (self.workspaces / "producer" / jar).read_text())
+        consumer, decision = self.start("consumer")
+        output = self.finish(consumer)
+        self.assertEqual("consumer", (self.workspaces / "consumer" / jar).read_text(), decision + output)
+        self.assertTrue((self.root / "consumer.installed").exists())
 
     def test_verify_cannot_publish_changed_installed_dependencies(self):
         (self.root / "producer.mutate").touch()

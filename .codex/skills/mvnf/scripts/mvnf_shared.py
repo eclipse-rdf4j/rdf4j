@@ -157,6 +157,12 @@ def _copy_verified_tree(source: int, destination: int, key: str, *, publish: boo
                 if _signature(info) != _signature(os.fstat(fd)):
                     raise ValueError("replaced installation entry")
                 _copy(fd, target, name)
+                # A producer has no prior snapshot digest. Bind the stage to its verified
+                # input too, even if the destination changed before its first read.
+                if publish:
+                    with os.fdopen(os.dup(fd), "rb") as original:
+                        original.seek(0)  # A buffered copy advances the shared descriptor.
+                        expected = hashlib.file_digest(original, "sha256").digest()
                 if _signature(info) != _signature(os.fstat(fd)):
                     raise ValueError("changing installation entry")
             finally:
@@ -168,7 +174,10 @@ def _copy_verified_tree(source: int, destination: int, key: str, *, publish: boo
                 os.fchmod(copied.fileno(), 0o400 if publish else 0o600)
                 # Bind the bytes being hashed, before checking the remaining files and source inputs.
                 copied_entries[name] = (_signature(os.fstat(copied.fileno())), None)
-                digest.update(b"f" + hashlib.file_digest(copied, "sha256").digest())
+                content = hashlib.file_digest(copied, "sha256").digest()
+                if publish and content != expected:
+                    raise ValueError("private installation copy differs from verified artifact")
+                digest.update(b"f" + content)
         if before != _signature(os.fstat(parent)):
             raise ValueError("changing installation tree")
         return _signature(os.fstat(target)), copied_entries
