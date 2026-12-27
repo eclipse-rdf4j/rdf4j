@@ -342,6 +342,7 @@ class LmdbAdjacencySnapshotDefaultTest {
 	}
 
 	private static void seed(File directory) throws IOException {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		// Publish the first base from a nonempty native snapshot at local revision zero.
 		var repository = new SailRepository(new LmdbStore(directory, config(false)));
 		try (var connection = repository.getConnection()) {

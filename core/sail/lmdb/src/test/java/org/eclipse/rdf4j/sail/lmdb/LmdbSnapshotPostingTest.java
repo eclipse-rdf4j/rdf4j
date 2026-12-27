@@ -79,6 +79,7 @@ class LmdbSnapshotPostingTest {
 
 	@Test
 	void preservesVerifiedLexicalImagesWhenOnlyAdmissionFails() throws IOException {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var writer = new LmdbAdjacencyMemoryAccount(64L << 20);
 		try (var labels = LmdbCharacterSummary.create(writer, MemoryKind.JAVA_METADATA);
 				var tags = LmdbLanguageHistogram.create(writer, MemoryKind.JAVA_METADATA)) {
