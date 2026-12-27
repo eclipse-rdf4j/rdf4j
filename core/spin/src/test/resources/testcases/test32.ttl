@@ -1,0 +1,42 @@
+@prefix sp: <http://spinrdf.org/sp#>.
+@prefix spin: <http://spinrdf.org/spin#>.
+@prefix ex: <ex:>.
+
+[ a       sp:Ask ;
+	sp:text """
+PREFIX ex: <ex:>
+
+ASK
+WHERE {
+	?this ex:age ?age .
+	OPTIONAL {
+		?this ex:limit ?limit .
+		FILTER(?limit > ?age)
+	}
+	FILTER(!bound(?limit))
+}
+""";
+	sp:where ([ sp:subject spin:_this ;
+	            sp:predicate ex:age ;
+	            sp:object _:age
+	          ] [ a sp:Optional ;
+	            sp:elements ([ sp:subject spin:_this ;
+	                           sp:predicate ex:limit ;
+	                           sp:object _:limit
+	                         ] [ a sp:Filter ;
+	                           sp:expression [ a sp:gt ;
+	                                           sp:arg1 _:limit ;
+	                                           sp:arg2 _:age
+	                                         ]
+	                         ])
+	          ] [ a sp:Filter ;
+	            sp:expression [ a sp:not ;
+	                            sp:arg1 [ a sp:bound ;
+	                                      sp:arg1 _:limit
+	                                    ]
+	                          ]
+	          ])
+].
+
+_:age sp:varName "age" .
+_:limit sp:varName "limit" .

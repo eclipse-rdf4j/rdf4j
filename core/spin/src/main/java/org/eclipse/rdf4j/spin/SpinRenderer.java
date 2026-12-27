@@ -814,12 +814,34 @@ public class SpinRenderer {
 
 		@Override
 		public void meet(Filter node) throws RDFHandlerException {
+			List<ValueExpr> conditions = new ArrayList<>();
+			conditions.add(node.getCondition());
+			TupleExpr body = node.getArg();
+			while (body instanceof Filter filter && !isScopeChange(filter)) {
+				conditions.addFirst(filter.getCondition());
+				body = filter.getArg();
+			}
+			renderFiltered(body, conditions);
+		}
+
+		/**
+		 * Lists the elements of a group together with its filters. The filters apply to the whole group wherever they
+		 * are listed; they are placed before the MINUS elements that end the group.
+		 */
+		private void renderFiltered(TupleExpr body, List<ValueExpr> conditions) throws RDFHandlerException {
+			if (body instanceof Difference difference && !isScopeChange(difference)) {
+				renderFiltered(difference.getLeftArg(), conditions);
+				renderMinus(difference);
+				return;
+			}
 			hasGroup = false;
-			renderPattern(node.getArg(), false);
+			renderPattern(body, false);
 			if (!hasGroup) {
-				listEntry();
-				handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, SP.FILTER_CLASS));
-				meet(node.getCondition());
+				for (ValueExpr condition : conditions) {
+					listEntry();
+					handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, SP.FILTER_CLASS));
+					meet(condition);
+				}
 			}
 		}
 
@@ -1241,7 +1263,15 @@ public class SpinRenderer {
 			renderPattern(node.getLeftArg(), false);
 			listEntry();
 			handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, SP.OPTIONAL_CLASS));
-			renderPatternList(SP.ELEMENTS_PROPERTY, node.getRightArg());
+			if (node.hasCondition()) {
+				Resource elements = valueFactory.createBNode();
+				handler.handleStatement(valueFactory.createStatement(subject, SP.ELEMENTS_PROPERTY, elements));
+				ListContext previous = newList(elements);
+				renderFiltered(node.getRightArg(), List.of(node.getCondition()));
+				endList(previous);
+			} else {
+				renderPatternList(SP.ELEMENTS_PROPERTY, node.getRightArg());
+			}
 		}
 
 		@Override
@@ -1259,6 +1289,10 @@ public class SpinRenderer {
 		@Override
 		public void meet(Difference node) throws RDFHandlerException {
 			renderPattern(node.getLeftArg(), false);
+			renderMinus(node);
+		}
+
+		private void renderMinus(Difference node) throws RDFHandlerException {
 			listEntry();
 			handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, SP.MINUS_CLASS));
 			renderPatternList(SP.ELEMENTS_PROPERTY, node.getRightArg(), true);
