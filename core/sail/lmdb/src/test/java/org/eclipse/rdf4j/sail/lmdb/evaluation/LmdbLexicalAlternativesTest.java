@@ -224,11 +224,20 @@ class LmdbLexicalAlternativesTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String either = "(" + contains("helm") + " || CONTAINS(STR(?o), 'Widg'))";
 			String common = contains("quar");
+			String nested = "(" + either + " && " + common + ") && ";
+			String second = contains("uart");
+			// An overlap, a language restriction or a possible expression error must not hide a
+			// necessary disjunction. An alternative that is not itself necessary cannot stand in for it.
+			assertAll(() -> verifyCount(actual, generic, nested + "LANG(?o) = 'en'"),
+					() -> verifyCount(actual, generic, nested + "(CONTAINS(STR(?o), 'Quartz') || (1 / 0 > 1))"),
+					() -> verifyCount(actual, generic, nested + "(" + either + " || " + second + ")"),
+					() -> verifyCount(actual, generic, nested + common));
 			String miss = "CONTAINS(STR(?o), 'quar')";
 			assertAll(() -> verifyAsk(actual, generic, either + " && " + miss, false),
 					() -> verifyAsk(actual, generic, miss + " && " + either, false));
 			for (String condition : List.of(either + " && " + common, common + " && " + either,
-					either + ") FILTER(" + common, common + ") FILTER(" + either)) {
+					either + ") FILTER(" + common, common + ") FILTER(" + either,
+					nested + second, second + " && (" + common + " && " + either + ")")) {
 				verifyCount(actual, generic, condition);
 				verifyAsk(actual, generic, condition, true);
 				String query = "SELECT ?s ?o WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";

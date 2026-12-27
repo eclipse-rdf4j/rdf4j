@@ -2804,23 +2804,49 @@ final class LmdbNativeLexicalCandidates {
 		}
 	}
 
-	// Only a direct conjunct is necessary. Preserve the full OR, including when the
-	// optimizer split the conjunction into two separately compiled filters.
+	// Only descend through mandatory ANDs. In both split filters and scalar expressions
+	// a disjunction must be usable as a whole. Four levels inspect at most sixteen leaves.
 	private static Union requiredUnion(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
+		return requiredUnion(filter, slot, row, predicate, 4);
+	}
+
+	private static Union requiredUnion(NativeBooleanFilter filter, int slot, RowState row, long predicate, int depth) {
 		var expression = LmdbNativeStructuralPlan.inspect(filter);
 		if (expression instanceof FragmentTruthFilter fragment) {
 			expression = fragment.exactFilter();
 		}
-		if (expression instanceof BooleanCombinationFilter both && both.conjunction) {
-			var left = union(both.left, slot, row, predicate, UnionUse.CONJUNCT);
-			return left != null ? left : union(both.right, slot, row, predicate, UnionUse.CONJUNCT);
+		if (expression instanceof BooleanCombinationFilter both) {
+			if (!both.conjunction) {
+				return union(filter, slot, row, predicate, UnionUse.CONJUNCT);
+			}
+			return depth == 0 ? null
+					: cheaperGroup(requiredUnion(both.left, slot, row, predicate, depth - 1),
+							requiredUnion(both.right, slot, row, predicate, depth - 1));
 		}
 		var plan = scalarPlan(expression, slot);
-		if (plan == null || !(plan.expression() instanceof And and)) {
+		return plan == null ? null : requiredUnion(filter, slot, row, predicate, plan, plan.expression(), depth);
+	}
+
+	private static Union requiredUnion(NativeBooleanFilter filter, int slot, RowState row, long predicate,
+			NativeScalarPlan plan, ValueExpr expression, int depth) {
+		if (expression instanceof Or or) {
+			return union(filter, slot, row, predicate, plan, or, UnionUse.CONJUNCT);
+		}
+		if (depth == 0 || !(expression instanceof And both)) {
 			return null;
 		}
-		var either = and.getLeftArg() instanceof Or ? and.getLeftArg() : and.getRightArg();
-		return either instanceof Or or ? union(filter, slot, row, predicate, plan, or, UnionUse.CONJUNCT) : null;
+		return cheaperGroup(requiredUnion(filter, slot, row, predicate, plan, both.getLeftArg(), depth - 1),
+				requiredUnion(filter, slot, row, predicate, plan, both.getRightArg(), depth - 1));
+	}
+
+	private static Union cheaperGroup(Union left, Union right) {
+		if (left == null || left.streaming()) {
+			return right;
+		}
+		if (right == null || right.streaming()) {
+			return left;
+		}
+		return Union.boundedPrice(left, 0) <= Union.boundedPrice(right, 0) ? left : right;
 	}
 
 	// Neither side is a necessary condition by itself. Keep this separate from the

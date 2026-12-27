@@ -640,6 +640,79 @@ final class LmdbNativeLexicalUnionTest {
 		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "left", "right" })
+	void buriedRequiredUnionKeepsTheFullResidual(String side) throws Exception {
+		var original = commonStream();
+		var extra = new LmdbNativeCompiledBoolean(2L, input -> input.id(1) == 33
+				? LmdbNativeTruth.ERROR
+				: LmdbNativeTruth.TRUE, scalar("planet"));
+		var compound = side.equals("left") ? new BooleanCombinationFilter(original.filter(), extra, true)
+				: new BooleanCombinationFilter(extra, original.filter(), true);
+		var driver = new LmdbNativeLexicalCandidates.Start(original.labels(), compound, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		stream("planet", 4500, output -> {
+			throw new AssertionError("The inner group is complete");
+		});
+		assertThat(driver.offer(row).ids()).isEqualTo(6);
+		assertThat(driver.preview(row)).contains("at most 6 candidate IDs");
+		verify(source, never()).newProbe(any());
+		var subjects = new ArrayList<Long>();
+		try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+			assertThat(cursor).isNotNull();
+			while (cursor.next()) {
+				subjects.add(row.slots[0]);
+			}
+		}
+		assertThat(subjects).containsExactly(132L, 132L);
+		verify(view, never()).lexicalCandidateBatches(eq("quartz"), eq(false), any());
+		verify(view, never()).lexicalCandidateBatches(eq("planet"), eq(false), any());
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "outside", "missing", "depth", "competing" })
+	void onlyCompleteMandatoryGroupsMayReplaceAStream(String mode) throws Exception {
+		var original = commonStream();
+		var extra = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, scalar("planet"));
+		var inner = original.filter();
+		stream("planet", 4500, output -> {
+			throw new AssertionError("pricing cannot drain streams");
+		});
+		switch (mode) {
+		case "outside" -> inner = new BooleanCombinationFilter(inner, extra, false);
+		case "missing" -> when(metadata.lexicalPostings(11, "widget", false)).thenReturn(null);
+		case "depth" -> {
+			for (int i = 0; i < 4; i++) {
+				inner = new BooleanCombinationFilter(inner, extra, true);
+			}
+		}
+		case "competing" -> {
+			var expression = new Or(contains("jacket"), contains("garment"));
+			var plan = NativeScalarPlan.create(expression, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
+					false, 0L, false, false);
+			extra = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, plan);
+			for (String term : List.of("jacket", "garment")) {
+				when(metadata.lexicalPostings(11, term, false))
+						.thenReturn(new LexicalPostingProfile(100, 0, 100, 700, 0));
+			}
+		}
+		default -> throw new AssertionError(mode);
+		}
+		var compound = new BooleanCombinationFilter(extra, inner, true);
+		var driver = new LmdbNativeLexicalCandidates.Start(original.labels(), compound, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		long expected = switch (mode) {
+		case "outside" -> 4500;
+		case "competing" -> 6;
+		default -> 4097;
+		};
+		assertThat(driver.offer(row).ids()).isEqualTo(expected);
+		verify(source, never()).newProbe(any());
+	}
+
 	private LmdbNativeLexicalCandidates.Start commonStream() throws Exception {
 		var either = start();
 		var required = new LmdbNativeCompiledBoolean(2L, input -> input.id(1) == 35
