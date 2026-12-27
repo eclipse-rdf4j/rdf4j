@@ -2309,6 +2309,8 @@ final class LmdbNativeKernelLowering {
 					slotColumn[slot] = -1;
 					slotColumnDepth[slot] = -1;
 				}
+				int[] columnsBeforeLeft = slotColumn.clone();
+				int[] depthsBeforeLeft = slotColumnDepth.clone();
 
 				openDepth();
 				int leftMark = nodesPerDepth.size() - 1;
@@ -2330,6 +2332,16 @@ final class LmdbNativeKernelLowering {
 					reason = reasonPrefix + "lexical-left-empty";
 					return false;
 				}
+				// The depths of the left arm are gone. Its columns have their values after the container.
+				for (int slot = 0; slot < slotColumn.length; slot++) {
+					if (columnsBeforeLeft[slot] < 0 && slotColumn[slot] >= 0) {
+						slotColumnDepth[slot] = homeDepth;
+					}
+				}
+				if (!publishSlotsWrittenAgain(columnsBeforeLeft, depthsBeforeLeft, assuredBefore, homeDepth)) {
+					reason = reasonPrefix + "lexical-left-rebinds-nullable";
+					return false;
+				}
 				long assuredAfterLeft = assuredMask;
 				int[] columnsAfterLeft = slotColumn.clone();
 
@@ -2338,6 +2350,8 @@ final class LmdbNativeKernelLowering {
 					slotColumn[slot] = -1;
 					slotColumnDepth[slot] = -1;
 				}
+				int[] columnsBeforeRight = slotColumn.clone();
+				int[] depthsBeforeRight = slotColumnDepth.clone();
 				openDepth();
 				int rightMark = nodesPerDepth.size() - 1;
 				previousFloor = filterDepthFloor;
@@ -2356,6 +2370,10 @@ final class LmdbNativeKernelLowering {
 				List<Node> rightNodes = harvestDepths(rightMark);
 				if (rightNodes.isEmpty()) {
 					reason = reasonPrefix + "lexical-right-empty";
+					return false;
+				}
+				if (!publishSlotsWrittenAgain(columnsBeforeRight, depthsBeforeRight, assuredAfterLeft, homeDepth)) {
+					reason = reasonPrefix + "lexical-right-rebinds-nullable";
 					return false;
 				}
 

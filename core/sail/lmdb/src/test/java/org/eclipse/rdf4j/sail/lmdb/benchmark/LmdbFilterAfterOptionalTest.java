@@ -61,6 +61,11 @@ class LmdbFilterAfterOptionalTest {
 	private static final String ROOT_OF_TWO = "?s a ex:Root OPTIONAL { { ?s ex:q ?value } } "
 			+ "FILTER(?s = ex:s1 || ?s = ex:s2)";
 
+	private static final String CODES = "VALUES ?t { 'DX-200' 'DX-203' } OPTIONAL { ?e ex:altCode ?a } "
+			+ "FILTER(?v != ?t) ?e ex:code ?v ";
+	private static final String RANKS = "OPTIONAL { ?v1 ex:tag ?l } ?v1 ex:rank ?r "
+			+ "FILTER(?v1 IN (ex:o0, ex:o6, ex:o12, ex:o18)) ";
+
 	/** Every query runs with the decisions of a new store, and with decisions that do not depend on the machine. */
 	enum Decisions {
 		DEFAULT(Map.of(), false),
@@ -119,6 +124,13 @@ class LmdbFilterAfterOptionalTest {
 					connection.add(iri("o" + row), iri("rank"), VF.createLiteral(row % 5));
 				}
 			}
+			for (String code : List.of("c1 DX-200", "c2 DX-201", "c3 DX-202", "c4 DX-203", "c4 DX-201", "c5 DX-200",
+					"c6 RX-1", "m1 DX-200", "m2 DX-202", "m3 RX-9")) {
+				String[] parts = code.split(" ");
+				connection.add(iri(parts[0]), iri("code"), VF.createLiteral(parts[1]));
+			}
+			connection.add(iri("c6"), iri("altCode"), VF.createLiteral("DX-200"));
+			connection.add(iri("m3"), iri("altCode"), VF.createLiteral("DX-201"));
 			for (int root = 0; root < 128; root++) {
 				connection.add(iri("s" + root), RDF.TYPE, iri("Root"));
 				for (int value = 11; root % 4 != 0 && value <= 13; value++) {
@@ -168,8 +180,31 @@ class LmdbFilterAfterOptionalTest {
 						+ "OPTIONAL { ?v2 ex:rank ?r } }"));
 	}
 
+	/**
+	 * The OPTIONAL reads a variable that its own left side does not bind but that an earlier operand has. The filter
+	 * reads a variable of that left side.
+	 */
+	private static Stream<String> filtersOnTheLeftSideOfAnOptional() {
+		return Stream.of(
+				"SELECT DISTINCT ?e { " + CODES + "FILTER(?e IN (ex:c1, ex:c6, ex:m3)) }",
+				"SELECT DISTINCT ?e { " + CODES + "VALUES ?u { ex:c1 ex:c6 ex:m3 } FILTER(?e = ?u) }",
+				"SELECT * { " + CODES + "FILTER(?e IN (ex:c1, ex:c6, ex:m3)) }",
+				"SELECT (COUNT(*) AS ?n) { " + CODES + "FILTER(?e IN (ex:c1, ex:c6, ex:m3)) }",
+				"SELECT * { VALUES ?t { 1 3 } " + RANKS + "FILTER(?r != ?t) }",
+				"SELECT (COUNT(*) AS ?n) (SUM(?r) AS ?sum) { VALUES ?t { 1 3 } " + RANKS + "FILTER(?r != ?t) }",
+				// the OPTIONAL can bind the variable of the left side that the filter reads
+				"SELECT * { VALUES (?t ?l) { (1 UNDEF) (3 2) } " + RANKS + "FILTER(?r = ?l) }",
+				"SELECT * { VALUES (?t ?l) { (1 UNDEF) (3 2) (4 99) } " + RANKS + "FILTER(?r != ?t) }",
+				"SELECT * { ?s ex:q1 ?v1 { ?s ex:q2 ?v2 OPTIONAL { ?v1 ex:tag ?l } } FILTER(?v1 != ?v2) }",
+				"SELECT (COUNT(*) AS ?n) { ?s ex:q1 ?v1 { ?s ex:q2 ?v2 OPTIONAL { ?v1 ex:tag ?l } } "
+						+ "FILTER(STR(?v1) < STR(?v2)) }",
+				// the left side can bind what an earlier OPTIONAL left unbound
+				"SELECT * { ?s ex:q1 ?v1 OPTIONAL { ?v1 ex:rank ?r } "
+						+ "{ ?s ex:q2 ?v2 OPTIONAL { ?v2 ex:rank ?r } OPTIONAL { ?v1 ex:tag ?l } } FILTER(?r >= 1) }");
+	}
+
 	private static Stream<Arguments> queries() {
-		return Stream.concat(groupsWithAFilterBeforeAnOptional(), Stream.of(
+		return Stream.of(groupsWithAFilterBeforeAnOptional(), filtersOnTheLeftSideOfAnOptional(), Stream.of(
 				// one OPTIONAL that writes the variable of its left side again
 				"SELECT (SUM(?value) AS ?sum) (COUNT(*) AS ?n) WHERE { " + ROOT_OF_TWO + " }",
 				"SELECT ?s ?value WHERE { " + ROOT_OF_TWO + " }",
@@ -198,6 +233,7 @@ class LmdbFilterAfterOptionalTest {
 				"SELECT (COUNT(*) AS ?n) WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "FILTER(!BOUND(?l)) }",
 				"SELECT * WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "FILTER(?l > 1) }",
 				"SELECT * WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "}"))
+				.flatMap(queries -> queries)
 				.flatMap(query -> Stream.of(Decisions.values()).map(decisions -> Arguments.of(decisions, query)));
 	}
 
