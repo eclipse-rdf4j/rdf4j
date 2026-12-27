@@ -21,11 +21,13 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.JaninoPipelineTestAccess;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -157,12 +159,7 @@ class LmdbScalarPageProofTest {
 		try (var db = repo.getConnection(); var ref = generic.prepareTupleQuery(ordered).evaluate()) {
 			var expected = ref.stream().toList();
 			assertThat(expected).hasSize(4);
-			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
-			var direct = store.getBackingStore().directAdjacencyStore();
-			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
-			assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
-					&& Files.isRegularFile(dir.toPath().resolve("adjacency.snapshot.meta")), 30, TimeUnit.SECONDS))
-							.isTrue();
+			awaitTitlePages(store, dir);
 			var query = (SailTupleQuery) db.prepareTupleQuery(ordered);
 			query.setLmdbResultCacheRequested(false);
 			var first = query.explain(Explanation.Level.Telemetry);
@@ -199,16 +196,224 @@ class LmdbScalarPageProofTest {
 				var trace = q.explain(Explanation.Level.Telemetry);
 				assertThat(work(trace.toGenericPlanNode(), "nativeTopKCandidatesActual")).as(backend)
 						.isEqualTo(4);
-				if (!backend.equals("batch")) {
-					String tier = backend.equals("irKernel") ? "Generated" : "Interpreted";
-					assertThat(work(trace.toGenericPlanNode(), "nativeIr" + tier + "FillEntriesActual"))
-							.as(backend)
-							.isPositive();
-				}
+				assertBackend(trace, backend);
 			}
 		} finally {
 			repo.shutDown();
 		}
+	}
+
+	private static void awaitTitlePages(LmdbStore store, File dir) throws Exception {
+		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		var direct = store.getBackingStore().directAdjacencyStore();
+		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
+				&& Files.isRegularFile(dir.toPath().resolve("adjacency.snapshot.meta")), 30, TimeUnit.SECONDS))
+						.isTrue();
+	}
+
+	private static void assertBackend(Explanation trace, String backend) {
+		var root = trace.toGenericPlanNode();
+		if (backend.equals("batch")) {
+			assertThat(trace.toString()).containsPattern("(?m)^\\s*strategy: batch\\s*$");
+			assertThat(work(root, "nativeIrGeneratedFillEntriesActual")).isZero();
+			assertThat(work(root, "nativeIrInterpretedFillEntriesActual")).isZero();
+		} else {
+			String tier = backend.equals("irKernel") ? "Generated" : "Interpreted";
+			assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as(backend).isPositive();
+		}
+	}
+
+	@Test
+	void orderedSinglePostingSkipsOnlyProvenEmptyPages(@TempDir File dir) throws Exception {
+		String predicate = "http://www.wikidata.org/prop/direct/P1476";
+		String query = "SELECT ?s ?o WHERE { ?s <" + predicate
+				+ "> ?o FILTER(CONTAINS(STR(?o), \"\\\"The\")) } ORDER BY STR(?s) LIMIT 65536";
+		var property = VF.createIRI(predicate);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
+			try (var loader = seed.getConnection()) {
+				for (var target : List.of(loader, generic)) {
+					target.begin();
+					for (int i = 0; i < 65_536; i++) {
+						String mark = switch (i) {
+						case 100, 31_111, 65_535 -> "\"The";
+						// Same folded grams. The original case-sensitive expression must reject this.
+						case 3021 -> "\"the";
+						default -> i < 512 ? "broad" : "plain";
+						};
+						var value = VF.createLiteral(mark + " title " + i, (i & 1) == 0 ? "en" : "de");
+						target.add(VF.createIRI("urn:s:" + i), property, value);
+						if (i == 100) {
+							// One more subject appears twice when its two graph bindings project to the same pair.
+							target.add(VF.createIRI("urn:s:extra"), property, value,
+									VF.createIRI("urn:graph:1"), VF.createIRI("urn:graph:2"));
+						}
+					}
+					target.commit();
+				}
+			} finally {
+				seed.shutDown();
+			}
+			var store = new LmdbStore(dir, MappedPostingFixture.config(true));
+			var repo = new SailRepository(store);
+			try (var db = repo.getConnection(); var control = generic.prepareTupleQuery(query).evaluate()) {
+				var expected = control.stream().toList();
+				assertThat(expected).hasSize(5);
+				assertThat(expected.get(3)).isEqualTo(expected.get(4));
+				awaitTitlePages(store, dir);
+				// Parallel partitions can end in a partial page. Check the actual incoming
+				// directory independently of the query counters on every worker configuration.
+				var backing = store.getBackingStore();
+				var base = backing.directAdjacencyStore().publishedStateForTest().base();
+				long ordinal = base.bindPredicate(backing.valueStore().getId(property));
+				long pages = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).pageCount();
+				assertThat(pages).isGreaterThanOrEqualTo(64);
+				for (String backend : List.of("automatic", "irKernel", "irKernelInterpreted", "batch")) {
+					var q = (SailTupleQuery) db.prepareTupleQuery(query);
+					q.setLmdbResultCacheRequested(false);
+					if (!backend.equals("automatic")) {
+						q.setForcedLmdbExecutionStrategy(backend);
+					}
+					var trace = q.explain(Explanation.Level.Telemetry);
+					try (var rows = q.evaluate()) {
+						assertThat(rows.stream().toList()).as(backend).containsExactlyElementsOf(expected);
+					}
+					var root = trace.toGenericPlanNode();
+					assertThat(work(root, "nativeTopKCandidatesActual")).as(backend).isEqualTo(5);
+					if (!backend.equals("automatic")) {
+						assertBackend(trace, backend);
+					}
+					long candidates = work(root, "lexicalCandidateIdsActual");
+					assertThat(candidates).as("%s %s", backend, trace).isBetween(4L, 6L);
+					if (!backend.equals("batch")) {
+						// A weighted neighbor run shares one computed key across the two graph bindings.
+						assertThat(work(root, "nativeIrBindEvaluationsActual")).isEqualTo(4);
+						assertThat(work(root, "nativeIrRootsVisitedActual")).isEqualTo(candidates);
+						long skipped = work(root, "lexicalCandidatePagesSkippedActual");
+						assertThat(skipped).as("%s %s", backend, trace).isGreaterThan(50);
+						long visited = work(root, "nativeIrPagesVisitedActual");
+						assertThat(visited).as(backend).isBetween(1L, candidates);
+						assertThat(visited + skipped).as(backend).isEqualTo(pages);
+					}
+				}
+				// A real but much wider posting is still useful for membership, not for seeking pages.
+				String broad = query.replace("\\\"The", "broad");
+				var frequent = (SailTupleQuery) db.prepareTupleQuery(broad);
+				frequent.setLmdbResultCacheRequested(false);
+				var plan = frequent.explain(Explanation.Level.Telemetry);
+				try (var rows = frequent.evaluate(); var baseline = generic.prepareTupleQuery(broad).evaluate()) {
+					assertThat(rows.stream().toList()).hasSize(511)
+							.containsExactlyElementsOf(baseline.stream().toList());
+				}
+				var root = plan.toGenericPlanNode();
+				assertThat(work(root, "lexicalCandidateIdsActual")).as("%s", plan).isGreaterThanOrEqualTo(511);
+				assertThat(work(root, "lexicalCandidatePagesSkippedActual")).isZero();
+				assertThat(work(root, "nativeIrPagesVisitedActual")).isEqualTo(pages);
+			} finally {
+				repo.shutDown();
+			}
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	void orderedMixedRootsPreserveTiesAndRebindNeedles(@TempDir File dir) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		var title = VF.createIRI("urn:title");
+		var tied = VF.createIRI("urn:s:10");
+		var later = VF.createIRI("urn:s:2");
+		var blank = VF.createBNode("subject");
+		var shared = VF.createLiteral("Ж shared title", "ru");
+		try (var generic = oracle.getConnection()) {
+			var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
+			try (var loader = seed.getConnection()) {
+				for (var target : List.of(loader, generic)) {
+					target.begin();
+					for (int i = 0; i < 4097; i++) {
+						target.add(VF.createIRI("urn:filler:" + i), title,
+								VF.createLiteral("other title " + (i / 2), "en"));
+					}
+					// STR of a blank subject is an unbound sort key. STR of a blank object fails the FILTER.
+					target.add(blank, title, VF.createLiteral("Ж initial"));
+					target.add(tied, title, shared);
+					target.add(tied, title, VF.createIRI("urn:Ж-title"));
+					target.add(tied, title, VF.createLiteral("Ж third title", "bg"));
+					target.add(later, title, shared);
+					target.add(later, title, VF.createBNode("Ж"));
+					target.add(later, title, VF.createLiteral("Ω only", "el"));
+					target.commit();
+				}
+			} finally {
+				seed.shutDown();
+			}
+			var store = new LmdbStore(dir, MappedPostingFixture.config(true));
+			var repo = new SailRepository(store);
+			try (var db = repo.getConnection()) {
+				awaitTitlePages(store, dir);
+				String ordered = QUERY + " ORDER BY STR(?s)";
+				var reference = generic.prepareTupleQuery(ordered);
+				List<BindingSet> expected;
+				try (var rows = reference.evaluate()) {
+					expected = rows.stream().toList();
+				}
+				assertThat(expected).extracting(row -> row.getValue("s"))
+						.containsExactly(blank, tied, tied, tied, later);
+				var alternatives = expected.subList(1, 4);
+				// Observe the cache before explaining the new needle so explanation cannot warm its own shape.
+				for (String needle : List.of("Ж", "Ω", "Ж")) {
+					String text = ordered.replace("Ж", needle) + " LIMIT 65536";
+					var query = (SailTupleQuery) db.prepareTupleQuery(text);
+					query.setLmdbResultCacheRequested(false);
+					query.setForcedLmdbExecutionStrategy("irKernel");
+					long before = cacheHits();
+					long opens = JaninoPipelineTestAccess.opened();
+					try (var result = query.evaluate(); var control = generic.prepareTupleQuery(text).evaluate()) {
+						var actual = result.stream().toList();
+						var wanted = control.stream().toList();
+						assertThat(actual).hasSize(needle.equals("Ω") ? 1 : 5)
+								.containsExactlyInAnyOrderElementsOf(wanted);
+						assertThat(actual).extracting(row -> row.getValue("s"))
+								.containsExactlyElementsOf(wanted.stream().map(row -> row.getValue("s")).toList());
+					}
+					assertThat(JaninoPipelineTestAccess.opened()).as(needle).isGreaterThan(opens);
+					if (needle.equals("Ω")) {
+						assertThat(cacheHits()).isGreaterThan(before);
+					}
+					assertBackend(query.explain(Explanation.Level.Telemetry), "irKernel");
+				}
+				// The slice cuts through three equal keys. Any two distinct bindings from that tie are legal.
+				for (String backend : List.of("automatic", "irKernel", "irKernelInterpreted", "batch")) {
+					var query = (SailTupleQuery) db.prepareTupleQuery(ordered + " OFFSET 2 LIMIT 2");
+					query.setLmdbResultCacheRequested(false);
+					if (!backend.equals("automatic")) {
+						query.setForcedLmdbExecutionStrategy(backend);
+					}
+					try (var rows = query.evaluate()) {
+						assertThat(rows.stream().toList()).as(backend)
+								.hasSize(2)
+								.doesNotHaveDuplicates()
+								.isSubsetOf(alternatives);
+					}
+					var trace = query.explain(Explanation.Level.Telemetry);
+					assertThat(work(trace.toGenericPlanNode(), "nativeTopKCandidatesActual")).as(backend).isEqualTo(5);
+					if (!backend.equals("automatic")) {
+						assertBackend(trace, backend);
+					}
+				}
+			} finally {
+				repo.shutDown();
+			}
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	private static long cacheHits() {
+		String summary = JaninoPipelineTestAccess.cacheSummary();
+		return Long.parseLong(summary, "hits:".length(), summary.indexOf(','), 10);
 	}
 
 	private void check(File dir, RepositoryConnection generic, boolean restored, String route) throws Exception {

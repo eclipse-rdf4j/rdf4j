@@ -116,9 +116,6 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			if (bytes > 0 && candidateMemory.tryReserve(bytes)) {
 				try {
 					candidates = group.pageMask(view, row);
-					if (candidates != null) {
-						candidateSeek = candidates.sparseSeek(view.pageCount());
-					}
 				} finally {
 					if (candidates == null) {
 						candidateMemory.release(bytes);
@@ -130,6 +127,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			candidateRecipe = null;
 			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(view, candidatePredicate, recipe, row,
 					candidateMemory);
+		} else {
+			return;
+		}
+		if (candidates != null) {
+			candidateSeek = candidates.sparseSeek(view.pageCount());
 		}
 	}
 

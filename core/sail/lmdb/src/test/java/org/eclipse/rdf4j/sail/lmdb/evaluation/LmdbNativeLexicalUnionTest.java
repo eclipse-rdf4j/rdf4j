@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongUnaryOperator;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -902,6 +903,61 @@ final class LmdbNativeLexicalUnionTest {
 		}
 		assertThat(LmdbNativeLexicalCandidates.Start.fixedUnion(driver.filter(), 1, row, 11)).isNull();
 		verify(source, never()).newProbe(any());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "sparse", "broad", "cancel", "declined" })
+	void singlePostingSeeksOnlyAfterCompleteFundedRead(String mode) throws Exception {
+		start();
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowAt(0)).thenReturn(30L);
+		when(page.rowAt(1)).thenReturn(31L);
+		when(page.rowAt(2)).thenReturn(32L);
+		when(page.rowAt(3)).thenReturn(36L);
+		when(view.pageCount()).thenReturn(mode.equals("broad") ? 8L : 1024L);
+		when(view.lexicalCandidates("helmet", false)).thenReturn(new long[] { Long.MIN_VALUE, 32, 31 });
+		when(page.skipBeforeNextRoot(any())).thenAnswer(call -> {
+			LongUnaryOperator next = call.getArgument(0);
+			assertThat(next.applyAsLong(31)).isEqualTo(31);
+			assertThat(next.applyAsLong(33)).isEqualTo(Long.MIN_VALUE);
+			assertThat(next.applyAsLong(Long.MIN_VALUE)).isEqualTo(Long.MIN_VALUE);
+			assertThat(next.applyAsLong(Long.MIN_VALUE + 1)).isEqualTo(-1L);
+			return 5;
+		});
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		long bytes = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		when(memory.tryReserve(bytes)).thenReturn(!mode.equals("declined"));
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.candidates(11, recipe, memory);
+			assertThat(program.tryAdvanceShard(page, false)).isZero();
+			verify(page, never()).skipBeforeNextRoot(any());
+			if (mode.equals("cancel")) {
+				row.cancellation.requestCancellation();
+				assertThatThrownBy(() -> program.candidateRows(page, 4))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else if (mode.equals("declined")) {
+				assertThat(program.candidateRows(page, 4)).isNull();
+			} else {
+				assertThat(program.candidateRows(page, 4)[0]).isEqualTo(0b0110L);
+			}
+			if (mode.equals("sparse")) {
+				assertThat(program.tryAdvanceShard(page, false)).isEqualTo(-5);
+				verify(page).skipBeforeNextRoot(any());
+			} else {
+				assertThat(program.tryAdvanceShard(page, false)).isZero();
+				verify(page, never()).skipBeforeNextRoot(any());
+			}
+		}
+		assertThat(row.pageProgram).isNull();
+		verify(memory).tryReserve(bytes);
+		if (mode.equals("declined")) {
+			verify(memory, never()).release(anyLong());
+		} else {
+			verify(memory).release(bytes);
+		}
 	}
 
 	@ParameterizedTest
