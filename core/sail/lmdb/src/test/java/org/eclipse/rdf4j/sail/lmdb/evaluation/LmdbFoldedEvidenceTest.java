@@ -41,6 +41,38 @@ import org.junitpioneer.jupiter.DefaultLocale;
 @DefaultLocale("en")
 class LmdbFoldedEvidenceTest {
 	@Test
+	void wildcardRequiresEveryRawSpellingToBeExcludedOnTheBorrowedPage() {
+		var page = mock(AdjacencyPageCursor.class);
+		for (int excluded : new int[] { 0, 1, 2, 3 }) {
+			var view = mock(NativeAdjacency.class);
+			var folded = NativeFoldedProbe
+					.compile(LmdbNativeStringMatcher.compile("ж日", Kind.CONTAINS, CaseMode.LOWER));
+			when(view.lexicalMaskExcludesPage(eq(page), any())).thenAnswer(call -> {
+				int[] probe = call.getArgument(1);
+				assertEquals(1, probe[0]);
+				assertEquals(2, probe.length);
+				if (probe[1] == NativeLexicalProbe.scalar('ж')) {
+					return (excluded & 1) != 0;
+				}
+				assertEquals(NativeLexicalProbe.scalar('Ж'), probe[1]);
+				return (excluded & 2) != 0;
+			});
+			assertEquals(excluded == 3, folded.excludesPage(view, page, null));
+			verify(view, times((excluded & 1) == 0 ? 1 : 2)).lexicalMaskExcludesPage(eq(page), any());
+		}
+		var view = mock(NativeAdjacency.class);
+		for (String needle : List.of("日", "helmet", "i\u0307", "ς", "ø")) {
+			var folded = NativeFoldedProbe
+					.compile(LmdbNativeStringMatcher.compile(needle, Kind.CONTAINS, CaseMode.LOWER));
+			assertEquals(false, folded.excludesPage(view, page, null));
+		}
+		when(view.lexicalMaskExcludesPage(eq(page), any(), any())).thenReturn(true);
+		var ruledOut = NativeFoldedProbe.compile(LmdbNativeStringMatcher.compile("ж", Kind.CONTAINS, CaseMode.LOWER));
+		assertEquals(true, ruledOut.excludesPage(view, page, null));
+		verify(view, never()).lexicalMaskExcludesPage(eq(page), any());
+	}
+
+	@Test
 	void wildcardRejectsWhenOnlyLowercaseHashesCollide() {
 		var view = mock(NativeAdjacency.class);
 		var page = mock(AdjacencyPageCursor.class);

@@ -27,7 +27,7 @@ final class NativeFoldedProbe {
 	private final Recipe recipe;
 	private final Lowercase lower;
 	private final int[] words;
-	// Private to this worker's page program. lexicalMaskGap consumes both words synchronously.
+	// Private to this worker's page program. Gap and page checks consume both words synchronously.
 	private final int[] probe = new int[2];
 	private Wildcard wildcard;
 
@@ -280,7 +280,7 @@ final class NativeFoldedProbe {
 		return variant == 0 ? point : variant == 1 ? point - 32 : 0x212a;
 	}
 
-	// Test both spellings and lowercase evidence in one lookup of the currently bound plane.
+	// Test the combined raw and lowercase evidence first on the currently bound plane.
 	boolean excludesPage(NativeAdjacency view, AdjacencyPageCursor page, NativeLexicalProbe.WordTest compiled) {
 		if (!recipe.supportsDefaultLocale()) {
 			return false;
@@ -292,7 +292,26 @@ final class NativeFoldedProbe {
 		if (wildcard == null || wildcard.test != test) {
 			wildcard = new Wildcard(words, lower.header, test);
 		}
-		return view.lexicalMaskExcludesPage(page, wildcard.header, wildcard);
+		if (view.lexicalMaskExcludesPage(page, wildcard.header, wildcard)) {
+			return true;
+		}
+		// Group bands and page slices read the conjunctive header. Probe alternatives
+		// separately on this same borrowed page, keeping any unproven spelling.
+		window: for (int i = wildcard.firstScalar; words[i] != 0; i += 1 + words[i]) {
+			if (words[i] == 1) {
+				continue;
+			}
+			probe[0] = 1;
+			int end = i + 1 + words[i];
+			for (int j = i + 1; j < end; j++) {
+				probe[1] = words[j];
+				if (!view.lexicalMaskExcludesPage(page, probe)) {
+					continue window;
+				}
+			}
+			return true;
+		}
+		return false;
 	}
 
 	// Only single-spelling scalars are mandatory individually. Keep multi-spelling windows

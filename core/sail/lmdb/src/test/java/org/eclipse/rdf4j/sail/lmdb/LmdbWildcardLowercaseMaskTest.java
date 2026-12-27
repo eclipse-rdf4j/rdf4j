@@ -19,6 +19,7 @@ import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -45,6 +46,69 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "8")
 class LmdbWildcardLowercaseMaskTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	@DefaultLocale("en")
+	void wildcardUsesEverySpellingOnPagesInsideAPossibleGroup(@TempDir File dir) throws Exception {
+		var store = new LmdbStore(dir, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		try (var db = repo.getConnection()) {
+			var large = VF.createIRI("urn:large");
+			// Both spellings occur in the first shard and the same 64-page group. Other
+			// pages have the same scalar band but only a distant bin (U+07C6).
+			for (int start = 0; start < 65536; start += 2048) {
+				db.begin();
+				for (int i = start; i < start + 2048; i++) {
+					String prefix = i == 0 ? "Ж" : i == 2048 ? "ж" : "߆";
+					db.add(VF.createIRI("urn:s:" + i), large, VF.createLiteral(prefix + "------" + i, "en"));
+				}
+				db.commit();
+			}
+			// The short predicate has no group certificate and still contributes a binding.
+			db.add(VF.createIRI("urn:extra"), VF.createIRI("urn:small"), VF.createLiteral("Ж!", "en"));
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			var values = store.getBackingStore().valueStore();
+			var domain = base.keyDomain(base.bindPredicate(values.getId(large)),
+					LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			long upper = domain.firstPageEndingAtOrAfter(values.getId(VF.createLiteral("Ж------0", "en")));
+			long lower = domain.firstPageEndingAtOrAfter(values.getId(VF.createLiteral("ж------2048", "en")));
+			assertThat(upper).isNotEqualTo(lower);
+			assertThat(domain.shardStartPage(upper)).isEqualTo(domain.shardStartPage(lower));
+			assertThat(upper / 64).isEqualTo(lower / 64);
+			long survivors = domain.pageUniqueRows(upper) + domain.pageUniqueRows(lower) + 1L;
+			var checks = new SoftAssertions();
+			for (String route : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
+				var query = (SailTupleQuery) db.prepareTupleQuery(
+						"SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(CONTAINS(LCASE(STR(?o)), 'ж')) }");
+				query.setLmdbResultCacheRequested(false);
+				query.setForcedLmdbExecutionStrategy(route);
+				var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream()
+							.map(r -> List.of(r.getValue("s"), r.getValue("p"), r.getValue("o")))
+							.toList()).containsExactlyInAnyOrder(
+									List.of(VF.createIRI("urn:s:0"), large, VF.createLiteral("Ж------0", "en")),
+									List.of(VF.createIRI("urn:s:2048"), large, VF.createLiteral("ж------2048", "en")),
+									List.of(VF.createIRI("urn:extra"), VF.createIRI("urn:small"),
+											VF.createLiteral("Ж!", "en")));
+				}
+				String backend = route.equals("irKernelWildcard") ? "nativeIrFusedWildcardScansActual"
+						: "nativeIrInterpretedWildcardScansActual";
+				assertThat(work(root, backend)).as(route).isPositive();
+				assertThat(work(root, "lexicalCandidateScansActual")).isZero();
+				long skipped = work(root, "lexicalPrefixPagesSkippedActual");
+				long evaluated = work(root, "nativeIrValueFilterEvaluationsActual");
+				checks.assertThat(skipped).as(route + " absent pages").isEqualTo(domain.pageCount() - 2);
+				checks.assertThat(evaluated).as(route + " surviving roots").isEqualTo(survivors);
+			}
+			checks.assertAll();
+		} finally {
+			repo.shutDown();
+		}
+	}
 
 	@Test
 	@DefaultLocale("en")
