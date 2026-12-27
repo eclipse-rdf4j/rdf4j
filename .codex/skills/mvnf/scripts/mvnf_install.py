@@ -302,7 +302,7 @@ class BuildChoice:
     sources: dict[str, str] | None = None
     previous: str = ""
     publish: bool = False
-    lmdb_verified: str = ""
+    direct_verified: str = ""
     reused_outputs: dict[str, str] | None = None
     source_keys: dict[str, str] | None = None
     source_start: int = 0
@@ -347,15 +347,19 @@ def _receipt(root: Path, paths: WorkspacePaths | None) -> Path:
 def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path) -> dict[str, str]:
     repository = paths.repository if paths else root / ".m2_repo"
     tree = paths.build_root if paths else module_build
-    # Both classes and copied resources are reused on direct runs. Only the
-    # project properties are regenerated on each run, including direct runs.
+    # Only LMDB regenerates project properties during direct execution.
+    # Everywhere else pin this resource too when accepting an unchanged rerun.
     build = hashlib.sha256()
     resource_stamps = hashlib.sha256()
     classes = {"classes": hashlib.sha256(), "test-classes": hashlib.sha256()}
     prefixes = {str(module_build / name) + os.sep: digest for name, digest in classes.items()}
     properties = str(module_build / "classes/maven-config.properties")
+    lmdb = (module_build == root / "core/sail/lmdb/target" or
+            (paths is not None and module_build.parent.name == "rdf4j-sail-lmdb"))
     for path, record in _records(tree, frozenset(module_build / d for d in _REPORTS)):
         build.update(record)
+        if path == properties and not lmdb:
+            resource_stamps.update(record)
         if path != properties:
             for prefix, digest in prefixes.items():
                 if path.startswith(prefix):
@@ -508,8 +512,8 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         changed = frozenset(name for name in before.keys() | sources.keys() if before.get(name) != sources.get(name))
         choice.previous = previous["run"]
         retry = previous.get("retry")
-        if not changed and not retry and module == "core/sail/lmdb" and isinstance(previous.get("lmdb_verified"), str):
-            choice.lmdb_verified = previous["lmdb_verified"]
+        if not changed and not retry and module.startswith("core/") and isinstance(previous.get("direct_verified"), str):
+            choice.direct_verified = previous["direct_verified"]
         test_changes = {name for name in changed if name.startswith(module + "/src/test/")}
         if changed != test_changes:
             flags = (selective_install_flags(repo_root, module, changed - test_changes)
@@ -537,7 +541,7 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         choice.reason = "selected tests changed" if refresh_tests else "verified inputs unchanged"
         protected = ("repository", "classes") if refresh_tests else ("repository", "classes", "test-classes")
         choice.reused_outputs = {name: previous[name] for name in protected}
-        if choice.lmdb_verified:
+        if choice.direct_verified:
             choice.reused_outputs["resourceStamps"] = previous["resourceStamps"]
         prepare_test_outputs(
             repo_root, module, module_build, tests_changed=refresh_tests, ordinary_target=paths is None,
@@ -573,8 +577,8 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
                     sourceStart=started, **_outputs(root, paths, module_build))
         if retry:
             data["retry"] = "main" if "classes" in choice.reused_outputs else "prerequisites"
-        elif choice.lmdb_verified:
-            data["lmdb_verified"] = choice.lmdb_verified
+        elif choice.direct_verified:
+            data["direct_verified"] = choice.direct_verified
         data["checksum"] = _digest(data)
         if choice.reused_outputs and any(data[k] != v for k, v in choice.reused_outputs.items()):
             print("[mvnf] Reused artifacts changed during verify. No install receipt saved.")

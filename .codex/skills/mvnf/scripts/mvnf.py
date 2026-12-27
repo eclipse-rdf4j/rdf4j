@@ -716,15 +716,17 @@ def main() -> int:
             # Keep the ordinary verify command as the receipt identity. Only the
             # internal execution changes, never the validation of forwarded arguments.
             named = workspace_paths is not None
-            lmdb = (
-                module == "core/sail/lmdb" and test_selector is not None
-                and not (args.it or args.clean or args.mvn or args.no_offline or passthrough_args)
-                and choice.sources is not None and mvnf_lmdb.supported(repo_root, verify_cmd, version_output, named=named)
+            profile = None
+            if (test_selector is not None and choice.sources is not None
+                    and not (args.it or args.clean or args.mvn or args.no_offline or passthrough_args)):
+                profile = mvnf_lmdb.lifecycle(repo_root, module, verify_cmd, version_output, named=named)
+            direct = profile is not None and bool(choice.direct_verified) and not (
+                choice.install or choice.clean or choice.verify_flags
             )
-            direct = lmdb and bool(choice.lmdb_verified) and not (choice.install or choice.clean or choice.verify_flags)
             if direct:
-                print(f"[mvnf] Running fresh LMDB setup and Surefire. Reusing verify from {choice.lmdb_verified}.")
-            goals = mvnf_lmdb.goals(named=named) if direct else (*choice.verify_flags, "verify")
+                print(f"[mvnf] Running fresh {profile.artifact} setup and Surefire. "
+                      f"Reusing verify from {choice.direct_verified}.")
+            goals = profile.goals if direct else (*choice.verify_flags, "verify")
             rc, _ = _run(
                 verify_cmd[:-1] + list(goals),
                 repo_root,
@@ -738,17 +740,17 @@ def main() -> int:
                 executed = None
                 if reusable:
                     run_id = workspace_paths.run_id if workspace_paths else registration.run_id
-                    if lmdb:
+                    if profile is not None:
                         executed = mvnf_lmdb.verified_tests(
-                            log_paths[1], module_build_directory, direct=direct, named=named,
+                            log_paths[1], module_build_directory, profile, direct=direct, named=named,
                         )
                     if direct and executed is None:
-                        print(f"[mvnf] Could not verify fresh LMDB test setup and results. See {log_paths[1]}")
+                        print(f"[mvnf] Could not verify fresh test setup and results. See {log_paths[1]}")
                         return 2
                     if not executed:
-                        choice.lmdb_verified = ""
+                        choice.direct_verified = ""
                     elif not direct:
-                        choice.lmdb_verified = run_id
+                        choice.direct_verified = run_id
                     verify_install(
                         choice, repo_root, workspace_paths, module, module_build_directory,
                         install_cmd, verify_cmd, version_output, run_id,

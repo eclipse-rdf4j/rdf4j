@@ -40,8 +40,12 @@ with reliable file identities and change times and cooperative ownership of the 
   when the source tree and local repository still match and the earlier install covered every prerequisite
   of the new target. A switch always runs a clean verification of the new target. If the runner cannot
   establish coverage it installs dependencies first.
-- A matching receipt skips installation. Eligible focused LMDB unit tests on the verified Maven 3.10.0 and
-  Java 27 setup run the required test setup and Surefire directly. Direct execution requires an ordinary
+- A matching receipt skips installation. On Maven 3.10.0 and Java 27, eligible focused LMDB and standard
+  core JAR tests can run the required test setup and Surefire directly. The prior verification must match
+  the exact lifecycle for the module and workspace mode. Standard core JARs such as `core/model` inherit
+  the root and core build without additional build settings, profiles or properties below `core`.
+  Named reruns stage Mockito. Ordinary reruns also execute the active Spotless goals. LMDB retains its
+  additional property and test directory setup. Direct execution requires an ordinary
   selector such as `LmdbShutdownProgressTest#asynchronousRefundsReportOnlyNewLowsOnTheClosingStore`, with
   no extra arguments. The equivalent explicit module form also works, for example
   `python3 .codex/skills/mvnf/scripts/mvnf.py core/sail/lmdb -- -DskipITs -Dtest=LmdbShutdownProgressTest`.
