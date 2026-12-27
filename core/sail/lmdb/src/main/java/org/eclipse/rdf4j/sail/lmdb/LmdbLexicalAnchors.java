@@ -1430,6 +1430,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			this.visible = visible;
 		}
 
+		LexicalPostingProfile profile() {
+			return LmdbLexicalAnchors.this.profile(keys);
+		}
+
 		boolean needsRepair() {
 			return keys.length == 1 && partialLast(keys);
 		}
@@ -1550,14 +1554,43 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// usable keys permits falling back to the sealed trigram driver's cost.
 	LexicalPostingProfile packedProfile(String needle, LexicalPostingProfile fallback) {
 		int[] keys = selectKeys(needle, null);
-		if (keys == null) {
-			return fallback;
-		}
+		return keys == null ? fallback : profile(keys);
+	}
+
+	private LexicalPostingProfile profile(int[] keys) {
 		var packed = packedChoice(keys, Long.MAX_VALUE);
 		if (packed != null) {
 			return packed.profile;
 		}
 		return unicode() ? regionProfile(keys) : null;
+	}
+
+	record PricedWindow(Selection selection, LexicalPostingProfile profile) {
+	}
+
+	// An overflowing common window can price a whole intersection as a scan of every event.
+	// Price the same bounded shortlist individually. Each complete window is necessary and
+	// the original expression still verifies every candidate. Never use a gap as a driver here.
+	PricedWindow cheaperWindow(String needle, Runnable checkpoint, long ids, long reads, long steps) {
+		int[] keys = selectKeys(needle, checkpoint);
+		if (keys == null) {
+			return null;
+		}
+		int complete = keys.length - (partialLast(keys) ? 1 : 0);
+		PricedWindow best = null;
+		for (int i = 0; i < complete; i++) {
+			int[] window = { keys[i] };
+			var price = profile(window);
+			if (price != null && price.maximumIds() < ids && price.minimumReads() <= reads
+					&& price.searchSteps() <= steps) {
+				best = new PricedWindow(new Selection(window, checkpoint, null), price);
+				ids = price.maximumIds();
+				if (ids == 0) {
+					break;
+				}
+			}
+		}
+		return best;
 	}
 
 	// Per published Unicode directory, not per worker. Count the actual physical entries,

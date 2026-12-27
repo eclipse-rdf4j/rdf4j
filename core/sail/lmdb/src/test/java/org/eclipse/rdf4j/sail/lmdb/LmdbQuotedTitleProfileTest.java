@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -42,6 +43,98 @@ class LmdbQuotedTitleProfileTest {
 	private static final String QUOTED = "\"The";
 	private static final String PREFIX = "\"Th";
 	private static final int COMMON = 65_537;
+
+	@Test
+	void comparesCompleteWindowsAndFindsAnEmptyWindow() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 262_144)) {
+			assertNotNull(index);
+			for (int i = 1; i <= COMMON; i++) {
+				add(index, i, "other");
+			}
+			add(index, COMMON + 1, "!!!ThE?!📚");
+			add(index, COMMON + 2, "!Thing");
+			add(index, COMMON + 3, "she?x");
+			index.sealWorker();
+			index.finishPublication();
+			var prior = account.totalChargedBytes();
+			for (var needle : List.of("!!!ThE", "ThE?!", "!!!ThE?!📚", "!!ThE?!")) {
+				var selected = index.profile(needle, false);
+				assertNotNull(selected, needle);
+				long actual = drain(index, needle);
+				System.out.println("needle=" + needle + " selected=" + selected + " actualIds=" + actual);
+				assertEquals(1, actual, needle);
+				assertEquals(1, selected.maximumIds(), needle);
+			}
+			assertEquals(1, index.profile("!!!the?!", true).maximumIds());
+			var missing = "☀The";
+			assertEquals(0, index.profile(missing, false).maximumIds());
+			var empty = index.candidateBatches(missing, false, null);
+			assertNotNull(empty);
+			assertEquals(0, empty.applyAsInt(new long[4096]));
+			assertEquals(prior, account.totalChargedBytes());
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	void singleRetainedWindowMustBeatTheDriverAndFitBothWorkBounds() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var regions = LmdbLexicalAnchors.regions(account, true)) {
+			regions.restrict(44_963);
+			// At this width !!t is sampled out and the all-letter window is left to the folded index.
+			regions.add(id(1), "!!The".toCharArray(), 5);
+			regions.add(id(2), "!Thing".toCharArray(), 6);
+			regions.sealWorker();
+			regions.finishPublication();
+			assertNull(regions.packedProfile("!!T", null));
+			assertNull(regions.packedProfile("The", null));
+			var bound = regions.packedProfile("!Th", null);
+			assertNotNull(bound);
+			assertEquals(2, bound.maximumIds());
+			long reads = bound.minimumReads();
+			long steps = bound.searchSteps();
+			var selected = regions.cheaperWindow("!!The", null, 3, reads, steps);
+			assertNotNull(selected);
+			assertEquals(bound, selected.profile());
+			assertEquals(2, selected.selection().open().applyAsInt(new long[4096]));
+			assertNull(regions.cheaperWindow("!!The", null, 2, reads, steps));
+			assertNull(regions.cheaperWindow("!!The", null, 3, reads - 1, steps));
+			assertNull(regions.cheaperWindow("!!The", null, 3, reads, steps - 1));
+			assertNull(regions.cheaperWindow(QUOTED, null, 3, reads, steps));
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	void usesCompleteSupplementaryWindowBesideCommonFoldedRun() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 262_144)) {
+			assertNotNull(index);
+			for (int i = 1; i <= COMMON; i++) {
+				add(index, i, "other");
+			}
+			add(index, COMMON + 1, "📚The title");
+			add(index, COMMON + 2, "📚the variant");
+			add(index, COMMON + 3, "📚Thing");
+			index.sealWorker();
+			index.finishPublication();
+			long prior = account.totalChargedBytes();
+			var prefix = index.profile("📚Th", false);
+			var selected = index.profile("📚The", false);
+			assertNotNull(prefix);
+			assertNotNull(selected);
+			assertEquals(3, prefix.maximumIds());
+			assertEquals(COMMON + 2, index.profile("The", false).maximumIds());
+			long actual = drain(index, "📚The");
+			System.out.println("prefix=" + prefix + " selected=" + selected + " actualIds=" + actual);
+			assertEquals(prior, account.totalChargedBytes());
+			assertTrue(actual <= selected.maximumIds());
+			assertTrue(actual <= prefix.maximumIds(), "the complete supplementary window must bound the scan");
+			assertTrue(selected.maximumIds() <= prefix.maximumIds());
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
 
 	@Test
 	void usesPricedPrefixBeforeCommonFoldedRun() {
@@ -135,6 +228,7 @@ class LmdbQuotedTitleProfileTest {
 			var vf = db.getValueFactory();
 			var title = vf.createIRI("urn:title");
 			var hit = vf.createLiteral("\"The title", "en");
+			var alternate = vf.createLiteral("📚ThE story", "en");
 			db.begin();
 			for (int i = 0; i < 262_144; i++) {
 				String suffix = "" + (char) (0xac00 + (i >>> 8)) + (char) (0xac00 + (i & 255));
@@ -145,6 +239,10 @@ class LmdbQuotedTitleProfileTest {
 			db.add(vf.createIRI("urn:second"), title, hit);
 			db.add(vf.createIRI("urn:lower"), title, vf.createLiteral("\"the title", "en"));
 			db.add(vf.createIRI("urn:prefix"), title, vf.createLiteral("\"Thing", "de"));
+			db.add(vf.createIRI("urn:first"), title, alternate);
+			db.add(vf.createIRI("urn:second"), title, alternate);
+			db.add(vf.createIRI("urn:lower"), title, vf.createLiteral("📚the story", "en"));
+			db.add(vf.createIRI("urn:prefix"), title, vf.createLiteral("📚Thing", "de"));
 			db.commit();
 			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
 			var backing = store.getBackingStore();
@@ -153,30 +251,33 @@ class LmdbQuotedTitleProfileTest {
 			long ordinal = base.bindPredicate(backing.valueStore().getId(title));
 			var text = base.eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).characters;
 			assertNotNull(text);
-			var prefix = text.profile(PREFIX, false);
-			var price = text.profile(QUOTED, false);
-			assertNotNull(prefix);
-			assertNotNull(price);
-			System.out.println("Sail prefix=" + prefix + " quote=" + price + " common=" + text.profile("The", false));
-			assertTrue(price.maximumIds() <= prefix.maximumIds());
-			var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:title> ?o "
-					+ "FILTER(CONTAINS(STR(?o), '\"The')) }");
-			query.setLmdbResultCacheRequested(false);
-			var subjects = new ArrayList<String>();
-			try (var result = query.evaluate()) {
-				while (result.hasNext()) {
-					var row = result.next();
-					assertEquals(hit, row.getValue("o"));
-					subjects.add(row.getValue("s").stringValue());
+			for (var needle : List.of(QUOTED, "📚ThE")) {
+				var prefix = text.profile(needle.substring(0, needle.length() - 1), false);
+				var price = text.profile(needle, false);
+				assertNotNull(prefix);
+				assertNotNull(price);
+				System.out
+						.println("Sail needle=" + needle + " price=" + price + " common=" + text.profile("The", false));
+				assertTrue(price.maximumIds() <= prefix.maximumIds());
+				var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:title> ?o "
+						+ "FILTER(CONTAINS(STR(?o), '" + needle + "')) }");
+				query.setLmdbResultCacheRequested(false);
+				var subjects = new ArrayList<String>();
+				try (var result = query.evaluate()) {
+					while (result.hasNext()) {
+						var row = result.next();
+						assertEquals(needle.equals(QUOTED) ? hit : alternate, row.getValue("o"));
+						subjects.add(row.getValue("s").stringValue());
+					}
 				}
+				subjects.sort(null);
+				assertEquals(List.of("urn:first", "urn:second"), subjects);
+				var actual = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				long scanned = MappedPostingFixture.work(actual, "lexicalCandidateIdsActual");
+				System.out.println("Sail actual scanned=" + scanned);
+				assertEquals(1L, MappedPostingFixture.work(actual, "lexicalCandidateScansActual"));
+				assertTrue(scanned >= 3 && scanned <= price.maximumIds());
 			}
-			subjects.sort(null);
-			assertEquals(List.of("urn:first", "urn:second"), subjects);
-			var actual = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
-			long scanned = MappedPostingFixture.work(actual, "lexicalCandidateIdsActual");
-			System.out.println("Sail actual scanned=" + scanned);
-			assertEquals(1L, MappedPostingFixture.work(actual, "lexicalCandidateScansActual"));
-			assertTrue(scanned >= 3 && scanned <= price.maximumIds());
 		} finally {
 			repository.shutDown();
 		}
