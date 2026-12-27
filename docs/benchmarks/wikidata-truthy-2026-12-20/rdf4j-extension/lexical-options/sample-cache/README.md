@@ -123,6 +123,12 @@ python3 -B prepare.py "$CACHE" "$NEW_REPORT" one \
   --loader-pin "$LOADER_PIN" --seed-sha256 "$SEED_SHA" --verify-adjacency "$PROFILE"
 ```
 
+You may set `"unicodePostings": true` or `false` in the profile to request that policy from both
+JVMs. The reader must support the setting. Omit it to retain the pinned reader's default policy.
+The receipt's `unicodePostings` records the request (`null` for the default). This setting does
+not guarantee admission of a particular predicate. Check the image hashes and restore log for
+evidence of an actual posting companion.
+
 The command validates the selected native manifest using the published sample digest and
 record count. The loader identity, seed manifest SHA-256, stored count and value count come
 from the independently verified capture. No gzip is regenerated. For `ten` supply its own

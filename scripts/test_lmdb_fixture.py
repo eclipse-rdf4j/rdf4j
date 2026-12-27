@@ -299,6 +299,29 @@ with fixture(cache, work, seed) as arm:
                     self.fail('live seed accepted')
         self.assertFalse(list(self.work.iterdir()))
 
+    def test_reader_still_open_at_disposal_preserves_its_store(self):
+        # The trial directory is separately owned by this test and cleaned once the reader exits.
+        reader = """
+import sys
+with open(sys.argv[1], 'rb') as handle:
+    print('holding pair', flush=True)
+    sys.stdin.buffer.read(1)
+"""
+        child = None
+        try:
+            with self.assertRaisesRegex(ValueError, 'in use'):
+                with fixture(self.cache, self.work, self.seed) as arm:
+                    arm.run(ARGS, self.root / 'fresh', mode='build', runtime=self.runtime, timeout=10)
+                    path = arm.store / 'values/data.mdb'
+                    child = subprocess.Popen([sys.executable, '-I', '-B', '-c', reader, path],
+                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                    self.assertEqual(b'holding pair', child.stdout.readline().strip())
+            self.assertTrue(path.is_file())
+            self.assertIsNone(child.poll())
+        finally:
+            if child:
+                child.communicate(timeout=10)
+
     def test_changed_runtime_file(self):
         reader = self.root / 'reader.jar'
         reader.write_bytes(b'original')

@@ -16,6 +16,7 @@ import truthy_samples as samples
 from truthy_samples import require
 
 _HERE = Path(__file__).resolve().parent
+_UNICODE_POSTINGS = 'rdf4j.lmdb.adjacency.unicodePostings'
 sys.path.insert(0, str(_HERE.parents[5] / 'scripts'))
 try:
     from lmdb_fixture import Seed, fixture
@@ -23,7 +24,15 @@ finally:
     sys.path.pop(0)
 
 
-def _extract(boot, folder):
+def _posting_options(plan):
+    if 'unicodePostings' not in plan:
+        return []
+    value = plan['unicodePostings']
+    require(type(value) is bool, 'unicodePostings must be a JSON boolean')
+    return [f'-D{_UNICODE_POSTINGS}={str(value).lower()}']
+
+
+def _extract(boot, folder, *, require_unicode_option=False):
     # Unpack only the independently pinned reader's library jars. No server process is started.
     jars = []
     with zipfile.ZipFile(boot) as archive:
@@ -41,6 +50,10 @@ def _extract(boot, folder):
         require(b'rdf4j.lmdb.directAdjacency.snapshot.requireRestore' in module.read(ns + '.class')
                 and b'Required LMDB adjacency checkpoint unavailable' in module.read(ns + '$IndexOps.class'),
                 'reader lacks mandatory restore support')
+        if require_unicode_option:
+            owner = 'org/eclipse/rdf4j/sail/lmdb/LmdbTrigramIndex.class'
+            require(owner in module.namelist() and _UNICODE_POSTINGS.encode() in module.read(owner),
+                    'reader lacks unicodePostings support')
     return jars
 
 
@@ -85,6 +98,7 @@ def verify(args, sample, loader):
     require(all(type(plan[k]) is int and plan[k] > 0 for k in
                 ('storedStatements', 'persistedValues', 'heapMiB', 'adjacencyMiB', 'timeoutSeconds')),
             'missing qualification limit or count')
+    posting_options = _posting_options(plan)
     processors = plan.get('processors', 2)
     require(type(processors) is int and processors > 0, 'positive processor count required')
     require(not any(os.getenv(k) for k in ('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS')),
@@ -102,7 +116,7 @@ def verify(args, sample, loader):
     out.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=out, prefix='reader-') as tmp:
         folder = Path(tmp)
-        jars = _extract(boot, folder)
+        jars = _extract(boot, folder, require_unicode_option=bool(posting_options))
         runtime.update((jar, seeds.sha(jar)) for jar in jars)
         cp = os.pathsep.join(map(str, [folder, *jars]))
         with (out / 'compile.log').open('xb') as log:
@@ -112,7 +126,7 @@ def verify(args, sample, loader):
         compiled = folder / 'org/eclipse/rdf4j/sail/lmdb/SampleAdjacency.class'
         runtime[compiled] = seeds.sha(compiled)
         command = [jdk / 'bin/java', f'-Xmx{plan["heapMiB"]}m', f'-XX:ActiveProcessorCount={processors}',
-                   '--enable-native-access=ALL-UNNAMED',
+                   '--enable-native-access=ALL-UNNAMED', *posting_options,
                    '-Djava.io.tmpdir=' + tmp, '{snapshot}', '-cp', cp, 'org.eclipse.rdf4j.sail.lmdb.SampleAdjacency',
                    '{store}', seed.stored, plan['adjacencyMiB'], plan['timeoutSeconds'], processors]
         sessions = {}
@@ -127,5 +141,6 @@ def verify(args, sample, loader):
             hashes = dict(arm.image)
     seeds.emit(out / 'checkpoint.json', dict(dose=args.dose, manifest=seed.manifest_sha256,
                reader=plan['bootSha256'], statements=seed.stored, restoredPages=pages, hashes=hashes,
-               processors=processors, sessions=sessions, observedRestores=1, lastSealVerified=False))
+               processors=processors, sessions=sessions, observedRestores=1, lastSealVerified=False,
+               unicodePostings=plan.get('unicodePostings')))
     print(out / 'checkpoint.json')

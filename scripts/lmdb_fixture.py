@@ -51,6 +51,7 @@ def _stopped(db):
     # Include this process as a positive control. Unknown status, extra open handles or failed lsof all deny use.
     paths = [db / name for name in (*_PAIR, 'triples/lock.mdb', 'values/lock.mdb', *_IMAGE, *_COMPANION)
              if os.path.lexists(db / name)]
+    seeds.require(paths, 'cannot verify stopped state without any fixture files')
     # Concurrent validators of an idle seed would otherwise observe one another's control handles.
     # Serialize only the probe, without adding a file to the immutable seed or locking an LMDB file.
     import fcntl
@@ -268,8 +269,6 @@ class _Arm:
             finally:
                 if _alive(self.group):
                     _stop(child)
-                    # Fail closed if an independently supervised reader still holds the native pair.
-                    _stopped(db)
                 if not _alive(self.group):
                     self.group = None
         _room(db)
@@ -333,4 +332,7 @@ def _trial(cache, scratch, seed, check):
             seeds.require(arm.group is None, f'cannot confirm child exit, preserving {trial}')
         seeds.require(trial.resolve(strict=True) == trial and os.path.samestat(owner, trial.lstat())
                       and shutil.rmtree.avoids_symlink_attacks, 'scratch ownership changed')
+        if arm:
+            # A supervisor can exit before an independently grouped reader. Check right at disposal.
+            _stopped(arm.store)
         shutil.rmtree(trial)

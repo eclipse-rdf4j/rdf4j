@@ -118,6 +118,29 @@ class Trial(unittest.TestCase):
             prepare._main(args + ['--loader-pin', str(loader), '--seed-sha256', '2' * 64], self.pins)
         self.assertFalse(target.exists())
 
+    def test_unicode_postings_option_preserves_unspecified_reader_policy(self):
+        from verify_adjacency import _posting_options
+        self.assertEqual([], _posting_options({}))
+        for option in (True, False):
+            self.assertEqual(['-Drdf4j.lmdb.adjacency.unicodePostings=' + str(option).lower()],
+                             _posting_options({'unicodePostings': option}))
+        for value in (None, 0, 1, 'false', [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'unicodePostings'):
+                _posting_options({'unicodePostings': value})
+
+    def test_reject_unsupported_explicit_posting_option(self):
+        from verify_adjacency import _extract
+        binary = io.BytesIO()
+        prefix = 'org/eclipse/rdf4j/sail/lmdb/LmdbDirectAdjacencyStore'
+        with zipfile.ZipFile(binary, 'w') as jar:
+            jar.writestr(prefix + '.class', b'rdf4j.lmdb.directAdjacency.snapshot.requireRestore')
+            jar.writestr(prefix + '$IndexOps.class', b'Required LMDB adjacency checkpoint unavailable')
+        boot = self.root / 'server.jar'
+        with zipfile.ZipFile(boot, 'w') as archive:
+            archive.writestr('BOOT-INF/lib/rdf4j-sail-lmdb-1.jar', binary.getvalue())
+        with self.assertRaisesRegex(ValueError, 'unicodePostings'):
+            _extract(boot, self.root, require_unicode_option=True)
+
     def test_reject_old_reader_and_incomplete_restore(self):
         from verify_adjacency import _coverage, _extract
         binary = io.BytesIO()
