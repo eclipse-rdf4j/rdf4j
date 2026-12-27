@@ -119,12 +119,7 @@ public final class BindingSetOrigin implements Serializable {
 		if (bindings.isEmpty() || tracked(bindings)) {
 			return bindings;
 		}
-		Set<String> requests = new HashSet<>();
-		for (String name : bindings.getBindingNames()) {
-			if (bindings.hasBinding(name)) {
-				requests.add(name);
-			}
-		}
+		Set<String> requests = new HashSet<>(QueryBindingSet.actualBindingNames(bindings));
 		return requests.isEmpty() ? bindings : new Carrier(bindings, new BindingSetOrigin(requests, Set.of()));
 	}
 

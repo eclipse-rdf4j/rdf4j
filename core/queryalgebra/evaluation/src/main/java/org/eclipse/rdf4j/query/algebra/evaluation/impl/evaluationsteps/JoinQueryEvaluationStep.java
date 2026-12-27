@@ -301,8 +301,10 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 								(StatementPattern) join.getLeftArg());
 					}
 					if (witnessed != null) {
-						QueryEvaluationStep receiver = JoinMetricsTracking.wrapRightInput(witnessed, join,
-								join.getRightArg(), runtimeTelemetryTrackingActive);
+						QueryEvaluationStep receiver = deferredTelemetry == null
+								? JoinMetricsTracking.wrapRightInput(witnessed, join, join.getRightArg(),
+										runtimeTelemetryTrackingActive)
+								: JoinMetricsTracking.wrapRightInput(witnessed, deferredTelemetry);
 						String objectName = ((StatementPattern) join.getLeftArg()).getObjectVar().getName();
 						// An entry binding can retain its own representation even after matching the statement.
 						eval = bindings -> JoinIterator.getInstance(leftPrepared,

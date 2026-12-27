@@ -1364,6 +1364,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			if (producer instanceof PathIteration.PreparedPathStep path) {
 				// This certified ordinary path has only two unvalued endpoints and no graph binding.
 				prepared = path.withProducedBindings(produced);
+			} else if (producer != null && producer.getClass() == NativeTripleTermQueryEvaluationStep.class) {
+				// A subclass can evaluate in its own way, so it keeps the wrapper below.
+				prepared = ((NativeTripleTermQueryEvaluationStep) producer).withProducedBindings(variables, produced);
 			} else {
 				prepared = bindings -> {
 					BindingSet input = BindingSetOrigin.materializeParameters(bindings, variables, context);
