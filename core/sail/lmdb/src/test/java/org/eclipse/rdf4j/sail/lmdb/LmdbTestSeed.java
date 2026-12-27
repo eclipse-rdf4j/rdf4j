@@ -24,6 +24,15 @@ final class LmdbTestSeed {
 	private LmdbTestSeed() {
 	}
 
+	// Only for fixtures used at most once per method. A single exact Surefire selection has no second consumer.
+	static void oncePerMethod(Path root, String variant, File destination, Consumer<File> load) throws IOException {
+		if (System.getProperty("test", "").matches("[\\w.$]+#[\\w$]+")) {
+			load.accept(destination);
+		} else {
+			copy(root, variant, destination, load);
+		}
+	}
+
 	// Each variant is loaded once under a class-scoped @TempDir. The loader must close the store before returning.
 	static synchronized void copy(Path root, String variant, File destination, Consumer<File> load) throws IOException {
 		var prepared = root.resolve(variant);

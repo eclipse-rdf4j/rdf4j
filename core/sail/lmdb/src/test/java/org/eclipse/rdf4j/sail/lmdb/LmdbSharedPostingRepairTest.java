@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -37,6 +38,9 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", value = "true")
 class LmdbSharedPostingRepairTest {
+	@TempDir
+	static Path seedRoot;
+
 	private static final int N = 262144;
 	private static final int WIDE_LABELS = 12 * 1024;
 	private static final int EXTRA_EDGES = 8;
@@ -45,7 +49,7 @@ class LmdbSharedPostingRepairTest {
 	@TempDir
 	File dir;
 
-	private void seed() {
+	private static void load(File dir) {
 		var repo = new SailRepository(new LmdbStore(dir, LmdbPostingSectionTest.config(false)));
 		try (var c = repo.getConnection()) {
 			c.begin();
@@ -83,10 +87,14 @@ class LmdbSharedPostingRepairTest {
 		}
 	}
 
+	private void writeImage() throws Exception {
+		LmdbTestSeed.oncePerMethod(seedRoot, "shared", dir, LmdbSharedPostingRepairTest::load);
+		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * QUADS_PER_PREDICATE, 4);
+	}
+
 	@Test
 	void repairsTheSharedOwnerOnceAcrossDifferentPageBoundaries() throws Exception {
-		seed();
-		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * QUADS_PER_PREDICATE, 4);
+		writeImage();
 		var root = dir.toPath();
 		var main = root.resolve("adjacency.snapshot");
 		var descriptor = root.resolve("adjacency.snapshot.meta");
@@ -105,8 +113,7 @@ class LmdbSharedPostingRepairTest {
 
 	@Test
 	void splitsOneLargeOwnerAtLogicalRootBoundaries() throws Exception {
-		seed();
-		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * QUADS_PER_PREDICATE, 4);
+		writeImage();
 		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
 		int limit = LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors());
 		var started = new CountDownLatch(Math.min(2, limit));

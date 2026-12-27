@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
@@ -40,6 +41,9 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", value = "true")
 class LmdbAliasPostingRecoveryTest {
+	@TempDir
+	static Path seedRoot;
+
 	private static final int N = 262144;
 	@TempDir
 	File dir;
@@ -70,7 +74,7 @@ class LmdbAliasPostingRecoveryTest {
 	private static final String NEW = "new goggles";
 	private static final List<String> SHARED = List.of("urn:label", "urn:alias");
 
-	private void seed() {
+	private static void load(File dir) {
 		var repo = new SailRepository(new LmdbStore(dir, config(false)));
 		try (var c = repo.getConnection()) {
 			c.begin();
@@ -104,7 +108,7 @@ class LmdbAliasPostingRecoveryTest {
 	}
 
 	private void writeEarlierPostings() throws Exception {
-		seed();
+		LmdbTestSeed.oncePerMethod(seedRoot, "aliases", dir, LmdbAliasPostingRecoveryTest::load);
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);

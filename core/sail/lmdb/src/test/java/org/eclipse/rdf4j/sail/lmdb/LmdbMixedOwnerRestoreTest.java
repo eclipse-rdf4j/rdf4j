@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -45,6 +46,9 @@ import ch.qos.logback.core.read.ListAppender;
 @SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
 @ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
 class LmdbMixedOwnerRestoreTest {
+	@TempDir
+	static Path seedRoot;
+
 	private static final int KEYS = 262161;
 	private static final String PROOF = "Adjacency packed mixed proof: ";
 
@@ -905,7 +909,11 @@ class LmdbMixedOwnerRestoreTest {
 	}
 
 	private static void saveWithUnfundedOwner(File dir, Fixture fixture) throws Exception {
-		seed(dir, fixture);
+		switch (fixture) {
+		case PLAIN, LANGUAGE, INLINE, PACKED ->
+			LmdbTestSeed.oncePerMethod(seedRoot, fixture.name(), dir, destination -> seed(destination, fixture));
+		default -> seed(dir, fixture);
+		}
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(fixture.inlines()));
 		var repository = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
