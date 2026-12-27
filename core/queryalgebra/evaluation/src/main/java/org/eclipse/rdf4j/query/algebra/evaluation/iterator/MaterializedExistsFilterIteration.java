@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.DistinctBindingFeedback;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
@@ -80,6 +81,8 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 	private CloseableIteration<BindingSet> activeRhs;
 	private volatile boolean closing;
 	private boolean initialized;
+	/** The right side did not fit the row limit of the shared cache: this iteration goes on by probing. */
+	private boolean materializationAbandoned;
 	private long sourceRowsScannedActual;
 	private long sourceRowsMatchedActual;
 	private long sourceRowsFilteredActual;
@@ -167,9 +170,7 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 				// key and every compatibility check here reads values only.
 				exists = probe(left);
 			} else if (strategyMode == MATERIALIZED) {
-				MaterializedPartition partition = materializedPartition(left);
-				hashProbeRows++;
-				exists = matches(partition, left, sharedFingerprint, sharedAndCorrelationProjectionMatch);
+				exists = materializedDecision(left, sharedFingerprint);
 			} else if (strategyMode == MEMOIZED) {
 				exists = memoizedProbe(left);
 			} else {
@@ -240,6 +241,17 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 		return cacheProbeResult(key, exists);
 	}
 
+	private boolean materializedDecision(BindingSet left, long sharedFingerprint) {
+		MaterializedPartition partition = materializedPartition(materializationKey(left), left);
+		if (partition != null) {
+			hashProbeRows++;
+			return matches(partition, left, sharedFingerprint, sharedAndCorrelationProjectionMatch);
+		}
+		// No partition means that the filter is closing or that the right side is over the row limit. The abandoned
+		// build has decided no row, so this row and every later one is decided by its own probe.
+		return !closing && memoizedProbe(left);
+	}
+
 	private boolean adaptiveDecision(BindingSet left) {
 		BindingSetHashKey materializationKey = materializationKey(left);
 		MaterializedPartition partition = materializationCache.get(materializationKey);
@@ -256,14 +268,19 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 			return cached;
 		}
 		cacheMisses++;
-		if (tryAcquireProbeBudget()) {
-			boolean exists = probe(left);
-			return cacheProbeResult(key, exists);
+		if (!tryAcquireProbeBudget()) {
+			strategyChangeReason = "distinct-key break-even reached";
+			partition = materializedPartition(materializationKey, left);
+			if (partition != null) {
+				hashProbeRows++;
+				return matches(partition, left);
+			}
+			if (closing) {
+				return false;
+			}
 		}
-		strategyChangeReason = "distinct-key break-even reached";
-		partition = materializedPartition(materializationKey, left);
-		hashProbeRows++;
-		return matches(partition, left);
+		boolean exists = probe(left);
+		return cacheProbeResult(key, exists);
 	}
 
 	private boolean tryAcquireProbeBudget() {
@@ -299,15 +316,20 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 		}
 	}
 
-	private MaterializedPartition materializedPartition(BindingSet left) {
-		return materializedPartition(materializationKey(left), left);
-	}
-
+	/**
+	 * The materialized right side for the row's parameters, built on first use.
+	 *
+	 * @return {@code null} when this iteration is closing, or when the right side does not fit the row limit
+	 */
 	private MaterializedPartition materializedPartition(BindingSetHashKey parameterKey, BindingSet left) {
 		MaterializedPartition existing = materializationCache.get(parameterKey);
 		if (existing != null) {
 			initialized = true;
 			return existing;
+		}
+		long rowBudget = materializationCache.availableRows();
+		if (rowBudget <= 0L) {
+			return abandonMaterialization();
 		}
 		initialized = true;
 		materializationBuilds++;
@@ -341,6 +363,10 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 					if (closing) {
 						return null;
 					}
+					if (nextAllRows.size() >= rowBudget) {
+						// The estimate was too low. Leaving here closes the scan and drops the rows held so far.
+						return abandonMaterialization();
+					}
 					BindingSet row = existsIter.next();
 					rhsRowsExamined++;
 					hashBuildRows++;
@@ -361,8 +387,20 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 		}
 		synchronized (lifecycleLock) {
 			// A cancelled scan may look exhausted: never publish its partial result to dependent reopens.
-			return closing ? null : materializationCache.putIfAbsent(parameterKey, built);
+			if (closing) {
+				return null;
+			}
+			MaterializedPartition published = materializationCache.putIfAbsent(parameterKey, built);
+			return published == null ? abandonMaterialization() : published;
 		}
+	}
+
+	/** Ends materialization for every iteration of the step, so that no reopen repeats a build that cannot finish. */
+	private MaterializedPartition abandonMaterialization() {
+		materializationCache.stopBuilding();
+		materializationAbandoned = true;
+		strategyChangeReason = "materialization row limit reached";
+		return null;
 	}
 
 	private ActiveRhs openRhs(Function<BindingSet, CloseableIteration<BindingSet>> evaluation,
@@ -647,10 +685,14 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 	}
 
 	private String actualAlgorithm() {
-		if (initialized || strategyMode == MATERIALIZED) {
+		if (usesMaterialization()) {
 			return "materialized-hash";
 		}
 		return strategyMode == STREAMING ? "streaming-correlated" : "memoized-correlated";
+	}
+
+	private boolean usesMaterialization() {
+		return !materializationAbandoned && (initialized || strategyMode == MATERIALIZED);
 	}
 
 	private void publishActualAlgorithm() {
@@ -791,7 +833,7 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 
 	@Override
 	public int feedbackPhysicalImplementationId() {
-		RuntimeFeedbackContract.Algorithm actual = initialized || strategyMode == MATERIALIZED
+		RuntimeFeedbackContract.Algorithm actual = usesMaterialization()
 				? RuntimeFeedbackContract.Algorithm.MATERIALIZED_HASH
 				: strategyMode == STREAMING
 						? RuntimeFeedbackContract.Algorithm.STREAMING_CORRELATED
@@ -924,22 +966,42 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 		}
 	}
 
-	/** One query-execution cache owned by the precompiled step, shared by all of its dependent reopens. */
+	/**
+	 * One query-execution cache owned by the precompiled step, shared by all of its dependent reopens. The rows of all
+	 * partitions together stay within the limit the planner admits a materialized right side with. Iterations that
+	 * build at the same time each hold their own unpublished rows, up to what was available when they started.
+	 */
 	static final class MaterializationCache {
 		private final Map<BindingSetHashKey, MaterializedPartition> partitions = new HashMap<>();
+		private final long maxRows = MinusQueryEvaluationStep.maxMaterializedRightRows();
 		private long residentRows;
+		private boolean buildingStopped;
 
 		synchronized MaterializedPartition get(BindingSetHashKey key) {
 			return partitions.get(key);
 		}
 
+		/** @return the partition kept for the key, or {@code null} when the new one no longer fits */
 		synchronized MaterializedPartition putIfAbsent(BindingSetHashKey key, MaterializedPartition partition) {
-			MaterializedPartition existing = partitions.putIfAbsent(key, partition);
+			MaterializedPartition existing = partitions.get(key);
 			if (existing != null) {
 				return existing;
 			}
+			if (Math.max(1L, partition.memoryRows()) > availableRows()) {
+				return null;
+			}
+			partitions.put(key, partition);
 			residentRows = saturatedAdd(residentRows, partition.memoryRows());
 			return partition;
+		}
+
+		/** The rows a new partition may hold. An empty partition takes one place, which bounds their number too. */
+		synchronized long availableRows() {
+			return buildingStopped ? 0L : maxRows - Math.max(residentRows, partitions.size());
+		}
+
+		synchronized void stopBuilding() {
+			buildingStopped = true;
 		}
 
 		synchronized long residentRows() {

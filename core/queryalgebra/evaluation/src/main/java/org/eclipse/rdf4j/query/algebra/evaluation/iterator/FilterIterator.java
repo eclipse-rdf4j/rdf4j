@@ -523,8 +523,8 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		// One probe budget for the whole step: joins re-instantiate this filter once per outer row, and a
 		// per-instance budget would keep every instance probing forever instead of amortizing into
 		// materialization (see MaterializedExistsFilterIteration.PROBE_LIMIT).
-		boolean usesMemoizedState = strategyMode == MaterializedExistsFilterIteration.MEMOIZED
-				|| strategyMode == MaterializedExistsFilterIteration.ADAPTIVE;
+		// A materialized filter memoizes its probes once the right side turns out to be over the row limit.
+		boolean usesMemoizedState = strategyMode != MaterializedExistsFilterIteration.STREAMING;
 		java.util.concurrent.atomic.AtomicInteger sharedProbeBudget = strategyMode == MaterializedExistsFilterIteration.ADAPTIVE
 				? new java.util.concurrent.atomic.AtomicInteger(plannedSemiAntiProbeBudget(filter))
 				: null;
