@@ -259,12 +259,13 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	 * Joins a right operand compiled around a selective scan with the left one. The scan drives the join as
 	 * {@link #joinFilteredProducer} orders it, unless the right operand reads a value that only the left one binds.
 	 * That operand must run second, and it must also be compiled second, because a name has no slot before the operand
-	 * that binds it was compiled.
+	 * that binds it was compiled. It also runs second if the left one must not see what it binds.
 	 */
 	SlotPlan joinDrivenByRight(Join join, Set<String> observed, boolean duplicateInsensitive,
 			Supplier<SlotPlan> constrainedRight) {
 		Supplier<SlotPlan> compileLeft = () -> compileTuple(join.getLeftArg(), duplicateInsensitive);
-		if (dependsOn(join.getRightArg(), join.getLeftArg())) {
+		if (dependsOn(join.getRightArg(), join.getLeftArg())
+				|| mustRunBefore(join.getLeftArg(), join.getRightArg())) {
 			SlotPlan left = requiring(observed, compileLeft);
 			SlotPlan right = left == null ? null : requiring(observed, constrainedRight);
 			return right == null ? null : SlotPlan.join(left, right);

@@ -392,6 +392,7 @@ class LmdbFilterAfterOptionalTest {
 		return Stream.of(Decisions.values())
 				.flatMap(decisions -> Stream.of(
 						Arguments.of(decisions, small + "?s ex:pair ?y BIND(?x AS ?k) ?s ex:num ?x }", 3),
+						Arguments.of(decisions, small + "?s ex:pair ?y BIND(?x + 1 AS ?k) ?s ex:num ?x }", 3),
 						Arguments.of(decisions, small + "{ ?s ex:pair ?y FILTER(!BOUND(?x)) } ?s ex:num ?x }", 3),
 						Arguments.of(decisions,
 								small + "{ ?s ex:pair ?y FILTER(COALESCE(?x, 0) = 0) } ?s ex:num ?x }", 3),
@@ -429,6 +430,35 @@ class LmdbFilterAfterOptionalTest {
 		String pattern = "SELECT (COUNT(" + (copies ? "?k" : "?x") + ") AS ?n) { " + body + " }";
 		List<String> expected = List
 				.of("n=\"" + (copies ? 0 : size) + "\"^^<http://www.w3.org/2001/XMLSchema#integer> ");
+		assertThat(rows(memory, "PREFIX ex: <" + NS + "> " + pattern, Map.of())).isEqualTo(expected);
+		checkTwice(decisions, pattern, rows -> assertThat(rows).isEqualTo(expected));
+	}
+
+	/** The pattern of ?x may run first, because it has a few exact subjects. The part before it still has no ?x. */
+	private static Stream<Arguments> countsWithAnUnboundVariableInTheFirstOperand() {
+		String subjects = "FILTER(?s IN (ex:w2v, ex:w)) ";
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> Stream.of(
+						Arguments.of(decisions, "?k", "?s ex:pair ?y BIND(?x + 1 AS ?k) ?s ex:num ?x", 0),
+						Arguments.of(decisions, "?k", "?s ex:pair ?y BIND(STR(?x) AS ?k) ?s ex:num ?x", 0),
+						Arguments.of(decisions, "?k",
+								subjects + "?s ex:pair ?y BIND(?x + 1 AS ?k) ?s ex:num ?x", 0),
+						Arguments.of(decisions, "*",
+								"{ ?s ex:pair ?y FILTER(COALESCE(?x, 0) = 0) } ?s ex:num ?x", 2),
+						Arguments.of(decisions, "*",
+								subjects + "{ ?s ex:pair ?y FILTER(COALESCE(?x, 0) = 0) } ?s ex:num ?x", 2),
+						// the OPTIONAL binds 1, so no row joins with 4
+						Arguments.of(decisions, "*", "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?x } ?s ex:num ?x", 0),
+						Arguments.of(decisions, "*",
+								subjects + "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?x } ?s ex:num ?x", 0)));
+	}
+
+	@ParameterizedTest(name = "{0} {1} {2}")
+	@MethodSource("countsWithAnUnboundVariableInTheFirstOperand")
+	void theFirstOperandDoesNotSeeWhatTheSecondOneBinds(Decisions decisions, String counted, String body, int count)
+			throws Exception {
+		String pattern = "SELECT (COUNT(" + counted + ") AS ?n) { " + body + " }";
+		List<String> expected = List.of("n=\"" + count + "\"^^<http://www.w3.org/2001/XMLSchema#integer> ");
 		assertThat(rows(memory, "PREFIX ex: <" + NS + "> " + pattern, Map.of())).isEqualTo(expected);
 		checkTwice(decisions, pattern, rows -> assertThat(rows).isEqualTo(expected));
 	}

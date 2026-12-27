@@ -1316,6 +1316,51 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/**
+	 * Whether {@code first} can answer differently if it runs after {@code second}, because an expression, an OPTIONAL
+	 * or a MINUS in it would see a value that only {@code second} binds. A name that {@code first} itself binds later
+	 * counts too: the expression must not have it either.
+	 */
+	static boolean mustRunBefore(TupleExpr first, TupleExpr second) {
+		HashSet<String> reads = new HashSet<>();
+		collectUnboundReads(first, reads);
+		reads.retainAll(second.getBindingNames());
+		return !reads.isEmpty();
+	}
+
+	/** The names that a part of {@code node} mentions where the patterns below that part may not have bound them. */
+	private static void collectUnboundReads(TupleExpr node, Set<String> reads) {
+		if (node instanceof Join || node instanceof Union) {
+			collectUnboundReads(((BinaryTupleOperator) node).getLeftArg(), reads);
+			collectUnboundReads(((BinaryTupleOperator) node).getRightArg(), reads);
+			return;
+		}
+		HashSet<String> names = new HashSet<>();
+		TupleExpr input = null;
+		if (node instanceof LeftJoin || node instanceof Difference) {
+			TupleExpr right = ((BinaryTupleOperator) node).getRightArg();
+			input = ((BinaryTupleOperator) node).getLeftArg();
+			names.addAll(VarNameCollector.process(right));
+			names.addAll(right.getBindingNames());
+			if (node instanceof LeftJoin leftJoin && leftJoin.hasCondition()) {
+				names.addAll(VarNameCollector.process(leftJoin.getCondition()));
+			}
+		} else if (node instanceof Filter filter) {
+			input = filter.getArg();
+			names.addAll(VarNameCollector.process(filter.getCondition()));
+		} else if (node instanceof Extension extension) {
+			input = extension.getArg();
+			names.addAll(extensionInputNames(extension));
+		} else {
+			names.addAll(VarNameCollector.process(node));
+		}
+		names.removeAll((input == null ? node : input).getAssuredBindingNames());
+		reads.addAll(names);
+		if (input != null) {
+			collectUnboundReads(input, reads);
+		}
+	}
+
+	/**
 	 * Collects the names that {@code node} reads and that its own patterns can leave unbound. A nested group, the right
 	 * side of an OPTIONAL and the right side of a MINUS cannot see the values of another operand. Running such a group
 	 * after the operand that binds the name could show it the value.

@@ -478,7 +478,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 				if (left == null || right == null) {
 					return null;
 				}
-				if (right.driven && !left.driven && !dependsOn(join.getRightArg(), join.getLeftArg())) {
+				if (right.driven && !left.driven && !dependsOn(join.getRightArg(), join.getLeftArg())
+						&& !mustRunBefore(join.getLeftArg(), join.getRightArg())) {
 					return new DomainDrivenPlan(SlotPlan.join(right.plan, left.plan), true);
 				}
 				return new DomainDrivenPlan(SlotPlan.join(left.plan, right.plan), left.driven || right.driven);
@@ -739,7 +740,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (left == null || right == null) {
 				return null;
 			}
-			if (right.driven() && !left.driven() && !dependsOn(join.getRightArg(), join.getLeftArg())) {
+			if (right.driven() && !left.driven() && !dependsOn(join.getRightArg(), join.getLeftArg())
+					&& !mustRunBefore(join.getLeftArg(), join.getRightArg())) {
 				// the exact domain is the selective producer; inner joins commute, so lead with it
 				return new DomainDrivenPlan(SlotPlan.join(right.plan(), left.plan()), true);
 			}
