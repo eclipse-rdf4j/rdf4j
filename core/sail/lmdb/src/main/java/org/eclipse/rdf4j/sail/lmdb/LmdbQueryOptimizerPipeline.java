@@ -823,7 +823,9 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		optimizers.add(UNION_SCOPE_CHANGE_OPTIMIZER);
 		optimizers.add(QUERY_MODEL_NORMALIZER);
 		optimizers.add(new LmdbOptionalNormalFormOptimizer(invocationStatistics));
-		optimizers.add(new FilterOptimizer(null, false, false, strategy));
+		FilterOptimizer filterPlacement = new FilterOptimizer(null, false, false, strategy);
+		optimizers.add(filterPlacement);
+		optimizers.add(new LmdbDerivedFilterConditionOptimizer(filterPlacement, !preserveSerializableObservationOrder));
 		if (nativeEngine) {
 			// FilterOptimizer has pushed filters onto their patterns; rewrite before the custom Cascades plan is built.
 			optimizers.add(new LmdbSubqueryGroupPushdownOptimizer());
