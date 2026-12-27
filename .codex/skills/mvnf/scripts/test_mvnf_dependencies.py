@@ -259,6 +259,20 @@ class SelectiveInstallTest(unittest.TestCase):
                     read_reusable_model(self.root / "bridge/pom.xml")
                 self.assertIsNone(initial_install_flags(self.root, "target"))
 
+    def test_resource_filters_decline_without_blocking_shade_filters(self) -> None:
+        for plugin in ("maven-resources-plugin", "maven-shade-plugin"):
+            with self.subTest(plugin=plugin):
+                self.project("bridge", "bridge", (
+                    "<build><pluginManagement><plugins><plugin>"
+                    f"<artifactId>{plugin}</artifactId><configuration>"
+                    "<filters><filter>extra.properties</filter></filters></configuration>"
+                    "</plugin></plugins></pluginManagement></build>"
+                ))
+                if plugin == "maven-resources-plugin":
+                    self.assertIsNone(initial_install_flags(self.root, "target"))
+                else:
+                    self.assertIsNotNone(initial_install_flags(self.root, "target"))
+
     def test_unrelated_plugin_executables_do_not_invalidate_the_model(self) -> None:
         for executable in ("python3", "npm"):
             with self.subTest(executable=executable):

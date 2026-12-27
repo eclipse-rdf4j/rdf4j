@@ -36,20 +36,55 @@ with reliable file identities and change times and cooperative ownership of the 
   target in its verification lifecycle. Java edits and conventional core resource edits trigger a clean
   rebuild of the affected projects. Changes under the selected module's `src/test` remove test outputs
   while preserving production classes.
-- A matching receipt skips installation. Eligible focused LMDB unit tests on the verified Maven 3.10.0 and
-  Java 27 setup run the required test setup and Surefire directly. Direct execution requires an ordinary
+- Switching between core modules with the standard offline command can reuse the last verified dependencies
+  when the source tree and local repository still match and the earlier install covered every prerequisite
+  of the new target. A switch always runs a clean verification of the new target. If the runner cannot
+  establish coverage it installs dependencies first.
+- A matching receipt skips installation. On Maven 3.10.0 and Java 27, eligible focused LMDB and standard
+  core JAR tests can run the required test setup and Surefire directly. The prior verification must match
+  the exact lifecycle for the module and workspace mode. Standard core JARs such as `core/model` inherit
+  the root and core build without additional build settings, profiles or properties below `core`.
+  Named reruns stage Mockito. Ordinary reruns also execute the active Spotless goals. LMDB retains its
+  additional property and test directory setup. Direct execution requires an ordinary
   selector such as `LmdbShutdownProgressTest#asynchronousRefundsReportOnlyNewLowsOnTheClosingStore`, with
   no extra arguments. The equivalent explicit module form also works, for example
   `python3 .codex/skills/mvnf/scripts/mvnf.py core/sail/lmdb -- -DskipITs -Dtest=LmdbShutdownProgressTest`.
+  The module form accepts `-DskipITs` or `-DskipITs=true` before or after a single `-Dtest=...`.
+  Use this form for lists and nested classes, for example
+  `python3 .codex/skills/mvnf/scripts/mvnf.py core/model -- '-Dtest=SimpleIRITest,SimpleBNodeTest' -DskipITs`.
   The runner compares the fresh Surefire XML with the Maven summary. A different lifecycle, integration
   test, launcher or unsupported toolchain uses normal verification. The project's Java release target remains 25.
 - An invalid or missing receipt, an unsupported input layout, a failed verification or a detected edit during
   verification cannot authorize a direct rerun. Use `--clean` for a clean integrated root install and normal
-  verification. Keep the full CI checks for release qualification.
+  verification. A supported clean focused run also validates its outputs for the next ordinary rerun.
+  If a source edit during a normal named build affects only unrelated projects, the runner can retain
+  the checked prerequisites. It still rebuilds the target on retry and publishes no shared snapshot.
+  Keep the full CI checks for release qualification.
+- A direct rerun that finishes with assertion failures still returns failure. When the exact Surefire
+  failure, execution goals and fresh report counts agree, the earlier successful build remains eligible
+  after all inputs and reused outputs are checked again. The next invocation always executes new tests.
+  An interrupted process, test error, inconsistent report or missing setup cannot retain this proof.
+- On a recognized unit test lifecycle, a confirmed zero-test result returns an error. Check the selector
+  and filters. An all-skipped selection is reported separately. Neither outcome authorizes direct reruns.
+- A failed normal verification of a recognized core module can retain independently checked prerequisites.
+  The retry runs the full verification lifecycle. After a confirmed LMDB assertion failure on POSIX,
+  both compilers can reuse unchanged output when the runner proves it predates test execution.
+  Otherwise it discards the partial test outputs or cleans the target if production output is uncertain.
+  A failed verification never authorizes direct goals or a shared snapshot.
+- An explicit JVM `-Duser.home` override disables reuse because it can
+  redirect Maven settings and toolchains outside the checked directories. External JVM argument files,
+  custom compiler executables and free-form compiler arguments in a POM also disable reuse. They can
+  reference files outside the tracked sources and dependencies. A startup script such as `~/.mavenrc` can run commands
+  and change the effective build settings. On POSIX, `mvnf` uses a clean build when it detects one.
+  The fingerprint covers Maven's bin, boot, configuration and library directories. External boot
+  overrides and plugin-specific resource filters disable reuse. Missing or unreadable inputs invalidate
+  the proof, including entries deep in a source or output tree. A single `JDK_JAVA_OPTIONS` value of
+  `-XX:ActiveProcessorCount=N` is supported. Changing it invalidates the prior toolchain receipt.
 - Fresh named workspaces can borrow identical installed prerequisites from a verified local snapshot under
   `.mvnf`. Concurrent producers coordinate per build identity. The receiving workspace gets a private copy
   with independent writable files. Edits to the excluded target's own Java or resource files leave those
-  upstream packages reusable. Reports, build directories and live stores stay private.
+  upstream packages reusable. Sharing checks potentially active test JARs and rechecks inputs after
+  copying. Reports, build directories and live stores stay private.
 
 Without a workspace, install output goes to `maven-build.log`. Verification logs use
 `logs/mvnf/*-verify.log`. Use `--retain-logs` to keep the successful verification log. A reused install
@@ -125,7 +160,7 @@ summarize legacy `target/` reports or another workspace's reports.
   need stable source snapshots.
 - Formatting, release, deploy, and source-generator operations remain serialized outside workspace mode because they
   mutate shared source or release state. The workspace runners reject these routes and owned-path overrides.
-- Only the runner can select the fixed LMDB setup and test goals. Forwarded plugin goals remain blocked. Even apparently read-only
+- Only the runner can select the fixed setup and test goals for supported core modules. Forwarded plugin goals remain blocked. Even apparently read-only
   `help:*` or `dependency:*` invocations remain serialized outside workspace mode because plugins can perform
   arbitrary writes. Explicit arguments, inherited `MAVEN_ARGS`, and `.mvn/maven.config` are all validated before
   Maven starts.
@@ -146,6 +181,6 @@ For LMDB theme regression/snapshot tests, enable persistent prepared stores to s
 - `-Drdf4j.lmdb.themeRegression.persistentStore.enabled=true`
 - Optional root override: `-Drdf4j.lmdb.themeRegression.persistentStore.root=persistent-lmdb-theme-store`
 
-Pass extra Maven flags after `--`, for example:
+Give each parallel worker a private store root. Pass extra Maven flags after `--`.
 
-- `python3 .codex/skills/mvnf/scripts/mvnf.py LmdbThemeQueryRegressionTest#socialMediaFiveCycleInterleavesValuesWithFollowsEdges --module core/sail/lmdb -- -Drdf4j.lmdb.themeRegression.persistentStore.enabled=true`
+- `python3 .codex/skills/mvnf/scripts/mvnf.py --it --module core/sail/lmdb LmdbThemeQueryRegressionIT#trainFiveRetainsCorrelatedThreshold -- -Drdf4j.lmdb.themeRegression.persistentStore.enabled=true`

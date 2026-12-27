@@ -70,6 +70,35 @@ class InstallInputsTest(unittest.TestCase):
         (self.root / "jdk/legal/jdk.incubator.vector").mkdir(parents=True)
         self.assertNotEqual(before, self.context())
 
+    def test_maven_distribution_matches_the_launcher_and_extensions(self) -> None:
+        for name in ("bin/mvn", "bin/m2.conf", "boot/plexus-classworlds.jar", "lib/maven-core.jar",
+                     "lib/ext/listener.jar", "lib/ext/hazelcast/adapter.jar", "conf/logging/filter.properties"):
+            with self.subTest(file=name):
+                (self.root / "maven" / name).parent.mkdir(parents=True, exist_ok=True)
+                original = self.context()
+                file = self.write("maven/" + name, "first")
+                os.utime(file, (1, 1))
+                added = self.context()
+                self.assertNotEqual(original, added)
+                self.assertEqual(added, self.context())
+                file.write_text("other", encoding="utf-8")
+                os.utime(file, (1, 1))
+                self.assertNotEqual(added, self.context())
+                file.unlink()
+                self.assertEqual(original, self.context())
+
+    def test_external_maven_extension_configuration_declines(self) -> None:
+        with self.assertRaises(OSError):
+            self.context("-Dmaven.ext.class.path=/external/listener.jar")
+        for env in ({"MAVEN_OPTS": "-Dmaven.ext.class.path=/external/listener.jar"},
+                    {"MAVEN_ARGS": "-Dmaven.conf=/external/conf"},
+                    {"MAVEN_BASEDIR": "/external/project"}):
+            with self.subTest(key=next(iter(env))), patch.dict(os.environ, env), self.assertRaises(OSError):
+                self.context()
+        self.write(".mvn/jvm.config", "-Dmaven.ext.class.path=/external/listener.jar")
+        with self.assertRaises(OSError):
+            self.context()
+
     def test_unresolved_toolchain_and_external_compiler_decline(self) -> None:
         with self.assertRaises(OSError):
             self.context("-Dmaven.compiler.executable=/other/javac")

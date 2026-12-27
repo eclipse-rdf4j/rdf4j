@@ -58,6 +58,10 @@ def read_reusable_model(pom: Path) -> ET.Element:
                        "testCompilerArgument", "testCompilerArguments")
     for plugin in model.iter("plugin"):
         name = plugin.findtext("artifactId", "")
+        # The resources plugin can add filter files per execution, outside
+        # build/filters and the fingerprinted source tree. Shade filters are unrelated.
+        if name.strip() == "maven-resources-plugin" and plugin.find(".//configuration/filters") is not None:
+            raise OSError(f"Untracked resource filters in {pom}")
         if name.strip() == "maven-compiler-plugin" and any(
             plugin.find(".//configuration/" + key) is not None for key in compiler_inputs
         ):

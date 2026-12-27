@@ -44,6 +44,7 @@ import sys
 args = sys.argv[1:]
 if args == ["--version"]:
     print("Apache Maven 3.9.10 (synthetic)")
+    print("Maven home: " + str(Path.cwd() / "runtime"))
     sys.exit(0)
 with open("calls", "a") as f:
     print(json.dumps(args), file=f)
@@ -143,6 +144,15 @@ elif args[-1] == "verify":
             self.assertEqual(["verify"], [cmd[-1] for cmd in commands])
             self.assertIn("clean", commands[0])
             self.assertNotIn("-am", commands[0])
+
+    def test_changed_maven_extension_invalidates_shared_prerequisites(self):
+        extension = self.root / "runtime/lib/ext/build-listener.jar"
+        extension.parent.mkdir(parents=True)
+        extension.write_bytes(b"first")
+        self.invoke(standard=True)
+        self.assertEqual(["verify"], [cmd[-1] for cmd in self.invoke("second", standard=True)])
+        extension.write_bytes(b"other")
+        self.assert_rebuilt(self.invoke("first", standard=True), "first")
 
     def test_switch_requires_matching_inputs_and_repository(self):
         source = self.root / "core/api/src/main/java/Example.java"
@@ -358,3 +368,30 @@ elif args[-1] == "verify":
         self.assertIn("clean", verify)
         self.assertNotIn("-am", verify)
         self.assertEqual("core/second", verify[verify.index("-pl") + 1])
+
+    def test_external_plugin_filter_cannot_leave_stale_api_resources(self):
+        api = self.root / "core/api"
+        pom = api / "pom.xml"
+        build = """<build><resources><resource><directory>src/main/resources</directory>
+            <filtering>true</filtering></resource></resources>
+            <plugins><plugin><artifactId>maven-resources-plugin</artifactId>
+            <executions><execution><id>default-resources</id><configuration>
+            <filters><filter>labels.properties</filter></filters></configuration>
+            </execution></executions></plugin></plugins></build>"""
+        pom.write_text(pom.read_text().replace("</project>", build + "</project>"))
+        template = api / "src/main/resources/label.txt"
+        template.parent.mkdir(parents=True)
+        template.write_text("label=${value}")
+        properties = api / "labels.properties"
+        self.maven.write_text(self.maven.read_text().replace(
+            '(base / "api-1.jar").write_bytes(b"rebuilt")', """
+    label = Path("core/api/src/main/resources/label.txt").read_text()
+    value = Path("core/api/labels.properties").read_text().split("=")[1]
+    (base / "api-1.jar").write_text(label.replace("${value}", value))
+"""))
+        jar = self.head / "repository/example/api/1/api-1.jar"
+        for value in ("old", "new"):
+            properties.write_text("value=" + value)
+            os.utime(properties, (1, 1))
+            self.invoke(standard=True)
+            self.assertEqual("label=" + value, jar.read_text())

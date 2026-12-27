@@ -76,7 +76,10 @@ with reliable file identities and change times and cooperative ownership of the 
   custom compiler executables and free-form compiler arguments in a POM also disable reuse. They can
   reference files outside the tracked sources and dependencies. A startup script such as `~/.mavenrc` can run commands
   and change the effective build settings. On POSIX, `mvnf` uses a clean build when it detects one.
-  Missing or unreadable inputs invalidate the proof, including entries deep in a source or output tree.
+  The fingerprint covers Maven's bin, boot, configuration and library directories. External boot
+  overrides and plugin-specific resource filters disable reuse. Missing or unreadable inputs invalidate
+  the proof, including entries deep in a source or output tree. A single `JDK_JAVA_OPTIONS` value of
+  `-XX:ActiveProcessorCount=N` is supported. Changing it invalidates the prior toolchain receipt.
 - Fresh named workspaces can borrow identical installed prerequisites from a verified local snapshot under
   `.mvnf`. Concurrent producers coordinate per build identity. The receiving workspace gets a private copy
   with independent writable files. Edits to the excluded target's own Java or resource files leave those
@@ -178,6 +181,6 @@ For LMDB theme regression/snapshot tests, enable persistent prepared stores to s
 - `-Drdf4j.lmdb.themeRegression.persistentStore.enabled=true`
 - Optional root override: `-Drdf4j.lmdb.themeRegression.persistentStore.root=persistent-lmdb-theme-store`
 
-Pass extra Maven flags after `--`, for example:
+Give each parallel worker a private store root. Pass extra Maven flags after `--`.
 
-- `python3 .codex/skills/mvnf/scripts/mvnf.py LmdbThemeQueryRegressionTest#socialMediaFiveCycleInterleavesValuesWithFollowsEdges --module core/sail/lmdb -- -Drdf4j.lmdb.themeRegression.persistentStore.enabled=true`
+- `python3 .codex/skills/mvnf/scripts/mvnf.py --it --module core/sail/lmdb LmdbThemeQueryRegressionIT#trainFiveRetainsCorrelatedThreshold -- -Drdf4j.lmdb.themeRegression.persistentStore.enabled=true`

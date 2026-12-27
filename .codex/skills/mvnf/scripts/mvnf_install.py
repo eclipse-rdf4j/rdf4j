@@ -265,6 +265,11 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
     # A stable override can hide subsequent edits from the Path.home() checks below.
     if any("-Duser.home" in arg for arg in arguments + inherited + jvm_args):
         raise OSError("Redirected Maven user.home")
+    # A fixed extension path or redirected distribution configuration can select
+    # different code without changing the launcher, its arguments or --version.
+    if environment.get("MAVEN_BASEDIR") or any(
+            "maven.ext.class.path" in arg or "-Dmaven.conf=" in arg for arg in arguments + inherited + jvm_args):
+        raise OSError("External Maven boot configuration")
     if any("maven.compiler.executable" in arg for arg in arguments + inherited + jvm_args):
         raise OSError("External Java compiler")
     if any(a.startswith(("-s", "-gs", "-t", "-gt", "--settings", "--global-settings",
@@ -287,9 +292,16 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
     for name in ("settings.xml", "settings-security.xml", "toolchains.xml"):
         files.append(Path.home() / ".m2" / name)
     homes = set()
+    directories = [root / ".mvn", root / "eclipse-settings"]
     for line in version.splitlines():
         if line.startswith("Maven home: "):
-            files.extend(Path(line.partition(": ")[2]) / "conf" / name for name in ("settings.xml", "toolchains.xml"))
+            # The PATH command can be a wrapper. Maven loads Classworlds from boot,
+            # then bin/m2.conf selects the core jars and optional lib/ext providers.
+            home = Path(line.partition(": ")[2])
+            if not home.is_absolute():
+                raise OSError("Unresolved Maven home")
+            directories.extend(home / name for name in ("bin", "boot", "conf", "lib"))
+            files.append(home / "conf/toolchains.xml")
         elif line.startswith("Java version: ") and ", runtime: " in line:
             homes.add(Path(line.partition(", runtime: ")[2]).resolve())
     if os.environ.get("JAVA_HOME"):
@@ -309,7 +321,6 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
                  "mvnf_dependencies.py", "mvnf_shared.py", "mvnf_lmdb.py"):
         files.append(Path(__file__).with_name(name))
     inputs = [(str(p), _stamp(p)) for p in files if p.exists() or p.is_symlink()]
-    directories = [root / ".mvn", root / "eclipse-settings"]
     # A named run reads the base repository and writes its own head. An ordinary
     # install writes to the base itself, whose outputs we verify separately.
     if named:

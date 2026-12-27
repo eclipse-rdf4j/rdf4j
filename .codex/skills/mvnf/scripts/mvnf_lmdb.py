@@ -138,6 +138,11 @@ def _supported(root: Path, models: list[Path], command: list[str], version: str,
     local = root / ".m2_repo" if named else ".m2_repo"
     if command[:3] != ["mvn", "-o", f"-Dmaven.repo.local={local}"]:
         return False
+    # The launcher writes this notice to stderr before Maven prints its version.
+    # Keep the original receipt identity and reject unrelated startup output.
+    options = os.environ.get("JDK_JAVA_OPTIONS", "")
+    if re.fullmatch(r"-XX:ActiveProcessorCount=[1-9][0-9]*", options):
+        version = version.removeprefix(f"NOTE: Picked up JDK_JAVA_OPTIONS: {options}\n")
     if not version.startswith("Apache Maven 3.10.0 ") or "\nJava version: 27." not in version:
         return False
     if os.environ.get("MAVEN_ARGS") or any((root / ".mvn" / n).exists() for n in ("extensions.xml", "jvm.config")):

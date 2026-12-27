@@ -84,12 +84,14 @@ class DirectFixture(unittest.TestCase):
         self.calls = self.root / "calls"
         self.maven = self.root / "mvn"
         self.maven.write_text(f"""#!{sys.executable}
-import sys, json
+import sys, json, os
 from pathlib import Path
 args = sys.argv[1:]
 with open('calls', 'a') as out:
     print(json.dumps(args), file=out)
 if args == ['--version']:
+    if os.environ.get('JDK_JAVA_OPTIONS'):
+        print('NOTE: Picked up JDK_JAVA_OPTIONS: ' + os.environ['JDK_JAVA_OPTIONS'], file=sys.stderr)
     print('Apache Maven 3.10.0 (fake)')
     print('Java version: 27.0.1, vendor: fake')
     raise SystemExit
@@ -187,12 +189,14 @@ print('[INFO] BUILD SUCCESS')
 """)
         self.maven.chmod(0o700)
 
-    def invoke(self, *args, selector="ExampleTest", status=0, named=True, options="", skip_rc=None):
+    def invoke(self, *args, selector="ExampleTest", status=0, named=True, options="", skip_rc=None, jdk_options=""):
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], HOME=str(self.root))
         for key in ("MAVEN_ARGS", "MAVEN_OPTS", "_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"):
             env.pop(key, None)
         if options:
             env["MAVEN_OPTS"] = options
+        if jdk_options:
+            env["JDK_JAVA_OPTIONS"] = jdk_options
         if skip_rc is not None:
             env["MAVEN_SKIP_RC"] = skip_rc
         workspace = ["--workspace", "probe"] if named else []
@@ -259,6 +263,38 @@ class DirectCoreTest(DirectFixture):
         for named, goals in ((True, GOALS[-2:]), (False, [LEGACY_GOALS[1], *LEGACY_GOALS[-2:]])):
             with self.subTest(named=named):
                 self.check_completed_failure(named, goals)
+
+    def test_processor_count_launcher_notice_keeps_core_direct_reuse(self):
+        for named, goals in ((True, GOALS[-2:]), (False, [LEGACY_GOALS[1], *LEGACY_GOALS[-2:]])):
+            with self.subTest(named=named):
+                options = "-XX:ActiveProcessorCount=4"
+                self.assertEqual("verify", self.invoke(named=named, jdk_options=options)[-1])
+                args = self.invoke(named=named, jdk_options=options, selector="ExampleTest#another")
+                self.assertEqual(goals, args[-len(goals):])
+
+    def test_processor_count_change_requires_new_verify(self):
+        self.assertEqual("verify", self.invoke(jdk_options="-XX:ActiveProcessorCount=4")[-1])
+        self.assertEqual("verify", self.invoke(jdk_options="-XX:ActiveProcessorCount=2")[-1])
+        self.assertEqual(GOALS[-2:], self.invoke(jdk_options="-XX:ActiveProcessorCount=2")[-2:])
+
+    def test_unknown_or_mismatched_launcher_notice_declines(self):
+        from unittest.mock import patch
+        from mvnf_lmdb import lifecycle
+
+        cmd = ["mvn", "-o", "-Dmaven.repo.local=.m2_repo"]
+        version = "Apache Maven 3.10.0 (fixture)\nJava version: 27.0.1, vendor: fixture\n"
+        options = "-XX:ActiveProcessorCount=4"
+        notice = f"NOTE: Picked up JDK_JAVA_OPTIONS: {options}\n"
+        with patch.dict(os.environ, {"JDK_JAVA_OPTIONS": options}, clear=True):
+            for output in ("unknown\n" + notice + version, notice * 2 + version,
+                           notice.replace("=4", "=2") + version, notice + version.replace("27.", "25."),
+                           notice + version.replace("3.10.0", "3.9.9")):
+                with self.subTest(output=output):
+                    self.assertIsNone(lifecycle(self.root, self.module_path, cmd, output, named=False))
+        for options in ("-XX:ActiveProcessorCount=4 -XX:+UseG1GC", "-XX:ActiveProcessorCount=0", "-XX:+UseG1GC"):
+            with patch.dict(os.environ, {"JDK_JAVA_OPTIONS": options}, clear=True), self.subTest(options=options):
+                output = f"NOTE: Picked up JDK_JAVA_OPTIONS: {options}\n{version}"
+                self.assertIsNone(lifecycle(self.root, self.module_path, cmd, output, named=False))
 
     def test_ordinary_core_runs_only_required_goals(self):
         for named, goals in ((True, GOALS[-2:]), (False, [LEGACY_GOALS[1], *LEGACY_GOALS[-2:]])):
