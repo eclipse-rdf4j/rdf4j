@@ -13557,6 +13557,17 @@ class LmdbSailStore implements SailStore {
 			return valueStore.createStatement(subj, pred, obj, ctx);
 		}
 
+		// Both callers are still under mutation store access in the writer prefix that collected this quad.
+		// If a checkpoint intervenes, they discard the IDs and collect the unexecuted suffix again.
+		private Statement captureLiveNoneQuad(long[] quad) throws IOException {
+			Resource subject = (Resource) valueStore.getValueFromLiveMutationQuad(quad[0]);
+			IRI predicate = (IRI) valueStore.getValueFromLiveMutationQuad(quad[1]);
+			Value object = valueStore.getValueFromLiveMutationQuad(quad[2]);
+			Resource context = quad[3] == 0L || quad[3] == LmdbValue.UNKNOWN_ID ? null
+					: (Resource) valueStore.getValueFromLiveMutationQuad(quad[3]);
+			return captureMutationStatement(valueStore.createStatement(subject, predicate, object, context));
+		}
+
 		private long removeNoneStatements(Resource subject, IRI predicate, Value object, boolean explicit,
 				Resource[] contexts) throws IOException {
 			NoneWriteState state = admitNoneState();
@@ -13609,7 +13620,7 @@ class LmdbSailStore implements SailStore {
 					List<Statement> identities = new ArrayList<>();
 					long retainedBytes = 0L;
 					for (long[] quad : quads) {
-						Statement statement = captureMutationStatement(quadToStatement(quad));
+						Statement statement = captureLiveNoneQuad(quad);
 						identities.add(statement);
 						retainedBytes = LmdbUtil.saturatedAdd(retainedBytes,
 								LmdbUtil.saturatedAdd(512L, ValueStore.estimatedRetainedBytes(statement)));
@@ -14403,7 +14414,7 @@ class LmdbSailStore implements SailStore {
 								List<Statement> next = new ArrayList<>();
 								long retainedBytes = 0L;
 								for (long[] quad : quads) {
-									Statement statement = captureMutationStatement(controller.quadToStatement(quad));
+									Statement statement = controller.captureLiveNoneQuad(quad);
 									after = quad;
 									if (pendingSeen.contains(statement)) {
 										continue;

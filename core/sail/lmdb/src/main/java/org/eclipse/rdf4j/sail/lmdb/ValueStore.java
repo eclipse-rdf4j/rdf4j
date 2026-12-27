@@ -7679,7 +7679,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private record ProvenShellRevision(ValueStoreRevision.Lazy shell, ValueStoreRevision.Lazy paired) {
 	}
 
-	private record CanonicalValueEntry(long id, int bank, LmdbValue value, long semanticVersion) {
+	private record CanonicalValueEntry(long id, int bank, LmdbValue value, long semanticVersion, boolean liveRawId) {
+		private CanonicalValueEntry(long id, int bank, LmdbValue value, long semanticVersion) {
+			this(id, bank, value, semanticVersion, false);
+		}
+
 		boolean isCurrent() {
 			return semanticVersion != LmdbValue.UNKNOWN_ID && semanticVersion == value.getSemanticVersion();
 		}
@@ -7701,6 +7705,21 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private volatile ValueCacheArrays arrays;
 		private volatile Utf8Entry[] utf8;
 		private volatile boolean predecessorDependent;
+		// A single cache-ineligible (e.g. long lexical) ID needs no extra table or model reference.
+		private volatile long lastRawId;
+		private volatile ValueStoreRevision.Lazy historical;
+
+		private ValueStoreRevision.Lazy historicalRevision() {
+			ValueStoreRevision.Lazy found = historical;
+			if (found == null) {
+				synchronized (this) {
+					if ((found = historical) == null) {
+						historical = found = new ValueStoreRevision.Lazy(new ValueStoreRevision.Default(revision.getValueStore()));
+					}
+				}
+			}
+			return found;
+		}
 
 		private ValueCacheEpoch(ValueStoreRevision.Default revision, int capacity, boolean lazyArrays) {
 			this.revision = revision;
@@ -7839,30 +7858,199 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (ValueIds.isInlined(id)) {
 			return new LmdbLiteral(positionLazyRevisions[positionMask], id);
 		}
-		ValueResolutionScope exposure = ValueResolutionScope.activeExposure(this);
-		boolean naked = exposure == null;
-		ValueStoreRevision.Lazy valueRevision;
-		if (!naked) {
-			valueRevision = currentReadRevision(id);
-		} else {
-			associationGate.write();
-			try {
-				do {
-					valueRevision = currentReadRevision(id);
-				} while (!lazyRevisions.retainLegacy(valueRevision, cleaner));
-				ensureAssociationReadable(valueRevision);
-			} finally {
-				associationGate.unlockWrite();
+		return getUnpairedValue(id, positionMask, true);
+	}
+
+	private boolean rawIdKnownLive(ValueCacheEpoch epoch, long id, int positionMask, boolean record) {
+		if (epoch.lastRawId == id) {
+			return true;
+		}
+		int bank = ValuePosition.cacheBank(positionMask);
+		int idx = valueCacheIndex(id, bank);
+		ValueCacheArrays arrays = epoch.arrays;
+		if (idx >= 0 && arrays != null) {
+			for (int way = 0; way < VALUE_CACHE_WAYS; way++) {
+				CanonicalValueEntry entry = (CanonicalValueEntry) CANONICAL_CACHE_ELEMENT.getAcquire(arrays.canonical, idx + way);
+				if (entry != null && entry.id == id && entry.bank == bank && entry.isCurrent()) {
+					if (entry.liveRawId) {
+						return true;
+					}
+					if (record) {
+						CANONICAL_CACHE_ELEMENT.compareAndSet(arrays.canonical, idx + way, entry,
+								new CanonicalValueEntry(id, bank, entry.value, entry.semanticVersion, true));
+					}
+					break;
+				}
 			}
 		}
+		if (record) {
+			epoch.lastRawId = id;
+		}
+		return false;
+	}
+
+	/**
+	 * A bare number, unlike an ID obtained from a paired statement snapshot, does not prove that this revision
+	 * owns the ID. Admission must pin the native view before checking that proof and before issuing a lazy value.
+	 * A retired reverse record can still be read, but cannot give a newer revision the right to resolve it later.
+	 */
+	private LmdbValue getUnpairedValue(long id, int positionMask, boolean lazy) throws IOException {
+		if (id <= 0L) {
+			return null;
+		}
+		ValueResolutionScope exposure = ValueResolutionScope.activeExposure(this);
+		boolean writer = isWriteTransactionOwner();
+		boolean memoize = !writer && readContext.get().borrowedTxn == 0;
+		ValueStoreRevision.Lazy initial = currentReadRevision(id);
+		ValueCacheEpoch initialCaches = valueCaches;
+		if (memoize && initialCaches.revision == initial.unwrapped() && rawIdKnownLive(initialCaches, id, positionMask, false)) {
+			if (lazy && (exposure == null ? lazyRevisions.retainLegacy(initial, cleaner) : exposure.protects(initial))) {
+				ensureAssociationReadable(initial);
+				return getLiveRawLazyValue(id, positionedRevision(initial, positionMask), exposure);
+			} else if (!lazy) {
+				LmdbValue ready = cachedValue(id, positionedRevision(initial, positionMask));
+				if (ready != null && (exposure != null || ready.isExternallyOwned()
+						|| !(ready instanceof TripleTerm) && !(ready instanceof Literal))) {
+					return exposeReadyRawValue(ready, exposure);
+				}
+			}
+		}
+		ValueStoreRevision.Lazy requested = writer ? initial : null;
+		return withValueReadTransaction(requested, (stack, txn) -> {
+			ValueStoreRevision.Lazy source = requested != null ? requested : currentReadRevision(id);
+			ValueStoreRevision admitted = positionedRevision(source, positionMask);
+			ValueCacheEpoch caches = valueCaches;
+			boolean cacheable = memoize && caches.revision == source.unwrapped();
+			if (!cacheable || !rawIdKnownLive(caches, id, positionMask, false)) {
+				if (!hasDictionaryRecord(stack, txn, id)) {
+					return null;
+				}
+				if (hasRetiredForwardMapping(stack, txn, id)) {
+					if (lazy && exposure == null && inheritedUnusedRevision != 0L) {
+						// Reopened stores may still have statements referring to an inherited pending record.
+						// Preserve their existing protection while a raw lazy lookup owns this epoch.
+						lazyRevisions.retainLegacy(source, cleaner);
+					}
+					LmdbValue historical = cachedValue(id, admitted);
+					if (historical == null || completedRevision(historical.getValueStoreRevision())
+							== completedRevision(source)) {
+						// A historical term must not authorize getId. Complete its children in this very native
+						// view, before their independent ordinals can be reused.
+						ValueStoreRevision.Lazy origin = cacheable ? caches.historicalRevision()
+								: new ValueStoreRevision.Lazy(new ValueStoreRevision.Default(this));
+						historical = getValue(id, origin);
+						if (historical != null) {
+							materializeSharedLazyValue(historical);
+							cacheValue(id, historical, admitted);
+						}
+					}
+					return exposure == null ? finishNakedLookup(historical) : historical;
+				}
+			}
+			LmdbValue value;
+			if (lazy) {
+				if (exposure == null && !lazyRevisions.retainLegacy(source, cleaner)) {
+					throw new SailException("The lazy dictionary epoch is no longer readable");
+				}
+				value = getLiveRawLazyValue(id, admitted, exposure);
+			} else {
+				value = exposeReadyRawValue(getValue(id, admitted), exposure);
+			}
+			if (cacheable && value != null) {
+				rawIdKnownLive(caches, id, positionMask, true);
+			}
+			return value;
+		});
+	}
+
+	private LmdbValue exposeReadyRawValue(LmdbValue value, ValueResolutionScope exposure) {
+		if (exposure != null || value == null || !(value instanceof TripleTerm) && !(value instanceof Literal)
+				&& !value.getInternalIdentity().decodedFromDictionary()) {
+			return value;
+		}
+		return finishNakedLookup(value);
+	}
+
+	/**
+	 * The caller holds the mutation store-access lock and obtained this ID from a live statement in the same
+	 * ordered writer prefix, not from a saved numeric ID. No checkpoint or reclamation is permitted between
+	 * collecting that statement and capturing its values. Preserve admission/abort/child ownership as usual.
+	 */
+	LmdbValue getValueFromLiveMutationQuad(long id) throws IOException {
+		if (ValueIds.isInlined(id)) {
+			return getValue(id);
+		}
+		ValueStoreRevision.Lazy source = currentReadRevision(id);
+		LmdbValue ready = cachedValue(id, source);
+		ValueResolutionScope exposure = ValueResolutionScope.activeExposure(this);
+		if (ready != null && (exposure != null || !(ready instanceof TripleTerm) && !(ready instanceof Literal))) {
+			return exposeReadyRawValue(ready, exposure);
+		}
+		ValueStoreRevision.Lazy requested = isWriteTransactionOwner() ? source : null;
+		return withValueReadTransaction(requested, (stack, txn) -> exposeReadyRawValue(getValue(id,
+				requested != null ? requested : currentReadRevision(id)), exposure));
+	}
+
+	private LmdbValue getLiveRawLazyValue(long id, ValueStoreRevision admitted, ValueResolutionScope exposure)
+			throws IOException {
 		LmdbValue value;
 		long stamp = revisionLock.readLock();
 		try {
-			value = getLazyValue(id, positionedRevision(valueRevision, positionMask), naked, exposure);
+			value = getLazyValue(id, admitted, exposure == null, exposure);
 		} finally {
 			revisionLock.unlockRead(stamp);
 		}
-		return naked ? finishNakedLookup(value) : value;
+		return exposure == null ? finishNakedLookup(value) : value;
+	}
+
+	private boolean hasRetiredForwardMapping(MemoryStack stack, long txn, long id) throws IOException {
+		MDBStat stat = MDBStat.malloc(stack);
+		E(mdb_stat(txn, unusedDbi, stat));
+		if (stat.ms_entries() == 0L) {
+			return false;
+		}
+		// unused_ids is ordered by (retirement revision, ID). A few point seeks, not a scan or a hash
+		// of a potentially multi-megabyte lexical payload, settle the common small-cohort backlog.
+		PointerBuffer handle = stack.mallocPointer(1);
+		E(mdb_cursor_open(txn, unusedDbi, handle));
+		long cursor = handle.get(0);
+		try {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal data = MDBVal.malloc(stack);
+			ByteBuffer bytes = stack.malloc(2 * (Long.BYTES + 1) + 1);
+			int rc = E(mdb_cursor_get(cursor, key, data, MDB_FIRST));
+			for (int cohorts = 0; rc == MDB_SUCCESS && cohorts < 4; cohorts++) {
+				long revision = Varint.readUnsigned(key.mv_data());
+				bytes.clear();
+				Varint.writeUnsigned(bytes, revision);
+				key.mv_data(id2data(bytes, id).flip());
+				if (E(mdb_get(txn, unusedDbi, key, data)) == MDB_SUCCESS) {
+					return true;
+				}
+				bytes.clear();
+				Varint.writeUnsigned(bytes, revision + 1L);
+				key.mv_data(bytes.flip());
+				rc = E(mdb_cursor_get(cursor, key, data, MDB_SET_RANGE));
+			}
+			if (rc == MDB_NOTFOUND) {
+				return false;
+			}
+		} finally {
+			mdb_cursor_close(cursor);
+		}
+		// Many distinct cohorts: bound the metadata work with one authoritative forward-ownership lookup.
+		long termsCursor = 0L;
+		try {
+			if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
+				E(mdb_cursor_open(txn, tripleTermCspoIndex.getDB(true), handle));
+				termsCursor = handle.get(0);
+			}
+			return !isActiveStoredId(stack, txn, termsCursor, id);
+		} finally {
+			if (termsCursor != 0L) {
+				mdb_cursor_close(termsCursor);
+			}
+		}
 	}
 
 	private LmdbValue finishNakedLookup(LmdbValue value) {
@@ -8261,27 +8449,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			Literal unpacked = format.unpackLiteral(id, this);
 			return new LmdbLiteral(revision, unpacked.getLabel(), unpacked.getDatatype(), id);
 		}
-		ValueStoreRevision.Lazy valueRevision = (ValueStoreRevision.Lazy) positionedRevision(currentReadRevision(id),
-				positionMask);
-		LmdbValue cached = cachedValue(id, valueRevision);
-		if (!ValueResolutionScope.hasActiveExposure(this)) {
-			if (cached != null && !(cached instanceof TripleTerm) && !(cached instanceof Literal)) {
-				return cached.getInternalIdentity().decodedFromDictionary() ? finishNakedLookup(cached) : cached;
-			}
-			ValueStoreRevision.Lazy requested = isWriteTransactionOwner() ? valueRevision : null;
-			// A cold committed lookup must decode with the epoch pinned at admission, not its earlier cache probe.
-			// Writer lookups keep their explicit ID-specific epoch; export still precedes release of the reader pin.
-			return withValueReadTransaction(requested, (stack, txn) -> {
-				ValueStoreRevision admitted = requested != null ? requested
-						: positionedRevision(currentReadRevision(id), positionMask);
-				return finishNakedLookup(getValue(id, admitted));
-			});
-		}
-		if (cached != null || ValueIds.isInlined(id)) {
-			return cached == null ? getValue(id, valueRevision) : cached;
-		}
-		return withValueReadTransaction(isWriteTransactionOwner() ? valueRevision : null,
-				(stack, txn) -> getValue(id, valueRevision));
+		return getUnpairedValue(id, positionMask, false);
 	}
 
 	private LmdbValue getValue(long id, ValueStoreRevision valueRevision) throws IOException {
@@ -16542,7 +16710,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * A value in use never refers to an ID that was retired in a revision before its own. {@code inUseFrom} is the
+	 * A deferred value refers to a live mapping in its source revision. An unpaired lookup of an already retired
+	 * reverse record materializes the term before releasing the native view. {@code inUseFrom} is the
 	 * first revision with values in use. While there are any, IDs that were retired before this store was opened are
 	 * kept as well: after a crash a statement can still refer to one of them, and so can the values read from it.
 	 */

@@ -39,6 +39,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -48,6 +49,7 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** Low-level identity and dependency contracts used by the single cleanup worker. */
@@ -77,6 +79,91 @@ class ValueStoreAsyncCleanupTest {
 				assertEquals(1, values.reclaimPersistedUnusedIdsBatch(1));
 			}
 			assertNull(values.getValue(id));
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "bnode,true", "iri,true", "literal,true", "triple,true", "bnode,false", "iri,false",
+			"literal,false", "triple,false" })
+	void rawLookupOfRetiredIdKeepsOriginalMeaningAfterReuse(String type, boolean asynchronous,
+			@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory,
+				config(asynchronous).setValueCacheSize(0).setInlineLiterals(false))) {
+			IRI predicate = VF.createIRI("urn:raw-reuse:p");
+			Value original = switch (type) {
+			case "bnode" -> VF.createBNode("old");
+			case "iri" -> VF.createIRI("urn:raw-reuse:old");
+			case "literal" -> VF.createLiteral("old", VF.createIRI("urn:raw-reuse:datatype"));
+			default -> VF.createTripleTerm(VF.createBNode("old-subject"), predicate,
+					VF.createTripleTerm(VF.createBNode("old-child"), predicate, VF.createLiteral("old-leaf")));
+			};
+			Value replacement = switch (type) {
+			case "bnode" -> VF.createBNode("new");
+			case "iri" -> VF.createIRI("urn:raw-reuse:new");
+			case "literal" -> VF.createLiteral("new", ((Literal) original).getDatatype());
+			default -> VF.createTripleTerm(VF.createBNode("new-subject"), predicate, VF.createLiteral("new-leaf"));
+			};
+			long id = store(values, original);
+			LmdbValue late;
+			try (ValueResolutionScope reader = values.openValueResolutionScope()) {
+				try (var ignored = reader.activate()) {
+					assertFalse(values.getLazyValue(id).isInitialized(), "the original reader holds a cold value");
+				}
+				values.startTransaction(true);
+				values.gcIds(Set.of(id), new HashSet<>());
+				values.commit();
+				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(original));
+				late = values.getLazyValue(id);
+				assertNotNull(late, "the held reverse record is still readable by ID");
+			}
+			if (asynchronous) {
+				assertTrue(values.reclaimPersistedUnusedIdsBatch(16) > 0);
+			} else {
+				values.forceEvictionOfValues();
+				values.startTransaction(true);
+				values.commit();
+			}
+			assertNull(values.getLazyValue(id), "a freed ID must not produce a shell for its future owner");
+			assertEquals(id, store(values, replacement), "the numeric ID must actually be assigned again");
+			assertEquals(replacement, values.getValue(id));
+			assertEquals(original, late, "the later lookup must not decode the new occupant");
+			assertEquals(LmdbValue.UNKNOWN_ID, values.getId(late), "the old term does not own that ID");
+		}
+	}
+
+	@Test
+	void retiredTripleAndItsIndependentlyRecycledChildrenKeepTheirPayload(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory,
+				config(true).setValueCacheSize(0).setInlineLiterals(false))) {
+			IRI predicate = VF.createIRI("urn:nested:predicate");
+			Literal leaf = VF.createLiteral("old leaf", VF.createIRI("urn:nested:datatype"));
+			Value original = VF.createTripleTerm(VF.createBNode("parent"), predicate,
+					VF.createTripleTerm(VF.createBNode("child"), predicate, leaf));
+			long rootId = store(values, original);
+			long leafId = values.getId(leaf);
+			LmdbValue eager;
+			LmdbValue deferred;
+			try (ValueResolutionScope reader = values.openValueResolutionScope()) {
+				values.startTransaction(true);
+				Set<Long> candidates = Set.of(rootId);
+				while (!candidates.isEmpty()) {
+					Set<Long> children = new HashSet<>();
+					values.gcIds(candidates, children);
+					candidates = children;
+				}
+				values.commit();
+				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(leaf));
+				eager = values.getValue(rootId, ValuePosition.OBJECT);
+				deferred = values.getLazyValue(rootId, ValuePosition.OBJECT);
+				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(eager), "reverse bytes are not a forward mapping");
+			}
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(128) > 0);
+			assertNull(values.getValue(leafId), "even the nested leaf must have been physically reclaimed");
+			Literal replacement = VF.createLiteral("other leaf", VF.createIRI("urn:nested:new-datatype"));
+			assertEquals(leafId, store(values, replacement));
+			assertEquals(replacement, values.getValue(leafId));
+			assertEquals(original, deferred);
+			assertEquals(original, eager);
 		}
 	}
 
