@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -33,11 +34,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalScratchCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "12")
@@ -58,6 +61,7 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
 	void deferredWorkersSealOnRetirementWhileOtherPagesAreStillActive(TestInfo test) throws Exception {
 		if (executedInChild(test, 2)) {
 			return;
@@ -77,7 +81,7 @@ class LmdbAdaptiveRetirementTest {
 		if (executedInChild(test, 2)) {
 			return;
 		}
-		checkResumption(0);
+		checkResumption(0, Pressure.TRANSIENT);
 	}
 
 	@Test
@@ -86,11 +90,83 @@ class LmdbAdaptiveRetirementTest {
 			return;
 		}
 		// Model native slabs larger than the JVM heap without physically allocating them.
-		checkResumption(Runtime.getRuntime().maxMemory() + (1L << 20));
+		checkResumption(Runtime.getRuntime().maxMemory() + (1L << 20), Pressure.TRANSIENT);
 	}
 
-	private static void checkResumption(long nativeBytes) throws Exception {
-		int pages = 5;
+	@Test
+	void sustainedPressureReleasesPausedWriterBeforeDrain(TestInfo test) throws Exception {
+		if (!executedInChild(test, 2)) {
+			checkResumption(0, Pressure.SUSTAINED);
+		}
+	}
+
+	@Test
+	void lateWriterChecksPressureBeforeItsFirstPage(TestInfo test) throws Exception {
+		if (!executedInChild(test, 2)) {
+			checkResumption(0, Pressure.LATE);
+		}
+	}
+
+	@Test
+	void mainWritersReserveHeapWithoutChargingASecondPublicationCopy(TestInfo test) throws Exception {
+		if (executedInChild(test, 2)) {
+			return;
+		}
+		var account = spy(new LmdbAdjacencyMemoryAccount(64L << 10));
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var promises = new LexicalScratchCharge[2];
+		var next = new AtomicInteger();
+		doAnswer(call -> {
+			var promise = spy((LexicalScratchCharge) call.callRealMethod());
+			promises[next.getAndIncrement()] = promise;
+			return promise;
+		}).when(account).tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
+		try (var job = new LmdbLexicalBuildCoordinator(snapshot, account, 3, 1, 1, System.nanoTime())) {
+			assertThat(job.enabled()).isTrue();
+			assertThat(account.lexicalPublicationBytes()).isPositive().isLessThan(64L << 10);
+			verify(account, times(2)).tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
+		}
+		for (var promise : promises) {
+			verify(promise).close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void failedStartupReleasesEarlierWriterReservations(TestInfo test) throws Exception {
+		if (executedInChild(test, 2)) {
+			return;
+		}
+		var account = spy(new LmdbAdjacencyMemoryAccount(2L << 20));
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var failure = new IllegalStateException("second writer failed");
+		var reserved = new AtomicReference<LexicalScratchCharge>();
+		doAnswer(call -> {
+			if (reserved.get() != null) {
+				throw failure;
+			}
+			var promise = spy((LexicalScratchCharge) call.callRealMethod());
+			reserved.set(promise);
+			return promise;
+		}).when(account).tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
+		assertThatThrownBy(() -> new LmdbLexicalBuildCoordinator(snapshot, account, 3, 1, 1, System.nanoTime()))
+				.isSameAs(failure);
+		assertThat(account.totalChargedBytes()).isZero();
+		verify(reserved.get()).close();
+		// With an outstanding promise even an unrelated store must respect the heap floor.
+		System.setProperty("rdf4j.query.breaker.warn.free.mb", Integer.toString(Integer.MAX_VALUE));
+		assertThat(new LmdbAdjacencyMemoryAccount(1024).fitsSearchGrowth(1)).isTrue();
+	}
+
+	private enum Pressure {
+		TRANSIENT,
+		SUSTAINED,
+		LATE
+	}
+
+	private static void checkResumption(long nativeBytes, Pressure pressure) throws Exception {
+		int pages = pressure == Pressure.SUSTAINED ? 6 : 5;
 		var account = spy(new LmdbAdjacencyMemoryAccount((32L << 20) + 2 * nativeBytes));
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		when(snapshot.availableWorkers()).thenReturn(2);
@@ -123,6 +199,17 @@ class LmdbAdaptiveRetirementTest {
 		var observations = new AtomicInteger();
 		var resumeClaim = new CountDownLatch(1);
 		var events = new LinkedBlockingQueue<String>();
+		var lateReader = new CountDownLatch(pressure == Pressure.LATE ? 1 : 0);
+		var scratchReleased = new CountDownLatch(1);
+		doAnswer(call -> {
+			var charge = spy((LexicalScratchCharge) call.callRealMethod());
+			doAnswer(release -> {
+				release.callRealMethod();
+				scratchReleased.countDown();
+				return null;
+			}).when(charge).close();
+			return charge;
+		}).when(account).tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
 		doAnswer(call -> {
 			boolean fits = (boolean) call.callRealMethod();
 			if (nativeBytes > 0 && (long) call.getArgument(0) > nativeBytes / 2) {
@@ -133,6 +220,9 @@ class LmdbAdaptiveRetirementTest {
 				}
 			}
 			if (!fits) {
+				if (pressure == Pressure.LATE && pressureSeen.getCount() != 0) {
+					events.add("pressure");
+				}
 				pressureSeen.countDown();
 				if (betweenPages.getCount() == 0 && observations.getAndIncrement() == 0) {
 					events.offer("still paused");
@@ -147,6 +237,9 @@ class LmdbAdaptiveRetirementTest {
 		var summaries = new LmdbCharacterSummary[2];
 		when(snapshot.openWorker(any())).thenAnswer(open -> {
 			int lane = opened.getAndIncrement();
+			if (lane == 1) {
+				await(lateReader);
+			}
 			var acc = mock(LmdbLexicalAccumulator.class);
 			var last = new long[1];
 			doAnswer(call -> {
@@ -212,12 +305,16 @@ class LmdbAdaptiveRetirementTest {
 			build.transferTo(base);
 			build.start(base);
 			try {
-				assertThat(new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
-						.containsExactlyInAnyOrder("page 0", "page 1");
+				if (pressure == Pressure.LATE) {
+					assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("page 0");
+				} else {
+					assertThat(new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
+							.containsExactlyInAnyOrder("page 0", "page 1");
+				}
 				long slack = (1024 - ROWS) * Integer.BYTES;
 				assertTail(summaries[0], slack);
 				long before = summaries[0].anchorBytes();
-				// The forecast exceeds 4 MiB while the two workers' 256 KiB scratch still fits.
+				// The forecast exceeds 4 MiB while both workers' scratch still fits.
 				try (var postings = account.tryChargeSearch(8L << 20);
 						var slab = account.tryChargeSearch(512, nativeBytes);
 						var hold = account.tryCharge(MemoryKind.BASE,
@@ -225,38 +322,66 @@ class LmdbAdaptiveRetirementTest {
 					assertThat(postings).isNotNull();
 					assertThat(hold).isNotNull();
 					assertThat(account.fitsSearchGrowth(2 * LmdbLexicalAccumulator.WORKER_BYTES)).isTrue();
-					proceed[0].release();
-					await(pressureSeen);
-					proceed[1].release();
-					assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("still paused");
-					assertTail(summaries[0], 0);
-					assertThat(summaries[0].anchorBytes()).isEqualTo(before - slack);
-					assertTail(summaries[1], slack);
-					resumeClaim.countDown();
-					assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("page 1");
-					hold.close();
-					assertThat(account.fitsSearchGrowth(4L << 20)).isTrue();
-					assertThat(slab).isNotNull();
-					// Both original readers must be inside distinct page callbacks at the same time.
-					proceed[1].release();
-					assertThat(
-							new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
-									.containsExactlyInAnyOrder("page 0", "page 1");
-					var resumed = new LmdbLexicalAnchors.Layout();
-					summaries[0].recordAnchorLayout(resumed);
-					assertThat(resumed.events).isEqualTo(2L * ROWS);
-					assertThat(resumed.incompleteBuckets()).isZero();
-					assertThat(summaries[0].covers(2L * ROWS)).isTrue();
-					if (nativeBytes > 0) {
-						assertThat(mixedGrowth.get()).isPositive();
+					if (pressure == Pressure.LATE) {
+						lateReader.countDown();
+						assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("pressure");
+						hold.close();
+						resumeClaim.countDown();
+						proceed[0].release(pages);
+						proceed[1].release(pages);
+					} else {
+						proceed[0].release();
+						await(pressureSeen);
+						proceed[1].release();
+						assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("still paused");
+						assertTail(summaries[0], 0);
+						assertThat(summaries[0].anchorBytes()).isEqualTo(before - slack);
+						assertTail(summaries[1], slack);
+						resumeClaim.countDown();
+						assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("page 1");
+						if (pressure == Pressure.SUSTAINED) {
+							// The second completed page makes the shortage persistent even though
+							// the small reader scratch reservation would still fit.
+							proceed[1].release();
+							assertThat(new String[] { events.poll(15, TimeUnit.SECONDS),
+									events.poll(15, TimeUnit.SECONDS) })
+											.containsExactlyInAnyOrder("page 1", "closed 0");
+							await(scratchReleased);
+							assertThat(build.reservedWriterBytes()).isEqualTo(LmdbLexicalAccumulator.WORKER_BYTES);
+							assertThat(summaries[0].covers(ROWS)).isTrue();
+							hold.close();
+							proceed[1].release(pages);
+						} else {
+							hold.close();
+							assertThat(account.fitsSearchGrowth(4L << 20)).isTrue();
+							assertThat(slab).isNotNull();
+							// Both original readers must be inside distinct page callbacks at the same time.
+							proceed[1].release();
+							assertThat(
+									new String[] { events.poll(15, TimeUnit.SECONDS),
+											events.poll(15, TimeUnit.SECONDS) })
+													.containsExactlyInAnyOrder("page 0", "page 1");
+							var resumed = new LmdbLexicalAnchors.Layout();
+							summaries[0].recordAnchorLayout(resumed);
+							assertThat(resumed.events).isEqualTo(2L * ROWS);
+							assertThat(resumed.incompleteBuckets()).isZero();
+							assertThat(summaries[0].covers(2L * ROWS)).isTrue();
+							if (nativeBytes > 0) {
+								assertThat(mixedGrowth.get()).isPositive();
+							}
+						}
 					}
 				}
-				assertThat(visited.get()).isEqualTo(pages * ROWS);
-				assertThat(reduced.get()).isZero();
-				proceed[0].release();
-				proceed[1].release();
+				if (pressure == Pressure.TRANSIENT) {
+					assertThat(visited.get()).isEqualTo(pages * ROWS);
+					assertThat(reduced.get()).isZero();
+					proceed[0].release();
+					proceed[1].release();
+				}
 				await(finished);
+				assertThat(visited.get()).isEqualTo(pages * ROWS);
 			} finally {
+				lateReader.countDown();
 				resumeClaim.countDown();
 				for (var gate : proceed) {
 					gate.release(pages);
@@ -332,6 +457,7 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
 	void retireBeforeNextGrowthWhenPublicationConsumesHeap(TestInfo test) throws Exception {
 		if (executedInChild(test, 2)) {
 			return;
@@ -344,6 +470,7 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
 	void reassessPressureAfterTheFirstRetiringReaderCloses(TestInfo test) throws Exception {
 		if (executedInChild(test, 3)) {
 			return;
@@ -351,6 +478,8 @@ class LmdbAdaptiveRetirementTest {
 		checkRetirement(3, true, true);
 	}
 
+	// This fixture forces regular writable anchor lists in collectCharacters. Automatic
+	// compact postings use a different cursor and deliberately decline all-hit needles.
 	private static void checkRetirement(int readers, boolean heapPressure, boolean transientPressure) throws Exception {
 		int width = Math.min(readers, LmdbLexicalBuildCoordinator.workerLimit());
 		assumeTrue(width >= 2, "needs two permitted lexical workers");
@@ -499,6 +628,15 @@ class LmdbAdaptiveRetirementTest {
 						// Both a wrong re-claim and a correct retirement signal immediately.
 						assertThat(decisions.poll(15, TimeUnit.SECONDS)).isEqualTo("closed " + i);
 						assertTail(summaries[i], heapPressure ? (1024 - ROWS) * Integer.BYTES : 0);
+						if (!heapPressure) {
+							// A retired writer now returns tail capacity immediately. Keep the
+							// induced shortage fixed through every decision, even on wide forks.
+							long freed = account.availableBytes() - account.lexicalPublicationBytes() - allowance;
+							assertThat(freed).isNotNegative();
+							assertThat(hold.adjustTo(hold.bytes() + freed)).isTrue();
+							assertThat(account.availableBytes() - account.lexicalPublicationBytes())
+									.isEqualTo(allowance);
+						}
 					}
 					assertThat(reductions.get()).isZero();
 					assertThat(attached.get()).isNull();

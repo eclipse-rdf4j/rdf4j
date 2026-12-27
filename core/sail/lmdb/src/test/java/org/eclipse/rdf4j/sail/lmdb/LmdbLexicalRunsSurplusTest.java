@@ -111,6 +111,7 @@ class LmdbLexicalRunsSurplusTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
 	void denseDeferredRunsUseSpareCapacityWithoutPostingDemand(@TempDir File directory, TestInfo test)
 			throws Exception {
 		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
@@ -154,6 +155,7 @@ class LmdbLexicalRunsSurplusTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
 	void pendingPublicationLeavesOnlyTheIncumbentAllowance(@TempDir File directory, TestInfo test) throws Exception {
 		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
 			return;
@@ -164,6 +166,7 @@ class LmdbLexicalRunsSurplusTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
 	void parentPublicationAlsoProtectsItsAllowance(@TempDir File directory, TestInfo test) throws Exception {
 		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
 			return;
@@ -229,7 +232,9 @@ class LmdbLexicalRunsSurplusTest {
 			}
 			store.commit();
 			// Keep the initial run allowance fixed. Only pending counters need a second copy at publication.
-			long retained = held == 0 ? 0 : 304L << 10;
+			// Leave the same 48 KiB for publication after accounting for counters.
+			// The main worker now reserves its temporary scratch separately on the heap.
+			long retained = held == 0 ? 0 : 48L << 10;
 			try (var existing = root.tryCharge(MemoryKind.BASE, retained);
 					var hold = root.tryCharge(MemoryKind.BUILD_COUNTERS, held - retained);
 					var index = index(ids);
@@ -260,6 +265,7 @@ class LmdbLexicalRunsSurplusTest {
 					assertThat(plane.sum).isEqualTo(count * 2L);
 					if (count == SMALL) {
 						assertThat(plane.characters != null && plane.characters.hasTrigrams()).isFalse();
+						assertThat(plane.characters != null && plane.characters.hasCompactPostings()).isFalse();
 					} else {
 						var layout = new LmdbLexicalAnchors.Layout();
 						plane.characters.recordAnchorLayout(layout);

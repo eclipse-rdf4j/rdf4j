@@ -61,6 +61,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private final long initialSearchBudgetRefusals;
 	private final Fragment[] fragments;
 	private final Charge overhead;
+	private final LexicalScratchCharge[] writerScratch;
+	private int reservedWriters;
 	private final long[] winners;
 	private final Controller controller = new Controller();
 	private ExecutorService pool;
@@ -146,14 +148,57 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		// After publication, grow under the same CPU and reader constraints as a checkpoint repair.
 		Integer configured = Integer.getInteger(LEXICAL_WORKERS);
 		requestedWorkers = workerLimit(configured, Integer.MAX_VALUE);
-		limit = Math.min(workerLimit(configured, 4), Math.max(1, workers - 1));
+		int initial = Math.min(workerLimit(configured, 4), Math.max(1, workers - 1));
+		writerScratch = new LexicalScratchCharge[requestedWorkers];
 		scratch = 1024L + LmdbLexicalRuns.Budget.DIRECTORY_BYTES + ranges * 128L + predicates * 32L
-				+ limit * LmdbLexicalAccumulator.WORKER_BYTES;
-		overhead = snapshot == null || limit == 0 || !LmdbAdjacencyMemoryAccount.fitsLexicalHeap(scratch) ? null
+				+ requestedWorkers * Long.BYTES;
+		Charge counters = snapshot == null || initial == 0 || !LmdbAdjacencyMemoryAccount.fitsLexicalHeap(scratch)
+				? null
 				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, scratch, scratch);
-		discarded = overhead == null;
-		fragments = new Fragment[discarded ? 0 : ranges];
-		winners = new long[discarded ? 0 : predicates * 4];
+		try {
+			limit = counters == null ? 0 : reserveWriters(initial);
+			discarded = limit == 0;
+			fragments = new Fragment[discarded ? 0 : ranges];
+			winners = new long[discarded ? 0 : predicates * 4];
+			overhead = discarded ? null : counters;
+		} catch (RuntimeException | Error failure) {
+			releaseWriters(0);
+			if (counters != null) {
+				counters.close();
+			}
+			throw failure;
+		}
+		if (discarded && counters != null) {
+			counters.close();
+		}
+	}
+
+	// Accumulators, like sparse window lanes, need room on the Java heap even before
+	// their lazy buffers grow. They never become part of the published index.
+	private int reserveWriters(int target) {
+		while (reservedWriters < target) {
+			var charge = account.tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
+			if (charge == null) {
+				break;
+			}
+			writerScratch[reservedWriters++] = charge;
+			scratch += LmdbLexicalAccumulator.WORKER_BYTES;
+		}
+		releaseWriters(target);
+		return reservedWriters;
+	}
+
+	private void releaseWriters(int target) {
+		peakScratch = Math.max(peakScratch, scratch);
+		while (reservedWriters > target) {
+			writerScratch[--reservedWriters].close();
+			writerScratch[reservedWriters] = null;
+			scratch -= LmdbLexicalAccumulator.WORKER_BYTES;
+		}
+	}
+
+	synchronized long reservedWriterBytes() {
+		return reservedWriters * LmdbLexicalAccumulator.WORKER_BYTES;
 	}
 
 	/** Work on a published base that is not a build. It ends soon after an interrupt and returns its status. */
@@ -281,10 +326,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		long withPrefixes = bytes + (shards == 0 ? 0
 				: 48L + shards * (SCALAR_MASK_WORDS * (long) Long.BYTES + Integer.BYTES));
-		var charge = account.tryReserveLexicalFragment(withPrefixes, scratch + withPrefixes);
+		long publication = scratch - reservedWriterBytes();
+		var charge = account.tryReserveLexicalFragment(withPrefixes, publication + withPrefixes);
 		if (charge == null && shards != 0) {
 			shards = 0;
-			charge = account.tryReserveLexicalFragment(bytes, scratch + bytes);
+			charge = account.tryReserveLexicalFragment(bytes, publication + bytes);
 		} else {
 			bytes = withPrefixes;
 		}
@@ -318,6 +364,84 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		notifyAll();
 	}
 
+	// The ordinary folded native offer starts above 128 keys per mixed bucket.
+	private static final long LARGE_POSTING_KEYS = 128L * (1 << 14);
+	private static final long ASCII_FOLDED_GRAMS = 26L * 26 * 26;
+	private static final long TAIL_CAPACITY = 1024 + 512;
+
+	// Use only sealed directory summaries. Each sample represents an equal page interval.
+	// A mixed or unclassified interval can need a writer too. Never use this estimate as coverage.
+	private static long sampledTextKeys(ImmutablePagedQuadCsfIndex.KeyDomain domain, long count) {
+		long pages = domain.pageCount();
+		int samples = (int) Math.min(8, pages);
+		int text = 0;
+		for (int i = 0; i < samples; i++) {
+			long at = (2L * i + 1) * pages / (2 * samples);
+			var page = domain.pageCursor(at, at + 1);
+			if (page.advance() && page.kindQuads(true, ValueIds.TERM_KIND_LITERAL) != 0) {
+				text++;
+			}
+		}
+		return samples == 0 ? 0 : Math.ceilDiv(count * text, samples);
+	}
+
+	// Price a full folded stream once per physical owner. Its sealed blocks share the
+	// adjacency account, but parallel writers each retain private heap directories and tails.
+	// This is a forecast only. The account still admits every allocation independently.
+	private int initialPostingWidth(int target) {
+		if (target < 2 || sealed == null || noPostingDemand) {
+			return target;
+		}
+		boolean compact = LmdbTrigramIndex.Alphabet.configuration().isEmpty();
+		long keys = 0;
+		long owners = 0;
+		for (int p = 0; p < sealed.predicateCount() && !stop; p++) {
+			for (int plane = 1; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
+				if (literalSource(p, plane) != 0 || characterSource(p, plane) != 0) {
+					continue;
+				}
+				var domain = sealed.keyDomain(p, plane);
+				long count = Math.min(domain.keyCount(), domain.pageCount() * LmdbLexicalMembership.MAX_ROWS);
+				if (count < minimumPostingKeys || count <= LARGE_POSTING_KEYS) {
+					continue;
+				}
+				long text = sampledTextKeys(domain, count);
+				if (text != 0) {
+					keys += text;
+					owners++;
+				}
+			}
+		}
+		if (owners == 0) {
+			return target;
+		}
+		// Eight memberships per key as in the native offer. The active tails can hold no
+		// more than the whole population. Budget 1024 ordinals per possible ASCII gram,
+		// plus half for array growth, a 256-byte header and ~6 MiB of blocks per owner.
+		long perWriter = (6L << 20) + ASCII_FOLDED_GRAMS * 256;
+		long payload = keys * 16;
+		boolean nativeBlocks = compact && LmdbLexicalAnchors.nativePostingsEnabled();
+		long room = account.searchForecastHeap() - account.lexicalPublicationBytes();
+		int width = target;
+		while (width > 1) {
+			long extra = Math.max(0, width - limit) * LmdbLexicalAccumulator.WORKER_BYTES;
+			// At most one private directory per physical page. This also bounds all
+			// products for exceptionally wide requests and clipped final intervals.
+			long copies = Math.min(pages, owners * width);
+			long tailIds = Math.min(keys * 8, copies * ASCII_FOLDED_GRAMS * TAIL_CAPACITY);
+			long heads = perWriter * copies + tailIds * (compact ? Integer.BYTES : Long.BYTES);
+			long total = heads + payload;
+			long heap = nativeBlocks ? heads : total;
+			if (heap <= room - extra && account.fitsSearchGrowth(total, heap)) {
+				break;
+			}
+			width--;
+		}
+		logger.info("Adjacency lexical launch: requested={} selected={} owners={} sampledTextKeys={} heapRoom={}",
+				target, width, owners, keys, room);
+		return width;
+	}
+
 	// All structural producers have joined before publication. Their workspace width no longer
 	// constrains the consumers. Grow the original reservation only once the base is serving.
 	private synchronized void launchDeferredWorkers() {
@@ -326,19 +450,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		int target = (int) Math.min(pages, Math.min(requestedWorkers, snapshot.availableWorkers()));
+		target = initialPostingWidth(target);
 		if (target == 0) {
 			refusals++;
 		}
-		while (target > limit) {
-			long extra = (target - limit) * LmdbLexicalAccumulator.WORKER_BYTES;
-			long total = overhead.bytes() + extra;
-			if (LmdbAdjacencyMemoryAccount.fitsLexicalHeap(extra) && overhead.adjustTo(total, total)) {
-				scratch += extra;
-				break;
-			}
-			target--;
-		}
-		limit = target;
+		limit = reserveWriters(target);
 		// Only now do we know whether separate writers can compete for the same domain.
 		// Freeze the decision before launch. Retiring a worker cannot restore missed IDs.
 		deferParallelDigits &= limit > 1;
@@ -939,6 +1055,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		private boolean writing;
 		private boolean retired;
 		private boolean paused;
+		private long pausedAt;
 		private final Lane[] lanes = new Lane[MAX_LANES];
 		private final Chunk[] chunks = new Chunk[MAX_LANES];
 		private final Lane[] heap = new Lane[MAX_LANES];
@@ -1055,6 +1172,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			size = capacity = 0;
 			full = false;
 			paused = true;
+			pausedAt = processed;
 			pauses++;
 		}
 
@@ -1123,8 +1241,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			// reduced cohort can keep working and grow again when headroom returns.
 			// Never park the last reader, even if other requested readers failed to open.
 			int peers = writers - (window.writing ? 1 : 0);
-			if (deferred && limit > 1 && peers > 0 && (window.writing || window.paused)
-					&& processed + plannedSharedPages < pages) {
+			if (deferred && limit > 1 && peers > 0 && processed + plannedSharedPages < pages) {
 				long minimum = limit * LmdbLexicalAccumulator.WORKER_BYTES;
 				var forecast = account.searchGrowth(launched, peers, minimum);
 				if (!account.fitsSearchGrowth(forecast.bytes(), forecast.heapBytes())) {
@@ -1132,10 +1249,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					// to seal and close, and require new page progress before another permanent
 					// cut. A paused writer relinquishes its slot so the last reader can advance.
 					boolean soft = forecast.bytes() > minimum && account.fitsSearchGrowth(minimum);
-					if (soft || retiring || processed == lastRetirementPage) {
+					// A late first claim has to pass the same check as a returning writer. Give
+					// trimming one wave of completed pages to work. Repeated wake-ups with no
+					// progress cannot turn a temporary pause into a permanent retirement.
+					boolean grace = soft && (!window.paused || processed - window.pausedAt < limit);
+					if (grace || retiring || processed == lastRetirementPage) {
 						if (!window.paused) {
 							window.pause();
 							return null;
+						}
+						if (grace) {
+							nextWake = Math.min(nextWake, window.pausedAt + limit);
 						}
 						wait(350);
 						continue;
@@ -1666,7 +1790,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			if (window.retired) {
 				retired = true;
-				languages.sealPostings();
+				languages.retirePostings();
 			}
 			boolean reduce;
 			synchronized (this) {
@@ -1704,6 +1828,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		} finally {
 			if (retired) {
 				synchronized (this) {
+					// The reader and run builder have closed. Keep completed summaries and
+					// the last writer's scratch for reduction and any deferred work.
+					releaseWriters(limit);
 					retiring = false;
 					notifyAll();
 				}
@@ -2463,6 +2590,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				cleanup = close(cleanup, languageWorkers::close);
 				languageWorkers = null;
 			}
+			releaseWriters(0);
 			throwFailure(close(cleanup, overhead::close));
 		}
 	}
