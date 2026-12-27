@@ -91,7 +91,12 @@ class LmdbNativeSelectedAntiJoinHashTest {
 					connection.add(subject, r, values.createLiteral("a"));
 					connection.add(subject, r, values.createLiteral("b"));
 				}
+				// The same statement in two graphs is two solutions of a pattern.
+				connection.add(subject, values.createIRI("urn:anti-join:tag"), values.createLiteral("t"),
+						values.createIRI("urn:anti-join:g1"), values.createIRI("urn:anti-join:g2"));
 			}
+			connection.add(values.createIRI("urn:anti-join:other"), values.createIRI("urn:anti-join:name"),
+					values.createLiteral("n"));
 			connection.add(values.createIRI("urn:anti-join:s3"), q, values.createLiteral(5));
 			connection.add(values.createIRI("urn:anti-join:s4"), q, values.createLiteral(1));
 			connection.commit();
@@ -147,6 +152,25 @@ class LmdbNativeSelectedAntiJoinHashTest {
 			assertThat(LmdbNativeExplain.hasExecutionPath(filter, HASH)).as("%s", plans(root)).isTrue();
 			assertThat(builds(filter)).isEqualTo(1L);
 			assertReportsTheSelectedAlgorithm(filter, 1L);
+		}
+	}
+
+	/** Below the filter one row stands for both solutions of a subject, and the hash has to pass both on. */
+	@ParameterizedTest
+	@CsvSource({ "SELECT ?x ?v ?l, 10", "SELECT DISTINCT ?x ?v ?l, 5", "SELECT (COUNT(*) AS ?n), 1",
+			"SELECT (COUNT(?l) AS ?n) (COUNT(DISTINCT ?x) AS ?d), 1" })
+	void theSelectedHashKeepsTheSolutionsThatOneRowStandsFor(String projection, int size) {
+		for (String optional : List.of("OPTIONAL { ?x ex:tag ?l }",
+				"OPTIONAL { { ?x ex:tag ?l } UNION { ?x ex:name ?l } }")) {
+			String query = projection + " { ?x ex:p ?v " + optional + " FILTER NOT EXISTS { ?x ex:r ?z } }";
+			try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				List<BindingSet> expected = generic(query, dataset, EmptyBindingSet.getInstance());
+				assertThat(expected).hasSize(size);
+				TupleExpr root = marked(query, "materialized-hash");
+				SealedBoundaryTestSupport.assertRows(expected,
+						rows(prepare(root, dataset, true, new RecordingStatistics()), EmptyBindingSet.getInstance()));
+				assertThat(LmdbNativeExplain.hasExecutionPath(antiJoin(root), HASH)).as("%s", plans(root)).isTrue();
+			}
 		}
 	}
 

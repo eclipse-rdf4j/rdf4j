@@ -1066,7 +1066,7 @@ final class RowState implements LmdbNativeSlotReader {
 final class ExactValuesAggregateCursor implements FactorizedRowCursor {
 	private final RowCursor delegate;
 	private final ExactValuesRuntimeMetrics metrics;
-	private long weight;
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 
 	ExactValuesAggregateCursor(RowCursor delegate, ExactValuesRuntimeMetrics metrics) {
 		this.delegate = delegate;
@@ -1075,11 +1075,15 @@ final class ExactValuesAggregateCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (weights.repeat()) {
+			return true;
+		}
 		if (!delegate.next()) {
 			return false;
 		}
-		weight = delegate instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+		long weight = JoinWeightDelivery.claim(delegate);
 		metrics.recordMatchedRows(weight);
+		weights.emit(weight);
 		return true;
 	}
 
@@ -1090,7 +1094,7 @@ final class ExactValuesAggregateCursor implements FactorizedRowCursor {
 
 	@Override
 	public long multiplicity() {
-		return weight;
+		return weights.multiplicity();
 	}
 }
 

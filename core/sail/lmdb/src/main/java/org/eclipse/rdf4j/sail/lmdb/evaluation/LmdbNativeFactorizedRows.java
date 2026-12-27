@@ -39,6 +39,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  */
 @Experimental
 interface FactorizedRowCursor extends RowCursor {
+	/**
+	 * Hands over the solutions of the current row that the consumer has not received yet, this row included. A consumer
+	 * can call it once per row, and must then produce that many solutions itself. Without the call the cursor gives the
+	 * row again for every further solution. So looking at the number takes it: an operator that needs it, even only for
+	 * a check, has to keep it (see {@link JoinWeightDelivery}) and hand it on. A second call for the same row gives 1.
+	 */
 	long multiplicity();
 }
 

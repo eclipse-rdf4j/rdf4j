@@ -145,7 +145,7 @@ final class UnionBatchCursor implements BatchCursor {
 }
 
 @Experimental
-final class UnionCursor implements RowCursor {
+final class UnionCursor implements FactorizedRowCursor {
 	final SlotPlan rightPlan;
 	final RowState row;
 	RowCursor current;
@@ -169,6 +169,11 @@ final class UnionCursor implements RowCursor {
 			return current.next();
 		}
 		return false;
+	}
+
+	@Override
+	public long multiplicity() {
+		return current instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
 	}
 
 	@Override
@@ -321,6 +326,8 @@ final class FilterCursor implements FactorizedRowCursor {
 	// The probe deadline is cooperative: a low-selectivity filter can reject rows for arbitrarily long without the
 	// consumer's drain loop (which polls per EMITTED row) ever regaining control, so this loop must poll itself.
 	int probePollTick;
+	/** Some inputs hand their weight over only once, and it is read here before the consumer asks for it. */
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 
 	FilterCursor(RowCursor arg, NativeBooleanFilter filter, RowState row) {
 		this.arg = arg;
@@ -331,10 +338,14 @@ final class FilterCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (weights.repeat()) {
+			return true;
+		}
 		while (arg.next()) {
 			LmdbNativeProbeDeadline.poll(++probePollTick);
+			long weight = JoinWeightDelivery.claim(arg);
 			// A physical factor invocation is not a logical input row when its multiplicity is non-unit.
-			if (arg instanceof FactorizedRowCursor factorized && factorized.multiplicity() != 1L) {
+			if (weight != 1L) {
 				filter.incompleteInput();
 			}
 			if (row != null) {
@@ -349,6 +360,7 @@ final class FilterCursor implements FactorizedRowCursor {
 					scalarFilterCalls++;
 				}
 				if (filter.accept(row)) {
+					weights.emit(weight);
 					return true;
 				}
 			} finally {
@@ -389,7 +401,7 @@ final class FilterCursor implements FactorizedRowCursor {
 
 	@Override
 	public long multiplicity() {
-		return arg instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+		return weights.multiplicity();
 	}
 
 	@Override

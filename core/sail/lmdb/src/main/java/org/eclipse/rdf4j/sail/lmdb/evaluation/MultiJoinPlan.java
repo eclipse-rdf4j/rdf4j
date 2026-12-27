@@ -1149,6 +1149,8 @@ final class SuffixFilterCursor implements RowCursor {
 	final RowCursor arg;
 	final NativeBooleanFilter filter;
 	final RowState row;
+	/** This cursor has no weight, so a row that stands for several solutions is given as often. */
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 	boolean closed;
 
 	SuffixFilterCursor(RowCursor arg, NativeBooleanFilter filter, RowState row) {
@@ -1159,11 +1161,16 @@ final class SuffixFilterCursor implements RowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (weights.repeat()) {
+			return true;
+		}
 		while (arg.next()) {
-			if (arg instanceof FactorizedRowCursor factorized && factorized.multiplicity() != 1L) {
+			long weight = JoinWeightDelivery.claim(arg);
+			if (weight != 1L) {
 				filter.incompleteInput();
 			}
 			if (filter.accept(row)) {
+				weights.emit(weight);
 				return true;
 			}
 		}

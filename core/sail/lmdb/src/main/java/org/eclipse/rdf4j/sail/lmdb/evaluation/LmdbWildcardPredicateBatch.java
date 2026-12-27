@@ -1179,7 +1179,7 @@ final class LmdbWildcardPredicateBatch {
 		private final LmdbFusedSipFactorizedRuntime.Session memory;
 		private final long claimedBytes;
 		private int index;
-		private int activePhysical = -1;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private boolean closed;
 
 		private BatchRowCursor(BatchCursor cursor, RowState row, NativeBatch batch, long[] entrySlots,
@@ -1195,10 +1195,14 @@ final class LmdbWildcardPredicateBatch {
 		@Override
 		public boolean next() throws IOException {
 			while (!closed && !row.cancellation.isCancellationRequested()) {
+				if (solutions.repeat()) {
+					return true;
+				}
 				if (index < batch.selectedCount) {
-					activePhysical = batch.selection[index++];
-					batch.copyToRow(activePhysical, row.slots);
+					int physical = batch.selection[index++];
+					batch.copyToRow(physical, row.slots);
 					row.recomputeBoundMask();
+					solutions.emit(cursor instanceof WeightedBatchCursor weighted ? weighted.weight(physical) : 1L);
 					return true;
 				}
 				restoreEntryRow();
@@ -1212,9 +1216,7 @@ final class LmdbWildcardPredicateBatch {
 
 		@Override
 		public long multiplicity() {
-			return activePhysical >= 0 && cursor instanceof WeightedBatchCursor weighted
-					? weighted.weight(activePhysical)
-					: 1L;
+			return solutions.multiplicity();
 		}
 
 		@Override
@@ -1797,7 +1799,7 @@ final class LmdbWildcardPredicateBatch {
 		private final long claimedBytes;
 		private int rowCount;
 		private int nextRow;
-		private long multiplicity = 1L;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private MinusCursor scalarFallback;
 		private boolean closed;
 
@@ -1822,12 +1824,15 @@ final class LmdbWildcardPredicateBatch {
 		@Override
 		public boolean next() throws IOException {
 			while (!closed && !row.cancellation.isCancellationRequested()) {
+				if (solutions.repeat()) {
+					return true;
+				}
 				while (nextRow < rowCount) {
 					int physical = nextRow++;
 					if (survives[physical]) {
 						batch.copyToRow(physical, row.slots);
 						row.recomputeBoundMask();
-						multiplicity = weights[physical];
+						solutions.emit(weights[physical]);
 						return true;
 					}
 				}
@@ -1844,7 +1849,7 @@ final class LmdbWildcardPredicateBatch {
 			int count = 0;
 			while (count < batch.capacity && left.next()) {
 				batch.copyFromRow(row.slots, count);
-				weights[count] = left instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+				weights[count] = JoinWeightDelivery.claim(left);
 				survives[count] = false;
 				count++;
 			}
@@ -1910,7 +1915,7 @@ final class LmdbWildcardPredicateBatch {
 
 		@Override
 		public long multiplicity() {
-			return multiplicity;
+			return solutions.multiplicity();
 		}
 
 		@Override

@@ -192,6 +192,8 @@ final class MaterializedMinusPlan implements SlotPlan {
 		private Map<Long, long[]> overlapsByLeftKeys;
 		private long lastLeftKeys;
 		private long[] lastOverlaps;
+		/** Some inputs hand their weight over only once, and it is read here before the consumer asks for it. */
+		private final JoinWeightDelivery weights = new JoinWeightDelivery();
 		private boolean closed;
 
 		Cursor(RowState row, RowState rightRow, AggContext terms, NativeBoundedDistinct membership,
@@ -207,15 +209,20 @@ final class MaterializedMinusPlan implements SlotPlan {
 		@Override
 		public boolean next() throws IOException {
 			try {
+				if (!closed && weights.repeat()) {
+					return true;
+				}
 				while (!closed && leftRows.next()) {
+					long weight = JoinWeightDelivery.claim(leftRows);
 					boolean kept = !(assuredKeys ? hasEqualKeys() : hasCompatibleKeys());
 					if (outcomes != null) {
-						if (multiplicity() != 1L) {
+						if (weight != 1L) {
 							outcomes.incompleteInput();
 						}
 						outcomes.recordDecision(kept);
 					}
 					if (kept) {
+						weights.emit(weight);
 						return true;
 					}
 				}
@@ -335,7 +342,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 
 		@Override
 		public long multiplicity() {
-			return leftRows instanceof FactorizedRowCursor weighted ? weighted.multiplicity() : 1L;
+			return weights.multiplicity();
 		}
 
 		@Override

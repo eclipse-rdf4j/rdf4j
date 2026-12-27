@@ -576,12 +576,10 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		LmdbNativeProbeDeadline.poll(++pollTick);
 	}
 
+	/** The left cursor gives a row once per solution, because nothing here asks it for their number. */
 	private boolean acceptCondition() {
 		if (condition == null) {
 			return true;
-		}
-		if (left instanceof FactorizedRowCursor factorized && factorized.multiplicity() != 1L) {
-			condition.incompleteInput();
 		}
 		RowCursor previous = row.expressionProducer;
 		row.expressionProducer = this;
@@ -754,8 +752,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 	/** M-F1: path-under-OPTIONAL memo — same lifecycle and eligibility as JoinCursor's. */
 	PathResultMemo pathMemo;
 	boolean pathMemoInitialized;
-	long leftMultiplicity = 1L;
-	long currentMultiplicity = 1L;
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 
 	LeftJoinCursor(RowCursor leftCursor, SlotPlan right, RowState row, long leftProducedMask,
 			double expectedProbes, double perProbeRows, double sweepEstimate) {
@@ -780,6 +777,9 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (weights.repeat()) {
+			return true;
+		}
 		if (rightMaterialized) {
 			return replayNext();
 		}
@@ -787,7 +787,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 			if (patternRightActive) {
 				if (nextPatternRight()) {
 					matchedCurrentLeft = true;
-					currentMultiplicity = leftMultiplicity;
+					weights.emit(1L);
 					if (payloadProbe != null) {
 						payloadProbe.recordDirectMatch();
 					}
@@ -806,13 +806,18 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 			} else if (rightCursor != null) {
 				if (rightCursor.next()) {
 					matchedCurrentLeft = true;
-					currentMultiplicity = Math.multiplyExact(leftMultiplicity,
-							rightCursor instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L);
+					long rightWeight = JoinWeightDelivery.claim(rightCursor);
+					weights.emit(rightWeight);
 					if (!rightCursorFromPayload && payloadProbe != null) {
 						payloadProbe.recordDirectMatch();
 					}
 					if (capturingReplay) {
-						recordReplay();
+						if (rightWeight == 1L) {
+							recordReplay();
+						} else {
+							// The replay keeps bindings and no weights, so later left rows have to open the right side.
+							disableReplay();
+						}
 					}
 					return true;
 				}
@@ -826,15 +831,13 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 			}
 			if (nullExtendedPending) {
 				nullExtendedPending = false;
-				currentMultiplicity = leftMultiplicity;
+				weights.emit(1L);
 				return true;
 			}
 			if (!leftCursor.next()) {
 				return false;
 			}
-			leftMultiplicity = leftCursor instanceof FactorizedRowCursor factorized
-					? factorized.multiplicity()
-					: 1L;
+			weights.left(leftCursor);
 			matchedCurrentLeft = false;
 			rightCursor = openRight();
 			if (replaySlots != null && !rightMaterialized && !replayDisabled) {
@@ -860,7 +863,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 		}
 		if (nullExtendedPending) {
 			nullExtendedPending = false;
-			currentMultiplicity = leftMultiplicity;
+			weights.emit(1L);
 			return true;
 		}
 		return replayNext();
@@ -1003,23 +1006,21 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 					if (bindReplay(rowIndex)) {
 						replayMatchedCurrentLeft = true;
 						replayMark = mark;
-						currentMultiplicity = leftMultiplicity;
+						weights.emit(1L);
 						return true;
 					}
 					row.rollback(mark);
 				}
 				replayIndex = -1;
 				if (!replayMatchedCurrentLeft) {
-					currentMultiplicity = leftMultiplicity;
+					weights.emit(1L);
 					return true;
 				}
 			}
 			if (!leftCursor.next()) {
 				return false;
 			}
-			leftMultiplicity = leftCursor instanceof FactorizedRowCursor factorized
-					? factorized.multiplicity()
-					: 1L;
+			weights.left(leftCursor);
 			replayMatchedCurrentLeft = false;
 			replayIndex = 0;
 		}
@@ -1027,7 +1028,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 
 	@Override
 	public long multiplicity() {
-		return currentMultiplicity;
+		return weights.multiplicity();
 	}
 
 	boolean bindReplay(int rowIndex) {
