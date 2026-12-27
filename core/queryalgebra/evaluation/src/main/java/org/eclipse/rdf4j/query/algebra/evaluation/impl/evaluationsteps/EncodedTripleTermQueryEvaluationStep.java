@@ -60,8 +60,8 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 		final Value predValue = StrictEvaluationStrategy.getVarValue(predVar, bindings);
 		final Value objValue = StrictEvaluationStrategy.getVarValue(objVar, bindings);
 		final Value extValue = StrictEvaluationStrategy.getVarValue(extVar, bindings);
-		if ((subjValue != null && !(subjValue instanceof Resource))
-				|| (predValue != null && !(predValue instanceof IRI))
+		if (isMisplacedQueryValue(subjVar, subjValue, Resource.class, input)
+				|| isMisplacedQueryValue(predVar, predValue, IRI.class, input)
 				|| (extValue != null && !(extValue instanceof Resource))) {
 			return EMPTY_ITERATION;
 		}
@@ -143,6 +143,15 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 				}
 			}
 		};
+	}
+
+	/**
+	 * A value that the query itself puts in a position it cannot take needs no lookup. A value of the input row is
+	 * compared with the data instead: the encoding stores every component as an object, and an unbound variable returns
+	 * an ill-formed component as it is stored, so the result must not depend on which pattern binds it first.
+	 */
+	private static boolean isMisplacedQueryValue(Var var, Value value, Class<? extends Value> role, BindingSet input) {
+		return value != null && !role.isInstance(value) && !input.hasBinding(var.getName());
 	}
 
 }
