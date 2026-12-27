@@ -19,6 +19,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.foreign.Arena;
 import java.math.BigInteger;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -104,6 +105,33 @@ class LmdbMappedPageChargeTest {
 		assertThat(row.edgeCount()).isEqualTo(NEIGHBORS);
 		assertThat(row.neighborAt(NEIGHBORS - 1)).isEqualTo(id(NEIGHBORS + ROWS - 1));
 		assertThat(row.contextAt(NEIGHBORS - 1)).isEqualTo(id(ROWS + 1));
+	}
+
+	@Test
+	void discountedBodyCannotFundAnExtraProtectedPage(@TempDir Path directory) throws IOException {
+		int page = 16 << 10;
+		int bytes = 5 * page;
+		Path file = Files.write(directory.resolve("extent"), new byte[bytes]);
+		var account = new LmdbAdjacencyMemoryAccount(2L * page + LmdbRoutingResidency.TICKET_BYTES);
+		var routing = new LmdbRoutingResidency(account, directory, LmdbRoutingResidency.Policy.BEST_EFFORT);
+		try (var ticket = routing.reserveMappedRouting(bytes, 0, 4L * page);
+				var channel = FileChannel.open(file);
+				var arena = Arena.ofConfined()) {
+			var extent = channel.map(FileChannel.MapMode.READ_ONLY, 0, bytes, arena);
+			try {
+				assertThat(account.availableBytes()).isZero();
+				assertThat(routing.usage().charged()).isEqualTo(2L * page);
+				assertThatThrownBy(() -> ticket.protect(extent.asSlice(0, 2L * page)))
+						.isInstanceOf(IOException.class);
+				assertThat(routing.usage().active()).isZero();
+				ticket.protect(extent.asSlice(0, page));
+				assertThat(routing.usage().active()).isEqualTo(page);
+			} finally {
+				ticket.beforeUnmap();
+			}
+		}
+		assertThat(routing.usage().mapped()).isZero();
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

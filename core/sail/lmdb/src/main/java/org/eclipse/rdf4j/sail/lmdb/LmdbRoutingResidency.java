@@ -193,6 +193,10 @@ final class LmdbRoutingResidency implements RoutingBudget {
 					|| length > billed || route.address() % PAGE != 0 || length % PAGE != 0) {
 				throw new IOException("Unaligned routing extent");
 			}
+			// The protected prefix cannot spend the discounted charge required for the remaining body.
+			if (billed < size && mappedPageCharge(size - length) > billed - length) {
+				throw new IOException("Routing prefix exceeds its funded extent");
+			}
 			prefix = route;
 			try {
 				synchronized (LmdbRoutingResidency.this) {
