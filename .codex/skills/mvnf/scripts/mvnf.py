@@ -747,7 +747,8 @@ def main() -> int:
                     if profile is not None:
                         try:
                             executed = mvnf_lmdb.verified_tests(
-                                log_paths[1], module_build_directory, profile, direct=direct, named=named,
+                                log_paths[1], module_build_directory, profile, selector=test_selector,
+                                direct=direct, named=named,
                             )
                         except mvnf_lmdb.EmptySelection:
                             choice.direct_verified = ""
@@ -783,7 +784,7 @@ def main() -> int:
 
             assertions = (reusable and rc == 1 and profile is not None and (direct or module == "core/sail/lmdb")
                           and mvnf_lmdb.verified_tests(log_paths[1], module_build_directory, profile,
-                                                      direct=direct, named=named, failed=True,
+                                                      selector=test_selector, direct=direct, named=named, failed=True,
                                                       require_clean=choice.verify_flags == ("clean",)))
             if direct and assertions:
                 # The failed assertions do not certify any build. Preserve the previous

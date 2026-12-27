@@ -717,6 +717,45 @@ class DirectLmdbTest(DirectFixture):
     def results(self, *reports, tests=1, skipped=0):
         (self.root / "results.json").write_text(json.dumps([reports, tests, skipped]))
 
+    def test_changed_selector_rejects_previous_report_with_matching_counts(self):
+        self.results('<testsuite tests="1" failures="0" errors="0">'
+                     '<properties><property name="test" value="ExampleTest#first"/></properties>'
+                     '<testcase name="first"/></testsuite>')
+        for named, goals in ((True, GOALS), (False, LEGACY_GOALS)):
+            with self.subTest(named=named):
+                self.assertEqual("verify", self.invoke(named=named, selector="ExampleTest#first")[-1])
+                args = self.invoke(named=named, selector="ExampleTest#second", status=2)
+                self.assertIn("-Dtest=ExampleTest#second", args)
+                self.assertEqual(goals, args[-len(goals):])
+                self.assertNotIn("Tests passed.", self.output)
+                receipt = (self.workspace / "verified-install.json" if named
+                           else self.root / ".mvnf/legacy-install.json")
+                self.assertFalse(receipt.exists())
+
+    def test_explicit_wrong_selector_prevents_initial_and_assertion_proofs(self):
+        stale = '<properties><property name="test" value="ExampleTest#previous"/></properties>'
+        self.results(f'<testsuite tests="1" failures="0" errors="0">{stale}<testcase/></testsuite>')
+        self.assertEqual("verify", self.invoke(selector="ExampleTest#next", status=2)[-1])
+        receipt = self.workspace / "verified-install.json"
+        self.assertFalse(receipt.exists())
+        (self.root / "results.json").unlink()
+        self.assertEqual("verify", self.invoke()[-1])
+        self.results(f'<testsuite tests="1" failures="1" errors="0">{stale}'
+                     '<testcase><failure/></testcase></testsuite>')
+        self.assertEqual(GOALS, self.invoke(selector="ExampleTest#assertion", status=1)[-len(GOALS):])
+        self.assertFalse(receipt.exists())
+
+    def test_explicit_report_selector_does_not_constrain_display_names(self):
+        selection = "ExampleTest#method*+other,AnotherTest$Nested,!IgnoredTest"
+        properties = f'<properties><property name="test" value="{selection}"/></properties>'
+        self.results(f'<testsuite tests="0" failures="0" errors="0">{properties}</testsuite>',
+                     f'<testsuite tests="1" failures="0" errors="0">{properties}'
+                     '<testcase name="custom display [1]"/></testsuite>')
+        first = self.invoke("--", "-DskipITs", "-Dtest=" + selection, selector=None)
+        self.assertEqual("verify", first[-1])
+        second = self.invoke("--", "-Dtest=" + selection, "-DskipITs=true", selector=None)
+        self.assertEqual(GOALS, second[-len(GOALS):])
+
     def test_corrupt_direct_xml_cannot_look_successful(self):
         self.invoke()
         self.results("<testsuite")

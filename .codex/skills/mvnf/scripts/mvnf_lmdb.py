@@ -173,7 +173,7 @@ class EmptySelection(MavenWorkspaceError):
     """Surefire finished with a confirmed total of zero selected tests."""
 
 
-def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, named: bool,
+def verified_tests(log: Path, build: Path, profile: Lifecycle, *, selector: str, direct: bool, named: bool,
                    failed: bool = False, require_clean: bool = False) -> int | None:
     """Validate the requested outcome and return executed tests, or None if the evidence is incomplete."""
     try:
@@ -223,6 +223,14 @@ def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, 
             if path.is_symlink() or not path.is_file():
                 return None
             suite = ET.parse(path).getroot()
+            # Surefire can include the original -Dtest even when display names
+            # bear no resemblance to the selection. Matching totals alone do
+            # not establish that a report belongs to this invocation.
+            for prop in suite.findall("{*}properties/{*}property[@name='test']"):
+                if prop.get("value") != selector:
+                    if failed:
+                        return None
+                    raise MavenWorkspaceError(f"Surefire report selector differs from the request. See {path}")
             cases = suite.findall("{*}testcase")
             omitted = sum(case.find("{*}skipped") is not None for case in cases)
             assertions = sum(case.find("{*}failure") is not None and case.find("{*}skipped") is None
