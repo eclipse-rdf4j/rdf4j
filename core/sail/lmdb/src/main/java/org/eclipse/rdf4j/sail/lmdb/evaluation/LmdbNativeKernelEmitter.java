@@ -1382,6 +1382,10 @@ final class LmdbNativeKernelEmitter {
 							.append(frame)
 							.append('s')
 							.append(problem)
+							.append(";\n    private long lfj")
+							.append(frame)
+							.append('r')
+							.append(problem)
 							.append(";\n");
 				}
 			}
@@ -7257,13 +7261,14 @@ final class LmdbNativeKernelEmitter {
 				String prefix = "lfj" + frameId;
 				StringBuilder compatible = new StringBuilder();
 				StringBuilder clear = new StringBuilder(), restore = new StringBuilder();
-				StringBuilder merge = new StringBuilder(), unmerge = new StringBuilder();
+				StringBuilder merge = new StringBuilder(), unmerge = new StringBuilder(), resume = new StringBuilder();
 				for (int i = 0; i < lexical.problemCols.length; i++) {
 					int col = lexical.problemCols[i];
 					String saved = prefix + "s" + i, right = prefix + "r" + i;
-					merge.append("long " + right + " = v" + col + ";\n%I%    ")
+					merge.append(right + " = v" + col + ";\n%I%    ")
 							.append("if (" + saved + " != -1L) { v" + col + " = " + saved + "; }\n%I%    ");
 					unmerge.append("\n%I%    v" + col + " = " + right + ";");
+					resume.append("v" + col + " = " + right + "; ");
 					if (i != 0) {
 						compatible.append(" && ");
 					}
@@ -7293,7 +7298,12 @@ final class LmdbNativeKernelEmitter {
 				String rightTerminal = prefix + "Exists = true;\n%I%if (" + compatible + ") {\n%I%    "
 						+ merge + nextTemplate + unmerge + "\n%I%}";
 				String rightFirst = emitPipeline(lexical.right, rightTerminal, false, !tailmost);
-				StringBuilder leftTerminal = new StringBuilder("if (").append(b)
+				// After a pause the right arm goes on behind a value it has already computed: put that value back.
+				StringBuilder leftTerminal = new StringBuilder("boolean ").append(prefix)
+						.append("Resumed = ")
+						.append(b)
+						.append(" == 0;\n%I%if (")
+						.append(b)
 						.append(" < 0) { ")
 						.append(b)
 						.append(" = 0; ")
@@ -7301,6 +7311,10 @@ final class LmdbNativeKernelEmitter {
 						.append("Exists = false; }\n%I%")
 						.append(clear)
 						.append("if (")
+						.append(prefix)
+						.append("Resumed) { ")
+						.append(resume)
+						.append("}\n%I%if (")
 						.append(b)
 						.append(" == 0) {\n%I%    ")
 						.append(rightFirst)
@@ -7375,13 +7389,23 @@ final class LmdbNativeKernelEmitter {
 				}
 				body.append(indent).append("if (").append(a).append(" < 0) {\n");
 				body.append(indent).append("    ").append(a).append(" = 0;\n");
+				body.append(indent).append("    ").append(b).append(" = -1L;\n");
 				body.append(indent).append("}\n");
 				int[] resetColumns = union.resetColumns();
 				for (int branchIndex = 0; branchIndex < union.branches.size(); branchIndex++) {
 					body.append(indent).append("if (").append(a).append(" == ").append(branchIndex).append(") {\n");
+					// A branch that goes on after a pause does not compute its values again.
+					body.append(indent)
+							.append("    if (")
+							.append(b)
+							.append(" != ")
+							.append(branchIndex)
+							.append("L) {\n");
 					for (int col : resetColumns) {
-						body.append(indent).append("    v").append(col).append(" = -1L;\n");
+						body.append(indent).append("        v").append(col).append(" = -1L;\n");
 					}
+					body.append(indent).append("        ").append(b).append(" = ").append(branchIndex).append("L;\n");
+					body.append(indent).append("    }\n");
 					body.append(indent).append("    ").append(branchMethods.get(branchIndex)).append("();\n");
 					body.append(indent).append("    if (full) {\n");
 					if (tailmost && !hasResumableState(union.branches.get(branchIndex))) {

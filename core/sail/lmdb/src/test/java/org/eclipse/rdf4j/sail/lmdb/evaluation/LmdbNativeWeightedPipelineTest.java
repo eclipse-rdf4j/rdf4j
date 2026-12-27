@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
@@ -41,6 +42,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeClose;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -233,6 +235,75 @@ class LmdbNativeWeightedPipelineTest {
 									new BindAlias(Operand.col(4), 3)),
 									new Emit(new int[] { 2, 4 }, false, OutputMods.none())),
 							context, compiled, batch)).containsExactly("[20, 20]", "[20, 21]"));
+		}
+	}
+
+	/** A computed value is not computed again after a full output batch, so the kernel has to keep it. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aComputedValueSurvivesAFullOutputBatch(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var context = new KernelContext(new NativeAdjacency[] { links }, new long[] { 10, 20, 99 }, new long[0], null,
+				new DoublingHooks());
+		var unbound = new LeftProbe(0, Operand.constant(2), 3);
+		var computed = new BindHook(0, new Operand[] { Operand.constant(0) }, 3);
+		var fanOut = new Probe(0, Operand.constant(0), 4);
+		var ownFrame = frameOverColumn3(computed);
+		var fanOutInside = frameOverColumn3(computed, fanOut);
+		var union = new Union(List.of(List.of(computed), List.of(new BindAlias(Operand.constant(2), 3))));
+		for (int batch : new int[] { 1, 8 }) {
+			assertAll(
+					() -> assertThat(columns3And4(compiled, batch, context, unbound, ownFrame, fanOut))
+							.as("OPTIONAL with its own frame, batch %s", batch)
+							.containsExactly("[20, 20]", "[20, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, unbound, fanOutInside))
+							.as("fan-out inside the OPTIONAL, batch %s", batch)
+							.containsExactly("[20, 20]", "[20, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, new LeftGroup(List.of(computed)), fanOut))
+							.as("OPTIONAL, batch %s", batch)
+							.containsExactly("[20, 20]", "[20, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, union, fanOut))
+							.as("UNION, batch %s", batch)
+							.containsExactly("[20, 20]", "[20, 21]", "[99, 20]", "[99, 21]"));
+		}
+	}
+
+	private static List<String> columns3And4(boolean compiled, int batch, KernelContext context, Node... pipeline)
+			throws Exception {
+		return KernelExpansionContractTest.execute(
+				new Kernel(5, List.of(pipeline), new Emit(new int[] { 3, 4 }, false, OutputMods.none())), context,
+				compiled, batch);
+	}
+
+	private static final class DoublingHooks implements KernelHooks {
+		@Override
+		public long computeBind(int bindId, long a0, long a1) {
+			return 2 * a0;
+		}
+
+		@Override
+		public boolean testFilter(int filterId, long a0, long a1, long a2) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public int compareValues(long left, long right) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public boolean isNumeric(long id) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public double doubleValue(long id) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public void accumulateNumeric(int aggregateId, int groupId, long valueId) {
+			throw new UnsupportedOperationException();
 		}
 	}
 

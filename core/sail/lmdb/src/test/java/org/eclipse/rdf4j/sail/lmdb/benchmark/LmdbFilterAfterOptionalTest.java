@@ -131,6 +131,13 @@ class LmdbFilterAfterOptionalTest {
 			}
 			connection.add(iri("c6"), iri("altCode"), VF.createLiteral("DX-200"));
 			connection.add(iri("m3"), iri("altCode"), VF.createLiteral("DX-201"));
+			connection.add(iri("w"), iri("w1"), iri("w1v"));
+			connection.add(iri("w"), iri("w2"), iri("w2v"));
+			connection.add(iri("w2v"), iri("wrank"), VF.createLiteral(1));
+			connection.add(iri("w2v"), iri("num"), VF.createLiteral(4));
+			for (int value = 0; value < 3000; value++) {
+				connection.add(iri("w"), iri("many"), VF.createLiteral(value));
+			}
 			for (int root = 0; root < 128; root++) {
 				connection.add(iri("s" + root), RDF.TYPE, iri("Root"));
 				for (int value = 11; root % 4 != 0 && value <= 13; value++) {
@@ -203,36 +210,50 @@ class LmdbFilterAfterOptionalTest {
 						+ "{ ?s ex:q2 ?v2 OPTIONAL { ?v2 ex:rank ?r } OPTIONAL { ?v1 ex:tag ?l } } FILTER(?r >= 1) }");
 	}
 
+	/** The last OPTIONAL has more rows than one output batch. All of them have the value of the BIND before it. */
+	private static Stream<String> bindsBeforeManyRows() {
+		String many = "OPTIONAL { ?s ex:many ?z } }";
+		return Stream.of(
+				"SELECT * { ?s ex:w1 ?v1 . ?s ex:w2 ?v2 OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v2 ex:wrank ?r "
+						+ "OPTIONAL { ?v2 ex:num ?q BIND(?q + 1 AS ?l) BIND(?l * 2 AS ?m) } } " + many,
+				"SELECT * { ?s ex:w1 ?v1 . ?s ex:w2 ?v2 OPTIONAL { ?v1 ex:tag ?l } "
+						+ "OPTIONAL { ?v2 ex:num ?q BIND(?q + 1 AS ?l) BIND(?l * 2 AS ?m) } " + many,
+				"SELECT * { ?s ex:w2 ?v2 { ?v2 ex:num ?q BIND(?q + 1 AS ?x) } "
+						+ "UNION { ?v2 ex:wrank ?q BIND(?q + 7 AS ?x) } " + many);
+	}
+
 	private static Stream<Arguments> queries() {
-		return Stream.of(groupsWithAFilterBeforeAnOptional(), filtersOnTheLeftSideOfAnOptional(), Stream.of(
-				// one OPTIONAL that writes the variable of its left side again
-				"SELECT (SUM(?value) AS ?sum) (COUNT(*) AS ?n) WHERE { " + ROOT_OF_TWO + " }",
-				"SELECT ?s ?value WHERE { " + ROOT_OF_TWO + " }",
-				"SELECT (COUNT(?value) AS ?n) WHERE { ?s a ex:Root OPTIONAL { ?s ex:q ?value } "
-						+ "FILTER(?s IN (ex:s1, ex:s2, ex:s4)) }",
-				// a second OPTIONAL binds what the first one left unbound
-				"SELECT * WHERE { " + STAR
-						+ "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v2 ex:rank ?l } FILTER(!BOUND(?l)) }",
-				"SELECT * WHERE { " + STAR
-						+ "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v1 ex:rank ?l } FILTER(!BOUND(?l)) }",
-				"SELECT * WHERE { " + STAR
-						+ "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v1 ex:rank ?l } FILTER(BOUND(?l) && ?l > 1) }",
-				"SELECT (COUNT(*) AS ?n) (SUM(?l) AS ?sum) WHERE { " + STAR
-						+ "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v2 ex:rank ?l } FILTER(?l > 1) }",
-				// a UNION does
-				"SELECT * WHERE { " + STAR
-						+ "OPTIONAL { ?v1 ex:tag ?l } { ?v2 ex:rank ?l } UNION { ?v2 ex:tag ?l } FILTER(?l > 1) }",
-				"SELECT (COUNT(*) AS ?n) (SUM(?l) AS ?sum) WHERE { " + STAR
-						+ "OPTIONAL { ?v1 ex:tag ?l } { ?v2 ex:rank ?l } UNION { ?v3 ex:tag ?r } FILTER(!BOUND(?l)) }",
-				"SELECT (COUNT(*) AS ?n) (SUM(?l) AS ?sum) WHERE { " + STAR
-						+ "OPTIONAL { ?v1 ex:tag ?l } { ?v2 ex:rank ?l } UNION { ?v3 ex:tag ?r } FILTER(?l > 1) }",
-				// an OPTIONAL in an OPTIONAL reads a variable of the outside
-				"SELECT * WHERE { " + STAR + "OPTIONAL { ?v1 ex:rank ?r OPTIONAL { ?v2 ex:rank ?r . ?v2 ex:tag ?l } } "
-						+ "FILTER(?l >= 0) }",
-				// an OPTIONAL in an OPTIONAL binds what the outside left unbound
-				"SELECT (COUNT(*) AS ?n) WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "FILTER(!BOUND(?l)) }",
-				"SELECT * WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "FILTER(?l > 1) }",
-				"SELECT * WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "}"))
+		return Stream.of(groupsWithAFilterBeforeAnOptional(), filtersOnTheLeftSideOfAnOptional(),
+				bindsBeforeManyRows(), Stream.of(
+						// one OPTIONAL that writes the variable of its left side again
+						"SELECT (SUM(?value) AS ?sum) (COUNT(*) AS ?n) WHERE { " + ROOT_OF_TWO + " }",
+						"SELECT ?s ?value WHERE { " + ROOT_OF_TWO + " }",
+						"SELECT (COUNT(?value) AS ?n) WHERE { ?s a ex:Root OPTIONAL { ?s ex:q ?value } "
+								+ "FILTER(?s IN (ex:s1, ex:s2, ex:s4)) }",
+						// a second OPTIONAL binds what the first one left unbound
+						"SELECT * WHERE { " + STAR
+								+ "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v2 ex:rank ?l } FILTER(!BOUND(?l)) }",
+						"SELECT * WHERE { " + STAR
+								+ "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v1 ex:rank ?l } FILTER(!BOUND(?l)) }",
+						"SELECT * WHERE { " + STAR
+								+ "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v1 ex:rank ?l } FILTER(BOUND(?l) && ?l > 1) }",
+						"SELECT (COUNT(*) AS ?n) (SUM(?l) AS ?sum) WHERE { " + STAR
+								+ "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { ?v2 ex:rank ?l } FILTER(?l > 1) }",
+						// a UNION does
+						"SELECT * WHERE { " + STAR
+								+ "OPTIONAL { ?v1 ex:tag ?l } { ?v2 ex:rank ?l } UNION { ?v2 ex:tag ?l } FILTER(?l > 1) }",
+						"SELECT (COUNT(*) AS ?n) (SUM(?l) AS ?sum) WHERE { " + STAR
+								+ "OPTIONAL { ?v1 ex:tag ?l } { ?v2 ex:rank ?l } UNION { ?v3 ex:tag ?r } FILTER(!BOUND(?l)) }",
+						"SELECT (COUNT(*) AS ?n) (SUM(?l) AS ?sum) WHERE { " + STAR
+								+ "OPTIONAL { ?v1 ex:tag ?l } { ?v2 ex:rank ?l } UNION { ?v3 ex:tag ?r } FILTER(?l > 1) }",
+						// an OPTIONAL in an OPTIONAL reads a variable of the outside
+						"SELECT * WHERE { " + STAR
+								+ "OPTIONAL { ?v1 ex:rank ?r OPTIONAL { ?v2 ex:rank ?r . ?v2 ex:tag ?l } } "
+								+ "FILTER(?l >= 0) }",
+						// an OPTIONAL in an OPTIONAL binds what the outside left unbound
+						"SELECT (COUNT(*) AS ?n) WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "FILTER(!BOUND(?l)) }",
+						"SELECT * WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "FILTER(?l > 1) }",
+						"SELECT * WHERE { " + STAR + OPTIONAL_IN_OPTIONAL + "}"))
 				.flatMap(queries -> queries)
 				.flatMap(query -> Stream.of(Decisions.values()).map(decisions -> Arguments.of(decisions, query)));
 	}
