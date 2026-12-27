@@ -313,3 +313,29 @@ class VerifiedReaderTest(unittest.TestCase):
         self.write_jar()
         with self.assertRaisesRegex(ValueError, 'class list'):
             self.extract()
+
+    def test_java_test_changes_do_not_change_reader_inputs(self):
+        import verified_reader
+        test = 'core/sail/lmdb/src/test/java/Old.java'
+        fixed = {'core/sail/lmdb/pom.xml', SOURCE, 'core/sail/lmdb/src/test/resources/mode'}
+        tree = fixed | {test}
+        for tests in ({test}, set(), {test.replace('Old', 'New')}):
+            with self.subTest(tests=tests):
+                self.assertEqual(sorted(fixed), verified_reader._source_names(tree, fixed | tests))
+
+    def test_missing_production_test_resource_or_dependency_is_not_a_test_edit(self):
+        import verified_reader
+        tree = {'core/sail/lmdb/pom.xml', SOURCE, 'core/sail/lmdb/src/test/resources/Probe.java',
+                'core/sail/lmdb/src/test/java/fixture.txt', 'core/sail/lmdb/src/main/resources/mode',
+                'core/model/pom.xml', 'core/model/src/test/java/DependencyTest.java'}
+        for path in tree:
+            if '/src/' in path:
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'production sources|tracked source'):
+                    verified_reader._source_names(tree, tree - {path})
+        with self.assertRaisesRegex(ValueError, 'untracked build input'):
+            verified_reader._source_names(tree, tree | {'core/model/src/test/java/NewTest.java'})
+
+    def test_compiled_output_deletion_is_still_refused(self):
+        (self.output / OPS).unlink()
+        with self.assertRaisesRegex(ValueError, 'stale compiled classes'):
+            self.extract()

@@ -45,6 +45,25 @@ def _reviewed(path):
             or bool(re.fullmatch(r'scripts/(test_)?lmdb_(retained_)?fixture\.(py|md)', path)))
 
 
+def _source_names(tree, sources):
+    # mvnf already binds the exact tested source set to the receipt. Java tests are
+    # absent from the exported reader, including when a test was renamed or removed.
+    def test_java(path):
+        return path.startswith(_TEST + 'java/') and path.endswith('.java')
+
+    require({k for k in sources if k.startswith(_JAVA)} == {k for k in tree if k.startswith(_JAVA)},
+            'unexpected production sources')
+    names = sorted(k for k in sources if not test_java(k))
+    require(all(k in tree for k in names), 'untracked build input')
+    # A missing tracked source leaves no fingerprint in the current reactor census.
+    projects = {k[:-8] for k in sources if k.endswith('/pom.xml')}
+    for path in tree:
+        project, marker, _ = path.partition('/src/')
+        if marker and project in projects and not test_java(path):
+            require(path in sources, 'missing tracked source')
+    return names
+
+
 def _git_inputs(root, pins, sources):
     # Never compare via mtime or an index stat cache. Bind the verified source digests to Git blobs.
     command = ['git', '--no-optional-locks', '--no-replace-objects', '-C', str(root)]
@@ -64,16 +83,7 @@ def _git_inputs(root, pins, sources):
         meta, name = line.split('\t', 1)
         if meta.startswith(('100644 blob ', '100755 blob ')):
             tree[name] = meta.split()[-1]
-    require({k for k in sources if k.startswith(_JAVA)} == {k for k in tree if k.startswith(_JAVA)},
-            'unexpected production sources')
-    names = sorted(k for k in sources if not (k.startswith(_TEST + 'java/') and k.endswith('.java')))
-    require(all(k in tree for k in names), 'untracked build input')
-    # A missing tracked source leaves no fingerprint in the current reactor census.
-    projects = {k[:-8] for k in sources if k.endswith('/pom.xml')}
-    for path in tree:
-        project, marker, _ = path.partition('/src/')
-        if marker and project in projects:
-            require(path in sources, 'missing tracked source')
+    names = _source_names(tree, sources)
     with tempfile.TemporaryFile() as ids:
         ids.writelines((tree[k] + '\n').encode() for k in names)
         ids.seek(0)
