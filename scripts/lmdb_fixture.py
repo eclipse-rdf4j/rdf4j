@@ -46,33 +46,8 @@ class Seed:
     values: int
 
 
-def _stopped(db):
-    # Include this process as a positive control. Unknown status, extra open handles or failed lsof all deny use.
-    paths = [db / name for name in (*_PAIR, 'triples/lock.mdb', 'values/lock.mdb', *_IMAGE, *_COMPANION)
-             if os.path.lexists(db / name)]
-    seeds.require(paths, 'cannot verify stopped state without any fixture files')
-    # Concurrent validators of an idle seed would otherwise observe one another's control handles.
-    # Serialize only the probe, without adding a file to the immutable seed or locking an LMDB file.
-    import fcntl
-
-    with ExitStack() as handles:
-        directory = os.open(db, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        handles.callback(os.close, directory)
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        for path in paths:
-            seeds.identity(path)
-            handles.enter_context(path.open('rb'))
-        status = subprocess.run(['/usr/sbin/lsof', '-n', '-P', '-Fpn', *paths],
-                                capture_output=True, timeout=30, text=True)
-        lines = status.stdout.splitlines()
-        seeds.require(status.returncode == 0 and not status.stderr
-                      and [s for s in lines if s.startswith('p')] == ['p' + str(os.getpid())]
-                      and sorted(s[1:] for s in lines if s.startswith('n')) == sorted(map(str, paths)),
-                      'fixture in use or cannot verify stopped state')
-
-
 def _state(db, mapped):
-    _stopped(db)
+    seeds.require_stopped(db)
     state = {'.': (db.stat().st_dev, db.stat().st_ino)}
     for path in db.rglob('*'):
         seeds.require(not path.is_symlink() and path.resolve(strict=True) == path, 'indirect fixture entry')
@@ -495,7 +470,6 @@ def _fixture(cache, scratch, seed, *, floor):
                   and samples.disjoint(cache, scratch) and cache != scratch and sys.platform == 'darwin',
                   'APFS and disjoint absolute directories required')
     check_seed(cache, seed)
-    _stopped(cache / 'seeds' / seed.dose / 'store')
     with _interrupts() as check, _trial(cache, scratch, seed, check, floor) as arm:
         yield arm
 
@@ -521,5 +495,5 @@ def _trial(cache, scratch, seed, check, floor):
                       and shutil.rmtree.avoids_symlink_attacks, 'scratch ownership changed')
         if arm:
             # A supervisor can exit before an independently grouped reader. Check right at disposal.
-            _stopped(arm.store)
+            seeds.require_stopped(arm.store)
         shutil.rmtree(trial)

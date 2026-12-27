@@ -88,7 +88,10 @@ Keep the digest and loader identity, including `jarSha256`, in a separate immuta
 record. Supply them to future trials from that record. Never derive the expected pin from
 the cache under test. No seed digest is universal across independently built repositories.
 
-Only same-volume APFS directory clones qualify. The helper checks free space above 256 GiB
+Only same-volume APFS directory clones qualify. The helper needs local `/usr/sbin/lsof`
+access to reject open native files before cloning. The library also checks each reused store
+before disposal. An open handle or an uncertain check preserves the private trial for inspection.
+The helper checks free space above 256 GiB
 before and after cloning, requires distinct file identities and hashes every private file
 against the pinned manifest. It rejects linked files, adjacency sidecars and partial stores.
 It writes `<dose>-load/seed.json` and `load.json` for successful clones. No full-copy fallback

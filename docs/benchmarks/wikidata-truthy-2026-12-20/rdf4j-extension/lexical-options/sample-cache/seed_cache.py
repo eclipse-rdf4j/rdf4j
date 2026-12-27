@@ -1,4 +1,5 @@
 """Validate pinned, closed format-10 seeds and clone them without opening the originals."""
+from contextlib import ExitStack
 import ctypes
 import hashlib
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -51,6 +53,31 @@ def fingerprints(root):
     data = {key: {'bytes': value[2], 'sha256': sha(root / key)} for key, value in before.items()}
     require(inventory(root) == before, 'seed changed during inventory')
     return data
+
+def require_stopped(db):
+    # Include this process as a positive control. Unknown status, extra open handles or failed lsof all deny use.
+    files = ('triples/data.mdb', 'values/data.mdb', 'triples/lock.mdb', 'values/lock.mdb')
+    paths = [db / name for name in files if os.path.lexists(db / name)]
+    paths.extend(p for p in db.iterdir() if p.name.startswith('adjacency.snapshot'))
+    require(paths, 'cannot verify stopped state without any fixture files')
+    # Concurrent validators of an idle seed would otherwise observe one another's control handles.
+    # Serialize only the probe, without adding a file to the immutable seed or locking an LMDB file.
+    import fcntl
+
+    with ExitStack() as handles:
+        directory = os.open(db, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        handles.callback(os.close, directory)
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        for path in paths:
+            identity(path)
+            handles.enter_context(path.open('rb'))
+        status = subprocess.run(['/usr/sbin/lsof', '-n', '-P', '-Fpn', *paths],
+                                capture_output=True, timeout=30, text=True)
+        lines = status.stdout.splitlines()
+        require(status.returncode == 0 and not status.stderr
+                      and [s for s in lines if s.startswith('p')] == ['p' + str(os.getpid())]
+                      and sorted(s[1:] for s in lines if s.startswith('n')) == sorted(map(str, paths)),
+                      'fixture in use or cannot verify stopped state')
 
 def clone(source, target, floor):
     require(sys.platform == 'darwin' and source.stat().st_dev == target.parent.stat().st_dev,
@@ -116,6 +143,7 @@ def admit(cache, dose, target, out, meta, pinned, pin, *, floor=256 * GIB):
     with tempfile.TemporaryDirectory(prefix='validate-', dir=target) as temp:
         tmp = Path(temp)
         dest = tmp / 'store'
+        require_stopped(source)
         clone(source, dest, floor)
         fresh = inventory(dest)
         require(before.keys() == fresh.keys() and all(fresh[k][:2] != v[:2] for k, v in before.items()),

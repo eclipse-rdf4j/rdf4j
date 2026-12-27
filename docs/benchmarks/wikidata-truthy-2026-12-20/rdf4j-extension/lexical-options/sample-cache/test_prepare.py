@@ -98,6 +98,30 @@ class Trial(unittest.TestCase):
             self.fail('wrong payload admitted')
         self.assertFalse((self.root / 'trial').exists())
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires APFS and lsof')
+    def test_open_seed_refused_by_ordinary_trial(self):
+        loader, digest = self.one_seed()
+        self.install('one')
+        db = self.cache / 'seeds/one/store'
+        with (db / 'triples/data.mdb').open('rb'), self.assertRaisesRegex(ValueError, 'in use'):
+            with self.trial('one', loader=loader, seed_sha256=digest, floor=0):
+                self.fail('cloned an open seed')
+        self.assertFalse((self.root / 'trial').exists())
+        with self.trial('one', loader=loader, seed_sha256=digest, floor=0) as path:
+            self.assertFalse((path / 'spoc-posc/store/triples/data.mdb').samefile(db / 'triples/data.mdb'))
+        self.assertFalse(path.exists())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires APFS and lsof')
+    def test_open_ordinary_clone_preserved_on_disposal(self):
+        loader, digest = self.one_seed()
+        self.install('one')
+        # This test owns the enclosing temporary root and removes it after closing its reader.
+        with self.assertRaisesRegex(ValueError, 'in use'):
+            with self.trial('one', loader=loader, seed_sha256=digest, floor=0) as path:
+                data = path / 'spoc-posc/store/values/data.mdb'
+                self.addCleanup(data.open('rb').close)
+        self.assertEqual(b'toy', data.read_bytes())
+
     def test_nested_regeneration_and_hits(self):
         with self.trial('one') as path:
             self.assertEqual((path / 'sample.nt.gz').read_bytes(), self.compressed['one'])

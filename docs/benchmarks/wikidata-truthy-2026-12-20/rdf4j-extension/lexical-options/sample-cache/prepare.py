@@ -72,6 +72,7 @@ def _trial(cache, target, dose, pins, *, loader=None, seed_sha256=None, keep=Fal
     target.mkdir(mode=0o700)
     owner = target.lstat()
     complete = False
+    hit = False
     try:
         meta = samples.cached(cache, dose, target, pins[dose])
         if meta is None:
@@ -91,6 +92,8 @@ def _trial(cache, target, dose, pins, *, loader=None, seed_sha256=None, keep=Fal
         if not complete:
             require(target.resolve(strict=True) == target and os.path.samestat(owner, target.lstat())
                     and shutil.rmtree.avoids_symlink_attacks, 'scratch identity changed')
+            if hit:
+                seeds.require_stopped(target / 'spoc-posc/store')
             shutil.rmtree(target)
 
 
