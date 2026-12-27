@@ -29,6 +29,7 @@ final class NativeFoldedProbe {
 	private final int[] words;
 	// Private to this worker's page program. lexicalMaskGap consumes both words synchronously.
 	private final int[] probe = new int[2];
+	private Wildcard wildcard;
 
 	private NativeFoldedProbe(Recipe recipe, int[] words, Prepared prepared) {
 		this.recipe = recipe;
@@ -279,11 +280,99 @@ final class NativeFoldedProbe {
 		return variant == 0 ? point : variant == 1 ? point - 32 : 0x212a;
 	}
 
-	// A wildcard may switch planes or skip physical pages between callbacks. Test the
-	// lowercase hashes together against the current cursor, without an ordinal counter.
+	// Test both spellings and lowercase evidence in one lookup of the currently bound plane.
 	boolean excludesPage(NativeAdjacency view, AdjacencyPageCursor page, NativeLexicalProbe.WordTest compiled) {
-		return recipe.supportsDefaultLocale()
-				&& view.lexicalMaskExcludesPage(page, lower.header, compiled == null ? lower : compiled);
+		if (!recipe.supportsDefaultLocale()) {
+			return false;
+		}
+		var test = compiled == null ? lower : compiled;
+		if (words[0] == 0) {
+			return view.lexicalMaskExcludesPage(page, lower.header, test);
+		}
+		if (wildcard == null || wildcard.test != test) {
+			wildcard = new Wildcard(words, lower.header, test);
+		}
+		return view.lexicalMaskExcludesPage(page, wildcard.header, wildcard);
+	}
+
+	// Only single-spelling scalars are mandatory individually. Keep multi-spelling windows
+	// out of the conjunctive page header and reject only if every spelling is absent.
+	private static final class Wildcard implements NativeLexicalProbe.WordTest {
+		private final int[] words;
+		private final int[] header;
+		private final int firstScalar;
+		private final NativeLexicalProbe.WordTest test;
+
+		Wildcard(int[] words, int[] minimum, NativeLexicalProbe.WordTest test) {
+			this.words = words;
+			this.test = test;
+			int start = 0;
+			while (words[start] < 0) {
+				start += 1 - words[start];
+			}
+			firstScalar = start;
+			int singles = 0;
+			for (int i = start; words[i] != 0; i += 1 + words[i]) {
+				if (words[i] == 1) {
+					singles++;
+				}
+			}
+			if (singles == 0) {
+				header = minimum;
+			} else {
+				header = new int[1 + singles];
+				header[0] = minimum[0] | singles;
+				int next = 1;
+				for (int i = start; words[i] != 0; i += 1 + words[i]) {
+					if (words[i] == 1) {
+						header[next++] = words[i + 1];
+					}
+				}
+			}
+		}
+
+		@Override
+		public boolean excludesShard(long[] data, int base, long[] pairs, int pairBase) {
+			if (test.excludesShard(data, base, pairs, pairBase)) {
+				return true;
+			}
+			if (pairs != null) {
+				window: for (int i = 0; i < firstScalar; i += 1 - words[i]) {
+					int end = i + 1 - words[i];
+					for (int j = i + 1; j < end; j++) {
+						int bit = words[j];
+						if ((pairs[pairBase + (bit >>> 6)] & (1L << bit)) != 0) {
+							continue window;
+						}
+					}
+					return true;
+				}
+			}
+			return data != null && excludesScalars(data, base, false);
+		}
+
+		@Override
+		public boolean excludesGroup(long[] data, int base) {
+			return test.excludesGroup(data, base) || excludesScalars(data, base, true);
+		}
+
+		private boolean excludesScalars(long[] data, int base, boolean group) {
+			window: for (int i = firstScalar; words[i] != 0; i += 1 + words[i]) {
+				int end = i + 1 + words[i];
+				for (int j = i + 1; j < end; j++) {
+					int packed = words[j];
+					int high = packed & 255;
+					int hash = packed >>> 8 & 4095;
+					int bit = group ? hash >>> 1 : hash;
+					if ((group || (data[base + (high >>> 6)] & (1L << high)) != 0)
+							&& (data[base + (group ? 0 : 4) + (bit >>> 6)] & (1L << bit)) != 0) {
+						continue window;
+					}
+				}
+				return true;
+			}
+			return false;
+		}
 	}
 
 	int gap(NativeAdjacency view, long page, int limit) {

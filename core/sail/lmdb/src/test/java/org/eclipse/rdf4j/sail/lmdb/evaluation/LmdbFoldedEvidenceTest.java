@@ -41,6 +41,61 @@ import org.junitpioneer.jupiter.DefaultLocale;
 @DefaultLocale("en")
 class LmdbFoldedEvidenceTest {
 	@Test
+	void wildcardRejectsWhenOnlyLowercaseHashesCollide() {
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		var recipe = LmdbNativeStringMatcher.compile("жk", Kind.CONTAINS, CaseMode.LOWER);
+		var folded = NativeFoldedProbe.compile(recipe);
+		var pairs = new long[NativeLexicalProbe.LOWER_SCALAR_WORD + 64];
+		Arrays.fill(pairs, NativeLexicalProbe.LOWER_PAIR_WORD, pairs.length, -1L);
+		var shard = new long[68];
+		Arrays.fill(shard, -1L);
+		when(view.lexicalMaskExcludesPage(eq(page), any(), any())).thenAnswer(call -> {
+			NativeLexicalProbe.WordTest test = call.getArgument(2);
+			return test.excludesShard(shard, 0, pairs, 0);
+		});
+		assertEquals(true, folded.excludesPage(view, page, null));
+		int hit = NativeLexicalProbe.pairHash('Ж', 'K');
+		pairs[hit >>> 6] |= 1L << hit;
+		assertEquals(false, folded.excludesPage(view, page, null));
+		verify(view, times(2)).lexicalMaskExcludesPage(eq(page), any(), any());
+	}
+
+	@Test
+	void wildcardUsesRawScalarAlternativesWithoutPairStorage() {
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		var folded = NativeFoldedProbe.compile(LmdbNativeStringMatcher.compile("ж日", Kind.CONTAINS, CaseMode.LOWER));
+		var shard = new long[71];
+		var group = new long[67];
+		Arrays.fill(group, 35, group.length, -1L);
+		when(view.lexicalMaskExcludesPage(eq(page), any(), any())).thenAnswer(call -> {
+			assertArrayEquals(new int[] { 2 << 16 | 1, NativeLexicalProbe.scalar('日') }, call.getArgument(1));
+			NativeLexicalProbe.WordTest test = call.getArgument(2);
+			return test.excludesShard(shard, 3, null, 0) || test.excludesGroup(group, 3);
+		});
+		for (int point : new int[] { 'Ж', '日' }) {
+			int bit = NativeLexicalProbe.scalarHash(point);
+			shard[7 + (bit >>> 6)] |= 1L << bit;
+			group[3 + (bit >>> 7)] |= 1L << (bit >>> 1);
+		}
+		assertEquals(true, folded.excludesPage(view, page, null));
+		Arrays.fill(shard, 3, 7, -1L);
+		assertEquals(false, folded.excludesPage(view, page, null));
+		int bit = NativeLexicalProbe.scalarHash('Ж') >>> 1;
+		group[3 + (bit >>> 6)] &= ~(1L << bit);
+		assertEquals(true, folded.excludesPage(view, page, null));
+		Locale original = Locale.getDefault();
+		try {
+			Locale.setDefault(Locale.forLanguageTag("tr"));
+			assertEquals(false, folded.excludesPage(view, page, null));
+		} finally {
+			Locale.setDefault(original);
+		}
+		verify(view, times(3)).lexicalMaskExcludesPage(eq(page), any(), any());
+	}
+
+	@Test
 	void generatedLowercaseChecksIncludeWindowsWithoutRawEquivalents() {
 		var view = mock(NativeAdjacency.class);
 		when(view.lexicalMaskGap(eq(7L), any(), eq(3), any())).thenReturn(3);

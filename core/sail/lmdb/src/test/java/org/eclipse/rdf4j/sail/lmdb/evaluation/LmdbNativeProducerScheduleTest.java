@@ -19,6 +19,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
@@ -76,6 +81,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.OutcomeMask;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.WildcardAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
@@ -90,6 +97,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.DefaultLocale;
+import org.mockito.ArgumentCaptor;
 
 class LmdbNativeProducerScheduleTest {
 	private static final long PAGE_ROOT = ValueIds.createId(ValueIds.T_URI, 10L);
@@ -259,6 +268,42 @@ class LmdbNativeProducerScheduleTest {
 			deep = new Not(deep);
 		}
 		assertFalse(LmdbNativeKernelEmitter.emit(stringKernel(deep)).contains("matchStoredString("));
+	}
+
+	@Test
+	@DefaultLocale("en")
+	void generatedWildcardChecksRawAlternativesAfterLowercase() throws Exception {
+		var recipe = LmdbNativeStringMatcher.compile("жk", Kind.CONTAINS, CaseMode.LOWER);
+		var words = NativeFoldedProbe.generatedWords(recipe);
+		var producer = new EnumerateWildcard(0, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				1, 0, 2, -1, null, false);
+		var filter = new FilterValue(0, new Operand[] { Operand.col(1) }, true, null, null, null, null, null, words);
+		var ir = new Kernel(3, List.of(producer, filter), emit(2, 0, 1));
+		var program = mock(KernelHooks.PageProgram.class);
+		var hooks = new PredicateHooks(id -> true) {
+			@Override
+			public PageProgram wildcardProgram(WildcardAdjacency view, int filter) {
+				return program;
+			}
+		};
+		runWildcard(ir, wildcardFixture(), hooks, true);
+		var callback = ArgumentCaptor.forClass(NativeLexicalProbe.WordTest.class);
+		verify(program).specializeLiteral(eq(words), callback.capture());
+		var folded = NativeFoldedProbe.compile(recipe);
+		var view = mock(NativeAdjacency.class);
+		var pairs = new long[NativeLexicalProbe.LOWER_SCALAR_WORD + 64];
+		Arrays.fill(pairs, NativeLexicalProbe.LOWER_PAIR_WORD, pairs.length, -1L);
+		when(view.lexicalMaskExcludesPage(any(), any(), any())).thenAnswer(call -> {
+			NativeLexicalProbe.WordTest test = call.getArgument(2);
+			return test.excludesShard(null, 0, pairs, 0);
+		});
+		assertTrue(folded.excludesPage(view, null, callback.getValue()));
+		int hit = NativeLexicalProbe.pairHash('Ж', 'K');
+		pairs[hit >>> 6] |= 1L << hit;
+		assertFalse(folded.excludesPage(view, null, callback.getValue()));
+		int lower = NativeLexicalProbe.pairHash('ж', 'k');
+		pairs[NativeLexicalProbe.LOWER_PAIR_WORD + (lower >>> 6)] &= ~(1L << lower);
+		assertTrue(folded.excludesPage(view, null, callback.getValue()));
 	}
 
 	@Test
