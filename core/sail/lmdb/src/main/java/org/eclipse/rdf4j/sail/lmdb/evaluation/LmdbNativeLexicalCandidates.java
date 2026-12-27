@@ -56,8 +56,8 @@ final class LmdbNativeLexicalCandidates {
 	private static final int SAMPLE_INTERVAL = 64;
 	// At most one MiB of optional ID and handle storage per joined count.
 	private static final int MAX_JOIN_KEYS = (1 << 20) / (2 * Long.BYTES);
-	// Three posting/intersection buffers and one run handle per candidate, with headers.
-	static final long WORKSPACE_BYTES = 4L * LIMIT * Long.BYTES + 256L;
+	// Three posting/intersection buffers, one run handle per candidate, headers and one bounded mask probe.
+	static final long WORKSPACE_BYTES = 4L * LIMIT * Long.BYTES + 256L + NativeFoldedProbe.BYTES;
 
 	// A rejected open need not imply a scan. A second posting, bound lookup or other strategy may still win.
 	private static ToIntFunction<long[]> openBatches(NativeAdjacency view, Recipe recipe, RowState row) {
@@ -1349,6 +1349,7 @@ final class LmdbNativeLexicalCandidates {
 	private boolean checkedBatch;
 	private long languageKey;
 	private int[] literalProbe;
+	private NativeFoldedProbe foldedProbe;
 	private int size;
 	private int index = -1;
 	private long weight;
@@ -4357,13 +4358,23 @@ final class LmdbNativeLexicalCandidates {
 		return restriction == null ? requireLiteral(result, recipe) : result;
 	}
 
-	// Only a mandatory raw posting supplies these necessary literals. A union can succeed
-	// through a different arm, and case conversion can introduce scalars absent from the source.
+	// Only a mandatory posting supplies a necessary condition. A union can succeed through another arm.
 	private static LmdbNativeLexicalCandidates requireLiteral(LmdbNativeLexicalCandidates result, Recipe recipe) {
 		if (result != null && recipe.mode() == CaseMode.NONE) {
 			result.literalProbe = NativeLexicalProbe.compile(NativeLexicalOps.contains(recipe.needle()));
+		} else if (result != null && recipe.mode() == CaseMode.LOWER) {
+			result.foldedProbe = NativeFoldedProbe.compile(recipe);
 		}
 		return result;
+	}
+
+	private boolean excludesRun(NativeAdjacency view, long handle) {
+		if (foldedProbe == null) {
+			return literalProbe != null && view.lexicalMaskExcludesRun(handle, literalProbe);
+		}
+		// Use the already resolved run. A second key lookup would defeat the point of a cheap rejection.
+		long page = view.lexicalPageOfRun(handle);
+		return page >= 0 && foldedProbe.gap(view, page, 1) > 0;
 	}
 
 	private static LmdbNativeLexicalCandidates resolveHandles(NativeAdjacency view, RowState row, long[] ids,
@@ -4837,7 +4848,7 @@ final class LmdbNativeLexicalCandidates {
 			if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
 				continue;
 			}
-			if (literalProbe != null && view.lexicalMaskExcludesRun(handles[index], literalProbe)) {
+			if (excludesRun(view, handles[index])) {
 				filter.recordPageOutcome(false, feedbackRows(copies));
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingMaskRejectsActual", 1);
 				continue;

@@ -996,14 +996,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
-	public boolean lexicalMaskExcludesRun(long handle, int[] probe) {
+	public long lexicalPageOfRun(long handle) {
 		ensureOpen();
-		if (probe == null || !baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 				|| sourceIndexOf(handle) != 0) {
-			return false;
+			return -1L;
 		}
-		long page = baseKeys.pageOfRunHandle(localOf(handle));
-		return page >= 0 && lexicalMaskGap(page, probe, 1) > 0;
+		return baseKeys.pageOfRunHandle(localOf(handle));
 	}
 
 	@Override

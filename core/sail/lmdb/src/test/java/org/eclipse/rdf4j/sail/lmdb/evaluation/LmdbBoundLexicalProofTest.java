@@ -146,10 +146,15 @@ public final class LmdbBoundLexicalProofTest {
 		checkPosting(plane, id, needle, true, true, false);
 		checkPosting(plane, id, "ЖЖ", false, false, false);
 		checkPosting(plane, id, "߆ж", false, false, true, LmdbNativeStringMatcher.CaseMode.LOWER);
+		// The source contains both characters, but only the reverse pair on this shard.
+		for (boolean stream : new boolean[] { false, true }) {
+			checkPosting(plane, id, "ж߆", stream, true, false, LmdbNativeStringMatcher.CaseMode.LOWER);
+		}
 	}
 
 	public static void assertPostingHit(NativeAdjacency plane, long id) {
 		checkPosting(plane, id, "Ж߆🧪🧪-hit", false, false, true);
+		checkPosting(plane, id, "ж߆", true, false, true, LmdbNativeStringMatcher.CaseMode.LOWER);
 	}
 
 	private static void checkPosting(NativeAdjacency plane, long id, String needle, boolean stream, boolean skipped,
