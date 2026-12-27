@@ -84,7 +84,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long pages;
 	private long processed;
 	private long keys;
-	private final long progressInterval = Long.getLong("rdf4j.lmdb.adjacency.lexicalProgressValues", 10_000_000L);
+	private final long progressInterval = lexicalProgressInterval();
 	private long literalRows;
 	private long eligible;
 	private long dictionary;
@@ -1904,6 +1904,23 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		int result = reducePage(cursor, acc, target, 0, iris,
 				iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads());
 		return result > 0 || target[5] == -1;
+	}
+
+	private static long lexicalProgressInterval() {
+		return Long.getLong("rdf4j.lmdb.adjacency.lexicalProgressValues", 10_000_000L);
+	}
+
+	static boolean tracePostingMerge(long quads) {
+		// Weight only gates logging. The progress unit is a contributing fragment, not rows or time.
+		return quads >= 10_000_000L && logger.isInfoEnabled() && lexicalProgressInterval() > 0;
+	}
+
+	static void reportPostingMerge(int slot, int completed, int parts, long started,
+			LmdbAdjacencyMemoryAccount account) {
+		logger.info("Adjacency lexical posting merge: slot={} completedParts={}/{} elapsedMillis={} chargedBytes={}"
+				+ " searchHeapRefusals={} searchBudgetRefusals={}", slot, completed, parts,
+				millis(System.nanoTime() - started), account.totalChargedBytes(), account.searchHeapRefusals(),
+				account.searchBudgetRefusals());
 	}
 
 	// Called under the coordinator lock at page or chunk completion. Count physical literal roots

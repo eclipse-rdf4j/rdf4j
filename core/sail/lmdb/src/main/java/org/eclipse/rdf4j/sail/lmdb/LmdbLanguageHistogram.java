@@ -707,12 +707,23 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 					return null;
 				}
 				if (complete) {
+					boolean trace = parts > 1 && LmdbLexicalBuildCoordinator.tracePostingMerge(quads);
+					long started = trace ? System.nanoTime() : 0;
+					int completed = 0;
 					for (Worker w = this; w != null; w = w.next) {
 						if (w.characters != null && w.characters[slot] != null) {
+							if (trace) {
+								LmdbLexicalBuildCoordinator.reportPostingMerge(slot, completed, parts, started,
+										account);
+							}
 							result.takePostings(w.characters[slot]);
+							completed++;
 						}
 					}
 					result.finishPublication();
+					if (trace) {
+						LmdbLexicalBuildCoordinator.reportPostingMerge(slot, completed, parts, started, account);
+					}
 				}
 				retained = true;
 				return result;
