@@ -44,6 +44,8 @@ class LmdbMixedOwnerRestoreTest {
 	private enum Fixture {
 		LANGUAGE,
 		DECIMAL,
+		FIRST,
+		LAST,
 		PLAIN
 	}
 
@@ -107,6 +109,69 @@ class LmdbMixedOwnerRestoreTest {
 		assertThat(LmdbSnapshotFileKey.read(primary)).isEqualTo(originalBase);
 		assertThat(LmdbSnapshotFileKey.read(companion)).isEqualTo(extendedCompanion);
 		assertThat(LmdbSnapshotFileKey.read(descriptor)).isEqualTo(extendedDescriptor);
+	}
+
+	@Test
+	void recycledDecoyCannotHideANewMixedMatch(@TempDir File dir) throws Exception {
+		saveWithUnfundedOwner(dir, Fixture.PLAIN);
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
+				.setInlineLiterals(false)
+				.setValueOverlayEnabled(false)
+				.setAsyncValueCleanup(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			direct = store.getBackingStore().directAdjacencyStore();
+			var base = direct.publishedStateForTest().base();
+			assertThat(ApplierStepping.awaitCondition(
+					() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
+					30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(base.lexicalDiagnostics()).contains("postingRepairReads=" + KEYS + ",");
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			var vf = c.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var subject = vf.createIRI("urn:s");
+			var decoy = vf.createLiteral(LmdbPostingSectionTest.letters(777));
+			long id = values.getId(decoy);
+			assertThat(id).isPositive();
+			var plane = base.eager(base.bindPredicate(values.getId(label)), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertThat(plane.changes).isNotNull();
+			assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isTrue();
+			direct.eagerFoldingForTest(false);
+			try (var pin = direct.acquire(base.baseRevision())) {
+				try (var scope = values.openValueResolutionScope(); var active = scope.activate()) {
+					c.begin();
+					c.remove(subject, label, decoy);
+					c.commit();
+				}
+				direct.awaitCommitCleanupForTest();
+				LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
+				LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
+				assertThat(values.hasCleanupValueProtection()).isFalse();
+				assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
+				assertThat(values.getData(id)).isNull();
+				var replacement = vf.createLiteral("silver helmet");
+				c.begin();
+				c.add(subject, label, replacement);
+				c.commit();
+				direct.awaitCommitCleanupForTest();
+				assertThat(values.getId(replacement)).isEqualTo(id);
+				assertThat(values.allowsAdjacencyCheckpoint()).isFalse();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				var expected = List.of("urn:peer/blue helmet", "urn:s/blue helmet", "urn:s/silver helmet");
+				assertThat(hits(c, "STR(?v)")).isEqualTo(expected);
+				direct.consolidateNowForTest();
+				assertThat(pin.base()).isSameAs(base);
+				assertThat(hits(c, "?v")).isEqualTo(expected);
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
 	@Test
@@ -305,6 +370,47 @@ class LmdbMixedOwnerRestoreTest {
 	}
 
 	@Test
+	void typedFencesStayResidualEvenWhenResourcesAreSparse(@TempDir File root) throws Exception {
+		for (var boundary : List.of(Fixture.FIRST, Fixture.LAST)) {
+			var dir = Files.createDirectory(root.toPath().resolve(boundary.name())).toFile();
+			System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore");
+			saveWithUnfundedOwner(dir, boundary);
+			System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+			var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repository.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				direct = store.getBackingStore().directAdjacencyStore();
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(base.lexicalDiagnostics()).doesNotContain("postingRepairReads=");
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var values = store.getBackingStore().valueStore();
+				var vf = c.getValueFactory();
+				long ordinal = base.bindPredicate(values.getId(vf.createIRI("urn:label")));
+				var domain = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				long rank = boundary == Fixture.FIRST ? 0 : domain.keyCount() - 1;
+				assertThat(domain.keyAt(rank))
+						.isEqualTo(values.getId(vf.createLiteral("1.23456789123456789", XSD.DECIMAL)));
+				assertThat(base.eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).changes).isNull();
+				assertThat(hits(c, "STR(?v)")).containsExactly("urn:peer/blue helmet", "urn:s/blue helmet");
+				for (var expression : List.of("?v", "STR(?v)")) {
+					String query = "SELECT ?s WHERE { ?s <urn:label> ?v FILTER(CONTAINS(" + expression
+							+ ", '123456789')) }";
+					try (var rows = c.prepareTupleQuery(query).evaluate()) {
+						var subjects = rows.stream().map(row -> row.getValue("s").stringValue()).toList();
+						assertThat(subjects).isEqualTo(expression.equals("?v") ? List.of() : List.of("urn:s"));
+					}
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void typedValueOnUnprovenPageDeclinesMixedRepair(@TempDir File dir) throws Exception {
 		saveWithUnfundedOwner(dir, Fixture.DECIMAL);
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
@@ -409,21 +515,37 @@ class LmdbMixedOwnerRestoreTest {
 			var peer = vf.createIRI("urn:peer");
 			connection.begin();
 			// Keep the earliest dictionary literals and both resource IDs on the same physical page.
-			if (fixture != Fixture.PLAIN) {
+			if (fixture == Fixture.FIRST) {
+				connection.add(subject, label, vf.createLiteral("1.23456789123456789", XSD.DECIMAL));
+				// Advance the separate BNode family beyond the first core literal ID.
+				for (int i = 0; i < 2048; i++) {
+					connection.add(vf.createBNode(), peer, vf.createLiteral("Bergen", "no"));
+				}
+			}
+			if (fixture == Fixture.DECIMAL || fixture == Fixture.LANGUAGE) {
 				var resource = vf.createIRI("urn:helmet");
 				connection.add(subject, label, resource);
 				connection.add(peer, label, resource);
 			}
-			connection.add(subject, label, vf.createBNode());
+			if (fixture != Fixture.FIRST) {
+				connection.add(subject, label, vf.createBNode());
+			}
 			for (int i = 0; i < KEYS; i++) {
+				if (fixture == Fixture.FIRST && i == 2048) {
+					// Leave a tagged reference at the low fence, followed by a resource on the same page.
+					connection.add(subject, label, vf.createBNode());
+				}
 				String text = i == 0 ? "blue helmet" : LmdbPostingSectionTest.letters(i);
 				var term = switch (fixture) {
 				case PLAIN -> vf.createLiteral(text);
 				case DECIMAL ->
 					i == 1 ? vf.createLiteral("1.23456789123456789", XSD.DECIMAL) : vf.createLiteral(text, "en");
-				case LANGUAGE -> vf.createLiteral(text, "en");
+				case LANGUAGE, FIRST, LAST -> vf.createLiteral(text, "en");
 				};
 				connection.add(subject, label, term);
+			}
+			if (fixture == Fixture.LAST) {
+				connection.add(subject, label, vf.createLiteral("1.23456789123456789", XSD.DECIMAL));
 			}
 			connection.add(peer, label, fixture == Fixture.PLAIN ? vf.createLiteral("blue helmet")
 					: vf.createLiteral("blue helmet", "en"));
@@ -461,7 +583,7 @@ class LmdbMixedOwnerRestoreTest {
 						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 				assertThat(plane.characters).isNull();
 				assertThat(plane.changes).isNull();
-				assertThat(plane.pages - plane.literals).isOne();
+				assertThat(plane.pages - plane.literals).isEqualTo(fixture == Fixture.LAST ? 2 : 1);
 				assertThat(base.summaries().hasCompactPostings()).isTrue();
 				assertThat(base.summaries().knownPages()).isEqualTo(base.csfBase().pageCount());
 				var checkpoint = LmdbAdjacencyCheckpoint.open(root, backing.valueStore(), account, projection);

@@ -14,10 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -42,6 +45,131 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbMixedPostingAdmissionTest {
 	private static final int KEYS = 262_144;
 	private static final int INCOMING = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+
+	@Test
+	@RestoreSystemProperties
+	void freshAndRecoveredOwnersRemainCorrectAfterDeletingTheLastMatch(@TempDir File root) throws Exception {
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "enabled", "true");
+		System.setProperty("rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", "true");
+		for (boolean fresh : new boolean[] { true, false }) {
+			var dir = Files.createDirectory(root.toPath().resolve(fresh ? "fresh" : "repaired")).toFile();
+			System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore");
+			seed(dir, false, false);
+			// Include a compact sibling so clean close must bind the companion to a replay suffix.
+			var seed = new SailRepository(new LmdbStore(dir, options().setDirectAdjacencyEnabled(false)));
+			try (var connection = seed.getConnection()) {
+				var vf = connection.getValueFactory();
+				var peer = vf.createIRI("urn:peer");
+				connection.begin();
+				connection.add(peer, peer, vf.createLiteral("Tromsø", "no"));
+				connection.add(peer, peer, vf.createLiteral("Bergen", "no"));
+				connection.commit();
+			} finally {
+				seed.shutDown();
+			}
+			for (int generation = 0; generation <= 3; generation++) {
+				if (generation > 0) {
+					System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+				}
+				mixedGeneration(dir, fresh, generation);
+			}
+		}
+	}
+
+	private static void mixedGeneration(File directory, boolean fresh, int generation) throws Exception {
+		var store = new LmdbStore(directory, options().setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(384L << 20));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection()) {
+			var values = store.getBackingStore().valueStore();
+			direct = store.getBackingStore().directAdjacencyStore();
+			var account = direct.memoryAccount();
+			var vf = writer.getValueFactory();
+			var label = vf.createIRI("urn:mixed");
+			if (generation == 0) {
+				ApplierStepping.holdBuildAfterScan(direct);
+				long room = (fresh ? 78L : 52L) << 20;
+				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - room)) {
+					assertThat(hold).isNotNull();
+					ApplierStepping.stepUntil(direct, () -> !direct.buildInFlightForTest(), "held scan");
+					direct.publishedStateForTest().base().awaitLexicalForTest();
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
+			} else {
+				assertThat(direct.buildNowForTest()).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				assertThat(direct.snapshotMetrics().pass1SourceVisits).isZero();
+			}
+			var base = direct.publishedStateForTest().base();
+			assertThat(ApplierStepping.awaitCondition(
+					() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
+					30, TimeUnit.SECONDS)).isTrue();
+			assertThat(base.summaries().hasCompactPostings()).isTrue();
+			long ordinal = base.bindPredicate(values.getId(label));
+			assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(KEYS + (generation == 3 ? 2 : 3));
+			var plane = base.eager(ordinal, INCOMING);
+			if (generation == 0 && !fresh) {
+				assertThat(plane.changes).isNull();
+			} else {
+				assertThat(plane.changes).as("fresh=%s generation=%d", fresh, generation).isNotNull();
+				assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isTrue();
+				if (generation < 3) {
+					assertThat(plane.changes.exceptionCount()).isEqualTo(3);
+				}
+			}
+			if (generation == 1 && !fresh) {
+				assertThat(base.lexicalDiagnostics()).contains("postingRepairKeys=" + KEYS + ",",
+						"postingRepairReads=" + KEYS + ",");
+			} else if (generation > 0) {
+				assertThat(base.lexicalDiagnostics()).contains(generation == 3 ? "restored+replay" : "lexical=restored")
+						.doesNotContain("postingRepairReads=");
+			}
+			var original = List.of("urn:also", "urn:s:0");
+			var replacement = List.of("urn:new");
+			var matches = query(writer, "mixed", "helmet", generation == 3 ? replacement : original);
+			if (generation == 0 && !fresh) {
+				assertThat(matches.toString()).doesNotContain("LEXICAL_CANDIDATES");
+			} else {
+				assertThat(matches.toString()).contains("LEXICAL_CANDIDATES");
+				assertThat(matches.toGenericPlanNode().getLongMetricActual("lexicalCandidateIdsActual"))
+						.isBetween(1L, 8L);
+			}
+			if (generation == 2) {
+				direct.eagerFoldingForTest(false);
+				try (var old = repo.getConnection(); var pin = direct.acquire(base.baseRevision())) {
+					old.begin(IsolationLevels.SNAPSHOT);
+					query(old, "mixed", "helmet", original);
+					writer.begin();
+					writer.remove((Resource) null, label, vf.createLiteral("helmet-target"));
+					writer.add(vf.createIRI("urn:rolled"), label, vf.createLiteral("rolled-helmet"));
+					writer.rollback();
+					query(writer, "mixed", "helmet", original);
+					writer.begin();
+					writer.remove((Resource) null, label, vf.createLiteral("helmet-target"));
+					writer.remove(vf.createIRI("urn:b:1"), label, vf.createBNode("exception1"));
+					writer.add(vf.createIRI("urn:new"), label, vf.createLiteral("new-helmet"));
+					writer.commit();
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					query(writer, "mixed", "helmet", replacement);
+					query(old, "mixed", "helmet", original);
+					AdjacencyEngagementTestAccess.foldHead(store);
+					query(writer, "mixed", "helmet", replacement);
+					query(old, "mixed", "helmet", original);
+					assertThat(pin.base()).isSameAs(base);
+					old.rollback();
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void nearUniformOwnerWithPrioritySibling(@TempDir File directory) throws Exception {
