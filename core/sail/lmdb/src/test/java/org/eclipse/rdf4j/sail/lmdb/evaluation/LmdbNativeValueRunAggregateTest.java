@@ -51,6 +51,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
@@ -64,6 +65,9 @@ import ch.qos.logback.core.read.ListAppender;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
+	// Exercise full-scan, dictionary and learned-page contracts without an earlier posting driver.
+	private static final String UNICODE_POSTINGS = "rdf4j.lmdb.adjacency.unicodePostings";
+
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
@@ -71,7 +75,24 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "4")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void wildcardSearchCombinesIndexedAndUncoveredPredicates(@TempDir File dir) {
+		checkWildcardPredicates(dir, false);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "4")
+	@ClearSystemProperty(key = UNICODE_POSTINGS)
+	void wildcardPostingsCoverPunctuationAndRetainUncoveredPredicates(@TempDir File dir) {
+		checkWildcardPredicates(dir, true);
+	}
+
+	private static void checkWildcardPredicates(File dir, boolean postings) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -253,8 +274,15 @@ class LmdbNativeValueRunAggregateTest {
 			try (var result = unindexed.evaluate()) {
 				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList()).containsExactly("urn:i1");
 			}
-			assertThat(unindexed.explain(Explanation.Level.Telemetry).toString())
-					.doesNotContain("lexicalCandidateScansActual=");
+			if (postings) {
+				assertThat(unindexed.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalSegmentPostingIdsActual=0\\b")
+						.containsPattern("nativeIrValueFilterEvaluationsActual=2\\b");
+			} else {
+				assertThat(unindexed.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalCandidateScansActual=");
+			}
 			String ask = query.replace("SELECT ?s ?p ?o", "ASK");
 			var missing = connection.prepareBooleanQuery(ask.replace("Bergen", "zzz"));
 			assertThat(missing.evaluate()).isFalse();
@@ -303,8 +331,15 @@ class LmdbNativeValueRunAggregateTest {
 			try (var result = punctuation.evaluate()) {
 				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList()).containsExactly("urn:i1");
 			}
-			assertThat(punctuation.explain(Explanation.Level.Telemetry).toString())
-					.doesNotContain("lexicalCandidateScansActual=");
+			if (postings) {
+				assertThat(punctuation.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalSegmentPostingIdsActual=0\\b")
+						.containsPattern("nativeIrValueFilterEvaluationsActual=3\\b");
+			} else {
+				assertThat(punctuation.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalCandidateScansActual=");
+			}
 		} finally {
 			repository.shutDown();
 		}
@@ -1712,7 +1747,22 @@ class LmdbNativeValueRunAggregateTest {
 	@DefaultLocale("en")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void languageFiltersPreserveNullableRows(String strategy, @TempDir File dir) {
+		checkLanguageFilters(strategy, dir, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "ask", "auto" })
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@ClearSystemProperty(key = UNICODE_POSTINGS)
+	void postingLanguageFiltersPreserveNullableRows(String strategy, @TempDir File dir) {
+		checkLanguageFilters(strategy, dir, true);
+	}
+
+	private static void checkLanguageFilters(String strategy, File dir, boolean postings) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -1747,6 +1797,10 @@ class LmdbNativeValueRunAggregateTest {
 					String work = ask.explain(Explanation.Level.Telemetry).toString();
 					if (tag.equals("en")) {
 						assertThat(work).contains("lexicalLanguageVerificationsActual=");
+					} else if (postings) {
+						assertThat(work).containsPattern("lexicalCandidateIdsActual=32\\b")
+								.containsPattern("lexicalLanguageRejectsActual=32\\b")
+								.doesNotContain("lexicalLanguageVerificationsActual=");
 					} else {
 						assertThat(work).containsPattern("lexicalLanguageRejectsActual=64\\b")
 								.doesNotContain("lexicalLanguageVerificationsActual=");
@@ -1773,8 +1827,14 @@ class LmdbNativeValueRunAggregateTest {
 					assertThat(bag.stream().filter(row -> !row.hasBinding("c")).count()).isEqualTo(grouped ? 1 : 8);
 				}
 				String work = request.explain(Explanation.Level.Telemetry).toString();
-				assertThat(work).containsPattern("lexicalLanguageRejectsActual=32\\b")
-						.containsPattern("lexicalLanguageVerificationsActual=32\\b");
+				if (postings) {
+					assertThat(work).containsPattern("lexicalCandidateIdsActual=32\\b")
+							.containsPattern("lexicalLanguageRejectsActual=16\\b")
+							.containsPattern("lexicalLanguageVerificationsActual=16\\b");
+				} else {
+					assertThat(work).containsPattern("lexicalLanguageRejectsActual=32\\b")
+							.containsPattern("lexicalLanguageVerificationsActual=32\\b");
+				}
 				if (!strategy.equals("auto")) {
 					String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
 					assertThat(work).contains("nativeExecutionPath=" + strategy + ",")
@@ -2141,6 +2201,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void learnedPositionsReachWitnessAndJoinFilters(String shape, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -3183,6 +3244,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void foldedIdentifierJoinsRespectSubjectMultiplicity(String strategy, boolean covered, @TempDir File dir) {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -3332,6 +3394,7 @@ class LmdbNativeValueRunAggregateTest {
 	@ParameterizedTest
 	@CsvSource({ "true,false", "false,false", "true,true" })
 	@DefaultLocale("en")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void factorizedIdentifierJoinsFilterObjectRuns(boolean covered, boolean spill, @TempDir File dir) {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setValueOverlayEnabled(!spill)
@@ -3465,6 +3528,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void batchesUnindexedIdentifierSearches(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -3541,6 +3605,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void batchesFoldedIdentifierSpills(String strategy, String aggregate, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -3617,6 +3682,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void reusedCaseFiltersFollowEvaluationLocale(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -3697,6 +3763,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void reusesLowercaseIdentifierPositionsAfterCompleteScans(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -3762,6 +3829,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void learnsDistinctUnicodeLowercasePositions(String strategy, boolean mixedScript, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -3855,7 +3923,22 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void learnedLowercasePositionsRespectGraphAndRevision(@TempDir File dir) {
+		checkLowercasePositions(dir, false);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@ClearSystemProperty(key = UNICODE_POSTINGS)
+	void lowercasePostingsRespectGraphAndRevision(@TempDir File dir) {
+		checkLowercasePositions(dir, true);
+	}
+
+	private static void checkLowercasePositions(File dir, boolean postings) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -3891,8 +3974,16 @@ class LmdbNativeValueRunAggregateTest {
 			try (var rows = training.evaluate()) {
 				assertThat(rows.stream().count()).isOne();
 			}
-			assertThat(training.explain(Explanation.Level.Telemetry).toString())
-					.contains("lexicalMembershipPagesActual=");
+			if (postings) {
+				assertThat(training.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalCandidateIdsActual=5\\b")
+						.containsPattern("nativeIrValueFilterEvaluationsActual=5\\b")
+						.doesNotContain("lexicalMembershipPagesActual=");
+			} else {
+				assertThat(training.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalMembershipPagesActual=");
+			}
 			writer.begin();
 			writer.remove(old, p, hit);
 			writer.remove(other, p, vf.createLiteral("GRO0825-1"), g);
@@ -3964,6 +4055,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void reusesFilterPositionsAfterCompleteScans(String strategy, boolean unicode, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -4024,6 +4116,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void sharesShortFilterPositionsWithoutReplacingCharacterCounts(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -4183,6 +4276,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void pricesKnownLexicalPositionsAboveSubjectFanout(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -4378,6 +4472,7 @@ class LmdbNativeValueRunAggregateTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void learnsOnlyCompleteWeightedTrigrams(boolean refuse, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -4787,6 +4882,7 @@ class LmdbNativeValueRunAggregateTest {
 
 	@ParameterizedTest
 	@CsvSource({ "true,true", "false,true", "true,false", "false,false" })
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void eagerStringScansUseWeightedPageLabels(boolean generated, boolean refuse, @TempDir File dir) {
 		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
 		String previous = System.setProperty(key, Boolean.toString(generated));
