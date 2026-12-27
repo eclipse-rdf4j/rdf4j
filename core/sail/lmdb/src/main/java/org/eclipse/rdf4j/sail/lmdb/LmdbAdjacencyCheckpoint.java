@@ -163,6 +163,8 @@ final class LmdbAdjacencyCheckpoint {
 			var reference = files.loadJournal(Arrays.copyOfRange(seal, 32, 64), suffix);
 			int replayBytes = suffix.size();
 			work.hasReplay = replayBytes > 0;
+			// Only startup can serve fewer optional owners. A live mapping must retain the serving coverage.
+			work.allowPostingRefusal = true;
 			if (files.routing != null && replayBytes != 0) {
 				throw new LmdbRoutingResidency.Refused("Clean routing image required");
 			}

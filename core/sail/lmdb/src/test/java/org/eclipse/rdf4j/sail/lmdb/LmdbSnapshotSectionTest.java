@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -37,6 +39,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbSnapshotSectionTest {
 	private static final int CHUNK = 65536;
@@ -233,6 +237,80 @@ class LmdbSnapshotSectionTest {
 			}
 			assertEquals(0, large.totalChargedBytes());
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "startup", "handover", "damaged" })
+	void latePostingRefusalDoesNotLeakOrDisconnectAdjacentOwners(String mode) throws IOException {
+		var writerAccount = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var out = new LmdbSnapshotOutput(descriptor, OutputStream.nullOutputStream());
+		int footer;
+		try (var summary = LmdbCharacterSummary.create(writerAccount, MemoryKind.JAVA_METADATA);
+				var writer = new LmdbSnapshotSection.Writer(out, writerAccount, 7)) {
+			out.postings = writer;
+			summary.enableTrigrams(writerAccount);
+			summary.add(ValueIds.createId(ValueIds.T_LITERAL, 41), "abc".toCharArray(), 3, 3, 3);
+			summary.sealPostings();
+			summary.finishPublication();
+			summary.writeSnapshot(out);
+			summary.writeSnapshot(out);
+			footer = descriptor.size() - 1;
+			summary.writeSnapshot(out);
+		}
+		assertEquals(0, writerAccount.totalChargedBytes());
+		var bytes = descriptor.toByteArray();
+		if (mode.equals("damaged")) {
+			bytes[footer] ^= 1;
+		}
+		var source = input(bytes);
+		source.allowPostingRefusal = !mode.equals("handover");
+		var budget = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var reader = new LmdbSnapshotSection.Reader(source, budget, 7)) {
+			source.postings = reader;
+			long scratch = budget.totalChargedBytes();
+			try (var first = LmdbCharacterSummary.readSnapshot(source, budget)) {
+				assertTrue(first.hasTrigrams());
+				long retained = budget.totalChargedBytes();
+				// Keep the publication reserve but leave one byte too little to retain a second owner.
+				long required = retained - scratch + budget.lexicalPublicationBytes();
+				long metadata = budget.chargedBytes(MemoryKind.JAVA_METADATA);
+				try (var hold = budget.tryCharge(MemoryKind.PENDING, budget.availableBytes() - required + 1)) {
+					assertNotNull(hold);
+					long before = budget.totalChargedBytes();
+					if (mode.equals("startup")) {
+						try (var middle = LmdbCharacterSummary.readSnapshot(source, budget)) {
+							assertFalse(middle.hasTrigrams());
+							assertEquals(3, middle.sum('a', CharacterMeasure.CONTAINS));
+							middle.offerMissingPostings();
+							assertFalse(middle.needsPostings());
+						}
+					} else if (mode.equals("damaged")) {
+						var failure = assertThrows(IOException.class,
+								() -> LmdbCharacterSummary.readSnapshot(source, budget));
+						assertFalse(failure instanceof LmdbSnapshotCodec.AdmissionRefusedException);
+					} else {
+						assertThrows(LmdbSnapshotCodec.AdmissionRefusedException.class,
+								() -> LmdbCharacterSummary.readSnapshot(source, budget));
+					}
+					// The index acquired more than the character metadata before the refusal.
+					assertTrue(budget.highWaterBytes() > before + metadata);
+				}
+				// Search reservations protect publication space before reaching the hard limit.
+				assertEquals(1, budget.searchBudgetRefusals());
+				assertEquals(0, budget.searchHeapRefusals());
+				assertEquals(retained, budget.totalChargedBytes());
+				if (mode.equals("startup")) {
+					try (var last = LmdbCharacterSummary.readSnapshot(source, budget)) {
+						assertTrue(last.hasTrigrams());
+						assertEquals(-1, source.read());
+					}
+				}
+				assertTrue(first.hasTrigrams());
+				assertEquals(3, first.sum('a', CharacterMeasure.CONTAINS));
+			}
+		}
+		assertEquals(0, budget.totalChargedBytes());
 	}
 
 	@Test

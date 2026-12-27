@@ -42,6 +42,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private static final byte UNFUNDED = 2;
 	private static final byte RECOVERED = 3;
 	private static final byte STALE_COMPACT = 4;
+	private static final byte REFUSED = 5;
 	private byte postingRepair;
 	// Set only on the worker's original contribution, before admission can fail or a merge can transfer ownership.
 	byte postingOffer;
@@ -107,6 +108,16 @@ final class LmdbCharacterSummary implements AutoCloseable {
 				} else if (in.declinePostings()) {
 					in.postings.skip();
 					result.postingRepair = DECLINED;
+				} else if (in.allowPostingRefusal) {
+					in.postings.readOptional(section -> {
+						result.trigrams = LmdbTrigramIndex.readSnapshot(section, account);
+						return true;
+					});
+					if (result.trigrams == null) {
+						// Preserve the verified image. Do not offer this owner as missing and rebuild it under
+						// pressure.
+						result.postingRepair = REFUSED;
+					}
 				} else {
 					in.postings.read(section -> result.trigrams = LmdbTrigramIndex.readSnapshot(section, account));
 				}

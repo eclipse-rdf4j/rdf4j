@@ -502,6 +502,58 @@ class LmdbPostingSectionTest {
 	}
 
 	@Test
+	void primaryPostingRefusalKeepsVerifiedCoreAndSeal() throws Exception {
+		seed();
+		open(true, true);
+		var root = dir.toPath();
+		var primary = root.resolve("adjacency.snapshot");
+		var metadata = root.resolve("adjacency.snapshot.meta");
+		var payloadKey = LmdbSnapshotFileKey.read(primary);
+		var metadataKey = LmdbSnapshotFileKey.read(metadata);
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			var account = direct.memoryAccount();
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				assertTrue(direct.buildNowForTest());
+				assertTrue(account.refusedCount() > 0);
+				assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertTrue(base.lexicalDiagnostics().contains("lexical=restored"), base.lexicalDiagnostics());
+				assertFalse(base.lexicalDiagnostics().contains("postingRepairReads="));
+				assertNotNull(base.nodePredicateIndexOrNull());
+				var id = backing.valueStore().getId(c.getValueFactory().createIRI("urn:label"));
+				var plane = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertTrue(plane.languages.covers(N + 3));
+				assertTrue(plane.characters.covers(N + 3));
+				assertFalse(plane.characters.hasTrigrams());
+				assertFalse(plane.characters.needsPostings());
+				String where = " WHERE { GRAPH ?g { ?s <urn:label> ?o } FILTER(CONTAINS(STR(?o),'東京')) }";
+				try (var rows = c.prepareTupleQuery("SELECT ?s" + where).evaluate()) {
+					assertEquals(List.of("urn:hit", "urn:hit"),
+							rows.stream().map(row -> row.getValue("s").stringValue()).toList());
+				}
+			} finally {
+				account.clearRefusalForTest();
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+		assertEquals(payloadKey, LmdbSnapshotFileKey.read(primary));
+		assertEquals(metadataKey, LmdbSnapshotFileKey.read(metadata));
+		assertFalse(Files.exists(root.resolve("adjacency.snapshot.postings.meta")));
+		open(false, true);
+		assertEquals(payloadKey, LmdbSnapshotFileKey.read(primary));
+		assertEquals(metadataKey, LmdbSnapshotFileKey.read(metadata));
+	}
+
+	@Test
 	void companionAdmissionRefusalPreservesItsSealForLaterReaders() throws Exception {
 		writeImage(true);
 		repairDeclinedPostings();
