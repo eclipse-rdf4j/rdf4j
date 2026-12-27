@@ -47,6 +47,126 @@ class LmdbNativeNestedPostingTest {
 			+ "?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
 
 	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
+	void screensTheBoundSubjectBeforeAThirdMandatoryProbe(@TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			seed(actual, generic);
+			var vf = actual.getValueFactory();
+			var tag = vf.createIRI("urn:tag");
+			var label = vf.createIRI("urn:label");
+			var graph = vf.createIRI("urn:graph");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 32768; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					var value = vf.createIRI("urn:tag" + i);
+					connection.add(item, tag, value);
+					if (i == 128) {
+						connection.add(item, tag, value, graph);
+						connection.add(item, label, vf.createLiteral("QuArtZ", "en"), graph);
+						connection.add(item, label, vf.createBNode());
+					}
+					if (i % 512 == 128) {
+						connection.add(item, label, vf.createLiteral("QuArtZ", "en"));
+					} else if (i == 786) {
+						// The tag owns the sole match in the chained control.
+						connection.add(value, label, vf.createLiteral("QuArtZ", "en"));
+					} else if (i == 211) {
+						connection.add(item, label, vf.createLiteral("qua uar art rtz", "en"));
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String text = "SELECT ?item ?tag ?label WHERE { ?item <urn:wide> <urn:company> . "
+					+ "?item <urn:tag> ?tag . ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'quartz')) }";
+			var expected = reference(generic, text);
+			assertThat(expected).hasSize(23);
+			assertThat(expected.stream().distinct().count()).isEqualTo(16);
+			assertThat(expected).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i128")).hasSize(8);
+
+			String chain = text.replace("?item <urn:label>", "?tag <urn:label>");
+			var other = reference(generic, chain);
+			assertThat(other).singleElement()
+					.satisfies(row -> assertThat(row.getValue("item").stringValue()).isEqualTo("urn:i786"));
+			String optional = text.replace("?item <urn:label>", "OPTIONAL { ?item <urn:label>") + " }";
+			var nullable = reference(generic, optional);
+			assertThat(nullable).anyMatch(row -> !row.hasBinding("label"));
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
+				var work = verifyLate(actual, text, expected, route, reporter);
+				boolean interpreted = route.equals("irKernelInterpreted");
+				assertThat(work.toString())
+						.contains("nativeExecutionPath=" + (interpreted ? route : "irKernel") + ",");
+				var plan = work.toGenericPlanNode();
+				assertThat(metric(plan, interpreted ? "nativeIrInterpretedFillEntriesActual"
+						: "nativeIrGeneratedFillEntriesActual")).isPositive();
+				assertThat(metric(plan, "nativeIrValueFilterEvaluationsActual")).isBetween(1L, 128L);
+				assertThat(metric(plan, "lexicalCandidateScansActual")).isOne();
+				assertThat(metric(plan, "lexicalCandidateIdsActual")).isBetween(1L, 128L);
+				assertThat(budget.usedBytes()).isZero();
+				if (!route.equals("auto")) {
+					assertThat(verifyLate(actual, chain, other, route, reporter).toString())
+							.contains("nativeExecutionPath=" + route + ",")
+							.doesNotContain("lexicalCandidateScansActual=");
+					var early = (SailTupleQuery) actual.prepareTupleQuery(text);
+					early.setForcedLmdbExecutionStrategy(route);
+					try (var rows = early.evaluate()) {
+						assertThat(expected).contains(rows.next());
+					}
+					assertThat(budget.usedBytes()).isZero();
+				}
+			}
+			verifyLate(actual, optional, nullable, "auto", reporter);
+			assertThat(budget.usedBytes()).isZero();
+			// Deny the posting workspace but leave room to execute the original interpreter pipeline.
+			long capacity = LmdbNativeLexicalCandidates.WORKSPACE_BYTES - 1;
+			var limited = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
+			LmdbNativeHashJoin.queryMemoryOverride = limited;
+			var residual = verifyLate(actual, text, expected, "irKernelInterpreted", reporter);
+			assertThat(residual.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
+					.doesNotContain("lexicalCandidateScansActual=");
+			assertThat(metric(residual.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+					.isGreaterThan(8000L);
+			assertThat(limited.usedBytes()).isZero();
+
+			var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			LmdbNativeHashJoin.queryMemoryOverride = refused;
+			assertThat(verifyLate(actual, text, expected, "auto", reporter).toString())
+					.doesNotContain("lexicalCandidateScansActual=");
+			assertThat(refused.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	private static Explanation verifyLate(SailRepositoryConnection actual, String text, List<BindingSet> expected,
+			String route, TestReporter reporter) {
+		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		if (!route.equals("auto")) {
+			query.setForcedLmdbExecutionStrategy(route);
+		}
+		try (var result = query.evaluate()) {
+			assertThat(QueryResults.asList(result)).as(route).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		var work = query.explain(Explanation.Level.Telemetry);
+		reporter.publishEntry(route, text + " " + work.toJson());
+		return work;
+	}
+
+	@Test
 	void screensLateLabelsWithoutChangingAutomaticDispatch(@TempDir File directory, TestReporter reporter) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

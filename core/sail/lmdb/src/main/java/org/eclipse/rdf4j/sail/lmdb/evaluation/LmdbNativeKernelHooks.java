@@ -402,8 +402,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return store == null ? null : store.getFormat();
 	}
 
-	// Bind only the final, mandatory domain-probe shape. A matching slot number alone
-	// cannot prove provenance across a union, optional arm or correlated subplan.
+	// A mandatory probe rooted at the driver can only match a subject in the reverse posting.
+	// Keep the original probes and filter to verify candidates and emit the full bag.
 	LmdbNativeLexicalCandidates.SubjectRestriction restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
 			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row) {
 		return restrictLexicalJoin(kernel, domainCount, probe, row, adjacencyRequests, filters, memory);
@@ -413,17 +413,36 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row,
 			LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests,
 			LmdbNativeKernelBindings.FilterHook[] filters, KernelRuntime.MemoryAccount memory) {
-		if (domainCount != 1 || kernel.pipeline.size() != 2
+		if (domainCount != 1 || kernel.pipeline.size() < 2
 				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)
 				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| !filter.reusable || filter.args.length != 1
-				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL || filter.args[0].index != join.valueCol
-				|| !adjacencyRequests[join.probeAdjacency].bySubject || !LmdbNativeStructuralPlan.cleanInput(row)) {
+				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		int value = filter.args[0].index;
+		int producer = value == join.valueCol ? join.probeAdjacency : -1;
+		// A slot number alone cannot prove provenance across an optional arm, union or correlated
+		// subplan. Admit only uninterrupted mandatory probes on the same unmodified domain key.
+		for (int i = 1; i < kernel.pipeline.size() - 1; i++) {
+			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.Probe step)
+					|| step.key.kind != LmdbNativeKernelIr.Operand.COL || step.key.index != join.keyCol
+					|| step.valueCol == join.keyCol || join.ctxActive() || step.ctxActive()) {
+				return null;
+			}
+			if (step.valueCol == value) {
+				if (producer >= 0) {
+					return null;
+				}
+				producer = step.adjacency;
+			}
+		}
+		if (producer < 0 || !adjacencyRequests[producer].bySubject) {
 			return null;
 		}
 		var hook = filters[filter.filterId];
 		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], row,
-				adjacencyRequests[join.probeAdjacency].predicate);
+				adjacencyRequests[producer].predicate);
 		if (recipe == null) {
 			return null;
 		}
@@ -434,14 +453,14 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			pairKey = LmdbNativeLexicalCandidates.pairKey(single);
 		}
 		return new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe,
-				adjacencyRequests[join.probeAdjacency].predicate, memory, pairKey);
+				adjacencyRequests[producer].predicate, memory, pairKey);
 	}
 
 	// Reduce the coordinator's validated input once. Workers borrow slices of this array, so its
 	// reservation must outlive both the coordinator probe and any individual worker's hooks.
 	static SharedDomain sharedLexicalDomain(LmdbNativeKernelLowering.Lowered lowered, BoundDomains domains,
 			NativeLmdbQuerySource.NativeProbe probe, RowState row, int workers) throws IOException {
-		if (probe == null || domains.count() != 1 || lowered.kernel.pipeline.size() != 2
+		if (probe == null || domains.count() != 1 || lowered.kernel.pipeline.size() < 2
 				|| !(lowered.kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe)) {
 			return null;
 		}
