@@ -13,12 +13,21 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileSystem;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.spi.FileSystemProvider;
 import java.util.HashMap;
 import java.util.concurrent.CancellationException;
 import java.util.regex.Pattern;
@@ -26,6 +35,8 @@ import java.util.regex.Pattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -36,6 +47,82 @@ class LmdbStreamingExtentTest {
 	private static final int ROWS = 160 * 1024;
 	private static final long LIMIT = 20L << 20;
 	private static final long P = ValueIds.createId(ValueIds.T_URI, 1);
+
+	@Test
+	void temporaryExtentNeedsNoDirectoryKey(@TempDir Path directory) throws IOException {
+		var path = directoryWithoutKey(directory);
+
+		var parent = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var build = new LmdbRangeBacking.Build(path, parent, parent.maxBytes(),
+				LmdbRangeBacking.FilesOwner.temporary(32L << 20), 1L << 20);
+		try (var source = new SingleRange(build, 8192);
+				var base = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), build.child,
+						65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+			assertThat(build.storage.totalChargedBytes()).isPositive().isEqualTo(build.residency.usage().mapped());
+			var csf = base.csfBase();
+			var row = new ImmutablePagedQuadCsfIndex.RowCursor();
+			csf.resolve(csf.findLocalReference(0, 1, id(8191)), row);
+			assertThat(row.edgeCount()).isEqualTo(DEGREE);
+		}
+		assertThat(build.storage.totalChargedBytes()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+		assertThat(directory).isEmptyDirectory();
+	}
+
+	@Test
+	void namedExtentStillRequiresDirectoryKey(@TempDir Path directory) throws IOException {
+		var parent = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var build = new LmdbRangeBacking.Build(directoryWithoutKey(directory), parent, parent.maxBytes(),
+				new LmdbRangeBacking.FilesOwner(32L << 20), 1L << 20);
+		assertThatThrownBy(() -> {
+			try (var source = new SingleRange(build, 8192);
+					var base = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), build.child,
+							65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+				throw new AssertionError("named staging accepted an unidentifiable directory");
+			}
+		}).isInstanceOf(IOException.class).hasMessageContaining("Cannot identify private backing directory");
+		assertThat(build.storage.totalChargedBytes()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+		assertThat(directory).isEmptyDirectory();
+	}
+
+	@Test
+	@EnabledOnOs({ OS.LINUX, OS.MAC })
+	void temporaryExtentDeclinesSymlinkDirectory(@TempDir Path root) throws IOException {
+		var directory = Files.createDirectory(root.resolve("target"));
+		var path = Files.createSymbolicLink(root.resolve("link"), directory);
+		var parent = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var build = new LmdbRangeBacking.Build(path, parent, parent.maxBytes(),
+				LmdbRangeBacking.FilesOwner.temporary(32L << 20), 1L << 20);
+		try (var source = new SingleRange(build, 8192);
+				var base = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), build.child,
+						65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+			assertThat(build.report()).contains("fallback=directory");
+			assertThat(build.storage.highWaterBytes()).isZero();
+			assertThat(base.csfBase().rowCount(0, 1)).isEqualTo(8192);
+		}
+		assertThat(parent.totalChargedBytes()).isZero();
+		assertThat(directory).isEmptyDirectory();
+	}
+
+	private static Path directoryWithoutKey(Path directory) throws IOException {
+		// Windows NIO can return a null directory key. Model only the directory lookup.
+		// The child paths, file store, channel, mapping and final release are real.
+		var path = mock(Path.class);
+		var fs = mock(FileSystem.class);
+		var provider = mock(FileSystemProvider.class, CALLS_REAL_METHODS);
+		var attributes = mock(BasicFileAttributes.class);
+		when(attributes.isDirectory()).thenReturn(true);
+		when(path.getFileSystem()).thenReturn(fs);
+		when(fs.provider()).thenReturn(provider);
+		when(provider.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS))
+				.thenReturn(attributes);
+		when(provider.getFileStore(path)).thenReturn(Files.getFileStore(directory));
+		when(path.resolve(anyString())).thenAnswer(call -> directory.resolve(call.getArgument(0, String.class)));
+		assertThat(Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)).isTrue();
+		assertThat(Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey()).isNull();
+		return path;
+	}
 
 	@Test
 	@SetSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, value = "25")

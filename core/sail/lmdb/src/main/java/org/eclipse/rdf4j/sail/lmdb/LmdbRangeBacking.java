@@ -574,9 +574,11 @@ final class LmdbRangeBacking implements AutoCloseable {
 		};
 	}
 
-	private static Object directoryKey(Path directory) throws IOException {
+	private Object directoryKey(Path directory) throws IOException {
 		var attributes = Files.readAttributes(directory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-		if (!attributes.isDirectory() || attributes.fileKey() == null) {
+		// Only named files need to prove directory identity again at unlink. A temporary extent
+		// stays on one DELETE_ON_CLOSE handle even when the provider exposes no directory key.
+		if (!attributes.isDirectory() || (!files.deleteOnClose && attributes.fileKey() == null)) {
 			throw new IOException("Cannot identify private backing directory " + directory);
 		}
 		return attributes.fileKey();
