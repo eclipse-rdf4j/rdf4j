@@ -434,6 +434,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final IntToLongFunction trigramKeys;
 		private final IntPredicate collectWinners;
 		private final Sampling sampling;
+		private final long[] foldedOffers;
 		private final long minimumTextKeys;
 		private final MixedOffer mixedOffer;
 		private final long minimumDigitKeys;
@@ -485,12 +486,30 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			// The first admitted worker owns the shared alphabet until the whole chain closes.
 			var inherited = next == null ? null : next.alphabet;
 			String configured = inherited == null ? Alphabet.configuration() : "";
+			int words = next == null && sampling.considersFoldedOffer() && !account.hasSearchGrant()
+					? Math.ceilDiv(length, Long.SIZE)
+					: 0;
+			long offerBytes = words == 0 ? 0 : 24L + Long.BYTES * (long) words;
 			directory = account.tryCharge(MemoryKind.BUILD_COUNTERS,
-					128L + 16L * length + (configured.isEmpty() ? 0 : Alphabet.BYTES));
+					128L + 16L * length + offerBytes + (configured.isEmpty() ? 0 : Alphabet.BYTES));
 			try {
 				alphabet = inherited == null && directory != null ? Alphabet.of(configured) : inherited;
 				slots = directory == null ? null : new LmdbLanguageHistogram[length];
 				characters = directory == null ? null : new LmdbCharacterSummary[length];
+				foldedOffers = directory == null || words == 0 ? null : new long[words];
+				// Merge takes the smallest batch limit. Price each incoming owner once before
+				// any worker opens its lists, including workers that start after a peer seals.
+				if (foldedOffers != null) {
+					for (int slot = 1; slot < length; slot += 2) {
+						if (mixedOffer != null && mixedOffer.includes(slot)) {
+							continue;
+						}
+						long keys = trigramKeys.applyAsLong(slot);
+						if (keys >= minimumTextKeys && sampling.extendFolded(account, keys, alphabet)) {
+							foldedOffers[slot >>> 6] |= 1L << slot;
+						}
+					}
+				}
 			} catch (RuntimeException | Error failure) {
 				if (directory != null) {
 					directory.close();
@@ -537,6 +556,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 					var budget = mixed ? mixedOffer.account() : account;
 					characters[slot].postingOffer = LmdbLexicalCoverage.REGULAR;
 					var offer = mixed ? mixedOffer.sampling(slot, sampling, keys, alphabet) : sampling;
+					if (!mixed && leader.foldedOffers != null && sampling.considersFoldedOffer()) {
+						offer = sampling.fixedFolded((leader.foldedOffers[slot >>> 6] & (1L << slot)) != 0);
+					}
 					characters[slot].enableTrigrams(budget, offer, keys, alphabet, keys >= minimumDigitKeys);
 					if (leader.parallel && characters[slot].hasTrigrams()
 							&& LmdbTrigramIndex.Saturation.eligible(keys, alphabet)) {

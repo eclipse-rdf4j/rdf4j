@@ -16,6 +16,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.Objects;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.Slab;
@@ -28,6 +29,10 @@ final class LmdbLexicalPostingBlock {
 	private static final int HEAP_BATCHES = 16;
 	private static final int SLAB_BATCHES = 4;
 	private static final int HEADER_BYTES = 256;
+	private static final int BATCH_SIZE = 4096;
+	private static final int GROUPS = BATCH_SIZE / Long.SIZE;
+	private static final int BASE_BYTES = GROUPS * Long.BYTES;
+	private static final int DIRECTORY_BYTES = BASE_BYTES + GROUPS * Integer.BYTES;
 
 	private final LmdbAdjacencySharedCharge charge;
 	private final long base;
@@ -38,6 +43,7 @@ final class LmdbLexicalPostingBlock {
 	private final Slab slab;
 	private final MemorySegment offsets;
 	private final int width;
+	private final boolean packed;
 	final LmdbLexicalPostingBlock previous;
 	final long bytes;
 	final int count;
@@ -46,6 +52,11 @@ final class LmdbLexicalPostingBlock {
 
 	static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids,
 			LmdbLexicalPostingBlock previous) {
+		return seal(account, ids, previous, false);
+	}
+
+	static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids,
+			LmdbLexicalPostingBlock previous, boolean earlyNative) {
 		long min = ids[0], max = ids[0], varying = 0;
 		for (long id : ids) {
 			varying |= id ^ min;
@@ -63,9 +74,14 @@ final class LmdbLexicalPostingBlock {
 		long span = (max - min) >>> shift;
 		int width = Long.compareUnsigned(span, 65535L) <= 0 ? 2
 				: Long.compareUnsigned(span, 0xffffffffL) <= 0 ? 4 : 8;
-		if (previous != null && previous.count >= HEAP_BATCHES && ids.length == 4096
+		boolean ascending = previous == null || previous.ordered
+				&& Long.compareUnsigned(previous.last, ids[0]) < 0;
+		for (int i = 1; ascending && i < ids.length; i++) {
+			ascending = Long.compareUnsigned(ids[i - 1], ids[i]) < 0;
+		}
+		if (ids.length == BATCH_SIZE && (earlyNative || previous != null && previous.count >= HEAP_BATCHES)
 				&& LmdbLexicalAnchors.nativePostingsEnabled()) {
-			var block = tryNative(account, ids, min, shift, width, previous);
+			var block = tryNative(account, ids, min, shift, width, previous, ascending, earlyNative);
 			if (block != null) {
 				return block;
 			}
@@ -76,7 +92,7 @@ final class LmdbLexicalPostingBlock {
 			return null;
 		}
 		try {
-			return new LmdbLexicalPostingBlock(reservation, ids, min, shift, width, previous, null, null);
+			return new LmdbLexicalPostingBlock(reservation, ids, min, shift, width, previous, ascending, null, null);
 		} catch (RuntimeException | Error failure) {
 			reservation.close();
 			throw failure;
@@ -84,7 +100,7 @@ final class LmdbLexicalPostingBlock {
 	}
 
 	private static LmdbLexicalPostingBlock tryNative(LmdbAdjacencyMemoryAccount account, long[] ids, long min,
-			int shift, int width, LmdbLexicalPostingBlock previous) {
+			int shift, int width, LmdbLexicalPostingBlock previous, boolean ascending, boolean earlyNative) {
 		var reservation = LmdbTrigramIndex.reserve(account, HEADER_BYTES);
 		if (reservation == null) {
 			return null;
@@ -93,10 +109,18 @@ final class LmdbLexicalPostingBlock {
 		boolean sealed = false;
 		try {
 			int length = ids.length * width;
-			var slab = previous.slab;
+			if (earlyNative && ascending) {
+				length = Math.min(length, packedBytes(ids, shift));
+			}
+			var slab = previous == null ? null : previous.slab;
 			var batch = slab == null ? null : slab.claimBatch(length);
 			if (batch == null) {
-				int capacity = SLAB_BATCHES * length;
+				// Pay for a single slice before the chain has demonstrated sustained demand.
+				int batches = earlyNative && (previous == null || previous.count < SLAB_BATCHES) ? 1 : SLAB_BATCHES;
+				int capacity = batches * length;
+				if (earlyNative && batches > 1 && !account.fitsSearchGrowth(512L + capacity, 512)) {
+					capacity = length;
+				}
 				if (!account.fitsSearchGrowth(512L + capacity, 512)) {
 					return null;
 				}
@@ -107,7 +131,8 @@ final class LmdbLexicalPostingBlock {
 				slab = fresh;
 				batch = slab.claimBatch(length);
 			}
-			var result = new LmdbLexicalPostingBlock(reservation, ids, min, shift, width, previous, slab, batch);
+			var result = new LmdbLexicalPostingBlock(reservation, ids, min, shift, width, previous, ascending, slab,
+					batch);
 			sealed = true;
 			return result;
 		} finally {
@@ -121,7 +146,7 @@ final class LmdbLexicalPostingBlock {
 	}
 
 	private LmdbLexicalPostingBlock(Charge reservation, long[] ids, long min, int shift, int width,
-			LmdbLexicalPostingBlock previous, Slab slab, MemorySegment offsets) {
+			LmdbLexicalPostingBlock previous, boolean ascending, Slab slab, MemorySegment offsets) {
 		charge = new LmdbAdjacencySharedCharge(reservation);
 		this.previous = previous;
 		this.slab = slab;
@@ -131,17 +156,15 @@ final class LmdbLexicalPostingBlock {
 		count = 1 + (previous == null ? 0 : previous.count);
 		base = min;
 		last = ids[ids.length - 1];
-		boolean ascending = previous == null || previous.ordered
-				&& Long.compareUnsigned(previous.last, ids[0]) < 0;
-		for (int i = 1; ascending && i < ids.length; i++) {
-			ascending = Long.compareUnsigned(ids[i - 1], ids[i]) < 0;
-		}
+		packed = offsets != null && offsets.byteSize() < (long) width * ids.length;
 		ordered = ascending;
 		this.shift = shift;
 		narrow = offsets == null && width == 2 ? new char[ids.length] : null;
 		wide = offsets == null && width == 4 ? new int[ids.length] : null;
 		full = offsets == null && width == 8 ? ids.clone() : null;
-		if (offsets != null) {
+		if (packed) {
+			pack(ids);
+		} else if (offsets != null) {
 			for (int i = 0; i < ids.length; i++) {
 				if (width == 2) {
 					offsets.setAtIndex(ValueLayout.JAVA_CHAR, i, (char) ((ids[i] - min) >>> shift));
@@ -163,6 +186,58 @@ final class LmdbLexicalPostingBlock {
 		if (previous != null) {
 			previous.retain();
 		}
+	}
+
+	// A strictly ascending group of 64 IDs needs exactly 'bits' whole words for its offsets.
+	// The first ID and an aligned word index allow independent probes, even across a word boundary.
+	private static int groupWidth(long[] ids, int start, int shift) {
+		long span = (ids[start + Long.SIZE - 1] - ids[start]) >>> shift;
+		return Long.SIZE - Long.numberOfLeadingZeros(span);
+	}
+
+	private static int packedBytes(long[] ids, int shift) {
+		int bytes = DIRECTORY_BYTES;
+		for (int start = 0; start < BATCH_SIZE; start += Long.SIZE) {
+			bytes += Long.BYTES * groupWidth(ids, start, shift);
+		}
+		return bytes;
+	}
+
+	private void pack(long[] ids) {
+		int word = DIRECTORY_BYTES / Long.BYTES;
+		for (int group = 0; group < GROUPS; group++) {
+			int start = group * Long.SIZE;
+			long first = ids[start];
+			int bits = groupWidth(ids, start, shift);
+			offsets.setAtIndex(ValueLayout.JAVA_LONG, group, first);
+			offsets.setAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group, (word << 7) | bits);
+			int used = 0;
+			long buffer = 0;
+			for (int i = start; i < start + Long.SIZE; i++) {
+				long value = (ids[i] - first) >>> shift;
+				buffer |= value << used;
+				used += bits;
+				if (used >= Long.SIZE) {
+					offsets.setAtIndex(ValueLayout.JAVA_LONG, word++, buffer);
+					used -= Long.SIZE;
+					buffer = used == 0 ? 0 : value >>> (bits - used);
+				}
+			}
+		}
+	}
+
+	private long unpack(int index) {
+		int group = Objects.checkIndex(index, BATCH_SIZE) / Long.SIZE;
+		int entry = offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
+		int bits = entry & 127;
+		int bit = (index % Long.SIZE) * bits;
+		int word = (entry >>> 7) + bit / Long.SIZE;
+		int low = bit % Long.SIZE;
+		long value = offsets.getAtIndex(ValueLayout.JAVA_LONG, word) >>> low;
+		if (low + bits > Long.SIZE) {
+			value |= offsets.getAtIndex(ValueLayout.JAVA_LONG, word + 1) << (Long.SIZE - low);
+		}
+		return offsets.getAtIndex(ValueLayout.JAVA_LONG, group) + ((value & (-1L >>> (Long.SIZE - bits))) << shift);
 	}
 
 	void writeSnapshot(DataOutput out) throws IOException {
@@ -195,14 +270,15 @@ final class LmdbLexicalPostingBlock {
 		out.writeByte(shift);
 		out.writeByte(width);
 		if (offsets != null) {
-			int length = (int) offsets.byteSize() / width;
-			for (int i = 0; i < length; i++) {
+			// Packing is local to this allocation. Preserve the original batch-wide wire offsets.
+			for (int i = 0; i < BATCH_SIZE; i++) {
+				long value = id(i);
 				if (width == 2) {
-					out.writeChar(offsets.getAtIndex(ValueLayout.JAVA_CHAR, i));
+					out.writeChar((int) ((value - base) >>> shift));
 				} else if (width == 4) {
-					out.writeInt(offsets.getAtIndex(ValueLayout.JAVA_INT, i));
+					out.writeInt((int) ((value - base) >>> shift));
 				} else {
-					out.writeLong(offsets.getAtIndex(ValueLayout.JAVA_LONG, i));
+					out.writeLong(value);
 				}
 			}
 		} else if (narrow != null) {
@@ -220,6 +296,11 @@ final class LmdbLexicalPostingBlock {
 
 	static LmdbLexicalPostingBlock readSnapshot(DataInput in, LmdbAdjacencyMemoryAccount account, int count,
 			long[] scratch) throws IOException {
+		return readSnapshot(in, account, count, scratch, false);
+	}
+
+	static LmdbLexicalPostingBlock readSnapshot(DataInput in, LmdbAdjacencyMemoryAccount account, int count,
+			long[] scratch, boolean earlyNative) throws IOException {
 		LmdbLexicalPostingBlock current = null;
 		try {
 			for (int i = 0; i < count; i++) {
@@ -235,7 +316,7 @@ final class LmdbLexicalPostingBlock {
 						scratch[j] = base + (offset << shift);
 					}
 				}
-				var next = seal(account, scratch, current);
+				var next = seal(account, scratch, current, earlyNative);
 				LmdbSnapshotCodec.admit(next != null);
 				if (current != null) {
 					current.release();
@@ -253,6 +334,9 @@ final class LmdbLexicalPostingBlock {
 
 	long id(int index) {
 		if (offsets != null) {
+			if (packed) {
+				return unpack(index);
+			}
 			if (width == 8) {
 				return offsets.getAtIndex(ValueLayout.JAVA_LONG, index);
 			}
@@ -283,7 +367,7 @@ final class LmdbLexicalPostingBlock {
 	// Only the first block charges and owns the slab. Every later slice pins
 	// that block through the chain, including branches held by older readers.
 	private boolean ownsSlab() {
-		return slab != null && slab != previous.slab;
+		return slab != null && (previous == null || slab != previous.slab);
 	}
 
 	void release() {

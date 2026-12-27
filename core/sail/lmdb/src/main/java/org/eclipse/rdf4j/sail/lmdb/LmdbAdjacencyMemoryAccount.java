@@ -768,6 +768,12 @@ final class LmdbAdjacencyMemoryAccount {
 				Math.max(minimum, (total - nativeSearchBytes) / launched * peers));
 	}
 
+	// A guarded secondary owner already has an explicit offer. A growth check on its
+	// parent includes borrowable space, which must not set a new sampling policy.
+	boolean hasSearchGrant() {
+		return headroomThreshold > 0;
+	}
+
 	boolean fitsSearchGrowth(long bytes) {
 		return fitsSearchGrowth(bytes, bytes);
 	}
