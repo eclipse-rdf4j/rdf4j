@@ -16,6 +16,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -34,6 +35,7 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 /**
  * Shared recognition for safe RDF-term equality filters that can become finite VALUES anchors.
  */
+@InternalUseOnly
 public final class FilterValuesAnchorSupport {
 
 	private static final int MAX_VALUES = 64;

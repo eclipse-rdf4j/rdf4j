@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Detached result of one opt-in, executable plan-quality audit. Unranked candidates are retained in trace order and are
  * never compared numerically. Counts describe root trace candidates before executable-plan deduplication; the
@@ -20,6 +22,7 @@ import java.util.List;
  * comparison completeness is reported by the selected planning result. Unranked materialization is capped by the
  * caller's sample count and is refused under finite owner limits until per-plan resource admission is available.
  */
+@InternalUseOnly
 public record PackedPlanQualityAuditResult(PackedPlanningResult selectedPlanningResult,
 		List<PackedPlanQualityAlternative> alternatives, String samplingAlgorithm, int rootCandidateCount,
 		int paretoSurvivorCount, int dominatedCandidateCount, int sampledDominatedCount,

@@ -404,6 +404,7 @@ public class LmdbLiteral extends AbstractLiteral implements LmdbValue {
 		datatypeVersion = ChildVersion.capture(datatype);
 	}
 
+	@InternalUseOnly
 	public void setDatatype(IRI datatype, CoreDatatype coreDatatype) {
 		payloadChanged();
 		assert datatype != null;

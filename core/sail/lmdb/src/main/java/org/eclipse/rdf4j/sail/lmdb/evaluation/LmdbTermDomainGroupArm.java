@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.Arrays;
 import java.util.function.LongPredicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
@@ -24,6 +25,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 /** A detached quote for the same dependency tuple transport used by the native GROUP. */
+@InternalUseOnly
 public record LmdbTermDomainGroupArm(String identity, LmdbNativeCostQuote quote, double inputRows,
 		double dependencyTuples, double groupRows)
 		implements LmdbStructuralGroupProgram.Arm {

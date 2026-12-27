@@ -76,6 +76,7 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
+	@InternalUseOnly
 	public static final String MAX_MATERIALIZED_RIGHT_ROWS_PROPERTY = "org.eclipse.rdf4j.query.algebra.evaluation.leftjoin.maxMaterializedRightRows";
 	public static final String MAX_MEMOIZED_KEYS_PROPERTY = "org.eclipse.rdf4j.query.algebra.evaluation.leftjoin.memoized.maxKeys";
 	public static final String MAX_MEMOIZED_ROWS_PROPERTY = "org.eclipse.rdf4j.query.algebra.evaluation.leftjoin.memoized.maxRows";
@@ -688,14 +689,17 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		return false;
 	}
 
+	@InternalUseOnly
 	public static long maxMaterializedRightRows() {
 		return maxMemoizedEntries(MAX_MATERIALIZED_RIGHT_ROWS_PROPERTY, DEFAULT_MAX_MATERIALIZED_RIGHT_ROWS);
 	}
 
+	@InternalUseOnly
 	public static long maxMemoizedKeys() {
 		return maxMemoizedEntries(MAX_MEMOIZED_KEYS_PROPERTY, DEFAULT_MAX_MEMOIZED_KEYS);
 	}
 
+	@InternalUseOnly
 	public static long maxMemoizedRows() {
 		return maxMemoizedEntries(MAX_MEMOIZED_ROWS_PROPERTY, DEFAULT_MAX_MEMOIZED_ROWS);
 	}

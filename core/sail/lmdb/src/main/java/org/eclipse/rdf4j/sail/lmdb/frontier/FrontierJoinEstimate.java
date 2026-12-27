@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.frontier;
 
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** Calibratable interval returned by a persisted V2 join estimator. */
+@InternalUseOnly
 public record FrontierJoinEstimate(double pointRows, double lowerRows, double upperRows, double confidence,
 		String source, FrontierFallbackReason fallbackReason, Basis basis) {
 

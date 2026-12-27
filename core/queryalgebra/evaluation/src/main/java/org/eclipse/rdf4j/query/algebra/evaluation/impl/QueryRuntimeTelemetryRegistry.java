@@ -17,6 +17,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
@@ -36,6 +37,7 @@ public final class QueryRuntimeTelemetryRegistry {
 	private static final Object NORMALIZED_KEY_METADATA = new Object();
 
 	/** Cache-only copies let the existing prepare/keyFor entry recompute this derived key on the emitted tree. */
+	@InternalUseOnly
 	public static boolean isDerivedPlanningMetadata(Object key) {
 		return key == NORMALIZED_KEY_METADATA;
 	}

@@ -314,7 +314,7 @@ final class LmdbNativeFactorizedRows {
 			var extra = LmdbNativeCostVector.builder()
 					.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 0d, emitted,
 							LmdbNativeCostQuote.UNBOUNDED_COUNT);
-			if (sealed && java.util.Arrays.asList(roles).contains(LmdbNativeCostVectors.BranchRole.ENUM)) {
+			if (sealed && Arrays.asList(roles).contains(LmdbNativeCostVectors.BranchRole.ENUM)) {
 				// Each retained header is ranked by its smallest visible expansion. Bounded sorting may consume
 				// the eligible tail runs once per prefix to establish that minimum, then sort surviving expansions.
 				// Unbounded sorting needs the complete expanded tie ordering without the minimum search.

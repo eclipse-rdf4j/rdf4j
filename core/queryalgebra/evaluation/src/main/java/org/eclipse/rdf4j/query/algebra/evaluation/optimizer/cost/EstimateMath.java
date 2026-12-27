@@ -14,12 +14,15 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost;
 import java.util.Optional;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Shared multiset cardinality formulas for tuple algebra planning.
  *
  * Avoid encoding join-order placement rules here. Heuristics that help the current bad query can make a different query
  * worse; this class should estimate the alternatives accurately enough that the search can choose by cost.
  */
+@InternalUseOnly
 public final class EstimateMath {
 
 	private EstimateMath() {

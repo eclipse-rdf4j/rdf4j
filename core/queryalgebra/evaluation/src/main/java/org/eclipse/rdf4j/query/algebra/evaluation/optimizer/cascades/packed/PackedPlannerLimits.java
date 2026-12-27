@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /**
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.Retain
  * them are counted against the separate {@code providerWorkLimit} of the same budget owner; {@link Long#MAX_VALUE}
  * leaves provider work unbounded.
  */
+@InternalUseOnly
 public record PackedPlannerLimits(long workLimit, long deadlineNanos, long maxRetainedBytes, long providerWorkLimit,
 		PackedAutoSearchPolicy autoSearchPolicy, SearchTier searchTier) {
 

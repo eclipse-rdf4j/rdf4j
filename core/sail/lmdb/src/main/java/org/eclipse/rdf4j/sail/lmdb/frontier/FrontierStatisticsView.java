@@ -16,7 +16,10 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** Query-local, generation-consistent mapped statistics view with bounded reusable scratch ownership. */
+@InternalUseOnly
 public final class FrontierStatisticsView implements AutoCloseable {
 
 	private final FrontierStatisticsLease generation;

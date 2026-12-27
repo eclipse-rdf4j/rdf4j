@@ -20,7 +20,9 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -211,7 +213,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 
 	/** The caller can replay this entire input in encounter order after a clean opening failure. */
 	LmdbNativeDispatchLoop<C, T> encounterOrderReplay(NativeCancellationToken cancellation) {
-		this.encounterReplayCancellation = java.util.Objects.requireNonNull(cancellation);
+		this.encounterReplayCancellation = Objects.requireNonNull(cancellation);
 		return this;
 	}
 
@@ -1194,7 +1196,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 
 	private static void appendProposalQuote(StringBuilder costs, StringBuilder features, String metricId,
 			LmdbNativeCostVector vector, double expectedNanos) {
-		costs.append(metricId).append('=').append(String.format(java.util.Locale.ROOT, "%.0f", expectedNanos));
+		costs.append(metricId).append('=').append(String.format(Locale.ROOT, "%.0f", expectedNanos));
 		features.append(metricId).append('=');
 		boolean first = true;
 		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
@@ -1203,7 +1205,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 				features.append(first ? "" : "|")
 						.append(feature)
 						.append(':')
-						.append(String.format(java.util.Locale.ROOT, "%.0f", expected));
+						.append(String.format(Locale.ROOT, "%.0f", expected));
 				first = false;
 			}
 		}

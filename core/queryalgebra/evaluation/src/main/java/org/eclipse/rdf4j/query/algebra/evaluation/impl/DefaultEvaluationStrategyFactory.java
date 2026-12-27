@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategyFactory;
@@ -48,6 +49,7 @@ public class DefaultEvaluationStrategyFactory extends AbstractEvaluationStrategy
 		this.collectionFactorySupplier = collectionFactory;
 	}
 
+	@InternalUseOnly
 	public Supplier<CollectionFactory> getCollectionFactorySupplier() {
 		return collectionFactorySupplier;
 	}

@@ -24,11 +24,13 @@ import java.util.function.Supplier;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.CostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.EstimationTier;
@@ -45,6 +47,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 
 /** Shared engine runtime consumed by facades and planner collaborators. */
@@ -75,13 +78,13 @@ final class LmdbEstimatorRuntime {
 		int observedReadPlanes();
 	}
 
-	PlanningReadScope beginFrontierReadScope(org.eclipse.rdf4j.query.algebra.evaluation.TripleSource source,
-			org.eclipse.rdf4j.query.Dataset dataset) {
+	PlanningReadScope beginFrontierReadScope(TripleSource source,
+			Dataset dataset) {
 		return frontierScopes.beginFrontierReadScope(this, source, dataset);
 	}
 
-	PlanningReadScope beginFrontierReadScope(org.eclipse.rdf4j.query.algebra.evaluation.TripleSource source,
-			org.eclipse.rdf4j.query.Dataset dataset, int requiredPlaneMask) {
+	PlanningReadScope beginFrontierReadScope(TripleSource source,
+			Dataset dataset, int requiredPlaneMask) {
 		return frontierScopes.beginFrontierReadScope(this, source, dataset, requiredPlaneMask);
 	}
 
@@ -90,7 +93,7 @@ final class LmdbEstimatorRuntime {
 	}
 
 	LmdbFrontierReadSelection frontierPlanningReadSelection(
-			org.eclipse.rdf4j.query.algebra.evaluation.TripleSource source) {
+			TripleSource source) {
 		return frontierScopes.frontierPlanningReadSelection(source);
 	}
 
@@ -566,7 +569,7 @@ final class LmdbEstimatorRuntime {
 
 	LmdbPlanningCardinality packedReadRowsQualified(Resource subject, IRI predicate, Value object, Resource context,
 			int repeatedComponentPairMask, LmdbFrontierReadSelection selection,
-			org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView ownedView) {
+			FrontierStatisticsView ownedView) {
 		return new LmdbPackedPlanningRows(this).packedReadRowsQualified(subject, predicate, object, context,
 				repeatedComponentPairMask,
 				selection, ownedView);

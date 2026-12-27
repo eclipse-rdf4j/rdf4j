@@ -13,19 +13,25 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
@@ -53,6 +59,7 @@ import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
@@ -83,6 +90,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
+import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -475,12 +483,12 @@ final class NativeSealedProjection {
 			Order order = innerOrder != null ? innerOrder : (Order) absorbed.get(absorbed.size() - 1);
 			keyNames = new String[order.getElements().size()];
 			keyAscending = new boolean[keyNames.length];
-			List<org.eclipse.rdf4j.query.algebra.OrderElem> keys = new java.util.ArrayList<>();
+			List<OrderElem> keys = new ArrayList<>();
 			for (int i = 0; i < keyNames.length; i++) {
 				var key = order.getElements().get(i);
 				keyNames[i] = keySource(projection, ((Var) key.getExpr()).getName());
 				keyAscending[i] = key.isAscending();
-				keys.add(new org.eclipse.rdf4j.query.algebra.OrderElem(Var.of(keyNames[i]), key.isAscending()));
+				keys.add(new OrderElem(Var.of(keyNames[i]), key.isAscending()));
 			}
 			root = new Order(copy, keys);
 			if (absorbed.size() > 1) {
@@ -887,7 +895,7 @@ final class NativeSealedProjection {
 		// operator's node domain is the path's own; with a real dictionary each node has one id.
 		if (zeroLength && !storeIds && !(constantIri(subject) || constantIri(object)))
 			return null;
-		List<StatementPattern> arms = new java.util.ArrayList<>();
+		List<StatementPattern> arms = new ArrayList<>();
 		if (!collectArms(path.getPathExpression(), arms) || arms.isEmpty())
 			return null;
 		boolean forward = arms.get(0).getSubjectVar().getName().equals(subject.getName());
@@ -1046,7 +1054,7 @@ final class NativeSealedProjection {
 		final Set<String> names = new HashSet<>(), constants = new HashSet<>();
 		boolean ok = true;
 		/** EXISTS patterns of a FILTER condition; the walk does not descend into them. */
-		final List<Exists> patterns = new java.util.ArrayList<>();
+		final List<Exists> patterns = new ArrayList<>();
 		/** The first node class outside the admitted set, when that is what stopped the walk. */
 		Class<?> refused;
 		int nodes;
@@ -1103,7 +1111,7 @@ final class NativeSealedProjection {
 	private static Map<Integer, List<Long>> guarded(Map<Integer, List<Long>> rules, long witness) {
 		Map<Integer, List<Long>> result = new HashMap<>();
 		for (Map.Entry<Integer, List<Long>> rule : rules.entrySet()) {
-			List<Long> masks = new java.util.ArrayList<>();
+			List<Long> masks = new ArrayList<>();
 			for (long mask : rule.getValue())
 				masks.add(mask | witness);
 			result.put(rule.getKey(), masks);
@@ -1113,7 +1121,7 @@ final class NativeSealedProjection {
 
 	private static void mergeRules(Map<Integer, List<Long>> into, Map<Integer, List<Long>> added) {
 		for (Map.Entry<Integer, List<Long>> rule : added.entrySet()) {
-			List<Long> masks = into.computeIfAbsent(rule.getKey(), key -> new java.util.ArrayList<>());
+			List<Long> masks = into.computeIfAbsent(rule.getKey(), key -> new ArrayList<>());
 			for (Long mask : rule.getValue())
 				if (!masks.contains(mask))
 					masks.add(mask);
@@ -1162,7 +1170,7 @@ final class NativeSealedProjection {
 		// Whether a node can give a row that binds no name, where that is known exactly (VALUES); for every other
 		// node a domain that assures no name stands for "it can".
 		IdentityHashMap<TupleExpr, Boolean> emptyRows = new IdentityHashMap<>();
-		java.util.LinkedHashMap<String, Integer> slots = new java.util.LinkedHashMap<>();
+		LinkedHashMap<String, Integer> slots = new LinkedHashMap<>();
 		for (String name : observed)
 			slots.put(name, slots.size());
 		pending.push(new Visit(body, false));
@@ -1194,7 +1202,7 @@ final class NativeSealedProjection {
 				// the enclosing body could read, and keeps the semantic route.
 				if (unit.getProjectionContext() != null || unit.getInheritedGraphParameter() != null)
 					return why.no(Refusal.SCOPE_CHANGE, node);
-				List<Filter> unitFilters = new java.util.ArrayList<>();
+				List<Filter> unitFilters = new ArrayList<>();
 				for (TupleExpr wrapper = node; wrapper != unit; wrapper = ((UnaryTupleOperator) wrapper).getArg()) {
 					if (wrapper.getClass() == Filter.class)
 						unitFilters.add((Filter) wrapper);
@@ -1370,7 +1378,7 @@ final class NativeSealedProjection {
 						// (GRAPH <_:g>) are exact id probes as well; a blank node of a remote endpoint and a triple
 						// term stay refused.
 						if (!(variable.getValue() instanceof IRI)
-								&& !(storeIds && variable.getValue() instanceof org.eclipse.rdf4j.model.Literal)
+								&& !(storeIds && variable.getValue() instanceof Literal)
 								&& !(storeIds && variable.getValue() instanceof BNode
 										&& !RemoteBNode.containsRemoteIdentity(variable.getValue())))
 							return why.no(Refusal.NON_IRI_CONSTANT);
@@ -1503,8 +1511,8 @@ final class NativeSealedProjection {
 				}
 				Domain input = domains.get(extension.getArg());
 				long possible = input.possible, assured = input.assured, resources = input.resource;
-				java.util.ArrayList<Alias> copies = new java.util.ArrayList<>();
-				java.util.ArrayList<String> computedTargets = new java.util.ArrayList<>();
+				ArrayList<Alias> copies = new ArrayList<>();
+				ArrayList<String> computedTargets = new ArrayList<>();
 				long computedMask = computedMasks.getOrDefault(extension.getArg(), 0L);
 				Map<Integer, List<Long>> extensionRules = new HashMap<>(
 						localRules.getOrDefault(extension.getArg(), Map.of()));
@@ -1815,7 +1823,7 @@ final class NativeSealedProjection {
 					for (Map.Entry<Integer, List<Long>> rule : leftRules.entrySet()) {
 						List<Long> other = rightRules.get(rule.getKey());
 						if (other != null && rule.getValue().contains(0L) && other.contains(0L)) {
-							merged.put(rule.getKey(), new java.util.ArrayList<>(List.of(0L)));
+							merged.put(rule.getKey(), new ArrayList<>(List.of(0L)));
 							onlyLeft.remove(rule.getKey());
 							onlyRight.remove(rule.getKey());
 						}
@@ -1848,7 +1856,7 @@ final class NativeSealedProjection {
 		String[] slotNames = slots.keySet().toArray(String[]::new);
 		Map<String, List<Set<String>>> rules = new HashMap<>();
 		for (Map.Entry<Integer, List<Long>> rule : localRules.getOrDefault(body, Map.of()).entrySet()) {
-			List<Set<String>> witnesses = new java.util.ArrayList<>();
+			List<Set<String>> witnesses = new ArrayList<>();
 			for (long mask : rule.getValue()) {
 				Set<String> names = new LinkedHashSet<>();
 				for (long rest = mask; rest != 0L; rest &= rest - 1)
@@ -1947,7 +1955,7 @@ final class NativeSealedProjection {
 			} else if (type != QueryRoot.class && type != Distinct.class && type != Reduced.class
 					&& type != Slice.class)
 				return false;
-			node = ((org.eclipse.rdf4j.query.algebra.UnaryTupleOperator) node).getArg();
+			node = ((UnaryTupleOperator) node).getArg();
 		}
 		return true;
 	}
@@ -2045,8 +2053,8 @@ final class NativeSealedProjection {
 				if (node instanceof ExtensionPlan extension) {
 					possible = proof.possible.get(extension.arg);
 					long assured = proof.assured.get(extension.arg);
-					java.util.ArrayList<Alias> copies = new java.util.ArrayList<>();
-					java.util.ArrayList<String> computedTargets = new java.util.ArrayList<>();
+					ArrayList<Alias> copies = new ArrayList<>();
+					ArrayList<String> computedTargets = new ArrayList<>();
 					for (CopyBinding copy : extension.copies) {
 						if (computedCopy(copy)) {
 							// A computed copy: no source slot, the planned assignment form only (an inline id, an
@@ -2407,7 +2415,7 @@ final class NativeSealedProjection {
 
 		@Override
 		public void explainStrategies(NativeRowDemand demand) {
-			BindingSet input = org.eclipse.rdf4j.query.explanation.QueryExplanationContext.bindings();
+			BindingSet input = QueryExplanationContext.bindings();
 			if (nativeStep.supportsSealedDispatch(input))
 				nativeStep.explainStrategies(demand);
 			else
@@ -2438,7 +2446,7 @@ final class NativeSealedProjection {
 		private final PlanValueCatalog provedCatalog;
 		private static final int MAX_SHARED_PROVENANCES = 256;
 		/** Row facts by local-name mask (bit i: projected name i is local); shared by every evaluation. */
-		private final java.util.concurrent.ConcurrentHashMap<Long, NativeRowProvenance> provenances = new java.util.concurrent.ConcurrentHashMap<>();
+		private final ConcurrentHashMap<Long, NativeRowProvenance> provenances = new ConcurrentHashMap<>();
 		private volatile SharedProvenance lastProvenance;
 
 		private record SharedProvenance(long localMask, NativeRowProvenance provenance) {
@@ -2470,7 +2478,7 @@ final class NativeSealedProjection {
 			this.names = names.clone();
 			this.targets = targets.clone();
 			this.sources = new int[names.length];
-			java.util.HashMap<String, Integer> slots = new java.util.HashMap<>();
+			HashMap<String, Integer> slots = new HashMap<>();
 			for (int i = 0; i < demanded.length; i++)
 				slots.put(demanded[i], demandedSlots[i]);
 			for (int i = 0; i < names.length; i++)
@@ -2484,7 +2492,7 @@ final class NativeSealedProjection {
 						localWitnesses[i][w] = rule.get(w).stream().mapToInt(slots::get).toArray();
 				}
 			}
-			java.util.LinkedHashMap<String, Integer> last = new java.util.LinkedHashMap<>();
+			LinkedHashMap<String, Integer> last = new LinkedHashMap<>();
 			for (int i = 0; i < targets.length; i++)
 				last.put(targets[i], sources[i]);
 			String[] uniqueTargets = last.keySet().toArray(String[]::new);
@@ -2497,7 +2505,7 @@ final class NativeSealedProjection {
 			Integer[] byName = new Integer[uniqueTargets.length];
 			for (int i = 0; i < byName.length; i++)
 				byName[i] = i;
-			Arrays.sort(byName, java.util.Comparator.comparing(index -> uniqueTargets[index]));
+			Arrays.sort(byName, Comparator.comparing(index -> uniqueTargets[index]));
 			tieNames = new String[byName.length];
 			tieSlots = new int[byName.length];
 			tieMasks = new int[byName.length];
@@ -2570,8 +2578,8 @@ final class NativeSealedProjection {
 				long rightId = right[rightOffset + planToLive[tieSlots[i]]];
 				if (leftId == rightId)
 					continue;
-				org.eclipse.rdf4j.model.Value leftValue = values.value(leftId, tieMasks[i]);
-				org.eclipse.rdf4j.model.Value rightValue = values.value(rightId, tieMasks[i]);
+				Value leftValue = values.value(leftId, tieMasks[i]);
+				Value rightValue = values.value(rightId, tieMasks[i]);
 				int compared = values.comparator.compare(leftValue, rightValue);
 				if (compared != 0)
 					return compared;
@@ -2649,7 +2657,7 @@ final class NativeSealedProjection {
 				pollProjection(i);
 				long id = slots[lastSources[i]];
 				if (id != NativeLmdbQuerySource.UNKNOWN_ID) {
-					org.eclipse.rdf4j.model.Value value = values.value(id, lastMasks[i]);
+					Value value = values.value(id, lastMasks[i]);
 					if (value == null)
 						throw new IllegalStateException("A proved RDF source returned no term");
 					output.setBinding(finalLayout.names[i], value);

@@ -17,7 +17,9 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.function.LongPredicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -27,6 +29,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 
 /** A GROUP can consume the same selected graph through independently guarded producer implementations. */
+@InternalUseOnly
 public record LmdbNativeBgpGroupProgram(List<Family> families, List<String> ids, Arm winner,
 		double nanos, String executableProgramIdentity) implements PackedPhysicalStrategy.Payload {
 	public static final String STRATEGY = "adaptiveBgpGroup";
@@ -102,7 +105,7 @@ public record LmdbNativeBgpGroupProgram(List<Family> families, List<String> ids,
 
 	static LmdbNativeBgpGroupProgram prepare(Group group, PackedPhysicalInput input,
 			List<LmdbNativeRowCatalog.Leaf> leaves, LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
-			QueryEvaluationContext context, double rows, double groups, java.util.function.LongPredicate reserveWork) {
+			QueryEvaluationContext context, double rows, double groups, LongPredicate reserveWork) {
 		if (!Double.isFinite(rows) || rows < 0d || !Double.isFinite(groups) || groups < 0d
 				|| !NativeGroupResultCursor.canonicalStoredDomain(source)) {
 			return null;

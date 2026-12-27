@@ -24,6 +24,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongFunction;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.CostScope;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 public interface JoinFactorCostModel {
 
 	/** Explicit semantic output quantity domain, independent of physical work and exactness. */
+	@InternalUseOnly
 	enum RowScope {
 		UNKNOWN,
 		PER_INVOCATION,
@@ -43,6 +45,7 @@ public interface JoinFactorCostModel {
 		COMPONENT
 	}
 
+	@InternalUseOnly
 	enum EstimationTier {
 		CHEAP,
 		STANDARD,
@@ -264,6 +267,7 @@ public interface JoinFactorCostModel {
 					nestedIteratorInvocation);
 		}
 
+		@InternalUseOnly
 		public static CostContext of(Set<String> currentlyBoundVars, double outerPrefixRows,
 				double distinctLookupBindings, boolean nestedIteratorInvocation, boolean collectMetrics,
 				Map<String, Set<Value>> finiteBindingValues, List<TupleExpr> prefixFactors) {
@@ -271,6 +275,7 @@ public interface JoinFactorCostModel {
 					nestedIteratorInvocation, collectMetrics, finiteBindingValues, prefixFactors);
 		}
 
+		@InternalUseOnly
 		public static CostContext forOptimization(Set<String> currentlyBoundVars, double outerPrefixRows,
 				double distinctLookupBindings, boolean nestedIteratorInvocation, boolean collectMetrics,
 				Map<String, Set<Value>> finiteBindingValues, List<TupleExpr> prefixFactors) {
@@ -291,6 +296,7 @@ public interface JoinFactorCostModel {
 					nestedIteratorInvocation, collectMetrics);
 		}
 
+		@InternalUseOnly
 		public static CostContext of(String[] variableNames, long currentlyBoundVarMask, double outerPrefixRows,
 				double distinctLookupBindings, boolean nestedIteratorInvocation, boolean collectMetrics,
 				Map<String, Set<Value>> finiteBindingValues) {
@@ -298,6 +304,7 @@ public interface JoinFactorCostModel {
 					nestedIteratorInvocation, collectMetrics, finiteBindingValues);
 		}
 
+		@InternalUseOnly
 		public static CostContext of(String[] variableNames, long currentlyBoundVarMask, double outerPrefixRows,
 				double distinctLookupBindings, boolean nestedIteratorInvocation, boolean collectMetrics,
 				Map<String, Set<Value>> finiteBindingValues, List<TupleExpr> prefixFactors) {
@@ -305,6 +312,7 @@ public interface JoinFactorCostModel {
 					nestedIteratorInvocation, collectMetrics, finiteBindingValues, prefixFactors);
 		}
 
+		@InternalUseOnly
 		public static CostContext of(String[] variableNames, long currentlyBoundVarMask, double outerPrefixRows,
 				double distinctLookupBindings, boolean nestedIteratorInvocation, boolean collectMetrics,
 				Map<String, Set<Value>> finiteBindingValues, List<TupleExpr> prefixFactors,
@@ -313,6 +321,7 @@ public interface JoinFactorCostModel {
 					nestedIteratorInvocation, collectMetrics, finiteBindingValues, prefixFactors, estimationTier);
 		}
 
+		@InternalUseOnly
 		public static CostContext of(String[] variableNames, long currentlyBoundVarMask, double outerPrefixRows,
 				double distinctLookupBindings, boolean nestedIteratorInvocation, boolean collectMetrics,
 				Map<String, Set<Value>> finiteBindingValues, LongFunction<List<TupleExpr>> prefixFactorProvider,
@@ -357,10 +366,12 @@ public interface JoinFactorCostModel {
 			return collectMetrics;
 		}
 
+		@InternalUseOnly
 		public Map<String, Set<Value>> getFiniteBindingValues() {
 			return finiteBindingValues;
 		}
 
+		@InternalUseOnly
 		public List<TupleExpr> getPrefixFactors() {
 			if (prefixFactors == null) {
 				prefixFactors = prefixFactorProvider == null
@@ -370,10 +381,12 @@ public interface JoinFactorCostModel {
 			return prefixFactors;
 		}
 
+		@InternalUseOnly
 		public EstimationTier getEstimationTier() {
 			return estimationTier;
 		}
 
+		@InternalUseOnly
 		public boolean prefixFactorsDescribeCurrentRows() {
 			return prefixFactorsDescribeCurrentRows;
 		}
@@ -382,16 +395,19 @@ public interface JoinFactorCostModel {
 		 * Returns the product of physical-prefix component masses disconnected from the factor, or {@link Double#NaN}
 		 * when the caller did not retain a component decomposition.
 		 */
+		@InternalUseOnly
 		public double getUnrelatedPrefixRows() {
 			return unrelatedPrefixRows;
 		}
 
+		@InternalUseOnly
 		public CostContext withPrefixFactorsDescribeCurrentRows(boolean describeCurrentRows) {
 			return prefixFactorsDescribeCurrentRows == describeCurrentRows
 					? this
 					: new CostContext(this, estimationTier, describeCurrentRows, unrelatedPrefixRows);
 		}
 
+		@InternalUseOnly
 		public CostContext withUnrelatedPrefixRows(double rows) {
 			double normalized = Double.isFinite(rows) && rows >= 0.0d ? rows : Double.NaN;
 			return Double.doubleToLongBits(unrelatedPrefixRows) == Double.doubleToLongBits(normalized)
@@ -399,6 +415,7 @@ public interface JoinFactorCostModel {
 					: new CostContext(this, estimationTier, prefixFactorsDescribeCurrentRows, normalized);
 		}
 
+		@InternalUseOnly
 		public CostContext withEstimationTier(EstimationTier estimationTier) {
 			if (this.estimationTier == estimationTier || estimationTier == null) {
 				return this;
@@ -538,6 +555,7 @@ public interface JoinFactorCostModel {
 		 * The legacy {@code nestedInvocationCosted} flag maps directly to {@link CostScope#TOTAL_FOR_CONTEXT} when true
 		 * and {@link CostScope#PER_INVOCATION} when false. Diagnostic metrics never alter that scope.
 		 */
+		@InternalUseOnly
 		public FactorCostEstimate(double workRows, double outputRows, Map<String, String> stringMetrics,
 				Map<String, Double> doubleMetrics, boolean physicalAccessPath, boolean directLookup,
 				int lookupComponentMask, int missingLookupComponentMask, double accessRowsBeforeFilter,
@@ -551,6 +569,7 @@ public interface JoinFactorCostModel {
 		/**
 		 * Creates a factor estimate with an explicit invocation cost scope.
 		 */
+		@InternalUseOnly
 		public FactorCostEstimate(double workRows, double outputRows, Map<String, String> stringMetrics,
 				Map<String, Double> doubleMetrics, boolean physicalAccessPath, boolean directLookup,
 				int lookupComponentMask, int missingLookupComponentMask, double accessRowsBeforeFilter,
@@ -637,10 +656,12 @@ public interface JoinFactorCostModel {
 			return workRows;
 		}
 
+		@InternalUseOnly
 		public RowScope getRowScope() {
 			return rowScope;
 		}
 
+		@InternalUseOnly
 		public FactorCostEstimate withRowScope(RowScope scope) {
 			RowScope normalized = scope == null ? RowScope.UNKNOWN : scope;
 			return normalized == rowScope ? this
@@ -686,6 +707,7 @@ public interface JoinFactorCostModel {
 			return costScope == CostScope.TOTAL_FOR_CONTEXT;
 		}
 
+		@InternalUseOnly
 		public boolean hasExactOutputRows() {
 			return exactOutputRows;
 		}
@@ -698,14 +720,17 @@ public interface JoinFactorCostModel {
 			return estimateVector;
 		}
 
+		@InternalUseOnly
 		public org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.EstimateVector getNormalizedEstimateVector() {
 			return normalizedEstimateVector;
 		}
 
+		@InternalUseOnly
 		public Optional<BagEstimate> getBagEstimate() {
 			return Optional.ofNullable(bagEstimate);
 		}
 
+		@InternalUseOnly
 		public FactorCostEstimate withBag(BagEstimate bagEstimate) {
 			BagEstimate normalized = normalizeBagEstimate(bagEstimate);
 			if (normalized == this.bagEstimate) {

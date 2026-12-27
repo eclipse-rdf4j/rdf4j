@@ -18,6 +18,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.query.Binding;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.SubSelectScopeBoundaryQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** The ordinary nested SELECT unit protocol without coercing internal aggregate summaries into RDF values. */
@@ -189,7 +191,7 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 		private static final ThreadLocal<Templates> PREPARATION = new ThreadLocal<>();
 
 		static <T> T during(TupleExpr root, LmdbNativeEvaluationStrategy strategy,
-				java.util.function.Supplier<T> action) {
+				Supplier<T> action) {
 			if (PREPARATION.get() != null) {
 				return action.get();
 			}
@@ -209,7 +211,7 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 		}
 
 		private boolean covers(TupleExpr node) {
-			for (org.eclipse.rdf4j.query.algebra.QueryModelNode ancestor = node; ancestor != null; ancestor = ancestor
+			for (QueryModelNode ancestor = node; ancestor != null; ancestor = ancestor
 					.getParentNode()) {
 				if (ancestor == root) {
 					return true;
@@ -232,12 +234,12 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 		private final TupleExpr root;
 		private final LmdbNativeEvaluationStrategy strategy;
 		private IdentityHashMap<TupleExpr, TupleExpr> units;
-		private org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis bindingFacts;
+		private QueryAlgebraBindingAnalysis bindingFacts;
 
-		org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis bindingFacts() {
+		QueryAlgebraBindingAnalysis bindingFacts() {
 			prepare();
 			if (bindingFacts == null) {
-				bindingFacts = org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis
+				bindingFacts = QueryAlgebraBindingAnalysis
 						.withGuaranteedInputNames(pinned.pinnedExpr(), Set.of());
 			}
 			return bindingFacts;

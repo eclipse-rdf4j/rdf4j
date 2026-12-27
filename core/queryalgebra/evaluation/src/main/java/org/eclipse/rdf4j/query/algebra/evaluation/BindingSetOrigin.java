@@ -13,11 +13,15 @@ package org.eclipse.rdf4j.query.algebra.evaluation;
 
 import java.io.Serializable;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 
@@ -148,7 +152,7 @@ public final class BindingSetOrigin implements Serializable {
 	}
 
 	/** Immutable full authority map for owner-scoped internal transport, including currently hidden parameters. */
-	@org.eclipse.rdf4j.common.annotation.InternalUseOnly
+	@InternalUseOnly
 	public Map<String, Value> retainedParametersForTransport() {
 		return parameters;
 	}
@@ -216,11 +220,11 @@ public final class BindingSetOrigin implements Serializable {
 	}
 
 	/** Normalized immutable name flags, constructed only after an owner has admitted their bounded workspace. */
-	@org.eclipse.rdf4j.common.annotation.InternalUseOnly
+	@InternalUseOnly
 	public record RetainedNames(Set<String> requests, Set<String> locals) {
 	}
 
-	@org.eclipse.rdf4j.common.annotation.InternalUseOnly
+	@InternalUseOnly
 	public RetainedNames retainedNamesForTransport(Runnable poll) {
 		BindingSetOrigin root = this;
 		while (root.parent != null) {
@@ -244,12 +248,12 @@ public final class BindingSetOrigin implements Serializable {
 				locals.add(name);
 			}
 		}
-		return new RetainedNames(java.util.Collections.unmodifiableSet(requests),
-				java.util.Collections.unmodifiableSet(locals));
+		return new RetainedNames(Collections.unmodifiableSet(requests),
+				Collections.unmodifiableSet(locals));
 	}
 
 	/** No allocation or lexical access on the ordinary no-metadata row path. */
-	@org.eclipse.rdf4j.common.annotation.InternalUseOnly
+	@InternalUseOnly
 	public boolean hasRetainedMetadata() {
 		if (!parameters.isEmpty()) {
 			return true;
@@ -266,13 +270,13 @@ public final class BindingSetOrigin implements Serializable {
 	 * Visits existing immutable carrier structure before a transport owner allocates its normalized key. The visitor
 	 * may refuse admission immediately; no full key, flattened name set or lexical representation is constructed.
 	 */
-	@org.eclipse.rdf4j.common.annotation.InternalUseOnly
-	public long visitRetainedMetadata(java.util.function.BiConsumer<Object, Long> account,
-			java.util.function.Consumer<Value> values) {
+	@InternalUseOnly
+	public long visitRetainedMetadata(BiConsumer<Object, Long> account,
+			Consumer<Value> values) {
 		long names = 0L;
 		for (BindingSetOrigin layer = this; layer != null; layer = layer.parent) {
 			account.accept(layer, 64L);
-			for (Set<String> set : java.util.List.of(layer.requests, layer.locals, layer.produced)) {
+			for (Set<String> set : List.of(layer.requests, layer.locals, layer.produced)) {
 				account.accept(set, 32L + 32L * set.size());
 				names = Math.addExact(names, set.size());
 				for (String name : set) {

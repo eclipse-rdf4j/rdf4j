@@ -16,6 +16,7 @@ import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -1925,7 +1926,7 @@ public final class PackedCostEstimate {
 			throw new IllegalStateException("A statement source comparison requires a selected index arm");
 		}
 		indexMetadata = new StatementIndexSelection(index.indexName(), index.lookupMask(), index.considered(),
-				index.quoted(), java.util.Objects.requireNonNull(source), false);
+				index.quoted(), Objects.requireNonNull(source), false);
 	}
 
 	/** Installs the backend implementation selected for this operator's covered input. */

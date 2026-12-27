@@ -19,6 +19,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -340,7 +341,7 @@ public final class LmdbCacheValueCopies {
 			return false;
 		}
 		LmdbQueryValueIdentity.Capture capture = new LmdbQueryValueIdentity.Capture(true);
-		java.util.function.Predicate<Value> compatible = value -> {
+		Predicate<Value> compatible = value -> {
 			LmdbQueryValueIdentity identity = capture.of(value);
 			return identity != null && (!requireFlatIdentity || identity.supportsFlatSemanticObservation())
 					&& identity.supportsPackedValueRepresentation();

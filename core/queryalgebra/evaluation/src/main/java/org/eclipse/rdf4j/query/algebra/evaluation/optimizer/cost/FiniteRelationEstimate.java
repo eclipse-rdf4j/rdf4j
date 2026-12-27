@@ -25,9 +25,11 @@ import java.util.Optional;
 import java.util.RandomAccess;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 
+@InternalUseOnly
 public record FiniteRelationEstimate(List<String> variables, Map<List<Value>, Double> frequencies, String source) {
 
 	public FiniteRelationEstimate {

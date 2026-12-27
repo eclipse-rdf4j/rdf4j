@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
+import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /** Versioned, physical-plan-independent identity of one canonical logical memo expression. */
@@ -56,7 +57,7 @@ final class LogicalLearningKey {
 
 	/** Charges this key and its strings, each once. */
 	void accountRetainedMemory(
-			org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
+			RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
 		if (account.add(this, RetainedMemoryLayout.objectBytes(4 + 10 * RetainedMemoryLayout.referenceBytes()))) {
 			for (String text : new String[] { logicalOperator, canonicalExpressionDigest, childGroupDigest,
 					predicateValuesDigest, visibleVariables, requiredOuterVariables, semantics, datasetScope,

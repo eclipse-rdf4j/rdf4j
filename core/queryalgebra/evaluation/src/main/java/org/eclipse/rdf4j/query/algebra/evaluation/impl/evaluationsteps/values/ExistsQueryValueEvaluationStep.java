@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.values;
 import java.util.Objects;
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
@@ -38,6 +39,7 @@ public final class ExistsQueryValueEvaluationStep implements QueryValueEvaluatio
 	 *              {@link org.eclipse.rdf4j.query.algebra.evaluation.iterator.FilterIterator#existsProbeFunction} for
 	 *              the probe that keeps every physical EXISTS path on the same semantics
 	 */
+	@InternalUseOnly
 	public ExistsQueryValueEvaluationStep(Function<BindingSet, CloseableIteration<BindingSet>> probe) {
 		this.probe = Objects.requireNonNull(probe, "probe");
 		this.statementProbe = null;

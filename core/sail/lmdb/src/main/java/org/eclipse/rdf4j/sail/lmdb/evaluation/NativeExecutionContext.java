@@ -48,8 +48,11 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.NativeExecutionObservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -1262,13 +1265,13 @@ final class NativeExecutionContext implements AutoCloseable {
 			synchronized (this) {
 				if (queryBase == null) {
 					queryBase = bindings == null || bindings.isEmpty()
-							&& !org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin.isTrackedInput(bindings)
-							&& !org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin.of(bindings)
+							&& !BindingSetOrigin.isTrackedInput(bindings)
+							&& !BindingSetOrigin.of(bindings)
 									.hasRetainedMetadata()
-							&& org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings.from(bindings)
+							&& GraphFrameBindings.from(bindings)
 									.retainedParametersForTransport()
 									.isEmpty()
-											? org.eclipse.rdf4j.query.impl.EmptyBindingSet.getInstance()
+											? EmptyBindingSet.getInstance()
 											: NativeEntryBindings.snapshot(bindings);
 				}
 			}

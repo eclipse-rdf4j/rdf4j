@@ -75,7 +75,7 @@ public final class LmdbProjectedJoinWitness implements PackedPhysicalStrategy.Pa
 		var sources = new ArrayList<String>();
 		for (var leaf : leaves) {
 			var leg = LmdbFrontierRowProgram.physicalLeg(leaf, source);
-			if (leg == null || !org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter.coveredByLiteralTest(leaf.pattern(), null)
+			if (leg == null || !LmdbValueIdFilter.coveredByLiteralTest(leaf.pattern(), null)
 					|| !leaf.pattern().getSubjectVar().hasValue() && !Double.isFinite(leaf.subjectDistinct())
 					|| !leaf.pattern().getObjectVar().hasValue() && !Double.isFinite(leaf.objectDistinct())) {
 				return null;

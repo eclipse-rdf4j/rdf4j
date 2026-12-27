@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateAr
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateDisposition;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateKey;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 
 /** Bounded packed adapter whose lifetime owns one generation-consistent mapped statistics view. */
@@ -77,7 +78,7 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 			FrontierStatisticsView statistics, PackedQueryView query, LmdbEstimatorRuntime runtime,
 			boolean datasetUsesStoreDefaults) {
 		this(delegate, mappedCostModel, statistics, query, runtime, datasetUsesStoreDefaults,
-				org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe.BOTH_PLANES, false);
+				FrontierLeafProbe.BOTH_PLANES, false);
 	}
 
 	LmdbFrontierStatisticsCostSession(PackedCostSession delegate, LmdbPackedCostModel mappedCostModel,

@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -375,7 +376,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		}
 		Set<String> shared = new LinkedHashSet<>(leftPattern.getBindingNames());
 		shared.retainAll(rightPattern.getBindingNames());
-		if (shared.isEmpty() || !java.util.Collections.disjoint(shared, context.boundNames())) {
+		if (shared.isEmpty() || !Collections.disjoint(shared, context.boundNames())) {
 			return Optional.empty();
 		}
 		FrontierJoinProbe probe = LmdbFrontierProbeFactory.joinProbe(

@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
@@ -48,7 +49,7 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 	private final QueryEvaluationContext context;
 
 	NativeBindingSetProjectionStep(QueryEvaluationStep arg, Projection projection) {
-		this(arg, projection, new QueryEvaluationContext.Minimal((org.eclipse.rdf4j.query.Dataset) null));
+		this(arg, projection, new QueryEvaluationContext.Minimal((Dataset) null));
 	}
 
 	NativeBindingSetProjectionStep(QueryEvaluationStep arg, Projection projection, QueryEvaluationContext context) {
@@ -258,7 +259,7 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 						: NativeResultCell.unbound();
 			}
 			BindingSetOrigin origin = source.provenance().origin;
-			java.util.HashSet<String> fallback = new java.util.HashSet<>();
+			HashSet<String> fallback = new HashSet<>();
 			for (String name : sourceNames) {
 				if (source.cell(name).state() != NativeResultCell.State.BOUND && !origin.isLocal(name)
 						&& bindings.hasBinding(name)) {
@@ -270,8 +271,8 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 			}
 			origin = BindingSetOrigin.projected(origin, sourceNames, targetNames,
 					BindingSetOrigin.of(includeAllParentBindings ? bindings
-							: org.eclipse.rdf4j.query.impl.EmptyBindingSet.getInstance()));
-			java.util.HashSet<String> absent = new java.util.HashSet<>();
+							: EmptyBindingSet.getInstance()));
+			HashSet<String> absent = new HashSet<>();
 			for (String target : targetNames) {
 				if (cells[indices.get(target)].state() != NativeResultCell.State.BOUND
 						&& origin.parameterValue(target) != null) {

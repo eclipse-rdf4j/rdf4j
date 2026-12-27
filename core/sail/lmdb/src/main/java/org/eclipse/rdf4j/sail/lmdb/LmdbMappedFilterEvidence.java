@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -75,7 +76,7 @@ final class LmdbMappedFilterEvidence {
 
 	private Optional<FilterEvidence> estimate(StatementPattern pattern, ValueExpr condition,
 			LmdbFrontierReadPopulation population, int planeMask,
-			java.util.function.Function<FrontierLeafProbe, FrontierLeafEstimate> estimates) {
+			Function<FrontierLeafProbe, FrontierLeafEstimate> estimates) {
 		BindingSetAssignment anchor = FilterValuesAnchorSupport.safeValuesAnchor(condition);
 		boolean completeTermSemantics = anchor != null;
 		if (anchor == null) {

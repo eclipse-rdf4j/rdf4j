@@ -15,7 +15,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** Immutable identity and shard directory for one directly queryable V2 generation. */
+@InternalUseOnly
 public record FrontierStatisticsManifest(
 		long generationId,
 		long previousGenerationId,

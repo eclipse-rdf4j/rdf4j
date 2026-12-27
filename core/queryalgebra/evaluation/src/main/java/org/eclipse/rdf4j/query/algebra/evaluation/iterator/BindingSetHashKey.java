@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
@@ -62,6 +63,7 @@ public class BindingSetHashKey implements Serializable {
 	}
 
 	/** Evaluation results can depend on origin even when ordinary join-key equality does not. */
+	@InternalUseOnly
 	public static BindingSetHashKey createForEvaluation(String[] names, BindingSet bindings) {
 		BindingSetHashKey mapping = create(names, bindings);
 		return new BindingSetHashKey(mapping.values, BindingSetOrigin.of(bindings).key(List.of(names)));

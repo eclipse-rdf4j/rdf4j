@@ -15,6 +15,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -195,7 +196,7 @@ final class NativeTermDomainPlan implements SlotPlan {
 			return "sort";
 		}
 		return selected.plan.indexName() + "/" + selected.plan.usesAdjacency() + "/"
-				+ java.util.Arrays.toString(selected.plan.prefixFields());
+				+ Arrays.toString(selected.plan.prefixFields());
 	}
 
 	String recipeIdentity(RowState row, int[] keys) {

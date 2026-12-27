@@ -14,6 +14,9 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost;
 import java.util.Map;
 import java.util.OptionalDouble;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
+@InternalUseOnly
 public record SketchEvidence(VariableSetKey key, DistributionSketch sketch, double rows, double distinctRows,
 		EvidenceQuality quality, String provenance, boolean current, boolean stale) {
 

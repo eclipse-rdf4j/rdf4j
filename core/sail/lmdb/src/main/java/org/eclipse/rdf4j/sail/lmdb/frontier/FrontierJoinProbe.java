@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.frontier;
 
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** Two mapped leaf probes joined by one or more exact RDF term-ID component equalities. */
+@InternalUseOnly
 public record FrontierJoinProbe(FrontierLeafProbe left, int leftComponent,
 		FrontierLeafProbe right, int rightComponent, int crossComponentPairMask) {
 

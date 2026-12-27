@@ -14,7 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
@@ -478,7 +481,7 @@ final class LmdbNativeExplain {
 	}
 
 	private static final class Description {
-		final java.util.IdentityHashMap<SlotPlan, java.util.Map<Long, Integer>> seen = new java.util.IdentityHashMap<>();
+		final IdentityHashMap<SlotPlan, Map<Long, Integer>> seen = new IdentityHashMap<>();
 		boolean retained;
 		int identities;
 	}
@@ -495,8 +498,8 @@ final class LmdbNativeExplain {
 
 	private static String describe(SlotPlan plan, String[] slotNames, long boundMask, Description description) {
 		if (description.retained) {
-			java.util.Map<Long, Integer> masks = description.seen.computeIfAbsent(plan,
-					ignored -> new java.util.HashMap<>());
+			Map<Long, Integer> masks = description.seen.computeIfAbsent(plan,
+					ignored -> new HashMap<>());
 			Integer existing = masks.get(boundMask);
 			if (existing != null) {
 				return "SharedPlan#" + existing;

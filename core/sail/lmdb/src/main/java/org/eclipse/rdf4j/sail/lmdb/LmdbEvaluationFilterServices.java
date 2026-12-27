@@ -32,9 +32,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackTarget;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Filter estimation and runtime-target policy behind the statistics interface adapter. */
 final class LmdbEvaluationFilterServices {
+
+	private static final Logger logger = LoggerFactory.getLogger(LmdbEvaluationFilterServices.class);
 
 	private final LmdbLearnedFilterSelectivity learned;
 	private LmdbFilterOutcomeFeedbackDescriptor.ReadIdentity readIdentity;
@@ -414,7 +418,7 @@ final class LmdbEvaluationFilterServices {
 	private void traceRejectedRuntimeTarget(QueryModelNode node, LmdbOperatorFeedbackStats feedback,
 			RuntimeFeedbackContract contract) {
 		if (Boolean.getBoolean("rdf4j.optimizer.lmdb.estimateTrace")) {
-			System.err.println("[lmdb-operator-feedback-trace] event=resolve-runtime-target-rejected"
+			logger.info("[lmdb-operator-feedback-trace] event=resolve-runtime-target-rejected"
 					+ " node=" + (node == null ? "<null>" : node.getClass().getSimpleName())
 					+ " feedback=" + (feedback != null)
 					+ " contract=" + (contract != null)
@@ -427,7 +431,7 @@ final class LmdbEvaluationFilterServices {
 	private static void traceRuntimeTarget(QueryModelNode node, RuntimeFeedbackContract contract,
 			RuntimeFeedbackTarget target) {
 		if (Boolean.getBoolean("rdf4j.optimizer.lmdb.estimateTrace")) {
-			System.err.println("[lmdb-operator-feedback-trace] event=resolve-runtime-target"
+			logger.info("[lmdb-operator-feedback-trace] event=resolve-runtime-target"
 					+ " node=" + node.getClass().getSimpleName() + " active=" + target.active()
 					+ (contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor descriptor
 							? " logical=" + descriptor.logicalKey().digest()

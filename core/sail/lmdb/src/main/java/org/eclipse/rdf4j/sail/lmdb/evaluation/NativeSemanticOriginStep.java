@@ -16,6 +16,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
 /**
  * An ordinary origin-sensitive component over its actual native-backed source. Preparation is scoped to one native
@@ -42,7 +43,7 @@ final class NativeSemanticOriginStep implements QueryEvaluationStep {
 	NativeSemanticOriginStep(TupleExpr expression, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, GenericSubplanDescriptor descriptor,
 			TupleExpr template) {
-		this.enclosingProjection = org.eclipse.rdf4j.query.algebra.helpers.TupleExprs.hasEnclosingProjection(
+		this.enclosingProjection = TupleExprs.hasEnclosingProjection(
 				expression, context.hasEnclosingProjection());
 		this.descriptor = descriptor;
 		this.template = template == null ? descriptor.pinnedExpr() : template;

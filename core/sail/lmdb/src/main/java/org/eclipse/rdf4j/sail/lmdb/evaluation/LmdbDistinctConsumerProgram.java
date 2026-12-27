@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.List;
+import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.Distinct;
@@ -62,7 +63,7 @@ public record LmdbDistinctConsumerProgram(boolean reduced, long predicate, int k
 			return null;
 		}
 		var prefix = source.prefixRunPlan(new int[] { field }, -1L, predicate, -1L, -1L);
-		var keys = prefix == null || !prefix.usesAdjacency() ? java.util.OptionalLong.empty()
+		var keys = prefix == null || !prefix.usesAdjacency() ? OptionalLong.empty()
 				: source.adjacencyKeyDomainCardinality(predicate, field == TripleIndex.SUBJ_IDX);
 		if (keys.isEmpty() || keys.getAsLong() < 0L || rows < keys.getAsLong()) {
 			return null;

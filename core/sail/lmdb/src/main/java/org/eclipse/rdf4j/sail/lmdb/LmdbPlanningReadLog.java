@@ -1301,7 +1301,7 @@ final class LmdbPlanningReadLog {
 			if (group < 0) {
 				return;
 			}
-			List<Long> signature = java.util.Arrays.asList((long) group, (long) hitIndex,
+			List<Long> signature = Arrays.asList((long) group, (long) hitIndex,
 					Double.doubleToLongBits(rows), Double.doubleToLongBits(workRows), Double.doubleToLongBits(leftRows),
 					Double.doubleToLongBits(rightRows), Double.doubleToLongBits(baseRows),
 					Double.doubleToLongBits(baseWorkRows));

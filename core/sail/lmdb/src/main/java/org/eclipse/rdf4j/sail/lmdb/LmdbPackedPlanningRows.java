@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationSco
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorRuntime.ProviderView;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 
 /** Row evidence the packed planner reads from storage, Frontier statistics and adjacency key domains. */
 final class LmdbPackedPlanningRows {
@@ -79,7 +80,7 @@ final class LmdbPackedPlanningRows {
 
 	LmdbPlanningCardinality packedReadRowsQualified(Resource subject, IRI predicate, Value object, Resource context,
 			int repeatedComponentPairMask, LmdbFrontierReadSelection selection,
-			org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView ownedView) {
+			FrontierStatisticsView ownedView) {
 		return providerView().storage()
 				.packedReadRowsQualified(subject, predicate, object, context,
 						repeatedComponentPairMask, selection, ownedView);

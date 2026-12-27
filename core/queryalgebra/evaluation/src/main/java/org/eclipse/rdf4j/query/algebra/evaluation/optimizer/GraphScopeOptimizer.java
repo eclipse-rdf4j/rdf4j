@@ -77,6 +77,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	}
 
 	/** Carries store-defined per-row restrictions when the same statement moves to its selected named graph. */
+	@InternalUseOnly
 	public GraphScopeOptimizer(QueryExecutionPolicy policy,
 			BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
 		this(policy, GraphPreparationSafety.assumingNoPreparer(true), false, copyStatementRestrictions);
@@ -380,6 +381,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	}
 
 	/** Copies only the source owner's row restrictions to each corresponding named-context occurrence. */
+	@InternalUseOnly
 	public static TupleExpr lowerPositiveGraphPattern(Graph graph,
 			BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
 		return canLowerPositiveGraphPattern(graph)
@@ -395,6 +397,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	}
 
 	/** Rebase a proved graph-body scan, retaining its column order and store-owned per-row selection. */
+	@InternalUseOnly
 	public static StatementPattern namedContextStatement(StatementPattern statement, Var graphName,
 			boolean inheritedSelector, BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
 		StatementPattern lowered = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,

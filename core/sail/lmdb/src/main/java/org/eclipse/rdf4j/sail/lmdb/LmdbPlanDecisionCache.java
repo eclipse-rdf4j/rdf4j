@@ -30,6 +30,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -177,7 +178,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 		PUBLICATION_FAILED
 	}
 
-	private final java.util.concurrent.atomic.AtomicLongArray admissionCounts = new java.util.concurrent.atomic.AtomicLongArray(
+	private final AtomicLongArray admissionCounts = new AtomicLongArray(
 			AdmissionDecline.values().length);
 
 	void countAdmission(AdmissionDecline decline) {
@@ -185,8 +186,8 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 	}
 
 	/** The count of every admission outcome since construction, by name; permanent and cheap. */
-	java.util.Map<String, Long> admissionHistogram() {
-		java.util.Map<String, Long> histogram = new java.util.LinkedHashMap<>();
+	Map<String, Long> admissionHistogram() {
+		Map<String, Long> histogram = new LinkedHashMap<>();
 		for (AdmissionDecline decline : AdmissionDecline.values()) {
 			histogram.put(decline.name(), admissionCounts.get(decline.ordinal()));
 		}

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -22,6 +23,7 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 
 /**
@@ -33,6 +35,7 @@ import org.eclipse.rdf4j.model.Value;
  * Cartesian products of exact inputs, pass-through filters). A confidence of {@code 1.0} alone is a calibration
  * statement and never implies exactness, because confidence is propagated as a minimum through heuristic operators.
  */
+@InternalUseOnly
 public record EvidenceProfile(double rows, double workRows, double memoryRows, double confidence, String source,
 		Map<String, VariableEstimate> variables, Map<VariableSetKey, FiniteRelationEstimate> finiteRelations,
 		Map<VariableSetKey, SketchEvidence> sketches, Map<VariableSetKey, SketchEvidence> supportingSketches,
@@ -868,7 +871,7 @@ public record EvidenceProfile(double rows, double workRows, double memoryRows, d
 		return finiteRelations.values()
 				.stream()
 				.filter(relation -> relation.containsAll(names))
-				.max(java.util.Comparator.comparingInt(relation -> relation.variables().size()));
+				.max(Comparator.comparingInt(relation -> relation.variables().size()));
 	}
 
 	private double tupleDistinct(Set<String> vars) {

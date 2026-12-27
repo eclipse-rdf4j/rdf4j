@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.frontier;
 
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** A leaf estimate and its producer-declared coverage guarantee for the selected statistics view. */
+@InternalUseOnly
 public record FrontierLeafEstimate(double pointRows, double lowerRows, double upperRows, double confidence,
 		String source, FrontierFallbackReason fallbackReason, Guarantee guarantee) {
 

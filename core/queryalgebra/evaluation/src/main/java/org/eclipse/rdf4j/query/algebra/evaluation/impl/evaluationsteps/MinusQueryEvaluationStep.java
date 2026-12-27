@@ -72,6 +72,7 @@ public class MinusQueryEvaluationStep implements QueryEvaluationStep {
 		return rightInputBindingNames(difference.getLeftArg(), difference.getRightArg()) == null;
 	}
 
+	@InternalUseOnly
 	public static final String MAX_MATERIALIZED_RIGHT_ROWS_PROPERTY = "org.eclipse.rdf4j.query.algebra.evaluation.minus."
 			+ "maxMaterializedRightRows";
 	private static final long DEFAULT_MAX_MATERIALIZED_RIGHT_ROWS = 1_000_000L;

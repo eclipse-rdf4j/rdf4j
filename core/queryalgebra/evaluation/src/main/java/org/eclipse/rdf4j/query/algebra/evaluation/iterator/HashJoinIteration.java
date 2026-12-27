@@ -61,6 +61,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 	 * inputs in lockstep until one is exhausted; the planner can pin the side instead when it already knows which input
 	 * is smaller, which avoids buffering a prefix of the probe side as well.
 	 */
+	@InternalUseOnly
 	public enum BuildSide {
 		UNKNOWN,
 		LEFT,
@@ -72,6 +73,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 	 * it are spilled to a temporary file and joined with blocks of probe rows by a block nested loop; a negative value
 	 * removes the bound. Read whenever an iteration is created.
 	 */
+	@InternalUseOnly
 	public static final String MAX_BUILD_ROWS_PROPERTY = "org.eclipse.rdf4j.query.algebra.evaluation.hashjoin."
 			+ "maxBuildRows";
 	private static final long DEFAULT_MAX_BUILD_ROWS = 1_000_000L;
@@ -151,6 +153,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 				BuildSide.UNKNOWN, null);
 	}
 
+	@InternalUseOnly
 	public HashJoinIteration(QueryEvaluationStep left, QueryEvaluationStep right,
 			BindingSet bindings,
 			boolean leftJoin, HashJoinBindingContract contract, QueryEvaluationContext context)
@@ -164,6 +167,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 	 * @param joinNode  the join this iteration implements, used to publish actual physical cost counters. May be
 	 *                  {@code null}.
 	 */
+	@InternalUseOnly
 	public HashJoinIteration(QueryEvaluationStep left, QueryEvaluationStep right,
 			BindingSet bindings,
 			boolean leftJoin, String[] joinAttributes, QueryEvaluationContext context, BuildSide buildSide,
@@ -173,6 +177,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 				joinNode);
 	}
 
+	@InternalUseOnly
 	public HashJoinIteration(QueryEvaluationStep left, QueryEvaluationStep right,
 			BindingSet bindings,
 			boolean leftJoin, HashJoinBindingContract contract, QueryEvaluationContext context, BuildSide buildSide,
@@ -186,6 +191,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 	 *                          probe row is emitted alone when no compatible build row satisfies it; for an inner join
 	 *                          rows that fail it are dropped.
 	 */
+	@InternalUseOnly
 	public HashJoinIteration(QueryEvaluationStep left, QueryEvaluationStep right,
 			BindingSet bindings,
 			boolean leftJoin, HashJoinBindingContract contract, QueryEvaluationContext context, BuildSide buildSide,
@@ -625,6 +631,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 	 * Neither input has been consumed beyond the buffered build prefix at that point, so a subclass that has a cheaper
 	 * sound fallback than the spilled block nested loop may throw here to abandon this iteration.
 	 */
+	@InternalUseOnly
 	protected void beforeBuildSpill() throws QueryEvaluationException {
 	}
 

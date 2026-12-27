@@ -57,12 +57,12 @@ final class LmdbNativeFactorAlgebra {
 		return candidate(plan, null);
 	}
 
-	static boolean candidate(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean candidate(SlotPlan plan, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (facts == null) {
 			if (!(plan instanceof NativeValuesFoldPlan)) {
 				return candidateUncached(plan, null);
 			}
-			facts = new java.util.IdentityHashMap<>();
+			facts = new IdentityHashMap<>();
 		}
 		Boolean previous = facts.get(plan);
 		if (previous != null) {
@@ -73,7 +73,7 @@ final class LmdbNativeFactorAlgebra {
 		return result;
 	}
 
-	static boolean candidateUncached(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean candidateUncached(SlotPlan plan, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (plan instanceof NativeValuesFoldPlan guard) {
 			return candidate(guard.folded, facts) || candidate(guard.original, facts);
 		}

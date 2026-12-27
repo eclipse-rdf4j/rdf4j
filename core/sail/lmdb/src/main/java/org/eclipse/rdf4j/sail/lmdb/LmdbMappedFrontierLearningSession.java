@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey.UnkeyableOperatorException;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 
 /**
  * Query-local learning bridge for a directly queryable V2 statistics generation. It deliberately derives all identities
@@ -119,7 +120,7 @@ final class LmdbMappedFrontierLearningSession {
 	LmdbMappedFrontierLearningSession(LmdbEstimatorRuntime runtime, PackedQueryView query,
 			boolean datasetUsesStoreDefaults, LmdbPhysicalEventOrigins physicalOrigins) {
 		this(runtime, query, datasetUsesStoreDefaults, physicalOrigins,
-				org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe.BOTH_PLANES);
+				FrontierLeafProbe.BOTH_PLANES);
 	}
 
 	LmdbMappedFrontierLearningSession(LmdbEstimatorRuntime runtime, PackedQueryView query,

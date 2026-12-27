@@ -773,12 +773,12 @@ final class LmdbNativeAggregateCompiler {
 		return memoReadMask(plan, null);
 	}
 
-	static long memoReadMask(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Long> facts) {
+	static long memoReadMask(SlotPlan plan, IdentityHashMap<SlotPlan, Long> facts) {
 		if (facts == null) {
 			if (!(plan instanceof NativeValuesFoldPlan)) {
 				return memoReadMaskUncached(plan, null);
 			}
-			facts = new java.util.IdentityHashMap<>();
+			facts = new IdentityHashMap<>();
 		}
 		Long previous = facts.get(plan);
 		if (previous != null) {
@@ -789,7 +789,7 @@ final class LmdbNativeAggregateCompiler {
 		return result;
 	}
 
-	static long memoReadMaskUncached(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Long> facts) {
+	static long memoReadMaskUncached(SlotPlan plan, IdentityHashMap<SlotPlan, Long> facts) {
 		if (plan instanceof NativeValuesFoldPlan guard) {
 			long fast = memoReadMask(guard.folded, facts), ordinary = memoReadMask(guard.original, facts);
 			return fast < 0L || ordinary < 0L ? -1L : fast | ordinary | guard.inputMask;

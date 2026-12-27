@@ -36,6 +36,8 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
+import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -59,6 +61,7 @@ import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -154,9 +157,9 @@ final class LmdbPackedCostModel
 	private static final int MAX_EXACT_FINITE_DOMAIN_PROBES = 64;
 	static final String FINITE_DOMAIN_EXACT_SOURCE = "lmdb-finite-domain-exact-count";
 	static final String FINITE_DOMAIN_EXACT_DECLINE_METRIC = "plannedFiniteDomainExactDecline";
-	/** Off ({@code false}) restores the Frontier estimate for every finite domain; on by default. */
 	/** Off ({@code false}) restores rows-per-key estimates that assume every path row hits a key of the pattern. */
 	static final String PATH_PREFIX_CONTAINMENT_PROPERTY = "rdf4j.optimizer.lmdb.pathPrefixContainment";
+	/** Off ({@code false}) restores the Frontier estimate for every finite domain; on by default. */
 	static final String FINITE_DOMAIN_EXACT_PROPERTY = "rdf4j.optimizer.lmdb.finiteDomainExactCount";
 	/**
 	 * Off ({@code false}) restores the scalar path estimate whenever the shared correlated reserve refuses the full
@@ -4363,7 +4366,7 @@ final class LmdbPackedCostModel
 		}
 		int source = query.childRelationId(projection, 0);
 		var physicalInput = context.selectedInput();
-		if (owner instanceof org.eclipse.rdf4j.query.algebra.Distinct && query.isInnerJoin(source)
+		if (owner instanceof Distinct && query.isInnerJoin(source)
 				&& physicalInput.sourceRelationId(0) == projection && physicalInput.size() > 2
 				&& physicalInput.isJoin(1)) {
 			long n = physicalInput.size();
@@ -4874,7 +4877,7 @@ final class LmdbPackedCostModel
 				estimate.getUpper95PassRatio());
 		output.putPlannedDoubleMetric(TelemetryMetricNames.PLANNED_FILTER_CONFIDENCE,
 				estimate.getConfidenceScore());
-		String passSource = estimate.getSource().name().toLowerCase(java.util.Locale.ROOT);
+		String passSource = estimate.getSource().name().toLowerCase(Locale.ROOT);
 		output.putPlannedStringMetric(TelemetryMetricNames.FILTER_SELECTIVITY_SOURCE, passSource);
 		output.putPlannedStringMetric("plannedFilterPassSource", passSource);
 		if (estimate.getEvidenceCount() >= 0L) {
@@ -5662,7 +5665,7 @@ final class LmdbPackedCostModel
 				return;
 			}
 			TupleExpr next = pending.pop();
-			if (next instanceof org.eclipse.rdf4j.query.algebra.Union union && !union.isVariableScopeChange()) {
+			if (next instanceof Union union && !union.isVariableScopeChange()) {
 				pending.push(union.getRightArg());
 				pending.push(union.getLeftArg());
 				continue;
@@ -6522,7 +6525,7 @@ final class LmdbPackedCostModel
 		if (source == null) {
 			return false;
 		}
-		String normalized = source.toLowerCase(java.util.Locale.ROOT);
+		String normalized = source.toLowerCase(Locale.ROOT);
 		return normalized.startsWith("exact") || normalized.contains("finite") || normalized.contains("omni");
 	}
 
@@ -6965,8 +6968,8 @@ final class LmdbPackedCostModel
 
 	private FrontierLeafProbe nativePrefixProbe(FiniteLookupKey prefix) {
 		// The raw physical API does not encode the query alias for a bound default context; null itself means ANY.
-		if (org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL.equals(prefix.graph())
-				|| org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(prefix.graph())) {
+		if (RDF4J.NIL.equals(prefix.graph())
+				|| SESAME.NIL.equals(prefix.graph())) {
 			return null;
 		}
 		// Context-less native requests range over all contexts; named-only and variable equality are residual tests.
@@ -7356,7 +7359,7 @@ final class LmdbPackedCostModel
 		}
 		accessScratch.clear();
 		runtime.describePackedAccessPath(lookupMask, accessRows, invocations,
-				"frontier-v2-mapped-semi-anti-" + role.toLowerCase(java.util.Locale.ROOT), accessScratch);
+				"frontier-v2-mapped-semi-anti-" + role.toLowerCase(Locale.ROOT), accessScratch);
 		if (accessScratch.indexName() != null) {
 			output.putPlannedStringMetric("plannedSemiAnti" + role + "IndexName", accessScratch.indexName());
 		}

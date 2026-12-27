@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -287,7 +288,7 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 			return false;
 		}
 		int[] fields = plan.prefixFields();
-		return fields.length == 1 && fields[0] == org.eclipse.rdf4j.sail.lmdb.TripleIndex.SUBJ_IDX;
+		return fields.length == 1 && fields[0] == TripleIndex.SUBJ_IDX;
 	}
 
 	private static void collect(LmdbPrefixRunCursor cursor, LongHistogram histogram) throws IOException {

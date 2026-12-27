@@ -17,6 +17,8 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 
@@ -70,12 +72,12 @@ interface SlotPlan {
 		return requiresPhysicalCells(plan, null);
 	}
 
-	static boolean requiresPhysicalCells(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean requiresPhysicalCells(SlotPlan plan, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (facts == null) {
 			if (!(plan instanceof NativeValuesFoldPlan)) {
 				return requiresPhysicalCellsUncached(plan, null);
 			}
-			facts = new java.util.IdentityHashMap<>();
+			facts = new IdentityHashMap<>();
 		}
 		Boolean previous = facts.get(plan);
 		if (previous != null) {
@@ -86,7 +88,7 @@ interface SlotPlan {
 		return result;
 	}
 
-	static boolean requiresPhysicalCellsUncached(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean requiresPhysicalCellsUncached(SlotPlan plan, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (plan instanceof NativeValuesFoldPlan guard) {
 			return requiresPhysicalCells(guard.folded, facts) || requiresPhysicalCells(guard.original, facts);
 		}
@@ -292,12 +294,12 @@ interface SlotPlan {
 		return assuredMask(plan, null);
 	}
 
-	static long assuredMask(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Long> facts) {
+	static long assuredMask(SlotPlan plan, IdentityHashMap<SlotPlan, Long> facts) {
 		if (facts == null) {
 			if (!(plan instanceof NativeValuesFoldPlan)) {
 				return assuredMaskUncached(plan, null);
 			}
-			facts = new java.util.IdentityHashMap<>();
+			facts = new IdentityHashMap<>();
 		}
 		Long previous = facts.get(plan);
 		if (previous != null) {
@@ -308,7 +310,7 @@ interface SlotPlan {
 		return result;
 	}
 
-	static long assuredMaskUncached(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Long> facts) {
+	static long assuredMaskUncached(SlotPlan plan, IdentityHashMap<SlotPlan, Long> facts) {
 		if (plan instanceof NativeValuesFoldPlan guard) {
 			return assuredMask(guard.folded, facts) & assuredMask(guard.original, facts);
 		}
@@ -394,12 +396,12 @@ interface SlotPlan {
 		return encounterOrderReplaySafe(plan, null);
 	}
 
-	static boolean encounterOrderReplaySafe(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean encounterOrderReplaySafe(SlotPlan plan, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (facts == null) {
 			if (!(plan instanceof NativeValuesFoldPlan)) {
 				return encounterOrderReplaySafeUncached(plan, null);
 			}
-			facts = new java.util.IdentityHashMap<>();
+			facts = new IdentityHashMap<>();
 		}
 		Boolean previous = facts.get(plan);
 		if (previous != null) {
@@ -410,7 +412,7 @@ interface SlotPlan {
 		return result;
 	}
 
-	static boolean encounterOrderReplaySafeUncached(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean encounterOrderReplaySafeUncached(SlotPlan plan, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (plan instanceof NativeValuesFoldPlan guard) {
 			return encounterOrderReplaySafe(guard.folded, facts) && encounterOrderReplaySafe(guard.original, facts);
 		}
@@ -538,7 +540,7 @@ interface SlotPlan {
 			return fixedValueOutputMask(join.left) | fixedValueOutputMask(join.right);
 		}
 		if (plan instanceof NativeSubqueryPlan subquery && subquery.frameInputMask() == 0L
-				&& subquery.hoistableAcross(java.util.Set.of())) {
+				&& subquery.hoistableAcross(Set.of())) {
 			return 0L;
 		}
 		if (plan instanceof FilterPlan filter) {

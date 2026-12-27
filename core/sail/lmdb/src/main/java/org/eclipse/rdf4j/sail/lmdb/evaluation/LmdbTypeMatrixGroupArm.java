@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.UNKNOWN_ID;
 
 import java.io.IOException;
+import java.io.Serializable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -130,7 +131,7 @@ record LmdbTypeMatrixGroupArm(String identity, long sourcePredicate, long target
 	}
 
 	record Population(double edges, double sourceTypes, double targetTypes, double predicateRuns, int planes)
-			implements java.io.Serializable {
+			implements Serializable {
 		static Population capture(NativeLmdbQuerySource source, long left, long right, boolean filtered) {
 			var profile = source.pinnedLmdbSweepProfile();
 			if (profile == null || profile.sources() <= 0 || profile.entries() < 0) {

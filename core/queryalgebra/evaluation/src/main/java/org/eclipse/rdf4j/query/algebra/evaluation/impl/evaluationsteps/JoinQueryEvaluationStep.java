@@ -617,7 +617,6 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 	}
 
 	private static boolean isHashJoinHint(Join join) {
-		// if(true) return false;
 		if (!"hash".equals(join.getStringMetricPlanned("optimizer.joinAlgorithmHint"))) {
 			return false;
 		}

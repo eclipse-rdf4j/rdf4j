@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.AbstractBindingSet;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -31,7 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
  * arbitrary external terms. The resolved values and GRAPH provenance remain usable after that space closes.
  */
 final class NativeEntryBindings extends AbstractBindingSet implements GraphFrameBindings.Carrier,
-		org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin.ReadOnlyCarrier {
+		BindingSetOrigin.ReadOnlyCarrier {
 
 	private static final long serialVersionUID = 1L;
 
@@ -82,7 +83,7 @@ final class NativeEntryBindings extends AbstractBindingSet implements GraphFrame
 			}
 		}
 		copy.setGraphFrameBindings(GraphFrameBindings.from(bindings));
-		org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin.copy(bindings, copy);
+		BindingSetOrigin.copy(bindings, copy);
 		return copy;
 	}
 
@@ -142,13 +143,13 @@ final class NativeEntryBindings extends AbstractBindingSet implements GraphFrame
 	}
 
 	@Override
-	public org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin getBindingSetOrigin() {
-		return org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin.of(values);
+	public BindingSetOrigin getBindingSetOrigin() {
+		return BindingSetOrigin.of(values);
 	}
 
 	@Override
 	public boolean isBindingSetOriginTracked() {
-		return org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin.isTrackedInput(values);
+		return BindingSetOrigin.isTrackedInput(values);
 	}
 
 	@Override

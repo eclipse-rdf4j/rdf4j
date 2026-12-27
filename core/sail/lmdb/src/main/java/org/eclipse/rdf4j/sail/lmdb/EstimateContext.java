@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceZeroStatus;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
 import org.eclipse.rdf4j.sail.lmdb.estimation.QuadSnapshotIdentity;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 
 /** One normalized context for every semantic estimate. */
 record EstimateContext(BindingUniverse universe, BindingMask boundMask,
@@ -59,7 +60,7 @@ record EstimateContext(BindingUniverse universe, BindingMask boundMask,
 		this(universe, boundMask, finiteBindings, prefixEstimate, invocationCount, evidencePolicy, estimationTier,
 				snapshotIdentity, snapshotVersion, learnedRevision, metricsPreference, exactProbePermitted, graphDomain,
 				filterReadContext, LmdbFrontierReadPopulation.PHYSICAL_DEFAULT,
-				org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe.BOTH_PLANES, -1L);
+				FrontierLeafProbe.BOTH_PLANES, -1L);
 	}
 
 	EstimateContext(BindingUniverse universe, BindingMask boundMask,

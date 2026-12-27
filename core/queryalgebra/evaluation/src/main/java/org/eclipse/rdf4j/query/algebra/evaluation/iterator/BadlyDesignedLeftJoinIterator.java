@@ -16,6 +16,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.iterator;
 import java.util.NoSuchElementException;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
@@ -92,6 +93,7 @@ public class BadlyDesignedLeftJoinIterator extends LookAheadIteration<BindingSet
 	 * @param inputBindings the OPTIONAL's input bindings
 	 * @param problemVars   the input's binding names that only the optional part mentions
 	 */
+	@InternalUseOnly
 	public static CloseableIteration<BindingSet> scopeFiltered(QueryEvaluationStep independent,
 			BindingSet inputBindings, Set<String> problemVars) {
 		CloseableIteration<BindingSet> result = independent.evaluate(getFilteredBindings(inputBindings, problemVars));

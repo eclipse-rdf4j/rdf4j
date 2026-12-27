@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -38,6 +39,8 @@ import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -111,7 +114,7 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 
 	/** The row this extension hands to an ORDER BY above it; its assignments here are variables and constants. */
 	BindingSet orderInputRow(BindingSet source) {
-		var result = new org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet(source);
+		var result = new QueryBindingSet(source);
 		for (Assignment assignment : assignments) {
 			NativeValueOutcome outcome = assignment.evaluator().evaluate(result);
 			if (outcome.isBound()) {
@@ -296,7 +299,7 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 				cells[indices.get(assignment.name())] = assignment.physical()
 						.evaluate(current,
 								delegate.executionContext());
-				provenance = new NativeRowProvenance(provenance.origin.producing(java.util.Set.of(assignment.name())),
+				provenance = new NativeRowProvenance(provenance.origin.producing(Set.of(assignment.name())),
 						provenance.graphs.without(assignment.name()));
 				current = new NativeResultRow(schema, cells, provenance);
 			}
@@ -440,7 +443,7 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			}
 			try {
 				BindingSet source = delegate.next();
-				org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet result = new org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet(
+				QueryBindingSet result = new QueryBindingSet(
 						source);
 				for (Assignment assignment : assignments) {
 					NativeValueOutcome outcome = assignment.evaluator().evaluate(result, executionContext);
@@ -449,9 +452,9 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 					} else {
 						result.removeBinding(assignment.name());
 					}
-					org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin.set(result,
-							org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin.of(result)
-									.producing(java.util.Set.of(assignment.name())));
+					BindingSetOrigin.set(result,
+							BindingSetOrigin.of(result)
+									.producing(Set.of(assignment.name())));
 				}
 				return result;
 			} catch (RuntimeException | Error e) {

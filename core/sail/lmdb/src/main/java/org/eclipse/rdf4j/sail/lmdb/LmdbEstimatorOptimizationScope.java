@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -54,7 +55,7 @@ final class LmdbEstimatorOptimizationScope {
 
 	LmdbEstimatorOptimizationScope(LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator,
 			LmdbExactFiniteSurfaceCache exactFiniteSurfaceCache, long dataRevision,
-			java.util.function.LongSupplier currentRevision) {
+			LongSupplier currentRevision) {
 		finiteSurfaces = new LmdbFiniteSurfaceCache(
 				finiteJoinSurfaceEstimator, this, exactFiniteSurfaceCache, dataRevision, currentRevision);
 	}

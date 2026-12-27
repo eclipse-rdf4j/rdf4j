@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 import java.util.Objects;
 import java.util.OptionalDouble;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PlanningMetrics;
 
@@ -21,6 +22,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PlanningMet
  * Detached boundary result from one query-local packed planning call. {@code totalCost} is NaN when the selected plan
  * has no supported price; {@link #totalPrice()} exposes that distinction without using a numeric comparison proxy.
  */
+@InternalUseOnly
 public record PackedPlanningResult(TupleExpr selectedPlan, double outputRows, double totalCost,
 		PlanningMetrics metrics, boolean workLimitReached, boolean deadlineReached, long ruleProofMask,
 		PackedSearchCompletionStatus completionStatus, long retainedBytes, PackedPlanDecisionSummary decisionSummary) {

@@ -4387,7 +4387,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				}
 			}
 		}
-		return java.util.Arrays.copyOf(result, distinct);
+		return Arrays.copyOf(result, distinct);
 	}
 
 	private boolean plannerStatisticsAvailable(LmdbAdjacencyReadView view) {

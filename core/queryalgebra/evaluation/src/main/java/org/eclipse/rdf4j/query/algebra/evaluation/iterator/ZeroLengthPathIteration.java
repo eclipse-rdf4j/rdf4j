@@ -59,6 +59,7 @@ public class ZeroLengthPathIteration extends LookAheadIteration<BindingSet> {
 
 	public static final String ANON_SEQUENCE_VAR = "zero_length_internal_seq";
 
+	@InternalUseOnly
 	public static final String ZERO_LENGTH_CANDIDATE_ROWS_ACTUAL = "optimizer.zeroLengthPathCandidateRowsActual";
 
 	public static final String ZERO_LENGTH_RETURNED_ROWS_ACTUAL = "optimizer.zeroLengthPathReturnedRowsActual";
@@ -140,6 +141,7 @@ public class ZeroLengthPathIteration extends LookAheadIteration<BindingSet> {
 		this(evaluationStrategyImpl, null, subjectVar, objVar, subj, obj, contextVar, bindings, context);
 	}
 
+	@InternalUseOnly
 	public ZeroLengthPathIteration(EvaluationStrategy evaluationStrategyImpl, ZeroLengthPath node, Var subjectVar,
 			Var objVar, Value subj, Value obj, Var contextVar, BindingSet bindings, QueryEvaluationContext context) {
 		this(evaluationStrategyImpl, node, subjectVar, objVar, subj, obj, contextVar, bindings, context, false, null);

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.Arrays;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Group;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 
 /** A serial global COUNT(DISTINCT) whose compiled input proves sorted root enumeration and first-witness traversal. */
+@InternalUseOnly
 public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote quote, long roots)
 		implements LmdbStructuralGroupProgram.Arm {
 	public static final String PATH = "irAggregateDistinctWitness";

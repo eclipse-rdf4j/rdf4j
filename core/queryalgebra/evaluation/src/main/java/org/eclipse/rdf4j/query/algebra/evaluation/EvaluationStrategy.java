@@ -142,6 +142,7 @@ public interface EvaluationStrategy extends FederatedServiceResolver {
 	 * @param context the evaluation context of the enclosing query
 	 * @return the compiled step
 	 */
+	@InternalUseOnly
 	default QueryEvaluationStep precompileRuntimeSubtree(TupleExpr expr, QueryEvaluationContext context) {
 		return precompile(expr, context);
 	}
@@ -154,6 +155,7 @@ public interface EvaluationStrategy extends FederatedServiceResolver {
 	 * @param expr expression that is to be evaluated later
 	 * @return a reusable value-expression evaluation step
 	 */
+	@InternalUseOnly
 	default QueryValueEvaluationStep precompile(ValueExpr expr) {
 		return bindings -> evaluate(expr, bindings);
 	}

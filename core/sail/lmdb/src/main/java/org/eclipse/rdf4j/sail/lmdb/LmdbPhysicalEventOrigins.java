@@ -18,6 +18,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 
 /** Query-local physical ancestry only; owns no logical proof nodes and never changes an estimated quantity. */
 final class LmdbPhysicalEventOrigins implements AutoCloseable {
@@ -31,7 +32,7 @@ final class LmdbPhysicalEventOrigins implements AutoCloseable {
 	private boolean sourceAttempted;
 
 	LmdbPhysicalEventOrigins(PackedQueryView query, boolean datasetUsesStoreDefaults) {
-		this(query, datasetUsesStoreDefaults, org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe.BOTH_PLANES);
+		this(query, datasetUsesStoreDefaults, FrontierLeafProbe.BOTH_PLANES);
 	}
 
 	LmdbPhysicalEventOrigins(PackedQueryView query, boolean datasetUsesStoreDefaults, int planeMask) {

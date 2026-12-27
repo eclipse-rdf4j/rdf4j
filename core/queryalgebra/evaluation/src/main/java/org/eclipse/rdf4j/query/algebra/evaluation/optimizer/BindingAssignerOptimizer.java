@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
@@ -71,6 +72,7 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 	 * @param tupleExpr the expression to substitute into; it is modified in place
 	 * @param bindings  the bindings to substitute
 	 */
+	@InternalUseOnly
 	public static void substituteInScope(TupleExpr tupleExpr, BindingSet bindings) {
 		if (!bindings.isEmpty()) {
 			tupleExpr.visit(new ScopedVarVisitor(bindings));

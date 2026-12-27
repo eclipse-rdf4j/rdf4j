@@ -308,11 +308,13 @@ public class TupleExprs {
 	 * The projection evaluator preserves the complete incoming row only below another projection. A projection with no
 	 * such ancestor emits a new result frame, regardless of the parser's subquery flag.
 	 */
+	@InternalUseOnly
 	public static boolean projectionIncludesParentBindings(Projection projection) {
 		return hasEnclosingProjection(projection, false);
 	}
 
 	/** Shared live or detached projection provenance, independent of the evaluation-context implementation. */
+	@InternalUseOnly
 	public static boolean hasEnclosingProjection(QueryModelNode node, boolean detachedEnclosingProjection) {
 		if (detachedEnclosingProjection) {
 			return true;
@@ -333,11 +335,13 @@ public class TupleExprs {
 	 * Aliases map source production to exported targets; transparent tuple wrappers preserve that provenance. An opaque
 	 * source below a closing projection cannot prove that parameterizing the projection is safe.
 	 */
+	@InternalUseOnly
 	public static boolean requiresIndependentProjectionInput(TupleExpr expression, Set<String> siblingNames) {
 		return requiresIndependentProjectionInput(expression, siblingNames, false);
 	}
 
 	/** The same output-frame proof when an enclosing projection was detached for evaluation. */
+	@InternalUseOnly
 	public static boolean requiresIndependentProjectionInput(TupleExpr expression, Set<String> siblingNames,
 			boolean detachedEnclosingProjection) {
 		if (siblingNames.isEmpty()) {
@@ -348,6 +352,7 @@ public class TupleExprs {
 	}
 
 	/** Locally produced closing-projection outputs, with aliases and transparent wrappers preserved. */
+	@InternalUseOnly
 	public static Set<String> independentlyProducedProjectionBindingNames(TupleExpr expression) {
 		return independentlyProducedProjectionBindingNames(expression, false);
 	}
@@ -450,6 +455,7 @@ public class TupleExprs {
 	}
 
 	/** The declared LATERAL parameters still visible through every intervening projection source list. */
+	@InternalUseOnly
 	public static Set<String> lateralSubstitutedNames(QueryModelNode node) {
 		Set<String> substituted = new LinkedHashSet<>();
 		Set<String> visible = null;
@@ -497,6 +503,7 @@ public class TupleExprs {
 	 * filter remain visible, including request parameters; implicit columns of an inner VALUES relation do not acquire
 	 * sibling bindings. EXISTS bodies and binding-assignment substitution retain their real input frame separately.
 	 */
+	@InternalUseOnly
 	public static Set<String> filterConditionBindingNames(ValueExpr condition, boolean scopeChange,
 			TupleExpr argument, Function<TupleExpr, Set<String>> bindingNames) {
 		Set<String> retained = new LinkedHashSet<>(declaredOutputBindingNames(argument, bindingNames));
@@ -513,6 +520,7 @@ public class TupleExprs {
 	 * Declared tuple outputs, excluding scalar subquery locals that legacy Filter#getBindingNames also reports. These
 	 * are names, not a proof of actual row production or assurance; opaque tuple operators retain their own contract.
 	 */
+	@InternalUseOnly
 	public static Set<String> declaredOutputBindingNames(TupleExpr expression,
 			Function<TupleExpr, Set<String>> bindingNames) {
 		if (bindingNames instanceof DeclaredOutputBindings memo) {
@@ -523,6 +531,7 @@ public class TupleExprs {
 	}
 
 	/** Invocation-local memo of this same derivation; clear it after structural or header rewrites. */
+	@InternalUseOnly
 	public static final class DeclaredOutputBindings implements Function<TupleExpr, Set<String>> {
 		private final Function<TupleExpr, Set<String>> leafNames;
 		private final Map<TupleExpr, Set<String>> names = new IdentityHashMap<>();
@@ -596,9 +605,11 @@ public class TupleExprs {
 	}
 
 	/** Complete standard-algebra observations, including names stored outside Var nodes. Opaque inputs stay unknown. */
+	@InternalUseOnly
 	public record ConditionBindingDomain(Set<String> names, boolean known) {
 	}
 
+	@InternalUseOnly
 	public static ConditionBindingDomain conditionBindingDomain(ValueExpr condition) {
 		return bindingObservationDomain(condition);
 	}
@@ -608,6 +619,7 @@ public class TupleExprs {
 		return bindingObservationDomain(condition, true);
 	}
 
+	@InternalUseOnly
 	public static ConditionBindingDomain tupleBindingObservationDomain(TupleExpr expression) {
 		return bindingObservationDomain(expression);
 	}
@@ -765,6 +777,7 @@ public class TupleExprs {
 		return observed.known() && retainedNames.containsAll(observed.names());
 	}
 
+	@InternalUseOnly
 	public static boolean isPartOfSubQuery(QueryModelNode node) {
 		for (QueryModelNode current = node; current != null; current = current.getParentNode()) {
 			if (current instanceof SubQueryValueOperator) {
@@ -774,6 +787,7 @@ public class TupleExprs {
 		return false;
 	}
 
+	@InternalUseOnly
 	public static boolean containsSubQueryValueOperator(ValueExpr condition) {
 		boolean[] found = { false };
 		condition.visit(new AbstractQueryModelVisitor<RuntimeException>() {

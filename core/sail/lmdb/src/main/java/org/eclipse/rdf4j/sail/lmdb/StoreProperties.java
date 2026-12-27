@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 class StoreProperties {
 	/**
@@ -89,7 +90,7 @@ class StoreProperties {
 	/** Serializes publications without holding the state monitor during filesystem operations. */
 	private final Object saveLock = new Object();
 	/** One monitor per properties file in this process; see {@link #save()}. */
-	private static final java.util.concurrent.ConcurrentHashMap<Path, Object> FILE_SAVE_LOCKS = new java.util.concurrent.ConcurrentHashMap<>();
+	private static final ConcurrentHashMap<Path, Object> FILE_SAVE_LOCKS = new ConcurrentHashMap<>();
 	/** Identity changes whenever a serialized property is mutated. Guarded by this object's monitor. */
 	private Object revision = new Object();
 	/** The last file contents known to have completed a load or atomic save; guarded by this monitor. */

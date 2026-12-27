@@ -22,12 +22,14 @@ import java.util.concurrent.Callable;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.DerivedStateBuildExecutor;
 import org.eclipse.rdf4j.sail.lmdb.DerivedStateBuildProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Two-pass, bounded-heap builder for the directly queryable V2 core leaf layer. */
+@InternalUseOnly
 public final class FrontierStatisticsBuilder {
 
 	private static final Logger logger = LoggerFactory.getLogger(FrontierStatisticsBuilder.class);

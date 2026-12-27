@@ -150,6 +150,7 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * @return An iterator over the relevant statements.
 	 * @throws QueryEvaluationException If the triple source failed to get the statements.
 	 */
+	@InternalUseOnly
 	default CloseableIteration<? extends Statement> getStatements(StatementPattern statementPattern, Resource subj,
 			IRI pred, Value obj, Resource... contexts) throws QueryEvaluationException {
 		return getStatements(subj, pred, obj, contexts);
@@ -190,6 +191,7 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * @return The number of relevant statements.
 	 * @throws QueryEvaluationException If the triple source failed to count the statements.
 	 */
+	@InternalUseOnly
 	default long getStatementCount(StatementPattern statementPattern, Resource subj, IRI pred, Value obj,
 			Resource... contexts) throws QueryEvaluationException {
 		return getStatementCount(subj, pred, obj, contexts);

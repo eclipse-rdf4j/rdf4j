@@ -245,6 +245,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 	 * the request syntax. The per-row and the batched route use the same set, so a row's origin facts do not depend on
 	 * the route. Call after the SERVICE references are initialized.
 	 */
+	@InternalUseOnly
 	public static Set<String> producedNames(Service service) {
 		TupleExpr body = service.getServiceExpr();
 		QueryAlgebraBindingAnalysis.OutputFacts outputs = QueryAlgebraBindingAnalysis

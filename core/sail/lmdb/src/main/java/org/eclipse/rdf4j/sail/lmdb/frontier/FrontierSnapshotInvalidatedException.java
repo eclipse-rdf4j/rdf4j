@@ -13,9 +13,12 @@ package org.eclipse.rdf4j.sail.lmdb.frontier;
 
 import java.io.IOException;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Signals that a pinned Frontier source was renewed and can no longer represent one immutable snapshot.
  */
+@InternalUseOnly
 public class FrontierSnapshotInvalidatedException extends IOException {
 
 	private static final long serialVersionUID = 9214940856803687832L;

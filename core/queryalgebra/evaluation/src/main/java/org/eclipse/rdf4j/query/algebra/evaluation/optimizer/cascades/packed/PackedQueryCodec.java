@@ -22,7 +22,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -1004,7 +1007,7 @@ final class PackedQueryCodec {
 				seedRole(group, context, PackedPredicateRange.KIND_IRI | PackedPredicateRange.KIND_BNODE);
 			}
 			if (domainFacts.isProvenEmpty(group) || predicateVar == null || context != pattern.getContextVar()
-					|| !(predicateVar.getValue() instanceof org.eclipse.rdf4j.model.IRI predicate)) {
+					|| !(predicateVar.getValue() instanceof IRI predicate)) {
 				return;
 			}
 			if (subject != null) {
@@ -1079,10 +1082,10 @@ final class PackedQueryCodec {
 				}
 				return false;
 			}
-			if (value instanceof org.eclipse.rdf4j.model.Literal literal) {
-				org.eclipse.rdf4j.model.base.CoreDatatype datatype = literal.getCoreDatatype();
+			if (value instanceof Literal literal) {
+				CoreDatatype datatype = literal.getCoreDatatype();
 				if (range.datatypeBits() != 0L && datatype.isXSDDatatype()
-						&& !range.hasDatatype((org.eclipse.rdf4j.model.base.CoreDatatype.XSD) datatype)) {
+						&& !range.hasDatatype((CoreDatatype.XSD) datatype)) {
 					return false;
 				}
 				if ((range.universalBits() & PackedPredicateRange.UNIVERSAL_CANONICAL_INTEGER) != 0

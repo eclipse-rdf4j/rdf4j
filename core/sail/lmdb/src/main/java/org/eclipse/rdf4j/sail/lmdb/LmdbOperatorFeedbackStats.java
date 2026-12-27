@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
@@ -80,6 +82,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorLearn
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRolloutProfile;
 import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
+import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorPersistenceLocation;
@@ -490,7 +493,7 @@ final class LmdbOperatorFeedbackStats {
 	private void publishRuntimeFeedbackTargetsInScope(RuntimeFeedbackTarget[] targets, int targetCount,
 			boolean rootCompleted, LmdbFeedbackReadAuthority.Publication publication) {
 		if (estimateTraceEnabled) {
-			System.err.println("[lmdb-operator-feedback-trace] event=publish-runtime-targets"
+			logger.info("[lmdb-operator-feedback-trace] event=publish-runtime-targets"
 					+ " targetCount=" + targetCount + " rootCompleted=" + rootCompleted);
 		}
 		if (targets == null || targetCount <= 0) {
@@ -690,7 +693,7 @@ final class LmdbOperatorFeedbackStats {
 				|| observation.statisticalSampleWeight() != 1L) {
 			// Also an operator that was never opened, or whose root did not complete: neither has any weight.
 			if (estimateTraceEnabled) {
-				System.err.println("[lmdb-operator-feedback-trace] event=publish-runtime-observation-rejected"
+				logger.info("[lmdb-operator-feedback-trace] event=publish-runtime-observation-rejected"
 						+ " targetGeneration=" + destination.generation
 						+ " currentGeneration=" + runtimeTargetGeneration
 						+ " observation=" + (observation != null)
@@ -702,7 +705,7 @@ final class LmdbOperatorFeedbackStats {
 		}
 		if (estimateTraceEnabled
 				&& destination.contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor descriptor) {
-			System.err.println("[lmdb-operator-feedback-trace] event=publish-runtime-observation"
+			logger.info("[lmdb-operator-feedback-trace] event=publish-runtime-observation"
 					+ " logical=" + descriptor.logicalKey().digest()
 					+ " applicability=" + descriptor.applicability().digest()
 					+ " physical=" + descriptor.physicalKey().digest()
@@ -775,7 +778,7 @@ final class LmdbOperatorFeedbackStats {
 			fact.statementMutationStamp = appliedStatementMutationStamp;
 			if (estimateTraceEnabled
 					&& destination.contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor descriptor) {
-				System.err.println("[lmdb-operator-feedback-trace] event=publish-runtime-exact-fact"
+				logger.info("[lmdb-operator-feedback-trace] event=publish-runtime-exact-fact"
 						+ " logical=" + descriptor.logicalKey().digest()
 						+ " applicability=" + descriptor.applicability().digest()
 						+ " semantic=" + destination.contract.semanticKind()
@@ -2218,11 +2221,11 @@ final class LmdbOperatorFeedbackStats {
 		}
 	}
 
-	synchronized java.util.OptionalDouble frontierCorrection(FrontierLearningKey key,
+	synchronized OptionalDouble frontierCorrection(FrontierLearningKey key,
 			FrontierCostDimension dimension, double predicted, boolean databaseExactCardinality) {
 		return adaptiveEvidenceAllowed()
 				? frontierLearning.correct(key, dimension, predicted, databaseExactCardinality)
-				: java.util.OptionalDouble.empty();
+				: OptionalDouble.empty();
 	}
 
 	synchronized FrontierLearningModel.DimensionEstimate logicalDimensionEstimate(LogicalLearningKey key,
@@ -2694,7 +2697,7 @@ final class LmdbOperatorFeedbackStats {
 
 		/** Charges the retained key objects and their strings, each object once. */
 		void accountRetainedMemory(
-				org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
+				RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
 			int reference = RetainedMemoryLayout.referenceBytes();
 			if (!account.add(this, RetainedMemoryLayout.objectBytes(3 * reference))) {
 				return;
@@ -2757,7 +2760,7 @@ final class LmdbOperatorFeedbackStats {
 	 */
 	/** Charges a list of keys: the list, and each operator key with its strings; another key by its text. */
 	private static void accountKeys(
-			org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount account,
+			RuntimeFeedbackDescriptor.RetainedMemoryAccount account,
 			List<?> keys) {
 		if (keys == null || keys.isEmpty()) {
 			return;
@@ -2784,7 +2787,7 @@ final class LmdbOperatorFeedbackStats {
 
 		/** Charges the retained key objects and their strings, each object once. */
 		void accountRetainedMemory(
-				org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
+				RuntimeFeedbackDescriptor.RetainedMemoryAccount account) {
 			int reference = RetainedMemoryLayout.referenceBytes();
 			if (!account.add(this, RetainedMemoryLayout.objectBytes(3 * reference))) {
 				return;
@@ -3034,7 +3037,7 @@ final class LmdbOperatorFeedbackStats {
 		if (details != null && !details.isEmpty()) {
 			message.append(" details={").append(details).append('}');
 		}
-		System.err.println(message);
+		logger.info("{}", message);
 	}
 
 	private static String completionDetails(TupleExpr node, boolean completedRoot) {
@@ -3563,7 +3566,7 @@ final class LmdbOperatorFeedbackStats {
 			return "slice-capped";
 		}
 		String plannedSource = node.getStringMetricPlanned(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE);
-		if (plannedSource != null && plannedSource.toLowerCase(java.util.Locale.ROOT).contains("service")) {
+		if (plannedSource != null && plannedSource.toLowerCase(Locale.ROOT).contains("service")) {
 			return "remote-service";
 		}
 		// Written by ResultSizeCountingIterator when hasNext()/next()/close throws (timeout, cancel, error).
@@ -3967,7 +3970,7 @@ final class LmdbOperatorFeedbackStats {
 			return null;
 		}
 		String normalized = mode.trim();
-		String normalizedLower = normalized.toLowerCase(java.util.Locale.ROOT);
+		String normalizedLower = normalized.toLowerCase(Locale.ROOT);
 		if (PATH_MODE_FULL_SCAN.equals(normalized) || "unbound".equals(normalizedLower)) {
 			return PATH_MODE_FULL_SCAN;
 		}
@@ -4846,7 +4849,7 @@ final class LmdbOperatorFeedbackStats {
 					Double.doubleToLongBits(observation.maxRightRowsPerLeft()),
 					Double.doubleToLongBits(observation.leftBranchRows()),
 					Double.doubleToLongBits(observation.rightBranchRows()) };
-			if (runLength > 0 && dataStamp == runStamp && java.util.Arrays.equals(tuple, runTuple)) {
+			if (runLength > 0 && dataStamp == runStamp && Arrays.equals(tuple, runTuple)) {
 				if (runLength < Integer.MAX_VALUE) {
 					runLength++;
 				}

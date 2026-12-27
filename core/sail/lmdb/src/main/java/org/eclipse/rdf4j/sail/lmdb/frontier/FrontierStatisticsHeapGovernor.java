@@ -15,6 +15,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * One hard heap governor shared by mapped metadata, query scratch, builders, compactors, and mutation deltas.
  *
@@ -25,6 +27,7 @@ import java.util.Objects;
  * represented by its lease before returning normally and must not call back into this governor.
  * </p>
  */
+@InternalUseOnly
 public final class FrontierStatisticsHeapGovernor {
 	private static final long MIB = 1024L * 1024L;
 

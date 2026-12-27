@@ -15,7 +15,10 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** Durable store identity and the committed mutation version represented by one synopsis. */
+@InternalUseOnly
 public record QuadSnapshotIdentity(long storeIdHigh, long storeIdLow, long mutationVersion) {
 
 	public QuadSnapshotIdentity {

@@ -19,6 +19,7 @@ import java.util.OptionalLong;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPredicateRange;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
@@ -325,7 +326,7 @@ final class LmdbFrontierReadSelection {
 		}
 	}
 
-	LmdbStatementSourcePlanning statementSources(org.eclipse.rdf4j.query.algebra.StatementPattern pattern, String index,
+	LmdbStatementSourcePlanning statementSources(StatementPattern pattern, String index,
 			TripleStore.IndexCostProfile profile) {
 		if (Integer.bitCount(planeMask) != 1 || adjacencyOwner == null
 				|| graphSelection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS || !isCurrent()) {

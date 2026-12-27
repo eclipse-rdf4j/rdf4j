@@ -27,12 +27,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
-import org.apache.commons.lang3.time.StopWatch;
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.collection.factory.mapdb.MapDb3CollectionFactory;
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -543,7 +543,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			} else if (properties.getVersion() == null) {
 				properties.setVersion(Integer.toString(format.getVersion()));
 			}
-			java.util.UUID ownerIdentity = null;
+			UUID ownerIdentity = null;
 			boolean separateLegacyIdentity = format.isLegacy() && properties.isLoaded()
 					&& properties.hasNativeGeneration() && properties.storeId == null;
 			try {
@@ -1011,13 +1011,7 @@ public class LmdbStore extends AbstractNotifyingSail
 		if (backingStore == null) {
 			throw new SailException("LMDB store is not initialized");
 		}
-		StopWatch started = StopWatch.createStarted();
-		try {
-			return backingStore.rebuildFrontierStatistics();
-
-		} finally {
-			System.out.println(started.getTime(TimeUnit.MILLISECONDS) + " ms to rebuild Frontier statistics");
-		}
+		return backingStore.rebuildFrontierStatistics();
 	}
 
 	/**

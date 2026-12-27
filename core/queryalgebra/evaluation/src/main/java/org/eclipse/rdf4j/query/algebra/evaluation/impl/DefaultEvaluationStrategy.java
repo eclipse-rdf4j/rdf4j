@@ -797,6 +797,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Backend preparation before the common trusted initial-context pipeline. */
+	@InternalUseOnly
 	protected void prepareTupleCompilation(TupleExpr expr) {
 	}
 
@@ -806,12 +807,14 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Explicit backend opt-in; the interface default still calls the old public virtual entry. */
+	@InternalUseOnly
 	protected final QueryEvaluationStep precompileFinalTupleResultWithCommonSetup(TupleExpr expr) {
 		return precompileWithInitialContext(expr,
 				(prepared, context) -> precompileTupleEntry(prepared, context, false, true,
 						this::precompileFinalTupleResultExpr));
 	}
 
+	@InternalUseOnly
 	protected QueryEvaluationStep precompileFinalTupleResultExpr(TupleExpr expr, QueryEvaluationContext context) {
 		return precompileTupleExpr(expr, context);
 	}
@@ -907,6 +910,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	/**
 	 * Trusted lazy ordinary operand compilation; shares an active root and otherwise suppresses subtree publication.
 	 */
+	@InternalUseOnly
 	protected final QueryEvaluationStep precompileGenericRuntimeSubtree(TupleExpr expr,
 			QueryEvaluationContext context) {
 		RuntimeFeedbackCompilation previous = runtimeFeedbackCompilation.get();
@@ -1395,6 +1399,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Captures instrumentation while preparing a physical adapter, including adapters rebound during evaluation. */
+	@InternalUseOnly
 	public Function<QueryEvaluationStep, QueryEvaluationStep> preparedStepDecorator(TupleExpr expr) {
 		RuntimeFeedbackCompilation compilation = runtimeFeedbackCompilation.get();
 		boolean standalone = compilation == null;

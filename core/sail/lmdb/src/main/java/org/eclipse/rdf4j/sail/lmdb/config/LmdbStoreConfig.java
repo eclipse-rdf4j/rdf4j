@@ -2299,8 +2299,8 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		}
 	}
 
-	private static SailConfigException invalidFrontierValue(org.eclipse.rdf4j.model.IRI property,
-			org.eclipse.rdf4j.model.Literal literal, IllegalArgumentException cause) {
+	private static SailConfigException invalidFrontierValue(IRI property,
+			Literal literal, IllegalArgumentException cause) {
 		return new SailConfigException("Invalid value for " + property + " property, found " + literal, cause);
 	}
 

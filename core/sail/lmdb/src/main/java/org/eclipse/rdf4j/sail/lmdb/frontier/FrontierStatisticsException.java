@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb.frontier;
 import java.io.IOException;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * An I/O or resource failure carrying the structured V2 fallback reason exposed to planners.
  *
@@ -25,6 +27,7 @@ import java.util.Objects;
  * such failures.
  * </p>
  */
+@InternalUseOnly
 public final class FrontierStatisticsException extends IOException {
 
 	private static final long serialVersionUID = 6016722889597043814L;

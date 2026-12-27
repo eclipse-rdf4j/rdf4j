@@ -293,7 +293,7 @@ final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 				}
 				Set<String> anchorBindings = new LinkedHashSet<>(anchor.getBindingNames());
 				if (anchorBindings.isEmpty() || !isSmallFiniteAssignment(anchor)
-						|| !java.util.Collections.disjoint(anchorBindings, duplicateKeyVars)) {
+						|| !Collections.disjoint(anchorBindings, duplicateKeyVars)) {
 					continue;
 				}
 				for (int patternIndex = 0; patternIndex < factors.size(); patternIndex++) {
@@ -331,7 +331,7 @@ final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 			}
 			TupleExpr remaining = leftDeep(remainingFactors);
 			Set<String> remainingBindings = remaining.getBindingNames();
-			if (!java.util.Collections.disjoint(anchorBindings, remainingBindings)) {
+			if (!Collections.disjoint(anchorBindings, remainingBindings)) {
 				return null;
 			}
 			Set<String> correlationBindings = new LinkedHashSet<>(patternBindings);
@@ -420,7 +420,7 @@ final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 			tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 				@Override
 				public void meet(Filter node) {
-					if (!java.util.Collections.disjoint(VarNameCollector.process(node.getCondition()),
+					if (!Collections.disjoint(VarNameCollector.process(node.getCondition()),
 							finiteBindings)) {
 						found[0] = true;
 						return;

@@ -19,6 +19,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
+@InternalUseOnly
 public final class BagEstimate {
 
 	private final EvidenceProfile evidenceProfile;

@@ -20,7 +20,10 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.util.Values;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.RuleApplicabilityResult;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
@@ -2654,7 +2657,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 	private void addFilterDropAlternative(int filterExpressionId, int inputGroupId) {
 		int scalarCountBefore = scalars.size();
 		int trueConstantId = scalars.internCanonical(PackedScalarOp.VALUE_CONSTANT,
-				objects.intern(org.eclipse.rdf4j.model.util.Values.literal(true)), 0, 0, NO_CHILDREN, 0, 0);
+				objects.intern(Values.literal(true)), 0, 0, NO_CHILDREN, 0, 0);
 		if (trueConstantId > scalarCountBefore) {
 			metadata.attachScalar(trueConstantId, 0, 0, -1.0d, -1.0d);
 		}
@@ -2796,7 +2799,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		long datatypes = arena.datatypeBits(rangeId);
 		int languageBits = arena.languageBits(rangeId);
 		long targetDatatype = xsdDatatypeBit(constant);
-		boolean targetLangString = org.eclipse.rdf4j.model.vocabulary.RDF.LANGSTRING.equals(constant);
+		boolean targetLangString = RDF.LANGSTRING.equals(constant);
 		if (targetLangString) {
 			if (languageBits == PackedPredicateRange.LANGUAGE_WITH) {
 				return VERDICT_ALWAYS_TRUE;
@@ -3286,8 +3289,8 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		long datatypes = arena.datatypeBits(rangeId);
 		int kinds = arena.kindBits(rangeId);
 		boolean literalOnly = kinds == PackedPredicateRange.KIND_LITERAL;
-		if (literalOnly && datatypes == 1L << org.eclipse.rdf4j.model.base.CoreDatatype.XSD.BOOLEAN.ordinal()
-				&& literal.getCoreDatatype() == org.eclipse.rdf4j.model.base.CoreDatatype.XSD.BOOLEAN) {
+		if (literalOnly && datatypes == 1L << CoreDatatype.XSD.BOOLEAN.ordinal()
+				&& literal.getCoreDatatype() == CoreDatatype.XSD.BOOLEAN) {
 			if (!XMLDatatypeUtil.isValidBoolean(literal.getLabel())) {
 				// An invalid boolean lexical raises a type error against every valid stored boolean and can
 				// never be term-equal to one, so it contributes no anchor row.
@@ -3300,10 +3303,10 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 				return -1;
 			}
 			boolean truth = Boolean.parseBoolean(literal.getLabel()) || "1".equals(literal.getLabel());
-			int first = objects.intern(org.eclipse.rdf4j.model.util.Values.literal(truth ? "true" : "false",
-					org.eclipse.rdf4j.model.vocabulary.XSD.BOOLEAN));
-			int second = objects.intern(org.eclipse.rdf4j.model.util.Values.literal(truth ? "1" : "0",
-					org.eclipse.rdf4j.model.vocabulary.XSD.BOOLEAN));
+			int first = objects.intern(Values.literal(truth ? "true" : "false",
+					XSD.BOOLEAN));
+			int second = objects.intern(Values.literal(truth ? "1" : "0",
+					XSD.BOOLEAN));
 			int count = appendExpanded(expanded, expandedCount, first);
 			return count < 0 ? count : appendExpanded(expanded, count, second);
 		}
@@ -3314,18 +3317,18 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		}
 		if (literalOnly
 				&& (arena.universalBits(rangeId) & PackedPredicateRange.UNIVERSAL_CANONICAL_DATE) != 0
-				&& datatypes == 1L << org.eclipse.rdf4j.model.base.CoreDatatype.XSD.DATE.ordinal()) {
+				&& datatypes == 1L << CoreDatatype.XSD.DATE.ordinal()) {
 			return expandDateAnchorValue(literal, objectId, expanded, expandedCount);
 		}
 		if (literalOnly
 				&& (arena.universalBits(rangeId) & PackedPredicateRange.UNIVERSAL_CANONICAL_DATETIME) != 0
-				&& datatypes == 1L << org.eclipse.rdf4j.model.base.CoreDatatype.XSD.DATETIME.ordinal()) {
+				&& datatypes == 1L << CoreDatatype.XSD.DATETIME.ordinal()) {
 			return expandDateTimeAnchorValue(literal, expanded, expandedCount);
 		}
 		if (literalOnly
-				&& datatypes == 1L << org.eclipse.rdf4j.model.base.CoreDatatype.XSD.STRING.ordinal()
+				&& datatypes == 1L << CoreDatatype.XSD.STRING.ordinal()
 				&& arena.languageBits(rangeId) == PackedPredicateRange.LANGUAGE_WITHOUT
-				&& literal.getCoreDatatype() == org.eclipse.rdf4j.model.base.CoreDatatype.XSD.STRING) {
+				&& literal.getCoreDatatype() == CoreDatatype.XSD.STRING) {
 			return appendExpanded(expanded, expandedCount, objectId);
 		}
 		if (arena.isFinite(rangeId)) {
@@ -3405,7 +3408,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 				return expandedCount;
 			}
 			if (constantDatatype == CoreDatatype.XSD.DECIMAL) {
-				java.math.BigInteger exact;
+				BigInteger exact;
 				try {
 					exact = literal.decimalValue().toBigIntegerExact();
 				} catch (ArithmeticException | NumberFormatException error) {
@@ -3459,7 +3462,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 				continue;
 			}
 			count = appendExpanded(expanded, count, objects.intern(
-					org.eclipse.rdf4j.model.util.Values.literal(Long.toString(integral), datatype.getIri())));
+					Values.literal(Long.toString(integral), datatype.getIri())));
 			if (count < 0) {
 				return count;
 			}
@@ -3502,7 +3505,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		}
 		String normalized = XMLDatatypeUtil.normalizeDateTime(literal.getLabel());
 		return appendExpanded(expanded, expandedCount, objects.intern(
-				org.eclipse.rdf4j.model.util.Values.literal(normalized, CoreDatatype.XSD.DATETIME.getIri())));
+				Values.literal(normalized, CoreDatatype.XSD.DATETIME.getIri())));
 	}
 
 	private static boolean hasCalendarTimezone(String label) {
@@ -3554,7 +3557,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 				continue;
 			}
 			datatypeBits &= ~bit;
-			if (!org.eclipse.rdf4j.model.base.CoreDatatype.XSD.values()[ordinal].isIntegerDatatype()) {
+			if (!CoreDatatype.XSD.values()[ordinal].isIntegerDatatype()) {
 				return false;
 			}
 		}
@@ -4536,7 +4539,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		if (operator == PackedRelOp.ARBITRARY_LENGTH_PATH) {
 			int context = payloads.childGroupId(payload, 2);
 			return context != 0 && payloads.payloadId(
-					payload) == org.eclipse.rdf4j.query.algebra.StatementPattern.Scope.NAMED_CONTEXTS.ordinal() + 1
+					payload) == StatementPattern.Scope.NAMED_CONTEXTS.ordinal() + 1
 					&& payloads.semanticScopeId(context) == 0
 					&& PackedTermBindings.producesTupleBinding(payloads.executionDomainId(context))
 					&& symbols.symbolId(payloads.payloadId(context)) == symbolId

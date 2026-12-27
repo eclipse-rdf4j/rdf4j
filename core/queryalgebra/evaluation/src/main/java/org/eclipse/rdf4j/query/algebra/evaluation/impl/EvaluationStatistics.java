@@ -17,6 +17,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.AbstractQueryModelNode;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
@@ -73,6 +74,7 @@ public class EvaluationStatistics {
 	public static final String RAW_PREDICTED_ROWS_SUM = "optimizer.feedback.rawPredictedRowsSum";
 	public static final String APPLIED_PREDICTED_ROWS_SUM = "optimizer.feedback.appliedPredictedRowsSum";
 	public static final String ACTUAL_ROWS_SUM = "optimizer.feedback.actualRowsSum";
+	@InternalUseOnly
 	public static final String OPEN_COUNT = "optimizer.feedback.opens";
 	public static final String EXHAUSTED_OPEN_COUNT = "optimizer.feedback.exhaustedOpens";
 	public static final String PARTIAL_CLOSE_COUNT = "optimizer.feedback.partialCloses";
@@ -126,6 +128,7 @@ public class EvaluationStatistics {
 		// no-op by default
 	}
 
+	@InternalUseOnly
 	public void recordFilterOutcome(Filter filter, FilterOutcomeObservation observation) {
 		if (observation == null || !observation.completed() || !observation.poisonReason().isEmpty()) {
 			return;
@@ -133,6 +136,7 @@ public class EvaluationStatistics {
 		recordFilterOutcome(filter, observation.passedCount(), observation.filteredCount());
 	}
 
+	@InternalUseOnly
 	public record FilterOutcomeObservation(long passedCount, long filteredCount, boolean completed,
 			String poisonReason) {
 
@@ -157,10 +161,12 @@ public class EvaluationStatistics {
 	 * Records completed semi/anti execution separately from ordinary scalar-filter selectivity. Store-specific
 	 * implementations may use these key- and algorithm-level counters for physical-cost and correlation feedback.
 	 */
+	@InternalUseOnly
 	public void recordSemiAntiOutcome(Filter filter, SemiAntiOutcomeObservation observation) {
 		// no-op by default
 	}
 
+	@InternalUseOnly
 	public record SemiAntiOutcomeObservation(String semanticKind, String selectedAlgorithm, String actualAlgorithm,
 			long outerRows, long matchedRows, long unmatchedRows, long distinctCorrelationKeys, long matchedKeys,
 			long unmatchedKeys, long repeatedOuterRows, long rhsRowsExamined, long exhaustedFailures,
@@ -225,6 +231,7 @@ public class EvaluationStatistics {
 		}
 	}
 
+	@InternalUseOnly
 	public void recordOperatorOutcome(QueryModelNode node) {
 		// no-op by default
 	}
@@ -926,6 +933,7 @@ public class EvaluationStatistics {
 	 * Returns whether the evaluation strategy should attach the lightweight learned-cost feedback iterator to this
 	 * node. Implementations should keep this predicate cheap; it is evaluated during query precompilation.
 	 */
+	@InternalUseOnly
 	public boolean shouldTrackCostFeedback(QueryModelNode node) {
 		return node != null && node.isCostFeedbackTrackingEnabled();
 	}
@@ -936,6 +944,7 @@ public class EvaluationStatistics {
 	 * scanned/matched. Store-specific statistics can interpret operator-specific counters more precisely before
 	 * recording feedback.
 	 */
+	@InternalUseOnly
 	public double costFeedbackActualWorkRows(QueryModelNode node) {
 		if (node == null) {
 			return Double.NaN;
@@ -977,6 +986,7 @@ public class EvaluationStatistics {
 	 * gated by completion and by a q-error threshold over expected-vs-actual rows/work, which keeps the always-on LMDB
 	 * path quiet when estimates are already close.
 	 */
+	@InternalUseOnly
 	public boolean shouldReportCostFeedback(QueryModelNode node) {
 		if (node == null || !node.isCostFeedbackTrackingEnabled() || !node.isCostFeedbackCompletedActual()) {
 			return false;

@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -525,14 +526,14 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		// materialization (see MaterializedExistsFilterIteration.PROBE_LIMIT).
 		// A materialized filter memoizes its probes once the right side turns out to be over the row limit.
 		boolean usesMemoizedState = strategyMode != MaterializedExistsFilterIteration.STREAMING;
-		java.util.concurrent.atomic.AtomicInteger sharedProbeBudget = strategyMode == MaterializedExistsFilterIteration.ADAPTIVE
-				? new java.util.concurrent.atomic.AtomicInteger(plannedSemiAntiProbeBudget(filter))
+		AtomicInteger sharedProbeBudget = strategyMode == MaterializedExistsFilterIteration.ADAPTIVE
+				? new AtomicInteger(plannedSemiAntiProbeBudget(filter))
 				: null;
 		ConcurrentMap<BindingSetHashKey, Boolean> sharedProbeCache = usesMemoizedState
 				? new ConcurrentHashMap<>()
 				: null;
-		java.util.concurrent.atomic.AtomicInteger sharedProbeCacheEntries = usesMemoizedState
-				? new java.util.concurrent.atomic.AtomicInteger()
+		AtomicInteger sharedProbeCacheEntries = usesMemoizedState
+				? new AtomicInteger()
 				: null;
 		int sharedProbeCacheCapacity = plannedSemiAntiCacheCapacity(filter);
 		HybridDistinctBindingTracker distinctBindings = recordFilterOutcomes
@@ -569,6 +570,7 @@ public class FilterIterator extends FilterIteration<BindingSet>
 	 * @param context  the evaluation context of the enclosing query
 	 * @return the probe function
 	 */
+	@InternalUseOnly
 	public static Function<BindingSet, CloseableIteration<BindingSet>> existsProbeFunction(TupleExpr subQuery,
 			QueryEvaluationStep compiled, EvaluationStrategy strategy, QueryEvaluationContext context) {
 		if (!requiresPerProbeExistsSubstitution(subQuery)) {

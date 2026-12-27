@@ -14,17 +14,21 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.Serializable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.IntPredicate;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalInput;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRowCatalog.Leaf;
@@ -136,7 +140,7 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 			return null;
 		}
 		List<String> ordered = new ArrayList<>(families);
-		ordered.sort(java.util.Comparator.comparingDouble(id -> rank.expectedNanos()[families.indexOf(id)]));
+		ordered.sort(Comparator.comparingDouble(id -> rank.expectedNanos()[families.indexOf(id)]));
 		String leading = offers.get(rank.winner()).id();
 		if (ordered.remove(leading)) {
 			ordered.addFirst(leading);
@@ -253,13 +257,13 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 	}
 
 	static String topology(
-			org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalInput input,
+			PackedPhysicalInput input,
 			int expectedLeaves) {
 		return topology(input, expectedLeaves, 0);
 	}
 
 	static String topology(
-			org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalInput input,
+			PackedPhysicalInput input,
 			int expectedLeaves, int start) {
 		var forms = new StringBuilder(input.size());
 		int leaves = 0;
@@ -405,9 +409,9 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 		if (order.length != legs.size()) {
 			return null;
 		}
-		var byShape = new java.util.HashMap<List<String>, java.util.ArrayDeque<Leg>>();
+		var byShape = new HashMap<List<String>, ArrayDeque<Leg>>();
 		for (Leg leg : legs) {
-			byShape.computeIfAbsent(leg.terms(), ignored -> new java.util.ArrayDeque<>()).add(leg);
+			byShape.computeIfAbsent(leg.terms(), ignored -> new ArrayDeque<>()).add(leg);
 		}
 		List<Leg> boundLegs = new ArrayList<>(legs.size());
 		for (SlotPlan child : order) {
@@ -536,6 +540,6 @@ record LmdbFrontierRowProgram(List<Leg> legs, List<String> columns, List<String>
 		return arms.stream()
 				.filter(id -> id.equals(LmdbNativeAttemptMetrics.BATCH_HASH_JOIN)
 						|| id.equals(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN))
-				.collect(java.util.stream.Collectors.joining(", "));
+				.collect(Collectors.joining(", "));
 	}
 }

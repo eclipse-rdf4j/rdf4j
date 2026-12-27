@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
  * translates its store-specific facts into the reusable {@link PackedPredicateRange} slot. Returning {@code false},
  * {@link PackedPredicateRange#STATE_UNKNOWN}, or {@link PackedPredicateRange#STATE_UNRESTRICTED} declines the proof.
  */
+@InternalUseOnly
 public interface PackedPredicateRangeProvider {
 
 	/** The graph population over which every returned range is guaranteed at the provider's pinned evidence epoch. */

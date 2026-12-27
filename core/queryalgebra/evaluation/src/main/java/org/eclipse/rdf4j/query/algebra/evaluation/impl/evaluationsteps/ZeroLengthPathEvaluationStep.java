@@ -55,6 +55,7 @@ public final class ZeroLengthPathEvaluationStep implements QueryEvaluationStep {
 		this(null, subjectVar, objVar, contextVar, subPrep, objPrep, strategy, context);
 	}
 
+	@InternalUseOnly
 	public ZeroLengthPathEvaluationStep(ZeroLengthPath node, Var subjectVar, Var objVar, Var contextVar,
 			QueryValueEvaluationStep subPrep, QueryValueEvaluationStep objPrep, EvaluationStrategy strategy,
 			QueryEvaluationContext context) {

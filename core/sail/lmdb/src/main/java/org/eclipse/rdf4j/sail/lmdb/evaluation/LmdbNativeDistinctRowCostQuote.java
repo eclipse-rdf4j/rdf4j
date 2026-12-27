@@ -15,7 +15,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Set;
 
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 
 /** Prices the producer order and witnesses that DISTINCT lowering actually accepted, never a tag-shaped guess. */
@@ -72,7 +74,7 @@ final class LmdbNativeDistinctRowCostQuote {
 		}
 
 		LmdbNativeKernelLowering.Lowered lower(SlotPlan plan, RowState currentRow,
-				org.eclipse.rdf4j.query.algebra.TupleExpr owner, boolean scans, java.util.Set<Long> predicates,
+				TupleExpr owner, boolean scans, Set<Long> predicates,
 				boolean variableScan) {
 			var result = LmdbNativeKernelLowering.lowerDistinctRows(plan, currentRow, owner, scans, retained,
 					predicates, variableScan);

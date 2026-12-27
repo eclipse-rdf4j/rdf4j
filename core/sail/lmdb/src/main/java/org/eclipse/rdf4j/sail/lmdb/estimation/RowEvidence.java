@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.estimation;
 
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** Scalar estimate with calibrated bounds and explicit completeness. */
+@InternalUseOnly
 public record RowEvidence(double estimate, double lowerBound, double upperBound, double confidence,
 		boolean complete, QuadSnapshotIdentity snapshotIdentity, long snapshotVersion, String source) {
 

@@ -20,6 +20,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -685,7 +686,7 @@ final class LmdbNativeLeapfrogJoin {
 		/** Concurrent: parallel workers share this cache (frontiers are immutable; duplicate computes are benign). */
 		private final java.util.concurrent.ConcurrentHashMap<FrontierKey, Frontier> frontierCache = new java.util.concurrent.ConcurrentHashMap<>();
 		/** The variable order per mask of entry-bound slots: priced once, then the same for every entry and worker. */
-		private final java.util.concurrent.ConcurrentHashMap<Long, int[]> orders = new java.util.concurrent.ConcurrentHashMap<>();
+		private final ConcurrentHashMap<Long, int[]> orders = new ConcurrentHashMap<>();
 		private final AtomicLong cachedValues = new AtomicLong();
 		private final AtomicBoolean closed = new AtomicBoolean();
 		private final boolean ownedByChain;

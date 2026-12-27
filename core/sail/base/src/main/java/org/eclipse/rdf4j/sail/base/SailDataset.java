@@ -47,6 +47,7 @@ public interface SailDataset extends SailClosable {
 	 * prove that the epoch also identifies the overlay.
 	 * </p>
 	 */
+	@InternalUseOnly
 	default OptionalLong getSnapshotEpoch() {
 		return OptionalLong.empty();
 	}
@@ -57,6 +58,7 @@ public interface SailDataset extends SailClosable {
 	 * planning reuse the read transaction the query already holds). The default returns this dataset when it is an
 	 * instance of {@code type}, otherwise empty; wrappers forward to the datasets they wrap.
 	 */
+	@InternalUseOnly
 	default <T> Optional<T> unwrap(Class<T> type) {
 		return type.isInstance(this) ? Optional.of(type.cast(this)) : Optional.empty();
 	}
@@ -155,6 +157,7 @@ public interface SailDataset extends SailClosable {
 	 * @return An iterator over the relevant statements.
 	 * @throws SailException If the triple source failed to get the statements.
 	 */
+	@InternalUseOnly
 	default CloseableIteration<? extends Statement> getStatements(StatementPattern statementPattern, Resource subj,
 			IRI pred, Value obj, Resource... contexts) throws SailException {
 		return getStatements(subj, pred, obj, contexts);
@@ -205,6 +208,7 @@ public interface SailDataset extends SailClosable {
 	 * @return The number of relevant statements.
 	 * @throws SailException If the triple source failed to count the statements.
 	 */
+	@InternalUseOnly
 	default long getStatementCount(StatementPattern statementPattern, Resource subj, IRI pred, Value obj,
 			Resource... contexts) throws SailException {
 		return getStatementCount(subj, pred, obj, contexts);
@@ -243,6 +247,7 @@ public interface SailDataset extends SailClosable {
 	}
 
 	/** Reads this physical statement occurrence in the requested order. */
+	@InternalUseOnly
 	default CloseableIteration<? extends Statement> getOrderedStatements(StatementPattern pattern, StatementOrder order,
 			Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
 		return getStatements(order, subj, pred, obj, contexts);

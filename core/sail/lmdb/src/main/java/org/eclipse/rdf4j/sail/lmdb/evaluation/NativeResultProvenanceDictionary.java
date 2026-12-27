@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -152,7 +153,7 @@ final class NativeResultProvenanceDictionary implements AutoCloseable {
 			last = frame;
 			lastHandle = handle;
 			return handle;
-		} catch (java.io.UncheckedIOException failure) {
+		} catch (UncheckedIOException failure) {
 			throw failure.getCause();
 		} catch (ArithmeticException overflow) {
 			throw new QueryEvaluationException("Result provenance budget arithmetic overflow", overflow);
@@ -441,7 +442,7 @@ final class NativeResultProvenanceDictionary implements AutoCloseable {
 			try {
 				reserve(bytes, reserved);
 			} catch (IOException failure) {
-				throw new java.io.UncheckedIOException(failure);
+				throw new UncheckedIOException(failure);
 			}
 			reserved = Math.addExact(reserved, bytes);
 			if (scratch) {

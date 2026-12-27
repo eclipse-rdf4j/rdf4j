@@ -14,14 +14,17 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 
 /** Cost of either consuming the selected child bag or answering the same GROUP directly from its stored inputs. */
+@InternalUseOnly
 public record LmdbStructuralGroupProgram(List<Arm> arms, LmdbNativeCostQuote table, double inputObjective,
 		String incumbent, double modeledNanos, String executableProgramIdentity)
 		implements PackedPhysicalStrategy.Payload {
@@ -234,7 +237,7 @@ public record LmdbStructuralGroupProgram(List<Arm> arms, LmdbNativeCostQuote tab
 		}
 		var qualified = arms.stream()
 				.map(arm -> arm.bind(owner, row))
-				.filter(java.util.Objects::nonNull)
+				.filter(Objects::nonNull)
 				.toList();
 		return qualified.isEmpty() ? null : new Bound(this, qualified);
 	}

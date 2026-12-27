@@ -15,6 +15,7 @@ import java.io.Serializable;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -602,7 +603,7 @@ public interface QueryModelNode extends Cloneable, Serializable {
 
 	/** Read-only preflight before an ordinary clone could hash an extension metadata key. */
 	@InternalUseOnly
-	default boolean canDetachPlanningState(java.util.function.BiPredicate<Object, Object> metadata) {
+	default boolean canDetachPlanningState(BiPredicate<Object, Object> metadata) {
 		return false;
 	}
 

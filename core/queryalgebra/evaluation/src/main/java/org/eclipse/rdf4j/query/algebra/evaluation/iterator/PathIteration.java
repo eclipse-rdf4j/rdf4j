@@ -70,8 +70,10 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 	private static final String START = "$start_from_path_iteration";
 	private static final String CONTEXT = "$context_from_path_iteration";
 
+	@InternalUseOnly
 	public static final String PATH_CANDIDATE_ROWS_ACTUAL = "optimizer.pathCandidateRowsActual";
 
+	@InternalUseOnly
 	public static final String PATH_RETURNED_ROWS_ACTUAL = "optimizer.pathReturnedRowsActual";
 
 	public static final String PATH_DISCARDED_ROWS_ACTUAL = "optimizer.pathDiscardedRowsActual";
@@ -82,8 +84,10 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 
 	public static final String PATH_SELF_LOOP_PRUNED_ROWS_ACTUAL = "optimizer.pathSelfLoopPrunedRowsActual";
 
+	@InternalUseOnly
 	public static final String PATH_QUEUE_ENQUEUE_ROWS_ACTUAL = "optimizer.pathQueueEnqueueRowsActual";
 
+	@InternalUseOnly
 	public static final String PATH_EXPANSION_ITERATIONS_ACTUAL = "optimizer.pathExpansionIterationsActual";
 
 	public static final String PATH_MAX_FRONTIER_SIZE_ACTUAL = "optimizer.pathMaxFrontierSizeActual";
@@ -199,6 +203,7 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, (QueryModelNode) null);
 	}
 
+	@InternalUseOnly
 	public PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
 			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
 			QueryModelNode pathNode)

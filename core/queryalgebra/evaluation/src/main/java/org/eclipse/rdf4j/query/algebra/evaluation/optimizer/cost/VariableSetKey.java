@@ -15,6 +15,9 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
+@InternalUseOnly
 public record VariableSetKey(List<String> names) {
 
 	public VariableSetKey {

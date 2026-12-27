@@ -132,7 +132,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.hash.SHA512;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Abs;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Ceil;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Floor;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Rand;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Round;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.rdfterm.STRUUID;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.rdfterm.StrDt;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.rdfterm.StrLang;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Concat;
@@ -1957,9 +1959,9 @@ public class QueryEvaluationUtility {
 	/** Closed engine-owned implementations have stable semantics independent of their registration instance. */
 	private static boolean isDetachedBuiltin(Class<?> type) {
 		return type != null && (DETERMINISTIC_FUNCTION_CLASSES.contains(type) || type == Now.class
-				|| type == org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Rand.class
+				|| type == Rand.class
 				|| type == org.eclipse.rdf4j.query.algebra.evaluation.function.rdfterm.UUID.class
-				|| type == org.eclipse.rdf4j.query.algebra.evaluation.function.rdfterm.STRUUID.class);
+				|| type == STRUUID.class);
 	}
 
 	private static Function restoreFunction(String uri, Class<?> type, UUID registration) {
@@ -2196,7 +2198,7 @@ public class QueryEvaluationUtility {
 	public static ProjectionSourceFunctions projectionSourceFunctions(ProjectionElem projection) {
 		ExtensionElem definition = projection.getSourceExpression();
 		if (definition == null || definition.getExpr() instanceof Var
-				|| definition.getExpr() instanceof org.eclipse.rdf4j.query.algebra.ValueConstant) {
+				|| definition.getExpr() instanceof ValueConstant) {
 			return ProjectionSourceFunctions.NONE;
 		}
 		class Inspector extends AbstractSimpleQueryModelVisitor<RuntimeException> {

@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
@@ -278,7 +279,7 @@ public class QueryModelNormalizerOptimizer extends AbstractSimpleQueryModelVisit
 					&& isPlainJoinAlgebra(joinArg.getRightArg(), pushedNames);
 		}
 		if (tupleExpr instanceof Filter filterArg && !filterArg.isVariableScopeChange()) {
-			return !(filterArg.getCondition() instanceof org.eclipse.rdf4j.query.algebra.SubQueryValueOperator)
+			return !(filterArg.getCondition() instanceof SubQueryValueOperator)
 					&& BindingScopeAnalysis.filterDependsOnlyOnAssured(filterArg, pushedNames)
 					&& isPlainJoinAlgebra(filterArg.getArg(), pushedNames);
 		}

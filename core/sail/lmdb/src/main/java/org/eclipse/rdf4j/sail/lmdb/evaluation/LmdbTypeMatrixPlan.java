@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -64,7 +65,7 @@ final class LmdbTypeMatrixPlan {
 			}
 			fields.add(new Fields<>(pattern.s.slot, pattern.p.isConstant() ? null : pattern.p.slot, pattern.o.slot));
 		}
-		var roles = roles(fields, new HashSet<>(java.util.Arrays.stream(groupSlots).boxed().toList()));
+		var roles = roles(fields, new HashSet<>(Arrays.stream(groupSlots).boxed().toList()));
 		if (roles == null) {
 			return null;
 		}

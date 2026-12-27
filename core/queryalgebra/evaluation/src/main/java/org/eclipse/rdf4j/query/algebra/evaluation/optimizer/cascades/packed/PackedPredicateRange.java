@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -23,6 +24,7 @@ import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
  * collection; finite values are exposed through indexed access and the codec resets and reuses one instance for every
  * lookup.
  */
+@InternalUseOnly
 public final class PackedPredicateRange {
 
 	/** No proof is available for the predicate. */

@@ -13729,7 +13729,7 @@ class LmdbSailStore implements SailStore {
 							? getRecords(txn, statementPattern, subjID, predID, objID, contextID, explicit, idFilter)
 							: source.statementRecords(statementPattern, subjID, predID, objID, contextID, idFilter);
 				} catch (IOException e) {
-					System.out.println("Txn:\n" + Objects.toString(txn));
+					logger.debug("Statement lookup failed in {}", txn);
 					throw e;
 				}
 				LmdbStatementIterator iterator;

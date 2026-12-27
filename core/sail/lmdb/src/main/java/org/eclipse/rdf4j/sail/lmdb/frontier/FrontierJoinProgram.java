@@ -14,7 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb.frontier;
 import java.util.Arrays;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** Immutable canonical statement-subgraph program consumed by mapped Frontier estimators. */
+@InternalUseOnly
 public final class FrontierJoinProgram {
 
 	private static final int MAXIMUM_PATTERNS = 64;

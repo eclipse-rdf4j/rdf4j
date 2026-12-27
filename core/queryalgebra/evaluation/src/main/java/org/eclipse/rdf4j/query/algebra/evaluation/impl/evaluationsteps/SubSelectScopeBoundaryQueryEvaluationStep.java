@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 import java.util.HashSet;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.Value;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
  * whole unit has been evaluated keeps its LIMIT, DISTINCT and aggregation bottom-up; pushing the bindings in first
  * would turn them into a selection before the LIMIT.
  */
+@InternalUseOnly
 public final class SubSelectScopeBoundaryQueryEvaluationStep implements QueryEvaluationStep {
 
 	private final QueryEvaluationStep unit;

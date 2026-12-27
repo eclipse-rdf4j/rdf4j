@@ -97,6 +97,7 @@ public interface QueryEvaluationContext {
 	 * Captures the actual bound-name domain at one EXISTS entry while sharing the enclosing query state. Locally
 	 * introduced bindings do not join this immutable domain; a nested EXISTS captures its own entry independently.
 	 */
+	@InternalUseOnly
 	static QueryEvaluationContext withSubstitutionBindings(QueryEvaluationContext context, BindingSet bindings) {
 		Objects.requireNonNull(context, "context");
 		Objects.requireNonNull(bindings, "bindings");

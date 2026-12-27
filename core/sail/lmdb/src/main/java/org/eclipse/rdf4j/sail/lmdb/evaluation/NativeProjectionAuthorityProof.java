@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Set;
@@ -45,7 +46,9 @@ import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
@@ -76,8 +79,8 @@ final class NativeProjectionAuthorityProof {
 			// governed by the existing repeatable VALUES snapshot contract.
 			if (row instanceof BindingSetOrigin.ReadOnlyCarrier
 					|| row instanceof GraphFrameBindings.Carrier
-							&& row.getClass() != org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet.class
-							&& row.getClass() != org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.class) {
+							&& row.getClass() != QueryBindingSet.class
+							&& row.getClass() != ArrayBindingSet.class) {
 				return false;
 			}
 			if (BindingSetOrigin.isTrackedInput(row) || BindingSetOrigin.of(row).hasRetainedMetadata()
@@ -187,7 +190,7 @@ final class NativeProjectionAuthorityProof {
 				if (optional.hasCondition() && !NativeBGPOrigin.valueOnlyCondition(optional.getCondition())) {
 					return null;
 				}
-				if (!java.util.Collections.disjoint(proven.get(optional.getLeftArg()),
+				if (!Collections.disjoint(proven.get(optional.getLeftArg()),
 						overwritten.get(optional.getRightArg()))) {
 					return null;
 				}

@@ -13,10 +13,13 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost;
 
 import java.util.OptionalDouble;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Small adapter for distribution summaries that can participate in shared cardinality math without making the generic
  * cost model depend on one concrete sketch implementation.
  */
+@InternalUseOnly
 public interface DistributionSketch {
 
 	double distinctRows();

@@ -649,7 +649,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	private static QueryOperationContext.Scope openQueryOperation(int timeoutSeconds) {
 		QueryOperationDeadline deadline;
 		if (timeoutSeconds > 0) {
-			deadline = QueryOperationDeadline.after(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
+			deadline = QueryOperationDeadline.after(timeoutSeconds, TimeUnit.SECONDS);
 		} else {
 			deadline = QueryOperationContext.getDeadline().orElse(null);
 		}
@@ -751,7 +751,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				}
 			}
 			long joinStarted = System.nanoTime();
-			long maximumJoinNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100);
+			long maximumJoinNanos = TimeUnit.MILLISECONDS.toNanos(100);
 			while (thread.isAlive() && System.nanoTime() - joinStarted < maximumJoinNanos) {
 				try {
 					thread.join(10);

@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -48,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
@@ -804,8 +806,8 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		if (!(statistics instanceof LmdbPredicateObjectDomainSource guaranteeSource)) {
 			return;
 		}
-		Set<String> consumedPredicates = new java.util.HashSet<>();
-		Set<String> anchoredBindingNames = new java.util.HashSet<>();
+		Set<String> consumedPredicates = new HashSet<>();
+		Set<String> anchoredBindingNames = new HashSet<>();
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			protected void meetNode(QueryModelNode node) {
@@ -813,7 +815,7 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 				if (anchorPredicate != null) {
 					consumedPredicates.add(anchorPredicate);
 				}
-				if (node instanceof org.eclipse.rdf4j.query.algebra.BindingSetAssignment assignment) {
+				if (node instanceof BindingSetAssignment assignment) {
 					anchoredBindingNames.addAll(assignment.getBindingNames());
 				}
 				node.visitChildren(this);
@@ -821,16 +823,16 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		});
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
-			public void meet(org.eclipse.rdf4j.query.algebra.StatementPattern node) {
+			public void meet(StatementPattern node) {
 				annotateStatementPatternGuarantee(node, guaranteeSource, consumedPredicates, anchoredBindingNames);
 			}
 		});
 	}
 
-	private static void annotateStatementPatternGuarantee(org.eclipse.rdf4j.query.algebra.StatementPattern node,
+	private static void annotateStatementPatternGuarantee(StatementPattern node,
 			LmdbPredicateObjectDomainSource guaranteeSource, Set<String> consumedPredicates,
 			Set<String> anchoredBindingNames) {
-		org.eclipse.rdf4j.query.algebra.Var predicateVar = node.getPredicateVar();
+		Var predicateVar = node.getPredicateVar();
 		if (predicateVar == null || !(predicateVar.getValue() instanceof IRI predicate)) {
 			return;
 		}
@@ -838,7 +840,7 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		String description = String.valueOf(guarantee);
 		node.setStringMetricPlanned(OPTIMIZER_OBJECT_GUARANTEE, description);
 		node.setStringMetricPlanned(OPTIMIZER_OBJECT_GUARANTEE_PREDICATE, predicate.stringValue());
-		org.eclipse.rdf4j.query.algebra.Var objectVar = node.getObjectVar();
+		Var objectVar = node.getObjectVar();
 		if (objectVar != null) {
 			objectVar.setStringMetricPlanned(OPTIMIZER_OBJECT_GUARANTEE, description);
 			objectVar.setStringMetricPlanned(OPTIMIZER_OBJECT_GUARANTEE_PREDICATE, predicate.stringValue());
@@ -863,9 +865,9 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		node.setStringMetricPlanned(OPTIMIZER_GUARANTEE_CANDIDATE, guaranteeCandidateStatus(node, guarantee));
 	}
 
-	static String guaranteeRejectionReason(org.eclipse.rdf4j.query.algebra.StatementPattern node,
+	static String guaranteeRejectionReason(StatementPattern node,
 			RdfTermDomain guarantee) {
-		org.eclipse.rdf4j.query.algebra.Var objectVar = node.getObjectVar();
+		Var objectVar = node.getObjectVar();
 		if (objectVar == null) {
 			return "object-not-variable";
 		}
@@ -881,9 +883,9 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		return "candidate-dominated";
 	}
 
-	static String guaranteeCandidateStatus(org.eclipse.rdf4j.query.algebra.StatementPattern node,
+	static String guaranteeCandidateStatus(StatementPattern node,
 			RdfTermDomain guarantee) {
-		org.eclipse.rdf4j.query.algebra.Var objectVar = node.getObjectVar();
+		Var objectVar = node.getObjectVar();
 		if (objectVar == null || objectVar.hasValue()) {
 			return "not-generated-unsupported-shape";
 		}

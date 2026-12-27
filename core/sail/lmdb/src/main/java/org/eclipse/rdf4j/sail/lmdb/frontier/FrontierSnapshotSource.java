@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb.frontier;
 
 import java.io.IOException;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Exact primitive-ID access to one immutable LMDB snapshot.
  *
@@ -21,6 +23,7 @@ import java.io.IOException;
  * it must not call back into the source or synchronously wait for another thread to do so.
  * </p>
  */
+@InternalUseOnly
 public interface FrontierSnapshotSource extends AutoCloseable {
 
 	@FunctionalInterface

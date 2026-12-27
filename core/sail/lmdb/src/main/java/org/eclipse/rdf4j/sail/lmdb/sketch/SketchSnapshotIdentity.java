@@ -15,7 +15,10 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /** Identifies one committed sketch snapshot without relying on mutable file metadata. */
+@InternalUseOnly
 public record SketchSnapshotIdentity(long storeIdHigh, long storeIdLow, long mutationVersion) {
 
 	public SketchSnapshotIdentity {

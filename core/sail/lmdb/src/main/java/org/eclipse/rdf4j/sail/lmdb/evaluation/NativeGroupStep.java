@@ -24,7 +24,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -150,7 +152,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		this.layout = layout;
 		this.groupSlots = groupSlots;
 		this.aggregates = aggregates;
-		java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<>();
+		LinkedHashSet<String> names = new LinkedHashSet<>();
 		for (int slot : groupSlots) {
 			names.add(layout.slotName(slot));
 		}
@@ -1495,12 +1497,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		return containsComputedValueCopy(plan, null);
 	}
 
-	static boolean containsComputedValueCopy(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean containsComputedValueCopy(SlotPlan plan, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (facts == null) {
 			if (!(plan instanceof NativeValuesFoldPlan)) {
 				return containsComputedValueCopyUncached(plan, null);
 			}
-			facts = new java.util.IdentityHashMap<>();
+			facts = new IdentityHashMap<>();
 		}
 		Boolean previous = facts.get(plan);
 		if (previous != null) {
@@ -1512,7 +1514,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	static boolean containsComputedValueCopyUncached(SlotPlan plan,
-			java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+			IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (plan instanceof NativeValuesFoldPlan guard) {
 			return containsComputedValueCopy(guard.folded, facts) || containsComputedValueCopy(guard.original, facts);
 		}
@@ -1564,12 +1566,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		return containsSerialComputedValueCopy(plan, null);
 	}
 
-	static boolean containsSerialComputedValueCopy(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean containsSerialComputedValueCopy(SlotPlan plan, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (facts == null) {
 			if (!(plan instanceof NativeValuesFoldPlan)) {
 				return containsSerialComputedValueCopyUncached(plan, null);
 			}
-			facts = new java.util.IdentityHashMap<>();
+			facts = new IdentityHashMap<>();
 		}
 		Boolean previous = facts.get(plan);
 		if (previous != null) {
@@ -1581,7 +1583,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	static boolean containsSerialComputedValueCopyUncached(SlotPlan plan,
-			java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+			IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (plan instanceof NativeValuesFoldPlan guard) {
 			return containsSerialComputedValueCopy(guard.folded, facts)
 					|| containsSerialComputedValueCopy(guard.original, facts);

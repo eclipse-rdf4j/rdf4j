@@ -17,6 +17,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -67,9 +68,9 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 	private final boolean runtimeTelemetryEnabled;
 	private final RuntimeFeedbackContract.Algorithm plannedAlgorithm;
 	private final int plannedPhysicalImplementationId;
-	private final java.util.concurrent.atomic.AtomicInteger sharedProbeBudget;
+	private final AtomicInteger sharedProbeBudget;
 	private final ConcurrentMap<BindingSetHashKey, Boolean> sharedProbeCache;
-	private final java.util.concurrent.atomic.AtomicInteger sharedProbeCacheEntries;
+	private final AtomicInteger sharedProbeCacheEntries;
 	private final int sharedProbeCacheCapacity;
 	private final HybridDistinctBindingTracker distinctBindings;
 	private final MaterializationCache materializationCache;
@@ -113,9 +114,9 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 			Function<BindingSet, CloseableIteration<BindingSet>> existsProbeFunction, String[] sharedBindingNames,
 			String[] correlationKeyBindingNames, String[] materializationParameterBindingNames,
 			TupleExpr rhsExpression, EvaluationStatistics evaluationStatistics, boolean recordFilterOutcomes,
-			java.util.concurrent.atomic.AtomicInteger sharedProbeBudget,
+			AtomicInteger sharedProbeBudget,
 			ConcurrentMap<BindingSetHashKey, Boolean> sharedProbeCache,
-			java.util.concurrent.atomic.AtomicInteger sharedProbeCacheEntries, int sharedProbeCacheCapacity,
+			AtomicInteger sharedProbeCacheEntries, int sharedProbeCacheCapacity,
 			HybridDistinctBindingTracker distinctBindings, MaterializationCache materializationCache,
 			boolean recordLegacyFilterOutcomes,
 			boolean runtimeTelemetryEnabled, RuntimeFeedbackContract.Algorithm plannedAlgorithm,

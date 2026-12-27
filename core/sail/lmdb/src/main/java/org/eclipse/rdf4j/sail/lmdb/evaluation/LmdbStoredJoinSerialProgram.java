@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.IntPredicate;
 import java.util.function.LongPredicate;
 
@@ -231,7 +232,7 @@ record LmdbStoredJoinSerialProgram(List<LmdbFrontierRowProgram.Leg> legs, List<S
 				if (LmdbNativeRowArm.FACTORIZED.id().equals(arm.id())) {
 					var live = proposal.costQuote();
 					return live != null && arm.quote().streaming().equals(live.streaming())
-							&& java.util.Objects.equals(arm.quote().chunked(), live.chunked()) ? arm.quote() : null;
+							&& Objects.equals(arm.quote().chunked(), live.chunked()) ? arm.quote() : null;
 				}
 				boolean nested = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(arm.id());
 				var current = proposal.costQuote();

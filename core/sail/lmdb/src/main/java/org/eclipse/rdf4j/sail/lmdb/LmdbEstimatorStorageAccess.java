@@ -21,6 +21,8 @@ import java.util.function.BooleanSupplier;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
+import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
@@ -29,6 +31,7 @@ import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafEstimate;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
@@ -293,7 +296,7 @@ final class LmdbEstimatorStorageAccess {
 	/** Raw native prefix for an actual packed reader; null context remains ANY, independently of lexical GRAPH. */
 	LmdbPlanningCardinality packedReadRowsQualified(Resource subject, IRI predicate, Value object, Resource context,
 			int repeatedComponentPairMask, LmdbFrontierReadSelection selection,
-			org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView ownedView) {
+			FrontierStatisticsView ownedView) {
 		if (selection == null || !selection.matchesStores(valueStore, tripleStore)) {
 			return null;
 		}
@@ -314,8 +317,8 @@ final class LmdbEstimatorStorageAccess {
 		}
 		// Query context aliases denote physical null, while this raw API's null denotes ANY. Without a qualified
 		// bound-default prefix representation, decline instead of looking up the alias IRI as a stored graph.
-		if (org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL.equals(context)
-				|| org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(context)) {
+		if (RDF4J.NIL.equals(context)
+				|| SESAME.NIL.equals(context)) {
 			return null;
 		}
 		if (statistics != null && statisticsMode != FrontierEstimatorMode.OFF) {
@@ -362,12 +365,12 @@ final class LmdbEstimatorStorageAccess {
 	 */
 	private LmdbPlanningCardinality snapshotReadRowsQualified(Resource subject, IRI predicate, Value object,
 			Resource context, int repeatedComponentPairMask, LmdbFrontierReadSelection selection,
-			org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView ownedView) {
+			FrontierStatisticsView ownedView) {
 		int planes = selection.countablePlaneMask();
 		if (ownedView != null || planes == 0 || cardinalities == null
 				|| statistics != null && statisticsMode == FrontierEstimatorMode.AUTHORITATIVE
-				|| org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL.equals(context)
-				|| org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(context)) {
+				|| RDF4J.NIL.equals(context)
+				|| SESAME.NIL.equals(context)) {
 			return null;
 		}
 		LmdbPlanningCardinality physical = cardinalities.estimateForPlanningQualified(subject, predicate, object,
@@ -402,8 +405,8 @@ final class LmdbEstimatorStorageAccess {
 			LmdbFrontierReadSelection selection) {
 		if (cardinalities == null || selection == null || !selection.matchesStores(valueStore, tripleStore)
 				|| !selection.isCurrent() || selection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS
-				|| org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL.equals(context)
-				|| org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(context)) {
+				|| RDF4J.NIL.equals(context)
+				|| SESAME.NIL.equals(context)) {
 			return null;
 		}
 		int planes = selection.planeMask();

@@ -37,12 +37,12 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		return canBind(input, null);
 	}
 
-	static boolean canBind(SlotPlan input, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean canBind(SlotPlan input, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (facts == null) {
 			if (!(input instanceof NativeValuesFoldPlan)) {
 				return canBindUncached(input, null);
 			}
-			facts = new java.util.IdentityHashMap<>();
+			facts = new IdentityHashMap<>();
 		}
 		Boolean previous = facts.get(input);
 		if (previous != null) {
@@ -53,7 +53,7 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		return result;
 	}
 
-	static boolean canBindUncached(SlotPlan input, java.util.IdentityHashMap<SlotPlan, Boolean> facts) {
+	static boolean canBindUncached(SlotPlan input, IdentityHashMap<SlotPlan, Boolean> facts) {
 		if (input instanceof NativeValuesFoldPlan guard) {
 			return canBind(guard.folded, facts) && canBind(guard.original, facts);
 		}

@@ -18,6 +18,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.util.SignificantBytesBE;
 import org.lwjgl.system.MemoryUtil;
 
@@ -182,6 +183,7 @@ public final class Varint {
 		}
 	}
 
+	@InternalUseOnly
 	public static int writeUnsigned(final byte[] data, final int offset, final long value) {
 		int pos = offset;
 		if (value == Long.MAX_VALUE) {
@@ -478,6 +480,7 @@ public final class Varint {
 		}
 	}
 
+	@InternalUseOnly
 	public static long readUnsigned(byte[] data, int pos) throws IllegalArgumentException {
 		int a0 = data[pos] & 0xFF;
 		if (a0 <= 240) {
