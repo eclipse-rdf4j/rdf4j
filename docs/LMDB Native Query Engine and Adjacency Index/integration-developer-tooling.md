@@ -142,6 +142,14 @@ outputs can also force a rebuild.
 
 ### Checking a rerun
 
+The [focused verification walkthrough](../../scripts/mvnf-rebuilds.md) includes
+the exact selectors for a broader run, two one-method reruns and a test-only
+edit. A fresh direct run requires an initial clean class inventory. On POSIX,
+the runner checks both sets of class files against the compiler's output lists
+and verifies they predate completion of test compilation. If a class changed
+during that first test, the next request verifies a clean target. Untracked
+compiler paths or file-dependent profiles in Maven settings also preclude reuse.
+
 Run the `mychecks` command twice. The second invocation should print
 `Running fresh rdf4j-sail-lmdb setup and Surefire`. In a named workspace,
 inspect the new run's `install.log` and `verify.log` under
