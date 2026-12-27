@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -183,7 +184,9 @@ final class LmdbPagedCsfBaseBuilder {
 				sortedContexts.length,
 				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes,
 				extraWorkerBytes);
-		scanPlan = coalesceRanges(scanPlan, workspace);
+		if (sourceFamily.construction() == null || sourceFamily.construction().hybrid()) {
+			scanPlan = coalesceRanges(scanPlan, workspace);
+		}
 		workspace = planWorkspace(account, sourceFamily, sortedPredicates.length, sortedContexts.length,
 				scanPlan, workspace.workerCount, fixedOutputBytes, extraWorkerBytes);
 		int effectiveBuildThreads = workspace.workerCount;
@@ -236,10 +239,11 @@ final class LmdbPagedCsfBaseBuilder {
 					validateSymmetry(emittedTotals);
 					validateSourceFamily(sourceFamily);
 					long mergeStart = System.nanoTime();
-					csf = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(fragments, csfBudget);
+					csf = LmdbCsfFragments.merge(fragments, csfBudget);
 					log.debug("Adjacency merge: nanos={}", System.nanoTime() - mergeStart);
-				} finally {
-					closeFragments(fragments);
+				} catch (IOException | RuntimeException | Error failure) {
+					LmdbCsfFragments.closeAll(fragments, failure);
+					throw failure;
 				}
 				if (metrics != null) {
 					metrics.recordPass3(emittedTotals.sourceVisits, System.nanoTime() - passStarted);
@@ -263,7 +267,12 @@ final class LmdbPagedCsfBaseBuilder {
 				if (coverage.isFull() && nodePredicateOptions.enabled()) {
 					try {
 						nodePredicateIndex = LmdbNodePredicateIndex.build(csf, predicateCatalog, account,
-								nodePredicateOptions, lexical::beforeProjectionReservation, requestedBuildThreads);
+								nodePredicateOptions, lexical::beforeProjectionReservation, requestedBuildThreads,
+								sourceFamily.construction());
+					} catch (LmdbNodePredicateIndex.ProjectionStorageException e) {
+						nodePredicateIndex = null;
+						log.warn("Cannot seal optional node-predicate projection. Keeping the primary adjacency "
+								+ "and using LMDB for bound-node predicate enumeration", e.getCause());
 					} catch (LmdbAdjacencyMemoryRefusedException e) {
 						nodePredicateIndex = null;
 						log.warn("Node-predicate projection refused by the memory account; the paged adjacency base "
@@ -362,15 +371,27 @@ final class LmdbPagedCsfBaseBuilder {
 						long start = System.nanoTime();
 						long cpu = lexical.cpuTime();
 						log.debug("Streaming adjacency range {} in plane {}", range.ordinal, range.plane);
-						try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex
-								.streamingBuilder(predicateCount, budget, PRECHARGED_STAGING_BUDGET,
-										MIN_STAGING_BYTES, literalDatatypeLookup, stages,
-										streamingRange(ranges, range, predicateOrdinals))) {
+						var shape = streamingRange(ranges, range, predicateOrdinals);
+						var owner = sourceFamily.construction();
+						var placement = owner != null && owner.accepts(shape.predicateFirst()) ? owner : null;
+						var windowStages = placement != null && placement.hybrid() ? cappedStages(stages) : stages;
+						// Interior cuts cannot use the continuation proof for the end of the whole source range.
+						try (var stream = placement == null ? null
+								: new LmdbRangeStream(placement, budget, range.plane, shape.predicateFirst(),
+										window -> ImmutablePagedQuadCsfIndex.streamingBuilder(predicateCount, window,
+												PRECHARGED_STAGING_BUDGET, MIN_STAGING_BYTES, literalDatatypeLookup,
+												windowStages, new StreamingRange(shape.estimatedPairs(), false, -1, 0,
+														shape.predicateFirst())));
+								var builder = placement != null ? null
+										: ImmutablePagedQuadCsfIndex.streamingBuilder(
+												predicateCount, budget, PRECHARGED_STAGING_BUDGET, MIN_STAGING_BYTES,
+												literalDatatypeLookup, stages, shape)) {
 							long[] column = worker == 0 || privateSquares == null ? squares
 									: privateSquares[worker - 1];
 							rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
-									range.sourceRange, predicateOrdinals, builder, cancelled, column, integers);
-							fragments[range.ordinal] = builder.finishIndex();
+									range.sourceRange, predicateOrdinals, builder, stream, cancelled, column, integers);
+							fragments[range.ordinal] = stream == null ? builder.finishIndex() : stream.finishIndex();
+							checkCancelled(cancelled);
 							ScanTotals totals = rangeTotals[range.ordinal];
 							lexical.completed(range.ordinal, range.plane, fragments[range.ordinal], worker,
 									start, cpu, range.estimatedPairs, totals.sourceVisits, totals.pairs[range.plane],
@@ -393,7 +414,7 @@ final class LmdbPagedCsfBaseBuilder {
 			}
 			return new StreamingPass(fragments, ScanTotals.merge(rangeTotals, squares), execution);
 		} catch (IOException | RuntimeException | Error failure) {
-			closeFragments(fragments);
+			LmdbCsfFragments.closeAll(fragments, failure);
 			throw failure;
 		}
 	}
@@ -429,7 +450,7 @@ final class LmdbPagedCsfBaseBuilder {
 	private static ScanTotals scanPlane(AdjacencySourceScanner scanner, int expectedPlane,
 			LmdbAdjacencyCoverage coverage, AdjacencySourceScanner.ScanRange sourceRange,
 			PredicateOrdinalMap predicateOrdinals,
-			ImmutablePagedQuadCsfIndex.Builder target, AtomicBoolean cancelled, long[] squares,
+			ImmutablePagedQuadCsfIndex.Builder target, LmdbRangeStream stream, AtomicBoolean cancelled, long[] squares,
 			LmdbIntegerSums.Base integers)
 			throws IOException {
 		ScanTotals totals = new ScanTotals();
@@ -488,6 +509,10 @@ final class LmdbPagedCsfBaseBuilder {
 									+ sourceRange.continuationPredicate() + "/" + sourceRange.continuationRow()
 									+ " but source began " + predicate + "/" + key);
 						}
+					}
+					if (stream != null) {
+						stream.beginRow(ordinal, key, continuation);
+					} else if (continuation) {
 						target.beginContinuationRow(ordinal, expectedPlane, key);
 					} else {
 						target.beginRow(ordinal, expectedPlane, key);
@@ -503,7 +528,11 @@ final class LmdbPagedCsfBaseBuilder {
 					checkCancelled(cancelled);
 				}
 				if (accepted) {
-					target.pair(neighbor, context);
+					if (stream == null) {
+						target.pair(neighbor, context);
+					} else {
+						stream.pair(neighbor, context);
+					}
 					totals.pairs[expectedPlane] = Math.incrementExact(totals.pairs[expectedPlane]);
 				}
 			}
@@ -511,7 +540,11 @@ final class LmdbPagedCsfBaseBuilder {
 			@Override
 			public void end() {
 				if (accepted) {
-					target.endRow();
+					if (stream == null) {
+						target.endRow();
+					} else {
+						stream.endRow();
+					}
 					if (numbers != null) {
 						numbers.add(partition / ImmutablePagedQuadCsfIndex.PLANE_COUNT, object,
 								totals.pairs[expectedPlane] - start, continued ? 0 : 1);
@@ -523,26 +556,24 @@ final class LmdbPagedCsfBaseBuilder {
 				accepted = false;
 			}
 		};
-		scanner.scanRange(expectedPlane, coverage, sourceRange, consumer);
+		try {
+			scanner.scanRange(expectedPlane, coverage, sourceRange, consumer);
+		} catch (UncheckedIOException failure) {
+			if (stream == null) {
+				throw failure;
+			}
+			throw failure.getCause();
+		}
 		checkCancelled(cancelled);
 		scanner.ensureSnapshotValid();
-		target.finishPlane(expectedPlane);
+		if (stream == null) {
+			target.finishPlane(expectedPlane);
+		}
 		if (numbers != null) {
 			numbers.flush();
 		}
 		totals.flush(squares);
 		return totals;
-	}
-
-	private static void closeFragments(ImmutablePagedQuadCsfIndex[] fragments) {
-		if (fragments == null) {
-			return;
-		}
-		for (ImmutablePagedQuadCsfIndex fragment : fragments) {
-			if (fragment != null) {
-				fragment.close();
-			}
-		}
 	}
 
 	static long wrapperMetadataBytes(int predicates) {
@@ -609,6 +640,9 @@ final class LmdbPagedCsfBaseBuilder {
 		AdjacencySourceScanner primary = sourceFamily.primary();
 		int targetRanges = Math.toIntExact(
 				Math.min(Integer.MAX_VALUE, Math.multiplyExact((long) requestedThreads, RANGES_PER_WORKER)));
+		if (sourceFamily.construction() != null && !sourceFamily.construction().hybrid()) {
+			targetRanges = 32;
+		}
 		int predicateTargetRanges = Math.min(sortedPredicates.length, targetRanges);
 		for (int plane = 0; plane < ImmutablePagedQuadCsfIndex.PLANE_COUNT; plane++) {
 			if (!sourceFamily.isPlaneActive(plane)) {
@@ -783,7 +817,13 @@ final class LmdbPagedCsfBaseBuilder {
 		Arrays.sort(costs);
 		long minimumStage = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(MIN_STAGING_BYTES);
 		long minimumSeal = ImmutablePagedQuadCsfIndex.modeledStreamingSealBytes(MIN_STAGING_BYTES);
-		long temporaryAllowance = available / 10;
+		boolean bounded = sourceFamily.construction() != null && !sourceFamily.construction().hybrid();
+		// One serialized conversion can overlap every scanner's finished fragment. Its source closes before
+		// verification, so that worker needs the larger of the two spans, not both. Price this overlap only
+		// when widening beyond one worker. A smaller serial range can still fit under the live account.
+		long parallelAvailable = bounded ? available - LmdbRangeBacking.SCRATCH : available;
+		long parallelSeal = bounded ? Math.max(minimumSeal, LmdbRangeBacking.LIMIT) : minimumSeal;
+		long temporaryAllowance = available / (bounded ? 2 : 10);
 		long orderedWorkerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + orderedCost + extraWorkerBytes;
 		boolean paired = orderedRanges > 0 && orderedRanges < costs.length
 				&& hasPairedScans(scanPlan, sourceFamily);
@@ -798,14 +838,16 @@ final class LmdbPagedCsfBaseBuilder {
 					+ (general == 1 ? 0 : extraWorkerBytes);
 			// The first worker may exceed the soft allowance, never the hard seal limit.
 			if (workerBytes > available - generalBytes - general * minimumSeal
-					|| general > 1 && workerBytes > temporaryAllowance - generalBytes) {
+					|| general > 1 && (workerBytes > temporaryAllowance - generalBytes
+							|| workerBytes > parallelAvailable - generalBytes - general * parallelSeal)) {
 				break;
 			}
 			generalBytes += workerBytes;
 			// Additional workers can only claim predicate-first ranges. Reserve their maximum
 			// cost, including a private fanout column and room to seal every active worker.
 			long spare = Math.min(Math.max(0, temporaryAllowance - generalBytes) / orderedWorkerBytes,
-					(available - generalBytes - general * minimumSeal) / (orderedWorkerBytes + minimumSeal));
+					Math.max(0, parallelAvailable - generalBytes - general * parallelSeal)
+							/ (orderedWorkerBytes + parallelSeal));
 			int ordered = (int) Math.min(Math.min(limit - general, orderedRanges), spare);
 			int width = general + ordered;
 			// Paired scans read each quad twice. Only general workers can do the interleaved
@@ -823,7 +865,7 @@ final class LmdbPagedCsfBaseBuilder {
 					"paged CSF build-workspace reservation cannot fit the minimum worker and shard output");
 		}
 		return new StreamingWorkspace(workerCount, generalWorkers, sharedScratch, scratchBytes,
-				Math.max(0, temporaryAllowance - scratchBytes),
+				bounded ? 0 : Math.max(0, temporaryAllowance - scratchBytes),
 				rootFloor + workerCount * minimumSeal);
 	}
 
@@ -850,6 +892,40 @@ final class LmdbPagedCsfBaseBuilder {
 			}
 		}
 		return (ordered & interleaved) == 0 && oppositeOrdered == interleaved;
+	}
+
+	// Bound the pages still waiting to seal when a streaming window reaches the rollover threshold.
+	// Optional capacity continues to use the same worker pool and parent account.
+	private static StreamingStagePolicy cappedStages(StagingPool pool) {
+		return new StreamingStagePolicy() {
+			private long available = 4L << 20;
+
+			@Override
+			public long initialGrowthAllowance() {
+				return Math.min(available, pool.initialGrowthAllowance());
+			}
+
+			@Override
+			public ImmutablePagedQuadCsfIndex.MemoryReservation tryGrow(long bytes, long seal, long pending) {
+				if (bytes > available) {
+					return null;
+				}
+				var charge = pool.tryGrow(bytes, seal, pending);
+				if (charge == null) {
+					return null;
+				}
+				available -= bytes;
+				return () -> {
+					charge.close();
+					available += bytes;
+				};
+			}
+
+			@Override
+			public void recordPacking(long capacity, long admission, long ranges, long continuations) {
+				pool.recordPacking(capacity, admission, ranges, continuations);
+			}
+		};
 	}
 
 	private static final class StagingPool implements StreamingStagePolicy {

@@ -134,7 +134,7 @@ final class LmdbRoutingResidency implements RoutingBudget {
 		return track(charge, nativeBytes, nativeBytes);
 	}
 
-	private ProtectedReservation track(MemoryReservation charge, long nativeBytes, long billed) {
+	ProtectedReservation track(MemoryReservation charge, long nativeBytes, long billed) {
 		try {
 			var result = new Extent(charge, nativeBytes, billed);
 			synchronized (this) {

@@ -27,6 +27,17 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 
 	private static final int STREAM_COUNT = LmdbAdjacencyPlane.PLANE_COUNT;
 
+	private LmdbRangeBacking.Build construction;
+
+	void construction(LmdbRangeBacking.Build construction) {
+		this.construction = construction;
+	}
+
+	@Override
+	public LmdbRangeBacking.Build construction() {
+		return construction;
+	}
+
 	private final Txn[] transactions;
 	private final LmdbAdjacencyTripleStoreScanner[] scanners;
 	private final long explicitStatements;

@@ -1120,6 +1120,12 @@ final class CsfShard {
 	}
 
 	void release() {
+		rethrowReleaseFailure(release(null));
+	}
+
+	// A reservation may own a mapped extent. A failure closing one extent must not strand
+	// unrelated reservations after the last reference to their directory has gone.
+	Throwable release(Throwable failure) {
 		long remaining = references.decrementAndGet();
 		if (remaining < 0) {
 			throw new IllegalStateException("CSF shard released more times than retained");
@@ -1132,9 +1138,33 @@ final class CsfShard {
 				UnsafeAccess.free(address);
 			}
 			for (CsfShard dependency : dependencies) {
-				dependency.release();
+				failure = dependency.release(failure);
 			}
+			return closeReservation(reservation, failure);
+		}
+		return failure;
+	}
+
+	static Throwable closeReservation(ImmutablePagedQuadCsfIndex.MemoryReservation reservation, Throwable failure) {
+		try {
 			reservation.close();
+		} catch (RuntimeException | Error cleanup) {
+			if (failure == null) {
+				return cleanup;
+			}
+			if (cleanup != failure) {
+				failure.addSuppressed(cleanup);
+			}
+		}
+		return failure;
+	}
+
+	static void rethrowReleaseFailure(Throwable failure) {
+		if (failure instanceof RuntimeException exception) {
+			throw exception;
+		}
+		if (failure instanceof Error error) {
+			throw error;
 		}
 	}
 

@@ -118,15 +118,16 @@ final class CsfShardDirectory {
 		}
 	}
 
-	void release() {
+	Throwable release(Throwable failure) {
 		if (this != EMPTY && owners.decrementAndGet() == 0) {
-			shard.release();
+			failure = shard.release(failure);
 			if (route != null) {
 				route.release();
 			}
-			left.release();
-			right.release();
+			failure = left.release(failure);
+			failure = right.release(failure);
 		}
+		return failure;
 	}
 
 	// Same geometry, so preserve every route, rank, partition and untouched subtree.

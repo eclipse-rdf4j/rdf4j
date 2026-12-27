@@ -109,7 +109,7 @@ final class LmdbSnapshotFiles {
 	private static final LinkOption NO_LINKS = LinkOption.NOFOLLOW_LINKS;
 	private final long minFreeBytes = configuredFreeBytes();
 
-	private static long configuredFreeBytes() {
+	static long configuredFreeBytes() {
 		return Math.max(0L, Long.getLong(LmdbAdjacencyCheckpoint.PREFIX + "minFreeBytes", 1L << 30));
 	}
 

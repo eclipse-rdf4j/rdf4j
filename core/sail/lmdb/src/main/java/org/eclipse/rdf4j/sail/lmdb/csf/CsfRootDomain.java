@@ -1048,6 +1048,17 @@ final class CsfRootDomain {
 		}
 	}
 
+	// A private readback can keep the already funded representation, including shared compressed blocks.
+	void verifySnapshot(DataInput in) throws IOException {
+		CsfCheckpoint.check(in.readLong() == base && in.readInt() == wordCount);
+		for (int i = 0; i < wordCount; i++) {
+			if ((i & 16383) == 0) {
+				CsfCheckpoint.checkCancelled();
+			}
+			CsfCheckpoint.check(in.readLong() == spanWord(i));
+		}
+	}
+
 	static CsfRootDomain readSnapshot(DataInput in, CsfDomainInterner interner) throws IOException {
 		long base = in.readLong();
 		int words = in.readInt();
@@ -1184,6 +1195,27 @@ final class CsfRootDomain {
 			for (int i = 0; i < route.pages.length; i++) {
 				out.writeInt(route.pages[i] + shift);
 				out.writeInt(route.firstRanks[i]);
+			}
+		}
+
+		// Only flat builders transfer routes. Their page IDs already use the sealed image's coordinates.
+		static void verifySnapshot(CsfCheckpoint.Reader source, Route route) throws IOException {
+			var in = source.descriptor;
+			if (route == null) {
+				CsfCheckpoint.check(in.readInt() == -1);
+				return;
+			}
+			source.domain(route.domain);
+			if (route.starts == null) {
+				CsfCheckpoint.check(in.readInt() == 0 && in.readInt() == route.firstPage);
+				return;
+			}
+			CsfCheckpoint.check(in.readInt() == route.starts.length && in.readInt() == route.pages.length);
+			for (long start : route.starts) {
+				CsfCheckpoint.check(in.readLong() == start);
+			}
+			for (int i = 0; i < route.pages.length; i++) {
+				CsfCheckpoint.check(in.readInt() == route.pages[i] && in.readInt() == route.firstRanks[i]);
 			}
 		}
 

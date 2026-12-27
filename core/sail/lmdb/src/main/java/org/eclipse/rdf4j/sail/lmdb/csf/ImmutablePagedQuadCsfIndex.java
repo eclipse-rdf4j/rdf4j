@@ -2298,6 +2298,27 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 	@Override
 	public void close() {
+		release(null);
+	}
+
+	/**
+	 * Consume a private construction fragment before opening its sealed mapping. Keep the already charged root proofs,
+	 * which contain neither native addresses nor references to the retiring shards. A shared or spliced index continues
+	 * to use ordinary snapshot admission.
+	 */
+	@InternalUseOnly
+	public RoutingReadback retireForReadback() {
+		var readback = new RoutingReadback();
+		try {
+			release(readback);
+			return readback;
+		} catch (RuntimeException | Error failure) {
+			readback.close();
+			throw failure;
+		}
+	}
+
+	private void release(RoutingReadback readback) {
 		long remaining = references.decrementAndGet();
 		if (remaining < 0) {
 			throw new IllegalStateException("CSF index released more times than retained");
@@ -2312,11 +2333,25 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					}
 				}
 			}
-			directory.release();
-			releaseRoutes(rootRoutes);
-			CsfAdaptiveMemory.releaseClaim(routeClaim);
-			indexReservation.close();
+			Throwable failure = directory.release(null);
+			if (readback != null && rootRoutes != null && transferableRoutes()) {
+				readback.routes = rootRoutes;
+				readback.claim = routeClaim;
+			} else {
+				releaseRoutes(rootRoutes);
+				CsfAdaptiveMemory.releaseClaim(routeClaim);
+			}
+			CsfShard.rethrowReleaseFailure(CsfShard.closeReservation(indexReservation, failure));
 		}
+	}
+
+	private boolean transferableRoutes() {
+		for (var route : rootRoutes) {
+			if (route != null && !route.domain.canWriteSnapshot()) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	long shardReferenceCountForTest(int shard) {
@@ -2511,8 +2546,42 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return readSnapshot(input, budget, true);
 	}
 
+	/** Single-use owner of a retired builder's immutable root table until the verified reader takes it. */
+	@InternalUseOnly
+	public static final class RoutingReadback implements AutoCloseable {
+		private CsfRootDomain.Route[] routes;
+		private long claim;
+		private boolean consumed;
+
+		private RoutingReadback() {
+		}
+
+		public synchronized ImmutablePagedQuadCsfIndex read(LmdbSnapshotInput input, MemoryBudget budget)
+				throws IOException {
+			if (consumed) {
+				throw new IllegalStateException("CSF routing readback already consumed");
+			}
+			consumed = true;
+			return readSnapshot(input, budget, true, this);
+		}
+
+		@Override
+		public synchronized void close() {
+			consumed = true;
+			releaseRoutes(routes);
+			CsfAdaptiveMemory.releaseClaim(claim);
+			routes = null;
+			claim = 0;
+		}
+	}
+
 	private static ImmutablePagedQuadCsfIndex readSnapshot(LmdbSnapshotInput input, MemoryBudget budget, boolean direct)
 			throws IOException {
+		return readSnapshot(input, budget, direct, null);
+	}
+
+	private static ImmutablePagedQuadCsfIndex readSnapshot(LmdbSnapshotInput input, MemoryBudget budget, boolean direct,
+			RoutingReadback readback) throws IOException {
 		try (var source = new CsfCheckpoint.Reader(input, input.payload(), budget)) {
 			long bytes = input.readLong();
 			int predicates = input.readInt();
@@ -2520,7 +2589,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int count = input.readInt();
 			CsfCheckpoint.check(predicates >= 0 && count >= 0 && bytes >= modeledIndexBytes(predicates, 0, count, 0));
 			source.index = source.reserve(0, bytes);
-			if (input.readBoolean()) {
+			boolean hasRoutes = input.readBoolean();
+			boolean reuse = readback != null && readback.routes != null;
+			if (reuse) {
+				CsfCheckpoint.check(hasRoutes && readback.routes.length == partitions);
+				// Reader.close owns every route, including those not yet checked, on any failure below.
+				source.routes = readback.routes;
+				source.routeClaim = readback.claim;
+				readback.routes = null;
+				readback.claim = 0;
+			} else if (hasRoutes) {
 				source.routeClaim = CsfCheckpoint.claimAdaptive(16L + 8L * partitions);
 				source.routes = new CsfRootDomain.Route[partitions];
 			}
@@ -2534,7 +2612,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				counts[p] = input.readInt();
 				CsfCheckpoint.check(counts[p] >= 0 && counts[p] <= count - total);
 				total += counts[p];
-				if (source.routes != null) {
+				if (reuse) {
+					CsfRootDomain.Route.verifySnapshot(source, source.routes[p]);
+				} else if (hasRoutes) {
 					source.routes[p] = CsfRootDomain.Route.readSnapshot(source);
 				}
 			}

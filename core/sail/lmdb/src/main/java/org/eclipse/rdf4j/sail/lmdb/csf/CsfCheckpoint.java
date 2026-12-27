@@ -217,14 +217,26 @@ final class CsfCheckpoint {
 		}
 
 		CsfRootDomain domain() throws IOException {
+			return domain(null);
+		}
+
+		CsfRootDomain domain(CsfRootDomain retained) throws IOException {
 			int id = descriptor.readInt();
 			if (id == -1) {
+				check(retained == null);
 				return null;
 			}
 			check(id >= 0 && id <= domains.size());
 			if (id == domains.size()) {
-				domains.add(CsfRootDomain.readSnapshot(descriptor, interner));
+				if (retained == null) {
+					domains.add(CsfRootDomain.readSnapshot(descriptor, interner));
+				} else {
+					retained.verifySnapshot(descriptor);
+					domains.add(retained);
+					retained.retain();
+				}
 			}
+			check(retained == null || domains.get(id) == retained);
 			return domains.get(id);
 		}
 
@@ -365,10 +377,13 @@ final class CsfCheckpoint {
 
 		@Override
 		public void close() {
+			// A rejected image can already own mapped shards and transferred root proofs. Retire all of
+			// them before reporting cleanup failures to the caller that rejected the image.
+			Throwable failure = null;
 			if (shards != null) {
 				for (CsfShard shard : shards) {
 					if (shard != null) {
-						shard.release();
+						failure = shard.release(failure);
 					}
 				}
 			}
@@ -384,8 +399,9 @@ final class CsfCheckpoint {
 				domain.release();
 			}
 			if (index != null) {
-				index.close();
+				failure = CsfShard.closeReservation(index, failure);
 			}
+			CsfShard.rethrowReleaseFailure(failure);
 		}
 	}
 

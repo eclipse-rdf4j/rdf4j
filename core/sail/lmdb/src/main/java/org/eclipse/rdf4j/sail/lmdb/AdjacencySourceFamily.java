@@ -18,6 +18,10 @@ package org.eclipse.rdf4j.sail.lmdb;
  */
 interface AdjacencySourceFamily extends AutoCloseable {
 
+	default LmdbRangeBacking.Build construction() {
+		return null;
+	}
+
 	AdjacencySourceScanner primary();
 
 	AdjacencySourceScanner scanner(int plane);

@@ -218,6 +218,8 @@ public class LmdbStore extends AbstractNotifyingSail
 	private SailStore store;
 
 	private LmdbSailStore backingStore;
+	// Only unmapped private files, never a live worker or native store. Guarded by initializationLock.
+	private LmdbRangeBacking.FilesOwner deferredFiles;
 	private volatile LmdbQueryWarmup queryWarmup;
 	private boolean offlineMaintenance;
 	private PreparedBulkStore.Snapshot preparedBulkSnapshot;
@@ -659,6 +661,9 @@ public class LmdbStore extends AbstractNotifyingSail
 
 			boolean useSketchBasedJoinEstimator = shouldUseSketchBasedJoinEstimator();
 			backingStore = createBackingStore(dataDir, properties, config, useSketchBasedJoinEstimator);
+			if (deferredFiles != null && backingStore.directAdjacencyStore() != null) {
+				backingStore.directAdjacencyStore().inheritPrivateFiles(deferredFiles);
+			}
 			properties.completeNativeGenerationRecreation();
 			postCommitPublisher = backingStore.backupPublisher();
 			backupService = new LmdbBackupServiceImpl(this, backingStore, config, postCommitPublisher);
@@ -801,6 +806,27 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 	}
 
+	private void retryPrivateFiles() {
+		if (backingStore != null && backingStore.directAdjacencyStore() != null) {
+			var pending = backingStore.directAdjacencyStore().pendingPrivateFiles();
+			if (pending != null) {
+				deferredFiles = pending;
+			}
+		}
+		if (deferredFiles != null) {
+			try {
+				deferredFiles.drain();
+				if (deferredFiles.quota.totalChargedBytes() == 0) {
+					deferredFiles = null;
+				}
+			} catch (IOException failure) {
+				// A moved file and an external deletion are indistinguishable. Preserve its quota and identity.
+				logger.warn("Native shutdown complete, private backing cleanup deferred ({} bytes)",
+						deferredFiles.quota.totalChargedBytes(), failure);
+			}
+		}
+	}
+
 	@Override
 	public void shutDown() throws SailException {
 		initializationLock.writeLock().lock();
@@ -820,8 +846,12 @@ public class LmdbStore extends AbstractNotifyingSail
 		} finally {
 			try {
 				// A successful retry can still report a failure saved before the applier timed out.
-				// Only retire a private directory after both native environments have actually closed.
-				if (isTmpDatadir && !isInitialized() && backingStore != null && backingStore.nativeStoresClosed()) {
+				// Preserve the private file owner before a later init replaces the closed backing store.
+				boolean closed = !isInitialized() && backingStore != null && backingStore.nativeStoresClosed();
+				if (closed) {
+					retryPrivateFiles();
+				}
+				if (isTmpDatadir && closed) {
 					File directory = getDataDir();
 					if (directory != null) {
 						try {

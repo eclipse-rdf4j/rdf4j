@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.DataOutput;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
@@ -21,12 +24,12 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Builder;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.MemoryBudget;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.MemoryReservation;
@@ -48,7 +51,7 @@ import org.slf4j.LoggerFactory;
  */
 final class LmdbNodePredicateIndex implements AutoCloseable {
 
-	private static final long SYNTHETIC_PREDICATE_ORDINAL = 0;
+	private static final int SYNTHETIC_PREDICATE_ORDINAL = 0;
 	private static final int MIN_INCIDENCES_PER_WORKER = 1 << 16;
 	private static final int SAMPLES_PER_WORKER = 64;
 	private static final MemoryBudget PRECHARGED_STAGE = (nativeBytes, javaBytes) -> () -> {
@@ -114,6 +117,13 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 	static LmdbNodePredicateIndex build(ImmutablePagedQuadCsfIndex adjacency,
 			LmdbAdjacencyPredicateCatalog predicates, LmdbAdjacencyMemoryAccount account,
 			LmdbNodePredicateOptions options, LongConsumer beforeReservation, int requestedWorkers) {
+		return build(adjacency, predicates, account, options, beforeReservation, requestedWorkers, null);
+	}
+
+	static LmdbNodePredicateIndex build(ImmutablePagedQuadCsfIndex adjacency,
+			LmdbAdjacencyPredicateCatalog predicates, LmdbAdjacencyMemoryAccount account,
+			LmdbNodePredicateOptions options, LongConsumer beforeReservation, int requestedWorkers,
+			LmdbRangeBacking.Build placement) {
 		Objects.requireNonNull(adjacency, "adjacency");
 		Objects.requireNonNull(predicates, "predicates");
 		Objects.requireNonNull(account, "account");
@@ -163,12 +173,10 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 				ProjectionBudget output = new ProjectionBudget(account, beforeReservation);
 				Progress progress = new Progress(account.repositoryId(), startedNanos);
 				ImmutablePagedQuadCsfIndex index = project(domains, rawPredicates, incidences, workers, stageBytes,
-						output, progress);
+						output, progress, placement);
 				boolean transferred = false;
 				try {
-					LmdbNodePredicateIndex result = new LmdbNodePredicateIndex(index, planeMask,
-							output.nativeBytes.get(),
-							Math.addExact(index.modeledJavaBytes(), output.shardMetadataBytes));
+					LmdbNodePredicateIndex result = output.adopt(index, planeMask);
 					long rows = 0;
 					long emitted = 0;
 					for (int plane = 0; plane < domains.length; plane++) {
@@ -191,18 +199,24 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		}
 	}
 
-	// Streaming reservations include native read padding and per-shard metadata absent from the logical CSF
-	// footprint. Only shards survive the merge. Fragment roots are Java-only, and the final root reports its own size.
+	// Account for the live output rather than summing requests. During a streamed build, whole staging
+	// shards are retired before their read-only replacements are admitted. Temporary roots also disappear
+	// after each directory merge. Each reservation still charges the repository and its ancestors.
 	private static final class ProjectionBudget implements MemoryBudget {
+		private final LmdbAdjacencyMemoryAccount output;
 		private final MemoryBudget incremental;
 		private final LongConsumer beforeReservation;
-		private final AtomicLong nativeBytes = new AtomicLong();
-		private long shardMetadataBytes;
 
 		ProjectionBudget(LmdbAdjacencyMemoryAccount account, LongConsumer beforeReservation) {
-			this.incremental = LmdbAdjacencyCsfMemoryBudget.incremental(account, MemoryKind.NODE_PREDICATE_NATIVE,
+			this.output = account.childBudget(account.maxBytes());
+			this.incremental = LmdbAdjacencyCsfMemoryBudget.incremental(output, MemoryKind.NODE_PREDICATE_NATIVE,
 					MemoryKind.NODE_PREDICATE_JAVA);
 			this.beforeReservation = beforeReservation;
+		}
+
+		LmdbNodePredicateIndex adopt(ImmutablePagedQuadCsfIndex index, int mask) {
+			return new LmdbNodePredicateIndex(index, mask, output.chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE),
+					output.chargedBytes(MemoryKind.NODE_PREDICATE_JAVA));
 		}
 
 		@Override
@@ -214,29 +228,7 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		public synchronized MemoryReservation reserve(long nativeBytes, long javaBytes) {
 			// Serialize admission with lexical reclaim, never the actual encoding or native copy.
 			beforeReservation.accept(Math.addExact(nativeBytes, javaBytes));
-			if (nativeBytes == 0) {
-				return incremental.reserve(0, javaBytes);
-			}
-			// Allocate the wrapper before evaluating the reservation argument. Once admitted, only
-			// field assignments remain in the record constructor. Failed admission aborts the build.
-			this.nativeBytes.addAndGet(nativeBytes);
-			shardMetadataBytes = Math.addExact(shardMetadataBytes, javaBytes);
-			return new ShardReservation(incremental.reserve(nativeBytes, javaBytes), this.nativeBytes);
-		}
-	}
-
-	// Workers compact their private pages after admission. Keep the padding in the reported footprint
-	// and deduct exactly the refunds, without retaining the build callback through the published shards.
-	private record ShardReservation(MemoryReservation delegate, AtomicLong nativeBytes) implements MemoryReservation {
-		@Override
-		public void releaseUnusedNativeBytes(long bytes) {
-			delegate.releaseUnusedNativeBytes(bytes);
-			nativeBytes.addAndGet(-bytes);
-		}
-
-		@Override
-		public void close() {
-			delegate.close();
+			return incremental.reserve(nativeBytes, javaBytes);
 		}
 	}
 
@@ -274,9 +266,15 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 	}
 
 	private static ImmutablePagedQuadCsfIndex project(KeyDomain[][] domains, long[] predicates, long incidences,
-			int workers, int stageBytes, MemoryBudget output, Progress progress) {
+			int workers, int stageBytes, MemoryBudget output, Progress progress, LmdbRangeBacking.Build placement) {
+		var backing = placement != null && placement.hybrid() && placement.accepts(true) ? placement : null;
+		// Allow for several concurrent source stages, the currently forced copy and the verification scratch.
+		// The placement enforces its own upper bound and shares all admissions with the completed primary.
+		long window = backing == null ? 0
+				: Math.max(LmdbRangeBacking.LIMIT,
+						backing.child.availableBytes() / workers / 8);
 		if (workers == 1) {
-			return emit(domains, predicates, new long[0], 0, stageBytes, output, progress);
+			return emit(domains, predicates, new long[0], 0, stageBytes, output, progress, backing, window);
 		}
 		long[] cuts = splitKeys(domains, incidences, workers);
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[workers];
@@ -289,7 +287,8 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 					for (int i = 0; i < workers; i++) {
 						int range = i;
 						completion.submit(() -> {
-							fragments[range] = emit(domains, predicates, cuts, range, stageBytes, output, progress);
+							fragments[range] = emit(domains, predicates, cuts, range, stageBytes, output, progress,
+									backing, window);
 							return null;
 						});
 					}
@@ -311,13 +310,10 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 					pool.shutdownNow();
 				}
 			}
-			return ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(fragments, output);
-		} finally {
-			for (ImmutablePagedQuadCsfIndex fragment : fragments) {
-				if (fragment != null) {
-					fragment.close();
-				}
-			}
+			return LmdbCsfFragments.merge(fragments, output);
+		} catch (RuntimeException | Error failure) {
+			LmdbCsfFragments.closeAll(fragments, failure);
+			throw failure;
 		}
 	}
 
@@ -440,8 +436,7 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		var index = direct ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, routed)
 				: ImmutablePagedQuadCsfIndex.readSnapshot(in, routed);
 		try {
-			return new LmdbNodePredicateIndex(index, mask, budget.nativeBytes.get(),
-					Math.addExact(index.modeledJavaBytes(), budget.shardMetadataBytes));
+			return budget.adopt(index, mask);
 		} catch (RuntimeException | Error failure) {
 			index.close();
 			throw failure;
@@ -488,17 +483,93 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		csf.close();
 	}
 
+	static final class ProjectionStorageException extends UncheckedIOException {
+		private static final long serialVersionUID = 1L;
+
+		private ProjectionStorageException(IOException cause) {
+			super(cause);
+		}
+	}
+
 	private static ImmutablePagedQuadCsfIndex emit(KeyDomain[][] domains, long[] predicates, long[] cuts, int range,
-			int stageBytes, MemoryBudget output, Progress progress) {
-		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output,
-				PRECHARGED_STAGE, stageBytes, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
-			MergeScratch scratch = new MergeScratch(predicates);
+			int stageBytes, MemoryBudget output, Progress progress, LmdbRangeBacking.Build placement, long window) {
+		MergeScratch scratch = new MergeScratch(predicates);
+		if (placement == null) {
+			try (Builder builder = builder(output, stageBytes)) {
+				for (int plane = 0; plane < domains.length; plane++) {
+					if (domains[plane] != null) {
+						emitPlane(domains[plane], cuts, range, new Rows(plane, builder, null), scratch, progress);
+						builder.finishPlane(plane);
+					}
+				}
+				return builder.finishIndex();
+			}
+		}
+
+		// One sorted synthetic predicate per plane. Seal a bounded prefix before its successor is
+		// encoded, then merge the plane directories, retaining their existing shard owners.
+		var fragments = new ImmutablePagedQuadCsfIndex[(int) Arrays.stream(domains).filter(Objects::nonNull).count()];
+		int next = 0;
+		try {
 			for (int plane = 0; plane < domains.length; plane++) {
-				if (domains[plane] != null) {
-					emitPlane(domains[plane], cuts, range, plane, builder, scratch, progress);
+				if (domains[plane] == null) {
+					continue;
+				}
+				try (var stream = new LmdbRangeStream(placement, output, plane, true,
+						budget -> builder(budget, stageBytes), window, LmdbRangeBacking.Output.PROJECTION)) {
+					emitPlane(domains[plane], cuts, range, new Rows(plane, null, stream), scratch, progress);
+					fragments[next++] = stream.finishIndex();
+				} catch (IOException failure) {
+					throw placementFailure(failure);
+				} catch (UncheckedIOException failure) {
+					throw placementFailure(failure.getCause());
 				}
 			}
-			return builder.finishIndex();
+			return LmdbCsfFragments.merge(fragments, output);
+		} catch (RuntimeException | Error failure) {
+			LmdbCsfFragments.closeAll(fragments, failure);
+			throw failure;
+		}
+	}
+
+	private static RuntimeException placementFailure(IOException failure) {
+		if (failure instanceof InterruptedIOException || failure instanceof ClosedByInterruptException
+				|| Thread.currentThread().isInterrupted()) {
+			var cancelled = new CancellationException("node-predicate placement cancelled");
+			cancelled.initCause(failure);
+			return cancelled;
+		}
+		return new ProjectionStorageException(failure);
+	}
+
+	private static Builder builder(MemoryBudget output, int stageBytes) {
+		return ImmutablePagedQuadCsfIndex.streamingBuilder(1, output, PRECHARGED_STAGE, stageBytes,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE);
+	}
+
+	private record Rows(int plane, Builder builder, LmdbRangeStream stream) {
+		void begin(long key) {
+			if (stream == null) {
+				builder.beginRow(SYNTHETIC_PREDICATE_ORDINAL, plane, key);
+			} else {
+				stream.beginRow(SYNTHETIC_PREDICATE_ORDINAL, key, false);
+			}
+		}
+
+		void predicate(long id) {
+			if (stream == null) {
+				builder.pair(id, 0);
+			} else {
+				stream.pair(id, 0);
+			}
+		}
+
+		void end() {
+			if (stream == null) {
+				builder.endRow();
+			} else {
+				stream.endRow();
+			}
 		}
 	}
 
@@ -508,8 +579,8 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		}
 	}
 
-	private static void emitPlane(KeyDomain[] domains, long[] cuts, int range, int plane,
-			ImmutablePagedQuadCsfIndex.Builder builder, MergeScratch scratch, Progress progress) {
+	private static void emitPlane(KeyDomain[] domains, long[] cuts, int range, Rows rows,
+			MergeScratch scratch, Progress progress) {
 		int heapSize = 0;
 		for (int ordinal = 0; ordinal < domains.length; ordinal++) {
 			checkCancelled();
@@ -539,13 +610,13 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		long[] corruption = corruptionForTest;
 		while (heapSize > 0) {
 			long subject = scratch.keys[scratch.heap[0]];
-			builder.beginRow(SYNTHETIC_PREDICATE_ORDINAL, plane, subject);
+			rows.begin(subject);
 			do {
 				if ((visited++ & 1023) == 0) {
 					checkCancelled();
 				}
 				int source = scratch.heap[0];
-				builder.pair(scratch.rawPredicates[source], 0);
+				rows.predicate(scratch.rawPredicates[source]);
 				ImmutablePagedQuadCsfIndex.KeyCursor cursor = scratch.cursors[source];
 				if (cursor.advance()) {
 					scratch.keys[source] = cursor.key();
@@ -560,10 +631,10 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 				}
 				competitor = competitor(scratch, heapSize);
 			} while (heapSize > 0 && scratch.keys[scratch.heap[0]] == subject);
-			if (corruption != null && corruption[0] == plane && corruption[1] == subject) {
-				builder.pair(corruption[2], 0);
+			if (corruption != null && corruption[0] == rows.plane && corruption[1] == subject) {
+				rows.predicate(corruption[2]);
 			}
-			builder.endRow();
+			rows.end();
 			if (batch > 0 && ++pending == batch) {
 				progress.completed(pending);
 				pending = 0;
@@ -572,7 +643,6 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		if (pending > 0) {
 			progress.completed(pending);
 		}
-		builder.finishPlane(plane);
 	}
 
 	private static int competitor(MergeScratch scratch, int size) {

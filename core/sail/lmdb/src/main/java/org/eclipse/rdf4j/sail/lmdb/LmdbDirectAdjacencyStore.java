@@ -122,6 +122,53 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private final TripleStore tripleStore;
+	private volatile LmdbRangeBacking.Build construction;
+	private final Path buildDirectory;
+	private final long buildStorage;
+	private final long buildFloor;
+	private volatile LmdbRangeBacking.FilesOwner privateFiles;
+
+	synchronized void inheritPrivateFiles(LmdbRangeBacking.FilesOwner files) {
+		if (privateFiles != null) {
+			throw new IllegalStateException("Private construction already configured");
+		}
+		privateFiles = files;
+	}
+
+	LmdbRangeBacking.FilesOwner pendingPrivateFiles() {
+		var files = privateFiles;
+		// A view can pin an extent past native shutdown. Its last unmap may still defer an unlink.
+		return files != null && (files.quota.totalChargedBytes() > 0 || files.hasPendingUnlinks()) ? files : null;
+	}
+
+	// An older base may still own files after publication. Its quota follows the store across rebuilds.
+	synchronized LmdbRangeBacking.Build constructOnDisk(Path directory, long limit, long storageLimit) {
+		var previous = privateFiles;
+		if (previous != null && previous.quota.maxBytes() != storageLimit) {
+			throw new IllegalArgumentException("Construction storage limit is fixed for this store");
+		}
+		var storage = previous == null ? new LmdbRangeBacking.FilesOwner(storageLimit) : previous;
+		var build = new LmdbRangeBacking.Build(directory, account, limit, storage);
+		privateFiles = storage;
+		construction = build;
+		return build;
+	}
+
+	// Choose placement only after the verified restore path has declined. The private capacity is
+	// shared with any preceding generation still pinned by a reader. Never move a required restore here.
+	private synchronized LmdbRangeBacking.Build placement(LmdbAdjacencyCoverage coverage) {
+		if (construction != null || buildDirectory == null || !coverage.isFull()) {
+			return construction;
+		}
+		if (privateFiles == null) {
+			privateFiles = new LmdbRangeBacking.FilesOwner(buildStorage);
+		} else if (privateFiles.quota.maxBytes() != buildStorage) {
+			// Cleanup of a prior open still owns its original limit.
+			return null;
+		}
+		return new LmdbRangeBacking.Build(buildDirectory, account, account.maxBytes(), privateFiles, buildFloor);
+	}
+
 	private final ValueStore valueStore;
 	private final AtomicBoolean storeTxnStarted;
 	private final AtomicBoolean storeTxnDirty;
@@ -214,6 +261,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		this.workspaceRegionBytes = Math.max(1L << 16, region >>> 3);
 		this.log = tripleStore.adjacencyCommitLog();
 		this.checkpoint = LmdbAdjacencyCheckpoint.open(directory, valueStore, account, nodePredicateOptions());
+		this.buildStorage = Long.getLong(LmdbAdjacencyCheckpoint.PREFIX + "streamBuildBytes", 0L);
+		this.buildFloor = LmdbSnapshotFiles.configuredFreeBytes();
+		this.buildDirectory = checkpoint != null && buildStorage > 0 ? directory.resolve("triples") : null;
 		this.scheduler = new ThreadApplierScheduler("lmdb-direct-adjacency-applier");
 		this.workerExecutor = Executors.newFixedThreadPool(2, daemonThreads("lmdb-direct-adjacency-worker"));
 		this.workers = new ExecutorAdjacencyWorkerPool(workerExecutor);
@@ -1505,11 +1555,19 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 									? "Required adjacency checkpoint unavailable"
 									: "Required routing image unavailable");
 						}
-						index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
+						var placement = placement(coverage);
+						sourceFamily.construction(placement);
+						var buildAccount = placement == null ? account : placement.child;
+						index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, buildAccount,
+								baseArenaRegionBytes,
 								workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
 								valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
 										: valueStore::literalDatatypeIds,
 								lexical, true);
+						if (placement != null && placement.hybrid()) {
+							logger.info("Sealed adjacency construction complete: repository={}, {} mappedCharge={}",
+									account.repositoryId(), placement.report(), placement.residency.usage().charged());
+						}
 					}
 				}
 			} catch (Exception | Error failure) {
@@ -2417,6 +2475,19 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	@Override
 	public void close() {
+		stopWorkers();
+		var files = pendingPrivateFiles();
+		if (files != null) {
+			try {
+				files.drain();
+			} catch (IOException e) {
+				throw new UncheckedIOException("Private backing cleanup incomplete", e);
+			}
+		}
+	}
+
+	// The Sail owns the separate post-close retry. Native teardown must still wait for all workers.
+	void stopWorkers() {
 		if (stopped) {
 			return;
 		}

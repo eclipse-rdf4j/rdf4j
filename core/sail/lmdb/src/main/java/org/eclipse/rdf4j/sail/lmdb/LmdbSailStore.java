@@ -9748,7 +9748,7 @@ class LmdbSailStore implements SailStore {
 				directAdjacency.memoryAccount().trackShutdown(progress);
 			}
 			try {
-				directAdjacency.close();
+				directAdjacency.stopWorkers();
 				if (progress != null) {
 					progress.advanced();
 				}

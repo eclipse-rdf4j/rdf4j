@@ -16,6 +16,10 @@ public final class CsfAdaptiveMemoryTestAccess {
 	private CsfAdaptiveMemoryTestAccess() {
 	}
 
+	public static long claimedBytes() {
+		return CsfAdaptiveMemory.claimedBytes();
+	}
+
 	public static long refusals() {
 		return CsfAdaptiveMemory.refusals();
 	}
