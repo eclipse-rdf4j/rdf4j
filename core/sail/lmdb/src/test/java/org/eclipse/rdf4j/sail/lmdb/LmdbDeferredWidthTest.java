@@ -49,6 +49,18 @@ class LmdbDeferredWidthTest {
 	}
 
 	@Test
+	void mediumOwnersKeepTheirPostingListsOnHeap() throws IOException {
+		int cpu = LmdbLexicalBuildCoordinator.workerLimit();
+		assumeTrue(cpu > 1);
+		// One of the regular text owners on the 1% sample, below the native packing threshold.
+		long keys = 1_756_812;
+		assertThat(opens(140, 12, keys)).isOne();
+		// Keep the run cache below this domain so that the heap-only case still requests postings.
+		assertThat(opens(1024, 12, keys, 140L << 20, true)).isOne();
+		assertThat(opens(4096, 12, keys)).isEqualTo(cpu);
+	}
+
+	@Test
 	void heapAndSharedLimitsIndependentlyBoundLaunch() throws IOException {
 		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() > 1);
 		assertThat(opens(4096, 12, KEYS, 140L << 20, true)).isOne();

@@ -368,6 +368,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private static final long LARGE_POSTING_KEYS = 128L * (1 << 14);
 	private static final long ASCII_FOLDED_GRAMS = 26L * 26 * 26;
 	private static final long TAIL_CAPACITY = 1024 + 512;
+	private static final long WRITER_DIRECTORY = (6L << 20) + ASCII_FOLDED_GRAMS * 256;
+	private static final long STREAM_BYTES_PER_KEY = 16;
 
 	// Use only sealed directory summaries. Each sample represents an equal page interval.
 	// A mixed or unclassified interval can need a writer too. Never use this estimate as coverage.
@@ -378,11 +380,24 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		for (int i = 0; i < samples; i++) {
 			long at = (2L * i + 1) * pages / (2 * samples);
 			var page = domain.pageCursor(at, at + 1);
-			if (page.advance() && page.kindQuads(true, ValueIds.TERM_KIND_LITERAL) != 0) {
+			if (page.advance() && page.kindQuads(true, ValueIds.TERM_KIND_LITERAL) != 0
+					&& (possibleText(page.firstRoot()) || possibleText(page.lastRoot()))) {
 				text++;
 			}
 		}
 		return samples == 0 ? 0 : Math.ceilDiv(count * text, samples);
+	}
+
+	private static boolean possibleText(long id) {
+		return !LmdbCompactLiteralPostings.inlineException(id) && !unsupportedLiteral(id);
+	}
+
+	// The active tails cannot hold more than the whole population. Allow 1024 ordinals
+	// per ASCII gram plus half for array growth, a 256-byte header and ~6 MiB of blocks.
+	private long writerHeads(long owners, long keys, int width, int idBytes) {
+		long copies = Math.min(pages, owners * width);
+		long tailIds = Math.min(keys * 8, copies * ASCII_FOLDED_GRAMS * TAIL_CAPACITY);
+		return WRITER_DIRECTORY * copies + tailIds * idBytes;
 	}
 
 	// Price a full folded stream once per physical owner. Its sealed blocks share the
@@ -396,8 +411,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		// keep full IDs and cannot move sealed batches to native storage.
 		boolean compact = LmdbTrigramIndex.Alphabet.configuration().isEmpty()
 				&& (sampling.folded() == LmdbLexicalAnchors.ALL || sampling.considersFoldedOffer());
-		long keys = 0;
-		long owners = 0;
+		long sparseKeys = 0;
+		long sparseOwners = 0;
+		long compactKeys = 0;
+		long compactOwners = 0;
+		long ordinaryKeys = 0;
+		long ordinaryOwners = 0;
 		for (int p = 0; p < sealed.predicateCount() && !stop; p++) {
 			for (int plane = 1; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
 				if (literalSource(p, plane) != 0 || characterSource(p, plane) != 0) {
@@ -405,36 +424,43 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 				var domain = sealed.keyDomain(p, plane);
 				long count = Math.min(domain.keyCount(), domain.pageCount() * LmdbLexicalMembership.MAX_ROWS);
-				if (count < minimumPostingKeys || count <= LARGE_POSTING_KEYS) {
+				if (count < minimumPostingKeys) {
 					continue;
 				}
 				long text = sampledTextKeys(domain, count);
 				if (text != 0) {
-					keys += text;
-					owners++;
+					// When the entire estimated stream is smaller than one dense directory,
+					// price the sparse stream and one temporary ID per root across its writers.
+					if (text * STREAM_BYTES_PER_KEY < WRITER_DIRECTORY) {
+						sparseKeys += text;
+						sparseOwners++;
+					} else if (compact && count > LARGE_POSTING_KEYS) {
+						compactKeys += text;
+						compactOwners++;
+					} else {
+						ordinaryKeys += text;
+						ordinaryOwners++;
+					}
 				}
 			}
 		}
+		long owners = sparseOwners + ordinaryOwners + compactOwners;
 		if (owners == 0) {
 			return target;
 		}
-		// Eight memberships per key as in the native offer. The active tails can hold no
-		// more than the whole population. Budget 1024 ordinals per possible ASCII gram,
-		// plus half for array growth, a 256-byte header and ~6 MiB of blocks per owner.
-		long perWriter = (6L << 20) + ASCII_FOLDED_GRAMS * 256;
-		long payload = keys * 16;
-		boolean nativeBlocks = compact && LmdbLexicalAnchors.nativePostingsEnabled();
-		long room = account.searchForecastHeap() - account.lexicalPublicationBytes();
+		// Medium predicates keep full IDs and seal on heap. A sparse window can also
+		// grow a separate accumulator per overlapping input. Its scratch is heap only.
+		int lanes = sparseHeads == null ? 0 : Math.min(MAX_LANES, Math.max(sparseHeads.size(), subjectHeads.size()));
+		long keys = sparseKeys + compactKeys + ordinaryKeys;
+		long heapKeys = LmdbLexicalAnchors.nativePostingsEnabled() ? sparseKeys + ordinaryKeys : keys;
+		long room = searchHeadroom(Long.MAX_VALUE, account.searchForecastHeap(), account.lexicalPublicationBytes());
 		int width = target;
 		while (width > 1) {
-			long extra = Math.max(0, width - limit) * LmdbLexicalAccumulator.WORKER_BYTES;
-			// At most one private directory per physical page. This also bounds all
-			// products for exceptionally wide requests and clipped final intervals.
-			long copies = Math.min(pages, owners * width);
-			long tailIds = Math.min(keys * 8, copies * ASCII_FOLDED_GRAMS * TAIL_CAPACITY);
-			long heads = perWriter * copies + tailIds * (compact ? Integer.BYTES : Long.BYTES);
-			long total = heads + payload;
-			long heap = nativeBlocks ? heads : total;
+			long extra = (Math.max(0, width - limit) + (long) lanes * width) * LmdbLexicalAccumulator.WORKER_BYTES;
+			long heads = sparseKeys * Long.BYTES + writerHeads(compactOwners, compactKeys, width, Integer.BYTES)
+					+ writerHeads(ordinaryOwners, ordinaryKeys, width, Long.BYTES);
+			long total = heads + keys * STREAM_BYTES_PER_KEY;
+			long heap = heads + heapKeys * STREAM_BYTES_PER_KEY;
 			if (heap <= room - extra && account.fitsSearchGrowth(total, heap)) {
 				break;
 			}
