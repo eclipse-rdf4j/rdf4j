@@ -62,6 +62,8 @@ class LmdbLowercaseLimitTest {
 			} finally {
 				seed.shutDown();
 			}
+			// The prefix skip assertions require the optional lexical masks in a reused Surefire fork.
+			LmdbSnapshotTestHeap.requireHeadroom();
 			var store = new LmdbStore(dir, MappedPostingFixture.config(true));
 			var repo = new SailRepository(store);
 			try (var db = repo.getConnection()) {
