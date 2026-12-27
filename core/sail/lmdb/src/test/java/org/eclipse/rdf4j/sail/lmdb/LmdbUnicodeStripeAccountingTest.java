@@ -60,6 +60,40 @@ class LmdbUnicodeStripeAccountingTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { -1, 0 })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void overflowOnlySpendsScratchAtTheFirstSkippedId(int delta) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbLexicalAnchors.regions(account, true)) {
+			assertNotNull(index);
+			index.allowOverflowStripe(2L * (LIMIT - 1));
+			promote(index);
+			// Keep the triggering entry in the same group so only the counter scratch grows.
+			fill(index, 0, LIMIT - 1, "003");
+			long charged = index.bytes();
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - charged - SCRATCH - delta)) {
+				assertNotNull(hold);
+				fill(index, LIMIT - 1, 1, "003");
+				assertEquals(charged + (delta >= 0 ? SCRATCH : 0), index.bytes());
+			}
+			fill(index, LIMIT, 1, "003");
+			index.sealWorker();
+			var layout = new LmdbLexicalAnchors.Layout();
+			index.recordLayout(layout);
+			assertEquals(delta >= 0 ? 0 : 1, layout.saturatedBuckets);
+			assertEquals(0, layout.refusedBuckets);
+			assertEquals(0, account.searchBudgetRefusals());
+			assertEquals(account.totalChargedBytes(), index.bytes());
+			if (delta < 0) {
+				assertNull(index.candidates("003", null));
+			} else {
+				assertEquals(LIMIT + 1, count(index, "003"));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void priorSaturationAndLateRefusalAreStickyAcrossStripes() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);

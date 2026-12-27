@@ -14,7 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.SplittableRandom;
 import java.util.concurrent.TimeUnit;
@@ -50,6 +52,9 @@ import ch.qos.logback.core.read.ListAppender;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "false")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
 class LmdbMixedPostingAdmissionTest {
+	@TempDir
+	static Path seedRoot;
+
 	private static final int KEYS = 262_144;
 	private static final int INCOMING = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
@@ -58,13 +63,26 @@ class LmdbMixedPostingAdmissionTest {
 	void freshAndRecoveredOwnersRemainCorrectAfterDeletingTheLastMatch(@TempDir File root) throws Exception {
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "enabled", "true");
 		System.setProperty("rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", "true");
+		byte[] original = null;
 		for (boolean fresh : new boolean[] { true, false }) {
 			var dir = Files.createDirectory(root.toPath().resolve(fresh ? "fresh" : "repaired")).toFile();
 			System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore");
 			seed(dir, false, false);
 			// Include a compact sibling so clean close must bind the companion to a replay suffix.
-			var seed = new SailRepository(new LmdbStore(dir, options().setDirectAdjacencyEnabled(false)));
+			var store = new LmdbStore(dir, options().setDirectAdjacencyEnabled(false));
+			var seed = new SailRepository(store);
 			try (var connection = seed.getConnection()) {
+				byte[] identity = store.getBackingStore().valueStore().cleanupStoreIdentity();
+				assertThat(identity).isNotNull();
+				if (fresh) {
+					original = identity;
+				} else {
+					assertThat(identity).as("load the native fixture only once").isEqualTo(original);
+					for (var file : List.of("triples/data.mdb", "values/data.mdb")) {
+						assertThat(Files.isSameFile(root.toPath().resolve("fresh").resolve(file),
+								dir.toPath().resolve(file))).isFalse();
+					}
+				}
 				var vf = connection.getValueFactory();
 				var peer = vf.createIRI("urn:peer");
 				connection.begin();
@@ -179,6 +197,144 @@ class LmdbMixedPostingAdmissionTest {
 	}
 
 	@Test
+	@RestoreSystemProperties
+	void spareMixedGrantCoversUnicodeWindowsAcrossRestore(@TempDir File directory) throws Exception {
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "enabled", "true");
+		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
+		var seed = new SailRepository(new LmdbStore(directory, options().setDirectAdjacencyEnabled(false)));
+		try (var db = seed.getConnection()) {
+			var vf = db.getValueFactory();
+			var primary = vf.createIRI("urn:primary");
+			var mixed = vf.createIRI("urn:mixed");
+			db.begin();
+			for (int i = 0; i < 3 * KEYS; i++) {
+				var subject = vf.createIRI("urn:s:" + i % 4096);
+				db.add(subject, primary, vf.createLiteral(i == 0 ? "helmet-label" : "primary-" + i));
+				if (i < KEYS - 4) {
+					db.add(subject, mixed, vf.createLiteral("other-" + i));
+				}
+			}
+			for (String prefix : List.of("\"", "🐘")) {
+				db.add(vf.createIRI("urn:first"), mixed, vf.createLiteral(prefix + "The title"));
+				db.add(vf.createIRI("urn:second"), mixed, vf.createLiteral(prefix + "The title"));
+				db.add(vf.createIRI("urn:decoy"), mixed, vf.createLiteral(prefix + "the variant"));
+			}
+			db.add(vf.createIRI("urn:resource"), mixed, vf.createBNode("exception"));
+			db.commit();
+		} finally {
+			seed.shutDown();
+		}
+		for (int generation = 0; generation <= 2; generation++) {
+			System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", Boolean.toString(generation > 0));
+			verifiedUnicodeWindows(directory, generation);
+		}
+	}
+
+	private static void verifiedUnicodeWindows(File directory, int generation) throws Exception {
+		boolean restore = generation > 0;
+		boolean replay = generation == 2;
+		var store = new LmdbStore(directory, options().setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(384L << 20));
+		var repository = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var db = repository.getConnection()) {
+			direct = store.getBackingStore().directAdjacencyStore();
+			var account = direct.memoryAccount();
+			if (restore) {
+				assertThat(direct.buildNowForTest()).isTrue();
+				assertThat(direct.snapshotMetrics().pass1SourceVisits).isZero();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			} else {
+				// The primary needs 48 MiB. Its partial sample skips both punctuation windows.
+				// Enough remains for the smaller mixed owner at 128 bytes per root.
+				ApplierStepping.holdBuildAfterScan(direct);
+				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - (86L << 20))) {
+					assertThat(hold).isNotNull();
+					ApplierStepping.stepUntil(direct, () -> !direct.buildInFlightForTest(), "held scan");
+					direct.publishedStateForTest().base().awaitLexicalForTest();
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
+			}
+			var base = direct.publishedStateForTest().base();
+			assertThat(ApplierStepping.awaitCondition(
+					() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
+					30, TimeUnit.SECONDS)).isTrue();
+			var values = store.getBackingStore().valueStore();
+			var ordinal = base.bindPredicate(values.getId(db.getValueFactory().createIRI("urn:mixed")));
+			if (restore) {
+				assertThat(base.lexicalDiagnostics()).contains(replay ? "lexical=restored+replay" : "lexical=restored")
+						.doesNotContain("postingRepairReads=");
+			}
+			var mixed = base.eager(ordinal, INCOMING);
+			assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(KEYS + 1);
+			if (!replay) {
+				assertThat(mixed.changes.exceptionCount()).isEqualTo(1);
+			}
+			var index = LmdbLexicalChanges.postings(mixed);
+			assertThat(index.hasTrigrams()).isTrue();
+			assertThat(account.searchBudgetRefusals()).isZero();
+			assertThat(account.searchHeapRefusals()).isZero();
+			// Make the changed posting the first query after replay. The unchanged needle
+			// must still carry both bindings while the replacement has only one.
+			for (String needle : List.of("\"The", "🐘The")) {
+				var expected = replay && needle.equals("\"The") ? List.of("urn:new")
+						: List.of("urn:first", "urn:second");
+				var result = query(db, "mixed", needle, expected);
+				var plan = result.toGenericPlanNode();
+				var ids = plan.getLongMetricActual("lexicalCandidateIdsActual");
+				System.out.printf("UNICODE restore=%s needle=%s ids=%s bytes=%d peak=%d%n", restore, needle, ids,
+						index.bytes(), account.highWaterBytes());
+				assertThat(result.toString()).contains("LEXICAL_CANDIDATES");
+				if (replay) {
+					// The original three candidates plus at most two signed corrections.
+					assertThat(ids).isBetween(1L, 5L);
+				} else {
+					assertThat(ids).isEqualTo(3L);
+				}
+			}
+			assertThat(query(db, "primary", "helmet", List.of("urn:s:0")).toString()).contains("LEXICAL_CANDIDATES");
+			if (generation == 1) {
+				direct.eagerFoldingForTest(false);
+				var vf = db.getValueFactory();
+				var title = vf.createIRI("urn:mixed");
+				try (var old = repository.getConnection(); var pin = direct.acquire(base.baseRevision())) {
+					old.begin(IsolationLevels.SNAPSHOT);
+					query(old, "mixed", "\"The", List.of("urn:first", "urn:second"));
+					db.begin();
+					db.remove((Resource) null, title, vf.createLiteral("\"The title"));
+					db.add(vf.createIRI("urn:new"), title, vf.createLiteral("\"The new title"));
+					db.commit();
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					query(db, "mixed", "\"The", List.of("urn:new"));
+					assertThat(query(old, "mixed", "\"The", List.of("urn:first", "urn:second")).toString())
+							.contains("LEXICAL_CANDIDATES");
+					AdjacencyEngagementTestAccess.foldHead(store);
+					var folded = direct.publishedStateForTest().base();
+					assertThat(folded.baseRevision()).isGreaterThan(base.baseRevision());
+					long next = folded.bindPredicate(values.getId(title));
+					assertThat(folded.keyDomain(next, INCOMING).keyCount()).isEqualTo(KEYS + 1);
+					var changed = query(db, "mixed", "\"The", List.of("urn:new"));
+					assertThat(changed.toString()).contains("LEXICAL_CANDIDATES");
+					assertThat(changed.toGenericPlanNode().getLongMetricActual("lexicalCandidateIdsActual"))
+							.isBetween(1L, 5L);
+					assertThat(query(old, "mixed", "\"The", List.of("urn:first", "urn:second")).toString())
+							.contains("LEXICAL_CANDIDATES");
+					assertThat(pin.base()).isSameAs(base);
+					old.rollback();
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void nearUniformOwnerWithPrioritySibling(@TempDir File directory) throws Exception {
 		seed(directory, false, false);
 		verify(directory, 78L << 20, true, false);
@@ -266,11 +422,21 @@ class LmdbMixedPostingAdmissionTest {
 		return new LmdbStoreConfig("spoc,posc").setInlineLiterals(false).setValueOverlayEnabled(false);
 	}
 
-	private static void seed(File directory, boolean numericFirst, boolean language) {
+	private static void seed(File directory, boolean numericFirst, boolean language) throws IOException {
 		seed(directory, numericFirst, language, false);
 	}
 
-	private static void seed(File directory, boolean numericFirst, boolean language, boolean wide) {
+	private static void seed(File directory, boolean numericFirst, boolean language, boolean wide) throws IOException {
+		if (numericFirst || language) {
+			// One-off variants do not need a copy.
+			loadSeed(directory, numericFirst, language, wide);
+			return;
+		}
+		LmdbTestSeed.copy(seedRoot, wide ? "wide" : "ordinary", directory,
+				dir -> loadSeed(dir, false, false, wide));
+	}
+
+	private static void loadSeed(File directory, boolean numericFirst, boolean language, boolean wide) {
 		var random = new SplittableRandom(29377);
 		var repository = new SailRepository(new LmdbStore(directory, options().setDirectAdjacencyEnabled(false)));
 		try (var connection = repository.getConnection()) {

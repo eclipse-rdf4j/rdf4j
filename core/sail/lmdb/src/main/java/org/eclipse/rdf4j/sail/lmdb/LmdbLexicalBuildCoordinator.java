@@ -1065,9 +1065,42 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private boolean deferParallelDigits;
 	private MixedOffer mixedOffer;
 
-	record MixedOffer(BitSet predicates, LmdbAdjacencyMemoryAccount account, long grant, long priority) {
+	record MixedOffer(BitSet predicates, LmdbAdjacencyMemoryAccount account, long grant, long priority,
+			int widerOrdinal, boolean nativeHeadroom) {
+		MixedOffer(BitSet predicates, LmdbAdjacencyMemoryAccount account, long grant, long priority,
+				int widerOrdinal) {
+			this(predicates, account, grant, priority, widerOrdinal,
+					widerOrdinal < 0 && nativeHeadroom(account, grant));
+		}
+
+		private static boolean nativeHeadroom(LmdbAdjacencyMemoryAccount account, long grant) {
+			if (!LmdbLexicalAnchors.nativePostingsEnabled()) {
+				return false;
+			}
+			// Keep the original 64-byte base plus half the sampled 64-byte term on heap.
+			// At >= 2/3 coverage the unsampled remainder fits the other half. Even if every
+			// mixed owner qualifies, the extra shared demand is at most (1/3)/(1+2/3)
+			// of the original grant. Check once before workers can skew each other's offer.
+			long extra = Math.ceilDiv(grant, 5);
+			return grant <= Long.MAX_VALUE - extra && account.fitsSearchGrowth(grant + extra, grant);
+		}
+
 		boolean includes(int slot) {
 			return slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && predicates.get(slot / 4);
+		}
+
+		Sampling sampling(int slot, Sampling base, long keys, LmdbTrigramIndex.Alphabet alphabet) {
+			if (slot / 4 == widerOrdinal) {
+				return base.widerUnicode();
+			}
+			// Only large default-alphabet owners get an offer based on native slab use.
+			// The guarded child continues to charge every descriptor, slab and transient merge.
+			if (nativeHeadroom && 3 * base.anchors() >= 2 * LmdbLexicalAnchors.ALL
+					&& base.anchors() < LmdbLexicalAnchors.ALL - 1
+					&& LmdbTrigramIndex.Saturation.eligible(keys, alphabet)) {
+				return base.widerUnicode();
+			}
+			return base;
 		}
 
 		void report() {
@@ -1076,10 +1109,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				var live = account.searchGrowth(1, 1, 0);
 				logger.info("Adjacency mixed posting budget: owners={} grantBytes={} protectedBytes={} "
 						+ "peakBytes={} borrowedPeakBytes={} heapRefusals={} budgetRefusals={} "
-						+ "liveHeapBytes={} liveNativeBytes={}",
+						+ "liveHeapBytes={} liveNativeBytes={} widerOrdinal={} nativeHeadroom={}",
 						predicates.cardinality(), grant, priority, peak, Math.max(0, peak - grant),
 						account.searchHeapRefusals(), account.searchBudgetRefusals(), live.heapBytes(),
-						live.bytes() - live.heapBytes());
+						live.bytes() - live.heapBytes(), widerOrdinal, nativeHeadroom);
 			}
 		}
 	}
@@ -1180,7 +1213,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		scratch += metadata;
 		var predicates = new BitSet(index.predicateCount());
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
-		long room = (spare - metadata) / perKey;
+		long grant = spare - metadata;
+		long room = grant / perKey;
 		for (int p = 0; p < index.predicateCount() && room >= MIN_POSTING_KEYS; p++) {
 			if (stop || Thread.currentThread().isInterrupted()) {
 				return;
@@ -1197,9 +1231,33 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			// The heap forecast selects owners. It is not a second cap on their native and heap
 			// payloads. Above this allowance every growth must leave the full priority forecast
 			// available on the live parent, in addition to its normal publication and heap checks.
-			long grant = spare - metadata;
-			mixedOffer = new MixedOffer(predicates, account.guardedBudget(grant, priority), grant, priority);
+			long unassigned = room * perKey + grant % perKey;
+			int wider = widerMixedOwner(index, predicates, unassigned, 128 - perKey);
+			mixedOffer = new MixedOffer(predicates, account.guardedBudget(grant, priority), grant, priority, wider);
 		}
+	}
+
+	// Spend only the remaining forecast on a wider Unicode sample for one admitted
+	// owner. Price the full 128 bytes per key and prefer the largest avoidable scan.
+	// Offer all fragments of the same predicate the same width before live admission.
+	private int widerMixedOwner(ImmutablePagedQuadCsfIndex index, BitSet predicates, long bytes, long extraPerKey) {
+		if (extraPerKey <= 0 || bytes < MIN_POSTING_KEYS * extraPerKey) {
+			return -1;
+		}
+		long maximum = bytes / extraPerKey;
+		long largest = 0;
+		int best = -1;
+		for (int p = predicates.nextSetBit(0); p >= 0; p = predicates.nextSetBit(p + 1)) {
+			if (stop || Thread.currentThread().isInterrupted()) {
+				return -1;
+			}
+			long keys = index.keyDomain(p, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).keyCount();
+			if (keys <= maximum && keys > largest) {
+				largest = keys;
+				best = p;
+			}
+		}
+		return best;
 	}
 
 	// Summary-only admission. Decoding, weight checks and the bounded correction list

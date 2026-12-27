@@ -508,6 +508,9 @@ final class LmdbPostingRepair {
 				if (postings == null) {
 					return false;
 				}
+				if (owner.count <= MAX_STRIPES / 2 && to - from <= STRIPE_KEYS) {
+					postings.allowOverflowStripe(to - from);
+				}
 			}
 			long position = resume < 0 ? from : resume;
 			// A busy wave can give even a large owner a single reader. Limit supplemental

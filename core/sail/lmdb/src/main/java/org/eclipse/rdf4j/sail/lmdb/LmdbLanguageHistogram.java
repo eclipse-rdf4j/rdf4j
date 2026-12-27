@@ -536,7 +536,8 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				if (keys > 0 && (keys >= minimumTextKeys || mixed)) {
 					var budget = mixed ? mixedOffer.account() : account;
 					characters[slot].postingOffer = LmdbLexicalCoverage.REGULAR;
-					characters[slot].enableTrigrams(budget, sampling, keys, alphabet, keys >= minimumDigitKeys);
+					var offer = mixed ? mixedOffer.sampling(slot, sampling, keys, alphabet) : sampling;
+					characters[slot].enableTrigrams(budget, offer, keys, alphabet, keys >= minimumDigitKeys);
 					if (leader.parallel && characters[slot].hasTrigrams()
 							&& LmdbTrigramIndex.Saturation.eligible(keys, alphabet)) {
 						characters[slot].shareSaturation(leader.saturation(slot, budget));

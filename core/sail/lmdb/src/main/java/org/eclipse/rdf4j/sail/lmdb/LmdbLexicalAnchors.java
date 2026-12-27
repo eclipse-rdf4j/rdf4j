@@ -73,6 +73,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private Charge tracking;
 	private int[] frequencies;
 	private PriorStripes priorStripes;
+	private boolean overflowStripe;
 	private RegionBounds regionBounds;
 	// A populated worker may lose a group before it can afford the frequency directory.
 	// Keep one hole inline, or charge a bitmap instead of the counters. Never retain both arrays.
@@ -570,7 +571,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					seen = match == Segment.NEW_SUCCESSOR;
 				}
 				if (frequencies == null ? refused(bucket)
-						: frequencies[bucket] >= SATURATED || !seen && ++frequencies[bucket] == SATURATED) {
+						: frequencies[bucket] >= SATURATED || !seen && ++frequencies[bucket] == SATURATED
+								&& !retainOverflow(bucket)) {
 					if (frequencies == null || frequencies[bucket] == REFUSED) {
 						markUnknown(base, offset);
 					}
@@ -929,6 +931,29 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private record PriorStripes(Charge charge, int[] totals) {
 	}
 
+	// A short repair partition can need two counter ranges but should pay for the
+	// second only if a real window would be lost. Longer partitions use scheduled stripes.
+	void allowOverflowStripe(long ranks) {
+		overflowStripe = unicode() && ranks >= SATURATED && ranks <= 2L * (SATURATED - 1);
+	}
+
+	private boolean retainOverflow(int bucket) {
+		if (!overflowStripe || priorStripes != null) {
+			return false;
+		}
+		overflowStripe = false;
+		nextUnicodeStripe();
+		if (priorStripes == null) {
+			return false;
+		}
+		// This bucket has just reached the limit, before skipping any entry. The
+		// normal transition leaves flagged counters alone. Move its complete prefix
+		// explicitly and count this first event in the new range.
+		priorStripes.totals[bucket] = SATURATED - 1;
+		frequencies[bucket] = 1;
+		return true;
+	}
+
 	void nextUnicodeStripe() {
 		if (!unicode() || frequencies == null) {
 			return;
@@ -967,6 +992,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private void finishStripes() {
+		overflowStripe = false;
 		if (priorStripes != null) {
 			mergeFrequencies(priorStripes.totals);
 			bytes -= priorStripes.charge.bytes();

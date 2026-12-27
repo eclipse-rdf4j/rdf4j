@@ -98,23 +98,8 @@ class LmdbPostingSectionTest {
 		copySeed(seedRoot, dir);
 	}
 
-	// Both test classes own separate JUnit roots. Publish only after shutdown and copy just the native data
-	// and its format settings. Each test writes the checkpoint against its own pair of file identities.
-	private static synchronized void copySeed(Path root, File destination) throws IOException {
-		var prepared = root.resolve("prepared");
-		if (Files.notExists(prepared)) {
-			var staging = Files.createTempDirectory(root, "loading-");
-			loadSeed(staging.toFile(), false);
-			Files.move(staging, prepared);
-		}
-		var target = destination.toPath();
-		for (var name : List.of(StoreProperties.FILE_NAME, LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE)) {
-			Files.copy(prepared.resolve(name), target.resolve(name));
-		}
-		for (var name : List.of("triples", "values")) {
-			var environment = Files.createDirectory(target.resolve(name));
-			Files.copy(prepared.resolve(name).resolve("data.mdb"), environment.resolve("data.mdb"));
-		}
+	private static void copySeed(Path root, File destination) throws IOException {
+		LmdbTestSeed.copy(root, "prepared", destination, dir -> loadSeed(dir, false));
 	}
 
 	private static void loadSeed(File dir, boolean reserve) {

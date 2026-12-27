@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -43,6 +44,73 @@ class LmdbQuotedTitleProfileTest {
 	private static final String QUOTED = "\"The";
 	private static final String PREFIX = "\"Th";
 	private static final int COMMON = 65_537;
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativeMixedOwnersCanUseIndependentPhysicalHeadroom() {
+		checkMixedHeadroom(44_680, 256L << 20, true);
+		checkMixedHeadroom(44_680, 16L << 20, false);
+		checkMixedHeadroom(32_768, 256L << 20, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void heapOnlyMixedOwnersKeepTheOriginalGrant() {
+		checkMixedHeadroom(44_680, 256L << 20, false);
+	}
+
+	private static void checkMixedHeadroom(int width, long spare, boolean expected) {
+		// Model the coordinator's admission forecast separately from the bounded two-writer merge.
+		long keys = (1L << 21) + 1;
+		long grant = (64 + Math.ceilDiv(width, 1024)) * keys + 1024;
+		long priority = 32L << 20;
+		var account = new LmdbAdjacencyMemoryAccount(grant + priority + spare);
+		var budget = account.guardedBudget(grant, priority);
+		var owners = new BitSet();
+		owners.set(0);
+		var offer = new LmdbLexicalBuildCoordinator.MixedOffer(owners, budget, grant, priority, -1);
+		var profile = new LmdbTrigramIndex.Sampling(width, 2 * width - 65_536);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, s -> keys, profile, s -> false,
+				Long.MAX_VALUE, Long.MAX_VALUE, offer);
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first, s -> keys, profile, s -> false,
+				Long.MAX_VALUE, Long.MAX_VALUE, offer)) {
+			int ordinal = 0;
+			for (var w : List.of(first, last)) {
+				var part = w.characters(1);
+				assertTrue(part.hasTrigrams());
+				char[] text = "other?".toCharArray();
+				for (int i = 0; i < COMMON; i++) {
+					part.add(id(++ordinal), text, text.length, text.length, 1L);
+				}
+				for (var label : List.of("!Thing", QUOTED + " article")) {
+					part.add(id(++ordinal), label.toCharArray(), label.length(), label.length(), 1L);
+				}
+				part.sealPostings();
+			}
+			try (var result = last.combineCharacters(1, ordinal)) {
+				assertNotNull(result);
+				var prior = result.candidateBatches("!Th", false, null);
+				assertNotNull(prior);
+				long[] batch = new long[4096];
+				assertEquals(2, prior.applyAsInt(batch));
+				var quoted = result.candidateBatches(QUOTED, false, null);
+				assertEquals(expected, quoted != null);
+				if (expected) {
+					assertEquals(2, quoted.applyAsInt(batch));
+					assertEquals(id(COMMON + 2), batch[0]);
+					assertEquals(id(ordinal), batch[1]);
+					assertEquals(0, quoted.applyAsInt(batch));
+				}
+				var layout = new LmdbLexicalAnchors.Layout();
+				result.recordAnchorLayout(layout);
+				assertEquals(LmdbLexicalAnchors.nativePostingsEnabled(), layout.nativeBytes > 0);
+				assertEquals(0, layout.refusedBuckets);
+				assertEquals(0, budget.searchBudgetRefusals());
+				assertEquals(0, budget.searchHeapRefusals());
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
 
 	@Test
 	void comparesCompleteWindowsAndFindsAnEmptyWindow() {

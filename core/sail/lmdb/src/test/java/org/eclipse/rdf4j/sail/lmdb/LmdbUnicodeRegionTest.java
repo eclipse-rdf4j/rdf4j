@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @DefaultLocale("en")
@@ -32,6 +34,196 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "false")
 class LmdbUnicodeRegionTest {
 	private static final long LARGE = (1L << 21) + 1;
+
+	@Test
+	@RestoreSystemProperties
+	void automaticUnicodeRetainsTheFundedSampleWhenLiveRoomShrinks() {
+		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
+		checkFundedUnicodeSample();
+	}
+
+	@Test
+	void explicitUnicodeRetainsTheFundedSampleWhenLiveRoomShrinks() {
+		checkFundedUnicodeSample();
+	}
+
+	private static void checkFundedUnicodeSample() {
+		var root = new LmdbAdjacencyMemoryAccount(385L << 20);
+		var mixed = root.guardedBudget(192L << 20, 128L << 20);
+		var offer = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL / 2).widerUnicode();
+		for (boolean tight : new boolean[] { true, false }) {
+			// A competing charge arrives after the forecast. Only the original half sample
+			// fits while preserving the priority reservation, so !th remains but "th declines.
+			try (var peer = root.tryCharge(MemoryKind.BASE, (tight ? 64L : 1L) << 20);
+					var index = LmdbTrigramIndex.create(mixed, offer, LARGE,
+							LmdbTrigramIndex.Alphabet.of(""), false)) {
+				assertNotNull(peer);
+				assertNotNull(index);
+				add(index, 1, "!Thing");
+				add(index, 2, "\"Thing");
+				publish(index);
+				assertIds(index, "!Th", false, 1);
+				if (tight) {
+					assertNull(index.candidateBatches("\"Th", false, null));
+				} else {
+					assertIds(index, "\"Th", false, 2);
+				}
+			}
+			assertEquals(0L, mixed.totalChargedBytes());
+			assertEquals(0L, root.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void optionalWindowCannotDisplaceTheLastFundedUnicodeGroup() {
+		checkFinalGroup(MemoryKind.BASE, 48L << 20);
+	}
+
+	@Test
+	@RestoreSystemProperties
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void pendingPublicationCannotDisplaceTheLastFundedUnicodeGroup() {
+		// 260 MiB appears free after the peer starts. Its 12 MiB publication copy
+		// leaves only 248 MiB for the widened sample, which needs almost 256 MiB.
+		checkFinalGroup(MemoryKind.BUILD_COUNTERS, 12L << 20);
+		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
+		checkFinalGroup(MemoryKind.BUILD_COUNTERS, 12L << 20);
+	}
+
+	@Test
+	void optionalWindowRespectsTheExactPublicationBoundary() {
+		var root = new LmdbAdjacencyMemoryAccount(400L << 20);
+		var mixed = root.guardedBudget(217L << 20, 128L << 20);
+		var requested = new LmdbTrigramIndex.Sampling(44_680).widerUnicode();
+		long demand = 128L * Math.ceilDiv(LARGE * requested.unicodeAnchors(), LmdbLexicalAnchors.ALL);
+		long counters = ((272L << 20) - demand) / 2;
+		for (int extra = 0; extra <= 1; extra++) {
+			try (var publication = root.tryCharge(MemoryKind.BUILD_COUNTERS, counters);
+					var peer = root.tryCharge(MemoryKind.BASE, extra)) {
+				assertNotNull(publication);
+				assertNotNull(peer);
+				assertEquals(extra == 0, mixed.fitsSearchGrowth(demand, 0));
+				try (var index = LmdbTrigramIndex.create(mixed, requested, LARGE,
+						LmdbTrigramIndex.Alphabet.of(""), false)) {
+					assertNotNull(index);
+					add(index, 1, "!Th");
+					add(index, 2, "\"Th");
+					publish(index);
+					assertIds(index, "!Th", false, 1);
+					if (extra == 0) {
+						assertIds(index, "\"Th", false, 2);
+					} else {
+						assertNull(index.candidateBatches("\"Th", false, null));
+					}
+				}
+			}
+			assertEquals(0L, mixed.searchBudgetRefusals());
+			assertEquals(0L, mixed.totalChargedBytes());
+			assertEquals(0L, root.totalChargedBytes());
+		}
+	}
+
+	private static void checkFinalGroup(MemoryKind kind, long bytes) {
+		long grant = 217L << 20;
+		long priority = 128L << 20;
+		var root = new LmdbAdjacencyMemoryAccount(400L << 20);
+		var mixed = root.guardedBudget(grant, priority);
+		var predicates = new BitSet();
+		predicates.set(0);
+		var offer = new LmdbLexicalBuildCoordinator.MixedOffer(predicates, mixed, grant, priority, -1);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		var original = new LmdbTrigramIndex.Sampling(44_680, 2 * 44_680 - LmdbLexicalAnchors.ALL);
+		var widened = offer.sampling(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, original, LARGE, alphabet);
+		assertEquals(original.widerUnicode(), widened);
+
+		for (var requested : new LmdbTrigramIndex.Sampling[] { original, widened }) {
+			try (var peer = root.tryCharge(kind, bytes);
+					var index = LmdbTrigramIndex.create(mixed, requested, LARGE, alphabet, false)) {
+				assertNotNull(peer);
+				assertNotNull(index);
+				long before = index.anchorBytes();
+				add(index, 1, "!Th");
+				long group = index.anchorBytes() - before;
+				assertTrue(group > 0);
+				// Distinct 16K groups compete for one final segment. Both strings share the
+				// already initialized positional 'Th' pair. Only the optional prefix differs.
+				long held = root.availableBytes() - root.lexicalPublicationBytes() - group;
+				try (var squeeze = root.tryCharge(MemoryKind.BASE, held)) {
+					assertNotNull(squeeze);
+					add(index, 1 << 14, "\"Th");
+					add(index, 2 << 14, "!Th");
+				}
+				publish(index);
+				assertIds(index, "!Th", false, 1, 2 << 14);
+				assertNull(index.candidateBatches("\"Th", false, null));
+			}
+			assertEquals(0L, mixed.totalChargedBytes());
+			assertEquals(0L, root.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void onlyExplicitUnicodeKeepsItsOriginalSampleBelowTheAutomaticMinimum() {
+		checkUnicodePolicy(16L << 20, true);
+		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
+		checkUnicodePolicy(16L << 20, false);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		checkUnicodePolicy(384L << 20, false);
+	}
+
+	private static void checkUnicodePolicy(long bytes, boolean original) {
+		var account = new LmdbAdjacencyMemoryAccount(bytes);
+		var offer = new LmdbTrigramIndex.Sampling(44_680).widerUnicode();
+		try (var index = LmdbTrigramIndex.create(account, offer, LARGE, LmdbTrigramIndex.Alphabet.of(""), false)) {
+			assertNotNull(index);
+			add(index, 1, "!Thing");
+			add(index, 2, "\"Thing");
+			publish(index);
+			if (original) {
+				assertIds(index, "!Th", false, 1);
+			} else {
+				assertNull(index.candidateBatches("!Th", false, null));
+			}
+			assertNull(index.candidateBatches("\"Th", false, null));
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void mergeKeepsOnlyCommonUnicodeCoverageAfterPressureInEitherOrder() {
+		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
+		var root = new LmdbAdjacencyMemoryAccount(400L << 20);
+		var mixed = root.guardedBudget(217L << 20, 128L << 20);
+		var requested = new LmdbTrigramIndex.Sampling(44_680).widerUnicode();
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		for (boolean reverse : new boolean[] { false, true }) {
+			try (var early = LmdbTrigramIndex.create(mixed, requested, LARGE, alphabet, false);
+					var peer = root.tryCharge(MemoryKind.BASE, 48L << 20);
+					var late = LmdbTrigramIndex.create(mixed, requested, LARGE, alphabet, false)) {
+				assertNotNull(early);
+				assertNotNull(peer);
+				assertNotNull(late);
+				add(early, 1, "!Thing");
+				add(early, 2, "\"Thing");
+				add(late, 3, "!Thing");
+				add(late, 4, "\"Thing");
+				early.sealWorker();
+				late.sealWorker();
+				assertIds(early, "\"Th", false, 2);
+				assertNull(late.candidateBatches("\"Th", false, null));
+				var merged = reverse ? late : early;
+				merged.absorbWorker(reverse ? early : late);
+				merged.finishPublication();
+				assertIds(merged, "!Th", false, 1, 3);
+				assertNull(merged.candidateBatches("\"Th", false, null));
+			}
+			assertEquals(0L, mixed.totalChargedBytes());
+			assertEquals(0L, root.totalChargedBytes());
+		}
+	}
 
 	@Test
 	void streamsMixedScalarsWithoutDedicatedDigitPostings() {

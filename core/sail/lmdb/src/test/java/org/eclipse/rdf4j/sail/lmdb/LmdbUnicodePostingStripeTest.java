@@ -42,6 +42,70 @@ class LmdbUnicodePostingStripeTest {
 	private static final long LIMIT = 256L << 20;
 
 	@Test
+	void aHotShortPartitionUsesOnePaidOverflowStripe() throws Exception {
+		// A busy repair can give a single writer just over one counter's worth of events.
+		// All ranks are distinct six-byte inline literals, including the nonmatching tail.
+		int keys = 23 * TAILS;
+		int matches = 20 * TAILS;
+		List<Consumer<ImmutablePagedQuadCsfIndex.Builder>> fragments = List.of(builder -> {
+			for (int rank = 0; rank < keys; rank++) {
+				builder.beginRow(0, 1, id(rank, rank < matches ? "/g/" : "!%?"));
+				builder.pair(130, 0);
+				builder.endRow();
+			}
+		});
+		try (var index = CsfFragmentTestSupport.buildFragments(1, fragments, (b, m) -> () -> {
+		})) {
+			var domain = index.keyDomain(0, 1);
+			var account = new LmdbAdjacencyMemoryAccount(LIMIT);
+			var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+			when(snapshot.availableWorkers()).thenReturn(1);
+			var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+			when(snapshot.openWorker(any())).thenAnswer(call -> new LmdbLexicalAccumulator(
+					mock(ValueStore.WorkerDictionaryReader.class), format, call.getArgument(0)));
+			var base = mock(LmdbInMemoryAdjacencyIndex.class);
+			var table = mock(LmdbPageSummaries.class);
+			when(base.summaries()).thenReturn(table);
+			when(table.postingRepairDemand(base)).thenReturn(new LmdbPostingRepair.Demand(keys, 1));
+			try (var target = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+				target.add(id(0, "/g/"), "0/g/00".toCharArray(), 6, 6, keys);
+				when(table.recoverPostings(eq(base), any())).thenAnswer(call -> {
+					LmdbPostingRepair repair = call.getArgument(1);
+					return repair.add(domain, target) && repair.finish();
+				});
+				String report = LmdbPostingRepair.rebuild(base, snapshot, account, () -> true);
+				assertTrue(report.startsWith("ready, postingRepairKeys=" + keys + ","), report);
+				assertTrue(report.contains("postingRepairLargestReaders=1"), report);
+				assertEquals(0, account.searchBudgetRefusals());
+				assertEquals(0, account.searchHeapRefusals());
+				var probe = new Probe();
+				var candidates = target.candidateBatches("/g/", false, probe);
+				assertEquals(0, probe.saturated);
+				assertNotNull(candidates);
+				long[] ids = new long[4096];
+				int rank = 0;
+				for (int count; (count = candidates.applyAsInt(ids)) > 0;) {
+					for (int i = 0; i < count; i++) {
+						assertEquals(id(rank++, "/g/"), ids[i]);
+					}
+				}
+				assertEquals(matches, rank);
+				var other = target.candidateBatches("!%?", false, probe);
+				assertNotNull(other);
+				for (int count; (count = other.applyAsInt(ids)) > 0;) {
+					for (int i = 0; i < count; i++) {
+						assertEquals(id(rank++, "!%?"), ids[i]);
+					}
+				}
+				assertEquals(keys, rank);
+				assertEquals(0, probe.saturated);
+				assertTrue(account.highWaterBytes() <= LIMIT);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
 	void aSingleReaderKeepsWindowsThatFitBalancedRankStripes() throws Exception {
 		List<Consumer<ImmutablePagedQuadCsfIndex.Builder>> fragments = List.of(builder -> {
 			for (int rank = 0; rank < KEYS; rank++) {
@@ -121,8 +185,11 @@ class LmdbUnicodePostingStripeTest {
 	// A six-byte inline literal. Each stripe contains 196,608 distinct IDs for each
 	// distributed window, with another genuinely overflowing window in its first half.
 	private static long id(int rank) {
+		return id(rank, token(rank / TAILS));
+	}
+
+	private static long id(int rank, String token) {
 		int prefix = rank / TAILS;
-		String token = token(prefix);
 		long packed = (long) prefix << 48 | (long) token.charAt(0) << 40 | (long) token.charAt(1) << 32
 				| (long) token.charAt(2) << 24 | (long) (rank / 128 % 128) << 16 | (long) (rank % 128) << 8 | 6;
 		return ValueIds.createId(ValueIds.T_SHORTSTRING, packed);

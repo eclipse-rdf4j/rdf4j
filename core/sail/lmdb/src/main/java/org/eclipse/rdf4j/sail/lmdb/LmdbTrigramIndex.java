@@ -167,13 +167,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
-	record Sampling(int anchors, int folded, int nativeAnchors) {
+	record Sampling(int anchors, int folded, int nativeAnchors, int unicodeAnchors) {
+		Sampling(int anchors, int folded, int nativeAnchors) {
+			this(anchors, folded, nativeAnchors, anchors);
+		}
+
 		Sampling(int anchors, int folded) {
 			this(anchors, folded, anchors);
 		}
 
 		Sampling(int anchors) {
 			this(anchors, anchors);
+		}
+
+		Sampling widerUnicode() {
+			// The widest partial sample keeps excluding ASCII letter triples that already
+			// have a folded index. Preserve ordinary anchor and folded run limits.
+			return new Sampling(anchors, folded, nativeAnchors, LmdbLexicalAnchors.ALL - 1);
 		}
 
 		private int foldedBatches() {
@@ -243,14 +253,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int size = (n * n * (n + 1) + f * f * (f + 3) + MIXED_BUCKETS + WIDTH - 1) >>> SHIFT;
 		// On large multilingual predicates supplemental windows saturate the shared
 		// directory. Allow at most 128 input keys per bucket on average at build time.
-		boolean unicode = offerUnicode(account, keys, sampling);
+		int coverage = unicodeCoverage(account, keys, sampling);
+		boolean unicode = coverage > 0;
 		var index = allocate(account, extra, size, sampling, keys <= 128L * MIXED_BUCKETS);
 		if (index != null && sampling.anchors() > 0 && (unicode || !index.outsideLetters && extra.length == 0
 				&& Boolean.getBoolean("rdf4j.lmdb.adjacency.mixedLexicalRegions"))) {
 			try {
 				index.mixedRegions = LmdbLexicalAnchors.regions(account, unicode);
 				if (unicode && index.mixedRegions != null) {
-					index.mixedRegions.restrict(sampling.anchors());
+					index.mixedRegions.restrict(coverage);
 				}
 			} catch (RuntimeException | Error failure) {
 				index.close();
@@ -266,18 +277,41 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return Boolean.parseBoolean(System.getProperty(UNICODE_POSTINGS, "true"));
 	}
 
-	private static boolean offerUnicode(LmdbAdjacencyMemoryAccount account, long keys, Sampling sampling) {
+	private static int unicodeCoverage(LmdbAdjacencyMemoryAccount account, long keys, Sampling sampling) {
 		String configured = System.getProperty(UNICODE_POSTINGS);
-		if (configured != null) {
-			return Boolean.parseBoolean(configured);
+		if (configured != null && !Boolean.parseBoolean(configured)) {
+			return 0;
+		}
+		// Explicit enablement keeps the original offer even on a small account. An optional
+		// widening must still fit when this writer opens, before it can displace a funded group.
+		int floor = configured == null ? 0 : sampling.anchors();
+		if (sampling.unicodeAnchors() == floor) {
+			return floor;
 		}
 		// Match the coordinator's two 64-byte forecasts per key. A small sample still needs a
 		// separate directory and live heads. Keep at least one minimum domain's headroom before
 		// offering this optional family. Exact allocations continue to use the shared account.
 		long capacity = account.availableBytes() / 128;
-		return keys >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
-				&& capacity >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
-				&& (double) keys * sampling.anchors() <= (double) capacity * LmdbLexicalAnchors.ALL;
+		if (keys < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
+				|| capacity < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
+			return floor;
+		}
+		int width = sampling.unicodeAnchors();
+		long sampled = sampledKeys(keys, width);
+		// Widen only if the shared forecast still fits after each ancestor's publication reserve.
+		// The actual heap/native split is charged as the writer allocates heads and slabs.
+		if (sampled <= capacity && (width == sampling.anchors() || account.fitsSearchGrowth(sampled * 128, 0))) {
+			return width;
+		}
+		// A competing charge can consume the surplus before a later writer starts.
+		// Keep the original sample where possible. Merging takes the common coverage.
+		return sampledKeys(keys, sampling.anchors()) <= capacity ? sampling.anchors() : floor;
+	}
+
+	private static long sampledKeys(long keys, int width) {
+		// Round up the sampled fraction without multiplying a full domain by the width.
+		int all = LmdbLexicalAnchors.ALL;
+		return keys / all * width + Math.ceilDiv(keys % all * width, all);
 	}
 
 	static boolean digitsEnabled() {
@@ -1508,6 +1542,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (!borrowed[b] && blocks[b] != null && !blocks[b].trimPrivateTails()) {
 				return;
 			}
+		}
+	}
+
+	void allowOverflowStripe(long ranks) {
+		if (mixedRegions != null) {
+			mixedRegions.allowOverflowStripe(ranks);
 		}
 	}
 
