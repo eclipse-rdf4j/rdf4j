@@ -665,7 +665,6 @@ def main() -> int:
                     raise MavenWorkspaceError(f"Could not read Maven version log {version_log}: {exc}") from exc
             if workspace_paths is not None:
                 validate_maven_version(version_output)
-                prepare_reactor_tmp_directories(repo_root, workspace_paths)
                 write_run_metadata(
                     workspace_paths,
                     runner="mvnf",
@@ -681,6 +680,9 @@ def main() -> int:
                     install_cmd, verify_cmd, version_output, clean=args.clean, admission=admission,
                 )
                 print(f"[mvnf] Install decision: {choice.reason}")
+
+            if workspace_paths is not None and choice.install:
+                prepare_reactor_tmp_directories(repo_root, workspace_paths)
 
             if _delete_module_test_artifacts(
                 repo_root,
@@ -728,6 +730,9 @@ def main() -> int:
             direct = profile is not None and bool(choice.direct_verified) and not (
                 choice.install or choice.clean or choice.verify_flags
             )
+            if workspace_paths is not None and not choice.install:
+                # Direct setup and Surefire use only the selected module's fresh temp tree.
+                prepare_reactor_tmp_directories(repo_root, workspace_paths, selected=module_gav if direct else None)
             if direct:
                 print(f"[mvnf] Running fresh {profile.artifact} setup and Surefire. "
                       f"Reusing verify from {choice.direct_verified}.")

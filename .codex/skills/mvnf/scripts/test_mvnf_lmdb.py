@@ -472,6 +472,25 @@ class DirectCoreTest(DirectFixture):
 
 
 class DirectLmdbTest(DirectFixture):
+    def test_verified_direct_run_prepares_only_the_selected_temp_directory(self):
+        def temporary_modules(args):
+            base = Path(next(arg.split("=", 1)[1] for arg in args if arg.startswith("-Drdf4j.test.tmpRoot=")))
+            return {p.parent.name for p in base.glob("org.eclipse.rdf4j/*/1") if p.is_dir()}
+
+        full = {"rdf4j", "rdf4j-core", "rdf4j-core-sail", self.artifact}
+        first = self.invoke()
+        self.assertEqual("verify", first[-1])
+        self.assertEqual(full, temporary_modules(first))
+
+        direct = self.invoke()
+        self.assertEqual(GOALS, direct[-len(GOALS):])
+        self.assertEqual({self.artifact}, temporary_modules(direct))
+
+        self.test.write_text("class ExampleTest { int edited; }")
+        edited = self.invoke()
+        self.assertEqual("verify", edited[-1])
+        self.assertEqual(full, temporary_modules(edited))
+
     def test_lmdb_rechecks_copied_resources_before_promoting_verified_outputs(self):
         resource = self.module / "src/test/resources/logback-test.xml"
         resource.parent.mkdir()

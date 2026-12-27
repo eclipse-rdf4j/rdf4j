@@ -587,9 +587,12 @@ def project_build_directory(paths: WorkspacePaths, gav: ProjectGav) -> Path:
     return directory
 
 
-def prepare_reactor_tmp_directories(repo_root: Path, paths: WorkspacePaths) -> list[Path]:
+def prepare_reactor_tmp_directories(
+    repo_root: Path, paths: WorkspacePaths, *, selected: ProjectGav | None = None
+) -> list[Path]:
     directories: list[Path] = []
-    for project in reactor_projects(repo_root):
+    projects = reactor_projects(repo_root) if selected is None else (selected,)
+    for project in projects:
         project_build_directory(paths, project)
         directory = paths.tmp_dir / project.relative_path()
         _create_directory_within(directory, paths.tmp_dir)
