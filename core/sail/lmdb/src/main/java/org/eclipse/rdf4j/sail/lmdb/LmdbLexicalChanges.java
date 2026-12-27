@@ -43,11 +43,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	private final long[] keys;
 	private final LmdbAdjacencySharedCharge charge;
 
-	// Empty for ordinary owners. A derived owner has no length proof for this one page.
-	private final long unprovedFrom;
-	private final long unprovedTo;
+	// Half-open ordinal ranges on the private restored base. Never persisted.
+	private final long[] gaps;
 
-	// Allow wide references and 16-byte alignment. The two rank bounds are present on every owner.
+	// Allow wide references and 16-byte alignment. Rank storage is charged separately.
 	private static long retainedBytes(int count) {
 		// Correction, shared charge, reference counter and account reservation.
 		return 64L + 48 + 32 + 48 + keyArrayBytes(count);
@@ -63,130 +62,161 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge) {
-		this(original, keys, charge, 0, 0);
+		this(original, keys, charge, null);
 	}
 
-	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge, long from, long to) {
-		unprovedFrom = from;
-		unprovedTo = to;
+	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge, long[] gaps) {
+		this.gaps = gaps;
 		this.charge = new LmdbAdjacencySharedCharge(charge);
 		this.original = original.retain();
 		this.keys = keys;
 	}
 
 	boolean derived() {
-		return unprovedTo != 0;
+		return gaps != null;
 	}
 
 	long gapRoots() {
-		return unprovedTo - unprovedFrom;
+		long roots = 0;
+		if (gaps != null) {
+			for (int i = 0; i < gaps.length; i += 2) {
+				roots += gaps[i + 1] - gaps[i];
+			}
+		}
+		return roots;
 	}
 
 	boolean provesLength(long rank) {
-		return rank < unprovedFrom || rank >= unprovedTo;
+		if (gaps == null || rank < gaps[0] || rank >= gaps[gaps.length - 1]) {
+			return true;
+		}
+		// Equal boundaries on adjacent gaps must both be consumed.
+		int low = 0;
+		int high = gaps.length;
+		while (low < high) {
+			int mid = (low + high) >>> 1;
+			if (gaps[mid] <= rank) {
+				low = mid + 1;
+			} else {
+				high = mid;
+			}
+		}
+		return (low & 1) == 0;
 	}
 
-	// A complete page proof covers every other literal. Inspect the one exceptional page
-	// directly and verify the distinct keys and their full weights against the plane census.
+	private long gapBytes() {
+		return gaps == null ? 0 : keyArrayBytes(gaps.length);
+	}
+
+	// Check every exceptional page independently. Proven pages between them still
+	// contribute to the length subtotal checked during the full posting repair.
 	static LmdbLexicalChanges missingMixed(Plane plane, KeyDomain domain, long predicate,
 			LmdbAdjacencyPlaneStatistics stats, LmdbAdjacencyMemoryAccount account) {
 		int mask = 1 << ValueIds.TERM_KIND_LITERAL;
 		long literals = stats.objectKindCount(predicate, mask, true);
 		long distinct = domain.keyCount() - literals;
-		// A packed string on a proven page already has a text proof. Only a domain
-		// with dictionary literals needs this supplement.
-		if (literals >= 0
-				&& (distinct <= 0 || distinct > BATCH_SIZE || stats.inlineLiteralRoots(predicate) >= literals)) {
+		long pages = plane.pages - plane.literals;
+		if (pages < 1 || pages > BATCH_SIZE || plane.known != plane.pages || literals >= 0
+				&& (distinct < pages || distinct > BATCH_SIZE || stats.inlineLiteralRoots(predicate) >= literals)) {
 			return null;
 		}
-		int page = 0;
-		for (; page < plane.pages; page++) {
-			if ((page & 255) == 0 && Thread.currentThread().isInterrupted()) {
-				throw new CancellationException("lexical recovery interrupted");
-			}
-			var block = plane.block(page);
-			if (block == null) {
-				return null;
-			}
-			if (!block.literal(block.offset(page))) {
-				break;
-			}
-		}
-		if (page == plane.pages) {
-			return null;
-		}
-		var cursor = domain.pageCursor(page, page + 1L);
-		if (!cursor.advance() || cursor.roots() > BATCH_SIZE) {
-			return null;
-		}
-		// A refused optional numeric column cannot invalidate a previously sealed companion.
-		// The one page and its certified peers suffice to recover the exact covered weight.
-		long pageLiterals = cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
-		if (pageLiterals < 0 || pageLiterals >= cursor.quads()) {
-			return null;
-		}
-		long total = domain.quadsBeforeKey(domain.keyCount());
-		long weight = total - (cursor.quads() - pageLiterals);
-		if (weight <= 0 || literals >= 0 && stats.objectKindCount(predicate, mask, false) != weight) {
-			return null;
-		}
-		long first = domain.lowerBoundOrdinal(cursor.firstRoot());
-		long end = first + cursor.roots();
-		// A continuation would exclude only part of the root's length.
-		if (end > domain.keyCount() || domain.quadsBeforeKey(end) - domain.quadsBeforeKey(first) != cursor.quads()) {
-			return null;
-		}
-		int count = 0;
-		for (int i = 0; i < cursor.roots(); i++) {
-			if (ValueIds.termKind(cursor.rootAt(i)) != ValueIds.TERM_KIND_LITERAL) {
-				count++;
-			}
-		}
-		if (count == 0 || literals >= 0 && count != distinct) {
-			return null;
-		}
-		var charge = account.tryChargeSearch(retainedBytes(count));
+		int capacity = literals < 0 ? 16 : (int) distinct;
+		long gapBytes = keyArrayBytes((int) pages * 2);
+		long storage = literals < 0 ? stagingBytes(capacity) : retainedBytes(capacity);
+		var charge = account.tryChargeSearch(gapBytes + storage);
 		if (charge == null) {
 			return null;
 		}
 		boolean retained = false;
 		try {
-			long[] keys = new long[count];
+			long[] gaps = new long[(int) pages * 2];
+			long[] keys = new long[capacity];
 			int used = 0;
-			long covered = total;
-			for (int i = 0; i < cursor.roots(); i++) {
-				long id = cursor.rootAt(i);
-				int kind = ValueIds.termKind(id);
-				if (kind == ValueIds.TERM_KIND_LITERAL) {
-					// Match the ordinary accumulator's packed UTF-8 check. These IDs
-					// contribute their full weight and postings, never an exception.
-					if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING) {
-						if (KernelRuntime.packedStringLength(ValueIds.getValue(id)) < 0) {
+			int at = 0;
+			int remaining = BATCH_SIZE;
+			long weight = domain.quadsBeforeKey(domain.keyCount());
+			for (int page = 0; page < plane.pages; page++) {
+				if ((page & 255) == 0 && Thread.currentThread().isInterrupted()) {
+					throw new CancellationException("lexical recovery interrupted");
+				}
+				var block = plane.block(page);
+				if (block == null) {
+					return null;
+				}
+				if (block.literal(block.offset(page))) {
+					continue;
+				}
+				var cursor = domain.pageCursor(page, page + 1L);
+				if (at == gaps.length || !cursor.advance() || cursor.roots() <= 0 || cursor.roots() > remaining) {
+					return null;
+				}
+				remaining -= cursor.roots();
+				long first = domain.lowerBoundOrdinal(cursor.firstRoot());
+				long end = first + cursor.roots();
+				long pageLiterals = cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
+				// Decline continuations and overlapping ranges before admitting any correction.
+				if (first < 0 || end < first || end > domain.keyCount() || at > 0 && first < gaps[at - 1]
+						|| domain.quadsBeforeKey(end) - domain.quadsBeforeKey(first) != cursor.quads()
+						|| pageLiterals < 0 || pageLiterals >= cursor.quads()) {
+					return null;
+				}
+				gaps[at++] = first;
+				gaps[at++] = end;
+				long removed = cursor.quads() - pageLiterals;
+				weight -= removed;
+				for (int i = 0; i < cursor.roots(); i++) {
+					long id = cursor.rootAt(i);
+					int kind = ValueIds.termKind(id);
+					if (kind == ValueIds.TERM_KIND_LITERAL) {
+						if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING) {
+							if (KernelRuntime.packedStringLength(ValueIds.getValue(id)) < 0) {
+								return null;
+							}
+							continue;
+						}
+						var type = ValueIds.coreDatatypeOfCoreLiteral(id);
+						if (type != CoreDatatype.XSD.STRING && type != CoreDatatype.RDF.LANGSTRING
+								&& type != CoreDatatype.RDF.DIRLANGSTRING) {
 							return null;
 						}
 						continue;
 					}
-					var type = ValueIds.coreDatatypeOfCoreLiteral(id);
-					if (type != CoreDatatype.XSD.STRING && type != CoreDatatype.RDF.LANGSTRING
-							&& type != CoreDatatype.RDF.DIRLANGSTRING) {
+					if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE) {
 						return null;
 					}
-				} else if (used < keys.length && (kind == ValueIds.TERM_KIND_IRI || kind == ValueIds.TERM_KIND_BNODE)) {
+					if (used == keys.length) {
+						if (literals >= 0 || used == BATCH_SIZE
+								|| !charge.tryGrowSearchHeap(stagingBytes(2 * used) - stagingBytes(used))) {
+							return null;
+						}
+						keys = Arrays.copyOf(keys, 2 * used);
+					}
 					keys[used++] = id;
-					covered -= cursor.rootQuadCount(i);
-				} else {
+					removed -= cursor.rootQuadCount(i);
+				}
+				if (removed != 0 || weight <= 0) {
 					return null;
 				}
 			}
-			if (used != keys.length || covered != weight) {
+			if (at != gaps.length || used == 0 || literals >= 0
+					&& (used != distinct || stats.objectKindCount(predicate, mask, false) != weight)) {
 				return null;
 			}
+			if (keys.length != used) {
+				keys = Arrays.copyOf(keys, used);
+			}
+			charge.adjustTo(gapBytes + retainedBytes(used));
 			Arrays.sort(keys);
+			for (int i = 1; i < used; i++) {
+				if (keys[i - 1] == keys[i]) {
+					return null;
+				}
+			}
 			try (var index = LmdbCharacterSummary.missingMixed(account, weight, plane.sum)) {
 				if (index == null) {
 					return null;
 				}
-				var result = new LmdbLexicalChanges(index, keys, charge, first, end);
+				var result = new LmdbLexicalChanges(index, keys, charge, gaps);
 				retained = true;
 				return result;
 			}
@@ -273,12 +303,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			if (index == null) {
 				return null;
 			}
-			var reservation = account.tryChargeSearch(retainedBytes(keys.length));
+			var reservation = account.tryChargeSearch(retainedBytes(keys.length) + gapBytes());
 			if (reservation == null) {
 				return null;
 			}
 			try {
-				return new LmdbLexicalChanges(index, keys.clone(), reservation, unprovedFrom, unprovedTo);
+				return new LmdbLexicalChanges(index, keys.clone(), reservation, gaps == null ? null : gaps.clone());
 			} catch (RuntimeException | Error failure) {
 				reservation.close();
 				throw failure;
@@ -440,13 +470,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				|| plane.known != plane.pages) {
 			return null;
 		}
-		var charge = account.tryChargeSearch(stagingBytes(BATCH_SIZE));
+		// Reserve both the staging and final arrays as corrections arrive. A small mixed
+		// tail should not require two full 4,096-key arrays to retain its posting owner.
+		int capacity = 16;
+		var charge = account.tryChargeSearch(stagingBytes(capacity));
 		if (charge == null) {
 			return null;
 		}
 		boolean retained = false;
 		try {
-			long[] keys = new long[BATCH_SIZE];
+			long[] keys = new long[capacity];
 			int used = 0;
 			long covered = domain.quadsBeforeKey(domain.keyCount());
 			for (int page = 0; page < plane.pages; page++) {
@@ -477,8 +510,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					if (used > 0 && keys[used - 1] == id) {
 						continue;
 					}
-					if (used == keys.length) {
-						return null;
+					if (used == capacity) {
+						if (capacity == BATCH_SIZE) {
+							return null;
+						}
+						int next = Math.min(BATCH_SIZE, capacity * 2);
+						if (!charge.tryGrowSearchHeap(stagingBytes(next) - stagingBytes(capacity))) {
+							return null;
+						}
+						keys = Arrays.copyOf(keys, next);
+						capacity = next;
 					}
 					keys[used++] = id;
 				}
@@ -530,8 +571,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return source.changes.retain();
 		}
 		// Include the temporary array as well as the sorted, deduplicated result.
+		long gapBytes = source.changes == null ? 0 : source.changes.gapBytes();
 		long scratch = capacity > BATCH_SIZE ? 64L + BATCH_SIZE / Byte.SIZE : 0;
-		var charge = account.tryChargeSearch(stagingBytes(Math.min(capacity, BATCH_SIZE)) + scratch);
+		var charge = account.tryChargeSearch(stagingBytes(Math.min(capacity, BATCH_SIZE)) + scratch + gapBytes);
 		if (charge == null) {
 			return null;
 		}
@@ -541,10 +583,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				charge.close();
 				return null;
 			}
-			charge.adjustTo(retainedBytes(keys.length));
+			charge.adjustTo(retainedBytes(keys.length) + gapBytes);
 			return source.changes != null && source.changes.derived()
-					? new LmdbLexicalChanges(index, keys, charge, source.changes.unprovedFrom,
-							source.changes.unprovedTo)
+					? new LmdbLexicalChanges(index, keys, charge, source.changes.gaps.clone())
 					: new LmdbLexicalChanges(index, keys, charge);
 		} catch (RuntimeException | Error failure) {
 			charge.close();

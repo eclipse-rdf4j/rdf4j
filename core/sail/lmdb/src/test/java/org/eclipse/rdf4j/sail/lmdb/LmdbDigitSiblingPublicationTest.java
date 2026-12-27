@@ -35,6 +35,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -128,6 +130,119 @@ class LmdbDigitSiblingPublicationTest {
 	void recycledDigitIdSurvivesLaggingDeletionFoldAndPinnedReader(@TempDir File directory) throws Exception {
 		seed(directory, true);
 		check(directory, Digits.ON, 15L << 20, Catalogue.MIXED_WITHOUT_TEXT, Reclamation.FOLD_DELETION_FIRST);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@DefaultLocale("en")
+	@RestoreSystemProperties
+	void orderedCatalogueWindowsKeepExactBindingsAfterMappedReopen(boolean digits, @TempDir File directory)
+			throws Exception {
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "enabled", "true");
+		System.setProperty("rdf4j.lmdb.adjacency.digitPostings", Boolean.toString(digits));
+		var seed = new SailRepository(new LmdbStore(directory, config().setDirectAdjacencyEnabled(false)));
+		try (var c = seed.getConnection()) {
+			var vf = c.getValueFactory();
+			var catalogue = vf.createIRI("http://www.wikidata.org/prop/direct/P528");
+			var label = vf.createIRI(LABEL);
+			c.begin();
+			for (int i = 0; i < KEYS; i++) {
+				var subject = vf.createIRI("urn:s:" + (i % 4096));
+				// A prefix-only sample rejects this domain. Neither identity component supplies a window.
+				String id = switch (i) {
+				case 0 -> "08020-08020";
+				case 4000 -> "0802-8020";
+				case 4001 -> "0802";
+				case 4002 -> "8020";
+				case KEYS - 1 -> "last-08020";
+				default -> (i < 32768 ? "1-2-3-4" : "7777") + "-" + i / 1000 + "-" + i % 1000;
+				};
+				c.add(subject, catalogue, vf.createLiteral(id));
+				String name = i == 0 ? "helmet" : "" + (char) ('一' + i / 512) + (char) ('一' + i % 512);
+				c.add(subject, label, vf.createLiteral(name));
+			}
+			c.add(vf.createIRI("urn:duplicate"), catalogue, vf.createLiteral("08020-08020"));
+			c.add(vf.createIRI("urn:iri"), catalogue, vf.createIRI("urn:hit:08020"));
+			c.add(vf.createIRI("urn:decoy"), catalogue, vf.createIRI("urn:miss:0802-8020"));
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var image = directory.toPath().resolve("adjacency.snapshot");
+		checkOrderedCatalogue(directory, digits, false);
+		var key = LmdbSnapshotFileKey.read(image);
+		checkOrderedCatalogue(directory, digits, true);
+		assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(key);
+	}
+
+	private static void checkOrderedCatalogue(File directory, boolean digits, boolean mapped) throws Exception {
+		var store = new LmdbStore(directory, config().setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyBuildOnStart(mapped)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account = null;
+		try (var c = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			if (mapped) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				assertThat(direct.applierStateForTest().base().lexicalDiagnostics()).contains("lexical=restored");
+			} else {
+				try {
+					ApplierStepping.holdBuildAfterScan(direct);
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(2L * (2L * KEYS + 3));
+					// Preserve sibling text first. The deferred pass can then admit the ordered catalogue.
+					try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - (15L << 20))) {
+						assertThat(hold).isNotNull();
+						ApplierStepping.stepUntil(direct, () -> !direct.buildInFlightForTest(), "publish scan");
+						direct.publishedStateForTest().base().awaitLexicalForTest();
+					}
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
+				assertThat(ApplierStepping.awaitCondition(
+						() -> new File(directory, "adjacency.snapshot").isFile(), 30, TimeUnit.SECONDS)).isTrue();
+			}
+			String text = "SELECT ?item ?identifier WHERE { ?item <http://www.wikidata.org/prop/direct/P528>"
+					+ " ?identifier FILTER(CONTAINS(STR(?identifier), '08020')) }";
+			var q = (SailTupleQuery) c.prepareTupleQuery(text);
+			q.setIncludeInferred(false);
+			q.setLmdbResultCacheRequested(false);
+			try (var rows = q.evaluate()) {
+				var vf = c.getValueFactory();
+				assertThat(rows.stream().map(r -> List.of(r.getValue("item"), r.getValue("identifier"))))
+						.containsExactlyInAnyOrder(
+								List.of(vf.createIRI("urn:s:0"), vf.createLiteral("08020-08020")),
+								List.of(vf.createIRI("urn:duplicate"), vf.createLiteral("08020-08020")),
+								List.of(vf.createIRI("urn:s:4095"), vf.createLiteral("last-08020")),
+								List.of(vf.createIRI("urn:iri"), vf.createIRI("urn:hit:08020")));
+			}
+			var plan = q.explain(Explanation.Level.Telemetry);
+			if (digits) {
+				assertThat(plan.toString()).contains("LEXICAL_CANDIDATES");
+				var root = plan.toGenericPlanNode();
+				assertThat(root.getLongMetricActual("lexicalDigitPostingOpensActual")).isEqualTo(1L);
+				// 0802 and 8020 intersect at two hits plus the separated false positive.
+				assertThat(root.getLongMetricActual("lexicalDigitPostingIdsActual")).isEqualTo(3L);
+				assertThat(root.getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo(5L);
+			} else {
+				assertThat(plan.toString()).doesNotContain("lexicalDigitPosting");
+			}
+			var label = query(c, LABEL, "helmet", List.of("urn:s:0"));
+			assertThat(label.toString()).contains("LEXICAL_CANDIDATES");
+			assertThat(label.toGenericPlanNode().getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo(1L);
+			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(account.maxBytes());
+		} finally {
+			repo.shutDown();
+			if (account != null) {
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+		}
 	}
 
 	private static LmdbStoreConfig config() {

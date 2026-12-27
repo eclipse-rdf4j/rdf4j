@@ -615,7 +615,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 		for (int slot = plane; slot < planes.length; slot += 4) {
 			var p = planes[slot];
 			if (p == null || p.characters != null || p.changes != null || p.firstSlot >= 0
-					|| p.known != p.pages || p.literals == 0 || p.pages - p.literals != 1 || p.sum < 0) {
+					|| p.known != p.pages || p.literals == 0 || p.pages <= p.literals
+					|| p.pages - p.literals > LmdbLexicalChanges.BATCH_SIZE || p.sum < 0) {
 				continue;
 			}
 			var domain = base.keyDomain(slot / 4, plane);
@@ -852,8 +853,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// One bit for each hash of two adjacent, ordered Unicode scalars. False positives are
 	// verified against the original expression. Page contributions never join separate terms.
 	static final class ScalarPairs {
-		// Raw pairs, English/ROOT lowercase pairs and the lowercase scalar hash.
-		static final int WORDS = NativeLexicalProbe.LOWER_SCALAR_WORD + SCALAR_HASH_WORDS;
+		// Raw and lowercase pairs, lowercase scalars and the shared 128 KiB trigram mask.
+		static final int WORDS = NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS;
 		private final LmdbAdjacencySharedCharge charge;
 		private final long[] bits;
 		private final int[] ends;

@@ -1483,7 +1483,7 @@ final class LmdbNativePageFilterCursorTest {
 		int[] expected = { (3 << 16) | 4, NativeLexicalProbe.scalar('Ж'), NativeLexicalProbe.scalar('あ'),
 				NativeLexicalProbe.scalar('漢'), NativeLexicalProbe.scalar('字'),
 				NativeLexicalProbe.pairHash('Ж', 'あ'), NativeLexicalProbe.pairHash('あ', 'Ж'),
-				NativeLexicalProbe.pairHash('漢', '字') };
+				NativeLexicalProbe.trigramHash('Ж', 'あ', 'Ж'), NativeLexicalProbe.pairHash('漢', '字') };
 		when(view.lexicalMaskExcludesPage(eq(page), eq(expected))).thenReturn(true, false);
 		try (var program = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, choices, row, null, null)) {
 			assertThat(program.candidateRows(page, 3)).containsOnly(0L);
@@ -2011,7 +2011,7 @@ final class LmdbNativePageFilterCursorTest {
 		when(view.lexicalMaskExcludesPage(eq(page), any(), any())).thenAnswer(call -> {
 			var test = call.getArgument(2, NativeLexicalProbe.WordTest.class);
 			int hash = NativeLexicalProbe.scalarHash('ø');
-			long[] bits = new long[NativeLexicalProbe.LOWER_SCALAR_WORD + 64];
+			long[] bits = new long[NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS];
 			bits[NativeLexicalProbe.LOWER_SCALAR_WORD + (hash >>> 6)] = 1L << hash;
 			return test.excludesShard(null, 0, bits, 0);
 		}).thenReturn(false).thenThrow(new CancellationException());
@@ -2765,9 +2765,9 @@ final class LmdbNativePageFilterCursorTest {
 
 	@Test
 	void requiredLengthSurvivesHashDeduplicationAndConjunction() {
-		var shorter = NativeLexicalOps.contains("🧪🧪").probe();
+		var shorter = NativeLexicalOps.contains("🧪🧪🧪").probe();
 		var longer = NativeLexicalOps.contains("🧪".repeat(6)).probe();
-		assertThat(shorter[0] >>> 16).isEqualTo(2);
+		assertThat(shorter[0] >>> 16).isEqualTo(3);
 		assertThat(longer[0] >>> 16).isEqualTo(6);
 		assertThat(shorter).hasSameSizeAs(longer);
 		assertThat(NativeLexicalProbe.conjoin(shorter, longer)).containsExactly(longer);

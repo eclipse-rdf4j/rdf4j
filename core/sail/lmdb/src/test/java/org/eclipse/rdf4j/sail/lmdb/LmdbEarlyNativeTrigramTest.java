@@ -12,6 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.longThat;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -19,11 +22,14 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -35,6 +41,35 @@ class LmdbEarlyNativeTrigramTest {
 	private static final char[] TEXT = "CoM".toCharArray();
 	private static final long FOLDED_AAA = 0x5000_0000_0061_6161L;
 	private static final long FOLDED_COM = 0x5000_0000_0063_6f6dL;
+
+	@ParameterizedTest
+	@ValueSource(ints = { 40 * BATCH, 40 * BATCH + 1 })
+	void interleavedMergeNeedsOnlyOneFullHeapTail(int roots) {
+		var account = spy(new LmdbAdjacencyMemoryAccount(64L << 20));
+		try (var odd = worker(account, LARGE, LmdbLexicalAnchors.ALL, "");
+				var even = worker(account, LARGE, LmdbLexicalAnchors.ALL, "")) {
+			fill(odd, 1, roots, 2);
+			fill(even, 2, roots, 2);
+			if ((roots & 1) != 0) {
+				even.add(id(roots), TEXT, TEXT.length, 2);
+			}
+			odd.sealWorker();
+			even.sealWorker();
+			// The merge can fund one full ordinal tail. Small native descriptors and scratch still fit.
+			var fullTails = new AtomicInteger();
+			doAnswer(call -> fullTails.incrementAndGet() == 1 ? call.callRealMethod() : null)
+					.when(account)
+					.tryChargeSearch(longThat(bytes -> bytes >= BATCH * Integer.BYTES));
+			odd.absorbWorker(even);
+			odd.finishPublication();
+			assertThat(odd.count(FOLDED_COM)).isEqualTo(roots + ((roots & 1) == 0 ? 0L : 2L));
+			assertThat(odd.candidateBatches("com", true, null)).as("retain the extended folded stream").isNotNull();
+			checkStream(odd, roots);
+			assertThat(fullTails).hasValue(1);
+			assertThat(account.searchBudgetRefusals()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void consumeFundedWorkerStreamIntoEmptySlotBesideOccupiedSibling(@TempDir Path root) throws IOException {

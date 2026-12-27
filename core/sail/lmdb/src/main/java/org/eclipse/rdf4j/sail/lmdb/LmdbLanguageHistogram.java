@@ -716,7 +716,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 								LmdbLexicalBuildCoordinator.reportPostingMerge(slot, completed, parts, started,
 										account);
 							}
-							result.takePostings(w.characters[slot]);
+							result.takePostings(w.characters[slot], slot);
 							completed++;
 						}
 					}

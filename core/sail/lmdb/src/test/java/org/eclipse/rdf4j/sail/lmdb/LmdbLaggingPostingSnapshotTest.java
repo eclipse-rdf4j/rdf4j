@@ -164,7 +164,13 @@ class LmdbLaggingPostingSnapshotTest {
 		var layout = new LmdbLexicalAnchors.Layout();
 		origin.recordAnchorLayout(layout);
 		assertThat(layout.featureBlocks).isPositive();
-		assertThat(layout.featureEvents).isEqualTo(262144L * 24 + 3);
+		// The ordinary index stores 24 Han pairs per filler, two for STABLE and one for FIRST.
+		// The Unicode index adds 23 triples per prefix, one per suffix character and one for STABLE.
+		// Enumerating the fixture's 18-bit triple fingerprints gives 221 repeats within individual IDs.
+		long suffixCharacters = 4L * 262144 - 36 - 36 * 36 - 36 * 36 * 36;
+		long unicodeEvents = 23L * 262144 + suffixCharacters + 1 - 221;
+		assertThat(layout.featureEvents).isEqualTo(262144L * 24 + 3
+				+ (LmdbTrigramIndex.unicodeEnabled() ? unicodeEvents : 0));
 		assertThat(layout.residualGroups()).isZero();
 		assertThat(layout.nativeBytes).isEqualTo(3L * layout.featureEvents);
 		assertThat(layout.nativeBytes).isPositive();
@@ -174,7 +180,7 @@ class LmdbLaggingPostingSnapshotTest {
 
 	private static void seed(RepositoryConnection writer, boolean packed) {
 		// Eight disjoint sets of 24 Han pairs. Each pair occurs on 32768 distinct objects.
-		// 6291456 posting events fund the feature directory without saturating a bucket.
+		// The pairs alone fund the feature directory without saturating a bucket.
 		String[] prefixes = new String[8];
 		for (int i = 0; i < prefixes.length; i++) {
 			var prefix = new StringBuilder();

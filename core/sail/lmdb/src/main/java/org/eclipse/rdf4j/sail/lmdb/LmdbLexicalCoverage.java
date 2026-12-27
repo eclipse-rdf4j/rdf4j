@@ -108,6 +108,8 @@ final class LmdbLexicalCoverage {
 	// Charged capacity for one installed posting index, including unused slab space.
 	// Excludes the owning character summary, per-plane corrections and other snapshots.
 	static final class Retained {
+		int missingSlots, unknown, empty, small, streams, extended;
+
 		final Family folded = new Family();
 		final Family wildcard = new Family();
 		final Family mixed = new Family();
@@ -128,6 +130,11 @@ final class LmdbLexicalCoverage {
 		}
 
 		void report(String phase, long revision, int slot, int missing, LmdbLexicalAnchors.Layout holes) {
+			if (missingSlots + unknown + empty + small + streams > 0) {
+				logger.info("Adjacency folded coverage: phase={} revision={} ordinal={} plane={} missingSlots={} "
+						+ "unknown={} empty={} small={} streams={} extended={}", phase, revision, slot / 4, slot % 4,
+						missingSlots, unknown, empty, small, streams, extended);
+			}
 			long capacity = nativeBytes();
 			logger.info("Adjacency lexical retained: phase={} revision={} ordinal={} plane={} "
 					+ "postingBytes={} heapBytes={} nativeBytes={} sharedBytes={} "
@@ -142,6 +149,16 @@ final class LmdbLexicalCoverage {
 					region.bytes, region.nativeBytes, digits, compact, missing, holes.incompleteBuckets(),
 					holes.refusedBuckets, holes.saturatedBuckets, holes.discardedBuckets);
 		}
+	}
+
+	// Refusals are account-wide deltas during this merge, not per-slot failure reasons.
+	static void foldedMerge(int slot, int expected, int inheritedHole, int inheritedUnknown,
+			int missing, int lost, int retained, long heap, long budget) {
+		logger.info("Adjacency folded merge: slot={} extendedInputs={} inheritedMissing={} inheritedUnknown={} "
+				+ "mergeMissing={} mergeLost={} retainedExtended={} retainedBounded={} heapRefusals={} budgetRefusals={}",
+				slot, expected + inheritedHole + inheritedUnknown, inheritedHole, inheritedUnknown, missing, lost,
+				retained,
+				expected - missing - lost - retained, heap, budget);
 	}
 
 	private LmdbLexicalCoverage() {

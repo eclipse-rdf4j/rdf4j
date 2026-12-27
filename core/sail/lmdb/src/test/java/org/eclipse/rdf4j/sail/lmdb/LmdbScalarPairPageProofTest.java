@@ -64,7 +64,7 @@ class LmdbScalarPairPageProofTest {
 			// others separate them by ASCII or across two values. No scalar alone can reject the page.
 			// The last mark supplies the first pair of the three-scalar probe. The third
 			// contains a collision for ЖЖ, which must still be checked against the literal.
-			var marks = List.of("߆Ж", "Ж-x-߆", "Ж-\u07de\u04a9", "߆🧪");
+			var marks = List.of("߆Ж", "Ж-x-߆-1A-A2-2B-B3-3C", "Ж-\u07de\u04a9", "߆🧪");
 			assertThat(LmdbPageSummaries.ScalarPairs.hash(0x07de, 0x04a9))
 					.isEqualTo(LmdbPageSummaries.ScalarPairs.hash('Ж', 'Ж'));
 			for (int i = 0; i < COUNT; i++) {
@@ -175,6 +175,8 @@ class LmdbScalarPairPageProofTest {
 
 		String pattern = " WHERE { ?s <" + property.stringValue() + "> ?o FILTER(";
 		checkNested(db, backend, positive, pages, pattern, "Ж߆");
+		checkScan(db, backend, false, pages, pattern, "CONTAINS(STR(?o),'1A2B3C')");
+		checkCount(db, backend, pattern, "REGEX(STR(?o),'1A2B3C')", 0);
 		checkNested(db, backend, positive, pages, pattern, HIT);
 		checkScan(db, backend, positive, pages, pattern, "CONTAINS(STR(?o),'Ж߆')");
 		checkScan(db, backend, positive, pages, pattern, "CONTAINS(STR(?o),'߆🧪🧪')");

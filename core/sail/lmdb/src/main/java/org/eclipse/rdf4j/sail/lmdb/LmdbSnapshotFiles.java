@@ -56,7 +56,7 @@ final class LmdbSnapshotFiles {
 	private static final int HASH = 32;
 	private static final int MAX_HASH_BYTES = 4 << 20;
 	// Bump when any logical proof, lexical transformation or physical encoding changes.
-	private static final int FORMAT = 7;
+	private static final int FORMAT = 8;
 	// Regular and Unicode postings are both current, selectable feature sets.
 	private static final int POSTING_VERSION = 2;
 	private static final int UNICODE_POSTING_VERSION = 3;

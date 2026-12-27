@@ -218,7 +218,7 @@ class LmdbSnapshotTuningTest {
 		int written = buffer.getInt(Long.BYTES);
 		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
 		var files = new LmdbSnapshotFiles(root, account);
-		for (int version : new int[] { 3, 4, 5, 6, 8 }) {
+		for (int version : new int[] { 3, 4, 5, 6, 7, 9 }) {
 			// Re-authenticate this single frame so a checksum error cannot hide a version check.
 			buffer.putInt(Long.BYTES, version);
 			var hash = LmdbSnapshotCodec.sha256();
@@ -232,6 +232,6 @@ class LmdbSnapshotTuningTest {
 			assertThat(work.phase).as("descriptor version %s", version).isEqualTo("descriptor");
 			assertThat(account.totalChargedBytes()).isZero();
 		}
-		assertThat(written).isEqualTo(7);
+		assertThat(written).isEqualTo(8);
 	}
 }

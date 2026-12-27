@@ -22,8 +22,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 /** Necessary lowercase and raw evidence for direct CONTAINS(LCASE(STR(?o)), constant). Never certifies a match. */
 final class NativeFoldedProbe {
 	// At most 64 scalar windows (two alternatives) and 63 pairs (nine), each with a header, plus
-	// a terminator. Include up to 129 lowercase words, worker scratch and alignment.
-	static final long BYTES = 4352;
+	// a terminator. Include up to 191 lowercase words, worker scratch and alignment.
+	static final long BYTES = 4608;
 	private final Recipe recipe;
 	private final Lowercase lower;
 	private final int[] words;
@@ -170,6 +170,8 @@ final class NativeFoldedProbe {
 		long scalars = 0;
 		long lowerPairs = 0;
 		long lowerScalars = 0;
+		long triples = 0;
+		int before = -1;
 		int minimum = 0;
 		int size = 3;
 		int previous = -1;
@@ -197,6 +199,13 @@ final class NativeFoldedProbe {
 					size += 1 + count;
 				}
 			}
+			// English/ROOT may insert U+0307 after dotted I. A triple touching
+			// that output need not be contiguous in the simple scalar folding.
+			if (before >= 0 && before != 0x0307 && previous != 0x0307 && point != 0x0307) {
+				triples |= 1L << at;
+				size++;
+			}
+			before = previous;
 			previous = point;
 			at += Character.charCount(point);
 		}
@@ -244,6 +253,13 @@ final class NativeFoldedProbe {
 			} else {
 				words[next++] = NativeLexicalProbe.pairHash(left, right);
 			}
+		}
+		for (; triples != 0; triples &= triples - 1) {
+			int at = Long.numberOfTrailingZeros(triples);
+			int mid = needle.codePointBefore(at);
+			int left = needle.codePointBefore(at - Character.charCount(mid));
+			words[next++] = NativeLexicalProbe.trigramHash(left, mid, needle.codePointAt(at))
+					- NativeLexicalProbe.LOWER_PAIR_WORD * Long.SIZE;
 		}
 		assert next == words.length;
 		return words;

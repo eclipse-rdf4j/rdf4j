@@ -160,7 +160,7 @@ final class LmdbNativePageFilterIntegrationTest {
 					String code = Files.readString(file);
 					if (code.contains("KernelProjectionCursor.wildcard(")) {
 						assertThat(code).contains("boolean excludesShard(", "boolean excludesGroup(")
-								.doesNotContain("pairHash(", "scalarHash(", "Bergen", "Tromsø");
+								.doesNotContain("trigramHash(", "pairHash(", "scalarHash(", "Bergen", "Tromsø");
 						code.lines()
 								.filter(line -> line.contains("private static final int[] LITERAL_"))
 								.forEach(declarations::add);
@@ -202,7 +202,7 @@ final class LmdbNativePageFilterIntegrationTest {
 						""").execute();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			String boundary = "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ";
+			String boundary = "АБВГДЕЖЗИЙКЛМНОПРСТУФХ";
 			assertThat(NativeLexicalProbe.compile(NativeLexicalOps.contains(boundary))).hasSize(64);
 			try (var connection = repository.getConnection()) {
 				for (String needle : List.of("ЖQabc128", "ЖQabc129", "ЖQabc128", "ЖQabc1295", boundary,
@@ -235,7 +235,7 @@ final class LmdbNativePageFilterIntegrationTest {
 					assertThat(code).doesNotContain("ЖQabc", "urn:labels", "urn:first", "urn:second");
 					if (code.contains("private static final int[] LITERAL_")) {
 						assertThat(code).contains("boolean excludesShard(", "boolean excludesGroup(")
-								.doesNotContain("scalarHash(", "pairHash(");
+								.doesNotContain("scalarHash(", "pairHash(", "trigramHash(");
 					}
 					code.lines()
 							.filter(line -> line.contains("private static final int[] LITERAL_"))
@@ -320,7 +320,7 @@ final class LmdbNativePageFilterIntegrationTest {
 	// Deliberately non-zero offsets catch confusion between shard, group and pair word coordinates.
 	private static void checkWordTest(int[] words, NativeLexicalProbe.WordTest test) {
 		long[] shard = new long[68 + 3];
-		long[] pairs = new long[2048 + 5];
+		long[] pairs = new long[NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS + 5];
 		long[] group = new long[32 + 7];
 		for (int i = 1; i <= NativeLexicalProbe.scalarCount(words); i++) {
 			int prefix = words[i] & 255;

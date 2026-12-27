@@ -33,6 +33,8 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "false")
 class LmdbUnicodeRegionTest {
+	// ASCII punctuation-led words are priority windows. These guillemets share the
+	// same Th pair but hash to 29,843 and 63,411, straddling both sampling limits.
 	private static final long LARGE = (1L << 21) + 1;
 
 	@Test
@@ -53,20 +55,20 @@ class LmdbUnicodeRegionTest {
 		var offer = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL / 2).widerUnicode();
 		for (boolean tight : new boolean[] { true, false }) {
 			// A competing charge arrives after the forecast. Only the original half sample
-			// fits while preserving the priority reservation, so !th remains but "th declines.
+			// fits while preserving the priority reservation, so »th remains but «th declines.
 			try (var peer = root.tryCharge(MemoryKind.BASE, (tight ? 64L : 1L) << 20);
 					var index = LmdbTrigramIndex.create(mixed, offer, LARGE,
 							LmdbTrigramIndex.Alphabet.of(""), false)) {
 				assertNotNull(peer);
 				assertNotNull(index);
-				add(index, 1, "!Thing");
-				add(index, 2, "\"Thing");
+				add(index, 1, "»Thing");
+				add(index, 2, "«Thing");
 				publish(index);
-				assertIds(index, "!Th", false, 1);
+				assertIds(index, "»Th", false, 1);
 				if (tight) {
-					assertNull(index.candidateBatches("\"Th", false, null));
+					assertNull(index.candidateBatches("«Th", false, null));
 				} else {
-					assertIds(index, "\"Th", false, 2);
+					assertIds(index, "«Th", false, 2);
 				}
 			}
 			assertEquals(0L, mixed.totalChargedBytes());
@@ -107,14 +109,14 @@ class LmdbUnicodeRegionTest {
 				try (var index = LmdbTrigramIndex.create(mixed, requested, LARGE,
 						LmdbTrigramIndex.Alphabet.of(""), false)) {
 					assertNotNull(index);
-					add(index, 1, "!Th");
-					add(index, 2, "\"Th");
+					add(index, 1, "»Th");
+					add(index, 2, "«Th");
 					publish(index);
-					assertIds(index, "!Th", false, 1);
+					assertIds(index, "»Th", false, 1);
 					if (extra == 0) {
-						assertIds(index, "\"Th", false, 2);
+						assertIds(index, "«Th", false, 2);
 					} else {
-						assertNull(index.candidateBatches("\"Th", false, null));
+						assertNull(index.candidateBatches("«Th", false, null));
 					}
 				}
 			}
@@ -143,7 +145,7 @@ class LmdbUnicodeRegionTest {
 				assertNotNull(peer);
 				assertNotNull(index);
 				long before = index.anchorBytes();
-				add(index, 1, "!Th");
+				add(index, 1, "»Th");
 				long group = index.anchorBytes() - before;
 				assertTrue(group > 0);
 				// Distinct 16K groups compete for one final segment. Both strings share the
@@ -151,12 +153,12 @@ class LmdbUnicodeRegionTest {
 				long held = root.availableBytes() - root.lexicalPublicationBytes() - group;
 				try (var squeeze = root.tryCharge(MemoryKind.BASE, held)) {
 					assertNotNull(squeeze);
-					add(index, 1 << 14, "\"Th");
-					add(index, 2 << 14, "!Th");
+					add(index, 1 << 14, "«Th");
+					add(index, 2 << 14, "»Th");
 				}
 				publish(index);
-				assertIds(index, "!Th", false, 1, 2 << 14);
-				assertNull(index.candidateBatches("\"Th", false, null));
+				assertIds(index, "»Th", false, 1, 2 << 14);
+				assertNull(index.candidateBatches("«Th", false, null));
 			}
 			assertEquals(0L, mixed.totalChargedBytes());
 			assertEquals(0L, root.totalChargedBytes());
@@ -178,15 +180,15 @@ class LmdbUnicodeRegionTest {
 		var offer = new LmdbTrigramIndex.Sampling(44_680).widerUnicode();
 		try (var index = LmdbTrigramIndex.create(account, offer, LARGE, LmdbTrigramIndex.Alphabet.of(""), false)) {
 			assertNotNull(index);
-			add(index, 1, "!Thing");
-			add(index, 2, "\"Thing");
+			add(index, 1, "»Thing");
+			add(index, 2, "«Thing");
 			publish(index);
 			if (original) {
-				assertIds(index, "!Th", false, 1);
+				assertIds(index, "»Th", false, 1);
 			} else {
-				assertNull(index.candidateBatches("!Th", false, null));
+				assertNull(index.candidateBatches("»Th", false, null));
 			}
-			assertNull(index.candidateBatches("\"Th", false, null));
+			assertNull(index.candidateBatches("«Th", false, null));
 		}
 		assertEquals(0L, account.totalChargedBytes());
 	}
@@ -206,19 +208,19 @@ class LmdbUnicodeRegionTest {
 				assertNotNull(early);
 				assertNotNull(peer);
 				assertNotNull(late);
-				add(early, 1, "!Thing");
-				add(early, 2, "\"Thing");
-				add(late, 3, "!Thing");
-				add(late, 4, "\"Thing");
+				add(early, 1, "»Thing");
+				add(early, 2, "«Thing");
+				add(late, 3, "»Thing");
+				add(late, 4, "«Thing");
 				early.sealWorker();
 				late.sealWorker();
-				assertIds(early, "\"Th", false, 2);
-				assertNull(late.candidateBatches("\"Th", false, null));
+				assertIds(early, "«Th", false, 2);
+				assertNull(late.candidateBatches("«Th", false, null));
 				var merged = reverse ? late : early;
 				merged.absorbWorker(reverse ? early : late);
 				merged.finishPublication();
-				assertIds(merged, "!Th", false, 1, 3);
-				assertNull(merged.candidateBatches("\"Th", false, null));
+				assertIds(merged, "»Th", false, 1, 3);
+				assertNull(merged.candidateBatches("«Th", false, null));
 			}
 			assertEquals(0L, mixed.totalChargedBytes());
 			assertEquals(0L, root.totalChargedBytes());
@@ -360,6 +362,37 @@ class LmdbUnicodeRegionTest {
 			}
 			assertEquals(65_539, seen);
 			assertEquals(Set.of(id(hole), id(hole + 1)), visits);
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	void dottedIUsesMixedLetterSuffixAfterExpansion() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(3252, LmdbLexicalAnchors.ALL);
+		try (var index = LmdbTrigramIndex.create(account, sampling, LARGE, LmdbTrigramIndex.Alphabet.of(""), false)) {
+			String needle = "i\u0307stanbuł";
+			add(index, 1, "İSTANBUŁ");
+			add(index, 2, needle);
+			add(index, 3, "ISTANBUŁ");
+			for (int i = 4; i <= 65_540; i++) {
+				add(index, i, "İSTANBUL");
+			}
+			publish(index);
+			assertIds(index, "stanbuł", true, 1, 2, 3);
+			assertIds(index, needle, true, 1, 2, 3);
+			assertEquals(3, index.profile(needle, true).maximumIds());
+			// Additional necessary text still requires residual evaluation. Never
+			// bridge across the expansion, emoji, contextual sigma or a second mark.
+			assertIds(index, "😀" + needle + "ς", true, 1, 2, 3);
+			assertIds(index, "σ" + needle + "😀", true, 1, 2, 3);
+			assertIds(index, "\u0307stanbuł", true, 1, 2, 3);
+			assertNull(index.profile("ab😀cd\u0307", true));
+			assertNull(index.profile("ab\u0301cd\u0307", true));
+			assertNull(index.profile("i\u0307𐐨ł", true));
+			assertNull(index.profile("abςcd\u0307", true));
+			assertNull(index.profile("i\u0307𐐨ł", true));
+			assertNull(index.profile("abςcd\u0307", true));
 		}
 		assertEquals(0L, account.totalChargedBytes());
 	}

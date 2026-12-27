@@ -233,7 +233,7 @@ class LmdbPostingSectionTest {
 	private void assertLayout(boolean split) throws Exception {
 		try (var in = new DataInputStream(Files.newInputStream(dir.toPath().resolve("adjacency.snapshot.meta")))) {
 			in.readLong();
-			assertEquals(7, in.readInt());
+			assertEquals(8, in.readInt());
 			in.skipNBytes(Long.BYTES + 32);
 			assertEquals(split ? 1 : 0, in.readUnsignedByte());
 		}
@@ -392,7 +392,7 @@ class LmdbPostingSectionTest {
 		final int hash = 32;
 		byte[] bytes = Files.readAllBytes(file);
 		var data = ByteBuffer.wrap(bytes);
-		assertEquals(7, data.getInt(Long.BYTES));
+		assertEquals(8, data.getInt(Long.BYTES));
 		int trailer = hash * Math.ceilDiv(bytes.length, frame + hash);
 		int length = bytes.length - trailer;
 		var sha = LmdbSnapshotCodec.sha256();

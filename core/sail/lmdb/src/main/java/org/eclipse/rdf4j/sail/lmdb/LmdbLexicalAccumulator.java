@@ -31,8 +31,8 @@ import org.lwjgl.system.MemoryUtil;
 final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDataReader<Boolean>,
 		Function<ValueStoreRecordVisitor.Record, Boolean> {
 	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk, <2 KiB scalar masks,
-	// 32 KiB for the two ordered pair masks, 512 B for lowercase scalars and room for the cursor.
-	static final long WORKER_BYTES = 161L << 10;
+	// 32 KiB of pairs, 128 KiB of trigrams, 512 B of lowercase scalars and room for the cursor.
+	static final long WORKER_BYTES = 289L << 10;
 	private static final int MAX_UNITS = 16 << 10;
 	// Short folds rarely need full page scratch. Keep the worst-case worker reservation even before growth.
 	private static final int INITIAL_UNITS = 256;
@@ -421,6 +421,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			Arrays.fill(pagePairs, -1L);
 			return;
 		}
+		int olderLower = -1;
+		int lastLower = -1;
 		int previous = -1;
 		int lower = -1;
 		for (int i = 0; i < units;) {
@@ -433,6 +435,12 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			// English and ROOT expand dotted I and select one of two contextual forms for
 			// capital sigma. Record both possible sigma edges, including adjacent capitals.
 			int next = point < 128 ? (point >= 'A' && point <= 'Z' ? point + 32 : point) : Character.toLowerCase(point);
+			if (olderLower >= 0) {
+				int bit = NativeLexicalProbe.lowerTrigramHash(olderLower, lastLower, next);
+				pagePairs[bit >>> 6] |= 1L << bit;
+			}
+			olderLower = lastLower;
+			lastLower = next;
 			recordLower(lower, next);
 			if (previous == 'Σ') {
 				recordLower('ς', next);

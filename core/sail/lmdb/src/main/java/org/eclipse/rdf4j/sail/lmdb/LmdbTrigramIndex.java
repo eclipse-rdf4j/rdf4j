@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -454,6 +455,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Read only sealed list headers. Inline IDs and directory blocks span several families.
 	void recordRetained(LmdbLexicalCoverage.Retained retained) {
 		retained.total = bytes();
+		foldedCoverage(retained);
 		retained.digits = digits == null ? 0 : digits.bytes();
 		retained.anchor.record(anchors);
 		if (mixedRegions != null) {
@@ -481,6 +483,78 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 		}
+	}
+
+	// This is a directory census. Do not decode IDs or consult lexical values.
+	private static final int HOLE = -2, UNKNOWN = -1, EMPTY = 0, SMALL = 1, STREAM = 2, EXTENDED = 3;
+
+	private int foldedState(int index) {
+		int b = index >>> SHIFT;
+		if (missing[b]) {
+			return HOLE;
+		}
+		var block = blocks[b];
+		if (block == null) {
+			return EMPTY;
+		}
+		int i = index & (WIDTH - 1);
+		if (block.sizes[i] < 0) {
+			return UNKNOWN;
+		}
+		var list = block.postings[i];
+		if (list != null && list.multiBatch()) {
+			return list.extended() ? EXTENDED : STREAM;
+		}
+		return block.sizes[i] == 0 ? EMPTY : SMALL;
+	}
+
+	private void foldedCoverage(LmdbLexicalCoverage.Retained retained) {
+		if (!hasText() || !compatible) {
+			return;
+		}
+		for (int i = foldedBase; i < wildcardBase; i++) {
+			switch (foldedState(i)) {
+			case HOLE -> retained.missingSlots++;
+			case UNKNOWN -> retained.unknown++;
+			case EMPTY -> retained.empty++;
+			case SMALL -> retained.small++;
+			case STREAM -> retained.streams++;
+			case EXTENDED -> {
+				retained.streams++;
+				retained.extended++;
+			}
+			}
+		}
+	}
+
+	// One temporary bit per possible extended letter trigram only while detailed logging
+	// is enabled. Check again after the entire merge because growth can evict a sibling.
+	private void tracedMerge(LmdbTrigramIndex part, int slot) {
+		var expected = new BitSet();
+		int inheritedHole = 0, inheritedUnknown = 0;
+		for (int i = foldedBase; i < wildcardBase; i++) {
+			int left = foldedState(i), right = part.foldedState(i);
+			if (Math.max(left, right) != EXTENDED) {
+				continue;
+			}
+			switch (Math.min(left, right)) {
+			case HOLE -> inheritedHole++;
+			case UNKNOWN -> inheritedUnknown++;
+			default -> expected.set(i - foldedBase);
+			}
+		}
+		long heap = account.searchHeapRefusals(), budget = account.searchBudgetRefusals();
+		merge(part, true);
+		int missing = 0, lost = 0, retained = 0;
+		for (int i = expected.nextSetBit(0); i >= 0; i = expected.nextSetBit(i + 1)) {
+			switch (foldedState(i + foldedBase)) {
+			case HOLE -> missing++;
+			case EXTENDED -> retained++;
+			case UNKNOWN, EMPTY -> lost++;
+			}
+		}
+		LmdbLexicalCoverage.foldedMerge(slot, expected.cardinality(), inheritedHole, inheritedUnknown,
+				missing, lost, retained, account.searchHeapRefusals() - heap, account.searchBudgetRefusals() - budget);
 	}
 
 	long anchorBytes() {
@@ -944,20 +1018,25 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (needle.length() > Long.SIZE || !Locale.ROOT.equals(locale) && !"en".equals(locale.getLanguage())) {
 			return null;
 		}
-		// Whole-string lowercase can insert a dot after i for U+0130. Select one
-		// contiguous run away from both outputs of the expansion and contextual
-		// sigma. Its ASCII letters must appear together after scalar folding.
-		// Only the posting lookup changes. The original FILTER verifies every hit.
-		int start = 0, length = 0;
-		for (int i = 0, run = 0; i < needle.length(); i++) {
-			char c = needle.charAt(i);
-			run = c >= 'a' && c <= 'z' && c != 'i' ? run + 1 : 0;
-			if (run > length) {
-				start = i + 1 - run;
+		// In English and ROOT only dotted I expands. Split at both outputs of
+		// that expansion and at contextual sigma. Every remaining lowercase
+		// letter run occurs contiguously under simple folding, including mixed
+		// windows such as buł. The original FILTER still verifies every hit.
+		int start = 0, end = 0, length = 0;
+		for (int offset = 0, from = 0, run = 0; offset < needle.length();) {
+			int point = needle.codePointAt(offset);
+			offset += Character.charCount(point);
+			if (!Character.isLetter(point) || point == 'i' || point == 'σ' || point == 'ς'
+					|| Character.toLowerCase(point) != point) {
+				run = 0;
+				from = offset;
+			} else if (++run > length) {
+				start = from;
+				end = offset;
 				length = run;
 			}
 		}
-		return length < 3 ? null : needle.substring(start, start + length);
+		return length < 3 ? null : needle.substring(start, end);
 	}
 
 	// Reuse only physical list positions from this immutable index. Check every window's
@@ -2061,7 +2140,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void absorbWorker(LmdbTrigramIndex part) {
-		merge(part, true);
+		absorbWorker(part, -1);
+	}
+
+	void absorbWorker(LmdbTrigramIndex part, int slot) {
+		if (compatible && part.compatible && hasText() && part.hasText() && Arrays.equals(extra, part.extra)
+				&& LmdbLexicalCoverage.traceBuild()) {
+			tracedMerge(part, slot);
+		} else {
+			merge(part, true);
+		}
 	}
 
 	// The source is sealed before merging. Its per-label stamps are never reused by the destination.
@@ -3122,6 +3210,31 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			postingBytes += transferred;
 		}
 
+		// The ordered union owns a fresh output chain. A sealed page copies its payload, so its
+		// full mutable tail can collect the next page without another sequence of heap allocations.
+		private boolean reuseMergeTail(Posting tail, long id) {
+			if (tail.owner != owner || !tail.charge.exclusive() || tail.common != Posting.prefix(id)
+					|| !canSeal(tail, MAX_BATCHES, id)) {
+				return false;
+			}
+			var previous = tail.sealed;
+			var sealed = LmdbLexicalPostingBlock.sealNativeExtension(account, tail.ids, tail.ordinals, tail.common,
+					previous);
+			if (sealed == null) {
+				return false;
+			}
+			tail.sealed = sealed;
+			postingBytes += sealed.bytes;
+			if (previous != null) {
+				postingBytes -= previous.bytes;
+				previous.release();
+			}
+			tail.size = 0;
+			tail.ordinalGaps = -1;
+			tail.append(id);
+			return true;
+		}
+
 		// Once the bounded duplicate pass would overflow, combining interleaved worker histories
 		// requires a strictly ordered union. Weighted counts have already been added independently.
 		private boolean mergeWorkers(LmdbTrigramIndex writer, Block source, int slot, int position) {
@@ -3147,6 +3260,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					// Ordinary replay can still succeed, for example on a repeated boundary block.
 					return false;
 				}
+				boolean reuse = largeTextOwner && ordered && sourceOrdered
+						&& LmdbLexicalAnchors.nativePostingsEnabled();
 				var left = new WorkerRun(this, slot, leftSize, ordered);
 				var right = new WorkerRun(source, slot, rightSize, sourceOrdered);
 				// Detach without releasing the left input until its final read. Inline inputs have
@@ -3184,7 +3299,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						}
 						if (id != previous) {
 							// A speculative rebuild must not evict a sibling while replaying its short prefix.
-							record(slot, id, MAX_BATCHES);
+							var tail = postings[slot];
+							// With two strictly ordered inputs at least half of a full batch remains
+							// distinct. Use ordinary growth for shorter tails to avoid retaining slack.
+							if (!reuse || tail == null || tail.size != POSTING_LIMIT
+									|| left.length - a + right.length - b < POSTING_LIMIT - 1
+									|| !reuseMergeTail(tail, id)) {
+								record(slot, id, MAX_BATCHES);
+							}
 							previous = id;
 						}
 					}

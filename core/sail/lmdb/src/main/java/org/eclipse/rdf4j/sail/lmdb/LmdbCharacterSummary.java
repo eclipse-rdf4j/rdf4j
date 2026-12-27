@@ -588,19 +588,27 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	// Called only after all lexical builders have joined. Fold copies still borrow
 	// immutable blocks through merge and cannot consume a published generation.
 	void takePostings(LmdbCharacterSummary worker) {
+		takePostings(worker, -1);
+	}
+
+	void takePostings(LmdbCharacterSummary worker, int slot) {
 		var index = worker.trigrams;
 		worker.trigrams = null;
-		takePostings(index);
+		takePostings(index, slot);
 	}
 
 	void takePostings(LmdbTrigramIndex index) {
+		takePostings(index, -1);
+	}
+
+	private void takePostings(LmdbTrigramIndex index, int slot) {
 		if (trigrams == null) {
 			trigrams = index;
 			trigrams.sealWorker();
 		} else {
 			try (index) {
 				index.sealWorker();
-				trigrams.absorbWorker(index);
+				trigrams.absorbWorker(index, slot);
 			}
 		}
 	}

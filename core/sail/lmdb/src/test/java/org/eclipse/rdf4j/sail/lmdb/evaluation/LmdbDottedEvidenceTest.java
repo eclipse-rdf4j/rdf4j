@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.pairHash;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.scalar;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
@@ -53,6 +54,14 @@ class LmdbDottedEvidenceTest {
 	}
 
 	@Test
+	void requireOnlyCompleteTriplesWithinEachRegexRun() {
+		var op = NativeLexicalOps.regex("^1A2.🧪3C");
+		assertArrayEquals(new int[] { (7 << 16) | 1, scalar(0x1f9ea), pairHash('1', 'A'), pairHash('A', '2'),
+				pairHash(0x1f9ea, '3'), pairHash('3', 'C'), NativeLexicalProbe.trigramHash('1', 'A', '2'),
+				NativeLexicalProbe.trigramHash(0x1f9ea, '3', 'C') }, op.probe());
+	}
+
+	@Test
 	void neverProbeWildcardOrBridgeIt() {
 		var view = mock(NativeAdjacency.class);
 		for (String pattern : List.of("Ж.🧪", "^Ж..🧪.")) {
@@ -65,7 +74,7 @@ class LmdbDottedEvidenceTest {
 			var raw = mock(NativeAdjacency.class);
 			assertEquals(0, advance(raw, op));
 			verify(raw).lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea),
-					pairHash('Ж', '.'), pairHash('.', 0x1f9ea) }, 3);
+					pairHash('Ж', '.'), pairHash('.', 0x1f9ea), NativeLexicalProbe.trigramHash('Ж', '.', 0x1f9ea) }, 3);
 		}
 	}
 

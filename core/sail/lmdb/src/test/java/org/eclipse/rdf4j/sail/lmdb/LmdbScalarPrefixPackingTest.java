@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -39,7 +40,8 @@ class LmdbScalarPrefixPackingTest {
 		var store = new ValueStore(dir, StoreProperties.forDictionary(dir), config, false, null,
 				LmdbStoreFormat.forNewStore(config), false);
 		try {
-			String[] labels = { "HeLMeT", "İ", "ΟΣ", "ΣΟ", "KЖ", "𐐀🧪", "TROMSØ", "A", "B" };
+			String[] labels = { "HeLMeT", "İ", "ΟΣ", "ΣΟ", "KЖ", "𐐀🧪", "TROMSØ", "A", "B",
+					"𐐀🧪ЖΣ", "ΟΣΣ", "ABİ", "İAB" };
 			long[] ids = new long[labels.length];
 			store.startTransaction(true);
 			for (int i = 0; i < labels.length; i++) {
@@ -51,10 +53,17 @@ class LmdbScalarPrefixPackingTest {
 				for (int i = 0; i < labels.length; i++) {
 					assertThat(worker.accept(ids[i], 1)).isTrue();
 					var mask = worker.pagePairs();
-					assertThat(mask.length).as("raw pairs, lowercase pairs and lowercase scalars")
-							.isEqualTo(2 * 2048 + 64);
+					assertThat(mask.length).as("pairs, lowercase scalars and one 128 KiB trigram mask")
+							.isEqualTo(2 * 2048 + 64 + 16384);
+					int[] raw = labels[i].codePoints().toArray();
+					for (int j = 2; j < raw.length; j++) {
+						assertThat(hasTriple(mask, raw[j - 2], raw[j - 1], raw[j])).isTrue();
+					}
 					int[] lower = labels[i].toLowerCase(Locale.ROOT).codePoints().toArray();
 					for (int j = 0; j < lower.length; j++) {
+						if (j >= 2 && lower[j - 2] != 0x307 && lower[j - 1] != 0x307 && lower[j] != 0x307) {
+							assertThat(hasTriple(mask, lower[j - 2], lower[j - 1], lower[j])).isTrue();
+						}
 						int hash = LmdbPageSummaries.scalarHash(lower[j]);
 						assertThat(mask[4096 + (hash >>> 6)] & (1L << hash)).isNotZero();
 						if (j != 0) {
@@ -62,14 +71,22 @@ class LmdbScalarPrefixPackingTest {
 						}
 					}
 				}
-				assertThat(hasLowerPair(worker.pagePairs(), 'a', 'b')).isFalse();
+				assertThat(hasTriple(worker.pagePairs(), 'ø', 'a', 'b')).isFalse();
 				worker.reset();
 				assertThat(worker.accept(ids[7], 1)).isTrue();
 				assertThat(hasLowerPair(worker.pagePairs(), 'h', 'e')).isFalse();
+				assertThat(hasTriple(worker.pagePairs(), 'h', 'e', 'l')).isFalse();
+				assertThat(worker.accept(ids[8], 1)).isTrue();
+				assertThat(hasLowerPair(worker.pagePairs(), 'a', 'b')).isFalse();
 			}
 		} finally {
 			store.close();
 		}
+	}
+
+	private static boolean hasTriple(long[] mask, int a, int b, int c) {
+		int bit = NativeLexicalProbe.trigramHash(a, b, c);
+		return (mask[bit >>> 6] & (1L << bit)) != 0;
 	}
 
 	private static boolean hasLowerPair(long[] mask, int first, int second) {

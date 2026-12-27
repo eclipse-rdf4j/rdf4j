@@ -78,7 +78,7 @@ class LmdbFoldedEvidenceTest {
 		var page = mock(AdjacencyPageCursor.class);
 		var recipe = LmdbNativeStringMatcher.compile("жk", Kind.CONTAINS, CaseMode.LOWER);
 		var folded = NativeFoldedProbe.compile(recipe);
-		var pairs = new long[NativeLexicalProbe.LOWER_SCALAR_WORD + 64];
+		var pairs = new long[NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS];
 		Arrays.fill(pairs, NativeLexicalProbe.LOWER_PAIR_WORD, pairs.length, -1L);
 		var shard = new long[68];
 		Arrays.fill(shard, -1L);
@@ -144,6 +144,10 @@ class LmdbFoldedEvidenceTest {
 		verify(view, never()).lexicalMaskGap(anyLong(), any(), eq(3));
 	}
 
+	private static int triple(int a, int b, int c) {
+		return NativeLexicalProbe.trigramHash(a, b, c) - NativeLexicalProbe.LOWER_PAIR_WORD * Long.SIZE;
+	}
+
 	@Test
 	void generatedHelmetConstantsContainLowercaseProofAndRawAlternatives() {
 		var recipe = LmdbNativeStringMatcher.compile("helmet", Kind.CONTAINS, CaseMode.LOWER);
@@ -153,7 +157,8 @@ class LmdbFoldedEvidenceTest {
 				NativeLexicalProbe.scalarHash('t'),
 				NativeLexicalProbe.pairHash('h', 'e'), NativeLexicalProbe.pairHash('e', 'l'),
 				NativeLexicalProbe.pairHash('l', 'm'), NativeLexicalProbe.pairHash('m', 'e'),
-				NativeLexicalProbe.pairHash('e', 't') };
+				NativeLexicalProbe.pairHash('e', 't'), triple('h', 'e', 'l'), triple('e', 'l', 'm'),
+				triple('l', 'm', 'e'), triple('m', 'e', 't') };
 		assertArrayEquals(suffix, Arrays.copyOfRange(words, words.length - suffix.length, words.length));
 		assertEquals(25 + suffix.length, words.length);
 	}
@@ -164,7 +169,7 @@ class LmdbFoldedEvidenceTest {
 		when(view.lexicalMaskGap(eq(7L), any(), eq(3), any())).thenAnswer(call -> {
 			assertArrayEquals(new int[] { 6 << 16 }, call.getArgument(1));
 			NativeLexicalProbe.WordTest check = call.getArgument(3);
-			long[] masks = new long[4096 + 64];
+			long[] masks = new long[NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS];
 			Arrays.fill(masks, -1L);
 			assertEquals(false, check.excludesShard(null, 0, masks, 0));
 			for (int i = 1; i < 6; i++) {
@@ -172,6 +177,13 @@ class LmdbFoldedEvidenceTest {
 				masks[2048 + (bit >>> 6)] &= ~(1L << bit);
 				assertEquals(true, check.excludesShard(null, 0, masks, 0));
 				masks[2048 + (bit >>> 6)] = -1L;
+			}
+			for (int i = 2; i < 6; i++) {
+				int bit = NativeLexicalProbe.trigramHash("helmet".charAt(i - 2), "helmet".charAt(i - 1),
+						"helmet".charAt(i));
+				masks[bit >>> 6] &= ~(1L << bit);
+				assertEquals(true, check.excludesShard(null, 0, masks, 0));
+				masks[bit >>> 6] = -1L;
 			}
 			assertEquals(false, check.excludesShard(null, 0, null, 0));
 			return 3;
@@ -188,7 +200,8 @@ class LmdbFoldedEvidenceTest {
 				NativeLexicalProbe.scalar('Ж'), 0, 5 << 16, 3, NativeLexicalProbe.scalarHash(0x1f9ea),
 				NativeLexicalProbe.scalarHash('ж'), NativeLexicalProbe.scalarHash('i'),
 				NativeLexicalProbe.pairHash(0x1f9ea, 'ж'), NativeLexicalProbe.pairHash('ж', 'i'),
-				NativeLexicalProbe.pairHash('i', 0x1f9ea) };
+				NativeLexicalProbe.pairHash('i', 0x1f9ea), triple(0x1f9ea, 'ж', 'i'), triple('ж', 'i', 0x1f9ea),
+				triple('i', 0x1f9ea, 'ж') };
 		assertArrayEquals(expected, NativeFoldedProbe.encode(recipe));
 		assertNull(NativeFoldedProbe.encode(LmdbNativeStringMatcher.compile("🧪".repeat(32) + "ж",
 				Kind.CONTAINS, CaseMode.LOWER)));

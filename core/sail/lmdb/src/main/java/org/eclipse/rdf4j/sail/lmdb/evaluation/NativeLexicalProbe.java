@@ -61,6 +61,28 @@ public final class NativeLexicalProbe {
 		return (int) ((x ^ (x >>> 31)) >>> 47);
 	}
 
+	// One shared, case-coarsened bit per three adjacent Unicode scalars. Raw probes index
+	// the whole shard array. Lowercase probes address it relative to LOWER_PAIR_WORD.
+	public static final int TRIGRAM_WORD = LOWER_SCALAR_WORD + 4096 / Long.SIZE;
+	public static final int TRIGRAM_WORDS = (1 << 20) / Long.SIZE;
+
+	public static int trigramHash(int a, int b, int c) {
+		return lowerTrigramHash(Character.toLowerCase(a), Character.toLowerCase(b), Character.toLowerCase(c));
+	}
+
+	/** Builder entry point reusing the already computed simple lowercase code points. */
+	public static int lowerTrigramHash(int a, int b, int c) {
+		long x = ((long) canonical(a) << 42) | ((long) canonical(b) << 21) | canonical(c);
+		x = (x ^ (x >>> 30)) * 0xbf58476d1ce4e5b9L;
+		x = (x ^ (x >>> 27)) * 0x94d049bb133111ebL;
+		return TRIGRAM_WORD * Long.SIZE + (int) ((x ^ (x >>> 31)) >>> 44);
+	}
+
+	private static int canonical(int point) {
+		// Contextual final sigma and medial sigma share one bucket.
+		return point == 'ς' ? 'σ' : point;
+	}
+
 	static int scalar(int point) {
 		int band = 31 - Integer.numberOfLeadingZeros(Math.min(point, 0x10000));
 		return scalarPrefix(point) | (scalarHash(point) << 8) | ((band - 10) << 20) | (scalarBin(point, band) << 23);
@@ -86,7 +108,7 @@ public final class NativeLexicalProbe {
 		if (width == 0 || width == 1 && op.literalPoint(0) < 0x400) {
 			return null;
 		}
-		int[] words = new int[width * 2];
+		int[] words = new int[width * 3];
 		int end = 1;
 		for (int i = 0; i < width; i++) {
 			int point = op.literalPoint(i);
@@ -103,6 +125,16 @@ public final class NativeLexicalProbe {
 				end = append(words, firstPair, end, pairHash(previous, point));
 			}
 			previous = point;
+		}
+		// Keep triples after the cheaper pair checks. Dots break the literal run.
+		int firstTriple = end;
+		for (int i = 2; i < width; i++) {
+			int a = op.literalPoint(i - 2);
+			int b = op.literalPoint(i - 1);
+			int c = op.literalPoint(i);
+			if ((a | b | c) >= 0) {
+				end = append(words, firstTriple, end, trigramHash(a, b, c));
+			}
 		}
 		return end == 1 ? null : end == words.length ? words : Arrays.copyOf(words, end);
 	}

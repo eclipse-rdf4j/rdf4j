@@ -123,7 +123,8 @@ class LmdbLowercaseMaskAccessTest {
 			db.add(item, shortest, VF.createLiteral(text, "en-x-" + key / 1296));
 			var decoy = VF.createLiteral("HEL-\u040c\u0410-MET-" + i, "en");
 			db.add(item, pairs, decoy);
-			db.add(item, mixed, decoy);
+			// All ordered pairs occur, but no lowercase ELM or LME occurs.
+			db.add(item, mixed, VF.createLiteral("HEL-LM-MET-" + i, "en"));
 			if (i == 0) {
 				db.add(VF.createIRI("urn:again"), pairs, decoy);
 			}

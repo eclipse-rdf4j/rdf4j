@@ -291,7 +291,7 @@ class LmdbNativeProducerScheduleTest {
 		verify(program).specializeLiteral(eq(words), callback.capture());
 		var folded = NativeFoldedProbe.compile(recipe);
 		var view = mock(NativeAdjacency.class);
-		var pairs = new long[NativeLexicalProbe.LOWER_SCALAR_WORD + 64];
+		var pairs = new long[NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS];
 		Arrays.fill(pairs, NativeLexicalProbe.LOWER_PAIR_WORD, pairs.length, -1L);
 		when(view.lexicalMaskExcludesPage(any(), any(), any())).thenAnswer(call -> {
 			NativeLexicalProbe.WordTest test = call.getArgument(2);
