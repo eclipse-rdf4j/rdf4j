@@ -73,15 +73,20 @@ class LmdbLowercaseLimitTest {
 				assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
 						&& Files.isRegularFile(dir.toPath().resolve("adjacency.snapshot.meta")),
 						30, TimeUnit.SECONDS)).isTrue();
-				var base = direct.publishedStateForTest().base();
 				var checks = new SoftAssertions();
 				for (String position : List.of("early", "late", "unknown", "mixed")) {
-					long ordinal = base.bindPredicate(backing.valueStore().getId(VF.createIRI("urn:" + position)));
-					var domain = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
-					long pages = domain.pageCount();
-					long skip = domain.shardStartPage(pages - 1);
-					assertThat(pages).isGreaterThan(64);
-					assertThat(skip).isPositive();
+					long skip;
+					// A saved mapping can replace the published base between queries.
+					try (var view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+						assertThat(view.servesSnapshot()).isTrue();
+						var base = view.base();
+						long ordinal = base.bindPredicate(backing.valueStore().getId(VF.createIRI("urn:" + position)));
+						var domain = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+						long pages = domain.pageCount();
+						skip = domain.shardStartPage(pages - 1);
+						assertThat(pages).isGreaterThan(64);
+						assertThat(skip).isPositive();
+					}
 					for (String needle : List.of("helmet", "ж")) {
 						String q = "SELECT ?s ?label WHERE { ?s <urn:" + position
 								+ "> ?label FILTER(CONTAINS(LCASE(STR(?label)), '" + needle + "')) } LIMIT 1";
