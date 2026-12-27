@@ -1614,6 +1614,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					attached = true;
 				}
 			}
+			if (attached || table == null && !stop) {
+				LmdbLexicalCoverage.report(base, false, languageWorkers);
+			}
 		} finally {
 			if (!attached && table != null) {
 				table.close();

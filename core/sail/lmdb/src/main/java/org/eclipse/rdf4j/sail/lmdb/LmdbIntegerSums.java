@@ -636,6 +636,10 @@ final class LmdbIntegerSums {
 		}
 	}
 
+	static long inlineLiteralRoots(long[] row) {
+		return row[INLINE];
+	}
+
 	static long kindCount(long[] values, int ordinal, int mask, boolean distinct, long population) {
 		int start = ordinal * WORDS + KINDS + (distinct ? 1 : 0);
 		long remaining = population;

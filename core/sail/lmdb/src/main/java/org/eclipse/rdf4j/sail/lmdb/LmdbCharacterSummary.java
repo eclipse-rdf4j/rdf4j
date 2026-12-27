@@ -43,6 +43,8 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private static final byte RECOVERED = 3;
 	private static final byte STALE_COMPACT = 4;
 	private byte postingRepair;
+	// Set only on the worker's original contribution, before admission can fail or a merge can transfer ownership.
+	byte postingOffer;
 	private long weight;
 	private long length;
 
@@ -219,6 +221,12 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	void recordAnchorLayout(LmdbLexicalAnchors.Layout layout) {
 		if (trigrams != null) {
 			trigrams.recordAnchorLayout(layout);
+		}
+	}
+
+	void recordCoverage(LmdbLexicalAnchors.Layout layout) {
+		if (trigrams != null) {
+			trigrams.recordCoverage(layout);
 		}
 	}
 

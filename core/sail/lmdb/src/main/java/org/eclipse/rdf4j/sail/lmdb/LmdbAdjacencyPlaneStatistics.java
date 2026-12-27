@@ -335,6 +335,18 @@ final class LmdbAdjacencyPlaneStatistics {
 				: null;
 	}
 
+	long inlineLiteralRoots(long predicate) {
+		if (baseIntegers == null) {
+			return -1;
+		}
+		if (summaryLevels.length == 0) {
+			int ordinal = unsignedIndexOf(basePredicates, predicate);
+			return ordinal < 0 ? -1 : LmdbIntegerSums.inlineLiteralRoots(baseIntegers.values[ordinal]);
+		}
+		long[] total = new long[LmdbIntegerSums.WORDS];
+		return collectIntegers(predicate, total) ? LmdbIntegerSums.inlineLiteralRoots(total) : -1;
+	}
+
 	long objectKindCount(long predicate, int mask, boolean distinct) {
 		if (baseIntegers == null) {
 			return -1;

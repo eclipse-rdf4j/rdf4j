@@ -303,6 +303,10 @@ final class LmdbSnapshotFiles {
 				.sorted()
 				.toList()) {
 			String value = properties.getProperty(key, "");
+			// Diagnostic verbosity has no bearing on the bytes or their interpretation.
+			if (key.equals(LmdbLexicalCoverage.DETAIL)) {
+				continue;
+			}
 			// Re-admit the same verified bytes under the reader's budget. Page charging never changes the codec.
 			if (key.equals(LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT)) {
 				continue;

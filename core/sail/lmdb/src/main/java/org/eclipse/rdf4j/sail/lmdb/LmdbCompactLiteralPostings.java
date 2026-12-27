@@ -138,6 +138,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return true;
 	}
 
+	int rootCount() {
+		return roots;
+	}
+
 	private boolean grow() {
 		int previous = entries.length;
 		if (previous > Integer.MAX_VALUE / 2 || !charge.tryGrowSearchHeap(32L + 8L * previous)) {

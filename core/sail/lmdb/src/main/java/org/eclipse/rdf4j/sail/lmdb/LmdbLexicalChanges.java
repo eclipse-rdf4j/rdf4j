@@ -78,6 +78,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return coversExceptions(domain, quads, false);
 	}
 
+	int inlineExceptions() {
+		int count = 0;
+		for (long id : keys) {
+			if (ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL && LmdbCompactLiteralPostings.inlineException(id)) {
+				count++;
+			}
+		}
+		return count;
+	}
+
 	int exceptionCount() {
 		return keys.length;
 	}

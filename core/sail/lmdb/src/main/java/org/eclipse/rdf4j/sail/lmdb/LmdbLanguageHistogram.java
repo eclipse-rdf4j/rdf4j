@@ -524,14 +524,17 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
 				long keys = characters[slot] == null ? 0 : trigramKeys.applyAsLong(slot);
 				if (keys > 0 && keys >= minimumTextKeys) {
+					characters[slot].postingOffer = LmdbLexicalCoverage.REGULAR;
 					characters[slot].enableTrigrams(account, sampling, keys, alphabet, keys >= minimumDigitKeys);
 					if (leader.parallel && characters[slot].hasTrigrams()
 							&& LmdbTrigramIndex.Saturation.eligible(keys, alphabet)) {
 						characters[slot].shareSaturation(leader.saturation(slot));
 					}
 				} else if (keys > 0 && keys >= minimumDigitKeys) {
+					characters[slot].postingOffer = LmdbLexicalCoverage.DIGITS;
 					characters[slot].enableDigits(account, keys, alphabet);
 				} else if (LmdbCompactLiteralPostings.eligible(keys)) {
+					characters[slot].postingOffer = LmdbLexicalCoverage.COMPACT;
 					characters[slot].enableCompact(account, keys);
 				}
 			}
@@ -549,6 +552,16 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				}
 			}
 			return false;
+		}
+
+		byte postingOffer(int slot) {
+			for (Worker worker = this; worker != null; worker = worker.next) {
+				if (worker.characters != null && slot < worker.characters.length && worker.characters[slot] != null
+						&& worker.characters[slot].postingOffer != 0) {
+					return worker.characters[slot].postingOffer;
+				}
+			}
+			return 0;
 		}
 
 		void trimPausedPostings() {

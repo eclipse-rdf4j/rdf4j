@@ -763,7 +763,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return characterSource >= 0;
 		}
 
-		private int postingOrigin() {
+		int postingOrigin() {
 			return sharesCharacters() ? characterSource : firstSlot;
 		}
 

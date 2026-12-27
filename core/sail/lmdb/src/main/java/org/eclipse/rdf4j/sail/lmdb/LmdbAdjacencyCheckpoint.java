@@ -291,6 +291,7 @@ final class LmdbAdjacencyCheckpoint {
 				}
 				installed = true;
 			}
+			LmdbLexicalCoverage.report(index, true, null);
 			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, projection={}{}, replayBytes={}, journalNanos={}, "
 					+ "imageNanos={}, replayNanos={}, synopsisNanos={}, projectionRepair={}, projectionNanos={}, "

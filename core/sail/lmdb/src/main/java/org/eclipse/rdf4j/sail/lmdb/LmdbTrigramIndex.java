@@ -360,6 +360,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return anchors.bytes() + (mixedRegions == null ? 0 : mixedRegions.bytes());
 	}
 
+	void recordCoverage(LmdbLexicalAnchors.Layout layout) {
+		anchors.recordCoverage(layout);
+		if (mixedRegions != null) {
+			mixedRegions.recordCoverage(layout);
+		}
+	}
+
 	void recordAnchorLayout(LmdbLexicalAnchors.Layout layout) {
 		anchors.recordLayout(layout);
 		if (mixedRegions != null) {
