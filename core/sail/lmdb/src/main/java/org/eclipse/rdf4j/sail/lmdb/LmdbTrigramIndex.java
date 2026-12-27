@@ -2405,8 +2405,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private final long length;
 		private final LmdbLexicalPostingBlock[] pages;
 		private final long[] sorted;
+		private final LmdbLexicalPostingBlock.Reader reader;
 
 		static long scratchBytes(Posting posting, long length, boolean ascending) {
+			// Fixed allowance includes the run, reader and page array header
+			// (56 + 48 + 24 bytes with eight-byte references).
 			return ascending && posting != null ? 128L + (length / POSTING_LIMIT) * Long.BYTES
 					: LmdbLexicalIdSort.scratchBytes(Math.toIntExact(length));
 		}
@@ -2416,6 +2419,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			posting = block.postings[slot];
 			if (ascending && posting != null) {
 				sorted = null;
+				reader = new LmdbLexicalPostingBlock.Reader();
 				pages = new LmdbLexicalPostingBlock[(int) (length / POSTING_LIMIT)];
 				int j = pages.length;
 				for (var segment = posting; segment != null; segment = segment.older) {
@@ -2427,6 +2431,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				return;
 			}
 			pages = null;
+			reader = null;
 			sorted = new long[Math.toIntExact(length)];
 			if (posting == null) {
 				for (int i = 0; i < sorted.length; i++) {
@@ -2463,7 +2468,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int page = (int) (local / POSTING_LIMIT);
 			int offset = (int) (local % POSTING_LIMIT);
 			int count = segment.sealed == null ? 0 : segment.sealed.count;
-			return page == count ? segment.id(offset) : pages[limit - count + page].id(offset);
+			return page == count ? segment.id(offset) : reader.id(pages[limit - count + page], offset);
 		}
 	}
 

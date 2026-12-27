@@ -251,6 +251,38 @@ class LmdbEarlyNativeTrigramTest {
 	}
 
 	@Test
+	void sequentialReaderMatchesPackedWidthsAndUnsignedCrossings() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var reader = new LmdbLexicalPostingBlock.Reader();
+		long[] ids = new long[BATCH];
+		// A strictly increasing group of 64 values needs at least six bits even
+		// after removing the shared suffix. Vary the last group up to a full long.
+		for (int bits = 6; bits <= Long.SIZE; bits++) {
+			int shift = Math.min(7, Long.SIZE - bits);
+			for (int i = 0; i < BATCH; i++) {
+				ids[i] = 1 + ((long) i << shift);
+			}
+			if (bits > 6) {
+				ids[BATCH - 1] = ids[BATCH - Long.SIZE] + (1L << (bits - 1 + shift));
+			}
+			var block = LmdbLexicalPostingBlock.seal(account, ids, null, true);
+			try {
+				assertThat(block.nativeBytes()).isPositive();
+				assertThat(block.ordered).isTrue();
+				for (int i = 0; i < BATCH; i++) {
+					assertThat(reader.id(block, i)).isEqualTo(ids[i]);
+				}
+				for (int i : new int[] { 4090, 4089, 4095, 1, 63, 64, 66 }) {
+					assertThat(reader.id(block, i)).isEqualTo(block.id(i));
+				}
+			} finally {
+				block.release();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void fundedLargeWorkerSealsFirstFoldedBlockNatively() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var index = worker(account, LARGE, LmdbLexicalAnchors.ALL, "")) {

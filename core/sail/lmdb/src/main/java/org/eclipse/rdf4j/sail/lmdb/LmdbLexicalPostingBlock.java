@@ -276,6 +276,45 @@ final class LmdbLexicalPostingBlock {
 		}
 	}
 
+	// Borrowed by one ordered merge input while its chain is pinned. Cache only
+	// the current group and word. All refills still use checked segment accesses.
+	static final class Reader {
+		private LmdbLexicalPostingBlock current;
+		private int next;
+		private int entry;
+		private long first;
+		private long word;
+
+		long id(LmdbLexicalPostingBlock block, int index) {
+			if (!block.packed) {
+				return block.id(index);
+			}
+			int lane = Objects.checkIndex(index, BATCH_SIZE) % Long.SIZE;
+			boolean reload = lane == 0 || index != next || current != block;
+			if (reload) {
+				int group = index / Long.SIZE;
+				entry = block.offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
+				first = block.offsets.getAtIndex(ValueLayout.JAVA_LONG, group);
+				current = block;
+			}
+			int bits = entry & 127;
+			int bit = lane * bits;
+			int wordIndex = (entry >>> 7) + bit / Long.SIZE;
+			int low = bit % Long.SIZE;
+			// Otherwise the preceding value ended in the word we need.
+			if (reload || low == 0) {
+				word = block.offsets.getAtIndex(ValueLayout.JAVA_LONG, wordIndex);
+			}
+			long value = word >>> low;
+			if (low + bits > Long.SIZE) {
+				word = block.offsets.getAtIndex(ValueLayout.JAVA_LONG, wordIndex + 1);
+				value |= word << (Long.SIZE - low);
+			}
+			next = index + 1;
+			return first + ((value & (-1L >>> (Long.SIZE - bits))) << block.shift);
+		}
+	}
+
 	private long unpack(int index) {
 		int group = Objects.checkIndex(index, BATCH_SIZE) / Long.SIZE;
 		int entry = offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
