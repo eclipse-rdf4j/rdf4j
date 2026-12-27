@@ -270,4 +270,44 @@ public class LmdbRecordIteratorSkipScanTest {
 			}
 		}
 	}
+
+	/**
+	 * With the context first and unbound, a skip within the default graph can lead to the least tuple the lookup can
+	 * match, since the context is 0. That is still a seek: starting over at the first tuple would never end.
+	 */
+	@Test
+	void skipToTheLeastPossibleMatchMakesProgress(@TempDir File contextFirstDir) throws Exception {
+		TripleStore contextFirst = new TripleStore(contextFirstDir, new LmdbStoreConfig("cspo"), null);
+		try {
+			contextFirst.startTransaction();
+			for (long subject = 1; subject <= 200; subject++) {
+				for (long predicate = 1; predicate <= 5; predicate++) {
+					contextFirst.storeTriple(subject, predicate, 1, 0, true);
+				}
+			}
+			int[] checkedRows = new int[1];
+			// the constructor adds one to the split position of an index that starts with the context
+			int splitPosition = contextFirst.getIndexes().getFirst().getIndexSplitPosition() - 1;
+			TripleIndex cspo = new TripleIndex("cspo", "cspo", splitPosition, false, contextFirst.env,
+					contextFirst.writeTxn) {
+				@Override
+				boolean matchesEntry(long[] pattern, long[] entry) {
+					assertThat(++checkedRows[0]).as("rows checked, of which there are 1000").isLessThan(1000);
+					return super.matchesEntry(pattern, entry);
+				}
+			};
+			contextFirst.commit();
+
+			try (Txn txn = contextFirst.getTxnManager().createReadTxn()) {
+				List<long[]> rows = drain(new LmdbRecordIterator(cspo, cspo.getPatternScore(150, -1, -1, -1), 150, -1,
+						-1, -1, true, txn));
+				assertThat(rows).hasSize(5);
+				for (int i = 0; i < 5; i++) {
+					assertThat(rows.get(i)).containsExactly(150, i + 1, 1, 0);
+				}
+			}
+		} finally {
+			contextFirst.close();
+		}
+	}
 }

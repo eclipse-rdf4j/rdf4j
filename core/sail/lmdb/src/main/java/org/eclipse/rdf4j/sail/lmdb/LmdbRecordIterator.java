@@ -710,7 +710,9 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	}
 
 	private int position() throws IOException {
-		boolean seek = useIndex || resumeExclusive != null || !Arrays.equals(startTuple, state.minTuple)
+		// Once positioned, this is a skip, and its target can equal the start if the index begins with an unbound
+		// field.
+		boolean seek = positioned || useIndex || resumeExclusive != null || !Arrays.equals(startTuple, state.minTuple)
 				|| range != null && range.lowKey() != null;
 		long[] chunkTarget = startTuple;
 		if (seek) {
