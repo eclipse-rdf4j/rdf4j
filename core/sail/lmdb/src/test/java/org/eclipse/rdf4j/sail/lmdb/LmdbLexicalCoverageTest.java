@@ -186,6 +186,12 @@ class LmdbLexicalCoverageTest {
 					.asString()
 					.contains("ordinal=" + ordinal + " plane=1 ", "keys=130 ", "nativeSearchBytes=0 ",
 							"usableHeapBytes=", "heapRefusals=0 ", "budgetRefusals=0");
+			var plane = base.summaries().plane(Math.toIntExact(4 * ordinal + 1));
+			long compact = LmdbLexicalChanges.postings(plane).compactPostings().bytes();
+			assertThat(messages("Adjacency lexical retained: ")).singleElement()
+					.asString()
+					.contains("ordinal=" + ordinal + " plane=1 ", "compactBytes=" + compact + " ",
+							"heapBytes=" + compact + " nativeBytes=0 ", "foldedBytes=0 ", "anchorBytes=0 ");
 			assertThat(messages("Adjacency lexical compact: ")).singleElement()
 					.asString()
 					.contains("ordinal=" + ordinal + " plane=1 ", "rawEvents=658 ", "sealedEvents=658 ",

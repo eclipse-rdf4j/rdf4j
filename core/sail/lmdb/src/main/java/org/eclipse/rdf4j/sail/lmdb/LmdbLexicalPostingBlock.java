@@ -414,6 +414,16 @@ final class LmdbLexicalPostingBlock {
 		charge.retain();
 	}
 
+	long nativeBytes() {
+		long capacity = 0;
+		for (var block = this; block != null; block = block.previous) {
+			if (block.ownsSlab()) {
+				capacity += block.slab.nativeBytes();
+			}
+		}
+		return capacity;
+	}
+
 	// Only the first block charges and owns the slab. Every later slice pins
 	// that block through the chain, including branches held by older readers.
 	private boolean ownsSlab() {

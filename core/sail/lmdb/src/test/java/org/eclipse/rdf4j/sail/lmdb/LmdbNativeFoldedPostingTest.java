@@ -43,6 +43,12 @@ class LmdbNativeFoldedPostingTest {
 				index.add(ValueIds.createId(ValueIds.T_LITERAL, i), text, text.length, 1);
 			}
 			index.finishPublication();
+			var retained = new LmdbLexicalCoverage.Retained();
+			index.recordRetained(retained);
+			assertThat(retained.folded.nativeBytes).isPositive();
+			assertThat(retained.nativeBytes()).isEqualTo(nativeBytes(account));
+			assertThat(retained.total).isEqualTo(account.totalChargedBytes());
+			assertThat(retained.sharedBytes()).isPositive();
 			var stream = index.candidateBatches("cog", false, null);
 			assertThat(stream).isNotNull();
 			long[] batch = new long[BATCH];

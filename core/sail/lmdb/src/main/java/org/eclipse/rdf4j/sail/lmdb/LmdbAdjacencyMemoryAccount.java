@@ -671,6 +671,10 @@ final class LmdbAdjacencyMemoryAccount {
 		private final long nativeBytes;
 		private long bytes;
 
+		long nativeBytes() {
+			return nativeBytes;
+		}
+
 		private SlabCharge(LmdbAdjacencyMemoryAccount account, long bytes, long nativeBytes) {
 			this.account = account;
 			this.bytes = bytes;

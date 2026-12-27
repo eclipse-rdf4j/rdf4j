@@ -189,6 +189,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		long packedSegments;
 		long packedBytes;
 		long nativeBytes;
+		long nativeCapacity;
 		long nativeReserved;
 		long arrayBytes;
 		long slackBytes;
@@ -225,6 +226,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					layout.arrayBytes += block.offsets.length;
 				} else {
 					layout.nativeBytes += block.nativeOffsets.data.byteSize() - 1;
+					layout.nativeCapacity += block.nativeOffsets.nativeBytes();
 					layout.nativeReserved += block.nativeOffsets.charge.bytes();
 				}
 				if (block.successors != null) {
@@ -248,6 +250,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					layout.packedBytes += Segment.PACKED_BYTES;
 					if (part.slab != null) {
 						layout.nativeBytes += Segment.PACKED_BYTES;
+						if (part.offset == part.slab.ownerOffset) {
+							layout.nativeCapacity += part.slab.nativeBytes();
+						}
 						layout.nativeReserved += part.slabReservation();
 					}
 				} else {
@@ -2543,6 +2548,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					charge.close();
 				}
 			}
+		}
+
+		long nativeBytes() {
+			return charge.nativeBytes();
 		}
 
 		boolean full() {

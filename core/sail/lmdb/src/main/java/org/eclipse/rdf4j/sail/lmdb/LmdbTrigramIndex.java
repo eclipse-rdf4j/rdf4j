@@ -449,6 +449,38 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	// Read only sealed list headers. Inline IDs and directory blocks span several families.
+	void recordRetained(LmdbLexicalCoverage.Retained retained) {
+		retained.total = bytes();
+		retained.digits = digits == null ? 0 : digits.bytes();
+		retained.anchor.record(anchors);
+		if (mixedRegions != null) {
+			retained.unicode = mixedRegions.unicode();
+			retained.region.record(mixedRegions);
+		}
+		for (int b = foldedBase >>> SHIFT; b < blocks.length; b++) {
+			var block = blocks[b];
+			if (block == null || block.postingBytes == 0) {
+				continue;
+			}
+			for (int i = 0; i < block.postings.length; i++) {
+				var posting = block.postings[i];
+				if (posting == null) {
+					continue;
+				}
+				int index = (b << SHIFT) + i;
+				var family = index < wildcardBase ? retained.folded
+						: index < mixedBase ? retained.wildcard : retained.mixed;
+				family.bytes += posting.bytes();
+				for (var part = posting; part != null; part = part.older) {
+					if (part.sealed != null) {
+						family.nativeBytes += part.sealed.nativeBytes();
+					}
+				}
+			}
+		}
+	}
+
 	long anchorBytes() {
 		return anchors.bytes() + (mixedRegions == null ? 0 : mixedRegions.bytes());
 	}

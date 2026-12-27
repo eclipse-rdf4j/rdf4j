@@ -241,6 +241,7 @@ class LmdbLexicalSaturationTraceTest {
 				events.list.clear();
 				LmdbLexicalCoverage.report(base, false, null);
 				assertThat(messages(TRACE)).isEmpty();
+				assertThat(messages("Adjacency lexical retained:")).isEmpty();
 				var coverage = messages("Adjacency lexical coverage:");
 				var totals = messages("Adjacency lexical totals:");
 				assertThat(coverage).hasSize(shared ? 2 : 1)
@@ -250,6 +251,14 @@ class LmdbLexicalSaturationTraceTest {
 				logger.setLevel(Level.INFO);
 				System.setProperty(DETAIL, "true");
 				LmdbLexicalCoverage.report(base, false, null);
+				var retained = messages("Adjacency lexical retained:");
+				var search = account.searchGrowth(1, 1, 0);
+				assertThat(retained).singleElement()
+						.asString()
+						.contains("ordinal=" + ordinal + " plane=1 ", "regionFamily=unicode ",
+								"postingBytes=" + search.bytes() + " heapBytes=" + search.heapBytes()
+										+ " nativeBytes=" + (search.bytes() - search.heapBytes()) + " ",
+								"refusedBuckets=0 ", "saturatedBuckets=1 ");
 				assertThat(messages("Adjacency lexical totals:")).isEqualTo(totals);
 				assertThat(messages("Adjacency lexical coverage:")).isEqualTo(coverage);
 				assertEquals(memory, account.totalChargedBytes());
@@ -263,6 +272,8 @@ class LmdbLexicalSaturationTraceTest {
 				var line = messages(TRACE).get(0);
 				events.list.clear();
 				LmdbLexicalCoverage.report(base, true, null);
+				assertThat(messages("Adjacency lexical retained:"))
+						.containsExactly(retained.get(0).replace("phase=build", "phase=restore"));
 				assertThat(messages(TRACE)).containsExactly(line.replace("phase=build", "phase=restore"));
 				assertEquals(memory, account.totalChargedBytes());
 				assertEquals(peak, account.highWaterBytes());

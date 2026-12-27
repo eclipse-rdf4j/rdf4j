@@ -250,6 +250,15 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
+	void recordRetained(LmdbLexicalCoverage.Retained retained) {
+		if (trigrams != null) {
+			trigrams.recordRetained(retained);
+		} else if (compact != null) {
+			// Compact sealing moves any worker spill back to heap before publication.
+			retained.total = retained.compact = compact.bytes();
+		}
+	}
+
 	void recordCoverage(LmdbLexicalAnchors.Layout layout) {
 		if (trigrams != null) {
 			trigrams.recordCoverage(layout);

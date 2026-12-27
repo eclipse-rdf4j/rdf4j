@@ -122,6 +122,13 @@ class LmdbSnapshotPostingTest {
 			var layout = new LmdbLexicalAnchors.Layout();
 			restored.recordAnchorLayout(layout);
 			assertThat(layout.nativeBytes).isPositive();
+			var retained = new LmdbLexicalCoverage.Retained();
+			restored.recordRetained(retained);
+			var search = account.searchGrowth(1, 1, 0);
+			assertThat(retained.unicode).isTrue();
+			assertThat(retained.region.nativeBytes).isPositive();
+			assertThat(retained.total).isEqualTo(search.bytes());
+			assertThat(retained.nativeBytes()).isEqualTo(search.bytes() - search.heapBytes());
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
