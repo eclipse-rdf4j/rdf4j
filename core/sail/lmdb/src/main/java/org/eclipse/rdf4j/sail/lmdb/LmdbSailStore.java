@@ -6197,6 +6197,7 @@ class LmdbSailStore implements SailStore {
 		private StatementInput.Additions additions;
 		private boolean preparedImportCandidate;
 		private boolean sizePreparedBatch;
+		private boolean sizePreparedBatchIfTripleTerms;
 		private long tripleHint;
 		private boolean eligible;
 		private boolean committed;
@@ -6444,6 +6445,10 @@ class LmdbSailStore implements SailStore {
 					boolean prepared = retained.preparedImportCandidate && !mayHaveInferred;
 					valueEstimate = prepared ? valueStore.frozenWriteHint(rows, true, namedContexts)
 							: valueStore.ordinaryFrozenWriteHint(rows, bulkOperationSize, namedContexts);
+					// A row-only hint cannot bound a nested RDF-star closure. The terminal approval may
+					// refine the value forecast even with buffered namespace changes, before native start.
+					// Keep the stricter add-only certificate below for skipping the ordinary row hint.
+					retained.sizePreparedBatchIfTripleTerms = prepared;
 					// Cached high water is advisory. The native writer still checks every reservation.
 					if (reserve == 0 && !tripleStore.growthLikely(tripleEstimate)
 							&& !valueStore.growthLikely(valueEstimate)) {
@@ -12105,24 +12110,60 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		private boolean mayContainTripleTerms(Iterable<? extends Statement> approved) {
+			Iterable<? extends Statement> statements = approved instanceof Changeset.CompactApprovedSet compact
+					? compact.compactStatements()
+					: approved;
+			// An already interned scalar batch needs neither another traversal nor a speculative native probe.
+			return !(statements instanceof PreparedStatementBatch batch) || batch.tripleTermCount() > 0;
+		}
+
+		private boolean mayForecastPreparedBatch(Object owner) {
+			sinkStoreAccessLock.lock();
+			try {
+				// Namespace changes are staged in memory. Only this frozen owner may resize the value
+				// environment before either native writer has started.
+				return !storeTxnStarted.get()
+						&& (namespaceTransactionOwner == null || namespaceTransactionOwner == owner)
+						&& (storeReplayDecision == null
+								|| storeReplayDecisionOwner == owner && storeReplayDecision.frozenReplay);
+			} finally {
+				sinkStoreAccessLock.unlock();
+			}
+		}
+
 		private long approveAllBulk(Iterable<? extends Statement> approved, Resource... overrideContexts) {
 			Statement last = null;
+			PreparedStatementBatch preflightBatch = null;
+			boolean preflightChecked = false;
 
 			PublicationContext publication = publicationContext.get();
-			if (publication != null && publication.retainedFlush != null && publication.retainedFlush.sizePreparedBatch
+			if (publication != null && publication.retainedFlush != null
 					&& publication.owner == writerOwner() && explicit && overrideContexts.length == 0
-					&& approved instanceof Collection<?> rows
-					&& rows.size() == publication.retainedFlush.additions.rows() && !storeTxnStarted.get()) {
+					&& approved instanceof Collection<?> rows && !storeTxnStarted.get()
+					&& (publication.retainedFlush.sizePreparedBatch
+							|| publication.retainedFlush.sizePreparedBatchIfTripleTerms
+									&& mayContainTripleTerms(approved))
+					&& rows.size() == publication.retainedFlush.additions.rows()
+					&& mayForecastPreparedBatch(publication.owner)) {
 				// This publication already holds writer authority. Build once, before entering a native continuation,
 				// so remapping can release the model read lock and the normal approval can reuse the same batch.
 				checkWriteAttemptAdmission();
-				PreparedStatementBatch batch = preparedBatch(approved, overrideContexts, rows.size());
+				preflightBatch = preparedBatch(approved, overrideContexts, rows.size());
+				preflightChecked = true;
+				PreparedStatementBatch batch = preflightBatch;
 				if (batch != null) {
+					int tripleTerms = batch.tripleTermCount();
+					boolean sizePreparedBatch = publication.retainedFlush.sizePreparedBatch;
+					boolean forecast = sizePreparedBatch || tripleTerms > 0;
 					publication.retainedFlush.sizePreparedBatch = false;
-					long hint = valueStore.preparedValueHint(batch.values().length);
-					if (valueStore.growthLikely(hint)) {
+					publication.retainedFlush.sizePreparedBatchIfTripleTerms = false;
+					long hint = forecast ? valueStore.preparedValueHint(batch.values().length, tripleTerms) : 0L;
+					if (forecast && valueStore.growthLikely(hint)) {
 						try (var suspension = SailWriteContinuation.suspend(sinkStoreAccessLock)) {
-							growForEstimates(publication.owner, 0L, hint);
+							if (sizePreparedBatch || valueStore.canStartFreshValueSession()) {
+								growForEstimates(publication.owner, 0L, hint);
+							}
 						} catch (IOException e) {
 							throw new SailException("Unable to grow the LMDB dictionary for the prepared import", e);
 						}
@@ -12137,7 +12178,10 @@ class LmdbSailStore implements SailStore {
 				// Only the first physical start selects the mode; subsequent calls keep that writer's ownership.
 				int remainingHint = approved instanceof Collection<?> collection ? collection.size() : 0;
 				long approvedCount = 0L;
-				PreparedStatementBatch prepared = preparedBatch(approved, overrideContexts, remainingHint);
+				// The preceding decision was made under this retained publication's writer authority.
+				// Reuse even a negative decision; ordinary noncompact scalar flushes must not probe twice.
+				PreparedStatementBatch prepared = preflightChecked ? preflightBatch
+						: preparedBatch(approved, overrideContexts, remainingHint);
 				if (prepared == null) {
 					invalidateFreshValueSession();
 				}

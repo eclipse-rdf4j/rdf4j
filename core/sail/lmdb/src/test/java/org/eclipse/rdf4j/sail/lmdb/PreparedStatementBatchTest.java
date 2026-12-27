@@ -18,8 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.SplittableRandom;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
@@ -28,6 +31,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.util.ChunkOutput;
 import org.junit.jupiter.api.Test;
 
 class PreparedStatementBatchTest {
@@ -79,6 +83,7 @@ class PreparedStatementBatchTest {
 		PreparedStatementBatch prepared = builder.build();
 
 		assertEquals(3, prepared.values().length);
+		assertEquals(0, prepared.tripleTermCount());
 		assertArrayEquals(new int[] { 0, 1, 2, -1, 0, 1, 2, -1 }, prepared.quads());
 	}
 
@@ -101,6 +106,49 @@ class PreparedStatementBatchTest {
 		assertSame(tripleObject, prepared.values()[4]);
 		assertSame(triple, prepared.values()[5]);
 		assertEquals(statement, prepared.getFirst());
+	}
+
+	@Test
+	void preparedTermChunkReservationBoundsTheWriterWithoutChargingInlineChunksAsOverflow() {
+		ChunkOutput encoder = new ChunkOutput(Chunks.MAX_CHUNK_SIZE, 4, 0);
+		ByteBuffer key = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
+		ByteBuffer value = ByteBuffer.allocate(Math.toIntExact(ValueStore.MAX_TERM_CHUNK_BYTES));
+		SplittableRandom random = new SplittableRandom(6364);
+		for (int count = 1; count <= Chunks.MAX_CHUNK_SIZE; count++) {
+			for (int split = 0; split < 4; split++) {
+				long[][] rows = new long[count][4];
+				for (long[] row : rows) {
+					for (int column = split; column < 4; column++) {
+						row[column] = random.nextLong() & Long.MAX_VALUE;
+					}
+				}
+				Arrays.sort(rows, Arrays::compare);
+				encoder.reset(4, split);
+				for (long[] row : rows) {
+					assertTrue(encoder.addTuple(row));
+				}
+				encoder.write(key.clear(), value.clear());
+			}
+		}
+		assertEquals(0, ValueStore.preparedTermChunkOverflowPages(4096));
+		assertEquals(2, ValueStore.preparedTermChunkOverflowPages(1024));
+	}
+
+	@Test
+	void countsDistinctNestedTermsAcrossEqualAndRepeatedValues() {
+		IRI subject = VF.createIRI("urn:subject");
+		IRI predicate = VF.createIRI("urn:predicate");
+		TripleTerm inner = VF.createTripleTerm(subject, predicate, VF.createLiteral("inner"));
+		TripleTerm outer = VF.createTripleTerm(subject, predicate, inner);
+		TripleTerm equalOuter = VF.createTripleTerm(subject, predicate,
+				VF.createTripleTerm(subject, predicate, VF.createLiteral("inner")));
+		PreparedStatementBatch prepared = PreparedStatementBatch.copyOf(
+				List.of(VF.createStatement(subject, predicate, outer)), 1, ignored -> {
+				});
+		assertFalse(prepared.add(VF.createStatement(subject, predicate, equalOuter)));
+		assertTrue(prepared.add(VF.createStatement(VF.createIRI("urn:other"), predicate, inner)));
+		assertEquals(2, prepared.tripleTermCount());
+		assertEquals(2, java.util.Arrays.stream(prepared.values()).filter(TripleTerm.class::isInstance).count());
 	}
 
 	@Test

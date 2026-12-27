@@ -690,8 +690,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final int TERM_INDEX_REBUILD_BATCH_SIZE = 2_048;
 	/** A key holds four varints, so this is the longest varint. */
 	private static final long MAX_VARINT_BYTES = TripleIndex.MAX_KEY_LENGTH / 4;
-	/** Bound on a chunk header: the tuple-count varint and a length varint and flag byte per column, plus one byte. */
-	private static final long CHUNK_HEADER_MAX_BYTES = 4L * (MAX_VARINT_BYTES + 1L) + MAX_VARINT_BYTES + 1L;
+	/** Count, then a width, flags and a distance varint per column; the last tuple is the key, not a value row. */
+	private static final long CHUNK_HEADER_MAX_BYTES = MAX_VARINT_BYTES + 4L * (2L + MAX_VARINT_BYTES);
+	static final long MAX_TERM_CHUNK_BYTES = CHUNK_HEADER_MAX_BYTES + (Chunks.MAX_CHUNK_SIZE - 1L) * 4L * Long.BYTES;
 	/**
 	 * Worst-case map growth for writing one record into one chunked term index: the tuple's suffix in a chunk value (at
 	 * most one full key plus its sign bits), at most one new chunk when the insert splits a full chunk (an anchor key
@@ -8889,13 +8890,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			replaceablePages = add(replaceablePages, references.replaceablePages());
 		}
 		if (footprint.tripleRecords > 0L) {
+			TermChunkWrites writes = preparedTermChunkWrites(footprint.tripleRecords);
 			for (TripleIndex index : termWriteIndexes) {
-				// One logical insertion/deletion can rewrite an existing chunk and split off a second one.
-				long chunkPuts = multiply(footprint.tripleRecords, 2L);
-				long chunkBytes = multiply(chunkPuts, leafEntryBytes(TripleIndex.MAX_KEY_LENGTH, 4096L));
-				long chunkOverflowPages = multiply(chunkPuts, overflowPages(4096L, pageSize));
 				PreparedDatabaseReservation triples = preparedDatabaseReservation(txn, index.getDB(true), stat,
-						chunkPuts, Math.max(footprint.tripleEntryBytes, chunkBytes), chunkOverflowPages);
+						writes.puts(), Math.max(footprint.tripleEntryBytes, writes.entryBytes()),
+						writes.overflowPages());
 				pages = add(pages, triples.pages());
 				reserveOnlyPages = add(reserveOnlyPages, triples.reserveOnlyPages());
 				replaceablePages = add(replaceablePages, triples.replaceablePages());
@@ -8954,6 +8953,28 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return multiply(add(pages, freeDatabasePages), pageSize);
 	}
 
+	private record TermChunkWrites(long puts, long entryBytes, long overflowPages) {
+	}
+
+	private TermChunkWrites preparedTermChunkWrites(long tripleRecords) {
+		// One logical insertion/deletion can rewrite an existing chunk and split off a second one.
+		long puts = multiply(tripleRecords, 2L);
+		return new TermChunkWrites(puts,
+				multiply(puts, leafEntryBytes(TripleIndex.MAX_KEY_LENGTH, MAX_TERM_CHUNK_BYTES)),
+				multiply(puts, preparedTermChunkOverflowPages(pageSize)));
+	}
+
+	static long preparedTermChunkOverflowPages(int pageSize) {
+		return needsOverflow(TripleIndex.MAX_KEY_LENGTH, MAX_TERM_CHUNK_BYTES, pageSize)
+				? overflowPages(MAX_TERM_CHUNK_BYTES, pageSize)
+				: 0L;
+	}
+
+	private long preparedNewTreePages(long puts, long entryBytes, long overflowPages) {
+		long payloadPages = pageCeiling(entryBytes, pageSize - LMDB_PAGE_HEADER_BYTES);
+		return add(1L, add(multiply(puts, 2L), add(payloadPages, overflowPages)));
+	}
+
 	private PreparedDatabaseReservation preparedDatabaseReservation(long txn, int database, MDBStat stat, long puts,
 			long entryBytes, long overflowPages) throws IOException {
 		if (puts == 0L) {
@@ -8962,10 +8983,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		E(mdb_stat(txn, database, stat));
 		// A pinned reader can retain every old branch/leaf page. Each new put can also require a leaf and a branch
 		// page while the tree is being copied and split, so reserve two structural pages per put.
-		long structuralPages = add(stat.ms_branch_pages(),
-				add(multiply(stat.ms_leaf_pages(), 2L), multiply(puts, 2L)));
-		long payloadPages = pageCeiling(entryBytes, pageSize - LMDB_PAGE_HEADER_BYTES);
-		long pages = add(1L, add(structuralPages, add(payloadPages, overflowPages)));
+		long existingPages = add(stat.ms_branch_pages(), multiply(stat.ms_leaf_pages(), 2L));
+		long pages = add(existingPages, preparedNewTreePages(puts, entryBytes, overflowPages));
 		long replaceablePages = add(stat.ms_branch_pages(), stat.ms_leaf_pages());
 		// A put visits one root-to-leaf path. Project at most that many old pages for the soft warning,
 		// keeping the second leaf allowance, new splits, payload and overflow. The hard reservation still
@@ -9303,10 +9322,21 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/** Prepared batches already intern nested terms, predicates and graph names alongside subjects and objects. */
-	long preparedValueHint(int distinctValues) {
+	long preparedValueHint(int distinctValues, int distinctTripleTerms) {
 		// Two structural pages for each forward, reverse and reference-count put, plus the lexical payload.
-		return saturatedEstimateMultiply(distinctValues,
+		long hint = saturatedEstimateMultiply(distinctValues,
 				6L * pageSize + DictionaryByteEstimate.UNINSPECTED_VALUE_BYTES);
+		if (distinctTripleTerms == 0) {
+			return hint;
+		}
+		// Triple terms also write chunked term indexes, with up to two chunk puts per index. Budget the
+		// same new-tree costs as the native reservation, without opening a reader or inspecting a staged DBI.
+		// The scalar hint already covers the three reference-count puts of each triple term.
+		TermChunkWrites writes = preparedTermChunkWrites(distinctTripleTerms);
+		long perIndexPages = add(preparedNewTreePages(writes.puts(), writes.entryBytes(), writes.overflowPages()),
+				3L); // One catalog descriptor: two structural pages and one payload page.
+		return saturatedEstimateAdd(hint,
+				saturatedEstimateMultiply(saturatedEstimateMultiply(perIndexPages, pageSize), termWriteIndexes.size()));
 	}
 
 	/** Ordinary writes resolve one native batch at a time, even when the frozen input is much larger. */
