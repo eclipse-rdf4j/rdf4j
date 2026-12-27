@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -188,7 +189,8 @@ class LmdbAliasPostingRecoveryTest {
 			}
 			var base = direct.publishedStateForTest().base();
 			base.awaitLexicalForTest();
-			assertTrue(base.lexicalDiagnostics().contains("postingRepairKeys=" + (2L * N) + ","),
+			// Label and alias share one owner. The independent and mixed literal sets each need another.
+			assertTrue(base.lexicalDiagnostics().contains("postingRepairKeys=" + (3L * N) + ","),
 					base.lexicalDiagnostics());
 			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
 			var values = store.getBackingStore().valueStore();
@@ -228,9 +230,27 @@ class LmdbAliasPostingRecoveryTest {
 			var mixed = incoming(base, values, "urn:mixed");
 			assertNull(mixed.characters);
 			assertNotNull(mixed.changes);
-			assertFalse(LmdbLexicalChanges.postings(mixed).hasTrigrams());
+			assertEquals(1, mixed.changes.exceptionCount());
+			assertTrue(LmdbLexicalChanges.postings(mixed).hasTrigrams());
 			assertFalse(LmdbLexicalChanges.postings(mixed).needsPostings());
-			assertNull(LmdbLexicalChanges.batches(mixed, null, 0, "helmet", false, null));
+			var batches = LmdbLexicalChanges.batches(mixed, null, 0, "helmet", false, null);
+			assertNotNull(batches);
+			long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+			// The unindexed IRI remains visible and must be evaluated even for a literal-only index.
+			assertEquals(1, batches.applyAsInt(ids));
+			long iri = values.getId(values.createIRI("urn:helmet"));
+			assertEquals(iri, ids[0]);
+			long literal = values.getId(c.getValueFactory().createLiteral("mix helmet", "en"));
+			int hits = 0;
+			for (int n; (n = batches.applyAsInt(ids)) > 0;) {
+				for (int i = 0; i < n; i++) {
+					assertNotEquals(iri, ids[i]);
+					if (ids[i] == literal) {
+						hits++;
+					}
+				}
+			}
+			assertEquals(1, hits);
 			var independent = incoming(base, values, "urn:independent");
 			assertTrue(independent.characters.hasTrigrams(), base.lexicalDiagnostics());
 			assertNotNull(independent.characters.candidateBatches("東京", false, null));
@@ -249,8 +269,8 @@ class LmdbAliasPostingRecoveryTest {
 				assertTrue(pin.servesSnapshot());
 				try (var scope = values.openValueResolutionScope(); var active = scope.activate()) {
 					c.begin();
-					for (String iri : SHARED) {
-						var p = vf.createIRI(iri);
+					for (String predicate : SHARED) {
+						var p = vf.createIRI(predicate);
 						c.remove(p, p, old);
 					}
 					c.commit();
@@ -263,8 +283,8 @@ class LmdbAliasPostingRecoveryTest {
 				assertNull(values.getData(id));
 				var replacement = vf.createLiteral(NEW, "en");
 				c.begin();
-				for (String iri : SHARED) {
-					var p = vf.createIRI(iri);
+				for (String predicate : SHARED) {
+					var p = vf.createIRI(predicate);
 					c.add(p, p, replacement);
 				}
 				c.commit();

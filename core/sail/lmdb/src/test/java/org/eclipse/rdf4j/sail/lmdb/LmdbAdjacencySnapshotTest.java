@@ -110,9 +110,10 @@ class LmdbAdjacencySnapshotTest {
 			repo.init();
 			direct = ready(store);
 			assertThat(direct.snapshotMetrics().pass3SourceVisits).isPositive();
-			assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image(directory)), 5, TimeUnit.SECONDS))
-					.as("completed immutable CSF checkpoint while serving")
-					.isTrue();
+			assertThat(ApplierStepping.awaitCondition(
+					() -> direct.checkpointIdleForTest() && Files.isRegularFile(image(directory)), 5, TimeUnit.SECONDS))
+							.as("completed immutable CSF checkpoint while serving")
+							.isTrue();
 		} finally {
 			repo.shutDown();
 		}
@@ -705,12 +706,28 @@ class LmdbAdjacencySnapshotTest {
 		}
 	}
 
+	// A clean close may already have written a posting reference into the suffix file. A close
+	// with no replay must leave that file untouched, even when the new seal no longer names it.
+	private record PostingReference(Object identity, ByteBuffer contents) {
+		static PostingReference capture(File directory) throws IOException {
+			var path = directory.toPath().resolve("adjacency.snapshot.redo");
+			if (Files.notExists(path)) {
+				return null;
+			}
+			assertThat(LmdbSnapshotFiles.owned(path)).isTrue();
+			assertThat(path).as("file marker, posting reference marker and SHA-256 without replay events")
+					.hasSize(2 * Long.BYTES + 32);
+			return new PostingReference(fileIdentity(path), ByteBuffer.wrap(Files.readAllBytes(path)));
+		}
+	}
+
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "132")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
 	void refreshedCheckpointOwnsChangedPagesAndLeavesThePinnedMappingReadable(@TempDir File directory)
 			throws Exception {
 		create(directory);
+		var reference = PostingReference.capture(directory);
 		var first = fileIdentity(image(directory));
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
@@ -725,15 +742,15 @@ class LmdbAdjacencySnapshotTest {
 				assertThat(pin.servesSnapshot()).isTrue();
 				long ordinal = pin.base().predicateCatalog().ordinalForRaw(predicate);
 				var mapped = pin.base().csfBase();
-				long reference = mapped.findLocalReference(ordinal, 1, oldObject);
-				assertThat(reference).isNotZero();
+				long pinned = mapped.findLocalReference(ordinal, 1, oldObject);
+				assertThat(pinned).isNotZero();
 				substitute(c, 1, 7000);
 				direct.awaitCommitCleanupForTest();
 				direct.consolidateNowForTest();
 				assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
 				assertThat(ApplierStepping.awaitCondition(() -> !first.equals(fileIdentity(image(directory))), 10,
 						TimeUnit.SECONDS)).as("full refresh after reaching half the replay budget").isTrue();
-				assertThat(mapped.findLocalReference(ordinal, 1, oldObject)).isEqualTo(reference);
+				assertThat(mapped.findLocalReference(ordinal, 1, oldObject)).isEqualTo(pinned);
 				try (var fresh = direct.acquire(backing.getTripleStore().getDataRevision())) {
 					assertThat(fresh.base().csfBase().findLocalReference(ordinal, 1, oldObject)).isZero();
 				}
@@ -743,7 +760,7 @@ class LmdbAdjacencySnapshotTest {
 			repo.shutDown();
 		}
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
-		assertThat(directory.toPath().resolve("adjacency.snapshot.redo")).doesNotExist();
+		assertThat(PostingReference.capture(directory)).isEqualTo(reference);
 		verifyOpen(directory, config(true), true, 12291, 8397655);
 	}
 
@@ -752,8 +769,9 @@ class LmdbAdjacencySnapshotTest {
 	void disabledReplayStillRestoresUnchangedStoreButNeverSkipsEdits(@TempDir File directory) throws Exception {
 		create(directory);
 		verifyOpen(directory, config(true), true, 12291, 8390656);
+		var reference = PostingReference.capture(directory);
 		makeUpdate(directory);
-		assertThat(directory.toPath().resolve("adjacency.snapshot.redo")).doesNotExist();
+		assertThat(PostingReference.capture(directory)).isEqualTo(reference);
 		verifyOpen(directory, config(true), false, 12291, 8397655);
 	}
 
@@ -783,8 +801,9 @@ class LmdbAdjacencySnapshotTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "65")
 	void overLimitRebuildsWithoutSynchronousImageOnClose(@TempDir File directory) throws Exception {
 		create(directory);
+		var reference = PostingReference.capture(directory);
 		makeUpdate(directory);
-		assertThat(Files.exists(directory.toPath().resolve("adjacency.snapshot.redo"))).isFalse();
+		assertThat(PostingReference.capture(directory)).isEqualTo(reference);
 		verifyOpen(directory, config(true), false, 12291, 8397655);
 	}
 
@@ -992,6 +1011,7 @@ class LmdbAdjacencySnapshotTest {
 		seed(directory,
 				config(false).setValueOverlayEnabled(false).setInlineLiterals(false).setAsyncValueCleanup(false));
 		var companion = directory.toPath().resolve("adjacency.snapshot.postings.meta");
+		var payload = directory.toPath().resolve("adjacency.snapshot.postings");
 		var initial = new LmdbStore(directory, config);
 		var seedRepo = new SailRepository(initial);
 		try {
@@ -1003,6 +1023,7 @@ class LmdbAdjacencySnapshotTest {
 			seedRepo.shutDown();
 		}
 		var oldKey = fileIdentity(companion);
+		var oldPayload = fileIdentity(payload);
 		for (int pass = 0; pass < 3; pass++) {
 			var store = new LmdbStore(directory, config);
 			var repository = new SailRepository(store);
@@ -1015,8 +1036,15 @@ class LmdbAdjacencySnapshotTest {
 				var replacement = vf.createLiteral("Another label", "en");
 				if (pass == 1) {
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).isPositive();
-					assertThat(ApplierStepping.awaitCondition(() -> !fileIdentity(companion).equals(oldKey)
-							&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
+					// The lexical callback schedules the save. Opening the old metadata during replacement
+					// can block the writer on Windows, so wait on the writer before checking either file.
+					var base = direct.applierStateForTest().base();
+					assertThat(ApplierStepping.awaitCondition(
+							() -> !base.lexicalActiveForTest() && direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS))
+									.as("replacement checkpoint completed")
+									.isTrue();
+					assertThat(fileIdentity(companion)).as("replaced compact posting metadata").isNotEqualTo(oldKey);
+					assertThat(fileIdentity(payload)).as("replaced compact posting payload").isNotEqualTo(oldPayload);
 				} else {
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 				}
@@ -1547,7 +1575,8 @@ class LmdbAdjacencySnapshotTest {
 	void otherValidRoleDoesNotAuthorizeRedoReplacement(String name, @TempDir Path root) throws Exception {
 		create(root.toFile());
 		var target = root.resolve("adjacency.snapshot.redo");
-		Files.copy(root.resolve(name), target);
+		// A sealed posting reference can already occupy this role in the closed fixture.
+		Files.copy(root.resolve(name), target, StandardCopyOption.REPLACE_EXISTING);
 		var files = new LmdbSnapshotFiles(root, new LmdbAdjacencyMemoryAccount(65536));
 		assertThatThrownBy(() -> files.saveJournal(ByteBuffer.allocate(33))).isInstanceOf(IOException.class);
 		assertThat(Files.mismatch(root.resolve(name), target)).isEqualTo(-1);
@@ -1612,6 +1641,7 @@ class LmdbAdjacencySnapshotTest {
 	@Test
 	void explicitlyDisabledLeavesExistingImageUnusedAndUnchanged(@TempDir File directory) throws Exception {
 		create(directory);
+		var reference = PostingReference.capture(directory);
 		var paths = List.of(image(directory), directory.toPath().resolve("adjacency.snapshot.meta"));
 		var identities = paths.stream().map(LmdbAdjacencySnapshotTest::fileIdentity).toList();
 		var payload = Files.readAllBytes(paths.get(0));
@@ -1629,7 +1659,7 @@ class LmdbAdjacencySnapshotTest {
 		}
 		assertThat(Files.readAllBytes(paths.get(0))).isEqualTo(payload);
 		assertThat(Files.readAllBytes(paths.get(1))).isEqualTo(meta);
-		assertThat(directory.toPath().resolve("adjacency.snapshot.redo")).doesNotExist();
+		assertThat(PostingReference.capture(directory)).isEqualTo(reference);
 		assertThat(paths.stream().map(LmdbAdjacencySnapshotTest::fileIdentity).toList())
 				.as("opting out leaves the original files in place for the next enabled reader")
 				.isEqualTo(identities);
