@@ -11,10 +11,13 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import mvnf_lmdb
+from mvnf_install import BuildChoice, choose_build, verify_install
 from maven_workspace import (
     MavenWorkspaceError,
     MavenWorkspaceInterrupted,
@@ -464,7 +467,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(
         prog="mvnf",
-        description="Delete stale module test artifacts, install everything (quick), then run module verify or a single test.",
+        description="Run fresh Maven tests and reuse validated build outputs for focused runs.",
     )
     parser.add_argument(
         "target",
@@ -475,6 +478,7 @@ def main() -> int:
         help="Force the module path when target is a test class/method (useful if duplicates exist).",
     )
     parser.add_argument("--it", action="store_true", help="Run via Failsafe (-Dit.test) instead of Surefire (-Dtest).")
+    parser.add_argument("--clean", action="store_true", help="Force a full clean root install before verification.")
     parser.add_argument("--no-offline", action="store_true", help="Disable Maven offline mode (-o).")
     parser.add_argument("--stream", action="store_true", help="Stream full Maven output to stdout (can be very long).")
     parser.add_argument(
@@ -533,6 +537,12 @@ def main() -> int:
         if args.module is None and module_dir is not None:
             module = module_dir.relative_to(repo_root).as_posix()
             test_selector = None
+            # This explicit module form produces exactly the same Maven arguments
+            # as a unit selector. Without -DskipITs, Failsafe must still run.
+            if (not args.it and len(passthrough_args) == 2 and passthrough_args[0] == "-DskipITs"
+                    and passthrough_args[1].startswith("-Dtest=") and passthrough_args[1][7:]):
+                test_selector = passthrough_args[1][7:]
+                passthrough_args = []
         else:
             module, test_selector = _infer_module_and_selector(repo_root, args.target.strip(), args.module)
 
@@ -576,10 +586,19 @@ def main() -> int:
         verify_cmd.extend(passthrough_args)
         verify_cmd.append("verify")
 
-        with registered_run(repo_root, workspace_id, sys.argv) as registration:
+        choice = BuildChoice(clean=args.clean)
+        with registered_run(repo_root, workspace_id, sys.argv) as registration, ExitStack() as admission:
+            # Preserve the original behavior for custom launchers and module-wide verification.
+            focused = test_selector is not None or any(
+                arg.startswith(("-Dtest=", "-Dit.test=")) for arg in passthrough_args
+            )
+            reusable = workspace_paths is not None or (focused and not args.mvn)
             if workspace_paths is not None:
                 validate_reused_workspace_trees(workspace_paths)
-                version_log = workspace_paths.log_dir / "maven-version.log"
+            if reusable:
+                version_log = (workspace_paths.log_dir if workspace_paths else registration.record_path.parent) / (
+                    "maven-version.log" if workspace_paths else f"{registration.run_id}.version"
+                )
                 version_rc, _ = _run(
                     mvn_cmd + ["--version"],
                     repo_root,
@@ -594,6 +613,7 @@ def main() -> int:
                     version_output = version_log.read_text(encoding="utf-8", errors="replace")
                 except OSError as exc:
                     raise MavenWorkspaceError(f"Could not read Maven version log {version_log}: {exc}") from exc
+            if workspace_paths is not None:
                 validate_maven_version(version_output)
                 prepare_reactor_tmp_directories(repo_root, workspace_paths)
                 write_run_metadata(
@@ -602,6 +622,15 @@ def main() -> int:
                     command=sys.argv,
                     module=module,
                 )
+            elif reusable:
+                version_log.unlink(missing_ok=True)
+                module_build_directory = validate_workspace_owned_path(repo_root / module / "target", repo_root)
+            if reusable:
+                choice = choose_build(
+                    repo_root, workspace_paths, module, module_build_directory,
+                    install_cmd, verify_cmd, version_output, clean=args.clean, admission=admission,
+                )
+                print(f"[mvnf] Install decision: {choice.reason}")
 
             if _delete_module_test_artifacts(
                 repo_root,
@@ -613,23 +642,42 @@ def main() -> int:
             else:
                 print("\n[mvnf] No stale module test artifacts found.")
 
-            rc, _ = _run(
-                install_cmd,
-                repo_root,
-                args.tail,
-                log_paths[0],
-                args.stream,
-                _maven_build_stream_filter(),
-                args.tail_on_success,
-                registration,
-            )
-            if rc != 0:
-                print("\n[mvnf] Root install failed.")
-                return rc
-            _print_install_success(repo_root, log_paths[0])
+            if choice.install:
+                flags = ["clean"] if choice.clean else list(choice.install_flags)
+                rc, _ = _run(
+                    install_cmd[:-2] + flags + install_cmd[-2:],
+                    repo_root,
+                    args.tail,
+                    log_paths[0],
+                    args.stream,
+                    _maven_build_stream_filter(),
+                    args.tail_on_success,
+                    registration,
+                )
+                if rc != 0:
+                    print("\n[mvnf] Root install failed.")
+                    return rc
+                _print_install_success(repo_root, log_paths[0])
+            else:
+                message = f"[mvnf] Reusing verified install from {choice.previous} ({choice.reason})."
+                if workspace_paths is not None:
+                    log_paths[0].write_text(message + "\n", encoding="utf-8")
+                print(message)
 
+            # Keep the ordinary verify command as the receipt identity. Only the
+            # internal execution changes, never the validation of forwarded arguments.
+            named = workspace_paths is not None
+            lmdb = (
+                module == "core/sail/lmdb" and test_selector is not None
+                and not (args.it or args.clean or args.mvn or args.no_offline or passthrough_args)
+                and choice.sources is not None and mvnf_lmdb.supported(repo_root, verify_cmd, version_output, named=named)
+            )
+            direct = lmdb and bool(choice.lmdb_verified) and not (choice.install or choice.clean or choice.verify_flags)
+            if direct:
+                print(f"[mvnf] Running fresh LMDB setup and Surefire. Reusing verify from {choice.lmdb_verified}.")
+            goals = mvnf_lmdb.goals(named=named) if direct else (*choice.verify_flags, "verify")
             rc, _ = _run(
-                verify_cmd,
+                verify_cmd[:-1] + list(goals),
                 repo_root,
                 args.tail,
                 log_paths[1],
@@ -638,7 +686,28 @@ def main() -> int:
                 registration=registration,
             )
             if rc == 0:
-                print("\n[mvnf] Tests passed.")
+                executed = None
+                if reusable:
+                    run_id = workspace_paths.run_id if workspace_paths else registration.run_id
+                    if lmdb:
+                        executed = mvnf_lmdb.verified_tests(
+                            log_paths[1], module_build_directory, direct=direct, named=named,
+                        )
+                    if direct and executed is None:
+                        print(f"[mvnf] Could not verify fresh LMDB test setup and results. See {log_paths[1]}")
+                        return 2
+                    if not executed:
+                        choice.lmdb_verified = ""
+                    elif not direct:
+                        choice.lmdb_verified = run_id
+                    verify_install(
+                        choice, repo_root, workspace_paths, module, module_build_directory,
+                        install_cmd, verify_cmd, version_output, run_id,
+                    )
+                if executed == 0:
+                    print("\n[mvnf] All selected tests were skipped. A full verification is required next time.")
+                else:
+                    print("\n[mvnf] Tests passed.")
                 _print_report_summary(
                     repo_root,
                     module,

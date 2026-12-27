@@ -1,0 +1,522 @@
+"""Offline reuse proof for a single, exclusively owned mvnf workspace."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import stat
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+
+from maven_workspace import WorkspacePaths, install_receipt, reactor_projects, validate_workspace_owned_path
+from mvnf_compiler import prepare_test_outputs
+from mvnf_dependencies import initial_install_flags, read_reusable_model, selective_install_flags
+from mvnf_shared import prepare_shared_install, prerequisite_producer, publish_shared_install
+
+
+_REPORTS = frozenset({"surefire", "surefire-reports", "failsafe", "failsafe-reports"})
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _files(root: Path, exclude: frozenset[Path] = frozenset()):
+    """Walk actual files, including untracked and ignored sources. Never follow a substituted tree."""
+    if root.is_symlink():
+        raise OSError(f"Symlink in build inputs: {root}")
+    with os.scandir(root) as entries:
+        for entry in sorted(entries, key=lambda item: item.name):
+            if entry.is_dir(follow_symlinks=False):
+                if Path(entry.path) not in exclude:
+                    yield from _files(Path(entry.path), exclude)
+            elif entry.is_file(follow_symlinks=False):
+                yield entry
+            else:
+                raise OSError(f"Unsupported build input: {entry.path}")
+
+
+def _stamp(path: Path | os.DirEntry) -> tuple[int, ...]:
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Unverified file type")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _records(directory: Path, exclude: frozenset[Path]):
+    # Local output and repository identity includes change time, even when a copy preserves mtime.
+    for entry in _files(directory, exclude):
+        yield entry.path, os.fsencode(entry.path[len(str(directory)) :]) + str(_stamp(entry)).encode()
+
+
+def _tree(directory: Path, exclude: frozenset[Path] = frozenset()) -> str:
+    digest = hashlib.sha256()
+    for _, record in _records(directory, exclude):
+        digest.update(record)
+    return digest.hexdigest()
+
+
+def _source_digest(path: Path | os.DirEntry) -> str:
+    stamp = _stamp(path)
+    with open(path, "rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    # DirEntry caches stat, so check the actual path a second time.
+    if _stamp(Path(path)) != stamp:
+        raise OSError("Source changed during inspection")
+    return digest
+
+
+def _sources(root: Path, *, previous: dict | None = None, keys: dict[str, str] | None = None,
+             started_ns: int = 0) -> dict[str, str]:
+    # Always enumerate the real directory trees. A Git index misses ignored and
+    # untracked files and is unavailable in an exported source archive.
+    result = {}
+    previous = previous or {}
+    before = previous.get("sources", {})
+    old_keys = previous.get("sourceKeys", {})
+    # An edit can leave the same stat data within a filesystem clock tick.
+    # Both observations must be clear of that window. On Windows ctime is a
+    # creation time and cannot protect a same-size edit with restored mtime.
+    cutoff = min(started_ns, previous.get("sourceStart", 0)) - 2_000_000_000
+
+    def record(name: str, path: Path | os.DirEntry) -> None:
+        if keys is None:
+            result[name] = _source_digest(path)
+            return
+        stamp = _stamp(path)
+        device, inode, _, modified, changed = stamp
+        prior = before.get(name)
+        if (os.name == "posix" and device and inode and 0 < changed < cutoff and modified < cutoff
+                and changed % 1_000_000_000 and isinstance(prior, str) and len(prior) == 64
+                and old_keys.get(name) == _digest([name, stamp, prior])):
+            result[name] = prior
+            keys[name] = old_keys[name]
+        else:
+            result[name] = _source_digest(path)
+            keys[name] = _digest([name, stamp, result[name]])
+
+    for project in reactor_projects(root):
+        directory = project.module_dir
+        directory.relative_to(root)
+        pom = directory / "pom.xml"
+        _check_model_inputs(root, pom)
+        record(pom.relative_to(root).as_posix(), pom)
+        sources = directory / "src"
+        if sources.exists() or sources.is_symlink():
+            for entry in _files(sources):
+                record(entry.path[len(str(root)) + 1 :].replace(os.sep, "/"), entry)
+    # These repository inputs are outside Maven's conventional src trees. Keep
+    # the list narrow so generated assets, node_modules and logs stay out.
+    patches = "core/queryparser/sparql/JavaCC/patches"
+    extra = (
+        "edl-v1.0.txt", "tools/runtime-osgi/build.xml",
+        "tools/workbench/package.json", "tools/workbench/package-lock.json", "tools/workbench/npm-shrinkwrap.json",
+        "tools/workbench/tsconfig.json", "tools/workbench/tsconfig.classic.json",
+        "tools/workbench/frontend-vendor-dependencies.json", "tools/workbench/scripts/license-bundle-inventory.mjs",
+        "scripts/generate-third-party-notices.py", "scripts/third-party-notices.manual.json",
+        "scripts/manage-sparql-ast.py", "core/queryparser/sparql/JavaCC/generated-sources.json",
+        patches,
+        *(f"tools/workbench/vite.config.{ext}" for ext in ("js", "mjs", "ts", "cjs", "mts", "cts")),
+    )
+    for name in extra:
+        path = root / name
+        if any((root / parent).is_symlink() for parent in Path(name).parents):
+            raise OSError(f"Symlink in build inputs: {name}")
+        if name == patches and (path.exists() or path.is_symlink()):
+            for entry in _files(path):
+                record(Path(entry).relative_to(root).as_posix(), entry)
+        elif path.exists() or path.is_symlink():
+            record(name, path)
+    return result
+
+
+def _check_model_inputs(root: Path, pom: Path) -> None:
+    """Decline reuse if Maven can select inputs outside the fingerprinted model."""
+    project = pom.parent.relative_to(root).as_posix()
+    model = read_reusable_model(pom)
+    for child in model.findall(".//modules/module"):
+        name = (child.text or "").strip()
+        child_pom = pom.parent / name / "pom.xml"
+        if "$" in name or not child_pom.is_relative_to(root) or child_pom.resolve() != child_pom:
+            raise OSError(f"Unverified module path in {pom}")
+    for marker in model.findall(".//activation/file/*"):
+        # The JDK vector marker and Workbench's npm state are tracked separately.
+        if (project, (marker.text or "").strip()) not in {
+            (".", "${java.home}/legal/jdk.incubator.vector"),
+            ("tools/workbench", "${basedir}/node_modules"),
+        }:
+            raise OSError(f"Unverified file activation in {pom}")
+    for name in model.findall(".//activation/property/name"):
+        if (name.text or "").strip().lstrip("!") in {"test", "it.test", "rdf4j.test.tmpRoot"}:
+            raise OSError(f"Selector-dependent activation in {pom}")
+
+    for resource in (*model.iter("resource"), *model.iter("testResource")):
+        if resource.find("directory") is None:
+            continue
+        path = resource.findtext("directory", "").strip()
+        local = path.removeprefix("${project.basedir}/").removeprefix("${basedir}/")
+        source = "src/test/" if resource.tag == "testResource" else "src/main/"
+        if local.startswith(source) and "$" not in local and ".." not in Path(local).parts:
+            continue
+        if path == "${maven.multiModuleProjectDirectory}":
+            names = {(node.text or "").strip() for node in resource.findall("includes/include")}
+            if names and names <= {"LICENSE", "NOTICE.md", "edl-v1.0.txt"}:
+                continue
+        if project == "tools/server-boot" and local in {
+            "../server/src/main/webapp", "../workbench/src/main/webapp", "../workbench/target/frontend",
+        }:
+            continue
+        if project == "tools/workbench" and path == "${project.build.directory}/frontend":
+            continue
+        raise OSError(f"Unverified resource directory in {pom}")
+
+
+def _toolchain_homes(config: Path) -> set[Path]:
+    if not config.exists():
+        return set()
+    if config.is_symlink():
+        raise OSError("Symlinked Maven toolchains")
+    try:
+        model = ET.parse(config)
+    except ET.ParseError as exc:
+        raise OSError("Malformed Maven toolchains") from exc
+    homes = set()
+    for node in model.iter():
+        if node.tag.rsplit("}", 1)[-1] == "jdkHome":
+            value = (node.text or "").strip()
+            if "$" in value or not Path(value).is_absolute():
+                raise OSError("Unresolved Maven toolchain")
+            homes.add(Path(value).resolve())
+    return homes
+
+
+def _external_layout(args: list[str]) -> bool:
+    # A different repository head, tail or build root is outside the receipt.
+    return any(("maven.repo.local" in arg or "rdf4j.build.root" in arg)
+               and arg != "-Dmaven.repo.local=.m2_repo" for arg in args)
+
+
+def _context(root: Path, module: str, install: list[str], verify: list[str], version: str, *, named: bool) -> str:
+    # Never persist raw environment values, Maven settings or credentials in the receipt.
+    # These identify a shell invocation or a workspace, including each CLI
+    # request from an editor. They are not compiler or reactor settings.
+    volatile = {"_", "MVNF_WORKSPACE", "CODEX_TOOL_CALL_ID", "CODEX_THREAD_ID"}
+    environment = {k: v for k, v in os.environ.items() if k not in volatile}
+    ignored = ("-Dtest=", "-Dit.test=")
+    if named:
+        ignored += ("-Drdf4j.test.tmpRoot=", "-Dmaven.repo.local.head=", "-Drdf4j.build.root=")
+    arguments = [a for a in install + verify if not a.startswith(ignored)]
+    config = root / ".mvn/maven.config"
+    inherited = shlex.split(os.environ.get("MAVEN_ARGS", ""))
+    if config.exists():
+        inherited += shlex.split(config.read_text(encoding="utf-8"), comments=True)
+    jvm_config = root / ".mvn/jvm.config"
+    jvm_keys = ("MAVEN_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS")
+    jvm_args = [environment.get(k, "") for k in jvm_keys]
+    if jvm_config.exists():
+        jvm_args.append(jvm_config.read_text(encoding="utf-8"))
+    if _external_layout(inherited + jvm_args) or any("maven.repo.local.tail" in arg for arg in arguments):
+        raise OSError("External Maven layout")
+    if any("maven.compiler.executable" in arg for arg in arguments + inherited + jvm_args):
+        raise OSError("External Java compiler")
+    if any(a.startswith(("-s", "-gs", "-t", "-gt", "--settings", "--global-settings",
+                         "--toolchains", "--global-toolchains", "--file", "-f"))
+           for a in arguments + inherited):
+        raise OSError("External Maven configuration")
+    command = shutil.which(install[0])
+    if command is None:
+        raise OSError("Unresolved Maven executable")
+    files = [root / "LICENSE", root / "NOTICE.md", root / "mvnw", Path(command).resolve()]
+    if module == "assembly":
+        files.append(root / "about.md")
+    for name in ("settings.xml", "settings-security.xml", "toolchains.xml"):
+        files.append(Path.home() / ".m2" / name)
+    homes = set()
+    for line in version.splitlines():
+        if line.startswith("Maven home: "):
+            files.extend(Path(line.partition(": ")[2]) / "conf" / name for name in ("settings.xml", "toolchains.xml"))
+        elif line.startswith("Java version: ") and ", runtime: " in line:
+            homes.add(Path(line.partition(", runtime: ")[2]).resolve())
+    if os.environ.get("JAVA_HOME"):
+        homes.add(Path(os.environ["JAVA_HOME"]).resolve())
+    for file in files:
+        if file.name == "toolchains.xml":
+            homes.update(_toolchain_homes(file))
+    # A JDK can be replaced in place without changing its version string.
+    # javac --release reads ct.sym, and the root vector profile tests existence.
+    profiles = []
+    suffix = ".exe" if os.name == "nt" else ""
+    jdk_files = (f"bin/java{suffix}", f"bin/javac{suffix}", "lib/modules", "lib/ct.sym", "release")
+    for home in sorted(homes):
+        files.extend(home / n for n in jdk_files)
+        profiles.append((str(home), (home / "legal/jdk.incubator.vector").exists()))
+    for name in ("mvnf.py", "maven_workspace.py", "mvnf_install.py", "mvnf_compiler.py",
+                 "mvnf_dependencies.py", "mvnf_shared.py", "mvnf_lmdb.py"):
+        files.append(Path(__file__).with_name(name))
+    inputs = [(str(p), _stamp(p)) for p in files if p.exists() or p.is_symlink()]
+    directories = [root / ".mvn", root / "eclipse-settings"]
+    # A named run reads the base repository and writes its own head. An ordinary
+    # install writes to the base itself, whose outputs we verify separately.
+    if named:
+        directories.append(root / ".m2_repo")
+    # npm emits a new log below the shared Maven cache on every quick build.
+    debug_logs = frozenset({root / ".m2_repo/npm-cache/_logs"})
+    trees = [(str(d), _tree(d, debug_logs)) for d in directories if d.exists() or d.is_symlink()]
+    return _digest([str(root), module, arguments, environment, version, profiles, inputs, trees])
+
+
+def _default_model(root: Path, verify: list[str]) -> bool:
+    config = root / ".mvn/maven.config"
+    if os.environ.get("MAVEN_ARGS") or (config.exists() and config.read_text(encoding="utf-8").strip() not in {"", "-V"}):
+        return False
+    # Do not infer a reactor graph for additional profiles, properties or a custom model.
+    return all(a.startswith(("-Dtest=", "-DskipITs", "-DforkCount=", "-Drdf4j.test.tmpRoot=",
+                             "-Dmaven.repo.local=", "-Dmaven.repo.local.head=", "-Drdf4j.build.root=",
+                             "-Dformatter.skip=")) or a in {"-T", "-o", "-pl"}
+               for a in verify if a.startswith("-"))
+
+
+@dataclass
+class BuildChoice:
+    install: bool = True
+    clean: bool = False
+    reason: str = "no verified install"
+    install_flags: tuple[str, ...] = ()
+    verify_flags: tuple[str, ...] = ()
+    context: str = ""
+    sources: dict[str, str] | None = None
+    previous: str = ""
+    publish: bool = False
+    lmdb_verified: str = ""
+    reused_outputs: dict[str, str] | None = None
+    source_keys: dict[str, str] | None = None
+    source_start: int = 0
+
+
+def _prerequisite_identity(choice: BuildChoice, module: str) -> str:
+    inputs = choice.sources
+    if inputs and choice.install_flags and module.startswith("core/"):
+        # The prerequisite selector excludes the target. Its ordinary source
+        # files affect the private verify, not the upstream artifacts. Keep
+        # every POM and all other inputs, including upstream test fixtures.
+        local = tuple(f"{module}/src/{scope}/{tree}/"
+                      for scope in ("main", "test") for tree in ("java", "resources"))
+        inputs = {name: digest for name, digest in inputs.items()
+                  if not name.startswith(local) or name.endswith("/pom.xml")}
+    return _digest([choice.context, inputs, choice.install_flags])
+
+
+def _receipt(root: Path, paths: WorkspacePaths | None) -> Path:
+    if paths is None:
+        return validate_workspace_owned_path(root / ".mvnf/legacy-install.json", root)
+    return install_receipt(paths)
+
+
+def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path) -> dict[str, str]:
+    repository = paths.repository if paths else root / ".m2_repo"
+    tree = paths.build_root if paths else module_build
+    # Build metadata can change during every verify. Distinguish the selected
+    # bytecode that the caller actually reused, without walking the tree twice.
+    build = hashlib.sha256()
+    classes = {"classes": hashlib.sha256(), "test-classes": hashlib.sha256()}
+    prefixes = {str(module_build / name) + os.sep: digest for name, digest in classes.items()}
+    for path, record in _records(tree, frozenset(module_build / d for d in _REPORTS)):
+        build.update(record)
+        if path.endswith(".class"):
+            for prefix, digest in prefixes.items():
+                if path.startswith(prefix):
+                    digest.update(record)
+    outputs = {
+        "repository": _tree(repository, frozenset({repository / "npm-cache/_logs"})),
+        "build": build.hexdigest(),
+        **{name: digest.hexdigest() for name, digest in classes.items()},
+    }
+    # Server Boot copies the npm build directly, even in a named workspace.
+    # Jetty in a regular Workbench build uses the sibling WAR. Track them
+    # after install, since installing prerequisites creates these files.
+    if module_build == root / "tools/server-boot/target" or (
+        paths and module_build.parent.name in {"rdf4j-server-boot", "rdf4j-http-workbench"}
+    ):
+        generated = root / "tools/workbench/target/frontend"
+    elif module_build == root / "tools/workbench/target":
+        generated = root / "tools/server/target/rdf4j-server.war"
+    else:
+        return outputs
+    outputs["frontendInstalled"] = str((root / "tools/workbench/node_modules").exists())
+    if any((root / part).is_symlink() for part in generated.relative_to(root).parents):
+        raise OSError("Symlink in sibling build outputs")
+    if generated.exists() or generated.is_symlink():
+        outputs["sibling"] = _tree(generated) if generated.is_dir() else _digest(_stamp(generated))
+    else:
+        outputs["sibling"] = "absent"
+    return outputs
+
+
+def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, module_build: Path, install_cmd: list[str],
+                 verify_cmd: list[str], version_output: str, *, clean: bool,
+                 admission: contextlib.ExitStack | None = None) -> BuildChoice:
+    # Consume the receipt *before* running either phase. Failed or interrupted builds cannot leave it valid.
+    receipt = _receipt(repo_root, paths)
+    previous = None
+    try:
+        if receipt.is_file():
+            try:
+                previous = json.loads(receipt.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                pass
+    finally:
+        receipt.unlink(missing_ok=True)
+    if paths is None and _external_layout(install_cmd + verify_cmd):
+        return BuildChoice(clean=True, reason="external Maven layout")
+    if "-o" not in install_cmd:
+        return BuildChoice(clean=True, reason="online build")
+    try:
+        context = _context(repo_root, module, install_cmd, verify_cmd, version_output, named=paths is not None)
+        if isinstance(previous, dict):
+            # The checksum guards the whole local receipt, including the association
+            # between inputs and outputs. It is not a trust boundary for foreign files.
+            if (previous.pop("checksum", None) != _digest(previous)
+                    or not isinstance(previous.get("sources"), dict)
+                    or not isinstance(previous.get("sourceKeys"), dict)
+                    or not isinstance(previous.get("sourceStart"), int)):
+                previous = None
+        hints = previous if not clean and isinstance(previous, dict) and previous.get("context") == context else None
+        keys = {}
+        started = time.time_ns()
+        sources = _sources(repo_root, previous=hints, keys=keys, started_ns=started)
+        choice = BuildChoice(clean=clean, context=context, sources=sources, source_keys=keys, source_start=started)
+        choice.publish = paths is not None and not any(paths.repository.iterdir()) and not any(paths.build_root.iterdir())
+        if clean:
+            choice.reason = "explicit clean"
+            return choice
+
+        def rebuild(reason: str) -> BuildChoice:
+            # No artifact reuse. Rebuild the complete known prerequisite set,
+            # then clean and compile the selected target in verify only.
+            if paths and module.startswith("core/") and _default_model(repo_root, verify_cmd):
+                flags = initial_install_flags(repo_root, module)
+                if flags:
+                    choice.install_flags = flags
+                    choice.verify_flags = ("clean",)
+                    choice.reason = reason + ", clean prerequisite install"
+                    return choice
+            choice.clean = True
+            choice.reason = reason
+            return choice
+
+        if not isinstance(previous, dict):
+            # Ordinary targets and installed jars may predate this invocation.
+            # Build the entire prerequisite closure cleanly and compile the
+            # selected module only in its own verification lifecycle.
+            if paths is None and _default_model(repo_root, verify_cmd):
+                flags = initial_install_flags(repo_root, module)
+                if flags:
+                    choice.install_flags = flags
+                    choice.verify_flags = ("clean",)
+                    choice.reason = "initial prerequisite install"
+                    return choice
+            if not choice.publish:
+                return rebuild("unverified existing workspace")
+            if _default_model(repo_root, verify_cmd):
+                flags = initial_install_flags(repo_root, module)
+                if flags is not None:
+                    choice.install = bool(flags)
+                    choice.install_flags = flags
+                    choice.reason = "initial prerequisite install" if flags else "no reactor prerequisites"
+            identity = _prerequisite_identity(choice, module)
+            if admission is not None and choice.install_flags and module.startswith("core/"):
+                waited = admission.enter_context(prerequisite_producer(repo_root, paths, identity))
+                if waited and (context != _context(repo_root, module, install_cmd, verify_cmd, version_output, named=True)
+                               or sources != _sources(repo_root)):
+                    admission.close()
+                    return BuildChoice(clean=True, reason="inputs changed while waiting for prerequisites")
+            if choice.install and prepare_shared_install(repo_root, paths, module, identity, choice.install_flags):
+                if admission is not None:
+                    admission.close()  # Each borrower can run its own verify concurrently.
+                choice.publish = False
+                choice.install = False
+                choice.previous = "shared snapshot"
+                choice.reason = "restored dependencies into pristine workspace"
+            return choice
+        if previous.get("context") != context:
+            return rebuild("build context changed")
+        if any(previous.get(k) != v for k, v in _outputs(repo_root, paths, module_build).items()):
+            return rebuild("workspace outputs changed")
+        before = previous.get("sources")
+        if not isinstance(before, dict) or not isinstance(previous.get("run"), str):
+            return rebuild("incomplete receipt")
+        changed = frozenset(name for name in before.keys() | sources.keys() if before.get(name) != sources.get(name))
+        choice.previous = previous["run"]
+        if not changed and module == "core/sail/lmdb" and isinstance(previous.get("lmdb_verified"), str):
+            choice.lmdb_verified = previous["lmdb_verified"]
+        test_changes = {name for name in changed if name.startswith(module + "/src/test/")}
+        if changed != test_changes:
+            flags = (selective_install_flags(repo_root, module, changed - test_changes)
+                     if _default_model(repo_root, verify_cmd) else None)
+            if flags is None:
+                choice.reason = "reactor sources changed"
+                choice.clean = True
+                return choice
+            if flags or any(name.startswith(module + "/") for name in changed - test_changes):
+                choice.install = bool(flags)
+                choice.install_flags = flags
+                choice.verify_flags = ("clean",)
+                choice.reason = "rebuild affected dependencies" if flags else "recheck local sources"
+                return choice
+            # Every change outside selected tests is in a proven unrelated module.
+        choice.install = False
+        choice.reason = "selected tests changed" if test_changes else "verified inputs unchanged"
+        protected = ("repository", "classes") if test_changes else ("repository", "classes", "test-classes")
+        choice.reused_outputs = {name: previous[name] for name in protected}
+        prepare_test_outputs(
+            repo_root, module, module_build, tests_changed=bool(test_changes), ordinary_target=paths is None,
+        )
+        return choice
+    except (OSError, ValueError) as exc:
+        return BuildChoice(clean=True, reason=f"cannot verify inputs ({exc})")
+
+
+def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None, module: str, module_build: Path,
+                   install: list[str], verify: list[str], version: str, run_id: str) -> None:
+    if choice.sources is None:
+        return
+    try:
+        if not (module_build / "classes").is_dir() or (paths and not any(paths.repository.iterdir())):
+            print("[mvnf] Missing workspace outputs. No install receipt saved.")
+            return
+        keys = {}
+        started = time.time_ns()
+        observed = dict(sources=choice.sources, sourceKeys=choice.source_keys or {}, sourceStart=choice.source_start)
+        if (choice.context != _context(root, module, install, verify, version, named=paths is not None)
+                or choice.sources != _sources(root, previous=observed, keys=keys, started_ns=started)
+                or choice.source_keys != keys):
+            # Also reject an edit reverted while Maven ran. Intermediate bytes
+            # could have been compiled even if the final digests match.
+            print("[mvnf] Build inputs changed during this run. No install receipt saved.")
+            return
+        data = dict(context=choice.context, sources=choice.sources, run=run_id, sourceKeys=keys,
+                    sourceStart=started, **_outputs(root, paths, module_build))
+        if choice.lmdb_verified:
+            data["lmdb_verified"] = choice.lmdb_verified
+        data["checksum"] = _digest(data)
+        if choice.reused_outputs and any(data[k] != v for k, v in choice.reused_outputs.items()):
+            print("[mvnf] Reused artifacts changed during verify. No install receipt saved.")
+            return
+        receipt = _receipt(root, paths)
+        temporary = receipt.with_name(f".{run_id}.tmp")
+        with temporary.open("x", encoding="utf-8") as out:
+            json.dump(data, out, sort_keys=True, separators=(",", ":"))
+        temporary.replace(receipt)
+        if paths and choice.publish and choice.install:
+            publish_shared_install(
+                root, paths, module,
+                _prerequisite_identity(choice, module), choice.install_flags,
+            )
+    except (OSError, ValueError) as exc:
+        print(f"[mvnf] Could not establish reusable install ({exc}).")

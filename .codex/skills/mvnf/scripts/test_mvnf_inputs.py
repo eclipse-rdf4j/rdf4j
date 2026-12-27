@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from mvnf_install import _context, _sources
+
+
+class InstallInputsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        env = patch.dict(os.environ, {"HOME": str(self.root / "home")}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.write("pom.xml", "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>")
+
+    def write(self, name: str, text: str = "changed") -> Path:
+        file = self.root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+        return file
+
+    def context(self, *args: str, named: bool = True) -> str:
+        version = (f"Apache Maven 3.10.0\nMaven home: {self.root}/maven\n"
+                   f"Java version: 27, vendor: Azul, runtime: {self.root}/jdk")
+        return _context(self.root, "module", [sys.executable, "-o"], list(args), version, named=named)
+
+    def test_out_of_tree_inputs_change_the_build_proof(self) -> None:
+        for name in (
+            "edl-v1.0.txt", "tools/runtime-osgi/build.xml", "tools/workbench/package-lock.json",
+            "tools/workbench/tsconfig.classic.json", "tools/workbench/vite.config.mts",
+            "tools/workbench/scripts/license-bundle-inventory.mjs",
+            "core/queryparser/sparql/JavaCC/patches/04-new.diff",
+        ):
+            with self.subTest(name=name):
+                before = _sources(self.root)
+                file = self.write(name)
+                os.utime(file, (1, 1))
+                self.assertNotEqual(before, _sources(self.root))
+        before = _sources(self.root)
+        self.write("tools/workbench/node_modules/vendor/generated.js")
+        self.write("logs/notes.txt")
+        self.assertEqual(before, _sources(self.root))
+
+    def test_external_input_symlinks_fail_closed(self) -> None:
+        file = self.write("tools/workbench/vite.config.mts")
+        file.unlink()
+        file.symlink_to(self.root / "pom.xml")
+        with self.assertRaises(OSError):
+            _sources(self.root)
+
+    def test_maven_runtime_and_toolchain_inputs_are_independent_of_java_home(self) -> None:
+        self.write("home/.m2/toolchains.xml", "<toolchains><toolchain><configuration>"
+                   f"<jdkHome>{self.root}/other</jdkHome></configuration></toolchain></toolchains>")
+        javac = "jdk/bin/javac.exe" if os.name == "nt" else "jdk/bin/javac"
+        for name in (javac, "jdk/lib/ct.sym", "jdk/lib/modules", "other/lib/ct.sym"):
+            with self.subTest(name=name):
+                file = self.write(name, "initial")
+                before = self.context()
+                file.write_text("updated", encoding="utf-8")
+                os.utime(file, (1, 1))
+                self.assertNotEqual(before, self.context())
+        before = self.context()
+        (self.root / "jdk/legal/jdk.incubator.vector").mkdir(parents=True)
+        self.assertNotEqual(before, self.context())
+
+    def test_unresolved_toolchain_and_external_compiler_decline(self) -> None:
+        with self.assertRaises(OSError):
+            self.context("-Dmaven.compiler.executable=/other/javac")
+        self.write("maven/conf/toolchains.xml", "<toolchains><toolchain><configuration>"
+                   "<jdkHome>${env.OTHER}</jdkHome></configuration></toolchain></toolchains>")
+        with self.assertRaises(OSError):
+            self.context()
+
+    def test_workspace_arguments_are_volatile_only_when_runner_owned(self) -> None:
+        for option in ("-Dmaven.repo.local.head=", "-Drdf4j.build.root="):
+            self.assertNotEqual(self.context(named=False), self.context(option + "/other", named=False))
+            self.assertEqual(self.context(), self.context(option + "/other"))
+
+    def test_external_compiler_property_from_jvm_configuration_declines(self) -> None:
+        with patch.dict(os.environ, {"MAVEN_OPTS": "-Dmaven.compiler.executable=/other/javac"}):
+            with self.assertRaises(OSError):
+                self.context()
+        self.write(".mvn/jvm.config", "-Dmaven.compiler.executable=/other/javac")
+        with self.assertRaises(OSError):
+            self.context()

@@ -583,6 +583,10 @@ def prepare_reactor_tmp_directories(repo_root: Path, paths: WorkspacePaths) -> l
     return directories
 
 
+def install_receipt(paths: WorkspacePaths) -> Path:
+    return validate_workspace_owned_path(paths.root / "verified-install.json", paths.root)
+
+
 def write_run_metadata(
     paths: WorkspacePaths,
     *,
@@ -590,6 +594,9 @@ def write_run_metadata(
     command: Sequence[str],
     module: str | None = None,
 ) -> Path:
+    if runner != "mvnf":
+        # Another lifecycle can replace only a subset of outputs, even when it fails.
+        install_receipt(paths).unlink(missing_ok=True)
     metadata = {
         "runId": paths.run_id,
         "workspace": paths.workspace_id,
@@ -698,11 +705,9 @@ def tracked_maven_process(
     arguments = dict(popen_arguments)
     arguments["start_new_session"] = True
     process = subprocess.Popen(list(command), **arguments)
-    try:
-        process_group = os.getpgid(process.pid)
-    except BaseException:
-        _terminate_process_group(process, process.pid)
-        raise
+    # start_new_session makes the child its own process group leader before exec.
+    # A short version probe may already have exited by the time Popen returns.
+    process_group = process.pid
 
     child: RegisteredChild | None = None
     previous_handlers: dict[signal.Signals, object] = {}

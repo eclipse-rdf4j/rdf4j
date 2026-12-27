@@ -330,9 +330,9 @@ mvn -B -ntp \
 ```
 
 * Always run the same root clean install before any direct/manual `verify` or test runs.
-  When using `mvnf`, a separate pre-test root install is typically redundant because `mvnf`
-  already performs the required root `-Pquick` install before verify. Still run the initial
-  root clean install when a conversation first starts.
+  For focused `mvnf` runs, let the runner check the installed prerequisites and compiled classes.
+  Keep the same workspace ID for successive edits. A separate root install between these runs
+  invalidates the verified outputs. Use `mvnf --clean` for a clean integrated check.
 * If you need install without clean, keep the same flags and output filter, but replace `clean install` with `install`.
 * If you need install for just one module and its dependencies, keep the same flags and output filter, but add `-pl <module> -am` before `-Pquick`. Use `clean install` or `install` as needed.
   * Root install without clean: replace the Maven args before `2>&1` with `mvn -B -ntp -Dmaven.compiler.showWarnings=false -T 1C -o -Dmaven.repo.local=.m2_repo -Pquick install`.
@@ -344,7 +344,8 @@ mvn -B -ntp \
 * Skipping this step can lead to stale or missing artifacts during tests, producing confusing compilation or linkage errors.
 * Always use a workspace-local Maven repository: append `-Dmaven.repo.local=.m2_repo` to all Maven commands (install, verify, formatter, etc.).
 * Always try to run these commands first to see if they run without needing any approvals from the user w.r.t. the sandboxing.
-* If you run tests via `mvnf`, it already performs module clean + root `-Pquick` install before verify.
+* `mvnf` always executes the requested tests and clears old reports. A verified rerun may skip
+  installation and compilation. Check the install decision and the new test report in the run log.
 
 Why this is mandatory
 
@@ -358,7 +359,7 @@ Why this is mandatory
 
 Prefer these skills over manual Maven test commands. Manual commands remain available as a fallback when needed.
 
-- `mvnf`: Consistent test runner that deletes stale module test artifacts, runs root `-Pquick` install, then module verify or a single test class/method. Use this as the default way to run tests. Logs are deleted on success unless `--retain-logs`; compact Surefire/Failsafe summaries print to stdout.
+- `mvnf` is the default test runner. It installs missing or invalid prerequisites, runs verification or an eligible direct test selection, and prints the new Surefire/Failsafe summaries. Keep successful logs with `--retain-logs`.
 - `debug-surefire`: Runs Surefire tests in JDWP wait-for-debugger mode so you can attach a debugger (jdb/IDE) and step through tests.
 
 If you need manual control or a skill does not fit, use the Maven commands below.

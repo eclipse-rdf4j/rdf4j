@@ -23,13 +23,38 @@ Run Maven tests with repeatable commands and useful failure pointers.
 
 ## What it does
 
-Without `--workspace`, `mvnf` preserves the legacy workflow:
+Focused reruns use the same command as the first run. Keep the same workspace ID when editing or changing
+a test selector. The launchers under `.agent` and `.claude` also use the runner under `.codex`.
 
-1. Deletes stale `target/surefire*` and `target/failsafe*` artifacts for the selected module.
-2. `mvn -B -ntp -Dmaven.compiler.showWarnings=false -T 1C -o -Dmaven.repo.local=.m2_repo -Pquick install`
-3. `mvn -o -Dmaven.repo.local=.m2_repo -pl <module> verify` (optionally with `-DskipITs -Dtest=...` for unit tests or `-PskipUnitTests -Dit.test=...` for Failsafe ITs)
+Every request clears stale Surefire and Failsafe reports and runs Maven again. Test results are never cached.
+The log explains the install decision. A successful offline run can leave a build receipt for the selected
+module. On the next request the runner checks the toolchain, build flags, POMs, sources and resources,
+local artifacts, and compiled output. It enumerates untracked sources too. Reuse assumes a local filesystem
+with reliable file identities and change times and cooperative ownership of the checkout.
 
-In legacy mode, root install output is stored in `maven-build.log`. On success, `mvnf` prints one root-install summary line with `BUILD SUCCESS` and the log path. Verify logs use `logs/mvnf/*-verify.log` when retained or when tests fail. By default, successful Maven phases do not print their output tail; `mvnf` prints compact Surefire/Failsafe report totals and report paths instead. Failed phases still print the retained Maven tail plus compact report failure details.
+- For a recognized reactor model, the first focused run installs the upstream projects, then compiles the
+  target in its verification lifecycle. Java edits and conventional core resource edits trigger a clean
+  rebuild of the affected projects. Changes under the selected module's `src/test` remove test outputs
+  while preserving production classes.
+- A matching receipt skips installation. Eligible focused LMDB unit tests on the verified Maven 3.10.0 and
+  Java 27 setup run the required test setup and Surefire directly. Direct execution requires an ordinary
+  selector such as `LmdbShutdownProgressTest#asynchronousRefundsReportOnlyNewLowsOnTheClosingStore`, with
+  no extra arguments. The equivalent explicit module form also works, for example
+  `python3 .codex/skills/mvnf/scripts/mvnf.py core/sail/lmdb -- -DskipITs -Dtest=LmdbShutdownProgressTest`.
+  The runner compares the fresh Surefire XML with the Maven summary. A different lifecycle, integration
+  test, launcher or unsupported toolchain uses normal verification. The project's Java release target remains 25.
+- An invalid or missing receipt, an unsupported input layout, a failed verification or a detected edit during
+  verification cannot authorize a direct rerun. Use `--clean` for a clean integrated root install and normal
+  verification. Keep the full CI checks for release qualification.
+- Fresh named workspaces can borrow identical installed prerequisites from a verified local snapshot under
+  `.mvnf`. Concurrent producers coordinate per build identity. The receiving workspace gets a private copy
+  with independent writable files. Edits to the excluded target's own Java or resource files leave those
+  upstream packages reusable. Reports, build directories and live stores stay private.
+
+Without a workspace, install output goes to `maven-build.log`. Verification logs use
+`logs/mvnf/*-verify.log`. Use `--retain-logs` to keep the successful verification log. A reused install
+leaves the previous installation log intact. A workspace-less module-wide run without a selector retains
+the ordinary root installation workflow.
 
 ## Isolated workspace mode
 
@@ -38,7 +63,7 @@ over the environment. It requires Maven 3.9.10 or newer. Different workspace IDs
 ID remains exclusive. A legacy workspace-less run conflicts with every live cooperative workspace run.
 
 Workspace Maven reactors default to one thread. Use runner option `--threads <positive-integer>` to override that
-default; do not forward Maven `-T`. Both the root quick install and the selected verify use the same isolation contract:
+default; do not forward Maven `-T`. The install and test phases share these isolation settings.
 
 - Shared read-through repository tail: `.m2_repo/`
 - Private writable repository head: `.mvnf/workspaces/<id>/repository/`
@@ -78,6 +103,8 @@ summarize legacy `target/` reports or another workspace's reports.
 
 ## Options
 
+- `--clean` requests a clean root install and normal verification.
+
 - `--module <path>`: Force the module when the test class name exists in multiple modules.
 - `--it`: Treat the selector as an integration test and pass it via `-Dit.test=...`.
 - `--no-offline`: Run Maven commands without `-o` (useful if offline resolution fails).
@@ -98,13 +125,19 @@ summarize legacy `target/` reports or another workspace's reports.
   need stable source snapshots.
 - Formatting, release, deploy, and source-generator operations remain serialized outside workspace mode because they
   mutate shared source or release state. The workspace runners reject these routes and owned-path overrides.
-- Workspace mode accepts Maven lifecycle phases through `install`, not direct plugin goals. Even apparently read-only
+- Only the runner can select the fixed LMDB setup and test goals. Forwarded plugin goals remain blocked. Even apparently read-only
   `help:*` or `dependency:*` invocations remain serialized outside workspace mode because plugins can perform
   arbitrary writes. Explicit arguments, inherited `MAVEN_ARGS`, and `.mvn/maven.config` are all validated before
   Maven starts.
 - Workspace repositories, build trees, logs, and temporary data are not automatically deleted. Reusing an ID reuses
-  its repository/build roots and creates new run-specific log/tmp directories. `mvnf` only clears stale test-report
-  directories for the selected GAV before its verify.
+  its repository/build roots and creates new run-specific log/tmp directories. New reports are always produced by the selected test run.
+
+## LMDB fixtures
+
+For verified Truthy samples, see [the fixture guide](../../../scripts/lmdb_fixture.md).
+It describes how to validate a closed seed, open a private APFS clone and verify a compatible checkpoint
+on that same native pair. These fixtures have separate ownership and cleanup from Maven build receipts.
+Ordinary lifecycle, recovery and mutation tests keep their fresh stores.
 
 ## LMDB regression speedup note
 
