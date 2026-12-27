@@ -1271,6 +1271,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long priorityMinimum = Math.max(MIN_POSTING_KEYS, runsBudget.estimatedKeyCapacity() + 1);
 		long keys = 0;
 		long priorityKeys = 0;
+		long smallestOwner = Long.MAX_VALUE;
+		long smallestPriority = Long.MAX_VALUE;
 		for (int p = 0; p < index.predicateCount(); p++) {
 			for (int plane = 1; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
 				if (literalSource(p, plane) != 0 || characterSource(p, plane) != 0) {
@@ -1279,8 +1281,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				long count = index.keyDomain(p, plane).keyCount();
 				if (count >= MIN_POSTING_KEYS) {
 					keys += count;
+					smallestOwner = Math.min(smallestOwner, count);
 					if (count >= priorityMinimum) {
 						priorityKeys += count;
+						smallestPriority = Math.min(smallestPriority, count);
 					}
 				}
 			}
@@ -1315,8 +1319,15 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			minimumPostingKeys = priorityMinimum;
 			keys = priorityKeys;
+			smallestOwner = smallestPriority;
 		}
 		var selected = fundedSampling(keys, sampleBytes);
+		if (deferred && selected.anchors() < LmdbLexicalAnchors.ALL
+				&& fullNativeOffer(keys, available, remaining - publication)
+				&& LmdbTrigramIndex.Saturation.eligible(smallestOwner,
+						LmdbTrigramIndex.Alphabet.of(LmdbTrigramIndex.Alphabet.configuration()))) {
+			selected = new Sampling(LmdbLexicalAnchors.ALL, selected.folded());
+		}
 		if (deferred && minimumPostingKeys > MIN_POSTING_KEYS && priorityKeys > 0
 				&& priorityKeys < available / 64 && LmdbTrigramIndex.unicodeEnabled()
 				&& !LmdbTrigramIndex.digitsEnabled()) {
@@ -1431,6 +1442,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				account.lexicalPublicationBytes()) / 2 / 64;
 	}
 
+	// Sealed large-owner segments draw from the native account. Price both 64-byte allowances
+	// against shared capacity, and keep half of each on heap for live heads, scratch and directories.
+	// Never widen the folded batches or bypass the individual growth and publication checks.
+	private static boolean fullNativeOffer(long keys, long available, long shared) {
+		return keys > 0 && keys <= available / 64 && keys <= shared / 128
+				&& LmdbLexicalAnchors.nativePostingsEnabled();
+	}
+
 	// Recovery has already selected the owners. Forecast once for their combined key count,
 	// before the workers can consume each other's headroom. Allocation is still charged normally.
 	static Sampling repairSampling(LmdbAdjacencyMemoryAccount account, long keys) {
@@ -1438,6 +1457,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long publication = account.lexicalPublicationBytes();
 		long available = searchHeadroom(remaining, account.searchForecastHeap(), publication);
 		var ordinary = fundedSampling(keys, available / 2);
+		if (ordinary.anchors() < LmdbLexicalAnchors.ALL && fullNativeOffer(keys, available, remaining - publication)) {
+			return new Sampling(ordinary.anchors(), ordinary.folded(), LmdbLexicalAnchors.ALL);
+		}
 		// Only sparse repairs of large native owners can use this offer. Still forecast the full
 		// 64 bytes in half of shared capacity, but allow half the sampled bytes on heap for
 		// mutable heads, directories, tags and transient copies. Keep folded work and owner

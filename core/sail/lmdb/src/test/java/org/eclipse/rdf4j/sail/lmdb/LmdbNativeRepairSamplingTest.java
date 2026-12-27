@@ -30,6 +30,27 @@ class LmdbNativeRepairSamplingTest {
 
 	@Test
 	@SetSystemProperty(key = NATIVE, value = "true")
+	void fullNativeOfferHonorsHeapAndSharedMargins() {
+		var account = mock(LmdbAdjacencyMemoryAccount.class);
+		long keys = 90_386_176;
+		when(account.availableBytes()).thenReturn(92_628_960_828L);
+		when(account.searchForecastHeap()).thenReturn(9_634_249_664L);
+		when(account.lexicalPublicationBytes()).thenReturn(144_302_292L);
+		var offer = LmdbLexicalBuildCoordinator.repairSampling(account, keys);
+		assertThat(offer.anchors()).isEqualTo(39_295);
+		assertThat(offer.folded()).isEqualTo(13_054);
+		assertThat(offer.nativeAnchors()).isEqualTo(LmdbLexicalAnchors.ALL);
+		when(account.availableBytes()).thenReturn(128 * keys + 144_302_292L - 1);
+		assertThat(LmdbLexicalBuildCoordinator.repairSampling(account, keys).nativeAnchors())
+				.isLessThan(LmdbLexicalAnchors.ALL);
+		when(account.availableBytes()).thenReturn(SHARED);
+		when(account.searchForecastHeap()).thenReturn(6L << 30);
+		assertThat(LmdbLexicalBuildCoordinator.repairSampling(account, keys).nativeAnchors())
+				.isLessThan(LmdbLexicalAnchors.ALL);
+	}
+
+	@Test
+	@SetSystemProperty(key = NATIVE, value = "true")
 	void extraSharedCapacityFundsLargeNativeOwnersOnly() {
 		assertThat(events(SHARED, HEAP, 0, LARGE, "")).isPositive();
 		assertThat(events(SHARED, HEAP, 0, 65_536L, "")).isZero();
