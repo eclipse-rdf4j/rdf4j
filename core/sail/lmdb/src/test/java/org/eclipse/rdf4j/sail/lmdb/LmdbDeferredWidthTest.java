@@ -42,6 +42,13 @@ class LmdbDeferredWidthTest {
 	}
 
 	@Test
+	void partialFoldedListsNeedFullWidthHeapTails() throws IOException {
+		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() > 1);
+		// A positive partial offer cannot use compact ordinals or offload its sealed batches.
+		assertThat(opens(530, 12, KEYS)).isOne();
+	}
+
+	@Test
 	void heapAndSharedLimitsIndependentlyBoundLaunch() throws IOException {
 		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() > 1);
 		assertThat(opens(4096, 12, KEYS, 140L << 20, true)).isOne();

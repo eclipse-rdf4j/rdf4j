@@ -392,7 +392,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (target < 2 || sealed == null || noPostingDemand) {
 			return target;
 		}
-		boolean compact = LmdbTrigramIndex.Alphabet.configuration().isEmpty();
+		// A positive partial offer fixes the list below MAX_BATCHES. Such writers
+		// keep full IDs and cannot move sealed batches to native storage.
+		boolean compact = LmdbTrigramIndex.Alphabet.configuration().isEmpty()
+				&& (sampling.folded() == LmdbLexicalAnchors.ALL || sampling.considersFoldedOffer());
 		long keys = 0;
 		long owners = 0;
 		for (int p = 0; p < sealed.predicateCount() && !stop; p++) {
