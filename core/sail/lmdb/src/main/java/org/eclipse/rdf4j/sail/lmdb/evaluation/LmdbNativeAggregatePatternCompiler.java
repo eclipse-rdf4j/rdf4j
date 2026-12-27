@@ -23,6 +23,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -201,26 +202,21 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (expr instanceof StatementPattern) {
 			return compileRangeFilterIntoStatementPattern((StatementPattern) expr, condition);
 		}
-		if (expr instanceof Join) {
-			Join join = (Join) expr;
-			SlotPlan leftRange = compileTupleWithRangeFilter(join.getLeftArg(), condition, variable,
-					duplicateInsensitive);
+		if (expr instanceof Join join) {
+			Set<String> observed = observedAcrossNames(join.getLeftArg(), join.getRightArg());
+			SlotPlan leftRange = requiring(observed, () -> compileTupleWithRangeFilter(join.getLeftArg(), condition,
+					variable, duplicateInsensitive));
 			if (leftRange != null) {
-				SlotPlan right = compileTuple(join.getRightArg(), duplicateInsensitive);
+				SlotPlan right = requiring(observed, () -> compileTuple(join.getRightArg(), duplicateInsensitive));
 				return right == null ? null : SlotPlan.join(leftRange, right);
 			}
-			SlotPlan rightRange = compileTupleWithRangeFilter(join.getRightArg(), condition, variable,
-					duplicateInsensitive);
-			if (rightRange != null) {
-				SlotPlan left = compileTuple(join.getLeftArg(), duplicateInsensitive);
-				return left == null ? null : SlotPlan.join(rightRange, left);
-			}
-			return null;
+			return joinDrivenByRight(join, observed, duplicateInsensitive, () -> compileTupleWithRangeFilter(
+					join.getRightArg(), condition, variable, duplicateInsensitive));
 		}
 		if (expr instanceof Extension) {
 			Extension extension = (Extension) expr;
-			SlotPlan arg = compileTupleWithRangeFilter(extension.getArg(), condition, variable,
-					duplicateInsensitive);
+			SlotPlan arg = requiring(extensionInputNames(extension),
+					() -> compileTupleWithRangeFilter(extension.getArg(), condition, variable, duplicateInsensitive));
 			if (arg == null) {
 				return null;
 			}
