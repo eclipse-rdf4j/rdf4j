@@ -333,12 +333,13 @@ final class LmdbAdjacencyCheckpoint {
 			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, projection={}{}, replayBytes={}, journalNanos={}, "
 					+ "imageNanos={}, replayNanos={}, synopsisNanos={}, projectionRepair={}, projectionNanos={}, "
-					+ "momentRepair={}, numericRepair={}, statisticsNanos={}",
+					+ "momentRepair={}, numericRepair={}, statisticsNanos={}, {}",
 					account.repositoryId(), replayBytes, elapsed(start), work.descriptorBytes, work.payloadBytes,
 					restoredProjection, restoredLexical, replayBytes, imageStart - start, imageNanos, replayNanos,
 					synopsisNanos, projectionRepair, projectionNanos,
 					!moments ? "skipped" : stats.tracksFanout() ? "rebuilt" : "refused",
-					!numeric ? "skipped" : stats.tracksIntegers() ? "rebuilt" : "refused", statisticsNanos);
+					!numeric ? "skipped" : stats.tracksIntegers() ? "rebuilt" : "refused", statisticsNanos,
+					work.restore);
 			return index;
 		} catch (LmdbAdjacencyBuildInvalidatedException invalidated) {
 			throw invalidated;

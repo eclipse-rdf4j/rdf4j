@@ -521,6 +521,7 @@ final class CsfCheckpoint {
 
 		MemorySegment verified(FileChannel channel, int bytes, byte[] expected, MessageDigest digest,
 				DataInput descriptor) throws IOException {
+			long begin = System.nanoTime();
 			MemorySegment extent = map(channel, bytes);
 			for (int start = 0; start < bytes; start += 1 << 20) {
 				checkCancelled();
@@ -533,6 +534,9 @@ final class CsfCheckpoint {
 			}
 			check(MessageDigest.isEqual(expected, digest.digest()));
 			checkCancelled();
+			if (descriptor instanceof LmdbSnapshotInput input) {
+				input.verifiedCsfExtent(bytes, begin);
+			}
 			return extent;
 		}
 

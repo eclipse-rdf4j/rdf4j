@@ -401,6 +401,8 @@ class LmdbSnapshotSectionTest {
 						assertThrows(IOException.class, reader::skip);
 					}
 				}
+				assertEquals(pass == 0 ? payload.size() : 0, outer.restore.skippedPayloadBytes);
+				assertEquals(0, outer.restore.lexicalMappedBytes);
 			}
 			assertEquals(0, account.totalChargedBytes());
 			if (pass == 1 || pass == 2) {

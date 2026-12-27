@@ -29,6 +29,35 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbSnapshotSectionMapTest {
 	@Test
+	void mappedAndSkippedSectionsShareOnlyTheirOwnReaderCounters(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var file = root.resolve("sections");
+		try (var payload = Files.newOutputStream(file);
+				var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, payload), account, 7)) {
+			for (int size : new int[] { 3, 20000 }) {
+				writer.write(out -> {
+					out.append(MemorySegment.ofArray(new byte[size]));
+					out.finishExtent();
+				});
+			}
+		}
+		try (var channel = FileChannel.open(file);
+				var outer = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), channel);
+				var reader = new LmdbSnapshotSection.Reader(outer, account, 7);
+				var arena = Arena.ofConfined()) {
+			reader.read(in -> assertEquals(3, in.map(arena, 3).byteSize()));
+			assertEquals(LmdbSnapshotCodec.aligned(3), outer.restore.lexicalMappedBytes);
+			assertEquals(0, outer.restore.skippedPayloadBytes);
+			reader.skip();
+			assertEquals(LmdbSnapshotCodec.aligned(20000), outer.restore.skippedPayloadBytes);
+			assertEquals(channel.size(), outer.restore.skippedPayloadBytes + outer.restore.lexicalMappedBytes);
+			assertEquals(0, outer.restore.csfMappedBytes);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void interruptedOrInvalidExtentDoesNotConsumeTheNextOffset(@TempDir Path root) throws IOException {
 		var descriptor = new ByteArrayOutputStream();
 		var file = root.resolve("extent");
@@ -49,18 +78,24 @@ class LmdbSnapshotSectionMapTest {
 					Thread.interrupted();
 				}
 				assertEquals(0, channel.position());
+				assertEquals(0, in.restore.lexicalMappedBytes);
+				assertEquals(0, in.restore.lexicalVerifyNanos);
 			}
 			image[4] ^= 1;
 			try (var arena = Arena.ofConfined()) {
 				var in = new LmdbSnapshotInput(new ByteArrayInputStream(image), channel);
 				assertThrows(IOException.class, () -> in.map(arena, bytes.length));
 				assertEquals(0, channel.position());
+				assertEquals(0, in.restore.lexicalMappedBytes);
+				assertEquals(0, in.restore.lexicalVerifyNanos);
 			}
 			image[4] ^= 1;
 			try (var arena = Arena.ofConfined()) {
 				var in = new LmdbSnapshotInput(new ByteArrayInputStream(image), channel);
 				assertEquals(bytes.length, in.map(arena, bytes.length).byteSize());
 				assertEquals(channel.size(), channel.position());
+				assertEquals(channel.size(), in.restore.lexicalMappedBytes);
+				assertEquals(0, in.restore.csfMappedBytes);
 			}
 		}
 	}

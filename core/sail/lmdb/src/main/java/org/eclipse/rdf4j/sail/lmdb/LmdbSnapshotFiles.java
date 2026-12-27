@@ -326,6 +326,7 @@ final class LmdbSnapshotFiles {
 
 	// Private to one attempt. Lengths include framing and alignment, independent of OS cache hits.
 	static final class Work {
+		final LmdbSnapshotInput.RestoreWork restore = new LmdbSnapshotInput.RestoreWork();
 		String phase = "journal";
 		boolean hasReplay;
 		boolean stalePostings;
@@ -510,9 +511,9 @@ final class LmdbSnapshotFiles {
 					var meta = open(descriptor);
 					var data = open(payload)) {
 				work.phase = "descriptor";
-				var frames = new FrameReader(meta, expected);
+				var frames = new FrameReader(meta, expected, work.restore, false);
 				work.lexical = routing == null ? null : routing.lexical;
-				var input = new LmdbSnapshotInput(frames, data, work.lexical);
+				var input = new LmdbSnapshotInput(frames, data, work.lexical, work.restore);
 				LmdbSnapshotCodec.check(input.readLong() == Role.DESCRIPTOR.marker);
 				LmdbSnapshotCodec.check(input.readInt() == FORMAT);
 				long writerMaxBytes = input.readLong();
@@ -542,8 +543,10 @@ final class LmdbSnapshotFiles {
 					input.allowPostingRefusal = work.allowPostingRefusal;
 					input.requireExistingPostings = work.requireExistingPostings;
 					work.stalePostings = input.declinePostings();
+					long started = work.restore.decodeClock();
 					result = LmdbSnapshotCodec.read(input, revision, coverage, budget, regionBytes, projection, routing,
 							split);
+					work.restore.descriptorDecodeNanos += work.restore.decodeClock() - started;
 					if (work.stalePostings && work.hasReplay && result.summaries() != null) {
 						// The codec has authenticated even the skipped posting bytes. Never carry
 						// parent lexical positions through replay. The final geometry gets fresh facts.
@@ -778,7 +781,8 @@ final class LmdbSnapshotFiles {
 		try (var scratch = LmdbSnapshotCodec.charge(budget, MemoryKind.BUILD_COUNTERS, MAX_HASH_BYTES + 2L * FRAME);
 				var meta = open(descriptor.resolveSibling(Role.POSTING_META.name));
 				var data = open(payload.resolveSibling(Role.POSTINGS.name))) {
-			var input = new LmdbSnapshotInput(new FrameReader(meta, reference), data, work.lexical);
+			var frames = new FrameReader(meta, reference, work.restore, true);
+			var input = new LmdbSnapshotInput(frames, data, work.lexical, work.restore);
 			// The sealed companion may have been built with a different allowance from either reader or parent.
 			LmdbSnapshotCodec.check(input.readLong() == Role.POSTING_META.marker && input.readInt() == FORMAT
 					&& input.readLong() > 0 && MessageDigest.isEqual(parent, input.readNBytes(HASH)));
@@ -805,7 +809,9 @@ final class LmdbSnapshotFiles {
 				}
 				LmdbSnapshotCodec.check(reader.supported());
 				input.postings = reader;
+				long started = work.restore.decodeClock();
 				summaries.readRecovered(input, base, work, work.typedCompanion ? PostingSemantics.COMPACT_STAMP : null);
+				work.restore.descriptorDecodeNanos += work.restore.decodeClock() - started;
 				return true;
 			}
 		}
@@ -1050,7 +1056,14 @@ final class LmdbSnapshotFiles {
 		private int offset;
 		private int end;
 
-		private FrameReader(FileChannel input, byte[] expected) throws IOException {
+		private final LmdbSnapshotInput.RestoreWork restore;
+		private final boolean companion;
+
+		private FrameReader(FileChannel input, byte[] expected, LmdbSnapshotInput.RestoreWork restore,
+				boolean companion) throws IOException {
+			this.restore = restore;
+			this.companion = companion;
+			long started = System.nanoTime();
 			this.input = input;
 			size = input.size();
 			long count = Math.ceilDiv(size, FRAME + HASH);
@@ -1063,6 +1076,7 @@ final class LmdbSnapshotFiles {
 			hashes.flip();
 			LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest(hashes.array())));
 			input.position(0);
+			restore.verifiedFrame(companion, hashes.capacity(), started);
 		}
 
 		private boolean availableFrame() throws IOException {
@@ -1070,6 +1084,7 @@ final class LmdbSnapshotFiles {
 				if (remaining == 0) {
 					return false;
 				}
+				long started = System.nanoTime();
 				end = (int) Math.min(FRAME, remaining);
 				LmdbSnapshotFiles.read(input, ByteBuffer.wrap(frame, 0, end));
 				digest.update(frame, 0, end);
@@ -1078,6 +1093,7 @@ final class LmdbSnapshotFiles {
 				LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest()));
 				offset = 0;
 				remaining -= end;
+				restore.verifiedFrame(companion, end, started);
 			}
 			return true;
 		}

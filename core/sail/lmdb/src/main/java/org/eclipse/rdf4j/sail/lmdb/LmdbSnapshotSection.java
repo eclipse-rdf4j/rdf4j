@@ -196,7 +196,7 @@ final class LmdbSnapshotSection {
 				int stored = outer.readInt();
 				check(stored > 0);
 				supported = compatibility.accepts(stored);
-				nested = new LmdbSnapshotInput(chunks, outer.payload(), outer.lexical);
+				nested = new LmdbSnapshotInput(chunks, outer.payload(), outer.lexical, outer.restore);
 				nested.sectionDigest = LmdbSnapshotCodec.sha256();
 			} catch (IOException | RuntimeException | Error failure) {
 				close();
@@ -263,6 +263,8 @@ final class LmdbSnapshotSection {
 				long nativeBytes = outer.readLong();
 				outer.readFully(expected);
 				check(nativeBytes >= 0 && nativeBytes % 16384 == 0);
+				long skipped = 0;
+				long started = 0;
 				if (nativeBytes > 0) {
 					check(file != null && position % 16384 == 0 && nativeBytes <= file.size() - position);
 					if (skip) {
@@ -270,7 +272,9 @@ final class LmdbSnapshotSection {
 						// Any successfully mapped prefix already contributed to the section hash.
 						long mapped = file.position() - position;
 						check(mapped >= 0 && mapped <= nativeBytes && mapped % 16384 == 0);
-						for (long left = nativeBytes - mapped; left > 0;) {
+						skipped = nativeBytes - mapped;
+						started = System.nanoTime();
+						for (long left = skipped; left > 0;) {
 							checkCancelled();
 							buffer.clear().limit((int) Math.min(buffer.capacity(), left));
 							int n = file.read(buffer, position + (nativeBytes - left));
@@ -283,6 +287,8 @@ final class LmdbSnapshotSection {
 				checkCancelled();
 				check(MessageDigest.isEqual(expected, nested.sectionDigest.digest()));
 				if (skip && nativeBytes > 0) {
+					outer.restore.skippedPayloadVerifyNanos += System.nanoTime() - started;
+					outer.restore.skippedPayloadBytes += skipped;
 					file.position(position + nativeBytes);
 				}
 				check((file == null ? 0 : file.position() - position) == nativeBytes);

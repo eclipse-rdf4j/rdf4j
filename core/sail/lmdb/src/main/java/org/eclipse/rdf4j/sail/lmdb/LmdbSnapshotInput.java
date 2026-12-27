@@ -36,6 +36,51 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		return postings != null && !postings.supported();
 	}
 
+	// One restore thread per image. Nested sections and companion reads share the same counters.
+	// Count work done, including reverified extents on a routing retry, not live mapped capacity.
+	static final class RestoreWork {
+		long csfMappedBytes;
+		long lexicalMappedBytes;
+		long csfVerifyNanos;
+		long lexicalVerifyNanos;
+		long primaryDescriptorVerifiedBytes;
+		long companionDescriptorVerifiedBytes;
+		long descriptorVerifyNanos;
+		long skippedPayloadBytes;
+		long skippedPayloadVerifyNanos;
+		long descriptorDecodeNanos;
+
+		void verifiedFrame(boolean companion, int bytes, long start) {
+			descriptorVerifyNanos += System.nanoTime() - start;
+			if (companion) {
+				companionDescriptorVerifiedBytes += bytes;
+			} else {
+				primaryDescriptorVerifiedBytes += bytes;
+			}
+		}
+
+		// Difference across a codec call excludes the nested verifiers. Parsing, section digests,
+		// allocation, reconstruction and admission still belong to the decoder.
+		long decodeClock() {
+			return System.nanoTime() - descriptorVerifyNanos - csfVerifyNanos - lexicalVerifyNanos
+					- skippedPayloadVerifyNanos;
+		}
+
+		@Override
+		public String toString() {
+			return "csfMappedBytes=" + csfMappedBytes + ", lexicalMappedBytes=" + lexicalMappedBytes
+					+ ", mappedVerifyNanos=" + (csfVerifyNanos + lexicalVerifyNanos)
+					+ ", csfVerifyNanos=" + csfVerifyNanos + ", lexicalVerifyNanos=" + lexicalVerifyNanos
+					+ ", primaryDescriptorVerifiedBytes=" + primaryDescriptorVerifiedBytes
+					+ ", companionDescriptorVerifiedBytes=" + companionDescriptorVerifiedBytes
+					+ ", descriptorVerifyNanos=" + descriptorVerifyNanos + ", descriptorDecodeNanos="
+					+ descriptorDecodeNanos
+					+ ", skippedPayloadBytes=" + skippedPayloadBytes + ", skippedPayloadVerifyNanos="
+					+ skippedPayloadVerifyNanos;
+		}
+	}
+
+	final RestoreWork restore;
 	MessageDigest sectionDigest;
 	private final FileChannel payload;
 	final LmdbRoutingResidency lexical;
@@ -45,7 +90,12 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	}
 
 	LmdbSnapshotInput(InputStream verified, FileChannel payload, LmdbRoutingResidency lexical) {
+		this(verified, payload, lexical, new RestoreWork());
+	}
+
+	LmdbSnapshotInput(InputStream verified, FileChannel payload, LmdbRoutingResidency lexical, RestoreWork restore) {
 		super(verified);
+		this.restore = restore;
 		this.lexical = lexical;
 		this.payload = payload;
 	}
@@ -70,6 +120,13 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		}
 	}
 
+	/** Called only by the CSF reader after verifying the full read-only extent, including padding. */
+	@InternalUseOnly
+	public void verifiedCsfExtent(int bytes, long start) {
+		restore.csfVerifyNanos += System.nanoTime() - start;
+		restore.csfMappedBytes += bytes;
+	}
+
 	MemorySegment map(Arena arena, int size) throws IOException {
 		return map(arena, size, null);
 	}
@@ -82,6 +139,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long offset = payload.position();
 		int length = LmdbSnapshotCodec.aligned(size);
 		LmdbSnapshotCodec.check(offset % 16384 == 0 && length <= payload.size() - offset);
+		long start = System.nanoTime();
 		var extent = payload.map(FileChannel.MapMode.READ_ONLY, offset, length, arena);
 		var digest = LmdbSnapshotCodec.sha256();
 		for (int i = 0; i < length; i += 1 << 20) {
@@ -95,6 +153,8 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		}
 		LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest()));
 		LmdbSnapshotCodec.checkCancelled();
+		restore.lexicalVerifyNanos += System.nanoTime() - start;
+		restore.lexicalMappedBytes += length;
 		if (protection != null) {
 			protection.protect(extent);
 		}

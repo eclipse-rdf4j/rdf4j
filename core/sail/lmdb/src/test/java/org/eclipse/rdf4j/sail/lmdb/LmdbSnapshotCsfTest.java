@@ -156,6 +156,8 @@ class LmdbSnapshotCsfTest {
 						: ImmutablePagedQuadCsfIndex.readSnapshot(in, limited)) {
 				}
 			}).isInstanceOf(LmdbSnapshotCodec.AdmissionRefusedException.class);
+			assertThat(in.restore.csfMappedBytes).isZero();
+			assertThat(in.restore.csfVerifyNanos).isZero();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		byte[] damaged = Files.readAllBytes(payload);
@@ -168,6 +170,8 @@ class LmdbSnapshotCsfTest {
 						: ImmutablePagedQuadCsfIndex.readSnapshot(in, budget)) {
 				}
 			}).isExactlyInstanceOf(IOException.class);
+			assertThat(in.restore.csfMappedBytes).isZero();
+			assertThat(in.restore.csfVerifyNanos).isZero();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

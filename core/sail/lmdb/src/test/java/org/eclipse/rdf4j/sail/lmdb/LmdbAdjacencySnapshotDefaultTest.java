@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -46,6 +47,51 @@ class LmdbAdjacencySnapshotDefaultTest {
 	private static final String REQUIRE_RESTORE = "rdf4j.lmdb.directAdjacency.snapshot.requireRestore";
 	private static final String OTHER_LAYOUT = "rdf4j.lmdb.adjacency.futureSetting";
 	private static final String WARN_FREE = "rdf4j.query.breaker.warn.free.mb";
+
+	@Test
+	@ClearSystemProperty(key = ENABLED)
+	void restoreSeparatesMappedVerificationFromDescriptorReconstruction(@TempDir File directory) throws Exception {
+		seed(directory);
+		checkOpen(directory, 6, true);
+		long descriptor = Files.size(directory.toPath().resolve("adjacency.snapshot.meta"));
+		long mapped = Files.size(directory.toPath().resolve("adjacency.snapshot")) - LmdbSnapshotFiles.HEADER;
+		assertThat(mapped).isPositive();
+		var logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		var events = new ListAppender<ILoggingEvent>();
+		var previous = logger.getLevel();
+		try {
+			events.start();
+			logger.addAppender(events);
+			logger.setLevel(Level.INFO);
+			checkOpen(directory, 0, false);
+			checkOpen(directory, 0, false);
+			var messages = events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(line -> line.startsWith("Restored LMDB adjacency checkpoint for " + directory))
+					.toList();
+			assertThat(messages).hasSize(2).allSatisfy(line -> {
+				assertThat(line).contains("csfMappedBytes=" + mapped + ",", "lexicalMappedBytes=0,",
+						"primaryDescriptorVerifiedBytes=" + descriptor + ",");
+				long verified = restoreField(line, "mappedVerifyNanos");
+				long frames = restoreField(line, "descriptorVerifyNanos");
+				long decode = restoreField(line, "descriptorDecodeNanos");
+				assertThat(verified).isPositive();
+				assertThat(frames).isPositive();
+				assertThat(decode).isPositive();
+				assertThat(verified + frames + decode).isLessThanOrEqualTo(restoreField(line, "imageNanos"));
+			});
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+		}
+	}
+
+	private static long restoreField(String line, String name) {
+		var match = Pattern.compile("\\b" + name + "=(\\d+)").matcher(line);
+		assertThat(match.find()).as(name).isTrue();
+		return Long.parseLong(match.group(1));
+	}
 
 	@Test
 	@ClearSystemProperty(key = ENABLED)
