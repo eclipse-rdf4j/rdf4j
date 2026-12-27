@@ -19078,19 +19078,23 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					// LMDB consumed this pointer before another gated close/rollback can inspect it.
 					releaseNativeWriteTransactionOwnership(publication);
 				}
+				if (result == MDB_SUCCESS) {
+					// Recorded while the gate still keeps readers out: a planner whose snapshot holds this commit
+					// must find it recorded as an own one, or it is refused the predicate domains.
+					lastNativeCommitSucceeded = true;
+					long observed = trustedPostCommitTransactionId(nativeId, priorNativeId);
+					if (startupInitializationInProgress) {
+						startupExpectedLastTransactionId = observed;
+					}
+					if (indexesOnly && observed == nativeId) {
+						recordIndexWorkerCommit(nativeId);
+					}
+					lastTrustedNativeTransactionId = observed;
+				}
 			} finally {
 				associationGate.unlockWrite();
 			}
 			if (result == MDB_SUCCESS) {
-				lastNativeCommitSucceeded = true;
-				long observed = trustedPostCommitTransactionId(nativeId, priorNativeId);
-				if (startupInitializationInProgress) {
-					startupExpectedLastTransactionId = observed;
-				}
-				if (indexesOnly && observed == nativeId) {
-					recordIndexWorkerCommit(nativeId);
-				}
-				lastTrustedNativeTransactionId = observed;
 				completeCompressedValueMutation(overlay);
 				synchronized (unusedRevisionIds) {
 					unusedRevisionIds.removeAll(reclaimedRevisionIds);
