@@ -21,6 +21,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
@@ -491,15 +492,18 @@ class LmdbNativeValuesFilterFoldShapesTest {
 			for (Repository repository : List.of(nativeStore, genericStore)) {
 				try (RepositoryConnection connection = repository.getConnection()) {
 					// only a predicate whose objects are all small xsd:integer values gets an ordered range scan
+					// ex:far makes the range too wide for the packed planner to list its values instead of scanning it
 					connection.prepareUpdate(PREFIXES + """
 							INSERT DATA {
 							  ex:a ex:size 1 ; ex:kind ex:k1 . ex:b ex:size 2 ; ex:kind ex:k2 .
 							  ex:c ex:size 3 ; ex:kind ex:k3 . ex:d ex:size 4 ; ex:kind ex:k1 .
+							  ex:far ex:size -100000 .
 							  ex:box ex:holds ex:a , ex:b , ex:c , ex:d .
 							}
 							""").execute();
 				}
 			}
+			SoftAssertions soft = new SoftAssertions();
 			for (String optional : List.of(
 					"?e ex:size ?n FILTER(?e IN (ex:c, ex:d))",
 					"?e ex:size ?n VALUES ?e { ex:c ex:d }",
@@ -510,9 +514,11 @@ class LmdbNativeValuesFilterFoldShapesTest {
 				List<String> expected = rows(genericStore, query);
 				assertThat(expected).as("MemoryStore:\n%s", query).isNotEmpty();
 				String plan = explain(nativeStore, query);
-				assertThat(plan).as("the range must be part of the scan:\n%s", query).contains("range=posc[");
-				assertThat(rows(nativeStore, query)).as("%s\n%s", query, plan).isEqualTo(expected);
+				// the rows are checked for every form, also when an earlier form has lost its range scan
+				soft.assertThat(rows(nativeStore, query)).as("%s\n%s", query, plan).isEqualTo(expected);
+				soft.assertThat(plan).as("the range must be part of the scan:\n%s", query).contains("range=posc[");
 			}
+			soft.assertAll();
 		} finally {
 			nativeStore.shutDown();
 			genericStore.shutDown();

@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.Or;
@@ -49,6 +50,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
@@ -186,10 +188,10 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	/**
-	 * Pushes one exact ordered-integer range through a pure inner-join/extension/union tree to the statement pattern
-	 * that produces the filtered variable. This is runtime-filter relocation at the physical access boundary: values
-	 * outside the range are never decoded into an intermediate row. The transformation preserves bag multiplicity and
-	 * is therefore safe for grouped and non-distinct aggregates too.
+	 * Pushes one exact ordered-integer range through a pure inner-join/filter/extension/union tree to the statement
+	 * pattern that produces the filtered variable. This is runtime-filter relocation at the physical access boundary:
+	 * values outside the range are never decoded into an intermediate row. The transformation preserves bag
+	 * multiplicity and is therefore safe for grouped and non-distinct aggregates too.
 	 */
 	SlotPlan compileTupleWithRangeFilter(TupleExpr expr, ValueExpr condition, boolean duplicateInsensitive) {
 		OrderedRangeFilter range = extractOrderedRangeFilter(condition);
@@ -217,6 +219,20 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			}
 			return joinDrivenByRight(join, observed, duplicateInsensitive, () -> compileTupleWithRangeFilter(
 					join.getRightArg(), condition, variable, duplicateInsensitive));
+		}
+		if (expr instanceof Filter filter) {
+			// Both conditions have to hold, so the range can be tested first, inside the scan.
+			var reads = FilterBindingScope.conditionBindingReads(filter.getCondition());
+			if (!reads.complete() || !FilterBindingScope.allowsAllConditionBindings(filter)) {
+				return null;
+			}
+			return requiring(reads.bindingNames(), () -> {
+				SlotPlan arg = compileTupleWithRangeFilter(filter.getArg(), condition, variable, duplicateInsensitive);
+				NativeBooleanFilter other = arg == null ? null
+						: compileBoolean(filter.getCondition(), SlotPlan.assuredMask(arg));
+				return other == null ? null
+						: SlotPlan.filter(arg, recordFilterOutcomes(filter, other), placeableFilterMask(filter));
+			});
 		}
 		if (expr instanceof Extension) {
 			Extension extension = (Extension) expr;
