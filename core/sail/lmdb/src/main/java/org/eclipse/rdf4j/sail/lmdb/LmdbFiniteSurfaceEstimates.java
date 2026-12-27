@@ -38,14 +38,27 @@ final class LmdbFiniteSurfaceEstimates {
 		return runtime.rootContext(expression);
 	}
 
+	/**
+	 * A surface counts the explicit and the inferred statements together, and its plan is shared by queries that read
+	 * both and queries that read only the explicit ones. Once the store can hold inferred statements, a surface with
+	 * rows is therefore no exact count. No rows in both planes stay an exact zero for either query. The finite binding
+	 * lookup of {@link LmdbPackedCostModel} follows the same rule.
+	 */
+	private Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> published(
+			Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> surface) {
+		return runtime.mayHaveInferred()
+				? surface.map(counted -> counted.surfaceRows() > 0.0d ? counted.inexact() : counted)
+				: surface;
+	}
+
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactAlternativeSurface(TupleExpr expression) {
 		if (!LmdbPlanningGraphEvidence.allows(expression)) {
 			return Optional.empty();
 		}
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
+		return published(scope == null
 				? finiteJoinSurfaceEstimator.estimateAlternative(expression)
-				: scope.finiteSurfaces.estimateAlternative(expression, rootContext(expression));
+				: scope.finiteSurfaces.estimateAlternative(expression, rootContext(expression)));
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactConnectedSurface(TupleExpr expression) {
@@ -53,9 +66,9 @@ final class LmdbFiniteSurfaceEstimates {
 			return Optional.empty();
 		}
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
+		return published(scope == null
 				? finiteJoinSurfaceEstimator.estimateConnected(expression)
-				: scope.finiteSurfaces.estimateConnected(expression, rootContext(expression));
+				: scope.finiteSurfaces.estimateConnected(expression, rootContext(expression)));
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactCorrelatedSurface(
@@ -64,10 +77,10 @@ final class LmdbFiniteSurfaceEstimates {
 			return Optional.empty();
 		}
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
+		return published(scope == null
 				? finiteJoinSurfaceEstimator.estimate(relation, accessKernel)
 				: scope.finiteSurfaces.estimateCorrelated(
-						null, relation, accessKernel, EstimationTier.DECISION_EXACT);
+						null, relation, accessKernel, EstimationTier.DECISION_EXACT));
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactCorrelatedSurface(
@@ -77,10 +90,10 @@ final class LmdbFiniteSurfaceEstimates {
 			return Optional.empty();
 		}
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
+		return published(scope == null
 				? finiteJoinSurfaceEstimator.estimate(correlatedRelation, accessKernel)
 				: scope.finiteSurfaces.estimateCorrelated(
-						frontierStateKey, correlatedRelation, accessKernel, tier);
+						frontierStateKey, correlatedRelation, accessKernel, tier));
 	}
 
 	/** Exact join of the prefix factors and the kernel as one set, priced against a scan allowance of its own. */
@@ -91,10 +104,10 @@ final class LmdbFiniteSurfaceEstimates {
 			return Optional.empty();
 		}
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
+		return published(scope == null
 				? finiteJoinSurfaceEstimator.estimate(prefixFactors, accessKernel, finiteBindingValues,
 						LmdbFiniteJoinSurfaceEstimator.newWholeSetScanBudget())
-				: scope.finiteSurfaces.estimateWholeSet(prefixFactors, accessKernel, finiteBindingValues);
+				: scope.finiteSurfaces.estimateWholeSet(prefixFactors, accessKernel, finiteBindingValues));
 	}
 
 	Optional<LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate> exactDerivedSurface(
@@ -104,9 +117,9 @@ final class LmdbFiniteSurfaceEstimates {
 			return Optional.empty();
 		}
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null
+		return published(scope == null
 				? finiteJoinSurfaceEstimator.estimate(prefixFactors, accessKernel, finiteBindingValues)
-				: scope.finiteSurfaces.estimateDerived(prefixFactors, accessKernel, finiteBindingValues);
+				: scope.finiteSurfaces.estimateDerived(prefixFactors, accessKernel, finiteBindingValues));
 	}
 
 }

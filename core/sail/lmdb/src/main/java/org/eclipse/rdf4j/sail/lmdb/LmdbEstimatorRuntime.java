@@ -186,7 +186,8 @@ final class LmdbEstimatorRuntime {
 		this.frontierSettings = frontierSettings;
 		this.adaptiveEvidenceAllowedSupplier = adaptiveEvidenceAllowedSupplier == null ? () -> true
 				: adaptiveEvidenceAllowedSupplier;
-		this.finiteJoinSurfaceEstimator = new LmdbFiniteJoinSurfaceEstimator(valueStore, tripleStore, cardinalities);
+		this.finiteJoinSurfaceEstimator = new LmdbFiniteJoinSurfaceEstimator(valueStore, tripleStore, cardinalities,
+				storageAccess::mayHaveInferred);
 		PublishedProviders fixed = new PublishedProviders(0L, filters, feedback, statistics);
 		Supplier<PublishedProviders> published = providerSupplier == null ? () -> fixed : providerSupplier;
 		this.frontierScopes = new LmdbFrontierReadScopes(providerSupplier == null);

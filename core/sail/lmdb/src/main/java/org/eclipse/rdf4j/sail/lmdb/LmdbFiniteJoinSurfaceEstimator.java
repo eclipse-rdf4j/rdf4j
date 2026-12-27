@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -77,10 +78,13 @@ final class LmdbFiniteJoinSurfaceEstimator {
 	private static final int MAX_ALTERNATIVE_BRANCHES = 8;
 	private static final int MAX_ALTERNATIVE_FACTOR_OCCURRENCES = 32;
 	private static final long UNBOUND_ID = LmdbFiniteSurfaceRelation.UNBOUND_ID;
+	private static final boolean[] EXPLICIT_PLANE = { true };
+	private static final boolean[] BOTH_PLANES = { true, false };
 
 	private final ValueStore valueStore;
 	private final TripleStore tripleStore;
 	private final LmdbStatementPatternCardinalitySource cardinalities;
+	private final BooleanSupplier mayHaveInferred;
 	private final DefaultEvaluationStrategy filterEvaluationStrategy;
 	private final QueryValueDecoder queryValueDecoder;
 
@@ -93,19 +97,28 @@ final class LmdbFiniteJoinSurfaceEstimator {
 
 	LmdbFiniteJoinSurfaceEstimator(ValueStore valueStore, TripleStore tripleStore,
 			LmdbStatementPatternCardinalitySource cardinalities) {
-		this(valueStore, tripleStore, cardinalities,
+		this(valueStore, tripleStore, cardinalities, () -> false);
+	}
+
+	/**
+	 * @param mayHaveInferred whether the store can hold inferred statements. The surfaces then count both planes.
+	 */
+	LmdbFiniteJoinSurfaceEstimator(ValueStore valueStore, TripleStore tripleStore,
+			LmdbStatementPatternCardinalitySource cardinalities, BooleanSupplier mayHaveInferred) {
+		this(valueStore, tripleStore, cardinalities, mayHaveInferred,
 				valueStore == null ? null
 						: new DefaultEvaluationStrategy(new FiniteSurfaceTripleSource(valueStore), null),
 				null);
 	}
 
 	private LmdbFiniteJoinSurfaceEstimator(ValueStore valueStore, TripleStore tripleStore,
-			LmdbStatementPatternCardinalitySource cardinalities,
+			LmdbStatementPatternCardinalitySource cardinalities, BooleanSupplier mayHaveInferred,
 			DefaultEvaluationStrategy filterEvaluationStrategy,
 			QueryValueDecoder queryValueDecoder) {
 		this.valueStore = valueStore;
 		this.tripleStore = tripleStore;
 		this.cardinalities = cardinalities;
+		this.mayHaveInferred = mayHaveInferred;
 		this.filterEvaluationStrategy = filterEvaluationStrategy;
 		this.queryValueDecoder = queryValueDecoder;
 	}
@@ -113,7 +126,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 	LmdbFiniteJoinSurfaceEstimator queryScoped() {
 		return valueStore == null
 				? this
-				: new LmdbFiniteJoinSurfaceEstimator(valueStore, tripleStore, cardinalities,
+				: new LmdbFiniteJoinSurfaceEstimator(valueStore, tripleStore, cardinalities, mayHaveInferred,
 						filterEvaluationStrategy, new QueryValueDecoder(valueStore));
 	}
 
@@ -798,6 +811,8 @@ final class LmdbFiniteJoinSurfaceEstimator {
 		List<long[]> output = new ArrayList<>();
 		long scanned = alreadyScanned;
 		long matchedInputRows = 0L;
+		// Queries read inferred statements by default. A statement is stored in one of the planes, never in both.
+		boolean[] planes = mayHaveInferred.getAsBoolean() ? BOTH_PLANES : EXPLICIT_PLANE;
 		for (long[] row : input) {
 			int outputSizeBefore = output.size();
 			PatternIds ids = patternIds(pattern, row, slots);
@@ -807,19 +822,21 @@ final class LmdbFiniteJoinSurfaceEstimator {
 			if (ids.zeroRows()) {
 				continue;
 			}
-			try (RecordIterator records = tripleStore.getTriples(txn, ids.subjectId(), ids.predicateId(),
-					ids.objectId(), ids.contextId(), true)) {
-				long[] quad;
-				while ((quad = records.next()) != null) {
-					if (!scanBudget.tryConsume()) {
-						return null;
-					}
-					scanned++;
-					long[] merged = merge(row, slots, pattern, quad);
-					if (merged != null && passes(merged, slots, conditions)) {
-						output.add(merged);
-						if (output.size() > MAX_ROWS) {
+			for (boolean explicit : planes) {
+				try (RecordIterator records = tripleStore.getTriples(txn, ids.subjectId(), ids.predicateId(),
+						ids.objectId(), ids.contextId(), explicit)) {
+					long[] quad;
+					while ((quad = records.next()) != null) {
+						if (!scanBudget.tryConsume()) {
 							return null;
+						}
+						scanned++;
+						long[] merged = merge(row, slots, pattern, quad);
+						if (merged != null && passes(merged, slots, conditions)) {
+							output.add(merged);
+							if (output.size() > MAX_ROWS) {
+								return null;
+							}
 						}
 					}
 				}
@@ -1179,6 +1196,12 @@ final class LmdbFiniteJoinSurfaceEstimator {
 		SurfaceEstimate withCardinalityProbes(int probes) {
 			return new SurfaceEstimate(surfaceRows, prefixRows, matchedPrefixRows, scannedRows, branchCount, exact,
 					probes, surfaceRelation);
+		}
+
+		/** The same counts as an estimate, for a query that may read only a part of the statements counted. */
+		SurfaceEstimate inexact() {
+			return new SurfaceEstimate(surfaceRows, prefixRows, matchedPrefixRows, scannedRows, branchCount, false,
+					cardinalityProbes, surfaceRelation);
 		}
 
 		/** The surface with its values, which can read them from the dictionary, or {@code null}. */
