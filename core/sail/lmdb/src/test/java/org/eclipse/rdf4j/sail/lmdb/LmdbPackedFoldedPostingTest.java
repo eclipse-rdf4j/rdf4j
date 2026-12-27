@@ -94,6 +94,42 @@ class LmdbPackedFoldedPostingTest {
 	}
 
 	@Test
+	void ordinalOrderIncludesEarlierFramesAndEveryLocalStep() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		long prefix = ValueIds.createId(ValueIds.T_LITERAL, 0);
+		long[] ids = new long[BATCH];
+		for (int i = 0; i < BATCH; i++) {
+			ids[i] = ValueIds.createId(ValueIds.T_LITERAL, Integer.MAX_VALUE - BATCH + i);
+		}
+		var previous = LmdbLexicalPostingBlock.seal(account, ids, null, true);
+		try {
+			for (int violation : new int[] { -1, 0, 1, BATCH - 1 }) {
+				int[] ordinals = new int[BATCH];
+				for (int i = 0; i < BATCH; i++) {
+					ordinals[i] = Integer.MAX_VALUE + i;
+				}
+				if (violation >= 0) {
+					// A tie with the previous frame, a backstep at the signed cut, or a final duplicate.
+					ordinals[violation] -= violation == 1 ? 2 : 1;
+				}
+				var block = LmdbLexicalPostingBlock.sealOrdinals(account, ordinals, prefix, previous, true);
+				try {
+					assertThat(block.ordered).isEqualTo(violation < 0);
+					for (int i = 0; i < BATCH; i++) {
+						assertThat(block.id(i)).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL,
+								Integer.toUnsignedLong(ordinals[i])));
+					}
+				} finally {
+					block.release();
+				}
+			}
+		} finally {
+			previous.release();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void unprofitableOrUnorderedBlocksPreserveRawIdsAndHonorTightLimits() throws IOException {
 		long[] ids = new SplittableRandom(17576).longs(BATCH).toArray();
 		ids[0] = Long.MAX_VALUE;

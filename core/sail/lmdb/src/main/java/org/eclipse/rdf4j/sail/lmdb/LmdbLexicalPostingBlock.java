@@ -95,6 +95,7 @@ final class LmdbLexicalPostingBlock {
 			long common, LmdbLexicalPostingBlock previous, boolean earlyNative, boolean nativeOnly) {
 		int size = ids == null ? ordinals.length : ids.length;
 		long min = value(ids, ordinals, common, 0), max = min, varying = 0;
+		boolean ascending = previous == null || previous.ordered && Long.compareUnsigned(previous.last, min) < 0;
 		for (int i = 1; i < size; i++) {
 			long id = value(ids, ordinals, common, i);
 			varying |= id ^ min;
@@ -103,6 +104,9 @@ final class LmdbLexicalPostingBlock {
 			}
 			if (Long.compareUnsigned(id, max) > 0) {
 				max = id;
+			} else {
+				// A strictly increasing prefix ends at its maximum. A tie or backstep breaks order for good.
+				ascending = false;
 			}
 		}
 		// Every differing bit is observed even when the running minimum changes. The common
@@ -112,11 +116,6 @@ final class LmdbLexicalPostingBlock {
 		long span = (max - min) >>> shift;
 		int width = Long.compareUnsigned(span, 65535L) <= 0 ? 2
 				: Long.compareUnsigned(span, 0xffffffffL) <= 0 ? 4 : 8;
-		boolean ascending = previous == null || previous.ordered
-				&& Long.compareUnsigned(previous.last, value(ids, ordinals, common, 0)) < 0;
-		for (int i = 1; ascending && i < size; i++) {
-			ascending = Long.compareUnsigned(value(ids, ordinals, common, i - 1), value(ids, ordinals, common, i)) < 0;
-		}
 		if (size == BATCH_SIZE && (earlyNative || previous != null && previous.count >= HEAP_BATCHES)
 				&& LmdbLexicalAnchors.nativePostingsEnabled()) {
 			var block = tryNative(account, ids, ordinals, common, min, shift, width, previous, ascending, earlyNative);
