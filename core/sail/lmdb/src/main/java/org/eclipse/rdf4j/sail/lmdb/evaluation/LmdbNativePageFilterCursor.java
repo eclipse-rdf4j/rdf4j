@@ -138,15 +138,18 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		try {
 			cursor.probe = row.source.newProbe(row.cursorCancellation());
 			cursor.view = cursor.probe.adjacency(pattern.p.constant, bySubject);
-			if (union != null && cursor.view != null) {
+			var language = cursor.view == null || recipe == null && union == null
+					? LmdbNativeLexicalCandidates.LanguageGuard.NONE
+					: LmdbNativeLexicalCandidates.languageGuard(cursor.view, filter, pattern.o.slot, row);
+			if (language.absent()) {
+				cursor.candidates = LmdbNativeLexicalCandidates.empty();
+			} else if (union != null && cursor.view != null) {
 				cursor.candidates = union.resolve(cursor.view, row);
 			} else if (recipe != null && cursor.view != null) {
-				cursor.candidates = LmdbNativeLexicalCandidates.absentLanguage(cursor.view, filter, pattern.o.slot, row)
-						? LmdbNativeLexicalCandidates.empty()
-						: LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row, null, 0, start);
+				cursor.candidates = LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row, null, 0, start);
 			}
 			if (cursor.candidates != null) {
-				cursor.candidates.useLanguageMembership(pattern, filter, row);
+				cursor.candidates.useLanguageMembership(pattern, language, row);
 			} else {
 				// After a posting miss, an unbounded projection can still reuse the incoming
 				// folded runs. Keep explicit posting offers and existing page proofs separate.

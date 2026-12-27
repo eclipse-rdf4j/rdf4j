@@ -3224,37 +3224,55 @@ final class LmdbNativeLexicalCandidates {
 		return key;
 	}
 
-	static boolean absentLanguage(NativeAdjacency view, NativeBooleanFilter filter, int slot, RowState row) {
+	// A complete histogram can also prove that one exact spelling covers the entire range.
+	// This proof belongs to this view and this invocation. Never cache it in the compiled filter.
+	record LanguageGuard(boolean absent, String exact) {
+		static final LanguageGuard NONE = new LanguageGuard(false, null);
+		private static final LanguageGuard ABSENT = new LanguageGuard(true, null);
+	}
+
+	static LanguageGuard languageGuard(NativeAdjacency view, NativeBooleanFilter filter, int slot, RowState row) {
 		var required = LmdbNativePagePredicate.requiredLanguage(filter, slot);
 		if (required == null) {
-			return false;
+			return LanguageGuard.NONE;
 		}
 		// Histogram keys retain the stored spelling. A transformed tag may match a different key.
 		var policy = row.source.queryExecutionPolicy();
 		if (policy == null || policy.langTagCase() != LangTagCase.PRESERVE) {
-			return false;
+			return LanguageGuard.NONE;
 		}
 		if (required instanceof LmdbNativePagePredicate.TagEquality exact) {
 			if (view.languageCount(exact.tag()) != 0) {
-				return false;
+				return new LanguageGuard(false, exact.tag());
 			}
 		} else {
-			// A range may match a subtag even when its exact key is missing. Only a complete
-			// histogram for this snapshot can exclude every matching tag.
 			var cancellation = row.cursorCancellation();
-			boolean[] possible = { false };
-			if (!view.visitLanguageCounts((tag, weight) -> {
-				cancellation.checkpoint();
-				if (weight < 0 || weight > 0 && required.test(tag)) {
-					possible[0] = true;
+			class Matches {
+				String single;
+				boolean unknown;
+
+				void accept(String tag, long weight) {
+					cancellation.checkpoint();
+					if (weight < 0) {
+						unknown = true;
+					} else if (!unknown && weight > 0 && required.test(tag)) {
+						// Even a second spelling of the same range invalidates single-tag membership.
+						unknown = single != null;
+						single = tag;
+					}
 				}
-			}) || possible[0]) {
-				return false;
+			}
+			var matches = new Matches();
+			if (!view.visitLanguageCounts(matches::accept) || matches.unknown) {
+				return LanguageGuard.NONE;
+			}
+			if (matches.single != null) {
+				return new LanguageGuard(false, matches.single);
 			}
 		}
 		row.cursorCancellation().checkpointNow();
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalAbsentLanguageActual", 1);
-		return true;
+		return LanguageGuard.ABSENT;
 	}
 
 	static LmdbNativeLexicalCandidates empty() {
@@ -3716,10 +3734,9 @@ final class LmdbNativeLexicalCandidates {
 
 	// A necessary equality can reject a candidate even when the substring has never been seen.
 	// Only a standalone equality scan may publish its mask. The sampling hint proves no individual row.
-	void useLanguageMembership(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
-		if (LmdbNativePagePredicate.requiredLanguage(filter,
-				pattern.o.slot) instanceof LmdbNativePagePredicate.TagEquality equality) {
-			long key = LmdbNativePagePredicate.Language.membershipKey(equality.tag(), row);
+	void useLanguageMembership(PatternPlan pattern, LanguageGuard guard, RowState row) {
+		if (guard.exact() != null) {
+			long key = LmdbNativePagePredicate.Language.membershipKey(guard.exact(), row);
 			if (key != 0 && row.source.hasTrigramMembership(pattern.p.constant, key)) {
 				languageKey = key;
 			}

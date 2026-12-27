@@ -297,6 +297,8 @@ final class LmdbNativeLexicalPageBounds {
 						results.add(result);
 					}
 				};
+				var language = filter == null ? LmdbNativeLexicalCandidates.LanguageGuard.NONE
+						: LmdbNativeLexicalCandidates.languageGuard(view, filter.filter, slot, row);
 				if (filter == null) {
 					// Lexical snapshots require canonical lowercase tag bytes. BCP 47 formatting
 					// changes only case, so two distinct histogram keys cannot merge here.
@@ -305,12 +307,12 @@ final class LmdbNativeLexicalPageBounds {
 							|| results.size() > limit) {
 						return null;
 					}
-				} else if (!LmdbNativeLexicalCandidates.absentLanguage(view, filter.filter, slot, row)) {
+				} else if (!language.absent()) {
 					var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
 					if (candidates == null) {
 						return null;
 					}
-					candidates.useLanguageMembership(pattern, filter.filter, row);
+					candidates.useLanguageMembership(pattern, language, row);
 					if (!groupCandidates(candidates, view, row, filter, slot, limit, emit)) {
 						return null;
 					}
@@ -504,7 +506,8 @@ final class LmdbNativeLexicalPageBounds {
 						}
 					}
 				}
-				if (LmdbNativeLexicalCandidates.absentLanguage(labels, start.filter(), slot, row)) {
+				var language = LmdbNativeLexicalCandidates.languageGuard(labels, start.filter(), slot, row);
+				if (language.absent()) {
 					return BigInteger.ZERO;
 				}
 				long pairKey = LmdbNativeLexicalCandidates.pairRecipe(recipe)
@@ -517,7 +520,7 @@ final class LmdbNativeLexicalPageBounds {
 				if (candidates == null) {
 					return null;
 				}
-				candidates.useLanguageMembership(start.labels(), start.filter(), row);
+				candidates.useLanguageMembership(start.labels(), language, row);
 				// Each label context contributes the entire matching subject range on the other side.
 				// The check run is sorted by unsigned subject then context, so two seeks include all graphs.
 				BigInteger total = BigInteger.ZERO;
@@ -755,7 +758,9 @@ final class LmdbNativeLexicalPageBounds {
 				if (view == null) {
 					return null;
 				}
-				if (recipe != null && LmdbNativeLexicalCandidates.absentLanguage(view, input.filter, slot, row)) {
+				var guard = recipe == null && union == null ? LmdbNativeLexicalCandidates.LanguageGuard.NONE
+						: LmdbNativeLexicalCandidates.languageGuard(view, input.filter, slot, row);
+				if (guard.absent()) {
 					return BigInteger.ZERO;
 				}
 				// A direct lexical filter contributes one boolean per statement, even when
@@ -767,7 +772,7 @@ final class LmdbNativeLexicalPageBounds {
 								: LmdbNativeLexicalCandidates.resolve(view, recipe, row, null, 0,
 										LmdbNativeLexicalCandidates.Start.countDriver(input));
 						if (candidates != null) {
-							candidates.useLanguageMembership(pattern, input.filter, row);
+							candidates.useLanguageMembership(pattern, guard, row);
 							long total = 0;
 							while (candidates.advance(view, row, slot, input.filter)) {
 								total = Math.addExact(total, candidates.weight());
