@@ -166,4 +166,67 @@ A failed new trial is removed only after confirming ownership and reader exit. S
 managed roots are retained intentionally. Retire them separately after the series ends
 and all readers have stopped.
 
+### Run selected Jupiter methods on one retained pair
+
+The [example checks](../docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/RetainedLmdbExample.java)
+verify a label and the total statement count on a whole-subject sample. They use
+[SampleAdjacency](../docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/SampleAdjacency.java)
+to open the store, check adjacency work and wait for checkpoint completion.
+[RetainedLmdbCheck](../docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/RetainedLmdbCheck.java)
+launches one no-argument Jupiter method and checks that it succeeded.
+
+This optional macOS example uses JDK 27 and targets Java 25. It changes no server
+or library requirements. Set `TEST_CP` to an ordered, absolute JAR classpath with a
+compatible LMDB reader, Sail repository, logging and their dependencies, plus JUnit
+Jupiter API and engine and the matching Platform launcher. The local check used JUnit
+6.1.3. Use a new private `build` directory. From the checkout root run
+
+```bash
+probes=docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache
+"$JAVA_HOME/bin/javac" --release 25 -proc:none -cp "$TEST_CP" -d "$build/classes" \
+  "$probes/RetainedLmdbCheck.java" "$probes/RetainedLmdbExample.java" "$probes/SampleAdjacency.java"
+"$JAVA_HOME/bin/jar" --create --file "$build/launcher.jar" -C "$build/classes" .
+```
+
+Put the resulting `launcher.jar` first in `jars`, followed by the same dependency JARs.
+Use canonical absolute paths. Pin each JAR in `runtime` along with `bin/java`, `release`,
+`lib/modules`, `lib/libjli.dylib` and `lib/server/libjvm.dylib` from the trusted
+`JAVA_HOME`. Obtain these SHA-256 values independently. Class directories, wildcards,
+argument files, manifest classpaths and JAR indexes referring to other filenames are
+unsupported. Use the same working directory and environment throughout. Set
+`adjacency_mib` to the approved memory limit for this sample and keep the other
+fixture inputs and fresh reports directory as above.
+
+```python
+import os
+from pathlib import Path
+
+java = Path(os.environ['JAVA_HOME']).resolve() / 'bin/java'
+example = 'org.eclipse.rdf4j.sail.lmdb.RetainedLmdbExample'
+checks = (example + '#labelIsPresent', example + '#statementCount')
+command = [java, '-ea', '--enable-native-access=ALL-UNNAMED', '{snapshot}',
+           f'-Drdf4j.lmdb.test.expectedStatements={seed.stored}',
+           f'-Drdf4j.lmdb.test.adjacencyMiB={adjacency_mib}',
+           '-cp', os.pathsep.join(map(str, jars)), 'org.eclipse.rdf4j.sail.lmdb.RetainedLmdbCheck',
+           '{selector}', '{store}']
+pin = None
+for index, check in enumerate(checks):
+    pin = run(cache, managed, seed, command, reports / f'check-{index}.log',
+              runtime=runtime, timeout=600, selector=check, allowed_selectors=checks,
+              create_log=reports / 'initial-build.log' if index == 0 else None,
+              expected_sha256=pin)
+    with (reports / f'pin-{index}.txt').open('x') as record:
+        record.write(pin + '\n')
+```
+
+The first method runs on the build and its required restore. Each later method runs
+once on a mandatory restore. The receipt records the method. Only the choice within
+the original set of up to 64 exact ASCII `Class#method` selectors can change. New
+settings, artifacts or selectors require a new series. Other trusted read-only tests
+can use the same protocol if they open the path from `rdf4j.lmdb.test.retainedStore`,
+verify results and close cleanly. The fixture helper runs the prebuilt checks directly.
+It does not invoke Maven or convert a Maven receipt into a fixture pin. With ordinary
+`mvnf`, extra properties after `--` prevent direct Surefire reuse and changing their values
+can trigger reinstallation.
+
 Run `python3 -I -B scripts/test_lmdb_retained_fixture.py -v` for the tiny macOS checks.

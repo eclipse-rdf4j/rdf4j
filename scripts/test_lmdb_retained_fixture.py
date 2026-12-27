@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_lmdb_fixture import RUN, Setup, capture, companion, sha
@@ -82,6 +83,108 @@ if '-Drdf4j.lmdb.directAdjacency.snapshot.requireExistingPostings=true' in sys.a
             self.assertEqual(1, text.count('pass3SourceVisits=0'))
             self.assertNotIn('Saved LMDB', text)
         self.assertEqual('values/data.mdb', (self.source / files[1]).read_text())
+
+    def focused_reader(self, *, result="print('Verified focused LMDB test', sys.argv[-2])"):
+        launcher = self.root / 'launcher'
+        launcher.write_text(f'#!{self.exe} -I\n' + self.reader(companion('ok')[4]) + '\n' + result + '\n')
+        launcher.chmod(0o700)
+        jars = (self.root / 'checks.jar', self.root / 'reader.jar')
+        for jar in jars:
+            with zipfile.ZipFile(jar, 'w') as archive:
+                archive.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\r\n\r\n')
+        self.runtime.update((str(path), sha(path)) for path in (launcher, *jars))
+        self.command = [str(launcher), '{snapshot}', '-cp', os.pathsep.join(map(str, jars)),
+                        'example.Reader', '{selector}', '{store}']
+        return ['LabelTest#first', 'LabelTest#second', 'other.JoinTest#check']
+
+    def test_public_focused_mode_refuses_a_pinned_script(self):
+        import lmdb_retained_fixture as retained
+        checks = self.focused_reader()
+        with self.assertRaisesRegex(ValueError, 'JDK'):
+            retained.run(self.cache, self.path, self.seed, self.command, self.root / 'first',
+                         runtime=self.runtime, timeout=10, create_log=self.root / 'build',
+                         selector=checks[0], allowed_selectors=checks)
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.root / 'build').exists())
+
+    def test_jar_index_must_reference_only_itself(self):
+        checks = self.focused_reader()
+        jar = self.root / 'checks.jar'
+        for name in ('other.jar', 'checks.jar'):
+            with zipfile.ZipFile(jar, 'w') as archive:
+                archive.writestr('META-INF/INDEX.LIST', f'JarIndex-Version: 1.0\n\n{name}\nexample\n')
+            self.runtime[str(jar)] = sha(jar)
+            if name != jar.name:
+                with self.assertRaisesRegex(ValueError, 'implicit classpath'):
+                    self.local('wrong', selector=checks[0], allowed_selectors=checks)
+                self.assertFalse(self.path.exists())
+        self.local('first', selector=checks[0], allowed_selectors=checks)
+
+    def test_three_pinned_checks_reuse_one_pair(self):
+        checks = self.focused_reader()
+        pin = None
+        for i, selector in enumerate(checks):
+            name = f'check-{i}'
+            pin = self.local(name, pin, selector=selector, allowed_selectors=checks)
+            receipt = json.loads(self.receipt.read_text())
+            self.assertEqual(selector, receipt['selector'])
+            if not i:
+                identity = receipt['settings'], (self.store / 'triples/data.mdb').stat().st_ino
+            self.assertEqual(identity, (receipt['settings'], (self.store / 'triples/data.mdb').stat().st_ino))
+            text = (self.root / name).read_text()
+            self.assertEqual(1, text.count('pass3SourceVisits=0'))
+            self.assertEqual(1, text.count('without extension'))
+            self.assertEqual(1, text.count('Verified focused LMDB test ' + selector))
+        build = (self.root / 'build').read_text()
+        self.assertEqual(1, build.count('pass3SourceVisits=6'))
+        self.assertIn('Verified focused LMDB test ' + checks[0], build)
+
+    def test_unproven_check_cannot_publish_a_receipt(self):
+        checks = self.focused_reader(result="print('Verified focused LMDB test LabelTest#first')")
+        pin = self.local('first', selector=checks[0], allowed_selectors=checks)
+        with self.assertRaisesRegex(ValueError, 'focused test'):
+            self.local('wrong', pin, selector=checks[1], allowed_selectors=checks)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(pin, sha(self.path / 'claimed.json'))
+
+    def test_focused_contract_is_fixed_before_claim(self):
+        checks = self.focused_reader()
+        args = dict(selector=checks[0], allowed_selectors=checks)
+        pin = self.local('first', **args)
+        for edit in (dict(selector='OtherTest#check'), dict(allowed_selectors=checks[:2]),
+                     dict(selector='Test#*', allowed_selectors=checks + ['Test#*']),
+                     dict(command=self.command[:1] + ['-Dchanged=true'] + self.command[1:]),
+                     dict(command=self.command[:-2] + ['{selector}', '{selector}', '{store}']),
+                     dict(runtime={p: h for p, h in self.runtime.items() if not p.endswith('/checks.jar')})):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                self.local('wrong', pin, **{**args, **edit})
+        (self.root / 'reader.jar').write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'runtime mismatch'):
+            self.local('wrong', pin, **args)
+        self.assertFalse((self.root / 'wrong').exists())
+        self.assertEqual(pin, sha(self.receipt))
+
+    def test_implicit_classpath_is_refused_before_creating(self):
+        checks = self.focused_reader()
+        reader = self.root / 'reader.jar'
+        with zipfile.ZipFile(reader, 'w') as archive:
+            archive.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\r\nClass-Path: unsigned.jar\r\n\r\n')
+        self.runtime[str(reader)] = sha(reader)
+        with self.assertRaisesRegex(ValueError, 'implicit classpath'):
+            self.local('first', selector=checks[0], allowed_selectors=checks)
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.root / 'build').exists())
+
+    def test_ambiguous_or_absent_check_discards_only_the_new_pair(self):
+        for i, reported in enumerate(('if restore:', 'if not restore:', 'for _ in range(2):')):
+            with self.subTest(reported=reported):
+                output = reported + "\n    print('Verified focused LMDB test', sys.argv[-2])"
+                checks = self.focused_reader(result=output)
+                with self.assertRaisesRegex(ValueError, 'focused test'):
+                    self.local('check' + str(i), selector=checks[0], allowed_selectors=checks,
+                               create_log=str(self.root / f'build-{i}'))
+                self.assertFalse(self.path.exists())
+                self.assertTrue(self.source.is_dir())
 
     def test_complete_pages_do_not_prove_posting_admission(self):
         # This reader restores every lexical page and the companion, but ignores

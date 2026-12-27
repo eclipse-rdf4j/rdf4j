@@ -11,15 +11,29 @@ import shutil
 import stat
 import sys
 import uuid
+import zipfile
 
 import lmdb_fixture as fixtures
 from lmdb_fixture import samples, seeds
 
 
-def run(cache, root, seed, command, log, *, runtime, timeout, create_log=None, expected_sha256=None):
+def run(cache, root, seed, command, log, *, runtime, timeout, create_log=None, expected_sha256=None,
+        selector=None, allowed_selectors=()):
     """Build once with create_log, or strictly reopen with the last returned independent pin."""
+    if selector is not None or allowed_selectors:
+        home = Path(os.environ.get('JAVA_HOME', '')).resolve(strict=True)
+        seeds.require(os.environ.get('JAVA_HOME') and isinstance(command, list) and len(command) >= 7
+                      and str(command[0]) == str(home / 'bin/java')
+                      and command[-3] == 'org.eclipse.rdf4j.sail.lmdb.RetainedLmdbCheck',
+                      'expected the trusted JDK and retained launcher')
+        paths = {Path(p) for p in runtime}
+        seeds.require(all(home / name in paths for name in ('release', 'lib/modules', 'lib/libjli.dylib',
+                                                           'lib/server/libjvm.dylib'))
+                      and re.search(r'^JAVA_VERSION="27[.][^"]+"$', (home / 'release').read_text(), re.MULTILINE),
+                      'pin the JDK 27 runtime')
     return _run(cache, root, seed, command, log, runtime=runtime, timeout=timeout, floor=fixtures._FLOOR,
-                create_log=create_log, expected_sha256=expected_sha256)
+                create_log=create_log, expected_sha256=expected_sha256,
+                selector=selector, allowed_selectors=allowed_selectors)
 
 
 def _inventory(arm):
@@ -66,7 +80,47 @@ def _restored(log, store, companion):
                       'unproven restore or additional repair')
 
 
-def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log=None, expected_sha256=None):
+def _focused(argv, pins, selector, allowed):
+    # Only the final reader arguments may vary, never a VM option, entry point or classpath.
+    name = r'(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*'
+    seeds.require(isinstance(allowed, (tuple, list)) and 1 <= len(allowed) <= 64
+                  and all(isinstance(s, str) and re.fullmatch(name + r'#[A-Za-z_]\w*', s, re.ASCII) for s in allowed)
+                  and len(set(allowed)) == len(allowed) and selector in allowed, 'invalid focused test selection')
+    seeds.require(len(argv) >= 7 and argv[-5] == '-cp' and re.fullmatch(name, argv[-3], re.ASCII)
+                  and argv[-2:] == ('{selector}', '{store}') and argv.count('{selector}') == 1
+                  and argv[1:-5].count('{snapshot}') == 1
+                  and all(s in ('{snapshot}', '-ea') or s.startswith((
+                      '-Drdf4j.', '-Djava.io.tmpdir=', '-Xmx', '-Xms', '-XX:ActiveProcessorCount=',
+                      '--enable-native-access=')) for s in argv[1:-5]), 'expected a fixed focused reader')
+    jars = argv[-4].split(os.pathsep)
+    paths = dict(pins)
+    seeds.require(all(s.endswith('.jar') and Path(s) in paths for s in jars), 'pin every focused classpath jar')
+    # A manifest or legacy JAR index can bring in classes outside the pinned list.
+    for jar in jars:
+        with zipfile.ZipFile(jar) as archive:
+            for entry in archive.infolist():
+                name = entry.filename.upper()
+                if name == 'META-INF/INDEX.LIST':
+                    seeds.require(entry.file_size <= 1 << 20, 'oversized JAR index')
+                    names = [s for s in archive.read(entry).splitlines() if s.endswith(b'.jar')]
+                    seeds.require(names == [os.fsencode(Path(jar).name)], 'implicit classpath via JAR index')
+                if name == 'META-INF/MANIFEST.MF':
+                    seeds.require(entry.file_size <= 1 << 20 and not any(
+                        line.lower().startswith(b'class-path:') for line in archive.read(entry).splitlines()),
+                        'implicit classpath or oversized JAR manifest')
+    return (*argv[:-2], selector, '{store}')
+
+
+def _verified(log, selector):
+    if selector is not None:
+        marker = 'Verified focused LMDB test '
+        with log.open() as lines:
+            proofs = [line.rstrip() for line in lines if line.startswith(marker)]
+        seeds.require(proofs == [marker + selector], 'missing or ambiguous focused test proof')
+
+
+def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log=None, expected_sha256=None,
+         selector=None, allowed_selectors=()):
     import fcntl
 
     cache, root = Path(cache), Path(root)
@@ -89,6 +143,9 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
     seeds.require(Path(argv[0]) in dict(pins), 'pin the absolute executable')
     seeds.require(os.access(argv[0], os.X_OK), 'reader is not executable')
     contract = [str(cache), str(root), asdict(seed), argv, [(str(p), h) for p, h in pins]]
+    if selector is not None or allowed_selectors or '{selector}' in argv:
+        argv = _focused(argv, pins, selector, allowed_selectors)
+        contract.append(sorted(allowed_selectors))
     settings = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
     closed, claimed = root / 'closed.json', root / 'claimed.json'
     with fixtures._interrupts() as check:
@@ -135,6 +192,7 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
                                for name, record in manifest['files'].items() if name not in mutable})
             if creating:
                 arm.run(argv, logs[1], mode='build', runtime=runtime, timeout=timeout)
+                _verified(logs[1], selector)
                 arm._run(argv, runtime, timeout, logs[0], 'restore', retain_postings=True)
             else:
                 def verify_claim(path):
@@ -153,6 +211,7 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
 
                 arm._run(argv, runtime, timeout, logs[0], 'restore', claim=claim, retain_postings=True)
             _restored(logs[0], arm.store, fixtures._REFERENCE in arm.image)
+            _verified(logs[0], selector)
             files = _inventory(arm)
             seeds.require((prepared not in manifest['files'] or prepared in arm.state)
                           and all(files.get(name, [None])[-1] == sha for name, sha in provenance.items()),
@@ -161,8 +220,11 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
             if not creating:
                 verify_claim(claimed)
             check()
-            seeds.emit(closed, dict(settings=settings, image=arm.image, files=files, lastSealVerified=False,
-                                    invocation=uuid.uuid4().hex))
+            record = dict(settings=settings, image=arm.image, files=files, lastSealVerified=False,
+                          invocation=uuid.uuid4().hex)
+            if selector is not None:
+                record['selector'] = selector
+            seeds.emit(closed, record)
             pin = seeds.sha(closed)
             if not creating:
                 verify_claim(claimed)
