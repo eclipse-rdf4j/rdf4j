@@ -1065,9 +1065,22 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private boolean deferParallelDigits;
 	private MixedOffer mixedOffer;
 
-	record MixedOffer(BitSet predicates, LmdbAdjacencyMemoryAccount account) {
+	record MixedOffer(BitSet predicates, LmdbAdjacencyMemoryAccount account, long grant, long priority) {
 		boolean includes(int slot) {
 			return slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && predicates.get(slot / 4);
+		}
+
+		void report() {
+			if (LmdbLexicalCoverage.traceBuild()) {
+				long peak = account.highWaterBytes();
+				var live = account.searchGrowth(1, 1, 0);
+				logger.info("Adjacency mixed posting budget: owners={} grantBytes={} protectedBytes={} "
+						+ "peakBytes={} borrowedPeakBytes={} heapRefusals={} budgetRefusals={} "
+						+ "liveHeapBytes={} liveNativeBytes={}",
+						predicates.cardinality(), grant, priority, peak, Math.max(0, peak - grant),
+						account.searchHeapRefusals(), account.searchBudgetRefusals(), live.heapBytes(),
+						live.bytes() - live.heapBytes());
+			}
 		}
 	}
 
@@ -1148,15 +1161,15 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				&& !LmdbTrigramIndex.digitsEnabled()) {
 			// Preserve the priority sample and at least its full 64-byte-per-key forecast. Only
 			// the remainder is available to extra owners, including their concurrent fragments.
-			long spare = available - Math.max(sampleBytes, priorityKeys * 64);
-			offerMixed(index, spare, selected);
+			long priority = Math.max(sampleBytes, priorityKeys * 64);
+			offerMixed(index, available - priority, priority, selected);
 		}
 		return selected;
 	}
 
 	// The ordinary restore offer needs completely literal pages. When a single page
 	// contains exceptions, the initial scan can still collect and prove their identities.
-	private void offerMixed(ImmutablePagedQuadCsfIndex index, long spare, Sampling selected) {
+	private void offerMixed(ImmutablePagedQuadCsfIndex index, long spare, long priority, Sampling selected) {
 		long perKey = 64 + Math.ceilDiv(64L * selected.anchors(), LmdbLexicalAnchors.ALL);
 		long metadata = 1024L + Math.ceilDiv(index.predicateCount(), 64L) * Long.BYTES;
 		if (spare < metadata + MIN_POSTING_KEYS * perKey || headCharge == null
@@ -1181,7 +1194,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 		}
 		if (!predicates.isEmpty()) {
-			mixedOffer = new MixedOffer(predicates, account.childBudget(spare - metadata));
+			// The heap forecast selects owners. It is not a second cap on their native and heap
+			// payloads. Above this allowance every growth must leave the full priority forecast
+			// available on the live parent, in addition to its normal publication and heap checks.
+			long grant = spare - metadata;
+			mixedOffer = new MixedOffer(predicates, account.guardedBudget(grant, priority), grant, priority);
 		}
 	}
 
@@ -2141,7 +2158,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				stop = true;
 				notifyAll();
 			}
-			drain();
+			try {
+				drain();
+			} finally {
+				if (mixedOffer != null) {
+					mixedOffer.account.finishHeadroom();
+				}
+			}
 			Throwable cleanup = null;
 			for (int i = 0; i < fragments.length; i++) {
 				Fragment f = fragments[i];
@@ -2164,7 +2187,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				subjectHeads = null;
 				literalSources = null;
 				characterSources = null;
-				mixedOffer = null;
+				if (mixedOffer != null) {
+					cleanup = close(cleanup, mixedOffer::report);
+					mixedOffer = null;
+				}
 				cleanup = close(cleanup, headCharge::close);
 			}
 			if (languageWorkers != null) {

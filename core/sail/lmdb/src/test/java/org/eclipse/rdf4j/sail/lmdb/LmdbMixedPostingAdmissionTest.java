@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.List;
+import java.util.SplittableRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -35,6 +36,12 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
@@ -200,11 +207,56 @@ class LmdbMixedPostingAdmissionTest {
 		verify(directory, 78L << 20, true, false);
 	}
 
+	@Test
+	void availableParentFundsMixedPayloadWithoutDroppingPriority(@TempDir File directory) throws Exception {
+		seed(directory, false, false, true);
+		verify(directory, 78L << 20, true, false, true);
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void mixedBorrowingReportsOneSharedPeakForParallelWriters(@TempDir File directory) throws Exception {
+		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
+		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
+		System.setProperty(LmdbLexicalCoverage.DETAIL, "true");
+		var coordinator = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		var coverage = (Logger) LoggerFactory.getLogger(LmdbLexicalCoverage.class);
+		Level oldCoordinator = coordinator.getLevel();
+		Level oldCoverage = coverage.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		coordinator.addAppender(events);
+		try {
+			coordinator.setLevel(Level.INFO);
+			coverage.setLevel(Level.INFO);
+			seed(directory, false, false, true);
+			verify(directory, 78L << 20, true, true, true);
+			var budget = events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(line -> line.startsWith("Adjacency mixed posting budget:"))
+					.toList();
+			assertThat(budget).singleElement()
+					.asString()
+					.contains("owners=1 ", "heapRefusals=0 budgetRefusals=0")
+					.containsPattern("borrowedPeakBytes=[1-9][0-9]*");
+		} finally {
+			coordinator.detachAppender(events);
+			events.stop();
+			coordinator.setLevel(oldCoordinator);
+			coverage.setLevel(oldCoverage);
+		}
+	}
+
 	private static LmdbStoreConfig options() {
 		return new LmdbStoreConfig("spoc,posc").setInlineLiterals(false).setValueOverlayEnabled(false);
 	}
 
 	private static void seed(File directory, boolean numericFirst, boolean language) {
+		seed(directory, numericFirst, language, false);
+	}
+
+	private static void seed(File directory, boolean numericFirst, boolean language, boolean wide) {
+		var random = new SplittableRandom(29377);
 		var repository = new SailRepository(new LmdbStore(directory, options().setDirectAdjacencyEnabled(false)));
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
@@ -222,6 +274,13 @@ class LmdbMixedPostingAdmissionTest {
 				var subject = vf.createIRI("urn:s:" + i % 4096);
 				if (i < KEYS) {
 					var text = i == 0 ? "helmet-target" : "medium-" + i;
+					if (wide && i > 0) {
+						var chars = new char[19];
+						for (int n = 0; n < chars.length; n++) {
+							chars[n] = (char) ('A' + random.nextInt(26));
+						}
+						text = new String(chars) + i;
+					}
 					connection.add(subject, mixed, language ? vf.createLiteral(text, "no") : vf.createLiteral(text));
 				}
 				connection.add(subject, primary, vf.createLiteral(i == 0 ? "helmet-label" : "primary-" + i));
@@ -238,6 +297,11 @@ class LmdbMixedPostingAdmissionTest {
 	}
 
 	private static void verify(File directory, long room, boolean expected, boolean edit) throws Exception {
+		verify(directory, room, expected, edit, false);
+	}
+
+	private static void verify(File directory, long room, boolean expected, boolean edit, boolean release)
+			throws Exception {
 		var store = new LmdbStore(directory, options().setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -255,7 +319,12 @@ class LmdbMixedPostingAdmissionTest {
 			ApplierStepping.holdBuildAfterScan(direct);
 			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - room)) {
 				assertThat(hold).isNotNull();
-				values.beforeLexicalWorkerForTest = opens::incrementAndGet;
+				values.beforeLexicalWorkerForTest = () -> {
+					if (opens.incrementAndGet() == 1 && release) {
+						// The forecast has already selected the owners. Another operation now releases its bytes.
+						assertThat(hold.adjustTo(0)).isTrue();
+					}
+				};
 				ApplierStepping.stepUntil(direct, () -> !direct.buildInFlightForTest(), "held scan");
 				var base = direct.publishedStateForTest().base();
 				base.awaitLexicalForTest();
@@ -279,6 +348,19 @@ class LmdbMixedPostingAdmissionTest {
 				}
 				assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(2L * quads);
 				assertThat(opens.get()).isEqualTo(LmdbLexicalBuildCoordinator.workerLimit());
+				if (release) {
+					assertThat(mixed.changes).isNotNull();
+					var index = LmdbLexicalChanges.postings(mixed);
+					var layout = new LmdbLexicalAnchors.Layout();
+					index.recordAnchorLayout(layout);
+					System.out.printf("BORROW room=%d available=%d missing=%d refused=%d discarded=%d bytes=%d%n",
+							room, account.availableBytes(), index.missingBlocks(), layout.refusedBuckets,
+							layout.discardedBuckets, index.bytes());
+					assertThat(account.availableBytes()).isGreaterThan(128L << 20);
+					assertThat(index.missingBlocks()).isZero();
+					assertThat(layout.refusedBuckets).isZero();
+					assertThat(layout.discardedBuckets).isZero();
+				}
 				assertThat(account.searchBudgetRefusals()).isZero();
 				assertThat(account.searchHeapRefusals()).isZero();
 				System.out.printf("MIXED room=%d workers=%d pages=%d corrections=%d charged=%d peak=%d%n",

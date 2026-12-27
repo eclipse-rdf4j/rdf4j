@@ -156,6 +156,167 @@ class LmdbAdjacencyMemoryAccountTest {
 	}
 
 	@Test
+	@RestoreSystemProperties
+	void extraHeapCannotConsumePriorityRoomButSlabPayloadCanUseNativeCapacity() {
+		System.setProperty(WARN_FREE_MB, "0");
+		long mib = 1L << 20;
+		var root = new LmdbAdjacencyMemoryAccount(4096 * mib);
+		try (var lane = root.tryReserveLexicalScratch(64)) {
+			assertThat(lane).isNotNull();
+			long free = root.searchForecastHeap();
+			long room = Math.min(512 * mib, free / 2);
+			long priority = room * 2 / 3;
+			var mixed = root.guardedBudget(32 * mib, priority);
+			try (var pressure = root.tryReserveLexicalScratch(free - room);
+					var tiny = mixed.tryChargeSearch(1024)) {
+				assertThat(pressure).isNotNull();
+				assertThat(tiny).isNotNull();
+				assertThat(root.fitsSearchGrowth(priority)).isTrue();
+				// No heap or native payload is allocated. The existing scratch promise
+				// leaves room for either large array in isolation but not for both.
+				assertThat(mixed.fitsSearchGrowth(priority)).isFalse();
+				assertThat(mixed.tryChargeSearch(priority)).isNull();
+				assertThat(mixed.searchHeapRefusals()).isOne();
+				assertThat(mixed.searchBudgetRefusals()).isZero();
+				assertThat(mixed.fitsSearchGrowth(priority, 512)).isTrue();
+				try (var slab = mixed.tryChargeSearch(512, priority - 512)) {
+					assertThat(slab).isNotNull();
+					assertThat(mixed.searchGrowth(1, 1, 0).heapBytes()).isEqualTo(1536);
+					assertThat(root.fitsSearchGrowth(priority)).isTrue();
+					assertThat(tiny.tryGrowSearchHeap(priority)).isFalse();
+					mixed.finishHeadroom();
+					assertThat(tiny.tryGrowSearchHeap(priority)).isTrue();
+				}
+			}
+			assertThat(mixed.totalChargedBytes()).isZero();
+			assertThat(root.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void speculativeHeapKeepsPriorityRoomEvenWithoutActiveFragments() {
+		var root = new LmdbAdjacencyMemoryAccount(Long.MAX_VALUE);
+		var mixed = root.guardedBudget(1024, Runtime.getRuntime().maxMemory());
+		try (var small = mixed.tryChargeSearch(1024); var nativeSlab = mixed.tryChargeSearch(0, 2048)) {
+			assertThat(small).isNotNull();
+			assertThat(nativeSlab).isNotNull();
+			assertThat(mixed.fitsSearchGrowth(1)).isFalse();
+			assertThat(small.tryGrowSearchHeap(1)).isFalse();
+			assertThat(mixed.searchHeapRefusals()).isOne();
+			mixed.finishHeadroom();
+			assertThat(small.tryGrowSearchHeap(1)).isTrue();
+		}
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void automaticUnicodeExcludesProtectedCapacityFromItsForecast() {
+		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
+		System.clearProperty("rdf4j.lmdb.adjacency.mixedLexicalRegions");
+		var root = new LmdbAdjacencyMemoryAccount(96L << 20);
+		var mixed = root.guardedBudget(32L << 20, 40L << 20);
+		long minimum = LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS;
+		try (var peer = root.tryCharge(MemoryKind.BASE, 24L << 20);
+				var prior = mixed.tryChargeSearch(256)) {
+			assertThat(peer).isNotNull();
+			assertThat(prior).isNotNull();
+			// A second writer cannot count the protected 40 MiB as extra room for its
+			// automatic Unicode directory. It can use real surplus once the peer releases.
+			try (var tight = LmdbTrigramIndex.create(mixed, LmdbLexicalAnchors.ALL, minimum)) {
+				assertThat(tight).isNotNull();
+				assertThat(tight.anchorBytes()).isZero();
+			}
+			assertThat(mixed.availableBytes()).isEqualTo((32L << 20) - 256);
+			assertThat(peer.adjustTo(0)).isTrue();
+			assertThat(mixed.availableBytes()).isEqualTo((56L << 20) - 256);
+			try (var ample = LmdbTrigramIndex.create(mixed, LmdbLexicalAnchors.ALL, minimum)) {
+				assertThat(ample).isNotNull();
+				assertThat(ample.anchorBytes()).isPositive();
+			}
+			mixed.finishHeadroom();
+			assertThat(mixed.availableBytes()).isEqualTo(root.availableBytes());
+		}
+		assertThat(mixed.totalChargedBytes()).isZero();
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void mixedGrowthKeepsPriorityRoomOnlyAboveTheOriginalAllowance() {
+		var root = new LmdbAdjacencyMemoryAccount(4096);
+		var mixed = root.guardedBudget(1536, 2048);
+		assertThatIllegalArgumentException().isThrownBy(() -> root.guardedBudget(-1, 0));
+		assertThatIllegalArgumentException().isThrownBy(() -> root.guardedBudget(1, Long.MAX_VALUE));
+		try (var counters = root.tryCharge(MemoryKind.BUILD_COUNTERS, 80);
+				var incumbent = root.tryCharge(MemoryKind.LEXICAL_SEARCH, 2400);
+				var retained = mixed.tryChargeSearch(1536)) {
+			// The incumbent has already consumed its forecast. Preserve existing funded work
+			// without requiring another 2 KiB on top of that. Keep all 80 bytes for publication.
+			assertThat(counters).isNotNull();
+			assertThat(incumbent).isNotNull();
+			assertThat(retained).isNotNull();
+			assertThat(root.availableBytes()).isEqualTo(80);
+			assertThat(mixed.fitsSearchGrowth(1)).isFalse();
+			assertThat(retained.tryGrowSearchHeap(1)).isFalse();
+			assertThat(retained.bytes()).isEqualTo(1536);
+			assertThat(incumbent.adjustTo(0)).isTrue();
+			assertThat(mixed.fitsSearchGrowth(353, 32)).isFalse();
+			assertThat(mixed.fitsSearchGrowth(352, 32)).isTrue();
+			assertThat(mixed.tryChargeSearch(32, 321)).isNull();
+			try (var slab = mixed.tryChargeSearch(32, 320)) {
+				assertThat(slab).isNotNull();
+				assertThat(mixed.highWaterBytes()).isEqualTo(1888);
+				assertThat(root.availableBytes()).isEqualTo(2048 + 80);
+				assertThat(root.searchGrowth(1, 1, 0).heapBytes()).isEqualTo(1568);
+				assertThat(mixed.searchBudgetRefusals()).isEqualTo(2);
+				assertThat(root.searchBudgetRefusals()).isZero();
+				try (var priority = root.tryChargeSearch(2048)) {
+					assertThat(priority).isNotNull();
+					assertThat(root.availableBytes()).isEqualTo(80);
+				}
+				assertThat(mixed.fitsSearchGrowth(1)).isFalse();
+				mixed.finishHeadroom();
+				mixed.finishHeadroom();
+				assertThat(mixed.fitsSearchGrowth(2048)).isTrue();
+				assertThat(retained.tryGrowSearchHeap(2048)).isTrue();
+				assertThat(root.availableBytes()).isEqualTo(80);
+				assertThat(retained.tryGrowSearchHeap(1)).isFalse();
+			}
+		}
+		assertThat(mixed.totalChargedBytes()).isZero();
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void optionalGrowthStillHonoursHeapAndParentRefusal() {
+		System.setProperty(WARN_FREE_MB, "0");
+		var root = new LmdbAdjacencyMemoryAccount(4096);
+		var mixed = root.guardedBudget(256, 512);
+		try (var lane = root.tryReserveLexicalScratch(64); var held = mixed.tryChargeSearch(256)) {
+			assertThat(lane).isNotNull();
+			assertThat(held).isNotNull();
+			System.setProperty(WARN_FREE_MB, "2147483647");
+			assertThat(mixed.fitsSearchGrowth(128, 32)).isFalse();
+			assertThat(mixed.tryChargeSearch(32, 96)).isNull();
+			assertThat(mixed.searchHeapRefusals()).isOne();
+			assertThat(mixed.searchBudgetRefusals()).isZero();
+			System.setProperty(WARN_FREE_MB, "0");
+			root.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				assertThat(held.tryGrowSearchHeap(1)).isFalse();
+				assertThat(mixed.searchBudgetRefusals()).isOne();
+				assertThat(root.totalChargedBytes()).isEqualTo(256);
+			} finally {
+				root.clearRefusalForTest();
+				mixed.finishHeadroom();
+			}
+		}
+		assertThat(mixed.totalChargedBytes()).isZero();
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void childSearchLeavesPublicationSpaceForSiblingBuilders() {
 		var repository = new LmdbAdjacencyMemoryAccount(4096);
 		var builder = repository.childBudget(2048);

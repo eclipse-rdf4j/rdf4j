@@ -75,7 +75,8 @@ final class LmdbAdjacencyMemoryAccount {
 	private final int mappedPageChargePercent;
 	private final long maxBytes;
 	private final LmdbAdjacencyMemoryAccount parent;
-	private long mappingHeadroom;
+	private long temporaryHeadroom;
+	private long headroomThreshold;
 	private final String repositoryId;
 
 	// Refunds can run on the last reader under memory pressure. Keep counter updates allocation-free.
@@ -157,11 +158,12 @@ final class LmdbAdjacencyMemoryAccount {
 		}
 	}
 
-	private boolean fitsSearchHeap(long bytes) {
+	private boolean fitsSearchHeap(long bytes, long heapHeadroom) {
 		// Any store can be building on this heap. Keep the ordinary search policy once all promises are gone.
 		synchronized (LEXICAL_HEAP) {
-			return (fragmentPublicationBytes == 0 && pendingLexicalHeapBytes == 0)
-					|| fitsLexicalHeapLocked(bytes, chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()]);
+			return (heapHeadroom == 0 && fragmentPublicationBytes == 0 && pendingLexicalHeapBytes == 0)
+					|| (heapHeadroom <= Long.MAX_VALUE - bytes && fitsLexicalHeapLocked(bytes + heapHeadroom,
+							chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()]));
 		}
 	}
 
@@ -524,18 +526,45 @@ final class LmdbAdjacencyMemoryAccount {
 	// This child competes for the same account as updates. Each growth checks the live parent
 	// atomically, including deferred frees. A capacity snapshot alone would race a committer.
 	LmdbAdjacencyMemoryAccount mappingBudget(long headroom) {
-		if (headroom < 0 || headroom > maxBytes) {
-			throw new IllegalArgumentException("invalid mapping headroom");
+		return guardedBudget(0, headroom);
+	}
+
+	// Up to the forecast the parent has already made allowance for this work. Beyond
+	// it reserve space for priority peers on every growth. No bytes are preallocated.
+	LmdbAdjacencyMemoryAccount guardedBudget(long threshold, long headroom) {
+		if (threshold < 0 || headroom < 0 || threshold > maxBytes - headroom) {
+			throw new IllegalArgumentException("invalid budget headroom");
 		}
 		var child = childBudget(maxBytes);
-		child.mappingHeadroom = headroom;
+		child.temporaryHeadroom = headroom;
+		child.headroomThreshold = threshold;
 		return child;
+	}
+
+	private long parentHeadroom(long total, long requested) {
+		return headroomThreshold == 0 || total > headroomThreshold
+				? Math.max(requested, temporaryHeadroom)
+				: requested;
+	}
+
+	// Native payload can borrow from the parent without borrowing Java heap. Protect
+	// priority heap only when the child's actual search heap grows beyond its forecast.
+	private long parentHeapHeadroom(long heapBytes, long requested) {
+		if (heapBytes <= 0 || headroomThreshold == 0 || temporaryHeadroom <= requested) {
+			return requested;
+		}
+		long heap = chargedByKind[MemoryKind.LEXICAL_SEARCH.ordinal()] - nativeSearchBytes;
+		return heapBytes > headroomThreshold - heap ? temporaryHeadroom : requested;
 	}
 
 	// Retained columns can later request siblings for ordinary updates. Remove the speculative
 	// floor once all private allocations are finished. Parent accounting remains unchanged.
-	synchronized void finishMapping() {
-		mappingHeadroom = 0;
+	void finishMapping() {
+		finishHeadroom();
+	}
+
+	synchronized void finishHeadroom() {
+		temporaryHeadroom = 0;
 	}
 
 	String repositoryId() {
@@ -677,7 +706,16 @@ final class LmdbAdjacencyMemoryAccount {
 
 	synchronized long availableBytes() {
 		long local = maxBytes - totalChargedBytes - retiringDeltaBytes;
-		return parent == null ? local : Math.min(local, parent.availableBytes());
+		if (parent == null) {
+			return local;
+		}
+		long live = parent.availableBytes();
+		if (temporaryHeadroom > 0 && headroomThreshold > 0) {
+			// Match growth admission when offering an optional directory to the next writer.
+			long left = Math.max(0, headroomThreshold - totalChargedBytes - retiringDeltaBytes);
+			local = Math.min(local, Math.max(left, live - temporaryHeadroom));
+		}
+		return Math.min(local, live);
 	}
 
 	private enum Admission {
@@ -707,13 +745,19 @@ final class LmdbAdjacencyMemoryAccount {
 	}
 
 	// Check every ancestor exactly as a new posting would, without charging or recording a refusal.
-	synchronized boolean fitsSearchGrowth(long bytes, long heapBytes) {
-		return heapBytes >= 0 && heapBytes <= bytes && bytes <= maxBytes - totalChargedBytes - retiringDeltaBytes
-				&& pressure(bytes, 0, heapBytes) == Admission.GRANTED
-				&& (parent == null || parent.fitsSearchGrowth(bytes, heapBytes));
+	boolean fitsSearchGrowth(long bytes, long heapBytes) {
+		return fitsSearchGrowth(bytes, heapBytes, 0, 0);
 	}
 
-	private Admission pressure(long bytes, long headroom, long searchHeapBytes) {
+	private synchronized boolean fitsSearchGrowth(long bytes, long heapBytes, long headroom, long heapHeadroom) {
+		return heapBytes >= 0 && heapBytes <= bytes && bytes <= maxBytes - totalChargedBytes - retiringDeltaBytes
+				&& pressure(bytes, headroom, heapBytes, heapHeadroom) == Admission.GRANTED
+				&& (parent == null || parent.fitsSearchGrowth(bytes, heapBytes,
+						parentHeadroom(totalChargedBytes + bytes, headroom),
+						parentHeapHeadroom(heapBytes, heapHeadroom)));
+	}
+
+	private Admission pressure(long bytes, long headroom, long searchHeapBytes, long heapHeadroom) {
 		long required = headroom;
 		if (searchHeapBytes >= 0) {
 			// Each ancestor already includes its children. Add its publication space only once.
@@ -722,7 +766,8 @@ final class LmdbAdjacencyMemoryAccount {
 				return Admission.PUBLICATION;
 			}
 			required += publication;
-			if (parent == null && (!fitsHeap(publication + searchHeapBytes) || !fitsSearchHeap(searchHeapBytes))) {
+			if (parent == null
+					&& (!fitsHeap(publication + searchHeapBytes) || !fitsSearchHeap(searchHeapBytes, heapHeadroom))) {
 				return Admission.HEAP;
 			}
 		}
@@ -732,9 +777,14 @@ final class LmdbAdjacencyMemoryAccount {
 		return Admission.GRANTED;
 	}
 
-	private synchronized Admission reserve(MemoryKind kind, long bytes, long headroom, long searchHeapBytes) {
+	private Admission reserve(MemoryKind kind, long bytes, long headroom, long searchHeapBytes) {
+		return reserve(kind, bytes, headroom, searchHeapBytes, 0);
+	}
+
+	private synchronized Admission reserve(MemoryKind kind, long bytes, long headroom, long searchHeapBytes,
+			long heapHeadroom) {
 		requireKindAndNonNegative(kind, bytes);
-		Admission admission = pressure(bytes, headroom, searchHeapBytes);
+		Admission admission = pressure(bytes, headroom, searchHeapBytes, heapHeadroom);
 		if (admission != Admission.GRANTED) {
 			return admission;
 		}
@@ -750,7 +800,8 @@ final class LmdbAdjacencyMemoryAccount {
 			return Admission.LIMIT;
 		}
 		if (parent != null) {
-			var result = parent.reserve(kind, bytes, Math.max(headroom, mappingHeadroom), searchHeapBytes);
+			var result = parent.reserve(kind, bytes, parentHeadroom(newTotal, headroom), searchHeapBytes,
+					parentHeapHeadroom(searchHeapBytes, heapHeadroom));
 			if (result != Admission.GRANTED) {
 				if (result == Admission.LIMIT || searchHeapBytes < 0) {
 					refusedBytes = Math.addExact(refusedBytes, bytes);
