@@ -1,5 +1,10 @@
 # Substring access under memory pressure
 
+The [lowercase mask experiment](lowercase-masks.md) separates fallback page
+rejection from the work done by the posting cursor. On the 10% whole-subject
+sample, the masks could skip 7.28% of label pages for `helmet`. The selected
+posting route needed to verify only 893 of 72.7 million object IDs.
+
 The [write and fold comparison](write-fold/README.md) follows 9,600 graph edits
 through pinned readers, consolidation and checkpoint recovery. Six of 24 JVMs
 changed the amount of work done during the run. The tables include those cases
