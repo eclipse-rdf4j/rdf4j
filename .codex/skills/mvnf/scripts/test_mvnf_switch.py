@@ -77,7 +77,7 @@ elif args[-1] == "verify":
 
     def invoke(self, target="first", *, clean=False, extra=(), expected=0, standard=False, **settings):
         command = [sys.executable, "-B", str(Path(__file__).with_name("mvnf.py")), "--workspace", "local",
-                   "--mvn", str(self.maven), "core/" + target, "--retain-logs"]
+                   "--mvn", str(self.maven), target if "/" in target else "core/" + target, "--retain-logs"]
         if clean:
             command.append("--clean")
         command.extend(["--", "-Dtest=Example#run", *extra])
@@ -325,6 +325,35 @@ elif args[-1] == "verify":
             else:
                 self.receipt.write_text(content)
             self.assert_rebuilt(self.invoke(), "first")
+
+    def test_tool_cannot_reuse_stale_fixture_after_last_upstream_test_is_removed(self):
+        root = self.root / "pom.xml"
+        root.write_text(root.read_text().replace("</modules>", "<module>tools/server</module></modules>"))
+        target = self.root / "tools/server"
+        target.mkdir(parents=True)
+        pom = (self.root / "core/first/pom.xml").read_text().replace(">first<", ">server<")
+        (target / "pom.xml").write_text(pom.replace("</dependency>", "<type>test-jar</type></dependency>"))
+        fixture = self.root / "core/api/src/test/java/Fixture.java"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text("class Fixture {}")
+        # Reactor clean removes the build output while the old installed JAR remains.
+        self.maven.write_text(self.maven.read_text().replace('elif args[-1] == "verify":', """
+    built = path("rdf4j.build.root") / "example/api/1/api-1-tests.jar"
+    built.unlink(missing_ok=True)
+    if Path("core/api/src/test/java/Fixture.java").exists():
+        built.parent.mkdir(parents=True, exist_ok=True)
+        built.write_bytes(b"fixture")
+        (base / built.name).write_bytes(built.read_bytes())
+elif args[-1] == "verify":
+    assert (path("maven.repo.local.head") / "example/api/1/api-1-tests.jar").read_bytes() == b"fixture"
+"""))
+        self.invoke("tools/server", standard=True)
+        self.assertTrue(self.receipt.is_file())
+        self.assertEqual(["verify"], [cmd[-1] for cmd in self.invoke("tools/server", standard=True)])
+        fixture.unlink()
+        commands = self.invoke("tools/server", standard=True, expected=2)
+        self.assertEqual(["install"], [command[-1] for command in commands])
+        self.assertFalse(self.receipt.exists())
 
     def test_missing_clean_test_jar_never_falls_back_to_an_older_repository(self):
         pom = self.root / "core/first/pom.xml"

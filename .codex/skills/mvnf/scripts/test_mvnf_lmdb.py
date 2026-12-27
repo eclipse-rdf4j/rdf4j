@@ -163,11 +163,33 @@ if '{self.artifact}' == 'rdf4j-sail-lmdb':
         generated.mkdir(exist_ok=True)
         for name in ('BenchmarkList', 'CompilerHints'):
             (generated / name).write_text(name)
-        manifest = target / 'maven-status/maven-compiler-plugin/testCompile/default-testCompile/createdFiles.lst'
-        manifest.parent.mkdir(parents=True, exist_ok=True)
-        manifest.write_text('META-INF/BenchmarkList\\nMETA-INF/CompilerHints\\n')
         if Path('consume-hints').exists():
             (generated / 'CompilerHints').unlink()
+if args[-1] == 'verify':
+    status = target / 'maven-status/maven-compiler-plugin'
+    main = status / 'compile/default-compile/createdFiles.lst'
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.write_text("Main.class\\n")
+    manifest = status / 'testCompile/default-testCompile/createdFiles.lst'
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    generated = "META-INF/BenchmarkList\\nMETA-INF/CompilerHints\\n" if '{self.artifact}' == 'rdf4j-sail-lmdb' else ""
+    manifest.write_text("ExampleTest.class\\n" + generated)
+    # Model the compiler completing after the classes even on coarse filesystems.
+    if manifest.stat().st_ctime_ns <= (target / 'test-classes/ExampleTest.class').stat().st_ctime_ns:
+        import subprocess
+        subprocess.run([sys.executable, '-B', '-c',
+                        'import pathlib,sys; pathlib.Path(sys.argv[1]).touch()', str(manifest)], check=True)
+    if Path('alter-compiled').exists():
+        action, relative = Path('alter-compiled').read_text().split()
+        item = target / relative
+        if action == 'remove':
+            item.unlink()
+        elif action == 'replace':
+            previous = item.stat()
+            item.write_bytes(b'replacement')
+            os.utime(item, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        elif action == 'add':
+            item.write_bytes(b'other')
 if Path('mutate-properties').exists():
     (target / 'classes/maven-config.properties').write_text('modified')
 if not named and not Path("wrong-profile").exists():
@@ -409,6 +431,37 @@ class DirectCoreTest(DirectFixture):
                             "</property></activation></profile></profiles></settings>")
         for _ in range(2):
             self.assertEqual("verify", self.invoke()[-1])
+
+    def test_settings_activation_change_requires_clean_install_and_verification(self):
+        marker = self.root / "jdk-marker"
+        settings = self.root / ".m2/settings.xml"
+        settings.parent.mkdir()
+        settings.write_text('<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"><profiles><profile>'
+                            f'<id>new-jdk</id><activation><file><exists>{marker}</exists></file></activation>'
+                            '<properties><maven.compiler.release>26</maven.compiler.release></properties>'
+                            '</profile></profiles></settings>')
+        for named in (True, False):
+            with self.subTest(named=named):
+                marker.unlink(missing_ok=True)
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                marker.touch()
+                self.calls.unlink()
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                commands = [json.loads(line) for line in self.calls.read_text().splitlines()]
+                self.assertEqual("install", commands[-2][-1])
+                self.assertIn("clean", commands[-2])
+
+    def test_new_direct_proof_rejects_changed_or_incomplete_class_outputs(self):
+        marker = self.root / "alter-compiled"
+        for action in ("replace classes/Main.class", "remove test-classes/ExampleTest.class",
+                       "add test-classes/Extra.class", "remove maven-status/maven-compiler-plugin/"
+                       "testCompile/default-testCompile/createdFiles.lst"):
+            with self.subTest(action=action):
+                marker.write_text(action)
+                self.test.write_text("class ExampleTest {} // " + action)
+                self.assertEqual("verify", self.invoke()[-1])
+                marker.unlink()
+                self.assertEqual(["clean", "verify"], self.invoke()[-2:])
 
     def test_direct_core_never_regenerates_lmdb_properties(self):
         self.assertEqual("verify", self.invoke()[-1])

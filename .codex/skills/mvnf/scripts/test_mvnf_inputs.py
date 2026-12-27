@@ -119,6 +119,18 @@ class InstallInputsTest(unittest.TestCase):
         with self.assertRaises(OSError):
             self.context()
 
+    def test_settings_profiles_cannot_import_untracked_compiler_inputs(self) -> None:
+        for path in ("home/.m2/settings.xml", "maven/conf/settings.xml"):
+            for item in ("<activation><file><missing>/external/flag</missing></file></activation>",
+                         "<activation><property><name>!it.test</name></property></activation>",
+                         "<properties><maven.compiler.executable>/external/javac</maven.compiler.executable>"
+                         "</properties>"):
+                settings = self.write(path, "<settings><profiles><profile><id>local</id>" + item
+                                      + "</profile></profiles></settings>")
+                with self.subTest(path=path, value=item), self.assertRaises(OSError):
+                    self.context()
+                settings.unlink()
+
     def test_workspace_arguments_are_volatile_only_when_runner_owned(self) -> None:
         for option in ("-Dmaven.repo.local.head=", "-Drdf4j.build.root="):
             self.assertNotEqual(self.context(named=False), self.context(option + "/other", named=False))

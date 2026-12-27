@@ -79,6 +79,16 @@ for goal in goals:"""))
                 self.assertNotIn('clean', args)
                 self.assertEqual(direct, self.invoke(named=named)[-len(direct):])
 
+    def test_successful_verify_cannot_certify_classes_changed_after_compilation(self):
+        marker = self.root / 'during'
+        for named in (True, False):
+            with self.subTest(named=named):
+                marker.write_text('classes/Main.class')
+                self.assertEqual('verify', self.invoke(named=named)[-1])
+                marker.unlink()
+                args = self.invoke(named=named, selector='ExampleTest#next')
+                self.assertEqual(['clean', 'verify'], args[-2:])
+
     def test_class_and_resource_mutations_during_the_test_are_not_reusable(self):
         self.prepare(True)
         for name in ("classes/Main.class", "test-classes/ExampleTest.class", "test-classes/META-INF/CompilerHints",

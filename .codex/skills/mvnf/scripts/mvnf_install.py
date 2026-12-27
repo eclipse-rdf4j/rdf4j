@@ -169,6 +169,19 @@ def _sources(root: Path, *, previous: dict | None = None, keys: dict[str, str] |
     return result
 
 
+def _check_activation_inputs(model: ET.Element, path: Path, project: str | None = None) -> None:
+    for marker in model.findall(".//activation/file/*"):
+        # The JDK vector marker and Workbench's npm state are tracked separately.
+        if (project, (marker.text or "").strip()) not in {
+            (".", "${java.home}/legal/jdk.incubator.vector"),
+            ("tools/workbench", "${basedir}/node_modules"),
+        }:
+            raise OSError(f"Unverified file activation in {path}")
+    for name in model.findall(".//activation/property/name"):
+        if (name.text or "").strip().lstrip("!") in {"test", "it.test", "rdf4j.test.tmpRoot"}:
+            raise OSError(f"Selector-dependent activation in {path}")
+
+
 def _check_model_inputs(root: Path, pom: Path) -> ET.Element:
     """Decline reuse if Maven can select inputs outside the fingerprinted model."""
     project = pom.parent.relative_to(root).as_posix()
@@ -178,16 +191,7 @@ def _check_model_inputs(root: Path, pom: Path) -> ET.Element:
         child_pom = pom.parent / name / "pom.xml"
         if "$" in name or not child_pom.is_relative_to(root) or child_pom.resolve() != child_pom:
             raise OSError(f"Unverified module path in {pom}")
-    for marker in model.findall(".//activation/file/*"):
-        # The JDK vector marker and Workbench's npm state are tracked separately.
-        if (project, (marker.text or "").strip()) not in {
-            (".", "${java.home}/legal/jdk.incubator.vector"),
-            ("tools/workbench", "${basedir}/node_modules"),
-        }:
-            raise OSError(f"Unverified file activation in {pom}")
-    for name in model.findall(".//activation/property/name"):
-        if (name.text or "").strip().lstrip("!") in {"test", "it.test", "rdf4j.test.tmpRoot"}:
-            raise OSError(f"Selector-dependent activation in {pom}")
+    _check_activation_inputs(model, pom, project)
 
     for resource in (*model.iter("resource"), *model.iter("testResource")):
         if resource.find("directory") is None:
@@ -315,7 +319,7 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
             if not home.is_absolute():
                 raise OSError("Unresolved Maven home")
             directories.extend(home / name for name in ("bin", "boot", "conf", "lib"))
-            files.append(home / "conf/toolchains.xml")
+            files.extend(home / "conf" / name for name in ("settings.xml", "toolchains.xml"))
         elif line.startswith("Java version: ") and ", runtime: " in line:
             homes.add(Path(line.partition(", runtime: ")[2]).resolve())
     if os.environ.get("JAVA_HOME"):
@@ -323,6 +327,10 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
     for file in files:
         if file.name == "toolchains.xml":
             homes.update(_toolchain_homes(file))
+        elif file.name == "settings.xml" and file.exists():
+            # Settings profiles can change compiler inputs without changing
+            # any POM, command, environment variable or settings file.
+            _check_activation_inputs(read_reusable_model(file), file)
     # A JDK can be replaced in place without changing its version string.
     # javac --release reads ct.sym, and the root vector profile tests existence.
     profiles = []
@@ -382,7 +390,7 @@ class BuildChoice:
     def check_test_jars(self, root: Path, paths: WorkspacePaths | None, module: str) -> None:
         # An empty fixture directory can skip test-jar packaging. A successful clean install
         # then leaves an old attachment in the head or silently resolves it from the tail.
-        if self.sources is None or not module.startswith("core/"):
+        if self.sources is None:
             return
         flags = self.install_flags
         selected = set(flags[1].split(",")) if flags and "-am" not in flags else None
@@ -468,6 +476,34 @@ def _core_resources_match(root: Path, module: str, build: Path, sources: dict[st
                         if resources.pop(str(build / "test-classes" / name.decode("ascii")), None) is None:
                             return False
     return resources == expected
+
+
+def _compiler_outputs_match(build: Path) -> bool:
+    """A first successful test may itself have changed what would be certified."""
+    if os.name != "posix":
+        return False
+    status = build / "maven-status/maven-compiler-plugin"
+    completed = status / "testCompile/default-testCompile/createdFiles.lst"
+    try:
+        before = _stamp(completed)
+        for goal, target in (("compile", "classes"), ("testCompile", "test-classes")):
+            manifest = status / goal / f"default-{goal}" / "createdFiles.lst"
+            expected = {name for name in manifest.read_text(encoding="utf-8").splitlines() if name.endswith(".class")}
+            folder = build / target
+            prefix = len(str(folder)) + 1
+            for entry in _files(folder):
+                if not entry.name.endswith(".class"):
+                    continue
+                name = entry.path[prefix:].replace(os.sep, "/")
+                stamp = _stamp(entry)
+                if name not in expected or stamp[0] != before[0] or stamp[-1] >= before[-1]:
+                    return False
+                expected.remove(name)
+            if expected:
+                return False
+        return _stamp(completed) == before
+    except (OSError, UnicodeError):
+        return False
 
 
 def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path, *,
@@ -840,6 +876,9 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
         elif resources is not None and not _core_resources_match(
                 root, module, module_build, sources, resources, main_only=retry and not compiled):
             print("[mvnf] Resource copies diverged. Rechecking the clean target next time.")
+            data["retry"] = "prerequisites"
+        elif choice.direct_verified == run_id and not _compiler_outputs_match(module_build):
+            print("[mvnf] Compiler outputs diverged. Rechecking the clean target next time.")
             data["retry"] = "prerequisites"
         elif compiled and _compiled_before_tests(root, paths, module_build):
             data["retry"] = "compiled-tests" if choice.test_only else "compiled"
