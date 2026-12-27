@@ -1755,7 +1755,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		try {
 			install(base, predicateCount, table);
 			synchronized (this) {
-				if (table != null && !stop && !Thread.currentThread().isInterrupted()) {
+				if (stop || Thread.currentThread().isInterrupted()) {
+					result = "cancelled";
+				} else if (table != null) {
 					base.attachSummaries(table);
 					attached = true;
 				}
