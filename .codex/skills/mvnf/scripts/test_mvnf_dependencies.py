@@ -10,6 +10,7 @@ from mvnf_dependencies import (
     covers_prerequisites,
     guaranteed_prerequisites,
     initial_install_flags,
+    required_test_jars,
     selective_install_flags,
 )
 from mvnf_shared import _matches_install
@@ -62,6 +63,30 @@ class SelectiveInstallTest(unittest.TestCase):
         explicit = self.dependencies("api").replace("</dependency>", "<classifier>tests</classifier></dependency>")
         self.project("bridge", "bridge", explicit)
         self.assertTrue(covers_prerequisites(self.root, "bridge", "unrelated"))
+
+    def test_profile_attachment_requires_evidence_for_switch_and_shared_install(self):
+        for activation, kind in (("<activation><jdk>[25,)</jdk></activation>", "<type>test-jar</type>"),
+                                 ("", "<classifier>tests</classifier>")):
+            with self.subTest(activation=activation):
+                attached = self.dependencies("api").replace("</dependency>", kind + "</dependency>")
+                profile = "<profiles><profile><id>extra</id>" + activation + attached + "</profile></profiles>"
+                self.project("unrelated", "unrelated", profile)
+                self.project("bridge", "bridge", self.dependencies("api"))
+                self.assertFalse(covers_prerequisites(self.root, "bridge", "unrelated"))
+                self.project("bridge", "bridge", attached)
+                self.assertTrue(covers_prerequisites(self.root, "bridge", "unrelated"))
+
+                # An ordinary install may omit an inactive fixture. Sharing a proof
+                # needs evidence even when the dependency is one level upstream.
+                self.project("bridge", "bridge", self.dependencies("api") + profile)
+                self.assertEqual(set(), required_test_jars(self.root, "target"))
+                self.assertFalse(covers_prerequisites(self.root, "target", "unrelated"))
+                flags = initial_install_flags(self.root, "target")
+                artifacts = {"sample/root/1/root-1.pom", "sample/api/1/api-1.pom", "sample/api/1/api-1.jar",
+                             "sample/bridge/1/bridge-1.pom", "sample/bridge/1/bridge-1.jar"}
+                self.assertFalse(_matches_install(self.root.resolve(), "target", flags, artifacts))
+                artifacts.add("sample/api/1/api-1-tests.jar")
+                self.assertTrue(_matches_install(self.root.resolve(), "target", flags, artifacts))
 
     def test_switch_only_towards_proven_predecessors(self) -> None:
         self.assertTrue(covers_prerequisites(self.root, "target", "bridge"))

@@ -205,9 +205,12 @@ def _matches_install(root: Path, module: str, flags: tuple[str, ...], artifacts:
         directory = gav.group_id.replace(".", "/") + "/" + gav.artifact_id + "/" + gav.version
         return directory + "/" + gav.artifact_id + "-" + gav.version
 
-    from mvnf_dependencies import required_test_jars, test_jar_path
+    from mvnf_dependencies import possible_test_jars, test_jar_path
 
-    if any(test_jar_path(gav).as_posix() not in artifacts for gav in required_test_jars(root, module)):
+    # A standalone install can have only the selected project. Reactor installs
+    # must also prove every possibly active fixture, including transitive ones.
+    fixtures = possible_test_jars(root, module) if flags or (root / "pom.xml").is_file() else set()
+    if fixtures is None or any(test_jar_path(gav).as_posix() not in artifacts for gav in fixtures):
         return False
     target = basename(load_project_gav(root / module / "pom.xml"))
     if not flags:
@@ -320,6 +323,10 @@ def _transfer(root: Path, paths: WorkspacePaths, module: str, identity: str,
                 stage = None
             else:
                 digest, _ = _copy_verified_tree(source, output, key, publish=False)
+                # The source tree or base repository can change even during an
+                # uncontended transfer. Check before exposing the private head.
+                if source_current is not None and not source_current():
+                    return False
                 if digest != expected_digest or os.listdir(build) or os.listdir(repository):
                     return False
                 # A single atomic rename replaces only the original empty private head.

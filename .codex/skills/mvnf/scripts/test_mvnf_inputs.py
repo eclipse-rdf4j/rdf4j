@@ -83,6 +83,16 @@ class InstallInputsTest(unittest.TestCase):
             self.assertNotEqual(self.context(named=False), self.context(option + "/other", named=False))
             self.assertEqual(self.context(), self.context(option + "/other"))
 
+    def test_indirect_java_compiler_options_cannot_authorize_build_reuse(self) -> None:
+        options = self.write("compiler.args", "-Dmaven.compiler.release=25")
+        for key in ("MAVEN_OPTS", "JDK_JAVA_OPTIONS"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: f"-Xmx1g @{options}"}):
+                with self.assertRaises(OSError):
+                    self.context()
+        self.write(".mvn/jvm.config", f"@{options}\n")
+        with self.assertRaises(OSError):
+            self.context()
+
     def test_external_compiler_property_from_jvm_configuration_declines(self) -> None:
         with patch.dict(os.environ, {"MAVEN_OPTS": "-Dmaven.compiler.executable=/other/javac"}):
             with self.assertRaises(OSError):

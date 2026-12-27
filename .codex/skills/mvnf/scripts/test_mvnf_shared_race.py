@@ -77,7 +77,7 @@ elif args[-1] == "verify":
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.addCleanup(self.pool.shutdown)
 
-    def start(self, name, *, observe_cache=False):
+    def start(self, name, *, observe_cache=False, edit_during_copy=None):
         launcher = [sys.executable, "-B", "-u"]
         if observe_cache:
             # Observe entry to the real global cache lock in this subprocess.
@@ -93,6 +93,23 @@ sys.argv.pop(0)
 sys.path.insert(0, os.path.dirname(sys.argv[0]))
 runpy.run_path(sys.argv[0], run_name='__main__')
 """])
+        if edit_during_copy:
+            # Change an input in a real borrower, after it has
+            # acquired both locks and started staging its private copy.
+            launcher.extend(["-c", """
+import os, runpy, sys
+source = sys.argv.pop(1)
+def observe(event, args):
+    if event == 'os.mkdir' and args[0] == 'files':
+        old = os.stat(source)
+        with open(source, 'w') as out:
+            out.write('changed')
+        os.utime(source, ns=(old.st_atime_ns, old.st_mtime_ns))
+sys.addaudithook(observe)
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name='__main__')
+""", str(edit_during_copy)])
         worker = subprocess.Popen(
             [*launcher, str(Path(__file__).with_name("mvnf.py")), "--workspace", name,
              "core/target", "--mvn", str(self.fake), "--retain-logs", "--", "-Dtest=Test#" + name],
@@ -209,6 +226,25 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             yield reader
         finally:
             os.close(cache)
+
+    def test_changing_tail_during_restore_requires_private_install(self):
+        self.check_changed_during_restore(".m2_repo/maven-metadata-local.xml")
+
+    def test_changing_dependency_during_restore_requires_private_install(self):
+        self.check_changed_during_restore("core/dependency/src/main/resources/vocabulary.ttl")
+
+    def check_changed_during_restore(self, relative):
+        source = self.root / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("initial")
+        producer, _ = self.start("producer")
+        self.finish(producer)
+        worker, decision = self.start("consumer", edit_during_copy=source)
+        output = self.finish(worker)
+        self.assertEqual("changed", source.read_text())
+        dependency = self.workspaces / "consumer/repository/example/dependency/1/dependency-1.jar"
+        self.assertEqual("consumer", dependency.read_text(), decision + output)
+        self.assertTrue((self.root / "consumer.installed").exists())
 
     def test_shared_cache_waiter_rechecks_changed_inputs(self):
         with self.waiting_cache_reader() as reader:

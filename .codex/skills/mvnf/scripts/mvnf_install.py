@@ -231,6 +231,10 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
     jvm_args = [environment.get(k, "") for k in jvm_keys]
     if jvm_config.exists():
         jvm_args.append(jvm_config.read_text(encoding="utf-8"))
+    # The Java launcher expands @files after Maven's options are assembled.
+    # Their contents can override compiler settings without changing --version.
+    if any(token.lstrip("'\"").startswith("@") for value in jvm_args for token in value.split()):
+        raise OSError("External JVM argument file")
     if _external_layout(inherited + jvm_args) or any("maven.repo.local.tail" in arg for arg in arguments):
         raise OSError("External Maven layout")
     # Maven resolves settings and toolchains relative to the JVM home property.
@@ -543,7 +547,12 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                 nonlocal inputs_changed
                 try:
                     now = _context(repo_root, module, install_cmd, verify_cmd, version_output, named=True)
-                    inputs_changed = context != now or sources != _sources(repo_root)
+                    # The first scan in this invocation already hashed the sources.
+                    # Rewalk the tree with the existing source digest validity checks.
+                    observed = dict(sources=sources, sourceKeys=keys, sourceStart=started)
+                    inputs_changed = context != now or sources != _sources(
+                        repo_root, previous=observed, keys={}, started_ns=time.time_ns(),
+                    )
                 except (OSError, ValueError):
                     # An unverified prerequisite selection requires a full install too.
                     inputs_changed = True

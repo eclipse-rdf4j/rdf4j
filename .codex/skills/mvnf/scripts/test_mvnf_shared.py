@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -315,6 +316,24 @@ publish_shared_install(root, create_workspace_paths(root, "writer"), sys.argv[2]
         (self.writer.repository / self.library).unlink()
         mvnf_shared.publish_shared_install(self.root, self.writer, *args)
         self.assertFalse(mvnf_shared.prepare_shared_install(self.root, self.reader, *args))
+
+    def test_restore_rechecks_settled_sources_without_a_second_content_read(self):
+        self.upstream()
+        pom = self.root / self.module / "pom.xml"
+        dep = ("<dependencies><dependency><groupId>org.eclipse.rdf4j</groupId><artifactId>library</artifactId>"
+               "<version>6.2.0</version></dependency></dependencies>")
+        pom.write_text(pom.read_text().replace("</project>", dep + "</project>"))
+        command = [sys.executable, "-o"]
+        args = (self.root, self.reader, self.module, self.reader.build_root / "target",
+                command + ["install"], command + ["verify"], "Maven")
+        prior = mvnf_install.choose_build(*args, clean=False)
+        key = mvnf_install._prerequisite_identity(prior, self.module)
+        mvnf_shared.publish_shared_install(self.root, self.writer, self.module, key, prior.install_flags)
+        with mock.patch("time.time_ns", return_value=time.time_ns() + 10_000_000_000), \
+                mock.patch.object(mvnf_install, "_source_digest", wraps=mvnf_install._source_digest) as reads:
+            choice = mvnf_install.choose_build(*args, clean=False)
+        self.assertEqual("shared snapshot", choice.previous)
+        self.assertEqual(len(choice.sources), reads.call_count)
 
     def test_dependency_reactor_excludes_only_target(self):
         self.upstream()

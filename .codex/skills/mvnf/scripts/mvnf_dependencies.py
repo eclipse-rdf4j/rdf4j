@@ -240,10 +240,11 @@ def _select(
 
 def _flags(
     repo_root: Path, module: str, changed: frozenset[str] | None, *, unconditional: bool = False,
-    installed: frozenset[str] = frozenset(),
+    installed: frozenset[str] = frozenset(), test_jars: set[ProjectGav] | None = None,
 ) -> tuple[str, ...] | None:
     try:
-        return _select(repo_root.resolve(), module, changed, unconditional=unconditional, installed=installed)
+        return _select(repo_root.resolve(), module, changed, unconditional=unconditional, installed=installed,
+                       test_jars=test_jars)
     except (MavenWorkspaceError, OSError, ValueError, ET.ParseError, RecursionError):
         return None
 
@@ -275,12 +276,18 @@ def guaranteed_prerequisites(repo_root: Path, module: str) -> frozenset[str] | N
 def required_test_jars(repo_root: Path, module: str) -> set[ProjectGav]:
     """The unconditional reactor closure can require fixtures in addition to ordinary JARs."""
     required: set[ProjectGav] = set()
-    try:
-        _select(repo_root.resolve(), module, None, unconditional=True, test_jars=required)
-    except (MavenWorkspaceError, OSError, ValueError, ET.ParseError, RecursionError):
+    if _flags(repo_root, module, None, unconditional=True, test_jars=required) is None:
         # Leave unrecognized models to the full Maven build.
         return set()
     return required
+
+
+def possible_test_jars(repo_root: Path, module: str) -> set[ProjectGav] | None:
+    """A shared install must cover even profile inputs unless activation has been established."""
+    possible: set[ProjectGav] = set()
+    if _flags(repo_root, module, None, test_jars=possible) is None:
+        return None
+    return possible
 
 
 def test_jar_path(gav: ProjectGav) -> Path:
@@ -290,5 +297,8 @@ def test_jar_path(gav: ProjectGav) -> Path:
 
 def covers_prerequisites(repo_root: Path, previous: str, module: str) -> bool:
     installed = guaranteed_prerequisites(repo_root, previous)
-    return (bool(installed) and _flags(repo_root, module, None, installed=installed) == ()
-            and required_test_jars(repo_root, module) <= required_test_jars(repo_root, previous))
+    # The destination can activate another profile. Only unconditional attachments
+    # are known to have been checked when the previous project was installed.
+    requested: set[ProjectGav] = set()
+    return (bool(installed) and _flags(repo_root, module, None, installed=installed, test_jars=requested) == ()
+            and requested <= required_test_jars(repo_root, previous))
