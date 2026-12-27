@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIOException;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -74,6 +75,130 @@ class LmdbSnapshotPostingTest {
 			assertThat(in.read()).isEqualTo(-1);
 			assertThat(payload.position()).isEqualTo(payload.size());
 			return result;
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void repairStripesMergeAndMapWithoutLosingHotWindows() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(96L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int count = 600_001;
+		byte[] descriptor;
+		try (var tail = LmdbTrigramIndex.createWorker(account, sampling, count, alphabet, false);
+				var labels = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			var first = LmdbTrigramIndex.createWorker(account, sampling, count, alphabet, false);
+			char[] text = "大阪 東9京".toCharArray();
+			try {
+				for (int i = 1; i <= count; i++) {
+					var worker = i < count ? first : tail;
+					if (i == count - 1) {
+						first.nextUnicodeStripe();
+					}
+					worker.adjust(ValueIds.createId(ValueIds.T_LITERAL, 2L * i), text, text.length, 1, true);
+					labels.add(text, text.length, text.length, 1);
+				}
+				first.sealWorker();
+				tail.sealWorker();
+				first.absorbWorker(tail);
+				labels.takePostings(first);
+				first = null;
+			} finally {
+				if (first != null) {
+					first.close();
+				}
+			}
+			labels.finishPublication();
+			assertHotStreams(labels, count);
+			descriptor = write(labels::writeSnapshot);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(Files.size(root.resolve("payload"))).isPositive();
+		try (var restored = read(descriptor, in -> LmdbCharacterSummary.readSnapshot(in, account))) {
+			assertHotStreams(restored, count);
+			var layout = new LmdbLexicalAnchors.Layout();
+			restored.recordAnchorLayout(layout);
+			assertThat(layout.nativeBytes).isPositive();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
+	void continuedPostingCannotHideAnUnfundedSegment() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var labels = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			int count = 600_001;
+			labels.enableTrigrams(account, LmdbLexicalAnchors.ALL, count, LmdbTrigramIndex.Alphabet.of(""), false);
+			char[] hot = "大阪".toCharArray();
+			for (int i = 1; i <= count; i++) {
+				labels.add(ValueIds.createId(ValueIds.T_LITERAL, i), hot, hot.length, hot.length, 1);
+			}
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+				assertThat(hold).isNotNull();
+				labels.add(ValueIds.createId(ValueIds.T_LITERAL, 1_000_000), hot, hot.length, hot.length, 1);
+				assertThat(account.searchBudgetRefusals()).isPositive();
+			}
+			labels.add(ValueIds.createId(ValueIds.T_LITERAL, 1_000_001), hot, hot.length, hot.length, 1);
+			labels.sealPostings();
+			labels.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			labels.recordCoverage(layout);
+			assertThat(layout.saturatedBuckets).isZero();
+			assertThat(layout.refusedBuckets).isOne();
+			assertThat(labels.candidateBatches("大阪", false, null)).isNull();
+		}
+		assertThat(account.highWaterBytes()).isLessThanOrEqualTo(account.maxBytes());
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void fundedWorkerStreamsHotAnchorsThroughRestore() throws IOException {
+		int count = 600_001;
+		var account = new LmdbAdjacencyMemoryAccount(96L << 20);
+		byte[] descriptor;
+		try (var labels = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			labels.enableTrigrams(account, LmdbLexicalAnchors.ALL, count, LmdbTrigramIndex.Alphabet.of(""), false);
+			// Adjacent ordinals alternate between two low-byte groups. Use one for ordered checks.
+			char[] text = "大阪 東9京".toCharArray();
+			for (int i = 1; i <= count; i++) {
+				labels.add(ValueIds.createId(ValueIds.T_LITERAL, 2L * i), text, text.length, text.length, 1);
+			}
+			labels.sealPostings();
+			labels.finishPublication();
+			assertHotStreams(labels, count);
+			descriptor = write(labels::writeSnapshot);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var restored = read(descriptor, in -> LmdbCharacterSummary.readSnapshot(in, account))) {
+			assertHotStreams(restored, count);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void assertHotStreams(LmdbCharacterSummary labels, int count) {
+		var layout = new LmdbLexicalAnchors.Layout();
+		labels.recordCoverage(layout);
+		assertThat(layout.refusedBuckets + layout.discardedBuckets).isZero();
+		assertThat(layout.saturatedBuckets).isZero();
+		for (String needle : List.of("大阪", "東9京")) {
+			var cursor = labels.candidateBatches(needle, false, null);
+			assertThat(cursor).as(needle).isNotNull();
+			long[] ids = new long[4096];
+			int seen = 0;
+			int size;
+			while ((size = cursor.applyAsInt(ids)) > 0) {
+				for (int i = 0; i < size; i++) {
+					assertEquals(ValueIds.createId(ValueIds.T_LITERAL, 2L * ++seen), ids[i]);
+				}
+			}
+			assertThat(size).isZero();
+			assertThat(seen).isEqualTo(count);
 		}
 	}
 

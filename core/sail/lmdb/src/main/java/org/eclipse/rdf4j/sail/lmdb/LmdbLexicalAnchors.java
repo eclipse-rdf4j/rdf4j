@@ -74,6 +74,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private int[] frequencies;
 	private PriorStripes priorStripes;
 	private boolean overflowStripe;
+	private boolean streamHotWindows;
 	private RegionBounds regionBounds;
 	// A populated worker may lose a group before it can afford the frequency directory.
 	// Keep one hole inline, or charge a bitmap instead of the counters. Never retain both arrays.
@@ -937,7 +938,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		overflowStripe = unicode() && ranks >= SATURATED && ranks <= 2L * (SATURATED - 1);
 	}
 
+	void streamHotWindows() {
+		streamHotWindows = true;
+	}
+
 	private boolean retainOverflow(int bucket) {
+		if (streamHotWindows) {
+			// As in mergeFrequencies, clamp the ranking estimate, not the posting. No event
+			// has been skipped yet. The crossing event still needs a prepaid slot or a
+			// successful grow(), and any failed growth records a sticky refusal and gap.
+			frequencies[bucket] = SATURATED - 1;
+			return true;
+		}
 		if (!overflowStripe || priorStripes != null) {
 			return false;
 		}
@@ -955,7 +967,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	void nextUnicodeStripe() {
-		if (!unicode() || frequencies == null) {
+		if (streamHotWindows || !unicode() || frequencies == null) {
 			return;
 		}
 		// Leave room for growth comparable to this writer. As always, actual segment
@@ -992,6 +1004,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private void finishStripes() {
+		streamHotWindows = false;
 		overflowStripe = false;
 		if (priorStripes != null) {
 			mergeFrequencies(priorStripes.totals);

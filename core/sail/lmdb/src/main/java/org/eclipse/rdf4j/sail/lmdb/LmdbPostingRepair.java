@@ -504,7 +504,7 @@ final class LmdbPostingRepair {
 					}
 				}
 			} else if (postings == null) {
-				postings = LmdbTrigramIndex.create(account, owner.offer, owner.keys, alphabet, true);
+				postings = LmdbTrigramIndex.createWorker(account, owner.offer, owner.keys, alphabet, true);
 				if (postings == null) {
 					return false;
 				}

@@ -236,6 +236,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return create(account, new Sampling(coverage), keys, alphabet, allowDigits);
 	}
 
+	// Fresh and repair workers own finite, disjoint root ranges. Keep the continuation policy
+	// local to those writers, never inherit it on folds or infer it from persisted frequencies.
+	static LmdbTrigramIndex createWorker(LmdbAdjacencyMemoryAccount account, Sampling sampling, long keys,
+			Alphabet alphabet, boolean allowDigits) {
+		var index = create(account, sampling, keys, alphabet, allowDigits);
+		if (index != null) {
+			index.anchors.streamHotWindows();
+			if (index.mixedRegions != null && index.mixedRegions.unicode()) {
+				index.mixedRegions.streamHotWindows();
+			}
+		}
+		return index;
+	}
+
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, Sampling sampling, long keys, Alphabet alphabet,
 			boolean allowDigits) {
 		int[] extra = alphabet.extra;

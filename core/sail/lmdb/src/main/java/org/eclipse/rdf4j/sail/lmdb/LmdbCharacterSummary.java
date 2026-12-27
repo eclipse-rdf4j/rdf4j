@@ -405,7 +405,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	void enableTrigrams(LmdbAdjacencyMemoryAccount account, Sampling sampling, long keys, Alphabet alphabet,
 			boolean allowDigits) {
 		if (weight == 0 && trigrams == null) {
-			trigrams = LmdbTrigramIndex.create(account, sampling, keys, alphabet, allowDigits);
+			trigrams = LmdbTrigramIndex.createWorker(account, sampling, keys, alphabet, allowDigits);
 		}
 	}
 
