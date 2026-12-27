@@ -24,6 +24,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -205,26 +207,21 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (expr instanceof StatementPattern) {
 			return compileRangeFilterIntoStatementPattern((StatementPattern) expr, condition);
 		}
-		if (expr instanceof Join) {
-			Join join = (Join) expr;
-			SlotPlan leftRange = compileTupleWithRangeFilter(join.getLeftArg(), condition, variable,
-					duplicateInsensitive);
+		if (expr instanceof Join join) {
+			Set<String> observed = observedAcrossNames(join.getLeftArg(), join.getRightArg());
+			SlotPlan leftRange = requiring(observed, () -> compileTupleWithRangeFilter(join.getLeftArg(), condition,
+					variable, duplicateInsensitive));
 			if (leftRange != null) {
-				SlotPlan right = compileTuple(join.getRightArg(), duplicateInsensitive);
+				SlotPlan right = requiring(observed, () -> compileTuple(join.getRightArg(), duplicateInsensitive));
 				return right == null ? null : SlotPlan.join(leftRange, right);
 			}
-			SlotPlan rightRange = compileTupleWithRangeFilter(join.getRightArg(), condition, variable,
-					duplicateInsensitive);
-			if (rightRange != null) {
-				SlotPlan left = compileTuple(join.getLeftArg(), duplicateInsensitive);
-				return left == null ? null : joinFilteredProducer(rightRange, left);
-			}
-			return null;
+			return joinDrivenByRight(join, observed, duplicateInsensitive, () -> compileTupleWithRangeFilter(
+					join.getRightArg(), condition, variable, duplicateInsensitive));
 		}
 		if (expr instanceof Extension) {
 			Extension extension = (Extension) expr;
-			SlotPlan arg = compileTupleWithRangeFilter(extension.getArg(), condition, variable,
-					duplicateInsensitive);
+			SlotPlan arg = requiring(extensionInputNames(extension),
+					() -> compileTupleWithRangeFilter(extension.getArg(), condition, variable, duplicateInsensitive));
 			if (arg == null) {
 				return null;
 			}
@@ -240,6 +237,25 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			return left == null || right == null ? null : SlotPlan.union(left, right);
 		}
 		return null;
+	}
+
+	/**
+	 * Joins a right operand compiled around a selective scan with the left one. The scan drives the join as
+	 * {@link #joinFilteredProducer} orders it, unless the right operand reads a value that only the left one binds.
+	 * That operand must run second, and it must also be compiled second, because a name has no slot before the operand
+	 * that binds it was compiled.
+	 */
+	SlotPlan joinDrivenByRight(Join join, Set<String> observed, boolean duplicateInsensitive,
+			Supplier<SlotPlan> constrainedRight) {
+		Supplier<SlotPlan> compileLeft = () -> compileTuple(join.getLeftArg(), duplicateInsensitive);
+		if (dependsOn(join.getRightArg(), join.getLeftArg())) {
+			SlotPlan left = requiring(observed, compileLeft);
+			SlotPlan right = left == null ? null : requiring(observed, constrainedRight);
+			return right == null ? null : SlotPlan.join(left, right);
+		}
+		SlotPlan right = requiring(observed, constrainedRight);
+		SlotPlan left = right == null ? null : requiring(observed, compileLeft);
+		return left == null ? null : joinFilteredProducer(right, left);
 	}
 
 	/**

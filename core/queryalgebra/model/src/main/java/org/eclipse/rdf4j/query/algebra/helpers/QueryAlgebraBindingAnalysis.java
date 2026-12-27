@@ -1570,7 +1570,9 @@ public final class QueryAlgebraBindingAnalysis {
 			if (dependentWrites) {
 				applyDependentRightWrites(guaranteed, fixed, kinds, right);
 			}
-			return OutputFacts.known(possible, guaranteed, fixed, kinds, input, true, left.retainedInputNames)
+			// An empty operand lists no retained names, but there is no row that could have lost one.
+			Set<String> retained = left.isKnownEmpty() ? input.maybeBoundNames : left.retainedInputNames;
+			return OutputFacts.known(possible, guaranteed, fixed, kinds, input, true, retained)
 					.withOverwrittenInputs(unionOf(left.overwrittenInputNames, right.overwrittenInputNames));
 		}
 		if (expression instanceof Lateral lateral) {

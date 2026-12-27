@@ -17,6 +17,8 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.TripleTerm;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
@@ -30,45 +32,28 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 @Experimental
 final class TripleTermScanPlan implements SlotPlan {
 
-	/** Slot per component, or -1 when the component is a query constant (then the paired constant id applies). */
-	final int subjSlot;
-	final int predSlot;
-	final int objSlot;
-	final int exprSlot;
-	final long subjConst;
-	final long predConst;
-	final long objConst;
-	/** Constant triple-term id restriction when the expression position is a query constant, else UNKNOWN. */
-	final long exprConst;
-	/** A constant component missing from the store: the scan can never match. */
+	final Term subject;
+	final Term predicate;
+	final Term object;
+	final Term expression;
+	/** A fixed value missing from the store: the scan can never match. */
 	final boolean constantMiss;
 	private final long producedMask;
+	private final boolean bindsConstants;
 
-	TripleTermScanPlan(int subjSlot, int predSlot, int objSlot, int exprSlot, long subjConst, long predConst,
-			long objConst, long exprConst, boolean constantMiss) {
-		this.subjSlot = subjSlot;
-		this.predSlot = predSlot;
-		this.objSlot = objSlot;
-		this.exprSlot = exprSlot;
-		this.subjConst = subjConst;
-		this.predConst = predConst;
-		this.objConst = objConst;
-		this.exprConst = exprConst;
+	TripleTermScanPlan(Term subject, Term predicate, Term object, Term expression, boolean constantMiss) {
+		this.subject = subject;
+		this.predicate = predicate;
+		this.object = object;
+		this.expression = expression;
 		this.constantMiss = constantMiss;
-		long mask = 0L;
-		if (subjSlot >= 0) {
-			mask |= 1L << subjSlot;
-		}
-		if (predSlot >= 0) {
-			mask |= 1L << predSlot;
-		}
-		if (objSlot >= 0) {
-			mask |= 1L << objSlot;
-		}
-		if (exprSlot >= 0) {
-			mask |= 1L << exprSlot;
-		}
-		this.producedMask = mask;
+		this.producedMask = slotMask(subject) | slotMask(predicate) | slotMask(object) | slotMask(expression);
+		this.bindsConstants = subject.bindConstant || predicate.bindConstant || object.bindConstant
+				|| expression.bindConstant;
+	}
+
+	private static long slotMask(Term term) {
+		return term.hasSlot() ? 1L << term.slot : 0L;
 	}
 
 	@Override
@@ -76,9 +61,35 @@ final class TripleTermScanPlan implements SlotPlan {
 		if (constantMiss) {
 			return EmptyCursor.INSTANCE;
 		}
-		long subj = subjSlot >= 0 ? row.slots[subjSlot] : subjConst;
-		long pred = predSlot >= 0 ? row.slots[predSlot] : predConst;
-		long obj = objSlot >= 0 ? row.slots[objSlot] : objConst;
+		if (bindsConstants && !(subject.agreesWithBoundSlot(row) && predicate.agreesWithBoundSlot(row)
+				&& object.agreesWithBoundSlot(row) && expression.agreesWithBoundSlot(row))) {
+			// The skipped term-index read can be the first dictionary-snapshot check.
+			row.source.requireTripleTermSnapshot();
+			return EmptyCursor.INSTANCE;
+		}
+		long subj = subject.lookup(row.slots);
+		long pred = predicate.lookup(row.slots);
+		long obj = object.lookup(row.slots);
+		long term = expression.lookup(row.slots);
+		if (term != UNKNOWN) {
+			// The known triple term names the one entry that can match, so the others need not be enumerated.
+			if (!(row.source.lazyValue(term) instanceof TripleTerm known)) {
+				row.source.requireTripleTermSnapshot();
+				return EmptyCursor.INSTANCE;
+			}
+			Value subject = known.getSubject();
+			Value predicate = known.getPredicate();
+			Value object = known.getObject();
+			if (subj != UNKNOWN && !subject.equals(row.source.lazyValue(subj))
+					|| pred != UNKNOWN && !predicate.equals(row.source.lazyValue(pred))
+					|| obj != UNKNOWN && !object.equals(row.source.lazyValue(obj))) {
+				row.source.requireTripleTermSnapshot();
+				return EmptyCursor.INSTANCE;
+			}
+			subj = subj == UNKNOWN ? row.source.idOf(subject) : subj;
+			pred = pred == UNKNOWN ? row.source.idOf(predicate) : pred;
+			obj = obj == UNKNOWN ? row.source.idOf(object) : obj;
+		}
 		// an entry-bound expression slot restricts by the term id; synthetic/interned ids can never match a stored
 		// term, which the synthetic guard in the source's tripleTerms handles by returning the empty iterator
 		RecordIterator terms = row.source.tripleTerms(subj, pred, obj, row.cursorCancellation());
@@ -112,14 +123,14 @@ final class TripleTermScanCursor implements RowCursor {
 		while ((record = terms.next()) != null) {
 			LmdbNativeProbeDeadline.poll(++probePollTick);
 			long termId = record[TripleIndex.CONTEXT_IDX];
-			if (plan.exprConst != UNKNOWN && plan.exprConst != termId) {
+			if (plan.expression.isConstant() && plan.expression.constant != termId) {
 				continue;
 			}
 			int mark = row.mark();
-			if (bindComponent(plan.subjSlot, record[TripleIndex.SUBJ_IDX])
-					&& bindComponent(plan.predSlot, record[TripleIndex.PRED_IDX])
-					&& bindComponent(plan.objSlot, record[TripleIndex.OBJ_IDX])
-					&& bindComponent(plan.exprSlot, termId)) {
+			if (bindComponent(plan.subject, record[TripleIndex.SUBJ_IDX])
+					&& bindComponent(plan.predicate, record[TripleIndex.PRED_IDX])
+					&& bindComponent(plan.object, record[TripleIndex.OBJ_IDX])
+					&& bindComponent(plan.expression, termId)) {
 				activeMark = mark;
 				return true;
 			}
@@ -128,14 +139,14 @@ final class TripleTermScanCursor implements RowCursor {
 		return false;
 	}
 
-	private boolean bindComponent(int slot, long id) {
-		if (slot < 0) {
+	private boolean bindComponent(Term term, long id) {
+		if (!term.hasSlot()) {
 			return true;
 		}
 		if (id == UNKNOWN) {
 			return false;
 		}
-		return row.bind(slot, id);
+		return term.bindConstant ? row.bindOrCheckTerm(term.slot, id) : row.bind(term.slot, id);
 	}
 
 	private void release() {

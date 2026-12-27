@@ -57,7 +57,8 @@ import org.eclipse.rdf4j.sail.TripleSourceIterationWrapper;
  * Implementation of the TripleSource interface using {@link SailDataset}
  */
 @InternalUseOnly
-public class SailDatasetTripleTermSource implements NativeTripleTermSource, StatementRestrictionSourceProvider {
+public class SailDatasetTripleTermSource implements NativeTripleTermSource, StatementRestrictionSourceProvider,
+		NativeTripleTermSource.StatementObjectTerms {
 
 	/** A value-only override may filter the backing dataset. Resolve its dispatch once per subclass. */
 	private static final ClassValue<Boolean> VALUE_ONLY_OVERRIDE = new ClassValue<>() {
@@ -516,6 +517,31 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 	@Override
 	public Function<Value, Value> getValueCapturer() {
 		return dataset.getValueCapturer();
+	}
+
+	@Override
+	@InternalUseOnly
+	public Runnable statementObjectTermValidator() {
+		return exactType ? statementObjectTermValidator(dataset) : null;
+	}
+
+	private static Runnable statementObjectTermValidator(SailDataset dataset) {
+		if (dataset instanceof StatementPreservingSailDataset wrapper) {
+			return statementObjectTermValidator(wrapper.getDelegate());
+		}
+		if (dataset instanceof UnionSailDataset union) {
+			// An ordinary term lookup opens both branches, including the branch without this statement.
+			Runnable left = statementObjectTermValidator(union.getLeftDataset());
+			Runnable right = statementObjectTermValidator(union.getRightDataset());
+			if (left == null || right == null) {
+				return null;
+			}
+			return () -> {
+				left.run();
+				right.run();
+			};
+		}
+		return dataset instanceof StatementObjectTerms source ? source.statementObjectTermValidator() : null;
 	}
 
 	@Override

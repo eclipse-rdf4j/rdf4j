@@ -127,6 +127,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource.StatementObjectTerms;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
@@ -19065,9 +19066,14 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public void requireTripleTermSnapshot() {
+			lease.readView.requireDictionaryTermSnapshot();
+		}
+
+		@Override
 		public RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
 				throws IOException {
-			lease.readView.requireDictionaryTermSnapshot();
+			requireTripleTermSnapshot();
 			return valueStore.getTripleTerms(lease.readView.valueSnapshot(), subj, pred, obj, cancellation);
 		}
 
@@ -20302,7 +20308,7 @@ class LmdbSailStore implements SailStore {
 
 	final class LmdbSailDataset
 			implements SailDataset, NativeLmdbQuerySource, AccessMetadata, LmdbPinnedReadTxnSource,
-			LmdbPhysicalReadComposition, StableStatementSailDataset, BNodeIdResolver {
+			LmdbPhysicalReadComposition, StableStatementSailDataset, BNodeIdResolver, StatementObjectTerms {
 
 		private static final EmptyIteration<Boolean> NO_STATEMENT_MATCHES = new EmptyIteration<>();
 		private static final ExactStatementMatch DIRECT_STATEMENT_HIT = new ExactStatementMatch("direct", true);
@@ -21117,13 +21123,18 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public void requireTripleTermSnapshot() {
+			ensureSnapshot();
+			readView.requireDictionaryTermSnapshot();
+		}
+
+		@Override
 		public RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
 				throws IOException {
 			long readStamp = acquireNativeSourceReadLock();
 			try {
 				assertNativeSourceOpen();
-				ensureSnapshot();
-				readView.requireDictionaryTermSnapshot();
+				requireTripleTermSnapshot();
 				RecordIterator iteration = valueStore.getTripleTerms(readView.valueSnapshot(), subj, pred, obj,
 						nativeTermIterations::remove, cancellation);
 				nativeTermIterations.add(iteration);
@@ -24074,6 +24085,11 @@ class LmdbSailStore implements SailStore {
 			ensureSnapshot();
 			return valueStore.getFormat().isLegacy() ? Set.of()
 					: tripleStore.getPrefixPreservingOrders(txn, fixedMask, possiblyBoundMask);
+		}
+
+		@Override
+		public Runnable statementObjectTermValidator() {
+			return this::requireTripleTermSnapshot;
 		}
 
 		@Override

@@ -28,6 +28,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.IRI;
@@ -48,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Avg;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Count;
@@ -364,6 +366,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 	abstract NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask);
 
 	abstract long placeableFilterMask(ValueExpr condition);
+
+	abstract Set<String> filterConditionInputNames(Filter filter);
 
 	/**
 	 * Applies RDF4J's assignment-error contract to every copy in one Extension node. SPARQL Extend returns the input
@@ -1289,6 +1293,68 @@ abstract class LmdbNativeAggregatePlannerBase {
 		java.util.HashSet<String> required = new java.util.HashSet<>(base);
 		required.addAll(extra);
 		return required;
+	}
+
+	/** Compiles below an operator that reads {@code observed}, so duplicate-insensitive pruning keeps those names. */
+	<T> T requiring(Set<String> observed, Supplier<T> compilation) {
+		Set<String> previousRequired = requiredAggregateNames;
+		requiredAggregateNames = withRequired(previousRequired, observed);
+		try {
+			return compilation.get();
+		} finally {
+			requiredAggregateNames = previousRequired;
+		}
+	}
+
+	/** Whether {@code operand} can read a value that only {@code other} binds, so that it must not run first. */
+	static boolean dependsOn(TupleExpr operand, TupleExpr other) {
+		HashSet<String> reads = new HashSet<>();
+		collectOuterReads(operand, reads);
+		reads.removeAll(operand.getAssuredBindingNames());
+		reads.retainAll(other.getBindingNames());
+		return !reads.isEmpty();
+	}
+
+	/**
+	 * Collects the names that {@code node} reads and that its own patterns can leave unbound. A nested group, the right
+	 * side of an OPTIONAL and the right side of a MINUS cannot see the values of another operand. Running such a group
+	 * after the operand that binds the name could show it the value.
+	 */
+	private static void collectOuterReads(TupleExpr node, Set<String> reads) {
+		if (TupleExprs.isVariableScopeChange(node)) {
+			return;
+		}
+		if (node instanceof Join || node instanceof Union) {
+			collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
+			collectOuterReads(((BinaryTupleOperator) node).getRightArg(), reads);
+			return;
+		}
+		if (node instanceof LeftJoin || node instanceof Difference) {
+			collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
+			return;
+		}
+		HashSet<String> names = new HashSet<>();
+		if (node instanceof Filter filter) {
+			names.addAll(VarNameCollector.process(filter.getCondition()));
+			names.removeAll(filter.getArg().getAssuredBindingNames());
+			collectOuterReads(filter.getArg(), reads);
+		} else if (node instanceof Extension extension) {
+			names.addAll(extensionInputNames(extension));
+			names.removeAll(extension.getArg().getAssuredBindingNames());
+			collectOuterReads(extension.getArg(), reads);
+		} else {
+			names.addAll(VarNameCollector.process(node));
+			names.removeAll(node.getAssuredBindingNames());
+		}
+		reads.addAll(names);
+	}
+
+	static Set<String> extensionInputNames(Extension extension) {
+		HashSet<String> names = new HashSet<>();
+		for (ExtensionElem elem : extension.getElements()) {
+			names.addAll(VarNameCollector.process(elem.getExpr()));
+		}
+		return names;
 	}
 
 	/**

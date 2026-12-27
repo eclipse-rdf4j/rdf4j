@@ -197,6 +197,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public void requireTripleTermSnapshot() {
+		if (tripleTermSource != null) {
+			tripleTermSource.requireTripleTermSnapshot();
+		}
+	}
+
+	@Override
 	public RecordIterator tripleTerms(long subj, long pred, long obj) throws IOException {
 		return tripleTerms(subj, pred, obj, null);
 	}
@@ -1619,6 +1626,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public boolean supportsTripleTermScan() {
 			return delegate.supportsTripleTermScan();
+		}
+
+		@Override
+		public void requireTripleTermSnapshot() {
+			delegate.requireTripleTermSnapshot();
 		}
 
 		@Override

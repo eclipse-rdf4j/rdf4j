@@ -81,7 +81,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 	private record DomainDrivenPlan(SlotPlan plan, boolean driven) {
 	}
 
-	private record OptimizerExactDomain(ConstantFilter filter, int logicalProbeCount) {
+	private record OptimizerExactDomain(ConstantFilter filter, int logicalProbeCount, boolean repeatedRows) {
 	}
 
 	boolean compilingValuesFallback;
@@ -225,8 +225,9 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 	 * <p>
 	 * Only optimizer-marked anchors are absorbed. User-authored VALUES retain their ordinary bag multiplicity. The
 	 * marker also guarantees that the values came from an equality form for which RDF-term equality is a safe VALUES
-	 * rewrite. The generated anchor is a set, so replacing it with one inverse run per distinct value preserves the
-	 * original filter's multiplicity.
+	 * rewrite. A generated anchor is a set, so replacing it with one inverse run per distinct value preserves the
+	 * original filter's multiplicity. An anchor merged into user-authored VALUES can repeat a row; only a
+	 * duplicate-insensitive consumer may collapse those.
 	 */
 	SlotPlan compileJoinWithOptimizerExactValues(Join join, boolean duplicateInsensitive) {
 		BindingSetAssignment exactValues = firstOptimizerExactValuesLeaf(join);
@@ -240,6 +241,10 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		}
 		if (domain.ids.length == 0) {
 			return SlotPlan.empty();
+		}
+
+		if (!duplicateInsensitive && optimizerDomain.repeatedRows()) {
+			return null;
 		}
 
 		DomainDrivenPlan compiled = compileJoinTreeWithoutExactValues(join, exactValues, domain,
@@ -440,7 +445,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			ids.add(id);
 			queryValues.add(value);
 		}
-		return new OptimizerExactDomain(uniqueConstantFilter(variable, ids, queryValues), logicalProbeCount);
+		ConstantFilter distinct = uniqueConstantFilter(variable, ids, queryValues);
+		return new OptimizerExactDomain(distinct, logicalProbeCount, distinct.ids.length < ids.size());
 	}
 
 	private DomainDrivenPlan compileJoinTreeWithoutExactValues(TupleExpr expr,
@@ -464,7 +470,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 				if (left == null || right == null) {
 					return null;
 				}
-				if (right.driven && !left.driven) {
+				if (right.driven && !left.driven && !dependsOn(join.getRightArg(), join.getLeftArg())) {
 					return new DomainDrivenPlan(SlotPlan.join(right.plan, left.plan), true);
 				}
 				return new DomainDrivenPlan(SlotPlan.join(left.plan, right.plan), left.driven || right.driven);
@@ -700,24 +706,15 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		if (expr instanceof Join join) {
 			// same retained-name discipline as the ordinary join compiler: bindings one operand produces and the other
 			// observes must survive each operand's own duplicate-insensitive pruning
-			Set<String> shared = observedAcrossNames(join.getLeftArg(), join.getRightArg());
-			Set<String> previousRequired = requiredAggregateNames;
-			DomainDrivenPlan left;
-			DomainDrivenPlan right;
-			try {
-				requiredAggregateNames = withRequired(previousRequired, shared);
-				left = compileFoldingValues(join.getLeftArg(), leaf, values, valuesVariable, folds, wrapperFold,
-						wrapperPushed, duplicateInsensitive);
-				requiredAggregateNames = withRequired(previousRequired, shared);
-				right = compileFoldingValues(join.getRightArg(), leaf, values, valuesVariable, folds, wrapperFold,
-						wrapperPushed, duplicateInsensitive);
-			} finally {
-				requiredAggregateNames = previousRequired;
-			}
+			Set<String> observed = observedAcrossNames(join.getLeftArg(), join.getRightArg());
+			DomainDrivenPlan left = requiring(observed, () -> compileFoldingValues(join.getLeftArg(), leaf, values,
+					valuesVariable, folds, wrapperFold, wrapperPushed, duplicateInsensitive));
+			DomainDrivenPlan right = requiring(observed, () -> compileFoldingValues(join.getRightArg(), leaf, values,
+					valuesVariable, folds, wrapperFold, wrapperPushed, duplicateInsensitive));
 			if (left == null || right == null) {
 				return null;
 			}
-			if (right.driven() && !left.driven()) {
+			if (right.driven() && !left.driven() && !dependsOn(join.getRightArg(), join.getLeftArg())) {
 				// the exact domain is the selective producer; inner joins commute, so lead with it
 				return new DomainDrivenPlan(SlotPlan.join(right.plan(), left.plan()), true);
 			}
@@ -950,36 +947,24 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return compileMultiValueStatementPattern(pattern, variable, ids, values, true, true,
 					exactFilterRewrite, exactProbeCount);
 		}
-		if (expr instanceof Join) {
-			Join join = (Join) expr;
+		if (expr instanceof Join join) {
 			Set<String> shared = exactJoinRequiredNames(join);
 			if (shared == null) {
 				return null;
 			}
-			Set<String> previousRequired = requiredAggregateNames;
-			try {
-				requiredAggregateNames = withRequired(previousRequired, shared);
-				SlotPlan leftConstrained = compileTupleWithConstantFilter(join.getLeftArg(), variable, ids, values,
-						duplicateInsensitive, exactFilterRewrite, exactProbeCount);
-				if (leftConstrained != null) {
-					SlotPlan right = compileTuple(join.getRightArg(), duplicateInsensitive);
-					return right == null ? null : SlotPlan.join(leftConstrained, right);
-				}
-				SlotPlan rightConstrained = compileTupleWithConstantFilter(join.getRightArg(), variable, ids, values,
-						duplicateInsensitive, exactFilterRewrite, exactProbeCount);
-				if (rightConstrained != null) {
-					SlotPlan left = compileTuple(join.getLeftArg(), duplicateInsensitive);
-					// The exact domain is usually the selective producer. In front its reverse adjacency becomes a
-					// genuine sideways-information source instead of being probed once for every row produced by the
-					// unconstrained prefix. Inner joins are commutative under bag semantics too; the exact constant
-					// domain is deduplicated before this method, so reordering preserves every statement multiplicity.
-					return left == null ? null : joinFilteredProducer(rightConstrained, left);
-				}
-				return null;
-
-			} finally {
-				requiredAggregateNames = previousRequired;
+			SlotPlan leftConstrained = requiring(shared, () -> compileTupleWithConstantFilter(join.getLeftArg(),
+					variable, ids, values, duplicateInsensitive, exactFilterRewrite, exactProbeCount));
+			if (leftConstrained != null) {
+				SlotPlan right = requiring(shared, () -> compileTuple(join.getRightArg(), duplicateInsensitive));
+				return right == null ? null : SlotPlan.join(leftConstrained, right);
 			}
+			// The exact domain is usually the selective producer. In front its reverse adjacency becomes a
+			// genuine sideways-information source instead of being probed once for every row produced by the
+			// unconstrained prefix. Inner joins are commutative under bag semantics too; the exact constant
+			// domain is deduplicated before this method, so reordering preserves every statement multiplicity.
+			return joinDrivenByRight(join, shared, duplicateInsensitive, () -> compileTupleWithConstantFilter(
+					join.getRightArg(), variable, ids, values, duplicateInsensitive, exactFilterRewrite,
+					exactProbeCount));
 		}
 		if (expr instanceof Filter) {
 			Filter filter = (Filter) expr;
