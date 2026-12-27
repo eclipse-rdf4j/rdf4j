@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -138,6 +139,8 @@ class LmdbFilterSelectivityStats
 	private boolean dirty;
 	private long appliedStatementMutationStamp;
 	private boolean stampRegressionWarned;
+	/** A commit changed statements that the published state did not show yet; the next published commit shows them. */
+	private boolean unpublishedMutationPending;
 	private long backgroundSamplingSequence;
 	private long planningRevision;
 	/** Counts the changes of {@link #sampledByFilter}. */
@@ -161,12 +164,16 @@ class LmdbFilterSelectivityStats
 	static final class ResolvedFilterCells {
 		private final FilterSurfaceKey exact;
 		private final FilterSurfaceKey generalized;
+		/** See {@link LmdbFilterInputPredicates#of}. */
+		private final Set<String> inputPredicates;
 		private final long generation;
 		private boolean released;
 
-		private ResolvedFilterCells(FilterSurfaceKey exact, FilterSurfaceKey generalized, long generation) {
+		private ResolvedFilterCells(FilterSurfaceKey exact, FilterSurfaceKey generalized, Set<String> inputPredicates,
+				long generation) {
 			this.exact = exact;
 			this.generalized = generalized;
+			this.inputPredicates = inputPredicates;
 			this.generation = generation;
 		}
 	}
@@ -311,6 +318,7 @@ class LmdbFilterSelectivityStats
 		} finally {
 			if (completed) {
 				learnedStateUnavailable = false;
+				unpublishedMutationPending = false;
 			} else {
 				learnedStateUnavailable = true;
 				// Withdraw issued leases and in-flight samples, and invalidate plans that consumed the retained state.
@@ -326,12 +334,7 @@ class LmdbFilterSelectivityStats
 		if (observer != null) {
 			observer.learnedStateReset();
 		}
-		runtimeTargetGeneration++;
-		// Exact probes are facts about committed data, not learned statistics, but a reset must leave no cached
-		// evidence behind either.
-		exactZeroProbeCache.clear();
-		exactDistinctProbeCache.clear();
-		statisticsRevision++;
+		withdrawSnapshotEvidence();
 		boolean hasPersistedStats = !learnedByFilter.isEmpty() || !learnedByTemplate.isEmpty()
 				|| !learnedByPattern.isEmpty() || !learnedBySurface.isEmpty() || !sampledByFilter.isEmpty();
 		boolean hasVolatileStats = !backgroundSamplingRequests.isEmpty() || !expectedRuntimeRowsByPattern.isEmpty();
@@ -354,6 +357,16 @@ class LmdbFilterSelectivityStats
 		}
 	}
 
+	/** Withdraws issued leases and in-flight samples, and clears the exact probes. */
+	private void withdrawSnapshotEvidence() {
+		runtimeTargetGeneration++;
+		// Exact probes are facts about committed data, not learned statistics, but a reset must leave no cached
+		// evidence behind either.
+		exactZeroProbeCache.clear();
+		exactDistinctProbeCache.clear();
+		statisticsRevision++;
+	}
+
 	synchronized ResolvedFilterCells resolveRuntimeFeedbackTarget(Filter filter) {
 		if (!adaptiveEvidenceAllowed() || !LmdbPlanningGraphEvidence.allows(filter) || filter.getCondition() == null) {
 			return null;
@@ -364,7 +377,8 @@ class LmdbFilterSelectivityStats
 			return null;
 		}
 		return new ResolvedFilterCells(exactKey, generalizedKey == null || generalizedKey.equals(exactKey) ? null
-				: generalizedKey, runtimeTargetGeneration);
+				: generalizedKey, inputPredicates(filter, exactKey != null ? exactKey : generalizedKey),
+				runtimeTargetGeneration);
 	}
 
 	synchronized boolean recordRuntimeFeedback(ResolvedFilterCells cells, long passedCount, long filteredCount) {
@@ -376,10 +390,10 @@ class LmdbFilterSelectivityStats
 			return false;
 		}
 		if (cells.exact != null) {
-			learnedSurfaceCell(cells.exact).add(passedCount, filteredCount);
+			learnedSurfaceCell(cells.exact).add(passedCount, filteredCount, cells.inputPredicates);
 		}
 		if (cells.generalized != null) {
-			learnedSurfaceCell(cells.generalized).add(passedCount, filteredCount);
+			learnedSurfaceCell(cells.generalized).add(passedCount, filteredCount, cells.inputPredicates);
 		}
 		dirty = true;
 		planningRevision++;
@@ -397,18 +411,61 @@ class LmdbFilterSelectivityStats
 	}
 
 	synchronized void recordStoreMutation(long committedStatementMutationStamp) {
+		recordStoreMutation(committedStatementMutationStamp, null);
+	}
+
+	/**
+	 * Records a published commit. A learned ratio stays only while no statement of a predicate that its filter reads
+	 * was added or removed; one such statement drops it, because an exact zero or one can end with it. Samples are
+	 * dropped by every commit, as the next planning can take them again.
+	 *
+	 * @param changedPredicates the IRIs of all predicates of which the commit added or removed statements, or
+	 *                          {@code null} when they are not known: then everything learned is dropped
+	 */
+	synchronized void recordStoreMutation(long committedStatementMutationStamp, Set<String> changedPredicates) {
 		LearnedStateObserver observer = learnedStateObserver;
 		if (observer != null) {
 			observer.storeMutationRecorded(committedStatementMutationStamp);
 		}
 		advanceAppliedStatementMutationStamp(committedStatementMutationStamp);
-		reset();
+		if (changedPredicates == null || learnedStateUnavailable || unpublishedMutationPending
+				|| !anyLearnedRatioOutlives(changedPredicates)) {
+			reset();
+			return;
+		}
+		withdrawSnapshotEvidence();
+		boolean dropped = learnedByFilter.values().removeIf(counts -> counts.mayRead(changedPredicates));
+		dropped |= learnedByTemplate.values().removeIf(counts -> counts.mayRead(changedPredicates));
+		dropped |= learnedByPattern.values().removeIf(counts -> counts.mayRead(changedPredicates));
+		dropped |= learnedBySurface.values().removeIf(counts -> counts.mayRead(changedPredicates));
+		dropped |= !sampledByFilter.isEmpty();
+		sampledByFilter.clear();
+		samplePublications++;
+		backgroundSamplingRequests.clear();
+		expectedRuntimeRowsByPattern.clear();
+		// The sidecar must carry the new stamp, or a restart would refuse the ratios that were kept.
+		dirty = true;
+		if (dropped) {
+			planningRevision++;
+		}
+	}
+
+	private boolean anyLearnedRatioOutlives(Set<String> changedPredicates) {
+		for (Map<?, LearnedCounts> learned : List.of(learnedByFilter, learnedByTemplate, learnedByPattern,
+				learnedBySurface)) {
+			for (LearnedCounts counts : learned.values()) {
+				if (!counts.mayRead(changedPredicates)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**
 	 * Records a durable commit whose own publication did not complete. Readers of the published state still read what
 	 * this evidence describes, so it is kept; the stamp advances so a persisted sidecar is validated against the data,
-	 * and the next published commit resets the evidence as usual.
+	 * and the next published commit, whatever it changed itself, resets the evidence.
 	 */
 	synchronized void recordUnpublishedStoreMutation(long committedStatementMutationStamp) {
 		LearnedStateObserver observer = learnedStateObserver;
@@ -416,6 +473,7 @@ class LmdbFilterSelectivityStats
 			observer.storeMutationRecorded(committedStatementMutationStamp);
 		}
 		advanceAppliedStatementMutationStamp(committedStatementMutationStamp);
+		unpublishedMutationPending = true;
 	}
 
 	@Override
@@ -446,7 +504,7 @@ class LmdbFilterSelectivityStats
 	}
 
 	record PreparedFilterOutcome(FilterSurfaceKey exact, FilterSurfaceKey generalized,
-			PatternKey pattern, String filter, String template) {
+			PatternKey pattern, String filter, String template, Set<String> inputPredicates) {
 	}
 
 	synchronized void recordFilterOutcome(Filter filter, long passedCount, long filteredCount,
@@ -517,7 +575,19 @@ class LmdbFilterSelectivityStats
 		String key = pattern == null ? null : FilterSelectivityKeys.filterKeyFor(filter.getCondition());
 		String template = pattern == null ? null
 				: FilterSelectivityKeys.filterTemplateKeyFor(filter.getCondition(), legacyPattern);
-		return new PreparedFilterOutcome(exact, generalized, pattern, key, template);
+		return new PreparedFilterOutcome(exact, generalized, pattern, key, template,
+				inputPredicates(filter, exact != null ? exact : generalized));
+	}
+
+	/**
+	 * The predicates that decide the outcome recorded under {@code key}, or {@code null} when they are not known. A key
+	 * planned for another input than the one that ran describes statements this filter does not show.
+	 */
+	private static Set<String> inputPredicates(Filter filter, FilterSurfaceKey key) {
+		if (key != null && runtimeFeedbackDescriptor(filter) != null && !key.readsPatternsOf(filter.getArg())) {
+			return null;
+		}
+		return LmdbFilterInputPredicates.of(filter);
 	}
 
 	/** Same nonblocking publication/monitor order as the ordinary prepared legacy path. */
@@ -562,17 +632,17 @@ class LmdbFilterSelectivityStats
 				return;
 			}
 			if (exact != null) {
-				learnedSurfaceCell(exact).add(passedCount, filteredCount);
+				learnedSurfaceCell(exact).add(passedCount, filteredCount, prepared.inputPredicates());
 				changed = true;
 			}
 			if (generalized != null && !generalized.equals(exact)) {
-				learnedSurfaceCell(generalized).add(passedCount, filteredCount);
+				learnedSurfaceCell(generalized).add(passedCount, filteredCount, prepared.inputPredicates());
 				changed = true;
 			}
 		}
 		if (prepared.pattern() != null) {
 			changed |= addLegacyFilterOutcome(prepared.pattern(), prepared.filter(), prepared.template(),
-					passedCount, filteredCount, true);
+					passedCount, filteredCount, true, prepared.inputPredicates());
 		}
 		if (changed) {
 			dirty = true;
@@ -586,7 +656,7 @@ class LmdbFilterSelectivityStats
 			return;
 		}
 		if (!addLegacyFilterOutcome(key, filterKey, filterTemplateKey, passedCount, filteredCount,
-				includePatternAggregate)) {
+				includePatternAggregate, null)) {
 			return;
 		}
 		dirty = true;
@@ -594,21 +664,22 @@ class LmdbFilterSelectivityStats
 	}
 
 	private boolean addLegacyFilterOutcome(PatternKey key, String filterKey, String filterTemplateKey,
-			long passedCount, long filteredCount, boolean includePatternAggregate) {
+			long passedCount, long filteredCount, boolean includePatternAggregate, Set<String> inputPredicates) {
 		if (key == null || filterKey == null || (passedCount <= 0L && filteredCount <= 0L)) {
 			return false;
 		}
 
 		PatternFilterKey patternFilterKey = new PatternFilterKey(key, filterKey);
 		learnedByFilter.computeIfAbsent(patternFilterKey, ignored -> new LearnedCounts())
-				.add(passedCount, filteredCount);
+				.add(passedCount, filteredCount, inputPredicates);
 		if (filterTemplateKey != null) {
 			PatternFilterKey patternTemplateKey = new PatternFilterKey(key, filterTemplateKey);
 			learnedByTemplate.computeIfAbsent(patternTemplateKey, ignored -> new LearnedCounts())
-					.add(passedCount, filteredCount);
+					.add(passedCount, filteredCount, inputPredicates);
 		}
 		if (includePatternAggregate) {
-			learnedByPattern.computeIfAbsent(key, ignored -> new LearnedCounts()).add(passedCount, filteredCount);
+			learnedByPattern.computeIfAbsent(key, ignored -> new LearnedCounts())
+					.add(passedCount, filteredCount, inputPredicates);
 		}
 		return true;
 	}
@@ -1480,7 +1551,7 @@ class LmdbFilterSelectivityStats
 				}
 				loadedLearned.put(key, counts);
 				loadedPatternTotals.computeIfAbsent(key.patternKey, ignored -> new LearnedCounts())
-						.add(counts.passedCount, counts.filteredCount);
+						.add(counts.passedCount, counts.filteredCount, null);
 			}
 
 			int templateEntries = in.readInt();
@@ -2881,6 +2952,11 @@ class LmdbFilterSelectivityStats
 		private long runFiltered;
 		private long runRevision;
 		private int runLength;
+		/**
+		 * The predicates read by all observations, {@code null} when not known (as for loaded counts: the sidecar does
+		 * not hold them).
+		 */
+		private Set<String> inputPredicates;
 
 		/** Records an observation in the run; true when it repeats the run beyond the gate's minimum. */
 		private boolean noteExactRun(boolean completeExact, long passed, long filtered, long dataRevision) {
@@ -2901,9 +2977,25 @@ class LmdbFilterSelectivityStats
 			return runLength > FrontierLearningModel.minimumExactObservations();
 		}
 
-		private void add(long passedCount, long filteredCount) {
+		private void add(long passedCount, long filteredCount, Set<String> inputPredicates) {
+			if (total() == 0L || inputPredicates == null) {
+				this.inputPredicates = inputPredicates;
+			} else if (this.inputPredicates != null && this.inputPredicates != inputPredicates) {
+				// One key can stand for filters over different inputs. Equal sets become the same one, so that a
+				// repeated publication compares and allocates nothing.
+				if (!this.inputPredicates.equals(inputPredicates)) {
+					inputPredicates = new HashSet<>(inputPredicates);
+					inputPredicates.addAll(this.inputPredicates);
+				}
+				this.inputPredicates = inputPredicates;
+			}
 			this.passedCount += Math.max(0L, passedCount);
 			this.filteredCount += Math.max(0L, filteredCount);
+		}
+
+		/** Whether statements of the given predicates can have decided the observed outcomes. */
+		private boolean mayRead(Set<String> changedPredicates) {
+			return inputPredicates == null || !Collections.disjoint(inputPredicates, changedPredicates);
 		}
 
 		private long total() {

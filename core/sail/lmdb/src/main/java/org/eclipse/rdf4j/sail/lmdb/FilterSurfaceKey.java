@@ -124,6 +124,11 @@ record FilterSurfaceKey(int schemaVersion, Kind kind, String inputTopology, Stri
 		return normalized;
 	}
 
+	/** Whether this key was made for a filter over the same predicates and contexts as {@code input}. */
+	boolean readsPatternsOf(TupleExpr input) {
+		return predicateContextIdentity.equals(predicateContextIdentity(input));
+	}
+
 	private static String predicateContextIdentity(TupleExpr input) {
 		List<String> identities = new ArrayList<>();
 		for (StatementPattern pattern : StatementPatternCollector.process(input)) {

@@ -3172,6 +3172,11 @@ class LmdbSailStore implements SailStore {
 	private volatile Throwable asyncRollbackException;
 	private final AtomicBoolean running = new AtomicBoolean(false);
 	private final Set<LmdbSailSink> learnedMutationSinks = Collections.newSetFromMap(new IdentityHashMap<>());
+	/** A transaction that changes more predicates than this is taken to have changed all of them. */
+	private static final int MAX_CHANGED_PREDICATES = 512;
+	/** Written by the transaction's own thread and by the TripleStore writer. */
+	private final Set<String> changedPredicates = ConcurrentHashMap.newKeySet();
+	private volatile boolean changedPredicatesUnknown;
 	private volatile boolean multiThreadingActive;
 	private volatile boolean asyncTransactionFinished;
 	// Admission is serialized by sinkStoreAccessLock; completion publishes the immutable FIFO prefix.
@@ -3279,6 +3284,36 @@ class LmdbSailStore implements SailStore {
 		NoneWriteState state = noneWriteState;
 		return state != null && state.owner == storeTransactionOwner
 				&& storeReplayDecision != null && storeReplayDecision.checkpoint ? state.retiredIds : unusedIds;
+	}
+
+	/**
+	 * Notes that the open transaction adds or removes a statement of {@code predicate}. Every path that changes
+	 * statements must report its predicates here or call {@link #recordUnknownPredicatesChanged()}: learned filter
+	 * ratios of predicates that a commit does not name are kept.
+	 */
+	private void recordPredicateChanged(IRI predicate) {
+		if (changedPredicatesUnknown) {
+			return;
+		}
+		changedPredicates.add(predicate.stringValue());
+		if (changedPredicates.size() > MAX_CHANGED_PREDICATES) {
+			recordUnknownPredicatesChanged();
+		}
+	}
+
+	private void recordUnknownPredicatesChanged() {
+		changedPredicatesUnknown = true;
+		changedPredicates.clear();
+	}
+
+	/** The predicates of the open transaction's changed statements, or {@code null} when they are not known. */
+	private Set<String> changedPredicates() {
+		return changedPredicatesUnknown || changedPredicates.isEmpty() ? null : changedPredicates;
+	}
+
+	private void forgetChangedPredicates() {
+		changedPredicates.clear();
+		changedPredicatesUnknown = false;
 	}
 
 	private void recordNoneMutation(boolean added) {
@@ -4466,6 +4501,8 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public void execute() throws IOException {
+			// Its chunks were settled one by one, before their statements became readable here.
+			recordUnknownPredicatesChanged();
 			tripleStore.appendInitialImportRuns(tripleRuns, runImport.projectedTripleBytes());
 			tripleStore.recordRdfTermDomains(runImport.domains());
 		}
@@ -4542,6 +4579,7 @@ class LmdbSailStore implements SailStore {
 		public void execute() throws IOException {
 			tripleStore.removeNativeChunkQuads(quads, explicit, index -> {
 				recordNoneMutation(false);
+				recordPredicateChanged(identities[index].getPredicate());
 				sink.queueBackupRemove(identities[index]);
 				Set<Long> retiredIds = mutationUnusedIds();
 				for (long id : quads[index]) {
@@ -11613,6 +11651,7 @@ class LmdbSailStore implements SailStore {
 			}
 		} finally {
 			learnedMutationSinks.clear();
+			forgetChangedPredicates();
 		}
 	}
 
@@ -11828,6 +11867,7 @@ class LmdbSailStore implements SailStore {
 			sink.clearLeoTouchedPredicates();
 		}
 		learnedMutationSinks.clear();
+		forgetChangedPredicates();
 	}
 
 	void rejectRetirementOwnerShutdown() {
@@ -15300,7 +15340,8 @@ class LmdbSailStore implements SailStore {
 				fatal = settleLearnedService(fatal,
 						() -> {
 							if (published) {
-								filterStats.recordStoreMutation(committedSnapshot.statementMutationStamp());
+								filterStats.recordStoreMutation(committedSnapshot.statementMutationStamp(),
+										changedPredicates());
 							} else {
 								filterStats.recordUnpublishedStoreMutation(committedSnapshot.statementMutationStamp());
 							}
@@ -16188,6 +16229,7 @@ class LmdbSailStore implements SailStore {
 			int valueCount = 0;
 			Resource previousSubject = null;
 			int previousSubjectIndex = -1;
+			IRI previousPredicate = null;
 			for (int i = 0; i < batch.size; i++) {
 				Statement statement = batch.statements[i];
 				Resource subject = statement.getSubject();
@@ -16209,6 +16251,10 @@ class LmdbSailStore implements SailStore {
 				positions[offset] = previousSubjectIndex;
 
 				IRI predicate = statement.getPredicate();
+				if (predicate != previousPredicate) {
+					recordPredicateChanged(predicate);
+					previousPredicate = predicate;
+				}
 				Long predicateId = resolved.predicates.get(predicate);
 				if (predicateId != null) {
 					batch.predicates[i] = predicateId;
@@ -16828,6 +16874,7 @@ class LmdbSailStore implements SailStore {
 			q.s = valueStore.storeValue(subj);
 			q.p = valueStore.storeValue(pred);
 			recordLeoTouchedPredicate(q.p);
+			recordPredicateChanged(pred);
 			q.o = valueStore.storeValue(obj);
 			q.c = context == null ? 0 : valueStore.storeValue(context);
 			q.context = context;
@@ -16874,6 +16921,7 @@ class LmdbSailStore implements SailStore {
 						try {
 							Statement removedStatement = valueStore.withWriterCaptureContext(
 									(stack, txn) -> captureBackupStatement(quadToStatement(quad)));
+							recordPredicateChanged(removedStatement.getPredicate());
 							tripleStore.recordPredicateObjectRemoval(quad[1], removedStatement.getObject());
 							queueBackupRemove(removedStatement);
 						} catch (IOException e) {
@@ -17400,6 +17448,7 @@ class LmdbSailStore implements SailStore {
 			valueIndexes.clear();
 			try {
 				for (int i = 0; i < statementCount; i++) {
+					recordPredicateChanged(pendingApprovePredicates[i]);
 					pendingApproveSubjectIndexes[i] = addBatchValue(valueIndexes, pendingApproveValues,
 							pendingApproveSubjects[i]);
 					pendingApprovePredicateIndexes[i] = addBatchValue(valueIndexes, pendingApproveValues,
@@ -17501,6 +17550,7 @@ class LmdbSailStore implements SailStore {
 			if (session != null) {
 				return storeFreshPreparedStatements(prepared, session);
 			}
+			recordPredicatesChanged(prepared);
 			Value[] values = prepared.values();
 			long[] valueIds = new long[values.length];
 			boolean[] resolvedValues = new boolean[values.length];
@@ -17591,8 +17641,16 @@ class LmdbSailStore implements SailStore {
 			return preparedImportBudget.statementLimit();
 		}
 
+		private void recordPredicatesChanged(PreparedStatementBatch prepared) {
+			Value[] values = prepared.values();
+			for (int predicate : prepared.predicateValueIndexes()) {
+				recordPredicateChanged((IRI) values[predicate]);
+			}
+		}
+
 		private long storeFreshPreparedStatements(PreparedStatementBatch prepared,
 				ValueStore.FreshValueSession session) throws IOException {
+			recordPredicatesChanged(prepared);
 			if (prepared.size() > preparedImportOperationCapacity() && tripleStore.supportsGlobalPreparedOrder()) {
 				return storeGlobalFreshPreparedStatements(prepared, session);
 			}
