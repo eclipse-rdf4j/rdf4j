@@ -136,6 +136,11 @@ final class LmdbSnapshotFiles {
 	private final Path changes;
 	private final LmdbAdjacencyMemoryAccount account;
 
+	// Only the startup reader can authenticate a predecessor. The checkpoint writer owns the links until it
+	// drains. Neither names left by a crash nor a live handover of a new primary grant rollback authority.
+	private Predecessor predecessor;
+	private Retained retained;
+
 	LmdbSnapshotFiles(Path directory, LmdbAdjacencyMemoryAccount account) {
 		this.account = account;
 		payload = directory.resolve(Role.PAYLOAD.name);
@@ -442,8 +447,12 @@ final class LmdbSnapshotFiles {
 				work.payloadBytes = data.position();
 			}
 			LmdbSnapshotCodec.checkCancelled();
-			meta.publish();
-			body.publish();
+			if (metadata == Role.POSTING_META && predecessor != null && predecessor.parent == configuration) {
+				replacePostings(meta, body, digest);
+			} else {
+				meta.publish();
+				body.publish();
+			}
 			return digest;
 		}
 	}
@@ -657,7 +666,7 @@ final class LmdbSnapshotFiles {
 			try {
 				return saveJournal(ByteBuffer.allocate(0), postings);
 			} catch (IOException | UnsupportedOperationException unavailable) {
-				logger.info("Keeping the clean adjacency checkpoint without recovered postings at {}: {}",
+				logger.info("Cannot publish the clean adjacency posting reference at {}: {}",
 						changes, unavailable.toString());
 			}
 		}
@@ -690,6 +699,121 @@ final class LmdbSnapshotFiles {
 			}
 		}
 		return null;
+	}
+
+	private record Predecessor(byte[] parent, byte[] postings, byte[] suffix, Object meta, Object body, Object redo) {
+	}
+
+	private record Retained(Staged meta, Staged body, byte[] replacement) implements AutoCloseable {
+		@Override
+		public void close() throws IOException {
+			try (meta; body) {
+				// Release only the links this replacement created.
+			}
+		}
+	}
+
+	boolean restoreRecovered(byte[] parent, byte[] reference, LmdbInMemoryAdjacencyIndex base, Work work, byte[] suffix)
+			throws IOException {
+		Predecessor candidate = work.hasReplay ? null
+				: new Predecessor(parent, reference, suffix,
+						LmdbSnapshotFileKey.read(descriptor.resolveSibling(Role.POSTING_META.name)),
+						LmdbSnapshotFileKey.read(payload.resolveSibling(Role.POSTINGS.name)),
+						LmdbSnapshotFileKey.read(changes));
+		if (!loadRecovered(parent, reference, base, work, account)) {
+			return false;
+		}
+		predecessor = candidate;
+		return true;
+	}
+
+	private void replacePostings(Staged meta, Staged body, byte[] digest) throws IOException {
+		LmdbSnapshotCodec.check(retained == null && predecessor.redo.equals(LmdbSnapshotFileKey.read(changes)));
+		// Both streams have been forced. Keep the previous inodes without copying or remapping either one.
+		var keep = new Retained(new Staged(meta), new Staged(body), digest);
+		try {
+			keep.meta.link(predecessor.meta);
+			keep.body.link(predecessor.body);
+			meta.publish();
+			try {
+				body.publish();
+			} catch (IOException | UnsupportedOperationException failure) {
+				// A shutdown interruption must not cancel the reverse move between the two publications.
+				boolean interrupted = Thread.interrupted();
+				try {
+					keep.meta.publish();
+				} catch (IOException | UnsupportedOperationException rollback) {
+					failure.addSuppressed(rollback);
+				} finally {
+					if (interrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+				throw failure;
+			}
+			retained = keep;
+		} finally {
+			if (retained == null) {
+				keep.close();
+			}
+		}
+	}
+
+	byte[] finishReference(byte[] parent, byte[] postings) throws IOException {
+		if (predecessor == null || parent != predecessor.parent) {
+			return saveReference(postings);
+		}
+		// Cancel publication, but allow the bounded ownership checks and rollback to use interruptible channels.
+		boolean interrupted = Thread.interrupted();
+		try {
+			if (retained != null) {
+				LmdbSnapshotCodec.check(postings == retained.replacement);
+				retained.meta.checkOwnership();
+				retained.body.checkOwnership();
+				LmdbSnapshotCodec.check(predecessor.redo.equals(LmdbSnapshotFileKey.read(changes)));
+				if (!interrupted) {
+					var digest = saveReference(postings);
+					if (!Arrays.equals(digest, new byte[HASH])) {
+						return digest;
+					}
+					interrupted = Thread.interrupted();
+				}
+				// A withheld clean reference leaves the original reference in place. Restore both names before
+				// allowing that earlier digest to participate in the native clean-close transaction.
+				retained.meta.publish();
+				retained.body.publish();
+			} else {
+				LmdbSnapshotCodec.check(postings == predecessor.postings);
+			}
+			try (var empty = new LmdbSnapshotJournal(account, 0, 0)) {
+				LmdbSnapshotCodec.check(predecessor.redo.equals(LmdbSnapshotFileKey.read(changes))
+						&& predecessor.meta
+								.equals(LmdbSnapshotFileKey.read(descriptor.resolveSibling(Role.POSTING_META.name)))
+						&& predecessor.body.equals(LmdbSnapshotFileKey.read(payload.resolveSibling(Role.POSTINGS.name)))
+						&& MessageDigest.isEqual(predecessor.postings, loadJournal(predecessor.suffix, empty)));
+				return predecessor.suffix;
+			}
+		} catch (IOException | UnsupportedOperationException unavailable) {
+			logger.info("Cannot retain optional adjacency posting reference at {}: {}", changes,
+					unavailable.toString());
+			return new byte[HASH];
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	void releasePredecessor() {
+		if (retained != null) {
+			try {
+				retained.close();
+			} catch (IOException unavailable) {
+				logger.warn("Cannot release previous posting links at {}", changes, unavailable);
+			}
+			retained = null;
+		}
+		predecessor = null;
 	}
 
 	boolean loadRecovered(byte[] parent, byte[] reference, LmdbInMemoryAdjacencyIndex base,
@@ -829,6 +953,21 @@ final class LmdbSnapshotFiles {
 			if (existingKey(temporary, true) != null) {
 				Files.delete(temporary);
 			}
+		}
+
+		// The reverse move may only replace this exact staged successor. Never adopt a pre-existing link.
+		private Staged(Staged successor) {
+			target = successor.target;
+			role = successor.role;
+			temporary = successor.temporary.resolveSibling("." + target.getFileName() + ".previous");
+			previous = successor.created;
+		}
+
+		private void link(Object expected) throws IOException {
+			LmdbSnapshotCodec.check(expected.equals(existingKey(target, false)));
+			Files.createLink(temporary, target);
+			created = expected;
+			LmdbSnapshotCodec.check(expected.equals(existingKey(temporary, false)));
 		}
 
 		private Object existingKey(Path path, boolean partial) throws IOException {

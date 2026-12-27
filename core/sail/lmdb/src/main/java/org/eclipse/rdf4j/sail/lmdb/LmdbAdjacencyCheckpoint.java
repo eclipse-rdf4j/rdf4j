@@ -160,7 +160,8 @@ final class LmdbAdjacencyCheckpoint {
 		boolean installed = false;
 		try {
 			var digest = Arrays.copyOf(seal, 32);
-			var reference = files.loadJournal(Arrays.copyOfRange(seal, 32, 64), suffix);
+			var suffixDigest = Arrays.copyOfRange(seal, 32, 64);
+			var reference = files.loadJournal(suffixDigest, suffix);
 			int replayBytes = suffix.size();
 			work.hasReplay = replayBytes > 0;
 			// Only startup can serve fewer optional owners. A live mapping must retain the serving coverage.
@@ -184,7 +185,7 @@ final class LmdbAdjacencyCheckpoint {
 			boolean compact = work.stamped && LmdbTrigramIndex.unicodeEnabled();
 			if ((work.stalePostings || supplement || compact) && reference != null && index.summaries() != null) {
 				try {
-					if (files.loadRecovered(digest, reference, index, work, account)) {
+					if (files.restoreRecovered(digest, reference, index, work, suffixDigest)) {
 						supplement &= !work.refusedCompact;
 						logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
 					} else {
@@ -730,7 +731,7 @@ final class LmdbAdjacencyCheckpoint {
 			boolean clean = sameParent && finalRevision == 0 && journal.size() == 0
 					&& (startupSeal == StartupSeal.ATTEMPTED || recovered.fresh);
 			// A failed combined write must never degrade to a clean reference with the edits omitted.
-			var suffixDigest = clean ? files.saveReference(recovered.digest)
+			var suffixDigest = clean ? files.finishReference(descriptorDigest, recovered.digest)
 					: files.saveJournal(journal.contents(),
 							sameParent && recovered.replayable && journal.size() > 0 ? recovered.digest : null);
 			return ByteBuffer.allocate(64).put(descriptorDigest).put(suffixDigest).array();
@@ -738,6 +739,7 @@ final class LmdbAdjacencyCheckpoint {
 			logger.warn("Cannot seal optional LMDB adjacency checkpoint for {}", account.repositoryId(), failure);
 			return null;
 		} finally {
+			files.releasePredecessor();
 			discard();
 		}
 	}

@@ -1559,6 +1559,124 @@ class LmdbPostingSectionTest {
 
 	@Test
 	void unfundedOwnerExtendsExistingCompanionOnlyOnce() throws Exception {
+		var first = singleFundedOwner();
+		var second = verifyExtension(2, first);
+		assertEquals(second, verifyExtension(2, null));
+	}
+
+	@Test
+	void blockedReferenceRetainsPreviousPostingGeneration() throws Exception {
+		var first = singleFundedOwner();
+		Path root = dir.toPath();
+		Path meta = root.resolve("adjacency.snapshot.postings.meta");
+		Path redo = root.resolve("adjacency.snapshot.redo");
+		var previous = LmdbSnapshotFileKey.read(meta);
+		byte[] reference = Files.readAllBytes(redo);
+		Path occupied = Files.createDirectory(root.resolve("triples/.adjacency.snapshot.redo.part"));
+		try {
+			verifyExtension(2, first);
+			assertArrayEquals(reference, Files.readAllBytes(redo));
+			assertEquals(previous, LmdbSnapshotFileKey.read(meta));
+			assertEquals(first, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
+		} finally {
+			Files.delete(occupied);
+		}
+		// The surviving seal must restore the old owner before reading the unfunded one.
+		var second = verifyExtension(2, first);
+		assertEquals(second, verifyExtension(2, null));
+	}
+
+	@Test
+	void interruptedReplacementRetainsPriorCleanReference() throws Exception {
+		var first = singleFundedOwner();
+		var root = dir.toPath();
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		var store = new LmdbStore(dir, config(false));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection(); var journal = new LmdbSnapshotJournal(account, 0, 0)) {
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			var seal = values.verifiedAdjacencyDigest(backing.getTripleStore().trustedTransactionId());
+			assertNotNull(seal);
+			byte[] parent = Arrays.copyOf(seal, 32);
+			byte[] suffix = Arrays.copyOfRange(seal, 32, 64);
+			byte[] reference = files.loadJournal(suffix, journal);
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			var config = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+			var work = new LmdbSnapshotFiles.Work();
+			work.allowPostingRefusal = true;
+			try (var base = files.load(parent, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20, projection, work)) {
+				assertTrue(files.restoreRecovered(parent, reference, base, work, suffix));
+				byte[] replacement = files.saveRecovered(base, parent);
+				try {
+					Thread.currentThread().interrupt();
+					assertArrayEquals(suffix, files.finishReference(parent, replacement));
+					assertTrue(Thread.currentThread().isInterrupted());
+				} finally {
+					Thread.interrupted();
+				}
+				assertEquals(first, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
+			}
+		} finally {
+			files.releasePredecessor();
+			repo.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void occupiedRetentionPathDeclinesOnlyTheExtension() throws Exception {
+		var first = singleFundedOwner();
+		Path directory = dir.toPath().resolve("triples");
+		Path occupied = Files.writeString(directory.resolve(".adjacency.snapshot.postings.previous"), "unrelated");
+		try {
+			assertEquals(first, verifyExtension(2, first, false, null));
+			assertEquals("unrelated", Files.readString(occupied));
+			assertFalse(Files.exists(directory.resolve(".adjacency.snapshot.postings.meta.previous")));
+		} finally {
+			Files.delete(occupied);
+		}
+		var second = verifyExtension(2, first);
+		assertEquals(second, verifyExtension(2, null));
+	}
+
+	@Test
+	void replacedRetentionPathCannotAuthorizeOrRemoveForeignFile() throws Exception {
+		var first = singleFundedOwner();
+		Path root = dir.toPath();
+		Path prior = root.resolve("triples/.adjacency.snapshot.postings.previous");
+		Path lent = root.resolve("unrelated");
+		Files.writeString(lent, "keep");
+		var redo = root.resolve("adjacency.snapshot.redo");
+		byte[] reference = Files.readAllBytes(redo);
+		verifyExtension(2, first, true, () -> {
+			assertEquals(first, LmdbSnapshotFileKey.read(prior));
+			Files.delete(prior);
+			Files.createLink(prior, lent);
+		});
+		assertTrue(Files.isSameFile(prior, lent));
+		assertEquals("keep", Files.readString(prior));
+		assertArrayEquals(reference, Files.readAllBytes(redo));
+		assertFalse(Files.exists(root.resolve("triples/.adjacency.snapshot.postings.meta.previous")));
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			var seal = backing.valueStore().verifiedAdjacencyDigest(backing.getTripleStore().trustedTransactionId());
+			assertNotNull(seal);
+			assertArrayEquals(new byte[32], Arrays.copyOfRange(seal, 32, 64));
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@FunctionalInterface
+	private interface BeforeClose {
+		void run() throws IOException;
+	}
+
+	private Object singleFundedOwner() throws Exception {
 		seed();
 		var repository = new SailRepository(new LmdbStore(dir, config(false)));
 		try (var connection = repository.getConnection()) {
@@ -1576,12 +1694,15 @@ class LmdbPostingSectionTest {
 			repository.shutDown();
 		}
 		saveWithLimitedPostingRoom(12);
-		var first = verifyExtension(1, null);
-		var second = verifyExtension(2, first);
-		assertEquals(second, verifyExtension(2, null));
+		return verifyExtension(1, null);
 	}
 
 	private Object verifyExtension(int expectedOwners, Object previous) throws Exception {
+		return verifyExtension(expectedOwners, previous, true, null);
+	}
+
+	private Object verifyExtension(int expectedOwners, Object previous, boolean published, BeforeClose beforeClose)
+			throws Exception {
 		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
 		var side = dir.toPath().resolve("adjacency.snapshot.postings");
@@ -1624,11 +1745,15 @@ class LmdbPostingSectionTest {
 			assertEquals(expectedOwners, owners, status);
 			assertTrue(ApplierStepping.awaitCondition(() -> {
 				try {
-					return Files.isRegularFile(side) && !LmdbSnapshotFileKey.read(side).equals(previous);
+					return direct.checkpointIdleForTest() && Files.isRegularFile(side)
+							&& LmdbSnapshotFileKey.read(side).equals(previous) != published;
 				} catch (IOException failure) {
 					throw new UncheckedIOException(failure);
 				}
 			}, 30, TimeUnit.SECONDS));
+			if (beforeClose != null) {
+				beforeClose.run();
+			}
 		} finally {
 			repository.shutDown();
 		}
