@@ -52,11 +52,14 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTHavingClause;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTOptionalGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQueryContainer;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTServiceGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUpdateSequence;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ParseException;
 import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilder;
+import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilderTreeConstants;
+import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilderVisitor;
 import org.eclipse.rdf4j.query.parser.sparql.ast.TokenMgrError;
 import org.eclipse.rdf4j.query.parser.sparql.ast.VisitorException;
 import org.junit.jupiter.api.BeforeEach;
@@ -640,6 +643,20 @@ public class TupleExprBuilderTest {
 			service.setExpressionString(expression);
 			assertEquals(expression, service.getServiceExpressionString(), expression);
 		}
+	}
+
+	@Test
+	public void optionalUsesTheNodesChildVisitor() {
+		var expected = new VisitorException("custom OPTIONAL traversal");
+		var node = new ASTOptionalGraphPattern(SyntaxTreeBuilderTreeConstants.JJTOPTIONALGRAPHPATTERN) {
+			@Override
+			public Object childrenAccept(SyntaxTreeBuilderVisitor visitor, Object data) throws VisitorException {
+				throw expected;
+			}
+		};
+
+		assertThatExceptionOfType(VisitorException.class).isThrownBy(() -> node.jjtAccept(builder, null))
+				.isSameAs(expected);
 	}
 
 	@Test

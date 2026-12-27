@@ -255,6 +255,27 @@ class LmdbTripleTermJoinOrderTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void filteredRepeatedComponentsKeepBindingsAndMultiplicity(boolean nativeEvaluation) {
+		repository = new SailRepository(new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(nativeEvaluation)));
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			addClaims(connection, 100);
+			connection.add(iri("match"), iri("says"), VF.createTripleTerm(iri("x"), iri("b"), iri("x")));
+			connection.add(iri("different"), iri("says"), VF.createTripleTerm(iri("x"), iri("b"), iri("y")));
+			connection.add(iri("wrongPredicate"), iri("says"), VF.createTripleTerm(iri("x"), iri("other"), iri("x")));
+			connection.commit();
+			String query = "SELECT ?claim ?x ?p { ?claim e:says <<( ?x ?p ?x )>> . FILTER(?p = e:b) VALUES ?d { 1 1 } }";
+			TupleQuery prepared = connection.prepareTupleQuery(prefixed(query));
+			var match = row(iri("match"), iri("x"), iri("b"));
+			assertThat(rows(prepared, "claim", "x", "p")).containsExactly(match, match);
+			prepared.setBinding("p", iri("other"));
+			assertThat(rows(prepared, "claim", "x", "p")).isEmpty();
+		}
+	}
+
 	private void open(String indexes, int claims) {
 		repository = new SailRepository(new LmdbStore(directory.toFile(), new LmdbStoreConfig(indexes)));
 		try (SailRepositoryConnection connection = repository.getConnection()) {

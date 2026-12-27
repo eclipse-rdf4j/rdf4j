@@ -14,8 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -80,7 +82,7 @@ class TripleTermScanPlanTest {
 
 	@Test
 	void knownTermIsLookedUpByItsComponents() throws IOException {
-		TripleTermScanPlan plan = new TripleTermScanPlan(0, 1, 2, 3, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, false);
+		TripleTermScanPlan plan = new TripleTermScanPlan(Term.slot(0), Term.slot(1), Term.slot(2), Term.slot(3), false);
 		assertThat(rows(plan)).hasSize(TERMS);
 		assertThat(scans).containsExactly(List.of(UNKNOWN, UNKNOWN, UNKNOWN));
 
@@ -92,14 +94,15 @@ class TripleTermScanPlanTest {
 
 	@Test
 	void constantTermIsLookedUpByItsComponents() throws IOException {
-		TripleTermScanPlan plan = new TripleTermScanPlan(0, 1, 2, -1, UNKNOWN, UNKNOWN, UNKNOWN, 33, false);
+		TripleTermScanPlan plan = new TripleTermScanPlan(Term.slot(0), Term.slot(1), Term.slot(2), Term.constant(33),
+				false);
 		assertThat(rows(plan)).containsExactly(List.of(13L, PREDICATE_ID, 23L, UNKNOWN));
 		assertThat(scans).containsExactly(List.of(13L, PREDICATE_ID, 23L));
 	}
 
 	@Test
 	void knownTermWithAnotherComponentOrKindMatchesNothing() throws IOException {
-		TripleTermScanPlan plan = new TripleTermScanPlan(0, 1, 2, 3, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, false);
+		TripleTermScanPlan plan = new TripleTermScanPlan(Term.slot(0), Term.slot(1), Term.slot(2), Term.slot(3), false);
 		row.slots[3] = 32;
 		row.slots[0] = 13;
 		assertThat(rows(plan)).isEmpty();
@@ -110,6 +113,49 @@ class TripleTermScanPlanTest {
 		row.slots[3] = 12;
 		assertThat(rows(plan)).isEmpty();
 		assertThat(scans).as("an IRI is not a triple term").isEmpty();
+	}
+
+	@Test
+	void fixedNamedTermsProbeSelectivelyEmitTheirSlotsAndValidateSkippedReads() throws IOException {
+		var plan = new TripleTermScanPlan(Term.constantSlot(0, 12), Term.constantSlot(1, PREDICATE_ID),
+				Term.slot(2), Term.constantSlot(3, 32), false);
+		assertThat(rows(plan)).containsExactly(List.of(12L, PREDICATE_ID, 22L, 32L));
+		assertThat(scans).containsExactly(List.of(12L, PREDICATE_ID, 22L));
+		assertThat(plan.producedMask()).isEqualTo(15L);
+		scans.clear();
+		row.bind(3, 33);
+		assertThat(rows(plan)).isEmpty();
+		assertThat(scans).isEmpty();
+		verify(row.source).requireTripleTermSnapshot();
+		assertThat(row.slots).containsExactly(UNKNOWN, UNKNOWN, UNKNOWN, 33L);
+	}
+
+	@Test
+	void equalPlanIdsKeepTheirInputRepresentativesAndProbeTheStoreIds() throws IOException {
+		NativeLmdbQuerySource store = row.source;
+		when(store.idOf(any(), anyInt())).thenAnswer(call -> store.idOf(call.<Value>getArgument(0)));
+		when(store.lazyValue(anyLong(), anyInt())).thenAnswer(call -> values.get(call.<Long>getArgument(0)));
+		var catalog = new PlanValueCatalog.Builder();
+		long otherObjectId = catalog.internConstant(values.get(22L));
+		long otherTermId = catalog.internConstant(values.get(32L));
+		var synthetic = new SyntheticValueSource(store, catalog.build()).forEvaluation();
+		try {
+			row = new RowState(synthetic, row.layout, EmptyBindingSet.getInstance());
+			NativeRowSeeder.seed(row.slots, row.layout, EmptyBindingSet.getInstance(), synthetic);
+			row.recomputeBoundMask();
+			assertThat(row.bind(2, otherObjectId)).isTrue();
+			assertThat(row.bind(3, otherTermId)).isTrue();
+			assertThat(otherObjectId).isNotEqualTo(22L);
+			assertThat(otherTermId).isNotEqualTo(32L);
+			var plan = new TripleTermScanPlan(Term.slot(0), Term.slot(1), Term.constantSlot(2, 22L),
+					Term.constantSlot(3, 32L), false);
+			var result = rows(plan);
+			assertThat(scans).containsExactly(List.of(12L, PREDICATE_ID, 22L));
+			assertThat(result).containsExactly(List.of(12L, PREDICATE_ID, otherObjectId, otherTermId));
+			assertThat(row.slots).containsExactly(UNKNOWN, UNKNOWN, otherObjectId, otherTermId);
+		} finally {
+			synthetic.executionContext().close();
+		}
 	}
 
 	private List<List<Long>> rows(TripleTermScanPlan plan) throws IOException {

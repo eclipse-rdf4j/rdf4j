@@ -56,6 +56,11 @@ public class GraphPattern {
 	 */
 	private final List<TupleExpr> requiredTEs = new ArrayList<>();
 
+	// A directly nested OPTIONAL fixes the join order up to this point. Keep the original required
+	// expressions available for triple-term BIND, but do not join them a second time.
+	private TupleExpr nestedOptionalPrefix;
+	private int requiredPrefixSize;
+
 	/**
 	 * The optional tuple expressions in this graph pattern, as a list of Key-Value pairs with the tuple expression as
 	 * the key and a list of constraints applicable to the tuple expression as the value.
@@ -118,6 +123,8 @@ public class GraphPattern {
 	 * Remove all values for required tuple expressions in this {@link GraphPattern}
 	 */
 	void clearRequiredTEs() {
+		nestedOptionalPrefix = null;
+		requiredPrefixSize = 0;
 		requiredTEs.clear();
 		optionalTEs.clear();
 	}
@@ -128,6 +135,7 @@ public class GraphPattern {
 				contextVar != null ? contextVar.clone() : null));
 	}
 
+	/** The required expressions as added, excluding optional branches even after their left joins are built. */
 	public List<TupleExpr> getRequiredTEs() {
 		return Collections.unmodifiableList(requiredTEs);
 	}
@@ -177,9 +185,14 @@ public class GraphPattern {
 	 * Removes all tuple expressions and constraints.
 	 */
 	public void clear() {
-		requiredTEs.clear();
-		optionalTEs.clear();
+		clearRequiredTEs();
 		constraints.clear();
+	}
+
+	void finishNestedOptional() {
+		nestedOptionalPrefix = buildOptionalTE(buildJoinFromRequiredTEs());
+		requiredPrefixSize = requiredTEs.size();
+		optionalTEs.clear();
 	}
 
 	/**
@@ -219,20 +232,22 @@ public class GraphPattern {
 	}
 
 	/**
-	 * Build a single tuple expression representing _only_ the basic graph pattern, by joining the required TEs
+	 * Build the required join, starting from the nested OPTIONAL prefix, if present.
 	 */
 	TupleExpr buildJoinFromRequiredTEs() {
 		TupleExpr result;
-
-		if (requiredTEs.isEmpty()) {
-			result = new SingletonSet();
+		int next;
+		if (nestedOptionalPrefix != null) {
+			result = nestedOptionalPrefix;
+			next = requiredPrefixSize;
+		} else if (requiredTEs.isEmpty()) {
+			return new SingletonSet();
 		} else {
 			result = requiredTEs.get(0);
-
-			for (int i = 1; i < requiredTEs.size(); i++) {
-				TupleExpr te = requiredTEs.get(i);
-				result = new Join(result, te);
-			}
+			next = 1;
+		}
+		for (int i = next; i < requiredTEs.size(); i++) {
+			result = new Join(result, requiredTEs.get(i));
 		}
 		return result;
 	}
