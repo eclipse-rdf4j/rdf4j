@@ -231,7 +231,7 @@ class ValuedProducerFixedOutputFactsTest {
 	}
 
 	@Test
-	void valuedTripleRefCoreRoleRemainsPossibleWithoutRequestAuthority() {
+	void valuedTripleRefCoreRoleIsVisibleWithoutRequestAuthority() {
 		TripleTerm term = VF.createTripleTerm(S, P, O);
 		TripleRef candidate = new TripleRef(Var.of("subject", S, false, false), constant(P), constant(O),
 				Var.of("term"));
@@ -243,8 +243,8 @@ class ValuedProducerFixedOutputFactsTest {
 		List<Map<String, Value>> emptyRows = rows(source, candidate, EmptyBindingSet.getInstance());
 		List<Map<String, Value>> untrustedRows = rows(source, candidate, untrusted);
 		assertThat(requestRows).containsExactly(Map.of("subject", S, "term", term));
-		assertThat(emptyRows).containsExactly(Map.of("term", term));
-		assertThat(untrustedRows).containsExactly(Map.of("term", term));
+		assertThat(emptyRows).containsExactly(Map.of("subject", S, "term", term));
+		assertThat(untrustedRows).containsExactly(Map.of("subject", S, "term", term));
 
 		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(candidate,
 				EmptyBindingSet.getInstance());
@@ -359,12 +359,13 @@ class ValuedProducerFixedOutputFactsTest {
 	}
 
 	@Test
-	void tripleRefKeepsCallerValueForConflictingSubjectLookup() {
+	void tripleRefRejectsACallerValueThatConflictsWithTheSubjectLookup() {
 		TripleTerm term = VF.createTripleTerm(S, P, O);
 		TripleRef candidate = new TripleRef(Var.of("x", S, false, false), constant(P), constant(O), Var.of("term"));
 		BindingSet input = bindings("x", T);
 		Source source = new Source(statementData(), List.of(term));
-		assertThat(rows(source, candidate, input)).containsExactly(Map.of("x", T, "term", term));
+		assertThat(rows(source, candidate, input)).isEmpty();
+		assertThat(rows(source, candidate, bindings("x", S))).containsExactly(Map.of("x", S, "term", term));
 		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(candidate, input);
 		assertOutputFactsAgreeOrDecline(analysis.outputFacts(candidate, analysis.contextAt(candidate)), T);
 	}

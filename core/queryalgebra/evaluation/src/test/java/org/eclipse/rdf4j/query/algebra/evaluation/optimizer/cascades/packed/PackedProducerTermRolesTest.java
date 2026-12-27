@@ -208,18 +208,17 @@ class PackedProducerTermRolesTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void referenceValuedParametersRequireActualApiAuthorityToMaterialize(boolean apiAuthority) {
+	void referenceValuedComponentsAreVisibleWithAndWithoutApiAuthority(boolean apiAuthority) {
 		TripleRef reference = reference("triple-native", Var.of("subject", S, false, false));
 		QueryBindingSet request = new QueryBindingSet();
 		request.addBinding("subject", S);
 		BindingSet input = apiAuthority ? BindingSetOrigin.optimizationInput(request) : EmptyBindingSet.getInstance();
 		assertThat(input.hasBinding("subject")).isFalse();
 		List<BindingSet> actual = evaluate(reference, input, nativeSource(), new TupleFunctionRegistry());
+		// A value folded into a component, for example by a FILTER, is part of the solution, as in a statement pattern.
 		assertThat(actual).singleElement()
-				.satisfies(row -> assertThat(row.getValue("subject"))
-						.isEqualTo(apiAuthority ? S : null));
-		assertPackedOutputProofs(reference, actual,
-				apiAuthority ? Set.of("subject", "object", "term") : Set.of("object", "term"));
+				.satisfies(row -> assertThat(row.getValue("subject")).isEqualTo(S));
+		assertPackedOutputProofs(reference, actual, Set.of("subject", "object", "term"));
 	}
 
 	private static TripleRef reference(String kind, Var subject) {
