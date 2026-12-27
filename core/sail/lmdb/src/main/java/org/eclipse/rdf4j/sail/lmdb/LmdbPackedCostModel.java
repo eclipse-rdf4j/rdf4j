@@ -3319,7 +3319,8 @@ final class LmdbPackedCostModel
 			// Observing every physical descendant persists competing recipes. Require a real executable
 			// witness on the canonical input before asking the memo to retain these alternatives.
 			long entries = query.structuralEntryCount();
-			if (statementIndexes.reserveOptional(entries) && statementIndexes.reserveRowRequest(256L * entries)) {
+			if (statementIndexes.reserveOptional(entries) && statementIndexes.reserveRowRequest(256L * entries)
+					&& hasFormWithoutUnion(query, query.childRelationId(relationId, 0))) {
 				for (int id = 1; id <= query.relationCount(); id++) {
 					if (query.isBindingSetAssignment(id) && !reserveBindingAssignment(query, id)) {
 						return false;
@@ -3335,6 +3336,53 @@ final class LmdbPackedCostModel
 			}
 		}
 		return distinctWitnessAdmission[relationId] > 0;
+	}
+
+	/**
+	 * Whether an equivalent form of a relation reads no UNION. {@link #distinctWitnessGroupArm} prices no input with a
+	 * UNION in it. When every form has one, the plans retained for the witness can never get its price, and the memo
+	 * would keep each combination of the plans of the two arms for it.
+	 */
+	private boolean hasFormWithoutUnion(PackedQueryView query, int relation) {
+		int count = query.relationCount();
+		boolean union = false;
+		for (int id = 1; id <= count && !union; id++) {
+			union = query.isUnion(id);
+		}
+		if (!union) {
+			return true;
+		}
+		if (!statementIndexes.reserveRowRequest(17L + count)) {
+			// Not decided: retain the alternatives as if the witness could read them.
+			return true;
+		}
+		boolean[] groups = new boolean[count + 1];
+		int target = query.relGroup(relation);
+		boolean changed = true;
+		// A form can read a relation that has a higher id, so repeat until no further group gets a form.
+		while (changed && !groups[target]) {
+			if (!statementIndexes.reserveOptional(count)) {
+				return true;
+			}
+			changed = false;
+			for (int id = 1; id <= count; id++) {
+				int group = query.relGroup(id);
+				if (!groups[group] && !query.isUnion(id) && readsOnly(query, id, groups)) {
+					groups[group] = true;
+					changed = true;
+				}
+			}
+		}
+		return groups[target];
+	}
+
+	private static boolean readsOnly(PackedQueryView query, int relation, boolean[] groups) {
+		for (int ordinal = 0; ordinal < query.childCount(relation); ordinal++) {
+			if (!groups[query.relGroup(query.childRelationId(relation, ordinal))]) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private boolean reserveBindingAssignment(PackedQueryView query, int relation) {
