@@ -132,8 +132,16 @@ public class QueryBindingSet extends AbstractBindingSet implements MutableBindin
 	@InternalUseOnly
 	public static Collection<String> actualBindingNames(BindingSet source) {
 		BindingSet values = unwrapMapping(source);
-		if (values instanceof QueryBindingSet query) {
-			return query.bindings.keySet();
+		if (values.getClass() == QueryBindingSet.class) {
+			return ((QueryBindingSet) values).bindings.keySet();
+		}
+		if (values instanceof QueryBindingSet) {
+			// A subclass can expose other bindings than it stores. As in copyValues, equal sizes mean that every
+			// exposed name is bound, so the names need no lookup each.
+			Set<String> exposed = values.getBindingNames();
+			if (exposed.size() == values.size()) {
+				return exposed;
+			}
 		}
 		ArrayList<String> names = new ArrayList<>(source.size());
 		for (String name : source.getBindingNames()) {
