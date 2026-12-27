@@ -23,10 +23,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -222,9 +224,65 @@ class LmdbFilterAfterOptionalTest {
 						+ "UNION { ?v2 ex:wrank ?q BIND(?q + 7 AS ?x) } " + many);
 	}
 
+	/** The filter has to wait for a UNION that can bind what an earlier OPTIONAL left unbound. */
+	private static Stream<String> filtersAfterAUnionThatBinds() {
+		String union = "{ ?v2 ex:rank ?l } UNION { ?v2 ex:code ?z } ";
+		String inAnOptional = STAR + "OPTIONAL { ?v1 ex:tag ?l } OPTIONAL { " + union + "} ";
+		String afterOneRow = "VALUES (?v1 ?v2) { (ex:o1 ex:o3) } OPTIONAL { ?v1 ex:tag ?l } "
+				+ "{ ?v2 ex:rank ?l } UNION { ?v2 ex:rank ?z } ";
+		return Stream.of(
+				"SELECT * { " + inAnOptional + "FILTER(COALESCE(?l, 0) = 0) }",
+				"SELECT (COUNT(*) AS ?n) (SUM(?l) AS ?sum) { " + inAnOptional + "FILTER(COALESCE(?l, 0) = 0) }",
+				"SELECT * { " + inAnOptional + "FILTER(!BOUND(?l)) }",
+				"SELECT * { " + inAnOptional + "FILTER(?l > 1) }",
+				"SELECT * { " + afterOneRow + "FILTER(COALESCE(?l, 0) = 0) }",
+				"SELECT (COUNT(*) AS ?n) { " + afterOneRow + "FILTER(?l > 1) }",
+				// a pattern with a fixed value for the variable does
+				"SELECT * { " + STAR + "OPTIONAL { ?v1 ex:tag ?l } { ?v2 ex:tag ?l FILTER(?l IN (1, 2)) } "
+						+ "FILTER(COALESCE(?l, 0) = 2) }",
+				"SELECT (COUNT(*) AS ?n) (SUM(?l) AS ?sum) { " + STAR
+						+ "OPTIONAL { ?v1 ex:tag ?l } { ?v2 ex:tag ?l FILTER(?l IN (1, 2)) } FILTER(BOUND(?l)) }");
+	}
+
+	/** The OPTIONAL is a container of its own. A pattern, an EXISTS or a MINUS after it reads its left side. */
+	private static Stream<String> producersAfterTheContainer() {
+		// the type of the ranks in the data, so that a pattern can match them
+		String ranks = "VALUES ?t { '1'^^xsd:int '3'^^xsd:int } " + RANKS;
+		return Stream.of(
+				"SELECT (COUNT(*) AS ?n) { VALUES ?t { 1 3 } OPTIONAL { ?v1 ex:tag ?l } ?v1 ex:rank ?r "
+						+ "FILTER NOT EXISTS { ?v1 ex:rank ?t } }",
+				"SELECT * { " + ranks + "FILTER NOT EXISTS { ?v1 ex:rank ?t } }",
+				"SELECT * { " + ranks + "FILTER EXISTS { ?v1 ex:rank ?t } }",
+				"SELECT * { " + ranks + "MINUS { ?v1 ex:rank ?t } }",
+				"SELECT (COUNT(*) AS ?n) { " + ranks + "MINUS { ?v1 ex:rank ?t } }",
+				"SELECT * { " + ranks + "?s ex:q1 ?v1 FILTER(?r != ?t) }",
+				"SELECT (COUNT(*) AS ?n) (SUM(?r) AS ?sum) { " + ranks + "?s ex:q1 ?v1 FILTER(?r != ?t) }",
+				"SELECT (COUNT(*) AS ?n) { " + ranks + "?s ex:q1 ?v1 FILTER(?r != ?t) "
+						+ "FILTER NOT EXISTS { ?s ex:q2 ?v1 } }",
+				"SELECT DISTINCT ?e ?w { " + CODES + ". ?other ex:altCode ?w FILTER(?e IN (ex:c1, ex:c6, ex:m3)) }",
+				// the OPTIONAL reads the variable of its left side again, with a fixed value
+				"SELECT * { VALUES ?t { '0'^^xsd:int '1'^^xsd:int } { ?v1 ex:tag ?l "
+						+ "OPTIONAL { ?v1 ex:rank ?t . ?v2 ex:tag ?l FILTER(?l IN (0, 1)) } } "
+						+ "FILTER(?v1 IN (ex:o0, ex:o2, ex:o6)) }");
+	}
+
+	/** The rows of a variable are in order only if nothing before its pattern starts that pattern again. */
+	private static Stream<String> countsOfAnOrderedVariable() {
+		String pairs = "?z ex:altCode ?w . ?x a ex:Root ";
+		return Stream.of(
+				"SELECT (COUNT(DISTINCT ?x) AS ?n) { { " + pairs + "} UNION { ?q ex:code ?v } }",
+				"SELECT (COUNT(DISTINCT ?x) AS ?n) { { ?q ex:code ?v } UNION { " + pairs + "} }",
+				"SELECT (COUNT(DISTINCT ?x) AS ?n) { { ?x a ex:Root } UNION { ?q ex:code ?v } }",
+				"SELECT (COUNT(DISTINCT ?x) AS ?n) { OPTIONAL { " + pairs + "} }",
+				"SELECT (COUNT(DISTINCT ?x) AS ?n) { VALUES ?t { '11'^^xsd:int '12'^^xsd:int } { " + pairs
+						+ "OPTIONAL { ?x ex:q ?t } } }",
+				"SELECT (COUNT(DISTINCT ?v1) AS ?n) { VALUES ?t { 1 3 } " + RANKS + "}");
+	}
+
 	private static Stream<Arguments> queries() {
 		return Stream.of(groupsWithAFilterBeforeAnOptional(), filtersOnTheLeftSideOfAnOptional(),
-				bindsBeforeManyRows(), Stream.of(
+				bindsBeforeManyRows(), filtersAfterAUnionThatBinds(), producersAfterTheContainer(),
+				countsOfAnOrderedVariable(), Stream.of(
 						// one OPTIONAL that writes the variable of its left side again
 						"SELECT (SUM(?value) AS ?sum) (COUNT(*) AS ?n) WHERE { " + ROOT_OF_TWO + " }",
 						"SELECT ?s ?value WHERE { " + ROOT_OF_TWO + " }",
@@ -261,8 +319,35 @@ class LmdbFilterAfterOptionalTest {
 	@ParameterizedTest(name = "{0} {1}")
 	@MethodSource("queries")
 	void theFilterSeesWhatItsOwnGroupHasBound(Decisions decisions, String pattern) {
+		assertSameAsMemory(decisions, pattern, Map.of());
+	}
+
+	/** The variable is a constant in every pattern and still has to have its value in the answer. */
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("queriesOfACaller")
+	void aVariableTheCallerSetsKeepsItsValue(Decisions decisions, String pattern, String name, int value) {
+		assertSameAsMemory(decisions, pattern, Map.of(name, VF.createLiteral(value)));
+	}
+
+	private static Stream<Arguments> queriesOfACaller() {
+		String frame = "VALUES ?t { '0'^^xsd:int '1'^^xsd:int } "
+				+ "{ ?v1 ex:rank ?r OPTIONAL { ?v1 ex:tag ?t . ?v2 ex:rank ?r } } ";
+		String optional = STAR + "OPTIONAL { ?v1 ex:tag ?l } ?v2 ex:tag ?l ";
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> Stream.of(
+						Arguments.of(decisions, "SELECT * { " + frame + "}", "r", 0),
+						Arguments.of(decisions, "SELECT ?t ?v1 (COALESCE(?r, -1) AS ?x) { " + frame + "}", "r", 0),
+						Arguments.of(decisions, "SELECT (COUNT(?r) AS ?n) (COUNT(*) AS ?all) { " + frame + "}", "r", 0),
+						Arguments.of(decisions, "SELECT * { " + optional + "FILTER(?l > 1) }", "l", 2),
+						Arguments.of(decisions, "SELECT (COUNT(DISTINCT ?x) AS ?n) { ?z ex:altCode ?w . ?x a ex:Root "
+								+ "OPTIONAL { ?x ex:q ?t } }", "t", 11),
+						Arguments.of(decisions, "SELECT (COUNT(?l) AS ?n) (COUNT(*) AS ?all) { " + optional
+								+ "FILTER(BOUND(?l)) }", "l", 2)));
+	}
+
+	private void assertSameAsMemory(Decisions decisions, String pattern, Map<String, Value> bindings) {
 		String query = "PREFIX ex: <" + NS + "> " + pattern;
-		List<String> expected = rows(memory, query);
+		List<String> expected = rows(memory, query, bindings);
 		assertThat(expected).as("the rows of the memory store").isNotEmpty();
 
 		Map<String, String> previous = new LinkedHashMap<>();
@@ -271,7 +356,7 @@ class LmdbFilterAfterOptionalTest {
 			System.setProperty(key, value);
 		});
 		try {
-			assertThat(rows(stores.get(decisions), query)).isEqualTo(expected);
+			assertThat(rows(stores.get(decisions), query, bindings)).isEqualTo(expected);
 		} finally {
 			previous.forEach((key, value) -> {
 				if (value == null) {
@@ -283,10 +368,13 @@ class LmdbFilterAfterOptionalTest {
 		}
 	}
 
-	private static List<String> rows(SailRepository repository, String query) {
-		try (SailRepositoryConnection connection = repository.getConnection();
-				TupleQueryResult result = connection.prepareTupleQuery(query).evaluate()) {
-			return result.stream().map(LmdbFilterAfterOptionalTest::row).sorted().toList();
+	private static List<String> rows(SailRepository repository, String query, Map<String, Value> bindings) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			TupleQuery prepared = connection.prepareTupleQuery(query);
+			bindings.forEach(prepared::setBinding);
+			try (TupleQueryResult result = prepared.evaluate()) {
+				return result.stream().map(LmdbFilterAfterOptionalTest::row).sorted().toList();
+			}
 		}
 	}
 

@@ -2209,6 +2209,7 @@ final class LmdbNativeKernelLowering {
 				harvestDepths(depthMark);
 				return false;
 			}
+			dropOrderBehindFirstProducer(depthMark);
 			List<Node> armNodes = harvestDepths(depthMark);
 			if (armNodes.isEmpty()) {
 				// An OPTIONAL arm must contribute at least one guard or producer; otherwise there is no match signal
@@ -2332,10 +2333,12 @@ final class LmdbNativeKernelLowering {
 					reason = reasonPrefix + "lexical-left-empty";
 					return false;
 				}
-				// The depths of the left arm are gone. Its columns have their values after the container.
+				// The depths of the left arm are gone. Its columns have their values after the container. The depth of
+				// the container does not tell that another producer of the arm can start such a column again.
 				for (int slot = 0; slot < slotColumn.length; slot++) {
 					if (columnsBeforeLeft[slot] < 0 && slotColumn[slot] >= 0) {
 						slotColumnDepth[slot] = homeDepth;
+						columnOrderedDomains.set(slotColumn[slot], -1);
 					}
 				}
 				if (!publishSlotsWrittenAgain(columnsBeforeLeft, depthsBeforeLeft, assuredBefore, homeDepth)) {
@@ -2372,6 +2375,17 @@ final class LmdbNativeKernelLowering {
 					reason = reasonPrefix + "lexical-right-empty";
 					return false;
 				}
+				BitSet writtenByRight = new BitSet();
+				for (Node node : rightNodes) {
+					node.produced(writtenByRight);
+				}
+				for (int slot = 0; slot < columnsBeforeRight.length; slot++) {
+					if (columnsBeforeRight[slot] >= 0 && writtenByRight.get(columnsBeforeRight[slot])) {
+						// The container clears what the right arm writes, so the value of the left arm would be lost.
+						reason = reasonPrefix + "lexical-right-writes-left";
+						return false;
+					}
+				}
 				if (!publishSlotsWrittenAgain(columnsBeforeRight, depthsBeforeRight, assuredAfterLeft, homeDepth)) {
 					reason = reasonPrefix + "lexical-right-rebinds-nullable";
 					return false;
@@ -2381,6 +2395,7 @@ final class LmdbNativeKernelLowering {
 					if (columnsAfterLeft[slot] < 0 && slotColumn[slot] >= 0) {
 						optionalColMask |= 1L << slotColumn[slot];
 						slotColumnDepth[slot] = homeDepth;
+						columnOrderedDomains.set(slotColumn[slot], -1);
 					}
 				}
 				for (int i = 0; i < active; i++) {
@@ -3158,6 +3173,7 @@ final class LmdbNativeKernelLowering {
 			long assuredInEveryBranch = -1L;
 			long producedByAny = 0L;
 			long producedByEvery = -1L;
+			long writtenAgain = 0L;
 			List<List<Node>> branches = new ArrayList<>(2);
 			for (SlotPlan arm : new SlotPlan[] { union.left, union.right }) {
 				System.arraycopy(columnsBefore, 0, slotColumn, 0, slotColumn.length);
@@ -3184,6 +3200,7 @@ final class LmdbNativeKernelLowering {
 					harvestDepths(depthMark);
 					return false;
 				}
+				dropOrderBehindFirstProducer(depthMark);
 				List<Node> branch = harvestDepths(depthMark);
 				if (branch.isEmpty()) {
 					reason = reasonPrefix + "union-empty-branch";
@@ -3200,12 +3217,25 @@ final class LmdbNativeKernelLowering {
 				producedByAny |= branchProduced;
 				producedByEvery &= branchProduced;
 				assuredInEveryBranch &= assuredMask;
+				if (!publishSlotsWrittenAgain(columnsBefore, depthsBefore, assuredBefore, homeDepth)) {
+					reason = reasonPrefix + "union-branch-rebinds-nullable";
+					return false;
+				}
+				for (int slot = 0; slot < slotColumn.length; slot++) {
+					if (columnsBefore[slot] >= 0 && slotColumnDepth[slot] == homeDepth) {
+						writtenAgain |= 1L << slot;
+					}
+				}
 			}
 			// Publish the union's columns downstream: bound, at the union's own depth, assured only where every branch
 			// binds them, and maybe-null wherever a branch does not.
 			System.arraycopy(columnsBefore, 0, slotColumn, 0, slotColumn.length);
 			System.arraycopy(depthsBefore, 0, slotColumnDepth, 0, slotColumnDepth.length);
 			for (int slot = 0; slot < slotColumn.length; slot++) {
+				if ((writtenAgain >>> slot & 1L) != 0L) {
+					// A branch can bind what was unbound before the union, so the value is final only after it.
+					slotColumnDepth[slot] = homeDepth;
+				}
 				if ((producedByAny >>> slot & 1L) == 0L) {
 					continue;
 				}
@@ -3286,6 +3316,22 @@ final class LmdbNativeKernelLowering {
 				}
 			}
 			return true;
+		}
+
+		/**
+		 * Call this before the depths from {@code mark} on go into an arm. A producer behind the first one of the arm
+		 * starts again for each row before it, so its column is not in order. The depth that tells this is about to go.
+		 */
+		private void dropOrderBehindFirstProducer(int mark) {
+			int first = mark;
+			while (first < depth() && nodesPerDepth.get(first).isEmpty()) {
+				first++;
+			}
+			for (int slot = 0; slot < slotColumn.length; slot++) {
+				if (slotColumn[slot] >= 0 && slotColumnDepth[slot] > first) {
+					columnOrderedDomains.set(slotColumn[slot], -1);
+				}
+			}
 		}
 
 		/** Removes every depth from {@code mark} upward and returns their nodes in pipeline order. */

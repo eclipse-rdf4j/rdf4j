@@ -3111,6 +3111,55 @@ class LmdbNativeKernelLoweringTest {
 	}
 
 	@Test
+	void columnBehindAnotherProducerOfItsUnionBranchIsNotGloballyOrdered() {
+		SlotPlan twice = new JoinPlan(classExtent(3, 19L), classExtent(0, 17L));
+
+		LmdbNativeKernelLowering.Lowered lowered = lowerDistinctCountingWithUnions(
+				new UnionPlan(twice, classExtent(1, 18L)), 0);
+
+		assertNotNull(lowered);
+		assertEquals(-1, aggregateOutput(lowered).orderedDomain,
+				"the first producer of the branch starts the second one again for each of its rows");
+	}
+
+	@Test
+	void columnBehindAnotherProducerOfALexicalLeftArmIsNotGloballyOrdered() {
+		RowState row = freshRow();
+		row.bind(2, 777L);
+		SlotPlan twice = new JoinPlan(classExtent(3, 19L), classExtent(0, 17L));
+		SlotPlan plan = SlotPlan.lexicalFrameLeftJoin(twice, pattern(Term.slot(0), Term.slot(2)), new int[] { 2 });
+
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerAggregate(plan, row, new int[0],
+				new AggregateSpec[] { AggregateSpec.slot("count", 0, true, AggKind.COUNT) }, null);
+
+		assertNotNull(lowered);
+		assertEquals(-1, aggregateOutput(lowered).orderedDomain,
+				"the first producer of the left arm starts the second one again for each of its rows");
+	}
+
+	/** The frame clears what its right arm writes, so the right arm must not write a column of the left arm. */
+	@Test
+	void lexicalRightArmDoesNotClearAColumnOfTheLeftArm() {
+		SlotPlan right = SlotPlan.join(pattern(Term.slot(0), Term.slot(2)),
+				pattern(Term.slot(3), Term.constantSlot(1, 23L)));
+		SlotPlan frame = SlotPlan.lexicalFrameLeftJoin(pattern(Term.slot(0), Term.constantSlot(1, 23L)), right,
+				new int[] { 2 });
+
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(
+				new JoinPlan(classExtent(2, 19L), frame), freshRow(), null);
+
+		// without a plan here the query runs outside the kernel
+		for (LmdbNativeKernelIr.Node node : lowered == null ? List.<LmdbNativeKernelIr.Node>of()
+				: lowered.kernel.pipeline) {
+			if (node instanceof LmdbNativeKernelIr.LexicalFrameLeftJoin join) {
+				BitSet left = new BitSet();
+				join.left.forEach(producer -> producer.produced(left));
+				assertTrue(Arrays.stream(join.resetColumns()).noneMatch(left::get), lowered.kernel.shapeKey());
+			}
+		}
+	}
+
+	@Test
 	void unionExpansionKeepsOrderingOfAnOuterColumn() {
 		SlotPlan expansion = new UnionPlan(pattern(Term.slot(0), Term.slot(1)),
 				pattern(Term.slot(0), Term.slot(2)));
