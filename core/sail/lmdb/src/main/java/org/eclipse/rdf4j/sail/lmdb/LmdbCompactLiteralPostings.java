@@ -12,12 +12,15 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.Slab;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
@@ -42,6 +45,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private long[] ids;
 	private final LmdbUnicodeWindows windows = new LmdbUnicodeWindows();
 	private int[] entries;
+	// Only private, growing fragments can spill. Published arrays remain sorted and heap-backed.
+	private LmdbAdjacencyMemoryAccount buildAccount;
+	private Slab slab;
+	private MemorySegment nativeEntries;
 	private int roots;
 	private int used;
 	private boolean sealed;
@@ -97,7 +104,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return null;
 		}
 		int initial = initialKeys(keys);
-		return allocate(account, (int) keys, initial, initial * 4, mask(keys));
+		var fragment = allocate(account, (int) keys, initial, initial * 4, mask(keys));
+		if (fragment != null && LmdbLexicalAnchors.nativePostingsEnabled()) {
+			fragment.buildAccount = account;
+		}
+		return fragment;
 	}
 
 	private static LmdbCompactLiteralPostings allocate(LmdbAdjacencyMemoryAccount account, int keys, int events,
@@ -129,7 +140,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	long bytes() {
-		return charge.bytes();
+		return charge.bytes() + (slab == null ? 0 : slab.bytes());
 	}
 
 	boolean hasDictionaryRoots() {
@@ -177,12 +188,68 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private boolean grow() {
-		int previous = entries.length;
-		if (previous > Integer.MAX_VALUE / 2 || !charge.tryGrowSearchHeap(32L + 8L * previous)) {
+		if (used > Integer.MAX_VALUE / 2) {
 			return false;
 		}
-		entries = Arrays.copyOf(entries, 2 * previous);
-		charge.adjustTo(charge.bytes() - 32L - 4L * previous);
+		int next = 2 * used;
+		// Avoid a native allocation for tiny fragments. Account for the old and new payloads
+		// together, including slab overhead, before copying any events.
+		if (buildAccount != null && next >= LmdbLexicalChanges.BATCH_SIZE * 4
+				&& next <= Integer.MAX_VALUE / Integer.BYTES) {
+			int bytes = next * Integer.BYTES;
+			if (buildAccount.fitsSearchGrowth(bytes + 512L, 512L) && moveToNative(bytes)) {
+				return true;
+			}
+		}
+		if (slab != null) {
+			return moveToHeap(next);
+		}
+		if (!charge.tryGrowSearchHeap(32L + 8L * used)) {
+			return false;
+		}
+		entries = Arrays.copyOf(entries, next);
+		charge.adjustTo(charge.bytes() - 32L - 4L * used);
+		return true;
+	}
+
+	private boolean moveToNative(int bytes) {
+		var next = Slab.allocate(buildAccount, bytes);
+		if (next == null) {
+			return false;
+		}
+		boolean installed = false;
+		try {
+			var target = next.claimBatch(bytes);
+			var source = slab == null ? MemorySegment.ofArray(entries) : nativeEntries;
+			target.asSlice(0, source.byteSize()).copyFrom(source);
+			var previous = slab;
+			nativeEntries = target;
+			slab = next;
+			entries = null;
+			installed = true;
+			if (previous == null) {
+				charge.adjustTo(charge.bytes() - source.byteSize());
+			} else {
+				previous.release();
+			}
+			return true;
+		} finally {
+			if (!installed) {
+				next.release();
+			}
+		}
+	}
+
+	private boolean moveToHeap(int size) {
+		if (!charge.tryGrowSearchHeap((long) size * Integer.BYTES)) {
+			return false;
+		}
+		int[] copy = new int[size];
+		MemorySegment.copy(nativeEntries, ValueLayout.JAVA_INT, 0, copy, 0, used);
+		entries = copy;
+		nativeEntries = null;
+		slab.release();
+		slab = null;
 		return true;
 	}
 
@@ -227,10 +294,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			i += Character.charCount(scalar);
 			long gram = windows.gram(3);
 			if (gram >= 0) {
-				if (used == entries.length && !grow()) {
+				if ((slab == null ? used == entries.length : (long) used * Integer.BYTES == nativeEntries.byteSize())
+						&& !grow()) {
 					return false;
 				}
-				entries[used++] = key(gram) | roots;
+				int entry = key(gram) | roots;
+				if (slab == null) {
+					entries[used++] = entry;
+				} else {
+					nativeEntries.setAtIndex(ValueLayout.JAVA_INT, used++, entry);
+				}
 			}
 		}
 		if (!fold) {
@@ -305,7 +378,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 						remap[i] = Arrays.binarySearch(merged.ids, part.ids[i]);
 					}
 					for (int i = 0; i < part.used; i++) {
-						int entry = part.entries[i];
+						int entry = part.slab == null ? part.entries[i]
+								: part.nativeEntries.getAtIndex(ValueLayout.JAVA_INT, i);
 						merged.entries[merged.used++] = (entry & ~mask) | remap[entry & mask];
 					}
 				}
@@ -326,6 +400,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (sealed || !dictionaryBacked || roots < 2 || roots != domainKeys - resources || used == 0) {
 			return false;
 		}
+		if (slab != null && !moveToHeap(used)) {
+			return false;
+		}
+		buildAccount = null;
 		// Reserve the transient primitive merge buffer before calling the JDK sort.
 		long retained = charge.bytes();
 		if (!charge.tryGrowSearchHeap(sortScratchBytes(used))) {
@@ -543,6 +621,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	@Override
 	public void close() {
-		owners.close();
+		if (owners.releaseLast() && slab != null) {
+			slab.release();
+		}
 	}
 }

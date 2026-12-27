@@ -39,6 +39,72 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
 class LmdbCompactPublicationTest {
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void speculativeEventBuffersLeaveHeapForRegularPostings() {
+		int roots = 2 * LmdbLexicalChanges.BATCH_SIZE;
+		var parent = new LmdbAdjacencyMemoryAccount(16L << 20);
+		var account = parent.childBudget(8L << 20);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> roots,
+				new LmdbTrigramIndex.Sampling(0), slot -> false, 262144, 262144);
+		try (var second = new LmdbLanguageHistogram.Worker(account, 4, first, slot -> roots,
+				new LmdbTrigramIndex.Sampling(0), slot -> false, 262144, 262144)) {
+			var hit = "Tromsø".toCharArray();
+			var miss = "abcdefghijklmnopqrstuv".toCharArray();
+			for (int i = 0; i < roots; i++) {
+				var value = i == 0 || i == roots - 1 ? hit : miss;
+				(i % 2 == 0 ? first : second).characters(1).add(id(i), value, value.length, value.length, 1);
+			}
+			var live = parent.searchGrowth(1, 1, 0);
+			assertThat(live).isEqualTo(account.searchGrowth(1, 1, 0));
+			assertThat(live.bytes()).isEqualTo(first.characters(1).compactPostings().bytes()
+					+ second.characters(1).compactPostings().bytes());
+			assertThat(live.bytes() - live.heapBytes()).as("private compact events off heap")
+					.isGreaterThanOrEqualTo((roots - 2L) * (miss.length - 2) * Integer.BYTES);
+			try (var summary = second.combineCharacters(1, roots)) {
+				assertThat(summary.candidates("msø", false)).containsExactly(id(0), id(roots - 1));
+				var published = parent.searchGrowth(1, 1, 0);
+				assertThat(published.bytes()).isEqualTo(summary.compactPostings().bytes());
+				assertThat(published.heapBytes()).isEqualTo(published.bytes());
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativeEventsSurviveRefusedSealAndReleaseWithLastOwner() {
+		int roots = LmdbLexicalChanges.BATCH_SIZE;
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		for (boolean retry : new boolean[] { false, true }) {
+			try (var fragment = LmdbCompactLiteralPostings.fragment(account, roots)) {
+				assertThat(fragment).isNotNull();
+				var miss = "abcdefghijklmnopqrstuv".toCharArray();
+				var hit = "Tromsø".toCharArray();
+				for (int i = 0; i < roots; i++) {
+					char[] text = i == 0 || i == roots - 1 ? hit : miss;
+					assertThat(fragment.add(id(i), text, text.length)).isTrue();
+				}
+				var live = account.searchGrowth(1, 1, 0);
+				assertThat(live.bytes() - live.heapBytes()).isGreaterThanOrEqualTo(4L * fragment.eventCount());
+				try (var held = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+					assertThat(held).isNotNull();
+					assertThat(fragment.seal()).isFalse();
+				}
+				assertThat(account.searchGrowth(1, 1, 0)).isEqualTo(live);
+				if (retry) {
+					assertThat(fragment.seal()).isTrue();
+					try (var reader = fragment.retain()) {
+						assertThat(reader.candidates("msø", false)).containsExactly(id(0), id(roots - 1));
+					}
+					assertThat(account.totalChargedBytes()).isEqualTo(fragment.bytes());
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void interleavedPartsFitWithoutFourFullWidthCopies() {
 		checkWorkers(11L << 20);
 	}
