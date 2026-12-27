@@ -200,6 +200,37 @@ class LmdbStreamingExtentTest {
 	}
 
 	@Test
+	void fundedSkewedPredicateSealsBeforeItsDirtyCopyWouldExhaustTheAccount(@TempDir Path directory)
+			throws IOException {
+		long limit = 40L << 20;
+		var parent = new LmdbAdjacencyMemoryAccount(limit);
+		var build = new LmdbRangeBacking.Build(directory, parent, limit,
+				new LmdbRangeBacking.FilesOwner(64L << 20), 1L << 20);
+		try (var source = new SingleRange(build, ROWS);
+				var index = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), build.child,
+						65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+			var csf = index.csfBase();
+			assertThat(source.scans).containsExactly(1, 1);
+			assertThat(source.sealsDuringScan[1]).isPositive();
+			assertThat(build.bytes[1]).isGreaterThan(16L << 20);
+			assertThat(build.accepts(true)).isTrue();
+			assertThat(csf.nativeBytes()).isGreaterThan(limit);
+			assertThat(parent.highWaterBytes()).isLessThanOrEqualTo(limit);
+			for (int plane = 0; plane < 2; plane++) {
+				assertThat(csf.totalQuadCount(plane)).isEqualTo((long) ROWS * DEGREE);
+				assertThat(csf.rowCount(0, plane)).isEqualTo(ROWS);
+			}
+		} finally {
+			System.out.println("SC9SKEW limit=" + limit + " peak=" + parent.highWaterBytes()
+					+ " incoming=" + build.bytes[1] + " accepts=" + build.accepts(true) + " " + build.report());
+			assertThat(build.residency.usage().mapped()).isZero();
+			assertThat(build.storage.totalChargedBytes()).isZero();
+			assertThat(parent.totalChargedBytes()).isZero();
+			assertThat(directory).isEmptyDirectory();
+		}
+	}
+
+	@Test
 	void exhaustedProjectionQuotaRetainsAllRowsAndOnlyTheFundedPlanes(@TempDir Path directory)
 			throws IOException {
 		var parent = new LmdbAdjacencyMemoryAccount(96L << 20);
@@ -379,11 +410,73 @@ class LmdbStreamingExtentTest {
 	}
 
 	@Test
-	void continuesOneVeryWideRowAcrossMappings(@TempDir Path directory) throws IOException {
-		int leaves = 768 * 1024;
-		var parent = new LmdbAdjacencyMemoryAccount(LIMIT);
-		var build = new LmdbRangeBacking.Build(directory, parent, LIMIT);
-		try (var source = new SingleRange(build, leaves) {
+	void sealsDuringOneIncomingHubWithAFullPriceOppositePlane(@TempDir Path directory) throws IOException {
+		int leaves = 2304 * 1024;
+		long limit = 40L << 20;
+		var parent = new LmdbAdjacencyMemoryAccount(limit);
+		var build = new LmdbRangeBacking.Build(directory, parent, limit,
+				new LmdbRangeBacking.FilesOwner(32L << 20), 1L << 20);
+		try (var source = hub(build, leaves);
+				var index = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), build.child,
+						65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+			var csf = index.csfBase();
+			assertThat(source.scans).containsExactly(1, 1);
+			assertThat(source.sealsDuringScan[1]).as("before ending the first incoming row").isPositive();
+			assertThat(build.accepts(true)).isTrue();
+			assertThat(build.bytes[0]).isZero();
+			assertThat(build.bytes[1]).isEqualTo(build.residency.usage().mapped()).isPositive();
+			assertThat(parent.highWaterBytes()).isLessThanOrEqualTo(limit);
+			assertThat(csf.rowCount(0, 1)).isEqualTo(leaves + 1);
+			assertThat(csf.totalQuadCount(1)).isEqualTo(2L * leaves);
+			assertThat(index.planeStatistics().exactDegreeSquareSum(P, 1))
+					.hasValue((long) leaves * leaves + leaves);
+			var row = new ImmutablePagedQuadCsfIndex.RowCursor();
+			csf.resolve(csf.findLocalReference(0, 1, id(0)), row);
+			assertThat(row.edgeCount()).isEqualTo(leaves);
+			long[] neighbors = new long[4096];
+			long[] expected = new long[4096];
+			for (int i = 0; i < leaves; i += neighbors.length) {
+				assertThat(row.copy(i, neighbors.length, neighbors, 0, null, 0)).isEqualTo(neighbors.length);
+				for (int j = 0; j < expected.length; j++) {
+					expected[j] = id(i + j + 1);
+				}
+				assertThat(neighbors).containsExactly(expected);
+			}
+			System.out.println("SC9HUB leaves=" + leaves + " peak=" + parent.highWaterBytes()
+					+ " during=" + source.sealsDuringScan[1] + " charged=" + build.residency.usage().charged()
+					+ " " + build.report());
+		}
+		assertThat(build.storage.totalChargedBytes()).isZero();
+		assertThat(build.residency.usage().mapped()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+		assertThat(directory).isEmptyDirectory();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, value = "100")
+	void fullPriceOversizedPredicateStillRefusesAndRefundsEveryBand(@TempDir Path directory) {
+		long limit = 40L << 20;
+		var parent = new LmdbAdjacencyMemoryAccount(limit);
+		var build = new LmdbRangeBacking.Build(directory, parent, limit,
+				new LmdbRangeBacking.FilesOwner(32L << 20), 1L << 20);
+		assertThatThrownBy(() -> {
+			try (var source = new SingleRange(build, ROWS);
+					var ignored = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), build.child,
+							65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+				throw new AssertionError("unexpected full-price publication");
+			}
+		}).isInstanceOf(LmdbAdjacencyMemoryRefusedException.class);
+		assertThat(build.started()).isPositive();
+		assertThat(parent.highWaterBytes()).isLessThanOrEqualTo(limit);
+		assertThat(build.storage.totalChargedBytes()).isZero();
+		assertThat(build.residency.usage().mapped()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+		assertThat(directory).isEmptyDirectory();
+		System.out.println("SC9FULLPRICE peak=" + parent.highWaterBytes() + " " + build.report());
+	}
+
+	private static SingleRange hub(LmdbRangeBacking.Build build, int leaves) {
+		return new SingleRange(build, leaves) {
 			@Override
 			public long planeStatementCount(int plane) {
 				return isPlaneActive(plane) ? 2L * leaves : 0;
@@ -406,6 +499,14 @@ class LmdbStreamingExtentTest {
 				}
 			}
 		};
+	}
+
+	@Test
+	void continuesOneVeryWideRowAcrossMappings(@TempDir Path directory) throws IOException {
+		int leaves = 768 * 1024;
+		var parent = new LmdbAdjacencyMemoryAccount(LIMIT);
+		var build = new LmdbRangeBacking.Build(directory, parent, LIMIT);
+		try (var source = hub(build, leaves);
 				var index = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), build.child,
 						65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
 			var csf = index.csfBase();

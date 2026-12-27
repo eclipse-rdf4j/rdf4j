@@ -360,6 +360,7 @@ final class LmdbPagedCsfBaseBuilder {
 			long[] squares, LmdbIntegerSums.Base integers) throws IOException {
 		ScanRange[] ranges = scanPlan.ranges;
 		int workerCount = stages.workspace.workerCount;
+		boolean ordered = Arrays.stream(ranges).anyMatch(ScanRange::predicateFirst);
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[ranges.length];
 		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
 		// A worker can claim multiple ranges in any plane. Its column lives for the
@@ -374,7 +375,13 @@ final class LmdbPagedCsfBaseBuilder {
 						var shape = streamingRange(ranges, range, predicateOrdinals);
 						var owner = sourceFamily.construction();
 						var placement = owner != null && owner.accepts(shape.predicateFirst()) ? owner : null;
-						var windowStages = placement != null && placement.hybrid() ? cappedStages(stages) : stages;
+						// Protect one real incoming window from competing row-leading writers.
+						long reserve = owner != null && ordered ? owner.windowLimit : 0;
+						boolean rowShards = owner != null && owner.hybrid() && !shape.predicateFirst()
+								&& owner.accepts(true) && owner.storage.availableBytes() > reserve;
+						var windowStages = rowShards || placement != null && placement.hybrid()
+								? cappedStages(stages)
+								: stages;
 						// Interior cuts cannot use the continuation proof for the end of the whole source range.
 						try (var stream = placement == null ? null
 								: new LmdbRangeStream(placement, budget, range.plane, shape.predicateFirst(),
@@ -385,7 +392,10 @@ final class LmdbPagedCsfBaseBuilder {
 								var builder = placement != null ? null
 										: ImmutablePagedQuadCsfIndex.streamingBuilder(
 												predicateCount, budget, PRECHARGED_STAGING_BUDGET, MIN_STAGING_BYTES,
-												literalDatatypeLookup, stages, shape)) {
+												literalDatatypeLookup, windowStages, shape)) {
+							if (rowShards) {
+								mapRowShards(builder, owner, budget, range.plane, reserve);
+							}
 							long[] column = worker == 0 || privateSquares == null ? squares
 									: privateSquares[worker - 1];
 							rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
@@ -396,6 +406,11 @@ final class LmdbPagedCsfBaseBuilder {
 							lexical.completed(range.ordinal, range.plane, fragments[range.ordinal], worker,
 									start, cpu, range.estimatedPairs, totals.sourceVisits, totals.pairs[range.plane],
 									totals.firstPredicate, totals.lastPredicate);
+						} catch (UncheckedIOException failure) {
+							if (!rowShards) {
+								throw failure;
+							}
+							throw failure.getCause();
 						}
 					});
 			// All writers have joined. Only complete interior rows have contributed so
@@ -417,6 +432,28 @@ final class LmdbPagedCsfBaseBuilder {
 			LmdbCsfFragments.closeAll(fragments, failure);
 			throw failure;
 		}
+	}
+
+	private static void mapRowShards(ImmutablePagedQuadCsfIndex.Builder builder, LmdbRangeBacking.Build owner,
+			ImmutablePagedQuadCsfIndex.MemoryBudget budget, int plane, long reserve) {
+		// Keep enough capacity for alignment, the descriptor and the verification window. A small
+		// shared allowance may decline this entirely and keep the ordinary anonymous shards.
+		builder.mapCompletedShards(owner.windowLimit / 2, bytes -> {
+			var charge = owner.child.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, owner.windowLimit);
+			return charge == null ? null : charge::close;
+		}, source -> {
+			synchronized (owner) {
+				if (!owner.accepts(true)
+						|| owner.storage.availableBytes() - reserve < LmdbRangeBacking.dirtyBytes(source)) {
+					return source;
+				}
+				try {
+					return LmdbRangeBacking.consume(source, owner, budget, plane);
+				} catch (IOException failure) {
+					throw new UncheckedIOException(failure);
+				}
+			}
+		});
 	}
 
 	private static StreamingRange streamingRange(ScanRange[] ranges, ScanRange range,

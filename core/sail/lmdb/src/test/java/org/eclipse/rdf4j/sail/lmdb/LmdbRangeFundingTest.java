@@ -157,6 +157,39 @@ class LmdbRangeFundingTest {
 		assertThat(parent.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void hybridAdmissionRetriesReleasedStorageBeforeDecliningTheNewGeneration(@TempDir Path root)
+			throws IOException {
+		var parent = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var staging = Files.createDirectory(root.resolve("staging"));
+		var first = source(parent);
+		// A single hybrid staging window can fit, but a second cannot while the old ticket is pending.
+		var files = new LmdbRangeBacking.FilesOwner(first.nativeBytes() + (64L << 10));
+		var previous = new LmdbRangeBacking.Build(staging, parent, parent.maxBytes(), files, 0);
+		var saved = root.resolve("original");
+		try (var mapped = LmdbRangeBacking.consume(first, previous,
+				LmdbAdjacencyCsfMemoryBudget.incremental(previous.child), 0)) {
+			assertThat(previous.residency.usage().mapped()).isPositive();
+			Files.move(staging, saved);
+		}
+		assertThat(files.hasPendingUnlinks()).isTrue();
+		assertThat(previous.residency.usage().mapped()).isZero();
+		assertThat(files.quota.totalChargedBytes()).isPositive();
+		Files.move(saved, staging);
+		var current = new LmdbRangeBacking.Build(staging, parent, parent.maxBytes(), files, 0);
+		try (var replacement = LmdbRangeBacking.consume(source(parent), current,
+				LmdbAdjacencyCsfMemoryBudget.incremental(current.child), 0)) {
+			assertThat(current.residency.usage().mapped()).as(current.report()).isPositive();
+			assertThat(files.hasPendingUnlinks()).isFalse();
+			assertThat(current.accepts(true)).isTrue();
+		} finally {
+			files.drain();
+		}
+		assertThat(files.quota.totalChargedBytes()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+		assertThat(staging).isEmptyDirectory();
+	}
+
 	private enum Fault {
 		FORCE_INTERRUPT,
 		FORCE_CLOSED,

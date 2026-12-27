@@ -64,7 +64,8 @@ final class LmdbRangeStream implements AutoCloseable {
 	}
 
 	private void open() {
-		window = placement.accepts(ordered) ? new LmdbRangeBacking.Limited(budget, windowLimit) : null;
+		window = placement.accepts(ordered) ? new LmdbRangeBacking.Limited(budget, windowLimit, placement, ordered)
+				: null;
 		builder = factory.apply(window == null ? budget : window);
 	}
 

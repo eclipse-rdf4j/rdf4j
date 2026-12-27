@@ -42,8 +42,10 @@ final class LmdbRangeBacking implements AutoCloseable {
 	private static final int HEADER = 256 << 10;
 	private static final int HYBRID_HEADER = 4 << 20;
 	private static final long HYBRID_LIMIT = 32L << 20;
+	private static final long DIRTY_ALIGNMENT = 64L << 10;
 	static final long LIMIT = 2L << 20;
 	static final int SCRATCH = (1 << 20) + HEADER + 2 * WINDOW;
+	private static final int HYBRID_SCRATCH = SCRATCH + HYBRID_HEADER - HEADER;
 	private final AtomicInteger owners = new AtomicInteger(1);
 	private static final Logger logger = LoggerFactory.getLogger(LmdbRangeBacking.class);
 	private final FilesOwner files;
@@ -59,6 +61,10 @@ final class LmdbRangeBacking implements AutoCloseable {
 
 	private LmdbRangeBacking(FilesOwner files) {
 		this.files = files;
+	}
+
+	static long dirtyBytes(ImmutablePagedQuadCsfIndex source) {
+		return source.nativeBytes() + DIRTY_ALIGNMENT;
 	}
 
 	/** Store lifetime, including retired generations. Only already unmapped files can enter this list. */
@@ -224,10 +230,18 @@ final class LmdbRangeBacking implements AutoCloseable {
 			return floor >= 0;
 		}
 
-		// A row-leading scan can have one unfinished page per predicate. Keep its ordinary staging
-		// and allow the independent predicate-leading scan to claim all available file capacity.
+		// Whole-window streaming in hybrid mode requires a predicate-leading scan. Row-leading
+		// scans keep their ordinary accumulation and may map their completed shards separately.
 		boolean accepts(boolean predicateFirst) {
 			return !hybrid() || predicateFirst && !exhausted;
+		}
+
+		private Charge reserveScratch(long bytes) throws IOException {
+			// Deferred files still own both a cleanup ticket and disk quota. Retry before either
+			// account can reject this extent and disable mapping for the rest of the build.
+			LmdbSnapshotCodec.checkCancelled();
+			retryUnlinks();
+			return child.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, hybrid() ? DIRTY_ALIGNMENT : 0);
 		}
 
 		private void retryUnlinks() throws IOException {
@@ -275,18 +289,27 @@ final class LmdbRangeBacking implements AutoCloseable {
 	/** Cap cumulative native requests within each unpublished range, including transient seal capacity. */
 	static final class Limited implements MemoryBudget {
 		private final MemoryBudget parent;
-		private final long limit;
+		private final long rolloverRemaining;
 		private long remaining;
 
-		Limited(MemoryBudget parent, long limit) {
+		Limited(MemoryBudget parent, long limit, Build build, boolean predicateFirst) {
 			this.parent = parent;
-			this.remaining = this.limit = limit;
+			remaining = limit;
+			long threshold = limit / 2;
+			if (predicateFirst && build.hybrid()) {
+				// Price each new band against the headroom left by the preceding mappings and the other plane.
+				// The anonymous output and its dirty copy coexist until force. Leave half for the trailing
+				// stage, root descriptors and concurrent work. This is a cut hint, never a reservation.
+				long room = build.child.availableBytes() - HYBRID_SCRATCH - DIRTY_ALIGNMENT;
+				threshold = Math.max(threshold, limit - Math.max(LIMIT / 2, room / 4));
+			}
+			rolloverRemaining = threshold;
 		}
 
 		// Keep room for the minimum stage, pending pages, the tail of a large row and alignment. The
 		// reservation check below is still authoritative if many interleaved predicates flush together.
 		boolean ready() {
-			return remaining <= limit / 2;
+			return remaining <= rolloverRemaining;
 		}
 
 		@Override
@@ -320,11 +343,10 @@ final class LmdbRangeBacking implements AutoCloseable {
 		boolean consumed = false;
 		// A hybrid extent is forced once, so all of its dirty bytes need funding until then.
 		// Cover alignment of both routing and payload, and enforce the same bound before each write.
-		long dirty = build.hybrid() ? source.nativeBytes() + (64L << 10) : 0;
-		int headerBytes = build.hybrid() ? HYBRID_HEADER : HEADER;
-		long scratchBytes = SCRATCH + headerBytes - HEADER;
+		long dirty = build.hybrid() ? dirtyBytes(source) : 0;
+		long scratchBytes = SCRATCH;
 		try (var backing = new LmdbRangeBacking(build.files);
-				var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, scratchBytes + dirty)) {
+				var scratch = build.reserveScratch(scratchBytes + dirty)) {
 			Header header;
 			try {
 				if (build.hybrid() && (scratch == null || !build.admit(dirty))) {
@@ -337,8 +359,6 @@ final class LmdbRangeBacking implements AutoCloseable {
 				if (scratch == null) {
 					throw new LmdbAdjacencyMemoryRefusedException("compact range scratch refused");
 				}
-				LmdbSnapshotCodec.checkCancelled();
-				build.retryUnlinks();
 				backing.ticket = account.tryCharge(MemoryKind.JAVA_METADATA,
 						1152L + 4L * directory.toString().length());
 				if (backing.ticket == null) {
@@ -348,7 +368,12 @@ final class LmdbRangeBacking implements AutoCloseable {
 				if (!build.hybrid() && Files.getFileStore(directory).getUsableSpace() < (64L << 20) + LIMIT) {
 					throw new IOException("insufficient construction space");
 				}
-				header = new Header(headerBytes);
+				// The full catalogue allowance is optional. A growth refusal leaves the compact header
+				// funded. An actual overflow still follows the same unpublished NoSpace fallback.
+				if (build.hybrid() && scratch.adjustTo(HYBRID_SCRATCH + dirty)) {
+					scratchBytes = HYBRID_SCRATCH;
+				}
+				header = new Header(scratchBytes == HYBRID_SCRATCH ? HYBRID_HEADER : HEADER);
 				backing.directoryIdentity = directoryKey(directory);
 				backing.file = Files.createTempFile(directory, "sealed-", ".csf");
 				backing.identity = backing.attributes().fileKey();

@@ -29,6 +29,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongBinaryOperator;
+import java.util.function.LongFunction;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -284,7 +286,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						int end = partitionShardStarts[p] + partitionShardCounts[p];
 						for (int j = partitionShardStarts[p]; j < end; j++) {
 							// Merged fragment shards are already published and may have active readers.
-							if (shards[j].referenceCount() == 1) {
+							if (shards[j].mayCompactRoots()) {
 								shards[j].compactRoots(rootRoutes[p].domain);
 							} else {
 								shards[j].shareRoots(rootRoutes[p].domain);
@@ -3254,6 +3256,34 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			finishPartitions();
 			return ((SizingSink) sink).plan(predicateCount, partitions);
+		}
+
+		/**
+		 * Optional backing for completed row-leading shards. The operator consumes its input, including on failure, and
+		 * returns either the same fragment on refusal or its verified, ordered replacement.
+		 */
+		@InternalUseOnly
+		public void mapCompletedShards(long limit, LongFunction<MemoryReservation> reserve,
+				UnaryOperator<ImmutablePagedQuadCsfIndex> mapper) {
+			ensureActive();
+			if (!(sink instanceof StreamingSink streaming) || streaming.range.predicateFirst()
+					|| streaming.batch != null || limit <= 0) {
+				throw new IllegalStateException("expected a row-leading streaming builder");
+			}
+			Objects.requireNonNull(mapper);
+			// Bound slot references, shard array, transport partition counts and temporary directory.
+			int n = CsfShard.MAX_PAGES;
+			long bytes = MODELED_INDEX_FIXED_BYTES + 1024L + (long) n * CsfShardDirectory.MODELED_NODE_BYTES
+					+ 2 * arrayBytes(n, Long.BYTES) + arrayBytes(n, Integer.BYTES);
+			var reservation = reserve.apply(bytes);
+			if (reservation != null) {
+				try {
+					streaming.batch = streaming.new ShardBatch(reservation, limit, mapper);
+				} catch (RuntimeException | Error failure) {
+					reservation.close();
+					throw failure;
+				}
+			}
 		}
 
 		public ImmutablePagedQuadCsfIndex finishIndex() {
@@ -8113,6 +8143,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private long rangeFlushes;
 		private long continuationSplits;
 		private int shardCount;
+		private ShardBatch batch;
 		private boolean stagingClosed;
 		private boolean transferred;
 
@@ -8412,6 +8443,88 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					pageFingerprints);
 		}
 
+		// A row-leading range can have a partial page in every predicate. Batch only the immutable
+		// shards already owned by this sink. No additional accumulator or full catalog per cut.
+		private final class ShardBatch {
+			private final long[] slots = new long[CsfShard.MAX_PAGES];
+			private final MemoryReservation reservation;
+			private final UnaryOperator<ImmutablePagedQuadCsfIndex> mapper;
+			private final long limit;
+			private int count;
+			private long bytes;
+			private boolean declined;
+
+			ShardBatch(MemoryReservation reservation, long limit, UnaryOperator<ImmutablePagedQuadCsfIndex> mapper) {
+				this.reservation = reservation;
+				this.limit = limit;
+				this.mapper = mapper;
+			}
+
+			void add(int partition, int ordinal, long length) {
+				if (declined || length > limit) {
+					return;
+				}
+				if (count == slots.length || length > limit - bytes) {
+					flush();
+					if (declined) {
+						return;
+					}
+				}
+				slots[count++] = ((long) partition << Integer.SIZE) | ordinal;
+				bytes += length;
+			}
+
+			private List<CsfShard> list(int slot) {
+				return partitions[(int) (slots[slot] >>> Integer.SIZE)];
+			}
+
+			void flush() {
+				if (count == 0) {
+					return;
+				}
+				// Each shard gets one transport slot. No new domain or continuation decision can be
+				// made until the original partitions are complete. Only their owner sees this shell.
+				var shards = new CsfShard[count];
+				var counts = new int[count];
+				var quads = new long[PLANE_COUNT];
+				for (int i = 0; i < count; i++) {
+					shards[i] = list(i).get((int) slots[i]);
+					counts[i] = 1;
+					quads[i % PLANE_COUNT] = Math.addExact(quads[i % PLANE_COUNT], shards[i].quadCount());
+				}
+				var source = new ImmutablePagedQuadCsfIndex(Math.ceilDiv(count, PLANE_COUNT),
+						CsfShardDirectory.build(shards, counts, null), quads,
+						MODELED_INDEX_FIXED_BYTES + (long) count * CsfShardDirectory.MODELED_NODE_BYTES,
+						NO_RESERVATION);
+				// Transfer the existing charges. The mapper consumes the source before readback.
+				for (int i = 0; i < count; i++) {
+					list(i).set((int) slots[i], null).release();
+				}
+				try (var result = mapper.apply(source)) {
+					if (result.shardCount() != count) {
+						throw new IllegalStateException("mapped CSF shard count changed");
+					}
+					for (int i = 0; i < count; i++) {
+						var shard = result.shardAt(i);
+						shard.retain();
+						list(i).set((int) slots[i], shard);
+					}
+					declined = result == source;
+				}
+				count = 0;
+				bytes = 0;
+			}
+		}
+
+		private Throwable releaseBatch(Throwable failure) {
+			if (batch == null) {
+				return failure;
+			}
+			var reservation = batch.reservation;
+			batch = null;
+			return CsfShard.closeReservation(reservation, failure);
+		}
+
 		private void seal(int partition, long[] order, int fromPage, int toPage) {
 			CsfShard.Plan plan = stagedPlan(order, fromPage, toPage);
 			int nextShardCount = Math.incrementExact(shardCount);
@@ -8445,6 +8558,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					throw failure;
 				}
 				shardCount = nextShardCount;
+				if (batch != null) {
+					batch.add(partition, partitions[partition].size() - 1, shard.nativeBytes());
+				}
 			}
 		}
 
@@ -8457,6 +8573,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			closeChunks(0);
 			currentChunk = null;
 			stagingClosed = true;
+			if (batch != null) {
+				batch.flush();
+				CsfShard.rethrowReleaseFailure(releaseBatch(null));
+			}
 			if (stagePolicy != null) {
 				stagePolicy.recordPacking(capacityFlushes, admissionFlushes, rangeFlushes, continuationSplits);
 			}
@@ -8513,31 +8633,42 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private void closeChunks(int keep) {
+			CsfShard.rethrowReleaseFailure(releaseChunks(keep));
+		}
+
+		private Throwable releaseChunks(int keep) {
+			Throwable failure = null;
 			for (int chunk = chunks.size() - 1; chunk >= keep; chunk--) {
-				chunks.remove(chunk).close();
+				failure = CsfShard.closeReservation(chunks.remove(chunk), failure);
 			}
+			return failure;
 		}
 
 		@Override
 		public void close() {
-			closeChunks(0);
+			// A failed staging release or unmap must not strand later private files or charges.
+			Throwable failure = releaseBatch(releaseChunks(0));
 			currentChunk = null;
 			stagingClosed = true;
 			if (!transferred) {
 				for (List<CsfShard> list : partitions) {
 					if (list != null) {
 						for (CsfShard shard : list) {
-							shard.release();
+							// A failed batch has already retired its source slots.
+							if (shard != null) {
+								failure = shard.release(failure);
+							}
 						}
 					}
 				}
 				Arrays.fill(partitions, null);
 				transferred = true;
 			}
+			CsfShard.rethrowReleaseFailure(failure);
 		}
 	}
 
-	private static final class StagingChunk implements AutoCloseable {
+	private static final class StagingChunk implements MemoryReservation {
 		private final int capacity;
 		private final long address;
 		private final int[] offsets;

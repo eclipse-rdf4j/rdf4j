@@ -1168,6 +1168,10 @@ final class CsfShard {
 		}
 	}
 
+	boolean mayCompactRoots() {
+		return addressBias == 0 && referenceCount() == 1;
+	}
+
 	long referenceCount() {
 		return references.get();
 	}
