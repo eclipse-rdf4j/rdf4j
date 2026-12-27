@@ -20,6 +20,9 @@ import java.io.IOException;
 import java.util.HashMap;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
@@ -599,6 +602,7 @@ final class ExtensionCursor implements FactorizedRowCursor {
 	int probePollTick;
 	boolean closed;
 	final NativeExecutionPhaseEvent.Span executionPhase;
+	private OrderKeys orderKeys;
 
 	ExtensionCursor(RowCursor arg, CopyBinding[] copies, RowState row) {
 		boolean replaySafe = true;
@@ -625,7 +629,10 @@ final class ExtensionCursor implements FactorizedRowCursor {
 				RowCursor previous = row.expressionProducer;
 				row.expressionProducer = arg;
 				try {
-					if (bindCopies(copies, row)) {
+					if (probePollTick == OrderKeys.START && orderKeys == null && copies.length == 1) {
+						orderKeys = OrderKeys.tryOpen(copies[0], row);
+					}
+					if (bindCopies(copies, row, orderKeys)) {
 						return true;
 					}
 				} finally {
@@ -644,6 +651,10 @@ final class ExtensionCursor implements FactorizedRowCursor {
 
 	/** Shared by scalar and grouped extension; assignment order and null-on-error must not diverge. */
 	static boolean bindCopies(CopyBinding[] copies, RowState row) throws IOException {
+		return bindCopies(copies, row, null);
+	}
+
+	static boolean bindCopies(CopyBinding[] copies, RowState row, OrderKeys orderKeys) throws IOException {
 		// Expressions in this extension share labeled BNODE state, but not the state of a previous solution.
 		row.beginLogicalSolution();
 		for (CopyBinding copy : copies) {
@@ -652,7 +663,7 @@ final class ExtensionCursor implements FactorizedRowCursor {
 				row.bindSummary(copy.targetSlot, summary);
 				continue;
 			}
-			long id = copy.value(row);
+			long id = orderKeys == null ? copy.value(row) : orderKeys.value(copy, row);
 			if (id == UNKNOWN) {
 				if (!copy.setNullOnError)
 					continue;
@@ -672,6 +683,9 @@ final class ExtensionCursor implements FactorizedRowCursor {
 			return;
 		closed = true;
 		try {
+			if (orderKeys != null) {
+				orderKeys.close();
+			}
 			release();
 		} finally {
 			try {
@@ -692,6 +706,75 @@ final class ExtensionCursor implements FactorizedRowCursor {
 	@Override
 	public long multiplicity() {
 		return arg instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+	}
+
+	/** A subject may recur with many labels. Keep only IDs within this cursor and its term authority. */
+	static final class OrderKeys implements AutoCloseable {
+		static final int START = 32;
+		private static final int SLOTS = 512;
+		private static final long BYTES = 2L * SLOTS * Long.BYTES + 512;
+		private final int slot;
+		private final LmdbQueryMemoryManager.Reservation reservation;
+		private volatile long[] pairs = new long[2 * SLOTS];
+
+		private OrderKeys(int slot, LmdbQueryMemoryManager.Reservation reservation) {
+			this.slot = slot;
+			this.reservation = reservation;
+			reservation.evictCacheOnPressure(() -> {
+				pairs = null;
+				return BYTES;
+			});
+		}
+
+		static OrderKeys tryOpen(CopyBinding copy, RowState row) {
+			if (!(row.source instanceof SyntheticValueSource source) || !source.hiddenOrderKey(copy)
+					|| row.hashedExpressionDomains || copy.computedValue == null) {
+				return null;
+			}
+			var plan = copy.scalarPlan();
+			if (plan == null || !plan.canReuseAcrossSolutions() || Long.bitCount(plan.dependencyMask()) != 1
+					|| copy.requiredMask() != plan.dependencyMask() || !(plan.expression() instanceof Str str)
+					|| !(str.getArg() instanceof Var var) || var.hasValue()) {
+				return null;
+			}
+			var reservation = source.executionContext().memoryLedger().reserveIfAvailable(BYTES);
+			if (reservation == null) {
+				return null;
+			}
+			try {
+				return new OrderKeys(Long.numberOfTrailingZeros(plan.dependencyMask()), reservation);
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
+			}
+		}
+
+		long value(CopyBinding copy, RowState row) {
+			long input = row.id(slot);
+			long[] table = pairs;
+			if (table == null || input == UNKNOWN || input == LmdbNativeAggregateCompiler.NULL_CONTEXT_ID
+					|| row.summaryCell(slot) != null || row.termAuthority().kind(input) != NativeIdKind.STORE) {
+				return copy.value(row);
+			}
+			int index = (LongCountMap.mix(input) & (SLOTS - 1)) * 2;
+			if (table[index] == input) {
+				NativeExpressionDomain.checkReader(row);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativeOrderKeyHitsActual", 1L);
+				return table[index + 1];
+			}
+			long result = copy.value(row);
+			if (result != UNKNOWN && pairs != null) {
+				table[index] = input;
+				table[index + 1] = result;
+			}
+			return result;
+		}
+
+		@Override
+		public void close() {
+			pairs = null;
+			reservation.close();
+		}
 	}
 }
 

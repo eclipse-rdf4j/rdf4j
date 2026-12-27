@@ -244,6 +244,10 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 		return generatedKeyAuthority;
 	}
 
+	boolean hiddenOrderKey(CopyBinding assignment) {
+		return generatedKeyAuthority != null && generatedKeyPlan.orderOnly() && generatedKeyPlan.accepts(assignment);
+	}
+
 	/** Installs the query's generated-key policy on a sibling facade while retaining that facade's store authority. */
 	void installGeneratedKeyPolicy(NativeGeneratedKeyPlan proof) {
 		if (proof == null || proof.isEmpty() || context == null) {
@@ -279,17 +283,19 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 		if (generatedKeyAuthority != null && generatedKeyPlan.discards(assignment)) {
 			return LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 		}
-		if (value != null && value.plainStringLiteral() && generatedKeyAuthority != null
-				&& generatedKeyPlan.accepts(assignment) && !context.hasQueryScopedValues()) {
-			return generatedKeyAuthority.internString(value.label());
+		boolean generated = generatedKeyAuthority != null && generatedKeyPlan.accepts(assignment);
+		// Sort compares values and can mix stored and local IDs. GROUP and DISTINCT need a single key space.
+		if (row != null && (!generated || generatedKeyPlan.orderOnly())) {
+			long unchanged = row.unchangedStoredInputId(value);
+			if (unchanged != UNKNOWN) {
+				return unchanged;
+			}
 		}
-		if (generatedKeyAuthority != null && generatedKeyPlan.accepts(assignment)) {
+		if (generated) {
+			if (value != null && value.plainStringLiteral() && !context.hasQueryScopedValues()) {
+				return generatedKeyAuthority.internString(value.label());
+			}
 			return internComputedValue(assignment, toValue(value), positionMask);
-		}
-		// Terminal and discarded outputs never need a row-origin search. Ordinary inputs retain store-first identity.
-		long unchangedStoredInputId = row == null ? UNKNOWN : row.unchangedStoredInputId(value);
-		if (unchangedStoredInputId != UNKNOWN) {
-			return unchangedStoredInputId;
 		}
 		return internComputedValue(assignment, toValue(value), positionMask);
 	}
@@ -1056,6 +1062,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	@Override
 	public OptionalLong largestIncomingPredicate(int rank) {
 		return backingAccessMetadata().largestIncomingPredicate(rank);
+	}
+
+	@Override
+	public LexicalSegmentEstimate foldedSegmentEstimate(long predicate, String needle) {
+		return synthetic(predicate) ? null : backingAccessMetadata().foldedSegmentEstimate(predicate, needle);
 	}
 
 	@Override

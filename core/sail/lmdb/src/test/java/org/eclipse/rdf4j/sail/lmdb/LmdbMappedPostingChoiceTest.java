@@ -108,6 +108,14 @@ class LmdbMappedPostingChoiceTest {
 			assertThat(result.next().getValue("n").stringValue()).isEqualTo(Integer.toString(expected.size()));
 			assertThat(result.hasNext()).isFalse();
 		}
+		if (repair) {
+			var ordered = (SailTupleQuery) reader.prepareTupleQuery("SELECT ?s ?o" + where
+					+ " ORDER BY STR(?s) LIMIT 65536");
+			ordered.setIncludeInferred(false);
+			ordered.setLmdbResultCacheRequested(false);
+			assertThat(ordered.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalSegmentPostingUnpricedCursorsActual=1", "nativeOrderInputEstimate=SCAN_FALLBACK");
+		}
 		for (var q : List.of(query, count)) {
 			String work = q.explain(Explanation.Level.Telemetry).toString();
 			int probes = repair ? 272 : 3;

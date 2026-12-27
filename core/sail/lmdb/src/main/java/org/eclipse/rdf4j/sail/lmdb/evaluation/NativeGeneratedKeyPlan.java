@@ -32,19 +32,54 @@ final class NativeGeneratedKeyPlan {
 	static final AtomicLong ACTIVATIONS = new AtomicLong();
 	static final AtomicLong UNUSED_RESULT_ACTIVATIONS = new AtomicLong();
 	static final String PROPERTY = "rdf4j.lmdb.generatedKeys.enabled";
-	static final NativeGeneratedKeyPlan NONE = new NativeGeneratedKeyPlan(Set.of(), Set.of(), 0L);
+	static final NativeGeneratedKeyPlan NONE = new NativeGeneratedKeyPlan(Set.of(), Set.of(), 0L, false);
 	private final Set<Object> assignments;
 	private final Set<Object> unusedAssignments;
 	private final long targetMask;
+	private final boolean orderOnly;
 
-	private NativeGeneratedKeyPlan(Set<Object> assignments, Set<Object> unusedAssignments, long targetMask) {
+	private NativeGeneratedKeyPlan(Set<Object> assignments, Set<Object> unusedAssignments, long targetMask,
+			boolean orderOnly) {
 		this.assignments = assignments;
 		this.unusedAssignments = unusedAssignments;
 		this.targetMask = targetMask;
+		this.orderOnly = orderOnly;
 	}
 
 	static NativeGeneratedKeyPlan distinct(SlotPlan arg, int[] keys) {
 		return prove(arg, mask(keys), 0L);
+	}
+
+	/**
+	 * ORDER compares the values of its hidden expressions. Looking up whether a generated string already occurs in the
+	 * store adds a dictionary probe without changing that comparison. Keep projected and upstream IDs in their original
+	 * identity space and only admit fresh, terminal assignments private to the sort.
+	 */
+	static NativeGeneratedKeyPlan order(SlotPlan arg, int[] keys, int[] projected) {
+		if (keys.length == 0 || !(arg instanceof ExtensionPlan extension)) {
+			return NONE;
+		}
+		long generated = 0L;
+		for (CopyBinding copy : extension.copies) {
+			if (copy.computedValue != null && copy.encounterOrderReplaySafe) {
+				generated |= 1L << copy.targetSlot;
+			}
+		}
+		long visible = mask(projected);
+		long hidden = mask(keys) & generated & ~visible;
+		if (hidden == 0L) {
+			return NONE;
+		}
+		Builder proof = new Builder();
+		if (!proof.visit(arg, hidden, visible)) {
+			return NONE;
+		}
+		return new NativeGeneratedKeyPlan(Collections.unmodifiableSet(proof.assignments), Set.of(), proof.targetMask,
+				true);
+	}
+
+	boolean orderOnly() {
+		return orderOnly;
 	}
 
 	static NativeGeneratedKeyPlan group(SlotPlan arg, int[] keys, AggregateSpec[] aggregates) {
@@ -96,7 +131,7 @@ final class NativeGeneratedKeyPlan {
 		// Stored inputs to an expression are valid dependencies, even though they cannot be terminal local keys.
 		proof.admitUnusedResults(arg, needed | canonicalInputs);
 		return new NativeGeneratedKeyPlan(Collections.unmodifiableSet(proof.assignments),
-				Collections.unmodifiableSet(proof.unusedAssignments), proof.targetMask);
+				Collections.unmodifiableSet(proof.unusedAssignments), proof.targetMask, false);
 	}
 
 	void activated() {

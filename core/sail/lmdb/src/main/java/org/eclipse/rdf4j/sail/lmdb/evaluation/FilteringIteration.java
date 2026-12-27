@@ -423,7 +423,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				: optionalOnlyNames.toArray(String[]::new);
 		this.prefixPattern = prefixPattern;
 		this.prefixRunPlan = prefixRunPlan;
-		this.generatedKeys = distinct ? NativeGeneratedKeyPlan.distinct(arg, sourceSlots) : NativeGeneratedKeyPlan.NONE;
+		this.generatedKeys = distinct ? NativeGeneratedKeyPlan.distinct(arg, sourceSlots)
+				: NativeGeneratedKeyPlan.order(arg, orderSlots, sourceSlots);
 		this.distinctPlan = selectedDistinct == null ? previewDistinctPlan() : selectedDistinct;
 		this.constantFalseGuards = collectConstantFalseGuards(arg);
 	}
@@ -2121,12 +2122,84 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return scan != null && !scan.bySubject() ? scan : null;
 	}
 
+	// Both ExtensionPlan cursors delegate to FilterPlan, which tries the same incoming posting before scanning.
+	// The sort drains every match even for a short LIMIT. Only price the private, replay-safe order assignment.
+	private UnaryOperator<LmdbNativeStrategyProposal<NativeUnorderedInput>> orderedPostingPrice(RowState row,
+			LmdbNativeFilteredScan incoming)
+			throws IOException {
+		if (orderSlots.length == 0 || !(arg instanceof ExtensionPlan extension)
+				|| row.remainingDemand().bounded() || row.encounterOrderRequired || row.pricedLexicalPattern != null) {
+			return null;
+		}
+		var key = LmdbNativeTopKExpression.match(this);
+		var start = key == null ? null : LmdbNativeLexicalCandidates.Start.match(key.input);
+		if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.NONE
+				|| LmdbNativeLexicalCandidates.anchors(start.filter(), start.labels().o.slot) == null) {
+			return null;
+		}
+		var offer = start.offer(row);
+		var posting = offer == null ? start.segmentEstimate(row) : offer.quote();
+		LmdbNativeExplain.setRuntimeMetric(originalExpr, "nativeOrderInputEstimate",
+				offer != null ? "LEXICAL_POSTING" : posting != null ? "SEGMENT_ADVISORY" : "SCAN_FALLBACK");
+		if (posting == null) {
+			return null;
+		}
+		double rows = posting.outputRows();
+		var copies = NativeScalarCosts.copies(extension.copies).scale(rows);
+		var streaming = posting.streaming().plus(copies);
+		// Only the serial incoming page program merges sorted candidates with roots. It pays
+		// its own setup and final sort, but does not issue a random adjacency probe per ID.
+		var page = incoming == null || offer == null ? null
+				: LmdbNativeLexicalCandidates.Start.fixedIncoming(start.filter(), start.labels().o.slot, row,
+						start.labels().p.constant);
+		return proposal -> {
+			boolean batch = LmdbNativeAttemptMetrics.PATH_BATCH.equals(proposal.tag);
+			boolean generated = LmdbNativeAttemptMetrics.PATH_IR_KERNEL.equals(proposal.tag);
+			boolean kernel = page != null
+					&& (generated || LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED.equals(proposal.tag));
+			var scan = proposal.costQuote();
+			if ((!kernel && !batch && !LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(proposal.tag)) || scan == null
+					|| scan.fullDrain() != null || scan.chunked() != null || scan.outputProvenEmpty()) {
+				return proposal;
+			}
+			LmdbNativeCostVector work;
+			if (kernel) {
+				work = LmdbNativeCostVector.builder()
+						.add(generated ? LmdbNativeCostVector.Feature.GENERATED_ROW
+								: LmdbNativeCostVector.Feature.INTERPRETED_ROW, offer.ids())
+						.add(NativeScalarCosts.additionalFilter(start.filter()).scale(offer.ids()))
+						.add(LmdbNativeCostVector.Feature.SCANNED_ROW, rows)
+						.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows)
+						.add(copies)
+						.build();
+			} else {
+				work = streaming.plus(LmdbNativeCostVector.point(batch ? LmdbNativeCostVector.Feature.BATCH_ROW
+						: LmdbNativeCostVector.Feature.INTERPRETED_ROW,
+						batch ? rows : rows * LmdbNativePlanExecutionProfile.GENERIC_ROW_PREMIUM));
+			}
+			// The posting may decline at open. Retain full scan costs in the upper envelope, including
+			// expression evaluation on every row. Neither the mean fanout nor the candidate count caps output.
+			var fallback = scan.startup().plus(scan.streaming());
+			var estimated = LmdbNativeCostVector.builder();
+			for (var feature : LmdbNativeCostVector.Feature.values()) {
+				estimated.add(feature, 0, work.expected(feature), work.high(feature) + fallback.high(feature));
+			}
+			return proposal.withCostQuote(new LmdbNativeCostQuote(kernel ? page.setup() : posting.startup(),
+					estimated.build(), rows,
+					false, false, null, scan.inputSpread()));
+		};
+	}
+
 	private LmdbNativeOffers<NativeUnorderedInput> rowOffers(RowState row, NativeTupleDistinctPlan distinctPlan,
 			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots,
 			LmdbNativeLexicalCandidates.Offer lexical) throws IOException {
 		var scan = LmdbNativeFilteredScanQuote.forPlan(arg, row, elidedScanFilter);
 		var prefix = scan == null ? LmdbNativeJoinPrefix.prepare(this, multiJoin, row) : null;
 		var sample = prefix == null ? null : prefix.sample();
+		SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(arg, row);
+		var incoming = scan == null && orderSlots.length == 1 && direct == null && !correlatedEntry
+				? orderedIncomingScan(row)
+				: null;
 		UnaryOperator<LmdbNativeStrategyProposal<NativeUnorderedInput>> price = null;
 		if (scan != null) {
 			price = proposal -> LmdbNativeLexicalCandidates.Offer.TAG.equals(proposal.tag)
@@ -2134,6 +2207,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					: scan.price(proposal);
 		} else if (sample != null) {
 			price = sample::priceSerial;
+		} else if (!correlatedEntry) {
+			price = orderedPostingPrice(row, incoming);
 		}
 		var arbiter = new LmdbNativeOffers<NativeUnorderedInput>(LmdbNativeDecisionPoint.ROW, price)
 				.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
@@ -2142,7 +2217,6 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					LmdbNativeLexicalCandidates.Offer.TAG, LmdbNativeWork.UNKNOWN, lexical.quote().outputRows())
 							.withCostQuote(lexical.quote()));
 		}
-		SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(arg, row);
 		SlotPlan serialInput = direct == null ? arg : direct;
 		if (orderSlots.length == 0) {
 			// Emission strategy, never a sort input (the ORDER BY materializer callers all carry orderSlots).
@@ -2219,8 +2293,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				this::acceptKernel, arg,
 				scan));
 		var fixedScan = direction != null && direction.pattern().p.isConstant() ? scan : null;
-		var serialDirection = fixedScan != null ? direction
-				: orderSlots.length == 1 && direct == null && !correlatedEntry ? orderedIncomingScan(row) : null;
+		var serialDirection = fixedScan != null ? direction : incoming;
 		arbiter.offerScoped(exclusions -> wrapCursorProposal(row,
 				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, false, exclusions,
 						serialDirection),

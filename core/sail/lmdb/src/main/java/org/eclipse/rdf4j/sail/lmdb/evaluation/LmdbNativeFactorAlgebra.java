@@ -435,6 +435,7 @@ final class LmdbNativeFactorAlgebra {
 		final LmdbNativeFactorCursor input;
 		final CopyBinding[] copies;
 		final RowState row;
+		private ExtensionCursor.OrderKeys orderKeys;
 		int mark = -1;
 		int tick;
 		boolean closed;
@@ -462,7 +463,10 @@ final class LmdbNativeFactorAlgebra {
 					RowCursor previous = row.expressionProducer;
 					row.expressionProducer = LmdbNativeFactorRows.expressionProducer(input);
 					try {
-						if (ExtensionCursor.bindCopies(copies, row)) {
+						if (tick == ExtensionCursor.OrderKeys.START && orderKeys == null && copies.length == 1) {
+							orderKeys = ExtensionCursor.OrderKeys.tryOpen(copies[0], row);
+						}
+						if (ExtensionCursor.bindCopies(copies, row, orderKeys)) {
 							return true;
 						}
 					} finally {
@@ -500,6 +504,9 @@ final class LmdbNativeFactorAlgebra {
 			if (!closed) {
 				closed = true;
 				try {
+					if (orderKeys != null) {
+						orderKeys.close();
+					}
 					release();
 				} finally {
 					input.close();
