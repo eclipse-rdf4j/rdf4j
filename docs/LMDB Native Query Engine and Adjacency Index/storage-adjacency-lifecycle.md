@@ -83,12 +83,16 @@ generation. Replacing either file or restoring a backup under new file identitie
 a new checkpoint, even if the paths and statement counts match. On 64-bit Windows the store
 identifies files by the volume serial number and 128-bit file ID. If the
 filesystem or runtime cannot provide a stable identity, the store rebuilds adjacency
-from LMDB and skips checkpointing. Changes to the Java runtime
-version, default locale, effective adjacency limit, maximum heap, lexical heap reserve or
-adjacency tuning properties can also invalidate an image.
+from LMDB and skips checkpointing. Changes to the effective adjacency limit, maximum heap,
+lexical heap reserve or structural tuning properties can also invalidate an image.
+Changing the Java version or vendor alone preserves the structural identity. Lexical
+postings have a separate compatibility check. The regular index fingerprints scalar
+lowercasing and letter classification. Compact postings also check the runtime and vendor.
+When a posting section is unavailable, ordinary evaluation remains available during repair.
 
 The derived files are `adjacency.snapshot` (payload), `adjacency.snapshot.meta` (descriptor)
-and, when needed, `adjacency.snapshot.redo` (confirmed changes). Protect them with the
+and, when needed, `adjacency.snapshot.redo` (confirmed changes). The optional posting files are
+`adjacency.snapshot.postings` and `adjacency.snapshot.postings.meta`. Protect them with the
 same permissions as the store. Never edit or truncate a file while any reader might
 have it mapped. The online backup skips recognized checkpoint files. The authoritative
 data remains in LMDB. Keep the repository root and `triples/` on the same filesystem
