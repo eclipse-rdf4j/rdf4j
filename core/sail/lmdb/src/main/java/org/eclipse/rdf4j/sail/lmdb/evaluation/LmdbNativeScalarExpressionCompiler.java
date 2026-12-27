@@ -598,6 +598,16 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 	}
 
+	/** An exact signed-long bound for physical ranges and kernel guards, including the declared datatype's facets. */
+	static Long exactLongIntegerConstant(ValueExpr expr) {
+		try {
+			BigInteger integer = exactIntegerConstant(expr);
+			return integer == null ? null : integer.longValueExact();
+		} catch (ArithmeticException | IllegalArgumentException ignored) {
+			return null;
+		}
+	}
+
 	static Integer exactIntConstant(ValueExpr expr) {
 		Literal literal = validatedIntegerConstant(expr);
 		// Some integer accessors narrow large values. Leave those values to the generic function.

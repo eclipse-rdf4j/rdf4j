@@ -29,8 +29,6 @@ import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
-import org.eclipse.rdf4j.model.Literal;
-import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -1550,19 +1548,7 @@ final class LmdbNativeKernelLowering {
 	}
 
 	private static Long exactIntegerConstant(ValueExpr expr) {
-		if (!(expr instanceof ValueConstant) || !(((ValueConstant) expr).getValue() instanceof Literal)) {
-			return null;
-		}
-		Literal literal = (Literal) ((ValueConstant) expr).getValue();
-		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (datatype == null || !datatype.isIntegerDatatype()) {
-			return null;
-		}
-		try {
-			return literal.integerValue().longValueExact();
-		} catch (ArithmeticException | IllegalArgumentException ignored) {
-			return null;
-		}
+		return expr instanceof ValueConstant ? LmdbNativeScalarExpressionCompiler.exactLongIntegerConstant(expr) : null;
 	}
 
 	private static Compare.CompareOp reverseCompare(Compare.CompareOp op) {

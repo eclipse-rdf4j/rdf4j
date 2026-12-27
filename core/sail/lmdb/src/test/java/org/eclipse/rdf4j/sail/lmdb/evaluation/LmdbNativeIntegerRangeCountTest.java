@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.math.BigInteger;
+import java.util.List;
 
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -68,6 +69,13 @@ class LmdbNativeIntegerRangeCountTest {
 			check(con, query.replace("?o >= 2147882675", "2147882675 <= ?o"), 3072, true);
 			check(con, query.replace("2147882675", "2325672138"), 0, true);
 			check(con, query.replace("2147882675", "-12"), 6144, true);
+			// An ill-typed bound is a FILTER error, even if BigInteger can read its digits.
+			String typedQuery = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> " + query;
+			for (String invalid : List.of("\"２147882675\"^^xsd:integer", "\"2147882675\"^^xsd:byte")) {
+				check(con, typedQuery.replace("?o >= 2147882675", "?o >= " + invalid), 0, false);
+				check(con, typedQuery.replace("?o >= 2147882675", invalid + " <= ?o"), 0, false);
+			}
+			check(con, typedQuery.replace("2147882675", "\"2147882675\"^^xsd:long"), 3072, true);
 			check(con, query.replace("COUNT(?s)", "COUNT(DISTINCT ?s)"), 2048, false);
 			check(con, query.replace("{ ?s", "{ GRAPH <urn:g> { ?s") + " }", 1024, false);
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
