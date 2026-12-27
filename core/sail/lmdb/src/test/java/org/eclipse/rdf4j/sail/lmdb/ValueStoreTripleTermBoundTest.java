@@ -17,6 +17,7 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -29,8 +30,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * The join optimizer asks for an upper bound on the matching triple terms while it plans a query. The term indexes keep
- * their rows in chunks, so counting all rows would decode each chunk.
+ * The join optimizer asks for an upper bound on the matching triple terms while it plans a query, and lookups ask
+ * whether there are any. The term indexes keep their rows in chunks, so counting all rows would decode each chunk.
  */
 class ValueStoreTripleTermBoundTest {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
@@ -78,6 +79,27 @@ class ValueStoreTripleTermBoundTest {
 		assertThat(many).as("bytes allocated with 20000 terms, %s with 100 terms", few).isLessThan(2 * few + 4096);
 	}
 
+	@Test
+	void snapshotSeesWhetherThereAreTripleTerms() throws IOException {
+		assertThat(hasNoTripleTerms()).isTrue();
+		List<Long> ids = addTermsUpTo(100);
+		assertThat(hasNoTripleTerms()).isFalse();
+		remove(ids.subList(0, 99));
+		assertThat(hasNoTripleTerms()).isFalse();
+		remove(ids.subList(99, 100));
+		assertThat(hasNoTripleTerms()).isTrue();
+	}
+
+	@Test
+	void emptinessCheckDoesNotReadTheRows() throws IOException {
+		addTermsUpTo(100);
+		long few = allocatedByEmptinessCheck();
+		addTermsUpTo(20_000);
+		long many = allocatedByEmptinessCheck();
+
+		assertThat(many).as("bytes allocated with 20000 terms, %s with 100 terms", few).isLessThan(2 * few + 4096);
+	}
+
 	private long allocatedByBound() throws IOException {
 		long least = Long.MAX_VALUE;
 		for (int i = 0; i < 20; i++) {
@@ -86,6 +108,34 @@ class ValueStoreTripleTermBoundTest {
 			least = Math.min(least, THREADS.getCurrentThreadAllocatedBytes() - before);
 		}
 		return least;
+	}
+
+	private long allocatedByEmptinessCheck() throws IOException {
+		long least = Long.MAX_VALUE;
+		for (int i = 0; i < 20; i++) {
+			// A snapshot remembers the answer, so each measurement needs its own.
+			try (ValueStore.ReadSnapshotReservation reservation = store.reserveReadSnapshot();
+					ValueStore.ReadSnapshot snapshot = reservation.start()) {
+				long before = THREADS.getCurrentThreadAllocatedBytes();
+				boolean empty = snapshot.hasNoTripleTerms();
+				least = Math.min(least, THREADS.getCurrentThreadAllocatedBytes() - before);
+				assertThat(empty).isFalse();
+			}
+		}
+		return least;
+	}
+
+	private boolean hasNoTripleTerms() throws IOException {
+		try (ValueStore.ReadSnapshotReservation reservation = store.reserveReadSnapshot();
+				ValueStore.ReadSnapshot snapshot = reservation.start()) {
+			return snapshot.hasNoTripleTerms();
+		}
+	}
+
+	private void remove(List<Long> ids) throws IOException {
+		store.startTransaction(true);
+		store.gcIds(ids, new HashSet<>());
+		store.commit();
 	}
 
 	private List<Long> addTermsUpTo(int count) throws IOException {

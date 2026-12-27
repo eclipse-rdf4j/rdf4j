@@ -13024,7 +13024,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					ensureValid();
 					if (emptyTripleTermIndex == null) {
 						try (MemoryStack stack = stackPush()) {
-							emptyTripleTermIndex = storedTripleTermCount(stack, txn.get()) == 0;
+							// A chunk is deleted with its last row, so no chunks means no terms.
+							MDBStat stat = MDBStat.malloc(stack);
+							E(mdb_stat(txn.get(), tripleTermSpocIndex.getDB(true), stat));
+							emptyTripleTermIndex = stat.ms_entries() == 0;
 						}
 					}
 					return emptyTripleTermIndex;
