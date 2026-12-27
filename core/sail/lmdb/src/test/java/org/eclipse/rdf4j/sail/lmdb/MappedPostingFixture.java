@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -38,7 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 
-/** Builds one private checkpoint with a single incomplete Han pair and tests its native readers. */
+/** Builds a private checkpoint with one incomplete posting and tests its native readers. */
 record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int radius) {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI LABEL = VF.createIRI("urn:label");
@@ -223,24 +224,11 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 			writer.add(ITEM, OTHER, ADDED);
 			writer.add(ITEM, OTHER, labels.apply(holeIndex));
 			writer.commit();
-			var backing = store.getBackingStore();
-			var ids = backing.valueStore();
-			long predicate = ids.getId(LABEL);
-			long hole = ids.getId(labels.apply(holeIndex));
-			long mask = ~(255L << LmdbLexicalAnchors.offsetShift(hole));
-			var projection = LmdbNodePredicateOptions.ALL_PLANES;
-			try (var snapshot = ids.tryLexicalBuildSnapshot();
-					var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore());
-					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
-							1L << 20, 1L << 16, 1, null, projection)) {
-				try (var worker = snapshot.openWorker(() -> false)) {
-					base.completeSummaries(worker, account);
-				}
+			checkpoint(directory, store, account, (chars, ids) -> {
+				long hole = ids.getId(labels.apply(holeIndex));
+				long mask = ~(255L << LmdbLexicalAnchors.offsetShift(hole));
 				// Admit this small predicate on a private base. Fill the funded heads, then refuse
 				// only the growth for the sole Han pair in a different tile.
-				var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
-				plane.characters = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
-				var chars = plane.characters;
 				chars.enableTrigrams(account);
 				for (int i = 0; i < size; i++) {
 					var value = labels.apply(i);
@@ -260,10 +248,6 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 						chars.add(id, text, text.length, text.length, i == prefix ? 2 : 1);
 					}
 				}
-				chars.sealPostings();
-				chars.finishPublication();
-				plane.bytes += chars.bytes();
-				base.summaries().bytes += chars.bytes();
 				assertThat(expected).hasSize(funded + 256);
 				expected.sort(Long::compareUnsigned);
 				if (radius > 0) {
@@ -271,23 +255,52 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 					assertThat(expected.indexOf(ids.getId(labels.apply(holeIndex + radius)))).isBetween(65_536,
 							funded + 255);
 				}
-				var checkpoint = LmdbAdjacencyCheckpoint.open(directory.toPath(), ids, account, projection);
-				try {
-					checkpoint.published(base, base.baseRevision()).run();
-					var image = directory.toPath().resolve("adjacency.snapshot");
-					assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS))
-							.isTrue();
-				} finally {
-					checkpoint.stopWriter();
-				}
-				var seal = checkpoint.finish(base.baseRevision());
-				assertThat(seal).isNotNull();
-				ids.prepareAdjacencyCheckpoint(seal);
-			}
+			});
 		} finally {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		return expected;
+	}
+
+	@FunctionalInterface
+	interface Fill {
+		void populate(LmdbCharacterSummary characters, ValueStore ids) throws IOException;
+	}
+
+	static void checkpoint(File directory, LmdbStore store, LmdbAdjacencyMemoryAccount account, Fill fill)
+			throws Exception {
+		var backing = store.getBackingStore();
+		var ids = backing.valueStore();
+		long predicate = ids.getId(LABEL);
+		var projection = LmdbNodePredicateOptions.ALL_PLANES;
+		try (var snapshot = ids.tryLexicalBuildSnapshot();
+				var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore());
+				var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+						1L << 20, 1L << 16, 1, null, projection)) {
+			try (var worker = snapshot.openWorker(() -> false)) {
+				base.completeSummaries(worker, account);
+			}
+			var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			plane.characters = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+			var chars = plane.characters;
+			fill.populate(chars, ids);
+			chars.sealPostings();
+			chars.finishPublication();
+			plane.bytes += chars.bytes();
+			base.summaries().bytes += chars.bytes();
+			var checkpoint = LmdbAdjacencyCheckpoint.open(directory.toPath(), ids, account, projection);
+			try {
+				checkpoint.published(base, base.baseRevision()).run();
+				var image = directory.toPath().resolve("adjacency.snapshot");
+				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS))
+						.isTrue();
+			} finally {
+				checkpoint.stopWriter();
+			}
+			var seal = checkpoint.finish(base.baseRevision());
+			assertThat(seal).isNotNull();
+			ids.prepareAdjacencyCheckpoint(seal);
+		}
 	}
 }
