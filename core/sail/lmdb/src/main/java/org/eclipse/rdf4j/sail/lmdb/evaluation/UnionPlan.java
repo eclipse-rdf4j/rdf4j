@@ -1127,6 +1127,9 @@ final class MinusCursor implements FactorizedRowCursor {
 final class ValuesPlan implements SlotPlan {
 	final ValuesRow[] rows;
 	final long producedMask;
+	/** Slots supplied by every row. UNDEF omits the slot from that row, independently of its siblings. */
+	final long assuredMask;
+
 	/**
 	 * True when every row binds every slot of {@link #producedMask}. UNDEF rows make the mask a union, not a guarantee
 	 * — such plans must not join the reorderable bag, whose planners treat produced slots as bound.
@@ -1141,25 +1144,19 @@ final class ValuesPlan implements SlotPlan {
 	ValuesPlan(ValuesRow[] rows, boolean exactFilterRewrite) {
 		this.rows = rows;
 		this.exactFilterRewrite = exactFilterRewrite;
-		long mask = 0L;
-		for (ValuesRow row : rows) {
-			for (int slot : row.slots) {
-				mask |= 1L << slot;
-			}
-		}
-		this.producedMask = mask;
-		boolean complete = true;
+		long produced = 0L;
+		long assured = -1L;
 		for (ValuesRow row : rows) {
 			long rowMask = 0L;
 			for (int slot : row.slots) {
 				rowMask |= 1L << slot;
 			}
-			if (rowMask != mask) {
-				complete = false;
-				break;
-			}
+			produced |= rowMask;
+			assured &= rowMask;
 		}
-		this.bindsAllSlotsEveryRow = complete;
+		this.producedMask = produced;
+		this.assuredMask = assured & produced;
+		this.bindsAllSlotsEveryRow = assuredMask == producedMask;
 	}
 
 	@Override
