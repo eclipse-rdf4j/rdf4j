@@ -40,6 +40,67 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbCompactPublicationTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void compactWriterAddsLastIdWithoutReplacingFullNativeBuffers() {
+		int roots = 4096;
+		var parent = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var account = parent.childBudget(4L << 20);
+		try (var fragment = LmdbCompactLiteralPostings.fragment(account, roots)) {
+			// 32 windows per root, then one extra window just beyond 512 KiB of native events.
+			char[] ordinary = "a".repeat(34).toCharArray();
+			for (int i = 0; i < roots - 1; i++) {
+				char[] text = i == 0 || i == roots / 2 ? ("abc" + "a".repeat(31)).toCharArray() : ordinary;
+				assertThat(fragment.add(id(i), text, text.length)).isTrue();
+			}
+			assertThat(fragment.eventCount()).isEqualTo(32 * (roots - 1));
+			long headroom = (256L << 10) + 1024;
+			long before = fragment.bytes();
+			try (var held = parent.tryCharge(MemoryKind.BASE, parent.availableBytes() - headroom)) {
+				assertThat(held).isNotNull();
+				char[] last = ("a".repeat(32) + "xyz").toCharArray();
+				assertThat(fragment.add(id(roots - 1), last, last.length)).as("retain final trigram ID").isTrue();
+				assertThat(fragment.eventCount()).isEqualTo(32 * roots + 1);
+				assertThat(fragment.bytes() - before).isBetween(1L, headroom);
+				assertThat(fragment.bytes()).isEqualTo(account.totalChargedBytes());
+				assertThat(fragment.seal()).isFalse();
+			}
+			assertThat(fragment.seal()).isTrue();
+			assertThat(fragment.candidates("abc", false)).containsExactly(id(0), id(roots / 2));
+			assertThat(fragment.candidates("xyz", false)).containsExactly(id(roots - 1));
+			assertThat(fragment.bytes()).isEqualTo(256L + 8L * roots + 4L * (32 * roots + 1));
+			assertThat(parent.totalChargedBytes()).isEqualTo(fragment.bytes());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void interleavedNativeChunksRemapEveryRootAndReleaseUnsealedParts() {
+		int roots = 8192;
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var even = LmdbCompactLiteralPostings.fragment(account, roots);
+				var odd = LmdbCompactLiteralPostings.fragment(account, roots)) {
+			var parts = new LmdbCompactLiteralPostings[] { even, odd };
+			char[] ordinary = "a".repeat(35).toCharArray();
+			char[] hit = ("Tromsø" + "a".repeat(29)).toCharArray();
+			for (int i = 0; i < roots; i++) {
+				char[] text = i < 2 || i == roots / 2 || i >= roots - 2 ? hit : ordinary;
+				assertThat(parts[i & 1].add(id(i), text, text.length)).isTrue();
+			}
+			long privateBytes = even.bytes() + odd.bytes();
+			assertThat(account.totalChargedBytes()).isEqualTo(privateBytes);
+			try (var merged = LmdbCompactLiteralPostings.merge(account, parts, 0)) {
+				assertThat(merged).isNotNull();
+				assertThat(merged.candidates("msø", false))
+						.containsExactly(id(0), id(1), id(roots / 2), id(roots - 2), id(roots - 1));
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(privateBytes);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
 	void speculativeEventBuffersLeaveHeapForRegularPostings() {
 		int roots = 2 * LmdbLexicalChanges.BATCH_SIZE;
 		var parent = new LmdbAdjacencyMemoryAccount(16L << 20);

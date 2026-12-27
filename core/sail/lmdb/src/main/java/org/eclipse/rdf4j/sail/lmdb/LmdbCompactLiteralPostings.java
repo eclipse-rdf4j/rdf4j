@@ -49,6 +49,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private LmdbAdjacencyMemoryAccount buildAccount;
 	private Slab slab;
 	private MemorySegment nativeEntries;
+	private int nativeStart;
+	private FullBuffer full;
+
+	// Stop doubling at 256 KiB. Keep completed buffers until the one copy into the final sort array.
+	private static final int BUFFER_EVENTS = 1 << 16;
+
+	private record FullBuffer(Slab slab, MemorySegment data, int start, FullBuffer previous) {
+		private static final long BYTES = 64;
+	}
+
 	private int roots;
 	private int used;
 	private boolean sealed;
@@ -144,7 +154,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	long bytes() {
-		return charge.bytes() + (slab == null ? 0 : slab.bytes());
+		long total = charge.bytes() + (slab == null ? 0 : slab.bytes());
+		for (var buffer = full; buffer != null; buffer = buffer.previous) {
+			total += buffer.slab.bytes();
+		}
+		return total;
 	}
 
 	boolean hasDictionaryRoots() {
@@ -196,12 +210,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return false;
 		}
 		int next = 2 * used;
+		if (slab != null && next > BUFFER_EVENTS) {
+			return extendNative() || moveToHeap(next);
+		}
 		// Avoid a native allocation for tiny fragments. Account for the old and new payloads
 		// together, including slab overhead, before copying any events.
 		if (buildAccount != null && next >= LmdbLexicalChanges.BATCH_SIZE * 4
 				&& next <= Integer.MAX_VALUE / Integer.BYTES) {
-			int bytes = next * Integer.BYTES;
-			if (buildAccount.fitsSearchGrowth(bytes + 512L, 512L) && moveToNative(bytes)) {
+			int bytes = Math.min(next, BUFFER_EVENTS) * Integer.BYTES;
+			if (used < BUFFER_EVENTS && buildAccount.fitsSearchGrowth(bytes + 512L, 512L) && moveToNative(bytes)) {
 				return true;
 			}
 		}
@@ -214,6 +231,36 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		entries = Arrays.copyOf(entries, next);
 		charge.adjustTo(charge.bytes() - 32L - 4L * used);
 		return true;
+	}
+
+	private boolean extendNative() {
+		int bytes = BUFFER_EVENTS * Integer.BYTES;
+		long overhead = 512L + FullBuffer.BYTES;
+		if (!buildAccount.fitsSearchGrowth(bytes + overhead, overhead) || !charge.tryGrowSearchHeap(FullBuffer.BYTES)) {
+			return false;
+		}
+		Slab next = null;
+		boolean installed = false;
+		try {
+			next = Slab.allocate(buildAccount, bytes);
+			if (next == null) {
+				return false;
+			}
+			var target = next.claimBatch(bytes);
+			full = new FullBuffer(slab, nativeEntries, nativeStart, full);
+			nativeStart = used;
+			nativeEntries = target;
+			slab = next;
+			installed = true;
+			return true;
+		} finally {
+			if (!installed) {
+				if (next != null) {
+					next.release();
+				}
+				charge.adjustTo(charge.bytes() - FullBuffer.BYTES);
+			}
+		}
 	}
 
 	private boolean moveToNative(int bytes) {
@@ -249,12 +296,34 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return false;
 		}
 		int[] copy = new int[size];
-		MemorySegment.copy(nativeEntries, ValueLayout.JAVA_INT, 0, copy, 0, used);
+		copyNative(copy, 0);
 		entries = copy;
+		long headers = releaseNative();
+		charge.adjustTo(charge.bytes() - headers);
+		return true;
+	}
+
+	private void copyNative(int[] target, int offset) {
+		MemorySegment.copy(nativeEntries, ValueLayout.JAVA_INT, 0, target, offset + nativeStart, used - nativeStart);
+		int end = nativeStart;
+		for (var buffer = full; buffer != null; buffer = buffer.previous) {
+			MemorySegment.copy(buffer.data, ValueLayout.JAVA_INT, 0, target, offset + buffer.start, end - buffer.start);
+			end = buffer.start;
+		}
+	}
+
+	private long releaseNative() {
 		nativeEntries = null;
 		slab.release();
 		slab = null;
-		return true;
+		nativeStart = 0;
+		long headers = 0;
+		while (full != null) {
+			full.slab.release();
+			full = full.previous;
+			headers += FullBuffer.BYTES;
+		}
+		return headers;
 	}
 
 	private static boolean supported(long id) {
@@ -298,7 +367,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			i += Character.charCount(scalar);
 			long gram = windows.gram(3);
 			if (gram >= 0) {
-				if ((slab == null ? used == entries.length : (long) used * Integer.BYTES == nativeEntries.byteSize())
+				if ((slab == null ? used == entries.length
+						: (long) (used - nativeStart) * Integer.BYTES == nativeEntries.byteSize())
 						&& !grow()) {
 					return false;
 				}
@@ -306,7 +376,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (slab == null) {
 					entries[used++] = entry;
 				} else {
-					nativeEntries.setAtIndex(ValueLayout.JAVA_INT, used++, entry);
+					nativeEntries.setAtIndex(ValueLayout.JAVA_INT, used++ - nativeStart, entry);
 				}
 			}
 		}
@@ -381,9 +451,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					for (int i = 0; i < part.roots; i++) {
 						remap[i] = Arrays.binarySearch(merged.ids, part.ids[i]);
 					}
+					int[] source = part.entries;
+					int offset = 0;
+					if (part.slab != null) {
+						source = merged.entries;
+						offset = merged.used;
+						part.copyNative(source, offset);
+					}
 					for (int i = 0; i < part.used; i++) {
-						int entry = part.slab == null ? part.entries[i]
-								: part.nativeEntries.getAtIndex(ValueLayout.JAVA_INT, i);
+						int entry = source[offset + i];
 						merged.entries[merged.used++] = (entry & ~mask) | remap[entry & mask];
 					}
 				}
@@ -626,7 +702,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	@Override
 	public void close() {
 		if (owners.releaseLast() && slab != null) {
-			slab.release();
+			releaseNative();
 		}
 	}
 }
