@@ -755,15 +755,6 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!hasText() || units < 2 || delta == 0) {
 			return;
 		}
-		if (recordId && (units >= 5 || hasHanPair(text, units))) {
-			anchors = anchors.writable();
-			anchors.add(id, text, units, this);
-		}
-		// A new meaning for a reused ID needs its own entry. Old entries can only
-		// add residual checks. A multiplicity-only change does not add membership.
-		if (mixedRegions != null && recordId && units >= 3) {
-			mixedRegions.add(id, text, units, this);
-		}
 		if (++stamp == 0) {
 			for (int b = 0; b < blocks.length; b++) {
 				if (!borrowed[b] && blocks[b] != null) {
@@ -823,6 +814,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			prev = c;
 			left = mid;
 			mid = right;
+		}
+		// Let short postings grow before optional longer windows compete for the same bytes.
+		if (recordId && (units >= 5 || hasHanPair(text, units))) {
+			anchors = anchors.writable();
+			anchors.add(id, text, units, this);
+		}
+		// A new meaning for a reused ID needs its own entry. Old entries can only
+		// add residual checks. A multiplicity-only change does not add membership.
+		if (mixedRegions != null && recordId && units >= 3) {
+			mixedRegions.add(id, text, units, this);
 		}
 	}
 

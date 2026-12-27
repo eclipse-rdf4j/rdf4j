@@ -33,7 +33,88 @@ class LmdbEarlyNativeTrigramTest {
 	private static final int BATCH = 4096;
 	private static final long LARGE = 2_097_153;
 	private static final char[] TEXT = "CoM".toCharArray();
+	private static final long FOLDED_AAA = 0x5000_0000_0061_6161L;
 	private static final long FOLDED_COM = 0x5000_0000_0063_6f6dL;
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void fifthFoldedIdTakesPriorityOverFirstLongWindow() {
+		for (int coverage : new int[] { 0, LmdbLexicalAnchors.ALL }) {
+			var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+			var sampling = new LmdbTrigramIndex.Sampling(coverage, LmdbLexicalAnchors.ALL);
+			try (var index = LmdbTrigramIndex.createWorker(account, sampling, LARGE, LmdbTrigramIndex.Alphabet.of(""),
+					false)) {
+				for (int i = 1; i <= 4; i++) {
+					index.adjust(id(i), ("aaa" + i).toCharArray(), 4, 1, true);
+				}
+				assertThat(index.candidates("aaa", true)).containsExactly(id(1), id(2), id(3), id(4));
+				// Enough for either the first long window or one folded overflow, never both.
+				try (var pressure = account.tryCharge(MemoryKind.BASE, account.availableBytes() - 320)) {
+					assertThat(pressure).isNotNull();
+					index.adjust(id(5), "aaaaa".toCharArray(), 5, 1, true);
+				}
+				assertThat(index.count(FOLDED_AAA)).isEqualTo(5);
+				assertThat(index.candidates("aaa", true)).as("long window coverage %s", coverage)
+						.containsExactly(id(1), id(2), id(3), id(4), id(5));
+				assertThat(index.candidates("aaaaa", true)).contains(id(5));
+				var layout = new LmdbLexicalAnchors.Layout();
+				index.recordAnchorLayout(layout);
+				assertThat(layout.events).isZero();
+				assertThat(layout.refusedBuckets).isEqualTo(coverage == 0 ? 0 : 1);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "false")
+	void fundedLongWindowSurvivesFoldedGrowthAndPinnedUpdates() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		long raw = ((long) 'a' << 42 | (long) 'a' << 21 | 'a') + 1;
+		var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL);
+		try (var index = LmdbTrigramIndex.createWorker(account, sampling, LARGE, LmdbTrigramIndex.Alphabet.of(""),
+				false)) {
+			for (int i = 1; i <= 4; i++) {
+				index.adjust(id(i), ("aaa" + i).toCharArray(), 4, 1, true);
+			}
+			char[] text = "aaaaa".toCharArray();
+			index.adjust(id(5), text, text.length, 3, true);
+			index.sealWorker();
+			assertThat(index.count(raw)).isEqualTo(7);
+			assertThat(index.count(FOLDED_AAA)).isEqualTo(7);
+			assertThat(index.anchorBytes()).isPositive();
+			long retained = account.totalChargedBytes();
+			try (var fold = index.emptyForFold(account)) {
+				fold.merge(index);
+				fold.adjust(id(5), text, text.length, -2, false);
+				fold.adjust(id(6), text, text.length, 4, true);
+				assertThat(fold.count(raw)).isEqualTo(9);
+				assertThat(fold.count(FOLDED_AAA)).isEqualTo(9);
+				assertThat(fold.candidates("aaa", true)).containsExactly(id(1), id(2), id(3), id(4), id(5), id(6));
+				// Long windows visit group bases first. The low byte of id(6) precedes that of id(5).
+				assertLongWindow(fold, id(6), id(5));
+				assertLongWindow(index, id(5));
+			}
+			assertThat(index.count(FOLDED_AAA)).isEqualTo(7);
+			assertThat(account.totalChargedBytes()).isEqualTo(retained);
+			assertThat(account.searchBudgetRefusals()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void assertLongWindow(LmdbTrigramIndex index, long... expected) {
+		var layout = new LmdbLexicalAnchors.Layout();
+		index.recordAnchorLayout(layout);
+		assertThat(layout.events).isEqualTo(expected.length);
+		assertThat(layout.incompleteBuckets()).isZero();
+		var stream = index.candidateBatches("aaaaa", true, null);
+		assertThat(stream).isNotNull();
+		long[] ids = new long[BATCH];
+		assertThat(stream.applyAsInt(ids)).isEqualTo(expected.length);
+		assertThat(ids).startsWith(expected);
+		assertThat(stream.applyAsInt(ids)).isZero();
+	}
 
 	@Test
 	void firstOrderedExtensionFitsExactlyOneNewSlabAndHead() {
