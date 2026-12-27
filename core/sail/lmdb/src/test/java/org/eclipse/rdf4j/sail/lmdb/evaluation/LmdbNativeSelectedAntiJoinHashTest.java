@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
@@ -119,9 +120,33 @@ class LmdbNativeSelectedAntiJoinHashTest {
 			Filter filter = antiJoin(root);
 			assertThat(LmdbNativeExplain.hasExecutionPath(filter, HASH)).as("%s", plans(root)).isTrue();
 			assertThat(builds(filter)).isEqualTo(1L);
+			assertReportsTheSelectedAlgorithm(filter, 1L);
 
 			SealedBoundaryTestSupport.assertRows(expected, rows(step, EmptyBindingSet.getInstance()));
 			assertThat(builds(filter)).isEqualTo(2L);
+			assertReportsTheSelectedAlgorithm(filter, 2L);
+		}
+	}
+
+	/**
+	 * The shape of a MINUS over a join and an OPTIONAL when the planner writes it as a filter and not as a Difference.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "SELECT ?x ?v ?w ", "SELECT (COUNT(DISTINCT ?x) AS ?n) " })
+	void theFilterAboveAJoinReportsTheSelectedAlgorithm(String projection) {
+		String query = projection + "{ ?x ex:p ?v . ?x ex:p ?w OPTIONAL { ?x ex:q ?u } "
+				+ "FILTER NOT EXISTS { ?x ex:r ?z . ?x ex:p ?y } }";
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			TupleExpr root = marked(query, "materialized-hash");
+			Filter filter = antiJoin(root);
+			assertThat(filter.getArg()).isInstanceOf(LeftJoin.class);
+
+			SealedBoundaryTestSupport.assertRows(generic(query, dataset, EmptyBindingSet.getInstance()),
+					rows(prepare(root, dataset, true, new RecordingStatistics()), EmptyBindingSet.getInstance()));
+
+			assertThat(LmdbNativeExplain.hasExecutionPath(filter, HASH)).as("%s", plans(root)).isTrue();
+			assertThat(builds(filter)).isEqualTo(1L);
+			assertReportsTheSelectedAlgorithm(filter, 1L);
 		}
 	}
 
@@ -202,6 +227,14 @@ class LmdbNativeSelectedAntiJoinHashTest {
 		Filter filter = antiJoin(root);
 		assertThat(LmdbNativeExplain.hasExecutionPath(filter, HASH)).isFalse();
 		assertThat(builds(filter)).isEqualTo(-1L);
+	}
+
+	/** Under the names of the ordinary evaluator, which runs the same selection of the planner on a filter. */
+	private static void assertReportsTheSelectedAlgorithm(Filter filter, long builds) {
+		assertThat(filter.getStringMetricActual("actualSemiAntiAlgorithm")).isEqualTo("materialized-hash");
+		assertThat(filter.getLongMetricActual("actualSemiAntiIteratorOpens")).isEqualTo(builds);
+		assertThat(filter.getLongMetricActual("actualSemiAntiHashBuildRows")).isPositive()
+				.isEqualTo(filter.getLongMetricActual(TelemetryMetricNames.NATIVE_MINUS_HASH_INPUT_ROWS));
 	}
 
 	private static long builds(Filter filter) {

@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -377,7 +378,23 @@ final class LmdbNativeExplain {
 			expr.setLongMetricActual(builds, Math.max(0L, expr.getLongMetricActual(builds)) + completedBuilds);
 			expr.setLongMetricActual(inputs,
 					Math.max(0L, expr.getLongMetricActual(inputs)) + Math.max(0L, hashInputRows));
+			if (completedBuilds > 0L && expr instanceof Filter && expr.isRuntimeTelemetryEnabled()) {
+				recordSelectedAntiJoinHash(expr, completedBuilds, hashInputRows);
+			}
 		}
+	}
+
+	/**
+	 * A MINUS the planner wrote as a filter reports the algorithm that ran under the names the ordinary evaluator uses
+	 * for a filter, so that the selection can be compared with the execution whichever engine ran it.
+	 */
+	private static void recordSelectedAntiJoinHash(TupleExpr filter, long completedBuilds, long hashInputRows) {
+		String opens = "actualSemiAntiIteratorOpens";
+		String buildRows = "actualSemiAntiHashBuildRows";
+		filter.setStringMetricActual("actualSemiAntiAlgorithm", "materialized-hash");
+		filter.setLongMetricActual(opens, Math.max(0L, filter.getLongMetricActual(opens)) + completedBuilds);
+		filter.setLongMetricActual(buildRows,
+				Math.max(0L, filter.getLongMetricActual(buildRows)) + Math.max(0L, hashInputRows));
 	}
 
 	private static void initializeRuntimeMetricNode(TupleExpr expr, String metricName) {

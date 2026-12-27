@@ -401,7 +401,8 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 					"telemetry must retain the selected semi/anti implementation");
 			TupleExpr actualSemiAnti = actualSemiAntiNodes.getFirst();
 			if (memoizedCandidatePriced) {
-				assertEquals("materialized-hash", actualSemiAnti.getStringMetricActual("actualSemiAntiAlgorithm"));
+				assertEquals("materialized-hash", actualSemiAnti.getStringMetricActual("actualSemiAntiAlgorithm"),
+						() -> "the selected anti join must run as planned\n" + plan + "\nexecuted:\n" + actualSemiAnti);
 				assertEquals(1L, actualSemiAnti.getLongMetricActual("actualSemiAntiIteratorOpens"),
 						"the materialized RHS must be opened exactly once");
 				long rhsRowsScanned = actualSemiAnti.getLongMetricActual("actualSemiAntiSourceRowsScanned");
@@ -409,6 +410,13 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 				assertTrue(rhsRowsScanned <= Math.max(1.0d, plannedRhsRows * 4.0d),
 						() -> "materialized RHS scanning must remain proportional to the RHS: actual="
 								+ rhsRowsScanned + ", planned=" + plannedRhsRows);
+				assertOneMaterializedBuild(actualSemiAnti);
+				long hashBuildRows = actualSemiAnti.getLongMetricActual("actualSemiAntiHashBuildRows");
+				double plannedBuildRows = actualSemiAnti
+						.getDoubleMetricPlanned("plannedSemiAntiMaterializationOutputRows");
+				assertTrue(hashBuildRows > 0L && hashBuildRows <= Math.max(1.0d, plannedBuildRows * 4.0d),
+						() -> "materialized RHS rows must remain proportional to the priced build: actual="
+								+ hashBuildRows + ", planned=" + plannedBuildRows);
 			} else {
 				assertEquals("materialized-minus/bounded-native-hash",
 						actualSemiAnti.getStringMetricActual("nativeExecutionPath"),
