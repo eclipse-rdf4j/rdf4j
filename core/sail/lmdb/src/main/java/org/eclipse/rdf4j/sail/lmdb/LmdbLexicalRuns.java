@@ -312,14 +312,20 @@ final class LmdbLexicalRuns {
 			}
 		}
 
-		@Override
-		public void close() {
+		// Between pages a paused writer needs no backing array. The next append
+		// after reset will reserve new storage using the current headroom.
+		void releaseWorkspace() {
 			if (workspace != null) {
 				workspace.close();
 				workspace = null;
 				previous = null;
 				data = null;
 			}
+		}
+
+		@Override
+		public void close() {
+			releaseWorkspace();
 		}
 	}
 }

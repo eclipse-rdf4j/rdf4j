@@ -235,6 +235,8 @@ class LmdbAdaptiveRetirementTest {
 		var visited = new AtomicInteger();
 		var reduced = new AtomicInteger();
 		var summaries = new LmdbCharacterSummary[2];
+		var workspace = new AtomicReference<LmdbLexicalRuns.Builder>();
+		long[] runGrowth = new long[1];
 		when(snapshot.openWorker(any())).thenAnswer(open -> {
 			int lane = opened.getAndIncrement();
 			if (lane == 1) {
@@ -242,6 +244,25 @@ class LmdbAdaptiveRetirementTest {
 			}
 			var acc = mock(LmdbLexicalAccumulator.class);
 			var last = new long[1];
+			if (lane == 0) {
+				doAnswer(call -> {
+					workspace.set(call.getArgument(0));
+					return null;
+				}).when(acc).collectRuns(any());
+				doAnswer(call -> {
+					// Materialize the real page scratch. Inline rows need no retained dictionary run.
+					var runs = workspace.get();
+					if (runs == null) {
+						// Reduction explicitly detaches the page builder before resetting the accumulator.
+						return null;
+					}
+					long before = account.chargedBytes(MemoryKind.BUILD_COUNTERS);
+					runs.reset();
+					runs.append(0, 3, null, 0x616263, 1);
+					runGrowth[0] = account.chargedBytes(MemoryKind.BUILD_COUNTERS) - before;
+					return null;
+				}).when(acc).reset();
+			}
 			doAnswer(call -> {
 				LmdbCharacterSummary part = call.getArgument(0);
 				if (part != null) {
@@ -314,6 +335,8 @@ class LmdbAdaptiveRetirementTest {
 				long slack = (1024 - ROWS) * Integer.BYTES;
 				assertTail(summaries[0], slack);
 				long before = summaries[0].anchorBytes();
+				long counters = account.chargedBytes(MemoryKind.BUILD_COUNTERS);
+				assertThat(runGrowth[0]).isPositive();
 				// The forecast exceeds 4 MiB while both workers' scratch still fits.
 				try (var postings = account.tryChargeSearch(8L << 20);
 						var slab = account.tryChargeSearch(512, nativeBytes);
@@ -334,6 +357,9 @@ class LmdbAdaptiveRetirementTest {
 						await(pressureSeen);
 						proceed[1].release();
 						assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("still paused");
+						assertThat(account.chargedBytes(MemoryKind.BUILD_COUNTERS))
+								.as("release the finished page buffer while paused")
+								.isEqualTo(counters - runGrowth[0]);
 						assertTail(summaries[0], 0);
 						assertThat(summaries[0].anchorBytes()).isEqualTo(before - slack);
 						assertTail(summaries[1], slack);
@@ -361,6 +387,7 @@ class LmdbAdaptiveRetirementTest {
 									new String[] { events.poll(15, TimeUnit.SECONDS),
 											events.poll(15, TimeUnit.SECONDS) })
 													.containsExactlyInAnyOrder("page 0", "page 1");
+							assertThat(runGrowth[0]).as("reacquire page scratch on resume").isPositive();
 							var resumed = new LmdbLexicalAnchors.Layout();
 							summaries[0].recordAnchorLayout(resumed);
 							assertThat(resumed.events).isEqualTo(2L * ROWS);

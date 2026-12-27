@@ -1253,11 +1253,15 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
-	private Chunk claim(Window window, LmdbLanguageHistogram.Worker languages) throws InterruptedException {
+	private Chunk claim(Window window, LmdbLanguageHistogram.Worker languages, LmdbLexicalRuns.Builder runs)
+			throws InterruptedException {
 		Chunk result = claim(window);
 		if (!window.paused) {
 			return result;
 		}
+		// Completed runs own their bytes. Give the next writer the full page workspace
+		// before trying to fit even a temporary posting copy.
+		runs.releaseWorkspace();
 		// Only this writer can mutate its heads. Never hold the claim lock while
 		// copying them. The next claim waits for capacity or exits on shutdown.
 		languages.trimPausedPostings();
@@ -1728,7 +1732,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			var languages = newLanguageWorker();
 			acc.collectRuns(runs);
 			Chunk chunk;
-			while ((chunk = claim(window, languages)) != null) {
+			while ((chunk = claim(window, languages, runs)) != null) {
 				long begin = System.nanoTime();
 				if (window.size > 1) {
 					boolean available = window.reducePages(acc, languages);
