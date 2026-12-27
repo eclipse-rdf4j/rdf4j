@@ -545,7 +545,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				} else if (keys > 0 && keys >= minimumDigitKeys) {
 					characters[slot].postingOffer = LmdbLexicalCoverage.DIGITS;
 					characters[slot].enableDigits(account, keys, alphabet);
-				} else if (LmdbCompactLiteralPostings.eligible(keys)) {
+				} else if (LmdbCompactLiteralPostings.canOffer(account, keys)) {
 					characters[slot].postingOffer = LmdbLexicalCoverage.COMPACT;
 					characters[slot].enableCompact(account, keys);
 				}

@@ -72,13 +72,31 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return (1 << bits) - 1;
 	}
 
+	// Price one private batch before offering a worker any speculative posting work.
+	// Include publication in every ancestor. The allocation still has to win admission.
+	static boolean canOffer(LmdbAdjacencyMemoryAccount account, long keys) {
+		if (!eligible(keys)) {
+			return false;
+		}
+		int initial = initialKeys(keys);
+		return account.fitsSearchGrowth(allocationBytes(initial, initial * 4));
+	}
+
+	private static int initialKeys(long keys) {
+		return (int) Math.min(keys, LmdbLexicalChanges.BATCH_SIZE);
+	}
+
+	private static long allocationBytes(int keys, int events) {
+		return 256L + (long) keys * Long.BYTES + (long) events * Integer.BYTES;
+	}
+
 	// Every worker may visit this predicate. Size the private arrays for one batch first,
 	// retaining the complete domain width for continuation checks and ordinal encoding.
 	static LmdbCompactLiteralPostings fragment(LmdbAdjacencyMemoryAccount account, long keys) {
 		if (!eligible(keys)) {
 			return null;
 		}
-		int initial = (int) Math.min(keys, LmdbLexicalChanges.BATCH_SIZE);
+		int initial = initialKeys(keys);
 		return allocate(account, (int) keys, initial, initial * 4, mask(keys));
 	}
 
@@ -89,7 +107,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	private static LmdbCompactLiteralPostings allocate(LmdbAdjacencyMemoryAccount account, int domainKeys, int keys,
 			int events, int ordinalMask) {
-		var reservation = account.tryChargeSearch(256L + (long) keys * Long.BYTES + (long) events * Integer.BYTES);
+		var reservation = account.tryChargeSearch(allocationBytes(keys, events));
 		if (reservation == null) {
 			return null;
 		}
@@ -359,7 +377,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				&& roots == keys - (changes == null ? 0 : changes.exceptionCount())
 				&& events > 0 && events <= Integer.MAX_VALUE - 8L
 				&& events <= (long) roots * ((1L << 31) / (ordinalMask + 1)));
-		long size = 256L + (long) roots * Long.BYTES + (long) events * Integer.BYTES;
+		long size = allocationBytes(roots, events);
 		LmdbCompactLiteralPostings restored;
 		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, size)) {
 			restored = allocate(account, roots, events, ordinalMask);

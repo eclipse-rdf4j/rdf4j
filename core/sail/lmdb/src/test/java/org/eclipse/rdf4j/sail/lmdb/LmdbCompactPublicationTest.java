@@ -49,6 +49,25 @@ class LmdbCompactPublicationTest {
 	}
 
 	@Test
+	void compactOfferRespectsTheParentPublicationReserve() {
+		int roots = 3 * LmdbLexicalChanges.BATCH_SIZE;
+		var parent = new LmdbAdjacencyMemoryAccount(512L << 10);
+		var account = parent.childBudget(512L << 10);
+		try (var pending = parent.tryCharge(MemoryKind.BUILD_COUNTERS, 224L << 10);
+				var worker = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> roots,
+						new LmdbTrigramIndex.Sampling(0), slot -> false, 262144, 262144)) {
+			assertThat(pending).isNotNull();
+			var summary = worker.characters(1);
+			assertThat(summary).isNotNull();
+			assertThat(summary.hasCompactPostings()).isFalse();
+			assertThat(worker.postingOffer(1)).isZero();
+			assertThat(account.searchBudgetRefusals()).isZero();
+		}
+		assertThat(parent.totalChargedBytes()).isZero();
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void refusedFragmentGrowthKeepsOnlyCompleteFacts() {
 		int batch = LmdbLexicalChanges.BATCH_SIZE;
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
@@ -64,6 +83,7 @@ class LmdbCompactPublicationTest {
 				assertThat(held).isNotNull();
 				summary.add(id(batch), "Tromsø".toCharArray(), 6, 6, 1);
 				assertThat(summary.hasCompactPostings()).isFalse();
+				assertThat(account.searchBudgetRefusals()).isEqualTo(1);
 			}
 			assertThat(account.chargedBytes(MemoryKind.LEXICAL_SEARCH)).isZero();
 			try (var combined = worker.combineCharacters(1, batch + 1)) {
