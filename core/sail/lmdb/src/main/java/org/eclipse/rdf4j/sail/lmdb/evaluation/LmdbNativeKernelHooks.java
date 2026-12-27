@@ -86,7 +86,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private SharedRows sharedRows;
 	private LmdbNativeLexicalCandidates.MembershipFilter sharedExclusions;
 	private int sharedFilterId;
-	private CountSibling countSibling;
+	private PostingSibling postingSibling;
 	/** Lazy and worker-local. A query owns every matcher and its reservation. */
 	private LmdbNativeStringMatcher[][] storedMatchers;
 	private final KernelArithmetic.Operand[] arithmetic;
@@ -422,10 +422,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	// Both fixed incoming views belong to this serial invocation. A mandatory probe can
 	// supply candidate object IDs, never page ordinals, filter truth or multiplicities.
-	private record CountSibling(int filter, long predicate, NativeLmdbQuerySource.NativeAdjacency view) {
+	private record PostingSibling(int filter, long predicate, NativeLmdbQuerySource.NativeAdjacency view) {
 	}
 
-	private static final long COUNT_SIBLING_BYTES = 40L;
+	private static final long POSTING_SIBLING_BYTES = 40L;
 	private static final long PAGE_PROGRAM_BYTES = 512L;
 	private static final long MATCHING_ROWS_BYTES = 160L;
 
@@ -436,18 +436,40 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				|| count.outputs[0].hookDistinct || count.having != null
 				|| count.mods.limit >= 0 || count.mods.offset != 0 || count.mods.orderKeys != null
 				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan)
-				// The mandatory probe is the sole consumer of this filtered enumeration key.
+				|| count.groupCols.length > 1 || count.groupCols.length == 1 && count.groupCols[0] != scan.keyCol
+				|| !LmdbAdjacencyAggregatePlan.enabled()) {
+			return null;
+		}
+		return incomingFilter(kernel, requests, row);
+	}
+
+	// Only the mandatory prefix supplies candidate IDs. The terminal OPTIONAL probes the
+	// matched subject and writes a fresh column, retaining null extensions and multiplicity.
+	private static LmdbNativeKernelIr.FilterValue optionalTailFilter(LmdbNativeKernelIr.Kernel kernel,
+			LmdbNativeKernelBindings.AdjacencyRequest[] requests, RowState row) {
+		if (kernel.pipeline.size() != 4 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
+				|| emit.distinct || emit.mods.limit >= 0 || emit.mods.offset != 0 || emit.mods.orderKeys != null
+				|| !(kernel.pipeline.get(2) instanceof LmdbNativeKernelIr.Probe probe)
+				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.LeftProbe optional)
+				|| optional.key.kind != LmdbNativeKernelIr.Operand.COL || optional.key.index != probe.valueCol) {
+			return null;
+		}
+		return incomingFilter(kernel, requests, row);
+	}
+
+	private static LmdbNativeKernelIr.FilterValue incomingFilter(LmdbNativeKernelIr.Kernel kernel,
+			LmdbNativeKernelBindings.AdjacencyRequest[] requests, RowState row) {
+		if (!(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan)
 				|| scan.wildcard || scan.ctxActive() || !scan.sipDriven || scan.valueCol < 0
 				|| scan.keyCol < 0 || scan.keyCol == scan.valueCol
-				|| count.groupCols.length > 1 || count.groupCols.length == 1 && count.groupCols[0] != scan.keyCol
 				|| !(kernel.pipeline.get(1) instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
 				|| filter.args[0].index != scan.keyCol
-				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()
+				|| !(kernel.pipeline.get(2) instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()
 				|| probe.key.kind != LmdbNativeKernelIr.Operand.COL || probe.key.index != scan.keyCol
 				|| probe.valueCol == scan.keyCol || probe.valueCol == scan.valueCol
 				|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || !LmdbNativeStructuralPlan.cleanInput(row)
-				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source) || !LmdbAdjacencyAggregatePlan.enabled()) {
+				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return null;
 		}
 		var first = requests[scan.adjacency];
@@ -455,14 +477,17 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return !first.bySubject && !second.bySubject && first.predicate != second.predicate ? filter : null;
 	}
 
-	void bindCountSibling(LmdbNativeKernelIr.Kernel kernel, NativeLmdbQuerySource.NativeAdjacency[] views,
+	void bindPostingSibling(LmdbNativeKernelIr.Kernel kernel, NativeLmdbQuerySource.NativeAdjacency[] views,
 			RowState row) {
-		var filter = countFilter(kernel, adjacencyRequests, row);
+		var filter = kernel.terminal instanceof LmdbNativeKernelIr.Emit
+				? optionalTailFilter(kernel, adjacencyRequests, row)
+				: countFilter(kernel, adjacencyRequests, row);
 		if (filter != null) {
-			var probe = (LmdbNativeKernelIr.Probe) kernel.pipeline.getLast();
+			var probe = (LmdbNativeKernelIr.Probe) kernel.pipeline.get(2);
 			var view = views[probe.adjacency];
-			if (view != null && memory.tryGrowIfAvailable(COUNT_SIBLING_BYTES)) {
-				countSibling = new CountSibling(filter.filterId, adjacencyRequests[probe.adjacency].predicate, view);
+			if (view != null && memory.tryGrowIfAvailable(POSTING_SIBLING_BYTES)) {
+				postingSibling = new PostingSibling(filter.filterId, adjacencyRequests[probe.adjacency].predicate,
+						view);
 			}
 		}
 	}
@@ -515,7 +540,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		long available = Math.min(row.memoryScope.ledger(manager).regularRemainingBytes(),
 				manager.maxBytes() - manager.usedBytes());
 		long required = fixedMemoryBytes(row, bindings, bindings.filterHooks, bindings.bindHooks)
-				+ COUNT_SIBLING_BYTES + PAGE_PROGRAM_BYTES + MATCHING_ROWS_BYTES + PageCandidates.BYTES;
+				+ POSTING_SIBLING_BYTES + PAGE_PROGRAM_BYTES + MATCHING_ROWS_BYTES + PageCandidates.BYTES;
 		var metadata = row.source.accessMetadata();
 		if (available < required || metadata == null || metadata.scope() == null) {
 			return null;
@@ -920,10 +945,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					program.foldedMask(evidence, hook.folded);
 				}
 				program.candidates(id, recipe, memory, priced);
-				if (countSibling != null && countSibling.filter == filter && folded && priced
-						&& cheaperSibling(scratch, hook.source.filter, hook.argSlots[0], id, countSibling.predicate,
+				if (postingSibling != null && postingSibling.filter == filter && folded && priced
+						&& cheaperSibling(scratch, hook.source.filter, hook.argSlots[0], id, postingSibling.predicate,
 								local) != null) {
-					program.candidateSource(countSibling.predicate, countSibling.view);
+					program.candidateSource(postingSibling.predicate, postingSibling.view);
 				}
 			}
 		}

@@ -53,6 +53,116 @@ class LmdbSharedPostingReplayTest {
 	private static final long FUNDED = 16L << 20;
 
 	@Test
+	void screenBoundObjectBeforeNullableTail(@TempDir File directory, TestReporter reporter) throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection();
+				var writer = repository.getConnection();
+				var generic = oracle.getConnection()) {
+			seed(writer, generic);
+			var vf = writer.getValueFactory();
+			for (var connection : List.of(writer, generic)) {
+				connection.begin();
+				for (int i = 0; i < 2; i++) {
+					connection.add(vf.createIRI("urn:j0"), vf.createIRI("urn:tag"), vf.createLiteral(i));
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var text = "SELECT ?item ?other ?label ?tag WHERE { ?item <urn:label> ?label . "
+					+ "?other <urn:mirror> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'ffzz')) "
+					+ "OPTIONAL { ?other <urn:tag> ?tag } }";
+			var expected = optionalReference(generic, text);
+			actual.begin(IsolationLevels.SNAPSHOT);
+			var prepared = new ArrayList<SailTupleQuery>();
+			var routes = List.of("irKernelInterpreted", "irKernel", "auto");
+			for (var route : routes) {
+				var query = actual.prepareTupleQuery(QueryLanguage.SPARQL, text, null);
+				query.setLmdbResultCacheRequested(false);
+				if (!route.equals("auto")) {
+					query.setForcedLmdbExecutionStrategy(route);
+				}
+				query.getParsedQuery().getTupleExpr().setRuntimeTelemetryEnabled(true);
+				prepared.add(query);
+				checkOptional(query, route, expected, true, reporter);
+				checkOptional(query, route, expected, false, reporter);
+			}
+			replaceLateHit(writer, generic);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			for (int i = 0; i < routes.size(); i++) {
+				checkOptional(prepared.get(i), routes.get(i), expected, true, reporter);
+			}
+			actual.commit();
+			var fresh = optionalReference(generic, text);
+			assertThat(fresh).filteredOn(row -> row.getValue("label").stringValue().endsWith("replacement"))
+					.hasSize(2);
+			for (int i = 0; i < routes.size(); i++) {
+				checkOptional(prepared.get(i), routes.get(i), fresh, true, reporter);
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			try {
+				repository.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
+	private static List<BindingSet> optionalReference(SailRepositoryConnection generic, String text) {
+		List<BindingSet> expected;
+		try (var rows = generic.prepareTupleQuery(text).evaluate()) {
+			expected = QueryResults.asList(rows);
+		}
+		// Two label occurrences on the same subject each gain a second tag.
+		assertThat(expected).hasSize(1034);
+		assertThat(expected).filteredOn(row -> row.hasBinding("tag")).hasSize(4);
+		return expected;
+	}
+
+	private static void checkOptional(SailTupleQuery query, String route, List<BindingSet> expected,
+			boolean funded, TestReporter reporter) throws Exception {
+		long limit = funded ? FUNDED : LmdbNativeLexicalCandidates.PageCandidates.BYTES - 1;
+		var budget = LmdbQueryMemoryManager.createForTesting(limit, limit);
+		LmdbNativeHashJoin.queryMemoryOverride = budget;
+		var targets = new ArrayList<Selected>();
+		try (var capture = LmdbNativeDecisionTestAccess.captureSelections(targets); var rows = query.evaluate()) {
+			assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		assertThat(budget.usedBytes()).isZero();
+		assertThat(targets).hasSize(1);
+		var selected = targets.getFirst();
+		var target = selected.target();
+		if (route.equals("auto")) {
+			assertThat(selected.id()).isIn("irKernel", "irKernelInterpreted");
+		} else {
+			assertThat(selected.id()).isEqualTo(route);
+		}
+		String backend = selected.id().equals("irKernel") ? "Generated" : "Interpreted";
+		assertThat(target.getLongMetricActual("nativeIr" + backend + "FillEntriesActual")).isPositive();
+		assertThat(target.getLongMetricActual("nativeIrRowsPackedActual")).isEqualTo(expected.size());
+		long ids = target.getLongMetricActual("lexicalCandidateIdsActual");
+		long roots = target.getLongMetricActual("nativeIrRootsVisitedActual");
+		long checks = target.getLongMetricActual("nativeIrValueFilterEvaluationsActual");
+		String detail = route + " funded=" + funded + " ids=" + ids + " roots=" + roots + " residuals=" + checks;
+		reporter.publishEntry(detail);
+		if (funded) {
+			assertThat(ids).as(detail).isBetween(1L, 64L);
+			assertThat(roots).as(detail).isBetween(1L, 64L);
+			assertThat(checks).as(detail).isBetween(1L, 64L);
+		} else {
+			assertThat(ids).as(detail).isNegative();
+			assertThat(roots).as(detail).isGreaterThan(64L);
+		}
+	}
+
+	@Test
 	void reopensTheSameBoundObjectPlanAfterClosingTheFirstPage(@TempDir File directory, TestReporter reporter)
 			throws Exception {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
