@@ -325,6 +325,17 @@ class Reuse(Setup):
 
 @unittest.skipUnless(sys.platform == 'darwin', 'APFS clonefile required')
 class Lease(Setup):
+    def test_only_generated_arm_uses_noindex_and_cleans_up(self):
+        caller = self.work / 'caller'
+        caller.mkdir()
+        owner = caller.stat()
+        with tiny_fixture(self.cache, caller, self.seed) as arm:
+            self.assertEqual(caller, arm.root.parent)
+            self.assertRegex(arm.root.name, r'^lmdb-arm-[a-z0-9_]+\.noindex$')
+            self.assertEqual(arm.root / 'spoc-posc/store', arm.store)
+        self.assertTrue(os.path.samestat(owner, caller.stat()))
+        self.assertEqual([], list(caller.iterdir()))
+
     def test_tiny_trials_preserve_disk_checks_before_cloning_and_opening(self):
         # An impossible reserve forces the same refusal on any volume without filling the disk.
         reserve = shutil.disk_usage(self.work).total + 1

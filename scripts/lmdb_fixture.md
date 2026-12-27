@@ -151,8 +151,13 @@ marker. A change between opens makes the old receipt unusable.
 The private directory lock covers the entire open and close. A concurrent applicant fails.
 Keep the INFO records for checkpoint restore, publication and work enabled. The reader must
 restore the original revision with zero replay, zero primary visits, complete lexical pages
-and restored projection, with no repairs or replacement save. The last close remains
-provisional until the next successful mandatory restore.
+and restored projection, with no repairs or replacement save. If a posting companion
+is present, the helper also sets `requireExistingPostings=true` and requires the reader
+to confirm that it admitted those postings without extension. Leave that switch to the
+helper. A reader that cannot confirm admission fails the check even if every lexical
+page was restored. Start a separate series with a compatible reader before upgrading
+a series created with an older reader. Primary-only images still use ordinary mandatory
+restore. The last close remains provisional until the next successful mandatory restore.
 
 An incompatible request leaves the old pair alone. The helper claims the current receipt
 before launching a repeat. A crash or failure after that point leaves the pair unavailable

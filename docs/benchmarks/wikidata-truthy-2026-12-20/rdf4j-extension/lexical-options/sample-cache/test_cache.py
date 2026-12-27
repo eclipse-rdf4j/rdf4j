@@ -108,3 +108,48 @@ class Reuse(unittest.TestCase):
         with self.assertRaises(ValueError):
             seeds.admit(self.cache, 'one', self.target, inside, self.meta, {}, None)
         self.assertFalse(list(inside.iterdir()))
+
+
+class StoppedProbe(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS lsof')
+    def test_escaped_checkpoint_paths_and_duplicate_local_handle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp).resolve() / 'literal\\slash\nline\u2028break'
+            for name in ('triples/data.mdb', 'values/data.mdb', 'triples/lock.mdb', 'values/lock.mdb',
+                         'adjacency.snapshot', 'adjacency.snapshot.meta', 'adjacency.snapshot.postings',
+                         'adjacency.snapshot.postings.meta', 'adjacency.snapshot.redo'):
+                path = db / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'closed')
+            seeds.require_stopped(db)
+            with path.open('rb'), self.assertRaisesRegex(ValueError, 'extraOwners=0 .*extraHandles=1'):
+                seeds.require_stopped(db)
+            seeds.require_stopped(db)
+
+    def test_complete_owner_and_descriptor_records_required(self):
+        import subprocess
+
+        pid = f'p{os.getpid()}\n'.encode()
+        records = b'f7\nD0x101\ni31\nf9\nD0x101\ni4294967297\n'
+        expected = [(7, 257, 31), (9, 257, 4294967297)]
+
+        def check(data, status=0, error=b''):
+            seeds._check_stopped(subprocess.CompletedProcess([], status, data, error), expected)
+
+        check(pid + records)
+        for data, status, stderr, reason in (
+            (pid + records, 1, b'', 'status=1'),
+            (pid + records, 0, b'private', 'stderrBytes=7'),
+            (b'', 0, b'', 'missingOwners=1'),
+            (pid + records + b'p99999999\nf2\nD0x101\ni31\n', 0, b'', 'extraOwners=1'),
+            (pid + records + pid, 0, b'', 'extraOwners=1'),
+            (pid + records.replace(b'i31\n', b''), 0, b'', 'missingHandles=1'),
+            (pid + records.replace(b'D0x101', b'D0x111'), 0, b'', 'missingHandles=2'),
+            (pid + records.replace(b'f9', b'f7'), 0, b'', 'missingHandles=1'),
+            (pid + records.replace(b'i31', b'i4294967297'), 0, b'', 'missingHandles=1'),
+            (pid + records + b'private\n', 0, b'', 'in use'),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason) as result:
+                check(data, status, stderr)
+            self.assertNotIn('private', str(result.exception))
+            self.assertNotIn('99999999', str(result.exception))

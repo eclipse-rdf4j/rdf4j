@@ -1,4 +1,5 @@
 """Validate pinned, closed format-10 seeds and clone them without opening the originals."""
+from collections import Counter
 from contextlib import ExitStack
 import ctypes
 import hashlib
@@ -54,30 +55,70 @@ def fingerprints(root):
     require(inventory(root) == before, 'seed changed during inventory')
     return data
 
-def require_stopped(db):
-    # Include this process as a positive control. Unknown status, extra open handles or failed lsof all deny use.
+def _check_stopped(status, controls):
+    # lsof escapes names even in machine mode. Compare the actual open descriptions
+    # by descriptor, device and inode instead. Each field must belong to a single record.
+    owners = Counter()
+    rows, current, invalid = [], None, 0
+    for field in status.stdout.splitlines():
+        if field.startswith(b'p'):
+            owners[field] += 1
+            current = None
+        elif field.startswith(b'f') and owners:
+            current = [field]
+            rows.append(current)
+        elif current is not None:
+            current.append(field)
+        else:
+            invalid += 1
+    owner = Counter([f'p{os.getpid()}'.encode()])
+    expected = Counter((f'D{dev:#x}'.encode(), f'f{fd}'.encode(), f'i{ino}'.encode()) for fd, dev, ino in controls)
+    seen = Counter(tuple(sorted(row)) for row in rows)
+    require(status.returncode == 0 and not status.stderr and not invalid and owner == owners and expected == seen,
+            'fixture in use or cannot verify stopped state '
+            f'(lsof status={status.returncode} stderrBytes={len(status.stderr)} '
+            f'extraOwners={(owners - owner).total()} missingOwners={(owner - owners).total()} '
+            f'extraHandles={(seen - expected).total()} missingHandles={(expected - seen).total()} '
+            f'unexpectedFields={invalid})')
+
+
+def _probe_paths(db):
     files = ('triples/data.mdb', 'values/data.mdb', 'triples/lock.mdb', 'values/lock.mdb')
     paths = [db / name for name in files if os.path.lexists(db / name)]
     paths.extend(p for p in db.iterdir() if p.name.startswith('adjacency.snapshot'))
-    require(paths, 'cannot verify stopped state without any fixture files')
-    # Concurrent validators of an idle seed would otherwise observe one another's control handles.
-    # Serialize only the probe, without adding a file to the immutable seed or locking an LMDB file.
+    return sorted(paths)
+
+
+def require_stopped(db):
+    # Serialize the positive controls without creating a file in the immutable seed.
     import fcntl
 
     with ExitStack() as handles:
-        directory = os.open(db, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        handles.callback(os.close, directory)
+        def opened(path, flags, parent=None):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=parent)
+            handles.callback(os.close, fd)
+            return fd
+
+        directory = opened(db, os.O_DIRECTORY)
         fcntl.flock(directory, fcntl.LOCK_EX)
-        for path in paths:
-            identity(path)
-            handles.enter_context(path.open('rb'))
-        status = subprocess.run(['/usr/sbin/lsof', '-n', '-P', '-Fpn', *paths],
-                                capture_output=True, timeout=30, text=True)
-        lines = status.stdout.splitlines()
-        require(status.returncode == 0 and not status.stderr
-                      and [s for s in lines if s.startswith('p')] == ['p' + str(os.getpid())]
-                      and sorted(s[1:] for s in lines if s.startswith('n')) == sorted(map(str, paths)),
-                      'fixture in use or cannot verify stopped state')
+        before = {p: identity(p) for p in _probe_paths(db)}
+        require(before, 'cannot verify stopped state without any fixture files')
+        controls = []
+        for path, expected in before.items():
+            parent = directory if path.parent == db else opened(path.parent.name, os.O_DIRECTORY, directory)
+            fd = opened(path.name, os.O_NONBLOCK, parent)
+            st = os.fstat(fd)
+            require([st.st_dev, st.st_ino] == expected[:2], 'fixture changed while opening controls')
+            controls.append((fd, st.st_dev, st.st_ino))
+        try:
+            status = subprocess.run(['/usr/sbin/lsof', '-n', '-P', '-FpfDi', *before], capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise ValueError('cannot verify stopped state (lsof status=timeout)') from None
+        except OSError as exc:
+            raise ValueError(f'cannot verify stopped state (lsof status=launch errno={exc.errno})') from None
+        _check_stopped(status, controls)
+        require(os.path.samestat(os.fstat(directory), db.lstat())
+                and before == {p: identity(p) for p in _probe_paths(db)}, 'fixture changed during stopped check')
 
 def clone(source, target, floor):
     require(sys.platform == 'darwin' and source.stat().st_dev == target.parent.stat().st_dev,

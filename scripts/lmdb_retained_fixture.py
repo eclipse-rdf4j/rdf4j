@@ -40,15 +40,20 @@ def _inventory(arm):
     return entries
 
 
-def _restored(log, store):
+def _restored(log, store, companion):
     # A zero primary visit count alone does not rule out a derived rebuild.
-    opening, served = [], []
+    opening, served, admitted = [], [], []
     with log.open() as lines:
         for line in lines:
             if 'Restored LMDB adjacency checkpoint for ' in line:
                 opening.append(line)
             if 'Published in-memory adjacency structures:' in line:
                 served.append(line)
+            if 'Verified existing LMDB adjacency postings for ' in line:
+                admitted.append(line.rstrip())
+    seeds.require(len(admitted) == int(companion)
+                  and all(line.endswith(f'for {store} without extension') for line in admitted),
+                  'retained posting admission unproven')
     seeds.require(len(opening) == len(served) == 1 and f'repository={store},' in served[0],
                   'missing unique restore evidence')
     pages = re.findall(r'\blexicalPages=([1-9]\d*)/([1-9]\d*)\b', opening[0])
@@ -72,6 +77,8 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
     seeds.require(isinstance(command, list) and command and timeout > 0 and not any(os.getenv(k) for k in
                   ('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS')), 'expected a fixed foreground command')
     argv = tuple(map(str, command))
+    seeds.require(not any(arg.startswith(fixtures._PREFIX + 'requireExistingPostings') for arg in argv),
+                  'retained fixtures control requireExistingPostings')
     logs = [Path(log), Path(create_log)] if creating else [Path(log)]
     seeds.require(len(set(logs)) == len(logs) and all(p.parent.resolve(strict=True) == p.parent
                   and not os.path.lexists(p) and p != root and root not in p.parents and samples.disjoint(cache, p)
@@ -97,10 +104,11 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             seeds.require(os.path.samestat(owner, root.lstat()) and not os.path.lexists(claimed),
                           'changed root or incomplete retained trial')
-            check()
             if creating:
                 seeds.require(not any(root.iterdir()), 'not an empty private root')
                 retire = True
+            check()  # The owned empty root must also be retired on cancellation.
+            if creating:
                 meta = dict(sample_sha256=seed.sample_sha256, selected=seed.parsed)
                 seeds.require(seeds.admit(cache, seed.dose, root, root, meta, seed.loader, seed.manifest_sha256,
                                           floor=floor), 'cannot validate seed clone')
@@ -127,7 +135,7 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
                                for name, record in manifest['files'].items() if name not in mutable})
             if creating:
                 arm.run(argv, logs[1], mode='build', runtime=runtime, timeout=timeout)
-                arm.run(argv, logs[0], mode='restore', runtime=runtime, timeout=timeout)
+                arm._run(argv, runtime, timeout, logs[0], 'restore', retain_postings=True)
             else:
                 def verify_claim(path):
                     seeds.require(os.path.samestat(owner, root.lstat()) and seeds.identity(path) == prior
@@ -143,21 +151,23 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
                     os.rename(closed.name, claimed.name, src_dir_fd=fd, dst_dir_fd=fd)
                     verify_claim(claimed)
 
-                arm._run(argv, runtime, timeout, logs[0], 'restore', claim=claim)
-            _restored(logs[0], arm.store)
+                arm._run(argv, runtime, timeout, logs[0], 'restore', claim=claim, retain_postings=True)
+            _restored(logs[0], arm.store, fixtures._REFERENCE in arm.image)
             files = _inventory(arm)
             seeds.require((prepared not in manifest['files'] or prepared in arm.state)
                           and all(files.get(name, [None])[-1] == sha for name, sha in provenance.items()),
                           'retained seed provenance changed')
-            check()
             seeds.require(os.path.samestat(owner, root.lstat()), 'retained root changed')
             if not creating:
                 verify_claim(claimed)
+            check()
             seeds.emit(closed, dict(settings=settings, image=arm.image, files=files, lastSealVerified=False,
                                     invocation=uuid.uuid4().hex))
             pin = seeds.sha(closed)
             if not creating:
                 verify_claim(claimed)
+            check()  # Keep the prior claim or discard a new trial if publishing was interrupted.
+            if not creating:
                 os.unlink(claimed.name, dir_fd=fd)
             retire = False
             return pin

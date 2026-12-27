@@ -10,7 +10,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_lmdb_fixture import Setup, capture, companion, sha
+from test_lmdb_fixture import RUN, Setup, capture, companion, sha
 
 
 # A different owner process performs each call. The seed pins are passed independently.
@@ -35,14 +35,20 @@ class Retained(Setup):
         self.receipt = self.path / 'closed.json'
         self.exe = Path(sys.executable).resolve()
         self.command = [str(self.exe), *companion('ok')[1:]]
-        self.command[4] = self.command[4].replace('with 0 replay bytes', 'with 0 replay bytes in 2 ms: '
+        self.command[4] = self.reader(self.command[4])
+        self.runtime = {str(self.exe): sha(self.exe)}
+
+    @staticmethod
+    def reader(script, *, proof='True'):
+        return script.replace('with 0 replay bytes', 'with 0 replay bytes in 2 ms: '
             'projection=restored, lexical=restored, lexicalPages=2/2, replayBytes=0, '
             'projectionRepair=skipped, momentRepair=skipped, numericRepair=skipped') + """
 if restore:
     print(f'Published in-memory adjacency structures: repository={db}, format=paged-csf, '
           f'snapshotRevision=0, appliedRevision=0, lexical=restored, lexicalPages=2/2, lexicalBytes=100')
-"""
-        self.runtime = {str(self.exe): sha(self.exe)}
+if '-Drdf4j.lmdb.directAdjacency.snapshot.requireExistingPostings=true' in sys.argv and %s:
+    print(f'Verified existing LMDB adjacency postings for {db} without extension')
+""" % proof
 
     def options(self, name, pin=None):
         return dict(cache=str(self.cache), root=str(self.path), seed=vars(self.seed), command=self.command,
@@ -68,11 +74,44 @@ if restore:
         self.assertEqual(identities, [(self.store / name).stat().st_ino for name in files])
         self.assertEqual(0o700, self.path.stat().st_mode & 0o777)
         self.assertIn('pass3SourceVisits=6', (self.root / 'build').read_text())
+        marker = f'Verified existing LMDB adjacency postings for {self.store} without extension'
+        self.assertNotIn(marker, (self.root / 'build').read_text())
         for name in ('first', 'second'):
             text = (self.root / name).read_text()
+            self.assertEqual(1, text.count(marker))
             self.assertEqual(1, text.count('pass3SourceVisits=0'))
             self.assertNotIn('Saved LMDB', text)
         self.assertEqual('values/data.mdb', (self.source / files[1]).read_text())
+
+    def test_complete_pages_do_not_prove_posting_admission(self):
+        # This reader restores every lexical page and the companion, but ignores
+        # strict admission. It can decline one owner without doing any repair.
+        self.command[4] = self.reader(companion('ok')[4], proof='False')
+        with self.assertRaisesRegex(ValueError, 'posting admission'):
+            self.local('refused')
+        self.assertFalse(self.path.exists())
+
+    def test_primary_only_restore_does_not_require_a_companion(self):
+        self.command[4] = self.reader(RUN)
+        pin = self.local('primary')
+        self.assertNotEqual(pin, self.local('again', pin))
+        self.assertFalse((self.store / 'adjacency.snapshot.postings').exists())
+        self.assertNotIn('Verified existing LMDB', (self.root / 'again').read_text())
+
+    def test_lost_posting_proof_withholds_the_next_pin(self):
+        self.command[4] = self.reader(companion('ok')[4], proof="not (db.parents[1] / 'claimed.json').exists()")
+        pin = self.local('first')
+        with self.assertRaisesRegex(ValueError, 'posting admission'):
+            self.local('no-proof', pin)
+        self.assertTrue((self.path / 'claimed.json').exists())
+        self.assertFalse(self.receipt.exists())
+
+    def test_caller_cannot_override_companion_validation(self):
+        self.command.insert(-1, '-Drdf4j.lmdb.directAdjacency.snapshot.requireExistingPostings=false')
+        with self.assertRaisesRegex(ValueError, 'requireExistingPostings'):
+            self.local('override')
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.root / 'build').exists())
 
     def local(self, name, pin=None, **updates):
         import lmdb_retained_fixture as retained
@@ -139,25 +178,60 @@ if restore:
 
     def test_signal_during_inventory_does_not_claim_a_closed_pair(self):
         pin = self.invoke('first')
-        # The isolated owner receives a real TERM when it first opens the retained pair for validation.
-        barrier = """
-import os, signal, sys
-watch = {sys.argv[2]}
-def interrupt(event, args):
-    if event == 'open' and args[0] in watch:
-        watch.clear()
-        os.kill(os.getpid(), signal.SIGTERM)
-sys.addaudithook(interrupt)
-"""
-        result = subprocess.run([self.exe, '-I', '-B', '-c', barrier + OWNER, Path(__file__).resolve().parent,
-                                 self.store / 'values/data.mdb'], input=json.dumps(self.options('interrupted', pin)),
-                                text=True, capture_output=True, timeout=40)
-        self.assertEqual(143, result.returncode, result.stderr)
+        self.assertEqual(0, self.interrupt_owner('interrupted', self.store / 'values/data.mdb', pin=pin))
         self.assertFalse((self.root / 'interrupted').exists())
         self.assertTrue(self.receipt.is_file())
         self.assertEqual(pin, sha(self.receipt))
         self.assertFalse((self.path / 'claimed.json').exists())
         self.invoke('verified', pin)
+
+    def interrupt_owner(self, name, path, *, pin=None, after_receipt=False):
+        # Interrupt the owner at a real I/O boundary. Record launch attempts
+        # separately because a cancelled child may die before writing its log.
+        barrier = """
+import os, signal, sys
+watch = {sys.argv[2]}
+def interrupt(event, args):
+    if event == 'subprocess.Popen' and args[1][-1] == sys.argv[4]:
+        print('reader launch', file=sys.stderr)
+    if event == 'open' and args[0] in watch and (not sys.argv[3] or os.path.exists(sys.argv[3])):
+        watch.clear()
+        os.kill(os.getpid(), signal.SIGTERM)
+sys.addaudithook(interrupt)
+"""
+        result = subprocess.run([self.exe, '-I', '-B', '-c', barrier + OWNER, Path(__file__).resolve().parent,
+                                 path, self.receipt if after_receipt else '', self.store],
+                                input=json.dumps(self.options(name, pin)),
+                                text=True, capture_output=True, timeout=40)
+        self.assertEqual(143, result.returncode, result.stderr)
+        return result.stderr.count('reader launch')
+
+    def test_signal_opening_new_root_discards_only_the_owned_directory(self):
+        self.assertEqual(0, self.interrupt_owner('initial', self.path))
+        self.assertFalse(self.path.exists())
+        self.assertTrue(self.source.is_dir())
+
+    def test_signal_publishing_first_receipt_discards_new_trial(self):
+        self.assertEqual(2, self.interrupt_owner('initial', self.receipt))
+        self.assertFalse(self.path.exists())
+        self.assertEqual('values/data.mdb', (self.source / 'values/data.mdb').read_text())
+
+    def test_signal_verifying_claim_never_launches_reader(self):
+        pin = self.invoke('initial')
+        claim = self.path / 'claimed.json'
+        self.assertEqual(0, self.interrupt_owner('cancelled', claim, pin=pin))
+        self.assertTrue(claim.is_file())
+        self.assertEqual(pin, sha(claim))
+        self.assertFalse(self.receipt.exists())
+
+    def test_signal_publishing_repeat_preserves_prior_claim(self):
+        pin = self.invoke('initial')
+        claim = self.path / 'claimed.json'
+        self.assertEqual(1, self.interrupt_owner('cancelled', claim, pin=pin, after_receipt=True))
+        self.assertTrue(claim.is_file())
+        self.assertEqual(pin, sha(claim))
+        with self.assertRaisesRegex(ValueError, 'incomplete retained'):
+            self.local('again', pin)
 
     def test_replaced_claim_is_preserved_and_cannot_publish_a_pin(self):
         self.command[4] += """

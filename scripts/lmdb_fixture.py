@@ -445,7 +445,7 @@ class _Arm:
             if not complete:
                 self.state = None
 
-    def _run(self, command, runtime, timeout, log, mode, *, prepare=False, claim=None):
+    def _run(self, command, runtime, timeout, log, mode, *, prepare=False, claim=None, retain_postings=False):
         self.check()
         log = Path(log)
         seeds.require(log.parent.resolve(strict=True) == log.parent and not os.path.lexists(log)
@@ -470,12 +470,15 @@ class _Arm:
                           'checkpoint digest changed')
         flags = [_PREFIX + 'enabled=' + str(mode != 'seed').lower(),
                  _PREFIX + 'requireRestore=' + str(restore).lower()]
+        if retain_postings and restore and _REFERENCE in expected:
+            flags.append(_PREFIX + 'requireExistingPostings=true')
         args = [x for token in argv for x in (flags if token == '{snapshot}'
                                              else [str(db) if token == '{store}' else token])]
         self.check()
         with log.open('xb') as dest:
             if claim is not None:
                 claim()
+            self.check()  # A deferred signal may have arrived while checking the claimed receipt.
             child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=dest, stderr=subprocess.STDOUT,
                                      start_new_session=True)
             self.group = child.pid
@@ -557,7 +560,8 @@ def _fixture(cache, scratch, seed, *, floor):
 
 @contextmanager
 def _trial(cache, scratch, seed, check, floor):
-    trial = Path(tempfile.mkdtemp(prefix='lmdb-arm-', dir=scratch))
+    suffix = '.noindex' if sys.platform == 'darwin' else ''
+    trial = Path(tempfile.mkdtemp(prefix='lmdb-arm-', suffix=suffix, dir=scratch))
     owner = trial.lstat()
     arm = None
     try:
