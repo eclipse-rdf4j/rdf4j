@@ -322,8 +322,8 @@ def _stop(child):
     child.wait(timeout=5)
 
 
-def _room(path):
-    seeds.require(shutil.disk_usage(path).free > _FLOOR, 'fixture disk floor')
+def _room(path, floor):
+    seeds.require(shutil.disk_usage(path).free > floor, 'fixture disk floor')
 
 
 @contextmanager
@@ -350,7 +350,8 @@ def _interrupts():
 
 
 class _Arm:
-    def __init__(self, root, cache, seed, check):
+    def __init__(self, root, cache, seed, check, floor):
+        self._floor = floor
         self.root, self.cache, self.check = root, cache, check
         self.store = root / 'spoc-posc/store'
         self.seed = seed
@@ -409,7 +410,7 @@ class _Arm:
                       'no matching closed arm')
         expected, self.state = self.state, None  # A failed attempt cannot be replayed.
         db = self.store
-        _room(db)
+        _room(db, self._floor)
         seeds.require(_state(db, restore) == expected, 'fixture changed between opens')
         if restore:
             seeds.require(_image(db, expected, validation, 'imageBefore') == self.image,
@@ -427,7 +428,7 @@ class _Arm:
             try:
                 while child.poll() is None:
                     self.check()
-                    _room(db)
+                    _room(db, self._floor)
                     left = end - time.monotonic()
                     if left <= 0:
                         raise subprocess.TimeoutExpired(args, timeout)
@@ -444,7 +445,7 @@ class _Arm:
                     _stop(child)
                 if not _alive(self.group):
                     self.group = None
-        _room(db)
+        _room(db, self._floor)
         seeds.require(key[0] == _runtime(runtime, validation, 'runtimeAfterNs'), 'runtime changed')
         current = _state(db, mode != 'seed')
         seeds.require(all(current[k][:2] == expected[k][:2] for k in ('.', *_PAIR)), 'native identity changed')
@@ -479,9 +480,13 @@ def check_seed(cache, seed):
                                parsedStatements=seed.parsed, sampleSha256=seed.sample_sha256))
 
 
-@contextmanager
 def fixture(cache, scratch, seed=None):
     """Yield a fresh verified APFS arm. No pins means no reuse and no filesystem access."""
+    return _fixture(cache, scratch, seed, floor=_FLOOR)
+
+
+@contextmanager
+def _fixture(cache, scratch, seed, *, floor):
     if seed is None:
         yield None
         return
@@ -491,20 +496,21 @@ def fixture(cache, scratch, seed=None):
                   'APFS and disjoint absolute directories required')
     check_seed(cache, seed)
     _stopped(cache / 'seeds' / seed.dose / 'store')
-    with _interrupts() as check, _trial(cache, scratch, seed, check) as arm:
+    with _interrupts() as check, _trial(cache, scratch, seed, check, floor) as arm:
         yield arm
 
 
 @contextmanager
-def _trial(cache, scratch, seed, check):
+def _trial(cache, scratch, seed, check, floor):
     trial = Path(tempfile.mkdtemp(prefix='lmdb-arm-', dir=scratch))
     owner = trial.lstat()
     arm = None
     try:
         meta = dict(sample_sha256=seed.sample_sha256, selected=seed.parsed)
-        seeds.require(seeds.admit(cache, seed.dose, trial, trial, meta, seed.loader, seed.manifest_sha256),
+        seeds.require(seeds.admit(cache, seed.dose, trial, trial, meta, seed.loader, seed.manifest_sha256,
+                                  floor=floor),
                       'invalid or unavailable seed')
-        arm = _Arm(trial, cache, seed, check)
+        arm = _Arm(trial, cache, seed, check, floor)
         check()
         yield arm
     finally:

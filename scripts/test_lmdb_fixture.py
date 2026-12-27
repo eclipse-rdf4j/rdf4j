@@ -11,7 +11,14 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lmdb_fixture
 from lmdb_fixture import Seed, fixture
+
+
+def tiny_fixture(cache, scratch, seed):
+    # All stores here are synthetic. Keep a positive reserve on small CI volumes.
+    return lmdb_fixture._fixture(cache, scratch, seed, floor=64 << 20)
+
 
 RUN = """
 import sys, time
@@ -189,9 +196,20 @@ class Reuse(Setup):
 
 @unittest.skipUnless(sys.platform == 'darwin', 'APFS clonefile required')
 class Lease(Setup):
+    def test_tiny_trials_preserve_disk_checks_before_cloning_and_opening(self):
+        # An impossible reserve forces the same refusal on any volume without filling the disk.
+        reserve = shutil.disk_usage(self.work).total + 1
+        with self.assertRaisesRegex(ValueError, 'disk headroom'):
+            with lmdb_fixture._fixture(self.cache, self.work, self.seed, floor=reserve):
+                self.fail('insufficient headroom admitted')
+        self.assertFalse(list(self.work.iterdir()))
+        with self.assertRaisesRegex(ValueError, 'fixture disk floor'):
+            lmdb_fixture._room(self.work, reserve)
+        self.assertEqual(256 << 30, lmdb_fixture._FLOOR)
+
     def test_extension_must_stabilize_in_same_call(self):
         for action, owners in [('add', [1]), ('noop', [])]:
-            with self.subTest(action=action), fixture(self.cache, self.work, self.seed) as arm:
+            with self.subTest(action=action), tiny_fixture(self.cache, self.work, self.seed) as arm:
                 command = extension(action)
                 config = dict(runtime=self.runtime, timeout=10)
                 arm.run(command, self.root / (action + '-build'), mode='build', **config)
@@ -219,7 +237,7 @@ class Lease(Setup):
 
     def test_saturated_owner_requires_explicit_partial_result(self):
         def qualify(name, action, **options):
-            with fixture(self.cache, self.work, self.seed) as arm:
+            with tiny_fixture(self.cache, self.work, self.seed) as arm:
                 config = dict(runtime=self.runtime, timeout=10)
                 arm.run(extension(action), self.root / (name + '-build'), mode='build', **config)
                 return arm.run(extension(action), self.root / (name + '-final'), mode='restore',
@@ -242,7 +260,7 @@ class Lease(Setup):
     def test_posting_extension_fails_closed(self):
         for action in ('mixed', 'wrong-origin', 'projection', 'unapproved', 'primary', 'one-file', 'wrong-work',
                        'lost', 'twice', 'strict'):
-            with self.subTest(action=action), fixture(self.cache, self.work, self.seed) as arm:
+            with self.subTest(action=action), tiny_fixture(self.cache, self.work, self.seed) as arm:
                 command = extension(action)
                 config = dict(runtime=self.runtime, timeout=10)
                 arm.run(command, self.root / (action + '-build'), mode='build', **config)
@@ -259,12 +277,12 @@ class Lease(Setup):
 import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from lmdb_fixture import Seed, fixture
+from test_lmdb_fixture import Seed, tiny_fixture
 cache, scratch = map(Path, sys.argv[2:4])
 seed = Seed(**json.loads(sys.argv[4]))
 print("ready", flush=True)
 assert sys.stdin.readline().strip() == "start"
-with fixture(cache, scratch, seed) as arm:
+with tiny_fixture(cache, scratch, seed) as arm:
     print("clone", arm.store, flush=True)
 """
         args = [sys.executable, '-I', '-B', '-c', task, Path(__file__).resolve().parent,
@@ -305,7 +323,7 @@ signal.pause()
         receipt = self.root / 'close'
         command = (sys.executable, '-I', '-B', '-c', supervisor, receipt, '{snapshot}', '{store}')
         log = self.root / 'timeout'
-        with fixture(self.cache, self.work, self.seed) as arm:
+        with tiny_fixture(self.cache, self.work, self.seed) as arm:
             with self.assertRaises(subprocess.TimeoutExpired):
                 arm.run(command, log, mode='seed', runtime=self.runtime, timeout=1)
         self.assertIn('ready', log.read_text())
@@ -340,7 +358,7 @@ with registered_run(root, 'tiny', ['probe']) as run:
 """
         command = (sys.executable, '-I', '-B', '-c', supervisor, runner, self.root, '{snapshot}', '{store}')
         log = self.root / 'mvntimeout'
-        with fixture(self.cache, self.work, self.seed) as arm:
+        with tiny_fixture(self.cache, self.work, self.seed) as arm:
             with self.assertRaises(subprocess.TimeoutExpired):
                 arm.run(command, log, mode='seed', runtime=self.runtime, timeout=2)
         self.assertIn('reader ready', log.read_text())
@@ -355,14 +373,14 @@ if restore:
     print('Adjacency posting repair progress: scanned=20')
 """
         command = (*ARGS[:4], task, 'progress', '{snapshot}', '{store}')
-        with fixture(self.cache, self.work, self.seed) as arm:
+        with tiny_fixture(self.cache, self.work, self.seed) as arm:
             arm.run(command, self.root / 'fresh', mode='build', runtime=self.runtime, timeout=10)
             with self.assertRaisesRegex(ValueError, 'posting rebuild'):
                 arm.run(command, self.root / 'again', mode='restore', runtime=self.runtime, timeout=10)
         self.assertFalse(list(self.work.iterdir()))
 
     def test_reuses_clean_posting_companion_across_two_reopens(self):
-        with fixture(self.cache, self.work, self.seed) as arm:
+        with tiny_fixture(self.cache, self.work, self.seed) as arm:
             for index, mode in enumerate(('build', 'restore', 'restore')):
                 arm.run(companion('ok'), self.root / f'run-{index}', mode=mode, runtime=self.runtime, timeout=10)
             self.assertEqual(['build', 'restore', 'restore'], [entry['phase'] for entry in arm.validation])
@@ -370,14 +388,14 @@ if restore:
 
     def test_refuses_partial_companion_and_journal(self):
         for action in ('orphan', 'replay', 'wrong-reference'):
-            with self.subTest(action=action), fixture(self.cache, self.work, self.seed) as arm:
+            with self.subTest(action=action), tiny_fixture(self.cache, self.work, self.seed) as arm:
                 with self.assertRaises(ValueError):
                     arm.run(companion(action), self.root / action, mode='build', runtime=self.runtime, timeout=10)
         self.assertEqual([], list(self.work.iterdir()))
 
     def test_rejects_declined_rebuilt_or_replaced_postings(self):
         for action in ('decline', 'repair', 'rewrite'):
-            with self.subTest(action=action), fixture(self.cache, self.work, self.seed) as arm:
+            with self.subTest(action=action), tiny_fixture(self.cache, self.work, self.seed) as arm:
                 cmd = companion(action)
                 arm.run(cmd, self.root / action, mode='build', runtime=self.runtime, timeout=10)
                 with self.assertRaises(ValueError):
@@ -386,11 +404,11 @@ if restore:
 
     def test_reopens_same_native_pair_with_no_scan(self):
         before = sha(self.source / 'values/data.mdb')
-        with fixture(self.cache, self.work, self.seed) as first:
+        with tiny_fixture(self.cache, self.work, self.seed) as first:
             for mode in ('build', 'restore'):
                 first.run(ARGS, self.root / mode, mode=mode, runtime=self.runtime, timeout=10)
             self.assertEqual('values/data.mdb', (first.store / 'values/data.mdb').read_text())
-            with fixture(self.cache, self.work, self.seed) as other:
+            with tiny_fixture(self.cache, self.work, self.seed) as other:
                 self.assertFalse((other.store / 'adjacency.snapshot').exists())
                 self.assertFalse(os.path.samefile(first.store / 'values/data.mdb', other.store / 'values/data.mdb'))
                 with self.assertRaises(ValueError):
@@ -400,7 +418,7 @@ if restore:
         self.assertEqual([], list(self.work.iterdir()))
 
     def test_immutable_seed_even_when_log_misplaced(self):
-        with fixture(self.cache, self.work, self.seed) as arm:
+        with tiny_fixture(self.cache, self.work, self.seed) as arm:
             with self.assertRaises(ValueError):
                 arm.run(ARGS, self.source / 'misplaced.log', mode='build', runtime=self.runtime, timeout=10)
         self.assertFalse((self.source / 'misplaced.log').exists())
@@ -410,12 +428,12 @@ if restore:
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from test_lmdb_fixture import capture, fixture, sha
+from test_lmdb_fixture import capture, sha, tiny_fixture
 cache, work = map(Path, sys.argv[2:])
 seed = capture(cache / 'seeds/one/store')
 child = 'import os, signal; os.kill(os.getppid(), signal.SIGTERM)'
 cmd = (sys.executable, '-c', child, '{snapshot}', '{store}')
-with fixture(cache, work, seed) as arm:
+with tiny_fixture(cache, work, seed) as arm:
     script = Path(sys.argv[1]) / 'test_lmdb_fixture.py'
     arm.run(cmd, work.parent / 'stopped', mode='build', runtime={script: sha(script)}, timeout=10)
 """
@@ -428,7 +446,7 @@ with fixture(cache, work, seed) as arm:
     def test_stopped_guard(self):
         with (self.source / 'triples/data.mdb').open('rb'):
             with self.assertRaisesRegex(ValueError, 'in use'):
-                with fixture(self.cache, self.work, self.seed):
+                with tiny_fixture(self.cache, self.work, self.seed):
                     self.fail('live seed accepted')
         self.assertFalse(list(self.work.iterdir()))
 
@@ -443,7 +461,7 @@ with open(sys.argv[1], 'rb') as handle:
         child = None
         try:
             with self.assertRaisesRegex(ValueError, 'in use'):
-                with fixture(self.cache, self.work, self.seed) as arm:
+                with tiny_fixture(self.cache, self.work, self.seed) as arm:
                     arm.run(ARGS, self.root / 'fresh', mode='build', runtime=self.runtime, timeout=10)
                     path = arm.store / 'values/data.mdb'
                     child = subprocess.Popen([sys.executable, '-I', '-B', '-c', reader, path],
@@ -460,7 +478,7 @@ with open(sys.argv[1], 'rb') as handle:
         reader.write_bytes(b'original')
         policy = {reader: sha(reader)}
         reader.write_bytes(b'edited')
-        with fixture(self.cache, self.work, self.seed) as arm:
+        with tiny_fixture(self.cache, self.work, self.seed) as arm:
             with self.assertRaisesRegex(ValueError, 'runtime'):
                 arm.run(ARGS, self.root / 'wrong', mode='build', runtime=policy, timeout=10)
         self.assertFalse((self.root / 'wrong').exists())
@@ -469,13 +487,13 @@ with open(sys.argv[1], 'rb') as handle:
         data = self.source / 'values/data.mdb'
         data.write_bytes(b'X' * data.stat().st_size)
         with self.assertRaises(ValueError):
-            with fixture(self.cache, self.work, self.seed):
+            with tiny_fixture(self.cache, self.work, self.seed):
                 self.fail('checksum mismatch accepted')
         self.assertEqual([], list(self.work.iterdir()))
 
     def test_changed_seal(self):
         for change in ('copy', 'rewrite', 'config', 'runtime', 'partial'):
-            with self.subTest(change=change), fixture(self.cache, self.work, self.seed) as arm:
+            with self.subTest(change=change), tiny_fixture(self.cache, self.work, self.seed) as arm:
                 arm.run(ARGS, self.root / change, mode='build', runtime=self.runtime, timeout=10)
                 db = arm.store
                 if change == 'copy':
@@ -498,7 +516,7 @@ with open(sys.argv[1], 'rb') as handle:
                               ('scan', ValueError)]:
             cmd = tuple(action if s == 'ok' else s for s in ARGS)
             with self.subTest(action=action), self.assertRaises(error):
-                with fixture(self.cache, self.work, self.seed) as arm:
+                with tiny_fixture(self.cache, self.work, self.seed) as arm:
                     arm.run(cmd, self.root / action, mode='build', runtime=self.runtime,
                             timeout=0.3 if action == 'sleep' else 10)
                     arm.run(cmd, self.root / 'unexpected', mode='restore', runtime=self.runtime, timeout=10)

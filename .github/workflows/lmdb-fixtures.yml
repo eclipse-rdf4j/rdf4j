@@ -1,0 +1,40 @@
+name: LMDB fixture tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/lmdb-fixtures.yml'
+      - '.codex/skills/mvnf/scripts/maven_workspace.py'
+      - 'scripts/lmdb_fixture.py'
+      - 'scripts/test_lmdb_fixture.py'
+      - 'docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/*.py'
+      - 'docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/sample.c'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  fixtures:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check sample generation, seed preflight and restore evidence
+        working-directory: docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache
+        run: python3 -B -m unittest -v test_cache test_prepare
+      - name: Check isolated APFS clones, checkpoint reuse and cleanup
+        if: runner.os == 'macOS'
+        run: python3 -I -B scripts/test_lmdb_fixture.py -v
