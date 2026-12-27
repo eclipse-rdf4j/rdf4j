@@ -145,6 +145,83 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	void groupsWeightedRequestPayloads(@TempDir File directory) {
+		withData(directory, data -> {
+			String table = "VALUES (?tag ?request ?ticket) { "
+					+ "('red'@en <urn:r1> 17) ('red'@en <urn:r2> 17) ('red'@fr <urn:r1> 18) "
+					+ "('none' <urn:missing> 19) (<urn:blue> <urn:r2> 20) ('red'@en <urn:r1> 17) } ";
+			String text = "SELECT ?ticket ?tag (COUNT(*) AS ?n) WHERE { " + table + SEARCH + LABEL + STR_FILTER
+					+ " } GROUP BY ?ticket ?tag";
+			var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+			query.setLmdbResultCacheRequested(false);
+			long start = NativeExpressionDomain.EVALUATIONS.get();
+			try (var rows = query.evaluate(); var reference = data.generic.prepareTupleQuery(text).evaluate()) {
+				var results = QueryResults.asList(rows);
+				assertThat(results).hasSize(3).containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+				// Ticket 17 has two copies of r1 plus r2. Ticket 18 has r1, ticket 20 has r2.
+				assertThat(results).extracting(row -> row.getValue("n").stringValue())
+						.containsExactlyInAnyOrder("23", "8", "7");
+			}
+			assertThat(NativeExpressionDomain.EVALUATIONS.get() - start).as("grouped residual checks").isEqualTo(4);
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateScansActual=2\\b")
+					.containsPattern("lexicalCandidateIdsActual=4\\b");
+		});
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	void groupedPostingsRequireRequestOnlyKeysAndWildcardCount(@TempDir File directory) {
+		withData(directory, data -> {
+			String body = " WHERE { " + TICKETS + SEARCH + LABEL + STR_FILTER + " } GROUP BY ";
+			String ticket = "SELECT ?ticket (COUNT(*) AS ?n)" + body + "?ticket";
+			String direct = "SELECT ?needle (COUNT(*) AS ?n) WHERE { " + FOUR + LABEL + FILTER
+					+ " } GROUP BY ?needle";
+			checkGrouped(data, ticket, null, true);
+			checkGrouped(data, direct, null, true);
+			checkGrouped(data, ticket.replace("?ticket (", "?s (").replace("GROUP BY ?ticket", "GROUP BY ?s"),
+					null, false);
+			checkGrouped(data, ticket.replace("COUNT(*)", "COUNT(DISTINCT ?s)"), null, false);
+			checkGrouped(data, ticket + " HAVING(COUNT(*) > 4)", null, false);
+			for (var forced : List.of("irAggregate", "irAggregateInterpreted")) {
+				checkGrouped(data, ticket, forced, false);
+			}
+			var previous = LmdbNativeHashJoin.queryMemoryOverride;
+			try {
+				var tiny = LmdbQueryMemoryManager.createForTesting(192L << 10, 192L << 10);
+				LmdbNativeHashJoin.queryMemoryOverride = tiny;
+				checkGrouped(data, ticket, null, false);
+				assertThat(tiny.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
+		});
+	}
+
+	private static void checkGrouped(Data data, String text, String forced, boolean postings) {
+		var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		if (forced != null) {
+			query.setForcedLmdbExecutionStrategy(forced);
+		}
+		try (var rows = query.evaluate(); var reference = data.generic.prepareTupleQuery(text).evaluate()) {
+			assertThat(QueryResults.asList(rows)).as(text)
+					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+		}
+		String plan = query.explain(Explanation.Level.Telemetry).toString();
+		if (postings) {
+			assertThat(plan).as(text)
+					.containsPattern("predicatePostingCountsActual=1\\b")
+					.containsPattern("lexicalCandidateIdsActual=4\\b");
+		} else {
+			assertThat(plan).as(text).doesNotContain("predicatePostingCountsActual=");
+		}
+		if (forced != null) {
+			assertThat(plan).containsAnyOf("nativeExecutionPath=" + forced + ",", "strategy: " + forced + "\n");
+		}
+	}
+
+	@Test
 	void selectedRequestsCarryIndependentPayloads(@TempDir File directory) {
 		withData(directory, data -> {
 			// r1 is selected twice under different tickets. Its two search edges contribute

@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -183,6 +184,410 @@ class LmdbSharedPostingReplayTest {
 				assertThat(reverse).isBetween(1L, 64L);
 				assertThat(target.getLongMetricActual("nativeIrRootsVisitedActual")).isBetween(1L, 64L);
 				assertThat(checks).isBetween(1L, 128L);
+			}
+		}
+	}
+
+	@Test
+	void countsSharedRowsAndGroupsWithNarrowPostings(@TempDir File directory, TestReporter reporter)
+			throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection();
+				var writer = repository.getConnection();
+				var generic = oracle.getConnection()) {
+			seed(writer, generic);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			actual.begin(IsolationLevels.SNAPSHOT);
+			var prepared = new ArrayList<CountReplay>();
+			for (var needle : List.of("ffzz", "qxzy")) {
+				for (boolean grouped : List.of(false, true)) {
+					String projection = (grouped ? "?label " : "") + "(COUNT(*) AS ?n)";
+					String text = QUERY.formatted(needle).replace("?item ?other ?label", projection)
+							+ (grouped ? " GROUP BY ?label" : "");
+					var expected = counts(generic, text, grouped);
+					for (var route : List.of("irAggregate", "irAggregateInterpreted", "auto")) {
+						var query = actual.prepareTupleQuery(QueryLanguage.SPARQL, text, null);
+						query.setLmdbResultCacheRequested(false);
+						if (!route.equals("auto")) {
+							query.setForcedLmdbExecutionStrategy(route);
+						}
+						query.getParsedQuery().getTupleExpr().setRuntimeTelemetryEnabled(true);
+						var replay = new CountReplay(query, text, route, needle, grouped, expected);
+						prepared.add(replay);
+						replay.check(expected, Phase.FUNDED, reporter);
+						replay.check(expected, Phase.REFUSED, reporter);
+					}
+				}
+			}
+			replaceLateHit(writer, generic);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			for (var replay : prepared) {
+				replay.check(replay.original, Phase.PINNED, reporter);
+			}
+			actual.commit();
+			for (var replay : prepared) {
+				var fresh = counts(generic, replay.text, replay.grouped);
+				if (replay.grouped) {
+					assertThat(fresh).filteredOn(row -> row.getValue("label").stringValue().endsWith("replacement"))
+							.hasSize(1);
+				}
+				replay.check(fresh, Phase.FRESH, reporter);
+			}
+			verifyLeftOnlyMatches(actual, generic);
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			try {
+				repository.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
+	private static void verifyLeftOnlyMatches(SailRepositoryConnection actual, SailRepositoryConnection generic) {
+		// The 2,048 matching labels absent from the mirror must still be true on the driver.
+		String search = " FILTER(CONTAINS(LCASE(STR(?label)), 'ffzz')) }";
+		String base = "SELECT (COUNT(*) AS ?n) WHERE { ?item <urn:label> ?label . ";
+		for (String branch : List.of("", "OPTIONAL { ?other <urn:mirror> ?label }")) {
+			String text = base + branch + search;
+			var query = actual.prepareTupleQuery(QueryLanguage.SPARQL, text, null);
+			query.setLmdbResultCacheRequested(false);
+			if (branch.isEmpty()) {
+				query.setForcedLmdbExecutionStrategy("irAggregate");
+			}
+			try (var rows = query.evaluate(); var oracle = generic.prepareTupleQuery(text).evaluate()) {
+				var expected = QueryResults.asList(oracle);
+				assertThat(expected).extracting(row -> row.getValue("n").stringValue())
+						.containsExactly(branch.isEmpty() ? "2051" : "3080");
+				assertThat(QueryResults.asList(rows)).containsExactlyElementsOf(expected);
+			}
+		}
+	}
+
+	private static List<BindingSet> counts(SailRepositoryConnection generic, String text, boolean grouped) {
+		try (var rows = generic.prepareTupleQuery(text).evaluate()) {
+			var expected = QueryResults.asList(rows);
+			var counts = expected.stream().map(row -> row.getValue("n").stringValue());
+			if (grouped) {
+				assertThat(counts).containsExactlyInAnyOrder("1030", "2");
+			} else {
+				assertThat(counts).containsExactly("1032");
+			}
+			return expected;
+		}
+	}
+
+	private record CountReplay(SailTupleQuery query, String text, String route, String needle, boolean grouped,
+			List<BindingSet> original) {
+		void check(List<BindingSet> expected, Phase phase, TestReporter reporter) throws Exception {
+			long capacity = phase == Phase.REFUSED ? LmdbNativeLexicalCandidates.Union.BYTES - 1 : FUNDED;
+			var budget = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			var targets = new ArrayList<Selected>();
+			String label = route + "-" + needle + (grouped ? "-grouped-" : "-scalar-") + phase;
+			try (var capture = LmdbNativeDecisionTestAccess.captureSelections(targets); var rows = query.evaluate()) {
+				assertThat(QueryResults.asList(rows)).as(label).containsExactlyInAnyOrderElementsOf(expected);
+			}
+			assertThat(budget.usedBytes()).as(label).isZero();
+			assertThat(targets).as(label).hasSize(1);
+			var selected = targets.getFirst();
+			var target = selected.target();
+			var trace = JsonMapper.builder()
+					.build()
+					.readValue(target.getStringMetricActual(LmdbNativeExplain.PHYSICAL_ACCESS_TRACE),
+							PhysicalTrace.class);
+			assertThat(trace.truncated()).isFalse();
+			var serving = trace.attempts().getLast();
+			long inputs = target.getLongMetricActual("nativeIrAggregateInputRowsActual");
+			long ids = target.getLongMetricActual("lexicalCandidateIdsActual");
+			long roots = target.getLongMetricActual("nativeIrRootsVisitedActual");
+			long checks = target.getLongMetricActual("nativeIrValueFilterEvaluationsActual");
+			assertThat(serving.serving()).as(label).isEqualTo(selected.id());
+			assertThat(serving.terminal()).as(label).isEqualTo(Terminal.EXHAUSTED);
+			assertThat(serving.censored()).as(label).isFalse();
+			if (route.equals("auto")) {
+				// The dispatcher may price an entirely different aggregate implementation first.
+				reporter.publishEntry(label, selected.id());
+				assertThat(selected.id()).isNotBlank();
+				assertThat(selected.quote()).isNotNull();
+				assertThat(selected.quote().admitted()).isTrue();
+				return;
+			}
+			assertThat(selected.id()).as(label).isEqualTo(route);
+			String backend = selected.id().equals("irAggregate") ? "Generated" : "Interpreted";
+			assertThat(target.getLongMetricActual("nativeIr" + backend + "FillEntriesActual")).as(label).isPositive();
+			assertThat(inputs).as(label).isEqualTo(1032L);
+			var probe = serving.operators()
+					.stream()
+					.filter(op -> op.bound() != null && "BOUND_PROBE".equals(op.bound().algorithm()))
+					.findFirst()
+					.orElseThrow();
+			assertThat(probe.bound().direction()).isEqualTo("INCOMING");
+			long lookups = probe.observed().physicalLookups();
+			String detail = "ids=" + ids + " roots=" + roots + " residuals=" + checks + " lookups=" + lookups;
+			reporter.publishEntry(label, detail);
+			if (phase == Phase.REFUSED) {
+				assertThat(ids).as(label).isNegative();
+				assertThat(roots).as(label).isGreaterThan(64L);
+			} else {
+				assertThat(ids).as("%s %s", label, detail).isBetween(1L, 64L);
+				assertThat(roots).as(label).isBetween(1L, 64L);
+				assertThat(checks).as(label).isBetween(1L, 64L);
+				assertThat(lookups).as(label).isBetween(1L, 64L);
+			}
+		}
+	}
+
+	@Test
+	void pricesSharedObjectCountBeforeOpeningAnAutomaticPlan(@TempDir File directory, TestReporter reporter)
+			throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection();
+				var writer = repository.getConnection();
+				var generic = oracle.getConnection()) {
+			seed(writer, generic);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			actual.begin(IsolationLevels.SNAPSHOT);
+			String text = QUERY.formatted("ffzz").replace("?item ?other ?label", "(COUNT(*) AS ?n)");
+			var expected = counts(generic, text, false);
+			var query = actual.prepareTupleQuery(QueryLanguage.SPARQL, text, null);
+			query.setLmdbResultCacheRequested(false);
+			query.getParsedQuery().getTupleExpr().setRuntimeTelemetryEnabled(true);
+			var funded = capturePrices(query, expected, FUNDED, reporter);
+			long refusedBytes = LmdbNativeLexicalCandidates.Union.BYTES - 1;
+			assertThat(refusedBytes).isLessThan(LmdbNativeLexicalCandidates.PageCandidates.BYTES);
+			var refused = capturePrices(query, expected, refusedBytes, reporter);
+			for (var tier : List.of("irAggregate", "irAggregateInterpreted")) {
+				var paid = offered(funded, tier);
+				var fallback = offered(refused, tier);
+				int sort = LmdbNativeCostVector.Feature.SORT_N_LOG2_N.ordinal();
+				int seeks = LmdbNativeCostVector.Feature.ADJACENCY_PROBE.ordinal();
+				int decode = LmdbNativeCostVector.Feature.DECODED_ROW.ordinal();
+				// The selected list is sorted on open. Sorting all 2,052 local IDs costs much more.
+				assertThat(paid.expectedFeatures()[sort]).as("%s includes the cheaper posting setup", tier)
+						.isPositive()
+						.isLessThan(2052D * 11);
+				assertThat(paid.expectedFeatures()[seeks]).as("%s still pays for the mandatory probe", tier)
+						.isPositive();
+				assertThat(paid.expectedFeatures()[decode]).as("%s prices candidate residuals", tier)
+						.isLessThan(fallback.expectedFeatures()[decode]);
+				assertThat(paid.expectedNanos()).as("%s distinguishes optional funding", tier)
+						.isLessThan(fallback.expectedNanos());
+				// A reservation can fail at bind. Its execution ceiling must still include a full scan.
+				assertThat(paid.highFeatures()[decode]).as("%s retains fallback", tier)
+						.isGreaterThanOrEqualTo(fallback.expectedFeatures()[decode]);
+			}
+			actual.commit();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			try {
+				repository.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
+	private static LmdbNativeDecisionTestAccess.Captured offered(
+			List<LmdbNativeDecisionTestAccess.Captured> prices, String tier) {
+		var matching = prices.stream().filter(c -> tier.equals(c.id()) && c.admitted()).toList();
+		assertThat(matching).as("admitted %s", tier).hasSize(1);
+		return matching.getFirst();
+	}
+
+	private static List<LmdbNativeDecisionTestAccess.Captured> capturePrices(SailTupleQuery query,
+			List<BindingSet> expected, long capacity, TestReporter reporter) throws Exception {
+		var budget = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
+		LmdbNativeHashJoin.queryMemoryOverride = budget;
+		var choices = new ArrayList<LmdbNativeDecisionTestAccess.Captured>();
+		var targets = new ArrayList<Selected>();
+		try (var pricing = LmdbNativeDecisionTestAccess.capture(choices);
+				var capture = LmdbNativeDecisionTestAccess.captureSelections(targets);
+				var rows = query.evaluate()) {
+			assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		assertThat(budget.usedBytes()).isZero();
+		assertThat(targets).hasSize(1);
+		var selected = targets.getFirst();
+		assertThat(selected.quote()).isNotNull();
+		assertThat(selected.quote().admitted()).isTrue();
+		var target = selected.target();
+		var serving = JsonMapper.builder()
+				.build()
+				.readValue(target.getStringMetricActual(LmdbNativeExplain.PHYSICAL_ACCESS_TRACE),
+						PhysicalTrace.class)
+				.attempts()
+				.getLast();
+		assertThat(serving.serving()).isEqualTo(selected.id());
+		assertThat(serving.terminal()).isEqualTo(Terminal.EXHAUSTED);
+		assertThat(serving.censored()).isFalse();
+		for (var c : choices) {
+			if (c.admitted()) {
+				reporter.publishEntry(capacity + "-" + c.id(), "selected=" + selected.id()
+						+ " price=" + c.expectedNanos()
+						+ " vector=" + Arrays.toString(c.expectedFeatures()));
+			}
+		}
+		if (selected.id().equals("irAggregate") || selected.id().equals("irAggregateInterpreted")) {
+			assertThat(target.getLongMetricActual("nativeIrAggregateInputRowsActual")).isEqualTo(1032L);
+			if (capacity == FUNDED) {
+				assertThat(target.getLongMetricActual("lexicalCandidateIdsActual")).isBetween(1L, 64L);
+				assertThat(target.getLongMetricActual("nativeIrRootsVisitedActual")).isBetween(1L, 64L);
+				var probe = serving.operators()
+						.stream()
+						.filter(op -> op.bound() != null && "BOUND_PROBE".equals(op.bound().algorithm()))
+						.findFirst()
+						.orElseThrow();
+				assertThat(probe.observed().physicalLookups()).isBetween(1L, 64L);
+			} else {
+				assertThat(target.getLongMetricActual("lexicalCandidateIdsActual")).isNegative();
+			}
+		}
+		return choices;
+	}
+
+	@Test
+	void pricesOnEachOpenAndVerifiesAfterLosingHeadroom(@TempDir File directory, TestReporter reporter)
+			throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection();
+				var writer = repository.getConnection();
+				var generic = oracle.getConnection()) {
+			seed(writer, generic);
+			var vf = writer.getValueFactory();
+			// A second driver with no resource exceptions makes a proven empty candidate set possible.
+			for (var connection : List.of(writer, generic)) {
+				connection.begin();
+				var textPredicate = vf.createIRI("urn:text");
+				for (int i = 0; i < 8192; i++) {
+					connection.add(vf.createIRI("urn:i" + i), textPredicate, vf.createLiteral("other " + i, "en"));
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			actual.begin(IsolationLevels.SNAPSHOT);
+			String pattern = QUERY.replace("?item ?other ?label", "(COUNT(*) AS ?n)");
+			String text = pattern.formatted("qxzy");
+			var expected = counts(generic, text, false);
+			var query = actual.prepareTupleQuery(QueryLanguage.SPARQL, text, null);
+			query.setLmdbResultCacheRequested(false);
+			query.getParsedQuery().getTupleExpr().setRuntimeTelemetryEnabled(true);
+			long denied = LmdbNativeLexicalCandidates.Union.BYTES - 1;
+			var refused = capturePrices(query, expected, denied, reporter);
+			var funded = capturePrices(query, expected, FUNDED, reporter);
+			int decode = LmdbNativeCostVector.Feature.DECODED_ROW.ordinal();
+			assertThat(offered(refused, "irAggregate").expectedFeatures()[decode])
+					.isGreaterThan(offered(funded, "irAggregate").expectedFeatures()[decode]);
+			// A separate ledger competes for memory after the quote and before the first page.
+			var budget = LmdbQueryMemoryManager.createForTesting(FUNDED, FUNDED);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			var targets = new ArrayList<Selected>();
+			query.setForcedLmdbExecutionStrategy("irAggregate");
+			try (var competitor = budget.openQuery();
+					var capture = LmdbNativeDecisionTestAccess.captureSelections(targets)) {
+				LmdbNativeDispatchLoop.observeDecisions((record, label) -> {
+					if (!AdjacencyEngagementTestAccess.isQueryWarmupThread()
+							&& "irAggregate".equals(record.winnerId())) {
+						assertThat(competitor.reserveIfAvailable(FUNDED - denied)).isNotNull();
+					}
+				});
+				try (var rows = query.evaluate()) {
+					assertThat(QueryResults.asList(rows)).containsExactlyElementsOf(expected);
+				} finally {
+					LmdbNativeDispatchLoop.observeDecisions(null);
+				}
+				assertThat(budget.usedBytes()).isEqualTo(FUNDED - denied);
+			}
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(targets).hasSize(1);
+			var selected = targets.getFirst();
+			assertThat(selected.id()).isEqualTo("irAggregate");
+			assertThat(selected.quote().expectedFeatures()[decode]).isLessThan(64);
+			var target = selected.target();
+			assertThat(target.getLongMetricActual("nativeIrAggregateInputRowsActual")).isEqualTo(1032L);
+			assertThat(target.getLongMetricActual("nativeIrRootsVisitedActual")).isGreaterThan(64L);
+			assertThat(target.getLongMetricActual("lexicalCandidateIdsActual")).isNegative();
+			query.setForcedLmdbExecutionStrategy(null);
+			capturePrices(query, expected, FUNDED, reporter);
+			for (String needle : List.of("z", "other", "mixed", "absent")) {
+				boolean missing = needle.equals("mixed") || needle.equals("absent");
+				String control = pattern.formatted(missing ? "definitelyabsent" : needle);
+				if (needle.equals("absent")) {
+					control = control.replace("<urn:label>", "<urn:text>");
+				}
+				var check = actual.prepareTupleQuery(QueryLanguage.SPARQL, control, null);
+				check.setLmdbResultCacheRequested(false);
+				check.getParsedQuery().getTupleExpr().setRuntimeTelemetryEnabled(true);
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				var offers = new ArrayList<LmdbNativeDecisionTestAccess.Captured>();
+				var executions = new ArrayList<Selected>();
+				try (var prices = LmdbNativeDecisionTestAccess.capture(offers);
+						var capture = LmdbNativeDecisionTestAccess.captureSelections(executions);
+						var result = check.evaluate();
+						var ref = generic.prepareTupleQuery(control).evaluate()) {
+					var answer = QueryResults.asList(result);
+					assertThat(answer).isEqualTo(QueryResults.asList(ref));
+					if (missing) {
+						assertThat(answer).extracting(r -> r.getValue("n").stringValue()).containsExactly("0");
+					}
+				}
+				assertThat(budget.usedBytes()).isZero();
+				assertThat(executions).hasSize(1);
+				var execution = executions.getFirst();
+				double estimate = offered(offers, "irAggregate").expectedFeatures()[decode];
+				if (needle.equals("absent")) {
+					// An empty posting on a different driver does not prove that the lowered
+					// operator is the eligible enumeration. Check the bridge on the same query.
+					check.setForcedLmdbExecutionStrategy("irAggregate");
+					var direct = new ArrayList<Selected>();
+					try (var capture = LmdbNativeDecisionTestAccess.captureSelections(direct);
+							var result = check.evaluate()) {
+						assertThat(QueryResults.asList(result)).extracting(r -> r.getValue("n").stringValue())
+								.containsExactly("0");
+					}
+					assertThat(budget.usedBytes()).isZero();
+					assertThat(direct).hasSize(1);
+					var targetPlan = direct.getFirst().target();
+					long bridge = targetPlan.getLongMetricActual("nativeIrPlanRowsOpensActual");
+					if (bridge > 0) {
+						assertThat(estimate).isEqualTo(8192D);
+					} else {
+						assertThat(estimate).isZero();
+					}
+				} else if (needle.equals("mixed")) {
+					// Allow for the blank node and the driver's one excess occurrence.
+					assertThat(estimate).isEqualTo(2D);
+				} else {
+					assertThat(estimate).isEqualTo(10242D);
+				}
+				reporter.publishEntry(needle, execution.id());
+			}
+			actual.commit();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			try {
+				repository.shutDown();
+			} finally {
+				oracle.shutDown();
 			}
 		}
 	}

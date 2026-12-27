@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongConsumer;
 import java.util.function.LongUnaryOperator;
 import java.util.function.ToIntFunction;
 
@@ -903,6 +904,112 @@ final class LmdbNativeLexicalUnionTest {
 		}
 		assertThat(LmdbNativeLexicalCandidates.Start.fixedUnion(driver.filter(), 1, row, 11)).isNull();
 		verify(source, never()).newProbe(any());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "array", "stream", "partial", "declined", "rejection" })
+	void sharedPostingSeeksOnlyAfterCompleteReadOnTheDriver(String mode) throws Exception {
+		start();
+		var page = mock(AdjacencyPageCursor.class);
+		var sibling = mock(NativeAdjacency.class);
+		when(view.pageCount()).thenReturn(1_000_000L);
+		when(sibling.pageCount()).thenReturn(1L);
+		when(page.rowCount()).thenReturn(4);
+		when(page.orderedRowIds()).thenReturn(true);
+		when(page.firstRow()).thenReturn(31L);
+		when(page.lastRow()).thenReturn(34L);
+		for (int i = 0; i < 4; i++) {
+			when(page.rowAt(i)).thenReturn(31L + i);
+		}
+		var recipe = LmdbNativeStringMatcher.compile("ffzz", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		long key = LmdbNativeLexicalCandidates.foldedRowKey(recipe);
+		when(view.copyTrigramMatches(eq(0L), eq(key), any(), eq(4))).thenAnswer(call -> {
+			long[] bits = call.getArgument(2);
+			bits[0] = 0b0011;
+			return true;
+		});
+		boolean reject = mode.equals("rejection");
+		if (mode.equals("array")) {
+			when(sibling.lexicalCandidates("ffzz", true)).thenReturn(new long[] { Long.MIN_VALUE, 34, 32 });
+		} else {
+			var batches = mock(NativeAdjacency.LexicalPostingBatches.class);
+			var pulls = new AtomicInteger();
+			when(sibling.lexicalCandidateBatches(eq("ffzz"), eq(true), any())).thenReturn(batches);
+			when(batches.applyAsInt(any())).thenAnswer(call -> {
+				long[] ids = call.getArgument(0);
+				int at = pulls.getAndIncrement();
+				if (reject) {
+					for (int i = 0; i < ids.length; i++) {
+						ids[i] = 32L + at * ids.length + i;
+					}
+					return at < 5 ? ids.length : 0;
+				}
+				if (at == 0) {
+					ids[0] = 32;
+					ids[1] = 34;
+					ids[2] = Long.MIN_VALUE;
+					return 3;
+				}
+				return mode.equals("partial") ? -1 : 0;
+			});
+			if (reject) {
+				when(metadata.lexicalPostings(12, "ffzz", true))
+						.thenReturn(new LexicalPostingProfile(20480, 20480, 0L, 0L, 0L, true));
+				when(batches.visitDriver(any())).thenAnswer(call -> {
+					LongConsumer accept = call.getArgument(0);
+					for (int i = 0; i < 20480; i++) {
+						accept.accept(32L + i);
+					}
+					return true;
+				});
+			}
+		}
+		when(page.skipBeforeNextRoot(any())).thenAnswer(call -> {
+			LongUnaryOperator next = call.getArgument(0);
+			assertThat(next.applyAsLong(31)).isEqualTo(32);
+			assertThat(next.applyAsLong(32)).isEqualTo(32);
+			assertThat(next.applyAsLong(33)).isEqualTo(34);
+			assertThat(next.applyAsLong(35)).isEqualTo(Long.MIN_VALUE);
+			assertThat(next.applyAsLong(Long.MIN_VALUE + 1)).isEqualTo(-1L);
+			return 3;
+		});
+		long bytes = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		when(memory.tryReserve(bytes)).thenReturn(!mode.equals("declined"));
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.rowMembership(key, new long[1]);
+			program.candidates(11, recipe, memory, true);
+			program.candidateSource(12, sibling);
+			assertThat(program.decision(0, page)).isZero();
+			assertThat(program.tryAdvanceShard(page, false)).isZero();
+			verify(memory, never()).tryReserve(anyLong());
+			long[] selected = program.matchingRows(0, 4);
+			if (mode.equals("array") || mode.equals("stream")) {
+				assertThat(selected).containsExactly(0b0010L);
+				assertThat(program.tryAdvanceShard(page, false)).isEqualTo(-3);
+				verify(page).skipBeforeNextRoot(any());
+			} else {
+				if (reject) {
+					assertThat(selected[0] & 0b0010L).isEqualTo(0b0010L);
+					assertThat(program.candidateRows(page, 4)).isNotNull();
+				} else {
+					assertThat(selected).containsExactly(0b0011L);
+				}
+				assertThat(program.tryAdvanceShard(page, false)).isZero();
+				verify(page, never()).skipBeforeNextRoot(any());
+			}
+		}
+		verify(memory).tryReserve(bytes);
+		if (mode.equals("declined")) {
+			verify(memory, never()).release(anyLong());
+		} else {
+			verify(memory).release(bytes);
+		}
+		verify(view, never()).lexicalCandidates("ffzz", true);
+		verify(view, never()).publishTrigramMatches(eq(0L), eq(key), any(), eq(4));
+		verify(sibling, never()).close();
+		assertThat(row.pageProgram).isNull();
 	}
 
 	@ParameterizedTest

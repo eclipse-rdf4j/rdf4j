@@ -76,6 +76,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	private long candidatePredicate;
+	private NativeAdjacency candidateView;
 	private LmdbNativeStringMatcher.Recipe candidateRecipe;
 	private KernelRuntime.MemoryAccount candidateMemory;
 	private LmdbNativeLexicalCandidates.PageCandidates candidates;
@@ -106,6 +107,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		candidateMemory = memory;
 	}
 
+	// Borrow the sibling only to open its complete list. Learned masks, the residual
+	// expression and the result weights continue to use this program's original view.
+	void candidateSource(long predicate, NativeAdjacency source) {
+		candidatePredicate = predicate;
+		candidateView = source;
+	}
+
 	private void openCandidates() {
 		// Defer opening until the first ambiguous page. Page-wide proofs
 		// and exact learned masks retain priority, including under a short LIMIT.
@@ -125,8 +133,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		} else if (candidateRecipe != null) {
 			var recipe = candidateRecipe;
 			candidateRecipe = null;
-			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(view, candidatePredicate, recipe, row,
-					candidateMemory);
+			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(candidateView == null ? view : candidateView,
+					candidatePredicate, recipe, row, candidateMemory);
 		} else {
 			return;
 		}
@@ -256,7 +264,18 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				return null;
 			}
 		} else {
-			if (loadMatches(pageOrdinal, count, true) >= 0) {
+			int hits = loadMatches(pageOrdinal, count, true);
+			if (hits >= 0) {
+				// Exact filter matches may still have no mandatory join partner. Restrict
+				// only the private copy, never the predicate's learned truth.
+				if (hits > 0 && candidateView != null && scanPage != null && scanPage.rowCount() == count) {
+					long[] possible = candidateRows(scanPage, count);
+					if (possible != null) {
+						for (int word = 0; word < (count + 63) >>> 6; word++) {
+							mask[word] &= possible[word];
+						}
+					}
+				}
 				return mask;
 			}
 			if (captureRows != count || count <= 0) {
@@ -558,7 +577,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public int decision(long pageOrdinal, AdjacencyPageCursor page) {
-		scanPage = foldedRecipe == null && scan == null ? null : page;
+		// Opening a posting can retire the folded scanner before later learned pages.
+		scanPage = foldedRecipe == null && scan == null && candidateView == null ? null : page;
 		learning = null;
 		iriPage = null;
 		onlyIris = false;

@@ -64,6 +64,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.slf4j.Logger;
@@ -2300,6 +2301,47 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		return sparse == null ? null : sparse.execute(row);
 	}
 
+	private List<BindingSet> tryRequestGroups(RowState row, LmdbNativeAttemptMetrics metrics) throws IOException {
+		if (groupSlots.length == 0 || groupSlots.length > 4 || aggregates.length != 1
+				|| aggregates[0].kind != AggKind.COUNT || !aggregates[0].isWildcardCount() || aggregates[0].distinct
+				|| !(arg instanceof MultiJoinPlan join) || join.filters.length != 1
+				|| join.children.length < 2 || join.children.length > 3
+				|| forcedExecutionStrategy != null || rankedOutput != null || havingCondition != null
+				|| row.encounterOrderRequired || row.pageProgram != null || LmdbNativeStrategyPreview.active()
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !NativeCountGroupStore.enabled()
+				|| row.keyAuthority() == null || !row.keyAuthority().supportsCanonicalTermKeys()
+				|| requiresSerialDispatch() || requiresOpaqueEncounterOrder() || !SlotPlan.encounterOrderReplaySafe(arg)
+				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		try (var table = NativeGroupTable.create(groupSlots, aggregates, aggContext, sequentialDistinctChannels,
+				true, true)) {
+			if (!LmdbNativeLexicalCandidates.NeedleValues.countGroups(join, row, groupSlots, table)) {
+				return null;
+			}
+			// Keep the result private until every group fits. A cheaper fallback may use a
+			// different representation even after the weighted input has fit in memory.
+			List<BindingSet> results;
+			try {
+				results = table.resultsInMemory(this, metrics);
+			} catch (KernelRuntime.AllocationDeniedException refusal) {
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(refusal, refusal);
+				row.cancellation.check();
+				LmdbNativeProbeDeadline.poll(0);
+				return null;
+			}
+			String route = LmdbNativeStructuralCount.SERIAL;
+			LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
+					"Group request bindings by weighted lexical matches");
+			if (row.runtimePlan != null) {
+				row.runtimePlan.activate(route, new SlotPlan[0]);
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
+			metrics.deferStrategy(explainTarget, route);
+			return results;
+		}
+	}
+
 	List<BindingSet> evaluateArbitrated(RowState row, LmdbNativeAttemptMetrics metrics, SlotPlan originalArg) {
 		try {
 			// Missing capabilities or reservation failures decline before publishing a strategy or a result.
@@ -2309,6 +2351,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
 						"Count matches from adjacency metadata or sparse keys");
 				return structuralResult(sparse, row, metrics, route);
+			}
+			var requestGroups = tryRequestGroups(row, metrics);
+			if (requestGroups != null) {
+				return requestGroups;
 			}
 			if (rankedOutput != null && forcedExecutionStrategy == null && havingCondition == null
 					&& !LmdbNativeStrategyPreview.active() && LmdbNativePackedFtree.enabled()
@@ -2748,6 +2794,60 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		return proposal.withOptionalCostQuote(quote);
 	}
 
+	// A filtered key enumeration followed by an inner count probe visits every driver page,
+	// but only selected keys reach the filter and only surviving driver rows probe the partner.
+	private static LmdbNativeCostQuote sharedCountQuote(RowState row,
+			LmdbNativeKernelExecution.AggregateAdmission admission) {
+		var lowered = admission.lowered();
+		var offer = LmdbNativeKernelHooks.countPosting(lowered, row);
+		if (offer == null) {
+			return null;
+		}
+		long roots = row.source.adjacencyKeyDomainCardinality(offer.driver(), false).orElse(0L);
+		long rows = row.source.exactPredicateCount(offer.driver()).orElse(-1L);
+		long keys = row.source.adjacencyKeyDomainCardinality(offer.partner(), false).orElse(0L);
+		long quads = row.source.exactPredicateCount(offer.partner()).orElse(-1L);
+		long ids = offer.candidates();
+		if (roots <= ids || rows < roots || keys <= 0 || quads < keys) {
+			return null;
+		}
+		var kernel = lowered.kernel;
+		var first = kernel.pipeline.getFirst();
+		var last = kernel.pipeline.getLast();
+		var weights = kernel.countPlan.weights();
+		// Price all candidates as successful. Concentrate excess driver multiplicity there too.
+		double probes = ids == 0 || weights != null && weights.run(first) ? ids : rows - roots + ids;
+		boolean folded = weights != null && weights.run(last)
+				|| kernel.vectorTailIndex == kernel.pipeline.size() - 1
+						&& LmdbNativeProducerSchedule.vectorCountColumn(kernel) >= 0;
+		double updates = folded ? probes
+				: probes * LmdbNativeAdjacencyOverlap.degreeCeiling(
+						row.source.accessMetadata(), offer.partner(), false, quads, keys);
+		boolean groups = ((LmdbNativeKernelIr.Aggregate) kernel.terminal).groupCols.length > 0;
+		double high = LmdbNativeCostQuote.UNBOUNDED_COUNT;
+		// As in the shared row quote, allow a binary search per driver row, including
+		// continuation pages. Conditional setup and pruning never narrow a fallback ceiling.
+		double lookups = rows * (double) (Long.SIZE - Long.numberOfLeadingZeros(ids));
+		var setup = LmdbNativeCostVector.point(Feature.OPEN, 1D)
+				.plus(LmdbNativeCostVectors.firstOpen(offer.setup(), 1D, new LmdbNativeWork.RowBounds(0D, 1D)));
+		var streaming = LmdbNativeCostVector.builder()
+				.add(Feature.SCANNED_ROW, 0D, rows, high)
+				.add(Feature.MEMBERSHIP_TEST, 0D, lookups, high)
+				.add(Feature.ADJACENCY_PROBE, 0D, probes, high)
+				.add(admission.interpreted() ? Feature.INTERPRETED_ROW : Feature.GENERATED_ROW,
+						0D, probes + updates, high)
+				.add(Feature.GROUP_UPDATE, 0D, updates, high)
+				.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.additionalFilter(offer.filter()), probes,
+						new LmdbNativeWork.RowBounds(0D, rows)));
+		if (groups) {
+			if (kernel.aggregateStateMode != LmdbNativeKernelIr.Kernel.AggregateStateMode.STREAMING_GROUPS) {
+				streaming.add(Feature.HASH_PROBE, 0D, updates, high).add(Feature.HASH_BUILD_ROW, 0D, ids, high);
+			}
+			streaming.add(Feature.OUTPUT_MATERIALIZATION, 0D, ids, high);
+		}
+		return new LmdbNativeCostQuote(setup, streaming.build(), groups ? Double.NaN : 1D, false, false);
+	}
+
 	private LmdbNativeCostQuote kernelQuote(SlotPlan input, RowState row, String tag, int quotedWorkers,
 			LmdbNativeKernelExecution.AggregateAdmission admission, LmdbNativeStaticPrior.ParallelShape shape,
 			LmdbNativeComposedKernelPartitions.SubqueryWork subquery) {
@@ -2763,6 +2863,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		if (subquery == null && admission.accesses().plans().isEmpty()
 				&& !LmdbNativePlanExecutionProfile.hasCorrelatedBody(input)) {
+			if (quotedWorkers == 0 && input instanceof MultiJoinPlan join && join.filters.length == 1) {
+				return sharedCountQuote(row, admission);
+			}
 			// plain joins keep the physical quote: pricing them from the kernel profile's probe chain made the
 			// 3000-person harness worse (run l, 2026-11-03: interestJoin with adjacency chose nestedLoop at 2.6 to
 			// 3.3x), because the kernel's adjacency runs cost far less per row than a probe chain, even though the

@@ -1876,6 +1876,99 @@ final class LmdbNativeLexicalCandidates {
 			return false;
 		}
 
+		// Each complete VALUES row determines every grouping key. Neither label endpoint can
+		// distinguish groups, so count the matching incoming runs without enumerating subjects.
+		static boolean countGroups(MultiJoinPlan join, RowState row, int[] groups, NativeGroupTable table)
+				throws IOException {
+			long keys = 0;
+			for (int slot : groups) {
+				if (slot < 0 || slot >= Long.SIZE - 1) {
+					return false;
+				}
+				keys |= 1L << slot;
+			}
+			boolean covered = false;
+			for (var child : join.children) {
+				if (child instanceof ValuesPlan values && values.bindsAllSlotsEveryRow
+						&& (values.producedMask & keys) == keys) {
+					covered = true;
+					break;
+				}
+			}
+			if (!covered) {
+				return false;
+			}
+			// Stage at most 64 weighted occurrences. Release the posting reservation before
+			// the normal group table claims its own arena and canonicalizes the RDF terms.
+			int width = groups.length + 1;
+			long bytes = 128L + (MAX_TERMS + Long.SIZE * width) * Long.BYTES;
+			try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
+				if (memory == null) {
+					return false;
+				}
+				long[] rows;
+				int end;
+				try (var cursor = open(join, row)) {
+					if (cursor == null) {
+						return false;
+					}
+					// A label statement contributes at most once per request occurrence.
+					long quads = cursor.view.quadCount();
+					if (quads < 0 || quads > Long.MAX_VALUE / Long.SIZE) {
+						return false;
+					}
+					rows = new long[Long.SIZE * width];
+					end = cursor.weightedOccurrences(groups, rows);
+				}
+				for (int offset = 0; offset < end; offset += width) {
+					row.cursorCancellation().checkpointNow();
+					int mark = row.mark();
+					try {
+						for (int i = 0; i < groups.length; i++) {
+							if (!row.bind(groups[i], rows[offset + i])) {
+								throw new IllegalStateException("Unexpected bound request group slot");
+							}
+						}
+						table.add(row, rows[offset + groups.length]);
+					} finally {
+						row.rollback(mark);
+					}
+				}
+				return true;
+			}
+		}
+
+		private int weightedOccurrences(int[] groups, long[] rows) {
+			long[] weights = new long[size];
+			while (advance()) {
+				weights[current] = Math.addExact(weights[current], lists[current].weight());
+			}
+			int end = 0;
+			for (int term = 0; term < size; term++) {
+				if (weights[term] == 0) {
+					continue;
+				}
+				for (long bits = occurrences[term]; bits != 0; bits &= bits - 1) {
+					int index = Long.numberOfTrailingZeros(bits);
+					for (int key : groups) {
+						if (key == slot) {
+							rows[end++] = terms[term];
+						} else if (key == requestSlot) {
+							rows[end++] = requests[index];
+						} else if (key == payloadSlot) {
+							rows[end++] = payloads[index];
+						} else if (key == tailSlot) {
+							rows[end++] = tails[index];
+						} else {
+							throw new IllegalStateException("Missing request group key");
+						}
+					}
+					rows[end++] = weights[term];
+				}
+			}
+			return end;
+		}
+
 		BigInteger count() {
 			BigInteger total = BigInteger.ZERO;
 			while (advance()) {
