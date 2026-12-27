@@ -513,8 +513,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		case BUILDING:
 			return true;
 		case EMPTY:
+			// The housekeeping requests the build before it ends, so its end is read first: once it is over, a request
+			// it made is visible.
 			CompletableFuture<Void> scheduling = startupScheduling;
-			return startupBuildRequested || (scheduling != null && !scheduling.isDone());
+			return (scheduling != null && !scheduling.isDone()) || startupBuildRequested;
 		default:
 			return false;
 		}
@@ -575,9 +577,16 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	// maintenance requests
 	// ------------------------------------------------------------------
 
-	/** Schedules the repository-local background build; the applier builds when it is not suspended. */
+	/**
+	 * Schedules the repository-local background build; the applier builds when it is not suspended. The housekeeping
+	 * that calls this waits for a writer, so it may get here only after an initial import has requested the same build.
+	 */
 	void triggerBuild() {
-		requestRebuild();
+		if (closed || options.memoryRefused()) {
+			return;
+		}
+		startupBuildRequested = true;
+		applier.requestStartupBuild();
 	}
 
 	/** Asks the applier for a rebuild: a fresh base pinned at the current revision replacing the published one. */
@@ -612,11 +621,16 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	void deferMaintenanceForInitialImport() {
 		// the rebuild after the import is over whatever the import loaded; committers do not wait for it
 		awaitStartupBuild = false;
-		applier.suspend();
+		if (!options.memoryRefused()) {
+			applier.suspend();
+		}
 	}
 
+	/** Ends the deferral and requests the rebuild after the import; a refused memory cap never builds. */
 	void resumeMaintenanceAfterInitialImport() {
-		applier.resume();
+		if (!options.memoryRefused()) {
+			applier.resume();
+		}
 	}
 
 	/**

@@ -11464,8 +11464,9 @@ class LmdbSailStore implements SailStore {
 			initialImportRebuildPending = false;
 			Throwable failure = null;
 			if (directAdjacency != null) {
-				directAdjacency.resumeMaintenanceAfterInitialImport();
-				failure = attemptClose(failure, directAdjacency::scheduleQuiescentRebuild);
+				// Resuming asks for the rebuild. A second request could arrive after that build has started and would
+				// then build the whole index again.
+				failure = attemptClose(failure, directAdjacency::resumeMaintenanceAfterInitialImport);
 			}
 			failure = attemptClose(failure, valueStore::rebuildValueOverlayAfterInitialImport);
 			reportOptionalDerivedFailure(failure);

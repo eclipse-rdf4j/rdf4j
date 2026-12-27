@@ -91,6 +91,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	// applier-thread state
 	private long epochs;
 	private volatile boolean suspended;
+	private boolean resumed; // a resume has asked for a build, which covers everything a startup build would
 	private boolean closeRequested;
 	private boolean closed;
 	private volatile boolean rebuildRequested;
@@ -175,6 +176,15 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		enqueue(() -> rebuildRequested = true);
 	}
 
+	/** Asks for the build after opening, unless an initial import that ended first has already asked for one. */
+	void requestStartupBuild() {
+		enqueue(() -> {
+			if (!resumed) {
+				rebuildRequested = true;
+			}
+		});
+	}
+
 	/** Asks the applier to consult the compaction policy now rather than after the next publish. */
 	void requestCompaction() {
 		enqueue(() -> {
@@ -218,12 +228,14 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		});
 	}
 
+	/**
+	 * Ends a suspension and asks for the rebuild that serves the current revision, both in one unit. A caller must not
+	 * request that rebuild itself: a request of its own can arrive after this one has started and builds once more.
+	 */
 	void resume() {
 		enqueue(() -> {
-			if (!suspended) {
-				return;
-			}
 			suspended = false;
+			resumed = true;
 			rebuildRequested = true;
 		});
 	}

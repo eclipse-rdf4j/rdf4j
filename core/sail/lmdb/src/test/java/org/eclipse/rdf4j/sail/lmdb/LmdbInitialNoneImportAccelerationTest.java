@@ -133,6 +133,49 @@ class LmdbInitialNoneImportAccelerationTest {
 		}
 	}
 
+	/**
+	 * The applier is stepped by hand from the commit on. Its first unit ends the deferral and asks for the rebuild, its
+	 * second starts it. A further unit in between is a second request: when the applier has already started the build
+	 * before that request arrives, the whole index is built twice.
+	 */
+	@Test
+	@Timeout(60)
+	void initialNoneImportRequestsItsRebuildOnce() throws Exception {
+		LmdbStore sail = new LmdbStore(directory, config(true, false).setInitialRunImportEnabled(false));
+		sail.init();
+		try {
+			LmdbDirectAdjacencyStore adjacency = sail.getBackingStore().directAdjacencyStore();
+			assertThat(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS)).isTrue();
+			long buildsBefore;
+			try (LmdbStoreConnection writer = (LmdbStoreConnection) sail.getConnection()) {
+				writer.begin(IsolationLevels.NONE);
+				writer.addStatement(VF.createIRI("urn:initial-none:first"), PREDICATE, VF.createLiteral("first"));
+				writer.flush();
+				// the deferral and the gap of the flushed revision are published: no unit of the import is left
+				assertThat(ApplierStepping.awaitCondition(
+						() -> adjacency.applierStateForTest().phase() == AdjacencyState.Phase.DEFERRED
+								&& adjacency.applierStateForTest().gapFromRevision() != Long.MAX_VALUE,
+						10, TimeUnit.SECONDS)).as(adjacency.publicationDiagnostics()).isTrue();
+				assertThat(adjacency.awaitApplierIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+				buildsBefore = adjacency.snapshotMetrics().buildsStarted;
+				adjacency.pauseApplierForTest(true);
+				writer.commit();
+			}
+			int units = 0;
+			while (!adjacency.buildInFlightForTest() && adjacency.stepApplierForTest()) {
+				units++;
+			}
+			assertThat(adjacency.buildInFlightForTest()).as("the import is followed by a rebuild").isTrue();
+			assertThat(units).as("applier units up to the start of the rebuild").isEqualTo(2);
+			adjacency.pauseApplierForTest(false);
+			assertThat(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(adjacency.awaitApplierIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(adjacency.snapshotMetrics().buildsStarted - buildsBefore).isEqualTo(1);
+		} finally {
+			sail.shutDown();
+		}
+	}
+
 	private static LmdbStoreConfig config(boolean adjacency, boolean overlay) {
 		return new LmdbStoreConfig("spoc,posc,ospc").setDirectAdjacencyEnabled(adjacency)
 				.setDirectAdjacencyBuildOnStart(true)

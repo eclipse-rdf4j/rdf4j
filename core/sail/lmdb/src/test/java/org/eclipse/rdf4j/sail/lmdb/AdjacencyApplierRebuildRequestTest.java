@@ -110,6 +110,26 @@ class AdjacencyApplierRebuildRequestTest {
 		assertSettledAfter(1);
 	}
 
+	@Test
+	void aRequestSeenAfterTheResumedRebuildStartedIsASecondFullBuild() {
+		applier.suspend();
+		applier.resume();
+		scheduler.drain();
+		assertThat(applier.buildInFlight()).as("the resume started the rebuild").isTrue();
+		request(1);
+		finishBuild();
+		finishBuild();
+		assertSettledAfter(2);
+	}
+
+	@Test
+	void resumingMaintenanceThatWasNotSuspendedRebuildsOnceToo() {
+		applier.resume();
+		scheduler.drain();
+		finishBuild();
+		assertSettledAfter(1);
+	}
+
 	private void request(int count) {
 		for (int i = 0; i < count; i++) {
 			applier.requestRebuild();
