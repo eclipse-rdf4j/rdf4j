@@ -14,7 +14,7 @@ queries and the 18 RDF4J extensions. It includes the slow repeated search for
 
 ## What the 25% setting covers
 
-The server property `rdf4j.lmdb.directAdjacency.mappedPageChargePercent` defaults
+The benchmark revision defaulted `rdf4j.lmdb.directAdjacency.mappedPageChargePercent`
 to 25. It applies to eligible pageable adjacency bytes. Protected routing data,
 ordinary native allocations and lexical search structures keep their own charges.
 The operating system can cache more mapped pages than the budget charges.

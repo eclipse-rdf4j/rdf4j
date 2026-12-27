@@ -63,7 +63,7 @@ class LmdbRoutingRestoreTest {
 
 	@Test
 	@ClearSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT)
-	void splitRestoreChargesOnlyOneQuarterOfThePageableBodyByDefault() throws Exception {
+	void splitRestoreChargesFifteenPercentOfThePageableBodyByDefault() throws Exception {
 		checkpoint(true);
 		var sail = store(true);
 		var repo = new SailRepository(sail);
@@ -79,7 +79,7 @@ class LmdbRoutingRestoreTest {
 			assertThat(projection.active()).isPositive().isLessThan(projection.mapped());
 			long body = projection.mapped() - projection.active();
 			assertThat(direct.memoryAccount().chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE))
-					.isEqualTo(projection.active() + Math.ceilDiv(body, 4));
+					.isEqualTo(projection.active() + Math.ceilDiv(body * 15, 100L));
 		} finally {
 			repo.shutDown();
 		}

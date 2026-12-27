@@ -108,7 +108,16 @@ class LmdbMappedPageChargeTest {
 	}
 
 	@Test
+	void defaultChargesFifteenPercentOfPageableBytes() {
+		var account = new LmdbAdjacencyMemoryAccount(Long.MAX_VALUE);
+		assertThat(account.mappedPageCharge(20L << 30)).isEqualTo(3L << 30);
+		assertThat(account.mappedPageCharge(21)).isEqualTo(4);
+		assertThat(account.mappedPageCharge(Long.MAX_VALUE)).isEqualTo(1_383_505_805_528_216_372L);
+	}
+
+	@Test
 	void discountedBodyCannotFundAnExtraProtectedPage(@TempDir Path directory) throws IOException {
+		System.setProperty(MAPPED_PAGE_CHARGE_PERCENT, "25");
 		int page = 16 << 10;
 		int bytes = 5 * page;
 		Path file = Files.write(directory.resolve("extent"), new byte[bytes]);
@@ -142,7 +151,7 @@ class LmdbMappedPageChargeTest {
 		var account = new LmdbAdjacencyMemoryAccount(span - 1);
 		try (var index = restore(file, descriptor, account, false)) {
 			check(index);
-			assertThat(account.chargedBytes(MemoryKind.BASE)).isEqualTo(span / 4);
+			assertThat(account.chargedBytes(MemoryKind.BASE)).isEqualTo(Math.ceilDiv(span * 15, 100L));
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -155,7 +164,7 @@ class LmdbMappedPageChargeTest {
 		var account = new LmdbAdjacencyMemoryAccount(span - 1);
 		try (var index = restore(file, descriptor, account, true)) {
 			check(index);
-			assertThat(account.chargedBytes(MemoryKind.BASE)).isEqualTo(span / 4);
+			assertThat(account.chargedBytes(MemoryKind.BASE)).isEqualTo(Math.ceilDiv(span * 15, 100L));
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

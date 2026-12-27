@@ -82,7 +82,7 @@ For each query-memory limit, a positive byte value takes precedence over the cor
 
 | Property | Default, units and validation | Read time and practical bound |
 |---|---|---|
-| rdf4j.lmdb.directAdjacency.mappedPageChargePercent | 25% by default. Specify an integer from 1 through 100. | Captured at store creation. Sets the [adjacency budget charge for verified, pageable checkpoint data](storage-adjacency-lifecycle.md). |
+| rdf4j.lmdb.directAdjacency.mappedPageChargePercent | 15% by default. Specify an integer from 1 through 100. | Captured at store creation. Sets the [adjacency budget charge for verified, pageable checkpoint data](storage-adjacency-lifecycle.md). |
 | rdf4j.lmdb.queryMemory.maxBytes | Positive byte override for the process-wide limit. Absent or invalid values use `maxHeapPercent`. | Frozen at first initialization. Process-wide ledger for memory reserved by query operators. |
 | rdf4j.lmdb.queryMemory.maxHeapPercent | 70% of `Runtime.maxMemory()`. | Frozen at first initialization. |
 | rdf4j.lmdb.queryMemory.perQueryMaxBytes | Positive byte override for the per-query limit, clamped to the effective process-wide limit. Absent or invalid values use `perQueryMaxPercent`. | Frozen at first initialization. Per-query subledger within the process-wide limit. |

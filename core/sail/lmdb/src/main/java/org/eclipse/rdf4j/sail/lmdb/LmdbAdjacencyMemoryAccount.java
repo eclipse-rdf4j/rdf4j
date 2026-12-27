@@ -510,7 +510,7 @@ final class LmdbAdjacencyMemoryAccount {
 	private static int mappedPageChargePercent() {
 		String configured = System.getProperty(MAPPED_PAGE_CHARGE_PERCENT);
 		if (configured == null) {
-			return 25;
+			return 15;
 		}
 		try {
 			int percent = Integer.parseInt(configured.trim());

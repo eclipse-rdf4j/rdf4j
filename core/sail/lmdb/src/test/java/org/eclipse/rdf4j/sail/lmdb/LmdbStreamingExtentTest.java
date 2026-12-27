@@ -455,6 +455,7 @@ class LmdbStreamingExtentTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, value = "25")
 	void rollsOverBeforeFinishingEitherDirection(@TempDir Path directory) throws IOException {
 		var parent = new LmdbAdjacencyMemoryAccount(LIMIT);
 		var files = new ObservedFiles(parent);
