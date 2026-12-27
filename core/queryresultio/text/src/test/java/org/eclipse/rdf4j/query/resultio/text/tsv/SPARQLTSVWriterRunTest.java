@@ -25,7 +25,9 @@ import static org.mockito.Mockito.verify;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -311,7 +313,8 @@ class SPARQLTSVWriterRunTest {
 	private static void assertBoundedDelay(String[] names, Consumer<SPARQLResultsTSVWriter> rows)
 			throws Exception {
 		var output = new ByteArrayOutputStream();
-		var writer = new SPARQLResultsTSVWriter(output);
+		var clock = new AtomicLong();
+		var writer = new SPARQLResultsTSVWriter(output, clock::get);
 		writer.startQueryResult(List.of(names));
 		writer.getWriter().flush();
 		int written = output.size();
@@ -321,7 +324,7 @@ class SPARQLTSVWriterRunTest {
 		written += size;
 		for (int pause = 0; written < 40_000;) {
 			if (written >= pause) {
-				Thread.sleep(110);
+				clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(110));
 				pause = written + 7000;
 			}
 			rows.accept(writer);
@@ -331,6 +334,71 @@ class SPARQLTSVWriterRunTest {
 		}
 		writer.endQueryResult();
 		assertEquals(written, output.size());
+	}
+
+	@Test
+	void firstBlockAndSlowTailLeaveTheOpenResultWithoutFlushingTheStream() {
+		String[] names = { "x" };
+		String label = "x".repeat(1021); // 1 KiB per serialized row.
+		String tail = "雪\t";
+		var row = new MapBindingSet();
+		row.addBinding("x", VF.createLiteral(label));
+		var small = new MapBindingSet();
+		small.addBinding("x", VF.createLiteral(tail));
+		var term = new Term(Value.Type.Literal, label.getBytes(StandardCharsets.UTF_8));
+		var burst = new WriterBindingSet.Batch();
+		for (int i = 0; i < 32; i++) {
+			burst.add(names, new Term[] { term }, 1);
+		}
+		var trickle = new WriterBindingSet.Batch();
+		trickle.add(names, new Term[] { new Term(Value.Type.Literal, tail.getBytes(StandardCharsets.UTF_8)) }, 1);
+		Consumer<SPARQLResultsTSVWriter> modelBurst = w -> {
+			for (int i = 0; i < burst.size(); i++) {
+				w.handleSolution(row);
+			}
+		};
+		Consumer<SPARQLResultsTSVWriter> directBurst = w -> w.handleBatch(burst);
+		Consumer<SPARQLResultsTSVWriter> modelTail = w -> w.handleSolution(small);
+		Consumer<SPARQLResultsTSVWriter> directTail = w -> w.handleBatch(trickle);
+		byte[] expected = ("?x\n" + ("\"" + label + "\"\n").repeat(burst.size()) + "\"雪\\t\"\n".repeat(2))
+				.getBytes(StandardCharsets.UTF_8);
+
+		for (var sendBurst : List.of(modelBurst, directBurst)) {
+			for (var sendTail : List.of(modelTail, directTail)) {
+				var output = new ByteArrayOutputStream() {
+					int writes, flushes;
+
+					@Override
+					public void write(byte[] b, int off, int len) {
+						super.write(b, off, len);
+						writes++;
+					}
+
+					@Override
+					public void flush() {
+						flushes++;
+					}
+				};
+				var clock = new AtomicLong();
+				var writer = new SPARQLResultsTSVWriter(output, clock::get);
+				writer.startQueryResult(List.of(names));
+				sendBurst.accept(writer);
+				assertTrue(output.size() >= 8 * 1024 - 3, "the first block stayed buffered");
+				assertEquals(1, output.writes, "fast rows must still coalesce after the first block");
+				int initial = output.size();
+				clock.set(TimeUnit.MILLISECONDS.toNanos(99));
+				sendTail.accept(writer);
+				assertEquals(initial, output.size());
+				clock.set(TimeUnit.MILLISECONDS.toNanos(175));
+				sendTail.accept(writer);
+				assertArrayEquals(expected, output.toByteArray(), "one small row must release the elapsed tail");
+				assertEquals(2, output.writes);
+				assertEquals(0, output.flushes, "a producer callback must not force a transport flush");
+				writer.endQueryResult();
+				assertEquals(1, output.flushes);
+				assertArrayEquals(expected, output.toByteArray());
+			}
+		}
 	}
 
 	@Test

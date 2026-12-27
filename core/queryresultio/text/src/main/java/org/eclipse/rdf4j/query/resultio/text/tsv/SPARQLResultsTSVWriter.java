@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.io.CharSink;
@@ -66,7 +67,11 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 	 * @param out
 	 */
 	public SPARQLResultsTSVWriter(OutputStream out) {
-		this(new Utf8Writer(new Bytes(out)));
+		this(out, System::nanoTime);
+	}
+
+	SPARQLResultsTSVWriter(OutputStream out, LongSupplier nanoTime) {
+		this(new Utf8Writer(new Bytes(out, nanoTime)));
 	}
 
 	public SPARQLResultsTSVWriter(Writer writer) {
@@ -86,6 +91,9 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 
 		this.bindingNames = bindingNames;
 		buffer = null;
+		if (writer instanceof Utf8Writer utf8) {
+			utf8.bytes.startResult();
+		}
 
 		try {
 			for (int i = 0; i < bindingNames.size(); i++) {
@@ -202,6 +210,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 				}
 				bytes.endRow();
 			}
+			bytes.deliverIfDue();
 		} catch (IOException e) {
 			throw new TupleQueryResultHandlerException(e);
 		}
@@ -267,56 +276,83 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		// The character encoder delivers 8 KB at a time, less up to 3 bytes when the next character does not fit.
 		private static final int BLOCK = 8 * 1024 - 3;
 		private static final long MAX_DELAY_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+		private final LongSupplier nanoTime;
 		private boolean draining;
+		private boolean firstBlock = true;
 		private int checked;
-		private long delivered = System.nanoTime();
+		private long delivered;
 
-		Bytes(OutputStream out) {
+		Bytes(OutputStream out, LongSupplier nanoTime) {
 			super(out, 65536);
+			this.nanoTime = nanoTime;
 		}
 
-		/**
-		 * Rows that follow each other quickly share one large write. Rows of a slow query leave with every block
-		 * instead, because a client that receives nothing for too long gives up. The clock is read once per block.
-		 */
-		private void deliverIfSlow() throws IOException {
-			if (count - checked < BLOCK) {
-				return;
-			}
-			if (System.nanoTime() - delivered < MAX_DELAY_NANOS) {
-				checked = count;
-				return;
-			}
-			out.write(buf, 0, count);
-			count = 0;
+		void startResult() {
+			firstBlock = true;
 			checked = 0;
-			// Time spent on a slow connection says nothing about the speed of the query.
-			delivered = System.nanoTime();
+			delivered = nanoTime.getAsLong();
+		}
+
+		private boolean due() {
+			return nanoTime.getAsLong() - delivered >= MAX_DELAY_NANOS;
+		}
+
+		private void markDelivery() {
+			firstBlock = false;
+			checked = 0;
+			// Time spent on the output stream says nothing about the speed of the producer.
+			delivered = nanoTime.getAsLong();
+		}
+
+		private void deliver() throws IOException {
+			if (count != 0) {
+				out.write(buf, 0, count);
+				count = 0;
+				markDelivery();
+			}
+		}
+
+		// Always send the first block; keep making progress during a long row or batch, too.
+		private void checkBlock() throws IOException {
+			if (count - checked >= BLOCK) {
+				if (firstBlock || due()) {
+					deliver();
+				} else {
+					checked = count;
+				}
+			}
+		}
+
+		// Check at the producer boundary, even if the next row/batch only added one byte.
+		void deliverIfDue() throws IOException {
+			if (count != 0 && due()) {
+				deliver();
+			}
 		}
 
 		void endRow() throws IOException {
 			put('\n');
-			deliverIfSlow();
+			checkBlock();
 		}
 
 		@Override
 		public void write(byte[] encoded, int start, int length) throws IOException {
 			append(encoded, start, length);
-			deliverIfSlow();
+			checkBlock();
 		}
 
 		@Override
 		public void flush() throws IOException {
 			if (!draining) {
-				super.flush();
-				checked = 0;
+				deliver();
+				out.flush();
 			}
 		}
 
 		void put(int b) throws IOException {
 			if (count == buf.length) {
 				super.write(b);
-				checked = 0;
+				markDelivery();
 			} else {
 				buf[count++] = (byte) b;
 			}
@@ -325,7 +361,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		void append(byte[] bytes, int start, int length) throws IOException {
 			if (length > buf.length - count) {
 				super.write(bytes, start, length);
-				checked = 0;
+				markDelivery();
 			} else {
 				System.arraycopy(bytes, start, buf, count, length);
 				count += length;
@@ -421,6 +457,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 					}
 				}
 				bytes.endRow();
+				bytes.deliverIfDue();
 				return;
 			}
 			if (bindingSet instanceof WriterBindingSet row && row.run() != null && acceptsWriterRuns()) {
@@ -428,6 +465,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 					buffer = new RunBuffer();
 				}
 				if (buffer.writeRow(row)) {
+					deliverCharacterRowIfDue();
 					return;
 				}
 			} else if (buffer != null) {
@@ -446,12 +484,20 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 				}
 			}
 			writer.write("\n");
+			deliverCharacterRowIfDue();
 		} catch (IOException e) {
 			buffer = null;
 			throw new TupleQueryResultHandlerException(e);
 		} catch (RuntimeException | Error failure) {
 			buffer = null;
 			throw failure;
+		}
+	}
+
+	private void deliverCharacterRowIfDue() throws IOException {
+		if (writer instanceof Utf8Writer utf8 && utf8.bytes.due()) {
+			// The last row may still be in BufferedWriter or the UTF-8 encoder, not in Bytes yet.
+			utf8.raw().deliver();
 		}
 	}
 
