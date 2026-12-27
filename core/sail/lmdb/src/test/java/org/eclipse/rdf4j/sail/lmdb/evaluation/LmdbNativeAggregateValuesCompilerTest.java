@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -63,11 +64,13 @@ import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentKeyability;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -75,6 +78,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbCacheValueCopies;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 class LmdbNativeAggregateValuesCompilerTest {
 
@@ -801,6 +805,128 @@ class LmdbNativeAggregateValuesCompilerTest {
 								.isNull());
 	}
 
+	/** A copy below an OPTIONAL reads its source before the OPTIONAL binds it, also when a filter makes that a join. */
+	@Test
+	void aCopyBelowAnOptionalDoesNotReadWhatTheOptionalBinds() {
+		TupleExpr copied = new Extension(linked("y"), new ExtensionElem(Var.of("x"), "k"));
+		long rewrites = LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get();
+		List<BindingSet> rows = nativeRows(new Filter(new LeftJoin(copied, linked("x")), new Bound(Var.of("x"))));
+		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get())
+				.as("the filter turned the OPTIONAL into a join")
+				.isGreaterThan(rewrites);
+		assertThat(rows).hasSize(1);
+		assertThat(rows.get(0).getValue("x")).isEqualTo(NAME_1);
+		assertThat(rows.get(0).getValue("k")).as("?x is unbound where the copy reads it").isNull();
+	}
+
+	@Test
+	void aCopyOfABoundVariableStillMovesAboveTheOptional() {
+		TupleExpr copied = new Extension(linked("y"), new ExtensionElem(Var.of("y"), "k"));
+		List<BindingSet> rows = nativeRows(new Filter(new LeftJoin(copied, linked("x")), new Bound(Var.of("x"))));
+		assertThat(rows).hasSize(1);
+		assertThat(rows.get(0).getValue("k")).isEqualTo(NAME_1);
+	}
+
+	/** The operand with the exact subject may lead only if the EXISTS before it does not read the value it binds. */
+	@Test
+	void anExistsDoesNotSeeTheValueOfALaterOperandThroughAColumnOfValues() {
+		TupleExpr column = values("x", NAME_2);
+		TupleExpr target = new Extension(new SingletonSet(), new ExtensionElem(new ValueConstant(NAME_2), "x"));
+		List<Executable> checks = new ArrayList<>();
+		for (ConditionBindingScope scope : List.of(ConditionBindingScope.AUTO, ConditionBindingScope.ALL)) {
+			for (TupleExpr body : List.of(column, target)) {
+				Filter first = new Filter(other(), new Exists(body.clone()));
+				first.setConditionBindingScope(scope);
+				checks.add(() -> assertThat(nativeRows(new Join(new Join(exactSubject(), first), linked("x"))))
+						.as("%s %s", scope.isAuto() ? "AUTO" : "ALL", body)
+						.hasSize(1));
+			}
+		}
+		assertAll(checks);
+	}
+
+	/**
+	 * The sub-select takes its graph from the pattern after it, which therefore runs first. The copy next to the
+	 * sub-select still has no ?x. Without a native plan the ordinary join answers this, with the same rule.
+	 */
+	@Test
+	void aCopyNextToASubSelectDoesNotSeeTheValuesOfTheOperandWithItsGraph() {
+		Projection select = new Projection(
+				new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS, Var.of("subject"),
+						Var.of("link", LINK, true), Var.of("y"), Var.of("parameter")),
+				new ProjectionElemList(new ProjectionElem("subject")), true);
+		select.setProjectionContext(Var.of("graph"));
+		select.setInheritedGraphParameter("parameter");
+		TupleExpr carrier = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS, Var.of("subject"),
+				Var.of("link", LINK, true), Var.of("x"), Var.of("graph"));
+		LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null,
+				null, 0L, new EvaluationStatistics(), false);
+		QueryEvaluationStep step = LmdbNativeAggregateCompiler.tryCompile(
+				new Join(new Extension(select, new ExtensionElem(Var.of("x"), "k")), carrier),
+				new QueryEvaluationContext.Minimal((Dataset) null), strategy, new NamedGraphSource());
+		if (step != null) {
+			try (CloseableIteration<BindingSet> rows = step.evaluate(EmptyBindingSet.getInstance())) {
+				assertThat(rows.hasNext()).isTrue();
+				BindingSet row = rows.next();
+				assertThat(row.getValue("x")).isEqualTo(NAME_1);
+				assertThat(row.getValue("k")).as("?x is unbound where the copy reads it").isNull();
+				assertThat(rows.hasNext()).isFalse();
+			}
+		}
+	}
+
+	private static StatementPattern other() {
+		return new StatementPattern(Var.of("a"), Var.of("link", LINK, true), Var.of("b"));
+	}
+
+	private static BindingSetAssignment exactSubject() {
+		BindingSetAssignment subjects = values("subject", SUBJECT);
+		subjects.setLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES, 1L);
+		return subjects;
+	}
+
+	/** The pattern with the folded domain may lead only if the copy before it does not read the value it binds. */
+	@Test
+	void aCopyDoesNotSeeTheValueOfTheOperandWithAFoldedDomain() throws Exception {
+		TupleExpr copied = new Extension(other(), new ExtensionElem(Var.of("x"), "k"));
+		LmdbNativeAggregatePlanner planner = emptyPlanner();
+		SlotPlan plan = planner.compileJoinWithValuesObservedBelow(
+				new Join(new Join(copied, equalToTarget("x")), names("target")), true);
+		assertThat(plan).isInstanceOf(NativeValuesFoldPlan.class);
+		planner.layout.freeze(planner.slotNames);
+		RowState row = new RowState(planner.source, planner.layout, EmptyBindingSet.getInstance());
+		assertThat(NativeRowSeeder.seed(row.slots, row.layout, row.base, row.source)).isTrue();
+		row.recomputeBoundMask();
+		try (var cursor = plan.open(row)) {
+			assertThat(cursor.next()).isTrue();
+			assertThat(row.view.getValue("x")).isEqualTo(NAME_1);
+			assertThat(row.view.getValue("k")).as("?x is unbound where the copy reads it").isNull();
+			assertThat(cursor.next()).isFalse();
+		}
+	}
+
+	private static List<BindingSet> nativeRows(TupleExpr expression) {
+		LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null,
+				null, 0L, new EvaluationStatistics(), false);
+		QueryEvaluationStep step = LmdbNativeAggregateCompiler.tryCompile(expression,
+				new QueryEvaluationContext.Minimal((Dataset) null), strategy, new SingleStatementSource());
+		assertThat(step).as("a native plan").isNotNull();
+		List<BindingSet> result = new ArrayList<>();
+		try (CloseableIteration<BindingSet> rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			while (rows.hasNext()) {
+				result.add(new QueryBindingSet(rows.next()));
+			}
+		}
+		return result;
+	}
+
+	private static LmdbNativeAggregatePlanner emptyPlanner() {
+		LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null,
+				null, 0L, new EvaluationStatistics(), false);
+		return new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null), strategy,
+				new SingleStatementSource());
+	}
+
 	private static SlotPlan foldBelow(Join join) {
 		LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null,
 				null, 0L, new EvaluationStatistics(), false);
@@ -988,6 +1114,31 @@ class LmdbNativeAggregateValuesCompilerTest {
 
 		private static boolean matchesField(long requested, long actual) {
 			return requested == UNKNOWN_ID || requested == actual;
+		}
+	}
+
+	/** The one statement, in the graph {@link #NAME_2}. */
+	private static final class NamedGraphSource extends SingleStatementSource {
+		@Override
+		public RecordIterator statements(long subj, long pred, long obj, long context) {
+			return new SingleRecordIterator(has(subj, pred, obj, context)
+					? new long[] { SUBJECT_ID, LINK_ID, NAME_1_ID, NAME_2_ID }
+					: null);
+		}
+
+		@Override
+		public long count(long subj, long pred, long obj, long context) {
+			return has(subj, pred, obj, context) ? 1L : 0L;
+		}
+
+		@Override
+		public boolean has(long subj, long pred, long obj, long context) {
+			return (context == UNKNOWN_ID || context == NAME_2_ID) && super.has(subj, pred, obj, UNKNOWN_ID);
+		}
+
+		@Override
+		public double estimate(long subj, long pred, long obj, long context) {
+			return count(subj, pred, obj, context);
 		}
 	}
 

@@ -463,6 +463,139 @@ class LmdbFilterAfterOptionalTest {
 		checkTwice(decisions, pattern, rows -> assertThat(rows).isEqualTo(expected));
 	}
 
+	private record Counted(String counted, String body, int count) {
+		@Override
+		public String toString() {
+			return counted + " " + body;
+		}
+
+		private String query() {
+			String aggregate = counted.startsWith("SUM") ? counted : "COUNT(" + counted + ")";
+			return "SELECT (" + aggregate + " AS ?n) { " + body + " }";
+		}
+	}
+
+	/**
+	 * A part of the query reads ?x before a later pattern binds it to 4. The numbers follow from the algebra: ex:w2v
+	 * has two values of ex:pair and one of ex:num and ex:wrank, and no other subject has any.
+	 */
+	private static List<Counted> readsOfALaterVariable() {
+		String copy = "?s ex:pair ?y BIND(?x AS ?k) ";
+		String sum = "?s ex:pair ?y BIND(?x + 1 AS ?k) ";
+		String optional = "OPTIONAL { ?s ex:num ?x } ";
+		String later = "?s ex:num ?x ";
+		String subjects = "FILTER(?s IN (ex:w2v, ex:w)) ";
+		String values = "EXISTS { VALUES ?x { 1 } }";
+		String witness = "EXISTS { ?a ex:pair ?p VALUES ?x { 1 } }";
+		String assigned = "EXISTS { ?a ex:pair ?p BIND(?p AS ?x) }";
+		return List.of(
+				// a BIND before an OPTIONAL that a filter turns into a join
+				new Counted("?k", copy + optional + "FILTER(?x > 0)", 0),
+				new Counted("*", copy + optional + "FILTER(?x > 0)", 2),
+				new Counted("?k", copy + optional + "FILTER(?x + 0 > 0)", 0),
+				new Counted("*", copy + optional + "FILTER(?x + 0 > 0)", 2),
+				new Counted("DISTINCT ?k", copy + optional + "FILTER(?x + 0 > 0)", 0),
+				new Counted("SUM(?k)", copy + optional + "FILTER(?x + 0 > 0)", 0),
+				new Counted("?k", sum + optional + "FILTER(?x + 0 > 0)", 0),
+				new Counted("?k", copy + optional + "FILTER(?x + ?y > 0)", 0),
+				new Counted("?k", copy + "OPTIONAL { ?s ex:num ?x FILTER(?y > 0) } FILTER(?x > 0)", 0),
+				new Counted("*", copy + "OPTIONAL { ?s ex:num ?x FILTER(?y > 0) } FILTER(?x > 0)", 2),
+				new Counted("*", "{ ?s ex:pair ?y FILTER(!BOUND(?x)) } " + optional + "FILTER(?x + 0 > 0)", 2),
+				new Counted("?k", "?s ex:pair ?y BIND(?y AS ?k) " + optional + "FILTER(?x + 0 > 0)", 2),
+				// an EXISTS that names ?x only as a column of a VALUES or as the target of a BIND
+				new Counted("*", "{ ?a ex:wrank ?w FILTER " + values + " } " + later, 1),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER " + values + " } " + later + subjects, 1),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER " + witness + " } " + later, 1),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER " + witness + " } " + later + subjects, 1),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER " + assigned + " } " + later + subjects, 1),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER NOT " + values + " } " + later + subjects, 0),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER NOT " + witness + " } " + later + subjects, 0),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER NOT " + assigned + " } " + later + subjects, 0),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER EXISTS { ?a ex:pair ?x } } " + later, 1),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER EXISTS { ?a ex:pair ?x } } " + later + subjects, 1),
+				new Counted("*", "{ ?a ex:wrank ?w FILTER NOT EXISTS { ?a ex:pair ?x } } " + later + subjects, 0),
+				new Counted("*", later + "{ ?a ex:wrank ?w FILTER " + values + " }", 1),
+				new Counted("*", later + "{ ?a ex:wrank ?w FILTER " + witness + " }", 1),
+				new Counted("*", "?q ex:w2 ?s FILTER EXISTS { { ?a ex:wrank ?w FILTER " + values + " } " + later + "}",
+						1),
+				new Counted("*", "?q ex:w2 ?s FILTER EXISTS { { ?a ex:wrank ?w FILTER " + witness + " } " + later
+						+ subjects + "}", 1),
+				new Counted("?k", "?a ex:wrank ?w BIND(IF(" + values + ", 1, ?none) AS ?k) " + later + subjects, 1),
+				new Counted("*", "?a ex:wrank ?w BIND(" + values + " AS ?k) " + later + subjects + "FILTER(?k)", 1),
+				new Counted("*", "?q ex:w2 ?s FILTER EXISTS { { ?a ex:wrank ?w FILTER(" + values
+						+ " && !BOUND(?nowhere)) } " + later + subjects + "}", 1),
+				// a filter of the whole group does see it
+				new Counted("*", later + ". ?s ex:pair ?y FILTER " + values, 0),
+				new Counted("*", later + ". ?s ex:pair ?y FILTER NOT " + values, 2),
+				// the same EXISTS reads what an OPTIONAL has bound, also where no duplicates count
+				new Counted("DISTINCT ?s", "?s ex:pair ?y " + optional + "FILTER " + values, 0),
+				new Counted("DISTINCT ?s", "?s ex:pair ?y " + optional + "FILTER NOT " + values, 1),
+				new Counted("DISTINCT ?k", "?s ex:pair ?y " + optional + "BIND(IF(" + values + ", ?none, 1) AS ?k)",
+						1),
+				// the other parts that read a variable
+				new Counted("*", "?s ex:pair ?y MINUS { ?q ex:num ?x } " + later, 2),
+				new Counted("*", "?s ex:pair ?y MINUS { ?q ex:num ?x } " + later + subjects, 2),
+				new Counted("?r", "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?r FILTER(BOUND(?x)) } " + later + subjects,
+						0),
+				new Counted("?r", "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?r FILTER(!BOUND(?x)) } " + later + subjects,
+						2),
+				new Counted("?r", "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?r FILTER " + values + " } " + later
+						+ subjects, 2),
+				new Counted("*", "{ ?s ex:pair ?y FILTER(!BOUND(?x)) } " + later + subjects, 2),
+				// a range filter or a VALUES around the join chooses the pattern that runs first
+				new Counted("?k", sum + later + "FILTER(?x > 0)", 0),
+				new Counted("?k", copy + later + "FILTER(?x > 0 && ?x < 9)", 0),
+				new Counted("*", "{ ?s ex:pair ?y FILTER(COALESCE(?x, 0) = 0) } " + later + "FILTER(?x > 0)", 2),
+				new Counted("DISTINCT ?k", "?s ex:w1 ?y BIND(STR(?x) AS ?k) ?s ex:w2 ?x "
+						+ "VALUES ?t { ex:w2v ex:w1v } FILTER(?x = ?t)", 0),
+				new Counted("DISTINCT ?k", "?s ex:w1 ?y BIND(?x AS ?k) ?s ex:w2 ?x "
+						+ "VALUES ?t { ex:w2v ex:w1v } FILTER(?x = ?t)", 0));
+	}
+
+	private static Stream<Arguments> countsOfReadsOfALaterVariable() {
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> readsOfALaterVariable().stream().map(query -> Arguments.of(decisions, query)));
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("readsOfALaterVariable")
+	void theMemoryStoreDoesNotSeeAVariableBeforeItIsBound(Counted query) {
+		assertThat(rows(memory, "PREFIX ex: <" + NS + "> " + query.query(), Map.of())).isEqualTo(number(query.count));
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("countsOfReadsOfALaterVariable")
+	void aPartOfAQueryDoesNotSeeAVariableBeforeItIsBound(Decisions decisions, Counted query) throws Exception {
+		checkTwice(decisions, query.query(), rows -> assertThat(rows).isEqualTo(number(query.count)));
+	}
+
+	private static List<String> number(int number) {
+		return List.of("n=\"" + number + "\"^^<http://www.w3.org/2001/XMLSchema#integer> ");
+	}
+
+	/** The same with the rows themselves, none of which may have ?k. */
+	private static Stream<Arguments> rowsWithoutACopyOfALaterVariable() {
+		String values = "?s ex:w2 ?x VALUES ?t { ex:w2v ex:w1v } FILTER(?x = ?t) }";
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> Stream.of(
+						Arguments.of(decisions, "SELECT * { ?s ex:pair ?y BIND(?x AS ?k) OPTIONAL { ?s ex:num ?x } "
+								+ "FILTER(?x > 0) }", 2),
+						Arguments.of(decisions, "SELECT * { ?s ex:pair ?y BIND(?x AS ?k) OPTIONAL { ?s ex:num ?x } "
+								+ "FILTER(?x + 0 > 0) }", 2),
+						Arguments.of(decisions,
+								"SELECT * { ?s ex:pair ?y BIND(?x + 1 AS ?k) ?s ex:num ?x FILTER(?x > 0) }", 2),
+						Arguments.of(decisions, "SELECT DISTINCT ?k { ?s ex:w1 ?y BIND(STR(?x) AS ?k) " + values, 1),
+						Arguments.of(decisions, "SELECT DISTINCT ?k { ?s ex:w1 ?y BIND(?x AS ?k) " + values, 1)));
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("rowsWithoutACopyOfALaterVariable")
+	void aCopyOfALaterVariableIsNotInTheRows(Decisions decisions, String pattern, int size) throws Exception {
+		List<String> expected = rows(memory, "PREFIX ex: <" + NS + "> " + pattern, Map.of());
+		assertThat(expected).hasSize(size).noneMatch(row -> row.contains("k="));
+		checkTwice(decisions, pattern, rows -> assertThat(rows).isEqualTo(expected));
+	}
+
 	@ParameterizedTest
 	@EnumSource
 	void aCompiledKernelKeepsAComputedValueAfterAFullBatch(Decisions decisions) throws Exception {

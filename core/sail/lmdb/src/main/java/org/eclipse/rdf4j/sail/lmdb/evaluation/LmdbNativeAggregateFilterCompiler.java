@@ -268,16 +268,20 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	/**
 	 * Whether the extension's copies commute with the enclosing left join and filter: nothing in the optional side or
 	 * either condition may read a copy target, and every element must be the plain variable/constant copy shape that
-	 * {@link #compileExtensionCopies(Extension)} supports.
+	 * {@link #compileExtensionCopies(Extension)} supports. A copy whose source the optional side can still bind stays
+	 * below: there the source is unbound, and above the join it would have a value.
 	 */
 	boolean extensionHoistableAbove(Extension extension, LeftJoin leftJoin, ValueExpr filterCondition) {
 		java.util.HashSet<String> referenced = new java.util.HashSet<>(leftJoin.getRightArg().getBindingNames());
+		java.util.HashSet<String> boundLater = new java.util.HashSet<>(referenced);
+		boundLater.removeAll(extension.getArg().getAssuredBindingNames());
 		referenced.addAll(VarNameCollector.process(filterCondition));
 		if (leftJoin.hasCondition()) {
 			referenced.addAll(VarNameCollector.process(leftJoin.getCondition()));
 		}
 		for (ExtensionElem elem : extension.getElements()) {
-			if (referenced.contains(elem.getName()) || !(elem.getExpr() instanceof Var)) {
+			if (referenced.contains(elem.getName()) || !(elem.getExpr() instanceof Var source)
+					|| !source.hasValue() && boundLater.contains(source.getName())) {
 				return false;
 			}
 		}
