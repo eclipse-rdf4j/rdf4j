@@ -347,6 +347,7 @@ class LmdbScalarPageProofTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "8")
 	void orderedSinglePostingSkipsOnlyProvenEmptyPages(@TempDir File dir) throws Exception {
 		String predicate = "http://www.wikidata.org/prop/direct/P1476";
 		String query = "SELECT ?s ?o WHERE { ?s <" + predicate
@@ -363,6 +364,8 @@ class LmdbScalarPageProofTest {
 						case 100, 31_111, 65_535 -> "\"The";
 						// Same folded grams. The original case-sensitive expression must reject this.
 						case 3021 -> "\"the";
+						// Permit a folded posting to open in the first shard for the uppercase miss.
+						case 512 -> "TH and HE";
 						default -> i < 512 ? "broad" : "plain";
 						};
 						var value = VF.createLiteral(mark + " title " + i, (i & 1) == 0 ? "en" : "de");
@@ -419,6 +422,29 @@ class LmdbScalarPageProofTest {
 						assertThat(visited).as(backend).isBetween(1L, candidates);
 						assertThat(visited + skipped).as(backend).isEqualTo(pages);
 					}
+				}
+				// All candidates share the folded feature. Only the first shard has all the raw pairs.
+				// After seeking, eliminate the remaining shards before binding their payloads.
+				String missed = query.replace("The", "THE");
+				for (String backend : List.of("irKernel", "irKernelInterpreted")) {
+					var upper = (SailTupleQuery) db.prepareTupleQuery(missed);
+					upper.setLmdbResultCacheRequested(false);
+					upper.setForcedLmdbExecutionStrategy(backend);
+					var plan = upper.explain(Explanation.Level.Telemetry);
+					try (var rows = upper.evaluate(); var baseline = generic.prepareTupleQuery(missed).evaluate()) {
+						assertThat(rows.hasNext()).isFalse();
+						assertThat(baseline.hasNext()).isFalse();
+					}
+					assertBackend(plan, backend);
+					var root = plan.toGenericPlanNode();
+					assertThat(work(root, "lexicalCandidateIdsActual")).as("%s", plan).isBetween(4L, 6L);
+					long seeks = work(root, "lexicalCandidatePagesSkippedActual");
+					long excluded = work(root, "lexicalPrefixPagesSkippedActual");
+					assertThat(excluded).as("%s", plan).isPositive();
+					assertThat(seeks).as("%s", plan).isPositive();
+					long visited = work(root, "nativeIrPagesVisitedActual");
+					assertThat(visited + seeks + excluded).isEqualTo(pages);
+					assertThat(work(root, "nativeIrRootsVisitedActual")).isBetween(1L, 2L);
 				}
 				// A real but much wider posting is still useful for membership, not for seeking pages.
 				String broad = query.replace("\\\"The", "broad");

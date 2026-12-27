@@ -582,7 +582,15 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce, long pageOrdinal) {
-		if (scalarGap != null && candidateSeek == null) {
+		// Sparse seeks use a stateless lower bound and may jump across many shards. A landing
+		// can still be a false positive, so check its raw scalar and pair masks before decoding.
+		if (candidateSeek != null) {
+			int consumed = tryAdvanceShard(pages, reduce);
+			if (consumed != 0) {
+				return consumed;
+			}
+		}
+		if (scalarGap != null) {
 			nextScalarPage = pageOrdinal;
 			int skipped = pages.trySkipShardPages(scalarGap);
 			if (skipped > 0) {
@@ -593,7 +601,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				return -skipped;
 			}
 		}
-		return tryAdvanceShard(pages, reduce);
+		return candidateSeek == null ? tryAdvanceShard(pages, reduce) : 0;
 	}
 
 	@Override
