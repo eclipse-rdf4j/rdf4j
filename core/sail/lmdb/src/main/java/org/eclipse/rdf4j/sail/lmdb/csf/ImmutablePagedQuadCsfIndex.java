@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongFunction;
+import java.util.function.LongUnaryOperator;
 import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -6749,6 +6750,40 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				throw new IllegalStateException("no shard reduction");
 			}
 			return consumedShards;
+		}
+
+		/** Seek within this cursor's clipped range using only the immutable directory. */
+		@InternalUseOnly
+		public int skipBeforeNextRoot(LongUnaryOperator nextRoot) {
+			ensureOwnerOpen();
+			if (pagesRemaining == 0) {
+				return 0;
+			}
+			int first = owner.firstPage(shardIndex) + localPage;
+			long wanted = nextRoot.applyAsLong(owner.pageFirstRow(first));
+			if (Long.compareUnsigned(owner.pageLastRow(first), wanted) >= 0) {
+				return 0;
+			}
+			// Search last-row fences, retaining every fragment of an equal continuation root.
+			int low = first + 1;
+			int high = first + Math.toIntExact(pagesRemaining);
+			while (low < high) {
+				int mid = (low + high) >>> 1;
+				if (Long.compareUnsigned(owner.pageLastRow(mid), wanted) < 0) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
+			}
+			int skipped = low - first;
+			pagesRemaining -= skipped;
+			if (pagesRemaining != 0) {
+				shardIndex = owner.shardForPage(low);
+				localPage = low - owner.firstPage(shardIndex);
+			}
+			ready = false;
+			shardReady = false;
+			return skipped;
 		}
 
 		/** Classify a complete run of certified integer groups. A zero decision consumes nothing. */

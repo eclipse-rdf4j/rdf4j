@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
 import java.util.function.LongBinaryOperator;
+import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -79,6 +80,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private LmdbNativeLexicalCandidates.PageCandidates candidates;
 	private boolean reduceCandidates;
 	private LmdbNativeLexicalCandidates.Union candidateGroup;
+	private LongUnaryOperator candidateSeek;
+	private long skippedCandidatePages;
 
 	void candidates(LmdbNativeLexicalCandidates.Union group, KernelRuntime.MemoryAccount memory) {
 		candidateGroup = group;
@@ -112,6 +115,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			if (candidateMemory.tryReserve(bytes)) {
 				try {
 					candidates = group.pageMask(view, row);
+					if (candidates != null) {
+						candidateSeek = candidates.sparseSeek(view.pageCount());
+					}
 				} finally {
 					if (candidates == null) {
 						candidateMemory.release(bytes);
@@ -518,6 +524,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce) {
+		if (candidateSeek != null) {
+			int skipped = pages.skipBeforeNextRoot(candidateSeek);
+			skippedCandidatePages += skipped;
+			return -skipped;
+		}
 		if (predicate == null || !(predicate.test() instanceof LmdbNativePagePredicate.IntegerTest test)) {
 			return 0;
 		}
@@ -813,7 +824,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		if (candidates != null) {
 			long rejected = candidates.rejected();
-			long bytes = candidates.charge();
+			long bytes = candidates.retainedBytes();
+			candidateSeek = null;
 			candidates = null;
 			candidateMemory.release(bytes);
 			if (rejected != 0) {
@@ -829,6 +841,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipPagesActual", membershipPages);
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipAcceptedRootsActual", membershipAccepted);
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipRejectedRootsActual", membershipRejected);
+		}
+		if (skippedCandidatePages > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalCandidatePagesSkippedActual", skippedCandidatePages);
 		}
 		if (integerReductions > 0) {
 			LmdbNativeExplain.addObservedMetric(target, "nativeIntegerRangeDecisionsActual", integerReductions);

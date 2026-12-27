@@ -24,6 +24,7 @@ import java.util.OptionalLong;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.LongUnaryOperator;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -2061,6 +2062,16 @@ public interface NativeLmdbQuerySource {
 			 */
 			@InternalUseOnly
 			default int tryAdvanceIntegerShard(LongBinaryOperator classify) {
+				return 0;
+			}
+
+			/**
+			 * Skip whole pages whose last unsigned row is below the next required root. The operator receives the first
+			 * remaining row and must return a conservative inclusive lower bound. Returns the number of pages skipped,
+			 * or zero without advancement when the visible directory cannot prove the gap.
+			 */
+			@InternalUseOnly
+			default int skipBeforeNextRoot(LongUnaryOperator nextRoot) {
 				return 0;
 			}
 

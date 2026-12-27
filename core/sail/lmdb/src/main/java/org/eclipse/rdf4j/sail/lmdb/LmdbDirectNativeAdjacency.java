@@ -19,6 +19,7 @@ import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.LongBinaryOperator;
+import java.util.function.LongUnaryOperator;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -1316,6 +1317,11 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		@Override
 		public int consumedShardCount() {
 			return delegate.consumedShardCount();
+		}
+
+		@Override
+		public int skipBeforeNextRoot(LongUnaryOperator nextRoot) {
+			return overlay == null ? delegate.skipBeforeNextRoot(nextRoot) : 0;
 		}
 
 		@Override

@@ -110,6 +110,86 @@ final class LmdbNativeLexicalUnionTest {
 				new ValueConstant(Values.literal(text)));
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "complete", "secondMissing", "incomplete", "overflow", "oneEach", "cancel", "cost",
+			"streaming", "ordered", "limited", "noncanonical", "correction", "lateOverflow", "lateCancel" })
+	void aSharedObjectRequiresBothAlternativesInTheSamePredicate(String mode) throws Exception {
+		var driver = start();
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(8192L));
+		when(source.exactPredicateCount(11)).thenReturn(OptionalLong.of(16384L));
+		long[] borrowed = { 34, 31, 32 };
+		when(view.lexicalCandidates("helmet", false)).thenReturn(borrowed);
+		when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+			if (mode.equals("cancel")) {
+				row.cancellation.requestCancellation();
+			}
+			if (mode.equals("secondMissing") || mode.equals("cancel")) {
+				return null;
+			}
+			if (mode.equals("overflow")) {
+				return new long[] { 33, 32, 35, 39 };
+			}
+			borrowed[0] = 33;
+			borrowed[2] = 35;
+			return borrowed;
+		});
+		if (List.of("correction", "lateOverflow", "lateCancel").contains(mode)) {
+			when(metadata.lexicalPostings(11, "widget", false)).thenReturn(new LexicalPostingProfile(3, 1, 3, 6, 0));
+			int[] calls = { 0 };
+			when(view.lexicalCandidateBatches(eq("widget"), eq(false), any())).thenReturn(batch -> {
+				switch (calls[0]++) {
+				case 0:
+					batch[0] = 35;
+					return 1;
+				case 1:
+					batch[0] = 32;
+					batch[1] = 33;
+					return 2;
+				default:
+					if (mode.equals("lateCancel")) {
+						row.cancellation.requestCancellation();
+					}
+					return mode.equals("lateOverflow") ? 1 : 0;
+				}
+			});
+		}
+		switch (mode) {
+		case "oneEach" -> {
+			when(metadata.lexicalPostings(11, "widget", false)).thenReturn(null);
+			when(metadata.lexicalPostings(12, "widget", false)).thenReturn(new LexicalPostingProfile(3, 0, 3, 6, 0));
+		}
+		case "incomplete" -> when(metadata.lexicalPostings(11, "widget", false)).thenReturn(null);
+		case "cost" -> when(metadata.lexicalPostings(11, "widget", false))
+				.thenReturn(new LexicalPostingProfile(3, 0, 3, 1_000_000_000, 0));
+		case "streaming" -> when(metadata.lexicalPostings(11, "widget", false))
+				.thenReturn(new LexicalPostingProfile(4097, 4097, 0, 0, 0));
+		case "limited" -> row.demand = new NativeRowDemand(1);
+		case "ordered" -> row = row.forCostingEncounterOrder();
+		case "noncanonical" -> when(source.hasCanonicalIds()).thenReturn(false);
+		}
+		if (mode.equals("cancel") || mode.equals("lateCancel")) {
+			assertThatThrownBy(() -> LmdbNativeLexicalCandidates.PostingFilter.sharedRows(11, 12, driver.filter(), 1,
+					row)).isInstanceOfSatisfying(KernelQueryCancelledException.class,
+							signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+		} else {
+			var ids = LmdbNativeLexicalCandidates.PostingFilter.sharedRows(11, 12, driver.filter(), 1, row);
+			if (mode.equals("complete") || mode.equals("correction")) {
+				Arrays.fill(borrowed, 0);
+				assertThat(ids).containsExactly(31, 32, 33, 34, 35);
+			} else {
+				assertThat(ids).isNull();
+			}
+		}
+		if (List.of("complete", "secondMissing", "overflow", "cancel", "correction", "lateOverflow", "lateCancel")
+				.contains(mode)) {
+			verify(view).close();
+			verify(probe).close();
+		} else {
+			verify(source, never()).newProbe(any());
+		}
+		assertThat(tested).isEmpty();
+	}
+
 	@Test
 	void pricesBothArmsButVerifiesEachVisibleObjectOnce() throws Exception {
 		var start = start();
@@ -758,6 +838,9 @@ final class LmdbNativeLexicalUnionTest {
 		when(memory.tryReserve(bytes)).thenReturn(!mode.equals("declined"));
 		try (var program = LmdbNativePageProgram.create(view, row, null)) {
 			program.candidates(group, memory);
+			assertThat(program.tryAdvanceShard(page, false)).isZero();
+			verify(page, never()).skipBeforeNextRoot(any());
+			when(view.pageCount()).thenReturn(1024L);
 			verify(memory, never()).tryReserve(anyLong());
 			if (mode.equals("cancel")) {
 				assertThatThrownBy(() -> program.reducedWeight(0, page))
@@ -772,6 +855,12 @@ final class LmdbNativeLexicalUnionTest {
 					} else {
 						assertThat(mask).isNull();
 					}
+				}
+				assertThat(program.tryAdvanceShard(page, false)).isZero();
+				if (mode.equals("complete")) {
+					verify(page).skipBeforeNextRoot(any());
+				} else {
+					verify(page, never()).skipBeforeNextRoot(any());
 				}
 			}
 		}

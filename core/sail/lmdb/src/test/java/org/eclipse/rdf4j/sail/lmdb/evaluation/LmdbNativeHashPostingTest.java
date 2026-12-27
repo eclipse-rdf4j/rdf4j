@@ -191,6 +191,19 @@ class LmdbNativeHashPostingTest {
 						assertThat(budget.usedBytes()).isZero();
 					}
 				}
+				// The other spelling also admits the decoy absent from the longer-needle answer.
+				String tail = needle.equals("qxzy") ? "xzy" : "fzz";
+				String alternative = text.replace(")) }", ") || CONTAINS(STR(?label), '" + tail + "')) }");
+				var combined = reference(generic, alternative);
+				assertThat(combined).hasSize(10);
+				var union = measuredHash(actual, alternative, combined);
+				assertThat(budget.usedBytes()).isZero();
+				assertThat(metric(union.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+						.isBetween(1L, 64L);
+				assertThat(metric(union.toGenericPlanNode(),
+						fromBuild ? "lexicalHashBuildPostingIdsActual" : "lexicalHashProbePostingIdsActual"))
+								.isBetween(3L, 64L);
+
 				checkMembershipOnly(actual, text, expected, reporter);
 				// Leave room for the kernel while refusing the optional posting workspace.
 				long capacity = LmdbNativeLexicalCandidates.Union.BYTES - 1;
@@ -332,6 +345,29 @@ class LmdbNativeHashPostingTest {
 					assertThat(budget.usedBytes()).isZero();
 				}
 			}
+			// Neither alternative alone is mandatory. The probe has a small complete pair,
+			// including overlapping IDs and one value accepted only by the raw substring.
+			String disjunction = text.replace(common, common + " || CONTAINS(STR(?label), 'xzy')");
+			var unionMatches = reference(generic, disjunction);
+			assertThat(unionMatches).hasSize(19);
+			for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
+				var work = measuredSharedRows(actual, disjunction, unionMatches, route, reporter);
+				String path = work.toString();
+				assertThat(path).containsPattern("nativeExecutionPath=irKernel(Interpreted)?,");
+				if (!route.equals("auto")) {
+					assertThat(path).contains("nativeExecutionPath=" + route + ",");
+				}
+				var physical = work.toGenericPlanNode();
+				boolean interpreted = path.contains("nativeExecutionPath=irKernelInterpreted,");
+				assertThat(metric(physical, interpreted ? "nativeIrInterpretedFillEntriesActual"
+						: "nativeIrGeneratedFillEntriesActual")).isPositive();
+				assertThat(metric(physical, "nativeIrRowsPackedActual")).isEqualTo(unionMatches.size());
+				assertThat(budget.usedBytes()).isZero();
+				assertThat(metric(physical, "nativeIrValueFilterEvaluationsActual")).isBetween(1L, 128L);
+				checkReverseWork(physical, route);
+				assertThat(metric(physical, "lexicalIrProbePostingIdsActual")).isBetween(1L, 64L);
+			}
+
 			checkMembershipOnly(actual, text, expected, reporter);
 			long capacity = LmdbNativeLexicalCandidates.Union.BYTES - 1;
 			var limited = LmdbQueryMemoryManager.createForTesting(capacity, capacity);

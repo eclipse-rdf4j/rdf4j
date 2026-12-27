@@ -299,6 +299,51 @@ class CsfRangeCursorTest {
 	}
 
 	@Test
+	void sparseRootSeekPreservesContinuationsAndClippedPagesWithoutOpeningPayload() {
+		long high = Long.MIN_VALUE + 130;
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(CsfRangeCursorTest::feed, builder -> {
+			builder.beginRow(0, 0, 258);
+			builder.pair(130, 0);
+			builder.endRow();
+		}, builder -> {
+			builder.beginRow(0, 0, high);
+			builder.pair(258, 0);
+			builder.endRow();
+		}, builder -> {
+			builder.beginContinuationRow(0, 0, high);
+			builder.pair(386, 0);
+			builder.endRow();
+		}, builder -> {
+			builder.beginRow(0, 0, high + 128);
+			builder.pair(258, 0);
+			builder.endRow();
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var domain = index.keyDomain(0, 0);
+			assertThat(domain.pageCount()).isEqualTo(5);
+			var all = domain.pageCursor();
+			assertThat(all.skipBeforeNextRoot(first -> first)).isZero();
+			assertThat(all.skipBeforeNextRoot(first -> high)).isEqualTo(2);
+			for (int part = 0; part < 2; part++) {
+				assertThat(all.skipBeforeNextRoot(first -> high)).isZero();
+				assertThat(all.advance()).isTrue();
+				assertThat(all.firstRoot()).isEqualTo(high);
+				assertThat(all.quads()).isOne();
+			}
+			assertThat(all.skipBeforeNextRoot(first -> -1L)).isOne();
+			assertThat(all.advance()).isFalse();
+			assertThat(all.payloadOpens()).isZero();
+
+			var clipped = domain.pageCursor(1, 4);
+			assertThat(clipped.advance()).isTrue();
+			assertThat(clipped.firstRoot()).isEqualTo(258);
+			assertThat(clipped.skipBeforeNextRoot(first -> high + 128)).isEqualTo(2);
+			assertThat(clipped.advance()).isFalse();
+			assertThat(clipped.payloadOpens()).isZero();
+		}
+	}
+
+	@Test
 	void uniformContinuationConsumesOnlyCompleteShardWindows() {
 		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
 			builder.beginRow(0, 0, 130);

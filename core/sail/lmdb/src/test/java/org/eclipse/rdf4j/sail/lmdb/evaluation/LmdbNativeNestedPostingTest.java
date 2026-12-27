@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.BindingSet;
@@ -28,6 +29,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess.Captured;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestReporter;
@@ -167,7 +170,8 @@ class LmdbNativeNestedPostingTest {
 	}
 
 	@Test
-	void screensLateLabelsWithoutChangingAutomaticDispatch(@TempDir File directory, TestReporter reporter) {
+	void screensLateLabelsWithoutChangingAutomaticDispatch(@TempDir File directory, TestReporter reporter)
+			throws Exception {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -181,9 +185,31 @@ class LmdbNativeNestedPostingTest {
 			// Same narrow population as pricesPostingTraversalAgainstBoundSubjectProbes(true).
 			var narrow = reference(generic, SELECT);
 			assertThat(narrow).hasSize(514);
-			assertThat(verify(actual, SELECT, narrow, false, reporter).toString())
+			List<Captured> decisions = new ArrayList<>();
+			Explanation automatic;
+			try (var capture = LmdbNativeDecisionTestAccess.capture(decisions)) {
+				automatic = verify(actual, SELECT, narrow, false, reporter);
+			}
+			assertThat(automatic.toString())
 					.contains("strategy: factorizedRows", "lexicalPostingFiltersActual=1")
 					.doesNotContain("lexicalCandidateScansActual=");
+			var physical = automatic.toGenericPlanNode();
+			assertThat(metric(physical, "lexicalPostingRejectsActual")).isGreaterThan(1000L);
+			assertThat(metric(physical, "nativeRowTermDomainEvaluationsActual")).isBetween(64L, 2048L);
+			var chosen = decisions.stream()
+					.filter(cost -> cost.id().equals("factorizedRows") && cost.winner())
+					.toList();
+			assertThat(chosen).isNotEmpty();
+			for (var quote : chosen) {
+				// A delayed, approximate posting leaves scalar evaluations on both sides of its admission.
+				assertThat(quote.expectedFeatures()[Feature.INTERPRETED_ROW.ordinal()])
+						.as("warm-up and residual dispatch cost")
+						.isBetween(64D, 4D * 2048D);
+				assertThat(quote.expectedFeatures()[Feature.MEMBERSHIP_TEST.ordinal()]).isGreaterThan(2048D);
+				int output = Feature.OUTPUT_MATERIALIZATION.ordinal();
+				assertThat(quote.expectedFeatures()[output]).isBetween(64D, 2048D);
+				assertThat(quote.highFeatures()[output]).isGreaterThanOrEqualTo(2562D);
+			}
 
 			String wide = SELECT.replace("urn:member", "urn:wide");
 			var expected = reference(generic, wide);

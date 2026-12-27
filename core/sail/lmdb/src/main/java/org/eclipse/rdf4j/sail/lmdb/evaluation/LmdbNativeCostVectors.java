@@ -1004,7 +1004,22 @@ final class LmdbNativeCostVectors {
 				double candidates = role == BranchRole.EXISTS ? hitting : multiply(collections, depth.rowsPerKey());
 				// Preserve the existing COUNT estimate and the scalar ceiling when a shortcut can apply.
 				if (role != BranchRole.COUNT && branch.mayReuseFilter(row)) {
-					candidates = 0D;
+					var posting = emitRows && role == BranchRole.ENUM ? branch.postingEstimate(row, rawOpens) : null;
+					if (posting == null) {
+						candidates = 0D;
+					} else {
+						// Build the membership table once and probe it after the delay. Only survivors
+						// need the exact expression or can reach expansion and the output adapter.
+						double ids = posting.ids();
+						double checks = ids + multiply(candidates, posting.tested());
+						double high = LmdbNativeCostVector.upperMultiply(visits, rowsHigh);
+						total = total.plus(estimatedRows(Feature.OPEN, 1D, 1D))
+								.plus(estimatedRows(Feature.SCANNED_ROW, ids, ids))
+								.plus(estimatedRows(Feature.MEMBERSHIP_TEST, checks,
+										LmdbNativeCostVector.upperAdd(ids, high)));
+						candidates *= posting.survivors();
+						emitted *= posting.survivors();
+					}
 				}
 				total = total.plus(branchFilterWork(depth, branch.filters, candidates, visits, row));
 			}

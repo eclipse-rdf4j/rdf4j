@@ -286,6 +286,8 @@ class LmdbLexicalAlternativesTest {
 		assertThat(work).as(strategy + " " + query)
 				.contains("strategy: " + strategy)
 				.containsPattern("nativeIr" + tier + "FillEntriesActual=[1-9]")
+				.containsPattern("nativeIrPagesVisitedActual=[1-7]\\b")
+				.containsPattern("lexicalCandidatePagesSkippedActual=[1-9]")
 				.containsPattern("nativeIrRootsVisitedActual=6\\b")
 				.containsPattern("nativeIrValueFilterEvaluationsActual=6\\b")
 				.containsPattern("lexicalCandidateIdsActual=6\\b");

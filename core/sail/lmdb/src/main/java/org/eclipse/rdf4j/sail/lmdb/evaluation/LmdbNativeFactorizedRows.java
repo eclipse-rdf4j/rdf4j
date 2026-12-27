@@ -1351,7 +1351,21 @@ final class LmdbNativeFactorizedRows {
 					&& Arrays.binarySearch(freshSlots, pattern.o.slot) >= 0;
 		}
 
-		// The number of scalar calls left after learned membership, postings or pair reuse is unknown.
+		private int postingDelay() {
+			return driverRows < 0 ? 256 : driverRows >= 512 ? 64 : 0;
+		}
+
+		// Only the complete two-pattern prefix has a known driver population. A learned mask
+		// takes precedence over posting admission. Don't assume any hits in the adaptive pair memo.
+		LmdbNativeLexicalCandidates.PostingFilter.Estimate postingEstimate(RowState row, double opens) {
+			int delay = postingDelay();
+			if (driverRows < 0 || delay == 0 || !Double.isFinite(opens) || opens <= delay || !freshObjectFilter()
+					|| LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row) != null) {
+				return null;
+			}
+			return LmdbNativeLexicalCandidates.PostingFilter.estimate(pattern, filters[0], row, 1D - delay / opens);
+		}
+
 		boolean mayReuseFilter(RowState row) {
 			return pairMask != 0 || freshObjectFilter() && filters[0].capabilities().replaySafe()
 					&& (LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot) != null
@@ -1382,7 +1396,7 @@ final class LmdbNativeFactorizedRows {
 				// A known small prefix can be nearly exhausted by the time a posting opens.
 				// For larger drivers still require real probes, since the memo may serve repeated keys.
 				// Unknown or partitioned inputs retain the conservative delay.
-				probesBeforeFilter = driverRows < 0 ? 256 : driverRows >= 512 ? 64 : 0;
+				probesBeforeFilter = postingDelay();
 			} else {
 				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
 				if (membershipMemory != null) {

@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
@@ -354,6 +355,29 @@ final class LmdbNativeLexicalCandidates {
 					&& profile.smallListEntries() <= LIMIT;
 		}
 
+		// A mandatory single anchor keeps its existing policy. For a sole OR, both arms must
+		// describe one predicate. Never combine unrelated ordinals or partial providers.
+		private record JoinedPosting(Posting single, Union alternatives, LexicalPostingProfile profile) {
+			private static JoinedPosting choose(Anchors choices, AccessMetadata metadata, long predicate,
+					NativeBooleanFilter filter, int slot, RowState row) {
+				if (choices != null) {
+					var anchor = choices.choose(metadata, predicate, PostingFilter::sharedCandidate);
+					return anchor == null ? null : new JoinedPosting(anchor, null, anchor.profile);
+				}
+				if (!Start.unrestricted(row)) {
+					return null;
+				}
+				// Corrections can require a batched read even for a handful of candidates.
+				// Use the bounded pair policy and exhaust both arms before rejecting any key.
+				var either = union(filter, slot, row, predicate, UnionUse.DUAL_PAIR);
+				if (either == null || either.streaming()) {
+					return null;
+				}
+				var profile = either.profile();
+				return sharedCandidate(profile) ? new JoinedPosting(null, either, profile) : null;
+			}
+		}
+
 		// The entire first predicate is enumerated before the mandatory incoming probe.
 		// Pay for a lookup per statement, but credit at most one saved evaluation per distinct
 		// object. A match in the second predicate alone cannot certify the expression.
@@ -366,7 +390,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var choices = anchors(filter, slot);
 			var metadata = row.source.accessMetadata();
-			if (choices == null || metadata == null || metadata.scope() == null) {
+			if (metadata == null || metadata.scope() == null) {
 				return null;
 			}
 			long distinct = row.source.adjacencyKeyDomainCardinality(first, false).orElse(0);
@@ -374,8 +398,8 @@ final class LmdbNativeLexicalCandidates {
 			if (distinct == 0 || rows < distinct) {
 				return null;
 			}
-			var left = choices.choose(metadata, first, PostingFilter::sharedCandidate);
-			var right = choices.choose(metadata, second, PostingFilter::sharedCandidate);
+			var left = JoinedPosting.choose(choices, metadata, first, filter, slot, row);
+			var right = JoinedPosting.choose(choices, metadata, second, filter, slot, row);
 			double residual = LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.INTERPRETED_ROW)
 					+ LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
 			double scan = sharedCost(left, rows, distinct, residual, false);
@@ -392,23 +416,35 @@ final class LmdbNativeLexicalCandidates {
 			return ids;
 		}
 
-		private static long[] copyShared(Posting selected, long predicate, RowState row) throws IOException {
+		private static long[] copyShared(JoinedPosting selected, long predicate, RowState row) throws IOException {
 			var cancellation = row.cursorCancellation();
 			cancellation.checkpointNow();
-			long[] ids = new long[(int) selected.profile.maximumIds()];
+			long[] ids;
 			int count;
 			try (var lookup = row.source.newProbe(cancellation);
 					var view = lookup.adjacency(predicate, false)) {
 				if (view == null) {
 					return null;
 				}
-				count = selected.append(view, row, ids, 0,
-						selected.profile.minimumReads() == 0 ? null : new long[LIMIT]);
-				if (count < 0) {
-					return null;
+				if (selected.alternatives != null) {
+					var union = selected.alternatives.smallUnion(view, row);
+					if (union == null) {
+						return null;
+					}
+					ids = union.ids();
+					count = union.size();
+				} else {
+					ids = new long[(int) selected.profile.maximumIds()];
+					count = selected.single.append(view, row, ids, 0,
+							selected.profile.minimumReads() == 0 ? null : new long[LIMIT]);
+					if (count < 0) {
+						return null;
+					}
 				}
 			}
-			Arrays.sort(ids, 0, count);
+			if (selected.single != null) {
+				Arrays.sort(ids, 0, count);
+			}
 			cancellation.checkpointNow();
 			return ids.length == count ? ids : Arrays.copyOf(ids, count);
 		}
@@ -425,11 +461,11 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var choices = anchors(filter, probe.o.slot);
 			var metadata = row.source.accessMetadata();
-			if (choices == null || metadata == null || metadata.scope() == null) {
+			if (metadata == null || metadata.scope() == null) {
 				return null;
 			}
-			var left = choices.choose(metadata, probe.p.constant, PostingFilter::sharedCandidate);
-			var right = choices.choose(metadata, build.p.constant, PostingFilter::sharedCandidate);
+			var left = JoinedPosting.choose(choices, metadata, probe.p.constant, filter, probe.o.slot, row);
+			var right = JoinedPosting.choose(choices, metadata, build.p.constant, filter, probe.o.slot, row);
 			if (left == null && right == null) {
 				return null;
 			}
@@ -479,7 +515,8 @@ final class LmdbNativeLexicalCandidates {
 
 		// The joined distribution may be unrelated to either predicate. Credit only distinct
 		// sampled keys, allow every candidate to hit, and price all unobserved lanes as new.
-		private static double sharedCost(Posting posting, long rows, long distinct, double residual, boolean sampled) {
+		private static double sharedCost(JoinedPosting posting, long rows, long distinct, double residual,
+				boolean sampled) {
 			if (posting == null || posting.profile.maximumIds() >= distinct) {
 				return Double.POSITIVE_INFINITY;
 			}
@@ -490,9 +527,11 @@ final class LmdbNativeLexicalCandidates {
 			double lookups = sampled ? sample + (double) rows + (distinct + rows - sample) * (double) depth
 					: rows * (double) depth;
 			var prior = LmdbNativeStaticPrior.DEFAULT;
+			// The union profile already includes its owned sort and deduplication.
+			double sort = profile.sortUnits() + (posting.single != null ? (double) ids * depth : 0);
 			return prior.coefficient(Feature.OPEN)
 					+ (profile.smallListEntries() + profile.minimumReads()) * prior.coefficient(Feature.SCANNED_ROW)
-					+ (profile.sortUnits() + (double) ids * depth) * prior.coefficient(Feature.SORT_N_LOG2_N)
+					+ sort * prior.coefficient(Feature.SORT_N_LOG2_N)
 					+ (profile.searchSteps() + lookups) * prior.coefficient(Feature.MEMBERSHIP_TEST)
 					+ ids * residual;
 		}
@@ -502,8 +541,28 @@ final class LmdbNativeLexicalCandidates {
 			return open(pattern, filter, row, null, choices, probes);
 		}
 
-		private static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
-				NativeBatch first, Anchors nested, double probes) throws IOException {
+		record Estimate(long ids, double tested, double survivors) {
+		}
+
+		// Price only the independent necessary driver visited by open, never a complete intersection.
+		// The first probes run without screening. Model uniform object IDs and the two occupied
+		// fingerprint bits for each remaining miss. Neither fraction is a cardinality guarantee.
+		static Estimate estimate(PatternPlan pattern, NativeBooleanFilter filter, RowState row, double tested) {
+			var posting = select(pattern, filter, row, null);
+			if (posting == null) {
+				return null;
+			}
+			long ids = posting.profile.maximumIds();
+			long objects = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, false).orElse(0);
+			if (objects <= ids) {
+				return null;
+			}
+			double occupied = -Math.expm1(-2D * ids / (WORDS * Long.SIZE));
+			double misses = (1D - (double) ids / objects) * (1D - occupied * occupied);
+			return new Estimate(ids, tested, 1D - tested * misses);
+		}
+
+		private static Posting select(PatternPlan pattern, NativeBooleanFilter filter, RowState row, Anchors nested) {
 			if (!LmdbNativeValueRunExtrema.unrestricted(pattern) || !filter.capabilities().replaySafe()
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source) || row.remainingDemand().bounded()
 					|| row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()) {
@@ -514,8 +573,13 @@ final class LmdbNativeLexicalCandidates {
 			if (choices == null || metadata == null || metadata.scope() == null) {
 				return null;
 			}
+			return choices.choose(metadata, pattern.p.constant, PostingFilter::bounded);
+		}
+
+		private static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				NativeBatch first, Anchors nested, double probes) throws IOException {
 			long predicate = pattern.p.constant;
-			var posting = choices.choose(metadata, predicate, PostingFilter::bounded);
+			var posting = select(pattern, filter, row, nested);
 			if (posting == null || nested != null
 					&& !worthOpeningNested(pattern, row, filter, posting.profile.maximumIds(), probes)) {
 				return null;
@@ -1024,12 +1088,24 @@ final class LmdbNativeLexicalCandidates {
 			return true;
 		}
 
-		long charge() {
-			return charge;
-		}
-
 		long rejected() {
 			return rejected;
+		}
+
+		LongUnaryOperator sparseSeek(long pages) {
+			// Budget a directory search per candidate plus one for the tail. A rejection-only
+			// bitmap is not an ordered list and can never justify a missing interval.
+			int probes = 2 + Long.SIZE - Long.numberOfLeadingZeros(pages);
+			return !rejectionOnly && (size + 1L) * probes < pages ? this::nextRoot : null;
+		}
+
+		private long nextRoot(long first) {
+			int at = Arrays.binarySearch(ids, 0, size, first ^ Long.MIN_VALUE);
+			if (at >= 0) {
+				return first;
+			}
+			// Unsigned maximum is a safe lower bound on an empty suffix, even when that ID exists.
+			return ~at == size ? -1L : ids[~at] ^ Long.MIN_VALUE;
 		}
 
 		long[] select(AdjacencyPageCursor page, int count) {

@@ -901,6 +901,9 @@ class LmdbOverlayRootCursorBoundTest {
 						}
 						assertThat(current.pageCount()).isZero();
 						assertThat(current.quadCount()).isZero();
+						assertThat(pages.skipBeforeNextRoot(firstRow -> {
+							throw new AssertionError("a pinned replacement must not seek in the base");
+						})).isZero();
 						assertThat(pages.advance()).isTrue();
 						assertThat(pages.hasUnitFiberWeights()).isFalse();
 						assertThat(pages.headerTermKindCount(TermKindColumn.NEIGHBOR, ValueIds.termKind(first)))
