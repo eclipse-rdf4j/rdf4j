@@ -749,8 +749,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private boolean admitGrowth() {
 		// The bitmap records holes only. Keep the original promotion threshold and
 		// require counters to enforce saturation before admitting further growth.
-		long population = bytes + packedSavings - (refusals == null ? 0 : REFUSAL_BYTES);
-		return frequencies != null || population < TRACKING_BYTES || track();
+		return frequencies != null || populationBytes() < TRACKING_BYTES || track();
+	}
+
+	private long populationBytes() {
+		return bytes + packedSavings - (refusals == null ? 0 : REFUSAL_BYTES);
 	}
 
 	private boolean track() {
@@ -1716,7 +1719,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private boolean canPriceRegions() {
-		return unicode() && runs == null && frequencies != null && !missing && coverage > 0;
+		// No individual worker may have reached frequency promotion. Bounds count the
+		// sealed entries directly, so apply the same size threshold to the merged owner.
+		return unicode() && runs == null && !missing && coverage > 0
+				&& (frequencies != null || populationBytes() >= TRACKING_BYTES);
 	}
 
 	private void reserveRegionBounds() {
@@ -2304,6 +2310,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 		readGroups(in);
+		// Without a frequency directory the population is known only after loading all groups.
+		if (frequencies == null && canPriceRegions() && largeRegions()) {
+			priceRegions();
+		}
 	}
 
 	private Block readBlock(LmdbSnapshotInput in, Block next) throws IOException {
@@ -2390,7 +2400,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				// usually tell us up front whether a large directory is needed. A heap-only
 				// chain can cross the threshold later, requiring a bounded prefix revisit.
 				int remaining = 4 * MAX_RESIDUAL_CHECKS;
-				boolean watch = canPriceRegions();
+				boolean watch = frequencies != null && canPriceRegions();
 				if (watch && (size > MAX_RESIDUAL_CHECKS || slots > remaining)) {
 					reserveRegionBounds();
 					watch = false;

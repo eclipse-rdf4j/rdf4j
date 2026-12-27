@@ -119,6 +119,52 @@ class LmdbLargeRegionProfileTest {
 	}
 
 	@Test
+	void pricesMergedUnicodeSegmentsEvenWhenNoWorkerPromoted(@TempDir Path path) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var metadata = new ByteArrayOutputStream();
+		var file = path.resolve("slabs");
+		try (var union = LmdbLexicalAnchors.regions(account, true);
+				var payload = Files.newOutputStream(file);
+				var out = new LmdbSnapshotOutput(metadata, payload)) {
+			// Each writer stays below frequency promotion. Together they exceed the
+			// bounded planner walk of 1,024 sealed segments.
+			int ordinal = 0;
+			char[] common = "文一字".toCharArray();
+			for (int worker = 0; worker < 16; worker++) {
+				try (var part = LmdbLexicalAnchors.regions(account, true)) {
+					part.add(id(++ordinal), RARE.toCharArray(), 3);
+					for (int i = 1; i < 65 * 2_048; i++) {
+						part.add(id(++ordinal), common, 3);
+					}
+					part.sealWorker();
+					assertTrue(part.bytes() < 1L << 20);
+					union.absorbWorker(part);
+				}
+			}
+			long before = union.bytes();
+			union.finishPublication();
+			assertEquals(16, drain(union, RARE));
+			assertNotNull(union.packedProfile(" / ", null), "the merged directory can prove an empty posting");
+			assertEquals(0, union.packedProfile(" / ", null).maximumIds());
+			assertEquals(16, union.packedProfile(RARE, null).maximumIds());
+			assertEquals(524_544, union.bytes() - before);
+			assertEquals(union.bytes(), account.totalChargedBytes());
+			union.writeSnapshot(out);
+		}
+		assertEquals(0L, account.totalChargedBytes());
+		try (var restored = LmdbLexicalAnchors.regions(account, true);
+				var payload = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(metadata.toByteArray()), payload)) {
+			restored.readSnapshot(in);
+			assertEquals(0, restored.packedProfile(" / ", null).maximumIds());
+			assertEquals(16, restored.packedProfile(RARE, null).maximumIds());
+			assertEquals(16, drain(restored, RARE));
+			assertEquals(restored.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
 	void workerUnionCountsEveryPhysicalEntryAcrossOverlappingGroups() {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		try (var first = LmdbLexicalAnchors.regions(account, true);
