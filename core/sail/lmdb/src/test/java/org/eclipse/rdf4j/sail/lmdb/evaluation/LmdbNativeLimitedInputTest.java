@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.offset;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.edge;
 
 import java.io.IOException;
@@ -19,10 +20,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.DoubleSupplier;
 import java.util.function.IntPredicate;
 import java.util.stream.LongStream;
 
 import org.assertj.core.api.SoftAssertions;
+import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
@@ -226,9 +233,146 @@ class LmdbNativeLimitedInputTest {
 		}
 	}
 
+	@Test
+	void anExpectedPassRatioBoundsTheReadingInsteadOfTheResults() throws IOException {
+		int buffer = LmdbNativeKernelExecution.rowFillSize(true);
+		row.demand = new NativeRowDemand(100L);
+		// A tenth is expected to pass, so that a hundred results are expected in a thousand rows.
+		LmdbNativeLimitedInput input = LmdbNativeLimitedInput.of(filter(optional(star()), 0.1D), row, false);
+		assertThat(input.readAhead()).isTrue();
+		Numbers late = new Numbers(10_000, number -> number % 15 == 0);
+		try (RowCursor rows = input.openAhead(late.filtered(), row)) {
+			assertThat(rows).as("fewer pass than expected, within twice the expected reading").isNotNull();
+			assertThat(late.read).isEqualTo(99 * 15 + 1);
+		}
+		Numbers never = new Numbers(10_000, number -> number < 2);
+		assertThat(input.openAhead(never.filtered(), row)).isNull();
+		assertThat(never.read).as("two in one buffer are too few for a hundred in eight").isEqualTo(buffer);
+		assertThat(never.closed).isTrue();
+		assertThat(never.exhausted).isFalse();
+	}
+
+	@Test
+	void aFilterThatIsExpectedToPassAlmostNothingIsNotReadAhead() {
+		assertThat(readAhead(filter(optional(star()), 0.5D))).isTrue();
+		assertThat(readAhead(filter(optional(star()), 1e-6D))).isFalse();
+		for (double unusable : new double[] { Double.NaN, -1D, 0D, 2D }) {
+			assertThat(readAhead(filter(optional(star()), unusable))).as("ratio %s", unusable).isTrue();
+		}
+	}
+
+	@Test
+	void readingAheadForADistinctIsChargedWithTheRowsItIsExpectedToRead() {
+		LmdbNativeCostQuote loop = nestedLoop(star());
+		LmdbNativeCostQuote ahead = ofDistinct(star(), A, 0.5D, true)
+				.priceAhead(loop);
+		assertThat(ahead.outputRows()).isEqualTo(3D);
+		assertThat(ahead.streaming().expected(Feature.SCANNED_ROW))
+				.isCloseTo(loop.streaming().expected(Feature.SCANNED_ROW) * 6D / loop.outputRows(), offset(1e-6D));
+		LmdbNativeLimitedInput filtered = LmdbNativeLimitedInput.of(filter(optional(star()), 0.5D), row, false);
+		assertThat(filtered.priceAhead(loop)).as("no strategy is charged with rows a filter rejects").isSameAs(loop);
+	}
+
+	@Test
+	void aDistinctConsumerIsReadAheadWhenEnoughRowsAreExpectedToBeNew() {
+		assertThat(ofDistinct(star(), A, 0.5D, true).readAhead()).isTrue();
+		assertThat(ofDistinct(optional(star()), A, 0.5D, false).readAhead()).isTrue();
+		assertThat(ofDistinct(star(), A, 0D, true)).as("fewer values than asked for").isNull();
+		assertThat(ofDistinct(star(), A, 1e-6D, false)).as("more repeated rows than one batch holds").isNull();
+		row.demand = NativeRowDemand.ALL;
+		assertThat(ofDistinct(star(), A, 0.5D, true)).as("no limit").isNull();
+	}
+
+	@Test
+	void anUnknownShareIsTriedOnlyForWhatOneBufferCanGive() {
+		int buffer = LmdbNativeKernelExecution.rowFillSize(true);
+		row.demand = new NativeRowDemand(buffer);
+		assertThat(ofDistinct(star(), A, Double.NaN, true)).isNotNull();
+		row.demand = new NativeRowDemand(buffer + 1L);
+		assertThat(ofDistinct(star(), A, Double.NaN, true)).isNull();
+	}
+
+	@Test
+	void theShareIsNotEstimatedWhenNothingCanBeReadAhead() {
+		int[] estimates = { 0 };
+		DoubleSupplier share = () -> {
+			estimates[0]++;
+			return 0.5D;
+		};
+		int[] slots = { A };
+		assertThat(LmdbNativeLimitedInput.ofDistinct(star(), row, slots, share, true)).isNotNull();
+		assertThat(estimates[0]).as("LIMIT 3").isEqualTo(1);
+		assertThat(LmdbNativeLimitedInput.ofDistinct(leg(1L, A), row, slots, share, true)).isNull();
+		for (NativeRowDemand demand : List.of(NativeRowDemand.ALL, NativeRowDemand.NONE)) {
+			row.demand = demand;
+			for (int open = 0; open < 1_000; open++) {
+				assertThat(LmdbNativeLimitedInput.ofDistinct(star(), row, slots, share, true)).isNull();
+			}
+		}
+		assertThat(estimates[0]).as("one pattern, no LIMIT, LIMIT 0").isEqualTo(1);
+	}
+
+	@Test
+	void anAbsurdPassRatioDoesNotOverflowTheRowsThatMayBeRead() throws IOException {
+		row.demand = new NativeRowDemand(500L);
+		LmdbNativeLimitedInput input = LmdbNativeLimitedInput.of(filter(optional(star()), 1e-300D), row, false);
+		Numbers half = new Numbers(10_000, number -> number % 2 == 0);
+		try (RowCursor rows = input.openAhead(half.filtered(), row)) {
+			assertThat(rows).as("half of the first buffer passes").isNotNull();
+			assertThat(half.read).isEqualTo(999);
+		}
+	}
+
+	@Test
+	void aDistinctConsumerOfOnePatternHasNoJoinToReadAhead() {
+		assertThat(ofDistinct(leg(1L, A), A, 0.5D, true)).as("the pattern").isNull();
+		assertThat(ofDistinct(bind(leg(1L, A), D, A), D, 1D, true)).as("BIND").isNull();
+		assertThat(ofDistinct(bind(filter(leg(1L, A)), D, A), D, 1D, true)).as("BIND above a FILTER").isNull();
+		assertThat(ofDistinct(bind(star(), D, A), D, 1D, true).readAhead()).as("BIND above a join").isTrue();
+		assertThat(ofDistinct(optional(leg(1L, A)), A, 1D, true).readAhead()).as("OPTIONAL").isTrue();
+	}
+
+	@Test
+	void readingEndsWhenThereAreEnoughDifferentValuesAndGoesOnForAConsumerThatWantsMore() throws IOException {
+		for (boolean dropsRepeats : new boolean[] { true, false }) {
+			Numbers numbers = new Numbers(1_000, number -> true);
+			try (RowCursor rows = ofDistinct(star(), A, 0.5D, dropsRepeats).openAhead(numbers, row)) {
+				assertThat(numbers.read).as("rows read for three values").isEqualTo(3);
+				List<Long> found = new ArrayList<>();
+				while (rows.next()) {
+					found.add(row.slots[A]);
+				}
+				assertThat(found).isEqualTo(LongStream.range(0L, 1_000L).boxed().toList());
+			}
+		}
+	}
+
+	@Test
+	void aRepeatedValueIsNotAResultAndNothingIsGivenWhenTheRestRepeats() throws IOException {
+		for (boolean dropsRepeats : new boolean[] { true, false }) {
+			Numbers numbers = new Numbers(1_000, number -> true);
+			// ?b never gets a value here: every row repeats the first one.
+			assertThat(ofDistinct(star(), B, 0.5D, dropsRepeats).openAhead(numbers, row)).isNull();
+			assertThat(numbers.read).isEqualTo(LmdbNativeKernelExecution.rowFillSize(true));
+			assertThat(numbers.closed).isTrue();
+			Numbers few = new Numbers(10, number -> true);
+			try (RowCursor rows = ofDistinct(star(), B, 0.5D, dropsRepeats).openAhead(few, row)) {
+				int given = 0;
+				while (rows.next()) {
+					given++;
+				}
+				assertThat(given).as("an input that ends is complete").isEqualTo(dropsRepeats ? 1 : 10);
+			}
+		}
+	}
+
+	private LmdbNativeLimitedInput ofDistinct(SlotPlan plan, int slot, double keptShare, boolean dropsRepeats) {
+		return LmdbNativeLimitedInput.ofDistinct(plan, row, new int[] { slot }, () -> keptShare, dropsRepeats);
+	}
+
 	private RowCursor openAhead(Numbers numbers) throws IOException {
 		LmdbNativeLimitedInput input = LmdbNativeLimitedInput.of(filter(optional(star())), row, false);
-		return input.openAhead(new FilterPlan(numbers, numbers.filter(), 1L << A), row);
+		return input.openAhead(numbers.filtered(), row);
 	}
 
 	/** Gives the numbers from zero in ?a, and counts how many were read. */
@@ -243,6 +387,10 @@ class LmdbNativeLimitedInputTest {
 		private Numbers(int size, IntPredicate accepted) {
 			this.size = size;
 			this.accepted = accepted;
+		}
+
+		private SlotPlan filtered() {
+			return new FilterPlan(this, filter(), 1L << A);
 		}
 
 		private NativeBooleanFilter filter() {
@@ -314,6 +462,14 @@ class LmdbNativeLimitedInputTest {
 
 	private static SlotPlan bind(SlotPlan input, int target, int source) {
 		return new ExtensionPlan(input, new CopyBinding[] { CopyBinding.slot(target, source) });
+	}
+
+	/** A filter for which the planner has left the share of the rows it expects to pass. */
+	private SlotPlan filter(SlotPlan input, double passRatio) {
+		Filter planned = new Filter(new SingletonSet(), new Bound(new Var("d")));
+		planned.setDoubleMetricPlanned(TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO, passRatio);
+		return new FilterPlan(input, new RecordingNativeBooleanFilter(
+				new ValueSetFilter(row.source, D, new long[] { 7L }, null, true, false), planned, null), 1L << D);
 	}
 
 	private SlotPlan filter(SlotPlan input) {

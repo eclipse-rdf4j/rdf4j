@@ -148,13 +148,18 @@ final class EmptyBatchCursor implements BatchCursor {
 	}
 }
 
-/** Materializing row-to-batch adapter which restores the last active row before a refill or close. */
+/**
+ * Materializing row-to-batch adapter which restores the last active row before a refill or close. This batch has no
+ * weights, so a row that stands for several solutions takes as many rows of it.
+ */
 @Experimental
 final class RowBatchCursor implements BatchCursor {
 	final RowCursor delegate;
 	final RowState row;
 	NativeBatch activeBatch;
 	int activeRow = -1;
+	/** Solutions of the active row that are not in a batch yet. */
+	private long copies;
 	boolean closed;
 
 	RowBatchCursor(RowCursor delegate, RowState row) {
@@ -170,8 +175,9 @@ final class RowBatchCursor implements BatchCursor {
 			return 0;
 		}
 		int count = 0;
-		while (count < batch.capacity && delegate.next()) {
+		while (count < batch.capacity && (copies > 0L || nextRow())) {
 			batch.copyFromRow(row.slots, count++);
+			copies--;
 		}
 		batch.finishRows(count);
 		if (count > 0) {
@@ -179,6 +185,14 @@ final class RowBatchCursor implements BatchCursor {
 			activeRow = count - 1;
 		}
 		return count;
+	}
+
+	private boolean nextRow() throws IOException {
+		if (!delegate.next()) {
+			return false;
+		}
+		copies = JoinWeightDelivery.claim(delegate);
+		return true;
 	}
 
 	void restoreActive() {

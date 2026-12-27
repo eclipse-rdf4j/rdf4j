@@ -14,8 +14,14 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
 
 import java.io.IOException;
+import java.nio.LongBuffer;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.DoubleSupplier;
+
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 
 /**
  * The joins that feed the operators of a row consumer with a bounded demand, and how each of them is opened.
@@ -25,22 +31,27 @@ import java.util.List;
  * join can choose between the packed f-tree, which builds whole root chunks, and its row cursors, which stop after a
  * few rows.
  * <p>
- * A FILTER, and another join above, can reject any number of rows, so {@code n} is only the least that is needed below
- * one. Those joins keep the packed f-tree in the ordinary nested loop. A second strategy reads ahead with row cursors
- * and gives up, before its first result, when a limited number of rows has not given the {@code n} results. The right
- * side of an OPTIONAL or a join, and both sides of any other operator, are not looked at.
+ * A FILTER, a DISTINCT consumer and another join above can reject any number of rows, so {@code n} is only the least
+ * that is needed below one. Where a FILTER or a DISTINCT is expected to keep a share of its rows, {@code n} divided by
+ * that share is the number to expect. Those joins keep the packed f-tree in the ordinary nested loop. A second strategy
+ * reads ahead with row cursors and gives up, before its first result, when a limited number of rows has not given the
+ * {@code n} results. An estimate therefore decides what is tried and for how long, and never which rows are given. The
+ * right side of an OPTIONAL or a join, and both sides of any other operator, are not looked at.
  */
 final class LmdbNativeLimitedInput {
+	/** Far more than any join is read ahead, and small enough to calculate with. */
+	private static final long MOST_ROWS_AHEAD = 1L << 40;
 
 	/**
 	 * One join.
 	 *
-	 * @param rowAtATime whether its row cursors are the cheaper way to as many rows as the consumer asked for
-	 * @param demanded   whether that many rows are enough; if not, they are the least that can be
+	 * @param rowAtATime whether its row cursors are the cheaper way to {@code wanted} rows
+	 * @param demanded   whether the rows the consumer asked for are enough; if not, they are the least that can be
+	 * @param wanted     the rows it is expected to give, never less than the consumer asked for
 	 * @param packed     what the packed f-tree does for those rows, or null when the join has no packed f-tree
 	 * @param rows       what the row cursors do for the complete join
 	 */
-	private record Input(boolean rowAtATime, boolean demanded, LmdbNativeCostVector packed,
+	private record Input(boolean rowAtATime, boolean demanded, double wanted, LmdbNativeCostVector packed,
 			LmdbNativeCostVector rows) {
 	}
 
@@ -49,11 +60,24 @@ final class LmdbNativeLimitedInput {
 	private final boolean rowAtATime;
 	/** Whether row cursors are the cheaper way for every join, if few enough rows are dropped above them. */
 	private final boolean readAhead;
+	/** Results the consumer asked for. */
+	private final long results;
+	/** The most rows that one join is expected to give for them. */
+	private final double wanted;
+	/** The slots whose values make a result a new one, or null when every result counts. */
+	private final int[] distinctSlots;
+	/** Whether results that are not new can be left out. */
+	private final boolean dropsRepeats;
 
-	private LmdbNativeLimitedInput(List<Input> inputs, boolean readAhead) {
+	private LmdbNativeLimitedInput(List<Input> inputs, boolean readAhead, long results, int[] distinctSlots,
+			boolean dropsRepeats) {
 		boolean rows = !inputs.isEmpty() && inputs.stream().allMatch(Input::rowAtATime);
 		boolean enough = inputs.stream().allMatch(Input::demanded);
 		this.inputs = inputs;
+		this.results = results;
+		this.wanted = inputs.stream().mapToDouble(Input::wanted).max().orElse(results);
+		this.distinctSlots = distinctSlots;
+		this.dropsRepeats = dropsRepeats;
 		this.rowAtATime = rows && enough;
 		this.readAhead = rows && !enough && readAhead;
 	}
@@ -69,11 +93,58 @@ final class LmdbNativeLimitedInput {
 		}
 		List<Input> inputs = new ArrayList<>();
 		// A consumer that can drop rows itself may need any number of them, as a FILTER does.
-		boolean known = collect(plan, row, demand, demand.countsEveryRow(), inputs) && !inputs.isEmpty();
+		boolean known = collect(plan, row, demand.rows(), demand.rows(), demand.countsEveryRow(), inputs)
+				&& !inputs.isEmpty();
 		// The rows read ahead are kept in one batch.
 		return known ? new LmdbNativeLimitedInput(inputs,
-				NativeBatch.enabled() && !demand.distinctRows() && demand.rows() <= NativeBatch.configuredRows())
+				NativeBatch.enabled() && !demand.distinctRows() && demand.rows() <= NativeBatch.configuredRows(),
+				demand.rows(), null, false)
 				: null;
+	}
+
+	/**
+	 * The joins below {@code plan} for a consumer that wants the demanded number of different values of {@code slots},
+	 * or null when they are not to be read ahead. The nested loop of such a consumer opens its input without a choice,
+	 * so that this one is for reading ahead only. It is for joins: a single pattern is read row by row by the other
+	 * strategies as well.
+	 *
+	 * @param keptShare    the share of the rows of {@code plan} that is expected to be new, or NaN when it is not
+	 *                     known. It is asked for only when the rest allows reading ahead, because each open of a
+	 *                     DISTINCT comes here.
+	 * @param dropsRepeats whether the consumer sees nothing but these slots, so that a repeated result can be left out
+	 */
+	static LmdbNativeLimitedInput ofDistinct(SlotPlan plan, RowState row, int[] slots, DoubleSupplier keptShare,
+			boolean dropsRepeats) {
+		NativeRowDemand demand = row.demand;
+		if (!demand.bounded() || demand.empty() || row.encounterOrderRequired || row.source == null
+				|| !NativeBatch.enabled() || demand.rows() > NativeBatch.configuredRows()
+				|| readsOnePattern(plan) || !LmdbNativeFactorAlgebra.enabled()
+				|| !SlotPlan.encounterOrderReplaySafe(plan)
+				|| SlotPlan.requiresPhysicalCells(plan)) {
+			return null;
+		}
+		double share = keptShare.getAsDouble();
+		if (Double.isNaN(share)) {
+			// One buffer is not much to lose. More of them are read only for a reason.
+			share = demand.rows() <= LmdbNativeKernelExecution.rowFillSize(true) ? 1D : 0D;
+		}
+		double rows = demand.rows() / share;
+		if (!(share > 0D) || !dropsRepeats && rows > NativeBatch.configuredRows()) {
+			return null;
+		}
+		List<Input> inputs = new ArrayList<>();
+		return collect(plan, row, demand.rows(), rows, false, inputs) && !inputs.isEmpty()
+				? new LmdbNativeLimitedInput(inputs, true, demand.rows(), slots, dropsRepeats)
+				: null;
+	}
+
+	/** Whether there is no join, and no OPTIONAL, below the filters and assignments of {@code plan}. */
+	private static boolean readsOnePattern(SlotPlan plan) {
+		SlotPlan input = plan;
+		while (input instanceof FilterPlan || input instanceof ExtensionPlan) {
+			input = input instanceof FilterPlan filter ? filter.arg : ((ExtensionPlan) input).arg;
+		}
+		return input instanceof PatternPlan || input instanceof MultiJoinPlan join && join.children.length == 1;
 	}
 
 	boolean rowAtATime() {
@@ -84,6 +155,11 @@ final class LmdbNativeLimitedInput {
 		return readAhead;
 	}
 
+	/** Whether the consumer wants different values, and not just rows. */
+	boolean countsValues() {
+		return distinctSlots != null;
+	}
+
 	/** Opens {@code plan}, the input of this choice or a copy borrowed from it. */
 	RowCursor open(SlotPlan plan, RowState row) throws IOException {
 		return rowAtATime ? openRows(plan, row, null) : plan.open(row);
@@ -91,16 +167,22 @@ final class LmdbNativeLimitedInput {
 
 	/**
 	 * Opens {@code plan} with row cursors and reads the results the consumer asked for. Returns null, with nothing left
-	 * open, when a join or the input of a FILTER has given as many rows as a kernel reads for them, in whole buffers,
-	 * and there are still too few results. An input that ends before that is a complete result.
+	 * open, when a join or the input of a FILTER or DISTINCT has given as many rows as may be read for them and there
+	 * are still too few results. That is what a kernel reads for as many results, in whole buffers, or twice the rows
+	 * expected here. After each buffer it gives up already when the results so far say that the rest will not do. An
+	 * input that ends before that is a complete result.
 	 */
 	RowCursor openAhead(SlotPlan plan, RowState row) throws IOException {
-		int results = NativeBatch.rowsForDemand(row.demand);
 		int buffer = LmdbNativeKernelExecution.rowFillSize(true);
-		ReadAhead ahead = new ReadAhead(Math.ceilDiv((long) results, buffer) * buffer);
+		long most = wanted > results ? Math.min(MOST_ROWS_AHEAD, (long) Math.ceil(2D * wanted)) : results;
+		ReadAhead ahead = new ReadAhead(results, buffer, Math.ceilDiv(most, buffer) * buffer);
+		int capacity = distinctSlots == null || dropsRepeats ? NativeBatch.rowsForDemand(row.demand)
+				: (int) Math.min(ahead.rows, NativeBatch.configuredRows());
 		try {
-			RowCursor rows = LmdbWildcardPredicateBatch
-					.asRowsAhead(new RowBatchCursor(openRows(plan, row, ahead), row), row, results);
+			RowCursor input = openRows(plan, row, ahead);
+			RowCursor given = new Results(distinctSlots == null ? input : counted(input, ahead), row, distinctSlots,
+					dropsRepeats, capacity, ahead);
+			RowCursor rows = LmdbWildcardPredicateBatch.asRowsAhead(new RowBatchCursor(given, row), row, capacity);
 			ahead.finished = true;
 			return rows;
 		} catch (TooFewResults declined) {
@@ -131,14 +213,25 @@ final class LmdbNativeLimitedInput {
 		return ahead == null ? input : new Counted(input, ahead);
 	}
 
-	/** The rows that each join, and each input of a FILTER, may give before the first result is given. */
+	/** The rows that each join, and each input of a FILTER or DISTINCT, may give before the first result is given. */
 	private static final class ReadAhead {
+		private final long results;
+		private final int buffer;
 		private final long rows;
+		/** Results found so far. */
+		private long found;
 		/** Whether the results were found, or the input ended. The joins are read without a bound from then on. */
 		private boolean finished;
 
-		private ReadAhead(long rows) {
+		private ReadAhead(long results, int buffer, long rows) {
+			this.results = results;
+			this.buffer = buffer;
 			this.rows = rows;
+		}
+
+		/** Whether an input that gave this many rows for the results so far has too few of them in all its rows. */
+		private boolean givesTooFew(long read) {
+			return read > 0L && read % buffer == 0L && (double) found * rows < (double) results * read;
 		}
 	}
 
@@ -156,10 +249,12 @@ final class LmdbNativeLimitedInput {
 		}
 	}
 
-	private static final class Counted implements RowCursor {
+	/** Counts the rows read. A row that stands for several solutions is read once and keeps their number. */
+	private static final class Counted implements FactorizedRowCursor {
 		private final RowCursor input;
 		private final ReadAhead ahead;
 		private long rows;
+		private long weight = 1L;
 
 		private Counted(RowCursor input, ReadAhead ahead) {
 			this.input = input;
@@ -168,10 +263,100 @@ final class LmdbNativeLimitedInput {
 
 		@Override
 		public boolean next() throws IOException {
-			if (!ahead.finished && rows++ == ahead.rows) {
+			if (!ahead.finished && ahead.givesTooFew(rows++)) {
 				throw new TooFewResults();
 			}
-			return input.next();
+			if (!input.next()) {
+				return false;
+			}
+			// A FILTER above asks for the weight as well, and some inputs hand it over only once.
+			weight = JoinWeightDelivery.claim(input);
+			return true;
+		}
+
+		@Override
+		public long multiplicity() {
+			return weight;
+		}
+
+		@Override
+		public void close() {
+			input.close();
+		}
+	}
+
+	/**
+	 * Counts the results that are read ahead, and ends the first batch when the consumer has what it asked for. A row
+	 * that stands for several solutions is as many results, and takes as many rows of the batch. Only results with new
+	 * values count for a DISTINCT. When it is not certain that the consumer sees nothing else of them, the others are
+	 * kept in the batch.
+	 */
+	private static final class Results implements FactorizedRowCursor {
+		private final RowCursor input;
+		private final RowState row;
+		private final int[] distinctSlots;
+		private final boolean dropsRepeats;
+		private final int capacity;
+		private final ReadAhead ahead;
+		private final Set<LongBuffer> values = new HashSet<>();
+		private long kept;
+		private long weight = 1L;
+
+		private Results(RowCursor input, RowState row, int[] distinctSlots, boolean dropsRepeats, int capacity,
+				ReadAhead ahead) {
+			this.input = input;
+			this.row = row;
+			this.distinctSlots = distinctSlots;
+			this.dropsRepeats = dropsRepeats;
+			this.capacity = capacity;
+			this.ahead = ahead;
+		}
+
+		@Override
+		public boolean next() throws IOException {
+			if (ahead.finished) {
+				return nextInput();
+			}
+			while (ahead.found < ahead.results && nextInput()) {
+				boolean result = distinctSlots == null || values.add(distinctValues());
+				if (dropsRepeats) {
+					weight = 1L;
+				}
+				if (result) {
+					// The values of a DISTINCT are one result, however often they occur.
+					ahead.found += distinctSlots == null ? Math.min(weight, ahead.results - ahead.found) : 1L;
+				}
+				if (result || !dropsRepeats) {
+					kept += Math.min(weight, capacity - kept);
+					if (kept == capacity && ahead.found < ahead.results) {
+						throw new TooFewResults();
+					}
+					return true;
+				}
+			}
+			return false;
+		}
+
+		private boolean nextInput() throws IOException {
+			if (!input.next()) {
+				return false;
+			}
+			weight = JoinWeightDelivery.claim(input);
+			return true;
+		}
+
+		@Override
+		public long multiplicity() {
+			return weight;
+		}
+
+		private LongBuffer distinctValues() {
+			long[] value = new long[distinctSlots.length];
+			for (int i = 0; i < value.length; i++) {
+				// A name that no operator gives a value has no slot.
+				value[i] = distinctSlots[i] < 0 ? LmdbNativeAggregateCompiler.UNKNOWN : row.slots[distinctSlots[i]];
+			}
+			return LongBuffer.wrap(value);
 		}
 
 		@Override
@@ -196,6 +381,21 @@ final class LmdbNativeLimitedInput {
 		public double estimateRows(RowState row, long boundMask) {
 			return delegate.estimateRows(row, boundMask);
 		}
+	}
+
+	/**
+	 * The quote of {@link #openAhead}. {@code quote} is that of the complete result. For a DISTINCT, a quote is charged
+	 * in full unless it says how many different rows it gives. This strategy ends with the results asked for. The rows
+	 * that a FILTER rejects are missing in the quotes of all strategies alike, and are not added to this one alone.
+	 */
+	LmdbNativeCostQuote priceAhead(LmdbNativeCostQuote quote) {
+		if (distinctSlots == null || !(quote.outputRows() > 0D) || !Double.isFinite(quote.outputRows())) {
+			return quote;
+		}
+		LmdbNativeCostVector read = LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(), quote.streaming(),
+				Math.min(1D, wanted / quote.outputRows()));
+		return new LmdbNativeCostQuote(quote.startup(), read, results, quote.ordered(), false, null,
+				quote.inputSpread(), quote.outputProvenEmpty());
 	}
 
 	/** The quote of a strategy that opens the input through {@link #open}. */
@@ -254,12 +454,12 @@ final class LmdbNativeLimitedInput {
 	}
 
 	/** False when an operator is found whose way of opening its input is not known here. */
-	private static boolean collect(SlotPlan plan, RowState row, NativeRowDemand demand, boolean demanded,
+	private static boolean collect(SlotPlan plan, RowState row, long results, double wanted, boolean demanded,
 			List<Input> inputs) {
 		if (plan instanceof LeftJoinPlan optional) {
 			return optional.lexicalSharedSlots == null && optional.lexicalProblemSlots == null
 					&& SlotPlan.encounterOrderReplaySafe(optional.right)
-					&& collect(optional.left, row, demand, demanded, inputs);
+					&& collect(optional.left, row, results, wanted, demanded, inputs);
 		}
 		if (plan instanceof ExtensionPlan extension) {
 			// An assignment to a variable that has a value already compares the two, and can reject the row.
@@ -270,38 +470,39 @@ final class LmdbNativeLimitedInput {
 				compares |= (assigned & target) != 0L;
 				assigned |= target;
 			}
-			return extension.copiesReplaySafe() && collect(extension.arg, row, demand, demanded && !compares, inputs);
+			return extension.copiesReplaySafe() && collect(extension.arg, row, results, wanted, demanded && !compares,
+					inputs);
 		}
 		if (plan instanceof UnionPlan union) {
 			List<Input> right = new ArrayList<>();
-			if (!collect(union.left, row, demand, demanded, inputs)
-					|| !collect(union.right, row, demand, demanded, right)) {
+			if (!collect(union.left, row, results, wanted, demanded, inputs)
+					|| !collect(union.right, row, results, wanted, demanded, right)) {
 				return false;
 			}
 			// The right side is opened only when the left one has given too few rows.
-			if (!demanded || !(LmdbNativeWork.rowsOut(union.left, row, row.boundMask()) >= demand.rows())) {
+			if (!demanded || !(LmdbNativeWork.rowsOut(union.left, row, row.boundMask()) >= results)) {
 				inputs.addAll(right);
 			}
 			return true;
 		}
 		if (plan instanceof FilterPlan filter) {
 			return filter.groupedReadMask() >= 0L && !selectsWeightedInput(filter)
-					&& collect(filter.arg, row, demand, false, inputs);
+					&& collect(filter.arg, row, results, wanted / expectedPassRatio(filter.filter), false, inputs);
 		}
 		if (plan instanceof JoinPlan join) {
 			// Only this form opens its left side as a packed f-tree; see LmdbNativeFactorRows.join.
 			return LmdbNativeFactorRows.enabled() && memoReadMask(join.right) >= 0L
 					&& SlotPlan.encounterOrderReplaySafe(join.right)
 					&& !LmdbNativeSupportJoin.candidate(join.left, join.right, row)
-					&& collect(join.left, row, demand, false, inputs);
+					&& collect(join.left, row, results, wanted, false, inputs);
 		}
 		if (plan instanceof MultiJoinPlan join) {
-			inputs.add(input(join, row, demand, demanded));
+			inputs.add(input(join, row, results, wanted, demanded));
 			return true;
 		}
 		if (plan instanceof PatternPlan pattern) {
-			inputs.add(input(new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]), row, demand,
-					demanded));
+			inputs.add(input(new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]), row, results,
+					wanted, demanded));
 			return true;
 		}
 		return false;
@@ -312,10 +513,29 @@ final class LmdbNativeLimitedInput {
 		return filter.arg instanceof MultiJoinPlan || filter.arg instanceof PatternPlan;
 	}
 
-	private static Input input(MultiJoinPlan join, RowState row, NativeRowDemand demand, boolean demanded) {
+	/** The share of its input the planner expects this filter to pass, or one when it says nothing usable. */
+	private static double expectedPassRatio(NativeBooleanFilter filter) {
+		if (!(filter instanceof RecordingNativeBooleanFilter recording)) {
+			return 1D;
+		}
+		double planned = recording.filter.getDoubleMetricPlanned(TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO);
+		if (usableShare(planned)) {
+			return planned;
+		}
+		// A size below zero says that there is no estimate.
+		double input = recording.filter.getArg().getResultSizeEstimate();
+		double share = recording.filter.getResultSizeEstimate() / input;
+		return input > 0D && Double.isFinite(input) && usableShare(share) ? share : 1D;
+	}
+
+	private static boolean usableShare(double share) {
+		return share > 0D && share <= 1D;
+	}
+
+	private static Input input(MultiJoinPlan join, RowState row, long results, double wanted, boolean demanded) {
 		LmdbNativeCostQuote packed = LmdbNativePackedFtree.leafQuote(join, row);
 		if (packed == null) {
-			return new Input(true, demanded, null, null);
+			return new Input(true, demanded, wanted, null, null);
 		}
 		long boundMask = row.boundMask();
 		LmdbNativeCostQuote rows = NativeRowsStep.planQuote(join, row,
@@ -325,8 +545,9 @@ final class LmdbNativeLimitedInput {
 		int winner = LmdbNativeSelector.rank(List.of(
 				new LmdbNativePricedStrategy.Offer(LmdbNativePackedFtree.ROWS_SERIAL, packed),
 				new LmdbNativePricedStrategy.Offer(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP, rows)),
-				LmdbNativeStaticPrior.DEFAULT, demand.rows()).winner();
+				LmdbNativeStaticPrior.DEFAULT, wanted).winner();
 		// At least the first chunk is built, however many rows the operators above reject.
-		return new Input(winner == 1, demanded, packed.forSlice(demanded ? demand.rows() : 1D, false), work);
+		return new Input(winner == 1, demanded, wanted,
+				packed.forSlice(demanded || wanted > results ? wanted : 1D, false), work);
 	}
 }

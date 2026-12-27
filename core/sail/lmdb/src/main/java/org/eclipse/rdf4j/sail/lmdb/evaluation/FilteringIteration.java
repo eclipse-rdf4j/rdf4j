@@ -3219,9 +3219,15 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 					program != null && program.union != null);
 			case NESTED_READ_AHEAD -> {
 				LmdbNativeLimitedInput limited = program != null && program.union != null ? null
-						: LmdbNativeLimitedInput.of(serialInput, row, distinct || consumerDistinct);
+						: distinct || consumerDistinct || row.demand.distinctRows()
+								? LmdbNativeLimitedInput.ofDistinct(serialInput, row, sourceSlots,
+										() -> expectedDistinctShare(serialInput, row),
+										(distinct || consumerDistinct) && !snapshotRows)
+								: LmdbNativeLimitedInput.of(serialInput, row, false);
 				yield limited == null || !limited.readAhead() ? null
-						: () -> proposeNestedReadAhead(row, serialInput, direct, multiJoin, limited);
+						: () -> limited.countsValues() && adjacencyServes(serialInput, row)
+								&& !forcedIncludes(forcedExecutionStrategyName(), arm.id()) ? null
+										: proposeNestedReadAhead(row, serialInput, direct, multiJoin, limited);
 			}
 			case EXPRESSION_HASH ->
 				NativeExpressionDomainPolicy.hasCarrier(arg) && SlotPlan.encounterOrderReplaySafe(arg)
@@ -3263,7 +3269,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	 */
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeNestedReadAhead(RowState row, SlotPlan input,
 			SlotPlan direct, MultiJoinPlan multiJoin, LmdbNativeLimitedInput limited) {
-		return directQuote(planProposal(filters -> {
+		LmdbNativeStrategyProposal<NativeUnorderedInput> proposal = directQuote(planProposal(filters -> {
 			SlotPlan execution = filters.borrow(input);
 			LmdbNativeInteriorPlans.Selection selected = consumerInput == null ? null : consumerInput.borrow(filters);
 			if (selected != null) {
@@ -3278,6 +3284,92 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 			return acceptNested(row, selected == null ? rows : selected.observed(row, execution, rows), multiJoin,
 					LmdbNativeRowArm.NESTED_READ_AHEAD.id());
 		}, LmdbNativeRowArm.NESTED_READ_AHEAD.id(), input, row), direct, row);
+		proposal = withOrdinaryRootDistinctTracker(proposal, row);
+		return proposal.withCostQuote(limited.priceAhead(proposal.costQuote()));
+	}
+
+	/**
+	 * The share of the rows of {@code input} that are expected to be new to a DISTINCT, zero when there are fewer
+	 * different ones than the consumer asked for, and NaN when it is not known.
+	 */
+	private double expectedDistinctShare(SlotPlan input, RowState row) {
+		SlotPlan[] producers = requiredProducers(input, row);
+		// The values that an OPTIONAL or an assignment adds have no producer here, and their number is not known.
+		double combinations = rowsWithDistinctSlots(producers, row);
+		double rows = LmdbNativeWork.rowsOut(input, row, row.boundMask());
+		if (!(combinations > 0D) || !(rows > 0D) || !Double.isFinite(rows)) {
+			return Double.NaN;
+		}
+		double keys = unorderedDistinctKeys(producers, row, rows);
+		double values = Math.min(rows, keys > 0D ? Math.min(keys, combinations) : combinations);
+		return values < row.demand.rows() ? 0D : values / rows;
+	}
+
+	/** The members of the join below the OPTIONALs, filters and assignments of {@code input}, in join order. */
+	private static SlotPlan[] requiredProducers(SlotPlan input, RowState row) {
+		SlotPlan required = input;
+		while (required instanceof LeftJoinPlan || required instanceof FilterPlan
+				|| required instanceof ExtensionPlan) {
+			required = required instanceof LeftJoinPlan optional ? optional.left
+					: required instanceof FilterPlan filter ? filter.arg : ((ExtensionPlan) required).arg;
+		}
+		return required instanceof MultiJoinPlan join ? join.derivedPlan(row).order : new SlotPlan[] { required };
+	}
+
+	/**
+	 * Whether the adjacency index has every pattern of the join below {@code input}. Reading ahead for a DISTINCT is
+	 * not worth it then. A kernel follows offsets, and was as fast as row cursors for a LIMIT below ten and faster from
+	 * a LIMIT of a hundred on. Row cursors also scan the first pattern by subject there, whatever index was planned, so
+	 * that a LIMIT without ORDER BY would give other rows than before.
+	 */
+	private static boolean adjacencyServes(SlotPlan input, RowState row) {
+		for (SlotPlan producer : requiredProducers(input, row)) {
+			if (!(producer instanceof PatternPlan pattern) || !pattern.p.isConstant()
+					|| row.source.adjacencyKeyDomainCardinality(pattern.p.constant, true).isEmpty()
+							&& row.source.adjacencyKeyDomainCardinality(pattern.p.constant, false).isEmpty()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * The rows of only those producers that are needed for a value of every distinct slot. The product of the numbers
+	 * of values overlooks that the slots belong together: a subject with two values of {@code ?b} gives two
+	 * combinations, however often another pattern of the join repeats them. NaN when a slot has no producer.
+	 */
+	private double rowsWithDistinctSlots(SlotPlan[] producers, RowState row) {
+		long missing = 0L;
+		for (int slot : sourceSlots) {
+			if (slot >= 64) {
+				return Double.NaN;
+			}
+			if (slot >= 0) {
+				missing |= 1L << slot;
+			}
+		}
+		missing &= ~row.boundMask();
+		List<SlotPlan> needed = new ArrayList<>();
+		while (missing != 0L) {
+			SlotPlan best = null;
+			int most = 0;
+			for (SlotPlan producer : producers) {
+				int added = Long.bitCount(producer.producedMask() & missing);
+				if (added > most) {
+					best = producer;
+					most = added;
+				}
+			}
+			if (best == null) {
+				return Double.NaN;
+			}
+			needed.add(best);
+			missing &= ~best.producedMask();
+		}
+		return needed.isEmpty() ? 1D
+				: LmdbNativeWork.rowsOut(needed.size() == 1 ? needed.getFirst()
+						: new MultiJoinPlan(needed.toArray(SlotPlan[]::new), new MaskedFilter[0]), row,
+						row.boundMask());
 	}
 
 	/** Charges a strategy that opens every join of its input as a packed f-tree with what that builds first. */
@@ -3876,6 +3968,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 			LmdbNativeStrategyProposal<NativeUnorderedInput> proposal, RowState row, int consumerBatchSize) {
 		if (!distinct || orderSlots.length != 0 || limit == 0L
 				|| !(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(proposal.tag)
+						|| LmdbNativeRowArm.NESTED_READ_AHEAD.id().equals(proposal.tag)
 						|| LmdbNativeAttemptMetrics.PATH_BATCH.equals(proposal.tag)
 						|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL.equals(proposal.tag)
 						|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED.equals(proposal.tag)
