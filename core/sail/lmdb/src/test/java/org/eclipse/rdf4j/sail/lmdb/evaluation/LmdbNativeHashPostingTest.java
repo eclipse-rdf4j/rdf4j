@@ -307,6 +307,31 @@ class LmdbNativeHashPostingTest {
 				assertThat(metric(plan, "nativeIrRowsPackedActual")).isEqualTo(expected.size());
 				assertThat(budget.usedBytes()).isZero();
 			}
+			// The factorized prefix runs the whole predicate for every label edge.
+			// A mandatory anchor still prunes both orders of this compound condition.
+			String common = "CONTAINS(LCASE(STR(?label)), 'qxzy')";
+			String either = "(CONTAINS(LCASE(STR(?label)), 'xzy 0') || CONTAINS(STR(?label), 'Qxzy 3'))";
+			for (String condition : List.of(either + " && " + common, common + " && " + either)) {
+				String compound = text.replace(common, condition);
+				var matches = reference(generic, compound);
+				assertThat(matches).hasSize(14);
+				for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
+					var work = measuredSharedRows(actual, compound, matches, route, reporter);
+					String path = work.toString();
+					assertThat(path).containsPattern("nativeExecutionPath=irKernel(Interpreted)?,");
+					if (!route.equals("auto")) {
+						assertThat(path).contains("nativeExecutionPath=" + route + ",");
+					}
+					var physical = work.toGenericPlanNode();
+					boolean interpreted = path.contains("nativeExecutionPath=irKernelInterpreted,");
+					assertThat(metric(physical, interpreted ? "nativeIrInterpretedFillEntriesActual"
+							: "nativeIrGeneratedFillEntriesActual")).isPositive();
+					assertThat(metric(physical, "nativeIrRowsPackedActual")).isEqualTo(matches.size());
+					checkReverseWork(physical, route);
+					assertThat(metric(physical, "nativeIrValueFilterEvaluationsActual")).isBetween(1L, 128L);
+					assertThat(budget.usedBytes()).isZero();
+				}
+			}
 			checkMembershipOnly(actual, text, expected, reporter);
 			long capacity = LmdbNativeLexicalCandidates.Union.BYTES - 1;
 			var limited = LmdbQueryMemoryManager.createForTesting(capacity, capacity);

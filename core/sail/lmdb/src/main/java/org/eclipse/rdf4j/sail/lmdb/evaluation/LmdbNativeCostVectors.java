@@ -851,8 +851,8 @@ final class LmdbNativeCostVectors {
 
 	static FactorizedRowsProfile factorizedRowsProfile(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask, boolean unfiltered,
-			LmdbNativeFactorizedRows.TailBranch[] branches) {
-		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, true, unfiltered, branches);
+			LmdbNativeFactorizedRows execution) {
+		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, true, unfiltered, execution);
 	}
 
 	/**
@@ -868,9 +868,9 @@ final class LmdbNativeCostVectors {
 
 	static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows, boolean unfiltered,
-			LmdbNativeFactorizedRows.TailBranch[] branches) {
+			LmdbNativeFactorizedRows execution) {
 		LmdbNativeCostVector access = factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, false,
-				unfiltered, branches)
+				unfiltered, execution)
 						.vector();
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
 				boundMask, depth0Keys, unfiltered);
@@ -905,7 +905,7 @@ final class LmdbNativeCostVectors {
 
 	private static FactorizedRowsProfile factorizedRows(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask, boolean emitRows, boolean unfiltered,
-			LmdbNativeFactorizedRows.TailBranch[] branches) {
+			LmdbNativeFactorizedRows execution) {
 		if (prefixLength < 0 || prefixLength > order.length || roles.length != order.length - prefixLength) {
 			return new FactorizedRowsProfile(unbounded(), Double.NaN);
 		}
@@ -942,6 +942,20 @@ final class LmdbNativeCostVectors {
 			}
 			total = total.plus(expected);
 			prefixHigh = LmdbNativeCostVector.upperMultiply(prefixHigh, rowsHigh);
+			// The multi-pattern prefix applies its own filters after each expansion.
+			// Charge the input to that depth, before suffix products or a downstream sort.
+			// A single-pattern prefix can instead open a folded posting driver.
+			if (execution != null && prefixLength > 1) {
+				for (int f = 0; f < execution.derived.filterDepth.length; f++) {
+					if (execution.derived.filterDepth[f] == i) {
+						double inputs = i + 1 < prefixLength ? facts.depth(i + 1).prefixRows()
+								: facts.prefixRowsAfterPrefix();
+						total = total.plus(LmdbNativePlanExecutionProfile.nativeFilter(execution.plan.filters[f].filter,
+								row, depth.maskBefore() | depth.child().producedMask(), inputs,
+								new LmdbNativeWork.RowBounds(0D, prefixHigh)));
+					}
+				}
+			}
 		}
 		double prefixRows = facts.prefixRowsAfterPrefix();
 		double emitted = prefixRows;
@@ -958,7 +972,7 @@ final class LmdbNativeCostVectors {
 		for (int b = prefixLength; b < order.length; b++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(b);
 			BranchRole role = roles[b - prefixLength];
-			var branch = branches == null ? null : branches[b - prefixLength];
+			var branch = execution == null ? null : execution.branches[b - prefixLength];
 			boolean widerKey = branch != null && widerMemoKey(depth, branch.keySlots, boundMask);
 			double keys = widerKey ? prefixRows : depth.distinctKeys();
 			double hitting = widerKey ? multiply(keys, depth.hitProbability()) : depth.hittingKeys();
