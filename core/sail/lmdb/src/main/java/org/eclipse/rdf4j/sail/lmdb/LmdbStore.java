@@ -59,6 +59,7 @@ import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.backup.BackupCapableSail;
 import org.eclipse.rdf4j.sail.backup.SailBackupService;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.base.SnapshotSailStore;
@@ -142,6 +143,13 @@ public class LmdbStore extends AbstractNotifyingSail
 	private SailStore store;
 
 	private LmdbSailStore backingStore;
+
+	/** The branches in front of {@link #backingStore}, also while disabled isolation makes sinks bypass them. */
+	private SailSource explicitRoot;
+	private SailSource inferredRoot;
+
+	/** Owner of the write that {@link #shutDownInternal()} makes, admitted before the shutdown refuses new writers. */
+	private Object shutdownWriter;
 	private boolean offlineMaintenance;
 	private PreparedBulkStore.Snapshot preparedBulkSnapshot;
 	private LmdbBackupServiceImpl backupService;
@@ -578,6 +586,11 @@ public class LmdbStore extends AbstractNotifyingSail
 				}
 			}) {
 
+				{
+					explicitRoot = super.getExplicitSailSource();
+					inferredRoot = super.getInferredSailSource();
+				}
+
 				@Override
 				public SailSource getExplicitSailSource() {
 					if (isIsolationDisabled()) {
@@ -641,8 +654,12 @@ public class LmdbStore extends AbstractNotifyingSail
 				if (format != null && !format.isLegacy()) {
 					backingStore.ensureNamespacePersistenceCertain();
 				}
-				// Stop admission and settle native/publication owners before draining external publication.
-				backingStore.close();
+				try {
+					publishRetainedRows();
+				} finally {
+					// Stop admission and settle native/publication owners before draining external publication.
+					backingStore.close();
+				}
 			} finally {
 				try {
 					if (postCommitPublisher != null) {
@@ -711,7 +728,42 @@ public class LmdbStore extends AbstractNotifyingSail
 		// Failure must precede the AbstractSail lifecycle transition: the worker retains both native
 		// environments and the directory lock until a later shutdown can safely finish.
 		if (backingStore != null) {
+			if (shutdownWriter == null && retainsRows()) {
+				Object writer = new Object();
+				backingStore.admitValueCleanupProducer(writer, true);
+				shutdownWriter = writer;
+			}
 			backingStore.stopAsyncValueCleanupForShutdown();
+		}
+	}
+
+	private boolean retainsRows() {
+		return !explicitRoot.hasNothingToPublish() || !inferredRoot.hasNothingToPublish();
+	}
+
+	/**
+	 * Writes the rows that were flushed to a root branch but not to LMDB. A branch publishes them by itself when a sink
+	 * or a reader closes, but puts that off while another publication runs. Readers have seen these rows, so they must
+	 * not be lost when no later publication came. Both branches share one publication, because the admission of the
+	 * writer ends with its publication.
+	 */
+	private void publishRetainedRows() throws SailException {
+		Object writer = shutdownWriter;
+		shutdownWriter = null;
+		if (writer == null) {
+			if (!retainsRows()) {
+				return;
+			}
+			writer = new Object();
+		}
+		try (SailClosable publication = backingStore.beginPublication(writer)) {
+			try {
+				explicitRoot.flush();
+				inferredRoot.flush();
+			} catch (RuntimeException | Error failure) {
+				SailSource.failPublication(publication);
+				throw failure;
+			}
 		}
 	}
 

@@ -483,6 +483,11 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		}
 	}
 
+	/** Whether {@link #admit} would refuse this owner because the store is shutting down. */
+	boolean refusesAtShutdown(Object owner) {
+		return stopping && !hasProducer(owner);
+	}
+
 	boolean hasProducer(Object owner, Object generation) {
 		lock.lock();
 		try {

@@ -14604,12 +14604,24 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public SailClosable tryBeginPublication() {
-			return tryBeginPublicationScope(StreamingWritePreflight.currentOwner(this, writerOwner));
+			return tryBeginAdmittedPublication(StreamingWritePreflight.currentOwner(this, writerOwner));
 		}
 
 		@Override
 		public SailClosable tryBeginPublication(Object requestedWriterOwner) {
-			return tryBeginPublicationScope(writeOwner(requestedWriterOwner));
+			return tryBeginAdmittedPublication(writeOwner(requestedWriterOwner));
+		}
+
+		/**
+		 * Puts the publication off when the shutdown would refuse its writer. The refusal would come while the rows are
+		 * written, and a failed flush drops them. Left in their branch, the shutdown itself writes them.
+		 */
+		private SailClosable tryBeginAdmittedPublication(Object owner) {
+			if (publicationContext.get() == null && asyncValueCleanupCoordinator != null
+					&& asyncValueCleanupCoordinator.refusesAtShutdown(owner)) {
+				return null;
+			}
+			return tryBeginPublicationScope(owner);
 		}
 
 		@Override
