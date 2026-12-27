@@ -719,6 +719,12 @@ def main() -> int:
                     _delete_logs([log_paths[1]])
                 return 0
 
+            if reusable and not direct:
+                verify_install(
+                    choice, repo_root, workspace_paths, module, module_build_directory,
+                    install_cmd, verify_cmd, version_output,
+                    workspace_paths.run_id if workspace_paths else registration.run_id, retry=True,
+                )
             print("\n[mvnf] Tests failed.")
             _print_report_summary(
                 repo_root,

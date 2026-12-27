@@ -90,3 +90,16 @@ class InstallInputsTest(unittest.TestCase):
         self.write(".mvn/jvm.config", "-Dmaven.compiler.executable=/other/javac")
         with self.assertRaises(OSError):
             self.context()
+
+    def test_redirected_maven_user_home_declines_untracked_settings(self) -> None:
+        redirect = f"-Duser.home={self.root}/other"
+        self.write("other/.m2/settings.xml", "<settings/>")
+        for variable in ("MAVEN_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "MAVEN_ARGS"):
+            with self.subTest(variable=variable), patch.dict(os.environ, {variable: f"-Dfile.encoding=UTF-8 {redirect}"}):
+                with self.assertRaises(OSError):
+                    self.context()
+        with self.assertRaises(OSError):
+            self.context(redirect, named=False)
+        self.write(".mvn/jvm.config", redirect)
+        with self.assertRaises(OSError):
+            self.context()

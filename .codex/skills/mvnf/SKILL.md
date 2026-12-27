@@ -46,6 +46,11 @@ with reliable file identities and change times and cooperative ownership of the 
 - An invalid or missing receipt, an unsupported input layout, a failed verification or a detected edit during
   verification cannot authorize a direct rerun. Use `--clean` for a clean integrated root install and normal
   verification. Keep the full CI checks for release qualification.
+- A failed normal verification of a recognized core module can retain independently checked prerequisites.
+  The retry always runs the verification lifecycle. It cleans the target unless verified main classes
+  survived the failed attempt unchanged, in which case it discards the partial test outputs. Failed targets
+  never publish shared snapshots. An explicit JVM `-Duser.home` override disables reuse because it can
+  redirect Maven settings and toolchains outside the checked directories.
 - Fresh named workspaces can borrow identical installed prerequisites from a verified local snapshot under
   `.mvnf`. Concurrent producers coordinate per build identity. The receiving workspace gets a private copy
   with independent writable files. Edits to the excluded target's own Java or resource files leave those

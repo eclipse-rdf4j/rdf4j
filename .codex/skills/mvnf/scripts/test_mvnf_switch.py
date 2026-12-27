@@ -50,6 +50,9 @@ with open("calls", "a") as f:
 def path(prop):
     return Path(next(a.split("=", 1)[1] for a in args if a.startswith("-D" + prop + "=")))
 if args[-1] == "install":
+    if "clean" in args and "-pl" not in args:
+        for old in path("rdf4j.build.root").glob("example/*/1/test-classes/Partial.class"):
+            old.unlink()
     base = path("maven.repo.local.head") / "example/api/1"
     base.mkdir(exist_ok=True, parents=True)
     (base / "api-1.jar").write_bytes(b"rebuilt")
@@ -58,11 +61,20 @@ elif args[-1] == "verify":
     name = args[args.index("-pl") + 1].split("/")[-1]
     classes = path("rdf4j.build.root") / "example" / name / "1/classes"
     classes.mkdir(exist_ok=True, parents=True)
-    (classes / "Example.class").write_bytes(b"verified")
+    if not Path("stable-main").exists() or not (classes / "Example.class").exists():
+        (classes / "Example.class").write_bytes(b"verified")
+    partial = classes.parent / "test-classes/Partial.class"
+    if "clean" in args:
+        partial.unlink(missing_ok=True)
+    assert not partial.exists()
+    if Path("fail-target").exists():
+        partial.parent.mkdir(exist_ok=True)
+        partial.write_bytes(b"incomplete")
+        raise SystemExit(1)
 """)
         self.maven.chmod(0o700)
 
-    def invoke(self, target="first", *, clean=False, extra=(), **settings):
+    def invoke(self, target="first", *, clean=False, extra=(), expected=0, **settings):
         command = [sys.executable, "-B", str(Path(__file__).with_name("mvnf.py")), "--workspace", "local",
                    "--mvn", str(self.maven), "core/" + target, "--retain-logs"]
         if clean:
@@ -73,7 +85,7 @@ elif args[-1] == "verify":
         env.pop("MAVEN_ARGS", None)
         result = subprocess.run(command, cwd=self.root, env=env, text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=20)
-        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(expected, result.returncode, result.stdout)
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
     def assert_rebuilt(self, commands, target):
@@ -118,6 +130,70 @@ elif args[-1] == "verify":
 
     def test_new_toolchain_requires_clean_prerequisites_and_target(self):
         self.invoke()
+        self.assert_rebuilt(self.invoke(JDK_JAVAC_OPTIONS="-g:none"), "first")
+
+    def fail_target(self):
+        marker = self.root / "fail-target"
+        marker.touch()
+        try:
+            return self.invoke(expected=1)
+        finally:
+            marker.unlink()
+
+    def test_failed_target_retries_cleanly_without_reinstalling_good_prerequisites(self):
+        commands = self.fail_target()
+        self.assertEqual(["install", "verify"], [c[-1] for c in commands])
+        self.assertEqual("core/api", commands[0][commands[0].index("-pl") + 1])
+        test = self.root / "core/first/src/test/java/Fixed.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("fixed")
+        retry = self.invoke()
+        self.assertEqual(["verify"], [c[-1] for c in retry])
+        self.assertIn("clean", retry[0], "no target outputs were previously verified")
+
+    def test_failed_test_edit_preserves_verified_production_only(self):
+        self.invoke()
+        (self.root / "stable-main").touch()
+        test = self.root / "core/first/src/test/java/Edited.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("edit")
+        self.assertEqual(["verify"], [c[-1] for c in self.fail_target()])
+        test.write_text("corrected")
+        os.utime(test, (1, 1))
+        retry = self.invoke()
+        self.assertEqual(["verify"], [c[-1] for c in retry])
+        self.assertNotIn("clean", retry[0], "verified main classes should survive a broken test")
+        self.assertFalse((self.head / "build/example/first/1/test-classes/Partial.class").exists())
+
+    def test_repeat_failure_still_discards_partial_target_and_honors_clean(self):
+        self.fail_target()
+        retry = self.fail_target()
+        self.assertEqual(["verify"], [c[-1] for c in retry])
+        self.assertIn("clean", retry[0])
+        install, verify = self.invoke(clean=True)
+        self.assertIn("clean", install)
+        self.assertNotIn("-pl", install)
+        self.assertEqual("verify", verify[-1])
+
+    def test_failed_test_edit_cannot_promote_changed_main_bytecode(self):
+        self.invoke()
+        test = self.root / "core/first/src/test/java/Edited.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("edit")
+        self.fail_target()  # This verification rewrites Example.class.
+        self.assertFalse(self.receipt.exists())
+        self.assert_rebuilt(self.invoke(), "first")
+
+    def test_failed_target_does_not_cover_modified_prerequisites_or_toolchain(self):
+        self.fail_target()
+        (self.head / "repository/example/api/1/api-1.jar").write_bytes(b"changed")
+        self.assert_rebuilt(self.invoke(), "first")
+        self.fail_target()
+        dep = self.root / "core/api/src/main/java/Main.java"
+        dep.parent.mkdir(parents=True)
+        dep.write_text("new version")
+        self.assert_rebuilt(self.invoke(), "first")
+        self.fail_target()
         self.assert_rebuilt(self.invoke(JDK_JAVAC_OPTIONS="-g:none"), "first")
 
     def test_populated_workspace_without_valid_receipt_rebuilds_cleanly(self):

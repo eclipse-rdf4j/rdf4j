@@ -223,6 +223,10 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
         jvm_args.append(jvm_config.read_text(encoding="utf-8"))
     if _external_layout(inherited + jvm_args) or any("maven.repo.local.tail" in arg for arg in arguments):
         raise OSError("External Maven layout")
+    # Maven resolves settings and toolchains relative to the JVM home property.
+    # A stable override can hide subsequent edits from the Path.home() checks below.
+    if any("-Duser.home" in arg for arg in arguments + inherited + jvm_args):
+        raise OSError("Redirected Maven user.home")
     if any("maven.compiler.executable" in arg for arg in arguments + inherited + jvm_args):
         raise OSError("External Java compiler")
     if any(a.startswith(("-s", "-gs", "-t", "-gt", "--settings", "--global-settings",
@@ -479,7 +483,8 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
             return rebuild("incomplete receipt")
         changed = frozenset(name for name in before.keys() | sources.keys() if before.get(name) != sources.get(name))
         choice.previous = previous["run"]
-        if not changed and module == "core/sail/lmdb" and isinstance(previous.get("lmdb_verified"), str):
+        retry = previous.get("retry")
+        if not changed and not retry and module == "core/sail/lmdb" and isinstance(previous.get("lmdb_verified"), str):
             choice.lmdb_verified = previous["lmdb_verified"]
         test_changes = {name for name in changed if name.startswith(module + "/src/test/")}
         if changed != test_changes:
@@ -497,13 +502,21 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                 return choice
             # Every change outside selected tests is in a proven unrelated module.
         choice.install = False
-        choice.reason = "selected tests changed" if test_changes else "verified inputs unchanged"
-        protected = ("repository", "classes") if test_changes else ("repository", "classes", "test-classes")
+        # A failed verification cannot authorize its target outputs. Only
+        # retain main classes when they came from a previous successful run
+        # and were checked both before and after the failed verification.
+        if retry and retry != "main":
+            choice.verify_flags = ("clean",)
+            choice.reason = "retry target with verified prerequisites"
+            return choice
+        refresh_tests = bool(test_changes) or retry == "main"
+        choice.reason = "selected tests changed" if refresh_tests else "verified inputs unchanged"
+        protected = ("repository", "classes") if refresh_tests else ("repository", "classes", "test-classes")
         choice.reused_outputs = {name: previous[name] for name in protected}
         if choice.lmdb_verified:
             choice.reused_outputs["resourceStamps"] = previous["resourceStamps"]
         prepare_test_outputs(
-            repo_root, module, module_build, tests_changed=bool(test_changes), ordinary_target=paths is None,
+            repo_root, module, module_build, tests_changed=refresh_tests, ordinary_target=paths is None,
         )
         return choice
     except (OSError, ValueError) as exc:
@@ -511,11 +524,15 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
 
 
 def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None, module: str, module_build: Path,
-                   install: list[str], verify: list[str], version: str, run_id: str) -> None:
+                   install: list[str], verify: list[str], version: str, run_id: str, *, retry: bool = False) -> None:
     if choice.sources is None:
         return
     try:
-        if not (module_build / "classes").is_dir() or (paths and not any(paths.repository.iterdir())):
+        if retry and (choice.clean or not module.startswith("core/") or not _default_model(root, verify)
+                      or not choice.reused_outputs or "repository" not in choice.reused_outputs
+                      or (choice.install and not choice.install_flags)):
+            return
+        if (not retry and not (module_build / "classes").is_dir()) or (paths and not any(paths.repository.iterdir())):
             print("[mvnf] Missing workspace outputs. No install receipt saved.")
             return
         keys = {}
@@ -530,7 +547,9 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
             return
         data = dict(context=choice.context, sources=choice.sources, run=run_id, sourceKeys=keys,
                     sourceStart=started, **_outputs(root, paths, module_build))
-        if choice.lmdb_verified:
+        if retry:
+            data["retry"] = "main" if "classes" in choice.reused_outputs else "prerequisites"
+        elif choice.lmdb_verified:
             data["lmdb_verified"] = choice.lmdb_verified
         data["checksum"] = _digest(data)
         if choice.reused_outputs and any(data[k] != v for k, v in choice.reused_outputs.items()):
@@ -541,7 +560,7 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
         with temporary.open("x", encoding="utf-8") as out:
             json.dump(data, out, sort_keys=True, separators=(",", ":"))
         temporary.replace(receipt)
-        if paths and choice.publish and choice.install:
+        if paths and choice.publish and choice.install and not retry:
             publish_shared_install(
                 root, paths, module,
                 _prerequisite_identity(choice, module), choice.install_flags,
