@@ -42,7 +42,11 @@ public final class KernelIdMasks {
 	/** Shared with generated Janino classes. Retain scalar loops for short windows. */
 	@InternalUseOnly
 	public static boolean vectorWindow(int size) {
-		return VECTOR && size >= 64;
+		if (VECTOR && size >= 64) {
+			return true;
+		}
+		LmdbVectorSupport.declineIds(VECTOR, true);
+		return false;
 	}
 
 	/** Each pick is the full guard's all-ones or zero mask. Duplicate keys select a weight only once. */
@@ -50,6 +54,7 @@ public final class KernelIdMasks {
 	public static long vectorFinite(long[] ids, long[] weights, int size, long a, long pa, long b, long pb,
 			long c, long pc, long d, long pd) {
 		if ((pa | pb | pc | pd) == 0) {
+			LmdbVectorSupport.declineIds(VECTOR, false);
 			return 0;
 		}
 		long fill = pa != 0 ? a : pb != 0 ? b : pc != 0 ? c : d;

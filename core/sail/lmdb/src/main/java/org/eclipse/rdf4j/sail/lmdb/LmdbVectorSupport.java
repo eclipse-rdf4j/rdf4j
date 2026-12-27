@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.slf4j.LoggerFactory;
 
 /** Capability checks shared with the code generation package. No vector types in the caller's linkage. */
 @InternalUseOnly
@@ -27,6 +28,73 @@ public final class LmdbVectorSupport {
 	private static final LongAdder PACKED = DIAGNOSTICS ? new LongAdder() : null;
 
 	private LmdbVectorSupport() {
+	}
+
+	static Decisions newDecisions() {
+		return DIAGNOSTICS ? new Decisions() : null;
+	}
+
+	// Workers share the evaluation's runtime properties. Do not attribute work from
+	// unbound direct calls to another active evaluation or to the live defaults.
+	static final class Decisions {
+		private final Counts dense = new Counts();
+		private final Counts ids = new Counts();
+		private final Counts packed = new Counts();
+
+		void log() {
+			LoggerFactory.getLogger(LmdbVectorSupport.class).info("LMDB vector decisions {}", this);
+		}
+
+		@Override
+		public String toString() {
+			return "dense=" + dense + " ids=" + ids + " packed=" + packed;
+		}
+	}
+
+	private static final class Counts {
+		private final LongAdder used = new LongAdder();
+		private final LongAdder unavailable = new LongAdder();
+		private final LongAdder tooShort = new LongAdder();
+		private final LongAdder unsuitable = new LongAdder();
+
+		void decline(boolean available, boolean small) {
+			(!available ? unavailable : small ? tooShort : unsuitable).increment();
+		}
+
+		@Override
+		public String toString() {
+			long hits = used.sum();
+			long missing = unavailable.sum();
+			long small = tooShort.sum();
+			long other = unsuitable.sum();
+			if (hits == 0 && missing == 0 && small == 0 && other == 0) {
+				return "unreached";
+			}
+			return (hits > 0 ? "used" : "declined") + "(calls=" + hits + ",unavailable=" + missing
+					+ ",short=" + small + ",unsuitable=" + other + ")";
+		}
+	}
+
+	static void declineDense(boolean available) {
+		var query = DIAGNOSTICS ? LmdbRuntimeProperties.current() : null;
+		if (query != null) {
+			query.vectorDecisions.dense.decline(available, true);
+		}
+	}
+
+	/** Internal bridge for the generated and interpreted ID mask gates. */
+	public static void declineIds(boolean available, boolean small) {
+		var query = DIAGNOSTICS ? LmdbRuntimeProperties.current() : null;
+		if (query != null) {
+			query.vectorDecisions.ids.decline(available, small);
+		}
+	}
+
+	static void declinePacked(boolean available, boolean small) {
+		var query = DIAGNOSTICS ? LmdbRuntimeProperties.current() : null;
+		if (query != null) {
+			query.vectorDecisions.packed.decline(available, small);
+		}
 	}
 
 	/** Called once per family, using only private sample inputs, before opening a query cursor. */
@@ -48,6 +116,10 @@ public final class LmdbVectorSupport {
 	static void recordDense() {
 		if (DIAGNOSTICS) {
 			DENSE.increment();
+			var query = LmdbRuntimeProperties.current();
+			if (query != null) {
+				query.vectorDecisions.dense.used.increment();
+			}
 		}
 	}
 
@@ -58,6 +130,10 @@ public final class LmdbVectorSupport {
 	public static void recordIds() {
 		if (DIAGNOSTICS) {
 			IDS.increment();
+			var query = LmdbRuntimeProperties.current();
+			if (query != null) {
+				query.vectorDecisions.ids.used.increment();
+			}
 		}
 	}
 
@@ -68,6 +144,10 @@ public final class LmdbVectorSupport {
 	static void recordPacked() {
 		if (DIAGNOSTICS) {
 			PACKED.increment();
+			var query = LmdbRuntimeProperties.current();
+			if (query != null) {
+				query.vectorDecisions.packed.used.increment();
+			}
 		}
 	}
 

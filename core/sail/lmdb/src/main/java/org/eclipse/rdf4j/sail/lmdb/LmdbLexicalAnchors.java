@@ -3011,6 +3011,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (opening && left != right) {
 				int lag = left < right ? 0 : 1;
 				if (block.read(ends[lag] - 1) < Math.max(left, right)) {
+					LmdbVectorSupport.declinePacked(VECTOR, false);
 					block = block.next;
 					initialized = false;
 					return used;
@@ -3044,6 +3045,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					right = block.read(at[1]);
 					continue;
 				}
+				LmdbVectorSupport.declinePacked(VECTOR, limit - used < 4);
 				work += 2;
 				if (left == right) {
 					ids[used++] = block.restoreId(left);

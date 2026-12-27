@@ -1423,6 +1423,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				utf8 = null;
 				scratch.close();
 				super.handleClose();
+			} finally {
+				if (properties.vectorDecisions != null) {
+					properties.vectorDecisions.log();
+				}
 			}
 		}
 	}

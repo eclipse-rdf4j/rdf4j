@@ -44,6 +44,7 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 	private final Object[] values = new Object[VALUE_COUNT];
 	private final IntConsumer digitPostingObserver;
 	final LmdbPostingTelemetry postingTelemetry;
+	final LmdbVectorSupport.Decisions vectorDecisions = LmdbVectorSupport.newDecisions();
 
 	// Both bindings are immutable and shared by all of the query's pulls. A plain native pull needs no
 	// generic worker admission until it actually enters a generic operator.

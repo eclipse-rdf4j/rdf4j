@@ -242,6 +242,8 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 					LmdbVectorSupport.recordDense();
 				}
 				ordinal += (long) length * Long.SIZE;
+			} else if (block == start) {
+				LmdbVectorSupport.declineDense(VECTOR);
 			}
 			for (; ordinal < limit; ordinal += Long.SIZE) {
 				long word = shiftedWord(left, ordinal - leftOrigin) & shiftedWord(right, ordinal - rightOrigin);
