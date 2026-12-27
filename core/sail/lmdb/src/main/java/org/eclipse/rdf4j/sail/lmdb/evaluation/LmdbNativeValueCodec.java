@@ -32,7 +32,6 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -44,7 +43,6 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Decision;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordView;
@@ -201,6 +199,10 @@ final class LmdbNativeValueCodec {
 			if (ValueIds.isInlined(id)) {
 				return decodeInlined(id);
 			}
+			if (valueStore == null) {
+				// A standalone codec has no dictionary to read the term from.
+				return DecodedValue.ERROR;
+			}
 			if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
 				// SPARQL 1.2 triple terms decode to a lazy store-backed TripleTerm; components resolve on demand.
 				// Kill switch restores the pre-plan ERROR posture (triple-term value operations become type errors).
@@ -213,9 +215,10 @@ final class LmdbNativeValueCodec {
 			return decodeStoredPayload(readStoredPayload(id));
 		} catch (IOException e) {
 			throw new SailException(e);
-		} catch (KernelQueryCancelledException | LmdbNativeProbeDeadlineExceeded | QueryInterruptedException signal) {
-			throw signal;
-		} catch (RuntimeException e) {
+		} catch (IllegalStateException | IllegalArgumentException | ArithmeticException | IndexOutOfBoundsException
+				| BufferUnderflowException malformed) {
+			// Only a malformed record is a term without a value, and the caller caches that answer. A failed read says
+			// nothing about the term, so it has to end the query, as query cancellation and speculative deadlines do.
 			return DecodedValue.ERROR;
 		}
 	}
