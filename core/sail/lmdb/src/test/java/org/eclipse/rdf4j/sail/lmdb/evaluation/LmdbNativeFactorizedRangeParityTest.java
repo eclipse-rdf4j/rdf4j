@@ -135,6 +135,59 @@ class LmdbNativeFactorizedRangeParityTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(ints = { 1, 2 })
+	void appliesTheRootFilterOncePerDistinctKey(int prefixLength) throws Exception {
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+			var vf = repository.getValueFactory();
+			long score = source.idOf(vf.createIRI(NS + "score"));
+			long tag = source.idOf(vf.createIRI(NS + "tag"));
+			var layout = new NativeSlotLayout(Map.of("s", 0, "n", 1, "value", 2, "other", 3), null);
+			layout.freeze(List.of("s", "n", "value", "other"));
+			var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			try {
+				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, layout)).isTrue();
+				Map<Long, Integer> calls = new LinkedHashMap<>();
+				List<Long> expected = new ArrayList<>();
+				for (int i = 0; i < ROWS; i++) {
+					long id = source.idOf(vf.createIRI(NS + "s" + i));
+					calls.put(id, 0);
+					if (i >= FIRST) {
+						expected.add(id);
+					}
+				}
+				MaskedFilter filter = new MaskedFilter(input -> {
+					long subject = input.slots[0];
+					calls.merge(subject, 1, Integer::sum);
+					return expected.contains(subject);
+				}, 1L, 0);
+				var scores = LmdbNativeFactorizedQuoteTest.edge(0, score, 1, ROWS);
+				var tags = LmdbNativeFactorizedQuoteTest.edge(0, tag, 2, ROWS);
+				var back = LmdbNativeFactorizedQuoteTest.edge(3, tag, 2, ROWS);
+				SlotPlan[] order = prefixLength == 1 ? new SlotPlan[] { scores, tags }
+						: new SlotPlan[] { scores, tags, back };
+				var join = new MultiJoinPlan(order, new MaskedFilter[] { filter });
+				var producer = LmdbNativeFactorizedRows.tryCreate(join,
+						new MultiJoinPlan.OrderedPlan(order, new int[] { 0 }), row, 0L, new int[] { 0 }, true);
+				assertThat(producer).isNotNull();
+				assertThat(producer.flatCount).isEqualTo(prefixLength);
+				List<Long> actual = new ArrayList<>();
+				try (var cursor = producer.open(row)) {
+					assertThat(producer.prefixStrategy).isEqualTo("keysOnlyRoot");
+					while (cursor.next()) {
+						actual.add(row.slots[0]);
+					}
+				}
+				assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+				assertThat(calls).hasSize(ROWS);
+				assertThat(calls.values()).containsOnly(1);
+			} finally {
+				row.memoryScope.close();
+			}
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void aFactorizedRootRetainsItsRangeWithoutDisablingPlainKeys(boolean ranged) throws Exception {
 		String query = BODY + (ranged ? " . FILTER(?n >= " + FIRST + ")" : "") + " }";
