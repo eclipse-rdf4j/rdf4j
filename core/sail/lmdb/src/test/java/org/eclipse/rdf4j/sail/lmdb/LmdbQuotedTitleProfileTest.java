@@ -42,6 +42,8 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
 class LmdbQuotedTitleProfileTest {
 	private static final String QUOTED = "\"The";
+	// Unlike the priority ASCII quote, «th is sampled at 63,411/65,536.
+	private static final String SAMPLED = "«The";
 	private static final String PREFIX = "\"Th";
 	private static final int COMMON = 65_537;
 
@@ -82,7 +84,7 @@ class LmdbQuotedTitleProfileTest {
 				for (int i = 0; i < COMMON; i++) {
 					part.add(id(++ordinal), text, text.length, text.length, 1L);
 				}
-				for (var label : List.of("!Thing", QUOTED + " article")) {
+				for (var label : List.of("!Thing", QUOTED + " article", SAMPLED + " article")) {
 					part.add(id(++ordinal), label.toCharArray(), label.length(), label.length(), 1L);
 				}
 				part.sealPostings();
@@ -93,11 +95,14 @@ class LmdbQuotedTitleProfileTest {
 				assertNotNull(prior);
 				long[] batch = new long[4096];
 				assertEquals(2, prior.applyAsInt(batch));
-				var quoted = result.candidateBatches(QUOTED, false, null);
+				var priorityQuote = result.candidateBatches(QUOTED, false, null);
+				assertNotNull(priorityQuote);
+				assertEquals(2, priorityQuote.applyAsInt(batch));
+				var quoted = result.candidateBatches(SAMPLED, false, null);
 				assertEquals(expected, quoted != null);
 				if (expected) {
 					assertEquals(2, quoted.applyAsInt(batch));
-					assertEquals(id(COMMON + 2), batch[0]);
+					assertEquals(id(COMMON + 3), batch[0]);
 					assertEquals(id(ordinal), batch[1]);
 					assertEquals(0, quoted.applyAsInt(batch));
 				}
@@ -169,7 +174,8 @@ class LmdbQuotedTitleProfileTest {
 			assertNull(regions.cheaperWindow("!!The", null, 2, reads, steps));
 			assertNull(regions.cheaperWindow("!!The", null, 3, reads - 1, steps));
 			assertNull(regions.cheaperWindow("!!The", null, 3, reads, steps - 1));
-			assertNull(regions.cheaperWindow(QUOTED, null, 3, reads, steps));
+			assertNull(regions.cheaperWindow(SAMPLED, null, 3, reads, steps));
+			assertEquals(0, regions.packedProfile(QUOTED, null).maximumIds());
 		}
 		assertEquals(0L, account.totalChargedBytes());
 	}
@@ -247,16 +253,16 @@ class LmdbQuotedTitleProfileTest {
 					LmdbLexicalAnchors.ALL), 262_144, LmdbTrigramIndex.Alphabet.of(""), false)) {
 				// A short quoted prefix can also be more common than the folded letter run.
 				for (int i = 1; i <= COMMON; i++) {
-					add(index, i, coverage == LmdbLexicalAnchors.ALL ? "\"Thing other" : "other");
+					add(index, i, coverage == LmdbLexicalAnchors.ALL ? "«Thing other" : "other");
 				}
-				add(index, COMMON + 1, "\"The title");
+				add(index, COMMON + 1, "«The title");
 				index.sealWorker();
 				index.finishPublication();
 				var common = index.profile("The", false);
 				assertNotNull(common);
 				assertEquals(COMMON + 1, common.maximumIds());
-				assertEquals(common, index.profile(QUOTED, false));
-				assertEquals(COMMON + 1, drain(index, QUOTED));
+				assertEquals(common, index.profile(SAMPLED, false));
+				assertEquals(COMMON + 1, drain(index, SAMPLED));
 			}
 			assertEquals(0L, account.totalChargedBytes());
 		}

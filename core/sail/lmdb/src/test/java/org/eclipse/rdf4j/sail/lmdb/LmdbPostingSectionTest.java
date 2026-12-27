@@ -330,6 +330,11 @@ class LmdbPostingSectionTest {
 
 	private static void writeImageForStore(File dir, boolean stale, int expected, int workers,
 			boolean changedSemantics) throws Exception {
+		writeImageForStore(dir, stale, expected, workers, changedSemantics, false);
+	}
+
+	private static void writeImageForStore(File dir, boolean stale, int expected, int workers,
+			boolean changedSemantics, boolean legacyAdmission) throws Exception {
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
@@ -353,10 +358,10 @@ class LmdbPostingSectionTest {
 				var meta = root.resolve("adjacency.snapshot.meta");
 				if (changedSemantics) {
 					byte[] digest = files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work());
-					byte[] parent = differentPostings(meta, digest, true);
+					byte[] parent = differentPostings(meta, digest, true, legacyAdmission);
 					byte[] companion = files.saveRecovered(base, parent);
 					byte[] changed = differentPostings(root.resolve("adjacency.snapshot.postings.meta"), companion,
-							!stale);
+							!stale, legacyAdmission);
 					byte[] reference = files.saveReference(changed);
 					assertFalse(Arrays.equals(reference, new byte[32]));
 					values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());
@@ -378,6 +383,11 @@ class LmdbPostingSectionTest {
 
 	private static byte[] differentPostings(Path file, byte[] digest, boolean semantics)
 			throws IOException {
+		return differentPostings(file, digest, semantics, false);
+	}
+
+	private static byte[] differentPostings(Path file, byte[] digest, boolean semantics, boolean legacyAdmission)
+			throws IOException {
 		final int frame = 1 << 20;
 		final int hash = 32;
 		byte[] bytes = Files.readAllBytes(file);
@@ -393,12 +403,16 @@ class LmdbPostingSectionTest {
 			offset++; // Layout flag is only present on the primary descriptor.
 		}
 		assertTrue(data.getInt(offset) > 0 && data.getInt(offset) < Integer.MAX_VALUE);
-		if (semantics) {
+		if (legacyAdmission) {
+			// Old Unicode postings used only the case table for admission, even in typed companions.
+			assertTrue(semantics);
+			data.position(offset + Integer.BYTES).put(caseTable(false));
+		} else if (semantics) {
 			assertTrue(data.getInt(offset) > 1);
 			int stamp = offset + Integer.BYTES;
-			assertArrayEquals(caseTable(false), Arrays.copyOfRange(bytes, stamp, stamp + hash));
+			assertArrayEquals(ordinaryStamp(false), Arrays.copyOfRange(bytes, stamp, stamp + hash));
 			// Alter the mapping of a character in the actual Japanese posting, before sealing.
-			data.position(stamp).put(caseTable(true));
+			data.position(stamp).put(ordinaryStamp(true));
 		} else {
 			data.putInt(offset, Integer.MAX_VALUE);
 		}
@@ -407,6 +421,16 @@ class LmdbPostingSectionTest {
 		sha.update(bytes, length, trailer);
 		Files.write(file, bytes);
 		return sha.digest();
+	}
+
+	private static byte[] ordinaryStamp(boolean earlier) throws IOException {
+		var table = caseTable(earlier);
+		if (!LmdbTrigramIndex.unicodeEnabled()) {
+			return table;
+		}
+		var hash = LmdbSnapshotCodec.sha256();
+		hash.update(table);
+		return hash.digest("RDF4J Unicode window admission v2".getBytes(StandardCharsets.US_ASCII));
 	}
 
 	private static byte[] caseTable(boolean earlier) throws IOException {
@@ -1334,9 +1358,19 @@ class LmdbPostingSectionTest {
 		checkPostingRepair(true, false);
 	}
 
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void previousUnicodeAdmissionRepairsOnlyPostings() throws Exception {
+		checkPostingRepair(false, false, true);
+	}
+
 	private void checkPostingRepair(boolean split, boolean changeVendor) throws Exception {
+		checkPostingRepair(split, changeVendor, false);
+	}
+
+	private void checkPostingRepair(boolean split, boolean changeVendor, boolean legacyAdmission) throws Exception {
 		seed();
-		writeImageForStore(dir, false, N + 3, 1, true);
+		writeImageForStore(dir, false, N + 3, 1, true, legacyAdmission);
 		assertLayout(split);
 		if (changeVendor) {
 			System.setProperty("java.vendor", "reader");

@@ -385,7 +385,7 @@ final class LmdbSnapshotFiles {
 				boolean typed = metadata == Role.POSTING_META && base.summaries().hasCompactPostings();
 				int version = typed ? COMPACT_COMPANION_VERSION : postingVersion();
 				try (var postings = new LmdbSnapshotSection.Writer(output, account, version)) {
-					output.write(PostingSemantics.STAMP);
+					output.write(PostingSemantics.stamp(version));
 					output.postings = postings;
 					if (metadata == Role.DESCRIPTOR) {
 						LmdbSnapshotCodec.write(base, output, work.handover, split);
@@ -820,7 +820,7 @@ final class LmdbSnapshotFiles {
 	private static boolean compatible(LmdbSnapshotInput input, int version) throws IOException {
 		byte[] stored = new byte[HASH];
 		input.readFully(stored);
-		return version == postingVersion() && MessageDigest.isEqual(stored, PostingSemantics.STAMP);
+		return version == postingVersion() && MessageDigest.isEqual(stored, PostingSemantics.stamp(version));
 	}
 
 	private static int postingVersion() {
@@ -831,13 +831,26 @@ final class LmdbSnapshotFiles {
 	// use the single-code-point lowercase mapping and letter test. Encode their complete functions
 	// by recording only deviations from identity and transitions in letter membership.
 	private static final class PostingSemantics {
-		private static final byte[] STAMP = fingerprint();
+		private static final byte[] CASE_TABLE = fingerprint();
+		private static final byte[] UNICODE_STAMP = unicodeFingerprint();
 		private static final byte[] COMPACT_STAMP = compactFingerprint();
+
+		private static byte[] stamp(int version) {
+			// Typed companions also carry ordinary Unicode owners under this outer stamp.
+			return version == POSTING_VERSION ? CASE_TABLE : UNICODE_STAMP;
+		}
+
+		private static byte[] unicodeFingerprint() {
+			// A newly mandatory window can be absent from a previously complete sampled bucket.
+			var hash = LmdbSnapshotCodec.sha256();
+			hash.update(CASE_TABLE);
+			return hash.digest("RDF4J Unicode window admission v2".getBytes(StandardCharsets.US_ASCII));
+		}
 
 		private static byte[] compactFingerprint() {
 			// A compact owner includes contextual whole-string mappings as well as scalar windows.
 			var hash = LmdbSnapshotCodec.sha256();
-			hash.update(STAMP);
+			hash.update(CASE_TABLE);
 			add(hash, "RDF4J compact scalar trigrams raw and Locale.ROOT lowercase ordinal 16-18 v2");
 			add(hash, Runtime.version().toString());
 			add(hash, System.getProperty("java.vendor", ""));

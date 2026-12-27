@@ -472,7 +472,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				// Prefer nonletter runs and changes of alphabet obscured by an ASCII wildcard.
 				// This decision must depend only on the three transformed scalars. In particular,
 				// it cannot depend on the length, neighbours or spelling of the containing value.
-				boolean priority = letters == 0 && (window == 0 || window == 7)
+				// Anchor alternating identifiers and punctuation-led words at the nonletter.
+				// Exclude spaces and controls so ordinary word boundaries do not crowd out identifiers.
+				int first = (int) (gram >>> 42) - 1;
+				boolean mixedToken = window == 7 && (letters == 2 || letters == 3)
+						&& first > 32 && first < 127 && c > 32 && c < 127;
+				boolean priority = mixedToken || letters == 0 && (window == 0 || window == 7)
 						|| letters == 7 && (window == 3 || window == 5 || window == 6);
 				if (!priority && letters == 7 && window == 7 && coverage < ALL) {
 					// Ordinary ASCII anchors already handle these windows.
