@@ -8,6 +8,10 @@ same 8,740 label bindings for `helmet`.
 
 [Exact charges and timings](account.tsv) · [File lengths and SHA-256 digests](files.tsv)
 
+The [HTTP benchmark on this checkpoint](http.md) covers all 105 SPARQLoscope
+queries and the 18 RDF4J extensions. It includes the slow repeated search for
+`electroencephalography` and per-request result checks.
+
 ## What the 25% setting covers
 
 The server property `rdf4j.lmdb.directAdjacency.mappedPageChargePercent` defaults
