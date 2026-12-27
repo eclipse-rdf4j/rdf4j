@@ -838,7 +838,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		optimizers.add(new LmdbFilterHoistOptimizer());
 		if (LmdbSeedJoinOrderOptimizer.enabled()) {
 			// The search prices the tree it is given first, and a stopped search returns that plan.
-			optimizers.add(new LmdbSeedJoinOrderOptimizer(invocationStatistics));
+			optimizers.add(new LmdbSeedJoinOrderOptimizer(invocationStatistics, tripleSource,
+					strategy.getQueryExecutionPolicy()));
 		}
 		if (nativeEngine) {
 			// Price the canonical operator. Rewriting after selection can discard a priced physical access

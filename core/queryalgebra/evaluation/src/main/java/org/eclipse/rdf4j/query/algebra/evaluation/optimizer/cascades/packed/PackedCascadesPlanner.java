@@ -1600,6 +1600,15 @@ public final class PackedCascadesPlanner {
 		}
 
 		@Override
+		public boolean pricesTripleTerms() {
+			try {
+				return delegate.pricesTripleTerms();
+			} catch (PackedCheckpointRejectedException failure) {
+				throw new ReplayProviderFailure(failure);
+			}
+		}
+
+		@Override
 		public boolean suppliesDistinctBindingRows() {
 			try {
 				return delegate.suppliesDistinctBindingRows();

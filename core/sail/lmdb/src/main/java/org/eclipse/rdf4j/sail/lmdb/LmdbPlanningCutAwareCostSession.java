@@ -97,6 +97,12 @@ final class LmdbPlanningCutAwareCostSession implements PackedCostSession {
 		return delegate.estimateSet(relationId, context, output);
 	}
 
+	/** The cost model has no price for a triple term. {@link LmdbSeedJoinOrderOptimizer} orders the joins with one. */
+	@Override
+	public boolean pricesTripleTerms() {
+		return !LmdbSeedJoinOrderOptimizer.enabled();
+	}
+
 	@Override
 	public boolean suppliesDistinctBindingRows() {
 		return delegate.suppliesDistinctBindingRows();

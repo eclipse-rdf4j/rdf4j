@@ -17,23 +17,32 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryJoinOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /**
  * Orders the statement patterns and property paths of a join before the plan search sees them, by the cardinality of
@@ -75,6 +84,14 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
  * own before its parent, and the right subtree of such a join is the join of the patterns that were meant to be read
  * last, without the patterns that bind their variables. The patterns are therefore nested to the left, the way the
  * parser nests them: {@code Join(Join(a, b), c)}.
+ *
+ * <p>
+ * A join of patterns and paths with a triple term among them is ordered by {@link LmdbTripleTermJoinOptimizer}, and
+ * that order is final: the cost model has no price for finding a triple term, nor for finding statements by one that no
+ * index leads with, so the search has nothing to compare two orders by and keeps the one it is given (see
+ * {@link LmdbPlanningCutAwareCostSession#pricesTripleTerms()}). Such a join is therefore ordered for an exact search as
+ * well, with the variables that are bound outside it taken into account, and its cached plan is good only for the data
+ * it was made from.
  */
 final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 
@@ -86,13 +103,24 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 
 	private final QueryJoinOptimizer order;
 
+	/** {@code null} when the triple terms of the store cannot be read. */
+	private final QueryJoinOptimizer tripleTermOrder;
+
 	/** {@code null} for statistics that do not know the indexes of a store. */
 	private final LmdbEvaluationStatistics indexStatistics;
 
 	LmdbSeedJoinOrderOptimizer(EvaluationStatistics statistics) {
+		this(statistics, null, QueryExecutionPolicy.DEFAULT);
+	}
+
+	LmdbSeedJoinOrderOptimizer(EvaluationStatistics statistics, TripleSource tripleSource,
+			QueryExecutionPolicy policy) {
 		// No triple source: the order of an index is a physical choice, and those are the search's to make.
 		this.order = new QueryJoinOptimizer(statistics, false);
 		this.indexStatistics = statistics instanceof LmdbEvaluationStatistics lmdbStatistics ? lmdbStatistics : null;
+		this.tripleTermOrder = indexStatistics != null && tripleSource instanceof NativeTripleTermSource tripleTerms
+				? new LmdbTripleTermJoinOptimizer(order, indexStatistics, false, tripleTerms, policy)
+				: null;
 	}
 
 	static boolean enabled() {
@@ -101,16 +129,20 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 
 	@Override
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
-		if (LmdbCascadesOptimizer.exactSearchConfigured()) {
-			return;
-		}
+		boolean exactSearch = LmdbCascadesOptimizer.exactSearchConfigured();
 		boolean paths = !"false".equalsIgnoreCase(System.getProperty(PATHS_PROPERTY));
 		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(Join join) {
 				List<TupleExpr> operands = new ArrayList<>();
-				if (collectOperands(join, operands, paths)) {
-					reorder(join, operands, dataset, bindings);
+				boolean ordered = collectOperands(join, operands, paths);
+				boolean tripleTerms = ordered && operands.stream().anyMatch(TripleRef.class::isInstance);
+				if (ordered && (tripleTerms || !exactSearch)) {
+					Set<String> outerNames = !tripleTerms ? Set.of()
+							: QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr, bindings, dataset)
+									.contextAt(join)
+									.guaranteedNames();
+					reorder(join, operands, tripleTerms, outerNames, dataset, bindings);
 					for (TupleExpr operand : operands) {
 						// The expression a path repeats can hold a join of its own.
 						operand.visitChildren(this);
@@ -123,13 +155,14 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 	}
 
 	/** The operands of a join whose operands are all patterns or paths, in the order they are written. */
-	private static boolean collectOperands(Join join, List<TupleExpr> operands, boolean paths) {
+	private boolean collectOperands(Join join, List<TupleExpr> operands, boolean paths) {
 		return collectOperands(join.getLeftArg(), operands, paths)
 				&& collectOperands(join.getRightArg(), operands, paths);
 	}
 
-	private static boolean collectOperands(TupleExpr operand, List<TupleExpr> operands, boolean paths) {
-		if (operand.getClass() == StatementPattern.class || paths && isPath(operand)) {
+	private boolean collectOperands(TupleExpr operand, List<TupleExpr> operands, boolean paths) {
+		if (operand.getClass() == StatementPattern.class || paths && isPath(operand)
+				|| tripleTermOrder != null && operand.getClass() == TripleRef.class) {
 			operands.add(operand);
 			return true;
 		}
@@ -171,7 +204,8 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 		return name.equals(path.getSubjectVar().getName()) || name.equals(path.getObjectVar().getName());
 	}
 
-	private void reorder(Join join, List<TupleExpr> patterns, Dataset dataset, BindingSet bindings) {
+	private void reorder(Join join, List<TupleExpr> patterns, boolean tripleTerms, Set<String> outerNames,
+			Dataset dataset, BindingSet bindings) {
 		Map<TupleExpr, TupleExpr> originals = new IdentityHashMap<>();
 		TupleExpr copies = null;
 		for (TupleExpr pattern : patterns) {
@@ -179,12 +213,20 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 			originals.put(copy, pattern);
 			copies = copies == null ? copy : new Join(copies, copy);
 		}
-		QueryRoot holder = new QueryRoot(copies);
+		QueryRoot holder = new QueryRoot(
+				outerNames.isEmpty() ? copies : new LeftJoin(oneRowOf(outerNames), copies));
 		List<TupleExpr> orderedCopies = new ArrayList<>(patterns.size());
-		// The order is where the search starts, not something the plan it ends with rests on: sizes that change later
-		// do not make the cached plan one that has to be made again.
-		LmdbPlanningReadLog.unrecorded(
-				() -> orderedCopies.addAll(orderOf(holder, originals.keySet(), dataset, bindings)));
+		if (tripleTerms) {
+			// The order rests on the number of stored triple terms, and a refresh of a cached plan starts after this
+			// step: only a new planning can change it.
+			LmdbPlanAssumptions.stampCommittedSnapshot(join);
+			orderedCopies.addAll(orderOf(holder, originals.keySet(), true, dataset, bindings));
+		} else {
+			// The order is where the search starts, not something the plan it ends with rests on: sizes that change
+			// later do not make the cached plan one that has to be made again.
+			LmdbPlanningReadLog.unrecorded(
+					() -> orderedCopies.addAll(orderOf(holder, originals.keySet(), false, dataset, bindings)));
+		}
 
 		List<TupleExpr> ordered = new ArrayList<>(patterns.size());
 		for (TupleExpr copy : orderedCopies) {
@@ -210,9 +252,22 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 		join.setRightArg(ordered.get(last));
 	}
 
+	/** One row that binds the names, whatever to: the order depends on which variables are bound, not on values. */
+	private static TupleExpr oneRowOf(Set<String> names) {
+		MapBindingSet row = new MapBindingSet();
+		for (String name : names) {
+			row.addBinding(name, RDF.NIL);
+		}
+		BindingSetAssignment outer = new BindingSetAssignment();
+		outer.setBindingNames(names);
+		outer.setBindingSets(List.of(row));
+		return outer;
+	}
+
 	/** Orders the join under {@code holder} and returns its operands in the order they are to be read. */
-	private List<TupleExpr> orderOf(QueryRoot holder, Set<TupleExpr> operands, Dataset dataset, BindingSet bindings) {
-		order.optimize(holder, dataset, bindings);
+	private List<TupleExpr> orderOf(QueryRoot holder, Set<TupleExpr> operands, boolean tripleTerms, Dataset dataset,
+			BindingSet bindings) {
+		(tripleTerms ? tripleTermOrder : order).optimize(holder, dataset, bindings);
 		List<TupleExpr> generic = new ArrayList<>(operands.size());
 		holder.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -225,7 +280,7 @@ final class LmdbSeedJoinOrderOptimizer implements QueryOptimizer {
 				}
 			}
 		});
-		if (indexStatistics == null || generic.size() != operands.size()) {
+		if (tripleTerms || indexStatistics == null || generic.size() != operands.size()) {
 			return generic;
 		}
 		return LmdbSeedIndexOrder.choose(indexStatistics, generic,

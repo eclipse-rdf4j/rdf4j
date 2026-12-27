@@ -122,6 +122,16 @@ public interface PackedCostSession extends AutoCloseable {
 	}
 
 	/**
+	 * Whether the provider prices finding the triple terms of a pattern and finding statements by a triple term. When
+	 * it does not, no two orders of a join with such a pattern can be compared, and the planner keeps the order that
+	 * the join was given to it in. The provider is then the one that has put the join in order.
+	 */
+	@InternalUseOnly
+	default boolean pricesTripleTerms() {
+		return true;
+	}
+
+	/**
 	 * Whether {@link #distinctBindingRows(int, int)} can have answers at all. The planner admits one unit of provider
 	 * work before each question, so it does not ask a provider that never answers.
 	 */
@@ -415,6 +425,11 @@ final class WorkAdmittedPackedCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean pricesTripleTerms() {
+		return delegate.pricesTripleTerms();
+	}
+
+	@Override
 	public boolean suppliesDistinctBindingRows() {
 		return delegate.suppliesDistinctBindingRows();
 	}
@@ -659,6 +674,11 @@ final class EventSourcingPackedCostSession implements PackedCostSession {
 	@Override
 	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		return delegate.estimateSet(relationId, context, output);
+	}
+
+	@Override
+	public boolean pricesTripleTerms() {
+		return delegate.pricesTripleTerms();
 	}
 
 	@Override
@@ -937,6 +957,11 @@ final class ProofAwarePackedCostSession implements PackedCostSession {
 	@Override
 	public boolean estimateSet(int relationId, PackedCostContext context, PackedCostEstimate output) {
 		return delegate.estimateSet(relationId, context, output);
+	}
+
+	@Override
+	public boolean pricesTripleTerms() {
+		return delegate.pricesTripleTerms();
 	}
 
 	@Override

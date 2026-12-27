@@ -4471,6 +4471,9 @@ final class PackedJoinEnumerator {
 	}
 
 	private boolean requiresWrittenSequence(int[] factors) {
+		if (hasUnpricedTripleTerms(factors)) {
+			return true;
+		}
 		for (int left = 0; left < factors.length; left++) {
 			for (int right = left + 1; right < factors.length; right++) {
 				if (!query.executionOrderAllows(factors[left], factors[right])
@@ -4490,6 +4493,29 @@ final class PackedJoinEnumerator {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * Whether the provider has put these factors in order because it has no prices for them: patterns and paths, with a
+	 * triple term among them. A search would compare the orders by the prices of the other factors alone.
+	 */
+	private boolean hasUnpricedTripleTerms(int[] factors) {
+		if (costSession == null || costSession.pricesTripleTerms()) {
+			return false;
+		}
+		boolean tripleTerms = false;
+		for (int factor : factors) {
+			switch (query.relOperator(factor)) {
+			case PackedRelOp.TRIPLE_REF -> tripleTerms = true;
+			case PackedRelOp.STATEMENT_PATTERN, PackedRelOp.ARBITRARY_LENGTH_PATH, PackedRelOp.ZERO_LENGTH_PATH -> {
+				// ordered with the triple terms
+			}
+			default -> {
+				return false;
+			}
+			}
+		}
+		return tripleTerms;
 	}
 
 	private boolean containsNonRelocatableFilter(int relationId) {
