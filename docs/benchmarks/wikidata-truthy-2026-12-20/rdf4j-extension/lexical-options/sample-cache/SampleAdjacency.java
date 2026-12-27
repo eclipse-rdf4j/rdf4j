@@ -15,9 +15,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -29,6 +31,11 @@ final class SampleAdjacency {
 	}
 
 	static void run(String[] args, Consumer<LmdbStore> inspect) throws Exception {
+		run(args, inspect, null);
+	}
+
+	static void run(String[] args, Consumer<LmdbStore> inspect, BiConsumer<SailRepositoryConnection, Long> benchmark)
+			throws Exception {
 		Path db = Path.of(args[0]);
 		long count = Long.parseLong(args[1]);
 		long budget = Math.multiplyExact(Long.parseLong(args[2]), 1L << 20);
@@ -50,6 +57,7 @@ final class SampleAdjacency {
 		long ready;
 		long answered;
 		long complete;
+		long measured;
 		long visits;
 		var store = new LmdbStore(db.toFile(), config);
 		var repository = new SailRepository(store);
@@ -82,6 +90,10 @@ final class SampleAdjacency {
 				inspect.accept(store);
 			}
 			complete = System.nanoTime();
+			if (benchmark != null) {
+				benchmark.accept(connection, count);
+			}
+			measured = benchmark == null ? complete : System.nanoTime();
 		} finally {
 			repository.shutDown();
 		}
@@ -89,6 +101,7 @@ final class SampleAdjacency {
 		System.out.println("Verified closed sample statements=" + count + " restored=" + restore
 				+ " processors=" + processors + " visits=" + visits + " readyNs=" + (ready - start)
 				+ " queryNs=" + (answered - ready) + " writerWaitNs=" + (complete - answered)
-				+ " closeNs=" + (end - complete) + " elapsedNs=" + (end - start));
+				+ (benchmark == null ? "" : " benchmarkNs=" + (measured - complete))
+				+ " closeNs=" + (end - measured) + " elapsedNs=" + (end - start));
 	}
 }

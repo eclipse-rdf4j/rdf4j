@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Eclipse RDF4J contributors.
 # SPDX-License-Identifier: BSD-3-Clause
 """Optional stopped-pair qualification for sample-cache/prepare.py."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,15 @@ finally:
 
 
 def _posting_options(plan):
+    if 'jvmPreset' in plan:
+        require(plan['jvmPreset'] == '521n', 'unknown jvmPreset')
+        required = dict(processors=16, heapMiB=16384, adjacencyMiB=92160,
+                        preparePostingExtension=True, benchmarkMixedLexical=True, unicodePostings=True)
+        allowed = {'jvmPreset', 'schema', 'jdk', 'jdkReleaseSha256', 'bootJar', 'bootSha256', 'storedStatements',
+                   'persistedValues', 'timeoutSeconds', 'allowPartialPostings'} | required.keys()
+        require(plan.keys() <= allowed and all(type(plan.get(k)) is type(v) and plan[k] == v
+                                               for k, v in required.items()), 'incompatible 521n profile')
+    require(type(plan.get('benchmarkMixedLexical', False)) is bool, 'benchmarkMixedLexical must be a JSON boolean')
     extend = plan.get('preparePostingExtension', False)
     require(type(extend) is bool, 'preparePostingExtension must be a JSON boolean')
     partial = plan.get('allowPartialPostings', False)
@@ -39,7 +49,36 @@ def _posting_options(plan):
     return options + [f'-D{_UNICODE_POSTINGS}={str(value).lower()}']
 
 
-def _extract(boot, folder, *, require_unicode_option=False):
+def _jvm_options(plan):
+    """Expand only the closed preset. The fixture owns checkpoint admission and the two mode flags."""
+    options = _posting_options(plan)
+    if 'jvmPreset' not in plan:
+        return [f'-Xmx{plan["heapMiB"]}m', f'-XX:ActiveProcessorCount={plan.get("processors", 2)}',
+                '--enable-native-access=ALL-UNNAMED', *options, '-Djava.io.tmpdir={reader}', '{snapshot}']
+    return [
+        '-XX:ActiveProcessorCount=16', '-Xmx16g', '-XX:MaxDirectMemorySize=94g',
+        '--enable-native-access=ALL-UNNAMED', '--add-modules=jdk.incubator.vector',
+        '-Xlog:gc+init=info:stdout:uptime,level,tags,pid',
+        '-Djava.io.tmpdir={reader}', '-Duser.home={reader}', '-Dorg.eclipse.rdf4j.appdata.basedir={reader}/app',
+        '-Drdf4j.lmdb.janinoCodegen.enabled=true', '-Drdf4j.lmdb.kernelInterpreter.enabled=false',
+        '-Drdf4j.lmdb.directAdjacency.mappedPageChargePercent=25',
+        '-Drdf4j.lmdb.directAdjacency.snapshot.minFreeBytes=214748364800',
+        '-Drdf4j.lmdb.directAdjacency.snapshot.streamBuildBytes=34359738368',
+        '-Drdf4j.lmdb.adjacency.lexicalWorkers=12', '-Drdf4j.lmdb.adjacency.lexicalCoverage=true',
+        '-Drdf4j.lmdb.adjacency.nativeLexicalPostings=true', '-Drdf4j.lmdb.adjacency.unicodePostings=true',
+        '-Drdf4j.lmdb.adjacency.featureFirstPostings=false', '-Drdf4j.lmdb.adjacency.digitPostings=false',
+        '{snapshot}', '-Drdf4j.benchmark.mixedOracle=true',
+    ]
+
+
+def _check_521n_release(release):
+    versions = re.findall(r'^JAVA_VERSION="([^"]+)"$', release, re.MULTILINE)
+    modules = re.findall(r'^MODULES="([^"]+)"$', release, re.MULTILINE)
+    require(len(versions) == 1 and re.fullmatch(r'27(?:[.+-].*)?', versions[0])
+            and len(modules) == 1 and 'jdk.incubator.vector' in modules[0].split(), '521n requires JDK 27 with Vector')
+
+
+def _extract(boot, folder, *, require_unicode_option=False, mixed=False):
     # Unpack only the independently pinned reader's library jars. No server process is started.
     jars = []
     with zipfile.ZipFile(boot) as archive:
@@ -57,6 +96,9 @@ def _extract(boot, folder, *, require_unicode_option=False):
         require(b'rdf4j.lmdb.directAdjacency.snapshot.requireRestore' in module.read(ns + '.class')
                 and b'Required LMDB adjacency checkpoint unavailable' in module.read(ns + '$IndexOps.class'),
                 'reader lacks mandatory restore support')
+        if mixed:
+            import mixed_panel
+            mixed_panel.check_reader(module)
         if require_unicode_option:
             owner = 'org/eclipse/rdf4j/sail/lmdb/LmdbTrigramIndex.class'
             require(owner in module.namelist() and _UNICODE_POSTINGS.encode() in module.read(owner),
@@ -73,17 +115,26 @@ def _coverage(log):
     return int(counts[0][0])
 
 
-def _session(db, log, count, processors, restore):
+def _session(db, log, count, processors, restore, *, benchmark=False):
     with log.open(errors='replace') as stream:
-        rows = [line for line in stream if line.startswith('Verified closed sample ')]
+        rows = []
+        for line in stream:
+            require(benchmark or not line.startswith('MIXED '), 'unexpected mixed panel')
+            if line.startswith('Verified closed sample '):
+                rows.append(line)
     require(len(rows) == 1, 'missing closed sample evidence')
     row = dict(re.findall(r'([a-zA-Z]+)=(\d+)\b', rows[0]))
     metrics = {k: int(row[k]) for k in ('statements', 'processors', 'visits', 'readyNs', 'queryNs',
                                         'writerWaitNs', 'closeNs', 'elapsedNs')}
+    require(rows[0].count('benchmarkNs=') == int(benchmark), 'unexpected benchmark phase')
+    if benchmark:
+        require(restore and int(row['benchmarkNs']) > 0, 'benchmark requires restore')
+        metrics['benchmarkNs'] = int(row['benchmarkNs'])
     require(re.findall(r'\brestored=(\S+)', rows[0]) == [str(restore).lower()]
             and metrics['statements'] == count and metrics['processors'] == processors
             and metrics['visits'] == (0 if restore else 2 * count)
-            and metrics['elapsedNs'] == sum(metrics[k] for k in ('readyNs', 'queryNs', 'writerWaitNs', 'closeNs')),
+            and metrics['elapsedNs'] == metrics.get('benchmarkNs', 0)
+            + sum(metrics[k] for k in ('readyNs', 'queryNs', 'writerWaitNs', 'closeNs')),
             'unexpected sample observations')
     native = [db, db / 'triples/data.mdb', db / 'values/data.mdb']
     metrics['native'] = [[p.stat().st_dev, p.stat().st_ino] for p in native]
@@ -108,28 +159,43 @@ def _validation(receipt, runtime, compile_ns):
 def verify(args, sample, loader):
     profile = args.verify_adjacency
     require(0 < seeds.identity(profile)[2] < 65536, 'qualification profile size')
-    plan = json.loads(profile.read_bytes(), object_pairs_hook=samples.unique)
+    raw_profile = profile.read_bytes()
+    plan = json.loads(raw_profile, object_pairs_hook=samples.unique)
     require(isinstance(plan, dict) and plan.get('schema') == 1, 'unsupported qualification profile')
     require(all(type(plan[k]) is int and plan[k] > 0 for k in
                 ('storedStatements', 'persistedValues', 'heapMiB', 'adjacencyMiB', 'timeoutSeconds')),
             'missing qualification limit or count')
-    posting_options = _posting_options(plan)
+    jvm_options = _jvm_options(plan)
     processors = plan.get('processors', 2)
     require(type(processors) is int and processors > 0, 'positive processor count required')
     require(not any(os.getenv(k) for k in ('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS')),
             'unexpected JVM option override')
     seed = Seed(args.dose, args.seed_sha256, loader, sample['sample_sha256'], sample['selected'],
                 plan['storedStatements'], plan['persistedValues'])
+    mixed = plan.get('benchmarkMixedLexical', False)
+    if mixed:
+        import mixed_panel
+        mixed_panel.cases(seed)
     check_seed(args.cache, seed)
     boot, jdk = Path(plan['bootJar']), Path(plan['jdk'])
     extend = plan.get('preparePostingExtension', False)
     main = 'SamplePostingExtension' if extend else 'SampleAdjacency'
     probes = [_HERE / 'SampleAdjacency.java']
-    if extend:
+    if extend or mixed:
         probes.append(_HERE / 'SamplePostingExtension.java')
+    if mixed:
+        main = 'SampleMixed'
+        probes.extend([_HERE / 'MixedRoutes.java', _HERE / 'SampleMixed.java'])
     runtime = {boot: plan['bootSha256'], jdk / 'release': plan['jdkReleaseSha256']}
     runtime.update((probe, seeds.sha(probe)) for probe in probes)
+    if mixed:
+        runtime[mixed_panel.ORACLE] = mixed_panel.SHA
+        runtime[profile] = hashlib.sha256(raw_profile).hexdigest()
+        extra_inputs = [_HERE / 'mixed_panel.py', _HERE / 'verify_adjacency.py', jdk / 'bin/java', jdk / 'bin/javac']
+        runtime.update((p, seeds.sha(p)) for p in extra_inputs)
     require(all(seeds.sha(p) == sha for p, sha in runtime.items()), 'wrong benchmark reader or runtime')
+    if 'jvmPreset' in plan:
+        _check_521n_release((jdk / 'release').read_text(encoding='utf-8'))
     out = args.new_trial
     require(args.cache.resolve(strict=True) == args.cache and out.parent.resolve(strict=True) == out.parent
             and samples.disjoint(args.cache, out), 'independent output directory required')
@@ -137,7 +203,7 @@ def verify(args, sample, loader):
     out.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=out, prefix='reader-') as tmp:
         folder = Path(tmp)
-        jars = _extract(boot, folder, require_unicode_option=extend or 'unicodePostings' in plan)
+        jars = _extract(boot, folder, require_unicode_option=extend or 'unicodePostings' in plan, mixed=mixed)
         runtime.update((jar, seeds.sha(jar)) for jar in jars)
         cp = os.pathsep.join(map(str, [folder, *jars]))
         with (out / 'compile.log').open('xb') as log:
@@ -146,14 +212,21 @@ def verify(args, sample, loader):
                             '-J-Djava.io.tmpdir=' + tmp, '-cp', cp, '-d', folder, *probes],
                            check=True, timeout=90, stdout=log, stderr=subprocess.STDOUT)
             compile_ns = time.monotonic_ns() - start
+        package = folder / 'org/eclipse/rdf4j/sail/lmdb'
         for probe in probes:
-            compiled = folder / 'org/eclipse/rdf4j/sail/lmdb' / (probe.stem + '.class')
-            runtime[compiled] = seeds.sha(compiled)
-        command = [jdk / 'bin/java', f'-Xmx{plan["heapMiB"]}m', f'-XX:ActiveProcessorCount={processors}',
-                   '--enable-native-access=ALL-UNNAMED', *posting_options,
-                   '-Djava.io.tmpdir=' + tmp, '{snapshot}', '-cp', cp, 'org.eclipse.rdf4j.sail.lmdb.' + main,
+            parent = package / 'evaluation' if probe.stem == 'MixedRoutes' else package
+            require((parent / (probe.stem + '.class')).is_file(), 'missing probe class')
+        compiled = list(folder.rglob('*.class'))
+        runtime.update((p, seeds.sha(p)) for p in compiled)
+        command = [jdk / 'bin/java', *(arg.replace('{reader}', tmp) for arg in jvm_options),
+                   '-cp', cp, 'org.eclipse.rdf4j.sail.lmdb.' + main,
                    '{store}', seed.stored, plan['adjacencyMiB'], plan['timeoutSeconds'], processors]
+        if mixed:
+            # The fixture creates restore.log exclusively just before the required final open.
+            command.extend([mixed_panel.ORACLE, out / 'restore.log', str(extend).lower()])
         sessions, extra = {}, {}
+        if 'jvmPreset' in plan:
+            extra.update(jvmPreset=plan['jvmPreset'], jvmOptions=jvm_options)
         with fixture(args.cache, out, seed) as arm:
             validation = _validation(arm.root / (seed.dose + '-load') / 'seed.json', runtime, compile_ns)
             for mode in ('build', 'restore'):
@@ -166,7 +239,14 @@ def verify(args, sample, loader):
                     sessions['prepare'] = _session(arm.store, prep, seed.stored, processors, True)
                     sessions['prepare']['reference'] = proof.pop('reference')
                     extra['postingExtension'] = proof
-                sessions[mode] = _session(arm.store, out / (mode + '.log'), seed.stored, processors, mode == 'restore')
+                sessions[mode] = _session(arm.store, out / (mode + '.log'), seed.stored, processors,
+                                          mode == 'restore', benchmark=mixed and mode == 'restore')
+            if mixed:
+                panel = mixed_panel.report(out / 'restore.log', seed, sessions['restore']['benchmarkNs'])
+                panel['profileSha256'] = runtime[profile]
+                panel['inputs'] = {p.name: runtime[p] for p in [*probes, *extra_inputs, jdk / 'release']}
+                panel['classes'] = {str(p.relative_to(folder)): runtime[p] for p in compiled}
+                extra['mixedLexical'] = panel
             require(sessions['build']['native'] == sessions['restore']['native']
                     and (extend or sessions['build']['image'] == sessions['restore']['image']),
                     'different native pair or image')

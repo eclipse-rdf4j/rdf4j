@@ -88,8 +88,13 @@ after the second succeeds. The timeout applies to each process. A failed attempt
 
 Only the preparatory process can replace both companion files and update their clean
 reference. It must preserve both primary files and all existing compact content. Newly
-installed owners must have been omitted at build, marked unfunded on the first restore,
-and identified as regular, entirely literal domains. The final process must confirm the
+installed owners must have been omitted at build and marked unfunded on the first restore.
+In addition to entirely literal domains, the verifier accepts a regular domain with one
+proven exceptional page. It checks the identities of the excluded resource IDs, literal
+weight and covered range across both opens. Only literal roots count as repaired keys.
+When a repair includes a mixed domain, the reported dictionary reads must equal the
+reference-backed literal count across all additions. Packed strings require an independent
+repair record. The final process must confirm the
 exact additions and restore the closed image without repair. Omitting `prepare_log` retains
 the usual single strict restore per call.
 

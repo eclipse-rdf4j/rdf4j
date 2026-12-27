@@ -128,20 +128,80 @@ def _proof(log, store, restore, count, companion, *, prepare=False):
     return extensions[0] if extensions else None
 
 
+def _record(rows, text):
+    items = text.split()
+    row = dict(item.split('=', 1) for item in items)
+    slot = int(row.get('ordinal', -1))
+    seeds.require(len(items) == len(row) and slot >= 0 and slot not in rows, 'invalid or repeated owner record')
+    rows[slot] = row
+    return row
+
+
+def _count(row, field):
+    value = row.get(field, '')
+    seeds.require(re.fullmatch(r'0|[1-9][0-9]{0,18}', value), f'invalid posting count for {field}')
+    return int(value)
+
+
+def _mixed_proof(row, observed, packed):
+    # Physical owners only. A primary keeps its corrections. Only a newly repaired
+    # companion may derive them from one exceptional page on the preparatory open.
+    n, weight = _count(row, 'keys'), _count(row, 'quads')
+    literals, references = _count(row, 'literalRoots'), _count(row, 'referenceLiterals')
+    inline, excluded = _count(row, 'inlineRoots'), _count(row, 'exceptions')
+    repairing = row['reason'] == 'unfunded'
+    derived = repairing or row['reason'] == 'companion'
+    seeds.require(row['ownerOrdinal'] == row['ordinal'] and row['eligible'] == 'regular'
+                  and row.get('inlineExceptions') == '0' and 0 < references <= literals == inline + references
+                  and 0 < excluded == n - literals <= 4096 and weight >= n
+                  and observed.get('predicateId') == row['predicateId']
+                  and observed.get('exceptions') == str(excluded)
+                  and observed.get('derived') == str(derived).lower()
+                  and observed.get('companion') == str(derived and not repairing).lower()
+                  and _DIGEST.fullmatch(observed.get('sha256', '')), 'unproven mixed posting corrections')
+    gap, literal_weight = _count(observed, 'gapRoots'), _count(observed, 'literalWeight')
+    seeds.require(literals <= literal_weight <= weight - excluded and (
+        (_count(row, 'pages') == _count(row, 'literalPages') + 1 and _count(row, 'literalPages') > 0
+         and _count(row, 'resourcePages') <= 1 and excluded <= gap <= 4096)
+        if derived else gap == 0), 'unproven mixed posting weight or exceptional page')
+    if repairing and inline:
+        # This certificate is emitted only for packed strings consumed by the repair workers.
+        proof = packed.pop(int(row['ordinal']), {})
+        packed_weight = _count(proof, 'packedWeight')
+        reference_weight = _count(proof, 'referenceWeight')
+        seeds.require(all(row[k] == proof.get(k) for k in
+                          ('revision', 'ordinal', 'predicateId', 'plane', 'keys', 'quads', 'pages'))
+                      and proof.get('corrections') == str(excluded) and proof.get('unsupported') == '0'
+                      and proof.get('gapRoots') == str(gap) and proof.get('packed') == str(inline)
+                      and proof.get('references') == str(references) and packed_weight >= inline
+                      and reference_weight >= references and packed_weight + reference_weight == literal_weight
+                      and proof.get('resourceWeight') == str(weight - literal_weight),
+                      'unverified packed posting repair')
+    return observed['sha256'], gap, literal_weight
+
+
 def _coverage(log, phase):
     # Engine emissions describe the opening state. The pinned observer hashes the settled compact owners.
     owners, totals, settled, opened, workers = {}, [], [], [], []
+    observed, packed = {}, {}
+    saved = False
     with log.open() as lines:
         for line in lines:
             if 'Adjacency lexical coverage: ' in line:
-                items = line.split('Adjacency lexical coverage: ', 1)[1].split()
-                row = dict(item.split('=', 1) for item in items)
-                slot = int(row['ordinal'])
-                seeds.require(len(items) == len(row) and slot >= 0 and slot not in owners and row['plane'] == '1'
+                row = _record(owners, line.split('Adjacency lexical coverage: ', 1)[1])
+                seeds.require(row['plane'] == '1'
                               and row['ownerPlane'] == '1' and row['revision'] == '0' and row['phase'] == phase
                               and row['known'] == row['pages'] and int(row['pages']) > 0,
                               'invalid owner coverage')
-                owners[slot] = row
+            elif 'Adjacency packed mixed proof: ' in line:
+                seeds.require(phase == 'restore' and opened and not saved and not settled,
+                              'misplaced packed posting certificate')
+                _record(packed, line.split('Adjacency packed mixed proof: ', 1)[1])
+            elif 'Saved LMDB adjacency posting repair for ' in line:
+                saved = True
+            elif line.startswith('Verified mixed posting '):
+                seeds.require(not settled, 'late mixed posting observation')
+                _record(observed, line.removeprefix('Verified mixed posting '))
             elif 'Adjacency lexical: ' in line:
                 workers.append(line)
             elif 'Adjacency lexical totals: ' in line:
@@ -164,7 +224,14 @@ def _coverage(log, phase):
         seeds.require(len(opened) == 1 and all(re.findall(rf'\b{k}=([\w/]+)\b', opened[0]) == [v]
                                                for k, v in expected.items()), 'non-posting restore work')
     saturation, anchor = _posting_quality(owners, workers if phase == 'build' else None)
-    return owners, compact[0], settled[0], saturation, anchor
+    mixed = {}
+    for slot, row in owners.items():
+        if (row['installed'] == 'regular' or row['reason'] == 'unfunded') and (
+                int(row.get('exceptions', 0)) > 0 or 0 <= int(row.get('literalRoots', -1)) < int(row['keys'])):
+            seeds.require(slot in observed, 'missing mixed posting observation')
+            mixed[slot] = _mixed_proof(row, observed.pop(slot), packed)
+    seeds.require(not observed and not packed, 'unexpected mixed posting evidence')
+    return owners, compact[0], settled[0], saturation, anchor, mixed
 
 
 def _posting_quality(owners, workers):
@@ -201,9 +268,11 @@ def _posting_quality(owners, workers):
 
 
 def _extension(build, prep, final, saved, *, allow_partial_postings=False):
-    original, compact, initial, _, anchor = build
-    before, intermediate, settled, _, _ = _coverage(prep, 'restore')
-    after, restored, last, saturated, _ = _coverage(final, 'restore')
+    original, compact, initial, _, anchor, primary = build
+    before, intermediate, settled, _, _, prepared = _coverage(prep, 'restore')
+    after, restored, last, saturated, _, repeated = _coverage(final, 'restore')
+    seeds.require(primary.items() <= prepared.items() and prepared == repeated,
+                  'mixed posting correction identity changed')
     seeds.require(original.keys() == before.keys() == after.keys() and compact == intermediate == restored
                   and 'lexical=ready,' in initial and 'lexical=restored,' in last,
                   'owner set, compact contents or readiness changed')
@@ -213,7 +282,12 @@ def _extension(build, prep, final, saved, *, allow_partial_postings=False):
         owner = int(row['ownerOrdinal'])
         old, new = original[slot], after[slot]
         stable = row.keys() - {'phase', 'offered', 'reason'}
-        seeds.require(old.keys() == row.keys() == new.keys() and all(old[k] == row[k] for k in stable)
+        opening = stable
+        if slot in prepared and slot not in primary:
+            seeds.require(old.get('exceptions') == '0' and row['reason'] == 'unfunded',
+                          'unexpected mixed posting origin')
+            opening = stable - {'exceptions'}
+        seeds.require(old.keys() == row.keys() == new.keys() and all(old[k] == row[k] for k in opening)
                       and row['reason'] != 'repair-pending' and new['reason'] not in ('unfunded', 'repair-pending'),
                       'incompatible or unresolved posting owner')
         # Fresh checkpoints store compact owners in the companion and regular owners in the primary.
@@ -227,13 +301,13 @@ def _extension(build, prep, final, saved, *, allow_partial_postings=False):
                           and new['installed'] == 'regular' and new['reason'] == 'companion'
                           and new['indexedRoots'] == '-1', 'unsupported posting extension')
             if slot == owner:
-                seeds.require(row.get('literalRoots') == row['keys'] and int(row['keys']) > 0,
-                              'unknown or mixed posting repair scope')
+                seeds.require(int(row['keys']) > 0 and (slot in prepared or row.get('literalRoots') == row['keys']),
+                              'unknown posting repair scope')
                 additions.append(slot)
             stable -= {'installed', 'indexedRoots', 'missingBlocks', 'incompleteBuckets', 'saturatedBuckets',
                        'refusedBuckets', 'discardedBuckets'}
         seeds.require(all(row[k] == new[k] for k in stable), 'unrelated coverage change')
-    keys = sum(int(before[i]['keys']) for i in additions)
+    keys = sum(int(before[i]['literalRoots']) for i in additions)
     reads = 0
     repair_anchor = repair_folded = None
     if saved:
@@ -242,6 +316,11 @@ def _extension(build, prep, final, saved, *, allow_partial_postings=False):
         seeds.require(len(found) == 1 and found == re.findall(work, settled) and int(found[0][0]) == keys
                       and 0 < int(found[0][1]) <= keys, 'wrong posting repair scope')
         reads = int(found[0][1])
+        if any(i in prepared for i in additions):
+            seeds.require(all(_count(before[i], 'inlineRoots') + _count(before[i], 'referenceLiterals')
+                              == _count(before[i], 'literalRoots') for i in additions)
+                          and reads == sum(_count(before[i], 'referenceLiterals') for i in additions),
+                          'wrong mixed posting dictionary read count')
         samples = r'\bpostingRepairAnchorCoverage=(\d+), postingRepairFoldedCoverage=(\d+)\b'
         widths = re.findall(samples, saved)
         seeds.require(len(widths) == 1 and widths == re.findall(samples, settled)

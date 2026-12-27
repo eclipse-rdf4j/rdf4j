@@ -177,7 +177,8 @@ Set `"preparePostingExtension": true` in the qualification profile to insert a p
 JVM between the build and the required final restore. Both reopens require the checkpoint
 on the same clone. Use a compatible reader with detailed lexical coverage and a compact
 posting companion. The [optional observer](SamplePostingExtension.java) compiles against
-the pinned reader only in this mode. The setting leaves admission policy and limits unchanged.
+the pinned reader for the extension or the substring panel. Extension checks run only
+when requested. The setting leaves admission policy and limits unchanged.
 
 The preparatory open may add only previously unoffered regular postings for incoming
 literal domains. The fixture checks the owner records, expected repair work, compact content
@@ -199,3 +200,47 @@ explicitly allows saturation or reduced anchor sampling, also set
 use a scale of 65,536 and are null without a repair. Missing blocks, refusals, discarded
 buckets, inconsistent aliases and unexpected writes remain errors. Qualification here
 covers this fixture's posting checks only.
+
+For a predicate containing both resources and literals the observer also records a digest
+of the excluded IDs, their count, the literal weight and the origin of the posting.
+One exceptional page may be repaired when the coverage and weight proofs agree. The
+observer checks the result again on the final restore. An existing primary owner must
+retain its original corrections. A missing or inconsistent proof invalidates the run.
+
+### Measure substring searches on the final restore
+
+Add `"benchmarkMixedLexical": true` to a pinned sample profile. The optional reader
+uses the verified whole-subject sample and [eleven cases per sample](mixed-panel.tsv).
+It runs an uncached `SELECT ?s ?o` with `CONTAINS(STR(?o), needle)` on author name
+strings (P2093) and titles (P1476). Cases include Tromsø, Cyrillic and Greek text,
+punctuation, a single character and deliberate misses. The query is case-sensitive.
+This diagnostic is separate from the original 105 queries and the RDF4J extension.
+
+Only the final restore runs the panel. All eleven timed executions finish before the
+separate telemetry executions begin. The reader prepares each query before timing,
+then measures first result or exhaustion, and the full drain. The controller checks
+bag digests, row counts and distinct terms. See `mixedLexical.cases` in `checkpoint.json`.
+Use the recorded dispatch for each execution. Counters belong to the telemetry execution.
+Root page transitions count logical work. They cannot establish disk reads or page faults.
+
+For comparison with the December 2026 521n trials, include these fields alongside the
+reader, JDK, sample counts and timeout in the existing profile.
+
+```json
+{
+  "jvmPreset": "521n",
+  "processors": 16,
+  "heapMiB": 16384,
+  "adjacencyMiB": 92160,
+  "unicodePostings": true,
+  "preparePostingExtension": true,
+  "benchmarkMixedLexical": true
+}
+```
+
+This preset requires JDK 27 with the Vector module for the experiment. It sets a 25%
+charge on mapped pages, 12 lexical workers, native Unicode postings, a 32 GiB streaming
+build allowance and a 94 GiB direct-memory limit. It disables feature-first and digit-only
+postings. See `jvmOptions` in the receipt for the exact options. Omit `jvmPreset` to keep
+the ordinary sample JVM settings. Qualifying partial coverage still requires the explicit
+acknowledgement above.

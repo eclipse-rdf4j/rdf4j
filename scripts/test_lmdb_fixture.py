@@ -161,6 +161,135 @@ def capture(path):
     return Seed('one', sha(pin), manifest['loader'], 'b' * 64, 3, 3, 6)
 
 
+class MixedPostingProof(unittest.TestCase):
+    """Exercise the three observer records without allocating a large repository."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.build, self.prep, self.final = (Path(folder.name) / name for name in ('build', 'prep', 'final'))
+
+    def write(self, path, *, primary=False, packed=1):
+        opening = path == self.build
+        preparing = path == self.prep and not primary
+        phase = 'build' if opening else 'restore'
+        present = primary or path == self.final
+        reason = 'installed' if primary else 'not-offered' if opening else 'unfunded' if preparing else 'companion'
+        common = (f'phase={phase} revision=0 plane=1 ownerPlane=1 missingBlocks=0 incompleteBuckets=0 '
+                  'saturatedBuckets=0 refusedBuckets=0 discardedBuckets=0')
+        compact = 'installed' if opening else 'companion'
+        lines = []
+        if not opening:
+            lines.append('Restored LMDB adjacency checkpoint for trial lexical=restored, lexicalPages=740/740, '
+                         'replayBytes=0, projectionRepair=skipped, momentRepair=skipped, numericRepair=skipped')
+        else:
+            lines.append(f'Adjacency lexical: trigramIndexes={int(primary)} anchorCoverage={65536 if primary else 0}'
+                         '/65536 incompleteBuckets=0 saturatedBuckets=0 refusedBuckets=0 discardedBuckets=0 '
+                         'missingBlocks=0 refusals=0 searchHeapRefusals=0 searchBudgetRefusals=0 bothCauses=0')
+        lines.extend([
+            f'Adjacency lexical coverage: {common} ordinal=0 ownerOrdinal=0 predicateId=80 pages=1 known=1 '
+            f'eligible=compact offered=compact installed=compact indexedRoots=2 keys=2 quads=2 reason={compact}',
+            f'Adjacency lexical coverage: {common} ordinal=37 ownerOrdinal=37 predicateId=4866 pages=739 known=739 '
+            f'literalPages=738 resourcePages=0 keys=756269 quads=756303 literalRoots=756267 inlineRoots={packed} '
+            f'referenceLiterals={756267-packed} exceptions={0 if opening and not primary else 2} inlineExceptions=0 '
+            f'eligible=regular offered={"none" if opening else "unknown"} installed={"regular" if present else "none"} '
+            f'indexedRoots={-1 if present else 0} reason={reason}',
+            f'Adjacency lexical totals: phase={phase} revision=0 domains=2 pages=740 known=740',
+        ])
+        status = 'lexical=ready' if opening else 'lexical=restored'
+        if preparing:
+            if packed:
+                lines.append('Adjacency packed mixed proof: revision=0 ordinal=37 plane=1 predicateId=4866 '
+                             'keys=756269 quads=756303 pages=739 corrections=2 packed=1 references=756266 '
+                             'packedWeight=1 referenceWeight=756300 resourceWeight=2 gapRoots=1024 unsupported=0')
+            status = (f'lexical=ready, postingRepairKeys=756267, postingRepairReads={756267-packed}, '
+                      'postingRepairAnchorCoverage=65536, postingRepairFoldedCoverage=65536')
+            self.saved = 'Saved LMDB adjacency posting repair for trial at revision 0 in 1 ms, ' + status
+            lines.append(self.saved)
+        if primary or not opening:
+            lines.append(f'Verified mixed posting ordinal=37 predicateId=4866 literalWeight=756301 exceptions=2 '
+                         f'gapRoots={0 if primary else 1024} derived={str(not primary).lower()} '
+                         f'companion={str(not primary and path == self.final).lower()} sha256={"a"*64}')
+        lines.append(f'Verified posting snapshot compact={"f"*64} pages=740, {status}, lexicalBytes=99')
+        path.write_text('\n'.join(lines) + '\n')
+
+    def prepare(self, **options):
+        self.saved = None
+        for path in self.build, self.prep, self.final:
+            self.write(path, **options)
+
+    def proof(self):
+        start = lmdb_fixture._coverage(self.build, 'build')
+        return lmdb_fixture._extension(start, self.prep, self.final, self.saved)
+
+    def test_only_literal_keys_are_repaired_and_only_references_are_read(self):
+        for packed in (1, 0):
+            with self.subTest(packed=packed):
+                self.prepare(packed=packed)
+                proof = self.proof()
+                self.assertEqual([37], proof['owners'])
+                self.assertEqual(756267, proof['keys'])
+                self.assertEqual(756267 - packed, proof['reads'])
+                self.assertTrue(proof['qualified'])
+
+    def test_mixed_primary_reuses_exact_exception_ids_without_repair(self):
+        self.prepare(primary=True)
+        self.assertEqual([], self.proof()['owners'])
+        self.final.write_text(self.final.read_text().replace('a' * 64, 'b' * 64))
+        with self.assertRaises(ValueError):
+            self.proof()
+
+    def test_mixed_extension_requires_exact_totals_and_complete_certificates(self):
+        for key, replacement in (('postingRepairKeys=756267', 'postingRepairKeys=756269'),
+                                 ('postingRepairReads=756266', 'postingRepairReads=756265'),
+                                 ('postingRepairReads=756266', 'postingRepairReads=0')):
+            with self.subTest(key=key, replacement=replacement):
+                self.prepare()
+                self.saved = self.saved.replace(key, replacement)
+                self.prep.write_text(self.prep.read_text().replace(key, replacement))
+                with self.assertRaises(ValueError):
+                    self.proof()
+        for field in ('gapRoots=1024', 'literalWeight=756301', 'exceptions=2', 'inlineRoots=1',
+                      'packedWeight=1', 'referenceWeight=756300', 'referenceLiterals=756266'):
+            with self.subTest(field=field):
+                self.prepare()
+                self.prep.write_text(self.prep.read_text().replace(' ' + field, ''))
+                with self.assertRaises(ValueError):
+                    self.proof()
+
+    def test_mixed_extension_rejects_missing_changed_and_unrelated_proofs(self):
+        for phase, before, after in (
+            (self.prep, 'packed mixed proof:', 'unavailable:'),
+            (self.prep, 'unsupported=0', 'unsupported=1'),
+            (self.prep, 'resourceWeight=2', 'resourceWeight=3'),
+            (self.prep, 'corrections=2', 'corrections=3'),
+            (self.prep, 'references=756266', 'references=756267'),
+            (self.prep, 'literalWeight=756301', 'literalWeight=756300'),
+            (self.prep, 'gapRoots=1024', 'gapRoots=4097'),
+            (self.prep, 'derived=true', 'derived=false'),
+            (self.prep, 'companion=false', 'companion=true'),
+            (self.prep, 'a' * 64, 'x' * 64),
+            (self.prep, 'exceptions=2', 'exceptions=-1'),
+            (self.final, 'Verified mixed posting', 'Absent mixed posting'),
+            (self.final, 'a' * 64, 'b' * 64),
+            (self.final, 'companion=true', 'companion=false'),
+            (self.final, 'inlineExceptions=0', 'inlineExceptions=1'),
+        ):
+            with self.subTest(phase=phase.name, changed=before):
+                self.prepare()
+                original = phase.read_text()
+                self.assertIn(before, original)
+                phase.write_text(original.replace(before, after))
+                with self.assertRaises(ValueError):
+                    self.proof()
+        for target in (self.build, self.prep, self.final):
+            self.prepare()
+            certificate = next(s for s in self.prep.read_text().splitlines() if 'packed mixed proof:' in s)
+            target.write_text(target.read_text() + certificate + '\n')
+            with self.assertRaises(ValueError):
+                self.proof()
+
+
 class Setup(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
