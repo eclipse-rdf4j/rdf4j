@@ -383,9 +383,97 @@ class LmdbJoinedNeedlePayloadTest {
 		}
 	}
 
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void groupsJoinedPrefixAndSuffixNeedles(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setInlineLiterals(true)
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			for (var c : List.of(actual, generic)) {
+				var vf = c.getValueFactory();
+				var label = vf.createIRI("urn:label");
+				var search = vf.createIRI("urn:search");
+				var owner = vf.createIRI("urn:owner");
+				var graph = vf.createIRI("urn:g");
+				var first = vf.createIRI("urn:first");
+				var second = vf.createIRI("urn:second");
+				var third = vf.createIRI("urn:third");
+				var a = vf.createIRI("urn:a");
+				var b = vf.createIRI("urn:b");
+
+				c.begin();
+				for (int i = 0; i < 8192; i++) {
+					c.add(vf.createIRI("urn:s" + (i % 32)), label, vf.createLiteral(i + "ordinary", "en"));
+				}
+				c.add(a, label, vf.createLiteral("Helm touring", "en"));
+				c.add(a, label, vf.createLiteral("Helm touring", "en"), graph);
+				c.add(b, label, vf.createLiteral("Helm touring", "en"));
+				c.add(b, label, vf.createLiteral("Touring Helm", "en"));
+				c.add(a, label, vf.createLiteral("Mint chip", "en"));
+				c.add(a, label, vf.createLiteral("Candy Mint", "en"));
+				c.add(a, label, vf.createLiteral("Candy Mint", "en"), graph);
+				c.add(first, search, vf.createLiteral("helm"));
+				c.add(first, search, vf.createLiteral("helm"), graph);
+				c.add(second, search, vf.createLiteral("helm"));
+				c.add(third, search, vf.createLiteral("mint"));
+				c.add(first, owner, a);
+				c.add(first, owner, b);
+				c.add(second, owner, b);
+				c.add(third, owner, a);
+				c.add(vf.createIRI("urn:empty"), owner, a);
+				var invalid = vf.createIRI("urn:invalid");
+				c.add(first, invalid, vf.createLiteral("helm"));
+				c.add(first, invalid, vf.createLiteral(17));
+				c.add(first, invalid, vf.createLiteral("mint", "fr"));
+				c.add(first, invalid, b);
+				var many = vf.createIRI("urn:many");
+				c.add(first, many, vf.createLiteral("helm"));
+				c.add(first, many, vf.createLiteral("mint"));
+				for (int i = 0; i < 7; i++) {
+					c.add(first, many, vf.createLiteral("fake" + i));
+				}
+				c.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String joined = OWNER + SEARCH + LABEL;
+			String optional = OWNER + "OPTIONAL { " + SEARCH + "} " + LABEL;
+			String starts = FILTER.replace("CONTAINS", "STRSTARTS");
+			String ends = FILTER.replace("CONTAINS", "STRENDS");
+			// Five helm requests and one mint request. Each term occurs at both boundaries on different IDs.
+			check(actual, generic, joined, 23, true);
+			check(actual, generic, joined, starts, 16, true);
+			check(actual, generic, joined, ends, 7, true);
+			check(actual, generic, optional, starts, 16, true);
+			check(actual, generic, optional, ends, 7, true);
+			check(actual, generic, optional, "FILTER(STRSTARTS(LCASE(STR(?o)), ?needle)"
+					+ " || (!BOUND(?needle) && STR(?o) = 'Mint chip'))", 17, false);
+			check(actual, generic, joined.replace("urn:search", "urn:invalid"), starts, 6, false);
+			check(actual, generic, joined.replace("urn:search", "urn:invalid"), ends, 2, false);
+			check(actual, generic, joined.replace("urn:search", "urn:many"), starts, 8, false);
+			check(actual, generic, joined.replace("urn:search", "urn:many"), ends, 6, false);
+		} finally {
+			try {
+				repository.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
 	private static void check(RepositoryConnection actual, RepositoryConnection generic, String patterns,
 			int expected, boolean postings) {
-		String where = " WHERE { " + patterns + FILTER + " }";
+		check(actual, generic, patterns, FILTER, expected, postings);
+	}
+
+	private static void check(RepositoryConnection actual, RepositoryConnection generic, String patterns,
+			String filter, int expected, boolean postings) {
+		String where = " WHERE { " + patterns + filter + " }";
 		var select = actual.prepareTupleQuery("SELECT *" + where);
 		var count = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
 		long before = NativeExpressionDomain.EVALUATIONS.get();

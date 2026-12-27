@@ -530,6 +530,15 @@ final class LmdbNativeProducerSchedule {
 							|| terminal.kind == LmdbNativeKernelIr.AGG_COUNT && terminal.col == keys.keyCol);
 			return new PageSite(filter.filterId, -1, reduce);
 		}
+		// A reverse subject list can prune this enumeration. The actual filter is
+		// on a neighbor, so no root test can be skipped and no weight can be reduced.
+		if (!aggregate && kernel.pipeline.size() >= 3 && kernel.pipeline.getFirst() == keys
+				&& kernel.pipeline.get(1) instanceof FilterValue filter && filter.probesUnaryMemo()
+				&& filter.args[0].kind == Operand.COL && filter.args[0].index == keys.valueCol
+				&& kernel.pipeline.get(2) instanceof Probe probe && probe.key.kind == Operand.COL
+				&& probe.key.index == keys.valueCol) {
+			return new PageSite(-1, -1, false);
+		}
 		if (terminal != null && instructionGrains.length == 0 && terminal.kind == LmdbNativeKernelIr.AGG_SUM
 				&& terminal.lexicalInput != null && terminal.col == keys.keyCol) {
 			return new PageSite(-1, terminal.lexicalInput.bindId(), true);

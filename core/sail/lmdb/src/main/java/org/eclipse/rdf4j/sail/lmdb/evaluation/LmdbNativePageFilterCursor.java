@@ -115,7 +115,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 								postingsOnly);
 		var union = tryPostings && recipe == null
 				? LmdbNativeLexicalCandidates.union(filter, pattern.o.slot, row, pattern.p.constant)
-				: null;
+				: start != null && recipe != null ? start.preferredUnion(row, recipe) : null;
 		boolean canScanPages = folded != null && recipe != null
 				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
 						: predicate != null || learned != null);

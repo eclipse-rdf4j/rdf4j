@@ -461,6 +461,100 @@ final class LmdbNativeLexicalUnionTest {
 	}
 
 	@Test
+	void pricesAndOpensTheNecessaryUnionInsteadOfTheCommonStream() throws Exception {
+		var driver = commonStream();
+		assertThat(driver.offer(row).ids()).isEqualTo(6);
+		assertThat(driver.preview(row)).contains("at most 6 candidate IDs");
+		verify(source, never()).newProbe(any());
+		var subjects = new ArrayList<Long>();
+		try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+			assertThat(cursor).isNotNull();
+			while (cursor.next()) {
+				subjects.add(row.slots[0]);
+			}
+		}
+		assertThat(subjects).containsExactlyInAnyOrder(132L, 132L, 133L);
+		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
+		verify(view, never()).lexicalCandidateBatches(eq("quartz"), eq(false), any());
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "cost", "missing", "bounded", "ordered", "stale", "cancel", "budget" })
+	void selectsOnlyCompleteFundedAlternativesBeforeOpeningTheStream(String reason) throws Exception {
+		var driver = commonStream();
+		boolean retain = reason.equals("cost") || reason.equals("missing") || reason.equals("bounded");
+		if (reason.equals("cost")) {
+			when(metadata.lexicalPostings(11, "helmet", false))
+					.thenReturn(new LexicalPostingProfile(3, 0, 3, 1_000_000_000, 0));
+		} else if (reason.equals("missing")) {
+			when(metadata.lexicalPostings(11, "widget", false)).thenReturn(null);
+		} else if (reason.equals("bounded")) {
+			row.demand = NativeRowDemand.FIRST;
+		} else if (reason.equals("stale") || reason.equals("cancel")) {
+			when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+				if (reason.equals("cancel")) {
+					row.cancellation.requestCancellation();
+				}
+				return null;
+			});
+		}
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			if (reason.equals("budget")) {
+				LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+			}
+			if (reason.equals("cancel")) {
+				assertThatThrownBy(() -> LmdbNativePageFilterCursor.open(driver, row))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else if (retain) {
+				if (reason.equals("bounded")) {
+					assertThat(driver.offer(row)).isNull();
+				} else {
+					assertThat(driver.offer(row).ids()).isEqualTo(4097);
+				}
+				try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+					assertThat(cursor).isNotNull();
+					verify(view).lexicalCandidateBatches(eq("quartz"), eq(false), any());
+					verify(view, never()).lexicalCandidates("helmet", false);
+				}
+			} else {
+				var input = reason.equals("ordered") ? row.forCostingEncounterOrder() : row;
+				assertThat(LmdbNativePageFilterCursor.open(driver, input)).isNull();
+			}
+			if (reason.equals("budget") || reason.equals("ordered")) {
+				verify(source, never()).newProbe(any());
+			} else {
+				verify(view).close();
+				verify(probe).close();
+			}
+			verify(view, never()).find(anyLong());
+			assertThat(tested).isEmpty();
+			assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	private LmdbNativeLexicalCandidates.Start commonStream() throws Exception {
+		var either = start();
+		var required = new LmdbNativeCompiledBoolean(2L, input -> input.id(1) == 35
+				? LmdbNativeTruth.ERROR
+				: LmdbNativeTruth.TRUE, scalar("quartz"));
+		var both = new BooleanCombinationFilter(either.filter(), required, true);
+		var driver = new LmdbNativeLexicalCandidates.Start(either.labels(), both, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(5000));
+		stream("quartz", 4097, batch -> {
+			throw new AssertionError("Do not pull the stream to select a cursor");
+		});
+		return driver;
+	}
+
+	@Test
 	void unavailableNestedArmRetainsFullConjunctAcrossProviderReuse() throws Exception {
 		var either = start();
 		var required = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, scalar("quartz"));

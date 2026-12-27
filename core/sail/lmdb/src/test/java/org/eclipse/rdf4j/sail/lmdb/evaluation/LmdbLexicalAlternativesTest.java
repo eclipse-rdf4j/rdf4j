@@ -195,6 +195,59 @@ class LmdbLexicalAlternativesTest {
 		}
 	}
 
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void narrowAlternativesDriveACommonConjunct(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			for (var c : List.of(actual, generic)) {
+				var vf = c.getValueFactory();
+				var p = vf.createIRI("urn:gram");
+				c.begin();
+				for (int i = 0; i < 262144; i++) {
+					c.add(p, p, vf.createLiteral(i + (i < 8192 ? " Quartz" : " ordinary"), "en"));
+				}
+				for (String text : List.of("HeLMET Quartz", "Widget Quartz", "Helmet Widget Quartz",
+						"hel elm Quartz", "Helmet qua uar", "widget Quartz")) {
+					var value = vf.createLiteral(text, "en");
+					c.add(p, p, value);
+					c.add(p, p, value, p);
+				}
+				c.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String either = "(" + contains("helm") + " || CONTAINS(STR(?o), 'Widg'))";
+			String common = contains("quar");
+			for (String condition : List.of(either + " && " + common, common + " && " + either,
+					either + ") FILTER(" + common, common + ") FILTER(" + either)) {
+				String query = "SELECT ?s ?o WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";
+				var prepared = actual.prepareTupleQuery(query);
+				try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(query).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(query)
+							.hasSize(6)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(prepared.explain(Explanation.Level.Telemetry).toString()).as(query)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalCandidateIdsActual=6\\b")
+						.containsPattern("nativeRowTermDomainInputRowsActual=6\\b");
+			}
+		} finally {
+			try {
+				repository.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
 	private static String contains(String term) {
 		return "CONTAINS(LCASE(STR(?o)), '" + term + "')";
 	}

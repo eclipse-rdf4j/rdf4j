@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PageCandidates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -56,6 +58,96 @@ final class LmdbNativeHashMembershipTest {
 			"unpriced", "sweep", "limited", "ordered", "unknownCount", "expensive" })
 	void sharedKernelRequiresCompleteCheapCandidates(String path) throws Exception {
 		checkSharedKey(path, true);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "ordered", "absent", "small", "manyLabels", "unknown", "partial", "overflow", "cap",
+			"allSubjects", "cost",
+			"cancel", "cancelLast", "failure" })
+	void reverseSubjectsRequireCompleteAndAffordableRuns(String path) throws IOException {
+		var source = mock(NativeLmdbQuerySource.class);
+		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var incoming = mock(NativeAdjacency.class);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance(), new SingletonSet());
+		when(source.adjacencyKeyDomainCardinality(11, true)).thenReturn(path.equals("unknown")
+				? OptionalLong.empty()
+				: OptionalLong.of(path.equals("small") ? 32 : 8192));
+		long[] labels = path.equals("manyLabels") ? new long[129] : new long[] { 1024, 1026 };
+		if (List.of("small", "unknown", "manyLabels").contains(path)) {
+			assertThat(PageCandidates.subjects(11, labels, row)).isNull();
+			verify(source, never()).newProbe(any());
+			return;
+		}
+		when(source.newProbe(any())).thenReturn(lookup);
+		if (path.equals("failure")) {
+			when(lookup.adjacency(11, false)).thenThrow(new IOException("Cannot borrow incoming view"));
+			assertThat(PageCandidates.subjects(11, labels, row)).isNull();
+			verify(lookup).close();
+			return;
+		}
+		when(lookup.adjacency(11, false)).thenReturn(incoming);
+		when(incoming.findBatch(eq(labels), eq(0), eq(2), any(long[].class), eq(0))).thenAnswer(call -> {
+			long[] handles = call.getArgument(3);
+			handles[0] = 1;
+			handles[1] = switch (path) {
+			case "partial" -> NativeAdjacency.NOT_COVERED;
+			case "absent" -> NativeAdjacency.NOT_FOUND;
+			default -> 2L;
+			};
+			if (path.equals("cancel")) {
+				row.cancellation.requestCancellation();
+			}
+			return handles[1] > 0 ? 2 : 1;
+		});
+		when(incoming.size(1)).thenReturn(3L);
+		when(incoming.size(2)).thenReturn(switch (path) {
+		case "overflow" -> Long.MAX_VALUE;
+		case "cap" -> 1025L;
+		case "allSubjects" -> 8192L;
+		case "cost" -> 128L;
+		default -> 1L;
+		});
+		when(incoming.neighborAt(1, 0)).thenReturn(Long.MIN_VALUE);
+		when(incoming.neighborAt(1, 1)).thenReturn(Long.MAX_VALUE);
+		when(incoming.neighborAt(1, 2)).thenReturn(Long.MAX_VALUE);
+		when(incoming.neighborAt(2, 0)).thenAnswer(call -> {
+			if (path.equals("cancelLast")) {
+				row.cancellation.requestCancellation();
+			}
+			return Long.MIN_VALUE + 1;
+		});
+		if (path.startsWith("cancel")) {
+			assertThatThrownBy(() -> PageCandidates.subjects(11, labels, row))
+					.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+							signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+		} else {
+			var mask = PageCandidates.subjects(11, labels, row);
+			if (path.equals("ordered") || path.equals("absent")) {
+				assertThat(mask).isNotNull();
+				assertThat(mask.retainedBytes()).isBetween(1L, PageCandidates.SUBJECT_BYTES);
+				// Slots 63–65 straddle the sign bit. A repeated graph must not duplicate a root.
+				var page = mock(NativeAdjacency.AdjacencyPageCursor.class);
+				when(page.orderedRowIds()).thenReturn(true);
+				when(page.firstRow()).thenReturn(Long.MAX_VALUE - 63);
+				when(page.lastRow()).thenReturn(Long.MIN_VALUE + 63);
+				when(page.rowAt(anyInt())).thenAnswer(call -> Long.MAX_VALUE - 63 + (int) call.getArgument(0));
+				long second = path.equals("absent") ? 1 : 3;
+				assertThat(Arrays.copyOf(mask.select(page, 128), 2)).containsExactly(Long.MIN_VALUE, second);
+				// The same root may carry additional weight at the next page boundary.
+				when(page.firstRow()).thenReturn(Long.MIN_VALUE);
+				when(page.lastRow()).thenReturn(Long.MIN_VALUE + 1);
+				when(page.rowAt(anyInt())).thenAnswer(call -> Long.MIN_VALUE + (int) call.getArgument(0));
+				assertThat(mask.select(page, 2)[0]).isEqualTo(second);
+				assertThat(mask.select(page, 1025)).isNull();
+			} else {
+				assertThat(mask).isNull();
+				verify(incoming, never()).neighborAt(anyLong(), anyLong());
+			}
+		}
+		verify(incoming).close();
+		verify(lookup).close();
 	}
 
 	private static void checkSharedKey(String path, boolean kernel) throws Exception {

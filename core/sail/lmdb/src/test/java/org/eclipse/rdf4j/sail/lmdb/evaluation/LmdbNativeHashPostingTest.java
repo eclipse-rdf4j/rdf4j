@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -178,8 +179,7 @@ class LmdbNativeHashPostingTest {
 					assertThat(
 							metric(ir, fromBuild ? "lexicalIrProbePostingIdsActual" : "lexicalIrScanPostingIdsActual"))
 									.isNull();
-					assertThat(metric(ir, "lexicalPostingRejectsActual")).isGreaterThan(8000L);
-					assertThat(metric(ir, "lexicalPostingProbesActual")).isGreaterThan(8000L);
+					checkReverseWork(ir, route);
 					assertThat(budget.usedBytes()).isZero();
 					if (!route.equals("auto")) {
 						var first = (SailTupleQuery) actual.prepareTupleQuery(text);
@@ -191,6 +191,7 @@ class LmdbNativeHashPostingTest {
 						assertThat(budget.usedBytes()).isZero();
 					}
 				}
+				checkMembershipOnly(actual, text, expected, reporter);
 				// Leave room for the kernel while refusing the optional posting workspace.
 				long capacity = LmdbNativeLexicalCandidates.Union.BYTES - 1;
 				var limited = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
@@ -302,11 +303,11 @@ class LmdbNativeHashPostingTest {
 						: "nativeIrGeneratedFillEntriesActual")).isPositive();
 				assertThat(metric(plan, "nativeIrValueFilterEvaluationsActual")).as(route).isBetween(1L, 128L);
 				assertThat(metric(plan, "lexicalIrProbePostingIdsActual")).isBetween(3L, 64L);
-				assertThat(metric(plan, "lexicalPostingProbesActual")).isGreaterThan(8000L);
-				assertThat(metric(plan, "lexicalPostingRejectsActual")).isGreaterThan(8000L);
+				checkReverseWork(plan, route);
 				assertThat(metric(plan, "nativeIrRowsPackedActual")).isEqualTo(expected.size());
 				assertThat(budget.usedBytes()).isZero();
 			}
+			checkMembershipOnly(actual, text, expected, reporter);
 			long capacity = LmdbNativeLexicalCandidates.Union.BYTES - 1;
 			var limited = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
 			LmdbNativeHashJoin.queryMemoryOverride = limited;
@@ -323,8 +324,70 @@ class LmdbNativeHashPostingTest {
 			var outer = reference(generic, nullable);
 			assertThat(outer).filteredOn(row -> !row.hasBinding("other")).hasSize(2048);
 			assertThat(outer).filteredOn(row -> row.hasBinding("other") && !row.hasBinding("tag")).hasSize(1);
-			measuredSharedRows(actual, nullable, outer, "auto", reporter);
+			assertThat(measuredSharedRows(actual, nullable, outer, "auto", reporter).toString())
+					.doesNotContain("lexicalIrReverseProbesActual=");
+			String ordered = text + " ORDER BY ?item ?other ?label ?tag LIMIT 10 OFFSET 4";
+			var slice = (SailTupleQuery) actual.prepareTupleQuery(ordered);
+			slice.setLmdbResultCacheRequested(false);
+			try (var rows = slice.evaluate()) {
+				assertThat(QueryResults.asList(rows)).containsExactlyElementsOf(reference(generic, ordered));
+			}
+			// ORDER BY is a downstream sort here. It must still consume the complete bag.
+			var sorted = slice.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(metric(sorted, "nativeSortsActual")).isOne();
+			assertThat(metric(sorted, "nativeIrRowsConsumedActual")).isEqualTo(expected.size());
+			checkReverseWork(sorted, "drained sort");
+			var first = (SailTupleQuery) actual.prepareTupleQuery(text + " LIMIT 2");
+			first.setLmdbResultCacheRequested(false);
+			try (var rows = first.evaluate()) {
+				assertThat(QueryResults.asList(rows)).hasSize(2).isSubsetOf(expected);
+			}
+			assertThat(first.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalIrReverseProbesActual=");
 			assertThat(budget.usedBytes()).isZero();
+			// Cross the per-list subject cap, then grow until the matching label
+			// reaches the entire driver and the optimizer prefers incoming keys.
+			int start = 1;
+			for (int end : new int[] { 1025, 8192 }) {
+				for (var connection : List.of(actual, generic)) {
+					connection.begin();
+					for (int i = start; i < end; i++) {
+						connection.add(vf.createIRI("urn:i" + i), label, vf.createLiteral("Qxzy 0", "en"));
+					}
+					connection.commit();
+				}
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				var widened = reference(generic, text);
+				assertThat(widened).hasSize(16 + 7 * (end - 1));
+				var bag = widened.stream().collect(Collectors.groupingBy(row -> row, Collectors.counting()));
+				for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
+					var broad = (SailTupleQuery) actual.prepareTupleQuery(text);
+					broad.setLmdbResultCacheRequested(false);
+					if (!route.equals("auto")) {
+						broad.setForcedLmdbExecutionStrategy(route);
+					}
+					try (var rows = broad.evaluate()) {
+						var result = QueryResults.asList(rows)
+								.stream()
+								.collect(Collectors.groupingBy(row -> row, Collectors.counting()));
+						assertThat(result).as(route).isEqualTo(bag);
+					}
+					var work = broad.explain(Explanation.Level.Telemetry);
+					var expensive = work.toGenericPlanNode();
+					assertThat(metric(expensive, "lexicalIrReverseIdsActual")).isNull();
+					if (!route.equals("auto")) {
+						assertThat(work.toString()).contains("nativeExecutionPath=" + route + ",");
+						// Both skewed shapes start on the incoming mirror. Neither
+						// needs a second set of reverse probes or a driver scan.
+						assertThat(metric(expensive, "lexicalIrReverseProbesActual")).isNull();
+						assertThat(metric(expensive, "nativeIrRootsVisitedActual")).isBetween(1L, 128L);
+						assertThat(metric(expensive, "nativeIrNeighborValuesCopiedActual")).isBetween(1L, 128L);
+						assertThat(metric(expensive, "nativeIrRowsPackedActual")).isEqualTo(widened.size());
+					}
+					assertThat(budget.usedBytes()).isZero();
+				}
+				start = end;
+			}
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			repository.shutDown();
@@ -847,6 +910,37 @@ class LmdbNativeHashPostingTest {
 		String label = "{ ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
 		String select = "SELECT ?item ?label WHERE { %s %s }";
 		return List.of(select.formatted(member, label), select.formatted(label, member));
+	}
+
+	private static void checkReverseWork(GenericPlanNode plan, String route) {
+		assertThat(metric(plan, "lexicalIrReverseProbesActual")).as(route).isBetween(1L, 64L);
+		assertThat(metric(plan, "lexicalIrReverseIdsActual")).as(route).isBetween(1L, 64L);
+		assertThat(metric(plan, "nativeIrNeighborValuesCopiedActual")).as(route).isBetween(1L, 128L);
+		assertThat(metric(plan, "nativeIrRootsVisitedActual")).as(route).isBetween(1L, 64L);
+		assertThat(metric(plan, "lexicalPostingProbesActual")).as(route).isBetween(1L, 128L);
+	}
+
+	private static void checkMembershipOnly(SailRepositoryConnection actual, String text, List<BindingSet> expected,
+			TestReporter reporter) {
+		// Admit object membership but deny the additional inverse subject list.
+		long delegated = LmdbNativeLexicalCandidates.Union.BYTES + 4096;
+		var membership = LmdbQueryMemoryManager.createForTesting(delegated, delegated);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = membership;
+		try {
+			for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
+				var plain = measuredSharedRows(actual, text, expected, route, reporter);
+				var plan = plain.toGenericPlanNode();
+				assertThat(metric(plan, "lexicalIrReverseProbesActual")).isNull();
+				assertThat(metric(plan, "lexicalPostingProbesActual")).isGreaterThan(8000L);
+				assertThat(metric(plan, "lexicalPostingRejectsActual")).isGreaterThan(8000L);
+				assertThat(metric(plan, "nativeIrNeighborValuesCopiedActual")).isGreaterThan(8000L);
+				assertThat(metric(plan, "nativeIrValueFilterEvaluationsActual")).isBetween(1L, 128L);
+				assertThat(membership.usedBytes()).isZero();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
 	}
 
 	private static Explanation measuredSharedRows(SailRepositoryConnection actual, String text,

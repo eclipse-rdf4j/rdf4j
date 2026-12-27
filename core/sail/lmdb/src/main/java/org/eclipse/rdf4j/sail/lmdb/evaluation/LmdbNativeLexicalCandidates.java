@@ -856,6 +856,92 @@ final class LmdbNativeLexicalCandidates {
 			Arrays.sort(ids, 0, size);
 		}
 
+		// The caller funds one bounded inverse lookup before the first page can advance.
+		private static final int MAX_LABELS = 128;
+		private static final int MAX_SUBJECTS = 1024;
+		static final long SUBJECT_BYTES = WINDOW_BYTES + 256L + (MAX_LABELS + MAX_SUBJECTS) * Long.BYTES;
+
+		private PageCandidates(long[] subjects) {
+			charge = WINDOW_BYTES + 16L + subjects.length * Long.BYTES;
+			ids = subjects;
+			size = ids.length;
+		}
+
+		long retainedBytes() {
+			return charge;
+		}
+
+		// Use only the complete inverse of the enumerated predicate. A posting may have
+		// been selected from a different predicate with unrelated subject IDs.
+		static PageCandidates subjects(long predicate, long[] labels, RowState row) {
+			if (labels.length > MAX_LABELS) {
+				return null;
+			}
+			long roots = row.source.adjacencyKeyDomainCardinality(predicate, true).orElse(0);
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double setup = prior.coefficient(Feature.OPEN) + labels.length * prior.coefficient(Feature.ADJACENCY_PROBE);
+			double scan = prior.coefficient(Feature.SCANNED_ROW);
+			if (setup >= roots * scan) {
+				return null;
+			}
+			var cancellation = row.cursorCancellation();
+			cancellation.checkpointNow();
+			long[] subjects;
+			try (var probe = row.source.newProbe(cancellation);
+					var view = probe.adjacency(predicate, false)) {
+				if (view == null) {
+					return null;
+				}
+				long[] handles = new long[labels.length];
+				view.findBatch(labels, 0, labels.length, handles, 0);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrReverseProbesActual", labels.length);
+				cancellation.checkpointNow();
+				int count = 0;
+				for (long handle : handles) {
+					if (handle == NativeAdjacency.NOT_FOUND) {
+						continue;
+					}
+					if (handle <= 0) {
+						return null;
+					}
+					long degree = view.size(handle);
+					if (degree < 0 || degree > MAX_SUBJECTS - count) {
+						return null;
+					}
+					count += (int) degree;
+				}
+				// Count every physical entry, even repeated subjects and graph copies.
+				// Credit one saved neighbor per absent root. Price a ten-step page
+				// lookup per candidate on the same 1024-row geometry as the mask.
+				int depth = Integer.SIZE - Integer.numberOfLeadingZeros(count);
+				double work = setup + count * (scan + 10 * prior.coefficient(Feature.MEMBERSHIP_TEST)
+						+ depth * prior.coefficient(Feature.SORT_N_LOG2_N));
+				if (work >= (roots - count) * scan) {
+					return null;
+				}
+				subjects = new long[count];
+				int at = 0;
+				for (long handle : handles) {
+					if (handle > 0) {
+						long degree = view.size(handle);
+						for (int i = 0; i < degree; i++) {
+							row.cancellation.poll(at);
+							subjects[at++] = view.neighborAt(handle, i) ^ Long.MIN_VALUE;
+						}
+					}
+				}
+			} catch (IOException unavailable) {
+				// Nothing was published. The existing object membership is still valid.
+				cancellation.checkpointNow();
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrReverseIoDeclinesActual", 1);
+				return null;
+			}
+			Arrays.sort(subjects);
+			cancellation.checkpointNow();
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrReverseIdsActual", subjects.length);
+			return new PageCandidates(subjects);
+		}
+
 		private PageCandidates(PageCandidates loaded) {
 			charge = WINDOW_BYTES;
 			ids = loaded.ids;
@@ -1084,9 +1170,9 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		static NeedleValues open(SlotPlan input, RowState row) throws IOException {
-			// Only a plain request edge may supply the optional needle. The complete outer
-			// CONTAINS checked below errors on an unbound RHS, so unmatched requests cannot
-			// survive. A condition inside OPTIONAL or a recovering outer expression must decline.
+			// Only a plain request edge may supply the optional needle. Each supported outer
+			// predicate errors on an unbound RHS, so unmatched requests cannot survive.
+			// A condition inside OPTIONAL or a recovering outer expression must decline.
 			if (input instanceof FilterPlan filter && filter.arg instanceof LeftJoinPlan optional
 					&& optional.lexicalSharedSlots == null && optional.lexicalProblemSlots == null
 					&& optional.left instanceof MultiJoinPlan left && left.filters.length == 0
@@ -1160,8 +1246,14 @@ final class LmdbNativeLexicalCandidates {
 			if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != mask
 					|| !(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 2
 					|| LmdbNativeFunctionLibrary.entry(call) == null
-					|| KernelScalar.operation(call) != KernelScalar.Operation.CONTAINS
 					|| !(call.getArgs().get(1) instanceof Var needle) || needle.hasValue()) {
+				return null;
+			}
+			// A prefix or suffix implies containment. The original filter still checks the boundary
+			// on each candidate with the exact request term bound.
+			var operation = KernelScalar.operation(call);
+			if (operation != KernelScalar.Operation.CONTAINS && operation != KernelScalar.Operation.STARTS_WITH
+					&& operation != KernelScalar.Operation.ENDS_WITH) {
 				return null;
 			}
 			int slot = plan.frozenSlotResolver().slot(needle.getName());
@@ -1817,14 +1909,40 @@ final class LmdbNativeLexicalCandidates {
 					&& filter.capabilities().effects() == EffectClass.PURE;
 		}
 
-		// An unpriced conjunct may need a stream to repair missing coverage. A bounded,
-		// complete union is also sufficient. The original filter still verifies every survivor.
-		private Union repairAlternative(RowState row, Recipe driver) {
+		private Union smallAlternative(RowState row) {
 			if (!canCombine(row)) {
 				return null;
 			}
 			var either = requiredUnion(filter, labels.o.slot, row, labels.p.constant);
-			if (either == null || either.streaming() || !smallPosting(either.profile())) {
+			return either != null && !either.streaming() && smallPosting(either.profile()) ? either : null;
+		}
+
+		// A complete, cheaper disjunction can drive the full residual instead of
+		// streaming a common mandatory term. Never open a posting just to price it.
+		Union preferredUnion(RowState row, Recipe driver) {
+			var either = smallAlternative(row);
+			if (either == null) {
+				return null;
+			}
+			var metadata = row.source.accessMetadata();
+			return metadata == null || metadata.scope() == null ? null
+					: preferredUnion(either, metadata.lexicalPostings(labels.p.constant, driver.needle(),
+							driver.mode() == CaseMode.LOWER));
+		}
+
+		private Union preferredUnion(Union either, LexicalPostingProfile driver) {
+			if (either == null || !Union.valid(driver) || driver.maximumIds() <= LIMIT) {
+				return null;
+			}
+			double extra = LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
+			return Anchors.price(either.profile(), extra, false) < Anchors.price(driver, extra, false) ? either : null;
+		}
+
+		// An unpriced conjunct may need a stream to repair missing coverage. A bounded,
+		// complete union is also sufficient. The original filter still verifies every survivor.
+		private Union repairAlternative(RowState row, Recipe driver) {
+			var either = smallAlternative(row);
+			if (either == null) {
 				return null;
 			}
 			var metadata = row.source.accessMetadata();
@@ -2177,7 +2295,13 @@ final class LmdbNativeLexicalCandidates {
 			var metadata = row.source.accessMetadata();
 			var posting = metadata == null || metadata.scope() == null ? null
 					: choices.forRows(metadata, labels.p.constant, row, filter);
-			return posting == null ? null : posting.profile;
+			if (posting == null) {
+				return null;
+			}
+			var either = posting.profile.maximumIds() > LIMIT
+					? preferredUnion(smallAlternative(row), posting.profile)
+					: null;
+			return either == null ? posting.profile : either.profile();
 		}
 
 		// Only immutable metadata is available to Optimized explain. Never bind a subject

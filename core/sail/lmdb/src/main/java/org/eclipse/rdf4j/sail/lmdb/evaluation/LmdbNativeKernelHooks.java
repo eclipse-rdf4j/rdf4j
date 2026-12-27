@@ -39,6 +39,8 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PageCandidates;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
@@ -451,23 +453,53 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var ids = LmdbNativeLexicalCandidates.PostingFilter.sharedRows(first.predicate, second.predicate,
 					hook.source.filter, hook.argSlots[0], row);
 			if (ids != null) {
-				sharedRows = new SharedRows(filter.filterId, ids);
-				retained = 64L + arrayBytes(ids.length, Long.BYTES);
+				PageCandidates subjects = null;
+				if (memory.tryGrowIfAvailable(PageCandidates.SUBJECT_BYTES)) {
+					workspace += PageCandidates.SUBJECT_BYTES;
+					subjects = PageCandidates.subjects(first.predicate, ids, row);
+				}
+				sharedRows = new SharedRows(filter.filterId, ids, scan.adjacency, subjects);
+				retained = 64L + arrayBytes(ids.length, Long.BYTES)
+						+ (subjects == null ? 0 : subjects.retainedBytes());
 			}
 		} finally {
 			memory.release(workspace - retained);
 		}
 	}
 
-	private static final class SharedRows {
+	private static final class SharedRows implements PageProgram {
 		private final int filterId;
 		private final long[] ids;
+		private final int adjacency;
+		private final PageCandidates subjects;
 		private long probes;
 		private long rejected;
 
-		private SharedRows(int filterId, long[] ids) {
+		private SharedRows(int filterId, long[] ids, int adjacency, PageCandidates subjects) {
 			this.filterId = filterId;
 			this.ids = ids;
+			this.adjacency = adjacency;
+			this.subjects = subjects;
+		}
+
+		@Override
+		public int decision(long pageOrdinal, AdjacencyPageCursor page) {
+			return 0;
+		}
+
+		@Override
+		public long[] candidateRows(AdjacencyPageCursor page, int rows) {
+			return page.orderedRowIds() ? subjects.select(page, rows) : null;
+		}
+
+		@Override
+		public void finishPage() {
+			// This mask has no learned outcomes.
+		}
+
+		@Override
+		public void close() {
+			// Both arrays are owned by the same query hook, including on early close.
 		}
 
 		private boolean rejects(long id) {
@@ -622,6 +654,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public PageProgram pageProgram(NativeLmdbQuerySource.NativeAdjacency view, int adjacency, int filter, int bind) {
+		if (filter < 0 && bind < 0) {
+			return sharedRows != null && sharedRows.adjacency == adjacency && sharedRows.subjects != null
+					? sharedRows
+					: null;
+		}
 		if (scratch.pageProgram != null || view.pageCount() <= 0
 				|| adjacencyRequests[adjacency].bySubject && filter < 0) {
 			return null;
