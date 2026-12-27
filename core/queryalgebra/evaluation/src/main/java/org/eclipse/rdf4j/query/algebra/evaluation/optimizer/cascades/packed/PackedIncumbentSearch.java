@@ -1285,7 +1285,19 @@ final class PackedIncumbentSearch {
 						} else {
 							memo.addWinnerPhysicalCosts(childWinnerIds, 0, childCount, costEstimate);
 						}
-						totalCost = saturatedAdd(childCost, localObjective);
+						if (query.relOperator(logicalExpressionId) == PackedRelOp.DIFFERENCE && childCount == 2) {
+							/*
+							 * The typed anti-join of the same MINUS holds its right side in the predicate, so its local
+							 * price is already right + (build + probes + results) and the left side is added last. Add
+							 * the terms in that order here too: another order can differ in the last bit, and that bit
+							 * would choose between two forms with the same price. The order is a contract with
+							 * LmdbMappedSemiAntiCosting.applyIndependentMaterialization; change both or neither.
+							 */
+							totalCost = saturatedAdd(memo.winnerTotalCost(childWinnerIds[0]),
+									saturatedAdd(memo.winnerTotalCost(childWinnerIds[1]), localObjective));
+						} else {
+							totalCost = saturatedAdd(childCost, localObjective);
+						}
 					} else {
 						totalCost = costSession.objectiveScore(costEstimate);
 					}

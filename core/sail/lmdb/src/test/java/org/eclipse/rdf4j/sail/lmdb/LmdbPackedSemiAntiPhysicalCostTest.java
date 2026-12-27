@@ -63,6 +63,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeMembershipFootprint;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.stubbing.Answer;
@@ -146,6 +147,41 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 		assertEquals(304 + 4096 + 912 + 240, reserved);
 		assertEquals(reserved, output.plannedDoubleMetric("plannedCostPeakMemoryBytes", Double.NaN));
 		assertEquals(reserved, output.plannedDoubleMetric("plannedSemiAntiRhsReservationBytes", Double.NaN));
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0.1, 1.0, 3.3", "0.2, 3.0, 1.1", "79138.04894688848, 9869.0, 92096.45822019625" })
+	void bothFormsOfAMinusAddTheirPriceInTheSameOrder(double rightPrice, double rightRows, double leftRows) {
+		var call = PackedCostTestSupport.difference(defaultGraph(), Fixture.pattern("left"), Fixture.pattern("right"));
+		var right = new PackedCostEstimate();
+		right.setRows(rightRows, rightPrice);
+		var context = PackedCostTestSupport.withIndependentRight(
+				call.standaloneContext(leftRows, rightRows, 0, 0), right);
+		var costing = new LmdbMappedSemiAntiCosting(nativeMappedModel(), call.query());
+		var difference = new PackedCostEstimate();
+		difference.setRows(leftRows, leftRows);
+		assertTrue(costing.refine(call.differenceRelationId(), new int[0], null, context, difference, false));
+		var antiJoin = new PackedCostEstimate();
+		antiJoin.setRows(leftRows, leftRows);
+		assertTrue(costing.refine(materializedMinusAntiJoin(call.query()), new int[0], null, context, antiJoin, false));
+
+		assertEquals(rightRows, antiJoin.hashBuildRows() - right.hashBuildRows());
+		assertEquals((rightRows + leftRows) + leftRows, difference.workRows(),
+				"the Difference charges the build, one probe and one result per left row");
+		// The packed search adds the right side to the Difference, the typed form contains it. No tolerance: two forms
+		// with the same price must tie, or the last bit of a sum selects the plan.
+		assertEquals(rightPrice + difference.workRows(), antiJoin.workRows());
+	}
+
+	private static int materializedMinusAntiJoin(PackedQueryView query) {
+		for (int relation = 1; relation <= query.relationCount(); relation++) {
+			if (query.isAntiJoin(relation)
+					&& query.semiAntiKind(relation) == PackedQueryView.SEMI_ANTI_MINUS_ASSURED_SHARED
+					&& query.semiAntiAlgorithm(relation) == PackedQueryView.SEMI_ANTI_MATERIALIZED) {
+				return relation;
+			}
+		}
+		throw new AssertionError("the MINUS has no materialized anti-join form");
 	}
 
 	private static double reservedBytes(int width, double keys) {

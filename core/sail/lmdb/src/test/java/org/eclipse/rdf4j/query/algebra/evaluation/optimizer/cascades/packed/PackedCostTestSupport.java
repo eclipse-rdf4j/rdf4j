@@ -131,6 +131,14 @@ public final class PackedCostTestSupport {
 		context.setOperatorInputs(leftRows, rightRows, leftState, rightState);
 	}
 
+	/** Supplies the price of the independent right side, as the search does before it prices a MINUS. */
+	public static PackedCostContext withIndependentRight(PackedCostContext context, PackedCostEstimate right) {
+		PackedCostContext result = new PackedCostContext();
+		result.copyFrom(context);
+		result.setIndependentRightCost(right);
+		return result;
+	}
+
 	/** Retains an actual captured inherited-binding relation to exercise frame incompatibility. */
 	public static PackedCostContext withAssuredInput(PackedCostContext context, int relationId) {
 		PackedCostContext result = new PackedCostContext();

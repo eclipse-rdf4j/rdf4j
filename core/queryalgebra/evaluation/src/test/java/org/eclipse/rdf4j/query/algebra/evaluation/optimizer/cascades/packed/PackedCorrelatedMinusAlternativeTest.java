@@ -43,6 +43,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.Optimizatio
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class PackedCorrelatedMinusAlternativeTest {
 
@@ -204,6 +206,24 @@ class PackedCorrelatedMinusAlternativeTest {
 		assertTrue(result.totalCost() < 100.0d,
 				() -> "The typed anti-join already includes its RHS probe cost; the executable dependent recipe "
 						+ "must not be charged again. cost=" + result.totalCost() + ", plan=" + result.selectedPlan());
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "824983.1233483761, 79138.04894688848", "824108.818556696, 79042.06551394209" })
+	void aMinusKeepsItsFormWhenTheAntiJoinHasTheSamePrice(double leftPrice, double rightPrice) {
+		// The prices of one MINUS on an LMDB store with pages of 4 KiB and of 16 KiB. The anti-join adds its right side
+		// to the same build, probes and results, so only the order of the additions could tell the two forms apart.
+		SimpleValueFactory values = SimpleValueFactory.getInstance();
+		Difference source = new Difference(assuredEntities(values), probe(values, "entity"));
+
+		PackedPlanningResult original = PackedCascadesPlanner.optimize(source.clone(), OptimizationGoal.root(),
+				equalMinusCosts(leftPrice, rightPrice, 0.0d));
+		PackedPlanningResult antiJoin = PackedCascadesPlanner.optimize(source.clone(), OptimizationGoal.root(),
+				equalMinusCosts(leftPrice, rightPrice, 1_000.0d));
+
+		assertInstanceOf(Filter.class, antiJoin.selectedPlan(), antiJoin.selectedPlan()::toString);
+		assertInstanceOf(Difference.class, original.selectedPlan(), original.selectedPlan()::toString);
+		assertEquals(antiJoin.totalCost(), original.totalCost(), "both forms must have exactly the same price");
 	}
 
 	@Test
@@ -603,6 +623,54 @@ class PackedCorrelatedMinusAlternativeTest {
 					 */
 					output.setRows(context.leftInputRows(), output.workRows());
 					output.setLocalPhysicalCost(5.0d, 0.0d, 1.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
+				}
+			}
+		};
+	}
+
+	/**
+	 * Prices the Difference and the materialized anti-join of one MINUS with the same terms. The Difference leaves its
+	 * right side to the search, the anti-join contains it.
+	 */
+	private static PackedCostModel equalMinusCosts(double leftPrice, double rightPrice, double differenceSurcharge) {
+		double build = 9869.0d;
+		double probes = 92096.45822019625d;
+		double results = probes;
+		return new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView query, int relationId) {
+				return query.isStatementPattern(relationId) ? build : Double.NaN;
+			}
+
+			@Override
+			public void estimate(PackedQueryView query, int relationId, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.isStatementPattern(relationId)) {
+					output.setRows(build, rightPrice);
+					output.setLocalPhysicalCost(rightPrice, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
+				} else if (query.isBindingSetAssignment(relationId)) {
+					output.setRows(probes, leftPrice);
+					output.setLocalPhysicalCost(leftPrice, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
+				}
+			}
+
+			@Override
+			public void refineOperator(PackedQueryView query, int relationId, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.isAntiJoin(relationId)) {
+					double surcharge = query.semiAntiAlgorithm(relationId) == PackedQueryView.SEMI_ANTI_MATERIALIZED
+							? 0.0d
+							: 1_000_000.0d;
+					output.setRows(results, output.workRows());
+					output.setLocalPhysicalCost(rightPrice, surcharge, 0.0d, 0.0d, build, probes, 0.0d, results, 0.0d,
+							build);
+					output.setObjectivePricePreservingPhysicalCost(
+							rightPrice + ((build + probes) + results) + surcharge);
+					output.setDependentSubqueriesCosted(true);
+				} else if (query.materializeRelation(relationId) instanceof Difference) {
+					output.setRows(results, output.workRows());
+					output.setLocalPhysicalCost(0.0d, 0.0d, 0.0d, 0.0d, build, probes, 0.0d,
+							results + differenceSurcharge, 0.0d, build);
 				}
 			}
 		};

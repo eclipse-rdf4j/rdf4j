@@ -387,7 +387,11 @@ final class LmdbMappedSemiAntiCosting {
 					outerRows, Double.NaN, resultRows, Double.NaN, Double.NaN, Double.NaN);
 			return;
 		}
-		double price = saturatedAdd(rhs.workRows(), buildRows, outerRows, resultRows);
+		// The Difference of the same MINUS costs left + (right + (build + probes + results)). Add the terms in that
+		// order here too: another order can differ in the last bit, and that bit would choose between two forms with
+		// the same price. The order is a contract with PackedIncumbentSearch.offerSelectedLogicalImplementation; change
+		// both or neither.
+		double price = saturatedAdd(rhs.workRows(), saturatedAdd(buildRows, outerRows, resultRows));
 		output.setLocalPhysicalCostPreservingUnknown(rhs.sequentialRows(), rhs.randomSeeks(), rhs.iteratorOpens(),
 				rhs.expressionEvaluations(), addKnownWork(rhs.hashBuildRows(), buildRows),
 				addKnownWork(rhs.hashProbeRows(), outerRows), rhs.pathExpansions(),
