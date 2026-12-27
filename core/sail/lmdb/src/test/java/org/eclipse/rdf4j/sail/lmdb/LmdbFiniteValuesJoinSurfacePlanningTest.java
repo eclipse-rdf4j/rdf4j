@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -39,6 +41,7 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -55,6 +58,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
+import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentKeyability;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
@@ -96,6 +100,8 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Timeout(60)
@@ -732,7 +738,10 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 					"  FILTER EXISTS { ?copy a lib:Copy . }",
 					"  MINUS { ?copy lib:locatedAt ?branch . FILTER(CONTAINS(STR(?branch), \"branch/0\")) }",
 					"}");
-			CascadesPlan plan = planAutoInOwnedRead(store, query);
+			// The parser puts the filters of a group above its MINUS. The search moves no filter through a MINUS, so
+			// the finite prefix needs the filters in the left operand. This test plans that tree directly. It does not
+			// show what the store chooses: its own preparation rewrites the query further before the search.
+			CascadesPlan plan = planAutoInOwnedRead(store, moveFiltersBelowMinus(parse(query)));
 
 			TupleExpr optimized = plan.tupleExpr();
 			StatementPattern plannedLocatedAt = findOuterStatementPattern(optimized, LIB_LOCATED_AT, "branch");
@@ -748,6 +757,71 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	/** The place of the filters in the parsed tree makes no difference to the tree the search of the store gets. */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"?copy lib:locatedAt ?branch . FILTER(CONTAINS(STR(?branch), \"branch/0\"))",
+			"?copy lib:retiredFrom ?other . FILTER(CONTAINS(STR(?other), \"branch/0\"))" })
+	void filtersOfAGroupReachTheLeftOperandOfItsMinusBeforeTheSearch(String excluded, @TempDir File dataDir)
+			throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,ospc,psoc,posc"));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+
+		try {
+			loadSyntheticLibraryBranches(repository);
+			String query = String.join("\n",
+					"PREFIX lib: <http://example.com/theme/library/>",
+					"SELECT (COUNT(DISTINCT ?copy) AS ?count) WHERE {",
+					"  ?copy a lib:Copy ; lib:locatedAt ?branch .",
+					"  ?branch lib:name ?branchName .",
+					"  FILTER(?branchName = \"Branch 0\" || ?branchName = \"Branch 1\")",
+					"  FILTER EXISTS { ?copy lib:lentTo ?reader . }",
+					"  MINUS { " + excluded + " }",
+					"}");
+			// Both preparations must read the same statistics: the seed order of the join follows estimated rows.
+			assertTrue(LmdbFrontierTestAccess.settle(store, 120, TimeUnit.SECONDS), "the statistics did not settle");
+			assertEquals(inputOfTheSearch(store, moveFiltersBelowMinus(parse(query))),
+					inputOfTheSearch(store, parse(query)));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static String inputOfTheSearch(LmdbStore store, TupleExpr parsed) throws Exception {
+		try (SailDataset dataset = store.getBackingStore()
+				.getExplicitSailSource()
+				.dataset(IsolationLevels.SNAPSHOT_READ)) {
+			SailDatasetTripleTermSource source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
+			EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
+			EvaluationStrategy strategy = store.getEvaluationStrategyFactory()
+					.createEvaluationStrategy(null, source, statistics);
+			return new LmdbQueryOptimizerPipeline(strategy, source, statistics).withPreparedQueryEntry(parsed, null,
+					EmptyBindingSet.getInstance(), (prepared, search) -> prepared.toString());
+		}
+	}
+
+	private static TupleExpr moveFiltersBelowMinus(TupleExpr query) {
+		List<Difference> found = new ArrayList<>();
+		query.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Difference node) {
+				found.add(node);
+			}
+		});
+		assertEquals(1, found.size(), query::toString);
+		Difference minus = found.getFirst();
+		Filter lowest = assertInstanceOf(Filter.class, minus.getParentNode(), query::toString);
+		Filter highest = lowest;
+		while (highest.getParentNode() instanceof Filter above) {
+			highest = above;
+		}
+		highest.replaceWith(minus);
+		lowest.setArg(minus.getLeftArg());
+		minus.setLeftArg(highest);
+		return query;
 	}
 
 	@Test
@@ -1697,7 +1771,10 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 	 * mapped Frontier evidence the finite-prefix winner is priced from (an unowned caller reads the fallbacks).
 	 */
 	private static CascadesPlan planAutoInOwnedRead(LmdbStore store, String query) throws Exception {
-		TupleExpr input = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		return planAutoInOwnedRead(store, parse(query));
+	}
+
+	private static CascadesPlan planAutoInOwnedRead(LmdbStore store, TupleExpr input) throws Exception {
 		PlanningGraphDomains.capture(input, PlanningGraphDomain.defaultGraph());
 		OptimizationGoal baseGoal = OptimizationGoal.root(input, PhysicalProperties.ANY);
 		OptimizationGoal autoGoal = new OptimizationGoal(baseGoal.requiredProperties(), baseGoal.semanticScope(),
@@ -1706,6 +1783,10 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 				baseGoal.estimationTier(), baseGoal.inputBindingContext());
 		return inOwnedRead(store, (runtime, model) -> new CascadesPlanner(LmdbStatementPatternSemanticsCodec.INSTANCE)
 				.optimize(input, autoGoal, model, new LmdbPackedPredicateRangeProvider(runtime)));
+	}
+
+	private static TupleExpr parse(String query) {
+		return QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
 	}
 
 	private static CascadesPlan planAuto(LmdbStore store, String query) {
