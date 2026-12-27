@@ -52,6 +52,49 @@ class LmdbValuesNeedlePayloadTest {
 	private static final String SELECTED = "VALUES ?request { <urn:r1> <urn:r2> <urn:missing> <urn:r3> <urn:r1> } ";
 	private static final String SEARCH = "?request <urn:search> ?needle . ";
 
+	private static final String OWNERS = "?request <urn:owner> ?owner . ";
+	private static final String STR_FILTER = "FILTER(CONTAINS(LCASE(STR(?o)), STR(?needle)))";
+
+	@Test
+	void groupsRepeatedJoinedStrNeedles(@TempDir File directory) {
+		withData(directory, data -> {
+			// Both request and owner edges repeat across contexts. Five helm occurrences and two mint.
+			check(data, OWNERS + SEARCH + LABEL + STR_FILTER, 26);
+		});
+	}
+
+	@Test
+	void joinedStrRetainsResidualBoundaryTests(@TempDir File directory) {
+		withData(directory, data -> {
+			check(data, SEARCH + OWNERS + LABEL + STR_FILTER.replace("CONTAINS", "STRSTARTS"), 17);
+			check(data, LABEL + OWNERS + SEARCH + STR_FILTER.replace("CONTAINS", "STRENDS"), 9);
+			check(data, FOUR + LABEL + STR_FILTER, 15);
+			check(data, SELECTED + SEARCH + LABEL + STR_FILTER, 26);
+			// A different RHS expression retains its own semantics.
+			decline(data, OWNERS + SEARCH + LABEL + STR_FILTER.replace("STR(?needle)", "UCASE(STR(?needle))"), 0);
+		});
+	}
+
+	@Test
+	void preservesDifferentLanguageAndBlankNodeSemantics(@TempDir File directory) {
+		withData(directory, data -> {
+			String edges = OWNERS + "?request <urn:translated> ?needle . ?s <urn:titles> ?o . ";
+			// The French helm matches twice. The French mint and Norwegian title need STR.
+			decline(data, edges + "FILTER(CONTAINS(LCASE(?o), ?needle))", 2);
+			decline(data, edges + "FILTER(CONTAINS(LCASE(?o), STR(?needle)))", 3);
+			decline(data, edges + FILTER, 0);
+			decline(data, edges + STR_FILTER, 3);
+			String allLabels = OWNERS + "?request <urn:translated> ?needle . " + LABEL;
+			decline(data, allLabels + STR_FILTER, 11);
+			decline(data, allLabels + FILTER, 0);
+			String terms = "VALUES ?needle { 'helm'@fr 'mint'@no } " + LABEL;
+			decline(data, terms + STR_FILTER, 7);
+			decline(data, terms + FILTER, 0);
+			// STR on a blank node is an error. COALESCE recovers both titles for its owner.
+			decline(data, edges + "FILTER(COALESCE(CONTAINS(LCASE(STR(?o)), STR(?needle)), true))", 5);
+		});
+	}
+
 	@Test
 	void probesOnlySelectedRequestsOnAMixedPlane(@TempDir File directory) {
 		withData(directory, data -> {
@@ -193,6 +236,7 @@ class LmdbValuesNeedlePayloadTest {
 				LmdbNativeHashJoin.queryMemoryOverride = tiny;
 				decline(data, body, 15);
 				decline(data, SELECTED + SEARCH + LABEL + FILTER, 26);
+				decline(data, OWNERS + SEARCH + LABEL + STR_FILTER, 26);
 				assertThat(tiny.usedBytes()).isZero();
 			} finally {
 				LmdbNativeHashJoin.queryMemoryOverride = previous;
@@ -215,12 +259,14 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	void forcedKernelsRemainIndependent(@TempDir File directory) {
 		withData(directory, data -> {
-			for (var requests : List.of(FOUR, SELECTED + SEARCH)) {
+			for (var body : List.of(FOUR + LABEL + FILTER, SELECTED + SEARCH + LABEL + FILTER,
+					OWNERS + SEARCH + LABEL + STR_FILTER)) {
 				for (var route : List.of("irKernel", "irKernelInterpreted", "irAggregate", "irAggregateInterpreted")) {
 					String projection = route.startsWith("irAggregate") ? "(COUNT(*) AS ?n)" : "*";
-					String text = "SELECT " + projection + " WHERE { " + requests + LABEL + FILTER + " }";
+					String text = "SELECT " + projection + " WHERE { " + body + " }";
 					var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
 					query.setLmdbResultCacheRequested(false);
 					query.setForcedLmdbExecutionStrategy(route);
@@ -328,6 +374,18 @@ class LmdbValuesNeedlePayloadTest {
 					connection.add(vf.createIRI("urn:idle" + i), search, vf.createLiteral("idle" + i));
 				}
 				connection.add(vf.createIRI("urn:invalid"), search, vf.createLiteral(17));
+				var owner = vf.createIRI("urn:owner");
+				connection.add(first, owner, a);
+				connection.add(first, owner, a, graph);
+				connection.add(second, owner, b);
+				connection.add(vf.createIRI("urn:r3"), owner, a);
+				var translated = vf.createIRI("urn:translated");
+				connection.add(first, translated, vf.createLiteral("helm", "fr"));
+				connection.add(second, translated, vf.createLiteral("mint", "fr"));
+				connection.add(vf.createIRI("urn:r3"), translated, vf.createBNode("mint"));
+				var titles = vf.createIRI("urn:titles");
+				connection.add(a, titles, vf.createLiteral("Helm", "fr"));
+				connection.add(b, titles, vf.createLiteral("Mint", "no"));
 				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();

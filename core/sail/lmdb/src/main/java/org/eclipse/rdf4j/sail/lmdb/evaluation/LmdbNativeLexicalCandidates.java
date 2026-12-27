@@ -1357,8 +1357,16 @@ final class LmdbNativeLexicalCandidates {
 			var plan = scalar.scalarPlan();
 			if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != mask
 					|| !(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 2
-					|| LmdbNativeFunctionLibrary.entry(call) == null
-					|| !(call.getArgs().get(1) instanceof Var needle) || needle.hasValue()) {
+					|| LmdbNativeFunctionLibrary.entry(call) == null) {
+				return null;
+			}
+			// prepare accepts only simple xsd:string needles, whose labels STR preserves.
+			// The original expression still verifies each candidate with the bound term.
+			ValueExpr rhs = call.getArgs().get(1);
+			if (rhs instanceof Str str) {
+				rhs = str.getArg();
+			}
+			if (!(rhs instanceof Var needle) || needle.hasValue()) {
 				return null;
 			}
 			// A prefix or suffix implies containment. The original filter still checks the boundary
