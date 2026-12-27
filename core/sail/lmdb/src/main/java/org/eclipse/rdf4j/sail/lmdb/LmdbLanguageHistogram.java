@@ -621,10 +621,19 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				if (result == null || !result.covers(quads)) {
 					return null;
 				}
+				LmdbLexicalCoverage.CompactWork work = null;
+				if (compact && slot < LmdbLexicalCoverage.TRACE_SLOTS && LmdbLexicalCoverage.traceBuild()) {
+					work = new LmdbLexicalCoverage.CompactWork();
+					for (Worker w = this; w != null; w = w.next) {
+						if (w.characters != null && w.characters[slot] != null) {
+							work.add(w.characters[slot].compactPostings());
+						}
+					}
+				}
 				if (compact && parts == 1) {
 					result.takeCompact(single, resources);
 				} else if (compact) {
-					try (var scratch = account.tryChargeSearch(32L + parts * Long.BYTES)) {
+					try (var scratch = account.tryChargeSearch(LmdbCompactLiteralPostings.inputBytes(parts))) {
 						if (scratch != null) {
 							var inputs = new LmdbCompactLiteralPostings[parts];
 							int at = 0;
@@ -645,6 +654,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 							}
 						}
 					}
+				}
+				if (work != null) {
+					work.report(slot, result.compactPostings());
 				}
 				if (quads < 1024 && !result.hasCompactPostings()) {
 					return null;

@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
 
@@ -110,6 +111,8 @@ class LmdbLexicalCoverageTest {
 				var phase = fresh ? "build" : "restore";
 				var rows = messages("Adjacency lexical coverage: phase=" + phase + " ");
 				assertThat(rows).hasSize(2);
+				assertThat(messages("Adjacency lexical claim:")).isEmpty();
+				assertThat(messages("Adjacency lexical compact:")).isEmpty();
 				assertThat(rows).anySatisfy(row -> assertThat(row)
 						.contains("ordinal=" + ordinal + " plane=1 predicateId=" + Long.toUnsignedString(label) + " ")
 						.contains("keys=130 quads=131 ", "eligible=compact ", "installed=compact ",
@@ -155,11 +158,95 @@ class LmdbLexicalCoverageTest {
 			store.getBackingStore().directAdjacencyStore().publishedStateForTest().base().awaitLexicalForTest();
 			assertThat(c.size()).isEqualTo(132);
 			assertThat(messages("Adjacency lexical coverage:")).isEmpty();
+			assertThat(messages("Adjacency lexical claim:")).isEmpty();
+			assertThat(messages("Adjacency lexical compact:")).isEmpty();
 			assertThat(messages("Adjacency lexical totals: phase=build ")).singleElement()
 					.asString()
 					.contains("domains=2 ", "keys=131 ", "quads=132 ", "compactInstalled=1 ");
 		} finally {
 			repo.shutDown();
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = DETAIL, value = "true")
+	void reportsBuildClaimsAndCompactWork(@TempDir File dir) throws Exception {
+		seed(dir);
+		logger.setLevel(Level.INFO);
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(true));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var c = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long label = store.getBackingStore().valueStore().getId(c.getValueFactory().createIRI("urn:label"));
+			long ordinal = base.bindPredicate(label);
+			assertThat(c.size()).isEqualTo(132);
+			assertThat(messages("Adjacency lexical claim: ")).singleElement()
+					.asString()
+					.contains("ordinal=" + ordinal + " plane=1 ", "keys=130 ", "nativeSearchBytes=0 ",
+							"usableHeapBytes=", "heapRefusals=0 ", "budgetRefusals=0");
+			assertThat(messages("Adjacency lexical compact: ")).singleElement()
+					.asString()
+					.contains("ordinal=" + ordinal + " plane=1 ", "rawEvents=658 ", "sealedEvents=658 ",
+							"peakBytes=", "retainedBytes=");
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = DETAIL, value = "true")
+	void recordsPreDeduplicationWorkAndSealingOverlapAcrossWorkers() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(0);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, i -> 2, sampling, i -> false, 262144, 262144);
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first, i -> 2, sampling, i -> false, 262144,
+				262144)) {
+			long a = ValueIds.createId(ValueIds.T_LITERAL, 1);
+			long b = ValueIds.createId(ValueIds.T_LITERAL, 2);
+			first.characters(1).add(a, "aaaaaa".toCharArray(), 6, 6, 1);
+			last.characters(1).add(a, "aaaaaa".toCharArray(), 6, 6, 1);
+			last.characters(1).add(b, "bbbbbb".toCharArray(), 6, 6, 1);
+			long privateBytes = first.characters(1).compactPostings().bytes()
+					+ last.characters(1).compactPostings().bytes();
+			long directories = account.totalChargedBytes() - privateBytes;
+			try (var merged = last.combineCharacters(1, 3)) {
+				assertThat(merged.candidates("aaa", false)).containsExactly(a);
+				assertThat(merged.candidates("bbb", false)).containsExactly(b);
+				long retained = merged.compactPostings().bytes();
+				long overlap = account.highWaterBytes() - directories - (merged.bytes() - retained);
+				assertThat(messages("Adjacency lexical compact: ")).singleElement()
+						.asString()
+						.contains("ordinal=0 plane=1 parts=2 workerRoots=3 rawEvents=12 sealedEvents=2 ",
+								"workerBytes=" + privateBytes + " peakPhase=seal peakBytes=" + overlap
+										+ " retainedBytes=" + retained);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = DETAIL, value = "true")
+	@RestoreSystemProperties
+	void reportsAccountedNativeCapacityAndCurrentHeapPressure() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var lane = account.tryReserveLexicalScratch(1024);
+				var slab = account.tryChargeSearch(96, 65536)) {
+			assertThat(lane).isNotNull();
+			assertThat(slab).isNotNull();
+			System.setProperty("rdf4j.query.breaker.warn.free.mb", Integer.toString(Integer.MAX_VALUE));
+			LmdbLexicalCoverage.claim(5, 262144, 12, account);
+			assertThat(messages("Adjacency lexical claim: ")).singleElement()
+					.asString()
+					.contains("ordinal=1 plane=1 keys=262144 eligible=regular elapsedMillis=12 ",
+							"searchBytes=65632 heapSearchBytes=96 nativeSearchBytes=65536 ",
+							"usableHeapBytes=0 ", "forecastBytes=0 heapRefusals=0 budgetRefusals=0");
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 }

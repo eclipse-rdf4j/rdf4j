@@ -138,6 +138,22 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return true;
 	}
 
+	int eventCount() {
+		return used;
+	}
+
+	static long inputBytes(int parts) {
+		return 32L + (long) parts * Long.BYTES;
+	}
+
+	static long mergeScratchBytes(long roots, int largest) {
+		return 128L + 2 * roots * Long.BYTES + (long) largest * Integer.BYTES;
+	}
+
+	static long sortScratchBytes(long events) {
+		return 32L + events * Integer.BYTES;
+	}
+
 	int rootCount() {
 		return roots;
 	}
@@ -237,7 +253,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return null;
 		}
 		// Domains may interleave. A continued root can occur in more than one worker.
-		try (var scratch = account.tryChargeSearch(128L + 2 * count * Long.BYTES + (long) maxRoots * Integer.BYTES)) {
+		try (var scratch = account.tryChargeSearch(mergeScratchBytes(count, maxRoots))) {
 			if (scratch == null) {
 				return null;
 			}
@@ -294,7 +310,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		// Reserve the transient primitive merge buffer before calling the JDK sort.
 		long retained = charge.bytes();
-		if (!charge.tryGrowSearchHeap(32L + (long) used * Integer.BYTES)) {
+		if (!charge.tryGrowSearchHeap(sortScratchBytes(used))) {
 			return false;
 		}
 		try {

@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.PriorityQueue;
 import java.util.concurrent.CancellationException;
@@ -602,6 +603,32 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		return !right.advance();
 	}
 
+	// Only the explicitly instrumented build uses this queue. Claims are serialized by the coordinator.
+	// Several fragments of the same physical domain can reach different queues in the same window.
+	private final class ClaimQueue extends PriorityQueue<Head> {
+		private static final long serialVersionUID = 1L;
+		private final transient BitSet seen;
+
+		ClaimQueue(int count, Comparator<Head> order, BitSet seen) {
+			super(count, order);
+			this.seen = seen;
+		}
+
+		@Override
+		public Head poll() {
+			Head head = super.poll();
+			if (head != null && head.page == 0 && head.slot < LmdbLexicalCoverage.TRACE_SLOTS
+					&& !LmdbAdjacencyPlane.isOutgoing(head.fragment.plane) && !seen.get(head.slot)) {
+				seen.set(head.slot);
+				long keys = sealed.keyDomain(head.slot / 4, head.fragment.plane).keyCount();
+				if (keys >= MIN_POSTING_KEYS || LmdbCompactLiteralPostings.eligible(keys)) {
+					LmdbLexicalCoverage.claim(head.slot, keys, millis(System.nanoTime() - generationStart), account);
+				}
+			}
+			return head;
+		}
+	}
+
 	private void prepareMerge() {
 		int count = 0;
 		for (Fragment f : fragments) {
@@ -626,9 +653,20 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		scratch += bytes;
 		findLiteralSources();
-		heads = new PriorityQueue<>(count, Comparator.comparingLong(head -> head.key));
-		sparseHeads = new PriorityQueue<>(count, heads.comparator());
-		subjectHeads = new PriorityQueue<>(count, heads.comparator());
+		Comparator<Head> order = Comparator.comparingLong(head -> head.key);
+		if (sealed != null && LmdbLexicalCoverage.traceBuild()) {
+			var seen = new BitSet(LmdbLexicalCoverage.TRACE_SLOTS);
+			heads = new ClaimQueue(count, order, seen);
+			sparseHeads = new ClaimQueue(count, order, seen);
+			if (sealed.predicateCount() > LmdbLexicalCoverage.TRACE_SLOTS / 4) {
+				logger.info("Adjacency lexical trace limited to {} predicate ordinals",
+						LmdbLexicalCoverage.TRACE_SLOTS / 4);
+			}
+		} else {
+			heads = new PriorityQueue<>(count, order);
+			sparseHeads = new PriorityQueue<>(count, order);
+		}
+		subjectHeads = new PriorityQueue<>(count, order);
 		for (Fragment f : fragments) {
 			if (f != null) {
 				int offset = 0;

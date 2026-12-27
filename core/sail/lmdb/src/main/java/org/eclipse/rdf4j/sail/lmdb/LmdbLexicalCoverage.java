@@ -22,6 +22,63 @@ final class LmdbLexicalCoverage {
 	static final byte DIGITS = 3;
 	private static final Logger logger = LoggerFactory.getLogger(LmdbLexicalCoverage.class);
 
+	// Diagnostics only. Bound the per-build first-claim bitmap to 8 KiB even for a sparse catalogue.
+	static final int TRACE_SLOTS = 1 << 16;
+
+	static boolean traceBuild() {
+		return logger.isInfoEnabled() && Boolean.getBoolean(DETAIL);
+	}
+
+	static void claim(int slot, long keys, long elapsedMillis, LmdbAdjacencyMemoryAccount account) {
+		var growth = account.searchGrowth(1, 1, 0);
+		Runtime vm = Runtime.getRuntime();
+		long used = vm.totalMemory() - vm.freeMemory();
+		long usable = account.searchForecastHeap();
+		long remaining = account.availableBytes();
+		long publication = account.lexicalPublicationBytes();
+		logger.info("Adjacency lexical claim: ordinal={} plane={} keys={} eligible={} elapsedMillis={} "
+				+ "searchBytes={} heapSearchBytes={} nativeSearchBytes={} usedHeapBytes={} usableHeapBytes={} "
+				+ "remainingBytes={} publicationBytes={} forecastBytes={} heapRefusals={} budgetRefusals={}",
+				slot / 4, slot % 4, keys,
+				name(keys >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS ? REGULAR : COMPACT),
+				elapsedMillis, growth.bytes(), growth.heapBytes(), growth.bytes() - growth.heapBytes(), used, usable,
+				remaining, publication, LmdbLexicalBuildCoordinator.searchHeadroom(remaining, usable, publication),
+				account.searchHeapRefusals(), account.searchBudgetRefusals());
+	}
+
+	// Sample each input once after worker drain and before the destructive, in-place deduplication.
+	// peakBytes is the charged overlap at a successful seal, excluding earlier growth copies and unrelated owners.
+	static final class CompactWork {
+		private int parts;
+		private long bytes;
+		private long events;
+		private long roots;
+		private int largest;
+
+		void add(LmdbCompactLiteralPostings part) {
+			parts++;
+			bytes += part.bytes();
+			events += part.eventCount();
+			roots += part.rootCount();
+			largest = Math.max(largest, part.rootCount());
+		}
+
+		void report(int slot, LmdbCompactLiteralPostings sealed) {
+			long retained = sealed == null ? 0 : sealed.bytes();
+			long peak = -1;
+			if (sealed != null) {
+				peak = retained + LmdbCompactLiteralPostings.sortScratchBytes(events);
+				if (parts > 1) {
+					peak += bytes + LmdbCompactLiteralPostings.inputBytes(parts)
+							+ LmdbCompactLiteralPostings.mergeScratchBytes(roots, largest);
+				}
+			}
+			logger.info("Adjacency lexical compact: ordinal={} plane={} parts={} workerRoots={} rawEvents={} "
+					+ "sealedEvents={} workerBytes={} peakPhase=seal peakBytes={} retainedBytes={}", slot / 4, slot % 4,
+					parts, roots, events, sealed == null ? -1 : sealed.eventCount(), bytes, peak, retained);
+		}
+	}
+
 	private LmdbLexicalCoverage() {
 	}
 
