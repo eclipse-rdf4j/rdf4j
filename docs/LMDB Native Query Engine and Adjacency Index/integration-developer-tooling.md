@@ -85,6 +85,22 @@ classes. Changes to another module's tests can affect an installed test JAR
 or an inherited packaging step. Use `--clean` for a fresh integrated root
 installation and verification. Keep the full CI checks for release qualification.
 
+### Sharing prerequisites between workers
+
+Give each worker its own named workspace in the same checkout. A cold worker
+can wait for a matching dependency build. It checks the inputs again after
+waiting, then copies the verified artifacts into its private Maven repository.
+It compiles its own target and runs its own tests. The installed dependencies
+can be reused even if the workers select different tests in that target.
+
+A test result describes the files Maven actually saw. An edit during a build
+can make that result unsuitable for reuse even when the tests passed. The
+runner checks both files and source directories so it can detect a temporary
+resource that disappeared before the build finished. If the log says
+`No install receipt saved`, rerun with the intended source tree in place.
+The runner also takes the normal build path if it cannot verify a directory
+or if an active Maven startup script can change the effective settings.
+
 ### Checking a rerun
 
 Run the same command twice. The second invocation should print
