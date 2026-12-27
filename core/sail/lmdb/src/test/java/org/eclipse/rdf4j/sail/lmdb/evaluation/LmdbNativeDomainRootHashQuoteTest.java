@@ -73,6 +73,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 // Plan choice must not depend on the 2 ms wall clock of the default search on a loaded machine.
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeDomainRootHashQuoteTest {
 
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";

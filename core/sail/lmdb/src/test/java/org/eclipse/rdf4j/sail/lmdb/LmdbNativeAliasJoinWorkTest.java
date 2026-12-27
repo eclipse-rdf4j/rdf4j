@@ -50,6 +50,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 /** Checks correlated BIND aliases for exact results and bounded physical source work. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeAliasJoinWorkTest {
 	private static final String FACTOR_TRANSPORT_PROPERTY = "rdf4j.lmdb.factor.transport.enabled";
 

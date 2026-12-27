@@ -50,6 +50,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.lwjgl.util.lmdb.MDBEnvInfo;
 import org.slf4j.LoggerFactory;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 
 /**
@@ -61,13 +62,17 @@ public class TripleStoreAutoGrowTest {
 
 	private File dataDir;
 
+	private final Logger tripleStoreLogger = (Logger) LoggerFactory.getLogger(TripleStore.class.getName());
+	private Level previousLevel;
+
 	@BeforeEach
 	public void before(@TempDir File dataDir) throws Exception {
 		this.dataDir = dataDir;
 		var config = new LmdbStoreConfig("spoc,posc");
 		config.setTripleDBSize(4096 * 10);
 		tripleStore = new TripleStore(dataDir, config, null);
-		((Logger) LoggerFactory.getLogger(TripleStore.class.getName())).setLevel(ch.qos.logback.classic.Level.DEBUG);
+		previousLevel = tripleStoreLogger.getLevel();
+		tripleStoreLogger.setLevel(Level.DEBUG);
 	}
 
 	@Test
@@ -502,6 +507,8 @@ public class TripleStoreAutoGrowTest {
 
 	@AfterEach
 	public void after() throws Exception {
+		// The level is the JVM's: left at DEBUG, every later class of the fork would write the store's debug messages.
+		tripleStoreLogger.setLevel(previousLevel);
 		try {
 			tripleStore.close();
 		} finally {

@@ -42,14 +42,11 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Real capacity pressure, with publication faults at two distinct native boundaries. */
 @Timeout(90)
@@ -86,36 +83,21 @@ class LmdbLexicalCheckpointTest {
 		REMOVE_BEFORE_FINAL_DICTIONARY
 	}
 
-	private static String propertyBefore;
-
-	@BeforeAll
-	static void rememberProperty() {
-		propertyBefore = System.getProperty(PROPERTY);
-	}
-
-	/** The property set by the last parameterized invocation stays set, and would reach the next class of this JVM. */
-	@AfterAll
-	static void restoreProperty() {
-		if (propertyBefore == null) {
-			System.clearProperty(PROPERTY);
-		} else {
-			System.setProperty(PROPERTY, propertyBefore);
+	@ParameterizedTest
+	@ValueSource(ints = { 1024, ROWS })
+	void disabledControlNeedsRealStatementReplay(int count, @TempDir File dir) throws Exception {
+		// Keep the same late oversized suffix after a cheap prefix, including at the sampling boundary.
+		try (var ignored = LmdbTestSystemProperties.set(PROPERTY, "false")) {
+			exercise(dir, Cut.COMMIT, false, null, ROWS - count);
 		}
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 1024, ROWS })
-	@SetSystemProperty(key = PROPERTY, value = "false")
-	void disabledControlNeedsRealStatementReplay(int count, @TempDir File dir) throws Exception {
-		// Keep the same late oversized suffix after a cheap prefix, including at the sampling boundary.
-		exercise(dir, Cut.COMMIT, false, null, ROWS - count);
-	}
-
-	@ParameterizedTest
 	@EnumSource(Cut.class)
-	@SetSystemProperty(key = PROPERTY, value = "true")
 	void valueOnlyGrowthPreservesPublicationAndReaderIsolation(Cut cut, @TempDir File dir) throws Exception {
-		exercise(dir, cut, true);
+		try (var ignored = LmdbTestSystemProperties.set(PROPERTY, "true")) {
+			exercise(dir, cut, true);
+		}
 	}
 
 	private static Statement row(int i) {
@@ -137,9 +119,10 @@ class LmdbLexicalCheckpointTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	@SetSystemProperty(key = PROPERTY, value = "true")
 	void reclaimCheckpointAfterFailedPublication(boolean async, @TempDir File dir) throws Exception {
-		exercise(dir, Cut.BEFORE_FINAL_DICTIONARY, true, async);
+		try (var ignored = LmdbTestSystemProperties.set(PROPERTY, "true")) {
+			exercise(dir, Cut.BEFORE_FINAL_DICTIONARY, true, async);
+		}
 	}
 
 	/**
@@ -148,9 +131,10 @@ class LmdbLexicalCheckpointTest {
 	 */
 	@ParameterizedTest
 	@EnumSource(value = Cut.class, names = { "COMMIT", "BEFORE_FINAL_DICTIONARY" })
-	@SetSystemProperty(key = PROPERTY, value = "true")
 	void startupDomainQualificationWaitsForCheckpointedWriter(Cut cut, @TempDir File dir) throws Exception {
-		exercise(dir, cut, true, null, 0, new CountDownLatch(1));
+		try (var ignored = LmdbTestSystemProperties.set(PROPERTY, "true")) {
+			exercise(dir, cut, true, null, 0, new CountDownLatch(1));
+		}
 	}
 
 	private static void exercise(File dir, Cut cut, boolean enabled, Boolean cleanup) throws Exception {

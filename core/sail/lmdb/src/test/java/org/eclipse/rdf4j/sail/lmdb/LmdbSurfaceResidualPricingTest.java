@@ -39,6 +39,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  */
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.residualComparisonBound", value = "false")
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 @ResourceLock(value = Resources.SYSTEM_PROPERTIES, mode = ResourceAccessMode.READ_WRITE)
 class LmdbSurfaceResidualPricingTest {
 

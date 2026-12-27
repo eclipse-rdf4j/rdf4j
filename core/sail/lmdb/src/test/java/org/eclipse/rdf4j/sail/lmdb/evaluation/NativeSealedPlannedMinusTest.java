@@ -50,6 +50,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class NativeSealedPlannedMinusTest {
 	private static final String PLANNER_MODE = "rdf4j.optimizer.lmdb.cascades.mode";
 	private static final String ASSURED_HASH = "materialized-minus/bounded-native-hash";

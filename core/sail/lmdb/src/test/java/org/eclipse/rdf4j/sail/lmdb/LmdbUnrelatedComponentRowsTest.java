@@ -38,6 +38,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * rows alone.
  */
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbUnrelatedComponentRowsTest {
 
 	private static final String EX = "urn:unrelated-components:";

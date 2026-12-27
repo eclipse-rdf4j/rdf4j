@@ -59,6 +59,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 // Pins the planner allowance to counted work so the asserted plan shape does not depend on machine load.
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 public class LmdbNativeQueryExplanationTest {
 	// This class asserts interpreted-strategy internals; the IR kernel rung must stay off so it cannot absorb the
 	// shapes first (plan: plans/lmdb-native-engine/20-kernel-lowering-row.md). Since the interpreted kernel tier

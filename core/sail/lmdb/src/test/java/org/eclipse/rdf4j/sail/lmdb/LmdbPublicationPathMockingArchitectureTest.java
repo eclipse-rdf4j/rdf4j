@@ -42,6 +42,9 @@ import org.junit.jupiter.api.Test;
  * {@code LmdbRuntimeFeedbackTargetTest#preboundOpenCloseAndRootPublicationAllocateNoLearningObjects} fail depending on
  * test class order. Tests observe or stub these classes through package-private hooks (for example
  * {@code LmdbOperatorFeedbackStats.setLearnedStateObserver}) or hand-written subclasses instead.
+ * <p>
+ * It also guards the other thing one test class can leave behind for the rest of the JVM: a system property that an
+ * annotation sets and does not restore.
  */
 class LmdbPublicationPathMockingArchitectureTest {
 
@@ -69,6 +72,14 @@ class LmdbPublicationPathMockingArchitectureTest {
 	private static final String MOCKING_CALL = "(?<![\\w$])(?:Mockito\\s*\\.\\s*)?(?:mock|spy|mockStatic|mockConstruction"
 			+ "|mockConstructionWithAnswer)\\s*\\(";
 	private static final String TYPE_ARGUMENTS = "(?:\\s*<[^;{}()]*>)?";
+
+	/** Group 1: all annotations of a declaration. Group 2: what follows them, up to the parameters or the body. */
+	private static final Pattern ANNOTATED_DECLARATION = Pattern
+			.compile("((?:@(?!interface\\b)[\\w.]+(?:\\s*\\((?:[^()]|\\([^()]*\\))*+\\))?\\s+)++)([^@({;=]*)");
+	private static final Pattern PROPERTY_ANNOTATION = Pattern
+			.compile("@(?:[\\w.]+\\.)?(?:Set|Clear)SystemProperty\\b");
+	private static final Pattern PLAIN_TEST = Pattern.compile("@(?:[\\w.]+\\.)?Test\\b");
+	private static final Pattern TYPE_DECLARATION = Pattern.compile("\\b(?:class|interface|enum|record)\\b");
 
 	@Test
 	void testSourcesNeverMockOrSpyPublicationPathClasses() throws IOException {
@@ -117,6 +128,65 @@ class LmdbPublicationPathMockingArchitectureTest {
 		assertNotDetected("/* a spy(stats) of LmdbFilterSelectivityStats stats retransforms */ int x = 1;");
 		assertNotDetected("String hint = \"mock(RuntimeFeedbackContract.class)\";");
 		assertNotDetected("LmdbOperatorFeedbackStats stats = open();\nverify(stats).reset();");
+	}
+
+	/**
+	 * JUnit Pioneer keeps the old value of a property once per invocation, but applies an annotation on the method of a
+	 * parameterized, repeated or retried test twice for each invocation (for the invocation and for its template). The
+	 * second backup holds the value the first one set, so that value stays set for every later class of the JVM. On a
+	 * plain {@code @Test} and on a class the old value comes back.
+	 */
+	@Test
+	void systemPropertyAnnotationsStandOnlyOnClassesAndPlainTests() throws IOException {
+		Path testRoot = testJavaRoot();
+		assertTrue(Files.isDirectory(testRoot), "missing LMDB test sources: " + testRoot);
+		List<String> violations = new ArrayList<>();
+		try (Stream<Path> files = Files.walk(testRoot)) {
+			for (Path file : files.filter(path -> path.toString().endsWith(".java")).sorted().toList()) {
+				for (String finding : findLeakingPropertyAnnotations(Files.readString(file))) {
+					violations.add(testRoot.relativize(file) + ": " + finding);
+				}
+			}
+		}
+		assertEquals(List.of(), violations,
+				"@SetSystemProperty and @ClearSystemProperty are not undone after a parameterized, repeated or retried "
+						+ "test and change every later test of the JVM; use LmdbTestSystemProperties in the test instead");
+	}
+
+	@Test
+	void propertyAnnotationDetectorTellsPlainTestsFromTemplates() {
+		String property = "@SetSystemProperty(key = \"a(b\", value = \"true\")\n\t";
+		for (String leaking : List.of(
+				"@ParameterizedTest\n\t@ValueSource(ints = { 1, 2 })\n\t" + property + "void test(int size) {}",
+				property + "@ParameterizedTest(name = \"{0}\")\n\t@EnumSource(Cut.class)\n\tvoid test(Cut cut) {}",
+				"@RepeatedTest(3)\n\t" + property + "void test() {}",
+				"@RetryingTest(maxAttempts = 3)\n\t" + property + "public void test() {}",
+				"@RetriedWithinTimeout\n\t" + property + "void test() {}",
+				"@ParameterizedTest\n\t@org.junitpioneer.jupiter.ClearSystemProperty(key = \"a\")\n\tvoid test(int a) {}")) {
+			assertEquals(1, findLeakingPropertyAnnotations(leaking).size(), leaking);
+		}
+		for (String restored : List.of(
+				"@Test\n\t" + property + "void test() {}",
+				property + property + "@Timeout(value = 3, unit = TimeUnit.MINUTES)\n\t@Test\n\tvoid test() {}",
+				property + "class SomeTest {\n\t@ParameterizedTest\n\tvoid test(int a) {}\n}",
+				"@ResourceLock(Resources.SYSTEM_PROPERTIES)\n" + property + "public final class SomeTest {}",
+				"// a @SetSystemProperty here would stay set\n\t@ParameterizedTest\n\tvoid test(int a) {}")) {
+			assertEquals(List.of(), findLeakingPropertyAnnotations(restored), restored);
+		}
+	}
+
+	static List<String> findLeakingPropertyAnnotations(String source) {
+		String code = stripCommentsAndLiterals(source);
+		List<String> findings = new ArrayList<>();
+		Matcher declarations = ANNOTATED_DECLARATION.matcher(code);
+		while (declarations.find()) {
+			String annotations = declarations.group(1);
+			if (PROPERTY_ANNOTATION.matcher(annotations).find() && !PLAIN_TEST.matcher(annotations).find()
+					&& !TYPE_DECLARATION.matcher(declarations.group(2)).find()) {
+				findings.add("line " + lineOf(code, declarations.start(2)) + ": " + declarations.group(2).strip());
+			}
+		}
+		return findings;
 	}
 
 	private static List<String> guardedTypes() {

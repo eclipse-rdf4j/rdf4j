@@ -71,6 +71,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 // A shape's admission depends on the plan chosen for it (a MINUS planned as a materialized hash is another plan
 // node than a streaming one), so the plan must not depend on the default search's wall clock.
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class NativeSealedShapeMatrixTest {
 	private static final String FIXTURE = "lmdb-native/sealed-shape-matrix.tsv";
 	private static final String NAMED_GRAPH_QUERY = "SELECT ?g ?s FROM NAMED :g2 { GRAPH ?g { ?s :p ?v } }";

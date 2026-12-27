@@ -109,6 +109,7 @@ import tools.jackson.databind.json.JsonMapper;
  * sets, exactly as the interpreted parallel engine has always merged them.
  */
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeIrAggregateParallelTest {
 
 	private static final String EX = "http://example.com/iragg/";

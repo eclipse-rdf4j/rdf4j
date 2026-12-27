@@ -45,6 +45,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * the structural default (1,000,000 x 0.01 per constant term = 10,000 for one constant, 100 for two).
  */
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbGraphDomainPatternEstimateTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();

@@ -51,6 +51,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * written order without estimates, which blinds every later consumer.
  */
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbPackedPlanningAdmissionTest {
 
 	private static final SimpleValueFactory SIMPLE = SimpleValueFactory.getInstance();

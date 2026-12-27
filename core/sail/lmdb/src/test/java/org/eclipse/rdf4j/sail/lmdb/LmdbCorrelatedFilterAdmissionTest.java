@@ -56,6 +56,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * error and an OPTIONAL branch does not match.
  */
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbCorrelatedFilterAdmissionTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();

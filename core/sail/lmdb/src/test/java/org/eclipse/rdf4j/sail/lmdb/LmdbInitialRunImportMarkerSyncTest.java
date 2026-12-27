@@ -124,6 +124,9 @@ class LmdbInitialRunImportMarkerSyncTest {
 		LmdbStore sail = new LmdbStore(directory, config(false));
 		sail.init();
 		try {
+			// The store's own start-up commits would count as commits of the import below.
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitStartedIndexWorkers(sail);
 			LmdbSailStore backing = sail.getBackingStore();
 			LmdbStoreConnection writer = writerThread.submit(() -> (LmdbStoreConnection) sail.getConnection()).get();
 			try {

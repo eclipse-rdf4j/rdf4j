@@ -46,6 +46,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 // Pins the planner allowance to counted work: an allowance measured in wall-clock time shrinks under load, and a search
 // that ends early never reaches the stored-range anchor rewrite this suite pins.
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeKernelRangeTest {
 
 	private static final String EX = "http://example.com/";

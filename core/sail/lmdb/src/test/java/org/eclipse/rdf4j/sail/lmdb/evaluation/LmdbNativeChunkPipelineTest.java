@@ -56,6 +56,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 // Pins the planner allowance to counted work so the root the planner picks does not depend on machine load.
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 public class LmdbNativeChunkPipelineTest {
 	private static final Map<String, String> PREVIOUS_PROPERTIES = new LinkedHashMap<>();
 

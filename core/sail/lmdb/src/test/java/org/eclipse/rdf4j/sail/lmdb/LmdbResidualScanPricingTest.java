@@ -44,6 +44,7 @@ import org.mockito.Mockito;
  * planner may pick the one that scans the whole index once per probe.
  */
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.residualComparisonBound", value = "true")
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbResidualScanPricingTest {

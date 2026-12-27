@@ -45,6 +45,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbChainRootPricingTest {
 
 	private static final String EX = "http://example.com/";

@@ -41,6 +41,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  * units and the work of the query in the executed plan, so neither depends on the speed of the machine.
  */
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbLimitedOperatorInputWorkTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();

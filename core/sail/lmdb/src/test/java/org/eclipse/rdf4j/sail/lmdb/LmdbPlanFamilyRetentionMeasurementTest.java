@@ -41,6 +41,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  */
 @Tag("measurement")
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbPlanFamilyRetentionMeasurementTest {
 
 	private static final int PER_CLASS = 10;

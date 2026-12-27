@@ -95,6 +95,7 @@ import org.mockito.MockedStatic;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @Isolated
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeGeneratedQueryCoverageTest {
 
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";

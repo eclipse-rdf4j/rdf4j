@@ -47,6 +47,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  */
 @Timeout(180)
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbFiniteDomainExactCountTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
