@@ -20,6 +20,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -169,11 +170,15 @@ final class ThreadApplierScheduler implements ApplierScheduler {
 		if (loop == Thread.currentThread() || unitLock.isHeldByCurrentThread()) {
 			throw new IllegalStateException("An adjacency applier unit cannot join itself");
 		}
-		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+		// CLOSED is published before the old base is released. The server tracks actual refunds during
+		// that release. Observe its clock without advancing it or relaxing the ownership check.
+		SailShutdownProgress progress = SailShutdownProgress.current();
+		long started = System.nanoTime();
 		boolean interrupted = false;
 		try {
 			long remaining;
-			while ((remaining = deadline - System.nanoTime()) > 0) {
+			while ((remaining = remainingShutdownNanos(started, progress == null ? started : progress.lastNanos(),
+					System.nanoTime())) > 0) {
 				try {
 					if (loop != null && loop.isAlive()) {
 						TimeUnit.NANOSECONDS.timedJoin(loop, remaining);
@@ -191,6 +196,14 @@ final class ThreadApplierScheduler implements ApplierScheduler {
 				Thread.currentThread().interrupt();
 			}
 		}
+	}
+
+	// Keep the original 30-second limit for stalls and unscoped callers. Bound even continuous progress
+	// to 90 seconds here, in addition to the applier's preceding 30-second publication wait.
+	static long remainingShutdownNanos(long started, long lastProgress, long now) {
+		long elapsed = now - started;
+		long idle = elapsed - Math.max(0, lastProgress - started);
+		return Math.min(TimeUnit.SECONDS.toNanos(30) - idle, TimeUnit.SECONDS.toNanos(90) - elapsed);
 	}
 
 	private void awaitUnpaused() {
