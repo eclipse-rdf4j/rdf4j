@@ -79,6 +79,18 @@ final class LmdbLexicalCoverage {
 		}
 	}
 
+	// Record numeric bucket IDs during the existing metadata census, never in a live posting directory.
+	// The same ID may represent many features. A truncated list cannot rule out unreported saturation.
+	record Saturation(boolean restore, long revision, int slot) {
+		static final int LIMIT = 16;
+
+		void report(String family, int coverage, int count, StringBuilder buckets) {
+			logger.info("Adjacency lexical saturation: phase={} revision={} ordinal={} plane={} family={} "
+					+ "coverage={} saturated={} omitted={} buckets={}", restore ? "restore" : "build", revision,
+					slot / 4, slot % 4, family, coverage, count, Math.max(0, count - LIMIT), buckets.toString());
+		}
+	}
+
 	private LmdbLexicalCoverage() {
 	}
 
@@ -143,6 +155,9 @@ final class LmdbLexicalCoverage {
 				int corrected = changes == null ? 0 : changes.exceptionCount();
 				var holes = new LmdbLexicalAnchors.Layout();
 				if (large) {
+					if (verbose && owner == slot) {
+						holes.saturation = new Saturation(restore, base.baseRevision(), slot);
+					}
 					postings.recordCoverage(holes);
 				}
 				int missing = large ? postings.missingBlocks() : 0;

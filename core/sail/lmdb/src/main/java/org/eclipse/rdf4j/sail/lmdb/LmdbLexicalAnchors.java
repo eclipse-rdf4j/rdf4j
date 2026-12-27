@@ -144,10 +144,21 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				layout.refusedBuckets += Long.bitCount(word);
 			}
 		} else if (frequencies != null) {
-			for (int frequency : frequencies) {
+			StringBuilder buckets = null;
+			int count = 0;
+			for (int bucket = 0; bucket < frequencies.length; bucket++) {
+				int frequency = frequencies[bucket];
 				if (frequency >= SATURATED) {
 					if ((frequency & SATURATED) != 0) {
 						layout.saturatedBuckets++;
+						if (layout.saturation != null && ++count <= LmdbLexicalCoverage.Saturation.LIMIT) {
+							if (buckets == null) {
+								buckets = new StringBuilder(112);
+							} else {
+								buckets.append(',');
+							}
+							buckets.append(bucket);
+						}
 					}
 					if ((frequency & REFUSED) != 0) {
 						layout.refusedBuckets++;
@@ -157,12 +168,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					}
 				}
 			}
+			if (buckets != null) {
+				String family = regionOwner == null ? "ordinary" : unicode() ? "unicode" : "mixed";
+				layout.saturation.report(family, coverage, count, buckets);
+			}
 		}
 	}
 
 	// Published layout only. Each posting event occupies one position, even if another
 	// feature or worker also recorded the same object. Array bytes include slack.
 	static final class Layout {
+		LmdbLexicalCoverage.Saturation saturation;
 		long groups;
 		long events;
 		long featureBlocks;
