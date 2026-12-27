@@ -1047,7 +1047,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return posting == null ? null : posting.open(checkpoint);
 		}
 		Posting[] large = new Posting[4];
-		int anchors = sealedAnchors(needle, large);
+		var selected = sealedAnchors(needle, large);
+		int anchors = selected.count();
 		// Preserve the precedence of a longer anchor when the only previous driver was extended.
 		if (anchors < 2 || large[0].extended()) {
 			// Match profile() before considering an unpriced repair. The caller can
@@ -1085,7 +1086,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
-		return LmdbPostingTelemetry.observe("Trigram", new Batches(large, anchors, checkpoint));
+		return LmdbPostingTelemetry.observe("Trigram", new Batches(large, selected, checkpoint));
 	}
 
 	private LmdbLexicalAnchors.PricedWindow cheaperWindow(String needle, Posting driver, Runnable checkpoint) {
@@ -1100,7 +1101,26 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return (driver.batches() - 1L) * sortUnits(POSTING_LIMIT) + sortUnits(driver.tailSize());
 	}
 
-	private int sealedAnchors(String needle, Posting[] large) {
+	private record Selected(int count, Posting optional) {
+		// Divide the cost of one sequential pass among all driver frames. Each frame minimum
+		// is read at most once. A target needs at most one binary search inside one frame.
+		int maxTargets(Posting driver) {
+			return optional == null ? 0
+					: (int) Math.min(POSTING_LIMIT,
+							(optional.entries() / driver.batches() - optional.batches()) / searchDepth(POSTING_LIMIT));
+		}
+
+		long extraSteps(Posting driver) {
+			if (optional == null) {
+				return 0;
+			}
+			int limit = maxTargets(driver);
+			long targets = (driver.batches() - 1L) * limit + Math.min(limit, driver.tailSize());
+			return targets * searchDepth(POSTING_LIMIT) + (long) driver.batches() * optional.batches();
+		}
+	}
+
+	private Selected sealedAnchors(String needle, Posting[] large) {
 		int anchors = 0, a = BEFORE_START, b = BEFORE_START;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
@@ -1118,7 +1138,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			b = last;
 		}
 		if (anchors < 2 || large[0].extended() || !large[anchors - 1].extended()) {
-			return anchors;
+			return new Selected(anchors, null);
 		}
 		// An extended peer must never enter the bounded rescan loop. Only pay for one
 		// ordered pass if it fits the estimated repeated reads of existing bounded peers.
@@ -1137,11 +1157,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			// and each bounded posting only needs a check of its live tail.
 			for (int i = 0; i < bounded; i++) {
 				if (!large[i].ordered()) {
-					return bounded;
+					// Keep duplicate-safe bounded intersection. Only the first affordable,
+					// strictly ordered extended peer can probe its survivors independently.
+					return new Selected(bounded, large[bounded]);
 				}
 			}
 		}
-		return include;
+		return new Selected(include, null);
 	}
 
 	private record SmallLists(int first, int scratch, int bound, long entries, long sorting) {
@@ -1203,7 +1225,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		Posting[] large = new Posting[4];
 		// With fewer than two lists the longer-window index may take precedence at open.
-		int anchors = sealedAnchors(needle, large);
+		var selected = sealedAnchors(needle, large);
+		int anchors = selected.count();
 		if (anchors == 0) {
 			// A sealed digit supplement can supply a stream when every text anchor declined.
 			// Preserve the priority of even unpriced longer windows, as at open.
@@ -1249,7 +1272,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Model overlapping ID ranges and surviving batches. Early exits can only reduce this work.
 		long duplicates = driver.minimumReads() - ids;
 		long searches = (duplicates + blocks * probes) * searchDepth(POSTING_LIMIT)
-				+ probes * searchDepth(driver.tailSize());
+				+ probes * searchDepth(driver.tailSize()) + selected.extraSteps(driver);
 		return new LexicalPostingProfile(ids, driver.minimumReads(), 0, driverSortUnits(driver), searches);
 	}
 
@@ -1344,6 +1367,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return segment.relative(page, first + offset);
 		}
 
+		boolean containsUnsigned(long target) {
+			int lo = 0;
+			int hi = size - 1;
+			while (lo <= hi) {
+				int mid = (lo + hi) >>> 1;
+				int order = Long.compareUnsigned(id(mid), target);
+				if (order < 0) {
+					lo = mid + 1;
+				} else if (order > 0) {
+					hi = mid - 1;
+				} else {
+					return true;
+				}
+			}
+			return false;
+		}
+
 		boolean matches(long[] batch) {
 			if (first == 0 && (page != null || segment.ids != null)) {
 				return page == null ? Arrays.equals(batch, 0, size, segment.ids, 0, size) : page.sameIds(batch);
@@ -1362,6 +1402,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final class Batches implements LexicalPostingBatches {
 		private final Posting[] lists;
 		private final int count;
+		private final Posting optional;
+		private final int maxTargets;
 		private final Runnable checkpoint;
 		private final long[] hits;
 		private final Frames[] peers;
@@ -1369,9 +1411,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private final Frames probe = new Frames();
 		private boolean tail = true;
 
-		Batches(Posting[] lists, int count, Runnable checkpoint) {
+		Batches(Posting[] lists, Selected selected, Runnable checkpoint) {
 			this.lists = lists;
-			this.count = count;
+			count = selected.count();
+			optional = selected.optional();
+			maxTargets = selected.maxTargets(lists[0]);
 			this.checkpoint = checkpoint;
 			driver.reset(lists[0]);
 			if (count > 1 && lists[count - 1].extended()) {
@@ -1385,6 +1429,53 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				peers = null;
 				hits = new long[POSTING_LIMIT / Long.SIZE];
 			}
+		}
+
+		private int narrow(long[] batch, int size) {
+			// The bounded output is in signed order within this batch only. Probe negative
+			// IDs backwards, then nonnegative IDs backwards, for descending unsigned targets.
+			// Earlier batches may overlap this one, so do not carry cursor position across them.
+			Arrays.fill(hits, 0);
+			probe.reset(optional);
+			int position = 0;
+			while (position < size && batch[position] < 0) {
+				position++;
+			}
+			long minimum = probe.id(0);
+			targets: for (int i = 0; i < size; i++) {
+				if ((i & 127) == 0) {
+					if (checkpoint != null) {
+						checkpoint.run();
+					} else if (Thread.currentThread().isInterrupted()) {
+						return -1;
+					}
+				}
+				if (position == 0) {
+					position = size;
+				}
+				long target = batch[--position];
+				while (Long.compareUnsigned(target, minimum) < 0) {
+					probe.advance();
+					if (probe.remaining == 0) {
+						break targets;
+					}
+					minimum = probe.id(0);
+				}
+				if (probe.containsUnsigned(target)) {
+					hits[position >>> 6] |= 1L << position;
+				}
+			}
+			return retain(batch, size, true);
+		}
+
+		private int retain(long[] batch, int size, boolean matched) {
+			int retained = 0;
+			for (int j = 0; j < size; j++) {
+				if (((hits[j >>> 6] & (1L << j)) != 0) == matched) {
+					batch[retained++] = batch[j];
+				}
+			}
+			return retained;
 		}
 
 		private int intersect(long[] batch) {
@@ -1516,16 +1607,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 							hit(batch, size, probe.id(j), hits);
 						}
 					}
-					int retained = 0;
-					for (int j = 0; j < size; j++) {
-						boolean found = (hits[j >>> 6] & (1L << j)) != 0;
-						if (found == (i != 0)) {
-							batch[retained++] = batch[j];
-						}
-					}
-					size = retained;
+					size = retain(batch, size, i != 0);
 				}
-				if (size > 0) {
+				if (size > 0 && size <= maxTargets) {
+					size = narrow(batch, size);
+				}
+				if (size != 0) {
 					return size;
 				}
 			}

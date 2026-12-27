@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -41,7 +42,7 @@ class LmdbFoldedIntersectionTest {
 	@Test
 	void orderedShortDriverIncludesAffordableExtendedPeer() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
-		try (var index = mixed(account, 105_250, 0)) {
+		try (var index = mixed(account, 105_250, Mixed.ORDERED)) {
 			var profile = index.profile("helmet", true);
 			assertNotNull(profile);
 			int[] checks = { 0 };
@@ -74,24 +75,36 @@ class LmdbFoldedIntersectionTest {
 	}
 
 	@Test
-	void unorderedOrOversizedMixedStreamsRetainBoundedIntersection() {
+	void unorderedMixedDriverChecksAffordableExtendedPeerAfterNarrowing() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
-		for (int variant = 0; variant < 3; variant++) {
-			try (var index = mixed(account, variant == 0 ? 220_000 : 105_250, variant)) {
+		// The repeated miss empties a whole intermediate batch. Continue to the later hits.
+		for (var variant : List.of(Mixed.REPEAT_DRIVER, Mixed.REPEAT_PEER, Mixed.REPEAT_MISS)) {
+			try (var index = mixed(account, 105_250, variant)) {
+				var profile = index.profile("helmet", true);
+				assertEquals(8605, profile.maximumIds());
+				assertEquals(13_527, profile.minimumReads());
+				assertEquals(102_021, profile.sortUnits());
+				// Three frames, at most 26 minima plus 13 comparisons per target. The
+				// 413-entry tail and two full frames each receive at most a third of met.
+				long perFrame = (105_250 / 3 - 26) / 13;
+				assertEquals(2_801_406 + 26 * 3 + 13 * (413 + 2 * perFrame), profile.searchSteps());
+				var seen = drain(index, "helmet", BASE);
+				assertEquals(77, seen.cardinality(), "ordered met should still reject 214 misses");
+				assertEquals(77, seen.nextClearBit(0));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void oversizedMixedPeerRetainsBoundedIntersectionRegardlessOfOrder() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		for (var variant : List.of(Mixed.ORDERED, Mixed.REPEAT_DRIVER, Mixed.REPEAT_PEER)) {
+			try (var index = mixed(account, 220_000, variant)) {
 				var profile = index.profile("helmet", true);
 				assertTrue(profile.sortUnits() > 0);
-				var stream = index.candidateBatches("helmet", true, null);
-				var batch = new long[4096];
-				var seen = new BitSet();
-				int n;
-				while ((n = stream.applyAsInt(batch)) != 0) {
-					assertTrue(n > 0);
-					for (int i = 0; i < n; i++) {
-						int row = Math.toIntExact(batch[i] - BASE);
-						assertFalse(seen.get(row));
-						seen.set(row);
-					}
-				}
+				assertEquals(2_801_406, profile.searchSteps());
+				var seen = drain(index, "helmet", BASE);
 				assertEquals(291, seen.cardinality());
 				assertEquals(291, seen.nextClearBit(0));
 			}
@@ -99,23 +112,143 @@ class LmdbFoldedIntersectionTest {
 		}
 	}
 
-	private static LmdbTrigramIndex mixed(LmdbAdjacencyMemoryAccount account, int extended, int variant) {
-		var index = LmdbTrigramIndex.create(account, new LmdbTrigramIndex.Sampling(1024, LmdbLexicalAnchors.ALL),
-				86_235 + extended, LmdbTrigramIndex.Alphabet.of(""), false);
-		// 77 hits, 291 first-three candidates. The four postings have 63,765, 14,447,
-		// 8,605 and extended entries, with a signed boundary inside the hel list.
+	@Test
+	void noCreditOrIncompleteExtendedPeerPreservesTheBoundedList() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = mixed(account, 105_250, Mixed.REPEAT_DRIVER)) {
+			// Just one bounded driver (lme) has no opposing repeated reads to credit.
+			assertEquals(index.profile("lme", true), index.profile("lmet", true));
+			assertEquals(8604, drain(index, "lmet", BASE).cardinality());
+		}
+		try (var index = mixed(account, 105_250, Mixed.INCOMPLETE)) {
+			assertNull(index.candidateBatches("met", true, null));
+			assertEquals(291, drain(index, "helmet", BASE).cardinality());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void unorderedPeerLookupCancelsAndSkipsDenseResidualBatches() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int[] before = { 0 };
+		try (var control = mixed(account, 220_000, Mixed.REPEAT_DRIVER)) {
+			var stream = control.candidateBatches("helmet", true, () -> before[0]++);
+			assertTrue(stream.applyAsInt(new long[4096]) > 0);
+		}
+		try (var index = mixed(account, 105_250, Mixed.REPEAT_DRIVER)) {
+			int[] checks = { 0 };
+			var stream = index.candidateBatches("helmet", true, () -> {
+				if (++checks[0] > before[0]) {
+					throw new CancellationException();
+				}
+			});
+			assertThrows(CancellationException.class, () -> stream.applyAsInt(new long[4096]));
+		}
+		try (var index = mixed(account, 105_250, Mixed.DENSE)) {
+			// A dense 2,999-ID frame would exceed the per-frame share of one met pass.
+			var seen = drain(index, "helmet", BASE);
+			assertEquals(3000, seen.cardinality());
+			assertEquals(3000, seen.nextClearBit(0));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void optionalProbeCrossesSpliceAndSignedBoundaryAfterRestore(@TempDir Path dir) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = dir.resolve("mixed-payload");
+		try (var index = mixed(account, 105_250, Mixed.SPLICE)) {
+			checkSplice(index);
+			try (var file = Files.newOutputStream(payload); var out = new LmdbSnapshotOutput(descriptor, file)) {
+				index.writeSnapshot(out);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			checkSplice(restored);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void checkSplice(LmdbTrigramIndex index) {
+		var seen = drain(index, "helmet", Long.MAX_VALUE - 40);
+		assertEquals(77, seen.cardinality());
+		assertEquals(77, seen.nextClearBit(0));
+	}
+
+	private static BitSet drain(LmdbTrigramIndex index, String text, long first) {
+		var profile = index.profile(text, true);
+		var stream = assertInstanceOf(LexicalPostingBatches.class, index.candidateBatches(text, true, null));
+		assertEquals(profile.minimumReads(), stream.minimumPostingReads());
+		int[] visited = { 0 };
+		assertTrue(stream.visitDriver(id -> visited[0]++));
+		assertEquals(profile.maximumIds(), visited[0]);
+		var batch = new long[4096];
+		var seen = new BitSet();
+		for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+			assertTrue(n > 0);
+			for (int i = 0; i < n; i++) {
+				assertTrue(i == 0 || batch[i] > batch[i - 1]);
+				int row = Math.toIntExact(batch[i] - first);
+				assertFalse(seen.get(row));
+				seen.set(row);
+			}
+		}
+		assertEquals(0, stream.applyAsInt(batch));
+		return seen;
+	}
+
+	private enum Mixed {
+		ORDERED,
+		REPEAT_DRIVER,
+		REPEAT_PEER,
+		REPEAT_MISS,
+		SPLICE,
+		INCOMPLETE,
+		DENSE
+	}
+
+	private static LmdbTrigramIndex mixed(LmdbAdjacencyMemoryAccount account, int extended, Mixed variant) {
+		var sampling = new LmdbTrigramIndex.Sampling(1024, LmdbLexicalAnchors.ALL);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		var index = LmdbTrigramIndex.create(account, sampling, 86_235 + extended, alphabet, false);
+		// All variants have 77 hits. Preserve list sizes (63,765, 14,447, 8,605 and
+		// extended) while varying how many IDs survive the first three constraints.
 		var labels = List.of("HelMet", "hel elm lme", "lme", "elm", "hel", "met")
 				.stream()
 				.map(String::toCharArray)
 				.toList();
-		for (int i = 0; i < 86_235 + extended - 77; i++) {
-			int slot = i < 77 ? 0 : i < 291 ? 1 : i < 8605 ? 2 : i < 22_761 ? 3 : i < 86_235 ? 4 : 5;
-			var label = labels.get(slot);
-			// Repeat an ID beyond the inline duplicate check on the driver or its bounded peer.
-			boolean recycled = variant == 1 && i == 8000 || variant == 2 && i == 19_000;
-			index.add(BASE + (recycled ? 50 : i), label, label.length, 1);
+		int survivors = variant == Mixed.DENSE ? 3000 : 291;
+		int repeat = variant == Mixed.REPEAT_MISS ? 250 : 50;
+		int helStart = 8605 + 14_447 - survivors;
+		int metStart = helStart + 63_765 - survivors;
+		// Only the splice variant splits the two workers exactly at the signed boundary.
+		long base = variant == Mixed.SPLICE ? Long.MAX_VALUE - 40 : BASE;
+		try (var second = variant == Mixed.SPLICE
+				? LmdbTrigramIndex.create(account, sampling, 86_235 + extended, alphabet, false)
+				: null) {
+			for (int i = 0; i < metStart + extended - 77; i++) {
+				int slot = i < 77 ? 0 : i < survivors ? 1 : i < 8605 ? 2 : i < helStart ? 3 : i < metStart ? 4 : 5;
+				var label = labels.get(slot);
+				// Duplicate beyond the inline check. A late backstep invalidates an extended peer.
+				boolean recycled = switch (variant) {
+				case REPEAT_DRIVER, REPEAT_MISS, SPLICE, DENSE -> i == 8000;
+				case REPEAT_PEER -> i == 19_000;
+				case INCOMPLETE -> i == metStart + 80_000;
+				default -> false;
+				};
+				var worker = second != null && i >= 41 ? second : index;
+				worker.add(base + (recycled ? repeat : i), label, label.length, 1);
+			}
+			index.sealWorker();
+			if (second != null) {
+				second.sealWorker();
+				index.absorbWorker(second);
+			}
 		}
-		index.sealWorker();
 		index.finishPublication();
 		return index;
 	}
