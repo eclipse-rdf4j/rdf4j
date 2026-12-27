@@ -706,6 +706,7 @@ def main() -> int:
                     print("\n[mvnf] Root install failed.")
                     return rc
                 _print_install_success(repo_root, log_paths[0])
+                choice.check_test_jars(repo_root, workspace_paths, module)
             else:
                 message = f"[mvnf] Reusing verified install from {choice.previous} ({choice.reason})."
                 if workspace_paths is not None:

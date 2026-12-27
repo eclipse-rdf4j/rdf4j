@@ -50,6 +50,19 @@ class SelectiveInstallTest(unittest.TestCase):
     def flags(self, *changes: str):
         return selective_install_flags(self.root, "target", frozenset(changes))
 
+    def test_switch_and_shared_install_require_the_actual_test_jar(self):
+        attached = self.dependencies("api").replace("</dependency>", "<type>test-jar</type></dependency>")
+        self.project("unrelated", "unrelated", attached)
+        self.assertFalse(covers_prerequisites(self.root, "bridge", "unrelated"))
+        flags = initial_install_flags(self.root, "unrelated")
+        installed = {"sample/root/1/root-1.pom", "sample/api/1/api-1.pom", "sample/api/1/api-1.jar"}
+        self.assertFalse(_matches_install(self.root.resolve(), "unrelated", flags, installed))
+        installed.add("sample/api/1/api-1-tests.jar")
+        self.assertTrue(_matches_install(self.root.resolve(), "unrelated", flags, installed))
+        explicit = self.dependencies("api").replace("</dependency>", "<classifier>tests</classifier></dependency>")
+        self.project("bridge", "bridge", explicit)
+        self.assertTrue(covers_prerequisites(self.root, "bridge", "unrelated"))
+
     def test_switch_only_towards_proven_predecessors(self) -> None:
         self.assertTrue(covers_prerequisites(self.root, "target", "bridge"))
         self.assertFalse(covers_prerequisites(self.root, "bridge", "target"))

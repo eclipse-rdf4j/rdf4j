@@ -250,6 +250,19 @@ elif args[-1] == "verify":
                 self.receipt.write_text(content)
             self.assert_rebuilt(self.invoke(), "first")
 
+    def test_missing_clean_test_jar_never_falls_back_to_an_older_repository(self):
+        pom = self.root / "core/first/pom.xml"
+        pom.write_text(pom.read_text().replace("</dependency>", "<type>test-jar</type></dependency>"))
+        for repository in (self.root / ".m2_repo", self.head / "repository"):
+            with self.subTest(repository=repository):
+                stale = repository / "example/api/1/api-1-tests.jar"
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_bytes(b"earlier fixture")
+                commands = self.invoke(expected=2, standard=True)
+                self.assertEqual(["install"], [cmd[-1] for cmd in commands])
+                self.assertFalse(self.receipt.exists())
+                self.assertEqual(b"earlier fixture", stale.read_bytes())
+
     def test_changed_outputs_rebuild_both_phases(self):
         self.invoke()
         (self.head / "repository/example/api/1/api-1.jar").write_bytes(b"stale")

@@ -201,6 +201,10 @@ def _matches_install(root: Path, module: str, flags: tuple[str, ...], artifacts:
         directory = gav.group_id.replace(".", "/") + "/" + gav.artifact_id + "/" + gav.version
         return directory + "/" + gav.artifact_id + "-" + gav.version
 
+    from mvnf_dependencies import required_test_jars, test_jar_path
+
+    if any(test_jar_path(gav).as_posix() not in artifacts for gav in required_test_jars(root, module)):
+        return False
     target = basename(load_project_gav(root / module / "pom.xml"))
     if not flags:
         return target + ".jar" in artifacts and target + ".pom" in artifacts

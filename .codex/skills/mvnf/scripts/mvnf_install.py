@@ -14,13 +14,18 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
-from maven_workspace import WorkspacePaths, install_receipt, reactor_projects, validate_workspace_owned_path
+from maven_workspace import (
+    MavenWorkspaceError, WorkspacePaths, install_receipt, project_build_directory, reactor_projects,
+    validate_workspace_owned_path,
+)
 from mvnf_compiler import prepare_test_outputs
 from mvnf_dependencies import (
     covers_prerequisites,
     initial_install_flags,
     read_reusable_model,
+    required_test_jars,
     selective_install_flags,
+    test_jar_path,
 )
 from mvnf_shared import prepare_shared_install, prerequisite_producer, publish_shared_install
 
@@ -306,6 +311,30 @@ class BuildChoice:
     reused_outputs: dict[str, str] | None = None
     source_keys: dict[str, str] | None = None
     source_start: int = 0
+
+    def check_test_jars(self, root: Path, paths: WorkspacePaths | None, module: str) -> None:
+        # An empty fixture directory can skip test-jar packaging. A successful clean install
+        # then leaves an old attachment in the head or silently resolves it from the tail.
+        if self.sources is None or not module.startswith("core/"):
+            return
+        flags = self.install_flags
+        selected = set(flags[1].split(",")) if flags and "-am" not in flags else None
+        repository = paths.repository if paths else root / ".m2_repo"
+        for gav in required_test_jars(root, module):
+            # Selective installs retain the previously verified, unchanged producers.
+            if selected is not None and gav.module_dir.relative_to(root).as_posix() not in selected:
+                continue
+            installed = validate_workspace_owned_path(repository / test_jar_path(gav), repository)
+            output = (project_build_directory(paths, gav) if paths else
+                      validate_workspace_owned_path(gav.module_dir / "target", root))
+            try:
+                if installed.is_file():
+                    expected = _source_digest(installed)
+                    if any(_source_digest(jar) == expected for jar in output.glob("*-tests.jar")):
+                        continue
+            except OSError as exc:
+                raise MavenWorkspaceError(f"Cannot verify reactor test JAR {installed}: {exc}") from exc
+            raise MavenWorkspaceError(f"Required reactor test JAR was not freshly built and installed: {installed}")
 
     def protect_dependencies(self, repository: Path) -> None:
         """Verify cannot certify changes to the new install or a private snapshot copy."""

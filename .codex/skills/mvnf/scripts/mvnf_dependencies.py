@@ -88,7 +88,7 @@ def _closure(seeds: set[str], edges: dict[str, set[str]]) -> set[str]:
 
 def _project_edges(
     project: ProjectGav, pom: ET.Element, coordinates: dict[tuple[str, str], ProjectGav], root: Path,
-    *, unconditional: bool = False,
+    *, unconditional: bool = False, test_jars: set[ProjectGav] | None = None,
 ) -> tuple[set[str], set[str]]:
     edges: set[str] = set()
     profiles: set[str] = set()
@@ -114,6 +114,11 @@ def _project_edges(
         if required and (dependency.group_id, dependency.version) != (project.group_id, project.version):
             raise _Uncertain
         current.add(dependency.module_dir.relative_to(root).as_posix())
+        if test_jars is not None and ref.tag == "dependency":
+            kind = ref.findtext("type", "jar").strip()
+            classifier = ref.findtext("classifier", "tests" if kind == "test-jar" else "").strip()
+            if kind in {"jar", "test-jar"} and classifier == "tests":
+                test_jars.add(dependency)
 
     parent = pom.find("parent")
     if parent is not None:
@@ -153,7 +158,7 @@ def _project_edges(
 
 def _select(
     root: Path, module: str, changed: frozenset[str] | None, *, unconditional: bool = False,
-    installed: frozenset[str] = frozenset(),
+    installed: frozenset[str] = frozenset(), test_jars: set[ProjectGav] | None = None,
 ) -> tuple[str, ...]:
     projects = reactor_projects(root)
     by_path = {p.module_dir.relative_to(root).as_posix(): p for p in projects}
@@ -202,7 +207,7 @@ def _select(
         if key not in active or (key != "." and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", key)):
             raise _Uncertain
         predecessors[key], project_profiles = _project_edges(
-            by_path[key], poms[key], coordinates, root, unconditional=unconditional
+            by_path[key], poms[key], coordinates, root, unconditional=unconditional, test_jars=test_jars
         )
         profiles.update(project_profiles)
         pending.extend(predecessors[key])
@@ -267,6 +272,23 @@ def guaranteed_prerequisites(repo_root: Path, module: str) -> frozenset[str] | N
     return frozenset(flags[1].split(",")) if flags else frozenset()
 
 
+def required_test_jars(repo_root: Path, module: str) -> set[ProjectGav]:
+    """The unconditional reactor closure can require fixtures in addition to ordinary JARs."""
+    required: set[ProjectGav] = set()
+    try:
+        _select(repo_root.resolve(), module, None, unconditional=True, test_jars=required)
+    except (MavenWorkspaceError, OSError, ValueError, ET.ParseError, RecursionError):
+        # Leave unrecognized models to the full Maven build.
+        return set()
+    return required
+
+
+def test_jar_path(gav: ProjectGav) -> Path:
+    return (Path(gav.group_id.replace(".", "/")) / gav.artifact_id / gav.version
+            / f"{gav.artifact_id}-{gav.version}-tests.jar")
+
+
 def covers_prerequisites(repo_root: Path, previous: str, module: str) -> bool:
     installed = guaranteed_prerequisites(repo_root, previous)
-    return bool(installed) and _flags(repo_root, module, None, installed=installed) == ()
+    return (bool(installed) and _flags(repo_root, module, None, installed=installed) == ()
+            and required_test_jars(repo_root, module) <= required_test_jars(repo_root, previous))
