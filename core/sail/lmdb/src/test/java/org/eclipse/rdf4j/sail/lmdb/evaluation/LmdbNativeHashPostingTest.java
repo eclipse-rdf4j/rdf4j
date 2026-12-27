@@ -889,6 +889,16 @@ class LmdbNativeHashPostingTest {
 		try (var rows = automatic.evaluate()) {
 			assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
 		}
+		// The automatic prefix can reject keys on the smaller mirror before expanding the join.
+		var prefix = automatic.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		assertThat(metric(prefix, "nativeFactorizedRowsEngagedActual")).isOne();
+		assertThat(metric(prefix, "nativeChunkEngagedActual")).isOne();
+		assertThat(metric(prefix, "lexicalCandidateScansActual")).isOne();
+		assertThat(metric(prefix, "lexicalCandidateIdsActual")).isBetween(3L, 64L);
+		assertThat(metric(prefix, "lexicalProbeValuesVerifiedActual"))
+				.isEqualTo(metric(prefix, "lexicalCandidateIdsActual"));
+		assertThat(metric(prefix, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 64L);
+		assertThat(funded.usedBytes()).isZero();
 		var work = measuredMerge(actual, either, expected);
 		var evidence = work.toGenericPlanNode();
 		assertThat(funded.usedBytes()).isZero();
