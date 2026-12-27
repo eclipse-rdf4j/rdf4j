@@ -151,6 +151,39 @@ class LmdbSailRouteWorkTest {
 				byte[] actual = Arrays.copyOfRange(Files.readAllBytes(file), start, start + data.size());
 				assertThat(Arrays.mismatch(actual, data.toByteArray())).as("direct primary snapshot first mismatch")
 						.isEqualTo(-1);
+				// Delete an interior root without folding. The suffix of that page no longer starts at row zero.
+				direct.eagerFoldingForTest(false);
+				direct.pauseApplierForTest(true);
+				try {
+					var vf = c.getValueFactory();
+					var predicate = vf.createIRI("urn:p");
+					c.remove(vf.createIRI("urn:r101"), predicate, vf.createIRI("urn:r1313"));
+					ApplierStepping.stepUntil(direct, () -> direct.applierStateForTest().appliedRevision() == 1,
+							"the deletion is applied above the mapped base");
+					long id = restored.getBackingStore().valueStore().getId(predicate);
+					try (var current = direct.acquire(1);
+							var original = direct.adjacency(pin, id, true, true);
+							var rows = direct.adjacency(current, id, true, true)) {
+						assertThat(current.base()).isSameAs(pin.base());
+						assertThat(rows.pageCount()).isGreaterThan(original.pageCount());
+						query(c, probe, "subject kind census",
+								"SELECT (COUNT(*) AS ?x) WHERE { ?s ?p ?o FILTER(isIRI(?s)) }",
+								"adjacencyCensus", "10366");
+						query(c, probe, "object kind census",
+								"SELECT (COUNT(*) AS ?x) WHERE { ?s ?p ?o FILTER(isIRI(?o)) }",
+								"adjacencyCensus", "10366");
+						query(c, probe, "positive", "SELECT ?x WHERE { <urn:r103> <urn:p> ?x }", null, "urn:r1339");
+					}
+					// A new literal above the uniform base must contribute its own kind.
+					c.add(vf.createIRI("urn:r2178"), predicate, vf.createLiteral(42L));
+					ApplierStepping.stepUntil(direct, () -> direct.applierStateForTest().appliedRevision() == 2,
+							"the literal is applied above the mapped base");
+					query(c, probe, "literal census",
+							"SELECT (COUNT(*) AS ?x) WHERE { ?s ?p ?o FILTER(isLiteral(?o)) }",
+							"adjacencyCensus", "1");
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
 			}
 		} finally {
 			repo.shutDown();
@@ -203,7 +236,9 @@ class LmdbSailRouteWorkTest {
 		if (name.equals("positive")) {
 			assertThat(plan).contains("strategy: batch");
 		}
-		if (forced != null) {
+		if ("adjacencyCensus".equals(forced)) {
+			assertThat(plan).contains("nativeExecutionPath=adjacencyCensus");
+		} else if (forced != null) {
 			assertThat(plan).contains("strategy: " + forced);
 		}
 	}

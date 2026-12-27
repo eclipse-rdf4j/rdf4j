@@ -1042,15 +1042,15 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 						boolean mixedNeighbors = (kindMask & (1 << O)) != 0 && !pages.uniformNeighborTermKind();
 						boolean needRoots = (requiredIds & (1 << S)) != 0 || mixedRoots;
 						boolean needNeighbors = (requiredIds & (1 << O)) != 0 || mixedNeighbors;
-						ids[S] = pages.firstRow();
-						ids[O] = pages.firstNeighbor();
 						if (common && !needRoots && !needNeighbors) {
-							collector.accept(ids, pages.quadCount());
+							collector.accept(ids, pages.quadCount(), uniformKind(pages, S), uniformKind(pages, O));
 							if (telemetry != null) {
 								telemetry.headerBulkCountPage();
 							}
 							continue;
 						}
+						ids[S] = (kindMask & (1 << S)) != 0 ? pages.firstRow() : UNKNOWN;
+						ids[O] = (kindMask & (1 << O)) != 0 ? pages.firstNeighbor() : UNKNOWN;
 						int kindUpdates = common
 								? headerKindWeights(pages, requiredIds, mixedRoots, mixedNeighbors, graphIds)
 								: 0;
@@ -1180,6 +1180,19 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				NativeContextClosingIteration.throwFailure(cleanup);
 			}
 		}
+	}
+
+	private int uniformKind(AdjacencyPageCursor pages, int field) {
+		if ((kindMask & (1 << field)) == 0) {
+			return ValueIds.TERM_KIND_UNKNOWN;
+		}
+		// A clipped page can retain a uniform kind even when reading its first visible ID needs the payload.
+		boolean row = field == S;
+		int mask = LmdbNativePageProof.possibleTermKinds(pages, row ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR);
+		if (Integer.bitCount(mask) == 1) {
+			return Integer.numberOfTrailingZeros(mask);
+		}
+		return ValueIds.termKind(row ? pages.firstRow() : pages.firstNeighbor());
 	}
 
 	/**
