@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 import seed_cache as seeds
@@ -96,6 +97,14 @@ def _session(db, log, count, processors, restore):
     return metrics
 
 
+def _validation(receipt, runtime, compile_ns):
+    # The fixture already hashed the private clone. The seed interval includes cloning and inventory checks.
+    record = json.loads(receipt.read_bytes(), object_pairs_hook=samples.unique)
+    seed = dict(logicalBytes=sum(f['bytes'] for f in record['hashes'].values()),
+                validationAndCloneNs=record['validationAndCloneNs'])
+    return dict(seed=seed, compileNs=compile_ns, runtimeBytesPerCheck=sum(p.stat().st_size for p in runtime))
+
+
 def verify(args, sample, loader):
     profile = args.verify_adjacency
     require(0 < seeds.identity(profile)[2] < 65536, 'qualification profile size')
@@ -131,9 +140,11 @@ def verify(args, sample, loader):
         runtime.update((jar, seeds.sha(jar)) for jar in jars)
         cp = os.pathsep.join(map(str, [folder, *jars]))
         with (out / 'compile.log').open('xb') as log:
+            start = time.monotonic_ns()
             subprocess.run([jdk / 'bin/javac', '--release', '25', '-proc:none', '-J-XX:ActiveProcessorCount=2',
                             '-J-Djava.io.tmpdir=' + tmp, '-cp', cp, '-d', folder, *probes],
                            check=True, timeout=90, stdout=log, stderr=subprocess.STDOUT)
+            compile_ns = time.monotonic_ns() - start
         for probe in probes:
             compiled = folder / 'org/eclipse/rdf4j/sail/lmdb' / (probe.stem + '.class')
             runtime[compiled] = seeds.sha(compiled)
@@ -143,6 +154,7 @@ def verify(args, sample, loader):
                    '{store}', seed.stored, plan['adjacencyMiB'], plan['timeoutSeconds'], processors]
         sessions, extra = {}, {}
         with fixture(args.cache, out, seed) as arm:
+            validation = _validation(arm.root / (seed.dose + '-load') / 'seed.json', runtime, compile_ns)
             for mode in ('build', 'restore'):
                 prep = out / 'prepare.log' if extend and mode == 'restore' else None
                 proof = arm.run(command, out / (mode + '.log'), mode=mode, runtime=runtime,
@@ -160,8 +172,9 @@ def verify(args, sample, loader):
             pages = _coverage(out / 'restore.log')
             # The fixture has already hashed and rechecked every closed body and clean reference.
             hashes = dict(arm.image)
+            validation['opens'] = arm.validation
     seeds.emit(out / 'checkpoint.json', dict(dose=args.dose, manifest=seed.manifest_sha256,
                reader=plan['bootSha256'], statements=seed.stored, restoredPages=pages, hashes=hashes,
                processors=processors, sessions=sessions, observedRestores=len(sessions) - 1, lastSealVerified=False,
-               unicodePostings=plan.get('unicodePostings'), **extra))
+               unicodePostings=plan.get('unicodePostings'), validation=validation, **extra))
     print(out / 'checkpoint.json')

@@ -153,6 +153,16 @@ A successful reopen verifies the preceding close. The final close is unproven, s
 keeps `lastSealVerified` false. All stores, images and extracted libraries are disposable.
 This is a correctness check. Preparation and hashing can warm the cache.
 
+The receipt separates the supervisor's verification work in `validation`. `compileNs` covers
+one probe compilation. `seed.logicalBytes` counts the files hashed on the private clone,
+and `seed.validationAndCloneNs` includes inventory checks and cloning. Each entry in
+`opens` identifies the phase and reports `runtimeBeforeNs` and `runtimeAfterNs`. Each of these
+checks processes `runtimeBytesPerCheck` bytes of pinned files. `imageAfter` covers the closed
+image. Each reopen also checks `imageBefore`. Both record `elapsedNs` and `logicalBytes`
+for hashing the complete image, including any companion and clean reference. Sum these
+entries to count repeated checks. Byte totals describe logical inputs. Physical disk reads,
+JVM-internal verification and the observer's own digest are outside these measurements.
+
 
 ### Qualify a one-time posting extension
 

@@ -118,6 +118,18 @@ class Trial(unittest.TestCase):
             prepare._main(args + ['--loader-pin', str(loader), '--seed-sha256', '2' * 64], self.pins)
         self.assertFalse(target.exists())
 
+    def test_validation_reports_seed_and_runtime_bytes_separately(self):
+        from verify_adjacency import _validation
+        receipt = self.root / 'seed.json'
+        seeds.emit(receipt, dict(validationAndCloneNs=9876, hashes={'one': {'bytes': 11}, 'two': {'bytes': 18}}))
+        runtime = {self.root / 'a': b'abc', self.root / 'b': b'de'}
+        for p, data in runtime.items():
+            p.write_bytes(data)
+        info = _validation(receipt, {p: seeds.sha(p) for p in runtime}, 109)
+        self.assertEqual(dict(logicalBytes=29, validationAndCloneNs=9876), info['seed'])
+        self.assertEqual(5, info['runtimeBytesPerCheck'])
+        self.assertEqual(109, info['compileNs'])
+
     def test_posting_preparation_requires_explicit_boolean(self):
         from verify_adjacency import _posting_options
         flag = '-Drdf4j.lmdb.adjacency.lexicalCoverage=true'

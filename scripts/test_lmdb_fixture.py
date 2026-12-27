@@ -202,6 +202,16 @@ class Lease(Setup):
                 self.assertEqual(owners, result['owners'])
                 self.assertEqual(len(owners) * 262144, result['reads'])
                 self.assertTrue((self.root / (action + '-final')).exists())
+                self.assertEqual(['build', 'prepare', 'restore'], [entry['phase'] for entry in arm.validation])
+                self.assertNotIn('imageBefore', arm.validation[0])
+                before = 7 + 4 + 16384 + 168 + 48  # Primary files, companion files and clean reference.
+                after = before + (72 if owners else 0)
+                images = [entry[k] for entry in arm.validation for k in ('imageBefore', 'imageAfter') if k in entry]
+                self.assertEqual([before, before, after, after, after], [v['logicalBytes'] for v in images])
+                self.assertTrue(all(v['elapsedNs'] >= 0 for v in images))
+                for entry in arm.validation:
+                    self.assertGreaterEqual(entry['runtimeBeforeNs'], 0)
+                    self.assertGreaterEqual(entry['runtimeAfterNs'], 0)
                 with self.assertRaises(ValueError):
                     arm.run(command, self.root / (action + '-extra'), mode='restore',
                             prepare_log=self.root / (action + '-again'), **config)
@@ -355,6 +365,7 @@ if restore:
         with fixture(self.cache, self.work, self.seed) as arm:
             for index, mode in enumerate(('build', 'restore', 'restore')):
                 arm.run(companion('ok'), self.root / f'run-{index}', mode=mode, runtime=self.runtime, timeout=10)
+            self.assertEqual(['build', 'restore', 'restore'], [entry['phase'] for entry in arm.validation])
         self.assertEqual([], list(self.work.iterdir()))
 
     def test_refuses_partial_companion_and_journal(self):

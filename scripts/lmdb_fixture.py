@@ -112,9 +112,12 @@ def _check_reference(db, state):
                       'unrelated posting reference')
 
 
-def _image(db, state):
+def _image(db, state, validation, key):
     names = _IMAGE + _COMPANION if _REFERENCE in state else _IMAGE
-    return {name: seeds.sha(db / name) for name in names}
+    start = time.monotonic_ns()
+    image = {name: seeds.sha(db / name) for name in names}
+    validation[key] = dict(elapsedNs=time.monotonic_ns() - start, logicalBytes=sum(state[k][2] for k in names))
+    return image
 
 
 def _proof(log, store, restore, count, companion, *, prepare=False):
@@ -281,12 +284,14 @@ def _extension(build, prep, final, saved, *, allow_partial_postings=False):
                 saturatedBucketsByOwner=saturated)
 
 
-def _runtime(files):
+def _runtime(files, validation, key):
+    start = time.monotonic_ns()
     seeds.require(isinstance(files, dict) and files, 'pin the runtime files')
     pins = tuple(sorted((Path(p), digest) for p, digest in files.items()))
     for path, digest in pins:
         seeds.require(path.is_absolute() and _DIGEST.fullmatch(digest) and seeds.sha(path) == digest,
                       f'runtime mismatch for {path}')
+    validation[key] = time.monotonic_ns() - start
     return pins
 
 
@@ -355,6 +360,7 @@ class _Arm:
         self.image = None
         self.group = None
         self.build_log = None
+        self.validation = []
 
     def run(self, command, log, *, mode, runtime, timeout, prepare_log=None, allow_partial_postings=False):
         """Optionally prepare the first restore. The new companion is provisional until the strict repeat."""
@@ -393,7 +399,8 @@ class _Arm:
                       and samples.disjoint(self.cache, log) and samples.disjoint(self.root, log),
                       'use a new absolute log path outside cache and trial')
         argv = tuple(map(str, command))
-        key = (_runtime(runtime), argv)
+        validation = dict(phase='prepare' if prepare else mode)
+        key = (_runtime(runtime, validation, 'runtimeBeforeNs'), argv)
         restore = mode == 'restore'
         seeds.require(mode in ('seed', 'build', 'restore') and timeout > 0
                       and argv.count('{snapshot}') == argv.count('{store}') == 1
@@ -406,7 +413,8 @@ class _Arm:
         _room(db)
         seeds.require(_state(db, restore) == expected, 'fixture changed between opens')
         if restore:
-            seeds.require(_image(db, expected) == self.image, 'checkpoint digest changed')
+            seeds.require(_image(db, expected, validation, 'imageBefore') == self.image,
+                          'checkpoint digest changed')
         flags = [_PREFIX + 'enabled=' + str(mode != 'seed').lower(),
                  _PREFIX + 'requireRestore=' + str(restore).lower()]
         args = [x for token in argv for x in (flags if token == '{snapshot}'
@@ -438,13 +446,14 @@ class _Arm:
                 if not _alive(self.group):
                     self.group = None
         _room(db)
-        seeds.require(key[0] == _runtime(runtime), 'runtime changed')
+        seeds.require(key[0] == _runtime(runtime, validation, 'runtimeAfterNs'), 'runtime changed')
         current = _state(db, mode != 'seed')
         seeds.require(all(current[k][:2] == expected[k][:2] for k in ('.', *_PAIR)), 'native identity changed')
         if mode == 'seed':
+            self.validation.append(validation)
             return
         saved = _proof(log, db, restore, self.seed.stored, _REFERENCE in current, prepare=prepare)
-        image = _image(db, current)
+        image = _image(db, current, validation, 'imageAfter')
         # Only the preparatory open may replace the companion. A strict close can re-seal identical bytes.
         if saved:
             seeds.require(all(current[k] == expected[k] and image[k] == self.image[k] for k in _IMAGE)
@@ -455,6 +464,7 @@ class _Arm:
                           'reopen rewrote checkpoint')
         seeds.require(current == _state(db, True), 'changed while hashing')
         self.state, self.key, self.image = current, key, image
+        self.validation.append(validation)
         return saved
 
 
