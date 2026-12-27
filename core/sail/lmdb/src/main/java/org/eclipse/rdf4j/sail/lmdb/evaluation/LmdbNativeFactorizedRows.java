@@ -1346,6 +1346,18 @@ final class LmdbNativeFactorizedRows {
 			}
 		}
 
+		private boolean freshObjectFilter() {
+			return filters.length == 1 && pattern.o.hasSlot() && !pattern.o.isConstant()
+					&& Arrays.binarySearch(freshSlots, pattern.o.slot) >= 0;
+		}
+
+		// The number of scalar calls left after learned membership, postings or pair reuse is unknown.
+		boolean mayReuseFilter(RowState row) {
+			return pairMask != 0 || freshObjectFilter() && filters[0].capabilities().replaySafe()
+					&& (LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot) != null
+							|| LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row) != null);
+		}
+
 		private void openProbe(RowState row) throws IOException {
 			if (probe == null) {
 				probe = row.source.newProbe(row.cursorCancellation());
@@ -1362,8 +1374,7 @@ final class LmdbNativeFactorizedRows {
 				return;
 			}
 			checkedMembership = true;
-			if (filters.length != 1 || !pattern.o.hasSlot() || pattern.o.isConstant()
-					|| Arrays.binarySearch(freshSlots, pattern.o.slot) < 0) {
+			if (!freshObjectFilter()) {
 				return;
 			}
 			membership = LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row);

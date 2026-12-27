@@ -130,6 +130,65 @@ class LmdbNativeFactorizedQuoteTest {
 	}
 
 	@Test
+	void pricesFilterOnSingleDistinctKeyDriver() {
+		var row = row(stats());
+		var join = new MultiJoinPlan(new SlotPlan[] { star(P1, A, 9000D), star(P2, B, 9000D) },
+				new MaskedFilter[] { new MaskedFilter(input -> true, 1L << S) });
+		var producer = LmdbNativeFactorizedRows.tryCreate(join, join.deriveExplicit(0L, join.children),
+				row, 0L, new int[] { S }, true);
+		assertThat(producer).isNotNull();
+		try {
+			assertThat(producer.keysOnlyRoot).isNotNull();
+			assertThat(producer.flatCount).isOne();
+			assertThat(producer.physicalProfile(row).vector().expected(Feature.INTERPRETED_ROW)).isEqualTo(3000D);
+			assertThat(producer.orderedCostVector(row, 3, 3000D).expected(Feature.INTERPRETED_ROW)).isEqualTo(3000D);
+		} finally {
+			producer.branches[0].close();
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void pricesDelayedPrefixGatesBeforeEnumerating() {
+		var row = row(stats());
+		var join = new MultiJoinPlan(new SlotPlan[] { star(P1, A, 9000D), star(P2, B, 9000D) },
+				new MaskedFilter[] { new MaskedFilter(input -> true, 1L << A, 1) });
+		var producer = LmdbNativeFactorizedRows.tryCreate(join, join.deriveExplicit(0L, join.children),
+				row, 0L, new int[] { S, A, B }, false);
+		assertThat(producer).isNotNull();
+		try {
+			assertThat(producer.flatCount).isOne();
+			assertThat(producer.prefixOnlyTailFilters).hasSize(1);
+			assertThat(producer.branches[0].filters).isEmpty();
+			assertThat(producer.physicalProfile(row).vector().expected(Feature.INTERPRETED_ROW)).isEqualTo(9000D);
+			assertThat(producer.orderedCostVector(row, 3, 27000D).expected(Feature.INTERPRETED_ROW)).isEqualTo(9000D);
+		} finally {
+			producer.branches[0].close();
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void pricesFilteredEnumerationAtEachCollection() {
+		var row = row(stats());
+		var join = new MultiJoinPlan(new SlotPlan[] { star(P1, A, 9000D), star(P2, B, 9000D) },
+				new MaskedFilter[] { new MaskedFilter(input -> true, 1L << B) });
+		var producer = LmdbNativeFactorizedRows.tryCreate(join, join.deriveExplicit(0L, join.children),
+				row, 0L, new int[] { S, A, B }, false);
+		assertThat(producer).isNotNull();
+		try {
+			assertThat(producer.branches[0].role).isEqualTo(LmdbNativeFactorizedRows.ROLE_ENUM);
+			assertThat(producer.branches[0].filters).hasSize(1);
+			// 3,000 keys, one initial and one promotion collection, three candidates each.
+			assertThat(producer.physicalProfile(row).vector().expected(Feature.INTERPRETED_ROW)).isEqualTo(18000D);
+			assertThat(producer.orderedCostVector(row, 3, 27000D).expected(Feature.INTERPRETED_ROW)).isEqualTo(18000D);
+		} finally {
+			producer.branches[0].close();
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void aCountingBranchIsSeekedOncePerDistinctKey() {
 		LmdbNativeCostVector quote = quote(BranchRole.COUNT, Double.NaN);
 		// 9000 prefix rows carry 3000 distinct subjects: 3000 probes expected, one per prefix row at worst

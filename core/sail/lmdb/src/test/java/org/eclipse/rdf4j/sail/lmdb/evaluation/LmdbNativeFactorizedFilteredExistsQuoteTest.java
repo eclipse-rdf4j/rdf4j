@@ -67,6 +67,10 @@ class LmdbNativeFactorizedFilteredExistsQuoteTest {
 				.isEqualTo(witnesses * FANOUT);
 		assertThat(result.filterVisits()).as("all preceding records are rejected by the branch filter")
 				.isEqualTo(witnesses * FANOUT);
+		assertThat(result.quote().expectedFeatures()[Feature.INTERPRETED_ROW.ordinal()]).isPositive();
+		assertThat(result.quote().highFeatures()[Feature.INTERPRETED_ROW.ordinal()])
+				.as("the witness may reject a full run before finding a match")
+				.isGreaterThanOrEqualTo(result.filterVisits());
 		assertThat(result.quote().highFeatures()[Feature.SCANNED_ROW.ordinal()])
 				.as("a ROLE_EXISTS tail with branch filters cannot certify one physical scan per key")
 				.isGreaterThanOrEqualTo(result.prefixScanned() + result.witnessScanned());

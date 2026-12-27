@@ -942,10 +942,9 @@ final class LmdbNativeCostVectors {
 			}
 			total = total.plus(expected);
 			prefixHigh = LmdbNativeCostVector.upperMultiply(prefixHigh, rowsHigh);
-			// The multi-pattern prefix applies its own filters after each expansion.
-			// Charge the input to that depth, before suffix products or a downstream sort.
-			// A single-pattern prefix can instead open a folded posting driver.
-			if (execution != null && prefixLength > 1) {
+			// The multi-pattern chain and distinct-key cursor apply each filter after its expansion.
+			// A single ordinary pattern can instead open a folded posting driver.
+			if (execution != null && (prefixLength > 1 || execution.keysOnlyRoot != null)) {
 				for (int f = 0; f < execution.derived.filterDepth.length; f++) {
 					if (execution.derived.filterDepth[f] == i) {
 						double inputs = i + 1 < prefixLength ? facts.depth(i + 1).prefixRows()
@@ -965,6 +964,15 @@ final class LmdbNativeCostVectors {
 		for (int b = prefixLength; b < order.length; b++) {
 			canRefuse |= roles[b - prefixLength] == BranchRole.ENUM || !(order[b] instanceof PatternPlan);
 		}
+		if (execution != null && execution.prefixOnlyTailFilters.length > 0) {
+			// A delayed gate reading only prefix slots runs before opening any branch.
+			// A refusal can repeat it inside the ordinary expanding suffix.
+			double high = emitRows && canRefuse ? LmdbNativeCostQuote.UNBOUNDED_COUNT : prefixHigh;
+			for (var gate : execution.prefixOnlyTailFilters) {
+				total = total.plus(LmdbNativePlanExecutionProfile.nativeFilter(gate, row,
+						facts.depth(prefixLength).maskBefore(), prefixRows, new LmdbNativeWork.RowBounds(0D, high)));
+			}
+		}
 		LmdbNativeCostVector retryCeiling = LmdbNativeCostVector.zero();
 		double retryVisits = prefixHigh;
 		// Kept in the existing independent-phase field so root consumers preserve these phases unchanged.
@@ -980,14 +988,25 @@ final class LmdbNativeCostVectors {
 			double rowsHigh = rowHigh(order[b], row, depth.maskBefore());
 			fallbackHigh = LmdbNativeCostVector.upperMultiply(fallbackHigh, rowsHigh);
 			LmdbNativeCostVector probe = branchProbe(order[b], row, depth.maskBefore());
-			if (role == BranchRole.COUNT && branch != null && branch.pattern != null && branch.filters.length != 0) {
-				// COUNT memoizes the accepted multiplicity, but a miss filters the candidate quads first.
+			// ENUM can collect a key twice before memoizing. Ordered and streaming open the same
+			// branch. EXISTS can stop at the first accepted record but may reject the complete run.
+			double collections = hitting;
+			if (role == BranchRole.ENUM) {
+				double promotions = Math.min(hitting, Math.max(0D, prefixRows - keys) * depth.hitProbability());
+				collections = Math.min(Double.MAX_VALUE, hitting + promotions);
+				rawOpens = Math.min(Double.MAX_VALUE, keys + promotions);
+			}
+			if (branch != null && branch.pattern != null && branch.filters.length != 0) {
 				double visits = prefixHigh;
 				if (emitRows && canRefuse) {
 					visits = LmdbNativeCostVector.upperAdd(visits, retryVisits);
 				}
-				total = total.plus(branchFilterWork(depth, branch.filters, multiply(hitting, depth.rowsPerKey()),
-						visits, row));
+				double candidates = role == BranchRole.EXISTS ? hitting : multiply(collections, depth.rowsPerKey());
+				// Preserve the existing COUNT estimate and the scalar ceiling when a shortcut can apply.
+				if (role != BranchRole.COUNT && branch.mayReuseFilter(row)) {
+					candidates = 0D;
+				}
+				total = total.plus(branchFilterWork(depth, branch.filters, candidates, visits, row));
 			}
 			if (emitRows && canRefuse) {
 				// A partial collection may precede a complete ordinary-suffix retry. Its later children
@@ -1004,9 +1023,6 @@ final class LmdbNativeCostVectors {
 				// again to promote it; misses are retained immediately. Uniform repeated-key occupancy is
 				// an expectation, not a bound. Cache-backed probes and retention refusal can revisit every
 				// prefix key, so the full physical high remains independent of that expectation.
-				double promotions = Math.min(hitting, Math.max(0D, prefixRows - keys) * depth.hitProbability());
-				double collections = Math.min(Double.MAX_VALUE, hitting + promotions);
-				rawOpens = Math.min(Double.MAX_VALUE, keys + promotions);
 				total = total.plus(scaled(probe, Feature.INDEX_SEEK, rawOpens, prefixHigh));
 				LmdbNativeCostVector collected = scaled(probe, Feature.SCANNED_ROW, collections, prefixHigh)
 						.plus(scaled(probe, Feature.DECODED_ROW, collections, prefixHigh))
