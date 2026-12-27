@@ -656,6 +656,14 @@ final class LmdbAdjacencyMemoryAccount {
 		return tryReserve(kind, bytes, headroom) ? new Charge(this, kind, bytes) : null;
 	}
 
+	// Restored correction keys describe the base even when optional postings are declined.
+	// Keep the same heap and publication headroom checks as for their construction.
+	Charge tryChargeLexicalMetadata(long bytes) {
+		return reserve(MemoryKind.JAVA_METADATA, bytes, 0, bytes) == Admission.GRANTED
+				? new Charge(this, MemoryKind.JAVA_METADATA, bytes)
+				: null;
+	}
+
 	// Supplemental runs share the posting publication check, but belong to the page table.
 	Charge tryChargeSurplusRuns(long bytes, long borrowed) {
 		if (Math.max(bytes, borrowed) > Long.MAX_VALUE / 8) {

@@ -41,6 +41,7 @@ import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -499,6 +500,148 @@ class LmdbPostingSectionTest {
 		assertEquals(sideKey, LmdbSnapshotFileKey.read(side));
 		open(false, true);
 		assertEquals(sideKey, LmdbSnapshotFileKey.read(side));
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void typedReplayAfterEarlyPostingRefusalAndFailedApply() throws Exception {
+		seed();
+		String original = "+1.9876543210123456789012345";
+		String added = "+2.9876543210123456789012345";
+		var initial = new SailRepository(new LmdbStore(dir, config(false)));
+		try (var c = initial.getConnection()) {
+			var vf = c.getValueFactory();
+			var p = vf.createIRI("urn:degrees");
+			var s = vf.createIRI("urn:initial");
+			c.begin();
+			c.add(s, p, vf.createLiteral(original, XSD.DECIMAL));
+			for (int i = 1; i < 128; i++) {
+				c.add(s, p, vf.createLiteral("+" + i + ".12345123123123123123123", XSD.DECIMAL));
+			}
+			c.commit();
+		} finally {
+			initial.shutDown();
+		}
+		var root = dir.toPath();
+		var primary = root.resolve("adjacency.snapshot.meta");
+		var companion = root.resolve("adjacency.snapshot.postings.meta");
+		var events = root.resolve("adjacency.snapshot.redo");
+		var writer = new LmdbStore(dir, config(true));
+		var repo = new SailRepository(writer);
+		LmdbDirectAdjacencyStore publishing;
+		try (var c = repo.getConnection()) {
+			assertTrue(writer.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
+			publishing = writer.getBackingStore().directAdjacencyStore();
+			publishing.publishedStateForTest().base().awaitLexicalForTest();
+			assertTrue(ApplierStepping.awaitCondition(() -> Files.isRegularFile(companion)
+					&& publishing.checkpointIdleForTest(), 30, TimeUnit.SECONDS));
+			var vf = c.getValueFactory();
+			c.add(vf.createIRI("urn:second"), vf.createIRI("urn:degrees"), vf.createLiteral(added, XSD.DECIMAL));
+			publishing.awaitCommitCleanupForTest();
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, publishing.memoryAccount().totalChargedBytes());
+		var core = LmdbSnapshotFileKey.read(primary);
+		var index = LmdbSnapshotFileKey.read(companion);
+		byte[] journal = Files.readAllBytes(events);
+		assertEquals(48 + LmdbSnapshotJournal.EVENT, journal.length);
+		refuseTypedReplayBeforePublication();
+		for (boolean pressure : new boolean[] { true, false }) {
+			var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+			var reader = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = reader.getConnection()) {
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				if (pressure) {
+					direct.memoryAccount().refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				}
+				try {
+					assertTrue(direct.buildNowForTest());
+					var base = direct.publishedStateForTest().base();
+					base.awaitLexicalForTest();
+					assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+					assertTrue(base.lexicalDiagnostics().contains("restored+replay"), base.lexicalDiagnostics());
+					assertFalse(base.lexicalDiagnostics().contains("postingRepairReads="));
+					var vf = c.getValueFactory();
+					var dictionary = backing.valueStore();
+					long label = dictionary.getId(vf.createIRI("urn:label"));
+					var first = base.eager(base.bindPredicate(label), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertTrue(first.characters.covers(N + 3));
+					assertEquals(!pressure, first.characters.hasTrigrams());
+					long id = dictionary.getId(vf.createIRI("urn:degrees"));
+					var typed = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertTrue(base.bindPredicate(label) < base.bindPredicate(id));
+					assertTrue(typed == null || typed.characters == null);
+					if (!pressure) {
+						assertNotNull(typed);
+						assertTrue(LmdbLexicalChanges.postings(typed).hasCompactPostings());
+						assertEquals(0, typed.literals);
+						try (var pin = direct.acquire(base.baseRevision());
+								var incoming = direct.adjacency(pin, id, false, true)) {
+							var cursor = incoming.lexicalCandidateBatches("98765", false, null);
+							assertNotNull(cursor);
+							var found = new ArrayList<Long>();
+							long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+							int n;
+							while ((n = cursor.applyAsInt(ids)) > 0) {
+								for (int i = 0; i < n; i++) {
+									found.add(ids[i]);
+								}
+							}
+							assertEquals(0, n);
+							assertEquals(2, found.size());
+							assertTrue(found.contains(dictionary.getId(vf.createLiteral(original, XSD.DECIMAL))));
+							assertTrue(found.contains(dictionary.getId(vf.createLiteral(added, XSD.DECIMAL))));
+						}
+					}
+					String select = "SELECT ?v WHERE { ?s <urn:degrees> ?v FILTER(CONTAINS(STR(?v), '98765')) }";
+					try (var rows = c.prepareTupleQuery(select).evaluate()) {
+						assertEquals(List.of(original, added),
+								rows.stream().map(row -> row.getValue("v").stringValue()).sorted().toList());
+					}
+					try (var rows = c.prepareTupleQuery(select.replace("STR(?v)", "?v")).evaluate()) {
+						assertFalse(rows.hasNext());
+					}
+				} finally {
+					direct.memoryAccount().clearRefusalForTest();
+				}
+			} finally {
+				reader.shutDown();
+			}
+			assertEquals(0, direct.memoryAccount().totalChargedBytes());
+			assertEquals(core, LmdbSnapshotFileKey.read(primary));
+			assertEquals(index, LmdbSnapshotFileKey.read(companion));
+			assertArrayEquals(journal, Files.readAllBytes(events));
+		}
+	}
+
+	private void refuseTypedReplayBeforePublication() throws Exception {
+		var disabled = new LmdbStore(dir, config(false));
+		var repo = new SailRepository(disabled);
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		try (var c = repo.getConnection()) {
+			var backing = disabled.getBackingStore();
+			var checkpoint = LmdbAdjacencyCheckpoint.open(dir.toPath(), backing.valueStore(), account,
+					LmdbNodePredicateOptions.ALL_PLANES);
+			var attempted = new CountDownLatch(1);
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1)) {
+				assertNull(checkpoint.restore(family, LmdbAdjacencyCoverage.full(), 1L << 20, false, (base, delta) -> {
+					assertTrue(base.summaries().hasCompactPostings());
+					assertEquals(LmdbSnapshotJournal.EVENT, delta.bytes());
+					attempted.countDown();
+					throw new LmdbAdjacencyMemoryRefusedException("test refusal applying the verified edit");
+				}));
+			}
+			assertEquals(0, attempted.getCount());
+			assertTrue(checkpoint.keepStartupSeal());
+			assertNull(checkpoint.finish(0));
+			assertEquals(0, account.totalChargedBytes());
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
 	}
 
 	@Test

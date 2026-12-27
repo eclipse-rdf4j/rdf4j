@@ -158,6 +158,55 @@ class LmdbSnapshotLexicalReconciliationTest {
 	}
 
 	@Test
+	void restoredCorrectionGeometryRemainsAccountedWhenSearchIsRefused() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			long before = account.totalChargedBytes();
+			for (long[] keys : new long[][] { {}, { 2, 17 } }) {
+				byte[] descriptor = write(out -> {
+					out.writeInt(keys.length);
+					LmdbSnapshotCodec.write(out, keys);
+				});
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				try (var changes = read(descriptor, in -> LmdbLexicalChanges.readSnapshot(in, account, original))) {
+					assertThat(changes.exceptionCount()).isEqualTo(keys.length);
+					assertThat(account.chargedBytes(MemoryKind.LEXICAL_SEARCH)).isZero();
+					assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA))
+							.isEqualTo(before + 192 + Long.BYTES * keys.length);
+				} finally {
+					account.clearRefusalForTest();
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+				try {
+					assertCorrectionDeclined(descriptor, account, original);
+				} finally {
+					account.clearRefusalForTest();
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				try (var counters = account.tryCharge(MemoryKind.BUILD_COUNTERS, account.availableBytes() / 2)) {
+					assertThat(counters).isNotNull();
+					// The worker has capacity. Its parent has promised that capacity for publication.
+					var child = account.childBudget(4096);
+					assertCorrectionDeclined(descriptor, child, original);
+					assertThat(child.totalChargedBytes()).isZero();
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private void assertCorrectionDeclined(byte[] descriptor, LmdbAdjacencyMemoryAccount account,
+			LmdbCharacterSummary original) {
+		assertThatIOException().isThrownBy(() -> {
+			try (var unused = read(descriptor, in -> LmdbLexicalChanges.readSnapshot(in, account, original))) {
+				// The immutable descriptor must never go uncharged.
+			}
+		});
+	}
+
+	@Test
 	void correctionDirectoryRequiresStrictSignedOrderAndRefundsOnRejection() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
