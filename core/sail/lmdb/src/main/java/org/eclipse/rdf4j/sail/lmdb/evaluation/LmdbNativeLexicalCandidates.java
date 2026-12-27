@@ -3782,7 +3782,7 @@ final class LmdbNativeLexicalCandidates {
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, Start start) {
-		return resolve(view, recipe, row, joinMemory, checkRows, start, null);
+		return resolve(view, recipe, row, joinMemory, checkRows, start, null, null);
 	}
 
 	static boolean pairRecipe(Recipe recipe) {
@@ -3832,11 +3832,11 @@ final class LmdbNativeLexicalCandidates {
 	static LmdbNativeLexicalCandidates resolveJoined(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, long predicate, long pairKey) {
 		var pair = pairKey == 0 ? null : new LearnedPair(predicate, pairKey);
-		return resolve(view, recipe, row, joinMemory, checkRows, null, pair);
+		return resolve(view, recipe, row, joinMemory, checkRows, null, pair, null);
 	}
 
 	private static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
-			Reservation joinMemory, long checkRows, Start start, LearnedPair pair) {
+			Reservation joinMemory, long checkRows, Start start, LearnedPair pair, SubjectRestriction restriction) {
 		row.cursorCancellation().checkpointNow();
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 		int count;
@@ -3878,10 +3878,20 @@ final class LmdbNativeLexicalCandidates {
 			ids = new long[limit];
 			long[] batch = new long[LIMIT];
 			count = 0;
+			boolean fullBatches = restriction != null && batches instanceof NativeAdjacency.LexicalPostingBatches priced
+					&& priced.minimumPostingReads() > checkRows;
 			int n;
 			while ((n = batches.applyAsInt(batch)) != 0) {
 				row.cursorCancellation().checkpointNow();
 				if (n < 0 || n > limit - count) {
+					return null;
+				}
+				// The driver ceiling says nothing about the size of the intersection. Keep
+				// partial batches even under skew. Only reconsider after multiple full batches
+				// when the next full batch would exceed the subject domain.
+				fullBatches &= n == LIMIT;
+				if (fullBatches && count != 0 && checkRows - (count + n) < LIMIT
+						&& restriction.expensiveReverse(count + n, checkRows)) {
 					return null;
 				}
 				System.arraycopy(batch, 0, ids, count, n);
@@ -4028,6 +4038,18 @@ final class LmdbNativeLexicalCandidates {
 			return attempted ? domains : reduce(domains, null, 0, domains.length(0), null);
 		}
 
+		// One label per subject bounds the ordinary probe by the domain length. If the
+		// observed IDs already imply a larger reverse expansion at mean incoming degree,
+		// keep the original domain. Only the exact run sizes can admit a reduction.
+		private boolean expensiveReverse(int observed, long length) {
+			long rows = row.source.exactPredicateCount(predicate).orElse(0);
+			if (rows <= 0 || row.source.adjacencyKeyDomainCardinality(predicate, true).orElse(0) != rows) {
+				return false;
+			}
+			long objects = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+			return objects > 0 && observed * (double) rows > length * (double) objects;
+		}
+
 		private BoundDomains reduce(BoundDomains domains, NativeAdjacency source, long run, int length,
 				NativeAdjacency.NeighborSlice borrowed)
 				throws IOException {
@@ -4044,7 +4066,8 @@ final class LmdbNativeLexicalCandidates {
 					if (scratch == null) {
 						return domains;
 					}
-					var candidates = resolveJoined(incoming, recipe, row, scratch, length, predicate, pairKey);
+					var pair = pairKey == 0 ? null : new LearnedPair(predicate, pairKey);
+					var candidates = resolve(incoming, recipe, row, scratch, length, null, pair, this);
 					if (candidates == null) {
 						return domains;
 					}
