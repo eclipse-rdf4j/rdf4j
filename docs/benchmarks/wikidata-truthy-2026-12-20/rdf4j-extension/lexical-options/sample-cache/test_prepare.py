@@ -45,6 +45,59 @@ class Trial(unittest.TestCase):
     def trial(self, dose, **kwargs):
         return prepare._trial(self.cache, self.root / 'trial', dose, self.pins, **kwargs)
 
+    def one_seed(self):
+        store = self.cache / 'seeds/one/store'
+        for name in seeds.KEYS:
+            path = store / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'toy')
+        manifest = store.parent / 'manifest.json'
+        loader = {'jarSha256': 'd' * 64}
+        seeds.emit(manifest, dict(format=10, dose='one', beforeControlClone=True, indexes='spoc,posc',
+                   loader=loader, sampleSha256=self.pins['one']['sample_sha256'], parsedStatements=2,
+                   storedStatements=2, persistedValues=4, inlineValues=0, files=seeds.fingerprints(store)))
+        return loader, seeds.sha(manifest)
+
+    def test_incompatible_seed_refused_before_sample_regeneration(self):
+        loader, digest = self.one_seed()
+        # No usable parent. Regeneration would hide the pinned loader mismatch.
+        (self.cache / 'ten-sample.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'configuration mismatch'), self.trial(
+                'one', loader=dict(loader, threads=4), seed_sha256=digest):
+            self.fail('mismatched loader admitted')
+        self.assertFalse((self.root / 'trial').exists())
+
+    def test_incompatible_seed_refused_before_reader_preparation(self):
+        loader, digest = self.one_seed()
+        pin, profile = self.root / 'loader.json', self.root / 'reader.json'
+        seeds.emit(pin, loader)
+        seeds.emit(profile, dict(schema=1, storedStatements=1, persistedValues=4, heapMiB=1024, adjacencyMiB=512,
+                   timeoutSeconds=60, jdk=str(self.root / 'jdk'), jdkReleaseSha256='1' * 64,
+                   bootJar=str(self.root / 'reader.jar'), bootSha256='2' * 64))
+        target = self.root / 'trial'
+        with self.assertRaisesRegex(ValueError, 'unexpected sample lineage or counts'):
+            prepare._main([str(self.cache), str(target), 'one', '--loader-pin', str(pin), '--seed-sha256', digest,
+                           '--verify-adjacency', str(profile)], self.pins)
+        self.assertFalse(target.exists())
+
+    def test_absent_receipt_on_existing_seed_does_not_request_import(self):
+        loader, digest = self.one_seed()
+        (self.cache / 'seeds/one/manifest.json').unlink()
+        self.install('one')
+        with self.assertRaises(ValueError), self.trial('one', loader=loader, seed_sha256=digest, floor=0):
+            self.fail('retained seed lost its receipt')
+        self.assertFalse((self.root / 'trial').exists())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires APFS')
+    def test_valid_preflight_cannot_authorize_changed_seed_bytes(self):
+        loader, digest = self.one_seed()
+        self.install('one')
+        (self.cache / 'seeds/one/store/triples/data.mdb').write_bytes(b'bad')
+        seeds.preflight(self.cache, 'one', self.pins['one'], loader, digest)
+        with self.assertRaises(ValueError), self.trial('one', loader=loader, seed_sha256=digest, floor=0):
+            self.fail('wrong payload admitted')
+        self.assertFalse((self.root / 'trial').exists())
+
     def test_nested_regeneration_and_hits(self):
         with self.trial('one') as path:
             self.assertEqual((path / 'sample.nt.gz').read_bytes(), self.compressed['one'])

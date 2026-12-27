@@ -67,6 +67,8 @@ def _trial(cache, target, dose, pins, *, loader=None, seed_sha256=None, keep=Fal
     require((loader is None and seed_sha256 is None) or
             (isinstance(loader, dict) and re.fullmatch('[a-f0-9]{64}', loader.get('jarSha256', ''))
              and re.fullmatch('[a-f0-9]{64}', seed_sha256 or '')), 'supply both independent pins')
+    if seed_sha256 and os.path.lexists(cache / 'seeds' / dose):
+        seeds.preflight(cache, dose, pins[dose], loader, seed_sha256)
     target.mkdir(mode=0o700)
     owner = target.lstat()
     complete = False

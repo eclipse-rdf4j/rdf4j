@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from truthy_samples import disjoint
+from truthy_samples import disjoint, unique
 
 KEYS = ('store.properties', 'config.ttl', 'triples/data.mdb', 'values/data.mdb')
 GIB = 1 << 30
@@ -72,24 +72,19 @@ def emit(path, data):
         json.dump(data, f, sort_keys=True, indent=2)
         f.write('\n')
 
-def admit(cache, dose, target, out, meta, pinned, pin, *, floor=256 * GIB):
-    require(dose in ('one', 'ten') and target.resolve(strict=True) == target and out.resolve(strict=True) == out,
-            'dose or scratch path')
-    require(cache.resolve() == cache and all(disjoint(cache, path) for path in (target, out)), 'cache and trial must be disjoint')
+def preflight(cache, dose, meta, pinned, pin):
+    """Reject incompatible receipts before regeneration or probe compilation. Admission always rechecks."""
+    require(dose in ('one', 'ten') and cache.resolve() == cache, 'dose or cache path')
     seed = cache / 'seeds' / dose
     source = seed / 'store'
     manifest = seed / 'manifest.json'
-    result = target / 'spoc-posc'
-    evidence = out / (dose + '-load')
-    require(not os.path.lexists(result) and not os.path.lexists(evidence), 'not a fresh destination')
-    if pin is None or sys.platform != 'darwin':
-        return False
-    start = time.monotonic_ns()
     try:
-        require(0 < identity(manifest)[2] < 1 << 20, 'bad manifest size')
-        raw = manifest.read_bytes()
-        require(hashlib.sha256(raw).hexdigest() == pin, 'manifest checksum')
-        m = json.loads(raw)
+        receipt = identity(manifest)
+        require(0 < receipt[2] < 1 << 20, 'bad manifest size')
+        with manifest.open('rb') as stream:
+            raw = stream.read(1 << 20)
+        require(identity(manifest) == receipt and hashlib.sha256(raw).hexdigest() == pin, 'manifest checksum')
+        m = json.loads(raw, object_pairs_hook=unique)
         require(m['format'] == 10 and m['dose'] == dose and m['beforeControlClone'] is True
                 and m['indexes'] == 'spoc,posc' and m['loader'] == pinned
                 and m['sampleSha256'] == meta['sample_sha256'] and m['parsedStatements'] == meta['selected']
@@ -98,7 +93,24 @@ def admit(cache, dose, target, out, meta, pinned, pin, *, floor=256 * GIB):
         before = inventory(source)
         require({k: v[2] for k, v in before.items()} == {k: v['bytes'] for k, v in m['files'].items()},
                 'file sizes or inventory changed')
-    except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
+        return m, before
+    except (FileNotFoundError, NotADirectoryError, KeyError, TypeError) as exc:
+        raise ValueError('missing or invalid seed receipt or inventory') from exc
+
+def admit(cache, dose, target, out, meta, pinned, pin, *, floor=256 * GIB):
+    require(dose in ('one', 'ten') and target.resolve(strict=True) == target and out.resolve(strict=True) == out,
+            'dose or scratch path')
+    require(cache.resolve() == cache and all(disjoint(cache, path) for path in (target, out)), 'cache and trial must be disjoint')
+    source = cache / 'seeds' / dose / 'store'
+    result = target / 'spoc-posc'
+    evidence = out / (dose + '-load')
+    require(not os.path.lexists(result) and not os.path.lexists(evidence), 'not a fresh destination')
+    if pin is None or sys.platform != 'darwin':
+        return False
+    start = time.monotonic_ns()
+    try:
+        m, before = preflight(cache, dose, meta, pinned, pin)
+    except ValueError as exc:
         print('seed miss', dose, exc, flush=True)
         return False
     with tempfile.TemporaryDirectory(prefix='validate-', dir=target) as temp:

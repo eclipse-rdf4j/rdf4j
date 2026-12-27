@@ -2,7 +2,6 @@
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -468,6 +467,18 @@ class _Arm:
         return saved
 
 
+def check_seed(cache, seed):
+    """Check the requested pins and inventory without cloning the seed or opening a repository."""
+    seeds.require(seed.dose in ('one', 'ten') and all(_DIGEST.fullmatch(h) for h in
+                  (seed.manifest_sha256, seed.loader.get('jarSha256', ''), seed.sample_sha256))
+                  and all(type(v) is int and v > 0 for v in (seed.parsed, seed.stored, seed.values))
+                  and seed.stored <= seed.parsed, 'invalid seed pins')
+    meta = dict(sample_sha256=seed.sample_sha256, selected=seed.parsed)
+    record, _ = seeds.preflight(cache, seed.dose, meta, seed.loader, seed.manifest_sha256)
+    samples.check(record, dict(storedStatements=seed.stored, persistedValues=seed.values,
+                               parsedStatements=seed.parsed, sampleSha256=seed.sample_sha256))
+
+
 @contextmanager
 def fixture(cache, scratch, seed=None):
     """Yield a fresh verified APFS arm. No pins means no reuse and no filesystem access."""
@@ -475,22 +486,11 @@ def fixture(cache, scratch, seed=None):
         yield None
         return
     cache, scratch = Path(cache), Path(scratch)
-    seeds.require(seed.dose in ('one', 'ten') and all(_DIGEST.fullmatch(h) for h in
-                  (seed.manifest_sha256, seed.loader.get('jarSha256', ''), seed.sample_sha256))
-                  and all(type(v) is int and v > 0 for v in (seed.parsed, seed.stored, seed.values))
-                  and seed.stored <= seed.parsed, 'invalid seed pins')
     seeds.require(cache.resolve(strict=True) == cache and scratch.resolve(strict=True) == scratch
                   and samples.disjoint(cache, scratch) and cache != scratch and sys.platform == 'darwin',
                   'APFS and disjoint absolute directories required')
-    source = cache / 'seeds' / seed.dose / 'store'
-    manifest = source.parent / 'manifest.json'
-    seeds.require(0 < seeds.identity(manifest)[2] < 1 << 20 and seeds.sha(manifest) == seed.manifest_sha256,
-                  'manifest checksum')
-    record = json.loads(manifest.read_bytes(), object_pairs_hook=samples.unique)
-    samples.check(record, dict(storedStatements=seed.stored, persistedValues=seed.values,
-                               parsedStatements=seed.parsed, sampleSha256=seed.sample_sha256))
-    seeds.inventory(source)
-    _stopped(source)
+    check_seed(cache, seed)
+    _stopped(cache / 'seeds' / seed.dose / 'store')
     with _interrupts() as check, _trial(cache, scratch, seed, check) as arm:
         yield arm
 

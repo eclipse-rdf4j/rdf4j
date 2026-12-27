@@ -20,7 +20,7 @@ _HERE = Path(__file__).resolve().parent
 _UNICODE_POSTINGS = 'rdf4j.lmdb.adjacency.unicodePostings'
 sys.path.insert(0, str(_HERE.parents[5] / 'scripts'))
 try:
-    from lmdb_fixture import Seed, fixture
+    from lmdb_fixture import Seed, check_seed, fixture
 finally:
     sys.path.pop(0)
 
@@ -120,6 +120,7 @@ def verify(args, sample, loader):
             'unexpected JVM option override')
     seed = Seed(args.dose, args.seed_sha256, loader, sample['sample_sha256'], sample['selected'],
                 plan['storedStatements'], plan['persistedValues'])
+    check_seed(args.cache, seed)
     boot, jdk = Path(plan['bootJar']), Path(plan['jdk'])
     extend = plan.get('preparePostingExtension', False)
     main = 'SamplePostingExtension' if extend else 'SampleAdjacency'
