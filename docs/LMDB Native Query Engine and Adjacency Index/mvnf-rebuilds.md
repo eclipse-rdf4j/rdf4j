@@ -87,6 +87,15 @@ An unchanged assertion retry can run normal compiler goals that report
 `Nothing to compile`. Count `Compiling … source files` lines separately
 from goal invocations.
 
+Also try starting a new workspace with the failing assertion already in
+place. A failed test does not certify a successful verification. The runner
+can still preserve the production classes if it verifies the clean build's
+production sources, both compiler output inventories and the unchanged
+dependencies. In an LMDB check the first run compiled 800 main and 1,675
+test sources. Correcting the assertion compiled only the 1,675 test
+sources. All 3,711 production class files kept their identities and bytes.
+The next run executed the test again without either compiler.
+
 Reuse covers verified build inputs and outputs. Every invocation runs tests
 again. If the [runner](../../.codex/skills/mvnf/SKILL.md) cannot verify the
 toolchain, inputs, outputs or lifecycle, expect normal verification and
@@ -150,6 +159,26 @@ All 53 prerequisite files matched by SHA-256 across the snapshot and both
 private repositories. The nine JARs had matching modification times and
 distinct inodes. Each worker preserved all 92 main class files through both
 reruns. All six XML reports were fresh.
+
+## Check upstream invalidation
+
+In one disposable workspace, add a test that reads `CoreDatatype.GEO.NAMESPACE`
+both directly and through the vocabulary's `GEO.NS.getName()`. Change the
+namespace suffix from `geosparql#` to `geosparqx#` without changing the file
+size or modification time. Check both results and the installed bytecode.
+Then edit a parser outside the model's dependency graph.
+
+| Observed in a named `core/model` workspace | Installed projects | Main / test sources compiled |
+| --- | ---: | ---: |
+| First run | 11 | 50 / 37 |
+| API edit | 7 | 50 / 37 |
+| Same selection again | 0 | 0 / 0 |
+| Unrelated parser edit | 0 | 0 / 0 |
+
+The seven projects were the model API, model vocabulary and the common
+exception, IO, order, iterator and text modules. The unrelated edit took
+the normal verify path. All 53 prerequisite files and 175 class files
+kept their bytes, timestamps and identities.
 
 ### Why one test edit recompiles the test sources
 

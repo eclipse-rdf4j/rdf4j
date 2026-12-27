@@ -44,7 +44,8 @@ with reliable file identities and change times and cooperative ownership of the 
   core JAR tests can run the required test setup and Surefire directly. The prior verification must match
   the exact lifecycle for the module and workspace mode. Standard core JARs such as `core/model` inherit
   the root and core build without additional build settings, profiles or properties below `core`.
-  Named reruns stage Mockito. Ordinary reruns also execute the active Spotless goals. LMDB retains its
+  Named direct reruns create the selected module's temporary directory and stage Mockito.
+  Ordinary reruns also execute the active Spotless goals. LMDB retains its
   additional property and test directory setup. Direct execution requires an ordinary
   selector such as `LmdbShutdownProgressTest#asynchronousRefundsReportOnlyNewLowsOnTheClosingStore`, with
   no extra arguments. The equivalent explicit module form also works, for example
@@ -69,7 +70,9 @@ with reliable file identities and change times and cooperative ownership of the 
 - A failed normal verification of a recognized core module can retain independently checked prerequisites.
   The retry runs the full verification lifecycle. After a confirmed LMDB assertion failure on POSIX,
   both compilers can reuse unchanged output when the runner proves it predates test execution.
-  Otherwise it discards the partial test outputs or cleans the target if production output is uncertain.
+  If only tests change after a clean compilation failed an assertion, the runner also checks the
+  full production source inventory and both compiler output manifests. A match permits a test-only
+  rebuild. Uncertain production output requires cleaning the target.
   A failed verification never authorizes direct goals or a shared snapshot.
 - An explicit JVM `-Duser.home` override disables reuse because it can
   redirect Maven settings and toolchains outside the checked directories. External JVM argument files,
@@ -84,7 +87,8 @@ with reliable file identities and change times and cooperative ownership of the 
   `.mvnf`. Concurrent producers coordinate per build identity. The receiving workspace gets a private copy
   with independent writable files. Edits to the excluded target's own Java or resource files leave those
   upstream packages reusable. Sharing checks potentially active test JARs and rechecks inputs after
-  copying. Reports, build directories and live stores stay private.
+  copying. The runner checks the staged tree and each copied file's identity again immediately
+  before publication or handoff. Reports, build directories and live stores stay private.
 
 Without a workspace, install output goes to `maven-build.log`. Verification logs use
 `logs/mvnf/*-verify.log`. Use `--retain-logs` to keep the successful verification log. A reused install
