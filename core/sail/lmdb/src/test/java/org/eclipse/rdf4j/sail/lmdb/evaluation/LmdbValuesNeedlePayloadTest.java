@@ -49,6 +49,47 @@ class LmdbValuesNeedlePayloadTest {
 	private static final String LABEL = "?s <urn:label> ?o . ";
 	private static final String FILTER = "FILTER(CONTAINS(LCASE(STR(?o)), ?needle))";
 
+	private static final String SELECTED = "VALUES ?request { <urn:r1> <urn:r2> <urn:missing> <urn:r3> <urn:r1> } ";
+	private static final String SEARCH = "?request <urn:search> ?needle . ";
+
+	@Test
+	void probesOnlySelectedRequestsOnAMixedPlane(@TempDir File directory) {
+		withData(directory, data -> {
+			// Two requested copies of r1 at weight two and one r2 make five helm occurrences.
+			// r2 and r3 contribute one mint each. The other 71 requests are irrelevant.
+			check(data, SELECTED + SEARCH + LABEL + FILTER, 26);
+		});
+	}
+
+	@Test
+	void preservesSelectionOrderIndependenceAndRejectsMalformedSelections(@TempDir File directory) {
+		withData(directory, data -> {
+			check(data, LABEL + SEARCH + SELECTED + FILTER.replace("CONTAINS", "STRSTARTS"), 17);
+			check(data, SEARCH + SELECTED + LABEL + FILTER.replace("CONTAINS", "STRENDS"), 9);
+			decline(data, SELECTED.replace("urn:r3", "urn:invalid") + SEARCH + LABEL + FILTER, 23);
+			String unbound = "VALUES ?request { <urn:r1> UNDEF } ";
+			// One unrestricted request scan contributes 18 solutions, plus two extra helm occurrences.
+			decline(data, unbound + SEARCH + LABEL + FILTER, 26);
+			decline(data, SELECTED + "GRAPH <urn:g> { " + SEARCH + "} " + LABEL + FILTER, 8);
+			String bound = SELECTED.replace("?request", "?s");
+			decline(data, bound + SEARCH + LABEL + FILTER, 0);
+		});
+	}
+
+	@Test
+	void boundsExpansionAfterRequestWeights(@TempDir File directory) {
+		withData(directory, data -> {
+			String full = "VALUES ?request { " + "<urn:r1> ".repeat(31) + "<urn:r2> ";
+			check(data, full + "} " + SEARCH + LABEL + FILTER, 255);
+			decline(data, full + "<urn:r3> } " + SEARCH + LABEL + FILTER, 258);
+			String sparse = "VALUES ?request { <urn:r1> <urn:r3> " + "<urn:a> ".repeat(63) + "} ";
+			decline(data, sparse + SEARCH + LABEL + FILTER, 11);
+			String unique = "VALUES ?request { <urn:r1> <urn:r3> <urn:idle0> <urn:idle1> <urn:idle2> "
+					+ "<urn:idle3> <urn:idle4> <urn:idle5> <urn:idle6> } ";
+			decline(data, unique + SEARCH + LABEL + FILTER, 11);
+		});
+	}
+
 	@Test
 	void groupsNeedlesWithTwoPayloadColumns(@TempDir File directory) {
 		withData(directory, data -> {
@@ -96,31 +137,37 @@ class LmdbValuesNeedlePayloadTest {
 	@Test
 	void rebindsSubjectsWithoutReusingOldRows(@TempDir File directory) {
 		withData(directory, data -> {
-			String text = "SELECT * WHERE { " + FOUR + LABEL + FILTER + " }";
-			var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
-			query.setLmdbResultCacheRequested(false);
-			var reference = data.generic.prepareTupleQuery(text);
-			for (var name : List.of("urn:a", "urn:b", "")) {
-				if (name.isEmpty()) {
-					query.removeBinding("s");
-					reference.removeBinding("s");
-				} else {
-					var subject = data.actual.getValueFactory().createIRI(name);
-					query.setBinding("s", subject);
-					reference.setBinding("s", subject);
-				}
-				try (var result = query.evaluate(); var expected = reference.evaluate()) {
-					assertThat(QueryResults.asList(result)).hasSize(name.isEmpty() ? 15 : name.equals("urn:a") ? 9 : 6)
-							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
-				}
-				String work = query.explain(Explanation.Level.Telemetry).toString();
-				if (name.isEmpty()) {
-					assertThat(work).contains("LEXICAL_CANDIDATES");
-				} else {
-					assertThat(work).doesNotContain("LEXICAL_CANDIDATES");
-				}
-			}
+			rebind(data, FOUR, 9, 6);
+			rebind(data, SELECTED + SEARCH, 16, 10);
 		});
+	}
+
+	private static void rebind(Data data, String requests, int first, int second) {
+		String text = "SELECT * WHERE { " + requests + LABEL + FILTER + " }";
+		var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		var reference = data.generic.prepareTupleQuery(text);
+		for (var name : List.of("urn:a", "urn:b", "")) {
+			if (name.isEmpty()) {
+				query.removeBinding("s");
+				reference.removeBinding("s");
+			} else {
+				var subject = data.actual.getValueFactory().createIRI(name);
+				query.setBinding("s", subject);
+				reference.setBinding("s", subject);
+			}
+			try (var result = query.evaluate(); var expected = reference.evaluate()) {
+				assertThat(QueryResults.asList(result))
+						.hasSize(name.isEmpty() ? first + second : name.equals("urn:a") ? first : second)
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
+			}
+			String work = query.explain(Explanation.Level.Telemetry).toString();
+			if (name.isEmpty()) {
+				assertThat(work).contains("LEXICAL_CANDIDATES");
+			} else {
+				assertThat(work).doesNotContain("LEXICAL_CANDIDATES");
+			}
+		}
 	}
 
 	@Test
@@ -135,6 +182,7 @@ class LmdbValuesNeedlePayloadTest {
 				assertThat(budget.usedBytes()).isZero();
 				String two = "VALUES (?request ?needle) { (<urn:r1> 'helm') (<urn:r2> 'mint') "
 						+ "(<urn:r3> 'helm') (<urn:r1> 'helm') } ";
+				earlyClose(data, SELECTED + SEARCH, "request", budget);
 				long first = earlyClose(data, two, "request", budget);
 				long second = earlyClose(data, TABLE, "tag", budget);
 				long third = earlyClose(data, FOUR, "team", budget);
@@ -144,6 +192,7 @@ class LmdbValuesNeedlePayloadTest {
 				var tiny = LmdbQueryMemoryManager.createForTesting(1024, 1024);
 				LmdbNativeHashJoin.queryMemoryOverride = tiny;
 				decline(data, body, 15);
+				decline(data, SELECTED + SEARCH + LABEL + FILTER, 26);
 				assertThat(tiny.usedBytes()).isZero();
 			} finally {
 				LmdbNativeHashJoin.queryMemoryOverride = previous;
@@ -168,21 +217,24 @@ class LmdbValuesNeedlePayloadTest {
 	@Test
 	void forcedKernelsRemainIndependent(@TempDir File directory) {
 		withData(directory, data -> {
-			for (var route : List.of("irKernel", "irKernelInterpreted", "irAggregate", "irAggregateInterpreted")) {
-				String projection = route.startsWith("irAggregate") ? "(COUNT(*) AS ?n)" : "*";
-				String text = "SELECT " + projection + " WHERE { " + FOUR + LABEL + FILTER + " }";
-				var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
-				query.setLmdbResultCacheRequested(false);
-				query.setForcedLmdbExecutionStrategy(route);
-				try (var result = query.evaluate(); var reference = data.generic.prepareTupleQuery(text).evaluate()) {
-					assertThat(QueryResults.asList(result)).as(route)
-							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+			for (var requests : List.of(FOUR, SELECTED + SEARCH)) {
+				for (var route : List.of("irKernel", "irKernelInterpreted", "irAggregate", "irAggregateInterpreted")) {
+					String projection = route.startsWith("irAggregate") ? "(COUNT(*) AS ?n)" : "*";
+					String text = "SELECT " + projection + " WHERE { " + requests + LABEL + FILTER + " }";
+					var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+					query.setLmdbResultCacheRequested(false);
+					query.setForcedLmdbExecutionStrategy(route);
+					try (var result = query.evaluate();
+							var reference = data.generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(result)).as(route)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+					}
+					String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(route)
+							.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+							.doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=")
+							.containsAnyOf("nativeExecutionPath=" + route + ",", "strategy: " + route + "\n");
 				}
-				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
-				assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(route)
-						.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
-						.doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=")
-						.containsAnyOf("nativeExecutionPath=" + route + ",", "strategy: " + route + "\n");
 			}
 		});
 	}
@@ -264,6 +316,18 @@ class LmdbValuesNeedlePayloadTest {
 				connection.add(a, label, vf.createLiteral("Mint chip", "en"));
 				connection.add(a, label, vf.createLiteral("Candy Mint", "en"));
 				connection.add(a, label, vf.createLiteral("Candy Mint", "en"), graph);
+				var search = vf.createIRI("urn:search");
+				var first = vf.createIRI("urn:r1");
+				var second = vf.createIRI("urn:r2");
+				connection.add(first, search, vf.createLiteral("helm"));
+				connection.add(first, search, vf.createLiteral("helm"), graph);
+				connection.add(second, search, vf.createLiteral("helm"));
+				connection.add(second, search, vf.createLiteral("mint"));
+				connection.add(vf.createIRI("urn:r3"), search, vf.createLiteral("mint"));
+				for (int i = 0; i < 70; i++) {
+					connection.add(vf.createIRI("urn:idle" + i), search, vf.createLiteral("idle" + i));
+				}
+				connection.add(vf.createIRI("urn:invalid"), search, vf.createLiteral(17));
 				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();

@@ -1311,7 +1311,12 @@ final class LmdbNativeLexicalCandidates {
 			// Extra mandatory edges may bind payloads but neither filter operand.
 			if (children.length == 3 || children.length == 4) {
 				PatternPlan left = null, right = null, link = null, tail = null;
+				ValuesPlan selected = null;
 				for (var child : children) {
+					if (children.length == 3 && child instanceof ValuesPlan table) {
+						selected = table;
+						continue;
+					}
 					if (!(child instanceof PatternPlan p)) {
 						return null;
 					}
@@ -1330,13 +1335,14 @@ final class LmdbNativeLexicalCandidates {
 					}
 				}
 				if (right != null) {
-					return open(left, right, link, tail, condition.filter, condition.mask, row);
+					return open(left, right, selected == null ? link : selected, tail, condition.filter, condition.mask,
+							row);
 				}
 			}
 			return null;
 		}
 
-		private static NeedleValues open(SlotPlan left, SlotPlan right, PatternPlan link, PatternPlan tail,
+		private static NeedleValues open(SlotPlan left, SlotPlan right, SlotPlan prefix, PatternPlan tail,
 				NativeBooleanFilter filter, long mask, RowState row) throws IOException {
 			if (mask <= 0 || Long.bitCount(mask) != 2 || row.remainingDemand().bounded()) {
 				return null;
@@ -1395,6 +1401,14 @@ final class LmdbNativeLexicalCandidates {
 			}
 			long payload = produced & ~needleMask;
 			int requestSlot = payload == 0 ? -1 : Long.numberOfTrailingZeros(payload);
+			PatternPlan link = prefix instanceof PatternPlan edge ? edge : null;
+			ValuesPlan selected = prefix instanceof ValuesPlan table ? table : null;
+			if (selected != null && (!(source instanceof PatternPlan) || requestSlot < 0
+					|| selected.exactFilterRewrite || !selected.bindsAllSlotsEveryRow
+					|| selected.rows.length == 0 || selected.rows.length > Long.SIZE
+					|| selected.producedMask != payload)) {
+				return null;
+			}
 			// Reuse the same three payload columns for a complete VALUES row as for
 			// a joined request. The slot order need not match the textual column order.
 			long extra = payload & (payload - 1);
@@ -1439,7 +1453,7 @@ final class LmdbNativeLexicalCandidates {
 			Throwable primary = null;
 			try {
 				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, tailSlot, memory);
-				if (!cursor.prepare(source, link, tail, plan, call.getArgs().getFirst())) {
+				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst())) {
 					row.cursorCancellation().checkpointNow();
 					return null;
 				}
@@ -1573,6 +1587,65 @@ final class LmdbNativeLexicalCandidates {
 			return size > 0;
 		}
 
+		// Only the selected request roots can contribute. Probe each distinct key once,
+		// retaining the product of table occurrences and visible statement weights.
+		private boolean groupSelected(PatternPlan source, ValuesRow[] entries) throws IOException {
+			for (var entry : entries) {
+				if (entry.slots.length != 1 || entry.slots[0] != requestSlot) {
+					return false;
+				}
+			}
+			try (var lookup = row.source.newProbe(row.cursorCancellation());
+					var outgoing = lookup.adjacency(source.p.constant, true)) {
+				if (outgoing == null) {
+					return false;
+				}
+				int used = 0;
+				long pending = -1L >>> (Long.SIZE - entries.length);
+				while (pending != 0) {
+					row.cursorCancellation().checkpointNow();
+					long request = entries[Long.numberOfTrailingZeros(pending)].values[0];
+					int copies = 0;
+					for (long bits = pending; bits != 0; bits &= bits - 1) {
+						if (entries[Long.numberOfTrailingZeros(bits)].values[0] == request) {
+							pending &= ~(bits & -bits);
+							copies++;
+						}
+					}
+					if (row.source instanceof SyntheticValueSource synthetic && synthetic.synthetic(request)) {
+						continue;
+					}
+					if (request <= 0 || ValueIds.getIdType(request) != ValueIds.T_URI) {
+						return false;
+					}
+					long run = outgoing.find(request);
+					if (run == NativeAdjacency.NOT_FOUND) {
+						continue;
+					}
+					if (run <= 0) {
+						return false;
+					}
+					long count = outgoing.size(run);
+					if (count <= 0 || count > (Long.SIZE - used) / copies) {
+						return false;
+					}
+					for (int i = 0; i < count; i++) {
+						long term = outgoing.neighborAt(run, i);
+						if (ValueIds.getIdType(term) != ValueIds.T_SHORTSTRING) {
+							return false;
+						}
+						for (int j = 0; j < copies; j++) {
+							if (!addTerm(term, used)) {
+								return false;
+							}
+							requests[used++] = request;
+						}
+					}
+				}
+				return size > 0;
+			}
+		}
+
 		// Read the complete request plane without opening either child cursor. A declined
 		// proposal leaves both children and the caller's bindings untouched.
 		private boolean group(PatternPlan source, PatternPlan link, PatternPlan tail) throws IOException {
@@ -1649,8 +1722,8 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
-		private boolean prepare(SlotPlan sourcePlan, PatternPlan link, PatternPlan tail, NativeScalarPlan plan,
-				ValueExpr input) throws IOException {
+		private boolean prepare(SlotPlan sourcePlan, PatternPlan link, PatternPlan tail, ValuesPlan selected,
+				NativeScalarPlan plan, ValueExpr input) throws IOException {
 			var metadata = row.source.accessMetadata();
 			long predicate = pattern.p.constant;
 			if (metadata == null || metadata.scope() == null) {
@@ -1659,7 +1732,8 @@ final class LmdbNativeLexicalCandidates {
 			long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0L);
 			if (keys <= 0 || !(sourcePlan instanceof ValuesPlan values
 					? group(values.rows)
-					: group((PatternPlan) sourcePlan, link, tail))) {
+					: selected != null ? groupSelected((PatternPlan) sourcePlan, selected.rows)
+							: group((PatternPlan) sourcePlan, link, tail))) {
 				return false;
 			}
 			var prior = LmdbNativeStaticPrior.DEFAULT;
@@ -1668,7 +1742,7 @@ final class LmdbNativeLexicalCandidates {
 			boolean decodes = residual.expected(Feature.DECODED_ROW) > 0;
 			double scan = keys * (prior.coefficient(Feature.GENERATED_ROW) + additional);
 			if (sourcePlan instanceof PatternPlan) {
-				int probes = link == null ? size : Long.SIZE;
+				int probes = selected != null ? selected.rows.length : link == null ? size : Long.SIZE;
 				scan -= prior.coefficient(Feature.OPEN) + probes * prior.coefficient(Feature.ADJACENCY_PROBE)
 						+ Long.SIZE * prior.coefficient(Feature.GENERATED_ROW);
 				if (link != null) {
