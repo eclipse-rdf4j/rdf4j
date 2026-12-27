@@ -100,6 +100,21 @@ class LmdbScalarPageProofTest {
 
 	@Test
 	void skipsAbsentInteriorScalarBeforeLearning(@TempDir File dir) throws Exception {
+		checkTitlePages(dir, false, "é");
+	}
+
+	@Test
+	void orderedSubjectRetainsIncomingScalarProof(@TempDir File dir) throws Exception {
+		checkTitlePages(dir, true, "é");
+	}
+
+	@Test
+	void orderedSubjectScansInconclusiveScalarPages(@TempDir File dir) throws Exception {
+		// A different letter in the same scalar band prevents any page-level negative.
+		checkTitlePages(dir, true, "ж");
+	}
+
+	private void checkTitlePages(File dir, boolean ordered, String decoy) throws Exception {
 		var oracle = new SailRepository(new MemoryStore());
 		try (var generic = oracle.getConnection()) {
 			var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
@@ -111,7 +126,7 @@ class LmdbScalarPageProofTest {
 						String mark = switch (i) {
 						case 100, 32_141, 67_299 -> "Ж";
 						case 2105 -> "ж";
-						default -> "é";
+						default -> decoy;
 						};
 						var label = VF.createLiteral("Title-" + mark + "-" + i, tags.get(i % tags.size()));
 						target.add(VF.createIRI("urn:s:" + i), VF.createIRI("urn:title"), label);
@@ -124,10 +139,75 @@ class LmdbScalarPageProofTest {
 			} finally {
 				seed.shutDown();
 			}
+			if (ordered) {
+				checkOrdered(dir, generic, decoy.equals("ж"));
+				return;
+			}
 			check(dir, generic, false, "irKernelInterpreted");
 			check(dir, generic, true, "irKernel");
 		} finally {
 			oracle.shutDown();
+		}
+	}
+
+	private void checkOrdered(File dir, RepositoryConnection generic, boolean crowded) throws Exception {
+		var store = new LmdbStore(dir, MappedPostingFixture.config(true));
+		var repo = new SailRepository(store);
+		String ordered = QUERY + " ORDER BY STR(?s) LIMIT 65536";
+		try (var db = repo.getConnection(); var ref = generic.prepareTupleQuery(ordered).evaluate()) {
+			var expected = ref.stream().toList();
+			assertThat(expected).hasSize(4);
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
+					&& Files.isRegularFile(dir.toPath().resolve("adjacency.snapshot.meta")), 30, TimeUnit.SECONDS))
+							.isTrue();
+			var query = (SailTupleQuery) db.prepareTupleQuery(ordered);
+			query.setLmdbResultCacheRequested(false);
+			var first = query.explain(Explanation.Level.Telemetry);
+			var root = first.toGenericPlanNode();
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream().toList()).containsExactlyElementsOf(expected);
+			}
+			var warm = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			long pages = work(root, "lexicalPagesConsideredActual");
+			long rejected = work(root, "lexicalPagesRejectedActual");
+			assertThat(work(root, "nativeIrGeneratedFillEntriesActual")
+					+ work(root, "nativeIrInterpretedFillEntriesActual")).isPositive();
+			assertThat(work(root, "nativeIrRootsVisitedActual")).isEqualTo(3);
+			assertThat(work(root, "nativeIrBindEvaluationsActual")).isEqualTo(4);
+			assertThat(work(root, "nativeTopKCandidatesActual")).isEqualTo(4);
+			assertThat(work(root, "lexicalMembershipPagesActual")).isZero();
+			assertThat(work(root, "lexicalScanPagesActual")).isEqualTo(pages - rejected);
+			assertThat(work(warm, "lexicalMembershipPagesActual")).isEqualTo(pages - rejected);
+			assertThat(work(warm, "lexicalScanPagesActual")).isZero();
+			if (crowded) {
+				assertThat(rejected).isZero();
+				assertThat(work(root, "lexicalScanPagesActual")).isGreaterThanOrEqualTo(60);
+			} else {
+				assertThat(rejected).as("cold ordered titles %s", first).isGreaterThanOrEqualTo(60);
+			}
+			for (String backend : List.of("irKernel", "irKernelInterpreted", "batch")) {
+				String sliced = QUERY + " ORDER BY DESC(STR(?s)) OFFSET 1 LIMIT 2";
+				var q = (SailTupleQuery) db.prepareTupleQuery(sliced);
+				q.setLmdbResultCacheRequested(false);
+				q.setForcedLmdbExecutionStrategy(backend);
+				try (var rows = q.evaluate(); var control = generic.prepareTupleQuery(sliced).evaluate()) {
+					assertThat(rows.stream().toList()).as(backend).containsExactlyElementsOf(control.stream().toList());
+				}
+				var trace = q.explain(Explanation.Level.Telemetry);
+				assertThat(work(trace.toGenericPlanNode(), "nativeTopKCandidatesActual")).as(backend)
+						.isEqualTo(4);
+				if (!backend.equals("batch")) {
+					String tier = backend.equals("irKernel") ? "Generated" : "Interpreted";
+					assertThat(work(trace.toGenericPlanNode(), "nativeIr" + tier + "FillEntriesActual"))
+							.as(backend)
+							.isPositive();
+				}
+			}
+		} finally {
+			repo.shutDown();
 		}
 	}
 

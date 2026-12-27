@@ -2100,6 +2100,27 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return LmdbNativeCostQuote.streaming(factorized.orderedCostVector(row, emitCap, rows), rows).ordered(true);
 	}
 
+	/**
+	 * A computed subject sort key hides the object filter from standalone scan selection. Orient the serial producer
+	 * using the filter, but lower the entire extension so the sort still sees its computed key.
+	 */
+	private LmdbNativeFilteredScan orderedIncomingScan(RowState row) {
+		var key = LmdbNativeTopKExpression.match(this);
+		if (key == null || key.lengthOrder() || !(key.input instanceof FilterPlan filter)
+				|| !(filter.arg instanceof PatternPlan pattern)
+				|| key.rootSlot != pattern.s.slot || filter.filterMask != 1L << pattern.o.slot
+				|| !LmdbNativePageFilterCursor.eligible(pattern, filter.filter, filter.filterMask, row)) {
+			return null;
+		}
+		var lexical = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(filter.filter),
+				pattern.o.slot);
+		if (lexical == null || lexical.singleKey() == 0) {
+			return null;
+		}
+		var scan = LmdbNativeFilteredScan.choose(filter, row, 0, 0);
+		return scan != null && !scan.bySubject() ? scan : null;
+	}
+
 	private LmdbNativeOffers<NativeUnorderedInput> rowOffers(RowState row, NativeTupleDistinctPlan distinctPlan,
 			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots,
 			LmdbNativeLexicalCandidates.Offer lexical) throws IOException {
@@ -2198,13 +2219,15 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				this::acceptKernel, arg,
 				scan));
 		var fixedScan = direction != null && direction.pattern().p.isConstant() ? scan : null;
+		var serialDirection = fixedScan != null ? direction
+				: orderSlots.length == 1 && direct == null && !correlatedEntry ? orderedIncomingScan(row) : null;
 		arbiter.offerScoped(exclusions -> wrapCursorProposal(row,
 				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, false, exclusions,
-						fixedScan == null ? null : direction),
+						serialDirection),
 				this::acceptKernel, serialInput, fixedScan));
 		arbiter.offerScoped(exclusions -> wrapCursorProposal(row,
 				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, true, exclusions,
-						fixedScan == null ? null : direction),
+						serialDirection),
 				this::acceptKernel, serialInput, fixedScan));
 		if (distinct && orderSlots.length == 0) {
 			// The DISTINCT-sinking kernel replaces input AND dedup in one cursor; it competes here instead of
