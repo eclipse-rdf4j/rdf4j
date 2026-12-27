@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Conservative correction to incoming postings. Keep the original index and one flat set of uncovered or touched IDs,
@@ -73,7 +74,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		int mask = 1 << ValueIds.TERM_KIND_LITERAL;
 		long literals = stats.objectKindCount(predicate, mask, true);
 		long distinct = domain.keyCount() - literals;
-		if (literals >= 0 && (distinct <= 0 || distinct > BATCH_SIZE || stats.inlineLiteralRoots(predicate) != 0)) {
+		// A packed string on a proven page already has a text proof. Only a domain
+		// with dictionary literals needs this supplement.
+		if (literals >= 0
+				&& (distinct <= 0 || distinct > BATCH_SIZE || stats.inlineLiteralRoots(predicate) >= literals)) {
 			return null;
 		}
 		int page = 0;
@@ -135,6 +139,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				long id = cursor.rootAt(i);
 				int kind = ValueIds.termKind(id);
 				if (kind == ValueIds.TERM_KIND_LITERAL) {
+					// Match the ordinary accumulator's packed UTF-8 check. These IDs
+					// contribute their full weight and postings, never an exception.
+					if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING) {
+						if (KernelRuntime.packedStringLength(ValueIds.getValue(id)) < 0) {
+							return null;
+						}
+						continue;
+					}
 					var type = ValueIds.coreDatatypeOfCoreLiteral(id);
 					if (type != CoreDatatype.XSD.STRING && type != CoreDatatype.RDF.LANGSTRING
 							&& type != CoreDatatype.RDF.DIRLANGSTRING) {

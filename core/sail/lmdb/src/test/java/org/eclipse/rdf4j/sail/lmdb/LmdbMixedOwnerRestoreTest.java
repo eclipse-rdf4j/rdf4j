@@ -46,7 +46,96 @@ class LmdbMixedOwnerRestoreTest {
 		DECIMAL,
 		FIRST,
 		LAST,
-		PLAIN
+		INLINE,
+		PACKED,
+		BOOLEAN,
+		PLAIN;
+
+		boolean inlines() {
+			return this == INLINE || this == PACKED || this == BOOLEAN;
+		}
+	}
+
+	@Test
+	void packedTextAndReferencesShareMixedRecovery(@TempDir File dir) throws Exception {
+		recoverPacked(dir, Fixture.INLINE, 1);
+	}
+
+	@Test
+	void certifiedPackedPagesDoNotConsumeTheExceptionLimit(@TempDir File dir) throws Exception {
+		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
+		recoverPacked(dir, Fixture.PACKED, 4097);
+	}
+
+	private static void recoverPacked(File dir, Fixture fixture, int packed) throws Exception {
+		saveWithUnfundedOwner(dir, fixture);
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+		var primary = dir.toPath().resolve("adjacency.snapshot");
+		var descriptor = dir.toPath().resolve("adjacency.snapshot.postings.meta");
+		var original = LmdbSnapshotFileKey.read(primary);
+		var incumbent = LmdbSnapshotFileKey.read(descriptor);
+		for (int pass = 0; pass < 2; pass++) {
+			var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(true));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repository.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				direct = store.getBackingStore().directAdjacencyStore();
+				var base = direct.publishedStateForTest().base();
+				assertThat(ApplierStepping.awaitCondition(
+						() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
+						30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass1SourceVisits).isZero();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var vf = c.getValueFactory();
+				var values = store.getBackingStore().valueStore();
+				long p = values.getId(vf.createIRI("urn:label"));
+				long inline = values.getId(vf.createLiteral("helmet"));
+				assertThat(ValueIds.getIdType(inline)).isEqualTo(ValueIds.T_SHORTSTRING);
+				assertThat(base.planeStatistics().inlineLiteralRoots(p)).isEqualTo(packed);
+				if (fixture == Fixture.PACKED) {
+					var first = base.keyDomain(base.bindPredicate(p), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)
+							.pageCursor(0, 1);
+					assertThat(first.advance()).isTrue();
+					long empty = values.getId(vf.createLiteral(""));
+					assertThat(ValueIds.getIdType(empty)).isEqualTo(ValueIds.T_SHORTSTRING);
+					assertThat(first.firstRoot()).isLessThanOrEqualTo(empty);
+					assertThat(first.lastRoot()).isGreaterThanOrEqualTo(empty);
+					assertThat(first.kindQuads(true, ValueIds.TERM_KIND_BNODE)).isOne();
+				}
+				var plane = base.eager(base.bindPredicate(p), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(plane.characters).isNull();
+				assertThat(plane.pages - plane.literals).isOne();
+				assertThat(plane.changes).as("packed strings must not veto the reference owner").isNotNull();
+				assertThat(plane.changes.exceptionCount()).isEqualTo(2);
+				assertThat(plane.changes.inlineExceptions()).isZero();
+				assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isTrue();
+				if (pass == 0) {
+					assertThat(base.lexicalDiagnostics()).contains("postingRepairKeys=" + KEYS + ",",
+							"postingRepairReads=" + (KEYS - packed) + ",");
+				} else {
+					assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
+							.doesNotContain("postingRepairReads=");
+				}
+				var found = candidates(direct, base, p);
+				assertThat(found).contains(inline, values.getId(vf.createIRI("urn:helmet")),
+						values.getId(vf.createLiteral("blue helmet", "en"))).doesNotHaveDuplicates();
+				assertThat(found.stream().filter(id -> ValueIds.termKind(id) == ValueIds.TERM_KIND_BNODE)).hasSize(1);
+				assertThat(found.size()).isBetween(4, 64);
+				checkPackedAnswers(c);
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+			assertThat(LmdbSnapshotFileKey.read(primary)).isEqualTo(original);
+			var current = LmdbSnapshotFileKey.read(descriptor);
+			if (pass == 0) {
+				assertThat(current).isNotEqualTo(incumbent);
+				incumbent = current;
+			} else {
+				assertThat(current).isEqualTo(incumbent);
+			}
+		}
 	}
 
 	@Test
@@ -229,11 +318,20 @@ class LmdbMixedOwnerRestoreTest {
 
 	@Test
 	void unfundedProbeReleasesProvisionalCorrectionDirectory(@TempDir File dir) throws Exception {
-		saveWithUnfundedOwner(dir, Fixture.LANGUAGE);
+		declineUnfunded(dir, Fixture.LANGUAGE);
+	}
+
+	@Test
+	void packedOwnerDeclinesUnderPressure(@TempDir File dir) throws Exception {
+		declineUnfunded(dir, Fixture.INLINE);
+	}
+
+	private static void declineUnfunded(File dir, Fixture fixture) throws Exception {
+		saveWithUnfundedOwner(dir, fixture);
 		var descriptor = dir.toPath().resolve("adjacency.snapshot.postings.meta");
 		var original = LmdbSnapshotFileKey.read(descriptor);
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
-				.setInlineLiterals(false)
+				.setInlineLiterals(fixture.inlines())
 				.setDirectAdjacencyBuildOnStart(false));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -252,7 +350,11 @@ class LmdbMixedOwnerRestoreTest {
 			var predicate = store.getBackingStore().valueStore().getId(c.getValueFactory().createIRI("urn:label"));
 			var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 			assertThat(plane.changes).as("declined mixed probe must release its scratch and placeholder").isNull();
-			checkAnswers(c, false);
+			if (fixture == Fixture.INLINE) {
+				checkPackedAnswers(c);
+			} else {
+				checkAnswers(c, false);
+			}
 		} finally {
 			repo.shutDown();
 		}
@@ -286,26 +388,12 @@ class LmdbMixedOwnerRestoreTest {
 			assertThat(plane.changes.exceptionCount()).isEqualTo(2);
 			assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isTrue();
 			var values = store.getBackingStore().valueStore();
-			try (var view = direct.acquire(base.baseRevision());
-					var incoming = direct.adjacency(view, values.getId(label), false, true)) {
-				assertThat(incoming.lexicalCandidates("helmet", false)).isNull();
-				var batches = incoming.lexicalCandidateBatches("helmet", false, null);
-				assertThat(batches).isNotNull();
-				var ids = new long[LmdbLexicalChanges.BATCH_SIZE];
-				var found = new ArrayList<Long>();
-				int n;
-				while ((n = batches.applyAsInt(ids)) > 0) {
-					for (int i = 0; i < n; i++) {
-						found.add(ids[i]);
-					}
-				}
-				assertThat(n).isZero();
-				var vf = connection.getValueFactory();
-				assertThat(found).contains(values.getId(vf.createIRI("urn:helmet")),
-						values.getId(vf.createLiteral("blue helmet", "en"))).doesNotHaveDuplicates();
-				assertThat(found.stream().filter(id -> ValueIds.termKind(id) == ValueIds.TERM_KIND_BNODE)).hasSize(1);
-				assertThat(found.size()).isBetween(3, 64);
-			}
+			var found = candidates(direct, base, values.getId(label));
+			var vf = connection.getValueFactory();
+			assertThat(found).contains(values.getId(vf.createIRI("urn:helmet")),
+					values.getId(vf.createLiteral("blue helmet", "en"))).doesNotHaveDuplicates();
+			assertThat(found.stream().filter(id -> ValueIds.termKind(id) == ValueIds.TERM_KIND_BNODE)).hasSize(1);
+			assertThat(found.size()).isBetween(3, 64);
 			checkAnswers(connection, false);
 			if (extend) {
 				assertThat(base.lexicalDiagnostics()).contains("lexical=ready,", "postingRepairKeys=" + KEYS + ",",
@@ -318,6 +406,33 @@ class LmdbMixedOwnerRestoreTest {
 			repository.shutDown();
 		}
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static List<Long> candidates(LmdbDirectAdjacencyStore direct, LmdbInMemoryAdjacencyIndex base,
+			long predicate) {
+		try (var view = direct.acquire(base.baseRevision());
+				var incoming = direct.adjacency(view, predicate, false, true)) {
+			assertThat(incoming.lexicalCandidates("helmet", false)).isNull();
+			var batches = incoming.lexicalCandidateBatches("helmet", false, null);
+			assertThat(batches).isNotNull();
+			var ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+			var found = new ArrayList<Long>();
+			int n;
+			while ((n = batches.applyAsInt(ids)) > 0) {
+				for (int i = 0; i < n; i++) {
+					found.add(ids[i]);
+				}
+			}
+			assertThat(n).isZero();
+			return found;
+		}
+	}
+
+	private static void checkPackedAnswers(RepositoryConnection c) {
+		assertThat(hits(c, "?v")).containsExactly("urn:peer/blue helmet", "urn:peer/helmet",
+				"urn:s/blue helmet", "urn:s/helmet");
+		assertThat(hits(c, "STR(?v)")).containsExactly("urn:peer/blue helmet", "urn:peer/helmet",
+				"urn:peer/urn:helmet", "urn:s/blue helmet", "urn:s/helmet", "urn:s/urn:helmet");
 	}
 
 	private static List<String> hits(RepositoryConnection connection, String expression) {
@@ -412,8 +527,17 @@ class LmdbMixedOwnerRestoreTest {
 
 	@Test
 	void typedValueOnUnprovenPageDeclinesMixedRepair(@TempDir File dir) throws Exception {
-		saveWithUnfundedOwner(dir, Fixture.DECIMAL);
-		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+		declineTyped(dir, Fixture.DECIMAL);
+	}
+
+	@Test
+	void inlineBooleanCannotCertifyTextOnExceptionalPage(@TempDir File dir) throws Exception {
+		declineTyped(dir, Fixture.BOOLEAN);
+	}
+
+	private static void declineTyped(File dir, Fixture fixture) throws Exception {
+		saveWithUnfundedOwner(dir, fixture);
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(fixture.inlines()));
 		var repository = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
 		try (var c = repository.getConnection()) {
@@ -424,6 +548,12 @@ class LmdbMixedOwnerRestoreTest {
 			assertThat(base.lexicalDiagnostics()).doesNotContain("postingRepairReads=");
 			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 			var predicate = store.getBackingStore().valueStore().getId(c.getValueFactory().createIRI("urn:label"));
+			if (fixture == Fixture.BOOLEAN) {
+				var values = store.getBackingStore().valueStore();
+				assertThat(ValueIds.getIdType(values.getId(c.getValueFactory().createLiteral(true))))
+						.isEqualTo(ValueIds.T_BOOLEAN);
+				assertThat(base.planeStatistics().inlineLiteralRoots(predicate)).isOne();
+			}
 			var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 			assertThat(plane.changes).isNull();
 			assertThat(plane.characters).isNull();
@@ -507,7 +637,7 @@ class LmdbMixedOwnerRestoreTest {
 
 	private static void seed(File dir, Fixture fixture) {
 		var repository = new SailRepository(
-				new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(false)));
+				new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(fixture.inlines())));
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			var label = vf.createIRI("urn:label");
@@ -522,7 +652,7 @@ class LmdbMixedOwnerRestoreTest {
 					connection.add(vf.createBNode(), peer, vf.createLiteral("Bergen", "no"));
 				}
 			}
-			if (fixture == Fixture.DECIMAL || fixture == Fixture.LANGUAGE) {
+			if (fixture == Fixture.DECIMAL || fixture == Fixture.LANGUAGE || fixture.inlines()) {
 				var resource = vf.createIRI("urn:helmet");
 				connection.add(subject, label, resource);
 				connection.add(peer, label, resource);
@@ -538,6 +668,14 @@ class LmdbMixedOwnerRestoreTest {
 				String text = i == 0 ? "blue helmet" : LmdbPostingSectionTest.letters(i);
 				var term = switch (fixture) {
 				case PLAIN -> vf.createLiteral(text);
+				case BOOLEAN -> i == 1 ? vf.createLiteral(true) : vf.createLiteral(text, "en");
+				case PACKED -> switch (i) {
+				case 0 -> vf.createLiteral(text, "en");
+				case 1 -> vf.createLiteral("helmet");
+				case 2 -> vf.createLiteral("");
+				default -> i <= 4097 ? vf.createLiteral("x" + i) : vf.createLiteral(text, "en");
+				};
+				case INLINE -> i == 1 ? vf.createLiteral("helmet") : vf.createLiteral(text, "en");
 				case DECIMAL ->
 					i == 1 ? vf.createLiteral("1.23456789123456789", XSD.DECIMAL) : vf.createLiteral(text, "en");
 				case LANGUAGE, FIRST, LAST -> vf.createLiteral(text, "en");
@@ -549,8 +687,17 @@ class LmdbMixedOwnerRestoreTest {
 			}
 			connection.add(peer, label, fixture == Fixture.PLAIN ? vf.createLiteral("blue helmet")
 					: vf.createLiteral("blue helmet", "en"));
+			if (fixture == Fixture.INLINE || fixture == Fixture.PACKED) {
+				connection.add(peer, label, vf.createLiteral("helmet"));
+			}
 			connection.add(subject, peer, vf.createLiteral("Tromsø", "no"));
 			connection.add(subject, peer, vf.createLiteral("Bergen", "no"));
+			if (fixture == Fixture.PACKED) {
+				// Automatic compact admission needs at least 64 keys.
+				for (int i = 2; i < 64; i++) {
+					connection.add(subject, peer, vf.createLiteral("town " + i, "no"));
+				}
+			}
 			connection.commit();
 		} finally {
 			repository.shutDown();
@@ -559,7 +706,7 @@ class LmdbMixedOwnerRestoreTest {
 
 	private static void saveWithUnfundedOwner(File dir, Fixture fixture) throws Exception {
 		seed(dir, fixture);
-		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(false));
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(fixture.inlines()));
 		var repository = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
 		var root = dir.toPath();

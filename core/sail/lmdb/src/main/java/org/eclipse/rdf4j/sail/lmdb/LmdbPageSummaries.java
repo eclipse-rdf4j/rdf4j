@@ -268,18 +268,22 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 		boolean admitted = false;
-		// Give direct literal owners their existing place in the budget. Admitting a new
-		// mixed repair also requires the independently funded zero-inline census.
-		for (int pass = 0; pass < 2; pass++) {
+		// Preserve the existing order for direct and dictionary-only mixed owners.
+		// Offer the remaining capacity to mixed owners that also have packed text.
+		for (int pass = 0; pass < 3; pass++) {
 			for (int slot = 0; slot < planes.length; slot++) {
 				var p = planes[slot];
 				if (!missingOwner(slot) || (p.changes == null) != (pass == 0)) {
 					continue;
 				}
+				long inline = pass == 0 ? 0
+						: base.planeStatistics()
+								.inlineLiteralRoots(base.predicateCatalog().rawForOrdinal(slot / 4));
+				if ((pass == 2) != (inline > 0)) {
+					continue;
+				}
 				long count = base.keyDomain(slot / 4, slot % 4).keyCount();
-				if (count <= room && (pass == 0
-						|| base.planeStatistics()
-								.inlineLiteralRoots(base.predicateCatalog().rawForOrdinal(slot / 4)) == 0)) {
+				if (count <= room && inline >= 0) {
 					room -= count;
 					admitted = true;
 				} else if (p.changes != null && p.changes.derived()) {
