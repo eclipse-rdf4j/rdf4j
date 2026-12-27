@@ -2577,6 +2577,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		private boolean resize(int slot, Posting old, int size, int capacity, int sealLimit, long common) {
+			return resize(slot, old, size, capacity, sealLimit, common, false);
+		}
+
+		private boolean resize(int slot, Posting old, int size, int capacity, int sealLimit, long common,
+				boolean nativeOnly) {
 			var reservation = reserve(account, Posting.bytes(capacity, common));
 			if (reservation == null) {
 				return false;
@@ -2584,7 +2589,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			try {
 				var copy = new Posting(reservation, capacity, owner, common);
 				if (sealLimit > 0) {
-					copy.sealed = old.seal(account, largeTextOwner && sealLimit == MAX_BATCHES);
+					copy.sealed = nativeOnly
+							? LmdbLexicalPostingBlock.sealNativeExtension(account, old.ids, old.ordinals, old.common,
+									old.sealed)
+							: old.seal(account, largeTextOwner && sealLimit == MAX_BATCHES);
 					if (copy.sealed == null) {
 						reservation.close();
 						return false;
@@ -2636,11 +2644,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (!old.multiBatch() || old.batches() < batches) {
 				return true;
 			}
-			// Allow for a full-width block and its replacement tail. Actual growth still
-			// reserves both through the normal account, including concurrent copies.
 			return batches == MAX_BATCHES && old.batches() < Integer.MAX_VALUE
-					&& Long.compareUnsigned(old.id(old.size - 1), id) < 0 && old.ordered()
-					&& account.fitsSearchGrowth(2L * (256 + POSTING_LIMIT * Long.BYTES));
+					&& Long.compareUnsigned(old.id(old.size - 1), id) < 0 && old.ordered();
 		}
 
 		private void append(int slot, long id, int batches, LmdbTrigramIndex writer, Saturation shared, int position) {
@@ -2701,8 +2706,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 				boolean extending = old != null && old.multiBatch()
 						&& old.entries() >= (long) MAX_BATCHES * POSTING_LIMIT;
+				// Retain the full-width allowance for ordinary seals. Only an ordered, full
+				// extension can instead try the packed seal without a speculative heap fallback
+				// or sibling eviction. Spliced runs can round up before reaching the limit.
+				boolean nativeOnly = seal && old.multiBatch() && old.batches() >= MAX_BATCHES
+						&& !account.fitsSearchGrowth(2L * (256 + POSTING_LIMIT * Long.BYTES));
+				if (nativeOnly && (!extending || !largeTextOwner
+						|| !LmdbLexicalPostingBlock.canStartNativeExtension(account,
+								Posting.bytes(capacity, common)))) {
+					invalidate(slot);
+					return;
+				}
 				int sealLimit = seal ? batches : 0;
-				if (!resize(slot, old, size, capacity, sealLimit, common)
+				if (!resize(slot, old, size, capacity, sealLimit, common, nativeOnly)
 						&& (batches <= 1 || extending || writer == null || !writer.reclaimExtension()
 								|| !resize(slot, old, size, capacity, sealLimit, common))) {
 					invalidate(slot);

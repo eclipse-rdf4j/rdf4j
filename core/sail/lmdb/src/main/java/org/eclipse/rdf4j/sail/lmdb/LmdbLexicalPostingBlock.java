@@ -57,14 +57,25 @@ final class LmdbLexicalPostingBlock {
 
 	static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids,
 			LmdbLexicalPostingBlock previous, boolean earlyNative) {
-		return seal(account, ids, null, 0, previous, earlyNative);
+		return seal(account, ids, null, 0, previous, earlyNative, false);
 	}
 
 	// Borrow the writer's single full ordinal tail only during encoding. Never retain the
 	// array or expand it to a temporary 32 KiB buffer under the last-block budget.
 	static LmdbLexicalPostingBlock sealOrdinals(LmdbAdjacencyMemoryAccount account, int[] ordinals, long common,
 			LmdbLexicalPostingBlock previous, boolean earlyNative) {
-		return seal(account, null, ordinals, common, previous, earlyNative);
+		return seal(account, null, ordinals, common, previous, earlyNative, false);
+	}
+
+	// A preceding slab may already own the slice. The new tail and block header are
+	// always incremental, and tryNative checks and charges any required rollover.
+	static boolean canStartNativeExtension(LmdbAdjacencyMemoryAccount account, long tailBytes) {
+		return LmdbLexicalAnchors.nativePostingsEnabled() && account.fitsSearchGrowth(tailBytes + HEADER_BYTES);
+	}
+
+	static LmdbLexicalPostingBlock sealNativeExtension(LmdbAdjacencyMemoryAccount account, long[] ids, int[] ordinals,
+			long common, LmdbLexicalPostingBlock previous) {
+		return seal(account, ids, ordinals, common, previous, true, true);
 	}
 
 	// A shared prefix can have a zero ordinal, so inspect its physical type bits.
@@ -81,7 +92,7 @@ final class LmdbLexicalPostingBlock {
 	}
 
 	private static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids, int[] ordinals,
-			long common, LmdbLexicalPostingBlock previous, boolean earlyNative) {
+			long common, LmdbLexicalPostingBlock previous, boolean earlyNative, boolean nativeOnly) {
 		int size = ids == null ? ordinals.length : ids.length;
 		long min = value(ids, ordinals, common, 0), max = min, varying = 0;
 		for (int i = 1; i < size; i++) {
@@ -112,6 +123,9 @@ final class LmdbLexicalPostingBlock {
 			if (block != null) {
 				return block;
 			}
+		}
+		if (nativeOnly) {
+			return null;
 		}
 		long bytes = HEADER_BYTES + width * (long) size;
 		var reservation = LmdbTrigramIndex.reserve(account, bytes);

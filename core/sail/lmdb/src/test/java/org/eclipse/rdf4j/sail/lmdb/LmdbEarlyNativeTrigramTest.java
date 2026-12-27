@@ -36,6 +36,96 @@ class LmdbEarlyNativeTrigramTest {
 	private static final long FOLDED_COM = 0x5000_0000_0063_6f6dL;
 
 	@Test
+	void firstOrderedExtensionFitsExactlyOneNewSlabAndHead() {
+		long frame = 8960L;
+		long required = 256 + 8 * Integer.BYTES + 256 + 512 + frame;
+		int roots = 16 * BATCH;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(1, 0);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		assertThat(sampling.extendFolded(account, LARGE, alphabet)).isTrue();
+		try (var index = LmdbTrigramIndex.createWorker(account, sampling, LARGE, alphabet, false)) {
+			assertThat(index.largeTextOwner()).isTrue();
+			fill(index, 1, 12 * BATCH, 1);
+			// Force single-frame rollover so the sixteenth block cannot borrow a prepaid slice.
+			for (int start = 12 * BATCH; start < roots; start += BATCH) {
+				try (var pressure = account.tryCharge(MemoryKind.BASE, account.availableBytes() - required)) {
+					assertThat(pressure).isNotNull();
+					fill(index, start + 1, start + 1, 1);
+				}
+				assertThat(nativeBytes(account)).isEqualTo(frame * (start / BATCH));
+				fill(index, start + 2, start + BATCH, 1);
+			}
+			try (var pressure = account.tryCharge(MemoryKind.BASE, account.availableBytes() - required)) {
+				assertThat(pressure).isNotNull();
+				fill(index, roots + 1, roots + 1, 1);
+			}
+			index.sealWorker();
+			assertThat(index.count(FOLDED_COM)).isEqualTo(roots + 1L);
+			assertThat(index.candidateBatches("com", true, null)).as("funded ordered extension").isNotNull();
+			assertThat(nativeBytes(account)).isEqualTo(frame * 16);
+			assertThat(account.highWaterBytes()).isEqualTo(64L << 20);
+			assertThat(index.profile("com", true).minimumReads()).isEqualTo(roots + 1L);
+			checkStream(index, roots + 1);
+			assertThat(account.searchBudgetRefusals()).isZero();
+			assertThat(account.searchHeapRefusals()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void prepaidLastSliceNeedsOnlyTheBlockAndHeadButCannotFundRollover() {
+		long headers = 256 + 8 * Integer.BYTES + 256;
+		int roots = 16 * BATCH;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var index = worker(account, LARGE, LmdbLexicalAnchors.ALL, "")) {
+			fill(index, 1, roots, 1);
+			assertThat(nativeBytes(account)).isEqualTo(16L * 8960);
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - headers)) {
+				assertThat(hold).isNotNull();
+				fill(index, roots + 1, roots + 1, 1);
+			}
+			assertThat(account.highWaterBytes()).isEqualTo(64L << 20);
+			assertThat(index.candidateBatches("com", true, null)).isNotNull();
+			assertThat(nativeBytes(account)).isEqualTo(16L * 8960);
+			fill(index, roots + 2, roots + BATCH, 1);
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - headers - 512 - 8959)) {
+				assertThat(hold).isNotNull();
+				fill(index, roots + BATCH + 1, roots + BATCH + 1, 1);
+			}
+			index.sealWorker();
+			assertThat(index.count(FOLDED_COM)).isEqualTo(roots + BATCH + 1L);
+			assertThat(index.candidateBatches("com", true, null)).isNull();
+			assertThat(index.profile("com", true)).isNull();
+			assertThat(account.searchBudgetRefusals()).isZero();
+			assertThat(account.searchHeapRefusals()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void firstExtensionStillRequiresOrderAndFundedHeaders() {
+		for (long room : new long[] { 0, 543, 10240 }) {
+			var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+			try (var index = worker(account, LARGE, LmdbLexicalAnchors.ALL, "")) {
+				int roots = 16 * BATCH;
+				fill(index, 1, roots, 1);
+				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - room)) {
+					assertThat(hold).isNotNull();
+					index.add(id(room == 10240 ? roots - 1 : roots + 1), TEXT, TEXT.length, 3);
+				}
+				index.sealWorker();
+				assertThat(index.count(FOLDED_COM)).isEqualTo(roots + 3L);
+				assertThat(index.candidateBatches("com", true, null)).isNull();
+				assertThat(index.profile("com", true)).isNull();
+				assertThat(account.searchBudgetRefusals()).isZero();
+				assertThat(account.searchHeapRefusals()).isZero();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void fundedLargeWorkerSealsFirstFoldedBlockNatively() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var index = worker(account, LARGE, LmdbLexicalAnchors.ALL, "")) {
@@ -84,6 +174,11 @@ class LmdbEarlyNativeTrigramTest {
 		assertThat(index.count(FOLDED_COM)).isEqualTo(roots + 2L);
 		assertThat(nativeBytes(account)).as("sixteen compact native batches").isEqualTo(16L * 8960);
 		assertThat(index.profile("com", true).minimumReads()).isEqualTo(roots);
+		checkStream(index, roots);
+		assertThat(account.searchBudgetRefusals()).isZero();
+	}
+
+	private static void checkStream(LmdbTrigramIndex index, int roots) {
 		var stream = index.candidateBatches("com", true, null);
 		assertThat(stream).isNotNull();
 		long[] ids = new long[BATCH];
@@ -96,7 +191,6 @@ class LmdbEarlyNativeTrigramTest {
 			}
 		}
 		assertThat(remaining).isZero();
-		assertThat(account.searchBudgetRefusals()).isZero();
 	}
 
 	@Test
