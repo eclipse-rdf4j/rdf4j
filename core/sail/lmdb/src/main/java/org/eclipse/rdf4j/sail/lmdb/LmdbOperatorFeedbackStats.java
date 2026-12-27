@@ -492,8 +492,8 @@ final class LmdbOperatorFeedbackStats {
 
 	private void publishRuntimeFeedbackTargetsInScope(RuntimeFeedbackTarget[] targets, int targetCount,
 			boolean rootCompleted, LmdbFeedbackReadAuthority.Publication publication) {
-		if (estimateTraceEnabled) {
-			logger.info("[lmdb-operator-feedback-trace] event=publish-runtime-targets"
+		if (estimateTraceEnabled && logger.isWarnEnabled()) {
+			logger.warn("[lmdb-operator-feedback-trace] event=publish-runtime-targets"
 					+ " targetCount=" + targetCount + " rootCompleted=" + rootCompleted);
 		}
 		if (targets == null || targetCount <= 0) {
@@ -692,8 +692,8 @@ final class LmdbOperatorFeedbackStats {
 		if (learnedStateUnavailable || destination.generation != runtimeTargetGeneration || observation == null
 				|| observation.statisticalSampleWeight() != 1L) {
 			// Also an operator that was never opened, or whose root did not complete: neither has any weight.
-			if (estimateTraceEnabled) {
-				logger.info("[lmdb-operator-feedback-trace] event=publish-runtime-observation-rejected"
+			if (estimateTraceEnabled && logger.isWarnEnabled()) {
+				logger.warn("[lmdb-operator-feedback-trace] event=publish-runtime-observation-rejected"
 						+ " targetGeneration=" + destination.generation
 						+ " currentGeneration=" + runtimeTargetGeneration
 						+ " observation=" + (observation != null)
@@ -703,9 +703,9 @@ final class LmdbOperatorFeedbackStats {
 			}
 			return false;
 		}
-		if (estimateTraceEnabled
+		if (estimateTraceEnabled && logger.isWarnEnabled()
 				&& destination.contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor descriptor) {
-			logger.info("[lmdb-operator-feedback-trace] event=publish-runtime-observation"
+			logger.warn("[lmdb-operator-feedback-trace] event=publish-runtime-observation"
 					+ " logical=" + descriptor.logicalKey().digest()
 					+ " applicability=" + descriptor.applicability().digest()
 					+ " physical=" + descriptor.physicalKey().digest()
@@ -776,9 +776,9 @@ final class LmdbOperatorFeedbackStats {
 			}
 			fact.rows = rows;
 			fact.statementMutationStamp = appliedStatementMutationStamp;
-			if (estimateTraceEnabled
+			if (estimateTraceEnabled && logger.isWarnEnabled()
 					&& destination.contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor descriptor) {
-				logger.info("[lmdb-operator-feedback-trace] event=publish-runtime-exact-fact"
+				logger.warn("[lmdb-operator-feedback-trace] event=publish-runtime-exact-fact"
 						+ " logical=" + descriptor.logicalKey().digest()
 						+ " applicability=" + descriptor.applicability().digest()
 						+ " semantic=" + destination.contract.semanticKind()
@@ -1519,7 +1519,7 @@ final class LmdbOperatorFeedbackStats {
 		String stateDigest = filter.getStringMetricPlanned(FRONTIER_STATE_DIGEST);
 		if (eventDigest == null || eventDigest.isBlank() || stateDigest == null || stateDigest.isBlank()) {
 			trace("record-frontier-semi-anti-skip-origin", filter, null,
-					"event=" + eventDigest + ", state=" + stateDigest);
+					() -> "event=" + eventDigest + ", state=" + stateDigest);
 			return false;
 		}
 
@@ -1557,7 +1557,7 @@ final class LmdbOperatorFeedbackStats {
 			if (runtimeIndexName != null && !runtimeIndexName.isBlank() && !"none".equals(physicalKey.indexName())
 					&& !physicalKey.indexName().equalsIgnoreCase(runtimeIndexName.trim())) {
 				trace("record-frontier-semi-anti-skip-access-drift", filter, null,
-						"key=" + physicalKey.externalForm() + ", plannedIndex=" + physicalKey.indexName()
+						() -> "key=" + physicalKey.externalForm() + ", plannedIndex=" + physicalKey.indexName()
 								+ ", runtimeIndex=" + runtimeIndexName);
 				return true;
 			}
@@ -1639,7 +1639,7 @@ final class LmdbOperatorFeedbackStats {
 					observation.exhaustionWork(), epoch);
 		}
 		trace("record-frontier-semi-anti", filter, null,
-				"key=" + key.externalForm() + ", event=" + eventDigest + ", state=" + stateDigest
+				() -> "key=" + key.externalForm() + ", event=" + eventDigest + ", state=" + stateDigest
 						+ ", predictedOutputRows=" + predictedOutputRows + ", actualOutputRows=" + actualRows);
 		return true;
 	}
@@ -1754,10 +1754,10 @@ final class LmdbOperatorFeedbackStats {
 				return;
 			}
 			if (!invocationObservation.admissiblePhysicalWork()) {
-				node.setStringMetricPlanned(LEO_POISON_SKIP_REASON,
-						"typed-" + invocationObservation.terminationClassification().name().toLowerCase(Locale.ROOT));
-				trace("record-skip-poison", node, null,
-						"typed-" + invocationObservation.terminationClassification().name().toLowerCase(Locale.ROOT));
+				String termination = "typed-"
+						+ invocationObservation.terminationClassification().name().toLowerCase(Locale.ROOT);
+				node.setStringMetricPlanned(LEO_POISON_SKIP_REASON, termination);
+				trace("record-skip-poison", node, null, termination);
 				return;
 			}
 		}
@@ -1766,11 +1766,11 @@ final class LmdbOperatorFeedbackStats {
 			return;
 		}
 		if (!policy.runtimeObservable() || !(completedRoot ? isObservedInCompletedRoot(node) : isCompleted(node))) {
-			trace("record-skip-incomplete", node, null, completionDetails(node, completedRoot));
+			trace("record-skip-incomplete", node, null, () -> completionDetails(node, completedRoot));
 			return;
 		}
 		if (isFeedbackRecorded(node)) {
-			trace("record-skip-duplicate", node, null, completionDetails(node, completedRoot));
+			trace("record-skip-duplicate", node, null, () -> completionDetails(node, completedRoot));
 			return;
 		}
 		String frontierKey = node.getStringMetricPlanned(FRONTIER_LEARNING_KEY);
@@ -1854,7 +1854,7 @@ final class LmdbOperatorFeedbackStats {
 		OperatorObservation observation = observationFor(node, aggregate);
 		if (key == null || eventDigest == null || eventDigest.isBlank() || stateDigest == null
 				|| stateDigest.isBlank() || observation == null || aggregate == null) {
-			trace("record-frontier-skip-origin", node, null, "event=" + eventDigest + ", state=" + stateDigest);
+			trace("record-frontier-skip-origin", node, null, () -> "event=" + eventDigest + ", state=" + stateDigest);
 			return false;
 		}
 		long epoch = nextFeedbackEpoch();
@@ -1891,12 +1891,13 @@ final class LmdbOperatorFeedbackStats {
 						predictedRows, aggregate.actualRowsSum(), epoch);
 			}
 		} else if (!rowLearningAllowed && aggregate.opens() > 1L) {
+			long opens = aggregate.opens();
 			trace("record-frontier-skip-typed-learning-disabled", node, null,
-					"key=" + encodedKey + ", opens=" + aggregate.opens());
+					() -> "key=" + encodedKey + ", opens=" + opens);
 		}
 		if (accessDrift) {
 			trace("record-frontier-skip-physical-access-drift", node, null,
-					"key=" + encodedKey + ", plannedIndex=" + physicalKey.indexName()
+					() -> "key=" + encodedKey + ", plannedIndex=" + physicalKey.indexName()
 							+ ", runtimeIndex=" + runtimeIndexName);
 			publishPrepared(() -> dirty = true);
 			return true;
@@ -1930,7 +1931,7 @@ final class LmdbOperatorFeedbackStats {
 				exactFact.statementMutationStamp = appliedStatementMutationStamp;
 			});
 			trace("record-frontier-exact-fact", node, null,
-					"groupKey=" + logicalGroupKey + ", rows=" + observation.actualRows());
+					() -> "groupKey=" + logicalGroupKey + ", rows=" + observation.actualRows());
 		}
 		/*
 		 * Joins carry no index name, but the executor stamps the iterator it actually ran. When that differs from the
@@ -1940,14 +1941,14 @@ final class LmdbOperatorFeedbackStats {
 		if (joinAlgorithmDriftGuardEnabled() && node instanceof BinaryTupleOperator binary
 				&& joinAlgorithmDrifted(binary)) {
 			trace("record-frontier-skip-physical-join-drift", node, null,
-					"key=" + encodedKey
+					() -> "key=" + encodedKey
 							+ ", planned=" + node.getStringMetricPlanned(PLANNED_PHYSICAL_JOIN_IMPLEMENTATION)
 							+ ", runtime=" + binary.getAlgorithmName());
 			publishPrepared(() -> dirty = true);
 			return true;
 		}
 		if (operandFeedbackWithheld(node)) {
-			trace("record-frontier-skip-physical-moved-filter", node, null, "key=" + encodedKey);
+			trace("record-frontier-skip-physical-moved-filter", node, null, () -> "key=" + encodedKey);
 			publishPrepared(() -> dirty = true);
 			return true;
 		}
@@ -1994,7 +1995,7 @@ final class LmdbOperatorFeedbackStats {
 				aggregate.rawPredictedWorkSum().remoteCalls(), aggregate.actualWorkSum().remoteCalls(), epoch);
 		publishPrepared(() -> dirty = true);
 		trace("record-frontier", node, null,
-				"key=" + encodedKey + ", event=" + eventDigest + ", state=" + stateDigest);
+				() -> "key=" + encodedKey + ", event=" + eventDigest + ", state=" + stateDigest);
 		return true;
 	}
 
@@ -2502,7 +2503,7 @@ final class LmdbOperatorFeedbackStats {
 				counts.add(observation, key.abstractedSignature(), appliedFeedbackEpoch(epoch));
 				changed[0] = true;
 			});
-			trace("record", node, key, "actualRows=" + observation.actualRows() + ", plannedRows="
+			trace("record", node, key, () -> "actualRows=" + observation.actualRows() + ", plannedRows="
 					+ observation.plannedRows() + ", actualWorkRows=" + observation.actualWorkRows()
 					+ ", plannedWorkRows=" + observation.plannedWorkRows());
 		}
@@ -2537,7 +2538,7 @@ final class LmdbOperatorFeedbackStats {
 			evictOldestIfNeeded(learnedMultipliers);
 			dirty = true;
 		});
-		trace("record-multiplier", node, key, "actualRows=" + observation.actualRows()
+		trace("record-multiplier", node, key, () -> "actualRows=" + observation.actualRows()
 				+ ", plannedRows=" + observation.plannedRows());
 		return true;
 	}
@@ -2564,7 +2565,7 @@ final class LmdbOperatorFeedbackStats {
 			dirty = true;
 		});
 		markPlanFeedbackRecorded(root);
-		trace("record-plan-shadow", root, key, "actualRows=" + observation.actualRows()
+		trace("record-plan-shadow", root, key, () -> "actualRows=" + observation.actualRows()
 				+ ", actualWorkRows=" + observation.actualWorkRows());
 	}
 
@@ -2582,7 +2583,7 @@ final class LmdbOperatorFeedbackStats {
 			evictOldestIfNeeded(shadowByOperator);
 			dirty = true;
 		});
-		trace("record-shadow", node, key, "actualRows=" + observation.actualRows());
+		trace("record-shadow", node, key, () -> "actualRows=" + observation.actualRows());
 		return true;
 	}
 
@@ -2621,7 +2622,7 @@ final class LmdbOperatorFeedbackStats {
 		}
 		List<OperatorKey> keys = keysForEstimate(node, executionMode, planningContext);
 		if (keys.isEmpty()) {
-			trace("estimate-skip-key", node, null, "executionMode=" + executionMode);
+			trace("estimate-skip-key", node, null, () -> "executionMode=" + executionMode);
 			if (recording) {
 				recordLegacyOperatorRead(frontierAbsent, node, keys);
 			}
@@ -2631,14 +2632,14 @@ final class LmdbOperatorFeedbackStats {
 		for (OperatorKey key : keys) {
 			LearnedOperatorCounts counts = learnedByOperator.get(key);
 			if (counts == null || counts.sampleCount <= 0L) {
-				trace("estimate-miss", node, key, "executionMode=" + executionMode + ", size="
+				trace("estimate-miss", node, key, () -> "executionMode=" + executionMode + ", size="
 						+ learnedByOperator.size());
 				continue;
 			}
 			noEvidenceForAnyKey = false;
 			if (key.generalized() && (counts.sampleCount < MIN_GENERALIZED_KEY_SAMPLES
 					|| counts.distinctGeneralizedSignatures() < MIN_GENERALIZED_DISTINCT_SIGNATURES)) {
-				trace("estimate-skip-generalized-undertrained", node, key, "executionMode=" + executionMode
+				trace("estimate-skip-generalized-undertrained", node, key, () -> "executionMode=" + executionMode
 						+ ", samples=" + counts.sampleCount
 						+ ", distinct=" + counts.distinctGeneralizedSignatures());
 				continue;
@@ -2647,10 +2648,10 @@ final class LmdbOperatorFeedbackStats {
 					key.toString(), feedbackEpoch, appliedStatementMutationStamp);
 			if (estimate == null || !isFiniteNonNegative(estimate.rows())
 					|| !isFiniteNonNegative(estimate.workRows())) {
-				trace("estimate-invalid", node, key, "executionMode=" + executionMode);
+				trace("estimate-invalid", node, key, () -> "executionMode=" + executionMode);
 				continue;
 			}
-			trace("estimate-hit", node, key, "executionMode=" + executionMode + ", rows=" + estimate.rows()
+			trace("estimate-hit", node, key, () -> "executionMode=" + executionMode + ", rows=" + estimate.rows()
 					+ ", workRows=" + estimate.workRows() + ", source=" + estimate.source());
 			if (recording) {
 				// What planning took is the key that answered and its numbers for these inputs: replayed by value.
@@ -3023,9 +3024,18 @@ final class LmdbOperatorFeedbackStats {
 	}
 
 	private static void trace(String event, TupleExpr node, OperatorKey key, String details) {
-		if (!Boolean.getBoolean(ESTIMATE_TRACE_PROPERTY)) {
+		trace(event, node, key, () -> details);
+	}
+
+	/**
+	 * The trace is off unless its property asks for it, so an enabled trace is logged as a warning: the usual logging
+	 * configurations print it without a change. The details are only built for a line that is printed.
+	 */
+	private static void trace(String event, TupleExpr node, OperatorKey key, Supplier<String> detailsSupplier) {
+		if (!Boolean.getBoolean(ESTIMATE_TRACE_PROPERTY) || !logger.isWarnEnabled()) {
 			return;
 		}
+		String details = detailsSupplier.get();
 		StringBuilder message = new StringBuilder(256);
 		message.append("[lmdb-operator-feedback-trace] event=")
 				.append(event)
@@ -3037,7 +3047,7 @@ final class LmdbOperatorFeedbackStats {
 		if (details != null && !details.isEmpty()) {
 			message.append(" details={").append(details).append('}');
 		}
-		logger.info("{}", message);
+		logger.warn("{}", message);
 	}
 
 	private static String completionDetails(TupleExpr node, boolean completedRoot) {

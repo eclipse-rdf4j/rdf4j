@@ -417,8 +417,8 @@ final class LmdbEvaluationFilterServices {
 
 	private void traceRejectedRuntimeTarget(QueryModelNode node, LmdbOperatorFeedbackStats feedback,
 			RuntimeFeedbackContract contract) {
-		if (Boolean.getBoolean("rdf4j.optimizer.lmdb.estimateTrace")) {
-			logger.info("[lmdb-operator-feedback-trace] event=resolve-runtime-target-rejected"
+		if (Boolean.getBoolean("rdf4j.optimizer.lmdb.estimateTrace") && logger.isWarnEnabled()) {
+			logger.warn("[lmdb-operator-feedback-trace] event=resolve-runtime-target-rejected"
 					+ " node=" + (node == null ? "<null>" : node.getClass().getSimpleName())
 					+ " feedback=" + (feedback != null)
 					+ " contract=" + (contract != null)
@@ -430,8 +430,8 @@ final class LmdbEvaluationFilterServices {
 
 	private static void traceRuntimeTarget(QueryModelNode node, RuntimeFeedbackContract contract,
 			RuntimeFeedbackTarget target) {
-		if (Boolean.getBoolean("rdf4j.optimizer.lmdb.estimateTrace")) {
-			logger.info("[lmdb-operator-feedback-trace] event=resolve-runtime-target"
+		if (Boolean.getBoolean("rdf4j.optimizer.lmdb.estimateTrace") && logger.isWarnEnabled()) {
+			logger.warn("[lmdb-operator-feedback-trace] event=resolve-runtime-target"
 					+ " node=" + node.getClass().getSimpleName() + " active=" + target.active()
 					+ (contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor descriptor
 							? " logical=" + descriptor.logicalKey().digest()
