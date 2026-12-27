@@ -123,7 +123,7 @@ python3 -B prepare.py "$CACHE" "$NEW_REPORT" one \
   --loader-pin "$LOADER_PIN" --seed-sha256 "$SEED_SHA" --verify-adjacency "$PROFILE"
 ```
 
-You may set `"unicodePostings": true` or `false` in the profile to request that policy from both
+You may set `"unicodePostings": true` or `false` in the profile to request that policy from all
 JVMs. The reader must support the setting. Omit it to retain the pinned reader's default policy.
 The receipt's `unicodePostings` records the request (`null` for the default). This setting does
 not guarantee admission of a particular predicate. Check the image hashes and restore log for
@@ -136,7 +136,7 @@ pins, counts and appropriate limits. Keep the new report directory separate from
 A stale reader, incompatible seed or failed restore ends the check without an import retry.
 
 The command extracts the pinned package libraries into scratch and compiles the local
-[probe](SampleAdjacency.java) for Java 25. Two JVMs with the configured processor count (default two) run
+[probe](SampleAdjacency.java) for Java 25. By default two JVMs with the configured processor count (default two) run
 sequentially on the same disposable pair. The probe checks the statement count, a nonempty
 ASK result, and one source visit per statement in each direction on the initial build.
 The second open must restore with zero replay bytes, zero source visits and every eligible
@@ -152,3 +152,23 @@ They exclude process startup, clone validation and digest checks.
 A successful reopen verifies the preceding close. The final close is unproven, so the receipt
 keeps `lastSealVerified` false. All stores, images and extracted libraries are disposable.
 This is a correctness check. Preparation and hashing can warm the cache.
+
+
+### Qualify a one-time posting extension
+
+Set `"preparePostingExtension": true` in the qualification profile to insert a preparatory
+JVM between the build and the required final restore. Both reopens require the checkpoint
+on the same clone. Use a compatible reader with detailed lexical coverage and a compact
+posting companion. The [optional observer](SamplePostingExtension.java) compiles against
+the pinned reader only in this mode. The setting leaves admission policy and limits unchanged.
+
+The preparatory open may add only previously unoffered regular postings for incoming
+literal domains. The fixture checks the owner records, expected repair work, compact content
+digest, primary files and final restored coverage. A fully funded companion may pass through
+preparation unchanged. Replay, unrelated repair, missing evidence, a changed primary or further
+posting work on the final open fails qualification. Use a fresh trial after a failure.
+
+Inspect `prepare.log`, `restore.log` and the receipt's `sessions.prepare`, `observedRestores`
+and `postingExtension` fields. The latter records the added owner ordinals, keys, reads and
+compact SHA-256. The per-open timeout also covers the observer's wait and content checks.
+In this mode `writerWaitNs` includes those checks. Use this trial for correctness only.

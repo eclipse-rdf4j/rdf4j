@@ -71,6 +71,56 @@ def companion(action):
     return (*ARGS[:4], COMPANION, action, '{snapshot}', '{store}')
 
 
+# The command is pinned across opens. A new clean reference identifies the extended companion.
+EXTENSION = COMPANION.replace('with 0 replay bytes', 'with 0 replay bytes in 1 ms: lexical=restored, '
+                              'lexicalPages=2/2, replayBytes=0, projectionRepair=skipped, momentRepair=skipped, '
+                              'numericRepair=skipped') + """
+changed = descriptor.stat().st_size > 168
+add = restore and not changed and action != 'noop'
+state = 'companion' if changed else 'unfunded' if add else 'installed' if action == 'noop' else 'not-offered'
+if not restore and action == 'unapproved':
+    state = 'not-retained'
+installed = 'regular' if changed or action == 'noop' else 'none'
+phase = 'restore' if restore else 'build'
+compact_origin = 'companion' if restore and action != 'wrong-origin' else 'installed'
+literals = 1000 if action == 'mixed' else 262144
+print(f'Adjacency lexical coverage: phase={phase} revision=0 ordinal=0 plane=1 predicateId=80 keys=2 quads=2 '
+      f'pages=1 known=1 ownerOrdinal=0 ownerPlane=1 eligible=compact offered=compact installed=compact '
+      f'indexedRoots=2 reason={compact_origin}')
+print(f'Adjacency lexical coverage: phase={phase} revision=0 ordinal=1 plane=1 predicateId=81 keys=262144 quads=262144 '
+      f'pages=1 known=1 ownerOrdinal=1 ownerPlane=1 eligible=regular offered=none installed={installed} '
+      f'literalRoots={literals} indexedRoots={-1 if installed == "regular" else 0} reason={state}')
+print(f'Adjacency lexical totals: phase={phase} revision=0 domains=2 pages=2 known=2')
+status = 'lexical=restored' if restore else 'lexical=ready'
+if add:
+    def swap(path, data):
+        tmp = db / 'writing'
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    if action == 'primary':
+        swap(db / 'adjacency.snapshot', b'payload')
+    if action != 'one-file':
+        swap(payload, payload.read_bytes())
+    frame = bytes.fromhex('89524446344a590a') + bytes(200)
+    trailer = sha256(frame).digest()
+    swap(descriptor, frame + trailer)
+    swap(ref, bytes.fromhex('89524446344a520a89524446344a430a') + sha256(trailer).digest())
+    keys = 1 if action == 'wrong-work' else 262144
+    status = f'lexical=ready, postingRepairKeys={keys}, postingRepairReads={keys}'
+    print(f'Saved LMDB adjacency posting repair for {db} at revision 0 in 1 ms, {status}, postingRepairSeeks=1')
+if changed and action == 'twice':
+    print('Adjacency posting repair progress: keys=7')
+digest = '1' if changed and action == 'lost' else '0'
+print(f'Verified posting snapshot compact={digest*64} pages=2, {status}, lexicalBytes=99')
+"""
+
+
+def extension(action):
+    task = EXTENSION if action != 'projection' else EXTENSION.replace('projectionRepair=skipped',
+                                                                     'projectionRepair=rebuilt')
+    return (*ARGS[:4], task, action, '{snapshot}', '{store}')
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -121,6 +171,36 @@ class Reuse(Setup):
 
 @unittest.skipUnless(sys.platform == 'darwin', 'APFS clonefile required')
 class Lease(Setup):
+    def test_extension_must_stabilize_in_same_call(self):
+        for action, owners in [('add', [1]), ('noop', [])]:
+            with self.subTest(action=action), fixture(self.cache, self.work, self.seed) as arm:
+                command = extension(action)
+                config = dict(runtime=self.runtime, timeout=10)
+                arm.run(command, self.root / (action + '-build'), mode='build', **config)
+                result = arm.run(command, self.root / (action + '-final'), mode='restore',
+                                 prepare_log=self.root / (action + '-prep'), **config)
+                self.assertEqual(owners, result['owners'])
+                self.assertEqual(len(owners) * 262144, result['reads'])
+                self.assertTrue((self.root / (action + '-final')).exists())
+                with self.assertRaises(ValueError):
+                    arm.run(command, self.root / (action + '-extra'), mode='restore',
+                            prepare_log=self.root / (action + '-again'), **config)
+        self.assertFalse(list(self.work.iterdir()))
+
+    def test_posting_extension_fails_closed(self):
+        for action in ('mixed', 'wrong-origin', 'projection', 'unapproved', 'primary', 'one-file', 'wrong-work',
+                       'lost', 'twice', 'strict'):
+            with self.subTest(action=action), fixture(self.cache, self.work, self.seed) as arm:
+                command = extension(action)
+                config = dict(runtime=self.runtime, timeout=10)
+                arm.run(command, self.root / (action + '-build'), mode='build', **config)
+                with self.assertRaises(ValueError):
+                    arm.run(command, self.root / (action + '-final'), mode='restore',
+                            prepare_log=None if action == 'strict' else self.root / (action + '-prep'), **config)
+                with self.assertRaisesRegex(ValueError, 'no matching closed arm'):
+                    arm.run(command, self.root / (action + '-retry'), mode='restore', **config)
+        self.assertFalse(list(self.work.iterdir()))
+
     def test_concurrent_validators_own_disjoint_clones(self):
         # Let every worker reach the same admission boundary before opening any files.
         task = """

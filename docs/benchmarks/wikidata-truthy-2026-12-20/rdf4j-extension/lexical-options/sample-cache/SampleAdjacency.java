@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
@@ -24,6 +25,10 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 /** A single synchronous open under the sample-cache supervisor. Use prepare.py to own the private clone. */
 final class SampleAdjacency {
 	static void main(String[] args) throws Exception {
+		run(args, null);
+	}
+
+	static void run(String[] args, Consumer<LmdbStore> inspect) throws Exception {
 		Path db = Path.of(args[0]);
 		long count = Long.parseLong(args[1]);
 		long budget = Math.multiplyExact(Long.parseLong(args[2]), 1L << 20);
@@ -72,6 +77,9 @@ final class SampleAdjacency {
 					}
 					LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
 				}
+			}
+			if (inspect != null) {
+				inspect.accept(store);
 			}
 			complete = System.nanoTime();
 		} finally {

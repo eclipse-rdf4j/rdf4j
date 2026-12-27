@@ -46,7 +46,7 @@ files. The test itself must assert results and perform its own route checks. For
 expanded system properties after `--`. A wrapper must forward the store path to that method,
 stream its Java logs and await every fork. Ordinary tests do not consume this fixture automatically.
 Switching the required-restore property can invalidate the build receipt. Keep both checks intact.
-The sample preparation CLI compiles once and runs the two JVMs directly without a Maven reinstall.
+The sample preparation CLI compiles once and runs the JVMs directly without a Maven reinstall.
 
 ## Contract for the caller
 
@@ -63,7 +63,7 @@ The sample preparation CLI compiles once and runs the two JVMs directly without 
   build can also seal a posting payload and descriptor. In that case the helper requires both files,
   their matching 48-byte clean reference, and a confirmed posting restore on each subsequent open.
   LMDB stores the clean reference under the redo filename and can replace it atomically on shutdown.
-  Its contents must stay identical. Replay events, missing or rewritten posting files and background
+  By default its contents must stay identical. Replay events, missing or rewritten posting files and background
   repairs invalidate the trial, including a logged repair that stops before saving. Keep
   `LmdbPostingRepair` INFO logs enabled. Use separate supervisors for write workloads and permanent
   full datasets.
@@ -77,6 +77,21 @@ The sample preparation CLI compiles once and runs the two JVMs directly without 
   to KILL after a bounded grace period and checks the store again before cleanup. Unknown group
   status, open files after termination or replaced directory identity prevents deletion. A forced
   kill of the coordinator cannot execute cleanup. Inspect that individual trial before recovery.
+
+### Optional posting preparation
+
+Prefer the sample CLI's `preparePostingExtension` profile setting for this check. To use it
+directly, supply `prepare_log=reports / 'prepare.log'` on the first `mode='restore'` call.
+Use the same pinned command on every open, with lexical coverage logging and the sample CLI's
+posting observer. This call runs two required restores in sequence and returns evidence only
+after the second succeeds. The timeout applies to each process. A failed attempt ends reuse.
+
+Only the preparatory process can replace both companion files and update their clean
+reference. It must preserve both primary files and all existing compact content. Newly
+installed owners must have been omitted at build, marked unfunded on the first restore,
+and identified as regular, entirely literal domains. The final process must confirm the
+exact additions and restore the closed image without repair. Omitting `prepare_log` retains
+the usual single strict restore per call.
 
 Run `python3 -I -B scripts/test_lmdb_fixture.py -v` from the repository root for disposable checks.
 The cloning tests require APFS and run against tiny synthetic files.

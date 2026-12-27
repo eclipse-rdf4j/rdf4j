@@ -25,11 +25,14 @@ finally:
 
 
 def _posting_options(plan):
+    extend = plan.get('preparePostingExtension', False)
+    require(type(extend) is bool, 'preparePostingExtension must be a JSON boolean')
+    options = ['-Drdf4j.lmdb.adjacency.lexicalCoverage=true'] if extend else []
     if 'unicodePostings' not in plan:
-        return []
+        return options
     value = plan['unicodePostings']
     require(type(value) is bool, 'unicodePostings must be a JSON boolean')
-    return [f'-D{_UNICODE_POSTINGS}={str(value).lower()}']
+    return options + [f'-D{_UNICODE_POSTINGS}={str(value).lower()}']
 
 
 def _extract(boot, folder, *, require_unicode_option=False):
@@ -106,8 +109,13 @@ def verify(args, sample, loader):
     seed = Seed(args.dose, args.seed_sha256, loader, sample['sample_sha256'], sample['selected'],
                 plan['storedStatements'], plan['persistedValues'])
     boot, jdk = Path(plan['bootJar']), Path(plan['jdk'])
-    probe = _HERE / 'SampleAdjacency.java'
-    runtime = {boot: plan['bootSha256'], jdk / 'release': plan['jdkReleaseSha256'], probe: seeds.sha(probe)}
+    extend = plan.get('preparePostingExtension', False)
+    main = 'SamplePostingExtension' if extend else 'SampleAdjacency'
+    probes = [_HERE / 'SampleAdjacency.java']
+    if extend:
+        probes.append(_HERE / 'SamplePostingExtension.java')
+    runtime = {boot: plan['bootSha256'], jdk / 'release': plan['jdkReleaseSha256']}
+    runtime.update((probe, seeds.sha(probe)) for probe in probes)
     require(all(seeds.sha(p) == sha for p, sha in runtime.items()), 'wrong benchmark reader or runtime')
     out = args.new_trial
     require(args.cache.resolve(strict=True) == args.cache and out.parent.resolve(strict=True) == out.parent
@@ -116,31 +124,40 @@ def verify(args, sample, loader):
     out.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=out, prefix='reader-') as tmp:
         folder = Path(tmp)
-        jars = _extract(boot, folder, require_unicode_option=bool(posting_options))
+        jars = _extract(boot, folder, require_unicode_option=extend or 'unicodePostings' in plan)
         runtime.update((jar, seeds.sha(jar)) for jar in jars)
         cp = os.pathsep.join(map(str, [folder, *jars]))
         with (out / 'compile.log').open('xb') as log:
             subprocess.run([jdk / 'bin/javac', '--release', '25', '-proc:none', '-J-XX:ActiveProcessorCount=2',
-                            '-J-Djava.io.tmpdir=' + tmp, '-cp', cp, '-d', folder, probe],
+                            '-J-Djava.io.tmpdir=' + tmp, '-cp', cp, '-d', folder, *probes],
                            check=True, timeout=90, stdout=log, stderr=subprocess.STDOUT)
-        compiled = folder / 'org/eclipse/rdf4j/sail/lmdb/SampleAdjacency.class'
-        runtime[compiled] = seeds.sha(compiled)
+        for probe in probes:
+            compiled = folder / 'org/eclipse/rdf4j/sail/lmdb' / (probe.stem + '.class')
+            runtime[compiled] = seeds.sha(compiled)
         command = [jdk / 'bin/java', f'-Xmx{plan["heapMiB"]}m', f'-XX:ActiveProcessorCount={processors}',
                    '--enable-native-access=ALL-UNNAMED', *posting_options,
-                   '-Djava.io.tmpdir=' + tmp, '{snapshot}', '-cp', cp, 'org.eclipse.rdf4j.sail.lmdb.SampleAdjacency',
+                   '-Djava.io.tmpdir=' + tmp, '{snapshot}', '-cp', cp, 'org.eclipse.rdf4j.sail.lmdb.' + main,
                    '{store}', seed.stored, plan['adjacencyMiB'], plan['timeoutSeconds'], processors]
-        sessions = {}
+        sessions, extra = {}, {}
         with fixture(args.cache, out, seed) as arm:
             for mode in ('build', 'restore'):
-                arm.run(command, out / (mode + '.log'), mode=mode, runtime=runtime, timeout=plan['timeoutSeconds'])
+                prep = out / 'prepare.log' if extend and mode == 'restore' else None
+                proof = arm.run(command, out / (mode + '.log'), mode=mode, runtime=runtime,
+                                timeout=plan['timeoutSeconds'], prepare_log=prep)
+                if prep:
+                    # The required final open proved the same payloads. Its clean reference may have a new inode.
+                    sessions['prepare'] = _session(arm.store, prep, seed.stored, processors, True)
+                    sessions['prepare']['reference'] = proof.pop('reference')
+                    extra['postingExtension'] = proof
                 sessions[mode] = _session(arm.store, out / (mode + '.log'), seed.stored, processors, mode == 'restore')
-            require(all(sessions['build'][k] == sessions['restore'][k] for k in ('native', 'image')),
+            require(sessions['build']['native'] == sessions['restore']['native']
+                    and (extend or sessions['build']['image'] == sessions['restore']['image']),
                     'different native pair or image')
             pages = _coverage(out / 'restore.log')
             # The fixture has already hashed and rechecked every closed body and clean reference.
             hashes = dict(arm.image)
     seeds.emit(out / 'checkpoint.json', dict(dose=args.dose, manifest=seed.manifest_sha256,
                reader=plan['bootSha256'], statements=seed.stored, restoredPages=pages, hashes=hashes,
-               processors=processors, sessions=sessions, observedRestores=1, lastSealVerified=False,
-               unicodePostings=plan.get('unicodePostings')))
+               processors=processors, sessions=sessions, observedRestores=len(sessions) - 1, lastSealVerified=False,
+               unicodePostings=plan.get('unicodePostings'), **extra))
     print(out / 'checkpoint.json')

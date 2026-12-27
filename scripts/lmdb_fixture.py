@@ -117,21 +117,25 @@ def _image(db, state):
     return {name: seeds.sha(db / name) for name in names}
 
 
-def _proof(log, store, restore, count, companion):
+def _proof(log, store, restore, count, companion, *, prepare=False):
+    extensions, progress = [], False
     opened, saved, built, postings = [], [], [], []
     with log.open(errors='replace') as output:
         for line in output:
             if 'Restored LMDB adjacency posting repair for ' in line:
                 postings.append(line)
-            seeds.require('Saved LMDB adjacency posting repair for ' not in line
-                          and 'Adjacency posting repair progress:' not in line,
-                          'unexpected posting rebuild')
+            if 'Saved LMDB adjacency posting repair for ' in line:
+                extensions.append(line)
+            if 'Adjacency posting repair progress:' in line or 'postingRepairReads=' in line:
+                progress = True
             if 'Restored LMDB adjacency checkpoint for ' in line:
                 opened.append(line)
             if 'Saved LMDB adjacency checkpoint for ' in line:
                 saved.append(line)
             if 'Built in-memory adjacency structures:' in line:
                 built.append(line)
+    seeds.require(not extensions and not progress or prepare and companion and len(extensions) == 1
+                  and f'for {store} at revision 0 in ' in extensions[0], 'unexpected posting rebuild')
     seeds.require(len(built) == 1 and f'repository={store},' in built[0], 'missing unique build evidence')
     visits = re.findall(r'\bpass3SourceVisits=(\d+)\b', built[0])
     seeds.require(len(visits) == 1 and (int(visits[0]) == 0) == restore, 'unexpected base scan')
@@ -143,6 +147,90 @@ def _proof(log, store, restore, count, companion):
     else:
         seeds.require(not opened and len(saved) == 1 and f'for {store} at revision ' in saved[0]
                       and re.findall(r'\bstatements=(\d+)\b', saved[0]) == [str(count)], 'fresh image unproven')
+
+    return extensions[0] if extensions else None
+
+
+def _coverage(log, phase):
+    # Engine emissions describe the opening state. The pinned observer hashes the settled compact owners.
+    owners, totals, settled, opened = {}, [], [], []
+    with log.open() as lines:
+        for line in lines:
+            if 'Adjacency lexical coverage: ' in line:
+                items = line.split('Adjacency lexical coverage: ', 1)[1].split()
+                row = dict(item.split('=', 1) for item in items)
+                slot = int(row['ordinal'])
+                seeds.require(len(items) == len(row) and slot >= 0 and slot not in owners and row['plane'] == '1'
+                              and row['ownerPlane'] == '1' and row['revision'] == '0' and row['phase'] == phase
+                              and row['known'] == row['pages'] and int(row['pages']) > 0,
+                              'invalid owner coverage')
+                owners[slot] = row
+            elif 'Adjacency lexical totals: ' in line:
+                totals.append(line)
+            elif 'Restored LMDB adjacency checkpoint for ' in line:
+                opened.append(line)
+            elif line.startswith('Verified posting snapshot '):
+                settled.append(line)
+    seeds.require(len(totals) == len(settled) == 1 and owners
+                  and re.findall(r'\bdomains=(\d+)\b', totals[0]) == [str(len(owners))]
+                  and all(owners.get(int(row['ownerOrdinal']), {}).get('ownerOrdinal') == row['ownerOrdinal']
+                          for row in owners.values()), 'incomplete owner census')
+    compact = re.findall(r'\bcompact=([a-f0-9]{64}) pages=([1-9]\d*),', settled[0])
+    seeds.require(len(compact) == 1 and any(r['installed'] == 'compact' for r in owners.values()),
+                  'missing compact proof')
+    if phase == 'restore':
+        pages = compact[0][1]
+        expected = dict(lexical='restored', projectionRepair='skipped', momentRepair='skipped',
+                        numericRepair='skipped', replayBytes='0', lexicalPages=f'{pages}/{pages}')
+        seeds.require(len(opened) == 1 and all(re.findall(rf'\b{k}=([\w/]+)\b', opened[0]) == [v]
+                                               for k, v in expected.items()), 'non-posting restore work')
+    return owners, compact[0], settled[0]
+
+
+def _extension(build, prep, final, saved):
+    original, compact, initial = build
+    before, intermediate, settled = _coverage(prep, 'restore')
+    after, restored, last = _coverage(final, 'restore')
+    seeds.require(original.keys() == before.keys() == after.keys() and compact == intermediate == restored
+                  and 'lexical=ready,' in initial and 'lexical=restored,' in last,
+                  'owner set, compact contents or readiness changed')
+    # Only owners explicitly omitted at construction and offered as unfunded by this restore may be added.
+    additions = []
+    for slot, row in before.items():
+        owner = int(row['ownerOrdinal'])
+        old, new = original[slot], after[slot]
+        stable = row.keys() - {'phase', 'offered', 'reason'}
+        seeds.require(old.keys() == row.keys() == new.keys() and all(old[k] == row[k] for k in stable)
+                      and row['reason'] != 'repair-pending' and new['reason'] not in ('unfunded', 'repair-pending'),
+                      'incompatible or unresolved posting owner')
+        # Fresh checkpoints store compact owners in the companion and regular owners in the primary.
+        if row['installed'] != 'none':
+            source = {'compact': 'companion', 'regular': 'installed'}.get(row['installed'])
+            seeds.require(old['reason'] == 'installed' and row['reason'] == new['reason'] == source,
+                          'existing posting origin changed')
+        if before[owner]['reason'] == 'unfunded':
+            seeds.require(original[owner]['reason'] == 'not-offered' and original[owner]['offered'] == 'none'
+                          and row['eligible'] == 'regular' and row['installed'] == 'none'
+                          and new['installed'] == 'regular' and new['reason'] == 'companion'
+                          and new['indexedRoots'] == '-1', 'unsupported posting extension')
+            if slot == owner:
+                seeds.require(row.get('literalRoots') == row['keys'] and int(row['keys']) > 0,
+                              'unknown or mixed posting repair scope')
+                additions.append(slot)
+            stable -= {'installed', 'indexedRoots', 'missingBlocks', 'incompleteBuckets', 'saturatedBuckets',
+                       'refusedBuckets', 'discardedBuckets'}
+        seeds.require(all(row[k] == new[k] for k in stable), 'unrelated coverage change')
+    keys = sum(int(before[i]['keys']) for i in additions)
+    reads = 0
+    if saved:
+        work = r'\blexical=ready, postingRepairKeys=(\d+), postingRepairReads=(\d+),'
+        found = re.findall(work, saved)
+        seeds.require(len(found) == 1 and found == re.findall(work, settled) and int(found[0][0]) == keys
+                      and 0 < int(found[0][1]) <= keys, 'wrong posting repair scope')
+        reads = int(found[0][1])
+    else:
+        seeds.require(not additions and 'lexical=restored,' in settled, 'unproven extension')
+    return dict(owners=sorted(additions), keys=keys, reads=reads, compactSha256=compact[0])
 
 
 def _runtime(files):
@@ -218,9 +306,37 @@ class _Arm:
         self.key = None
         self.image = None
         self.group = None
+        self.build_log = None
 
-    def run(self, command, log, *, mode, runtime, timeout):
-        """Run one foreground command. Reopening is legal only after this arm successfully saved an image."""
+    def run(self, command, log, *, mode, runtime, timeout, prepare_log=None):
+        """Optionally prepare the first restore. The new companion is provisional until the strict repeat."""
+        args = (tuple(command), runtime, timeout)
+        if prepare_log is None:
+            self._run(*args, Path(log), mode)
+            self.build_log = (Path(log), seeds.sha(Path(log))) if mode == 'build' else None
+            return
+        seeds.require(mode == 'restore' and self.build_log and self.state and _REFERENCE in self.state,
+                      'preparation requires a fresh closed companion')
+        build, digest = self.build_log
+        self.build_log = None
+        prepared = Path(prepare_log)
+        complete = False
+        try:
+            seeds.require(seeds.sha(build) == digest, 'altered build log')
+            original = _coverage(build, 'build')
+            saved = self._run(*args, prepared, 'restore', prepare=True)
+            interim = self.state
+            evidence = seeds.sha(prepared)
+            self._run(*args, Path(log), 'restore')
+            proof = _extension(original, prepared, Path(log), saved)
+            seeds.require(seeds.sha(build) == digest and seeds.sha(prepared) == evidence, 'altered opening log')
+            complete = True
+            return dict(proof, reference=list(interim[_REFERENCE][:4]))
+        finally:
+            if not complete:
+                self.state = None
+
+    def _run(self, command, runtime, timeout, log, mode, *, prepare=False):
         self.check()
         log = Path(log)
         seeds.require(log.parent.resolve(strict=True) == log.parent and not os.path.lexists(log)
@@ -277,14 +393,19 @@ class _Arm:
         seeds.require(all(current[k][:2] == expected[k][:2] for k in ('.', *_PAIR)), 'native identity changed')
         if mode == 'seed':
             return
-        _proof(log, db, restore, self.seed.stored, _REFERENCE in current)
+        saved = _proof(log, db, restore, self.seed.stored, _REFERENCE in current, prepare=prepare)
         image = _image(db, current)
-        # Shutdown can atomically re-seal the identical clean reference. All four bodies stay immutable.
-        seeds.require(not restore or (image == self.image
-                                      and all(current[k] == expected[k] for k in image if k != _REFERENCE)),
-                      'reopen rewrote checkpoint')
+        # Only the preparatory open may replace the companion. A strict close can re-seal identical bytes.
+        if saved:
+            seeds.require(all(current[k] == expected[k] and image[k] == self.image[k] for k in _IMAGE)
+                          and all(current[k][:2] != expected[k][:2] for k in _COMPANION[:2])
+                          and image[_REFERENCE] != self.image[_REFERENCE], 'invalid companion replacement')
+        elif restore:
+            seeds.require(image == self.image and all(current[k] == expected[k] for k in image if k != _REFERENCE),
+                          'reopen rewrote checkpoint')
         seeds.require(current == _state(db, True), 'changed while hashing')
         self.state, self.key, self.image = current, key, image
+        return saved
 
 
 @contextmanager

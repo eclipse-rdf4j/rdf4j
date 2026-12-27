@@ -118,6 +118,15 @@ class Trial(unittest.TestCase):
             prepare._main(args + ['--loader-pin', str(loader), '--seed-sha256', '2' * 64], self.pins)
         self.assertFalse(target.exists())
 
+    def test_posting_preparation_requires_explicit_boolean(self):
+        from verify_adjacency import _posting_options
+        flag = '-Drdf4j.lmdb.adjacency.lexicalCoverage=true'
+        self.assertEqual([flag], _posting_options({'preparePostingExtension': True}))
+        self.assertEqual([], _posting_options({'preparePostingExtension': False}))
+        for value in (1, 'true', None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _posting_options({'preparePostingExtension': value})
+
     def test_unicode_postings_option_preserves_unspecified_reader_policy(self):
         from verify_adjacency import _posting_options
         self.assertEqual([], _posting_options({}))
