@@ -774,8 +774,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		var choices = LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]);
-		return choices == null ? null
-				: new LmdbNativeLexicalCandidates.WildcardCandidates(view, choices, scratch, memory, sharedPosting);
+		if (choices == null && hook.folded == null) {
+			return null;
+		}
+		var program = new LmdbNativeLexicalCandidates.WildcardCandidates(view, choices, scratch, memory, sharedPosting);
+		return program.bindFolded(hook.source.filter, hook.argSlots[0], hook.folded) || choices != null ? program
+				: null;
 	}
 
 	@Override

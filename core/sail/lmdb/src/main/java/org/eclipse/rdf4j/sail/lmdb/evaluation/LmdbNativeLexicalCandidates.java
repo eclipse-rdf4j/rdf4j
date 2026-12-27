@@ -923,6 +923,7 @@ final class LmdbNativeLexicalCandidates {
 		private static final long[] EMPTY_ROWS = new long[16];
 		private final int[] literalProbe;
 		private NativeLexicalProbe.WordTest wordTest;
+		private NativeFoldedProbe folded;
 		private long skippedPages;
 		private final SharedPosting shared;
 		private int ordinal = -1;
@@ -942,10 +943,30 @@ final class LmdbNativeLexicalCandidates {
 				KernelRuntime.MemoryAccount memory, SharedPosting shared) {
 			this.shared = shared;
 			this.wildcard = wildcard;
-			this.literalProbe = choices.literalProbe();
+			this.literalProbe = choices == null ? null : choices.literalProbe();
 			this.choices = choices;
 			this.row = row;
 			this.memory = memory;
+		}
+
+		// Recheck the bound expression. A worker fork can differ from the original
+		// lowering, and a folded posting alone does not establish LCASE(STR(...)).
+		boolean bindFolded(NativeBooleanFilter filter, int slot, NativeFoldedProbe.Prepared prepared) {
+			if (choices != null && choices.options[0].mode() != CaseMode.LOWER) {
+				return false;
+			}
+			var recipe = foldedPageRecipe(filter, slot);
+			if (recipe == null || !memory.tryReserve(NativeFoldedProbe.BYTES)) {
+				return false;
+			}
+			try {
+				folded = NativeFoldedProbe.compile(recipe, null, prepared);
+				return folded != null;
+			} finally {
+				if (folded == null) {
+					memory.release(NativeFoldedProbe.BYTES);
+				}
+			}
 		}
 
 		@Override
@@ -966,7 +987,7 @@ final class LmdbNativeLexicalCandidates {
 				ordinal = current;
 				var view = wildcard.lexicalPlane();
 				var metadata = row.source.accessMetadata();
-				if (view != null && metadata != null) {
+				if (choices != null && view != null && metadata != null) {
 					long predicate = wildcard.predicateAt(current);
 					var posting = choices.choose(metadata, predicate,
 							profile -> !row.remainingDemand().bounded() || profile.minimumReads() == 0);
@@ -984,15 +1005,16 @@ final class LmdbNativeLexicalCandidates {
 			}
 			// Retain the selected posting. Only pages with possible survivors need another check.
 			long[] possible = candidates == null ? null : candidates.select(page, count);
-			if (literalProbe == null || current < 0 || count > EMPTY_ROWS.length * Long.SIZE
+			if (literalProbe == null && folded == null || current < 0 || count > EMPTY_ROWS.length * Long.SIZE
 					|| possible != null && Arrays.equals(possible, EMPTY_ROWS)) {
 				return possible;
 			}
 			// Generated scans may skip callbacks after earlier proofs. Use the positioned cursor,
 			// never a callback count or a worker-local page number.
 			var plane = wildcard.lexicalPlane();
-			if (plane != null && (wordTest == null ? plane.lexicalMaskExcludesPage(page, literalProbe)
-					: plane.lexicalMaskExcludesPage(page, literalProbe, wordTest))) {
+			if (plane != null && (folded != null ? folded.excludesPage(plane, page)
+					: wordTest == null ? plane.lexicalMaskExcludesPage(page, literalProbe)
+							: plane.lexicalMaskExcludesPage(page, literalProbe, wordTest))) {
 				skippedPages++;
 				return EMPTY_ROWS;
 			}
@@ -1015,6 +1037,10 @@ final class LmdbNativeLexicalCandidates {
 		@Override
 		public void close() {
 			release();
+			if (folded != null) {
+				folded = null;
+				memory.release(NativeFoldedProbe.BYTES);
+			}
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPrefixPagesSkippedActual", skippedPages);
 			skippedPages = 0;
 		}

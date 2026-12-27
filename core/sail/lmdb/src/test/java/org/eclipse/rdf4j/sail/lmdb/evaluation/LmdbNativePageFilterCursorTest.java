@@ -1792,6 +1792,42 @@ final class LmdbNativePageFilterCursorTest {
 	}
 
 	@Test
+	@DefaultLocale("en")
+	void wildcardLowercaseProbeDeclinesRefusalAndRechecksWorkerBinding() {
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var planes = mock(NativeLmdbQuerySource.WildcardAdjacency.class);
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		when(memory.tryReserve(NativeFoldedProbe.BYTES)).thenReturn(false, true);
+		when(planes.lexicalPlane()).thenReturn(view);
+		var stale = NativeFoldedProbe.prepare(LmdbNativeLexicalCandidates.foldedPageRecipe(lowerCaseFilter("ö"), 1));
+		var filter = lowerCaseFilter("ø");
+		var choices = LmdbNativeLexicalCandidates.anchors(filter, 1);
+		assertThat(choices).isNull();
+		try (var refused = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, choices, row, memory, null)) {
+			assertThat(refused.bindFolded(filter, 1, stale)).isFalse();
+			assertThat(refused.candidateRows(page, 1)).isNull();
+		}
+		verify(memory, never()).release(anyLong());
+		when(view.lexicalMaskExcludesPage(eq(page), any(), any())).thenAnswer(call -> {
+			var test = call.getArgument(2, NativeLexicalProbe.WordTest.class);
+			int hash = NativeLexicalProbe.scalarHash('ø');
+			long[] bits = new long[NativeLexicalProbe.LOWER_SCALAR_WORD + 64];
+			bits[NativeLexicalProbe.LOWER_SCALAR_WORD + (hash >>> 6)] = 1L << hash;
+			return test.excludesShard(null, 0, bits, 0);
+		}).thenThrow(new CancellationException());
+		try (var program = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, choices, row, memory, null)) {
+			assertThat(program.bindFolded(filter, 1, stale)).isTrue();
+			assertThat(program.candidateRows(page, 1)).isNull();
+			assertThatThrownBy(() -> program.candidateRows(page, 1)).isInstanceOf(CancellationException.class);
+		}
+		verify(memory).release(NativeFoldedProbe.BYTES);
+	}
+
+	@Test
 	void wildcardCandidatesReleaseBeforeChangingPlanes() {
 		var layout = new NativeSlotLayout(Map.of("o", 0), null);
 		layout.freeze(List.of("o"));

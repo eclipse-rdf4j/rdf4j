@@ -17,6 +17,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
 /** Necessary lowercase and raw evidence for direct CONTAINS(LCASE(STR(?o)), constant). Never certifies a match. */
 final class NativeFoldedProbe {
@@ -266,6 +267,12 @@ final class NativeFoldedProbe {
 
 	static int raw(int point, int variant) {
 		return variant == 0 ? point : variant == 1 ? point - 32 : 0x212a;
+	}
+
+	// A wildcard may switch planes or skip physical pages between callbacks. Test the
+	// lowercase hashes together against the current cursor, without an ordinal counter.
+	boolean excludesPage(NativeAdjacency view, AdjacencyPageCursor page) {
+		return recipe.supportsDefaultLocale() && view.lexicalMaskExcludesPage(page, lower.header, lower);
 	}
 
 	int gap(NativeAdjacency view, long page, int limit) {
