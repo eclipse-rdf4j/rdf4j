@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.valueoverlay;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * Shared admission ledger for overlay allocations. Charge physical owners, not publications or leases. Reservations
@@ -36,8 +37,8 @@ public final class OverlayMemoryBudget {
 	private static final OverlayMemoryBudget UNLIMITED = new OverlayMemoryBudget(Long.MAX_VALUE);
 
 	private static final class Configured {
-		static final OverlayMemoryBudget INSTANCE = new OverlayMemoryBudget(Long.parseLong(System.getProperty(
-				"rdf4j.lmdb.valueOverlay.retained.maxBytes", "2147483648")));
+		static final OverlayMemoryBudget INSTANCE = new OverlayMemoryBudget(LmdbRuntimeProperties.longProperty(
+				"rdf4j.lmdb.valueOverlay.retained.maxBytes", 2_147_483_648L, 0L, Long.MAX_VALUE));
 	}
 
 	public static OverlayMemoryBudget configuredShared() {

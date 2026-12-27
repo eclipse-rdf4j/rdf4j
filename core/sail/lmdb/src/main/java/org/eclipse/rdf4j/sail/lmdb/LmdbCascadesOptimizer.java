@@ -1130,39 +1130,31 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		return configuredMode() == Mode.EXACT;
 	}
 
+	/** The configured search mode. An unknown name means the default mode: it must not make every query fail. */
 	private static Mode configuredMode() {
-		String configured = System.getProperty(MODE_PROPERTY, "auto").trim().toLowerCase(Locale.ROOT);
-		return switch (configured) {
+		String configured = System.getProperty(MODE_PROPERTY);
+		if (configured == null || configured.isBlank()) {
+			return Mode.AUTO;
+		}
+		return switch (configured.trim().toLowerCase(Locale.ROOT)) {
 		case "auto" -> Mode.AUTO;
 		case "exact" -> Mode.EXACT;
 		case "budgeted" -> Mode.BUDGETED;
-		default -> throw new CascadesPlanningException("Unsupported packed Cascades mode: " + configured);
+		default -> {
+			LmdbRuntimeProperties.warnInvalid(MODE_PROPERTY, configured, "auto");
+			yield Mode.AUTO;
+		}
 		};
 	}
 
 	static long configuredTimeoutMillis() {
-		String configured = System.getProperty(TIMEOUT_MILLIS_PROPERTY);
-		if (configured == null || configured.isBlank()) {
-			return DEFAULT_TIMEOUT_MILLIS;
-		}
-		try {
-			long value = Long.parseLong(configured);
-			if (value <= 0L) {
-				throw new NumberFormatException("non-positive");
-			}
-			return value;
-		} catch (NumberFormatException error) {
-			throw new CascadesPlanningException("Invalid positive timeout in " + TIMEOUT_MILLIS_PROPERTY + ": "
-					+ configured, error);
-		}
+		return LmdbRuntimeProperties.longProperty(TIMEOUT_MILLIS_PROPERTY, DEFAULT_TIMEOUT_MILLIS, 1L, Long.MAX_VALUE);
 	}
 
 	private static OptimizationGoal withExplicitConfiguredDeadline(OptimizationGoal request) {
-		String configured = System.getProperty(TIMEOUT_MILLIS_PROPERTY);
-		if (configured == null || configured.isBlank()) {
-			return request;
-		}
-		long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(configuredTimeoutMillis());
+		// Without a usable setting there is no explicit deadline, and the one of the request stands.
+		long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(LmdbRuntimeProperties.longProperty(TIMEOUT_MILLIS_PROPERTY,
+				Long.MAX_VALUE, 1L, Long.MAX_VALUE));
 		long now = System.nanoTime();
 		long configuredDeadline = timeoutNanos == Long.MAX_VALUE || now > Long.MAX_VALUE - timeoutNanos
 				? Long.MAX_VALUE
@@ -1177,20 +1169,7 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 	}
 
 	private static int positiveIntProperty(String name, int defaultValue) {
-		String configured = System.getProperty(name);
-		if (configured == null || configured.isBlank()) {
-			return defaultValue;
-		}
-		try {
-			int value = Integer.parseInt(configured);
-			if (value <= 0) {
-				throw new NumberFormatException("non-positive");
-			}
-			return value;
-		} catch (NumberFormatException error) {
-			throw new CascadesPlanningException("Invalid positive work budget in " + name + ": " + configured,
-					error);
-		}
+		return (int) LmdbRuntimeProperties.longProperty(name, defaultValue, 1L, Integer.MAX_VALUE);
 	}
 
 	/**
@@ -1202,19 +1181,45 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 	 */
 	static PackedAutoSearchPolicy configuredAutoPolicy() {
 		PackedAutoSearchPolicy defaults = PackedAutoSearchPolicy.DEFAULT;
-		String fraction = System.getProperty(AUTO_PROPERTY + "planningFraction");
-		String perUnit = System.getProperty(AUTO_PROPERTY + "planningNanosPerWorkUnit");
-		return new PackedAutoSearchPolicy(autoDuration("minPlanningMillis", defaults.minimumPlanningNanos()),
-				autoDuration("maxPlanningMillis", defaults.maximumPlanningNanos()),
+		long minimum = autoDuration("minPlanningMillis", defaults.minimumPlanningNanos());
+		long maximum = autoDuration("maxPlanningMillis", defaults.maximumPlanningNanos());
+		if (minimum > maximum) {
+			LmdbRuntimeProperties.warnInvalid(
+					AUTO_PROPERTY + "minPlanningMillis (above " + AUTO_PROPERTY + "maxPlanningMillis)",
+					TimeUnit.NANOSECONDS.toMillis(minimum) + " > " + TimeUnit.NANOSECONDS.toMillis(maximum),
+					"of both");
+			minimum = defaults.minimumPlanningNanos();
+			maximum = defaults.maximumPlanningNanos();
+		}
+		return new PackedAutoSearchPolicy(minimum, maximum,
 				autoDuration("cheapExecutionMillis", defaults.cheapExecutionNanos()),
-				fraction == null ? defaults.planningFraction() : Double.parseDouble(fraction),
+				autoPlanningFraction(defaults.planningFraction()),
 				autoDuration("opportunityMillis", defaults.opportunityNanos()),
-				perUnit == null ? defaults.planningNanosPerWorkUnit() : Long.parseLong(perUnit));
+				LmdbRuntimeProperties.longProperty(AUTO_PROPERTY + "planningNanosPerWorkUnit",
+						defaults.planningNanosPerWorkUnit(), 0L, Long.MAX_VALUE));
 	}
 
 	private static long autoDuration(String property, long defaultNanos) {
-		String value = System.getProperty(AUTO_PROPERTY + property);
-		return value == null ? defaultNanos : TimeUnit.MILLISECONDS.toNanos(Long.parseLong(value));
+		return TimeUnit.MILLISECONDS.toNanos(LmdbRuntimeProperties.longProperty(AUTO_PROPERTY + property,
+				TimeUnit.NANOSECONDS.toMillis(defaultNanos), 0L, Long.MAX_VALUE));
+	}
+
+	private static double autoPlanningFraction(double defaultFraction) {
+		String property = AUTO_PROPERTY + "planningFraction";
+		String configured = System.getProperty(property);
+		if (configured == null || configured.isBlank()) {
+			return defaultFraction;
+		}
+		try {
+			double fraction = Double.parseDouble(configured);
+			if (Double.isFinite(fraction) && fraction > 0.0d) {
+				return fraction;
+			}
+		} catch (NumberFormatException malformed) {
+			// Reported below, like a value out of range.
+		}
+		LmdbRuntimeProperties.warnInvalid(property, configured, defaultFraction);
+		return defaultFraction;
 	}
 
 	/** Fields written for one search; selected-plan provenance lives outside this inventory. */

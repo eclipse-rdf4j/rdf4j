@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+
 /**
  * One independently owned immutable key-range shard of a paged CSF partition.
  * <p>
@@ -566,7 +568,9 @@ final class CsfShard {
 	private static int boundedProperty(String name, int defaultValue, int minimum, int maximum) {
 		int configured = Integer.getInteger(name, defaultValue);
 		if (configured < minimum || configured > maximum) {
-			throw new IllegalArgumentException(name + " out of range: " + configured);
+			// The settings of the static fields are read here: an exception would make the class unusable.
+			LmdbRuntimeProperties.warnInvalid(name, configured, defaultValue);
+			return defaultValue;
 		}
 		return configured;
 	}
@@ -574,7 +578,8 @@ final class CsfShard {
 	private static long longProperty(String name, long defaultValue, long minimum, long maximum) {
 		long configured = Long.getLong(name, defaultValue);
 		if (configured < minimum || configured > maximum) {
-			throw new IllegalArgumentException(name + " out of range: " + configured);
+			LmdbRuntimeProperties.warnInvalid(name, configured, defaultValue);
+			return defaultValue;
 		}
 		return configured;
 	}
