@@ -191,7 +191,9 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 				&& both.getFirst().mask == 1L << pattern.o.slot
 				&& LmdbNativePageFilterCursor.eligible(pattern, both.getFirst().filter, both.getFirst().mask, row)) {
 			if (LmdbNativeLexicalCandidates.foldedPageRecipe(both.getFirst().filter, pattern.o.slot) != null) {
-				return reverse;
+				// Without any supported lexical page the incoming direction has no
+				// evidence to break the tie. Keep the ordinary subject prefix.
+				return row.source.estimatedLiteralPageFraction(pattern.p.constant) > 0 ? reverse : forward;
 			}
 		}
 		// With unit fanout on both sides the ordinary row prices can tie. Only the incoming

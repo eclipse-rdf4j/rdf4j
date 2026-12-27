@@ -75,7 +75,7 @@ class LmdbLowercaseLimitTest {
 						30, TimeUnit.SECONDS)).isTrue();
 				var base = direct.publishedStateForTest().base();
 				var checks = new SoftAssertions();
-				for (String position : List.of("early", "late", "unknown")) {
+				for (String position : List.of("early", "late", "unknown", "mixed")) {
 					long ordinal = base.bindPredicate(backing.valueStore().getId(VF.createIRI("urn:" + position)));
 					var domain = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 					long pages = domain.pageCount();
@@ -92,7 +92,9 @@ class LmdbLowercaseLimitTest {
 						}
 						var trace = query.explain(Explanation.Level.Telemetry);
 						var root = trace.toGenericPlanNode();
-						assertThat(trace.toString()).contains("direction=object-to-subject");
+						assertThat(trace.toString()).contains(position.equals("unknown")
+								? "direction=subject-to-object"
+								: "direction=object-to-subject");
 						try (var actual = query.evaluate(); var expected = generic.prepareTupleQuery(q).evaluate()) {
 							assertThat(actual.stream().toList()).hasSize(1)
 									.containsExactlyInAnyOrderElementsOf(expected.stream().toList());
@@ -107,6 +109,10 @@ class LmdbLowercaseLimitTest {
 						}
 						if (position.equals("unknown")) {
 							checks.assertThat(work(root, "lexicalPrefixPagesSkippedActual")).isZero();
+							checks.assertThat(work(root, "lexicalPagesConsideredActual")).isZero();
+						}
+						if (position.equals("mixed")) {
+							checks.assertThat(work(root, "lexicalPagesWithoutBoundsActual")).isPositive();
 						}
 						checks.assertThat(work(root, "lexicalScanPagesActual")).isZero();
 						checks.assertThat(work(root, "dictionaryBatchRootsActual")).isZero();
@@ -122,10 +128,66 @@ class LmdbLowercaseLimitTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "auto", "irKernelInterpreted", "irKernel" })
+	@DefaultLocale("en")
+	void boundedSearchWithoutLiteralProofKeepsCheapForwardPrefix(String route, @TempDir File dir) throws Exception {
+		var predicate = VF.createIRI("urn:resource");
+		var first = VF.createIRI("urn:first");
+		var last = VF.createIRI("urn:HeLmEt");
+		var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
+		try (var db = seed.getConnection()) {
+			db.begin();
+			// Preserve opposite physical orders. The first subject owns the last object ID.
+			db.add(first, VF.createIRI("urn:seed"), first);
+			for (int i = 0; i < 8_192; i++) {
+				db.add(VF.createIRI("urn:s:" + i), predicate, VF.createIRI("urn:o:" + i));
+			}
+			db.add(first, predicate, last);
+			db.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(dir, MappedPostingFixture.config(true));
+		var repo = new SailRepository(store);
+		try (var db = repo.getConnection()) {
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String text = "SELECT ?s ?o WHERE { ?s <urn:resource> ?o FILTER(CONTAINS(LCASE(STR(?o)), 'helmet')) } LIMIT 1";
+			var query = (SailTupleQuery) db.prepareTupleQuery(text);
+			query.setLmdbResultCacheRequested(false);
+			if (!route.equals("auto")) {
+				query.setForcedLmdbExecutionStrategy(route);
+			}
+			var trace = query.explain(Explanation.Level.Telemetry);
+			try (var rows = query.evaluate()) {
+				var match = rows.next();
+				assertThat(match.getValue("s")).isEqualTo(first);
+				assertThat(match.getValue("o")).isEqualTo(last);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			var root = trace.toGenericPlanNode();
+			assertThat(work(root, "lexicalPrefixPagesSkippedActual")).isZero();
+			assertThat(trace.toString()).contains("direction=subject-to-object");
+			assertThat(work(root, "lexicalPagesConsideredActual")).isZero();
+			assertThat(work(root, "dictionaryBatchRootsActual")).isZero();
+			assertThat(work(root, "lexicalCandidateScansActual")).isZero();
+			if (route.equals("auto")) {
+				assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isOne();
+			} else {
+				assertThat(trace.toString()).contains("strategy: " + route + "\n");
+				assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).isOne();
+				assertThat(work(root, "nativeIrRootsVisitedActual")).isOne();
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	private static void seed(RepositoryConnection db) {
 		var early = VF.createIRI("urn:early");
 		var late = VF.createIRI("urn:late");
 		var unknown = VF.createIRI("urn:unknown");
+		var mixed = VF.createIRI("urn:mixed");
 		db.begin();
 		db.add(VF.createIRI("urn:start"), early, VF.createLiteral("A HeLmEt! Ж", "en"));
 		for (int i = 0; i < 67_300; i++) {
@@ -134,10 +196,13 @@ class LmdbLowercaseLimitTest {
 			db.add(item, early, decoy);
 			db.add(item, late, decoy);
 			db.add(item, unknown, VF.createIRI("urn:s:" + (i + 1)));
+			db.add(item, mixed, decoy);
 		}
 		db.add(VF.createIRI("urn:end"), late, VF.createLiteral("B HeLmEt! Ж", "en"));
 		// STR on an IRI must still match when the incoming plane has no literal certificates.
 		db.add(VF.createIRI("urn:last"), unknown, VF.createIRI("urn:HeLmEt:Ж"));
+		// Other pages can justify incoming traversal, but the matching IRI has no literal proof.
+		db.add(VF.createIRI("urn:last"), mixed, VF.createIRI("urn:HeLmEt:Ж"));
 		db.commit();
 	}
 }
