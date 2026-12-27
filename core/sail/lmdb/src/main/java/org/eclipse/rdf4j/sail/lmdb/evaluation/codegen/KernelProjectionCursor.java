@@ -749,6 +749,17 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		return source;
 	}
 
+	/** Generated kernels offer immutable spelling alternatives to the newly bound page program. */
+	@InternalUseOnly
+	public static Source fixedFolded(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
+			boolean reduce, int[] words) {
+		PlaneSource source = pageSource(view, hooks, adjacency, filter, bind, reduce);
+		if (source.pageProgram != null) {
+			source.pageProgram.specializeFolded(words);
+		}
+		return source;
+	}
+
 	/** Generated kernels may supply one fused word loop for this projection site. */
 	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
 			boolean reduce, String shape, KernelHooks.MaskReducer reducer) {

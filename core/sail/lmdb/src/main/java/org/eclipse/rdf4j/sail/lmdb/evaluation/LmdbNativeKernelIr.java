@@ -2427,6 +2427,7 @@ final class LmdbNativeKernelIr {
 		final KernelFilterTree tree;
 		final String maskShape;
 		final int[] literalProbe;
+		final int[] foldedProbe;
 		final int[][] maskProbes;
 		final boolean observed;
 
@@ -2454,14 +2455,20 @@ final class LmdbNativeKernelIr {
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
 				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape) {
-			this(filterId, args, reusable, pageProof, binding, packed, maskShape, null, null);
+			this(filterId, args, reusable, pageProof, binding, packed, maskShape, null, null, null);
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
 				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed,
 				LmdbNativeStructuralFilter.MaskTree mask, int[] literalProbe) {
+			this(filterId, args, reusable, pageProof, binding, packed, mask, literalProbe, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed,
+				LmdbNativeStructuralFilter.MaskTree mask, int[] literalProbe, int[] foldedProbe) {
 			this(filterId, args, reusable, pageProof, binding, packed, mask == null ? null : mask.shape(),
-					literalProbe, mask);
+					literalProbe, foldedProbe, mask);
 		}
 
 		// Keep only the proof words. The membership keys stay in the bound worker.
@@ -2476,7 +2483,7 @@ final class LmdbNativeKernelIr {
 
 		private FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
 				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape,
-				int[] literalProbe, LmdbNativeStructuralFilter.MaskTree mask) {
+				int[] literalProbe, int[] foldedProbe, LmdbNativeStructuralFilter.MaskTree mask) {
 			if (reusable && mask != null && mask.canSkipPrefix()) {
 				int[][] probes = new int[mask.leaves()][];
 				collectProbes(mask, probes, 0);
@@ -2490,6 +2497,7 @@ final class LmdbNativeKernelIr {
 				maskProbes = null;
 			}
 			this.literalProbe = reusable && maskShape == null ? literalProbe : null;
+			this.foldedProbe = reusable && maskShape == null && literalProbe == null ? foldedProbe : null;
 			this.maskShape = reusable ? maskShape : null;
 			this.packed = packed;
 			this.scalar = binding == null ? null : binding.operation();

@@ -4977,6 +4977,15 @@ final class LmdbNativeKernelEmitter {
 			if (producer instanceof EnumerateAdjKeys keys) {
 				var pageSite = schedule.pageSite(kernel);
 				if (pageSite != null) {
+					var incoming = schedule.incomingFilter(kernel);
+					if (incoming != null && incoming.foldedProbe != null) {
+						String name = "FOLDED_" + site.id;
+						methods.add("    private static final int[] " + name + " = new int[] "
+								+ Arrays.toString(incoming.foldedProbe).replace('[', '{').replace(']', '}') + ";\n");
+						return "KernelProjectionCursor.fixedFolded(a" + keys.adjacency + ", hooks, " + keys.adjacency
+								+ ", " + pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce() + ", "
+								+ name + ")";
+					}
 					return "KernelProjectionCursor.fixed(a" + keys.adjacency + ", hooks, " + keys.adjacency + ", "
 							+ pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce()
 							+ pageSpecialization(site, pageSite.filter()) + ")";

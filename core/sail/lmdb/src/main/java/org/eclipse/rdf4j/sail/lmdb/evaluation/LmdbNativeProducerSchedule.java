@@ -252,6 +252,8 @@ final class LmdbNativeProducerSchedule {
 				var filter = schedule.incomingFilter(kernel);
 				if (filter != null && filter.literalProbe != null) {
 					key.append("lp1").append(Arrays.toString(filter.literalProbe)).append(';');
+				} else if (filter != null && filter.foldedProbe != null) {
+					key.append("fp1").append(Arrays.toString(filter.foldedProbe)).append(';');
 				} else if (filter != null && filter.maskProbes != null) {
 					key.append("mp1").append(Arrays.deepToString(filter.maskProbes)).append(';');
 				}

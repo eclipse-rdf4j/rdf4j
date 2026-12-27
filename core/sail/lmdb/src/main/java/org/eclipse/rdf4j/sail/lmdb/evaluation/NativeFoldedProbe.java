@@ -32,8 +32,26 @@ final class NativeFoldedProbe {
 	}
 
 	static NativeFoldedProbe compile(Recipe recipe) {
-		int[] words = encode(recipe);
+		return compile(recipe, null);
+	}
+
+	static NativeFoldedProbe compile(Recipe recipe, int[] generated) {
+		int[] words = workerWords(recipe, generated);
 		return words == null ? null : new NativeFoldedProbe(recipe, words);
+	}
+
+	static int[] generatedWords(Recipe recipe) {
+		return encode(recipe, null, NativeLexicalProbe.MAX_GENERATED_WORDS);
+	}
+
+	static int[] workerWords(Recipe recipe, int[] generated) {
+		if (generated != null && generated.length <= NativeLexicalProbe.MAX_GENERATED_WORDS) {
+			int[] verified = encode(recipe, generated, generated.length);
+			if (verified != null) {
+				return verified;
+			}
+		}
+		return encode(recipe);
 	}
 
 	/**
@@ -41,6 +59,11 @@ final class NativeFoldedProbe {
 	 * evidence words. Zero terminates the sequence. The returned constants are independent of scratch.
 	 */
 	static int[] encode(Recipe recipe) {
+		return encode(recipe, null, Integer.MAX_VALUE);
+	}
+
+	// Check every generated word against the bound recipe. Never modify a shared class constant.
+	private static int[] encode(Recipe recipe, int[] expected, int limit) {
 		if (recipe.mode() != CaseMode.LOWER || recipe.kind() != Kind.CONTAINS || !recipe.supportsDefaultLocale()) {
 			return null;
 		}
@@ -69,10 +92,10 @@ final class NativeFoldedProbe {
 			previous = count == 0 ? -1 : point;
 			at += Character.charCount(point);
 		}
-		if (size == 1) {
+		if (size == 1 || size > limit || expected != null && (size != expected.length || expected[size - 1] != 0)) {
 			return null;
 		}
-		int[] words = new int[size];
+		int[] words = expected == null ? new int[size] : expected;
 		int next = 0;
 		for (; pairs != 0; pairs &= pairs - 1) {
 			int at = Long.numberOfTrailingZeros(pairs);
@@ -80,22 +103,39 @@ final class NativeFoldedProbe {
 			int right = needle.codePointAt(at);
 			int first = spellings(left);
 			int second = spellings(right);
-			words[next++] = -first * second;
+			if (!word(words, next++, -first * second, expected != null)) {
+				return null;
+			}
 			for (int i = 0; i < first; i++) {
 				for (int j = 0; j < second; j++) {
-					words[next++] = NativeLexicalProbe.pairHash(raw(left, i), raw(right, j));
+					if (!word(words, next++, NativeLexicalProbe.pairHash(raw(left, i), raw(right, j)),
+							expected != null)) {
+						return null;
+					}
 				}
 			}
 		}
 		for (; scalars != 0; scalars &= scalars - 1) {
 			int point = needle.codePointAt(Long.numberOfTrailingZeros(scalars));
 			int count = spellings(point);
-			words[next++] = count;
+			if (!word(words, next++, count, expected != null)) {
+				return null;
+			}
 			for (int i = 0; i < count; i++) {
-				words[next++] = NativeLexicalProbe.scalar(raw(point, i));
+				if (!word(words, next++, NativeLexicalProbe.scalar(raw(point, i)), expected != null)) {
+					return null;
+				}
 			}
 		}
 		return words;
+	}
+
+	private static boolean word(int[] words, int index, int value, boolean verify) {
+		if (verify) {
+			return words[index] == value;
+		}
+		words[index] = value;
+		return true;
 	}
 
 	private static boolean earlierPair(String needle, int at, int left, int right) {

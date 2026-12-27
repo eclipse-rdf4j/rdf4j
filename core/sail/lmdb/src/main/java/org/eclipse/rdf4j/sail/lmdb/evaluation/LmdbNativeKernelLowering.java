@@ -4567,8 +4567,25 @@ final class LmdbNativeKernelLowering {
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
 					delegate.pageProof(argSlots), binding, instruction, lexicalMask(delegate, argSlots),
-					literalProbe(delegate, argSlots)), filterDepth);
+					literalProbe(delegate, argSlots), foldedProbe(delegate, argSlots)), filterDepth);
 			return true;
+		}
+
+		private static int[] foldedProbe(NativeBooleanFilter filter, int[] slots) {
+			if (slots.length != 1) {
+				return null;
+			}
+			if (filter instanceof FragmentTruthFilter fragment) {
+				filter = fragment.exactFilter();
+			}
+			if (!(filter instanceof LmdbNativeCompiledBoolean scalar) || scalar.scalarPlan() == null
+					|| scalar.scalarPlan().scalarOperation() != KernelScalar.Operation.CONTAINS) {
+				return null;
+			}
+			var recipe = LmdbNativeLexicalCandidates.recipe(filter, slots[0]);
+			return recipe != null && LmdbNativeLexicalCandidates.directFoldedStr(filter, recipe)
+					? NativeFoldedProbe.generatedWords(recipe)
+					: null;
 		}
 
 		private static int[] literalProbe(NativeBooleanFilter filter, int[] slots) {
@@ -6211,7 +6228,8 @@ final class LmdbNativeKernelLowering {
 			filterHooks.add(new LmdbNativeKernelBindings.FilterHook(masked, argSlots));
 			pipeline.add(new LmdbNativeKernelIr.FilterValue(filterHooks.size() - 1, args,
 					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar, null,
-					lexicalMask(delegate, argSlots), literalProbe(delegate, argSlots)));
+					lexicalMask(delegate, argSlots), literalProbe(delegate, argSlots),
+					foldedProbe(delegate, argSlots)));
 			return true;
 		}
 

@@ -189,6 +189,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private LmdbNativeStringMatcher.Recipe foldedRecipe;
 	private NativeLexicalOps.PageReducer foldedScan;
 	private NativeFoldedProbe foldedProbe;
+	private int[] foldedWords;
+
+	@Override
+	public void specializeFolded(int[] words) {
+		// Defer validation and worker scratch until the ordinary budget check at the first actual gap.
+		foldedWords = foldedRecipe == null ? null : words;
+	}
 
 	// Defer the optional charge until an actual shard boundary. Exact learned masks and a
 	// candidate seek may discharge the request without opening any folded evidence.
@@ -199,7 +206,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				return 0;
 			}
 			try {
-				foldedProbe = NativeFoldedProbe.compile(foldedRecipe);
+				foldedProbe = NativeFoldedProbe.compile(foldedRecipe, foldedWords);
 			} finally {
 				if (foldedProbe == null) {
 					scalarGap = null;

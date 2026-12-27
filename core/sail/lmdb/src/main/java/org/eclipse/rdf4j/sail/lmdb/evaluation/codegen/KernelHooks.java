@@ -70,6 +70,11 @@ public interface KernelHooks {
 		default void specializeLiteral(int[] probe, NativeLexicalProbe.WordTest compiled) {
 		}
 
+		/** Generated folded spelling alternatives require an independent recipe and locale check. */
+		@InternalUseOnly
+		default void specializeFolded(int[] words) {
+		}
+
 		/** Keep the interpreter unless the worker confirms the generated expression's shape. */
 		default void specializeMask(String shape, MaskReducer reducer) {
 		}
