@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from textwrap import dedent
 from unittest import mock
 
 import maven_workspace
+import mvnf
 
 
 SCRIPT = Path(__file__).with_name("mvnf.py")
@@ -277,6 +279,142 @@ class MvnfWorkspaceTest(unittest.TestCase):
 
             self.assertEqual("com.external", gav.group_id)
             self.assertEqual("9.0", gav.version)
+
+    def _nested_archive(self, outer: Path) -> Path:
+        self._write_minimal_repo(outer)
+        archive = outer / "logs" / "archive"
+        archive.mkdir(parents=True)
+        self._write_minimal_repo(archive)
+        (archive / ".git").rmdir()  # git archive omits the worktree marker.
+        scripts = Path("skills/mvnf/scripts")
+        canonical = archive / ".codex" / scripts
+        canonical.mkdir(parents=True)
+        for source in SCRIPT.parent.glob("*.py"):
+            if not source.name.startswith("test_"):
+                shutil.copyfile(source, canonical / source.name)
+        for alias in (".agent", ".claude"):
+            relative = Path(alias) / scripts / "mvnf.py"
+            (archive / relative).parent.mkdir(parents=True)
+            shutil.copyfile(AGENT_SCRIPT.parents[1] / relative, archive / relative)
+        agent = archive / "scripts/mvn-agent.py"
+        agent.parent.mkdir()
+        shutil.copyfile(AGENT_SCRIPT, agent)
+        return archive
+
+    def test_nested_source_archive_keeps_install_and_cleanup_inside_its_own_reactor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            outer = Path(tmp_dir).resolve()
+            archive = self._nested_archive(outer)
+            scripts = Path("skills/mvnf/scripts")
+            canonical = archive / ".codex" / scripts
+            agent = archive / "scripts/mvn-agent.py"
+            calls = archive / "calls.jsonl"
+            fake = self._write_workspace_fake_maven(archive, calls)
+
+            sentinel = outer / "module-path/target/surefire-reports/TEST-Keep.xml"
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_text("<testsuite/>", encoding="utf-8")
+            module = archive / "module-path"
+            for launcher, cwd, workspace in (
+                (canonical / "mvnf.py", module, "nested"),
+                (archive / ".agent" / scripts / "mvnf.py", module, "nested"),
+                (archive / ".claude" / scripts / "mvnf.py", module, "nested"),
+                (canonical / "mvnf.py", archive, None),
+                (SCRIPT, module, "external"),
+                (agent, module, "agent"),
+            ):
+                with self.subTest(launcher=launcher, workspace=workspace):
+                    if launcher == agent:
+                        command = [sys.executable, str(agent), "--workspace", workspace, "--mvn", str(fake),
+                                   "--", "compile"]
+                    else:
+                        command = self._mvnf_command(fake, workspace)
+                        command[1] = str(launcher)
+                    result = subprocess.run(command, cwd=cwd, env=self._environment(), text=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                    self.assertEqual(0, result.returncode, result.stdout)
+                    self.assertIn(f"Repo root: {archive}\n", result.stdout)
+            self.assertTrue((archive / ".mvnf/workspaces/nested").is_dir())
+            self.assertTrue(sentinel.is_file())
+            self.assertFalse((outer / ".mvnf").exists())
+            self.assertEqual(outer, maven_workspace.find_repo_root(outer / "module-path"))
+            self.assertEqual(archive, maven_workspace.find_repo_root(agent))
+
+    def test_outer_selector_ignores_nested_archive_duplicates_but_keeps_declared_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            outer = Path(tmp_dir).resolve()
+            archive = self._nested_archive(outer)
+            test = Path("module-path/src/test/java/example/ExampleTest.java")
+            for repo in (outer, archive):
+                (repo / test).parent.mkdir(parents=True)
+                (repo / test).touch()
+            # A declared Maven module can itself be a Git submodule.
+            (outer / "module-path/.git").write_text("gitdir: ../.git/modules/module-path\n", encoding="utf-8")
+            calls = outer / "calls.jsonl"
+            fake = self._write_workspace_fake_maven(outer, calls)
+            for alias in (".codex", ".agent", ".claude"):
+                with self.subTest(alias=alias):
+                    launcher = archive / alias / "skills/mvnf/scripts/mvnf.py"
+                    command = [sys.executable, str(launcher), "example.ExampleTest#first", "--mvn", str(fake)]
+                    result = subprocess.run(command, cwd=outer, env=self._environment(), text=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                    self.assertEqual(0, result.returncode, result.stdout)
+                    self.assertIn(f"Repo root: {outer}\nModule: module-path\n", result.stdout)
+                    self.assertIn("-Dtest=example.ExampleTest#first", self._read_calls(calls)[-1])
+            self.assertFalse((archive / ".mvnf").exists())
+
+    def test_foreign_archive_selection_stops_before_maven_and_report_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            outer = Path(tmp_dir).resolve()
+            archive = self._nested_archive(outer)
+            module = archive / "module-path"
+            test = module / "src/test/java/StaleTest.java"
+            test.parent.mkdir(parents=True)
+            test.touch()
+            calls = outer / "calls.jsonl"
+            fake = self._write_workspace_fake_maven(outer, calls)
+            for repo in (outer, archive):
+                sentinel = repo / "module-path/target/surefire-reports/TEST-Keep.xml"
+                sentinel.parent.mkdir(parents=True)
+                sentinel.write_text("<testsuite/>", encoding="utf-8")
+            for target in (
+                ["StaleTest#method"],
+                [str(test) + "#method"],
+                [str(module.relative_to(outer))],
+                ["--module", str(module), "StaleTest"],
+            ):
+                with self.subTest(target=target):
+                    command = [sys.executable, str(SCRIPT), *target, "--mvn", str(fake)]
+                    result = subprocess.run(command, cwd=outer / "module-path", env=self._environment(), text=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                    self.assertNotEqual(0, result.returncode, result.stdout)
+                    self.assertNotIn("Traceback", result.stdout)
+                    self.assertFalse(calls.exists(), result.stdout)
+            for repo in (outer, archive):
+                self.assertTrue((repo / "module-path/target/surefire-reports/TEST-Keep.xml").is_file())
+                self.assertFalse((repo / ".mvnf").exists())
+
+    def test_minimal_reactor_can_declare_one_module_inside_a_nested_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            outer = Path(tmp_dir).resolve()
+            (outer / "pom.xml").write_text(
+                "<project><modules><module>vendor/core</module></modules></project>", encoding="utf-8"
+            )
+            vendor = outer / "vendor"
+            vendor.mkdir()
+            (vendor / ".git").mkdir()
+            (vendor / "pom.xml").write_text("<project/>", encoding="utf-8")
+            for module in ("core", "unrelated"):
+                test = vendor / module / "src/test/java/ExampleTest.java"
+                test.parent.mkdir(parents=True)
+                test.touch()
+                (vendor / module / "pom.xml").write_text("<project/>", encoding="utf-8")
+            for forced in (None, "vendor/core"):
+                with self.subTest(forced=forced):
+                    self.assertEqual(
+                        ("vendor/core", "ExampleTest"),
+                        mvnf._infer_module_and_selector(outer, "ExampleTest", forced),
+                    )
 
     def test_cli_workspace_precedence_injects_isolated_paths_and_uses_gav_reports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

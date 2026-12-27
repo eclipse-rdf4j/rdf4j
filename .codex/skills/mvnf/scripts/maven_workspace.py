@@ -510,12 +510,19 @@ def isolation_arguments(repo_root: Path, paths: WorkspacePaths, threads: str | i
     ]
 
 
+def is_repo_root(directory: Path) -> bool:
+    # A nested source archive ships the project runner but has no .git marker.
+    return (directory / "pom.xml").is_file() and (
+        (directory / ".git").exists() or (directory / ".codex/skills/mvnf/scripts/mvnf.py").is_file()
+    )
+
+
 def find_repo_root(start: Path) -> Path:
     candidate = start.resolve()
     if candidate.is_file():
         candidate = candidate.parent
     for current in (candidate, *candidate.parents):
-        if (current / "pom.xml").is_file() and (current / ".git").exists():
+        if is_repo_root(current):
             return current
     for current in (candidate, *candidate.parents):
         if (current / "pom.xml").is_file():
@@ -535,18 +542,19 @@ def load_project_gav(pom_path: Path) -> ProjectGav:
 
 
 def reactor_projects(repo_root: Path) -> list[ProjectGav]:
-    root_pom = repo_root.resolve() / "pom.xml"
-    pending = [root_pom]
-    seen: set[Path] = set()
     models: dict[Path, _ProjectModel] = {}
-    projects: list[ProjectGav] = []
+    return [_load_project_model(pom, models).gav for pom in reactor_poms(repo_root)]
+
+
+def reactor_poms(repo_root: Path) -> Iterator[Path]:
+    pending = [repo_root.resolve() / "pom.xml"]
+    seen: set[Path] = set()
     while pending:
         pom_path = pending.pop(0).resolve()
         if pom_path in seen or not pom_path.is_file():
             continue
         seen.add(pom_path)
-        model = _load_project_model(pom_path, models)
-        projects.append(model.gav)
+        yield pom_path
         root = _parse_xml(pom_path)
         module_values: list[str] = []
         direct_modules = _child(root, "modules")
@@ -564,7 +572,6 @@ def reactor_projects(repo_root: Path) -> list[ProjectGav]:
             module_pom = (pom_path.parent / module_value / "pom.xml").resolve()
             if module_pom.is_file():
                 pending.append(module_pom)
-    return projects
 
 
 def project_build_directory(paths: WorkspacePaths, gav: ProjectGav) -> Path:

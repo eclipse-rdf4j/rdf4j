@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Callable
 
@@ -26,10 +27,12 @@ from maven_workspace import (
     create_workspace_paths,
     default_maven_command,
     find_repo_root,
+    is_repo_root,
     isolation_arguments,
     load_project_gav,
     prepare_reactor_tmp_directories,
     project_build_directory,
+    reactor_poms,
     registered_run,
     resolve_workspace,
     tracked_maven_process,
@@ -75,6 +78,36 @@ def _default_maven_cmd(repo_root: Path) -> list[str]:
     return default_maven_command(repo_root)
 
 
+@dataclass
+class _TargetScope:
+    root: Path
+
+    @cached_property
+    def declared(self) -> set[Path]:
+        # Read the reactor only on encountering a nested root, once per invocation.
+        return {pom.parent for pom in reactor_poms(self.root)}
+
+    def prune(self, directory: Path) -> bool:
+        # The outer reactor may explicitly include only a child of a Git submodule.
+        return (directory != self.root and is_repo_root(directory)
+                and not any(module.is_relative_to(directory) for module in self.declared))
+
+    def contains(self, directory: Path) -> bool:
+        if not directory.is_relative_to(self.root):
+            return False
+        for parent in (directory, *directory.parents):
+            if parent == self.root:
+                return True
+            if is_repo_root(parent):
+                return any(module.is_relative_to(parent) and directory.is_relative_to(module)
+                           for module in self.declared)
+        return False
+
+    def require_local(self, directory: Path) -> None:
+        if not self.contains(directory):
+            raise MavenWorkspaceError(f"Target belongs to another repository. Run mvnf from {directory}")
+
+
 def _resolve_module_dir(repo_root: Path, module: str) -> Path | None:
     module_path = (repo_root / module).resolve()
     try:
@@ -107,18 +140,21 @@ def _is_existing_file_path(repo_root: Path, maybe_path: str) -> Path | None:
 _TEST_DISCOVERY_EXCLUDED_DIRECTORIES = frozenset({".git", ".m2_repo", ".mvnf", "target"})
 
 
-def _find_test_files(search_root: Path, class_name: str) -> list[Path]:
+def _find_test_files(scope: _TargetScope, search_root: Path, class_name: str) -> list[Path]:
     simple = class_name.split(".")[-1]
     matches: list[Path] = []
     expected_names = {f"{simple}.java", f"{simple}.kt"}
 
     for current_root, directories, files in os.walk(search_root, topdown=True, followlinks=False):
+        current_path = Path(current_root)
+        if "pom.xml" in files and scope.prune(current_path):
+            directories.clear()
+            continue
         directories[:] = sorted(
             directory
             for directory in directories
             if directory not in _TEST_DISCOVERY_EXCLUDED_DIRECTORIES
         )
-        current_path = Path(current_root)
         relative_parts = current_path.relative_to(search_root).parts
         if not any(
             relative_parts[index : index + 2] == ("src", "test")
@@ -134,7 +170,8 @@ def _find_test_files(search_root: Path, class_name: str) -> list[Path]:
         expected_kt = "/".join(class_name.split(".")) + ".kt"
         unique = [m for m in unique if m.as_posix().endswith(expected_java) or m.as_posix().endswith(expected_kt)]
 
-    return unique
+    # Check resolved paths as well, including symlinks and undeclared siblings.
+    return [match for match in unique if scope.contains(match.parent)]
 
 
 def _find_nearest_module_dir(repo_root: Path, file_path: Path) -> Path:
@@ -147,20 +184,23 @@ def _find_nearest_module_dir(repo_root: Path, file_path: Path) -> Path:
 
 
 def _infer_module_and_selector(repo_root: Path, selector: str, forced_module: str | None) -> tuple[str, str]:
+    scope = _TargetScope(repo_root)
     class_part, method_part = _split_test_selector(selector)
     module_dir: Path | None = None
     if forced_module is not None:
         module_dir = _resolve_module_dir(repo_root, forced_module)
         if module_dir is None:
             raise SystemExit(f"Module not found (expected a path containing pom.xml): {forced_module}")
+        scope.require_local(module_dir)
 
     test_file = _is_existing_file_path(repo_root, class_part)
     if test_file is None and (class_part.endswith(".java") or class_part.endswith(".kt")):
         raise SystemExit(f"Test file not found: {class_part}")
 
     if test_file is None:
-        matches = _find_test_files(module_dir or repo_root, class_part)
+        matches = _find_test_files(scope, module_dir or repo_root, class_part)
     else:
+        scope.require_local(test_file.parent)
         matches = [test_file]
 
     if module_dir is not None:
@@ -535,6 +575,7 @@ def main() -> int:
         offline_flag = [] if args.no_offline else ["-o"]
         module_dir = _resolve_module_dir(repo_root, args.target.strip())
         if args.module is None and module_dir is not None:
+            _TargetScope(repo_root).require_local(module_dir)
             module = module_dir.relative_to(repo_root).as_posix()
             test_selector = None
             # This explicit module form produces exactly the same Maven arguments
