@@ -264,8 +264,14 @@ final class NativeLexicalOps {
 		return needle[matched] == point ? matched + 1 : 0;
 	}
 
+	static boolean withinLimit(String text, int start) {
+		int units = text.length() - start;
+		return units <= MAX_POINTS
+				|| units <= MAX_POINTS * 2 && text.codePointCount(start, text.length()) <= MAX_POINTS;
+	}
+
 	private static NativeLexicalOps compile(Kind kind, String text) {
-		if (text.length() > MAX_POINTS * 2 || text.codePointCount(0, text.length()) > MAX_POINTS) {
+		if (!withinLimit(text, 0)) {
 			return null;
 		}
 		int[] points = text.codePoints().toArray();

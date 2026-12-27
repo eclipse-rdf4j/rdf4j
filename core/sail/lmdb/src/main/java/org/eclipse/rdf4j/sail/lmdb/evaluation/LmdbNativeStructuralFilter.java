@@ -310,7 +310,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				&& LmdbNativeFunctionLibrary.entry(call) != null) {
 			input = call.getArgs().getFirst();
 			String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
-			if (needle == null || needle.length() > 64) {
+			if (needle == null || !NativeLexicalOps.withinLimit(needle, 0)) {
 				return null;
 			}
 			Kind kind = switch (KernelScalar.operation(call)) {
@@ -342,10 +342,14 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 			return false;
 		}
 		String text = LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getPatternArg());
-		if (text == null || text.length() > 64) {
+		if (text == null) {
 			return false;
 		}
-		for (int i = text.startsWith("^") ? 1 : 0; i < text.length(); i++) {
+		int start = text.startsWith("^") ? 1 : 0;
+		if (!NativeLexicalOps.withinLimit(text, start)) {
+			return false;
+		}
+		for (int i = start; i < text.length(); i++) {
 			if ("\\^$|?*+()[]{}".indexOf(text.charAt(i)) >= 0) {
 				return false;
 			}

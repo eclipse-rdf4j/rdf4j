@@ -2361,6 +2361,35 @@ final class LmdbNativePageFilterCursorTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "literal", "anchored", "dotted" })
+	void supplementaryNeedleBudgetCountsScalars(String kind) {
+		for (int length : new int[] { 33, 64, 65 }) {
+			String text = "🧪".repeat(length - 2) + (kind.equals("dotted") ? "." : "Ж") + "߆";
+			var expression = kind.equals("literal")
+					? new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+							new ValueConstant(Values.literal(text)))
+					: new Regex(new Str(Var.of("o")), new ValueConstant(Values.literal("^" + text)), null);
+			var plan = NativeScalarPlan.create(expression, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+					false, false);
+			var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, plan);
+			var proof = LmdbNativeStructuralFilter.tryCreate(filter, 1);
+			if (length > 64) {
+				assertThat(proof).isNull();
+			} else {
+				assertThat(proof).as("scalar length %d", length).isNotNull();
+				assertThat(proof.pageOperation().literalWidth()).isEqualTo(length);
+				int[] words = NativeLexicalProbe.compile(proof.pageOperation());
+				assertThat(words).contains(NativeLexicalProbe.scalar('߆'));
+				if (kind.equals("dotted")) {
+					assertThat(words).doesNotContain(NativeLexicalProbe.pairHash(0x1f9ea, '߆'));
+				} else {
+					assertThat(words).contains(NativeLexicalProbe.pairHash('Ж', '߆'));
+				}
+			}
+		}
+	}
+
 	@Test
 	void rawPageOperationIsCompiledOncePerStructuralFilter() {
 		var contains = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
