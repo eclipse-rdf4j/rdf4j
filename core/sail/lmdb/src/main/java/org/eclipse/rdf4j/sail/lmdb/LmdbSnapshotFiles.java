@@ -378,6 +378,7 @@ final class LmdbSnapshotFiles {
 		boolean hasReplay;
 		boolean stalePostings;
 		boolean allowPostingRefusal;
+		boolean requireExistingPostings;
 		boolean typedCompanion;
 		boolean staleRegularStamp;
 		boolean repairCompact;
@@ -594,6 +595,7 @@ final class LmdbSnapshotFiles {
 						: null) {
 					input.postings = postings;
 					input.allowPostingRefusal = work.allowPostingRefusal;
+					input.requireExistingPostings = work.requireExistingPostings;
 					work.stalePostings = input.declinePostings();
 					result = LmdbSnapshotCodec.read(input, revision, coverage, budget, regionBytes, projection, routing,
 							independentProjection, split);

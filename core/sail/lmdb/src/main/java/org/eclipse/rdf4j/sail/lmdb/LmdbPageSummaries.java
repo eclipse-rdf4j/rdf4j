@@ -249,6 +249,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	// The authenticated companion has been joined to this private table. Only offers for
+	// previously unfunded owners may be omitted. A stale funded slot still needs repair.
+	void requireExistingPostings() throws IOException {
+		discardUnfundedMixed();
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (missingOwner(slot)) {
+				LmdbLexicalChanges.postings(planes[slot]).cancelPostingRepair();
+			}
+		}
+		LmdbSnapshotCodec.check(!needsPostings());
+	}
+
 	private void releaseProvisionalMixed(Plane p) {
 		// This provisional correction has no independent summary or alias to retain.
 		long released = p.changes.bytes();
@@ -565,7 +577,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			// Wait until the descriptor and all alias links are complete. A synthetic
 			// candidate owner must never satisfy an on-disk character alias.
-			if (in.allowPostingRefusal && in.postings != null && LmdbTrigramIndex.unicodeEnabled()) {
+			if ((in.allowPostingRefusal || in.requireExistingPostings) && in.postings != null
+					&& LmdbTrigramIndex.unicodeEnabled()) {
 				result.offerMissingMixed(base);
 			}
 			return result;
@@ -681,11 +694,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (index.needsPostings() && (original != null || !LmdbTrigramIndex.unicodeEnabled()
 						|| p.known != p.pages || p.literals == 0 || p.literals == p.pages
 						|| !p.changes.coversResources(base.keyDomain(slot / 4, slot % 4), quads))) {
+					LmdbSnapshotCodec.check(!in.requireExistingPostings || index.missingPostings());
 					index.cancelPostingRepair();
 				}
 				size = p.changes.bytes();
 			} else {
 				if (original != null && original.changes != null) {
+					LmdbSnapshotCodec
+							.check(!in.requireExistingPostings || !index.needsPostings() || index.missingPostings());
 					index.cancelPostingRepair();
 				}
 				LmdbSnapshotCodec.check(index.covers(quads));

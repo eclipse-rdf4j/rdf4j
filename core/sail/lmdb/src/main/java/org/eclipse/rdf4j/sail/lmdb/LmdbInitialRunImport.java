@@ -310,6 +310,10 @@ final class LmdbInitialRunImport implements Closeable {
 		if (!currentMarker) {
 			return false;
 		}
+		// A strict reopen must decline before the normal reset replaces either native environment.
+		if (Boolean.getBoolean(LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS)) {
+			throw new IOException("Cannot restore existing adjacency postings after an interrupted import");
+		}
 		if (format == null || !format.usesCanonicalIriEncoding()) {
 			throw new IOException("Cannot reset an initial import without a supported persisted format");
 		}

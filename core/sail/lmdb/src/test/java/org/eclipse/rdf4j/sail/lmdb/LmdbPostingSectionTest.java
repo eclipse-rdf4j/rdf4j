@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -507,6 +508,7 @@ class LmdbPostingSectionTest {
 
 	@Test
 	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
 	void typedReplayAfterEarlyPostingRefusalAndFailedApply() throws Exception {
 		seed();
 		String original = "+1.9876543210123456789012345";
@@ -549,6 +551,10 @@ class LmdbPostingSectionTest {
 		var index = LmdbSnapshotFileKey.read(companion);
 		byte[] journal = Files.readAllBytes(events);
 		assertEquals(48 + LmdbSnapshotJournal.EVENT, journal.length);
+		System.setProperty(REQUIRE_EXISTING, "true");
+		assertExistingUnavailable(N + 3 + 128 + 1, false);
+		assertArrayEquals(journal, Files.readAllBytes(events));
+		System.setProperty(REQUIRE_EXISTING, "false");
 		refuseTypedReplayBeforePublication();
 		for (boolean pressure : new boolean[] { true, false }) {
 			var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
@@ -630,12 +636,13 @@ class LmdbPostingSectionTest {
 					LmdbNodePredicateOptions.ALL_PLANES);
 			var attempted = new CountDownLatch(1);
 			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1)) {
-				assertNull(checkpoint.restore(family, LmdbAdjacencyCoverage.full(), 1L << 20, false, (base, delta) -> {
-					assertTrue(base.summaries().hasCompactPostings());
-					assertEquals(LmdbSnapshotJournal.EVENT, delta.bytes());
-					attempted.countDown();
-					throw new LmdbAdjacencyMemoryRefusedException("test refusal applying the verified edit");
-				}));
+				assertNull(checkpoint.restore(family, LmdbAdjacencyCoverage.full(), 1L << 20, false, false,
+						(base, delta) -> {
+							assertTrue(base.summaries().hasCompactPostings());
+							assertEquals(LmdbSnapshotJournal.EVENT, delta.bytes());
+							attempted.countDown();
+							throw new LmdbAdjacencyMemoryRefusedException("test refusal applying the verified edit");
+						}));
 			}
 			assertEquals(0, attempted.getCount());
 			assertTrue(checkpoint.keepStartupSeal());
@@ -1560,6 +1567,115 @@ class LmdbPostingSectionTest {
 		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
 	}
 
+	private static final String REQUIRE_EXISTING = LmdbAdjacencyCheckpoint.PREFIX + "requireExistingPostings";
+
+	@Test
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void existingPostingsRestoreSkipsNewOwnersAndPreservesCompanion() throws Exception {
+		var first = singleFundedOwner();
+		Path root = dir.toPath();
+		Path redo = root.resolve("adjacency.snapshot.redo");
+		Path meta = root.resolve("adjacency.snapshot.postings.meta");
+		var redoKey = LmdbSnapshotFileKey.read(redo);
+		var metadata = LmdbSnapshotFileKey.read(meta);
+		System.setProperty(REQUIRE_EXISTING, "true");
+		assertEquals(first, verifyExtension(1, first, false, null));
+		assertEquals(redoKey, LmdbSnapshotFileKey.read(redo));
+		assertEquals(metadata, LmdbSnapshotFileKey.read(meta));
+		System.setProperty(REQUIRE_EXISTING, "false");
+		var second = verifyExtension(2, first);
+		assertEquals(second, verifyExtension(2, null));
+	}
+
+	@Test
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void existingPostingsRestoreRequiresAuthenticatedCompanionAndKeepsSeal() throws Exception {
+		seed();
+		open(true, true);
+		Path root = dir.toPath();
+		Path meta = root.resolve("adjacency.snapshot.postings.meta");
+		Path side = root.resolve("adjacency.snapshot.postings");
+		Path redo = root.resolve("adjacency.snapshot.redo");
+		var primary = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot"));
+		var descriptor = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta"));
+		System.setProperty(REQUIRE_EXISTING, "true");
+		assertExistingUnavailable(N + 3, false);
+		System.setProperty(REQUIRE_EXISTING, "false");
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		repairDeclinedPostings();
+		var oldMeta = LmdbSnapshotFileKey.read(meta);
+		var oldSide = LmdbSnapshotFileKey.read(side);
+		var oldRedo = LmdbSnapshotFileKey.read(redo);
+		System.setProperty(REQUIRE_EXISTING, "true");
+		assertExistingUnavailable(N + 3, true);
+		open(false, true);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		assertExistingUnavailable(N + 3, false);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		var held = Files.move(side, root.resolve("held"));
+		try {
+			assertExistingUnavailable(N + 3, false);
+			assertFalse(Files.exists(side));
+		} finally {
+			Files.move(held, side);
+		}
+		open(false, true);
+		assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));
+		assertEquals(descriptor, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta")));
+		assertEquals(oldMeta, LmdbSnapshotFileKey.read(meta));
+		assertEquals(oldSide, LmdbSnapshotFileKey.read(side));
+		assertEquals(oldRedo, LmdbSnapshotFileKey.read(redo));
+	}
+
+	private void assertExistingUnavailable(long statements, boolean pressure) throws Exception {
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repo.getConnection()) {
+			direct = store.getBackingStore().directAdjacencyStore();
+			if (pressure) {
+				direct.memoryAccount().refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			}
+			try {
+				assertFalse(direct.buildNowForTest());
+				assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+				if (pressure) {
+					assertTrue(direct.memoryAccount().refusedCount() > 0);
+				}
+			} finally {
+				direct.memoryAccount().clearRefusalForTest();
+			}
+			assertEquals(statements, connection.size());
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+	}
+
+	@Test
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void existingPostingsRestoreCannotResetInterruptedImport() throws Exception {
+		seed();
+		Path root = dir.toPath();
+		Path marker = Files.createFile(root.resolve(LmdbInitialRunImport.MARKER_FILE_NAME));
+		Path triples = root.resolve("triples/data.mdb");
+		Path values = root.resolve("values/data.mdb");
+		var tripleKey = LmdbSnapshotFileKey.read(triples);
+		var valueKey = LmdbSnapshotFileKey.read(values);
+		System.setProperty(REQUIRE_EXISTING, "true");
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+		try {
+			var rejected = assertThrows(SailException.class, store::init);
+			assertTrue(rejected.getCause().getMessage().contains("interrupted import"), rejected.toString());
+		} finally {
+			store.shutDown();
+		}
+		assertEquals(0, Files.size(marker));
+		assertEquals(tripleKey, LmdbSnapshotFileKey.read(triples));
+		assertEquals(valueKey, LmdbSnapshotFileKey.read(values));
+	}
+
 	@Test
 	void unfundedOwnerExtendsExistingCompanionOnlyOnce() throws Exception {
 		var first = singleFundedOwner();
@@ -1747,7 +1863,7 @@ class LmdbPostingSectionTest {
 			var backing = store.getBackingStore();
 			direct = backing.directAdjacencyStore();
 			var account = direct.memoryAccount();
-			boolean first = expectedOwners == 1;
+			boolean first = expectedOwners == 1 && previous == null;
 			try (var hold = first ? account.tryCharge(MemoryKind.PENDING, account.availableBytes() - (60L << 20))
 					: null) {
 				if (first) {
@@ -1762,7 +1878,7 @@ class LmdbPostingSectionTest {
 			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
 			var base = direct.publishedStateForTest().base();
 			var status = base.lexicalDiagnostics();
-			boolean repaired = first || previous != null;
+			boolean repaired = first || expectedOwners == 2 && previous != null;
 			assertTrue(status.contains(repaired ? "postingRepairReads=" + (N + 2) + "," : "lexical=restored"), status);
 			int owners = 0;
 			for (String name : List.of("urn:label", "urn:second")) {

@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReser
 public final class LmdbSnapshotInput extends DataInputStream {
 	LmdbSnapshotSection.Reader postings;
 	boolean allowPostingRefusal;
+	boolean requireExistingPostings;
 
 	boolean declinePostings() {
 		return postings != null && !postings.supported();

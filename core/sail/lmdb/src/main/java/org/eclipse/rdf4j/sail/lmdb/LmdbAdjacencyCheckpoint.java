@@ -36,6 +36,7 @@ import org.slf4j.LoggerFactory;
  */
 final class LmdbAdjacencyCheckpoint {
 	static final String PREFIX = "rdf4j.lmdb.directAdjacency.snapshot.";
+	static final String REQUIRE_EXISTING_POSTINGS = PREFIX + "requireExistingPostings";
 	private static final Logger logger = LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
 	private final int maxBytes = Math.clamp(Long.getLong(PREFIX + "maxReplayBytes", 4L << 20), 0, 64 << 20);
 	private final long minimumInterval = TimeUnit.SECONDS.toNanos(
@@ -141,13 +142,15 @@ final class LmdbAdjacencyCheckpoint {
 
 	/** Invoked on the build worker after pinning both the data revision and the native transaction family. */
 	LmdbInMemoryAdjacencyIndex restore(LmdbAdjacencyBuildTxnFamily source, LmdbAdjacencyCoverage coverage,
-			long regionBytes, boolean restoreOnly, Replay replay) throws IOException {
+			long regionBytes, boolean restoreOnly, boolean requireExistingPostings, Replay replay) throws IOException {
 		synchronized (this) {
 			if (startupSeal != StartupSeal.UNUSED || stopping || source.snapshotRevision() != 0
 					|| !coverage.isFull() || journal != null) {
 				return null;
 			}
-			startupSeal = StartupSeal.ATTEMPTED;
+			// Keep the original clean seal through every strict refusal, even interruption.
+			// A concurrent commit or discard still supersedes it.
+			startupSeal = requireExistingPostings ? StartupSeal.DEFERRED : StartupSeal.ATTEMPTED;
 		}
 		byte[] seal = values.verifiedAdjacencyDigest(source.primary().snapshotId());
 		if (seal == null) {
@@ -165,7 +168,12 @@ final class LmdbAdjacencyCheckpoint {
 			int replayBytes = suffix.size();
 			work.hasReplay = replayBytes > 0;
 			// Only startup can serve fewer optional owners. A live mapping must retain the serving coverage.
-			work.allowPostingRefusal = true;
+			work.allowPostingRefusal = !requireExistingPostings;
+			work.requireExistingPostings = requireExistingPostings;
+			if (requireExistingPostings) {
+				LmdbSnapshotCodec.check(restoreOnly && reference != null && !work.hasReplay
+						&& files.routing == null && preferred == null);
+			}
 			if (files.routing != null && replayBytes != 0) {
 				throw new LmdbRoutingResidency.Refused("Clean routing image required");
 			}
@@ -178,21 +186,29 @@ final class LmdbAdjacencyCheckpoint {
 			}
 			long imageStart = System.nanoTime();
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
+			if (requireExistingPostings) {
+				LmdbSnapshotCodec.check(work.stamped && index.summaries() != null && !index.lacksSummaries());
+			}
 			boolean supplement = !work.hasReplay && index.summaries() != null && index.summaries().hasMissingOwners();
 			// A joint suffix binds its companion to the original parent. Attach only to that geometry,
 			// before folding the authenticated edits. A later open must verify the same pair again.
 			boolean replayable = work.hasReplay;
 			boolean compact = work.stamped && LmdbTrigramIndex.unicodeEnabled();
-			if ((work.stalePostings || supplement || compact) && reference != null && index.summaries() != null) {
+			if ((requireExistingPostings || work.stalePostings || supplement || compact)
+					&& reference != null && index.summaries() != null) {
 				try {
 					if (files.restoreRecovered(digest, reference, index, work, suffixDigest)) {
 						supplement &= !work.refusedCompact;
 						logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
 					} else {
+						LmdbSnapshotCodec.check(!requireExistingPostings);
 						supplement = false;
 					}
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
+					if (requireExistingPostings) {
+						throw unavailable;
+					}
 					LmdbSnapshotCodec.checkCancelled();
 					logger.info("Declining optional recovered postings for {}: {}", account.repositoryId(),
 							unavailable.toString());
@@ -210,7 +226,11 @@ final class LmdbAdjacencyCheckpoint {
 				// Reopen verifies the whole companion again before attaching any owner.
 				replayable |= work.stamped && work.typedCompanion;
 			}
-			if (!supplement && index.summaries() != null) {
+			if (requireExistingPostings) {
+				LmdbSnapshotCodec.check(!work.staleRegularStamp && !work.refusedCompact && !work.repairCompact);
+				index.summaries().requireExistingPostings();
+				supplement = false;
+			} else if (!supplement && index.summaries() != null) {
 				index.summaries().discardUnfundedMixed();
 			}
 			long imageNanos = System.nanoTime() - imageStart;
@@ -237,7 +257,9 @@ final class LmdbAdjacencyCheckpoint {
 			// final private index, using the same admission limits as an ordinary scan.
 			work.phase = "synopsis";
 			long synopsisStart = System.nanoTime();
-			LmdbPagedCsfBaseBuilder.buildDegreeSynopses(index, account);
+			if (!requireExistingPostings) {
+				LmdbPagedCsfBaseBuilder.buildDegreeSynopses(index, account);
+			}
 			long synopsisNanos = System.nanoTime() - synopsisStart;
 			work.phase = "validation";
 			source.primary().ensureSnapshotValid();
@@ -252,6 +274,7 @@ final class LmdbAdjacencyCheckpoint {
 			long projectionNanos = 0;
 			if (projection.enabled() && index.nodePredicateIndexOrNull() == null) {
 				work.phase = "projection";
+				LmdbSnapshotCodec.check(!requireExistingPostings);
 				long projectionStart = System.nanoTime();
 				try {
 					index.rebuildMissingProjection(account, projection, source.workerScannerCount());
@@ -271,6 +294,7 @@ final class LmdbAdjacencyCheckpoint {
 			long statisticsNanos = 0;
 			if (moments || numeric) {
 				work.phase = "statistics";
+				LmdbSnapshotCodec.check(!requireExistingPostings);
 				long statisticsStart = System.nanoTime();
 				stats.rebuildMissingStatistics(index, account, moments);
 				statisticsNanos = System.nanoTime() - statisticsStart;
@@ -279,8 +303,11 @@ final class LmdbAdjacencyCheckpoint {
 			}
 			boolean extend = supplement && index.summaries().admitMissingOwners(index, reference != null);
 			synchronized (this) {
-				if (stopping) {
+				if (stopping || requireExistingPostings && startupSeal != StartupSeal.DEFERRED) {
 					return null;
+				}
+				if (requireExistingPostings) {
+					startupSeal = StartupSeal.ATTEMPTED;
 				}
 				// Begin the refresh cooldown on restoration too. Crossing the byte budget in the
 				// first fold must not trigger an immediate rewrite of the complete mapping.
@@ -292,7 +319,7 @@ final class LmdbAdjacencyCheckpoint {
 				if (reference != null) {
 					recovered = new PostingReference(digest, reference, false, replayable);
 				}
-				if (replayBytes == 0) {
+				if (replayBytes == 0 && !requireExistingPostings) {
 					// Restoring one compact owner says nothing about the stale regular owners.
 					boolean regular = work.stalePostings
 							&& (reference == null || work.typedCompanion && !work.refusedCompact);
@@ -301,6 +328,10 @@ final class LmdbAdjacencyCheckpoint {
 					}
 				}
 				installed = true;
+			}
+			if (requireExistingPostings) {
+				logger.info("Verified existing LMDB adjacency postings for {} without extension",
+						account.repositoryId());
 			}
 			LmdbLexicalCoverage.report(index, true, null);
 			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms: "

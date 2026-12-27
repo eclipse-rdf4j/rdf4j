@@ -230,7 +230,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	private volatile CompletableFuture<Void> startupScheduling;
 	private final LmdbAdjacencyCheckpoint checkpoint;
 	// Read-only performance runs must decline missing or incompatible images before scanning either plane.
-	private final boolean requireRestore = Boolean.getBoolean(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore");
+	private final boolean requireExistingPostings = Boolean.getBoolean(
+			LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS);
+	private final boolean requireRestore = requireExistingPostings
+			|| Boolean.getBoolean(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore");
 	private byte[] closedCheckpoint;
 	private volatile boolean closed;
 	private boolean stopped;
@@ -1544,7 +1547,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					boolean restoreOnly = restoreOnly();
 					index = checkpoint == null ? null
 							: checkpoint.restore(sourceFamily, coverage, baseArenaRegionBytes, restoreOnly,
-									this::replayCheckpoint);
+									requireExistingPostings, this::replayCheckpoint);
 					if (index == null) {
 						if (restoreOnly) {
 							if (requireRestore) {
