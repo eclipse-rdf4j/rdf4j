@@ -23,6 +23,7 @@ import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -1363,6 +1364,15 @@ final class LmdbNativeLexicalCandidates {
 			// prepare accepts only simple xsd:string needles, whose labels STR preserves.
 			// The original expression still verifies each candidate with the bound term.
 			ValueExpr rhs = call.getArgs().get(1);
+			boolean lowerNeedle = false;
+			if (rhs instanceof FunctionCall transform) {
+				if (transform.getArgs().size() != 1 || !FN.LOWER_CASE.stringValue().equals(transform.getURI())
+						|| LmdbNativeFunctionLibrary.entry(transform) == null) {
+					return null;
+				}
+				lowerNeedle = true;
+				rhs = transform.getArgs().getFirst();
+			}
 			if (rhs instanceof Str str) {
 				rhs = str.getArg();
 			}
@@ -1414,12 +1424,13 @@ final class LmdbNativeLexicalCandidates {
 			if (selected != null && (!(source instanceof PatternPlan) || requestSlot < 0
 					|| selected.exactFilterRewrite || !selected.bindsAllSlotsEveryRow
 					|| selected.rows.length == 0 || selected.rows.length > Long.SIZE
-					|| selected.producedMask != payload)) {
+					|| selected.producedMask <= 0 || Long.bitCount(selected.producedMask) > 3
+					|| (selected.producedMask & (produced | pattern.producedMask())) != payload)) {
 				return null;
 			}
 			// Reuse the same three payload columns for a complete VALUES row as for
 			// a joined request. The slot order need not match the textual column order.
-			long extra = payload & (payload - 1);
+			long extra = selected == null ? payload & (payload - 1) : selected.producedMask & ~payload;
 			int payloadSlot = extra == 0 ? -1 : Long.numberOfTrailingZeros(extra);
 			extra &= extra - 1;
 			int tailSlot = extra == 0 ? -1 : Long.numberOfTrailingZeros(extra);
@@ -1461,7 +1472,7 @@ final class LmdbNativeLexicalCandidates {
 			Throwable primary = null;
 			try {
 				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, tailSlot, memory);
-				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst())) {
+				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst(), lowerNeedle)) {
 					row.cursorCancellation().checkpointNow();
 					return null;
 				}
@@ -1595,11 +1606,22 @@ final class LmdbNativeLexicalCandidates {
 			return size > 0;
 		}
 
+		private static long selectedValue(ValuesRow entry, int slot) {
+			// Admission requires every row to bind all selected slots, in any column order.
+			for (int i = 0; i < entry.slots.length; i++) {
+				if (entry.slots[i] == slot) {
+					return entry.values[i];
+				}
+			}
+			throw new IllegalStateException("Missing selected request binding");
+		}
+
 		// Only the selected request roots can contribute. Probe each distinct key once,
 		// retaining the product of table occurrences and visible statement weights.
 		private boolean groupSelected(PatternPlan source, ValuesRow[] entries) throws IOException {
+			int width = tails != null ? 3 : payloads != null ? 2 : 1;
 			for (var entry : entries) {
-				if (entry.slots.length != 1 || entry.slots[0] != requestSlot) {
+				if (entry.slots.length != width) {
 					return false;
 				}
 			}
@@ -1612,14 +1634,15 @@ final class LmdbNativeLexicalCandidates {
 				long pending = -1L >>> (Long.SIZE - entries.length);
 				while (pending != 0) {
 					row.cursorCancellation().checkpointNow();
-					long request = entries[Long.numberOfTrailingZeros(pending)].values[0];
-					int copies = 0;
-					for (long bits = pending; bits != 0; bits &= bits - 1) {
-						if (entries[Long.numberOfTrailingZeros(bits)].values[0] == request) {
-							pending &= ~(bits & -bits);
-							copies++;
+					long request = selectedValue(entries[Long.numberOfTrailingZeros(pending)], requestSlot);
+					// Keep the exact source rows. Equal request IDs can carry different metadata.
+					long matches = Long.lowestOneBit(pending);
+					for (long bits = pending & (pending - 1); bits != 0; bits &= bits - 1) {
+						if (selectedValue(entries[Long.numberOfTrailingZeros(bits)], requestSlot) == request) {
+							matches |= Long.lowestOneBit(bits);
 						}
 					}
+					pending &= ~matches;
 					if (row.source instanceof SyntheticValueSource synthetic && synthetic.synthetic(request)) {
 						continue;
 					}
@@ -1634,7 +1657,7 @@ final class LmdbNativeLexicalCandidates {
 						return false;
 					}
 					long count = outgoing.size(run);
-					if (count <= 0 || count > (Long.SIZE - used) / copies) {
+					if (count <= 0 || count > (Long.SIZE - used) / Long.bitCount(matches)) {
 						return false;
 					}
 					for (int i = 0; i < count; i++) {
@@ -1642,11 +1665,19 @@ final class LmdbNativeLexicalCandidates {
 						if (ValueIds.getIdType(term) != ValueIds.T_SHORTSTRING) {
 							return false;
 						}
-						for (int j = 0; j < copies; j++) {
+						for (long bits = matches; bits != 0; bits &= bits - 1) {
 							if (!addTerm(term, used)) {
 								return false;
 							}
-							requests[used++] = request;
+							requests[used] = request;
+							if (payloads != null) {
+								var entry = entries[Long.numberOfTrailingZeros(bits)];
+								payloads[used] = selectedValue(entry, payloadSlot);
+								if (tails != null) {
+									tails[used] = selectedValue(entry, tailSlot);
+								}
+							}
+							used++;
 						}
 					}
 				}
@@ -1731,7 +1762,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private boolean prepare(SlotPlan sourcePlan, PatternPlan link, PatternPlan tail, ValuesPlan selected,
-				NativeScalarPlan plan, ValueExpr input) throws IOException {
+				NativeScalarPlan plan, ValueExpr input, boolean lowerNeedle) throws IOException {
 			var metadata = row.source.accessMetadata();
 			long predicate = pattern.p.constant;
 			if (metadata == null || metadata.scope() == null) {
@@ -1775,8 +1806,17 @@ final class LmdbNativeLexicalCandidates {
 						|| literal.getBaseDirection() != Literal.BaseDirection.NONE) {
 					return false;
 				}
-				var recipe = postingRecipe(input, literal.getLabel(), plan, pattern.o.slot);
-				if (recipe == null) {
+				String label = literal.getLabel();
+				if (lowerNeedle) {
+					// Bound the temporary case conversion even for a synthetic VALUES term.
+					// Match the built-in LCASE and keep the original term for binding and verification.
+					if (label.length() > 64) {
+						return false;
+					}
+					label = label.toLowerCase();
+				}
+				var recipe = postingRecipe(input, label, plan, pattern.o.slot);
+				if (recipe == null || lowerNeedle && recipe.mode() != CaseMode.LOWER) {
 					return false;
 				}
 				var profile = metadata.lexicalPostings(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);

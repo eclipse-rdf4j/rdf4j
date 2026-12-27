@@ -50,6 +50,9 @@ class LmdbValuesNeedlePayloadTest {
 	private static final String FILTER = "FILTER(CONTAINS(LCASE(STR(?o)), ?needle))";
 
 	private static final String SELECTED = "VALUES ?request { <urn:r1> <urn:r2> <urn:missing> <urn:r3> <urn:r1> } ";
+	private static final String TICKETS = "VALUES (?ticket ?request ?tag) { "
+			+ "(1 <urn:r1> 'red'@en) (2 <urn:r2> <urn:blue>) (3 <urn:missing> 'none') "
+			+ "(4 <urn:r3> 9) (5 <urn:r1> 'red'@fr) } ";
 	private static final String SEARCH = "?request <urn:search> ?needle . ";
 
 	private static final String OWNERS = "?request <urn:owner> ?owner . ";
@@ -101,6 +104,72 @@ class LmdbValuesNeedlePayloadTest {
 			// Two requested copies of r1 at weight two and one r2 make five helm occurrences.
 			// r2 and r3 contribute one mint each. The other 71 requests are irrelevant.
 			check(data, SELECTED + SEARCH + LABEL + FILTER, 26);
+		});
+	}
+
+	@Test
+	void foldsMixedCaseStoredRequestsBeforePostingLookup(@TempDir File directory) {
+		withData(directory, "HeLm", "MINT", data -> {
+			String folded = STR_FILTER.replace("STR(?needle)", "LCASE(STR(?needle))");
+			check(data, TICKETS + SEARCH + LABEL + folded, 26);
+			String starts = FILTER.replace("?needle", "LCASE(?needle)").replace("CONTAINS", "STRSTARTS");
+			check(data, LABEL + OWNERS + SEARCH + starts, 17);
+			String table = FOUR.replace("'helm'", "'HeLm'").replace("'mint'", "'MINT'");
+			check(data, table + LABEL + folded.replace("CONTAINS", "STRENDS"), 5);
+		});
+	}
+
+	@Test
+	void foldedNeedlesKeepTheirOriginalTypeAndScopeChecks(@TempDir File directory) {
+		withData(directory, data -> {
+			String folded = STR_FILTER.replace("STR(?needle)", "LCASE(STR(?needle))");
+			String direct = FILTER.replace("?needle", "LCASE(?needle)");
+			String tagged = "VALUES ?needle { 'HeLm'@fr 'MINT'@no } " + LABEL;
+			// STR discards the language. LCASE alone preserves it and CONTAINS rejects the pair.
+			decline(data, tagged + folded, 7);
+			decline(data, tagged + direct, 0);
+			decline(data, "VALUES ?needle { 'HeLm' 17 } " + LABEL + direct, 4);
+			decline(data, "VALUES ?needle { 'HeLm' '" + "I".repeat(65) + "' } " + LABEL + folded, 4);
+			decline(data, SELECTED + SEARCH + LABEL + folded.replace("LCASE(STR(?o))", "STR(?o)"), 0);
+		});
+	}
+
+	@Test
+	@DefaultLocale("tr")
+	void localeSensitiveStoredNeedlesUseTheOriginalFilter(@TempDir File directory) {
+		withData(directory, "HeLm", "MINT", data -> {
+			// Turkish lowercase MINT has a dotless i and does not match Mint.
+			String folded = STR_FILTER.replace("STR(?needle)", "LCASE(STR(?needle))");
+			decline(data, TICKETS + SEARCH + LABEL + folded, 20);
+		});
+	}
+
+	@Test
+	void selectedRequestsCarryIndependentPayloads(@TempDir File directory) {
+		withData(directory, data -> {
+			// r1 is selected twice under different tickets. Its two search edges contribute
+			// four helm associations. r2 adds helm and mint, r3 adds mint, and missing adds none.
+			check(data, TICKETS + SEARCH + LABEL + STR_FILTER, 26);
+			check(data, LABEL + SEARCH + TICKETS + FILTER.replace("CONTAINS", "STRSTARTS"), 17);
+		});
+	}
+
+	@Test
+	void boundsSelectedPayloadsAndDeclinesIncompleteOrSharedColumns(@TempDir File directory) {
+		withData(directory, data -> {
+			// The two r1 contexts expand each ticket twice. Adding r2 fills the 64th occurrence.
+			String edges = SEARCH + LABEL + STR_FILTER;
+			String full = "VALUES (?request ?ticket) { " + "(<urn:r1> 1) ".repeat(31) + "(<urn:r2> 2) ";
+			check(data, full + "} " + edges, 255);
+			decline(data, full + "(<urn:r3> 3) } " + edges, 258);
+			String partial = "VALUES (?request ?ticket) { (<urn:r1> 1) (<urn:r2> UNDEF) } ";
+			decline(data, partial + edges, 15);
+			String shared = "VALUES (?request ?s) { (<urn:r1> <urn:a>) (<urn:r2> <urn:b>) } ";
+			decline(data, shared + edges, 6);
+			String bound = "VALUES (?request ?needle) { (<urn:r1> 'mint') (<urn:r2> 'helm') } ";
+			decline(data, bound + edges, 4);
+			String wide = "VALUES (?request ?ticket ?tag ?rank) { (<urn:r1> 1 2 3) (<urn:r2> 4 5 6) } ";
+			decline(data, wide + edges, 15);
 		});
 	}
 
@@ -182,6 +251,7 @@ class LmdbValuesNeedlePayloadTest {
 		withData(directory, data -> {
 			rebind(data, FOUR, 9, 6);
 			rebind(data, SELECTED + SEARCH, 16, 10);
+			rebind(data, TICKETS + SEARCH, 16, 10);
 		});
 	}
 
@@ -229,6 +299,7 @@ class LmdbValuesNeedlePayloadTest {
 				long first = earlyClose(data, two, "request", budget);
 				long second = earlyClose(data, TABLE, "tag", budget);
 				long third = earlyClose(data, FOUR, "team", budget);
+				assertThat(earlyClose(data, TICKETS + SEARCH, "tag", budget)).isEqualTo(third);
 				// Each additional payload slot owns a full occurrence array, including at partial occupancy.
 				assertThat(second - first).isEqualTo(64L + Long.SIZE * Long.BYTES);
 				assertThat(third - second).isEqualTo(64L + Long.SIZE * Long.BYTES);
@@ -236,6 +307,7 @@ class LmdbValuesNeedlePayloadTest {
 				LmdbNativeHashJoin.queryMemoryOverride = tiny;
 				decline(data, body, 15);
 				decline(data, SELECTED + SEARCH + LABEL + FILTER, 26);
+				decline(data, TICKETS + SEARCH + LABEL + STR_FILTER, 26);
 				decline(data, OWNERS + SEARCH + LABEL + STR_FILTER, 26);
 				assertThat(tiny.usedBytes()).isZero();
 			} finally {
@@ -263,7 +335,7 @@ class LmdbValuesNeedlePayloadTest {
 	void forcedKernelsRemainIndependent(@TempDir File directory) {
 		withData(directory, data -> {
 			for (var body : List.of(FOUR + LABEL + FILTER, SELECTED + SEARCH + LABEL + FILTER,
-					OWNERS + SEARCH + LABEL + STR_FILTER)) {
+					OWNERS + SEARCH + LABEL + STR_FILTER, TICKETS + SEARCH + LABEL + STR_FILTER)) {
 				for (var route : List.of("irKernel", "irKernelInterpreted", "irAggregate", "irAggregateInterpreted")) {
 					String projection = route.startsWith("irAggregate") ? "(COUNT(*) AS ?n)" : "*";
 					String text = "SELECT " + projection + " WHERE { " + body + " }";
@@ -337,6 +409,10 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	private static void withData(File directory, Consumer<Data> checks) {
+		withData(directory, "helm", "mint", checks);
+	}
+
+	private static void withData(File directory, String helm, String mint, Consumer<Data> checks) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setInlineLiterals(true)
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -365,11 +441,11 @@ class LmdbValuesNeedlePayloadTest {
 				var search = vf.createIRI("urn:search");
 				var first = vf.createIRI("urn:r1");
 				var second = vf.createIRI("urn:r2");
-				connection.add(first, search, vf.createLiteral("helm"));
-				connection.add(first, search, vf.createLiteral("helm"), graph);
-				connection.add(second, search, vf.createLiteral("helm"));
-				connection.add(second, search, vf.createLiteral("mint"));
-				connection.add(vf.createIRI("urn:r3"), search, vf.createLiteral("mint"));
+				connection.add(first, search, vf.createLiteral(helm));
+				connection.add(first, search, vf.createLiteral(helm), graph);
+				connection.add(second, search, vf.createLiteral(helm));
+				connection.add(second, search, vf.createLiteral(mint));
+				connection.add(vf.createIRI("urn:r3"), search, vf.createLiteral(mint));
 				for (int i = 0; i < 70; i++) {
 					connection.add(vf.createIRI("urn:idle" + i), search, vf.createLiteral("idle" + i));
 				}
