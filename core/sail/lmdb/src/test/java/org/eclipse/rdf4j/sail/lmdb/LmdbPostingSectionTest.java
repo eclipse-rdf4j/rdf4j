@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -50,6 +51,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -1623,6 +1626,39 @@ class LmdbPostingSectionTest {
 			repo.shutDown();
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@EnabledOnOs(OS.MAC)
+	void failedSecondMoveReleasesOwnedLinksAfterTemporaryDenial() throws Exception {
+		var root = dir.toPath();
+		assumeTrue("apfs".equalsIgnoreCase(Files.getFileStore(root).type()));
+		var first = singleFundedOwner();
+		Path meta = root.resolve("adjacency.snapshot.postings.meta");
+		Path body = root.resolve("adjacency.snapshot.postings");
+		Path retained = root.resolve("triples/.adjacency.snapshot.postings.previous");
+		var originalMeta = LmdbSnapshotFileKey.read(meta);
+		byte[] reference = Files.readAllBytes(root.resolve("adjacency.snapshot.redo"));
+		// An owner ACL allows linking the original but denies replacing the body and unlinking its backup.
+		// Keep a test-owned name so cleanup can always address the original inode even on a failed assertion.
+		Path original = Files.createLink(root.resolve("original-postings"), body);
+		var clear = new ProcessBuilder("/bin/chmod", "-N", original.toString());
+		var deny = new ProcessBuilder("/bin/chmod", "+a", "everyone deny delete", original.toString());
+		assumeTrue(deny.start().onExit().join().exitValue() == 0);
+		try {
+			assertEquals(first, verifyExtension(2, first, false, () -> {
+				assertTrue(Files.isSameFile(original, retained));
+				assertEquals(originalMeta, LmdbSnapshotFileKey.read(meta));
+				assertTrue(Files.notExists(root.resolve("triples/.adjacency.snapshot.postings.meta.previous")));
+				assertEquals(0, clear.start().onExit().join().exitValue());
+			}));
+		} finally {
+			assertEquals(0, clear.start().waitFor());
+		}
+		assertTrue(Files.notExists(retained));
+		assertArrayEquals(reference, Files.readAllBytes(root.resolve("adjacency.snapshot.redo")));
+		var second = verifyExtension(2, first);
+		assertEquals(second, verifyExtension(2, null));
 	}
 
 	@Test

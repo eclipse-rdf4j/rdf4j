@@ -140,6 +140,7 @@ final class LmdbSnapshotFiles {
 	// drains. Neither names left by a crash nor a live handover of a new primary grant rollback authority.
 	private Predecessor predecessor;
 	private Retained retained;
+	private Retained pendingRelease;
 
 	LmdbSnapshotFiles(Path directory, LmdbAdjacencyMemoryAccount account) {
 		this.account = account;
@@ -728,7 +729,8 @@ final class LmdbSnapshotFiles {
 	}
 
 	private void replacePostings(Staged meta, Staged body, byte[] digest) throws IOException {
-		LmdbSnapshotCodec.check(retained == null && predecessor.redo.equals(LmdbSnapshotFileKey.read(changes)));
+		LmdbSnapshotCodec.check(retained == null && pendingRelease == null
+				&& predecessor.redo.equals(LmdbSnapshotFileKey.read(changes)));
 		// Both streams have been forced. Keep the previous inodes without copying or remapping either one.
 		var keep = new Retained(new Staged(meta), new Staged(body), digest);
 		try {
@@ -752,10 +754,16 @@ final class LmdbSnapshotFiles {
 				throw failure;
 			}
 			retained = keep;
-		} finally {
-			if (retained == null) {
+		} catch (IOException | RuntimeException | Error failure) {
+			try {
 				keep.close();
+			} catch (IOException cleanup) {
+				// A transient denial can block both the move and unlinking its backup. Retry owned links
+				// once at shutdown without granting an unpublished replacement any sealing authority.
+				pendingRelease = keep;
+				failure.addSuppressed(cleanup);
 			}
+			throw failure;
 		}
 	}
 
@@ -805,13 +813,15 @@ final class LmdbSnapshotFiles {
 	}
 
 	void releasePredecessor() {
-		if (retained != null) {
+		var links = retained != null ? retained : pendingRelease;
+		if (links != null) {
 			try {
-				retained.close();
+				links.close();
 			} catch (IOException unavailable) {
 				logger.warn("Cannot release previous posting links at {}", changes, unavailable);
 			}
 			retained = null;
+			pendingRelease = null;
 		}
 		predecessor = null;
 	}
@@ -1029,6 +1039,7 @@ final class LmdbSnapshotFiles {
 						&& created.equals(LmdbSnapshotFileKey.read(temporary))) {
 					Files.delete(temporary);
 				}
+				created = null;
 			}
 		}
 	}
