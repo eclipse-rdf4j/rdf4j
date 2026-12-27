@@ -115,11 +115,21 @@ final class LmdbSnapshotFiles {
 	private final long minFreeBytes = configuredFreeBytes();
 
 	static long configuredFreeBytes() {
-		return Math.max(0L, Long.getLong(LmdbAdjacencyCheckpoint.PREFIX + "minFreeBytes", 1L << 30));
+		return Math.max(0L, Long.getLong(LmdbAdjacencyCheckpoint.PREFIX + "minFreeBytes", 0L));
+	}
+
+	static long freeSpaceReserve(long volumeBytes, long configured) {
+		return volumeBytes > (200L << 30) ? Math.max(10L << 30, configured) : configured;
+	}
+
+	// Validate the volume holding the actual output. Private windows and checkpoint images can
+	// coexist, so each writer must check usable space again as it grows.
+	static long availableBytes(FileStore volume, long configured) throws IOException {
+		return volume.getUsableSpace() - freeSpaceReserve(volume.getTotalSpace(), configured);
 	}
 
 	static void requireProjectionSpace(Path directory, long bytes) throws IOException {
-		if (Files.getFileStore(directory).getUsableSpace() - bytes < configuredFreeBytes()) {
+		if (availableBytes(Files.getFileStore(directory), configuredFreeBytes()) < bytes) {
 			throw new LmdbRoutingResidency.Refused("Insufficient space for optional checkpoint routing");
 		}
 	}
@@ -203,11 +213,11 @@ final class LmdbSnapshotFiles {
 		}
 
 		long requireAvailable(long length) throws IOException {
-			long available = volume.getUsableSpace();
-			if (available - length < minFreeBytes) {
+			long available = availableBytes(volume, minFreeBytes);
+			if (available < length) {
 				throw new IOException("insufficient free space for optional LMDB adjacency checkpoint");
 			}
-			return available - minFreeBytes;
+			return available;
 		}
 
 		void check(long length) throws IOException {

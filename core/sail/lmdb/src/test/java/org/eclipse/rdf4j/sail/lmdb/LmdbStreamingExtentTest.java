@@ -27,6 +27,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbStreamingExtentTest {
@@ -401,6 +403,55 @@ class LmdbStreamingExtentTest {
 					+ " released=" + files.released + " peak=" + parent.highWaterBytes() + " " + build.report());
 		} finally {
 			assertThat(parent.highWaterBytes()).isLessThanOrEqualTo(LIMIT);
+			assertThat(build.residency.usage().mapped()).isZero();
+			assertThat(build.storage.totalChargedBytes()).isZero();
+			assertThat(build.child.totalChargedBytes()).isZero();
+			assertThat(parent.totalChargedBytes()).isZero();
+			assertThat(directory).isEmptyDirectory();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 128, 256 })
+	@SetSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, value = "25")
+	void hybridMixedExceedsBudgetPerDirection(int mib, @TempDir Path directory) throws IOException {
+		long limit = (long) mib << 20;
+		// At roughly 133 bytes per row in each plane, both serialized directions individually exceed the limit.
+		int rows = mib * 8704;
+		var parent = new LmdbAdjacencyMemoryAccount(limit);
+		var build = new LmdbRangeBacking.Build(directory, parent, limit,
+				LmdbRangeBacking.FilesOwner.temporary(Long.MAX_VALUE), 10L << 30);
+		assertThat(build.hybrid()).isTrue();
+		try (var source = new SingleRange(build, rows);
+				var index = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), build.child,
+						65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+			var csf = index.csfBase();
+			for (int plane = 0; plane < 2; plane++) {
+				assertThat(source.scans[plane]).isOne();
+				assertThat(source.sealsDuringScan[plane]).isGreaterThan(1);
+				assertThat(build.bytes[plane]).isGreaterThan(limit);
+				assertThat(csf.totalQuadCount(plane)).isEqualTo((long) rows * DEGREE);
+				assertThat(csf.rowCount(0, plane)).isEqualTo(rows);
+				var row = new ImmutablePagedQuadCsfIndex.RowCursor();
+				long[] neighbors = new long[DEGREE];
+				for (int r = DEGREE - 1; r < rows; r += DEGREE) {
+					csf.resolve(csf.findLocalReference(0, plane, id(r)), row);
+					assertThat(row.edgeCount()).isEqualTo(DEGREE);
+					assertThat(row.copy(0, DEGREE, neighbors, 0, null, 0)).isEqualTo(DEGREE);
+					for (int i = 0; i < DEGREE; i++) {
+						assertThat(neighbors[i]).isEqualTo(id(r - DEGREE + 1 + i));
+					}
+				}
+			}
+			assertThat(build.report()).contains("fallback=none");
+			assertThat(build.storage.totalChargedBytes()).isEqualTo(build.bytes[0] + build.bytes[1]);
+			var usage = build.residency.usage();
+			assertThat(usage.mapped()).isEqualTo(build.storage.totalChargedBytes());
+			assertThat(usage.charged()).isEqualTo(usage.active() + Math.ceilDiv(usage.mapped() - usage.active(), 4));
+			System.out.println("SC9HYBRIDSIZE limit=" + limit + " peak=" + parent.highWaterBytes()
+					+ " routing=" + usage.active() + " charged=" + usage.charged() + " " + build.report());
+		} finally {
+			assertThat(parent.highWaterBytes()).isLessThanOrEqualTo(limit);
 			assertThat(build.residency.usage().mapped()).isZero();
 			assertThat(build.storage.totalChargedBytes()).isZero();
 			assertThat(build.child.totalChargedBytes()).isZero();

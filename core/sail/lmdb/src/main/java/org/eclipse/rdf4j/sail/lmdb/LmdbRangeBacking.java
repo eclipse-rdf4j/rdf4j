@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
@@ -71,10 +72,20 @@ final class LmdbRangeBacking implements AutoCloseable {
 	/** Store lifetime, including retired generations. Only already unmapped files can enter this list. */
 	static class FilesOwner {
 		final LmdbAdjacencyMemoryAccount quota;
+		private final boolean deleteOnClose;
 		private LmdbRangeBacking pending;
 
 		FilesOwner(long limit) {
+			this(limit, false);
+		}
+
+		static FilesOwner temporary(long limit) {
+			return new FilesOwner(limit, true);
+		}
+
+		private FilesOwner(long limit, boolean deleteOnClose) {
 			quota = new LmdbAdjacencyMemoryAccount(limit);
+			this.deleteOnClose = deleteOnClose;
 		}
 
 		void force(FileChannel channel, boolean metadata) throws IOException {
@@ -278,7 +289,8 @@ final class LmdbRangeBacking implements AutoCloseable {
 		}
 
 		private boolean space(long bytes) throws IOException {
-			return Files.getFileStore(directory).getUsableSpace() - bytes >= floor;
+			long reserve = hybrid() ? floor : Math.max(64L << 20, LmdbSnapshotFiles.configuredFreeBytes());
+			return LmdbSnapshotFiles.availableBytes(Files.getFileStore(directory), reserve) >= bytes;
 		}
 
 		private boolean admit(long bytes) throws IOException {
@@ -368,66 +380,62 @@ final class LmdbRangeBacking implements AutoCloseable {
 		long scratchBytes = SCRATCH;
 		try (var backing = new LmdbRangeBacking(build.files);
 				var scratch = build.reserveScratch(scratchBytes + dirty)) {
-			Header header;
-			try {
-				// reserveScratch has retried retired files under the build lock. A row batch that would
-				// spend the incoming window stays anonymous without exhausting the ordered writer.
-				if (reserve > 0 && dirty > build.storage.availableBytes() - reserve) {
-					return source;
+			// reserveScratch has retried retired files under the build lock. A row batch that would
+			// spend the incoming window stays anonymous without exhausting the ordered writer.
+			if (reserve > 0 && dirty > build.storage.availableBytes() - reserve) {
+				return source;
+			}
+			if (build.hybrid() && (scratch == null || !build.admit(dirty))) {
+				if (scratch == null && !build.exhausted) {
+					build.fallback = "scratch";
 				}
-				if (build.hybrid() && (scratch == null || !build.admit(dirty))) {
-					if (scratch == null && !build.exhausted) {
-						build.fallback = "scratch";
-					}
-					build.exhausted = true;
-					return source;
-				}
-				if (scratch == null) {
-					throw new LmdbAdjacencyMemoryRefusedException("compact range scratch refused");
-				}
-				backing.ticket = account.tryCharge(MemoryKind.JAVA_METADATA,
-						1152L + 4L * directory.toString().length());
-				if (backing.ticket == null) {
-					throw new LmdbAdjacencyMemoryRefusedException("file cleanup ticket refused");
-				}
-				backing.backingBytes = build.storage.tryCharge(MemoryKind.BASE, 0);
-				if (!build.hybrid() && Files.getFileStore(directory).getUsableSpace() < (64L << 20) + LIMIT) {
-					throw new IOException("insufficient construction space");
-				}
-				// The full catalogue allowance is optional. A growth refusal leaves the compact header
-				// funded. An actual overflow still follows the same unpublished NoSpace fallback.
-				if (build.hybrid() && scratch.adjustTo(HYBRID_SCRATCH + dirty)) {
-					scratchBytes = HYBRID_SCRATCH;
-				}
-				header = new Header(scratchBytes == HYBRID_SCRATCH ? HYBRID_HEADER : HEADER);
-				backing.directoryIdentity = directoryKey(directory);
-				backing.file = Files.createTempFile(directory, "sealed-", ".csf");
-				backing.identity = backing.attributes().fileKey();
-				try (var channel = FileChannel.open(backing.file, StandardOpenOption.WRITE,
-						LinkOption.NOFOLLOW_LINKS)) {
+				build.exhausted = true;
+				return source;
+			}
+			if (scratch == null) {
+				throw new LmdbAdjacencyMemoryRefusedException("compact range scratch refused");
+			}
+			backing.ticket = account.tryCharge(MemoryKind.JAVA_METADATA,
+					1152L + 4L * directory.toString().length());
+			if (backing.ticket == null) {
+				throw new LmdbAdjacencyMemoryRefusedException("file cleanup ticket refused");
+			}
+			backing.backingBytes = build.storage.tryCharge(MemoryKind.BASE, 0);
+			if (!build.hybrid() && !build.space(LIMIT)) {
+				throw new IOException("insufficient construction space");
+			}
+			// The full catalogue allowance is optional. A growth refusal leaves the compact header
+			// funded. An actual overflow still follows the same unpublished NoSpace fallback.
+			if (build.hybrid() && scratch.adjustTo(HYBRID_SCRATCH + dirty)) {
+				scratchBytes = HYBRID_SCRATCH;
+			}
+			var header = new Header(scratchBytes == HYBRID_SCRATCH ? HYBRID_HEADER : HEADER);
+			try (var channel = backing.create(directory)) {
+				try {
 					var stream = new Payload(channel, backing.backingBytes, build, dirty);
 					source.writeRoutingSnapshot(new DataOutputStream(header), stream);
 					stream.flush();
 					build.files.force(channel, true);
+					if (backing.file != null) {
+						backing.modified = backing.ownedFile().lastModifiedTime();
+					}
+				} catch (NoSpace refusal) {
+					if (!build.hybrid()) {
+						throw refusal;
+					}
+					// No mutable view escaped. Keep the original already-funded anonymous fragment.
+					build.fallback = refusal.reason;
+					build.exhausted = true;
+					return source;
 				}
-				backing.modified = backing.ownedFile().lastModifiedTime();
-			} catch (NoSpace refusal) {
-				if (!build.hybrid()) {
-					throw refusal;
-				}
-				// No mutable view escaped. Keep the original already-funded anonymous fragment.
-				build.fallback = refusal.reason;
-				build.exhausted = true;
-				return source;
-			}
-			consumed = true;
-			try (var readback = source.retireForReadback()) {
-				if (dirty != 0) {
-					scratch.adjustTo(scratchBytes);
-				}
-				LmdbSnapshotCodec.checkCancelled();
-				try (var channel = FileChannel.open(backing.file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+				channel.position(0);
+				consumed = true;
+				try (var readback = source.retireForReadback();
 						var input = build.files.input(header.input(), channel)) {
+					if (dirty != 0) {
+						scratch.adjustTo(scratchBytes);
+					}
+					LmdbSnapshotCodec.checkCancelled();
 					backing.outstanding = channel.size();
 					LmdbSnapshotCodec.check(backing.outstanding == backing.backingBytes.bytes());
 					mapped = readback.read(input, backing.budget(build, budget, placement));
@@ -446,6 +454,20 @@ final class LmdbRangeBacking implements AutoCloseable {
 			}
 			throw failure;
 		}
+	}
+
+	private FileChannel create(Path directory) throws IOException {
+		directoryIdentity = directoryKey(directory);
+		if (files.deleteOnClose) {
+			// The OS owns removal even on abrupt process exit. Keep the same handle through force and
+			// read-only mapping. Storage stays charged until the last shard releases its mapping.
+			return FileChannel.open(directory.resolve("sealed-" + UUID.randomUUID() + ".csf"),
+					StandardOpenOption.CREATE_NEW, StandardOpenOption.READ, StandardOpenOption.WRITE,
+					StandardOpenOption.DELETE_ON_CLOSE, LinkOption.NOFOLLOW_LINKS);
+		}
+		file = Files.createTempFile(directory, "sealed-", ".csf");
+		identity = attributes().fileKey();
+		return FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
 	}
 
 	private RoutingBudget budget(Build build, MemoryBudget child, Build.Placement placement) {
@@ -692,8 +714,11 @@ final class LmdbRangeBacking implements AutoCloseable {
 		public void flush() throws IOException {
 			LmdbSnapshotCodec.checkCancelled();
 			long end = Math.addExact(channel.position(), buffer.position());
-			if (build.hybrid() && (end > dirty || !build.space(buffer.position()))) {
-				throw new NoSpace("insufficient private extent space", end > dirty ? "dirty" : "disk");
+			if (build.hybrid() && end > dirty) {
+				throw new NoSpace("insufficient private extent space", "dirty");
+			}
+			if (!build.space(buffer.position())) {
+				throw new NoSpace("insufficient private extent space", "disk");
 			}
 			if (!storage.adjustTo(end)) {
 				throw new LmdbAdjacencyMemoryRefusedException("private file capacity refused before write");

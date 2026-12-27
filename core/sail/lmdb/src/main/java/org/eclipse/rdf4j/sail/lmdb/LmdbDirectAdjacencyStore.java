@@ -161,7 +161,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			return construction;
 		}
 		if (privateFiles == null) {
-			privateFiles = new LmdbRangeBacking.FilesOwner(buildStorage);
+			privateFiles = LmdbRangeBacking.FilesOwner.temporary(buildStorage);
 		} else if (privateFiles.quota.maxBytes() != buildStorage) {
 			// Cleanup of a prior open still owns its original limit.
 			return null;
@@ -264,7 +264,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		this.workspaceRegionBytes = Math.max(1L << 16, region >>> 3);
 		this.log = tripleStore.adjacencyCommitLog();
 		this.checkpoint = LmdbAdjacencyCheckpoint.open(directory, valueStore, account, nodePredicateOptions());
-		this.buildStorage = Long.getLong(LmdbAdjacencyCheckpoint.PREFIX + "streamBuildBytes", 0L);
+		// Use the same pricing during construction as on restore. Only verified read-only windows get the
+		// discount. An explicit disk quota (including zero) can further restrict private construction.
+		String streamBytes = LmdbAdjacencyCheckpoint.PREFIX + "streamBuildBytes";
+		this.buildStorage = System.getProperty(streamBytes) == null ? Long.MAX_VALUE
+				: Long.getLong(streamBytes, 0L);
 		this.buildFloor = LmdbSnapshotFiles.configuredFreeBytes();
 		this.buildDirectory = checkpoint != null && buildStorage > 0 ? directory.resolve("triples") : null;
 		this.scheduler = new ThreadApplierScheduler("lmdb-direct-adjacency-applier");

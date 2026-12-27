@@ -12,10 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -27,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -41,6 +44,94 @@ class LmdbStreamingStartupTest {
 	private static final int ROOTS = 65536;
 	private static final int DEGREE = 8;
 	private static final int TOTAL = ROOTS * DEGREE;
+
+	@Test
+	void abruptExitReclaimsOnlyPrivateWindows(@TempDir Path root) throws Exception {
+		var directory = Files.createDirectory(root.resolve("db"));
+		seed(directory);
+		var sibling = Files.writeString(directory.resolve("triples/sealed-sibling.csf"), "unrelated");
+		var log = root.resolve("child.log");
+		String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+		var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+				"-ea", "-Xmx384m", "-XX:ActiveProcessorCount=2", "--enable-native-access=ALL-UNNAMED",
+				"-Djava.io.tmpdir=" + root, "-Drdf4j.lmdb.directAdjacency.snapshot.mapOnSave=false",
+				"-cp", cp, LmdbStreamingStartupTest.class.getName(), directory.toString())
+						.redirectErrorStream(true)
+						.redirectOutput(log.toFile());
+		List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS").forEach(builder.environment()::remove);
+		var child = builder.start();
+		try {
+			assertThat(child.waitFor(90, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			if (child.isAlive()) {
+				child.destroyForcibly();
+				assertThat(child.waitFor(20, TimeUnit.SECONDS)).isTrue();
+			}
+		}
+		assertThat(child.exitValue()).as("%s", Files.readString(log)).isEqualTo(73);
+		assertThat(Files.readString(sibling)).isEqualTo("unrelated");
+		assertThat(sealedBytes(directory)).as("private staging leaked after process death")
+				.isEqualTo(Files.size(sibling));
+	}
+
+	static void main(String[] args) throws Exception {
+		var store = sail(Path.of(args[0]), true);
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(connection.size()).isEqualTo(TOTAL);
+			var owner = store.getBackingStore().directAdjacencyStore().pendingPrivateFiles();
+			assertThat(owner.quota.totalChargedBytes()).isPositive();
+			Runtime.getRuntime().halt(73);
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	@ClearSystemProperty(key = FREE)
+	void reserveDependsOnVolumeSizeAndHonorsStricterSettings() {
+		long boundary = 200L << 30;
+		long defaultReserve = LmdbSnapshotFiles.configuredFreeBytes();
+		assertThat(LmdbSnapshotFiles.freeSpaceReserve(boundary, defaultReserve)).isZero();
+		assertThat(LmdbSnapshotFiles.freeSpaceReserve(boundary + 1, defaultReserve)).isEqualTo(10L << 30);
+		assertThat(LmdbSnapshotFiles.freeSpaceReserve(boundary + 1, 1L << 30)).isEqualTo(10L << 30);
+		assertThat(LmdbSnapshotFiles.freeSpaceReserve(boundary + 1, 100L << 30)).isEqualTo(100L << 30);
+		assertThat(LmdbSnapshotFiles.freeSpaceReserve(boundary - 1, 1L << 30)).isEqualTo(1L << 30);
+	}
+
+	@Test
+	@SetSystemProperty(key = FREE, value = "0")
+	void optionalRoutingCannotSpendTheLargeDiskReserve(@TempDir Path directory) throws IOException {
+		var volume = Files.getFileStore(directory);
+		long total = volume.getTotalSpace();
+		long requested = Math.max(0, volume.getUsableSpace() - (5L << 30));
+		if (total > (200L << 30)) {
+			assertThatThrownBy(() -> LmdbSnapshotFiles.requireProjectionSpace(directory, requested))
+					.isInstanceOf(LmdbRoutingResidency.Refused.class);
+		} else {
+			LmdbSnapshotFiles.requireProjectionSpace(directory, requested);
+		}
+	}
+
+	@Test
+	@ClearSystemProperty(key = STREAM)
+	@SetSystemProperty(key = FREE, value = "1048576")
+	@SetSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, value = "25")
+	void freshBuildUsesDiscountedWindowsWithoutAnExplicitDiskQuota(@TempDir Path directory) throws Exception {
+		seed(directory);
+		open(directory, true, true, true);
+		open(directory, false, false, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = STREAM, value = "0")
+	@SetSystemProperty(key = FREE, value = "1048576")
+	void explicitZeroKeepsConstructionAnonymous(@TempDir Path directory) throws Exception {
+		seed(directory);
+		open(directory, true, false, true);
+		open(directory, false, false, false);
+	}
 
 	@Test
 	@SetSystemProperty(key = STREAM, value = "" + QUOTA)
@@ -128,10 +219,22 @@ class LmdbStreamingStartupTest {
 				if (!scans) {
 					assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
 				}
-				long mapped = sealedBytes(root);
+				var owner = direct.pendingPrivateFiles();
+				long mapped = owner == null ? 0 : owner.quota.totalChargedBytes();
 				System.out.println("SC9BOOT visits=" + direct.snapshotMetrics().pass3SourceVisits
 						+ " files=" + mapped + " csf=" + base.csfBase().nativeBytes() + base.lexicalDiagnostics());
-				if (hybrid) {
+				if (hybrid && System.getProperty(STREAM) == null) {
+					assertThat(owner.quota.maxBytes())
+							.as("no private disk quota by default")
+							.isEqualTo(Long.MAX_VALUE);
+					assertThat(mapped).as("default startup seals both directions before reopening")
+							.isGreaterThanOrEqualTo(base.csfBase().nativeBytes())
+							.isPositive();
+					var metrics = direct.snapshotMetrics();
+					assertThat(metrics.baseBytes + metrics.nodePredicateNativeBytes)
+							.as("verified mapped pages already leave room for lexical indexing")
+							.isLessThan(mapped);
+				} else if (hybrid) {
 					assertThat(mapped).as("startup uses private sealed extents")
 							.isPositive()
 							.isLessThanOrEqualTo(QUOTA);
