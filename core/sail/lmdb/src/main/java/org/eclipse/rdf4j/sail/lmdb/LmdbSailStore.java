@@ -18197,9 +18197,17 @@ class LmdbSailStore implements SailStore {
 	private record FanOutSide(long predicate, boolean bySubject, boolean explicit) {
 	}
 
-	/** What the published statistics said about the predicates of one snapshot. */
-	private record PublishedFanOuts(long snapshotEpoch, ConcurrentHashMap<FanOutSide, SampledFanOut> known) {
+	/**
+	 * What the published statistics of one generation said about the predicates of one snapshot, that they say nothing
+	 * included. The {@code uncountable} sides are those whose keys the generation itself cannot count within the work
+	 * limit of an estimate; that holds for every snapshot until the next generation.
+	 */
+	private record PublishedFanOuts(long generationId, long snapshotEpoch,
+			ConcurrentHashMap<FanOutSide, SampledFanOut> known, Set<FanOutSide> uncountable) {
 	}
+
+	/** The query memory that one estimate of distinct keys reserves. */
+	private static final long DISTINCT_KEYS_SCRATCH_BYTES = 1024L * 1024L;
 
 	/**
 	 * The fan-out that this process has counted while it wrote the rows, else the one in the published Frontier
@@ -18219,45 +18227,71 @@ class LmdbSailStore implements SailStore {
 				|| domainQualificationConfig.getFrontierEstimatorMode() != FrontierEstimatorMode.AUTHORITATIVE) {
 			return SampledFanOut.UNKNOWN;
 		}
-		PublishedFanOuts cache = publishedFanOuts;
-		if (cache == null || cache.snapshotEpoch() != snapshotEpoch
-				|| cache.known().size() >= LmdbFanOutStats.DEFAULT_MAX_TRACKED_PREDICATES) {
-			cache = new PublishedFanOuts(snapshotEpoch, new ConcurrentHashMap<>());
-			publishedFanOuts = cache;
-		}
+		PublishedFanOuts cache = publishedFanOutsOf(service, snapshotEpoch);
 		SampledFanOut known = cache.known().get(side);
 		if (known == null) {
-			known = readPublishedFanOut(service, side, snapshotEpoch);
-			if (known != SampledFanOut.UNKNOWN) {
+			known = readPublishedFanOut(service, side, snapshotEpoch, cache.uncountable());
+			if (known == null) {
 				// statistics that are missing now can be published for this same snapshot later
-				cache.known().put(side, known);
+				return SampledFanOut.UNKNOWN;
 			}
+			cache.known().put(side, known);
 		}
 		return known;
 	}
 
+	private PublishedFanOuts publishedFanOutsOf(LmdbStatisticsService service, long snapshotEpoch) {
+		// Read before any estimate: an answer of a later generation kept under this one is dropped with it.
+		long generationId = service.currentManifest().map(FrontierStatisticsManifest::generationId).orElse(-1L);
+		PublishedFanOuts cache = publishedFanOuts;
+		if (cache != null && cache.generationId() == generationId && cache.snapshotEpoch() == snapshotEpoch
+				&& cache.known().size() < LmdbFanOutStats.DEFAULT_MAX_TRACKED_PREDICATES) {
+			return cache;
+		}
+		Set<FanOutSide> uncountable = cache != null && cache.generationId() == generationId
+				&& cache.uncountable().size() < LmdbFanOutStats.DEFAULT_MAX_TRACKED_PREDICATES
+						? cache.uncountable()
+						: ConcurrentHashMap.newKeySet();
+		cache = new PublishedFanOuts(generationId, snapshotEpoch, new ConcurrentHashMap<>(), uncountable);
+		publishedFanOuts = cache;
+		return cache;
+	}
+
+	/** Null when the statistics cannot be asked now, which costs little to find out and can change at any time. */
 	private static SampledFanOut readPublishedFanOut(LmdbStatisticsService service, FanOutSide side,
-			long snapshotEpoch) {
+			long snapshotEpoch, Set<FanOutSide> uncountable) {
 		FrontierLeafProbe probe = new FrontierLeafProbe(
 				side.explicit() ? FrontierLeafProbe.EXPLICIT : FrontierLeafProbe.INFERRED,
 				FrontierLeafProbe.PREDICATE, 0L, side.predicate(), 0L, 0L);
 		FrontierLeafEstimate rows = service.estimateLeaf(snapshotEpoch, probe);
 		if (rows.fallbackReason() != FrontierFallbackReason.NONE) {
-			return SampledFanOut.UNKNOWN;
+			return null;
 		}
 		if (rows.upperRows() == 0D) {
 			return new SampledFanOut(OptionalDouble.of(0D), OptionalDouble.of(0D));
+		}
+		if (uncountable.contains(side)) {
+			return SampledFanOut.UNKNOWN;
 		}
 		int component = Integer.numberOfTrailingZeros(
 				side.bySubject() ? FrontierLeafProbe.SUBJECT : FrontierLeafProbe.OBJECT);
 		double keys = service.estimateProjectedDistinct(snapshotEpoch, probe, component);
 		if (Double.isNaN(keys)) {
-			keys = keysBeforeRecentWrites(service, probe, component, rows.pointRows());
+			keys = keysBeforeRecentWrites(service, side, probe, component, rows.pointRows(), uncountable);
 		}
 		keys = Math.min(rows.pointRows(), keys);
-		return Double.isFinite(keys) && keys > 0D
-				? new SampledFanOut(OptionalDouble.of(rows.pointRows() / keys), OptionalDouble.of(keys))
-				: SampledFanOut.UNKNOWN;
+		if (Double.isFinite(keys) && keys > 0D) {
+			return new SampledFanOut(OptionalDouble.of(rows.pointRows() / keys), OptionalDouble.of(keys));
+		}
+		return canEstimateDistinctKeys(service) ? SampledFanOut.UNKNOWN : null;
+	}
+
+	/** Whether an estimate of distinct keys gets its memory now; one that was refused it says nothing either. */
+	private static boolean canEstimateDistinctKeys(LmdbStatisticsService service) {
+		try (FrontierStatisticsHeapGovernor.Lease scratch = service
+				.tryAcquireQueryScratch(DISTINCT_KEYS_SCRATCH_BYTES)) {
+			return scratch != null;
+		}
 	}
 
 	/**
@@ -18265,8 +18299,8 @@ class LmdbSailStore implements SailStore {
 	 * the next generation the rows per key of the published one stand in, unless the later writes added more rows than
 	 * it holds or removed most of them. NaN when it says nothing.
 	 */
-	private static double keysBeforeRecentWrites(LmdbStatisticsService service, FrontierLeafProbe probe,
-			int component, double rows) {
+	private static double keysBeforeRecentWrites(LmdbStatisticsService service, FanOutSide side,
+			FrontierLeafProbe probe, int component, double rows, Set<FanOutSide> uncountable) {
 		long publishedEpoch = service.status().coveredEpoch();
 		if (publishedEpoch < 0L) {
 			return Double.NaN;
@@ -18277,7 +18311,11 @@ class LmdbSailStore implements SailStore {
 				|| rows > 2D * publishedRows || rows < publishedRows / 2D) {
 			return Double.NaN;
 		}
-		return service.estimateProjectedDistinct(publishedEpoch, probe, component) * (rows / publishedRows);
+		double publishedKeys = service.estimateProjectedDistinct(publishedEpoch, probe, component);
+		if (Double.isNaN(publishedKeys) && canEstimateDistinctKeys(service)) {
+			uncountable.add(side);
+		}
+		return publishedKeys * (rows / publishedRows);
 	}
 
 	private static boolean unrestrictedQuads(StorageRequest request) {
