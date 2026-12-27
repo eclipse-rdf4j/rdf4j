@@ -1301,6 +1301,12 @@ final class LmdbNativeKernelPartitions {
 			this.toPage = toPage;
 		}
 
+		// Borrow the same pinned plane only to test a necessary posting against this
+		// worker's own rows. Never enumerate the full plane or translate page ordinals here.
+		NativeLmdbQuerySource.NativeAdjacency postingSource() {
+			return delegate;
+		}
+
 		@Override
 		public long find(long key) {
 			return delegate.find(key);

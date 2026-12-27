@@ -301,15 +301,28 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				}
 			}
 		}
-		return scanMatches(pageOrdinal, count, foldedScan);
+		return scanMatches(pageOrdinal, count, foldedScan, !enumerate && !reduceCandidates && trigram == 0);
 	}
 
-	private long scanMatches(long pageOrdinal, int count, NativeLexicalOps.PageReducer reducer) {
+	private long scanMatches(long pageOrdinal, int count, NativeLexicalOps.PageReducer reducer, boolean screenSpill) {
 		Arrays.fill(mask, 0, (count + 63) >>> 6, 0L);
 		long weight = reducer.reducePage(view, pageOrdinal, mask, count);
 		if (weight >= 0) {
 			scannedPages++;
 		} else {
+			// Keep resident runs first. On the first dictionary spill, screen a necessary
+			// driver only for a folded reduction that cannot learn an exact row mask.
+			// batchWeight consumes dictionaryOwner on fallback, so a refusal is final.
+			if (screenSpill && dictionaryOwner != null) {
+				if (candidates == null) {
+					candidates = LmdbNativeLexicalCandidates.PageCandidates.screenSpill(view, candidatePredicate,
+							foldedRecipe, row, scanFilter, candidateMemory, dictionaryOwner.sharedPosting);
+				}
+				if (candidates != null) {
+					// The root loop verifies every possible hit and supplies all visible weights.
+					return -1;
+				}
+			}
 			if (scanPage == null || scanPage.rowCount() != count || (weight = batchWeight(scanPage, mask)) < 0) {
 				return -1;
 			}
@@ -390,7 +403,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			if (candidates != null) {
 				return null;
 			}
-			weight = scanMatches(pageOrdinal, count, scan);
+			weight = scanMatches(pageOrdinal, count, scan, false);
 		}
 		if (weight >= 0) {
 			captureRows = 0;

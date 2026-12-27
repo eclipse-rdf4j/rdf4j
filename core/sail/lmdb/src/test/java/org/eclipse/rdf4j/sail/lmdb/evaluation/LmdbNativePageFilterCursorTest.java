@@ -1805,6 +1805,115 @@ final class LmdbNativePageFilterCursorTest {
 		verify(source, never()).newProbe(any());
 	}
 
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "decline", "cancel", "window" })
+	void sharedSpillPublishesOnlyCompleteDriversAndRefundsEachWorker(String path) {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(262144L));
+		String needle = "electroencephalography";
+		when(metadata.lexicalPostings(11, needle, true))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(16385, 16385, 0, 0, 0));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var owner = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var filter = lowerCaseFilter(needle);
+		var recipe = LmdbNativeLexicalCandidates.foldedPageRecipe(filter, 1);
+		var request = new LmdbNativeKernelBindings.AdjacencyRequest(11, false, true);
+		var hook = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(filter, 2L), new int[] { 1 });
+		var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[] { request },
+				new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+				new LmdbNativeKernelBindings.FilterHook[] { hook }, new int[0], List.of());
+		var plane = mock(NativeAdjacency.class);
+		when(plane.pageCount()).thenReturn(2L);
+		when(plane.reduceLexicalRuns(anyLong(), any())).thenReturn(-1L);
+		var driver = mock(NativeAdjacency.LexicalPostingBatches.class);
+		when(plane.lexicalCandidateBatches(eq(needle), eq(true), any())).thenReturn(driver);
+		var attempts = new AtomicInteger();
+		var cancelled = new CancellationException();
+		when(driver.visitDriver(any())).thenAnswer(call -> {
+			LongConsumer visit = call.getArgument(0);
+			visit.accept(31);
+			if (attempts.incrementAndGet() == 1) {
+				if (path.equals("cancel")) {
+					throw cancelled;
+				}
+				if (path.equals("decline")) {
+					return false;
+				}
+			}
+			visit.accept(32);
+			return true;
+		});
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(3);
+		when(page.rowAt(0)).thenReturn(31L);
+		when(page.rowAt(1)).thenReturn(32L);
+		when(page.rowAt(2)).thenReturn(33L);
+		long window = LmdbNativeLexicalCandidates.PageCandidates.WINDOW_BYTES;
+		long full = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		var ledger = owner.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		try (var shared = LmdbNativeLexicalCandidates.SharedPosting.fixed(owner, bindings, 0)) {
+			assertThat(shared).isNotNull();
+			for (int worker = 0; worker < 2; worker++) {
+				var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+				row.inheritDecodedInputAccounting(owner);
+				Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+				var hooks = new LmdbNativeKernelHooks(row, bindings);
+				hooks.sharedPosting = shared;
+				var memory = mock(KernelRuntime.MemoryAccount.class);
+				boolean refused = worker == 0 && path.equals("window");
+				var scratch = ledger.reserveIfAvailable(0);
+				when(memory.tryReserve(anyLong())).thenAnswer(call -> {
+					long bytes = call.getArgument(0);
+					return (!refused || bytes != window) && scratch.tryGrowIfAvailable(bytes);
+				});
+				doAnswer(call -> {
+					scratch.release(call.getArgument(0));
+					return null;
+				}).when(memory).release(anyLong());
+				var view = new LmdbNativeKernelPartitions.PageWindowView(plane, worker, worker + 1);
+				try (scratch) {
+					try (var program = LmdbNativePageProgram.create(view, row, null)) {
+						program.foldedMembership(new long[16], recipe, hooks, filter);
+						program.candidates(11, recipe, memory);
+						if (worker == 0 && path.equals("cancel")) {
+							assertThatThrownBy(() -> program.reducedWeight(0, page)).isSameAs(cancelled);
+						} else {
+							assertThat(program.reducedWeight(0, page)).isEqualTo(-1);
+							if (worker == 0) {
+								assertThat(program.candidateRows(page, 3)).isNull();
+							} else {
+								// The complete driver includes the ID beyond the interrupted prefix.
+								assertThat(program.candidateRows(page, 3)[0]).isEqualTo(3L);
+							}
+						}
+					}
+					assertThat(scratch.bytes()).isZero();
+				} finally {
+					hooks.closeState();
+					row.closeDecodedInputs();
+				}
+				// A window refusal leaves the complete shared bitmap available to the next worker.
+				assertThat(ledger.usedBytes()).isEqualTo(worker == 1 || refused ? full : 0L);
+				verify(memory, times(worker == 1 || refused ? 1 : 0)).tryReserve(window);
+				verify(memory, times(worker == 1 ? 1 : 0)).release(window);
+			}
+			verify(plane, times(path.equals("window") ? 1 : 2)).lexicalCandidateBatches(eq(needle), eq(true), any());
+			verify(driver, times(path.equals("window") ? 1 : 2)).visitDriver(any());
+			verify(driver, never()).applyAsInt(any());
+		} finally {
+			filter.close();
+			owner.closeDecodedInputs();
+		}
+		assertThat(ledger.usedBytes()).isZero();
+		ledger.close();
+	}
+
 	@Test
 	void sharedPostingIsSnapshotBoundWithPrivateMasksAndOneOwner() {
 		var layout = new NativeSlotLayout(Map.of("o", 0), null);

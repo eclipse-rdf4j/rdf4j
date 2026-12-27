@@ -2438,7 +2438,9 @@ final class LmdbNativeParallelKernelAggregate {
 		LmdbNativeKernelHooks mergeHooks = null;
 		var sharedPosting = rootWildcard >= 0 && lowered.bindings.filterHooks.length > 0
 				? LmdbNativeLexicalCandidates.SharedPosting.create(row)
-				: null;
+				: !rootTasks && rootAdjacency >= 0 && partitionPlan != null && partitionPlan.usesPages()
+						? LmdbNativeLexicalCandidates.SharedPosting.fixed(row, lowered.bindings, rootAdjacency)
+						: null;
 		OrderedCollector orderedCollector = null;
 		Throwable primaryFailure = null;
 		List<BindingSet> retainedResults = null;

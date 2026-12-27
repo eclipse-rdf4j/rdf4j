@@ -897,6 +897,22 @@ final class LmdbNativeLexicalCandidates {
 			return largest.isPresent() ? new SharedPosting(scope, largest.getAsLong(), row.memoryScope) : null;
 		}
 
+		static SharedPosting fixed(RowState row, LmdbNativeKernelBindings bindings, int adjacency) {
+			var request = bindings.adjacencies[adjacency];
+			if (request.bySubject || bindings.filterHooks.length != 1) {
+				return null;
+			}
+			// The generated mask word budget is independent of posting availability.
+			var hook = bindings.filterHooks[0];
+			var search = hook.argSlots.length == 1 ? foldedPageRecipe(hook.source.filter, hook.argSlots[0]) : null;
+			if (search == null || foldedRowKey(search) != 0) {
+				return null;
+			}
+			var metadata = row.source.accessMetadata();
+			var scope = metadata == null ? null : metadata.scope();
+			return scope == null ? null : new SharedPosting(scope, request.predicate, row.memoryScope);
+		}
+
 		private SharedPosting(NativeLmdbQuerySource.SnapshotScope scope, long predicate,
 				LmdbNativeQueryMemoryScope memory) {
 			this.scope = scope;
@@ -905,7 +921,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private synchronized PageCandidates borrow(NativeAdjacency view, Recipe requested, RowState row,
-				KernelRuntime.MemoryAccount worker) {
+				KernelRuntime.MemoryAccount worker, boolean screen) {
 			row.cursorCancellation().checkpointNow();
 			if (loaded == null) {
 				var claim = memory.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(PageCandidates.BYTES);
@@ -913,7 +929,8 @@ final class LmdbNativeLexicalCandidates {
 					return null;
 				}
 				try {
-					loaded = PageCandidates.load(view, predicate, requested, row);
+					loaded = screen ? PageCandidates.screen(view, requested, row)
+							: PageCandidates.load(view, predicate, requested, row);
 					if (loaded == null) {
 						return null;
 					}
@@ -1027,7 +1044,7 @@ final class LmdbNativeLexicalCandidates {
 						var cost = posting.profile;
 						if (shared != null && predicate == shared.predicate && metadata.scope() == shared.scope
 								&& cost.maximumIds() <= PageCandidates.CAPACITY) {
-							candidates = shared.borrow(view, recipe, row, memory);
+							candidates = shared.borrow(view, recipe, row, memory, false);
 						} else {
 							candidates = PageCandidates.open(view, predicate, recipe, row, memory);
 						}
@@ -1198,6 +1215,46 @@ final class LmdbNativeLexicalCandidates {
 			ids = loaded.ids;
 			size = loaded.size;
 			rejectionOnly = loaded.rejectionOnly;
+		}
+
+		// A large complete driver may still fit the rejection bitmap used by enumeration. Visit it
+		// directly, without draining an intersection into the smaller sorted array first. Coverage
+		// comes from the pinned cursor's successful visit, never from a cardinality estimate.
+		static PageCandidates screenSpill(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
+				NativeBooleanFilter filter, KernelRuntime.MemoryAccount memory, SharedPosting shared) {
+			if (shared == null || shared.predicate != predicate
+					|| !(view instanceof LmdbNativeKernelPartitions.PageWindowView window)
+					|| !Start.unrestricted(row) || !filter.capabilities().replaySafe()
+					|| filter.capabilities().effects() != EffectClass.PURE || !LmdbNativeStructuralPlan.cleanInput(row)
+					|| !directFoldedStr(filter, recipe)) {
+				return null;
+			}
+			var metadata = row.source.accessMetadata();
+			if (metadata == null || metadata.scope() != shared.scope) {
+				return null;
+			}
+			var profile = metadata.lexicalPostings(predicate, recipe.needle(), true);
+			if (!PostingFilter.bounded(profile) || profile.maximumIds() <= CAPACITY) {
+				return null;
+			}
+			// Retain batched decoding unless the necessary driver covers at most one
+			// eighth of the predicate. This selectivity estimate never proves rejection.
+			long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+			return keys < 8 * profile.maximumIds() ? null
+					: shared.borrow(window.postingSource(), recipe, row, memory, true);
+		}
+
+		private static PageCandidates screen(NativeAdjacency view, Recipe recipe, RowState row) {
+			if (!(openBatches(view, recipe, row) instanceof NativeAdjacency.LexicalPostingBatches list)) {
+				return null;
+			}
+			var result = new PageCandidates();
+			if (!list.visitDriver(id -> PostingFilter.add(result.ids, id))) {
+				return null;
+			}
+			row.cursorCancellation().checkpointNow();
+			result.rejectionOnly = true;
+			return result;
 		}
 
 		static PageCandidates open(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
