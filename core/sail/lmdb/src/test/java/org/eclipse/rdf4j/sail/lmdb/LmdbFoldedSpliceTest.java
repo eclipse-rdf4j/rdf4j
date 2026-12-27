@@ -410,6 +410,31 @@ class LmdbFoldedSpliceTest {
 	}
 
 	@Test
+	void sevenInterleavedWorkersRetainExactMembershipAndWeights() {
+		// Even the first pair exceeds sixteen frames. Later workers overlap the entire
+		// accumulated range, so disjoint segment transfer cannot bypass ordered merging.
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var result = stripe(account, 1)) {
+			for (int lane = 2; lane <= 7; lane++) {
+				try (var next = stripe(account, lane)) {
+					result.absorbWorker(next);
+				}
+			}
+			verify(result, 1, 7 * 32_769);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static LmdbTrigramIndex stripe(LmdbAdjacencyMemoryAccount account, int lane) {
+		var result = LmdbTrigramIndex.create(account);
+		for (int i = 0; i < 32_769; i++) {
+			result.add(id(7 * i + lane), TEXT, TEXT.length, 2);
+		}
+		result.sealWorker();
+		return result;
+	}
+
+	@Test
 	void smallerSpliceKeepsCoverageWhenALaterWorkerOverlaps() {
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
 		try (var aggregate = worker(account, 1, 19_000)) {

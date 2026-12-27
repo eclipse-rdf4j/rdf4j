@@ -2955,14 +2955,31 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					postingBytes -= old.bytes();
 				}
 				try {
+					// Zero cannot be a recorded ID. Keep the losing head and decode the
+					// next winner only after the loop's refusal and cancellation checks.
+					long leftHead = 0;
+					long rightHead = 0;
 					long previous = 0;
 					for (long a = 0, b = 0; (a < left.length || b < right.length) && sizes[slot] >= 0;) {
 						if (((a + b) & 1023) == 0) {
 							LmdbLexicalIdSort.checkpoint();
 						}
-						boolean takeLeft = b == right.length
-								|| a < left.length && Long.compareUnsigned(left.id(a), right.id(b)) <= 0;
-						long id = takeLeft ? left.id(a++) : right.id(b++);
+						if (leftHead == 0 && a < left.length) {
+							leftHead = left.id(a);
+						}
+						if (rightHead == 0 && b < right.length) {
+							rightHead = right.id(b);
+						}
+						long id;
+						if (b == right.length || a < left.length && Long.compareUnsigned(leftHead, rightHead) <= 0) {
+							id = leftHead;
+							leftHead = 0;
+							a++;
+						} else {
+							id = rightHead;
+							rightHead = 0;
+							b++;
+						}
 						if (id != previous) {
 							// A speculative rebuild must not evict a sibling while replaying its short prefix.
 							record(slot, id, MAX_BATCHES);
