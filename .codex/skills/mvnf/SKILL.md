@@ -70,8 +70,9 @@ with reliable file identities and change times and cooperative ownership of the 
   The retry always runs the verification lifecycle. It cleans the target unless verified main classes
   survived the failed attempt unchanged, in which case it discards the partial test outputs. Failed targets
   never publish shared snapshots. An explicit JVM `-Duser.home` override disables reuse because it can
-  redirect Maven settings and toolchains outside the checked directories. External JVM argument files
-  also disable reuse. An active Maven startup script such as `~/.mavenrc` can run arbitrary commands
+  redirect Maven settings and toolchains outside the checked directories. External JVM argument files,
+  custom compiler executables and free-form compiler arguments in a POM also disable reuse. They can
+  reference files outside the tracked sources and dependencies. A startup script such as `~/.mavenrc` can run commands
   and change the effective build settings. On POSIX, `mvnf` uses a clean build when it detects one.
   Missing or unreadable inputs invalidate the proof, including entries deep in a source or output tree.
 - Fresh named workspaces can borrow identical installed prerequisites from a verified local snapshot under
@@ -154,7 +155,7 @@ summarize legacy `target/` reports or another workspace's reports.
   need stable source snapshots.
 - Formatting, release, deploy, and source-generator operations remain serialized outside workspace mode because they
   mutate shared source or release state. The workspace runners reject these routes and owned-path overrides.
-- Only the runner can select the fixed LMDB setup and test goals. Forwarded plugin goals remain blocked. Even apparently read-only
+- Only the runner can select the fixed setup and test goals for supported core modules. Forwarded plugin goals remain blocked. Even apparently read-only
   `help:*` or `dependency:*` invocations remain serialized outside workspace mode because plugins can perform
   arbitrary writes. Explicit arguments, inherited `MAVEN_ARGS`, and `.mvn/maven.config` are all validated before
   Maven starts.

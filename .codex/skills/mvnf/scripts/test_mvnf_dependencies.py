@@ -10,6 +10,7 @@ from mvnf_dependencies import (
     covers_prerequisites,
     guaranteed_prerequisites,
     initial_install_flags,
+    read_reusable_model,
     required_test_jars,
     selective_install_flags,
 )
@@ -222,6 +223,52 @@ class SelectiveInstallTest(unittest.TestCase):
             with self.subTest(model=model):
                 self.project("bridge", "bridge", f"<build>{model}</build>")
                 self.assertIsNone(self.flags("api/src/main/java/A.java"))
+
+    def test_custom_compiler_paths_cannot_authorize_an_unchanged_receipt(self) -> None:
+        for options in (
+            "<compilerArgs><arg>--source-path</arg><arg>extra</arg></compilerArgs>",
+            "<compilerArgument>@external.args</compilerArgument>",
+            "<compilerArguments><classpath>../classes</classpath></compilerArguments>",
+            "<testCompilerArgument>-processorpath ../processors</testCompilerArgument>",
+            "<testCompilerArguments><sourcepath>extra</sourcepath></testCompilerArguments>",
+        ):
+            with self.subTest(options=options):
+                self.project("bridge", "bridge", (
+                    "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>"
+                    f"<configuration>{options}</configuration></plugin></plugins></build>"
+                ))
+                with self.assertRaises(OSError):
+                    read_reusable_model(self.root / "bridge/pom.xml")
+                self.assertIsNone(initial_install_flags(self.root, "target"))
+
+    def test_compiler_executable_in_configuration_or_properties_prevents_reuse(self) -> None:
+        override = "<configuration><fork>true</fork><executable>tools/javac</executable></configuration>"
+        prop = "<properties><maven.compiler.executable>tools/javac</maven.compiler.executable></properties>"
+        for body in (
+            "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>"
+            + override + "</plugin></plugins></build>",
+            "<build><pluginManagement><plugins><plugin><groupId>org.apache.maven.plugins</groupId>"
+            "<artifactId>maven-compiler-plugin</artifactId><executions><execution><id>default-testCompile</id>"
+            + override + "</execution></executions></plugin></plugins></pluginManagement></build>",
+            prop,
+            "<profiles><profile><id>external</id>" + prop + "</profile></profiles>",
+        ):
+            with self.subTest(body=body):
+                self.project("bridge", "bridge", body)
+                with self.assertRaises(OSError):
+                    read_reusable_model(self.root / "bridge/pom.xml")
+                self.assertIsNone(initial_install_flags(self.root, "target"))
+
+    def test_unrelated_plugin_executables_do_not_invalidate_the_model(self) -> None:
+        for executable in ("python3", "npm"):
+            with self.subTest(executable=executable):
+                self.project("bridge", "bridge", (
+                    "<build><plugins><plugin><groupId>org.codehaus.mojo</groupId>"
+                    "<artifactId>exec-maven-plugin</artifactId><configuration>"
+                    f"<executable>{executable}</executable></configuration></plugin></plugins></build>"
+                ))
+                read_reusable_model(self.root / "bridge/pom.xml")
+                self.assertIsNotNone(initial_install_flags(self.root, "target"))
 
     def test_bad_module_bad_xml_or_duplicate_ga_decline(self) -> None:
         self.assertIsNone(selective_install_flags(self.root, "missing", frozenset()))

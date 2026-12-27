@@ -39,6 +39,9 @@ def read_reusable_model(pom: Path) -> ET.Element:
 
     if model.find(".//systemPath") is not None:
         raise OSError(f"Untracked system dependency in {pom}")
+    if (model.find("properties/maven.compiler.executable") is not None
+            or model.find("profiles/profile/properties/maven.compiler.executable") is not None):
+        raise OSError(f"External Java compiler in {pom}")
     for build in model.iter("build"):
         if any(build.find(name) is not None for name in (
             "sourceDirectory", "testSourceDirectory", "scriptSourceDirectory", "outputDirectory",
@@ -49,8 +52,16 @@ def read_reusable_model(pom: Path) -> ET.Element:
     generators = SOURCE_GENERATOR_GOALS | {"add-source", "add-test-source", "add-resource", "add-test-resource"}
     custom_roots = ("generatedSourcesDirectory", "generatedTestSourcesDirectory",
                     "compileSourceRoots", "testCompileSourceRoots")
+    # Free-form javac arguments may refer to external class, source and processor
+    # paths or argument files whose contents can change independently of the POM.
+    compiler_inputs = ("executable", "compilerArgs", "compilerArgument", "compilerArguments",
+                       "testCompilerArgument", "testCompilerArguments")
     for plugin in model.iter("plugin"):
         name = plugin.findtext("artifactId", "")
+        if name.strip() == "maven-compiler-plugin" and any(
+            plugin.find(".//configuration/" + key) is not None for key in compiler_inputs
+        ):
+            raise OSError(f"Untracked compiler configuration in {pom}")
         steps = plugin.findall("executions/execution/goals/goal") + plugin.findall("executions/execution/phase")
         if (any(marker in name for marker in SOURCE_GENERATOR_MARKERS)
                 or any((step.text or "").strip() in generators for step in steps)
