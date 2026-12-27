@@ -2811,11 +2811,26 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		private boolean splice(Block source, int slot, Posting left, Posting right) {
+			if (right == null || right.older != null || right.owner != source.owner
+					|| !source.charge.exclusive() || !right.charge.exclusive()) {
+				return false;
+			}
+			// The block may already contain a sibling but no IDs for this slot. Retain the funded
+			// chain and its four inline IDs without allocating a second copy during publication.
+			if (sizes[slot] == 0 && left == null) {
+				if (account != source.account || borrowedIds || ids == null || source.ids == null) {
+					return false;
+				}
+				LmdbLexicalIdSort.checkpoint();
+				System.arraycopy(source.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
+				sizes[slot] = source.sizes[slot];
+				transfer(source, slot, null, right);
+				return true;
+			}
 			// A repeated boundary, overlap or shared incoming header needs normal replay.
 			// Even two short tails can form a complete block together.
-			if (left == null || right == null || right.older != null
+			if (left == null
 					|| left.localEntries() + right.localEntries() <= POSTING_LIMIT && left.older == null
-					|| right.owner != source.owner || !source.charge.exclusive() || !right.charge.exclusive()
 					|| !left.ordered() || !right.ordered()
 					|| Long.compareUnsigned(left.id(left.size - 1), source.inlineId(slot * LIMIT)) >= 0) {
 				return false;
@@ -2831,6 +2846,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			LmdbLexicalIdSort.checkpoint();
+			transfer(source, slot, left, right);
+			return true;
+		}
+
+		private void transfer(Block source, int slot, Posting left, Posting right) {
 			long transferred = right.bytes();
 			// Move the two references without changing their charges. No fallible work
 			// remains between detaching the input and installing the new head.
@@ -2841,7 +2861,6 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			right.owner = owner;
 			postings[slot] = right;
 			postingBytes += transferred;
-			return true;
 		}
 
 		// Once the bounded duplicate pass would overflow, combining interleaved worker histories
@@ -2944,11 +2963,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					// sealed block. A repeated worker boundary must not consume the budget twice.
 					var tail = postings == INLINE_ONLY ? null : postings[i];
 					if (consume && batches == MAX_BATCHES && i >= firstFolded && i < firstWildcard
-							&& sizes[i] > 0 && source.sizes[i] > 0) {
+							&& sizes[i] >= 0 && source.sizes[i] > 0) {
 						if (splice(source, i, tail, list)) {
 							continue;
 						}
-						if ((list != null && list.multiBatch() || tail != null && tail.multiBatch())
+						if (sizes[i] > 0 && (list != null && list.multiBatch() || tail != null && tail.multiBatch())
 								&& mergeWorkers(writer, source, i, i - firstFolded)) {
 							continue;
 						}

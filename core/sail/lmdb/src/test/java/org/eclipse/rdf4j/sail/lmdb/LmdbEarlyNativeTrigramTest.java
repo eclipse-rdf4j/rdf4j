@@ -37,6 +37,50 @@ class LmdbEarlyNativeTrigramTest {
 	private static final long FOLDED_COM = 0x5000_0000_0063_6f6dL;
 
 	@Test
+	void consumeFundedWorkerStreamIntoEmptySlotBesideOccupiedSibling(@TempDir Path root) throws IOException {
+		int roots = 16 * BATCH + 1;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		Path file = root.resolve("payload");
+		try (var dest = worker(account, LARGE, LmdbLexicalAnchors.ALL, "")) {
+			// The neighbouring folded key forces a merge into an existing block.
+			dest.add(id(roots + 1), "CoN".toCharArray(), 3, 3);
+			dest.sealWorker();
+			long payload;
+			try (var source = worker(account, LARGE, LmdbLexicalAnchors.ALL, "")) {
+				fill(source, 1, roots, 1);
+				source.sealWorker();
+				checkStream(source, roots);
+				payload = nativeBytes(account);
+				assertThat(payload).isPositive();
+				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+					assertThat(hold).isNotNull();
+					dest.absorbWorker(source);
+				}
+			}
+			dest.finishPublication();
+			assertThat(dest.count(FOLDED_COM)).isEqualTo(roots);
+			assertThat(dest.candidates("con", true)).containsExactly(id(roots + 1));
+			assertThat(dest.candidateBatches("com", true, null)).as("retain funded sibling stream").isNotNull();
+			checkStream(dest, roots);
+			assertThat(nativeBytes(account)).isEqualTo(payload);
+			assertThat(account.totalChargedBytes()).isEqualTo(dest.bytes());
+			try (var data = Files.newOutputStream(file); var out = new LmdbSnapshotOutput(descriptor, data)) {
+				dest.writeSnapshot(out);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var data = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			assertThat(restored.count(FOLDED_COM)).isEqualTo(roots);
+			assertThat(restored.candidates("con", true)).containsExactly(id(roots + 1));
+			checkStream(restored, roots);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "false")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
 	void fifthFoldedIdTakesPriorityOverFirstLongWindow() {
