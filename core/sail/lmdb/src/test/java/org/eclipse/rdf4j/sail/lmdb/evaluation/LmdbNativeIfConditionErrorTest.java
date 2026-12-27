@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -81,7 +82,10 @@ class LmdbNativeIfConditionErrorTest {
 			"SELECT (SUM(IF(?v > 5, 1, 0)) AS ?n) WHERE { ?s ex:k ?k OPTIONAL { ?s ex:v ?v } }",
 			"SELECT (COUNT(IF(?v > 5, 1, 0)) AS ?n) WHERE { ?s ex:v ?v }",
 			"SELECT (COUNT(*) AS ?n) WHERE { ?s ex:k ?k OPTIONAL { ?s ex:v ?v } "
-					+ "FILTER(IF(?v > 5, ?k > 500, ?k < 100)) }"
+					+ "FILTER(IF(?v > 5, ?k > 500, ?k < 100)) }",
+			"SELECT (SUM(IF(?v = ex:unknown, 1, 0)) AS ?n) WHERE { ?s ex:v ?v }",
+			"SELECT (SUM(IF(sameTerm(?v, \"unknown\"), 1, 0)) AS ?n) WHERE { ?s ex:v ?v }",
+			"SELECT (SUM(IF(sameTerm(?v, \"unknown\"@en), 1, 0)) AS ?n) WHERE { ?s ex:v ?v }"
 	})
 	void theConditionRunsWithoutReadingTerms(String text) {
 		load((connection, vf) -> {
@@ -162,6 +166,143 @@ class LmdbNativeIfConditionErrorTest {
 		softly.assertAll();
 	}
 
+	/** The two cases of the review: the store holds neither {@code ex:unknown} nor {@code "gamma"}. */
+	@Test
+	void aComputedTermEqualsAConstantTheStoreDoesNotHold() {
+		loadLabels();
+		assertThat(rows(lmdb, PREFIXES + "SELECT (SUM(IF(?c = ex:unknown, 1, 0)) AS ?n) WHERE { ?s ex:label ?l "
+				+ "OPTIONAL { ?s ex:type ?t } BIND(COALESCE(?t, ex:unknown) AS ?c) }"))
+						.containsExactly("[n=" + integer(3) + "]");
+		assertThat(rows(lmdb, PREFIXES + "SELECT (SUM(IF(sameTerm(?m, \"gamma\"), 1, 0)) AS ?n) WHERE { "
+				+ "?s ex:label ?l BIND(LCASE(?l) AS ?m) }")).containsExactly("[n=" + integer(1) + "]");
+	}
+
+	/** Each source binds ?c, in some or all rows, to a term that only the query itself produces. */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"OPTIONAL { ?s ex:type ?t } BIND(COALESCE(?t, ex:unknown) AS ?c)",
+			"OPTIONAL { ?s ex:type ?t } BIND(IF(BOUND(?t), ex:unknown, ?missing) AS ?c)",
+			"BIND(ex:unknown AS ?c)",
+			"BIND(IRI(CONCAT(STR(ex:), \"unknown\")) AS ?c)",
+			"BIND(LCASE(?l) AS ?c)",
+			"BIND(STRLANG(LCASE(STR(?l)), \"en\") AS ?c)",
+			"VALUES ?c { ex:unknown ex:T UNDEF }",
+			"VALUES ?c { \"gamma\" \"gamma\"@en \"GAMMA\" 7 }"
+	})
+	void anAbsentConstantIsComparedWithTheTermsOfTheQuery(String source) {
+		loadLabels();
+		assertSameRows("?s ex:label ?l ; ex:k ?k " + source);
+	}
+
+	/** The compared variable takes its term over from another one, so nothing beside it shows where it came from. */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"OPTIONAL { ?s ex:type ?t } BIND(COALESCE(?t, ex:unknown) AS ?x) BIND(?x AS ?c)",
+			"BIND(LCASE(?l) AS ?x) BIND(?x AS ?c)",
+			"{ SELECT ?s (COALESCE(?t, ex:unknown) AS ?c) WHERE { ?s ex:k ?i OPTIONAL { ?s ex:type ?t } } }",
+			"{ SELECT ?s (LCASE(?i) AS ?c) WHERE { ?s ex:label ?i } }",
+			"{ ?s ex:type ?c } UNION { ?s ex:k ?i BIND(ex:unknown AS ?c) }",
+			"OPTIONAL { ?s ex:type ?t BIND(ex:unknown AS ?c) }"
+	})
+	void anAbsentConstantIsComparedWithACopiedTerm(String source) {
+		loadLabels();
+		assertSameRows("?s ex:label ?l ; ex:k ?k " + source);
+	}
+
+	/** Two variables with different ids can hold one term, and two stored variables never do. */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"BIND(LCASE(?l) AS ?c) BIND(LCASE(UCASE(?l)) AS ?d)",
+			"BIND(STRLANG(LCASE(STR(?l)), \"en\") AS ?c) BIND(STRLANG(LCASE(STR(?l)), \"EN\") AS ?d)",
+			"BIND(?l AS ?c) OPTIONAL { ?s ex:type ?d }"
+	})
+	void twoVariablesAreComparedByTerm(String source) {
+		loadLabels();
+		assertSameRows("?s ex:label ?l ; ex:k ?k " + source,
+				List.of("sameTerm(?c, ?d)", "!sameTerm(?c, ?d)", "sameTerm(?d, ?c) || ?k = 2"));
+	}
+
+	@Test
+	void aConstantIsFoundOnceTheStoreHoldsIt() {
+		loadLabels();
+		String query = PREFIXES + "SELECT ?s ?r WHERE { ?s ex:k ?k OPTIONAL { ?s ex:type ?t } "
+				+ "BIND(IF(?t = ex:unknown, 1, 0) AS ?r) }";
+		try (SailRepositoryConnection connection = lmdb.getConnection();
+				SailRepositoryConnection expected = memory.getConnection()) {
+			assertThat(rows(connection, query)).isEqualTo(rows(expected, query));
+			for (SailRepositoryConnection each : List.of(connection, expected)) {
+				ValueFactory values = each.getValueFactory();
+				each.begin();
+				each.add(values.createIRI(EX, "s3"), values.createIRI(EX, "type"), values.createIRI(EX, "unknown"));
+			}
+			assertThat(rows(connection, query)).isEqualTo(rows(expected, query));
+			connection.commit();
+			expected.commit();
+			assertThat(rows(connection, query)).isEqualTo(rows(expected, query))
+					.anyMatch(row -> row.contains("r=" + integer(1)));
+		}
+	}
+
+	private void assertSameRows(String pattern) {
+		assertSameRows(pattern, List.of(
+				"?c = ex:unknown",
+				"?c != ex:unknown",
+				"sameTerm(?c, ex:unknown)",
+				"sameTerm(ex:unknown, ?c)",
+				"!sameTerm(?c, ex:unknown)",
+				"?c = ex:T",
+				"?c = \"gamma\"",
+				"sameTerm(?c, \"gamma\")",
+				"!sameTerm(?c, \"gamma\")",
+				"sameTerm(?c, \"gamma\"@en)",
+				"sameTerm(?c, \"gamma\"@EN)",
+				"sameTerm(?c, \"GAMMA\")",
+				"?c = ex:unknown || sameTerm(?c, \"gamma\")",
+				"?c = ex:other"));
+	}
+
+	private void assertSameRows(String pattern, List<String> conditions) {
+		SoftAssertions softly = new SoftAssertions();
+		for (String condition : conditions) {
+			for (String query : List.of(
+					"SELECT (SUM(IF(" + condition + ", 1, 0)) AS ?n) WHERE { " + pattern + " }",
+					"SELECT (COUNT(IF(" + condition + ", ?k, ?missing)) AS ?n) WHERE { " + pattern + " }",
+					"SELECT (SUM(xsd:integer(" + condition + ")) AS ?n) WHERE { " + pattern + " }",
+					"SELECT ?s (MAX(IF(" + condition + ", ?k, -1)) AS ?n) WHERE { " + pattern + " } GROUP BY ?s",
+					"SELECT ?r (COUNT(*) AS ?n) WHERE { " + pattern + " BIND(IF(" + condition
+							+ ", \"yes\", \"no\") AS ?r) } GROUP BY ?r",
+					"SELECT ?s ?c ?r WHERE { " + pattern + " BIND(COALESCE(IF(" + condition
+							+ ", 1, 0), \"error\") AS ?r) }",
+					"SELECT ?s ?c ?r WHERE { " + pattern + " BIND(" + condition + " AS ?r) }",
+					"SELECT ?s ?c WHERE { " + pattern + " FILTER(IF(" + condition + ", ?k < 3, ?k > 1)) }",
+					"SELECT ?s ?c WHERE { " + pattern + " FILTER(" + condition + ") }",
+					"SELECT (COUNT(*) AS ?n) WHERE { " + pattern + " FILTER(" + condition + ") }",
+					"SELECT ?s ?c WHERE { " + pattern + " FILTER(!(" + condition + ")) }",
+					"SELECT ?s ?c WHERE { " + pattern + " FILTER(COALESCE(" + condition + ", ?k = 1)) }")) {
+				softly.assertThat(rows(lmdb, PREFIXES + query)).as(query).isEqualTo(rows(memory, PREFIXES + query));
+			}
+		}
+		softly.assertAll();
+	}
+
+	/** Four subjects, one of them with a type. "gamma", ex:unknown and ex:other are in no statement. */
+	private void loadLabels() {
+		load((connection, vf) -> {
+			List<Literal> labels = List.of(vf.createLiteral("GAMMA"), vf.createLiteral("a"),
+					vf.createLiteral("GAMMA", "en"), vf.createLiteral("b"));
+			for (int i = 0; i < labels.size(); i++) {
+				IRI subject = vf.createIRI(EX, "s" + i);
+				connection.add(subject, vf.createIRI(EX, "k"), vf.createLiteral(i));
+				connection.add(subject, vf.createIRI(EX, "label"), labels.get(i));
+			}
+			connection.add(vf.createIRI(EX, "s1"), vf.createIRI(EX, "type"), vf.createIRI(EX, "T"));
+		});
+	}
+
+	private static String integer(int value) {
+		return SimpleValueFactory.getInstance().createLiteral(Integer.toString(value), XSD.INTEGER).toString();
+	}
+
 	private void loadValues() {
 		ValueFactory values = SimpleValueFactory.getInstance();
 		List<Value> stored = List.of(
@@ -209,18 +350,22 @@ class LmdbNativeIfConditionErrorTest {
 
 	private static List<String> rows(SailRepository repository, String text) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(text);
-			query.setLmdbResultCacheRequested(false);
-			List<String> rows = new ArrayList<>();
-			for (BindingSet row : QueryResults.asList(query.evaluate())) {
-				List<String> cells = new ArrayList<>();
-				row.forEach(binding -> cells.add(binding.getName() + "=" + text(binding.getValue())));
-				cells.sort(null);
-				rows.add(cells.toString());
-			}
-			rows.sort(null);
-			return rows;
+			return rows(connection, text);
 		}
+	}
+
+	private static List<String> rows(SailRepositoryConnection connection, String text) {
+		SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		List<String> rows = new ArrayList<>();
+		for (BindingSet row : QueryResults.asList(query.evaluate())) {
+			List<String> cells = new ArrayList<>();
+			row.forEach(binding -> cells.add(binding.getName() + "=" + text(binding.getValue())));
+			cells.sort(null);
+			rows.add(cells.toString());
+		}
+		rows.sort(null);
+		return rows;
 	}
 
 	private static String text(Value value) {
