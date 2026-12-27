@@ -31,13 +31,22 @@ class LmdbFoldedSpliceTest {
 
 	@Test
 	void disjointWorkersWithDifferentTailsNeedNoMergeRoom(@TempDir Path dir) throws IOException {
+		disjointWorkers(dir, false);
+	}
+
+	@Test
+	void reverseDisjointWorkersWithDifferentTailsNeedNoMergeRoom(@TempDir Path dir) throws IOException {
+		disjointWorkers(dir, true);
+	}
+
+	private static void disjointWorkers(Path dir, boolean reverse) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		int roots = 65_536 + 37;
 		int end = roots + 65_536 + 1229;
 		var payload = dir.resolve("payload");
 		var descriptor = new ByteArrayOutputStream();
-		try (var dest = worker(account, 1, roots)) {
-			try (var part = worker(account, roots + 1, end)) {
+		try (var dest = worker(account, reverse ? roots + 1 : 1, reverse ? end : roots)) {
+			try (var part = worker(account, reverse ? 1 : roots + 1, reverse ? roots : end)) {
 				long retained = account.totalChargedBytes();
 				try (var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
 					assertThat(hold).isNotNull();
@@ -176,6 +185,29 @@ class LmdbFoldedSpliceTest {
 	}
 
 	@Test
+	void earlierWorkerWithSharedBoundaryOrBorrowedIdsKeepsBothWeightsAndOneMembership() {
+		for (boolean sharedBoundary : new boolean[] { true, false }) {
+			var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+			int start = sharedBoundary ? 40_000 : 40_001;
+			try (var dest = worker(account, start, 80_000);
+					var pinned = LmdbTrigramIndex.create(account)) {
+				try (var part = worker(account, 1, 40_000)) {
+					if (!sharedBoundary) {
+						pinned.merge(part);
+					}
+					dest.absorbWorker(part);
+				}
+				if (!sharedBoundary) {
+					verify(pinned, 1, 40_000);
+				}
+				assertThat(dest.count(0x5000_0000_0063_6f6dL)).isEqualTo(2L * (80_000 + (sharedBoundary ? 1 : 0)));
+				verifyIds(dest, 1, 80_000);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void retainedWorkerAndOverlappingSuccessorStayExact() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		try (var pinned = LmdbTrigramIndex.create(account);
@@ -252,9 +284,14 @@ class LmdbFoldedSpliceTest {
 
 	@Test
 	void cancellationBeforeTransferKeepsThePrivateSourceIntact() {
+		cancelTransfer(1, 40_001, 40_002, 84_001);
+		cancelTransfer(40_002, 84_001, 1, 40_001);
+	}
+
+	private static void cancelTransfer(int start, int end, int otherStart, int otherEnd) {
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
-		try (var dest = worker(account, 1, 40_001);
-				var part = worker(account, 40_002, 84_001);
+		try (var dest = worker(account, start, end);
+				var part = worker(account, otherStart, otherEnd);
 				var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
 			assertThat(hold).isNotNull();
 			try {
@@ -264,7 +301,7 @@ class LmdbFoldedSpliceTest {
 			} finally {
 				Thread.interrupted();
 			}
-			verify(part, 40_002, 84_001);
+			verify(part, otherStart, otherEnd);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

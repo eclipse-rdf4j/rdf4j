@@ -2839,15 +2839,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				LmdbLexicalIdSort.checkpoint();
 				System.arraycopy(source.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
 				sizes[slot] = source.sizes[slot];
-				transfer(source, slot, null, right);
+				transfer(source, slot, null, right, false);
 				return true;
 			}
 			// A repeated boundary, overlap or shared incoming header needs normal replay.
 			// Even two short tails can form a complete block together.
 			if (left == null
 					|| left.localEntries() + right.localEntries() <= POSTING_LIMIT && left.older == null
-					|| !left.ordered() || !right.ordered()
-					|| Long.compareUnsigned(left.id(left.size - 1), source.inlineId(slot * LIMIT)) >= 0) {
+					|| !left.ordered() || !right.ordered()) {
+				return false;
+			}
+			// A later worker can arrive first. Prepending changes both the existing tail link and
+			// the inline prefix, so only join two private, unspliced runs in the same account.
+			boolean prepend = Long.compareUnsigned(left.id(left.size - 1), source.inlineId(slot * LIMIT)) >= 0;
+			if (prepend && (left.older != null || account != source.account || left.owner != owner
+					|| !charge.exclusive() || !left.charge.exclusive() || !idCharge.exclusive()
+					|| borrowedIds || ids == null || source.ids == null
+					|| Long.compareUnsigned(right.id(right.size - 1), inlineId(slot * LIMIT)) >= 0)) {
 				return false;
 			}
 			long length = left.entries() + right.entries();
@@ -2861,20 +2869,27 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			LmdbLexicalIdSort.checkpoint();
-			transfer(source, slot, left, right);
+			if (prepend) {
+				System.arraycopy(source.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
+			}
+			transfer(source, slot, left, right, prepend);
 			return true;
 		}
 
-		private void transfer(Block source, int slot, Posting left, Posting right) {
+		private void transfer(Block source, int slot, Posting left, Posting right, boolean prepend) {
 			long transferred = right.bytes();
 			// Move the two references without changing their charges. No fallible work
 			// remains between detaching the input and installing the new head.
 			source.postings[slot] = null;
 			source.sizes[slot] = -1;
 			source.postingBytes -= transferred;
-			right.older = left;
 			right.owner = owner;
-			postings[slot] = right;
+			if (prepend) {
+				left.older = right;
+			} else {
+				right.older = left;
+				postings[slot] = right;
+			}
 			postingBytes += transferred;
 		}
 
