@@ -3733,7 +3733,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/** Conservative upper bound: false proves every successful path step must consume a statement. */
-	private static boolean pathStepMayBeNullable(TupleExpr expression) {
+	static boolean pathStepMayBeNullable(TupleExpr expression) {
 		if (expression instanceof StatementPattern || expression instanceof EmptySet) {
 			return false;
 		}

@@ -241,7 +241,13 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return null;
 		}
 		if (domain.ids.length == 0) {
-			return SlotPlan.empty();
+			// No constant has a store id. That excludes every row only when a statement supplies the variable: the
+			// query itself can produce such a term, and the ordinary join then compares it with the constants.
+			// Inside EXISTS any variable can hold a term of the outer row, so all of them count as substituted there.
+			boolean insideExists = entrySubstituted(join);
+			return StoredTermBindings.suppliesEverySolution(join, domain.variable,
+					name -> insideExists || context.getSubstitutionBindingNames().contains(name)) ? SlotPlan.empty()
+							: null;
 		}
 
 		if (!duplicateInsensitive && optimizerDomain.repeatedRows()) {
@@ -434,7 +440,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			long id = idOf(value, layout.positionMask(variable));
 			if (id == UNKNOWN) {
 				// A dictionary value absent from the current snapshot cannot match a statement. Dropping it is
-				// equivalent to the optimizer-produced VALUES join and keeps mixed present/missing domains useful.
+				// equivalent to the optimizer-produced VALUES join as long as a statement supplies the variable, which
+				// the caller checks, and keeps mixed present/missing domains useful.
 				// It never reaches the physical probe stage, so it is not a probe in the telemetry either.
 				continue;
 			}
