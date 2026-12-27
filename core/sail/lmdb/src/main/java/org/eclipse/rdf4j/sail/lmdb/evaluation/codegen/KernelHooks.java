@@ -55,6 +55,11 @@ public interface KernelHooks {
 			return 0;
 		}
 
+		/** Page ordinals are relative to the bound worker window, including after a clipped skip. */
+		default int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce, long pageOrdinal) {
+			return tryAdvanceShard(pages, reduce);
+		}
+
 		/** Keep the interpreter unless the worker confirms the generated expression's shape. */
 		default void specializeMask(String shape, MaskReducer reducer) {
 		}

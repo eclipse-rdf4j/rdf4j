@@ -333,7 +333,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 					matchedWeight = 0;
 				}
 				program.finishPage();
-				int consumed = program.tryAdvanceShard(pages, false);
+				int consumed = program.tryAdvanceShard(pages, false, ordinal);
 				if (consumed < 0) {
 					ordinal -= consumed;
 					filter.recordPageOutcome(false, pages.quadCount());

@@ -23,7 +23,9 @@ import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.stream.LongStream;
 
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -33,6 +35,77 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class ImmutablePagedQuadCsfIndexTest {
 	private static final String SHARD_TARGET_PAGES_PROPERTY = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages";
+
+	@Test
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "4")
+	void skipShardPages() {
+		int size = CompactCsfPageFormat.MAX_ROWS_PER_PAGE;
+		var rows = irregularRows(8 * size);
+		try (var index = build(1, 0, 0, rows)) {
+			var domain = index.keyDomain(0, 0);
+			var reference = domain.pageCursor();
+			long[] quads = new long[index.pageCount()];
+			for (int i = 0; i < quads.length; i++) {
+				assertThat(reference.advance()).isTrue();
+				quads[i] = reference.quads();
+			}
+			assertThat(Arrays.stream(quads).sum()).isEqualTo(8L * size);
+			assertThat(index.shardForPage(0)).isEqualTo(index.shardForPage(3));
+			assertThat(index.shardForPage(4)).isNotEqualTo(index.shardForPage(3));
+			var boundary = domain.pageCursor(3, 8);
+			assertThat(boundary.advance()).isTrue();
+			assertThat(boundary.trySkipShardPages(n -> 0)).isZero();
+			assertThat(boundary.firstRoot()).isEqualTo(rows.get(3 * size).row);
+			assertThat(boundary.trySkipShardPages(n -> n)).isEqualTo(4);
+			assertThat(boundary.quads()).isEqualTo(4L * size);
+			assertThat(boundary.advance()).isFalse();
+			assertThat(boundary.payloadOpens()).isZero();
+
+			var physical = domain.pageCursor(1, 7);
+			var pages = AdjacencyEngagementTestAccess.directPage(physical);
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.trySkipShardPages(n -> 0)).isZero();
+			assertThatThrownBy(() -> pages.trySkipShardPages(n -> n + 1)).isInstanceOf(IllegalArgumentException.class);
+			assertThatThrownBy(() -> pages.trySkipShardPages(n -> -1)).isInstanceOf(IllegalArgumentException.class);
+			assertThat(pages.quadCount()).isEqualTo(quads[1]);
+			assertThat(pages.trySkipShardPages(n -> {
+				assertThat(n).isEqualTo(2);
+				return n;
+			})).isEqualTo(2);
+			assertThat(pages.quadCount()).isEqualTo(quads[2] + quads[3]);
+			assertThatThrownBy(pages::rowCount).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> pages.trySkipShardPages(n -> {
+				throw new IllegalStateException("cancelled");
+			})).hasMessage("cancelled");
+			assertThat(pages.quadCount()).isEqualTo(quads[2] + quads[3]);
+			assertThat(pages.trySkipShardPages(n -> {
+				assertThat(n).isEqualTo(3);
+				return 1;
+			})).isOne();
+			assertThat(pages.quadCount()).isEqualTo(quads[4]);
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.quadCount()).isEqualTo(quads[5]);
+			assertThat(pages.firstRow()).isEqualTo(rows.get(5 * size).row);
+			assertThat(pages.trySkipShardPages(n -> n)).isOne();
+			assertThat(pages.quadCount()).isEqualTo(quads[6]);
+			assertThat(pages.trySkipShardPages(n -> {
+				throw new AssertionError("exhausted");
+			})).isZero();
+			assertThat(pages.advance()).isFalse();
+			assertThat(physical.payloadOpens()).isZero();
+		}
+		try (var index = build(1, 0, 0, List.of(new Row(id(1, 1), LongStream.rangeClosed(1, 80000).toArray(),
+				new long[80000])))) {
+			var pages = index.keyDomain(0, 0).pageCursor();
+			assertThat(index.pageCount()).isGreaterThan(1);
+			assertThat(pages.advance()).isTrue();
+			long head = pages.quads();
+			assertThat(pages.trySkipShardPages(n -> n)).isEqualTo(index.pageCount() - 1);
+			assertThat(pages.quads()).isEqualTo(80000 - head);
+			assertThat(pages.payloadOpens()).isZero();
+			assertThat(pages.advance()).isFalse();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "1")

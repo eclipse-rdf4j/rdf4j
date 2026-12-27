@@ -18,6 +18,7 @@ import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongUnaryOperator;
 import java.util.function.ToIntFunction;
@@ -1322,6 +1323,11 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		@Override
 		public int consumedShardCount() {
 			return delegate.consumedShardCount();
+		}
+
+		@Override
+		public int trySkipShardPages(IntUnaryOperator skipPrefix) {
+			return overlay == null ? delegate.trySkipShardPages(skipPrefix) : 0;
 		}
 
 		@Override

@@ -61,6 +61,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private long languageMin, languageMax;
 	private long firstUnits, lastUnits;
 	private int termBands, pageBands;
+	private final int[] termBins = new int[7];
+	private final int[] pageBins = new int[7];
+	private final long[] termPrefixes = new long[4];
+	private final long[] pagePrefixes = new long[4];
 
 	private final int[] tagWeights = new int[26 * 26];
 	private final short[] seenTags = new short[tagWeights.length];
@@ -105,6 +109,35 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return ~pageBands & 0x1fc00;
 	}
 
+	// The lowest populated band receives the group's byte. Other bands retain the page proof.
+	int scalarSlices() {
+		int band = Integer.numberOfTrailingZeros(pageBands & 0x1fc00);
+		if (band > 16) {
+			return 0;
+		}
+		int result = 0;
+		for (int bits = pageBins[band - 10]; bits != 0; bits &= bits - 1) {
+			result |= 1 << (Integer.numberOfTrailingZeros(bits) >>> 2);
+		}
+		return result;
+	}
+
+	int pageSlices() {
+		int active = pageBands >>> 10;
+		int present = 0;
+		for (int bands = active; bands != 0; bands &= bands - 1) {
+			int band = Integer.numberOfTrailingZeros(bands);
+			for (int bits = pageBins[band]; bits != 0; bits &= bits - 1) {
+				present |= LmdbPageSummaries.sliceBit(active, band, Integer.numberOfTrailingZeros(bits));
+			}
+		}
+		return present;
+	}
+
+	long prefixWord(int word) {
+		return pagePrefixes[word];
+	}
+
 	void reset() {
 		incompletePage = false;
 		if (runs != null) {
@@ -115,6 +148,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 		firstUnits = Long.MIN_VALUE;
 		pageBands = 0;
+		Arrays.fill(pageBins, 0);
+		Arrays.fill(pagePrefixes, 0);
 		lastUnits = 0;
 		languageMin = languageMax = 0;
 		shortest = Integer.MAX_VALUE;
@@ -373,6 +408,15 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return true;
 		}
 		pageBands |= termBands;
+		if (termBands != 0) {
+			for (int bands = termBands >>> 10; bands != 0; bands &= bands - 1) {
+				int band = Integer.numberOfTrailingZeros(bands);
+				pageBins[band] |= termBins[band];
+			}
+			for (int i = 0; i < 4; i++) {
+				pagePrefixes[i] |= termPrefixes[i];
+			}
+		}
 		boolean first = shortest == Integer.MAX_VALUE;
 		if (units != 0) {
 			firstUnits |= 1L << current[0];
@@ -752,6 +796,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		int count = 0;
 		int point = 0;
 		int bands = 0;
+		if (termBands != 0) {
+			Arrays.fill(termPrefixes, 0);
+			Arrays.fill(termBins, 0);
+		}
 		int pending = 0;
 		int minimum = 0;
 		for (int base = 0; base < size;) {
@@ -792,7 +840,13 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 							|| point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE) {
 						return false;
 					}
-					bands |= Integer.highestOneBit(Math.min(point, 0x10000));
+					if (point >= 0x400) {
+						int band = 31 - Integer.numberOfLeadingZeros(Math.min(point, 0x10000));
+						bands |= 1 << band;
+						termBins[band - 10] |= 1 << LmdbPageSummaries.scalarBin(point, band);
+						int high = LmdbPageSummaries.scalarPrefix(point);
+						termPrefixes[high >>> 6] |= 1L << high;
+					}
 				} else if (b < 0x80) {
 					point = b;
 				} else if (b >= 0xc2 && b <= 0xf4) {

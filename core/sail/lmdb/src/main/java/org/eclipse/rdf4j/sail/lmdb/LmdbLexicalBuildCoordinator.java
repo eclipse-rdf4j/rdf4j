@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LEXICAL_GROUP_PAGES;
 
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
 import java.util.Arrays;
@@ -263,7 +265,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		long bytes = 96L + (long) pageCount * (WORDS * Long.BYTES + Long.BYTES);
-		var charge = account.tryReserveLexicalFragment(bytes, scratch + bytes);
+		int prefixWords = LmdbAdjacencyPlane.isOutgoing(plane)
+				? 0
+				: Math.ceilDiv(pageCount, LEXICAL_GROUP_PAGES) * 4;
+		long withPrefixes = bytes + (prefixWords == 0 ? 0 : 16L + prefixWords * Long.BYTES);
+		var charge = account.tryReserveLexicalFragment(withPrefixes, scratch + withPrefixes);
+		if (charge == null && prefixWords != 0) {
+			prefixWords = 0;
+			charge = account.tryReserveLexicalFragment(bytes, scratch + bytes);
+		} else {
+			bytes = withPrefixes;
+		}
 		if (charge == null) {
 			// Never compact away a gap in the physical ordinal map.
 			mapIncomplete = true;
@@ -273,7 +285,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		try {
-			Fragment fragment = new Fragment(index, plane, charge, pageCount);
+			Fragment fragment = new Fragment(index, plane, charge, pageCount, prefixWords);
 			charge.allocated();
 			index.retain();
 			fragments[ordinal] = fragment;
@@ -378,6 +390,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		final LexicalFragmentCharge charge;
 		final long[] data;
 		final LmdbLexicalRuns[] runs;
+		private static final VarHandle WORD = MethodHandles.arrayElementVarHandle(long[].class);
+		final long[] prefixes;
 		long dictionary;
 		long inline;
 		long eligible;
@@ -390,12 +404,28 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 		long page;
 
-		Fragment(ImmutablePagedQuadCsfIndex index, int plane, LexicalFragmentCharge charge, int pageCount) {
+		Fragment(ImmutablePagedQuadCsfIndex index, int plane, LexicalFragmentCharge charge, int pageCount,
+				int prefixWords) {
+			prefixes = prefixWords == 0 ? null : new long[prefixWords];
 			this.index = index;
 			this.plane = plane;
 			this.charge = charge;
 			data = new long[pageCount * WORDS];
 			runs = LmdbAdjacencyPlane.isOutgoing(plane) ? null : new LmdbLexicalRuns[pageCount];
+		}
+
+		// A fragment stripe may straddle two final shards. Both then receive a conservative
+		// superset. Publish nonempty words once per finished page, never per term.
+		void collectPrefixes(int offset, LmdbLexicalAccumulator acc) {
+			if (prefixes != null) {
+				int first = offset / WORDS / LEXICAL_GROUP_PAGES * 4;
+				for (int j = 0; j < 4; j++) {
+					long word = acc.prefixWord(j);
+					if (word != 0) {
+						WORD.getAndBitwiseOr(prefixes, first + j, word);
+					}
+				}
+			}
 		}
 
 		// Complete small predicates are cheap to scan. A boundary can be a tiny tail of a
@@ -782,6 +812,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			var fragment = chunk.fragment;
 			accepted &= !accumulator.hasUnprovenLiterals();
 			if (accepted && !iri && fragment.runs != null) {
+				fragment.collectPrefixes(chunk.offset, accumulator);
 				runs.finish(fragment.runs, chunk.offset / WORDS);
 			}
 			writePage(cursor, accumulator, fragment.data, chunk.offset, iri ? cursor.quads() : 0,
@@ -1484,6 +1515,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 							literals += result;
 						}
 						if (!iri && fragment.runs != null) {
+							fragment.collectPrefixes(offset, acc);
 							runs.finish(fragment.runs, offset / WORDS);
 						}
 						valid++;
@@ -1632,9 +1664,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			} else {
 				acc.collectPageWinners();
 				acc.write(target, offset);
-				// The temporary IRI tag has an int-sized nonzero quad count. For literals its
-				// low half stays zero and seven absence bits travel only as far as installation.
-				target[offset + WORDS - 1] = (long) acc.absentBands() << 32;
+				// The low half is zero only for literals. The high half carries the group byte,
+				// seven absent bands (bits 10..16) and the adaptive page mask (bits 17..28).
+				target[offset + WORDS
+						- 1] = (long) (acc.absentBands() | acc.scalarSlices() | acc.pageSlices() << 17) << 32;
 			}
 		} else if (!missing) {
 			target[offset + 5] = -1;
@@ -1866,8 +1899,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		for (int p = 0; table != null && p < predicateCount; p++) {
 			for (int plane = 0; plane < 4; plane++) {
 				int slot = p * 4 + plane;
-				long expected = base.keyDomain(p, plane).pageCount();
+				var geometry = base.keyDomain(p, plane);
+				long expected = geometry.pageCount();
 				int source = literalSource(p, plane);
+				int groupBand = Integer.MAX_VALUE;
+				int groupSlices = 0;
+				var prefixes = source == 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
+						? table.beginPrefixes(slot, geometry)
+						: null;
 				long page = 0;
 				boolean complete = true;
 				for (Fragment f : fragments) {
@@ -1887,7 +1926,29 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						int i = f.offset;
 						boolean iri = (int) f.data[i + WORDS - 1] != 0;
 						boolean eligiblePage = iri || f.data[i + 1] != 0;
-						if (!table.install(slot, expected, page, f.data, i)) {
+						if (page % LEXICAL_GROUP_PAGES == 0) {
+							groupBand = Integer.MAX_VALUE;
+							groupSlices = 0;
+						}
+						if (!iri && eligiblePage) {
+							int tag = (int) (f.data[i + WORDS - 1] >>> 32);
+							int band = Integer.numberOfTrailingZeros(~tag & 0x1fc00);
+							if (band < groupBand) {
+								groupBand = band;
+								groupSlices = 0;
+							}
+							if (band == groupBand) {
+								groupSlices |= tag & 255;
+							}
+						}
+						boolean installedPage = table.install(slot, expected, page, f.data, i);
+						if (prefixes != null) {
+							boolean known = installedPage && !iri && eligiblePage;
+							prefixes.add((int) page, known ? f.prefixes : null,
+									i / WORDS / LEXICAL_GROUP_PAGES * 4,
+									known ? (int) (f.data[i + WORDS - 1] >>> 32) : -1);
+						}
+						if (!installedPage) {
 							if (eligiblePage) {
 								refusals++;
 							}
@@ -1897,6 +1958,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						installed++;
 						if (eligiblePage) {
 							installedEligible++;
+						}
+						if (groupSlices != 0 && (page + 1) % LEXICAL_GROUP_PAGES == 0) {
+							table.plane(slot).block(page).sealSlices(groupSlices);
 						}
 						if (!iri && f.runs != null && f.runs[i / WORDS] != null) {
 							table.installRuns(slot, (int) page, f.runs[i / WORDS]);

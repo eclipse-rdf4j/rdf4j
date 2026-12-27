@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongUnaryOperator;
 
@@ -30,6 +31,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private final LmdbNativePagePredicate predicate;
 	private long[] bounds;
 	private int scalarBand;
+	private IntUnaryOperator scalarGap;
+	private long nextScalarPage;
+	private long skippedPrefixPages;
 	private AdjacencyPageCursor learning;
 	private AdjacencyPageCursor iriPage;
 	private long iriWeight;
@@ -371,7 +375,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		scan = operation.pageReducer();
 		if (filter != null && operation.kind() == NativeLexicalOps.Kind.CONTAINS.ordinal()
 				&& operation.width() == 1 && operation.point(0) >= 0x400) {
-			scalarBand = Integer.highestOneBit(Math.min(0x10000, operation.point(0)));
+			int point = operation.point(0);
+			scalarBand = Integer.highestOneBit(Math.min(0x10000, point));
+			scalarGap = limit -> view.lexicalPrefixGap(nextScalarPage, point, limit);
 		}
 		scanFilter = filter;
 	}
@@ -546,6 +552,22 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		this.view = view;
 		this.row = row;
 		this.predicate = predicate;
+	}
+
+	@Override
+	public int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce, long pageOrdinal) {
+		if (scalarGap != null && candidateSeek == null) {
+			nextScalarPage = pageOrdinal;
+			int skipped = pages.trySkipShardPages(scalarGap);
+			if (skipped > 0) {
+				skippedPrefixPages += skipped;
+				rejected += skipped;
+				reduced += pages.quadCount();
+				allMatch = false;
+				return -skipped;
+			}
+		}
+		return tryAdvanceShard(pages, reduce);
 	}
 
 	@Override
@@ -880,6 +902,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipPagesActual", membershipPages);
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipAcceptedRootsActual", membershipAccepted);
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipRejectedRootsActual", membershipRejected);
+		}
+		if (skippedPrefixPages > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalPrefixPagesSkippedActual", skippedPrefixPages);
 		}
 		if (skippedCandidatePages > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalCandidatePagesSkippedActual", skippedCandidatePages);

@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
@@ -1620,6 +1621,12 @@ public interface NativeLmdbQuerySource {
 		@InternalUseOnly
 		int LEXICAL_GROUP_PAGES = 64;
 
+		/** Leading pages proved not to contain this Unicode scalar. Unknown coverage returns zero. */
+		@InternalUseOnly
+		default int lexicalPrefixGap(long page, int scalar, int limit) {
+			return 0;
+		}
+
 		/** Complete aligned group of consecutive pages. No individual winner IDs are implied. */
 		@InternalUseOnly
 		default boolean readLexicalGroup(long firstPage, long[] target) {
@@ -2036,6 +2043,16 @@ public interface NativeLmdbQuerySource {
 			}
 
 			boolean advance();
+
+			/**
+			 * Offer the leading pages remaining in one physical shard, clipped to this cursor. The callback returns the
+			 * number of consecutive rejected pages, from zero through the offered count. On success only quadCount() is
+			 * guaranteed for the consumed prefix. Zero or a throwing callback leaves the cursor unchanged.
+			 */
+			@InternalUseOnly
+			default int trySkipShardPages(IntUnaryOperator skipPrefix) {
+				return 0;
+			}
 
 			/**
 			 * Advance over a complete, visible shard with one context. Only commonContext(), hasCommonContext() and

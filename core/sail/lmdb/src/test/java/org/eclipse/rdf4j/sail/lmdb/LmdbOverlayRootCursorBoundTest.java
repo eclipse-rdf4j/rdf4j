@@ -901,6 +901,9 @@ class LmdbOverlayRootCursorBoundTest {
 						}
 						assertThat(current.pageCount()).isZero();
 						assertThat(current.quadCount()).isZero();
+						assertThat(pages.trySkipShardPages(n -> {
+							throw new AssertionError("a pinned replacement must not skip base pages");
+						})).isZero();
 						assertThat(pages.skipBeforeNextRoot(firstRow -> {
 							throw new AssertionError("a pinned replacement must not seek in the base");
 						})).isZero();

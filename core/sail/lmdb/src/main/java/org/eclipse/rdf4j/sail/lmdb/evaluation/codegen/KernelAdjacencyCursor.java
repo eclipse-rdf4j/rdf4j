@@ -554,7 +554,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 					if (pageOrdinal != 0L) {
 						pageProgram.finishPage();
 					}
-					int consumed = pageProgram.tryAdvanceShard(pages, reducePage);
+					int consumed = pageProgram.tryAdvanceShard(pages, reducePage, pageOrdinal);
 					if (consumed != 0) {
 						checkCancelled();
 						pageOrdinal += Math.abs(consumed);

@@ -1472,6 +1472,13 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public int lexicalPrefixGap(long page, int scalar, int limit) {
+			return page >= 0 && limit > 0 && page <= pageCount() - limit
+					? delegate.lexicalPrefixGap(fromPage + page, scalar, limit)
+					: 0;
+		}
+
+		@Override
 		public boolean readLexicalGroup(long page, long[] target) {
 			return page >= 0 && page <= pageCount() - LEXICAL_GROUP_PAGES
 					&& (fromPage + page) % LEXICAL_GROUP_PAGES == 0

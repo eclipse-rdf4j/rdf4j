@@ -101,6 +101,105 @@ class LmdbScalarPageProofTest {
 	}
 
 	@Test
+	void skipsNkoNeedleAcrossCyrillicShardsBeforeLearning(@TempDir File dir) throws Exception {
+		checkPrefix(dir, "߆", "Ж");
+	}
+
+	@Test
+	void skipsCyrillicNeedleAcrossNkoShardsBeforeLearning(@TempDir File dir) throws Exception {
+		checkPrefix(dir, "Ж", "߆");
+	}
+
+	@Test
+	void distinguishesScalarsInTheSameHighByteAndEighth(@TempDir File dir) throws Exception {
+		// U+0416 and U+0468 collide in the high byte and in the first eighth of the Cyrillic band.
+		checkPrefix(dir, "Ж", "Ѩ");
+	}
+
+	private void checkPrefix(File dir, String needle, String decoy) throws Exception {
+		// Cyrillic and NKo share the older U+0400..U+07ff band.
+		var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
+		try (var loader = seed.getConnection()) {
+			loader.begin();
+			var title = VF.createIRI("urn:title");
+			var tags = List.of("ru", "en", "es", "fr", "it");
+			for (int i = 0; i < 67_300; i++) {
+				String mark = i == 67_299 ? needle : decoy;
+				var label = VF.createLiteral("Title-" + mark + "-" + i, tags.get(i % tags.size()));
+				loader.add(VF.createIRI("urn:s:" + i), title, label);
+				if (i == 67_299) {
+					loader.add(VF.createIRI("urn:s:extra"), title, label);
+				}
+			}
+			loader.commit();
+		} finally {
+			seed.shutDown();
+		}
+		for (String backend : List.of("irKernelInterpreted", "irKernel")) {
+			var store = new LmdbStore(dir, MappedPostingFixture.config(true));
+			var repo = new SailRepository(store);
+			try (var db = repo.getConnection()) {
+				awaitTitlePages(store, dir);
+				boolean restored = store.getBackingStore()
+						.directAdjacencyStore()
+						.snapshotMetrics().pass3SourceVisits == 0;
+				assertThat(restored).isEqualTo(backend.equals("irKernel"));
+				var query = (SailTupleQuery) db.prepareTupleQuery(QUERY.replace("Ж", needle));
+				query.setLmdbResultCacheRequested(false);
+				query.setForcedLmdbExecutionStrategy(backend);
+				var trace = query.explain(Explanation.Level.Telemetry);
+				var root = trace.toGenericPlanNode();
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream().map(r -> r.getValue("s")).toList())
+							.containsExactlyInAnyOrder(VF.createIRI("urn:s:67299"), VF.createIRI("urn:s:extra"));
+				}
+				assertBackend(trace, backend);
+				assertThat(work(root, "lexicalPrefixPagesSkippedActual")).as("%s", backend)
+						.isGreaterThanOrEqualTo(64);
+				assertThat(work(root, "lexicalScanPagesActual")).as("%s/%s", backend, needle).isLessThanOrEqualTo(2);
+				assertThat(work(root, "dictionaryBatchRootsActual")).isLessThanOrEqualTo(2048);
+				if (!restored) {
+					checkAutomaticPrefix(db, needle);
+				}
+			} finally {
+				repo.shutDown();
+			}
+		}
+	}
+
+	private static void checkAutomaticPrefix(RepositoryConnection db, String needle) {
+		String select = QUERY.replace("Ж", needle);
+		String count = select.replace("?s ?o WHERE", "(COUNT(*) AS ?n) WHERE");
+		String ordered = select + " ORDER BY STR(?s) LIMIT 65536";
+		for (String text : List.of(count, count.replace("COUNT(*)", "COUNT(?s)").replace("STR(?o)", "?o"),
+				ordered, select)) {
+			var query = (SailTupleQuery) db.prepareTupleQuery(text);
+			query.setLmdbResultCacheRequested(false);
+			var trace = query.explain(Explanation.Level.Telemetry);
+			var root = trace.toGenericPlanNode();
+			try (var rows = query.evaluate()) {
+				if (text.contains("COUNT(")) {
+					assertThat(rows.stream().map(r -> r.getValue("n").stringValue()).toList()).containsExactly("2");
+				} else {
+					var subjects = rows.stream().map(r -> r.getValue("s")).toList();
+					if (text.equals(ordered)) {
+						assertThat(subjects).containsExactly(VF.createIRI("urn:s:67299"), VF.createIRI("urn:s:extra"));
+					} else {
+						assertThat(subjects).containsExactlyInAnyOrder(VF.createIRI("urn:s:67299"),
+								VF.createIRI("urn:s:extra"));
+					}
+				}
+			}
+			assertThat(work(root, "nativeIrGeneratedFillEntriesActual")
+					+ work(root, "nativeIrInterpretedFillEntriesActual")).as("%s", trace).isPositive();
+			long skipped = work(root, "lexicalPrefixPagesSkippedActual");
+			assertThat(skipped).as("%s %s", text, trace).isGreaterThanOrEqualTo(64);
+			assertThat(work(root, "lexicalPagesConsideredActual") - skipped).isBetween(1L, 2L);
+			assertThat(work(root, "lexicalScanPagesActual")).isLessThanOrEqualTo(2);
+		}
+	}
+
+	@Test
 	void skipsAbsentInteriorScalarBeforeLearning(@TempDir File dir) throws Exception {
 		checkTitlePages(dir, false, "é");
 	}

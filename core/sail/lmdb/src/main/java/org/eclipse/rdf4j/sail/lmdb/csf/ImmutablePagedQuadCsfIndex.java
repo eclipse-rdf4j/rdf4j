@@ -28,6 +28,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongFunction;
 import java.util.function.LongUnaryOperator;
@@ -6762,6 +6763,43 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				throw new IllegalStateException("no shard reduction");
 			}
 			return consumedShards;
+		}
+
+		/** Consume a caller-certified prefix of the next shard span using only directory ranks. */
+		@InternalUseOnly
+		public int trySkipShardPages(IntUnaryOperator skipPrefix) {
+			ensureOwnerOpen();
+			if (pagesRemaining == 0) {
+				return 0;
+			}
+			// advance() can leave the cursor just past the last page. Normalize only after acceptance.
+			int index = shardIndex;
+			int first = localPage;
+			CsfShard shard = owner.shardAt(index);
+			if (first == shard.pageCount()) {
+				shard = owner.shardAt(++index);
+				first = 0;
+			}
+			int available = (int) Math.min(pagesRemaining, shard.pageCount() - first);
+			int count = skipPrefix.applyAsInt(available);
+			if (count == 0) {
+				return 0;
+			}
+			if (count < 0 || count > available) {
+				throw new IllegalArgumentException("invalid shard prefix: " + count);
+			}
+			int end = first + count;
+			long limit = end == shard.pageCount() ? shard.quadCount() : shard.pageFirstQuadOrdinal(end);
+			consumedQuads = limit - shard.pageFirstQuadOrdinal(first);
+			consumedShards = 1;
+			shardIndex = index;
+			current = shard;
+			page = first;
+			localPage = end;
+			pagesRemaining -= count;
+			ready = false;
+			shardReady = true;
+			return count;
 		}
 
 		/** Seek within this cursor's clipped range using only the immutable directory. */
