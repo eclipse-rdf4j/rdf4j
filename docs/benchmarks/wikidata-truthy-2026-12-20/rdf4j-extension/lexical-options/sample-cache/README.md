@@ -130,6 +130,28 @@ python3 -B prepare.py "$CACHE" "$NEW_REPORT" one \
   --loader-pin "$LOADER_PIN" --seed-sha256 "$SEED_SHA" --verify-adjacency "$PROFILE"
 ```
 
+**Reuse an existing LMDB compile.** For a disposable run, choose a successful named
+`mvnf` run with retained logs, JDK 27 and release 25. An unchanged direct rerun qualifies
+if the original compile and packaging evidence is still available. Keep the same shell
+environment, absolute `JAVA_HOME` and working directory as verification. Leave Java option
+environment variables unset throughout. From the checkout root, supply the run ID and
+full commit IDs for the current checkout and the independently approved boot JAR.
+
+```bash
+samples=docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache
+python3 -B "$samples/verified_reader.py" --workspace "$workspace" --run "$run" \
+  --commit "$candidate_commit" --boot-commit "$boot_commit"
+```
+
+Review the two JSON keys printed and merge them into the profile above, replacing
+`schema` with `2` and adding `verifiedLmdb`. Keep the original `bootJar` and `bootSha256`
+from that same capture. The command checks the workspace and prints pins without building
+or opening a store. Run `python3 -B "$samples/prepare.py"` from the same directory
+with the usual arguments. It rechecks the pins and archive compatibility, replaces only the temporary LMDB
+classes and compiles the probes. A mismatch stops the run. In schema 2, `checkpoint.json`
+identifies the effective classpath in `reader` and records the base and module digests in
+`verifiedLmdb`. Schema 1 continues to use the original reader.
+
 You may set `"unicodePostings": true` or `false` in the profile to request that policy from all
 JVMs. The reader must support the setting. Omit it to retain the pinned reader's default policy.
 The receipt's `unicodePostings` records the request (`null` for the default). This setting does

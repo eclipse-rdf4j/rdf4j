@@ -27,6 +27,10 @@ finally:
 
 
 def _posting_options(plan):
+    if 'verifiedLmdb' in plan or plan.get('schema') == 2:
+        import verified_reader
+        verified_reader.profile(plan)
+        plan = {k: v for k, v in plan.items() if k != 'verifiedLmdb'}
     if 'jvmPreset' in plan:
         require(plan['jvmPreset'] == '521n', 'unknown jvmPreset')
         required = dict(processors=16, heapMiB=16384, adjacencyMiB=92160,
@@ -78,19 +82,27 @@ def _check_521n_release(release):
             and len(modules) == 1 and 'jdk.incubator.vector' in modules[0].split(), '521n requires JDK 27 with Vector')
 
 
-def _extract(boot, folder, *, require_unicode_option=False, mixed=False):
+def _extract(boot, folder, *, require_unicode_option=False, mixed=False, replacement=None, runtime=None):
     # Unpack only the independently pinned reader's library jars. No server process is started.
-    jars = []
+    # Bind each pin to bytes from the archive, before any workspace checks can run.
+    expected = {}
     with zipfile.ZipFile(boot) as archive:
         for name in archive.namelist():
             if re.fullmatch(r'BOOT-INF/lib/[^/]+\.jar', name):
                 path = folder / Path(name).name
                 require(os.pathsep not in str(path), 'invalid classpath entry')
+                digest = hashlib.sha256()
                 with archive.open(name) as source, path.open('xb') as dest:
-                    shutil.copyfileobj(source, dest)
-                jars.append(path)
+                    for block in iter(lambda: source.read(1 << 20), b''):
+                        dest.write(block)
+                        digest.update(block)
+                expected[path] = digest.hexdigest()
+    jars = list(expected)
     lmdb = [p for p in jars if re.fullmatch(r'rdf4j-sail-lmdb-[0-9].*\.jar', p.name)]
     require(len(lmdb) == 1, 'missing or ambiguous LMDB reader')
+    if replacement is not None:
+        import verified_reader
+        expected[lmdb[0]] = verified_reader.replace(jars, lmdb[0], replacement, expected[lmdb[0]])
     with zipfile.ZipFile(lmdb[0]) as module:
         ns = 'org/eclipse/rdf4j/sail/lmdb/LmdbDirectAdjacencyStore'
         require(b'rdf4j.lmdb.directAdjacency.snapshot.requireRestore' in module.read(ns + '.class')
@@ -103,6 +115,10 @@ def _extract(boot, folder, *, require_unicode_option=False, mixed=False):
             owner = 'org/eclipse/rdf4j/sail/lmdb/LmdbTrigramIndex.class'
             require(owner in module.namelist() and _UNICODE_POSTINGS.encode() in module.read(owner),
                     'reader lacks unicodePostings support')
+    require(all(seeds.sha(p) == digest for p, digest in expected.items()), 'classpath changed during extraction')
+    if runtime is not None:
+        require(all(seeds.sha(p) == digest for p, digest in runtime.items()), 'reader changed during extraction')
+        runtime.update(expected)
     return jars
 
 
@@ -161,7 +177,8 @@ def verify(args, sample, loader):
     require(0 < seeds.identity(profile)[2] < 65536, 'qualification profile size')
     raw_profile = profile.read_bytes()
     plan = json.loads(raw_profile, object_pairs_hook=samples.unique)
-    require(isinstance(plan, dict) and plan.get('schema') == 1, 'unsupported qualification profile')
+    require(isinstance(plan, dict) and type(plan.get('schema')) is int and plan['schema'] in (1, 2),
+            'unsupported qualification profile')
     require(all(type(plan[k]) is int and plan[k] > 0 for k in
                 ('storedStatements', 'persistedValues', 'heapMiB', 'adjacencyMiB', 'timeoutSeconds')),
             'missing qualification limit or count')
@@ -193,6 +210,16 @@ def verify(args, sample, loader):
         runtime[profile] = hashlib.sha256(raw_profile).hexdigest()
         extra_inputs = [_HERE / 'mixed_panel.py', _HERE / 'verify_adjacency.py', jdk / 'bin/java', jdk / 'bin/javac']
         runtime.update((p, seeds.sha(p)) for p in extra_inputs)
+    replacement = None
+    if plan['schema'] == 2:
+        import verified_reader
+        runtime[profile] = hashlib.sha256(raw_profile).hexdigest()
+        for path in (_HERE / 'verified_reader.py', _HERE / 'verify_adjacency.py', jdk / 'bin/java', jdk / 'bin/javac'):
+            runtime[path] = seeds.sha(path)
+
+        def replacement(base):
+            return verified_reader.from_workspace(base, plan)
+
     require(all(seeds.sha(p) == sha for p, sha in runtime.items()), 'wrong benchmark reader or runtime')
     if 'jvmPreset' in plan:
         _check_521n_release((jdk / 'release').read_text(encoding='utf-8'))
@@ -203,8 +230,8 @@ def verify(args, sample, loader):
     out.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=out, prefix='reader-') as tmp:
         folder = Path(tmp)
-        jars = _extract(boot, folder, require_unicode_option=extend or 'unicodePostings' in plan, mixed=mixed)
-        runtime.update((jar, seeds.sha(jar)) for jar in jars)
+        jars = _extract(boot, folder, require_unicode_option=extend or 'unicodePostings' in plan, mixed=mixed,
+                        replacement=replacement, runtime=runtime)
         cp = os.pathsep.join(map(str, [folder, *jars]))
         with (out / 'compile.log').open('xb') as log:
             start = time.monotonic_ns()
@@ -218,6 +245,9 @@ def verify(args, sample, loader):
             require((parent / (probe.stem + '.class')).is_file(), 'missing probe class')
         compiled = list(folder.rglob('*.class'))
         runtime.update((p, seeds.sha(p)) for p in compiled)
+        reader = plan['bootSha256']
+        if replacement is not None:
+            reader, reader_proof = verified_reader.evidence(plan, jars, runtime, compiled, folder)
         command = [jdk / 'bin/java', *(arg.replace('{reader}', tmp) for arg in jvm_options),
                    '-cp', cp, 'org.eclipse.rdf4j.sail.lmdb.' + main,
                    '{store}', seed.stored, plan['adjacencyMiB'], plan['timeoutSeconds'], processors]
@@ -254,8 +284,10 @@ def verify(args, sample, loader):
             # The fixture has already hashed and rechecked every closed body and clean reference.
             hashes = dict(arm.image)
             validation['opens'] = arm.validation
+    if replacement is not None:
+        extra['verifiedLmdb'] = reader_proof
     seeds.emit(out / 'checkpoint.json', dict(dose=args.dose, manifest=seed.manifest_sha256,
-               reader=plan['bootSha256'], statements=seed.stored, restoredPages=pages, hashes=hashes,
+               reader=reader, statements=seed.stored, restoredPages=pages, hashes=hashes,
                processors=processors, sessions=sessions, observedRestores=len(sessions) - 1, lastSealVerified=False,
                unicodePostings=plan.get('unicodePostings'), validation=validation, **extra))
     print(out / 'checkpoint.json')
