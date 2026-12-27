@@ -877,7 +877,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (size > output.length) {
 			return -1;
 		}
-		System.arraycopy(list == null ? block.ids : list.ids, list == null ? slot * LIMIT : 0, output, 0, size);
+		if (list == null) {
+			System.arraycopy(block.ids, slot * LIMIT, output, 0, size);
+		} else {
+			list.copyTo(output);
+		}
 		Arrays.sort(output, 0, size);
 		int unique = 0;
 		for (int i = 0; i < size; i++) {
@@ -1341,7 +1345,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		boolean matches(long[] batch) {
-			if (first == 0) {
+			if (first == 0 && (page != null || segment.ids != null)) {
 				return page == null ? Arrays.equals(batch, 0, size, segment.ids, 0, size) : page.sameIds(batch);
 			}
 			for (int i = 0; i < size; i++) {
@@ -1858,7 +1862,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 				out.writeInt(posting.size);
 				for (int i = 0; i < posting.size; i++) {
-					out.writeLong(posting.ids[i]);
+					out.writeLong(posting.id(i));
 				}
 				out.writeInt(posting.sealed == null ? 0 : posting.sealed.count);
 				if (posting.sealed != null) {
@@ -1959,33 +1963,45 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					continue;
 				}
 				LmdbSnapshotCodec.check(size > 0 && size <= POSTING_LIMIT && block.sizes[i] == LIMIT);
-				var charge = reserve(account, 256L + size * Long.BYTES);
+				int index = (b << SHIFT) + i;
+				boolean compact = index >= foldedBase && index < wildcardBase
+						&& batchLimit == MAX_BATCHES && largeTextOwner();
+				long first = in.readLong();
+				long common = compact ? Posting.prefix(first) : 0;
+				var charge = reserve(account, Posting.bytes(size, common));
 				LmdbSnapshotCodec.admit(charge != null);
 				try {
-					block.postings[i] = new Posting(charge, size, block.owner);
+					block.postings[i] = new Posting(charge, size, block.owner, common);
 				} catch (RuntimeException | Error failure) {
 					charge.close();
 					throw failure;
 				}
 				var posting = block.postings[i];
-				posting.size = size;
-				LmdbSnapshotCodec.read(in, posting.ids);
+				block.postingBytes += posting.bytes();
+				posting.append(first);
+				for (int j = 1; j < size; j++) {
+					long next = in.readLong();
+					if (posting.mustWiden(next)) {
+						// Decode the existing full-ID stream directly. Charge both arrays while
+						// promoting a mismatched prefix, without an additional decode buffer.
+						LmdbSnapshotCodec.admit(block.resize(i, posting, j, size, 0, 0));
+						posting = block.postings[i];
+					}
+					posting.append(next);
+				}
 				int sealed = in.readInt();
-				int index = (b << SHIFT) + i;
 				LmdbSnapshotCodec.check(sealed >= 0 && (sealed < MAX_BATCHES
 						|| index >= foldedBase && index < wildcardBase));
 				if (sealed > 0) {
 					if (scratch == null) {
 						scratch = new long[POSTING_LIMIT];
 					}
-					boolean earlyNative = index >= foldedBase && index < wildcardBase
-							&& batchLimit == MAX_BATCHES && largeTextOwner();
-					posting.sealed = LmdbLexicalPostingBlock.readSnapshot(in, account, sealed, scratch, earlyNative);
+					posting.sealed = LmdbLexicalPostingBlock.readSnapshot(in, account, sealed, scratch, compact);
+					block.postingBytes += posting.sealed.bytes;
 					LmdbSnapshotCodec.check(!posting.extended() || posting.ordered());
 				} else if (index >= foldedBase && index < wildcardBase) {
 					posting.measureGaps();
 				}
-				block.postingBytes += posting.bytes();
 			}
 		}
 	}
@@ -1993,6 +2009,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final class Posting {
 		private final LmdbAdjacencySharedCharge charge;
 		private final long[] ids;
+		private final int[] ordinals;
+		private final long common;
 		private Object owner;
 		// A joined worker can donate its header and ordered tail along with its sealed blocks.
 		// Bound traversal depth even if a client repeatedly merges one small worker at a time.
@@ -2004,9 +2022,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Count only monotone ordinary literal IDs. A gap above the short walk horizon is
 		// a weak locality signal, never a count of intervening records, seeks or pages.
 		private void measureGaps() {
-			ordinalGaps = ValueIds.getIdType(ids[0]) == ValueIds.T_LITERAL ? 0 : -1;
+			ordinalGaps = ValueIds.getIdType(id(0)) == ValueIds.T_LITERAL ? 0 : -1;
 			for (int i = 1; i < size && ordinalGaps >= 0; i++) {
-				recordGap(ids[i - 1], ids[i]);
+				recordGap(id(i - 1), id(i));
 			}
 		}
 
@@ -2018,10 +2036,72 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
-		Posting(Charge reservation, int capacity, Object owner) {
+		Posting(Charge reservation, int capacity, Object owner, long common) {
 			this.charge = new LmdbAdjacencySharedCharge(reservation);
-			this.ids = new long[capacity];
+			this.common = common;
+			this.ids = common == 0 ? new long[capacity] : null;
+			this.ordinals = common == 0 ? null : new int[capacity];
 			this.owner = owner;
+		}
+
+		// Keep the type, any core datatype tag and the upper ordinal bits together.
+		// A tag change or an ordinal crossing this window requires a full-width tail.
+		private static long prefix(long id) {
+			return ValueIds.isLiteralReference(id) ? id & ~(0xffff_ffffL << LmdbLexicalPostingBlock.ordinalShift(id))
+					: 0;
+		}
+
+		private static long bytes(int capacity, long common) {
+			return 256L + capacity * (common == 0 ? Long.BYTES : Integer.BYTES);
+		}
+
+		private int capacity() {
+			return ids == null ? ordinals.length : ids.length;
+		}
+
+		private long id(int i) {
+			return ids == null ? LmdbLexicalPostingBlock.fromOrdinal(common, ordinals[i]) : ids[i];
+		}
+
+		private boolean mustWiden(long next) {
+			return common != 0 && (common != prefix(next) || Long.compareUnsigned(id(size - 1), next) >= 0);
+		}
+
+		private void append(long id) {
+			if (ids == null) {
+				ordinals[size++] = (int) (id >>> LmdbLexicalPostingBlock.ordinalShift(common));
+			} else {
+				ids[size++] = id;
+			}
+		}
+
+		private void copyTo(long[] target) {
+			if (ids != null) {
+				System.arraycopy(ids, 0, target, 0, size);
+			} else {
+				for (int i = 0; i < size; i++) {
+					target[i] = id(i);
+				}
+			}
+		}
+
+		private boolean matches(LmdbLexicalPostingBlock page) {
+			if (ids != null) {
+				return page.sameIds(ids);
+			}
+			for (int i = 0; i < size; i++) {
+				if (page.id(i) != id(i)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, boolean nativeBlock) {
+			if (ids != null) {
+				return LmdbLexicalPostingBlock.seal(account, ids, sealed, nativeBlock);
+			}
+			return LmdbLexicalPostingBlock.sealOrdinals(account, ordinals, common, sealed, nativeBlock);
 		}
 
 		private long localEntries() {
@@ -2050,11 +2130,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		boolean ordered() {
 			if (sealed != null
-					&& (!sealed.ordered || Long.compareUnsigned(sealed.id(POSTING_LIMIT - 1), ids[0]) >= 0)) {
+					&& (!sealed.ordered || Long.compareUnsigned(sealed.id(POSTING_LIMIT - 1), id(0)) >= 0)) {
 				return false;
 			}
 			for (int i = 1; i < size; i++) {
-				if (Long.compareUnsigned(ids[i - 1], ids[i]) >= 0) {
+				if (Long.compareUnsigned(id(i - 1), id(i)) >= 0) {
 					return false;
 				}
 			}
@@ -2091,7 +2171,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// materializing another ID buffer.
 		private long relative(LmdbLexicalPostingBlock page, int index) {
 			if (index >= 0) {
-				return page == null ? ids[index] : page.id(index);
+				return page == null ? id(index) : page.id(index);
 			}
 			var previous = page == null ? sealed : page.previous;
 			return previous != null ? previous.id(POSTING_LIMIT + index) : older.relative(null, older.size + index);
@@ -2186,7 +2266,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					sorted[i] = block.inlineId(slot * LIMIT + i);
 				}
 			} else {
-				System.arraycopy(posting.ids, 0, sorted, 0, posting.size);
+				posting.copyTo(sorted);
 				int next = posting.size;
 				for (var page = posting.sealed; page != null; page = page.previous) {
 					LmdbLexicalIdSort.checkpoint();
@@ -2216,7 +2296,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int page = (int) (local / POSTING_LIMIT);
 			int offset = (int) (local % POSTING_LIMIT);
 			int count = segment.sealed == null ? 0 : segment.sealed.count;
-			return page == count ? segment.ids[offset] : pages[limit - count + page].id(offset);
+			return page == count ? segment.id(offset) : pages[limit - count + page].id(offset);
 		}
 	}
 
@@ -2370,32 +2450,40 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			for (int slot = 0; slot < postings.length; slot++) {
 				Posting old = postings[slot];
 				if (old != null && old.owner == owner && !old.multiBatch()
-						&& old.ids.length == POSTING_LIMIT && old.size <= 3 * POSTING_LIMIT / 4
-						&& !resize(slot, old, old.size, old.size, 0)) {
+						&& old.capacity() == POSTING_LIMIT && old.size <= 3 * POSTING_LIMIT / 4
+						&& !resize(slot, old, old.size, old.size, 0, old.common)) {
 					return false;
 				}
 			}
 			return true;
 		}
 
-		private boolean resize(int slot, Posting old, int size, int capacity, int sealLimit) {
-			var reservation = reserve(account, 256L + capacity * Long.BYTES);
+		private boolean resize(int slot, Posting old, int size, int capacity, int sealLimit, long common) {
+			var reservation = reserve(account, Posting.bytes(capacity, common));
 			if (reservation == null) {
 				return false;
 			}
 			try {
-				var copy = new Posting(reservation, capacity, owner);
+				var copy = new Posting(reservation, capacity, owner, common);
 				if (sealLimit > 0) {
-					copy.sealed = LmdbLexicalPostingBlock.seal(account, old.ids, old.sealed,
-							largeTextOwner && sealLimit == MAX_BATCHES);
+					copy.sealed = old.seal(account, largeTextOwner && sealLimit == MAX_BATCHES);
 					if (copy.sealed == null) {
 						reservation.close();
 						return false;
 					}
 				} else {
-					System.arraycopy(old == null ? ids : old.ids, old == null ? slot * LIMIT : 0, copy.ids, 0,
-							size);
-					copy.size = size;
+					if (old != null && old.common == common) {
+						if (common == 0) {
+							System.arraycopy(old.ids, 0, copy.ids, 0, size);
+						} else {
+							System.arraycopy(old.ordinals, 0, copy.ordinals, 0, size);
+						}
+						copy.size = size;
+					} else {
+						for (int i = 0; i < size; i++) {
+							copy.append(old == null ? inlineId(slot * LIMIT + i) : old.id(i));
+						}
+					}
 					if (old == null) {
 						copy.measureGaps();
 					} else {
@@ -2433,31 +2521,32 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			// Allow for a full-width block and its replacement tail. Actual growth still
 			// reserves both through the normal account, including concurrent copies.
 			return batches == MAX_BATCHES && old.batches() < Integer.MAX_VALUE
-					&& Long.compareUnsigned(old.ids[old.size - 1], id) < 0 && old.ordered()
+					&& Long.compareUnsigned(old.id(old.size - 1), id) < 0 && old.ordered()
 					&& account.fitsSearchGrowth(2L * (256 + POSTING_LIMIT * Long.BYTES));
 		}
 
 		private void append(int slot, long id, int batches, LmdbTrigramIndex writer, Saturation shared, int position) {
 			Posting old = postings[slot];
 			int size = old == null ? LIMIT : old.size;
-			if (old != null && old.ids[size - 1] == id) {
+			if (old != null && old.id(size - 1) == id) {
 				return;
 			}
 			// Spliced frames and unbounded runs require strict order. A backstep (including
 			// ID reuse) forfeits enumeration, never the count or the borrowed generation.
 			if (old != null && (old.older != null || old.extended())
-					&& Long.compareUnsigned(old.ids[size - 1], id) >= 0) {
+					&& Long.compareUnsigned(old.id(size - 1), id) >= 0) {
 				invalidate(slot);
 				return;
 			}
-			if (old == null || old.owner != owner || size == old.ids.length) {
+			boolean widen = old != null && old.mustWiden(id);
+			if (old == null || old.owner != owner || size == old.capacity() || widen) {
 				// A peer can cross the limit before our next 256-root credit. Check only
 				// before allocating and never credit this root a second time.
 				if (shared != null && shared.saturated(position, batches)) {
 					invalidate(slot);
 					return;
 				}
-				int capacity = old == null || size == old.ids.length ? size * 2 : old.ids.length;
+				int capacity = old == null || size == old.capacity() ? size * 2 : old.capacity();
 				// A trimmed tail need not have a power-of-two capacity.
 				boolean seal = size == POSTING_LIMIT;
 				if (seal) {
@@ -2468,18 +2557,36 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					capacity = LIMIT * 2;
 				}
 				capacity = Math.min(capacity, POSTING_LIMIT);
+				long common = 0;
+				if (largeTextOwner && batches == MAX_BATCHES) {
+					if (seal) {
+						common = Posting.prefix(id);
+					} else if (old != null) {
+						common = widen ? 0 : old.common;
+					} else {
+						common = Posting.prefix(id);
+						long next = id;
+						for (int i = LIMIT - 1; common != 0 && i >= 0; i--) {
+							long previous = inlineId(slot * LIMIT + i);
+							if (Posting.prefix(previous) != common || Long.compareUnsigned(previous, next) >= 0) {
+								common = 0;
+							}
+							next = previous;
+						}
+					}
+				}
 				// The private tail stays charged until the replacement is populated. Preserve a
 				// complete list if half a batch of growth fits where doubling would drop it.
 				if (!seal && old != null && old.owner == owner && size > 1 && capacity > size + size / 2
-						&& !account.fitsSearchGrowth(256L + capacity * Long.BYTES)) {
+						&& !account.fitsSearchGrowth(Posting.bytes(capacity, common))) {
 					capacity = size + size / 2;
 				}
 				boolean extending = old != null && old.multiBatch()
 						&& old.entries() >= (long) MAX_BATCHES * POSTING_LIMIT;
 				int sealLimit = seal ? batches : 0;
-				if (!resize(slot, old, size, capacity, sealLimit)
+				if (!resize(slot, old, size, capacity, sealLimit, common)
 						&& (batches <= 1 || extending || writer == null || !writer.reclaimExtension()
-								|| !resize(slot, old, size, capacity, sealLimit))) {
+								|| !resize(slot, old, size, capacity, sealLimit, common))) {
 					invalidate(slot);
 					return;
 				}
@@ -2490,9 +2597,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			var list = postings[slot];
 			if (list != null) {
 				if (list.ordinalGaps >= 0) {
-					list.recordGap(list.ids[list.size - 1], id);
+					list.recordGap(list.id(list.size - 1), id);
 				}
-				list.ids[list.size++] = id;
+				list.append(id);
 			}
 		}
 
@@ -2543,7 +2650,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					|| left.localEntries() + right.localEntries() <= POSTING_LIMIT && left.older == null
 					|| right.owner != source.owner || !source.charge.exclusive() || !right.charge.exclusive()
 					|| !left.ordered() || !right.ordered()
-					|| Long.compareUnsigned(left.ids[left.size - 1], source.inlineId(slot * LIMIT)) >= 0) {
+					|| Long.compareUnsigned(left.id(left.size - 1), source.inlineId(slot * LIMIT)) >= 0) {
 				return false;
 			}
 			long length = left.entries() + right.entries();
@@ -2584,7 +2691,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			boolean ordered = ascending(slot);
 			boolean sourceOrdered = source.ascending(slot);
-			long last = old == null ? inlineId(slot * LIMIT + sizes[slot] - 1) : old.ids[old.size - 1];
+			long last = old == null ? inlineId(slot * LIMIT + sizes[slot] - 1) : old.id(old.size - 1);
 			if (ordered && sourceOrdered && Long.compareUnsigned(last, source.inlineId(slot * LIMIT)) <= 0) {
 				return false;
 			}
@@ -2648,7 +2755,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				});
 			}
 			for (int j = 0; j < part.size && sizes[slot] >= 0; j++) {
-				record(slot, part.ids[j], batches, writer, null, position);
+				record(slot, part.id(j), batches, writer, null, position);
 			}
 		}
 
@@ -2683,7 +2790,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						replay(list.older, i, batches, writer, i - firstFolded);
 						tail = postings[i];
 					}
-					if (sealed != null && tail != null && tail.size == POSTING_LIMIT && sealed.sameIds(tail.ids)) {
+					if (sealed != null && tail != null && tail.size == POSTING_LIMIT && tail.matches(sealed)) {
 						sealed = sealed.previous;
 					}
 					if (sealed != null && sizes[i] >= 0) {
@@ -2693,7 +2800,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 								throw new CancellationException("lexical posting merge interrupted");
 							}
 							var current = postings == INLINE_ONLY ? null : postings[slot];
-							if (current == null || current.size != POSTING_LIMIT || !batch.sameIds(current.ids)) {
+							if (current == null || current.size != POSTING_LIMIT || !current.matches(batch)) {
 								for (int j = 0; j < POSTING_LIMIT && sizes[slot] >= 0; j++) {
 									record(slot, batch.id(j), batches, writer, null, slot - firstFolded);
 								}
@@ -2703,7 +2810,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 					int length = list == null ? source.sizes[i] : list.size;
 					for (int j = 0; j < length && sizes[i] >= 0; j++) {
-						record(i, list == null ? source.inlineId(i * LIMIT + j) : list.ids[j],
+						record(i, list == null ? source.inlineId(i * LIMIT + j) : list.id(j),
 								i < firstFolded ? 0 : i < firstWildcard ? batches : 1, writer, null, i - firstFolded);
 					}
 				}

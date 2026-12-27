@@ -57,8 +57,35 @@ final class LmdbLexicalPostingBlock {
 
 	static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids,
 			LmdbLexicalPostingBlock previous, boolean earlyNative) {
-		long min = ids[0], max = ids[0], varying = 0;
-		for (long id : ids) {
+		return seal(account, ids, null, 0, previous, earlyNative);
+	}
+
+	// Borrow the writer's single full ordinal tail only during encoding. Never retain the
+	// array or expand it to a temporary 32 KiB buffer under the last-block budget.
+	static LmdbLexicalPostingBlock sealOrdinals(LmdbAdjacencyMemoryAccount account, int[] ordinals, long common,
+			LmdbLexicalPostingBlock previous, boolean earlyNative) {
+		return seal(account, null, ordinals, common, previous, earlyNative);
+	}
+
+	// A shared prefix can have a zero ordinal, so inspect its physical type bits.
+	static int ordinalShift(long prefix) {
+		return ValueIds.physicalType(prefix) == ValueIds.T_CORE_LITERAL ? ValueIds.CORE_LITERAL_ORDINAL_SHIFT : 7;
+	}
+
+	static long fromOrdinal(long prefix, int ordinal) {
+		return prefix | (Integer.toUnsignedLong(ordinal) << ordinalShift(prefix));
+	}
+
+	private static long value(long[] ids, int[] ordinals, long common, int i) {
+		return ids == null ? fromOrdinal(common, ordinals[i]) : ids[i];
+	}
+
+	private static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids, int[] ordinals,
+			long common, LmdbLexicalPostingBlock previous, boolean earlyNative) {
+		int size = ids == null ? ordinals.length : ids.length;
+		long min = value(ids, ordinals, common, 0), max = min, varying = 0;
+		for (int i = 1; i < size; i++) {
+			long id = value(ids, ordinals, common, i);
 			varying |= id ^ min;
 			if (Long.compareUnsigned(id, min) < 0) {
 				min = id;
@@ -75,31 +102,33 @@ final class LmdbLexicalPostingBlock {
 		int width = Long.compareUnsigned(span, 65535L) <= 0 ? 2
 				: Long.compareUnsigned(span, 0xffffffffL) <= 0 ? 4 : 8;
 		boolean ascending = previous == null || previous.ordered
-				&& Long.compareUnsigned(previous.last, ids[0]) < 0;
-		for (int i = 1; ascending && i < ids.length; i++) {
-			ascending = Long.compareUnsigned(ids[i - 1], ids[i]) < 0;
+				&& Long.compareUnsigned(previous.last, value(ids, ordinals, common, 0)) < 0;
+		for (int i = 1; ascending && i < size; i++) {
+			ascending = Long.compareUnsigned(value(ids, ordinals, common, i - 1), value(ids, ordinals, common, i)) < 0;
 		}
-		if (ids.length == BATCH_SIZE && (earlyNative || previous != null && previous.count >= HEAP_BATCHES)
+		if (size == BATCH_SIZE && (earlyNative || previous != null && previous.count >= HEAP_BATCHES)
 				&& LmdbLexicalAnchors.nativePostingsEnabled()) {
-			var block = tryNative(account, ids, min, shift, width, previous, ascending, earlyNative);
+			var block = tryNative(account, ids, ordinals, common, min, shift, width, previous, ascending, earlyNative);
 			if (block != null) {
 				return block;
 			}
 		}
-		long bytes = HEADER_BYTES + width * (long) ids.length;
+		long bytes = HEADER_BYTES + width * (long) size;
 		var reservation = LmdbTrigramIndex.reserve(account, bytes);
 		if (reservation == null) {
 			return null;
 		}
 		try {
-			return new LmdbLexicalPostingBlock(reservation, ids, min, shift, width, previous, ascending, null, null);
+			return new LmdbLexicalPostingBlock(reservation, ids, ordinals, common, min, shift, width, previous,
+					ascending, null, null);
 		} catch (RuntimeException | Error failure) {
 			reservation.close();
 			throw failure;
 		}
 	}
 
-	private static LmdbLexicalPostingBlock tryNative(LmdbAdjacencyMemoryAccount account, long[] ids, long min,
+	private static LmdbLexicalPostingBlock tryNative(LmdbAdjacencyMemoryAccount account, long[] ids, int[] ordinals,
+			long common, long min,
 			int shift, int width, LmdbLexicalPostingBlock previous, boolean ascending, boolean earlyNative) {
 		var reservation = LmdbTrigramIndex.reserve(account, HEADER_BYTES);
 		if (reservation == null) {
@@ -108,9 +137,9 @@ final class LmdbLexicalPostingBlock {
 		Slab fresh = null;
 		boolean sealed = false;
 		try {
-			int length = ids.length * width;
+			int length = BATCH_SIZE * width;
 			if (earlyNative && ascending) {
-				length = Math.min(length, packedBytes(ids, shift));
+				length = Math.min(length, packedBytes(ids, ordinals, common, shift));
 			}
 			var slab = previous == null ? null : previous.slab;
 			var batch = slab == null ? null : slab.claimBatch(length);
@@ -131,7 +160,8 @@ final class LmdbLexicalPostingBlock {
 				slab = fresh;
 				batch = slab.claimBatch(length);
 			}
-			var result = new LmdbLexicalPostingBlock(reservation, ids, min, shift, width, previous, ascending, slab,
+			var result = new LmdbLexicalPostingBlock(reservation, ids, ordinals, common, min, shift, width, previous,
+					ascending, slab,
 					batch);
 			sealed = true;
 			return result;
@@ -145,7 +175,8 @@ final class LmdbLexicalPostingBlock {
 		}
 	}
 
-	private LmdbLexicalPostingBlock(Charge reservation, long[] ids, long min, int shift, int width,
+	private LmdbLexicalPostingBlock(Charge reservation, long[] ids, int[] ordinals, long common, long min, int shift,
+			int width,
 			LmdbLexicalPostingBlock previous, boolean ascending, Slab slab, MemorySegment offsets) {
 		charge = new LmdbAdjacencySharedCharge(reservation);
 		this.previous = previous;
@@ -155,32 +186,36 @@ final class LmdbLexicalPostingBlock {
 		bytes = reservation.bytes() + (previous == null ? 0 : previous.bytes) + (ownsSlab() ? slab.bytes() : 0);
 		count = 1 + (previous == null ? 0 : previous.count);
 		base = min;
-		last = ids[ids.length - 1];
-		packed = offsets != null && offsets.byteSize() < (long) width * ids.length;
+		int size = ids == null ? ordinals.length : ids.length;
+		last = value(ids, ordinals, common, size - 1);
+		packed = offsets != null && offsets.byteSize() < (long) width * size;
 		ordered = ascending;
 		this.shift = shift;
-		narrow = offsets == null && width == 2 ? new char[ids.length] : null;
-		wide = offsets == null && width == 4 ? new int[ids.length] : null;
+		narrow = offsets == null && width == 2 ? new char[size] : null;
+		wide = offsets == null && width == 4 ? new int[size] : null;
+		// An ordinal tail varies in at most 32 consecutive bits, so only full IDs can need width 8.
 		full = offsets == null && width == 8 ? ids.clone() : null;
 		if (packed) {
-			pack(ids);
+			pack(ids, ordinals, common);
 		} else if (offsets != null) {
-			for (int i = 0; i < ids.length; i++) {
+			for (int i = 0; i < size; i++) {
 				if (width == 2) {
-					offsets.setAtIndex(ValueLayout.JAVA_CHAR, i, (char) ((ids[i] - min) >>> shift));
+					offsets.setAtIndex(ValueLayout.JAVA_CHAR, i,
+							(char) ((value(ids, ordinals, common, i) - min) >>> shift));
 				} else if (width == 4) {
-					offsets.setAtIndex(ValueLayout.JAVA_INT, i, (int) ((ids[i] - min) >>> shift));
+					offsets.setAtIndex(ValueLayout.JAVA_INT, i,
+							(int) ((value(ids, ordinals, common, i) - min) >>> shift));
 				} else {
-					offsets.setAtIndex(ValueLayout.JAVA_LONG, i, ids[i]);
+					offsets.setAtIndex(ValueLayout.JAVA_LONG, i, value(ids, ordinals, common, i));
 				}
 			}
 		} else if (narrow != null) {
-			for (int i = 0; i < ids.length; i++) {
-				narrow[i] = (char) ((ids[i] - min) >>> shift);
+			for (int i = 0; i < size; i++) {
+				narrow[i] = (char) ((value(ids, ordinals, common, i) - min) >>> shift);
 			}
 		} else if (wide != null) {
-			for (int i = 0; i < ids.length; i++) {
-				wide[i] = (int) ((ids[i] - min) >>> shift);
+			for (int i = 0; i < size; i++) {
+				wide[i] = (int) ((value(ids, ordinals, common, i) - min) >>> shift);
 			}
 		}
 		if (previous != null) {
@@ -190,31 +225,32 @@ final class LmdbLexicalPostingBlock {
 
 	// A strictly ascending group of 64 IDs needs exactly 'bits' whole words for its offsets.
 	// The first ID and an aligned word index allow independent probes, even across a word boundary.
-	private static int groupWidth(long[] ids, int start, int shift) {
-		long span = (ids[start + Long.SIZE - 1] - ids[start]) >>> shift;
+	private static int groupWidth(long[] ids, int[] ordinals, long common, int start, int shift) {
+		long span = (value(ids, ordinals, common, start + Long.SIZE - 1)
+				- value(ids, ordinals, common, start)) >>> shift;
 		return Long.SIZE - Long.numberOfLeadingZeros(span);
 	}
 
-	private static int packedBytes(long[] ids, int shift) {
+	private static int packedBytes(long[] ids, int[] ordinals, long common, int shift) {
 		int bytes = DIRECTORY_BYTES;
 		for (int start = 0; start < BATCH_SIZE; start += Long.SIZE) {
-			bytes += Long.BYTES * groupWidth(ids, start, shift);
+			bytes += Long.BYTES * groupWidth(ids, ordinals, common, start, shift);
 		}
 		return bytes;
 	}
 
-	private void pack(long[] ids) {
+	private void pack(long[] ids, int[] ordinals, long common) {
 		int word = DIRECTORY_BYTES / Long.BYTES;
 		for (int group = 0; group < GROUPS; group++) {
 			int start = group * Long.SIZE;
-			long first = ids[start];
-			int bits = groupWidth(ids, start, shift);
+			long first = value(ids, ordinals, common, start);
+			int bits = groupWidth(ids, ordinals, common, start, shift);
 			offsets.setAtIndex(ValueLayout.JAVA_LONG, group, first);
 			offsets.setAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group, (word << 7) | bits);
 			int used = 0;
 			long buffer = 0;
 			for (int i = start; i < start + Long.SIZE; i++) {
-				long value = (ids[i] - first) >>> shift;
+				long value = (value(ids, ordinals, common, i) - first) >>> shift;
 				buffer |= value << used;
 				used += bits;
 				if (used >= Long.SIZE) {
