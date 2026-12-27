@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -32,10 +33,12 @@ import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.JaninoPipelineTestAccess;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -44,6 +47,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
@@ -137,6 +141,8 @@ class LmdbFilterAfterOptionalTest {
 			connection.add(iri("w"), iri("w2"), iri("w2v"));
 			connection.add(iri("w2v"), iri("wrank"), VF.createLiteral(1));
 			connection.add(iri("w2v"), iri("num"), VF.createLiteral(4));
+			connection.add(iri("w2v"), iri("pair"), VF.createLiteral(1));
+			connection.add(iri("w2v"), iri("pair"), VF.createLiteral(2));
 			for (int value = 0; value < 3000; value++) {
 				connection.add(iri("w"), iri("many"), VF.createLiteral(value));
 			}
@@ -345,32 +351,168 @@ class LmdbFilterAfterOptionalTest {
 								+ "FILTER(BOUND(?l)) }", "l", 2)));
 	}
 
+	/** A variable is unbound until its own UNION branch or OPTIONAL has bound it. */
+	private static Stream<Arguments> copiesBeforeTheirSourceIsBound() {
+		String many = "OPTIONAL { ?s ex:many ?z } }";
+		String union = "SELECT * { ?s ex:w2 ?v2 { ?v2 ex:num ?x } UNION { ";
+		String frame = "SELECT * { ?s ex:w1 ?v1 . ?s ex:w2 ?v2 OPTIONAL { ?v1 ex:tag ?l } "
+				+ "OPTIONAL { ?v2 ex:wrank ?r OPTIONAL { ";
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> Stream.of(
+						Arguments.of(decisions,
+								union + "?v2 ex:wrank ?q BIND(?x AS ?k) ?v2 ex:num ?x } " + many, 6000),
+						Arguments.of(decisions,
+								union + "?v2 ex:pair ?q BIND(?x AS ?k) ?v2 ex:num ?x } " + many, 9000),
+						Arguments.of(decisions,
+								union + "?v2 ex:pair ?q BIND(?x + 1 AS ?k) ?v2 ex:num ?x } " + many, 9000),
+						Arguments.of(decisions,
+								union + "{ ?v2 ex:pair ?q FILTER(!BOUND(?x)) } ?v2 ex:num ?x } " + many, 9000),
+						Arguments.of(decisions,
+								frame + "?v2 ex:wrank ?q BIND(?l AS ?k) ?v2 ex:num ?l } } " + many, 3000),
+						Arguments.of(decisions,
+								frame + "?v2 ex:pair ?q BIND(?l AS ?k) ?v2 ex:num ?l } } " + many, 6000)));
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("copiesBeforeTheirSourceIsBound")
+	void aCopyOfAVariableThatIsNotBoundYetIsUnbound(Decisions decisions, String pattern, int size) throws Exception {
+		Consumer<List<String>> check = rows -> assertThat(rows).hasSize(size).noneMatch(row -> row.contains("k="));
+		if (pattern.contains("UNION")) {
+			// the join with the first pattern stays outside of the kernel, so there may be no compiled one
+			checkTwice(decisions, pattern, check);
+		} else {
+			checkUntilCompiled(decisions, pattern, check);
+		}
+	}
+
+	/** The second branch reads ?x before its own pattern binds it, after the first branch has bound it. */
+	private static Stream<Arguments> branchesThatReadTheVariableOfAnotherBranch() {
+		String small = "{ ?s ex:num ?x } UNION { ";
+		String roots = "?s a ex:Root { ?s ex:q ?x } UNION { ";
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> Stream.of(
+						Arguments.of(decisions, small + "?s ex:pair ?y BIND(?x AS ?k) ?s ex:num ?x }", 3),
+						Arguments.of(decisions, small + "{ ?s ex:pair ?y FILTER(!BOUND(?x)) } ?s ex:num ?x }", 3),
+						Arguments.of(decisions,
+								small + "{ ?s ex:pair ?y FILTER(COALESCE(?x, 0) = 0) } ?s ex:num ?x }", 3),
+						Arguments.of(decisions, roots + "?s ex:q ?y BIND(?x AS ?k) ?s ex:q ?x }", 1152),
+						Arguments.of(decisions, roots + "{ ?s ex:q ?y FILTER(!BOUND(?x)) } ?s ex:q ?x }", 1152),
+						Arguments.of(decisions, "?s ex:many ?z . ?s ex:w2 ?v2 { ?v2 ex:num ?x } UNION { "
+								+ "?v2 ex:pair ?y BIND(?x AS ?k) ?v2 ex:num ?x }", 9000),
+						// more rows than one output batch after one row of the first pattern
+						Arguments.of(decisions, "{ ?s ex:w1 ?x } UNION { "
+								+ "?s ex:w2 ?y BIND(?x AS ?k) ?s ex:many ?x }", 3001)));
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("branchesThatReadTheVariableOfAnotherBranch")
+	void aUnionBranchDoesNotReadTheValueOfAnotherBranch(Decisions decisions, String body, int size) throws Exception {
+		String pattern = "SELECT * { " + body + " }";
+		String integer = "\"^^<http://www.w3.org/2001/XMLSchema#int> ";
+		String first = "s=" + NS + "w2v x=\"4" + integer;
+		List<String> small = List.of(first, first + "y=\"1" + integer, first + "y=\"2" + integer);
+		List<String> expected = rows(memory, "PREFIX ex: <" + NS + "> " + pattern, Map.of());
+		checkTwice(decisions, pattern, rows -> {
+			assertThat(rows).hasSize(size).noneMatch(row -> row.contains("k="));
+			if (size == small.size()) {
+				assertThat(rows).isEqualTo(small);
+			}
+			assertThat(rows).isEqualTo(expected);
+		});
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("branchesThatReadTheVariableOfAnotherBranch")
+	void aCountOverAUnionDoesNotReadTheValueOfAnotherBranch(Decisions decisions, String body, int size)
+			throws Exception {
+		boolean copies = body.contains("?k");
+		String pattern = "SELECT (COUNT(" + (copies ? "?k" : "?x") + ") AS ?n) { " + body + " }";
+		List<String> expected = List
+				.of("n=\"" + (copies ? 0 : size) + "\"^^<http://www.w3.org/2001/XMLSchema#integer> ");
+		assertThat(rows(memory, "PREFIX ex: <" + NS + "> " + pattern, Map.of())).isEqualTo(expected);
+		checkTwice(decisions, pattern, rows -> assertThat(rows).isEqualTo(expected));
+	}
+
+	@ParameterizedTest
+	@EnumSource
+	void aCompiledKernelKeepsAComputedValueAfterAFullBatch(Decisions decisions) throws Exception {
+		String pattern = bindsBeforeManyRows().filter(query -> query.contains("UNION")).findFirst().orElseThrow();
+		List<String> expected = rows(memory, "PREFIX ex: <" + NS + "> " + pattern, Map.of());
+		checkUntilCompiled(decisions, pattern, rows -> assertThat(rows).isEqualTo(expected));
+	}
+
+	/** By default a kernel is compiled in the background, so the first run says nothing about the compiled one. */
+	private void checkTwice(Decisions decisions, String pattern, Consumer<List<String>> check) throws Exception {
+		String query = "PREFIX ex: <" + NS + "> " + pattern;
+		SailRepository store = stores.get(decisions);
+		Map<String, String> previous = set(decisions.properties);
+		try {
+			check.accept(rows(store, query, Map.of()));
+			assertThat(JaninoPipelineTestAccess.awaitCompilations(30, TimeUnit.SECONDS)).isTrue();
+			check.accept(rows(store, query, Map.of()));
+		} finally {
+			restore(previous);
+		}
+	}
+
+	private void checkUntilCompiled(Decisions decisions, String pattern, Consumer<List<String>> check)
+			throws Exception {
+		checkTwice(decisions, pattern, check);
+		String query = "PREFIX ex: <" + NS + "> " + pattern;
+		SailRepository store = stores.get(decisions);
+		Map<String, String> previous = set(decisions.properties);
+		try {
+			long before = JaninoPipelineTestAccess.openedAny();
+			for (int run = 0; run < 20 && JaninoPipelineTestAccess.openedAny() == before; run++) {
+				check.accept(rows(store, query, Map.of(), "irKernel"));
+			}
+			assertThat(JaninoPipelineTestAccess.openedAny()).as("runs of a compiled kernel").isGreaterThan(before);
+		} finally {
+			restore(previous);
+		}
+	}
+
+	private static Map<String, String> set(Map<String, String> properties) {
+		Map<String, String> previous = new LinkedHashMap<>();
+		properties.forEach((key, value) -> {
+			previous.put(key, System.getProperty(key));
+			System.setProperty(key, value);
+		});
+		return previous;
+	}
+
+	private static void restore(Map<String, String> properties) {
+		properties.forEach((key, value) -> {
+			if (value == null) {
+				System.clearProperty(key);
+			} else {
+				System.setProperty(key, value);
+			}
+		});
+	}
+
 	private void assertSameAsMemory(Decisions decisions, String pattern, Map<String, Value> bindings) {
 		String query = "PREFIX ex: <" + NS + "> " + pattern;
 		List<String> expected = rows(memory, query, bindings);
 		assertThat(expected).as("the rows of the memory store").isNotEmpty();
 
-		Map<String, String> previous = new LinkedHashMap<>();
-		decisions.properties.forEach((key, value) -> {
-			previous.put(key, System.getProperty(key));
-			System.setProperty(key, value);
-		});
+		Map<String, String> previous = set(decisions.properties);
 		try {
 			assertThat(rows(stores.get(decisions), query, bindings)).isEqualTo(expected);
 		} finally {
-			previous.forEach((key, value) -> {
-				if (value == null) {
-					System.clearProperty(key);
-				} else {
-					System.setProperty(key, value);
-				}
-			});
+			restore(previous);
 		}
 	}
 
 	private static List<String> rows(SailRepository repository, String query, Map<String, Value> bindings) {
+		return rows(repository, query, bindings, null);
+	}
+
+	private static List<String> rows(SailRepository repository, String query, Map<String, Value> bindings,
+			String strategy) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			TupleQuery prepared = connection.prepareTupleQuery(query);
+			((SailTupleQuery) prepared).setForcedLmdbExecutionStrategy(strategy);
 			bindings.forEach(prepared::setBinding);
 			try (TupleQueryResult result = prepared.evaluate()) {
 				return result.stream().map(LmdbFilterAfterOptionalTest::row).sorted().toList();

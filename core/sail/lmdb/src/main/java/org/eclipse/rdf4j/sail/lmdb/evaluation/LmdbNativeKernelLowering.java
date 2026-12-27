@@ -2094,7 +2094,9 @@ final class LmdbNativeKernelLowering {
 		long optionalColMask;
 
 		private boolean operandMaybeNull(Operand operand) {
-			return operand.kind == Operand.COL && (optionalColMask >>> operand.index & 1L) == 1L;
+			return operand.kind == Operand.COL && (optionalColMask >>> operand.index & 1L) == 1L
+					|| operand.kind == Operand.CONST
+							&& constants.get(operand.index) == LmdbNativeAggregateCompiler.UNKNOWN;
 		}
 
 		/**
@@ -2679,10 +2681,11 @@ final class LmdbNativeKernelLowering {
 		}
 
 		/**
-		 * Returns a slot as an expression input, including a column established by an earlier UNION branch. Such a
-		 * column is reset to {@code UNKNOWN} before this branch executes, so it is readable but nullable. Producers
-		 * must continue to use {@link #slotOperand(int)}: a pattern mentioning the same variable in another branch
-		 * binds the shared column rather than consuming the preceding branch's value.
+		 * Returns a slot as an expression input, including a variable that owns a column but is not bound yet in this
+		 * UNION branch or lexical frame. Such a variable reads as the constant {@code UNKNOWN}, not as its column: a
+		 * producer further on writes that column, and the next row of the branch would see the value. Producers must
+		 * continue to use {@link #slotOperand(int)}: a pattern mentioning the same variable in another branch binds the
+		 * shared column rather than consuming the preceding branch's value.
 		 */
 		private Operand expressionOperand(int slot) {
 			Operand operand = slotOperand(slot);
@@ -2692,6 +2695,9 @@ final class LmdbNativeKernelLowering {
 			Integer pinned = pinnedColumns.get(slot);
 			if (pinned == null) {
 				return null;
+			}
+			if (slotColumn[slot] < 0) {
+				return Operand.constant(constantIndex(LmdbNativeAggregateCompiler.UNKNOWN));
 			}
 			optionalColMask |= 1L << pinned;
 			return Operand.col(pinned);
@@ -2798,7 +2804,7 @@ final class LmdbNativeKernelLowering {
 		private long availableColumnMask() {
 			long mask = 0L;
 			for (int slot = 0; slot < slotColumn.length; slot++) {
-				if (expressionOperand(slot) != null) {
+				if (slotOperand(slot) != null || pinnedColumns.containsKey(slot)) {
 					mask |= 1L << slot;
 				}
 			}

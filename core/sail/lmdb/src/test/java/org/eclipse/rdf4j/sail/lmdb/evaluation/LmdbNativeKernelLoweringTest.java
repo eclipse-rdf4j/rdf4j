@@ -3137,6 +3137,50 @@ class LmdbNativeKernelLoweringTest {
 				"the first producer of the left arm starts the second one again for each of its rows");
 	}
 
+	@Test
+	void copyInAUnionBranchDoesNotReadTheColumnOfAnotherBranch() {
+		SlotPlan copyBeforeSource = new JoinPlan(
+				new ExtensionPlan(pattern(Term.slot(0), Term.slot(2)), new CopyBinding[] { CopyBinding.slot(3, 1) }),
+				pattern(Term.slot(0), Term.slot(1)));
+		SlotPlan plan = new JoinPlan(classExtent(0, 17L),
+				new UnionPlan(pattern(Term.slot(0), Term.slot(1)), copyBeforeSource));
+
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(plan, freshRow(), null);
+
+		assertNotNull(lowered);
+		int copies = 0;
+		for (LmdbNativeKernelIr.Node node : lowered.kernel.pipeline) {
+			if (node instanceof LmdbNativeKernelIr.Union union) {
+				for (LmdbNativeKernelIr.Node inBranch : union.branches.get(1)) {
+					if (inBranch instanceof LmdbNativeKernelIr.BindAlias copy) {
+						copies++;
+						assertNotEquals(LmdbNativeKernelIr.Operand.COL, copy.source.kind, lowered.kernel.shapeKey());
+					}
+				}
+			}
+		}
+		assertEquals(1, copies, lowered.kernel.shapeKey());
+	}
+
+	/** The null row of the first OPTIONAL would overwrite the value of the BIND after a full batch. */
+	@Test
+	void anOptionalDoesNotBindTheColumnOfAnEarlierOptionalByAnExpression() {
+		SlotPlan first = new LeftJoinPlan(pattern(Term.slot(0), Term.slot(1)), pattern(Term.slot(0), Term.slot(2)));
+		SlotPlan plan = new LeftJoinPlan(first, new ExtensionPlan(pattern(Term.slot(0), Term.slot(3)),
+				new CopyBinding[] { CopyBinding.constant(2, PRED) }));
+		String previousBridge = System.getProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY);
+		System.setProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY, "false");
+		try {
+			SingletonSet target = new SingletonSet();
+			target.setRuntimeTelemetryEnabled(true);
+			assertNull(LmdbNativeKernelLowering.lowerRows(plan, freshRow(), target));
+			assertTrue(LmdbNativeAttemptMetrics.dispatchTrace(target).declineReasons().contains("bind-target-bound"),
+					LmdbNativeAttemptMetrics.dispatchTrace(target).declineReasons());
+		} finally {
+			restoreProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY, previousBridge);
+		}
+	}
+
 	/** The frame clears what its right arm writes, so the right arm must not write a column of the left arm. */
 	@Test
 	void lexicalRightArmDoesNotClearAColumnOfTheLeftArm() {
