@@ -528,10 +528,32 @@ class DirectLmdbTest(DirectFixture):
         self.invoke("--", GOALS[-1], status=2)
         self.assertEqual(before, self.calls.read_text())
 
+    def test_confirmed_clean_verification_authorizes_the_very_next_test(self):
+        for named, goals in ((True, GOALS), (False, LEGACY_GOALS)):
+            with self.subTest(named=named):
+                for _ in range(2):
+                    before = len(self.calls.read_text().splitlines()) if self.calls.exists() else 0
+                    self.assertEqual("verify", self.invoke("--clean", named=named)[-1])
+                    rerun = self.invoke(named=named, selector="ExampleTest#another")
+                    calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before:]]
+                    installs = [args for args in calls if "install" in args]
+                    self.assertEqual(1, len(installs))
+                    self.assertIn("clean", installs[0])
+                    self.assertNotIn("-pl", installs[0])
+                    self.assertEqual(goals, rerun[-len(goals):])
+
+    def test_incomplete_clean_verification_requires_normal_verification(self):
+        marker = self.root / "skip-enforcer"
+        marker.touch()
+        self.assertEqual("verify", self.invoke("--clean")[-1])
+        marker.unlink()
+        self.assertEqual("verify", self.invoke()[-1])
+        self.assertEqual(GOALS, self.invoke()[-len(GOALS):])
+
     def test_explicit_fallbacks_do_not_authorize_subsequent_direct(self):
         self.invoke()
         self.assertEqual(GOALS, self.invoke()[-5:])
-        for options in (("--mvn", "mvn"), ("--clean",), ("--it",), ("--no-offline",), ("--", "-DforkCount=2")):
+        for options in (("--mvn", "mvn"), ("--it",), ("--no-offline",), ("--", "-DforkCount=2")):
             with self.subTest(options=options):
                 self.assertEqual("verify", self.invoke(*options)[-1])
                 self.assertEqual("verify", self.invoke()[-1])

@@ -719,8 +719,10 @@ def main() -> int:
             # internal execution changes, never the validation of forwarded arguments.
             named = workspace_paths is not None
             profile = None
+            # An explicit clean still runs the full lifecycle. Validate that run so the next
+            # ordinary request can use its classes without a second verification lifecycle.
             if (test_selector is not None and choice.sources is not None
-                    and not (args.it or args.clean or args.mvn or args.no_offline or passthrough_args)):
+                    and not (args.it or args.mvn or args.no_offline or passthrough_args)):
                 profile = mvnf_lmdb.lifecycle(repo_root, module, verify_cmd, version_output, named=named)
             direct = profile is not None and bool(choice.direct_verified) and not (
                 choice.install or choice.clean or choice.verify_flags
