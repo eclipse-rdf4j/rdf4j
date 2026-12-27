@@ -85,6 +85,25 @@ classes. Changes to another module's tests can affect an installed test JAR
 or an inherited packaging step. Use `--clean` for a fresh integrated root
 installation and verification. Keep the full CI checks for release qualification.
 
+### Checking a rerun
+
+Run the same command twice. The second invocation should print
+`Running fresh rdf4j-sail-lmdb setup and Surefire`. In a named workspace,
+inspect the new run's `install.log` and `verify.log` under
+`.mvnf/workspaces/mychecks/logs`. The first records the earlier install it
+reused. The second should contain the Surefire test goal, a new test summary
+and no compiler goals. Look for a fresh XML report with the selected cases.
+An empty selection fails the check, and a skipped selection cannot establish
+that tests executed.
+
+An explicit `--clean` still requests a root clean install followed by module
+verification. When the runner verifies the complete focused lifecycle, the
+first ordinary rerun can use those outputs directly. For example, with
+the runner from `d26a549f71`, both ordinary requests following a clean
+`LmdbSnapshotForkReuseTest` ran three tests each. Neither invoked install or
+the compiler. Separate test-only edits left all 3,701 production class files
+unchanged, including their file identities and timestamps.
+
 ### Why the original build compiled LMDB twice
 
 In a Maven 3.10.0 reproduction, the compiler reported a changed dependency

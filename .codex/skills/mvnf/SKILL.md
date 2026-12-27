@@ -56,20 +56,25 @@ with reliable file identities and change times and cooperative ownership of the 
   test, launcher or unsupported toolchain uses normal verification. The project's Java release target remains 25.
 - An invalid or missing receipt, an unsupported input layout, a failed verification or a detected edit during
   verification cannot authorize a direct rerun. Use `--clean` for a clean integrated root install and normal
-  verification. Keep the full CI checks for release qualification.
+  verification. A supported clean focused run also validates its outputs for the next ordinary rerun.
+  Keep the full CI checks for release qualification.
 - A direct rerun that finishes with assertion failures still returns failure. When the exact Surefire
   failure, execution goals and fresh report counts agree, the earlier successful build remains eligible
   after all inputs and reused outputs are checked again. The next invocation always executes new tests.
   An interrupted process, test error, inconsistent report or missing setup cannot retain this proof.
+- On a recognized unit test lifecycle, a confirmed zero-test result returns an error. Check the selector
+  and filters. An all-skipped selection is reported separately. Neither outcome authorizes direct reruns.
 - A failed normal verification of a recognized core module can retain independently checked prerequisites.
   The retry always runs the verification lifecycle. It cleans the target unless verified main classes
   survived the failed attempt unchanged, in which case it discards the partial test outputs. Failed targets
   never publish shared snapshots. An explicit JVM `-Duser.home` override disables reuse because it can
-  redirect Maven settings and toolchains outside the checked directories.
+  redirect Maven settings and toolchains outside the checked directories. External JVM argument files
+  also disable reuse.
 - Fresh named workspaces can borrow identical installed prerequisites from a verified local snapshot under
   `.mvnf`. Concurrent producers coordinate per build identity. The receiving workspace gets a private copy
   with independent writable files. Edits to the excluded target's own Java or resource files leave those
-  upstream packages reusable. Reports, build directories and live stores stay private.
+  upstream packages reusable. Sharing checks potentially active test JARs and rechecks inputs after
+  copying. Reports, build directories and live stores stay private.
 
 Without a workspace, install output goes to `maven-build.log`. Verification logs use
 `logs/mvnf/*-verify.log`. Use `--retain-logs` to keep the successful verification log. A reused install
