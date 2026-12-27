@@ -48,6 +48,30 @@ class InstallDriftTest(unittest.TestCase):
                     verify_install(hit, *args, "second")
                     self.assertTrue(choose_build(*args, clean=False).install)
 
+    def test_resource_recopy_only_preserves_reuse_for_identical_paths_and_bytes(self) -> None:
+        for named in (False, True):
+            for tree in ("classes", "test-classes"):
+                for change in ("recopy", "rewrite", "rename", "remove"):
+                    with self.subTest(named=named, tree=tree, change=change):
+                        args, _ = self.fixture(named)
+                        file = args[3] / tree / "example.properties"
+                        file.write_bytes(b"v1")
+                        verify_install(choose_build(*args, clean=True), *args, "first")
+                        hit = choose_build(*args, clean=False)
+                        self.assertFalse(hit.install)
+                        if change in ("recopy", "rewrite"):
+                            info = file.stat()
+                            replacement = file.with_suffix(".tmp")
+                            replacement.write_bytes(b"v2" if change == "rewrite" else b"v1")
+                            os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+                            replacement.replace(file)
+                        elif change == "rename":
+                            file.rename(file.with_name("other.properties"))
+                        else:
+                            file.unlink()
+                        verify_install(hit, *args, "second")
+                        self.assertEqual(change != "recopy", choose_build(*args, clean=False).install)
+
     def test_normal_generated_metadata_does_not_discard_reuse(self) -> None:
         args, _ = self.fixture(True)
         verify_install(choose_build(*args, clean=True), *args, "first")

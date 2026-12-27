@@ -298,6 +298,23 @@ class BuildChoice:
     source_keys: dict[str, str] | None = None
     source_start: int = 0
 
+    def protect_dependencies(self, repository: Path) -> None:
+        """Verify cannot certify changes to the new install or a private snapshot copy."""
+        if self.sources is None or self.reused_outputs is not None:
+            return
+        try:
+            if any(repository.iterdir()):
+                self.reused_outputs = {"repository": _repository_digest(repository)}
+            else:
+                self.publish = False
+        except OSError as exc:
+            self.sources = None
+            print(f"[mvnf] Could not check dependencies before verify ({exc}). No install receipt will be saved.")
+
+
+def _repository_digest(repository: Path) -> str:
+    return _tree(repository, frozenset({repository / "npm-cache/_logs"}))
+
 
 def _prerequisite_identity(choice: BuildChoice, module: str) -> str:
     inputs = choice.sources
@@ -321,19 +338,28 @@ def _receipt(root: Path, paths: WorkspacePaths | None) -> Path:
 def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path) -> dict[str, str]:
     repository = paths.repository if paths else root / ".m2_repo"
     tree = paths.build_root if paths else module_build
-    # Build metadata can change during every verify. Distinguish the selected
-    # bytecode that the caller actually reused, without walking the tree twice.
+    # Both classes and copied resources are reused on direct runs. Only the
+    # project properties are regenerated on each run, including direct runs.
     build = hashlib.sha256()
+    resource_stamps = hashlib.sha256()
     classes = {"classes": hashlib.sha256(), "test-classes": hashlib.sha256()}
     prefixes = {str(module_build / name) + os.sep: digest for name, digest in classes.items()}
+    properties = str(module_build / "classes/maven-config.properties")
     for path, record in _records(tree, frozenset(module_build / d for d in _REPORTS)):
         build.update(record)
-        if path.endswith(".class"):
+        if path != properties:
             for prefix, digest in prefixes.items():
                 if path.startswith(prefix):
-                    digest.update(record)
+                    if path.endswith(".class"):
+                        digest.update(record)
+                    else:
+                        # Maven can recopy identical resources during verify. Direct
+                        # runs omit that phase, so also protect the file identities.
+                        resource_stamps.update(record)
+                        digest.update(os.fsencode(path) + b"\0" + bytes.fromhex(_source_digest(Path(path))))
     outputs = {
-        "repository": _tree(repository, frozenset({repository / "npm-cache/_logs"})),
+        "resourceStamps": resource_stamps.hexdigest(),
+        "repository": _repository_digest(repository),
         "build": build.hexdigest(),
         **{name: digest.hexdigest() for name, digest in classes.items()},
     }
@@ -474,6 +500,8 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         choice.reason = "selected tests changed" if test_changes else "verified inputs unchanged"
         protected = ("repository", "classes") if test_changes else ("repository", "classes", "test-classes")
         choice.reused_outputs = {name: previous[name] for name in protected}
+        if choice.lmdb_verified:
+            choice.reused_outputs["resourceStamps"] = previous["resourceStamps"]
         prepare_test_outputs(
             repo_root, module, module_build, tests_changed=bool(test_changes), ordinary_target=paths is None,
         )
@@ -517,6 +545,7 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
             publish_shared_install(
                 root, paths, module,
                 _prerequisite_identity(choice, module), choice.install_flags,
+                source_current=lambda: _repository_digest(paths.repository) == data["repository"],
             )
     except (OSError, ValueError) as exc:
         print(f"[mvnf] Could not establish reusable install ({exc}).")

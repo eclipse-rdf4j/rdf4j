@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from maven_workspace import create_workspace_paths
 
+import mvnf_install
 import mvnf_shared
 
 
@@ -188,6 +190,35 @@ class SharedInstallTest(unittest.TestCase):
         with mock.patch.object(mvnf_shared, "_copy", mutate), mock.patch("sys.stderr"):
             self.publish()
         self.assertFalse(self.hit())
+
+    def test_cannot_publish_a_dependency_changed_after_verify_but_before_copy(self):
+        (self.root / "pom.xml").write_text(
+            "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>"
+            f"<packaging>pom</packaging><modules><module>{self.module}</module></modules></project>"
+        )
+        paths = create_workspace_paths(self.root, "producer")
+        build = paths.build_root / "org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0"
+        command = [sys.executable, "-o"]
+        args = (self.root, paths, self.module, build, command + ["install"], command + ["verify"], "Maven")
+        choice = mvnf_install.choose_build(*args, clean=True)
+        self.assertTrue(choice.publish)
+        (build / "classes").mkdir(parents=True)
+        jar = paths.repository / self.artifact
+        jar.parent.mkdir(parents=True)
+        jar.write_bytes(b"valid")
+        pom = jar.with_suffix(".pom")
+        pom.write_bytes(b"valid")
+        copy = mvnf_shared._copy
+
+        def change_next_file(src, dst, name):
+            copy(src, dst, name)
+            if name.endswith(".jar"):
+                pom.write_bytes(b"stale")
+
+        with mock.patch.object(mvnf_shared, "_copy", change_next_file):
+            mvnf_install.verify_install(choice, *args, "first")
+        self.assertEqual(b"stale", pom.read_bytes())
+        self.assertFalse(self.hit(mvnf_install._prerequisite_identity(choice, self.module)))
 
     def test_receipt_cannot_be_reassigned_to_another_identity(self):
         self.publish()

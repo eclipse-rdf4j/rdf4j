@@ -664,6 +664,7 @@ def main() -> int:
                     log_paths[0].write_text(message + "\n", encoding="utf-8")
                 print(message)
 
+            choice.protect_dependencies(workspace_paths.repository if workspace_paths else repo_root / ".m2_repo")
             # Keep the ordinary verify command as the receipt identity. Only the
             # internal execution changes, never the validation of forwarded arguments.
             named = workspace_paths is not None

@@ -102,6 +102,14 @@ for name in outputs:
     p.parent.mkdir(parents=True, exist_ok=True)
     if not p.exists():
         p.touch()
+resource = Path('core/sail/lmdb/src/test/resources/logback-test.xml')
+copy = target / 'test-classes/logback-test.xml'
+if resource.exists() and args[-1] == 'verify':
+    copy.write_bytes(resource.read_bytes())
+if Path('mutate-dependency').exists():
+    Path('.m2_repo/example.jar').write_bytes(b'changed')
+if Path('mutate-resource').exists():
+    copy.write_text(Path('mutate-resource').read_text())
 reports = target / 'surefire-reports'
 assert not (reports/'old.txt').exists()
 reports.mkdir(exist_ok=True)
@@ -172,6 +180,33 @@ print('[INFO] BUILD SUCCESS')
         self.assertNotIn("-am", args)
         self.assertFalse((reports / "old.txt").exists())
         self.assertEqual(GOALS, self.invoke()[-5:])
+
+    def test_ordinary_dependency_changed_during_first_verify_requires_fresh_install(self):
+        jar = self.root / ".m2_repo/example.jar"
+        jar.write_bytes(b"initial")
+        marker = self.root / "mutate-dependency"
+        marker.touch()
+        self.assertEqual("verify", self.invoke(named=False)[-1])
+        self.assertEqual(b"changed", jar.read_bytes())
+        marker.unlink()
+        self.calls.unlink()
+        self.assertEqual("verify", self.invoke(named=False)[-1])
+        self.assertTrue(any("install" in json.loads(line) for line in self.calls.read_text().splitlines()))
+        self.assertEqual(LEGACY_GOALS, self.invoke(named=False)[-len(LEGACY_GOALS):])
+
+    def test_resource_modified_during_direct_run_requires_fresh_verify(self):
+        resource = self.module / 'src/test/resources/logback-test.xml'
+        resource.parent.mkdir()
+        resource.write_text("valid")
+        marker = self.root / "mutate-resource"
+        for named, goals in ((True, GOALS), (False, LEGACY_GOALS)):
+            with self.subTest(named=named):
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                for replacement in ("stale", "valid"):
+                    marker.write_text(replacement)
+                    self.assertEqual(goals, self.invoke(named=named)[-len(goals):])
+                    marker.unlink()
+                    self.assertEqual("verify", self.invoke(named=named)[-1])
 
     def test_missing_rule_or_extra_goal_cannot_authorize_direct_execution(self):
         for marker in ("skip-enforcer", "extra"):

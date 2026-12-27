@@ -61,6 +61,9 @@ elif args[-1] == "verify":
         head / "example/dependency/1/dependency-1.pom").read_bytes()
     build.mkdir(parents=True)
     (build / "Example.class").write_text(worker)
+    if Path(worker + ".mutate").exists():
+        for suffix in (".jar", ".pom"):
+            (head / ("example/dependency/1/dependency-1" + suffix)).write_text("stale")
     if worker == "first":
         with open("release", "rb") as pipe:
             sys.exit(ord(pipe.read(1)))
@@ -126,6 +129,24 @@ elif args[-1] == "verify":
         worker, _ = self.start("changed")
         self.finish(worker)
         self.assertTrue((self.root / "changed.installed").exists())
+
+    def test_verify_cannot_publish_changed_installed_dependencies(self):
+        (self.root / "producer.mutate").touch()
+        producer, _ = self.start("producer")
+        self.finish(producer)
+        consumer, _ = self.start("consumer")
+        self.finish(consumer)
+        jar = self.workspaces / "consumer/repository/example/dependency/1/dependency-1.jar"
+        self.assertEqual("consumer", jar.read_text())
+        self.assertFalse((self.workspaces / "producer/verified-install.json").exists())
+
+    def test_borrower_cannot_certify_changed_private_dependencies(self):
+        producer, _ = self.start("producer")
+        self.finish(producer)
+        (self.root / "consumer.mutate").touch()
+        consumer, _ = self.start("consumer")
+        self.assertIn("shared snapshot", self.finish(consumer))
+        self.assertFalse((self.workspaces / "consumer/verified-install.json").exists())
 
     def test_simultaneous_pristine_targets_install_once(self):
         first, decision = self.start("first")

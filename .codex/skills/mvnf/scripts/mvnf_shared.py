@@ -10,6 +10,7 @@ never a build directory, class tree, test result, or writable shared repo.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import ctypes
 import errno
@@ -238,7 +239,8 @@ def _matches_install(root: Path, module: str, flags: tuple[str, ...], artifacts:
 
 
 def _transfer(root: Path, paths: WorkspacePaths, module: str, identity: str,
-              install_flags: tuple[str, ...], *, publish: bool) -> bool:
+              install_flags: tuple[str, ...], *, publish: bool,
+              source_current: Callable[[], bool] | None = None) -> bool:
     if not _DIGEST.fullmatch(identity) or not shutil.rmtree.avoids_symlink_attacks:
         return False
     # Tool and integration projects may require WARs or generated outputs from other modules.
@@ -288,6 +290,10 @@ def _transfer(root: Path, paths: WorkspacePaths, module: str, identity: str,
             output = directory(staging, "files")
             if publish:
                 digest, artifacts = _copy_verified_tree(repository, output, key, publish=True)
+                # A later file may have changed before its own copy began.
+                # Recheck the verified head before the private stage becomes visible.
+                if source_current is not None and not source_current():
+                    return False
                 if not _matches_install(root, module, install_flags, artifacts):
                     return False
                 if key in os.listdir(cache):
@@ -324,9 +330,10 @@ def prepare_shared_install(repo_root: Path, paths: WorkspacePaths, module: str, 
 
 
 def publish_shared_install(repo_root: Path, paths: WorkspacePaths, module: str, identity: str,
-                           install_flags: tuple[str, ...] = ()) -> None:
+                           install_flags: tuple[str, ...] = (), *,
+                           source_current: Callable[[], bool] | None = None) -> None:
     """Best effort after a successful installation in an initially pristine workspace."""
     try:
-        _transfer(repo_root, paths, module, identity, install_flags, publish=True)
+        _transfer(repo_root, paths, module, identity, install_flags, publish=True, source_current=source_current)
     except (OSError, ValueError, MavenWorkspaceError, ET.ParseError) as exc:
         print(f"[mvnf] Install snapshot unavailable: {exc}", file=sys.stderr)
