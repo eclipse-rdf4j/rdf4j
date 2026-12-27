@@ -78,6 +78,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return unprovedTo != 0;
 	}
 
+	long gapRoots() {
+		return unprovedTo - unprovedFrom;
+	}
+
 	boolean provesLength(long rank) {
 		return rank < unprovedFrom || rank >= unprovedTo;
 	}

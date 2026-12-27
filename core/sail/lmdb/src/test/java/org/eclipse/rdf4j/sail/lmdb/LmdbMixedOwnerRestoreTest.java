@@ -31,6 +31,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
@@ -40,6 +46,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
 class LmdbMixedOwnerRestoreTest {
 	private static final int KEYS = 262161;
+	private static final String PROOF = "Adjacency packed mixed proof: ";
 
 	private enum Fixture {
 		LANGUAGE,
@@ -57,17 +64,54 @@ class LmdbMixedOwnerRestoreTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbLexicalCoverage.DETAIL, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void packedTextAndReferencesShareMixedRecovery(@TempDir File dir) throws Exception {
-		recoverPacked(dir, Fixture.INLINE, 1);
+		try (var proof = new ProofCapture()) {
+			recoverPacked(dir, Fixture.INLINE, 1, proof);
+		}
 	}
 
 	@Test
+	@ClearSystemProperty(key = LmdbLexicalCoverage.DETAIL)
 	void certifiedPackedPagesDoNotConsumeTheExceptionLimit(@TempDir File dir) throws Exception {
 		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
-		recoverPacked(dir, Fixture.PACKED, 4097);
+		try (var proof = new ProofCapture()) {
+			recoverPacked(dir, Fixture.PACKED, 4097, proof);
+		}
 	}
 
-	private static void recoverPacked(File dir, Fixture fixture, int packed) throws Exception {
+	private static final class ProofCapture implements AutoCloseable {
+		private final Logger logger = (Logger) LoggerFactory.getLogger(LmdbPostingRepair.class);
+		private final Level previous = logger.getLevel();
+		private final Logger checkpoint = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		private final Level previousCheckpoint = checkpoint.getLevel();
+		private final ListAppender<ILoggingEvent> capture = new ListAppender<>();
+
+		ProofCapture() {
+			capture.start();
+			logger.setLevel(Level.INFO);
+			logger.addAppender(capture);
+			checkpoint.setLevel(Level.INFO);
+		}
+
+		List<String> rows() {
+			return capture.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(message -> message.startsWith(PROOF))
+					.toList();
+		}
+
+		@Override
+		public void close() {
+			checkpoint.setLevel(previousCheckpoint);
+			logger.detachAppender(capture);
+			logger.setLevel(previous);
+			capture.stop();
+		}
+	}
+
+	private static void recoverPacked(File dir, Fixture fixture, int packed, ProofCapture proof) throws Exception {
 		saveWithUnfundedOwner(dir, fixture);
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
 		var primary = dir.toPath().resolve("adjacency.snapshot");
@@ -123,6 +167,19 @@ class LmdbMixedOwnerRestoreTest {
 				assertThat(found.stream().filter(id -> ValueIds.termKind(id) == ValueIds.TERM_KIND_BNODE)).hasSize(1);
 				assertThat(found.size()).isBetween(4, 64);
 				checkPackedAnswers(c);
+				var rows = proof.rows();
+				if (fixture == Fixture.INLINE) {
+					var domain = base.keyDomain(base.bindPredicate(p), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					var first = domain.pageCursor(0, 1);
+					assertThat(first.advance()).isTrue();
+					assertThat(rows).containsExactly(PROOF + "revision=0 ordinal=" + base.bindPredicate(p)
+							+ " plane=1 predicateId=" + Long.toUnsignedString(p) + " keys=" + (KEYS + 2)
+							+ " quads=" + (KEYS + 5) + " pages=" + plane.pages + " corrections=2 packed=1 references="
+							+ (KEYS - 1) + " packedWeight=2 referenceWeight=" + KEYS + " resourceWeight=3 gapRoots="
+							+ first.roots() + " unsupported=0");
+				} else {
+					assertThat(rows).isEmpty();
+				}
 			} finally {
 				repository.shutDown();
 			}
@@ -322,8 +379,12 @@ class LmdbMixedOwnerRestoreTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbLexicalCoverage.DETAIL, value = "true")
 	void packedOwnerDeclinesUnderPressure(@TempDir File dir) throws Exception {
-		declineUnfunded(dir, Fixture.INLINE);
+		try (var proof = new ProofCapture()) {
+			declineUnfunded(dir, Fixture.INLINE);
+			assertThat(proof.rows()).isEmpty();
+		}
 	}
 
 	private static void declineUnfunded(File dir, Fixture fixture) throws Exception {
@@ -526,13 +587,21 @@ class LmdbMixedOwnerRestoreTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbLexicalCoverage.DETAIL, value = "true")
 	void typedValueOnUnprovenPageDeclinesMixedRepair(@TempDir File dir) throws Exception {
-		declineTyped(dir, Fixture.DECIMAL);
+		try (var proof = new ProofCapture()) {
+			declineTyped(dir, Fixture.DECIMAL);
+			assertThat(proof.rows()).isEmpty();
+		}
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbLexicalCoverage.DETAIL, value = "true")
 	void inlineBooleanCannotCertifyTextOnExceptionalPage(@TempDir File dir) throws Exception {
-		declineTyped(dir, Fixture.BOOLEAN);
+		try (var proof = new ProofCapture()) {
+			declineTyped(dir, Fixture.BOOLEAN);
+			assertThat(proof.rows()).isEmpty();
+		}
 	}
 
 	private static void declineTyped(File dir, Fixture fixture) throws Exception {

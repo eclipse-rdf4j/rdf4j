@@ -351,7 +351,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					target.changes = source.changes.copyForPostingRepair(account);
 				}
 				var index = LmdbLexicalChanges.postings(target);
-				if (index == null || !repair.add(base.keyDomain(slot / 4, slot % 4), index, target.changes)) {
+				if (index == null || !repair.add(base, slot, index, target.changes)) {
 					return false;
 				}
 			}

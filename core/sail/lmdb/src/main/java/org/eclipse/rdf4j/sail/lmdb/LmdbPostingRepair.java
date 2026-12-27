@@ -20,6 +20,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
@@ -62,6 +63,7 @@ final class LmdbPostingRepair {
 	private long seeks;
 	private long advances;
 	private int resumed;
+	private MixedProof proofs;
 
 	record Demand(long keys, int lanes) {
 	}
@@ -80,7 +82,15 @@ final class LmdbPostingRepair {
 					boolean ready;
 					try {
 						ready = summaries.recoverPostings(base, repair);
+						if (ready) {
+							for (var proof = repair.proofs; proof != null; proof = proof.next) {
+								proof.report(base);
+							}
+						}
 					} finally {
+						for (var proof = repair.proofs; proof != null; proof = proof.next) {
+							proof.charge.close();
+						}
 						repair.closePool();
 					}
 					return (ready ? "ready" : "partial") + ", postingRepairKeys=" + repair.keys
@@ -113,11 +123,28 @@ final class LmdbPostingRepair {
 	}
 
 	boolean add(KeyDomain domain, LmdbCharacterSummary target) throws IOException {
-		return add(domain, target, null);
+		return enqueue(new Owner(domain, target, null, sampling, alphabet));
 	}
 
-	boolean add(KeyDomain domain, LmdbCharacterSummary target, LmdbLexicalChanges changes) throws IOException {
-		owners.add(new Owner(domain, target, changes, sampling, alphabet));
+	boolean add(LmdbInMemoryAdjacencyIndex base, int slot, LmdbCharacterSummary target, LmdbLexicalChanges changes)
+			throws IOException {
+		var owner = new Owner(base.keyDomain(slot / 4, slot % 4), target, changes, sampling, alphabet);
+		if (changes != null && changes.derived() && slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				&& !target.needsCompactRepair() && logger.isInfoEnabled()
+				&& Boolean.getBoolean(LmdbLexicalCoverage.DETAIL)
+				&& base.planeStatistics().inlineLiteralRoots(base.predicateCatalog().rawForOrdinal(slot / 4)) > 0) {
+			// One linked record plus its charge, including wide references and alignment.
+			var charge = account.tryCharge(MemoryKind.BUILD_COUNTERS, 160);
+			if (charge != null) {
+				proofs = new MixedProof(slot, charge, proofs);
+				owner.proof = proofs;
+			}
+		}
+		return enqueue(owner);
+	}
+
+	private boolean enqueue(Owner owner) throws IOException {
+		owners.add(owner);
 		return owners.size() < capacity || finish();
 	}
 
@@ -261,12 +288,58 @@ final class LmdbPostingRepair {
 		}
 	}
 
+	// Keep only the counters of actual physical owners until the whole replacement is attached.
+	// No proof survives the repair or grants coverage to a reader.
+	private static final class MixedProof {
+		final int slot;
+		final Charge charge;
+		final MixedProof next;
+		long packed;
+		long references;
+		long packedWeight;
+		long literalWeight;
+		boolean uncertain;
+
+		MixedProof(int slot, Charge charge, MixedProof next) {
+			this.slot = slot;
+			this.charge = charge;
+			this.next = next;
+		}
+
+		void report(LmdbInMemoryAdjacencyIndex base) {
+			if (uncertain || packed == 0 || references == 0) {
+				return;
+			}
+			int ordinal = slot / 4;
+			var plane = base.summaries().plane(slot);
+			var changes = plane.changes;
+			long predicate = base.predicateCatalog().rawForOrdinal(ordinal);
+			long keys = base.csfBase().rowCount(ordinal, slot % 4);
+			long quads = base.csfBase().quadCount(ordinal, slot % 4);
+			int corrections = changes.exceptionCount();
+			// The sole unproved page was checked in missingMixed. A successful full scan skipped only
+			// authenticated resource IDs. Reconcile against the independent plane census before logging.
+			if (plane.pages - plane.literals != 1 || corrections < 1 || corrections > changes.gapRoots()
+					|| changes.gapRoots() > LmdbLexicalChanges.BATCH_SIZE || packed + references + corrections != keys
+					|| packed != base.planeStatistics().inlineLiteralRoots(predicate) || packedWeight < packed
+					|| references > literalWeight - packedWeight || corrections > quads - literalWeight) {
+				return;
+			}
+			logger.info("Adjacency packed mixed proof: revision={} ordinal={} plane={} predicateId={} keys={} "
+					+ "quads={} pages={} corrections={} packed={} references={} packedWeight={} referenceWeight={} "
+					+ "resourceWeight={} gapRoots={} unsupported=0", base.baseRevision(), ordinal, slot % 4,
+					Long.toUnsignedString(predicate), keys, quads, plane.pages, corrections, packed, references,
+					packedWeight, literalWeight - packedWeight, quads - literalWeight, changes.gapRoots());
+		}
+	}
+
 	private static final class Owner {
 		final KeyDomain domain;
 		final LmdbCharacterSummary target;
 		final LmdbLexicalChanges changes;
 		final long keys;
 		final Sampling offer;
+		MixedProof proof;
 		int count;
 		int end;
 		long cost;
@@ -364,6 +437,8 @@ final class LmdbPostingRepair {
 		final long from;
 		final long to;
 		long resume = -1;
+		long packedWeight;
+		boolean unsupported;
 		LmdbTrigramIndex postings;
 		LmdbCompactLiteralPostings compact;
 		long weight;
@@ -385,6 +460,14 @@ final class LmdbPostingRepair {
 						complete = scan(reader);
 					} finally {
 						synchronized (LmdbPostingRepair.this) {
+							if (complete && owner.proof != null) {
+								var proof = owner.proof;
+								proof.uncertain |= continuing || unsupported || reader.repeats() != 0;
+								proof.packed += reader.inlineReads();
+								proof.references += reader.dictionaryReads();
+								proof.packedWeight += packedWeight;
+								proof.literalWeight += weight;
+							}
 							keys += reader.dictionaryReads() + reader.inlineReads() + reader.repeats();
 							if (!continuing && resume >= 0) {
 								keys--; // The refused lookup counts as an attempt, never as a consumed key.
@@ -501,6 +584,20 @@ final class LmdbPostingRepair {
 					if (++pending == 16384) {
 						progress(pending);
 						pending = 0;
+					}
+				}
+				// At most one branch per batch when tracing is off. Inspect only the consumed scratch,
+				// never reopen a cursor or decode a value. collectPostings already verified UTF-8 and
+				// core datatypes. An untagged legacy dictionary ID cannot certify the stronger proof.
+				if (owner.proof != null) {
+					for (int i = 0; i < size; i++) {
+						long id = batch[i];
+						if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING) {
+							packedWeight += batch[BATCH + i];
+						} else if (!ValueIds.isCoreLiteralReference(id)) {
+							int kind = ValueIds.termKind(id);
+							unsupported |= kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE;
+						}
 					}
 				}
 			}
