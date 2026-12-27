@@ -156,6 +156,11 @@ final class ThreadApplierScheduler implements ApplierScheduler {
 
 	@Override
 	public void shutdown() {
+		shutdown(System.nanoTime());
+	}
+
+	@Override
+	public void shutdown(long closeStarted) {
 		if (shutdown.compareAndSet(false, true)) {
 			timers.shutdownNow();
 			synchronized (pauseMonitor) {
@@ -177,8 +182,8 @@ final class ThreadApplierScheduler implements ApplierScheduler {
 		boolean interrupted = false;
 		try {
 			long remaining;
-			while ((remaining = remainingShutdownNanos(started, progress == null ? started : progress.lastNanos(),
-					System.nanoTime())) > 0) {
+			while ((remaining = ApplierScheduler.remainingShutdownNanos(closeStarted, started,
+					progress == null ? started : progress.lastNanos(), System.nanoTime())) > 0) {
 				try {
 					if (loop != null && loop.isAlive()) {
 						TimeUnit.NANOSECONDS.timedJoin(loop, remaining);
@@ -196,14 +201,6 @@ final class ThreadApplierScheduler implements ApplierScheduler {
 				Thread.currentThread().interrupt();
 			}
 		}
-	}
-
-	// Keep the original 30-second limit for stalls and unscoped callers. Bound even continuous progress
-	// to 90 seconds here, in addition to the applier's preceding 30-second publication wait.
-	static long remainingShutdownNanos(long started, long lastProgress, long now) {
-		long elapsed = now - started;
-		long idle = elapsed - Math.max(0, lastProgress - started);
-		return Math.min(TimeUnit.SECONDS.toNanos(30) - idle, TimeUnit.SECONDS.toNanos(90) - elapsed);
 	}
 
 	private void awaitUnpaused() {

@@ -127,14 +127,26 @@ class ThreadApplierSchedulerTest {
 	void shutdownDeadlineRequiresFreshProgressAndRemainsBounded() {
 		long second = TimeUnit.SECONDS.toNanos(1);
 		long start = Long.MAX_VALUE - second;
-		assertThat(ThreadApplierScheduler.remainingShutdownNanos(start, start - second, start))
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, start - second, start))
 				.isEqualTo(30 * second);
-		assertThat(ThreadApplierScheduler.remainingShutdownNanos(start, start, start + 30 * second)).isZero();
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, start, start + 30 * second)).isZero();
 		long refund = start + 25 * second;
-		assertThat(ThreadApplierScheduler.remainingShutdownNanos(start, refund, start + 30 * second))
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, refund, start + 30 * second))
 				.isEqualTo(25 * second);
-		assertThat(ThreadApplierScheduler.remainingShutdownNanos(start, refund, start + 55 * second)).isZero();
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, refund, start + 55 * second)).isZero();
 		long limit = start + 90 * second;
-		assertThat(ThreadApplierScheduler.remainingShutdownNanos(start, limit - second, limit)).isZero();
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, limit - second, limit)).isZero();
+	}
+
+	@Test
+	void publicationAndJoinShareOneLimitAcrossClockWrap() {
+		long second = TimeUnit.SECONDS.toNanos(1);
+		long start = Long.MAX_VALUE - second;
+		long join = start + 80 * second;
+		long limit = start + 120 * second;
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, join, join, join)).isEqualTo(30 * second);
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, join, limit - second, limit - second))
+				.isEqualTo(second);
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, join, limit, limit)).isZero();
 	}
 }

@@ -27,6 +27,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyCommitLog.Kind;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyCommitLog.Record;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyIndexOps.Candidate;
@@ -330,17 +331,22 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			return;
 		}
 		// An interrupt does not transfer ownership of the inbox. Wait for publication, the loop and its
-		// workers within their original deadlines, then restore the caller's interrupt after cleanup.
+		// workers within bounded deadlines, then restore the caller's interrupt after cleanup.
 		boolean interrupted = false;
 		try {
 			if (published.get().status() != Status.CLOSED) {
 				requestClose();
 			}
+			SailShutdownProgress progress = SailShutdownProgress.current();
+			long started;
 			waitLock.lock();
 			try {
-				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+				started = System.nanoTime();
+				// A deferred fold can retire its unpublished base before CLOSED. Even when the old serving
+				// base is released afterwards, the two waits share one bounded shutdown budget.
 				while (published.get().status() != Status.CLOSED) {
-					long remaining = deadline - System.nanoTime();
+					long remaining = ApplierScheduler.remainingShutdownNanos(started, started,
+							progress == null ? started : progress.lastNanos(), System.nanoTime());
 					if (remaining <= 0) {
 						throw new IllegalStateException("Adjacency close still awaiting CLOSED: " + published.get());
 					}
@@ -353,7 +359,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			} finally {
 				waitLock.unlock();
 			}
-			scheduler.shutdown();
+			scheduler.shutdown(started);
 			workers.shutdown();
 			boolean idle = false;
 			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);

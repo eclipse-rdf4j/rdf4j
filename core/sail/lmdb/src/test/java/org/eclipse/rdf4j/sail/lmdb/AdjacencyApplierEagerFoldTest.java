@@ -14,11 +14,17 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -571,6 +577,53 @@ class AdjacencyApplierEagerFoldTest {
 		assertThatThrownBy(fixture.applier::close).isSameAs(failure);
 		assertThat(fixture.scheduler.isShutdown()).isTrue();
 		fixture.close();
+	}
+
+	@Test
+	void publicationWaitSeesOnlyProgressFromTheClosingAccount() throws Exception {
+		try (Fixture fixture = new Fixture(); var caller = Executors.newSingleThreadExecutor()) {
+			fixture.commit();
+			fixture.ops.inlinePrepares = false;
+			fixture.commit();
+			fixture.completeWorker();
+			assertThat(fixture.applier.compactionInFlight()).isTrue();
+
+			var clock = spy(new SailShutdownProgress());
+			var owner = new LmdbAdjacencyMemoryAccount(4096);
+			var unrelated = new LmdbAdjacencyMemoryAccount(4096);
+			try (var charge = owner.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.BASE, 512)) {
+				owner.trackShutdown(clock);
+				var readings = new LinkedBlockingQueue<Long>();
+				doAnswer(call -> {
+					long time = (long) call.callRealMethod();
+					readings.add(time);
+					return time;
+				}).when(clock).lastNanos();
+				var waiter = new CompletableFuture<Thread>();
+				var close = caller.submit(() -> {
+					waiter.complete(Thread.currentThread());
+					clock.bind().run(fixture.applier::close);
+					return Thread.interrupted();
+				});
+				try {
+					var thread = waiter.get(5, TimeUnit.SECONDS);
+					Long before = readings.poll(5, TimeUnit.SECONDS);
+					assertThat(before).as("the publication waiter consulted scoped shutdown progress").isNotNull();
+					unrelated.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.BASE, 512).close();
+					owner.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.BASE, 1).close();
+					thread.interrupt();
+					assertThat(readings.poll(5, TimeUnit.SECONDS)).isEqualTo(before);
+					charge.close();
+					thread.interrupt();
+					assertThat(readings.poll(5, TimeUnit.SECONDS)).isGreaterThan(before);
+					assertThat(close.isDone()).isFalse();
+				} finally {
+					fixture.scheduler.drain();
+				}
+				assertThat(close.get(5, TimeUnit.SECONDS)).as("caller interruption restored").isTrue();
+				assertThat(fixture.applier.stopped()).isTrue();
+			}
+		}
 	}
 
 	@Test
