@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostQuote.ChunkedWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Symmetric leapfrog inner merge join for an already-selected two-pattern join: both patterns are re-planned as ordered
@@ -1004,26 +1005,20 @@ final class MergeJoinBatchCursor implements BatchCursor {
 		if (!closed) {
 			closed = true;
 			draining = false;
-			if (rescan != null) {
-				rescan.close();
-				rescan = null;
-			}
-			if (probe != null) {
-				probe.close();
-				probe = null;
-			}
-			if (left.cursor != null) {
-				left.cursor.close();
-				left.cursor = null;
-			}
-			if (right.cursor != null) {
-				right.cursor.close();
-				right.cursor = null;
-			}
+			Throwable failure = KernelRuntime.closeResource(rescan, null);
+			rescan = null;
+			failure = KernelRuntime.closeResource(probe, failure);
+			probe = null;
+			failure = KernelRuntime.closeResource(left.cursor, failure);
+			left.cursor = null;
+			failure = KernelRuntime.closeResource(right.cursor, failure);
+			right.cursor = null;
 			runQuads = null;
 			leftRunQuads = null;
 			seed = null;
 			scratch = null;
+			savedSlots = null;
+			KernelRuntime.rethrowCloseFailure(failure);
 		}
 	}
 }
