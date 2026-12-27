@@ -1260,6 +1260,92 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesLocalQuarterWithAnotherInput(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		// The first two rows match locally. Conversion to UTC would move each to the previous quarter.
+		String[] dates = { "2024-01-01T00:30:00+14:00", "2024-04-01T00:30:00+05:30",
+				"2024-09-30T23:30:00-03:30", "2024-12-31T23:30:00" };
+		String[] peers = { "2001-01-01T12:00:01Z", "2001-07-02T12:00:02.250-08:00",
+				"2001-05-04T12:00:02.999", "2001-03-03T12:00:04.000Z" };
+		String[] numbers = { "1.0", "2.25", "2.999", "4.0000" };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					var subject = VF.createIRI("urn:row" + i);
+					int row = i % 4;
+					String label = dates[row];
+					var date = VF.createLiteral(label, CoreDatatype.XSD.DATETIME);
+					var number = new BigDecimal(numbers[row]);
+					con.add(subject, VF.createIRI("urn:when"), date);
+					con.add(subject, VF.createIRI("urn:peer"), VF.createLiteral(peers[row], CoreDatatype.XSD.DATETIME));
+					con.add(subject, VF.createIRI("urn:date"),
+							VF.createLiteral(label.substring(0, 10), CoreDatatype.XSD.DATE));
+					con.add(subject, VF.createIRI("urn:stamp"),
+							VF.createLiteral(row == 3 ? label + "Z" : label, CoreDatatype.XSD.DATETIMESTAMP));
+					con.add(subject, VF.createIRI("urn:mixed"), date);
+					con.add(subject, VF.createIRI("urn:decimal"), VF.createLiteral(number));
+					con.add(subject, VF.createIRI("urn:float"), VF.createLiteral(number.floatValue()));
+				}
+				// A second matching peer preserves the duplicate subject in projection and COUNT.
+				con.add(VF.createIRI("urn:row0"), VF.createIRI("urn:peer"),
+						VF.createLiteral("2001-03-01T12:00:00Z", CoreDatatype.XSD.DATETIME));
+				for (String id : List.of("urn:invalid", "urn:absent")) {
+					con.add(VF.createIRI(id), VF.createIRI("urn:peer"),
+							VF.createLiteral(peers[0], CoreDatatype.XSD.DATETIME));
+				}
+				con.add(VF.createIRI("urn:invalid"), VF.createIRI("urn:mixed"), VF.createLiteral("not a date"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String quarter = "<" + DTF.quarter + ">(?x)";
+			String join = " WHERE { ?s <urn:when> ?x . ?s <urn:peer> ?y FILTER(";
+			String equals = quarter + " = DAY(?y)";
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				for (String filter : List.of(equals, "DAY(?y) = " + quarter, quarter + " < SECONDS(?y)",
+						"SECONDS(?y) < " + quarter, "MONTH(?x) = DAY(?y)", equals)) {
+					String plan = checkPair(actual, generic, select + join + filter + ") }", route, true);
+					assertThat(plan).as(filter)
+							.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+							.containsPattern("packedDirectComparisonsActual=[1-9]");
+				}
+				for (String type : List.of("urn:date", "urn:stamp")) {
+					checkPair(actual, generic, select + join.replace("urn:when", type) + equals + ") }", route, true);
+				}
+				for (String peer : List.of("urn:decimal", "urn:float")) {
+					checkPair(actual, generic, select + join.replace("urn:peer", peer) + "?y > " + quarter + ") }",
+							route, true);
+				}
+				checkPair(actual, generic, select + join.replace("urn:when", "urn:mixed") + equals + ") }",
+						route, false);
+			}
+			// Negation must not turn a missing or invalid date into a passing filter.
+			for (boolean negate : List.of(false, true)) {
+				String query = "SELECT ?s WHERE { ?s <urn:peer> ?y OPTIONAL { ?s <urn:mixed> ?x } FILTER("
+						+ (negate ? "!(" + equals + ")" : equals) + ") }";
+				try (var a = actual.prepareTupleQuery(query).evaluate();
+						var b = generic.prepareTupleQuery(query).evaluate()) {
+					assertThat(QueryResults.asList(a)).hasSize(negate ? 128 : 129)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
 	void fractionalSecondsRespectThePeerScale(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

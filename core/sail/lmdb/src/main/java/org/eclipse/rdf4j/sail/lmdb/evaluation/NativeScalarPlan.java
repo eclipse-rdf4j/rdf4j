@@ -495,7 +495,7 @@ final class NativeScalarPlan {
 	private CalendarField civilField(ValueExpr expression, int slot) {
 		var field = calendarField(expression, slot);
 		return switch (field) {
-		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ -> field;
+		case YEAR, QUARTER, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ -> field;
 		case null, default -> null;
 		};
 	}
