@@ -120,6 +120,19 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	void groupsRepeatedJoinedNeedlesAfterStrOfLowercase(@TempDir File directory) {
+		withData(directory, "HeLm", "MINT", data -> {
+			String folded = FILTER.replace("?needle", "STR(LCASE(?needle))");
+			check(data, LABEL + OWNERS + SEARCH + folded, 26);
+			check(data, TICKETS + SEARCH + LABEL + folded.replace("CONTAINS", "STRSTARTS"), 17);
+			check(data, SEARCH + OWNERS + LABEL + folded.replace("CONTAINS", "STRENDS"), 9);
+			// STR cannot recover an LCASE type error, and must preserve the original binding.
+			decline(data, "VALUES ?needle { 'HeLm' 17 } " + LABEL + folded, 4);
+			decline(data, "VALUES ?needle { 'HeLm'@fr 'MINT'@no } " + LABEL + folded, 7);
+		});
+	}
+
+	@Test
 	void foldedNeedlesKeepTheirOriginalTypeAndScopeChecks(@TempDir File directory) {
 		withData(directory, data -> {
 			String folded = STR_FILTER.replace("STR(?needle)", "LCASE(STR(?needle))");
@@ -141,6 +154,7 @@ class LmdbValuesNeedlePayloadTest {
 			// Turkish lowercase MINT has a dotless i and does not match Mint.
 			String folded = STR_FILTER.replace("STR(?needle)", "LCASE(STR(?needle))");
 			decline(data, TICKETS + SEARCH + LABEL + folded, 20);
+			decline(data, TICKETS + SEARCH + LABEL + FILTER.replace("?needle", "STR(LCASE(?needle))"), 20);
 		});
 	}
 

@@ -1584,6 +1584,10 @@ final class LmdbNativeLexicalCandidates {
 			// prepare accepts only simple xsd:string needles, whose labels STR preserves.
 			// The original expression still verifies each candidate with the bound term.
 			ValueExpr rhs = call.getArgs().get(1);
+			// For those same simple literals, STR also preserves the result of the built-in LCASE.
+			if (rhs instanceof Str outer && outer.getArg() instanceof FunctionCall) {
+				rhs = outer.getArg();
+			}
 			boolean lowerNeedle = false;
 			if (rhs instanceof FunctionCall transform) {
 				if (transform.getArgs().size() != 1 || !FN.LOWER_CASE.stringValue().equals(transform.getURI())
