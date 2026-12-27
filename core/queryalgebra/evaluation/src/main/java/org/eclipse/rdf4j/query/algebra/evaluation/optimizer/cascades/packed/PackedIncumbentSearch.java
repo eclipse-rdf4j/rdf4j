@@ -1625,7 +1625,8 @@ final class PackedIncumbentSearch {
 				|| !exploreReorderings
 				|| query.relOperator(logicalExpressionId) != PackedRelOp.LEFT_JOIN
 				|| query.relPayload(logicalExpressionId) != 0
-				|| !isPositiveBindingSubtree(query.relChild(logicalExpressionId, 1))) {
+				|| !isPositiveBindingSubtree(query.relChild(logicalExpressionId, 1))
+				|| containsOptional(query.relChild(logicalExpressionId, 1))) {
 			return incumbentWinnerId;
 		}
 		int leftRelationId = query.relChild(logicalExpressionId, 0);
@@ -1642,13 +1643,16 @@ final class PackedIncumbentSearch {
 			return incumbentWinnerId;
 		}
 		int dependentRightWinnerId = childWinnerIds[1];
+		// The rows belong to the OPTIONAL: where its matches were counted for the lookups, the table finds the same.
+		double countedRows = countedOptionalRows();
 		childWinnerIds[1] = independentRightWinnerId;
 		try {
 			double childCost = saturatedAdd(memo.winnerTotalCost(childWinnerIds[0]),
 					memo.winnerTotalCost(childWinnerIds[1]));
 			estimate(logicalExpressionId);
-			double outputRows = outputRows(logicalExpressionId, 2);
-			double guessedRows = guessedJoinRows ? outputRows : Double.NaN;
+			boolean counted = !Double.isNaN(countedRows);
+			double outputRows = counted ? countedRows : outputRows(logicalExpressionId, 2);
+			double guessedRows = !counted && guessedJoinRows ? outputRows : Double.NaN;
 			double logicalTotalCost = saturatedAdd(childCost,
 					localWork(logicalExpressionId, outputRows));
 			refineOperator(logicalExpressionId, 2, outputRows, logicalTotalCost, childWinnerIds[1], 0);
@@ -1720,6 +1724,22 @@ final class PackedIncumbentSearch {
 				&& isPositiveBindingSubtree(query.relChild(relationId, 1));
 		default -> false;
 		};
+	}
+
+	/**
+	 * A left row can turn a match of an OPTIONAL inside the right side into a row without one, so the executor caches
+	 * such a right side for each left key but never reads it into one table.
+	 */
+	private boolean containsOptional(int relationId) {
+		if (query.relOperator(relationId) == PackedRelOp.LEFT_JOIN) {
+			return true;
+		}
+		for (int ordinal = 0; ordinal < query.relChildCount(relationId); ordinal++) {
+			if (containsOptional(query.relChild(relationId, ordinal))) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private boolean hasLearnedFilterRatio(int logicalExpressionId) {
@@ -2242,18 +2262,11 @@ final class PackedIncumbentSearch {
 		if (query.isKeylessGroup(logicalExpressionId)) {
 			return 1.0d;
 		}
-		if (operator == PackedRelOp.LEFT_JOIN && childCount == 2
-				&& memo.winnerHasContextualOutputRows(childWinnerIds[1])
-				&& !memo.winnerHasComponentOutputRows(childWinnerIds[1])) {
-			double leftRows = childRows(0);
-			double contextualRightRows = childRows(1);
-			/*
-			 * The RHS cardinality is already the total matching result mass produced over the inherited left bindings.
-			 * A LEFT JOIN adds no more than one null-extended row for each left binding, so their sum is a
-			 * semantics-derived upper bound. A context-free estimate for this operator cannot override the physically
-			 * costed child context.
-			 */
-			return saturatedAdd(leftRows, contextualRightRows);
+		if (operator == PackedRelOp.LEFT_JOIN && childCount == 2) {
+			double countedRows = countedOptionalRows();
+			if (!Double.isNaN(countedRows)) {
+				return countedRows;
+			}
 		}
 		if (costSession != null) {
 			double provided = costEstimate.outputRows();
@@ -2320,6 +2333,20 @@ final class PackedIncumbentSearch {
 		return childRows(0);
 	}
 
+	/**
+	 * The rows of an OPTIONAL whose selected right side was counted for the rows of the left one, else NaN. The rows of
+	 * that right side are all matches over the inherited left bindings, so a context-free estimate of the operator does
+	 * not override them.
+	 */
+	private double countedOptionalRows() {
+		if (!memo.winnerHasContextualOutputRows(childWinnerIds[1])
+				|| memo.winnerHasComponentOutputRows(childWinnerIds[1])) {
+			return Double.NaN;
+		}
+		return joinEnumerator.joinKeyCounts()
+				.optionalRows(childGroupIds[0], childGroupIds[1], childRows(0), childRows(1));
+	}
+
 	/** The fixed share of the product of the two children, for a join whose rows nobody has estimated yet. */
 	private double shareOfProduct(double leftRows, double rightRows) {
 		boolean connected = query.masksIntersect(query.relOutputMaskId(childGroupIds[0]),
@@ -2354,7 +2381,10 @@ final class PackedIncumbentSearch {
 			return Double.NaN;
 		}
 		guessedJoinRows = joinEnumerator.joinKeyCounts().guessed();
-		return query.relOperator(logicalExpressionId) == PackedRelOp.LEFT_JOIN ? leftJoinRows(rows) : rows;
+		return query.relOperator(logicalExpressionId) != PackedRelOp.LEFT_JOIN ? rows
+				: joinEnumerator.joinKeyCounts()
+						.optionalRows(childGroupIds[0], childGroupIds[1], childRows(0),
+								Math.min(rows, leftJoinRows(rows)));
 	}
 
 	/** Says so in the plan, except for an OPTIONAL that has just the rows of its left side: these are no guess. */
@@ -2487,7 +2517,32 @@ final class PackedIncumbentSearch {
 			// Composed winner rows and an invocation stamp cannot convert isolated work into a bound-input price.
 			return UNAVAILABLE_OPTIONAL_CONTEXT;
 		}
+		if (prefixMayChangeRightInput && !anchoredPatternIsPriced(query.relChild(logicalExpressionId, 1),
+				leftWinnerId, leftAssuredMaskId, inputScopeId)) {
+			return UNAVAILABLE_OPTIONAL_CONTEXT;
+		}
 		return ((long) inputContextId << 32) | (winnerId & 0xffffffffL);
+	}
+
+	/**
+	 * The stored values of a variable, listed next to the pattern that binds it, have a price for every left row. They
+	 * say nothing about that pattern: without a price of its own for the left rows it has none next to its values.
+	 */
+	private boolean anchoredPatternIsPriced(int rightRelationId, int leftWinnerId, int leftAssuredMaskId,
+			int inputScopeId) {
+		if (query.relOperator(rightRelationId) != PackedRelOp.JOIN
+				|| (query.relRuleMask(rightRelationId) & PackedRuleProofs.PREDICATE_RANGE_ANCHOR) == 0L
+				|| query.relOperator(query.relChild(rightRelationId, 1)) != PackedRelOp.STATEMENT_PATTERN) {
+			return true;
+		}
+		int inheritedPrefixCount = joinEnumerator.collectPhysicalPrefixRelations(leftWinnerId, inheritedPrefix);
+		inheritedEvidenceContext.reset(inheritedPrefix, null, 0, inheritedPrefixCount,
+				memo.winnerOutputRows(leftWinnerId), winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId, 0,
+				inputScopeId, winnerCostEventId(leftWinnerId));
+		int patternWinnerId = joinEnumerator.optimizeWithInheritedPrefix(query.relChild(rightRelationId, 1),
+				inheritedEvidenceContext);
+		workUnits += joinEnumerator.contextualWorkUnits();
+		return winnerHasMeasuredContextualRows(patternWinnerId);
 	}
 
 	private int contextualizeJoinRight(int logicalExpressionId, int leftWinnerId, int isolatedRightWinnerId) {

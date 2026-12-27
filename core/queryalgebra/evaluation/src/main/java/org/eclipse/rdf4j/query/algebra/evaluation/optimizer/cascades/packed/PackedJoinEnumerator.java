@@ -2544,18 +2544,19 @@ final class PackedJoinEnumerator {
 			rightPrefixContributions[prefixCount] = Double.NaN;
 		}
 		int leftAssuredMaskId = query.relAssuredMaskId(leftRelationId);
+		// The left bindings form the lookup layout of the right side. The left rows still belong to the inherited
+		// input: in another frame a provider does not recognise them, and has no price for the lookups.
 		int rightBindingLayoutId = query.unionMasks(bindingLayoutId, leftAssuredMaskId);
-		int rightCorrelationMaskId = query.unionMasks(correlationMaskId, leftAssuredMaskId);
 		int leftMetadataId = memo.winnerPhysicalMetadataId(leftWinnerId);
 		int leftCostEventId = leftMetadataId == 0 ? 0 : memo.physicalMetadataCostEventId(leftMetadataId);
 		PackedJoinEnumerator rightEnumerator = PackedJoinEnumerator.forSession(query, memo, selectedRowsByGroup,
 				budget, costSession, joinKeyCounts);
 		dependentEvidenceContext.reset(rightPrefixRelations, rightPrefixContributions, 0, prefixCount + 1, leftRows,
-				winnerEvidenceStateId(leftWinnerId), rightBindingLayoutId, rightCorrelationMaskId,
+				winnerEvidenceStateId(leftWinnerId), rightBindingLayoutId, correlationMaskId,
 				semanticScopeMaskId, leftCostEventId);
 		int rightInputContextId = memo.internEvidenceContext(rightPrefixRelations, rightPrefixContributions, 0,
 				prefixCount + 1, leftRows, winnerEvidenceStateId(leftWinnerId), rightBindingLayoutId,
-				rightCorrelationMaskId, semanticScopeMaskId, leftCostEventId);
+				correlationMaskId, semanticScopeMaskId, leftCostEventId);
 		int rightWinnerId = rightEnumerator.optimizeWithInheritedPrefix(query.relChild(relationId, 1),
 				dependentEvidenceContext);
 		nestedWorkUnits += rightEnumerator.contextualWorkUnits();
@@ -2566,7 +2567,8 @@ final class PackedJoinEnumerator {
 		contextualFactorWorkUnits = nestedWorkUnits + 1;
 
 		double rightRows = memo.winnerOutputRows(rightWinnerId);
-		double outputRows = Math.max(leftRows, rightRows);
+		double outputRows = joinKeyCounts.optionalRows(leftRelationId, query.relChild(relationId, 1), leftRows,
+				rightRows);
 		double leftWork = contextualChildWork(leftWinnerId, prefixRows, inputContextId);
 		double rightWork = contextualChildWork(rightWinnerId, leftRows, rightInputContextId);
 		if (!finiteNonNegative(leftWork) || !finiteNonNegative(rightWork)) {

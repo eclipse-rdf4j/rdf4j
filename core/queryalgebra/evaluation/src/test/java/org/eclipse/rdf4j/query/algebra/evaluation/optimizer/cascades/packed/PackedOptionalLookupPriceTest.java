@@ -12,6 +12,10 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
@@ -19,15 +23,16 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.junit.jupiter.api.Test;
 
 /**
- * The price of an OPTIONAL whose right side is one pattern. A provider can price the lookups of that pattern for the
- * left rows only if it recognises them, so the planner must ask in the frame in which it priced the left rows. The
- * price of reading the pattern alone is no price for the lookups: when the provider has none, the table is taken.
+ * The price and the rows of an OPTIONAL whose right side is one pattern. A provider can price the lookups of that
+ * pattern for the left rows only if it recognises them, so the planner must ask in the frame in which it priced the
+ * left rows. The price of reading the pattern alone is no price for the lookups: when the provider has none, the table
+ * is taken. The rows belong to the OPTIONAL and not to the way it is evaluated.
  */
 class PackedOptionalLookupPriceTest {
 
@@ -71,6 +76,72 @@ class PackedOptionalLookupPriceTest {
 		assertEquals(TABLE, implementation(NO_LIMIT, new Costs(2_000.0d, Double.NaN)));
 	}
 
+	@Test
+	void aFewRowsOfAnOptionalInsideTheRightSideAreLookedUp() {
+		LeftJoin inner = new LeftJoin(pattern("s", "right", "x"), pattern("x", "right", "y"));
+		List<LeftJoin> planned = plan(new LeftJoin(pattern("s", "left", "v"), inner), 1L,
+				new Costs(2_000.0d, 2_000.0d));
+
+		assertEquals(List.of(ROW_BY_ROW, ROW_BY_ROW),
+				planned.stream().map(PackedOptionalLookupPriceTest::implementation).toList(), planned::toString);
+	}
+
+	@Test
+	void anOptionalWithAnOptionalInsideIsNotReadIntoATable() {
+		// The executor has no such table: a left row can change what the inner OPTIONAL returns. For a right side of 20
+		// rows it would be the cheapest by far.
+		LeftJoin inner = new LeftJoin(pattern("s", "right", "x"), pattern("x", "right", "y"));
+		List<LeftJoin> planned = plan(new LeftJoin(pattern("s", "left", "v"), inner), NO_LIMIT,
+				new Costs(20.0d, 20.0d));
+
+		assertNotEquals(TABLE, implementation(planned.get(0)), planned::toString);
+	}
+
+	@Test
+	void bothWaysToEvaluateItReturnTheSameRows() {
+		// Every left row has one match.
+		assertRowsOfBothWays(LEFT_ROWS, new Costs(20.0d, 20.0d));
+		// 20 of the 100 values on the left have a match, and 3 each: 200 left rows with 600 matches and 800 without.
+		assertRowsOfBothWays(1_400.0d, new Costs(100.0d, 60.0d, 20.0d, true));
+	}
+
+	@Test
+	void withoutACountOfTheValuesAsManyLeftRowsAsPossibleHaveAMatch() {
+		assertRowsOfBothWays(LEFT_ROWS, new Costs(100.0d, 60.0d, 20.0d, false));
+	}
+
+	@Test
+	void theOptionalAboveIsPricedForTheRowsOfTheOneBelow() {
+		// A table of 1,500 rows costs less than 2,000 lookups and more than 1,000.
+		LeftJoin source = new LeftJoin(optional(), pattern("s", "right", "y"));
+		List<LeftJoin> planned = plan(source, NO_LIMIT, new Costs(LEFT_ROWS, 1_500.0d, 1_500.0d, true));
+
+		assertEquals(List.of(ROW_BY_ROW, ROW_BY_ROW),
+				planned.stream().map(PackedOptionalLookupPriceTest::implementation).toList(), planned::toString);
+		assertEquals(List.of(LEFT_ROWS, LEFT_ROWS),
+				planned.stream().map(LeftJoin::getResultSizeEstimate).toList(), planned::toString);
+	}
+
+	@Test
+	void leftRowsWithoutAMatchAreCountedAboveAnotherOptional() {
+		// Of the 1,400 rows below, 280 have 3 matches each and 1,120 have none.
+		LeftJoin source = new LeftJoin(optional(), pattern("s", "right", "y"));
+		List<LeftJoin> planned = plan(source, 1L, new Costs(100.0d, 60.0d, 20.0d, true));
+
+		assertEquals(1_960.0d, planned.get(0).getResultSizeEstimate(), 1.0e-3d, planned::toString);
+		assertEquals(1_400.0d, planned.get(1).getResultSizeEstimate(), 1.0e-3d, planned::toString);
+	}
+
+	private static void assertRowsOfBothWays(double expected, Costs costs) {
+		LeftJoin lookedUp = plan(optional(), 1L, costs).get(0);
+		LeftJoin table = plan(optional(), NO_LIMIT, costs).get(0);
+
+		assertEquals(ROW_BY_ROW, implementation(lookedUp));
+		assertEquals(TABLE, implementation(table));
+		assertEquals(expected, table.getResultSizeEstimate(), 1.0e-6d * expected);
+		assertEquals(expected, lookedUp.getResultSizeEstimate(), 1.0e-6d * expected);
+	}
+
 	private static LeftJoin optional() {
 		return new LeftJoin(pattern("s", "left", "v"), pattern("s", "right", "x"));
 	}
@@ -80,15 +151,29 @@ class PackedOptionalLookupPriceTest {
 	}
 
 	private static String implementation(LeftJoin source, long limit, PackedCostModel costs) {
+		return implementation(plan(source, limit, costs).get(0));
+	}
+
+	private static String implementation(LeftJoin planned) {
+		String name = planned.getStringMetricPlanned("optimizer.physicalJoinImplementation");
+		return name == null || name.equals("dependent-iteration") ? ROW_BY_ROW : name;
+	}
+
+	/** The OPTIONALs of the selected plan, the outer one first. */
+	private static List<LeftJoin> plan(LeftJoin source, long limit, PackedCostModel costs) {
 		TupleExpr plan = PackedCascadesPlanner
 				.optimize(new QueryRoot(limit == NO_LIMIT ? source : new Slice(source, NO_LIMIT, limit)),
 						OptimizationGoal.root(), costs)
 				.selectedPlan();
-		while (plan instanceof UnaryTupleOperator operator) {
-			plan = operator.getArg();
-		}
-		String planned = ((LeftJoin) plan).getStringMetricPlanned("optimizer.physicalJoinImplementation");
-		return planned == null || planned.equals("dependent-iteration") ? ROW_BY_ROW : planned;
+		List<LeftJoin> optionals = new ArrayList<>();
+		plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(LeftJoin optional) {
+				optionals.add(optional);
+				super.meet(optional);
+			}
+		});
+		return optionals;
 	}
 
 	private static StatementPattern pattern(String subject, String predicate, String object) {
@@ -96,8 +181,17 @@ class PackedOptionalLookupPriceTest {
 				Var.of("_const_" + predicate, VF.createIRI("urn:" + predicate), false, true), Var.of(object));
 	}
 
-	/** Knows the rows of both patterns and how many subjects the right one has, or NaN when it does not know that. */
-	private record Costs(double rightRows, double rightSubjects) implements PackedCostModel {
+	/**
+	 * Knows the rows of both patterns and how many subjects each has. Without the subjects on the right, NaN, it cannot
+	 * price a lookup. It tells the planner the subjects only when it is asked to.
+	 */
+	private record Costs(double leftSubjects, double rightRows, double rightSubjects, boolean tellsSubjects)
+			implements PackedCostModel {
+
+		/** Every left row has a match. */
+		private Costs(double rightRows, double rightSubjects) {
+			this(Math.min(LEFT_ROWS, rightSubjects), rightRows, rightSubjects, false);
+		}
 
 		@Override
 		public double estimateRows(PackedQueryView query, int relationId) {
@@ -127,6 +221,17 @@ class PackedOptionalLookupPriceTest {
 			}
 		}
 
+		@Override
+		public boolean suppliesDistinctBindingRows() {
+			return costs.tellsSubjects();
+		}
+
+		@Override
+		public double distinctBindingRows(int relationId, int component) {
+			return component != 0 ? Double.NaN
+					: Costs.isRight(query, relationId) ? costs.rightSubjects() : costs.leftSubjects();
+		}
+
 		/** Leaves the price of the pattern alone when it cannot say anything about the rows in front of it. */
 		@Override
 		public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
@@ -138,7 +243,8 @@ class PackedOptionalLookupPriceTest {
 				return;
 			}
 			double lookups = context.prefixRows();
-			double rows = Costs.isRight(query, relationId) ? lookups * costs.rightRows() / costs.rightSubjects()
+			double rows = Costs.isRight(query, relationId)
+					? lookups * costs.rightRows() / Math.max(costs.leftSubjects(), costs.rightSubjects())
 					: lookups;
 			output.setContextualRows(rows, 2.0d * lookups + 2.0d * rows);
 			output.setLocalPhysicalCost(rows, lookups, lookups, 0.0d, 0.0d, 0.0d, 0.0d, rows, 0.0d, 0.0d);

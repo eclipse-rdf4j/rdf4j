@@ -166,6 +166,49 @@ final class PackedJoinKeyCounts {
 		return Double.isNaN(rows) ? Double.NaN : Math.max(1.0d, Math.min(product, rows));
 	}
 
+	/**
+	 * The rows of an OPTIONAL: its {@code matchedRows} pairs of a left and a right row, and one row for every left row
+	 * without a match. The distinct values of the variables that both sides always bind say how many left rows have a
+	 * match, taking the values of the side with fewer to occur on the other side too. Without a count on both sides
+	 * nothing tells one left row with many matches from many with one; then as many left rows as possible have a match.
+	 */
+	double optionalRows(int leftRelationId, int rightRelationId, double leftRows, double matchedRows) {
+		if (!(leftRows > 0.0d) || !(matchedRows > 0.0d)) {
+			return Math.max(leftRows, matchedRows);
+		}
+		double matchedLeftRows = Math.min(matchedRows, leftRows * matchedShare(leftRelationId, rightRelationId));
+		return Math.min(Double.MAX_VALUE, matchedRows + (leftRows - matchedLeftRows));
+	}
+
+	/** The share of the left rows that have a match, at most 1, which it also is without a count. */
+	private double matchedShare(int leftRelationId, int rightRelationId) {
+		double share = 1.0d;
+		if (!supplied()) {
+			return share;
+		}
+		double rightRows = Math.max(1.0d, selectedRowsByGroup[memo.logicalGroupId(rightRelationId)]);
+		for (int symbolId : symbolsOf(rightRelationId)) {
+			if (query.relationAssuresSymbol(leftRelationId, symbolId)
+					&& query.relationAssuresSymbol(rightRelationId, symbolId)) {
+				double leftValues = valueCount(leftRelationId, symbolId);
+				double rightValues = Double.isNaN(leftValues) ? Double.NaN : valueCount(rightRelationId, symbolId);
+				if (!Double.isNaN(rightValues)) {
+					share = Math.min(share, Math.min(rightValues, rightRows) / leftValues);
+				}
+			}
+		}
+		return share;
+	}
+
+	/** An OPTIONAL keeps every row of its left side, and with them the values of the variables that side binds. */
+	private double valueCount(int relationId, int symbolId) {
+		int source = relationId;
+		while (query.relOperator(source) == PackedRelOp.LEFT_JOIN) {
+			source = query.relChild(source, 0);
+		}
+		return childCount(source, symbolId);
+	}
+
 	/** Whether the last rows rest on the fixed share for a variable that connects the two inputs. */
 	boolean guessed() {
 		return guessed;
@@ -386,10 +429,7 @@ final class PackedJoinKeyCounts {
 
 	private int[] factorsOf(int relationId) {
 		if (factorsByRelation == null) {
-			int capacity = query.relationCount() + 1;
-			factorsByRelation = new int[capacity][];
-			symbolsByRelation = new int[capacity][];
-			countsByRelation = new double[capacity][];
+			factorsByRelation = new int[query.relationCount() + 1][];
 		}
 		if (factorsByRelation[relationId] == null) {
 			int[] joined = { relationId };
@@ -408,6 +448,10 @@ final class PackedJoinKeyCounts {
 	}
 
 	private int[] symbolsOf(int relationId) {
+		if (symbolsByRelation == null) {
+			symbolsByRelation = new int[query.relationCount() + 1][];
+			countsByRelation = new double[query.relationCount() + 1][];
+		}
 		if (symbolsByRelation[relationId] == null) {
 			int[] symbols = new int[4];
 			int size = 0;

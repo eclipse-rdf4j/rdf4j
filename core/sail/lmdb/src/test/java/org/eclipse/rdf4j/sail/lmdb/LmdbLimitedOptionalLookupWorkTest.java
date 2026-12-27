@@ -50,6 +50,11 @@ class LmdbLimitedOptionalLookupWorkTest {
 	private static final String ONE_PATTERN = "OPTIONAL { ?o <urn:p> ?x } ";
 	private static final String TWO_PATTERNS = "OPTIONAL { ?o <urn:p> ?x . ?x <urn:q> ?y } ";
 
+	private static final String NESTED = "OPTIONAL { ?o <urn:p> ?x OPTIONAL { ?x <urn:q> ?y } } ";
+	private static final String NESTED_TWO_PATTERNS = "OPTIONAL { ?o <urn:p> ?x OPTIONAL { ?x <urn:q> ?y . ?y <urn:p> ?z } } ";
+	/** The inner right side starts from the few rows of urn:r unless it is planned for the ?x it is looked up for. */
+	private static final String NESTED_SMALL_PATTERN = "OPTIONAL { ?o <urn:p> ?x OPTIONAL { ?x <urn:q> ?y . ?y <urn:r> ?z } } ";
+
 	@TempDir
 	private File directory;
 
@@ -98,6 +103,43 @@ class LmdbLimitedOptionalLookupWorkTest {
 	}
 
 	@Test
+	void anOptionalInsideTheRightSideIsLookedUpForTheOneRowThatIsRead() throws Exception {
+		assertLookedUpForOneRow(NESTED, 4L);
+	}
+
+	@Test
+	void anOptionalInsideTheRightSideWithFewRowsIsLookedUpForTheOneRowThatIsRead() throws Exception {
+		Work work = execute(SHARED_OBJECTS, "SELECT * WHERE { " + LEFT + NESTED + "} LIMIT 1", 1);
+
+		assertEquals(0L, work.built(), work::toString);
+		assertTrue(work.read() > 0L && work.read() <= 4L, work::toString);
+	}
+
+	@Test
+	void anOptionalInsideTheRightSideStartsFromTheRowItIsLookedUpFor() throws Exception {
+		assertLookedUpForOneRow(NESTED_SMALL_PATTERN, 4L);
+	}
+
+	@Test
+	void anOptionalInsideTheRightSideStartsFromEachRowItIsLookedUpFor() throws Exception {
+		Work work = execute(LEFT_ROWS, "SELECT * WHERE { " + LEFT + NESTED_SMALL_PATTERN + "}", LEFT_ROWS);
+
+		// A lookup also reads the row after its last one. The first pattern is scanned, and the other three are looked
+		// up once for every left row: two rows for each of the next two, and one for urn:r, which has few rows.
+		assertEquals(0L, work.built(), work::toString);
+		assertTrue(work.read() >= 5L * LEFT_ROWS && work.read() <= 6L * LEFT_ROWS + SHARED_OBJECTS + 2L,
+				work::toString);
+	}
+
+	@Test
+	void anOptionalInsideTheRightSideIsNotReadIntoATableForEachRow() throws Exception {
+		Work work = execute(LEFT_ROWS, "SELECT * WHERE { " + LEFT + NESTED_TWO_PATTERNS + "}", LEFT_ROWS);
+
+		assertTrue(work.built() <= LEFT_ROWS, work::toString);
+		assertTrue(work.read() <= 7L * LEFT_ROWS + 2L, work::toString);
+	}
+
+	@Test
 	void onePatternWithFewRowsIsReadIntoATableForManyRows() throws Exception {
 		assertOneTable("SELECT * WHERE { " + LEFT + ONE_PATTERN + "} LIMIT " + LEFT_ROWS);
 	}
@@ -125,7 +167,7 @@ class LmdbLimitedOptionalLookupWorkTest {
 
 	/**
 	 * Evaluates the query over {@link #LEFT_ROWS} rows of urn:q whose objects are {@code objects} different nodes, each
-	 * with one row of urn:p, and returns the work of the evaluation.
+	 * with one row of urn:p, next to {@link #SHARED_OBJECTS} rows of urn:r, and returns the work of the evaluation.
 	 */
 	private Work execute(int objects, String query, int expectedRows) throws Exception {
 		LmdbStore store = new LmdbStore(directory,
@@ -139,6 +181,9 @@ class LmdbLimitedOptionalLookupWorkTest {
 			}
 			for (int row = 0; row < objects; row++) {
 				connection.add(node(row), VF.createIRI("urn:p"), node((row + 1) % objects));
+			}
+			for (int row = 0; row < SHARED_OBJECTS; row++) {
+				connection.add(node(row), VF.createIRI("urn:r"), node(row + 1));
 			}
 			connection.commit();
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
