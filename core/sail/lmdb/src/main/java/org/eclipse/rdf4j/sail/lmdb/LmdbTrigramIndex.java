@@ -2826,34 +2826,43 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		private boolean splice(Block source, int slot, Posting left, Posting right) {
-			if (right == null || right.older != null || right.owner != source.owner
-					|| !source.charge.exclusive() || !right.charge.exclusive()) {
+			if (right == null || account != source.account || !source.charge.exclusive()) {
 				return false;
+			}
+			// A private worker may itself be the result of earlier joins. Transfer every
+			// header together or leave the entire chain for the ordinary merge.
+			int depth = 0;
+			Posting earliest = right;
+			for (var segment = right; segment != null; segment = segment.older) {
+				if (++depth > 32 || segment.owner != source.owner || !segment.charge.exclusive()) {
+					return false;
+				}
+				earliest = segment;
 			}
 			// The block may already contain a sibling but no IDs for this slot. Retain the funded
 			// chain and its four inline IDs without allocating a second copy during publication.
 			if (sizes[slot] == 0 && left == null) {
-				if (account != source.account || borrowedIds || ids == null || source.ids == null) {
+				if (borrowedIds || ids == null || source.ids == null) {
 					return false;
 				}
 				LmdbLexicalIdSort.checkpoint();
 				System.arraycopy(source.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
 				sizes[slot] = source.sizes[slot];
-				transfer(source, slot, null, right, false);
+				transfer(source, slot, null, right, earliest, false);
 				return true;
 			}
 			// A repeated boundary, overlap or shared incoming header needs normal replay.
 			// Even two short tails can form a complete block together.
 			if (left == null
-					|| left.localEntries() + right.localEntries() <= POSTING_LIMIT && left.older == null
+					|| left.older == null && right.older == null
+							&& left.localEntries() + right.localEntries() <= POSTING_LIMIT
 					|| !left.ordered() || !right.ordered()) {
 				return false;
 			}
-			// A later worker can arrive first. Prepending changes both the existing tail link and
-			// the inline prefix, so only join two private, unspliced runs in the same account.
+			// A later worker can arrive first. Prepending changes the earliest destination
+			// link and the inline prefix. Every owner on the path to that link must be private.
 			boolean prepend = Long.compareUnsigned(left.id(left.size - 1), source.inlineId(slot * LIMIT)) >= 0;
-			if (prepend && (left.older != null || account != source.account || left.owner != owner
-					|| !charge.exclusive() || !left.charge.exclusive() || !idCharge.exclusive()
+			if (prepend && (!charge.exclusive() || !idCharge.exclusive()
 					|| borrowedIds || ids == null || source.ids == null
 					|| Long.compareUnsigned(right.id(right.size - 1), inlineId(slot * LIMIT)) >= 0)) {
 				return false;
@@ -2862,34 +2871,35 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (length > (long) (Integer.MAX_VALUE - 32) * POSTING_LIMIT) {
 				return false;
 			}
-			int depth = 1;
 			for (var segment = left; segment != null; segment = segment.older) {
-				if (++depth > 32) {
+				if (++depth > 32 || prepend && (segment.owner != owner || !segment.charge.exclusive())) {
 					return false;
+				}
+				if (prepend) {
+					earliest = segment;
 				}
 			}
 			LmdbLexicalIdSort.checkpoint();
 			if (prepend) {
 				System.arraycopy(source.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
 			}
-			transfer(source, slot, left, right, prepend);
+			transfer(source, slot, left, right, earliest, prepend);
 			return true;
 		}
 
-		private void transfer(Block source, int slot, Posting left, Posting right, boolean prepend) {
+		private void transfer(Block source, int slot, Posting left, Posting right, Posting earliest,
+				boolean prepend) {
 			long transferred = right.bytes();
 			// Move the two references without changing their charges. No fallible work
 			// remains between detaching the input and installing the new head.
 			source.postings[slot] = null;
 			source.sizes[slot] = -1;
 			source.postingBytes -= transferred;
-			right.owner = owner;
-			if (prepend) {
-				left.older = right;
-			} else {
-				right.older = left;
-				postings[slot] = right;
+			for (var segment = right; segment != null; segment = segment.older) {
+				segment.owner = owner;
 			}
+			earliest.older = prepend ? right : left;
+			postings[slot] = prepend ? left : right;
 			postingBytes += transferred;
 		}
 

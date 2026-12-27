@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -31,28 +32,42 @@ class LmdbFoldedSpliceTest {
 
 	@Test
 	void disjointWorkersWithDifferentTailsNeedNoMergeRoom(@TempDir Path dir) throws IOException {
-		disjointWorkers(dir, false);
+		disjointWorkers(dir, false, false);
 	}
 
 	@Test
 	void reverseDisjointWorkersWithDifferentTailsNeedNoMergeRoom(@TempDir Path dir) throws IOException {
-		disjointWorkers(dir, true);
+		disjointWorkers(dir, true, false);
 	}
 
-	private static void disjointWorkers(Path dir, boolean reverse) throws IOException {
+	@Test
+	void thirdEarlierWorkerKeepsExistingSpliceWithoutMergeRoom(@TempDir Path dir) throws IOException {
+		disjointWorkers(dir, true, true);
+	}
+
+	private static void disjointWorkers(Path dir, boolean reverse, boolean split) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		int roots = 65_536 + 37;
 		int end = roots + 65_536 + 1229;
 		var payload = dir.resolve("payload");
 		var descriptor = new ByteArrayOutputStream();
+		int start = split ? 33_105 : 1;
 		try (var dest = worker(account, reverse ? roots + 1 : 1, reverse ? end : roots)) {
-			try (var part = worker(account, reverse ? 1 : roots + 1, reverse ? roots : end)) {
+			try (var part = worker(account, reverse ? start : roots + 1, reverse ? roots : end)) {
 				long retained = account.totalChargedBytes();
 				try (var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
 					assertThat(hold).isNotNull();
 					dest.absorbWorker(part);
 				}
 				assertThat(account.totalChargedBytes()).isLessThanOrEqualTo(retained);
+			}
+			if (split) {
+				verify(dest, start, end);
+				try (var earliest = worker(account, 1, start - 1);
+						var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
+					assertThat(hold).isNotNull();
+					dest.absorbWorker(earliest);
+				}
 			}
 			dest.finishPublication();
 			verify(dest, 1, end);
@@ -182,6 +197,81 @@ class LmdbFoldedSpliceTest {
 		}
 		assertThat(data.size()).isZero();
 		return bytes.toByteArray();
+	}
+
+	@Test
+	void privateChainsJoinBothWaysAcrossTheSignedBoundary() {
+		for (boolean reverse : new boolean[] { true, false }) {
+			var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+			long start = Long.MAX_VALUE - 39_999;
+			try (var a = signedWorker(account, start, 0);
+					var b = signedWorker(account, start, 1);
+					var c = signedWorker(account, start, 2);
+					var d = signedWorker(account, start, 3);
+					var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
+				assertThat(hold).isNotNull();
+				a.absorbWorker(b);
+				d.absorbWorker(c);
+				var dest = reverse ? d : a;
+				dest.absorbWorker(reverse ? a : d);
+				assertThat(account.searchBudgetRefusals()).isZero();
+				assertThat(dest.count(0x5000_0000_0063_6f6dL)).isEqualTo(160_000L);
+				var stream = dest.candidateBatches("com", true, null);
+				assertThat(stream).isNotNull();
+				long[] batch = new long[4096];
+				long[] expected = new long[batch.length];
+				int remaining = 80_000;
+				for (int size; (size = stream.applyAsInt(batch)) != 0;) {
+					assertThat(size).isEqualTo((remaining - 1) % batch.length + 1);
+					remaining -= size;
+					for (int j = 0; j < size; j++) {
+						expected[j] = start + remaining + j;
+					}
+					// Worker ranges compare unsigned, then the single-list cursor sorts each frame signed.
+					Arrays.sort(expected, 0, size);
+					assertThat(Arrays.equals(batch, 0, size, expected, 0, size)).isTrue();
+				}
+				assertThat(remaining).isZero();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static LmdbTrigramIndex signedWorker(LmdbAdjacencyMemoryAccount account, long start, int lane) {
+		var index = LmdbTrigramIndex.create(account);
+		for (int i = lane * 20_000; i < (lane + 1) * 20_000; i++) {
+			index.add(start + i, TEXT, TEXT.length, 2);
+		}
+		index.sealWorker();
+		return index;
+	}
+
+	@Test
+	void reverseSplicesStopAtThirtyTwoAndDeclineUnfundedReplay() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		int width = 4097;
+		int end = 33 * width;
+		try (var dest = worker(account, end - width + 1, end)) {
+			for (int lane = 31; lane > 0; lane--) {
+				try (var part = worker(account, lane * width + 1, (lane + 1) * width);
+						var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
+					assertThat(hold).isNotNull();
+					dest.absorbWorker(part);
+				}
+			}
+			verify(dest, width + 1, end);
+			assertThat(account.searchBudgetRefusals()).isZero();
+			try (var first = worker(account, 1, width);
+					var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
+				assertThat(hold).isNotNull();
+				dest.absorbWorker(first);
+			}
+			// The next link needs ordinary replay. Refusal must keep counts and require a scan.
+			assertThat(account.searchBudgetRefusals()).isPositive();
+			assertThat(dest.count(0x5000_0000_0063_6f6dL)).isEqualTo(2L * end);
+			assertThat(dest.candidateBatches("com", true, null)).isNull();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
