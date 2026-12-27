@@ -516,6 +516,10 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 					if (membership == null && arg instanceof HashJoinBatchCursor) {
 						posting = LmdbNativeLexicalCandidates.PostingFilter.openShared(labels, sharedLabels, filter,
 								row, batch);
+					} else if (membership == null && arg instanceof MergeJoinBatchCursor) {
+						// Only screen the joined selection. Leave unfinished equal-key runs intact.
+						posting = LmdbNativeLexicalCandidates.PostingFilter.openMerged(labels, sharedLabels, filter,
+								row, batch);
 					}
 				}
 			}

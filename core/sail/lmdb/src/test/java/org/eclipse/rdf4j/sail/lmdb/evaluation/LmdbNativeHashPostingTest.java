@@ -80,6 +80,8 @@ class LmdbNativeHashPostingTest {
 			var label = vf.createIRI("urn:label");
 			var mirror = vf.createIRI("urn:mirror");
 			var graph = vf.createIRI("urn:g");
+			// The edit below exposes this blank node through the opposite pattern. Reuse it in the oracle.
+			var bad = vf.createBNode();
 			for (var connection : List.of(actual, generic)) {
 				connection.begin();
 				for (int i = 0; i < 8192; i++) {
@@ -99,7 +101,6 @@ class LmdbNativeHashPostingTest {
 						connection.add(item, mirror, vf.createLiteral("qxzy only " + i));
 					}
 				}
-				var bad = vf.createBNode();
 				connection.add(graph, label, bad);
 				connection.add(graph, mirror, bad);
 				connection.commit();
@@ -109,6 +110,32 @@ class LmdbNativeHashPostingTest {
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
 			String query = "SELECT ?item ?other ?label WHERE { ?item <urn:label> ?label . "
 					+ "?other <urn:mirror> ?label FILTER(CONTAINS(LCASE(STR(?label)), '%s')) }";
+			// Here the two predicates share only their subject. The label is fresh on the joined row.
+			String freshText = query.formatted("qxzy")
+					.replace("?other <urn:mirror> ?label", "?item <urn:mirror> ?other")
+					.replace(")) }", ") || CONTAINS(STR(?label), 'xzy')) }");
+			var freshLabels = reference(generic, freshText);
+			assertThat(freshLabels).hasSize(9);
+			assertThat(freshLabels).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i0")).hasSize(6);
+			assertThat(freshLabels).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i3")).hasSize(2);
+			var freshAuto = measuredSharedRows(actual, freshText, freshLabels, "auto", reporter);
+			assertThat(freshAuto.toString()).contains("nativeExecutionPath=");
+			assertThat(budget.usedBytes()).isZero();
+			if (enabled) {
+				var prefix = freshAuto.toGenericPlanNode();
+				assertThat(metric(prefix, "nativeRowTermDomainEvaluationsActual"))
+						.as("residuals after the complete union on the automatic prefix")
+						.isBetween(1L, 64L);
+				assertThat(metric(prefix, "nativeChunkEngagedActual")).isOne();
+				assertThat(metric(prefix, "nativeFactorizedRowsEngagedActual")).isOne();
+				assertThat(metric(prefix, "lexicalCandidateScansActual")).isOne();
+				assertThat(metric(prefix, "lexicalCandidateIdsActual")).isBetween(3L, 64L);
+				assertThat(metric(prefix, "lexicalProbeValuesVerifiedActual")).isBetween(3L, 64L)
+						.isEqualTo(metric(prefix, "lexicalCandidateIdsActual"));
+				checkFreshHash(actual, generic, freshText, freshLabels, reporter, budget);
+			} else {
+				assertThat(freshAuto.toString()).doesNotContain("lexicalCandidateScansActual=");
+			}
 			for (String needle : List.of("qxzy", "ffzz")) {
 				String text = query.formatted(needle);
 				var expected = reference(generic, text);
@@ -234,6 +261,10 @@ class LmdbNativeHashPostingTest {
 				connection.add(graph, label, added);
 				connection.add(graph, mirror, added);
 			}
+			var changedLabels = reference(generic, freshText);
+			assertThat(changedLabels).hasSize(11);
+			verifyHash(actual, freshText, changedLabels);
+			assertThat(budget.usedBytes()).isZero();
 			var updated = query.formatted("qxzy");
 			var fresh = reference(generic, updated);
 			assertThat(fresh).hasSize(9);
@@ -245,6 +276,57 @@ class LmdbNativeHashPostingTest {
 			repository.shutDown();
 			oracle.shutDown();
 		}
+	}
+
+	private static void checkFreshHash(SailRepositoryConnection actual, SailRepositoryConnection generic,
+			String freshText, List<BindingSet> freshLabels, TestReporter reporter, LmdbQueryMemoryManager budget) {
+		var freshHash = measuredHash(actual, freshText, freshLabels);
+		reporter.publishEntry("fresh-hash", freshHash.toJson());
+		assertThat(budget.usedBytes()).isZero();
+		var freshPlan = freshHash.toGenericPlanNode();
+		assertThat(metric(freshPlan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 64L);
+		assertThat(metric(freshPlan, "lexicalPostingFiltersActual")).isEqualTo(1L);
+		assertThat(metric(freshPlan, "lexicalPostingRejectsActual")).isGreaterThan(8000L);
+		assertThat(metric(freshPlan, "lexicalHashFreshPostingIdsActual")).isBetween(3L, 64L);
+		assertThat(metric(freshPlan, "lexicalHashProbePostingIdsActual")).isNull();
+		assertThat(metric(freshPlan, "lexicalHashBuildPostingIdsActual")).isNull();
+
+		// Reverse the label producer. The other joined predicate has the broad posting.
+		String onMirror = freshText.replace("?item <urn:label> ?label", "?item <urn:mirror> ?label")
+				.replace("?item <urn:mirror> ?other", "?item <urn:label> ?other")
+				.replace("qxzy", "ffzz")
+				.replace("xzy", "fzz");
+		var reverseLabels = reference(generic, onMirror);
+		assertThat(reverseLabels).hasSize(9);
+		var reversePlan = measuredHash(actual, onMirror, reverseLabels).toGenericPlanNode();
+		assertThat(metric(reversePlan, "lexicalHashFreshPostingIdsActual")).isBetween(3L, 64L);
+		assertThat(metric(reversePlan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 64L);
+		assertThat(budget.usedBytes()).isZero();
+
+		var first = (SailTupleQuery) actual.prepareTupleQuery(freshText);
+		first.setForcedLmdbExecutionStrategy("batch");
+		try (var rows = first.evaluate()) {
+			assertThat(freshLabels).contains(rows.next());
+		}
+		assertThat(budget.usedBytes()).isZero();
+		var limited = (SailTupleQuery) actual.prepareTupleQuery(freshText + " LIMIT 1");
+		limited.setForcedLmdbExecutionStrategy("batch");
+		try (var rows = limited.evaluate()) {
+			assertThat(freshLabels).contains(rows.next());
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThat(limited.explain(Explanation.Level.Telemetry).toString())
+				.doesNotContain("lexicalPostingFiltersActual=", "lexicalHashFreshPostingIdsActual=");
+		assertThat(budget.usedBytes()).isZero();
+
+		var denied = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+		LmdbNativeHashJoin.queryMemoryOverride = denied;
+		var fallback = measuredHash(actual, freshText, freshLabels).toGenericPlanNode();
+		assertThat(metric(fallback, "lexicalHashFreshPostingIdsActual")).isNull();
+		assertThat(metric(fallback, "lexicalPostingFiltersActual")).isNull();
+		assertThat(metric(fallback, "nativeRowTermDomainEvaluationsActual")).isGreaterThan(8000L);
+		assertThat(denied.usedBytes()).isZero();
+		LmdbNativeHashJoin.queryMemoryOverride = budget;
 	}
 
 	@Test
@@ -610,6 +692,10 @@ class LmdbNativeHashPostingTest {
 	}
 
 	private static String verifyMerge(SailRepositoryConnection actual, String text, List<BindingSet> expected) {
+		return measuredMerge(actual, text, expected).toString();
+	}
+
+	private static Explanation measuredMerge(SailRepositoryConnection actual, String text, List<BindingSet> expected) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 		query.setForcedLmdbExecutionStrategy("batch");
 		long builds = LmdbNativeHashJoin.BUILDS.get();
@@ -621,8 +707,8 @@ class LmdbNativeHashPostingTest {
 		assertThat(LmdbNativeMergeJoin.JOINS.get()).isGreaterThan(joins);
 		assertThat(LmdbNativeMergeJoin.BATCHES.get()).isGreaterThan(batches + 1);
 		assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(builds);
-		String work = query.explain(Explanation.Level.Telemetry).toString();
-		assertThat(work).contains("nativeExecutionPath=batch,");
+		var work = query.explain(Explanation.Level.Telemetry);
+		assertThat(work.toString()).contains("nativeExecutionPath=batch,");
 		return work;
 	}
 
@@ -653,7 +739,13 @@ class LmdbNativeHashPostingTest {
 			for (int i = 0; i < 12288; i++) {
 				var item = vf.createIRI("urn:i" + i);
 				boolean hit = i < 8192 && i % 128 == 127;
-				var value = vf.createLiteral((hit ? "가붷가" : "other") + i, "ko");
+				// The extra 2,048 Qxzy labels have no mirrors. Their posting alone is too expensive.
+				String prefix = "";
+				if (merge) {
+					prefix = i == 127 || i == 4095 || i >= 8192 && i < 10240 ? "Qxzy "
+							: i == 3 ? "qxz xzy " : i == 19 ? "qxz XZY " : "";
+				}
+				var value = vf.createLiteral(prefix + (hit ? "가붷가" : "other") + i, "ko");
 				for (var connection : connections) {
 					connection.add(item, label, value);
 					if (i < 8192) {
@@ -706,6 +798,7 @@ class LmdbNativeHashPostingTest {
 									"lexicalCandidateScansActual=")
 							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 				}
+				checkMergedPostings(actual, generic, shared, reversed, tiny, funded);
 				return;
 			}
 
@@ -777,6 +870,117 @@ class LmdbNativeHashPostingTest {
 			repository.shutDown();
 			oracle.shutDown();
 		}
+	}
+
+	private static void checkMergedPostings(SailRepositoryConnection actual, SailRepositoryConnection generic,
+			String shared, String reversed, LmdbQueryMemoryManager tiny, LmdbQueryMemoryManager funded) {
+		// The known Korean mask above covers a different expression. A complete pair of rare
+		// ASCII postings on the mirror can still reject most merged keys before decoding.
+		String either = shared.replace("CONTAINS(STR(?label),'가붷')",
+				"CONTAINS(LCASE(STR(?label)), 'qxzy') || CONTAINS(STR(?label), 'xzy')");
+		var expected = reference(generic, either);
+		assertThat(expected).hasSize(6);
+		assertThat(expected).filteredOn(binding -> binding.getValue("item").stringValue().equals("urn:i127"))
+				.hasSize(4);
+		assertThat(expected).filteredOn(binding -> binding.getValue("item").stringValue().equals("urn:i3"))
+				.hasSize(1);
+		var automatic = (SailTupleQuery) actual.prepareTupleQuery(either);
+		automatic.setLmdbResultCacheRequested(false);
+		try (var rows = automatic.evaluate()) {
+			assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		var work = measuredMerge(actual, either, expected);
+		var evidence = work.toGenericPlanNode();
+		assertThat(funded.usedBytes()).isZero();
+		assertThat(metric(evidence, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 64L);
+		assertThat(metric(evidence, "lexicalPostingFiltersActual")).isEqualTo(1L);
+		assertThat(metric(evidence, "lexicalPostingRejectsActual")).isGreaterThan(6000L);
+		assertThat(metric(evidence, "lexicalPostingProbesActual")).isEqualTo(6144L);
+		assertThat(metric(evidence, "lexicalMergeLeftPostingIdsActual") != null
+				? metric(evidence, "lexicalMergeLeftPostingIdsActual")
+				: metric(evidence, "lexicalMergeRightPostingIdsActual")).isBetween(3L, 64L);
+		assertThat(metric(evidence, "lexicalMembershipProbesActual")).isNull();
+		assertThat(metric(evidence, "lexicalHashProbePostingIdsActual")).isNull();
+		assertThat(metric(evidence, "lexicalHashBuildPostingIdsActual")).isNull();
+		String reversePair = reversed.replace("CONTAINS(STR(?label),'가붷')",
+				"CONTAINS(STR(?label), 'xzy') || CONTAINS(LCASE(STR(?label)), 'qxzy')");
+		assertThat(reference(generic, reversePair)).containsExactlyInAnyOrderElementsOf(expected);
+		var reverse = measuredMerge(actual, reversePair, expected);
+		assertThat(metric(reverse.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+				.isBetween(1L, 64L);
+		assertThat(funded.usedBytes()).isZero();
+
+		// The raw-only match has all the trigrams of the folded needle. The original filter must decide.
+		String single = shared.replace("CONTAINS(STR(?label),'가붷')", "CONTAINS(LCASE(STR(?label)), 'qxzy')");
+		var singleRows = reference(generic, single);
+		assertThat(singleRows).hasSize(5);
+		var only = measuredMerge(actual, single, singleRows);
+		assertThat(metric(only.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+				.isBetween(1L, 64L);
+		assertThat(metric(only.toGenericPlanNode(), "lexicalPostingFiltersActual")).isEqualTo(1L);
+		assertThat(funded.usedBytes()).isZero();
+
+		String common = single.replace("qxzy", "other");
+		var expensive = measuredMerge(actual, common, reference(generic, common));
+		assertThat(metric(expensive.toGenericPlanNode(), "lexicalPostingFiltersActual")).isNull();
+		assertThat(funded.usedBytes()).isZero();
+
+		var first = (SailTupleQuery) actual.prepareTupleQuery(either);
+		first.setForcedLmdbExecutionStrategy("batch");
+		try (var rows = first.evaluate()) {
+			assertThat(expected).contains(rows.next());
+		}
+		assertThat(funded.usedBytes()).isZero();
+		var limited = (SailTupleQuery) actual.prepareTupleQuery(either + " LIMIT 1");
+		limited.setForcedLmdbExecutionStrategy("batch");
+		try (var rows = limited.evaluate()) {
+			assertThat(expected).contains(rows.next());
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThat(limited.explain(Explanation.Level.Telemetry).toString())
+				.doesNotContain("lexicalPostingFiltersActual=");
+		assertThat(funded.usedBytes()).isZero();
+
+		LmdbNativeHashJoin.queryMemoryOverride = tiny;
+		var declined = measuredMerge(actual, either, expected);
+		assertThat(metric(declined.toGenericPlanNode(), "lexicalPostingFiltersActual")).isNull();
+		assertThat(metric(declined.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+				.isGreaterThan(6000L);
+		assertThat(tiny.usedBytes()).isZero();
+		LmdbNativeHashJoin.queryMemoryOverride = funded;
+
+		// A newly visible shared ID must be included or fall back to ordinary evaluation.
+		var vf = actual.getValueFactory();
+		var graph = vf.createIRI("urn:g");
+		var label = vf.createIRI("urn:label");
+		var mirror = vf.createIRI("urn:mirror");
+		var connections = List.of(actual, generic);
+		for (var connection : connections) {
+			var added = vf.createLiteral("Qxzy new");
+			connection.add(graph, label, added);
+			connection.add(graph, mirror, added);
+		}
+		var freshRows = reference(generic, either);
+		assertThat(freshRows).hasSize(7);
+		var changed = measuredMerge(actual, either, freshRows);
+		assertThat(funded.usedBytes()).isZero();
+		assertThat(metric(changed.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+				.isBetween(1L, 64L);
+
+		// Keep the same high-cardinality merge, but constrain just the mirror to a named graph.
+		var all = QueryResults.asList(generic.getStatements(null, mirror, null, false));
+		for (var connection : connections) {
+			connection.add(all, graph);
+		}
+		String scoped = either.replace("?other <urn:mirror> ?label .",
+				"GRAPH <urn:g> { ?other <urn:mirror> ?label }");
+		var scopedRows = reference(generic, scoped);
+		assertThat(scopedRows).hasSize(5);
+		var restricted = measuredMerge(actual, scoped, scopedRows);
+		assertThat(metric(restricted.toGenericPlanNode(), "lexicalPostingFiltersActual")).isNull();
+		assertThat(metric(restricted.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+				.isGreaterThan(6000L);
+		assertThat(funded.usedBytes()).isZero();
 	}
 
 	@Test

@@ -191,6 +191,96 @@ final class LmdbNativeLexicalUnionTest {
 		assertThat(tested).isEmpty();
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "complete", "partial", "declined", "lateMiss", "cancel", "cost", "stream", "limited",
+			"ordered", "bound", "refused", "priced", "correction", "overflow", "lateCancel" })
+	void onlyACompletePricedDisjunctionCanDriveTheChunkPrefix(String mode) throws Exception {
+		var start = start();
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			boolean corrected = List.of("correction", "overflow", "lateCancel").contains(mode);
+			boolean admitted = mode.equals("complete") || mode.equals("correction");
+			var pulls = new AtomicInteger();
+			if (corrected) {
+				when(metadata.lexicalPostings(11, "widget", false))
+						.thenReturn(new LexicalPostingProfile(3, 1, 2, 0, 0));
+				when(view.lexicalCandidateBatches(eq("widget"), eq(false), any())).thenReturn(ids -> {
+					switch (pulls.incrementAndGet()) {
+					case 1:
+						ids[0] = 35;
+						return 1;
+					case 2:
+						ids[0] = 32;
+						ids[1] = 33;
+						return 2;
+					default:
+						if (mode.equals("lateCancel")) {
+							row.cancellation.requestCancellation();
+						}
+						return mode.equals("overflow") ? 1 : 0;
+					}
+				});
+			}
+			switch (mode) {
+			case "partial" -> when(metadata.lexicalPostings(11, "widget", false)).thenReturn(null);
+			case "declined" -> when(view.lexicalCandidates("widget", false)).thenReturn(null);
+			case "lateMiss" -> when(view.find(35)).thenReturn(NativeAdjacency.NOT_COVERED);
+			case "cancel" -> when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+				row.cancellation.requestCancellation();
+				return null;
+			});
+			case "cost" -> when(metadata.lexicalPostings(11, "widget", false))
+					.thenReturn(new LexicalPostingProfile(3, 0, 3, 1_000_000_000, 0));
+			case "stream" -> when(metadata.lexicalPostings(11, "widget", false))
+					.thenReturn(new LexicalPostingProfile(4097, 4097, 0, 0, 0));
+			case "limited" -> row.demand = new NativeRowDemand(1);
+			case "ordered" -> row = row.forCostingEncounterOrder();
+			case "bound" -> row.bind(0, 100);
+			case "refused" ->
+				LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			case "priced" -> row.pricedLexicalPattern = start.labels();
+			}
+			var filter = new MaskedFilter(start.filter(), start.mask());
+			if (mode.equals("cancel") || mode.equals("lateCancel")) {
+				assertThatThrownBy(() -> LmdbNativePageFilterCursor.foldedDriver(start.labels(), filter, row))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else {
+				try (var cursor = LmdbNativePageFilterCursor.foldedDriver(start.labels(), filter, row)) {
+					if (admitted) {
+						assertThat(cursor).isNotNull();
+						assertThat(cursor.next()).isTrue();
+						assertThat(row.slots[0]).isEqualTo(132);
+					} else {
+						assertThat(cursor).isNull();
+					}
+				}
+			}
+			if (admitted) {
+				assertThat(tested).containsExactly(32L);
+				assertThat(row.boundMask()).isZero();
+			} else {
+				assertThat(tested).isEmpty();
+			}
+			if (corrected || List.of("complete", "declined", "lateMiss", "cancel").contains(mode)) {
+				verify(view).lexicalCandidates("helmet", false);
+				if (corrected) {
+					assertThat(pulls).hasValue(3);
+					verify(view).lexicalCandidateBatches(eq("widget"), eq(false), any());
+				} else {
+					verify(view).lexicalCandidates("widget", false);
+				}
+				verify(view).close();
+				verify(probe).close();
+			} else {
+				verify(source, never()).newProbe(any());
+			}
+			assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
 	@Test
 	void pricesBothArmsButVerifiesEachVisibleObjectOnce() throws Exception {
 		var start = start();

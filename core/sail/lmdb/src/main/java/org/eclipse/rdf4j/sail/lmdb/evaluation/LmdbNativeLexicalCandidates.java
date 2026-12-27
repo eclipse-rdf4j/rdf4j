@@ -347,6 +347,11 @@ final class LmdbNativeLexicalCandidates {
 
 		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row, NativeBatch first)
 				throws IOException {
+			// A fresh label has just one producing predicate. A sole OR can reject
+			// joined rows only from its complete pair, never from an individual driver.
+			if (first != null && Start.junction(filter, true) && !Start.conjunction(filter)) {
+				return openJoined(pattern, null, filter, row, first, false);
+			}
 			return open(pattern, filter, row, first, null, 0);
 		}
 
@@ -453,19 +458,34 @@ final class LmdbNativeLexicalCandidates {
 		// a key, irrespective of the ranks it occupies in the two predicate domains.
 		static PostingFilter openShared(PatternPlan probe, PatternPlan build, NativeBooleanFilter filter,
 				RowState row, NativeBatch first) throws IOException {
-			if (!LmdbNativeValueRunExtrema.unrestricted(probe) || !LmdbNativeValueRunExtrema.unrestricted(build)
-					|| probe.o.slot != build.o.slot || !filter.capabilities().replaySafe()
+			return openJoined(probe, build, filter, row, first, false);
+		}
+
+		static PostingFilter openMerged(PatternPlan left, PatternPlan right, NativeBooleanFilter filter,
+				RowState row, NativeBatch first) throws IOException {
+			return openJoined(left, right, filter, row, first, true);
+		}
+
+		// Price the observed joined batch, including repeated IDs. Only a shared object
+		// can borrow postings from the other input. For a fresh object probe is its producer.
+		private static PostingFilter openJoined(PatternPlan probe, PatternPlan build, NativeBooleanFilter filter,
+				RowState row, NativeBatch first, boolean merge) throws IOException {
+			if (build != null && (!LmdbNativeValueRunExtrema.unrestricted(build) || probe.o.slot != build.o.slot)) {
+				return null;
+			}
+			if (!LmdbNativeValueRunExtrema.unrestricted(probe) || !filter.capabilities().replaySafe()
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source) || row.remainingDemand().bounded()
 					|| row.encounterOrderRequired || row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()) {
 				return null;
 			}
-			var choices = anchors(filter, probe.o.slot);
+			var choices = build == null ? null : anchors(filter, probe.o.slot);
 			var metadata = row.source.accessMetadata();
 			if (metadata == null || metadata.scope() == null) {
 				return null;
 			}
 			var left = JoinedPosting.choose(choices, metadata, probe.p.constant, filter, probe.o.slot, row);
-			var right = JoinedPosting.choose(choices, metadata, build.p.constant, filter, probe.o.slot, row);
+			var right = build == null ? null
+					: JoinedPosting.choose(choices, metadata, build.p.constant, filter, probe.o.slot, row);
 			if (left == null && right == null) {
 				return null;
 			}
@@ -492,11 +512,16 @@ final class LmdbNativeLexicalCandidates {
 				if (ids == null) {
 					return null;
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
-						fromBuild ? "lexicalHashBuildPostingIdsActual" : "lexicalHashProbePostingIdsActual",
-						ids.length);
+				String metric;
+				if (merge) {
+					metric = fromBuild ? "lexicalMergeRightPostingIdsActual" : "lexicalMergeLeftPostingIdsActual";
+				} else {
+					metric = build == null ? "lexicalHashFreshPostingIdsActual"
+							: fromBuild ? "lexicalHashBuildPostingIdsActual" : "lexicalHashProbePostingIdsActual";
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, metric, ids.length);
 				// After closing the posting, reuse its workspace allowance only when repeated
-				// keys were observed. Keep complete decisions across hash batches, never ranks.
+				// keys were observed. Keep complete decisions across joined batches, never ranks.
 				if (distinct < Math.min(first.selectedCount, WINDOW)) {
 					memo = new long[4 * LIMIT];
 				} else {
@@ -1355,7 +1380,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			if (source instanceof ValuesPlan values) {
 				if (values.exactFilterRewrite || !values.bindsAllSlotsEveryRow
-						|| values.rows.length == 0 || values.rows.length > Long.SIZE || Long.bitCount(produced) > 2) {
+						|| values.rows.length == 0 || values.rows.length > Long.SIZE || Long.bitCount(produced) > 4) {
 					return null;
 				}
 			} else if (!(source instanceof PatternPlan requests)
@@ -1370,8 +1395,12 @@ final class LmdbNativeLexicalCandidates {
 			}
 			long payload = produced & ~needleMask;
 			int requestSlot = payload == 0 ? -1 : Long.numberOfTrailingZeros(payload);
-			int payloadSlot = -1;
-			int tailSlot = -1;
+			// Reuse the same three payload columns for a complete VALUES row as for
+			// a joined request. The slot order need not match the textual column order.
+			long extra = payload & (payload - 1);
+			int payloadSlot = extra == 0 ? -1 : Long.numberOfTrailingZeros(extra);
+			extra &= extra - 1;
+			int tailSlot = extra == 0 ? -1 : Long.numberOfTrailingZeros(extra);
 			if (tail != null && (link.producedMask() & payload) == 0) {
 				var swap = link;
 				link = tail;
@@ -1399,8 +1428,8 @@ final class LmdbNativeLexicalCandidates {
 			// One probe and transient posting workspace, bounded recipes, plus retained ID/handle pairs.
 			long bytes = 65536L + WORKSPACE_BYTES + 4096L * MAX_TERMS + 2L * LIMIT * Long.BYTES
 					+ (requestSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES)
-					+ (link == null ? 0 : 64L + Long.SIZE * Long.BYTES)
-					+ (tail == null ? 0 : 64L + Long.SIZE * Long.BYTES);
+					+ (payloadSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES)
+					+ (tailSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES);
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 			if (memory == null) {
 				return null;
@@ -1429,23 +1458,29 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private boolean group(ValuesRow[] entries) {
+			int width = tails != null ? 4 : payloads != null ? 3 : requests != null ? 2 : 1;
 			for (int i = 0; i < entries.length; i++) {
 				var entry = entries[i];
-				if (entry.slots.length != (requests == null ? 1 : 2)) {
+				// Every row binds the full mask. Matching its width also rules out repeated slots.
+				if (entry.slots.length != width) {
 					return false;
 				}
-				int column = entry.slots[0] == slot ? 0 : 1;
-				if (column >= entry.slots.length || entry.slots[column] != slot) {
-					return false;
-				}
-				if (requests != null) {
-					if (entry.slots[1 - column] != requestSlot) {
+				for (int column = 0; column < width; column++) {
+					int key = entry.slots[column];
+					long value = entry.values[column];
+					if (key == slot) {
+						if (!addTerm(value, i)) {
+							return false;
+						}
+					} else if (key == requestSlot) {
+						requests[i] = value;
+					} else if (key == payloadSlot) {
+						payloads[i] = value;
+					} else if (key == tailSlot) {
+						tails[i] = value;
+					} else {
 						return false;
 					}
-					requests[i] = entry.values[1 - column];
-				}
-				if (!addTerm(entry.values[column], i)) {
-					return false;
 				}
 			}
 			return true;
@@ -3187,6 +3222,24 @@ final class LmdbNativeLexicalCandidates {
 				return Double.POSITIVE_INFINITY;
 			}
 			return Anchors.price(group.profile(), extra, false);
+		}
+
+		// A serial join prefix can fully drain a bounded pair, including corrections,
+		// before emitting rows. Charge both arms without assuming any overlap.
+		static Union forPrefix(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
+			var group = union(filter, slot, row, predicate, UnionUse.DUAL_PAIR);
+			if (group == null || group.streaming()) {
+				return null;
+			}
+			var profile = group.profile();
+			if (!smallPosting(profile)) {
+				return null;
+			}
+			long objects = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double residual = prior.expected(NativeScalarCosts.additionalFilter(filter));
+			double scan = objects * (prior.coefficient(Feature.GENERATED_ROW) + residual);
+			return prior.coefficient(Feature.OPEN) + Anchors.price(profile, residual, false) < scan ? group : null;
 		}
 
 		// The ranking cursor must preserve the page traversal, even across equal keys.

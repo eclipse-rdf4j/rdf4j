@@ -68,25 +68,39 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 
 	static LmdbNativePageFilterCursor tryOpen(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row)
 			throws IOException {
-		return open(input, filter, mask, row, null, null);
+		return open(input, filter, mask, row, null, null, null);
 	}
 
 	static LmdbNativePageFilterCursor open(LmdbNativeLexicalCandidates.Start start, RowState row) throws IOException {
-		return open(start.labels(), start.filter(), start.mask(), row, start, null);
+		return open(start.labels(), start.filter(), start.mask(), row, start, null, null);
 	}
 
 	static LmdbNativePageFilterCursor foldedDriver(PatternPlan root, MaskedFilter condition, RowState row)
 			throws IOException {
-		var recipe = foldedDriverRecipe(root, condition, row);
-		return recipe == null ? null : open(root, condition.filter, condition.mask, row, null, recipe);
+		if (!eligibleDriver(root, condition, row)) {
+			return null;
+		}
+		var recipe = LmdbNativeFilteredScan.incomingFoldedDriver(root, condition, row);
+		if (recipe != null) {
+			return open(root, condition.filter, condition.mask, row, null, recipe, null);
+		}
+		if (row.pricedLexicalPattern == root) {
+			return null;
+		}
+		var union = LmdbNativeLexicalCandidates.Union.forPrefix(condition.filter, root.o.slot, row, root.p.constant);
+		return union == null ? null : open(root, condition.filter, condition.mask, row, null, null, union);
 	}
 
 	static LmdbNativeStringMatcher.Recipe foldedDriverRecipe(PatternPlan root, MaskedFilter condition, RowState row) {
-		if (!root.plainPredicate() || !root.o.hasSlot() || condition.mask != 1L << root.o.slot
-				|| row.remainingDemand().bounded() || !eligible(root, condition.filter, condition.mask, row)) {
-			return null;
-		}
-		return LmdbNativeFilteredScan.incomingFoldedDriver(root, condition, row);
+		return eligibleDriver(root, condition, row)
+				? LmdbNativeFilteredScan.incomingFoldedDriver(root, condition, row)
+				: null;
+	}
+
+	private static boolean eligibleDriver(PatternPlan root, MaskedFilter condition, RowState row) {
+		return root.plainPredicate() && root.o.hasSlot() && condition.mask == 1L << root.o.slot
+				&& !root.contexts.isEmpty() && !row.remainingDemand().bounded()
+				&& eligible(root, condition.filter, condition.mask, row);
 	}
 
 	static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row) {
@@ -99,8 +113,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 	}
 
 	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
-			LmdbNativeLexicalCandidates.Start start, LmdbNativeStringMatcher.Recipe folded) throws IOException {
-		boolean postingsOnly = start != null;
+			LmdbNativeLexicalCandidates.Start start, LmdbNativeStringMatcher.Recipe folded,
+			LmdbNativeLexicalCandidates.Union prefix) throws IOException {
+		boolean postingsOnly = start != null || prefix != null;
 		if (!(input instanceof PatternPlan pattern) || !eligible(pattern, filter, mask, row)) {
 			return null;
 		}
@@ -108,14 +123,15 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		var predicate = postingsOnly ? null
 				: LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
 		var learned = bySubject || postingsOnly ? null : LmdbNativeStructuralFilter.learnedFilter(pattern, filter, row);
-		boolean tryPostings = !bySubject && (postingsOnly || row.pricedLexicalPattern != pattern);
+		boolean tryPostings = !bySubject && prefix == null && (postingsOnly || row.pricedLexicalPattern != pattern);
 		var recipe = !tryPostings ? null
 				: folded != null ? folded
 						: LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot, row, pattern.p.constant,
 								postingsOnly);
-		var union = tryPostings && recipe == null
-				? LmdbNativeLexicalCandidates.union(filter, pattern.o.slot, row, pattern.p.constant)
-				: start != null && recipe != null ? start.preferredUnion(row, recipe) : null;
+		var union = prefix != null ? prefix
+				: tryPostings && recipe == null
+						? LmdbNativeLexicalCandidates.union(filter, pattern.o.slot, row, pattern.p.constant)
+						: start != null && recipe != null ? start.preferredUnion(row, recipe) : null;
 		boolean canScanPages = folded != null && recipe != null
 				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
 						: predicate != null || learned != null);
