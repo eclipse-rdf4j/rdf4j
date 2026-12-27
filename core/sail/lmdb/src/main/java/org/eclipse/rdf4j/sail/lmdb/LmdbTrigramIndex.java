@@ -967,6 +967,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (longer != null && !longer.needsRepair()) {
 				return longer.open();
 			}
+			if (anchors == 1) {
+				var edge = cheaperEdge(needle, large[0]);
+				if (edge != null) {
+					return mixedRegions.candidates(edge.gram, checkpoint);
+				}
+			}
 			var mixed = anchors == 0 && mixedRegions != null ? mixedRegions.select(needle, checkpoint, visible) : null;
 			if (mixed != null && !mixed.needsRepair()) {
 				return mixed.open();
@@ -991,6 +997,40 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
 		return LmdbPostingTelemetry.observe("Trigram", new Batches(large, anchors, checkpoint));
+	}
+
+	private record Edge(String gram, LexicalPostingProfile profile) {
+	}
+
+	// With a separator beside three letters the sole folded posting ignores the separator.
+	// Price that other necessary window independently. Including the common trigram in a
+	// region intersection can charge a scan of every event when its frequency overflows.
+	private Edge cheaperEdge(String needle, Posting driver) {
+		if (needle.length() != 4 || !driver.extended() || mixedRegions == null || !mixedRegions.unicode()) {
+			return null;
+		}
+		for (int i = 0; i < needle.length(); i++) {
+			if (needle.charAt(i) >= 128) {
+				return null;
+			}
+		}
+		int start = folded(needle.charAt(0)) < 0 ? 0 : folded(needle.charAt(3)) < 0 ? 1 : -1;
+		if (start < 0) {
+			return null;
+		}
+		String gram = needle.substring(start, start + 3);
+		var price = mixedRegions.packedProfile(gram, null);
+		// Only switch to an independently bounded stream. Keep the ordinary driver for
+		// absent, sampled-out, incomplete or expensive windows. Residual checks still apply.
+		if (price == null || price.maximumIds() >= driver.entries() || price.minimumReads() > driver.minimumReads()
+				|| price.searchSteps() > driverSortUnits(driver)) {
+			return null;
+		}
+		return new Edge(gram, price);
+	}
+
+	private static long driverSortUnits(Posting driver) {
+		return (driver.batches() - 1L) * sortUnits(POSTING_LIMIT) + sortUnits(driver.tailSize());
 	}
 
 	private int sealedAnchors(String needle, Posting[] large) {
@@ -1090,6 +1130,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return price == null ? this.anchors.packedProfile(needle) : this.anchors.packedProfile(needle, price);
 		}
 		Posting driver = large[0];
+		if (anchors == 1) {
+			var edge = cheaperEdge(needle, driver);
+			if (edge != null) {
+				return edge.profile;
+			}
+		}
 		long blocks = driver.batches() - 1;
 		long ids = driver.entries();
 		var packed = anchors > 1 ? this.anchors.cheaperPacked(needle, ids, null) : null;
@@ -1106,7 +1152,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		long searches = (duplicates + blocks * probes) * searchDepth(POSTING_LIMIT)
 				+ probes * searchDepth(driver.tailSize());
 		var profile = new LexicalPostingProfile(ids, driver.minimumReads(), 0,
-				blocks * sortUnits(POSTING_LIMIT) + sortUnits(driver.tailSize()), searches);
+				driverSortUnits(driver), searches);
 		return anchors == 1 ? this.anchors.packedProfile(needle, profile) : profile;
 	}
 
