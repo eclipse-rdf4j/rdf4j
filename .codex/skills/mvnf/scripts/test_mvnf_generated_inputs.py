@@ -17,11 +17,26 @@ class GeneratedInputsTest(unittest.TestCase):
         root = Path(temporary.name).resolve()
         (root / ".mvnf").mkdir()
         (root / ".m2_repo").mkdir()
-        (root / "pom.xml").write_text("<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>")
+        # The repository root aggregates the selected project. Its own directory
+        # can change when installation creates a sibling output for the first time.
+        artifact, packaging = {
+            "tools/server-boot": ("rdf4j-server-boot", "jar"),
+            "tools/workbench": ("rdf4j-http-workbench", "war"),
+            "assembly": ("rdf4j-assembly", "pom"),
+        }[module]
+        (root / "pom.xml").write_text(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>"
+            f"<packaging>pom</packaging><modules><module>{module}</module></modules></project>"
+        )
+        (root / module).mkdir(parents=True)
+        (root / module / "pom.xml").write_text(
+            f"<project><groupId>org.eclipse.rdf4j</groupId><artifactId>{artifact}</artifactId>"
+            f"<version>1</version><packaging>{packaging}</packaging></project>"
+        )
         paths = create_workspace_paths(root, "proof") if named else None
         if paths:
             (paths.repository / "dep.jar").write_bytes(b"good")
-            build = paths.build_root / "org.eclipse.rdf4j/rdf4j-server-boot/1"
+            build = paths.build_root / "org.eclipse.rdf4j" / artifact / "1"
         else:
             build = root / module / "target"
         (build / "classes").mkdir(parents=True)
@@ -53,6 +68,18 @@ class GeneratedInputsTest(unittest.TestCase):
                 generated.unlink()
                 removed = choose_build(*args, clean=False)
                 self.assertTrue(removed.clean and removed.install, removed.reason)
+
+    def test_temporary_first_source_tree_in_selected_jar_prevents_receipt(self) -> None:
+        args = self.fixture("tools/server-boot", named=True)
+        choice = choose_build(*args, clean=True)
+        source = args[0] / "tools/server-boot/src/main/java/Temporary.java"
+        source.parent.mkdir(parents=True)
+        source.write_text("class Temporary {}")
+        source.unlink()
+        for directory in source.parents[:3]:
+            directory.rmdir()
+        verify_install(choice, *args, "first")
+        self.assertTrue(choose_build(*args, clean=False).install)
 
     def test_assembly_copies_the_repository_about_file(self) -> None:
         args = self.fixture("assembly", named=False)

@@ -37,13 +37,21 @@ def _digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _files(root: Path, exclude: frozenset[Path] = frozenset()):
+def _directory_stamp(directory: str) -> tuple[int, ...]:
+    info = os.lstat(directory)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"Unverified build directory: {directory}")
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _files(root: Path, exclude: frozenset[Path] = frozenset(), *, directories: dict | None = None):
     """Walk actual files, including untracked and ignored sources. Never follow a substituted tree."""
     excluded = {os.path.normcase(str(path)) for path in exclude}
 
     def children(directory: str):
-        if os.path.islink(directory):
-            raise OSError(f"Symlink in build inputs: {directory}")
+        stamp = _directory_stamp(directory)
+        if directories is not None:
+            directories[directory] = stamp
         with os.scandir(directory) as entries:
             return iter(sorted(entries, key=lambda entry: entry.name))
 
@@ -95,7 +103,7 @@ def _source_digest(path: Path | os.DirEntry) -> str:
 
 
 def _sources(root: Path, *, previous: dict | None = None, keys: dict[str, str] | None = None,
-             started_ns: int = 0) -> dict[str, str]:
+             started_ns: int = 0, directories: dict | None = None) -> dict[str, str]:
     # Always enumerate the real directory trees. A Git index misses ignored and
     # untracked files and is unavailable in an exported source archive.
     result = {}
@@ -127,12 +135,15 @@ def _sources(root: Path, *, previous: dict | None = None, keys: dict[str, str] |
         directory = project.module_dir
         directory.relative_to(root)
         pom = directory / "pom.xml"
-        _check_model_inputs(root, pom)
+        model = _check_model_inputs(root, pom)
         record(pom.relative_to(root).as_posix(), pom)
         sources = directory / "src"
         if sources.exists() or sources.is_symlink():
-            for entry in _files(sources):
+            for entry in _files(sources, directories=directories):
                 record(entry.path[len(str(root)) + 1 :].replace(os.sep, "/"), entry)
+        elif directories is not None and model.findtext("packaging", "jar").strip() != "pom":
+            # Even the whole src tree may appear and disappear while Maven runs.
+            directories[str(sources)] = _directory_stamp(str(directory))
     # These repository inputs are outside Maven's conventional src trees. Keep
     # the list narrow so generated assets, node_modules and logs stay out.
     patches = "core/queryparser/sparql/JavaCC/patches"
@@ -151,14 +162,14 @@ def _sources(root: Path, *, previous: dict | None = None, keys: dict[str, str] |
         if any((root / parent).is_symlink() for parent in Path(name).parents):
             raise OSError(f"Symlink in build inputs: {name}")
         if name == patches and (path.exists() or path.is_symlink()):
-            for entry in _files(path):
+            for entry in _files(path, directories=directories):
                 record(Path(entry).relative_to(root).as_posix(), entry)
         elif path.exists() or path.is_symlink():
             record(name, path)
     return result
 
 
-def _check_model_inputs(root: Path, pom: Path) -> None:
+def _check_model_inputs(root: Path, pom: Path) -> ET.Element:
     """Decline reuse if Maven can select inputs outside the fingerprinted model."""
     project = pom.parent.relative_to(root).as_posix()
     model = read_reusable_model(pom)
@@ -197,6 +208,7 @@ def _check_model_inputs(root: Path, pom: Path) -> None:
         if project == "tools/workbench" and path == "${project.build.directory}/frontend":
             continue
         raise OSError(f"Unverified resource directory in {pom}")
+    return model
 
 
 def _toolchain_homes(config: Path) -> set[Path]:
@@ -334,6 +346,7 @@ class BuildChoice:
     reused_outputs: dict[str, str] | None = None
     source_keys: dict[str, str] | None = None
     source_start: int = 0
+    source_directories: dict[str, tuple[int, ...]] | None = None
 
     def check_test_jars(self, root: Path, paths: WorkspacePaths | None, module: str) -> None:
         # An empty fixture directory can skip test-jar packaging. A successful clean install
@@ -519,8 +532,12 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         hints = previous if not clean and isinstance(previous, dict) and previous.get("context") == context else None
         keys = {}
         started = time.time_ns()
-        sources = _sources(repo_root, previous=hints, keys=keys, started_ns=started)
-        choice = BuildChoice(clean=clean, context=context, sources=sources, source_keys=keys, source_start=started)
+        # Only compare directory stamps across this run. They do not identify
+        # artifacts or prevent sharing between checkout-equivalent workspaces.
+        directories = {}
+        sources = _sources(repo_root, previous=hints, keys=keys, started_ns=started, directories=directories)
+        choice = BuildChoice(clean=clean, context=context, sources=sources, source_keys=keys, source_start=started,
+                             source_directories=directories)
         choice.publish = paths is not None and not any(paths.repository.iterdir()) and not any(paths.build_root.iterdir())
         if clean:
             choice.reason = "explicit clean"
@@ -569,9 +586,15 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                     # The first scan in this invocation already hashed the sources.
                     # Rewalk the tree with the existing source digest validity checks.
                     observed = dict(sources=sources, sourceKeys=keys, sourceStart=started)
+                    current_directories = {}
                     inputs_changed = context != now or sources != _sources(
                         repo_root, previous=observed, keys={}, started_ns=time.time_ns(),
+                        directories=current_directories,
                     )
+                    if not inputs_changed:
+                        # No compilation has started here. Do not attribute transient files
+                        # from the wait to this worker's subsequent private build.
+                        choice.source_directories = current_directories
                 except (OSError, ValueError):
                     # An unverified prerequisite selection requires a full install too.
                     inputs_changed = True
@@ -690,14 +713,22 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
         if choice.context != _context(root, module, install, verify, version, named=paths is not None):
             print("[mvnf] Build inputs changed during this run. No install receipt saved.")
             return
-        sources = _sources(root, previous=observed, keys=keys, started_ns=started)
-        changed_inputs = choice.sources != sources or choice.source_keys != keys
+        directories = {}
+        sources = _sources(root, previous=observed, keys=keys, started_ns=started, directories=directories)
+        prior_dirs = choice.source_directories or {}
+        changed_inputs = choice.sources != sources or choice.source_keys != keys or prior_dirs != directories
         if changed_inputs:
             # Include reverted edits. A changed target or prerequisite could have
             # supplied intermediate bytes even when final contents match.
             before = choice.source_keys or {}
             changed = frozenset(name for name in before.keys() | keys.keys() if before.get(name) != keys.get(name))
-            if (not changed or not _independent_install(choice, root, paths, module, verify, retry)
+            # A resource or class added and removed during install leaves no
+            # file stamp. Only tolerate directory changes explained by visible
+            # edits to projects independently proven unrelated below.
+            parents = {str(parent) for name in changed for parent in (root / name).parents}
+            unseen = any(prior_dirs.get(d) != directories.get(d)
+                         for d in (prior_dirs.keys() | directories.keys()) - parents)
+            if (unseen or not changed or not _independent_install(choice, root, paths, module, verify, retry)
                     or any(name.startswith(module + "/") for name in changed)
                     or selective_install_flags(root, module, changed) != ()):
                 print("[mvnf] Build inputs changed during this run. No install receipt saved.")

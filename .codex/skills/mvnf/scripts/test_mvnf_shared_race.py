@@ -56,8 +56,22 @@ if args[-1] == "install":
     Path(worker + ".installed").write_text(" ".join(args))
     base = head / "example/dependency/1"
     base.mkdir(parents=True)
-    (base / "dependency-1.jar").write_text(worker)
-    (base / "dependency-1.pom").write_text(worker)
+    content = worker
+    if Path(worker + ".temporary").exists():
+        if worker == "first":
+            with open("release", "rb", buffering=0) as gate:
+                assert gate.read(1) == b"b"
+        transient = Path("core/dependency/src/main/resources/branch.properties")
+        new_tree = not transient.parent.exists()
+        transient.parent.mkdir(exist_ok=True, parents=True)
+        transient.write_text("other branch")
+        content = transient.read_text()
+        transient.unlink()
+        if new_tree:
+            for directory in transient.parents[:3]:
+                directory.rmdir()
+    (base / "dependency-1.jar").write_text(content)
+    (base / "dependency-1.pom").write_text(content)
 elif args[-1] == "verify":
     assert (head / "example/dependency/1/dependency-1.jar").read_bytes() == (
         head / "example/dependency/1/dependency-1.pom").read_bytes()
@@ -142,6 +156,46 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         output = self.pool.submit(worker.stdout.read).result(timeout=15)
         self.assertEqual(code, worker.wait(timeout=15), output)
         return output
+
+    def test_waiting_worker_never_borrows_transient_resource(self):
+        (self.root / "core/dependency/src/main/resources").mkdir(parents=True)
+        (self.root / "first.temporary").touch()
+        producer, _ = self.start("first")
+        borrower, decision = self.start("second")
+        self.assertIn("Waiting", decision)
+        # Let installation capture a transient input only after the borrower is waiting.
+        os.write(self.release, b"b" + bytes([0]))
+        first_output = self.finish(producer)
+        output = self.finish(borrower)
+        file = "repository/example/dependency/1/dependency-1.jar"
+        self.assertEqual("other branch", (self.workspaces / "first" / file).read_text())
+        self.assertEqual("second", (self.workspaces / "second" / file).read_text(), output)
+        self.assertNotIn("shared snapshot", output)
+        self.assertIn("Build inputs changed", first_output)
+        self.assertFalse((self.workspaces / "first/verified-install.json").exists())
+        self.assertTrue((self.workspaces / "second/verified-install.json").exists(), output)
+
+    def test_temporary_dependency_resource_cannot_reach_the_next_workspace(self):
+        resources = self.root / "core/dependency/src/main/resources"
+        resources.mkdir(parents=True)
+        self.check_temporary_resource(resources)
+
+    def test_temporary_dependency_tree_cannot_reach_the_next_workspace(self):
+        resources = self.root / "core/dependency/src/main/resources"
+        self.check_temporary_resource(resources)
+        self.assertFalse(resources.exists())
+
+    def check_temporary_resource(self, resources):
+        (self.root / "producer.temporary").touch()
+        producer, _ = self.start("producer")
+        self.finish(producer)
+        self.assertFalse((resources / "branch.properties").exists())
+        consumer, decision = self.start("consumer")
+        output = self.finish(consumer)
+        dependency = self.workspaces / "consumer/repository/example/dependency/1/dependency-1.jar"
+        self.assertEqual("consumer", dependency.read_text(), decision + output)
+        self.assertNotIn("shared snapshot", output)
+        self.assertFalse((self.workspaces / "producer/verified-install.json").exists())
 
     def test_fresh_worker_reuses_dependencies_after_a_target_edit(self):
         producer, _ = self.start("producer")
