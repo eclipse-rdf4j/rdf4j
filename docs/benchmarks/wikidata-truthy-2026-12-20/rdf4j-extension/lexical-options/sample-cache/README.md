@@ -4,6 +4,10 @@ These helpers prepare **private inputs** for the [format-10 load](../../../forma
 They include no dataset or repository. Run `python3 -B -m unittest -v` here with Python 3.10+
 for tiny synthetic checks. The clone test requires macOS and APFS.
 
+The [1% and 10% checkpoint trials](compact-checkpoint-d4486b7.md) report
+source visits, posting repairs, coverage gaps and verified query results
+for an initial build followed by two mapped reopens on the same native files.
+
 ## Reuse a sample
 
 Use immutable inputs and trusted, disjoint directories with no concurrent writers. Pass absolute
