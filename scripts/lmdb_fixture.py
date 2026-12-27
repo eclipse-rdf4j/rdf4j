@@ -404,14 +404,13 @@ def _interrupts():
 
 
 class _Arm:
-    def __init__(self, root, cache, seed, check, floor):
+    def __init__(self, root, cache, seed, check, floor, *, prior=None):
         self._floor = floor
         self.root, self.cache, self.check = root, cache, check
         self.store = root / 'spoc-posc/store'
         self.seed = seed
-        self.state = _state(self.store, False)
-        self.key = None
-        self.image = None
+        self.state = _state(self.store, prior is not None)
+        self.key, self.image = (None, None) if prior is None else prior
         self.group = None
         self.build_log = None
         self.validation = []
@@ -532,6 +531,7 @@ def check_seed(cache, seed):
     record, _ = seeds.preflight(cache, seed.dose, meta, seed.loader, seed.manifest_sha256)
     samples.check(record, dict(storedStatements=seed.stored, persistedValues=seed.values,
                                parsedStatements=seed.parsed, sampleSha256=seed.sample_sha256))
+    return record
 
 
 def fixture(cache, scratch, seed=None):

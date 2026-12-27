@@ -7,7 +7,11 @@ on:
       - '.codex/skills/mvnf/scripts/maven_workspace.py'
       - 'scripts/lmdb_fixture.py'
       - 'scripts/test_lmdb_fixture.py'
+      - 'scripts/lmdb_retained_fixture.py'
+      - 'scripts/test_lmdb_retained_fixture.py'
       - 'docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/*.py'
+      - 'docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/*.java'
+      - 'docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/mixed-panel.tsv'
       - 'docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/sample.c'
 
 permissions:
@@ -39,7 +43,13 @@ jobs:
           JDK_JAVA_OPTIONS: ''
           _JAVA_OPTIONS: ''
         working-directory: docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache
-        run: python3 -B -m unittest -v test_cache test_prepare
+        run: python3 -B -m unittest -v test_cache test_prepare test_mixed_panel test_sample_jvm
       - name: Check isolated APFS clones, checkpoint reuse and cleanup
         if: runner.os == 'macOS'
-        run: python3 -I -B scripts/test_lmdb_fixture.py -v
+        env:
+          JAVA_TOOL_OPTIONS: ''
+          JDK_JAVA_OPTIONS: ''
+          _JAVA_OPTIONS: ''
+        run: |
+          python3 -I -B scripts/test_lmdb_fixture.py -v
+          python3 -I -B scripts/test_lmdb_retained_fixture.py -v

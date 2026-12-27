@@ -1,0 +1,156 @@
+# Copyright (c) 2026 Eclipse RDF4J contributors.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Opt-in stopped-pair reuse for trusted, synchronous, read-only developer checks on APFS."""
+from dataclasses import asdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import uuid
+
+import lmdb_fixture as fixtures
+from lmdb_fixture import samples, seeds
+
+
+def run(cache, root, seed, command, log, *, runtime, timeout, create_log=None, expected_sha256=None):
+    """Build once with create_log, or strictly reopen with the last returned independent pin."""
+    return _run(cache, root, seed, command, log, runtime=runtime, timeout=timeout, floor=fixtures._FLOOR,
+                create_log=create_log, expected_sha256=expected_sha256)
+
+
+def _inventory(arm):
+    # The normal mandatory restore hashes each image before and after the child. Reuse those digests
+    # here, checking file identities as well. Hash native data, lock files and provenance independently.
+    entries = {}
+    for path in (arm.root, *sorted(arm.root.rglob('*'))):
+        name = str(path.relative_to(arm.root))
+        if name in ('closed.json', 'claimed.json'):
+            continue
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            entries[name] = [info.st_dev, info.st_ino]
+        else:
+            image = arm.image.get(path.name) if path.parent == arm.store else None
+            entries[name] = [*seeds.identity(path), info.st_ctime_ns, image or seeds.sha(path)]
+    seeds.require(arm.state == fixtures._state(arm.store, True), 'retained files changed during validation')
+    return entries
+
+
+def _restored(log, store):
+    # A zero primary visit count alone does not rule out a derived rebuild.
+    opening, served = [], []
+    with log.open() as lines:
+        for line in lines:
+            if 'Restored LMDB adjacency checkpoint for ' in line:
+                opening.append(line)
+            if 'Published in-memory adjacency structures:' in line:
+                served.append(line)
+    seeds.require(len(opening) == len(served) == 1 and f'repository={store},' in served[0],
+                  'missing unique restore evidence')
+    pages = re.findall(r'\blexicalPages=([1-9]\d*)/([1-9]\d*)\b', opening[0])
+    seeds.require(len(pages) == 1 and pages[0][0] == pages[0][1], 'incomplete lexical restore')
+    common = dict(lexical='restored', lexicalPages='/'.join(pages[0]))
+    for line, expected in ((opening[0], dict(common, projection='restored', projectionRepair='skipped',
+                                            momentRepair='skipped', numericRepair='skipped', replayBytes='0')),
+                           (served[0], dict(common, snapshotRevision='0', appliedRevision='0'))):
+        seeds.require(all(re.findall(rf'\b{key}=([^,\s]*)', line) == [value] for key, value in expected.items()),
+                      'unproven restore or additional repair')
+
+
+def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log=None, expected_sha256=None):
+    import fcntl
+
+    cache, root = Path(cache), Path(root)
+    creating = create_log is not None
+    seeds.require(sys.platform == 'darwin' and cache.resolve(strict=True) == cache
+                  and root.parent.resolve(strict=True) == root.parent and samples.disjoint(cache, root)
+                  and (creating == (expected_sha256 is None)), 'use separate absolute APFS roots and one mode')
+    seeds.require(isinstance(command, list) and command and timeout > 0 and not any(os.getenv(k) for k in
+                  ('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS')), 'expected a fixed foreground command')
+    argv = tuple(map(str, command))
+    logs = [Path(log), Path(create_log)] if creating else [Path(log)]
+    seeds.require(len(set(logs)) == len(logs) and all(p.parent.resolve(strict=True) == p.parent
+                  and not os.path.lexists(p) and p != root and root not in p.parents and samples.disjoint(cache, p)
+                  for p in logs), 'supply fresh independent logs')
+    manifest = fixtures.check_seed(cache, seed)
+    fixtures._room(root.parent, floor)
+    pins = fixtures._runtime(runtime, {}, 'before')
+    seeds.require(Path(argv[0]) in dict(pins), 'pin the absolute executable')
+    contract = [str(cache), str(root), asdict(seed), argv, [(str(p), h) for p, h in pins]]
+    settings = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
+    closed, claimed = root / 'closed.json', root / 'claimed.json'
+    with fixtures._interrupts() as check:
+        if creating:
+            root.mkdir(mode=0o700)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        arm = None
+        retire = False
+        try:
+            owner = os.fstat(fd)
+            seeds.require(owner.st_uid == os.getuid() and stat.S_IMODE(owner.st_mode) == 0o700
+                          and root.resolve(strict=True) == root, 'private owned directory required')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seeds.require(os.path.samestat(owner, root.lstat()) and not os.path.lexists(claimed),
+                          'changed root or incomplete retained trial')
+            check()
+            if creating:
+                seeds.require(not any(root.iterdir()), 'not an empty private root')
+                retire = True
+                meta = dict(sample_sha256=seed.sample_sha256, selected=seed.parsed)
+                seeds.require(seeds.admit(cache, seed.dose, root, root, meta, seed.loader, seed.manifest_sha256,
+                                          floor=floor), 'cannot validate seed clone')
+                arm = fixtures._Arm(root, cache, seed, check, floor)
+            else:
+                seeds.require(0 < seeds.identity(closed)[2] < 1 << 20, 'invalid retained receipt')
+                raw = closed.read_bytes()
+                seeds.require(hashlib.sha256(raw).hexdigest() == expected_sha256, 'wrong retained receipt')
+                receipt = json.loads(raw, object_pairs_hook=samples.unique)
+                seeds.require(receipt['settings'] == settings, 'incompatible retained request')
+                source = cache / 'seeds' / seed.dose / 'store'
+                seeds.require_stopped(source)
+                seeds.require(seeds.fingerprints(source) == manifest['files'], 'seed contents changed')
+                arm = fixtures._Arm(root, cache, seed, check, floor, prior=((pins, argv), receipt['image']))
+                seeds.require(_inventory(arm) == receipt['files'], 'retained pair changed')
+            provenance = {seed.dose + '-load/' + name: seeds.sha(root / (seed.dose + '-load') / name)
+                          for name in ('load.json', 'seed.json')}
+            # PreparedBulkStore.refreshAfterCleanClose also replaces its native transaction marker.
+            # The full inventory still pins that file, including its identity, between opens.
+            prepared = '.lmdb-bulk-prepared'
+            mutable = (*fixtures._PAIR, 'triples/lock.mdb', 'values/lock.mdb', prepared)
+            provenance.update({'spoc-posc/store/' + name: record['sha256']
+                               for name, record in manifest['files'].items() if name not in mutable})
+            if creating:
+                arm.run(argv, logs[1], mode='build', runtime=runtime, timeout=timeout)
+            else:
+                # A failed or interrupted child cannot authorize another invocation.
+                closed.rename(claimed)
+            arm.run(argv, logs[0], mode='restore', runtime=runtime, timeout=timeout)
+            _restored(logs[0], arm.store)
+            files = _inventory(arm)
+            seeds.require((prepared not in manifest['files'] or prepared in arm.state)
+                          and all(files.get(name, [None])[-1] == sha for name, sha in provenance.items()),
+                          'retained seed provenance changed')
+            check()
+            seeds.require(os.path.samestat(owner, root.lstat()), 'retained root changed')
+            seeds.emit(closed, dict(settings=settings, image=arm.image, files=files, lastSealVerified=False,
+                                    invocation=uuid.uuid4().hex))
+            pin = seeds.sha(closed)
+            if not creating:
+                claimed.unlink()
+            retire = False
+            return pin
+        finally:
+            try:
+                if retire:
+                    seeds.require(os.path.samestat(owner, root.lstat()) and shutil.rmtree.avoids_symlink_attacks,
+                                  'cannot safely discard changed root')
+                    if arm:
+                        seeds.require(arm.group is None, 'cannot confirm reader stopped')
+                        seeds.require_stopped(arm.store)
+                    shutil.rmtree(root)
+            finally:
+                os.close(fd)

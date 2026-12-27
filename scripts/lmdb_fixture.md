@@ -106,3 +106,59 @@ the profile field `allowPartialPostings`.
 
 Run `python3 -I -B scripts/test_lmdb_fixture.py -v` from the repository root for disposable checks.
 The cloning tests require APFS and run against tiny synthetic files.
+
+## Keep one pair across developer runs
+
+Use [lmdb_retained_fixture.py](lmdb_retained_fixture.py) only for an explicit series of
+read-only checks by a trusted foreground reader. Ordinary fixtures remain disposable.
+Use a new absolute path for `managed` on the same APFS volume as the seed. Keep that path
+separate from the seed cache, runtime, logs and all existing repositories. Its parent must
+already exist. Only this helper should open files in the managed directory.
+
+Supply the same verified `seed` and Java command as above. Pin the absolute Java executable
+itself as well as the JDK release file, reader JAR, workload and every runtime input. The
+reader must check its answers on each invocation, fail on any discrepancy and close cleanly.
+Keep the environment and working directory fixed. Use direct arguments without a shell,
+argument files or implicit configuration. The helper can only verify the inputs you declare.
+
+```python
+from lmdb_retained_fixture import run
+
+runtime = {java: java_sha256, jdk_release: release_sha256, harness: harness_sha256}
+command = [java, '--enable-native-access=ALL-UNNAMED', '{snapshot}', '-jar', harness, '{store}']
+
+# Create once. Both opens run the command on the private clone.
+pin = run(cache, managed, seed, command, reports / 'initial-restore.log',
+          runtime=runtime, timeout=600, create_log=reports / 'initial-build.log')
+
+# In a later process, supply the previous pin from your independent experiment record.
+next_pin = run(cache, managed, seed, command, reports / 'repeat.log',
+               runtime=runtime, timeout=600, expected_sha256=pin)
+```
+
+Retain each returned SHA-256 outside the managed root. Never derive the expected pin
+from the candidate receipt. The first call builds once and requires a successful restore.
+Each later call runs the command once with mandatory restore and fresh output. It checks
+the seed and every retained file, so validation can warm the filesystem cache. Keep that
+cost separate from query timings. New commands, changed runtime inputs and changed
+settings need their own root.
+
+The native pair, lock files and bulk-loader marker can change during a clean close.
+The marker records the updated value transaction. A seeded marker must remain present.
+The next open checks the post-close identity and digest of all files, including the
+marker. A change between opens makes the old receipt unusable.
+
+The private directory lock covers the entire open and close. A concurrent applicant fails.
+Keep the INFO records for checkpoint restore, publication and work enabled. The reader must
+restore the original revision with zero replay, zero primary visits, complete lexical pages
+and restored projection, with no repairs or replacement save. The last close remains
+provisional until the next successful mandatory restore.
+
+An incompatible request leaves the old pair alone. The helper claims the current receipt
+before launching a repeat. A crash or failure after that point leaves the pair unavailable
+for further automatic use. Keep the evidence for inspection and start a new trial elsewhere.
+A failed new trial is removed only after confirming ownership and reader exit. Successful
+managed roots are retained intentionally. Retire them separately after the series ends
+and all readers have stopped.
+
+Run `python3 -I -B scripts/test_lmdb_retained_fixture.py -v` for the tiny macOS checks.
