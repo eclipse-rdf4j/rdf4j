@@ -152,6 +152,25 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		postingRepair = 0;
 	}
 
+	// Candidate-only. The primary supplies literal weight and the length subtotal of its
+	// proven pages. Never install this shell as a plane's additive character summary.
+	static LmdbCharacterSummary missingMixed(LmdbAdjacencyMemoryAccount account, long weight, long subtotal) {
+		var charge = account.tryChargeSearch(BYTES);
+		if (charge == null) {
+			return null;
+		}
+		try {
+			var result = new LmdbCharacterSummary(new LmdbAdjacencySharedCharge(charge));
+			result.weight = weight;
+			result.length = subtotal;
+			result.offerMissingPostings();
+			return result;
+		} catch (RuntimeException | Error failure) {
+			charge.close();
+			throw failure;
+		}
+	}
+
 	void offerMissingPostings() {
 		if (postingRepair == 0 && trigrams == null && mixedRoots == 0 && weight > 0) {
 			postingRepair = UNFUNDED;

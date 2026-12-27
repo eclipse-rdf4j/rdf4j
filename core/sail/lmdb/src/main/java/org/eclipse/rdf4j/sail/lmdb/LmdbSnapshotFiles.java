@@ -719,7 +719,7 @@ final class LmdbSnapshotFiles {
 				return compatible(input, version, work.stamped, true);
 			})) {
 				// A compatible primary can still have a sealed alternate for another reader.
-				if (!reader.supported() && (!work.stalePostings || work.typedCompanion && !summaries.needsPostings())) {
+				if (!reader.supported() && (!work.stalePostings || work.typedCompanion)) {
 					return false;
 				}
 				LmdbSnapshotCodec.check(reader.supported());

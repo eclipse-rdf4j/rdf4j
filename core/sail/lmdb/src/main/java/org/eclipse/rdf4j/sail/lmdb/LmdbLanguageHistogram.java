@@ -22,6 +22,7 @@ import java.util.function.ObjLongConsumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalBuildCoordinator.MixedOffer;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
 
@@ -434,6 +435,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final IntPredicate collectWinners;
 		private final Sampling sampling;
 		private final long minimumTextKeys;
+		private final MixedOffer mixedOffer;
 		private final long minimumDigitKeys;
 		private final Alphabet alphabet;
 
@@ -462,6 +464,13 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
 				Sampling sampling, IntPredicate collectWinners, long minimumTextKeys, long minimumDigitKeys) {
+			this(account, length, next, trigramKeys, sampling, collectWinners, minimumTextKeys, minimumDigitKeys, null);
+		}
+
+		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
+				Sampling sampling, IntPredicate collectWinners, long minimumTextKeys, long minimumDigitKeys,
+				MixedOffer mixedOffer) {
+			this.mixedOffer = mixedOffer;
 			this.minimumDigitKeys = minimumDigitKeys;
 			this.minimumTextKeys = minimumTextKeys;
 			this.collectWinners = collectWinners;
@@ -503,13 +512,13 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			return slots[slot];
 		}
 
-		private synchronized LmdbTrigramIndex.Saturation saturation(int slot) {
+		private synchronized LmdbTrigramIndex.Saturation saturation(int slot, LmdbAdjacencyMemoryAccount budget) {
 			for (var s = saturations; s != null; s = s.next) {
 				if (s.slot == slot) {
 					return s;
 				}
 			}
-			var created = LmdbTrigramIndex.Saturation.create(account, slot, saturations);
+			var created = LmdbTrigramIndex.Saturation.create(budget, slot, saturations);
 			if (created != null) {
 				saturations = created;
 			}
@@ -523,12 +532,14 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			if (characters[slot] == null) {
 				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
 				long keys = characters[slot] == null ? 0 : trigramKeys.applyAsLong(slot);
-				if (keys > 0 && keys >= minimumTextKeys) {
+				boolean mixed = mixedOffer != null && mixedOffer.includes(slot);
+				if (keys > 0 && (keys >= minimumTextKeys || mixed)) {
+					var budget = mixed ? mixedOffer.account() : account;
 					characters[slot].postingOffer = LmdbLexicalCoverage.REGULAR;
-					characters[slot].enableTrigrams(account, sampling, keys, alphabet, keys >= minimumDigitKeys);
+					characters[slot].enableTrigrams(budget, sampling, keys, alphabet, keys >= minimumDigitKeys);
 					if (leader.parallel && characters[slot].hasTrigrams()
 							&& LmdbTrigramIndex.Saturation.eligible(keys, alphabet)) {
-						characters[slot].shareSaturation(leader.saturation(slot));
+						characters[slot].shareSaturation(leader.saturation(slot, budget));
 					}
 				} else if (keys > 0 && keys >= minimumDigitKeys) {
 					characters[slot].postingOffer = LmdbLexicalCoverage.DIGITS;

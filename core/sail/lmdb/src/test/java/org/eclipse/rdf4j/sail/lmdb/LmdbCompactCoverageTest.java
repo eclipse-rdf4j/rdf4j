@@ -635,6 +635,74 @@ class LmdbCompactCoverageTest {
 	}
 
 	@Test
+	void disabledFirstEditRetainsMixedCompanionForReplay(@TempDir File dir) throws Exception {
+		seed(dir, false);
+		var repository = new SailRepository(new LmdbStore(dir,
+				LmdbPostingSectionTest.config(false).setInlineLiterals(false)));
+		try (var writer = repository.getConnection()) {
+			var vf = writer.getValueFactory();
+			var p = vf.createIRI("urn:large");
+			var s = vf.createIRI("urn:s");
+			writer.begin();
+			for (int i = 0; i < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS; i++) {
+				writer.add(s, p, vf.createLiteral(LmdbPostingSectionTest.letters(i), "en"));
+			}
+			writer.commit();
+		} finally {
+			repository.shutDown();
+		}
+		disabledFirstEdit(dir, true);
+	}
+
+	@Test
+	void disabledFirstEditRetainsCleanCompanionForReplay(@TempDir File dir) throws Exception {
+		seed(dir, false);
+		disabledFirstEdit(dir, false);
+	}
+
+	private static void disabledFirstEdit(File dir, boolean regular) throws Exception {
+		check(dir, true, false);
+		var target = dir.toPath().resolve("adjacency.snapshot.redo");
+		var companion = dir.toPath().resolve("adjacency.snapshot.postings.meta");
+		var identity = LmdbSnapshotFileKey.read(companion);
+		byte[] clean = Files.readAllBytes(target);
+		assertThat(clean).hasSize(48);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		try {
+			var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repo.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				direct = store.getBackingStore().directAdjacencyStore();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(base.summaries().hasCompactPostings()).isFalse();
+				if (regular) {
+					var large = c.getValueFactory().createIRI("urn:large");
+					long id = store.getBackingStore().valueStore().getId(large);
+					var plane = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertThat(plane.characters.hasTrigrams()).as(base.lexicalDiagnostics()).isTrue();
+				}
+				var extra = c.getValueFactory().createIRI("urn:other");
+				c.add(extra, extra, extra);
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		}
+		byte[] joint = Files.readAllBytes(target);
+		assertThat(joint).hasSize(clean.length + LmdbSnapshotJournal.EVENT);
+		assertThat(ByteBuffer.wrap(joint, 16, 32)).isEqualTo(ByteBuffer.wrap(clean, 16, 32));
+		check(dir, false, false);
+		assertThat(LmdbSnapshotFileKey.read(companion)).isEqualTo(identity);
+		assertThat(Files.readAllBytes(target)).isEqualTo(joint);
+	}
+
+	@Test
 	void jointSealSurvivesAdmissionChangesAndRejectsSubstitution(@TempDir File dir) throws Exception {
 		seed(dir, false);
 		check(dir, true, false);

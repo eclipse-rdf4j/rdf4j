@@ -19,6 +19,7 @@ import java.util.concurrent.CancellationException;
 import java.util.function.LongFunction;
 import java.util.function.ToIntFunction;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowConsumer;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
@@ -41,10 +42,128 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	private final long[] keys;
 	private final LmdbAdjacencySharedCharge charge;
 
+	// Empty for ordinary owners. A derived owner has no length proof for this one page.
+	private final long unprovedFrom;
+	private final long unprovedTo;
+
 	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge) {
+		this(original, keys, charge, 0, 0);
+	}
+
+	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge, long from, long to) {
+		unprovedFrom = from;
+		unprovedTo = to;
 		this.charge = new LmdbAdjacencySharedCharge(charge);
 		this.original = original.retain();
 		this.keys = keys;
+	}
+
+	boolean derived() {
+		return unprovedTo != 0;
+	}
+
+	boolean provesLength(long rank) {
+		return rank < unprovedFrom || rank >= unprovedTo;
+	}
+
+	// A complete page proof covers every other literal. Inspect the one exceptional page
+	// directly and verify the distinct keys and their full weights against the plane census.
+	static LmdbLexicalChanges missingMixed(Plane plane, KeyDomain domain, long predicate,
+			LmdbAdjacencyPlaneStatistics stats, LmdbAdjacencyMemoryAccount account) {
+		int mask = 1 << ValueIds.TERM_KIND_LITERAL;
+		long literals = stats.objectKindCount(predicate, mask, true);
+		long distinct = domain.keyCount() - literals;
+		if (literals >= 0 && (distinct <= 0 || distinct > BATCH_SIZE || stats.inlineLiteralRoots(predicate) != 0)) {
+			return null;
+		}
+		int page = 0;
+		for (; page < plane.pages; page++) {
+			if ((page & 255) == 0 && Thread.currentThread().isInterrupted()) {
+				throw new CancellationException("lexical recovery interrupted");
+			}
+			var block = plane.block(page);
+			if (block == null) {
+				return null;
+			}
+			if (!block.literal(block.offset(page))) {
+				break;
+			}
+		}
+		if (page == plane.pages) {
+			return null;
+		}
+		var cursor = domain.pageCursor(page, page + 1L);
+		if (!cursor.advance() || cursor.roots() > BATCH_SIZE) {
+			return null;
+		}
+		// A refused optional numeric column cannot invalidate a previously sealed companion.
+		// The one page and its certified peers suffice to recover the exact covered weight.
+		long pageLiterals = cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
+		if (pageLiterals < 0 || pageLiterals >= cursor.quads()) {
+			return null;
+		}
+		long total = domain.quadsBeforeKey(domain.keyCount());
+		long weight = total - (cursor.quads() - pageLiterals);
+		if (weight <= 0 || literals >= 0 && stats.objectKindCount(predicate, mask, false) != weight) {
+			return null;
+		}
+		long first = domain.lowerBoundOrdinal(cursor.firstRoot());
+		long end = first + cursor.roots();
+		// A continuation would exclude only part of the root's length.
+		if (end > domain.keyCount() || domain.quadsBeforeKey(end) - domain.quadsBeforeKey(first) != cursor.quads()) {
+			return null;
+		}
+		int count = 0;
+		for (int i = 0; i < cursor.roots(); i++) {
+			if (ValueIds.termKind(cursor.rootAt(i)) != ValueIds.TERM_KIND_LITERAL) {
+				count++;
+			}
+		}
+		if (count == 0 || literals >= 0 && count != distinct) {
+			return null;
+		}
+		var charge = account.tryChargeSearch(192L + count * Long.BYTES);
+		if (charge == null) {
+			return null;
+		}
+		boolean retained = false;
+		try {
+			long[] keys = new long[count];
+			int used = 0;
+			long covered = total;
+			for (int i = 0; i < cursor.roots(); i++) {
+				long id = cursor.rootAt(i);
+				int kind = ValueIds.termKind(id);
+				if (kind == ValueIds.TERM_KIND_LITERAL) {
+					var type = ValueIds.coreDatatypeOfCoreLiteral(id);
+					if (type != CoreDatatype.XSD.STRING && type != CoreDatatype.RDF.LANGSTRING
+							&& type != CoreDatatype.RDF.DIRLANGSTRING) {
+						return null;
+					}
+				} else if (used < keys.length && (kind == ValueIds.TERM_KIND_IRI || kind == ValueIds.TERM_KIND_BNODE)) {
+					keys[used++] = id;
+					covered -= cursor.rootQuadCount(i);
+				} else {
+					return null;
+				}
+			}
+			if (used != keys.length || covered != weight) {
+				return null;
+			}
+			Arrays.sort(keys);
+			try (var index = LmdbCharacterSummary.missingMixed(account, weight, plane.sum)) {
+				if (index == null) {
+					return null;
+				}
+				var result = new LmdbLexicalChanges(index, keys, charge, first, end);
+				retained = true;
+				return result;
+			}
+		} finally {
+			if (!retained) {
+				charge.close();
+			}
+		}
 	}
 
 	void writeSnapshot(DataOutput out) throws IOException {
@@ -128,7 +247,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				return null;
 			}
 			try {
-				return new LmdbLexicalChanges(index, keys.clone(), reservation);
+				return new LmdbLexicalChanges(index, keys.clone(), reservation, unprovedFrom, unprovedTo);
 			} catch (RuntimeException | Error failure) {
 				reservation.close();
 				throw failure;
@@ -392,7 +511,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				return null;
 			}
 			charge.adjustTo(192L + (long) keys.length * Long.BYTES);
-			return new LmdbLexicalChanges(index, keys, charge);
+			return source.changes != null && source.changes.derived()
+					? new LmdbLexicalChanges(index, keys, charge, source.changes.unprovedFrom,
+							source.changes.unprovedTo)
+					: new LmdbLexicalChanges(index, keys, charge);
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;

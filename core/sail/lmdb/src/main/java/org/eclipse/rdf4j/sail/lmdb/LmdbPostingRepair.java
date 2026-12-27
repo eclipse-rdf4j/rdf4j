@@ -492,7 +492,11 @@ final class LmdbPostingRepair {
 						return false;
 					}
 					weight += count;
-					length += count * points;
+					// All literals contribute postings and weight. For an owner reconstructed without
+					// a stored character table compare exactly the subtotal of proven pages.
+					if (owner.changes == null || owner.changes.provesLength(position)) {
+						length += count * points;
+					}
 					position++;
 					if (++pending == 16384) {
 						progress(pending);

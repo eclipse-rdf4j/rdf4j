@@ -143,7 +143,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				plane.languages.writeSnapshot(out);
 			}
 			var postings = LmdbLexicalChanges.postings(plane);
-			if (postings == null) {
+			// A mixed owner derived from a missing primary has no additive character proof.
+			// Recreate its correction set from the next primary's own page cuts.
+			if (postings == null || plane.changes != null && plane.changes.derived()) {
 				out.writeInt(-1);
 			} else {
 				int source = plane.postingOrigin();
@@ -224,7 +226,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	private boolean missingOwner(int slot) {
 		var p = planes[slot];
-		return p != null && p.characters != null && p.characters.missingPostings() && postingOwner(slot);
+		return postingOwner(slot) && LmdbLexicalChanges.postings(p).missingPostings();
 	}
 
 	boolean hasMissingOwners() {
@@ -234,6 +236,26 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 		return false;
+	}
+
+	// Replay and a declined companion bypass normal admission. Drop unbacked placeholders
+	// before folding can share them into another generation. Keep authenticated owners.
+	void discardUnfundedMixed() {
+		for (int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT; slot < planes.length; slot += 4) {
+			var p = planes[slot];
+			if (p != null && p.changes != null && p.changes.derived() && missingOwner(slot)) {
+				releaseProvisionalMixed(p);
+			}
+		}
+	}
+
+	private void releaseProvisionalMixed(Plane p) {
+		// This provisional correction has no independent summary or alias to retain.
+		long released = p.changes.bytes();
+		p.changes.close();
+		p.changes = null;
+		p.bytes -= released;
+		bytes -= released;
 	}
 
 	// Called on the verified private base, after loading any compatible companion and projections.
@@ -246,14 +268,24 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 		boolean admitted = false;
-		for (int slot = 0; slot < planes.length; slot++) {
-			if (missingOwner(slot)) {
+		// Give direct literal owners their existing place in the budget. Admitting a new
+		// mixed repair also requires the independently funded zero-inline census.
+		for (int pass = 0; pass < 2; pass++) {
+			for (int slot = 0; slot < planes.length; slot++) {
+				var p = planes[slot];
+				if (!missingOwner(slot) || (p.changes == null) != (pass == 0)) {
+					continue;
+				}
 				long count = base.keyDomain(slot / 4, slot % 4).keyCount();
-				if (count <= room) {
+				if (count <= room && (pass == 0
+						|| base.planeStatistics()
+								.inlineLiteralRoots(base.predicateCatalog().rawForOrdinal(slot / 4)) == 0)) {
 					room -= count;
 					admitted = true;
+				} else if (p.changes != null && p.changes.derived()) {
+					releaseProvisionalMixed(p);
 				} else {
-					planes[slot].characters.cancelPostingRepair();
+					LmdbLexicalChanges.postings(p).cancelPostingRepair();
 				}
 			}
 		}
@@ -527,10 +559,36 @@ final class LmdbPageSummaries implements AutoCloseable {
 					result.readPlane(in, slot, pages, base);
 				}
 			}
+			// Wait until the descriptor and all alias links are complete. A synthetic
+			// candidate owner must never satisfy an on-disk character alias.
+			if (in.allowPostingRefusal && in.postings != null && LmdbTrigramIndex.unicodeEnabled()) {
+				result.offerMissingMixed(base);
+			}
 			return result;
 		} catch (IOException | RuntimeException | Error failure) {
 			result.close();
 			throw failure;
+		}
+	}
+
+	private void offerMissingMixed(LmdbInMemoryAdjacencyIndex base) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		for (int slot = plane; slot < planes.length; slot += 4) {
+			var p = planes[slot];
+			if (p == null || p.characters != null || p.changes != null || p.firstSlot >= 0
+					|| p.known != p.pages || p.literals == 0 || p.pages - p.literals != 1 || p.sum < 0) {
+				continue;
+			}
+			var domain = base.keyDomain(slot / 4, plane);
+			if (domain.keyCount() < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
+				continue;
+			}
+			long id = base.predicateCatalog().rawForOrdinal(slot / 4);
+			p.changes = LmdbLexicalChanges.missingMixed(p, domain, id, base.planeStatistics(), account);
+			if (p.changes != null) {
+				p.bytes += p.changes.bytes();
+				bytes += p.changes.bytes();
+			}
 		}
 	}
 

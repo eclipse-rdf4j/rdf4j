@@ -185,7 +185,6 @@ final class LmdbAdjacencyCheckpoint {
 			if ((work.stalePostings || supplement || compact) && reference != null && index.summaries() != null) {
 				try {
 					if (files.loadRecovered(digest, reference, index, work, account)) {
-						replayable |= compact && work.typedCompanion;
 						supplement &= !work.refusedCompact;
 						logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
 					} else {
@@ -205,6 +204,13 @@ final class LmdbAdjacencyCheckpoint {
 						reference = null;
 					}
 				}
+				// The parent and the frame containing the type were authenticated before optional
+				// decoding. A reader declining those postings can still carry their original digest.
+				// Reopen verifies the whole companion again before attaching any owner.
+				replayable |= work.stamped && work.typedCompanion;
+			}
+			if (!supplement && index.summaries() != null) {
+				index.summaries().discardUnfundedMixed();
 			}
 			long imageNanos = System.nanoTime() - imageStart;
 			// Capture the image before replay can replace it or the live journal can advance.
@@ -287,8 +293,8 @@ final class LmdbAdjacencyCheckpoint {
 				}
 				if (replayBytes == 0) {
 					// Restoring one compact owner says nothing about the stale regular owners.
-					boolean regular = work.stalePostings && (reference == null
-							|| work.typedCompanion && !work.refusedCompact && LmdbTrigramIndex.unicodeEnabled());
+					boolean regular = work.stalePostings
+							&& (reference == null || work.typedCompanion && !work.refusedCompact);
 					if (extend || work.repairCompact || regular) {
 						recoverable = new WeakReference<>(index);
 					}
@@ -390,10 +396,11 @@ final class LmdbAdjacencyCheckpoint {
 			return;
 		}
 		try {
+			boolean preserveCompact = parent != null && recovered != null && recovered.replayable;
 			writer = Thread.ofPlatform()
 					.daemon()
 					.name("lmdb-adjacency-checkpoint")
-					.start(() -> save(base, pending, parent));
+					.start(() -> save(base, pending, parent, preserveCompact));
 		} catch (RuntimeException | Error failure) {
 			base.close();
 			discard();
@@ -546,7 +553,8 @@ final class LmdbAdjacencyCheckpoint {
 		}
 	}
 
-	private void save(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent) {
+	private void save(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent,
+			boolean preserveCompact) {
 		long start = System.nanoTime();
 		byte[] written = null;
 		byte[] compact = null;
@@ -557,6 +565,11 @@ final class LmdbAdjacencyCheckpoint {
 		try (var pin = new WriterPin(base); var receipts = target == null ? null : plan(pin, work, target)) {
 			if (parent != null) {
 				repairedCompact = base.summaries().hasCompactPostings();
+				// An ordinary repair can serve this reader without replacing the typed companion
+				// that a differently configured reader may recover on its next open.
+				if (preserveCompact && !repairedCompact) {
+					return;
+				}
 				written = files.saveRecovered(base, parent);
 				logger.info("Saved LMDB adjacency posting repair for {} at revision {} in {} ms{}, {}",
 						account.repositoryId(), base.baseRevision(), elapsed(start), base.lexicalDiagnostics(),

@@ -26,6 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalFragmentCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalScratchCharge;
@@ -1014,8 +1015,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					logger.info("Adjacency lexical retirement: workers={} remaining={} processed={} forecastBytes={} "
 							+ "forecastHeapBytes={} heapRefusals={} budgetRefusals={}", launched, limit - 1, processed,
 							forecast.bytes(), forecast.heapBytes(),
-							account.searchHeapRefusals() - initialSearchHeapRefusals,
-							account.searchBudgetRefusals() - initialSearchBudgetRefusals);
+							searchHeapRefusals(),
+							searchBudgetRefusals());
 					limit--;
 					window.releaseSlot();
 					retiring = true;
@@ -1062,6 +1063,23 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long minimumPostingKeys = MIN_POSTING_KEYS;
 	private long minimumDigitKeys = MIN_POSTING_KEYS;
 	private boolean deferParallelDigits;
+	private MixedOffer mixedOffer;
+
+	record MixedOffer(BitSet predicates, LmdbAdjacencyMemoryAccount account) {
+		boolean includes(int slot) {
+			return slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && predicates.get(slot / 4);
+		}
+	}
+
+	private long searchHeapRefusals() {
+		return account.searchHeapRefusals() - initialSearchHeapRefusals
+				+ (mixedOffer == null ? 0 : mixedOffer.account.searchHeapRefusals());
+	}
+
+	private long searchBudgetRefusals() {
+		return account.searchBudgetRefusals() - initialSearchBudgetRefusals
+				+ (mixedOffer == null ? 0 : mixedOffer.account.searchBudgetRefusals());
+	}
 
 	private long primaryDigitKeys() {
 		return deferParallelDigits ? Long.MAX_VALUE : minimumDigitKeys;
@@ -1124,7 +1142,83 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			minimumPostingKeys = priorityMinimum;
 			keys = priorityKeys;
 		}
-		return fundedSampling(keys, sampleBytes);
+		var selected = fundedSampling(keys, sampleBytes);
+		if (deferred && minimumPostingKeys > MIN_POSTING_KEYS && priorityKeys > 0
+				&& priorityKeys < available / 64 && LmdbTrigramIndex.unicodeEnabled()
+				&& !LmdbTrigramIndex.digitsEnabled()) {
+			// Preserve the priority sample and at least its full 64-byte-per-key forecast. Only
+			// the remainder is available to extra owners, including their concurrent fragments.
+			long spare = available - Math.max(sampleBytes, priorityKeys * 64);
+			offerMixed(index, spare, selected);
+		}
+		return selected;
+	}
+
+	// The ordinary restore offer needs completely literal pages. When a single page
+	// contains exceptions, the initial scan can still collect and prove their identities.
+	private void offerMixed(ImmutablePagedQuadCsfIndex index, long spare, Sampling selected) {
+		long perKey = 64 + Math.ceilDiv(64L * selected.anchors(), LmdbLexicalAnchors.ALL);
+		long metadata = 1024L + Math.ceilDiv(index.predicateCount(), 64L) * Long.BYTES;
+		if (spare < metadata + MIN_POSTING_KEYS * perKey || headCharge == null
+				|| !LmdbAdjacencyMemoryAccount.fitsHeap(metadata)
+				|| !headCharge.adjustTo(headCharge.bytes() + metadata, metadata)) {
+			return;
+		}
+		scratch += metadata;
+		var predicates = new BitSet(index.predicateCount());
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long room = (spare - metadata) / perKey;
+		for (int p = 0; p < index.predicateCount() && room >= MIN_POSTING_KEYS; p++) {
+			if (stop || Thread.currentThread().isInterrupted()) {
+				return;
+			}
+			var domain = index.keyDomain(p, plane);
+			long keys = domain.keyCount();
+			if (keys >= MIN_POSTING_KEYS && keys < minimumPostingKeys && keys <= room
+					&& literalSource(p, plane) == 0 && characterSource(p, plane) == 0 && nearUniform(domain)) {
+				predicates.set(p);
+				room -= keys;
+			}
+		}
+		if (!predicates.isEmpty()) {
+			mixedOffer = new MixedOffer(predicates, account.childBudget(spare - metadata));
+		}
+	}
+
+	// Summary-only admission. Decoding, weight checks and the bounded correction list
+	// at publication still decide whether this domain can actually drive a search.
+	private boolean nearUniform(ImmutablePagedQuadCsfIndex.KeyDomain domain) {
+		if (domain.pageCount() < 2) {
+			return false;
+		}
+		boolean mixed = false;
+		var pages = domain.pageCursor();
+		while (pages.advance()) {
+			if (stop || Thread.currentThread().isInterrupted()) {
+				return false;
+			}
+			// A known non-string literal prevents a regular text proof. Skip it before
+			// spending a grant. Untagged references still require the normal decode.
+			if (unsupportedLiteral(pages.firstRoot()) || unsupportedLiteral(pages.lastRoot())) {
+				return false;
+			}
+			long literals = pages.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
+			if (literals != pages.quads()) {
+				if (mixed || pages.roots() > LmdbLexicalChanges.BATCH_SIZE
+						|| pages.quads() - literals != pages.kindQuads(true, ValueIds.TERM_KIND_IRI)
+								+ pages.kindQuads(true, ValueIds.TERM_KIND_BNODE)) {
+					return false;
+				}
+				mixed = true;
+			}
+		}
+		return mixed;
+	}
+
+	private static boolean unsupportedLiteral(long id) {
+		var type = ValueIds.coreDatatypeForTag(ValueIds.encodedCoreDatatypeTag(id));
+		return type != CoreDatatype.NONE && type != CoreDatatype.XSD.STRING
+				&& type != CoreDatatype.RDF.LANGSTRING && type != CoreDatatype.RDF.DIRLANGSTRING;
 	}
 
 	// Keep the full unsampled estimate and the matching construction margin for each additional owner.
@@ -1182,7 +1276,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
 		// A bounded digit sample can qualify a medium domain independently of text anchors.
-		return keys >= minimumPostingKeys || keys >= primaryDigitKeys() && LmdbTrigramIndex.digitsEnabled()
+		return keys >= minimumPostingKeys || mixedOffer != null && mixedOffer.includes(slot)
+				|| keys >= primaryDigitKeys() && LmdbTrigramIndex.digitsEnabled()
 				|| LmdbCompactLiteralPostings.eligible(keys)
 						? keys
 						: 0;
@@ -1192,7 +1287,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
 				this::trigramKeys, sampling, slot -> sealed != null
 						&& sealed.keyDomain(slot / 4, slot % 4).pageCount() >= LEXICAL_GROUP_PAGES,
-				minimumPostingKeys, primaryDigitKeys());
+				minimumPostingKeys, primaryDigitKeys(), mixedOffer);
 		return languageWorkers;
 	}
 
@@ -1865,8 +1960,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,
 				sampling.anchors(), LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes,
 				layout.incompleteBuckets(),
-				account.searchHeapRefusals() - initialSearchHeapRefusals,
-				account.searchBudgetRefusals() - initialSearchBudgetRefusals,
+				searchHeapRefusals(),
+				searchBudgetRefusals(),
 				layout.groups, layout.events, layout.packedSegments, layout.packedBytes, layout.arrayBytes,
 				layout.slackBytes, layout.nativeBytes, layout.nativeReserved,
 				layout.featureBlocks, layout.featureGroups, layout.featureEvents, layout.residualGroups(),
@@ -2067,6 +2162,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				subjectHeads = null;
 				literalSources = null;
 				characterSources = null;
+				mixedOffer = null;
 				cleanup = close(cleanup, headCharge::close);
 			}
 			if (languageWorkers != null) {
