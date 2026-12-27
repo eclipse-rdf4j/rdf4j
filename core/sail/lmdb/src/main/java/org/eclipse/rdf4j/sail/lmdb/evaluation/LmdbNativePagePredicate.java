@@ -214,13 +214,16 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 	}
 
 	// A necessary language condition may disprove a FILTER even when other conjuncts can error.
-	// Never descend through a disjunction or a negation.
+	// A disjunction is usable only when the whole expression can be evaluated on the tag.
 	static Predicate<String> requiredLanguage(NativeBooleanFilter filter, int slot) {
 		filter = LmdbNativeStructuralPlan.inspect(filter);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
 		}
-		if (filter instanceof BooleanCombinationFilter both && both.conjunction) {
+		if (filter instanceof BooleanCombinationFilter both) {
+			if (!both.conjunction) {
+				return languages(both, slot);
+			}
 			var left = requiredLanguage(both.left, slot);
 			return left instanceof TagEquality ? left
 					: preferEquality(left, requiredLanguage(both.right, slot));
@@ -240,7 +243,7 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			return left instanceof TagEquality ? left
 					: preferEquality(left, requiredLanguage(both.getRightArg(), slots, slot));
 		}
-		return expr instanceof Compare || expr instanceof LangMatches ? languages(expr, slots, slot) : null;
+		return languages(expr, slots, slot);
 	}
 
 	// Preserve the direct tag lookup even when a range comes first in the conjunction.

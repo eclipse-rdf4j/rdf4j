@@ -74,6 +74,7 @@ class LmdbLanguageGuardSnapshotTest {
 			}
 			String range = "LANGMATCHES(LANG(?o), 'FR')";
 			for (String condition : List.of(range, range + " || isIRI(?o)", "!" + range, "LANG(?o) = 'FR'",
+					range + " || LANG(?o) = ''", "LANG(?o) = 'de' || LANG(?o) = 'FR'",
 					"LANGMATCHES(LANG(?o), '*')", "LANGMATCHES(LANG(?o), 'FR'@en)")) {
 				String text = QUERY.replace("LANG(?o) = 'fr'", "(" + condition + ")");
 				for (String query : List.of(text, text.replace("?s ?o WHERE", "(COUNT(*) AS ?n) WHERE"))) {
@@ -141,6 +142,100 @@ class LmdbLanguageGuardSnapshotTest {
 			for (var query : List.of(select, count)) {
 				assertThat(query.explain(Explanation.Level.Telemetry).toString())
 						.doesNotContain("lexicalLanguageMembershipRejectsActual=", "lexicalAbsentLanguageActual=");
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	@SetSystemProperty(key = QueryExecutionPolicy.LANG_TAG_CASE_PROPERTY, value = "PRESERVE")
+	void requiredLanguageUnionUsesOnlyCoveredAlternatives(@TempDir File dir) throws IOException {
+		var store = store(dir);
+		var repo = new SailRepository(store);
+		try (var writer = repo.getConnection(); var before = repo.getConnection()) {
+			var first = VF.createIRI("urn:first");
+			var second = VF.createIRI("urn:second");
+			var german = VF.createLiteral("Helmet blau", "de-AT");
+			writer.begin();
+			writer.add(first, LABEL, FRENCH);
+			writer.add(second, LABEL, FRENCH);
+			writer.add(first, LABEL, VF.createLiteral("Helmet blue", "en"));
+			writer.add(first, LABEL, VF.createLiteral("Helmet North", "frr"));
+			writer.add(first, VF.createIRI("urn:other"), german);
+			for (int i = 3; i < 8192; i++) {
+				writer.add(first, LABEL, VF.createLiteral("Other " + i, "en"));
+			}
+			writer.commit();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			assertThat(direct.buildNowForTest()).isTrue();
+			var condition = "(LANG(?o) = 'fr' || LANGMATCHES(LANG(?o), 'De'))";
+			String search = QUERY.replace("LANG(?o) = 'fr'", condition);
+			for (String text : List.of(search, search.replace("?s ?o WHERE", "(COUNT(*) AS ?n) WHERE"))) {
+				var absent = (SailTupleQuery) writer.prepareTupleQuery(text.replace("'fr'", "'FR'"));
+				absent.setLmdbResultCacheRequested(false);
+				try (var result = absent.evaluate()) {
+					if (text.contains("COUNT(")) {
+						assertThat(result.next().getValue("n").stringValue()).isEqualTo("0");
+					}
+					assertThat(result.hasNext()).isFalse();
+				}
+				String work = absent.explain(Explanation.Level.Telemetry).toString();
+				assertThat(work)
+						.containsPattern("lexicalAbsentLanguageActual=1\\b")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]")
+						.doesNotContain("lexicalBatchAttemptsActual=", "lexicalCandidateScansActual=",
+								"lexicalCandidateIdsActual=", "lexicalLanguageVerificationsActual=");
+				if (!text.contains("COUNT(")) {
+					assertThat(work).contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+							.containsPattern("nativeRowTermDomainEvaluationsActual=0\\b")
+							.containsPattern("lexicalProbeValuesVerifiedActual=0\\b");
+				}
+			}
+			// A partial language proof cannot drop an alternative that accepts another tag.
+			String mixed = QUERY.replace("LANG(?o) = 'fr'", "(LANG(?o) = 'FR' || STR(?o) = 'Helmet blue')");
+			try (var rows = writer.prepareTupleQuery(mixed).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o")))
+						.containsExactly(VF.createLiteral("Helmet blue", "en"));
+			}
+			trainFrench(writer, first, second);
+			var select = (SailTupleQuery) writer.prepareTupleQuery(search);
+			select.setLmdbResultCacheRequested(false);
+			var count = (SailTupleQuery) writer.prepareTupleQuery(
+					search.replace("?s ?o WHERE", "(COUNT(*) AS ?n) WHERE"));
+			count.setLmdbResultCacheRequested(false);
+			assertRangeRows(select, count, first, second);
+			for (var query : List.of(select, count)) {
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalCandidateIdsActual=3\\b")
+						.containsPattern("lexicalLanguageMembershipRejectsActual=2\\b")
+						.containsPattern("nativeRowTermDomainEvaluationsActual=1\\b");
+			}
+			before.begin(IsolationLevels.SNAPSHOT);
+			var pinned = (SailTupleQuery) before.prepareTupleQuery(search);
+			pinned.setLmdbResultCacheRequested(false);
+			try (var rows = pinned.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(FRENCH, FRENCH);
+			}
+			writer.add(first, LABEL, german);
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertRangeRows(select, count, first, first, second);
+			try (var rows = pinned.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(FRENCH, FRENCH);
+			}
+			before.rollback();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			assertRangeRows(select, count, first, first, second);
+			for (var query : List.of(select, count)) {
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalLanguageMembershipRejectsActual=", "lexicalAbsentLanguageActual=");
+			}
+			try (var rows = writer.prepareTupleQuery(search.replace("LANGMATCHES(LANG(?o), 'De')",
+					"LANG(?o) = 'de'")).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(FRENCH, FRENCH);
 			}
 		} finally {
 			repo.shutDown();
