@@ -412,8 +412,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		return null;
 	}
 
-	// Return the exact number of accepted roots, or -1 on a miss. Only row enumeration
-	// can capture through observeRootFilter. Weighted reducers record their own outcomes.
+	private void beginCapture(long pageOrdinal, int count) {
+		capturePage = pageOrdinal;
+		captureRows = count;
+		captured = 0;
+	}
+
+	// Return the exact number of accepted roots, or -1 on a miss.
 	private int loadMatches(long pageOrdinal, int count, boolean capture) {
 		if (mask == null || count <= 0 || count > mask.length * Long.SIZE) {
 			return -1;
@@ -431,9 +436,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			}
 		} else if (!view.copyTrigramMatches(pageOrdinal, trigram, mask, count)) {
 			if (capture) {
-				capturePage = pageOrdinal;
-				captureRows = count;
-				captured = 0;
+				beginCapture(pageOrdinal, count);
 			}
 			return -1;
 		}
@@ -619,6 +622,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		} else {
 			// Leave first-pass learning, unsupported terms and incomplete pages on the scalar path.
 			if (learning != null || (value = batchWeight(page, learn ? mask : null)) < 0) {
+				// The scalar fallback still observes a sole root filter. Only a complete ordered
+				// traversal can publish its positions. The next reduction applies its own weights.
+				if (learn && trigram != 0) {
+					beginCapture(pageOrdinal, rows);
+				}
 				return -1;
 			}
 		}
