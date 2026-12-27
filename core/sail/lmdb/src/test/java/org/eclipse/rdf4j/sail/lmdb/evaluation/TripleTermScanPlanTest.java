@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -107,12 +108,19 @@ class TripleTermScanPlanTest {
 		row.slots[0] = 13;
 		assertThat(rows(plan)).isEmpty();
 		assertThat(scans).as("conflicting components cannot match").isEmpty();
+		verify(row.source).requireTripleTermSnapshot();
 
 		scans.clear();
 		row.slots[0] = UNKNOWN;
 		row.slots[3] = 12;
 		assertThat(rows(plan)).isEmpty();
 		assertThat(scans).as("an IRI is not a triple term").isEmpty();
+		verify(row.source, times(2)).requireTripleTermSnapshot();
+
+		row.slots[3] = 22;
+		assertThat(rows(plan)).isEmpty();
+		assertThat(scans).as("a literal is not a triple term").isEmpty();
+		verify(row.source, times(3)).requireTripleTermSnapshot();
 	}
 
 	@Test

@@ -58,11 +58,21 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.InsertData;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.TripleRef;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnection;
@@ -83,6 +93,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBEnvInfo;
 
@@ -1518,19 +1529,26 @@ class LmdbSnapshotValueLifetimeTest {
 		LITERAL
 	}
 
+	private enum TermQuery {
+		/** The triple terms alone: there is no join order in which the dictionary is not asked for them. */
+		TERMS,
+		/** Joined with the statements that have them as object. */
+		CLAIMS
+	}
+
+	/**
+	 * Read behind the statements, a literal in place of the triple term ends the row before the dictionary is asked for
+	 * terms. {@link #termQueryThatNeedsNoTermAnswersFromTheUnobservedSnapshot} has that case.
+	 */
 	@ParameterizedTest
-	@CsvSource({ "false, MATCH", "false, OTHER_PREDICATE", "false, IRI",
-			"true, MATCH", "true, OTHER_PREDICATE", "true, IRI", "true, LITERAL" })
+	@CsvSource({ "false, MATCH, TERMS", "false, OTHER_PREDICATE, TERMS", "false, IRI, TERMS", "false, LITERAL, TERMS",
+			"true, MATCH, TERMS", "true, OTHER_PREDICATE, TERMS", "true, IRI, TERMS", "true, LITERAL, TERMS",
+			"false, MATCH, CLAIMS", "false, OTHER_PREDICATE, CLAIMS", "false, IRI, CLAIMS",
+			"true, MATCH, CLAIMS", "true, OTHER_PREDICATE, CLAIMS", "true, IRI, CLAIMS" })
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
 	void firstTermQueryAfterDictionaryGrowthReplaysCompleteUnobservedSnapshot(boolean nativeEvaluation,
-			FirstObject firstObject, @TempDir File dataDir) throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
-				.setNativeEvaluationEnabled(nativeEvaluation)
-				.setForceSync(true)
-				.setTripleDBSize(64L * 1024 * 1024)
-				.setValueDBSize(1024L * 1024)
-				.setMapGrowthReadDrainTimeoutMillis(0)
-				.setAutoGrow(true));
+			FirstObject firstObject, TermQuery termQuery, @TempDir File dataDir) throws Exception {
+		LmdbStore store = lateTermStore(nativeEvaluation, dataDir);
 		SailRepository repository = new SailRepository(store);
 		IRI claims = VF.createIRI("urn:late-term:claims");
 		IRI firstSubject = VF.createIRI("urn:late-term:first");
@@ -1570,8 +1588,10 @@ class LmdbSnapshotValueLifetimeTest {
 					assertEquals(0, store.getBackingStore().growthMetricsSnapshot().replayRequests(),
 							"the old ordinary read view must survive without an eager query replay");
 					Set<Value> subjects = new HashSet<>();
-					try (TupleQueryResult result = reader.prepareTupleQuery("SELECT ?s WHERE { ?owner <"
-							+ claims.stringValue() + "> <<(?s <" + PREDICATE.stringValue() + "> ?o)>> }").evaluate()) {
+					try (TupleQueryResult result = (switch (termQuery) {
+					case TERMS -> subjectsOfTerms(reader);
+					case CLAIMS -> subjectsOfClaimedTerms(reader, claims);
+					}).evaluate()) {
 						while (result.hasNext()) {
 							subjects.add(result.next().getValue("s"));
 						}
@@ -1596,6 +1616,129 @@ class LmdbSnapshotValueLifetimeTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	/**
+	 * The statements of the snapshot already say that there is no such term. That answer needs no triple term from
+	 * after the snapshot, so nothing is replayed and everything the transaction reads comes from the state before the
+	 * write.
+	 *
+	 * <p>
+	 * This is one of two valid answers. If the terms are read first or the join runs natively, the first query answers
+	 * with the second term after one replay. That is as valid: this test then has to be rewritten, not the code.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(value = 30, unit = TimeUnit.SECONDS)
+	void termQueryThatNeedsNoTermAnswersFromTheUnobservedSnapshot(boolean nativeEvaluation, @TempDir File dataDir)
+			throws Exception {
+		LmdbStore store = lateTermStore(nativeEvaluation, dataDir);
+		SailRepository repository = new SailRepository(store);
+		IRI claims = VF.createIRI("urn:late-term:claims");
+		IRI demand = VF.createIRI("urn:late-term:demand");
+		IRI firstOwner = VF.createIRI("urn:late-term:owner:first");
+		IRI secondOwner = VF.createIRI("urn:late-term:owner:second");
+		Literal first = VF.createLiteral("first");
+		Literal large = VF.createLiteral("x".repeat(2 * 1024 * 1024));
+		TripleTerm second = VF.createTripleTerm(VF.createIRI("urn:late-term:second"), PREDICATE,
+				VF.createLiteral("second"));
+		repository.init();
+		try {
+			try (RepositoryConnection writer = repository.getConnection()) {
+				writer.add(firstOwner, claims, first);
+			}
+			long originalValueMap = mapSize(valueStoreOf(store));
+			try (RepositoryConnection reader = repository.getConnection()) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				String claimed = "SELECT ?owner ?term WHERE { ?owner <" + claims.stringValue() + "> ?term }";
+				try (TupleQueryResult earlier = reader.prepareTupleQuery(claimed).evaluate()) {
+					try (RepositoryConnection writer = repository.getConnection()) {
+						writer.begin(IsolationLevels.SNAPSHOT);
+						writer.add(demand, PREDICATE, large);
+						writer.add(secondOwner, claims, second);
+						writer.commit();
+					}
+					assertTrue(mapSize(valueStoreOf(store)) > originalValueMap);
+
+					assertEquals(List.of(), valuesOf(subjectsOfClaimedTerms(reader, claims).evaluate(), "s"),
+							"no claim of the snapshot has a triple term");
+					assertEquals(0, store.getBackingStore().growthMetricsSnapshot().replayRequests(),
+							"an answer from the statements of the snapshot must not ask for a replay");
+					assertEquals(List.of(List.of(firstOwner, first)), valuesOf(earlier, "owner", "term"),
+							"an earlier query of the transaction must read the same snapshot");
+				}
+
+				// The transaction has been observed now. It stays usable and keeps its snapshot.
+				assertEquals(List.of(), valuesOf(subjectsOfClaimedTerms(reader, claims).evaluate(), "s"));
+				assertEquals(List.of(List.of(firstOwner, first)),
+						valuesOf(reader.prepareTupleQuery(claimed).evaluate(), "owner", "term"));
+				assertFalse(reader.hasStatement(secondOwner, claims, null, false));
+				assertFalse(reader.hasStatement(demand, PREDICATE, large, false));
+				assertTrue(reader.hasStatement(firstOwner, claims, first, false));
+				assertEquals(0, store.getBackingStore().growthMetricsSnapshot().replayRequests());
+
+				// The terms of the snapshot can no longer be read, and what has been observed cannot be replayed.
+				Throwable refused = assertThrows(Throwable.class,
+						() -> valuesOf(subjectsOfTerms(reader).evaluate(), "s"),
+						"an observed transaction must not mix its statements with later terms");
+				LmdbSailStore.MapResizeConflictException conflict = findCause(refused,
+						LmdbSailStore.MapResizeConflictException.class);
+				assertNotNull(conflict, () -> "the refusal must name the dictionary growth: " + refused);
+				assertEquals(LmdbSailStore.MapResizeKind.VALUE_STORE, conflict.kind());
+				assertEquals(0, store.getBackingStore().growthMetricsSnapshot().replayAccepted());
+				reader.commit();
+
+				reader.begin(IsolationLevels.SNAPSHOT);
+				assertEquals(List.of(List.of(second.getSubject())),
+						valuesOf(subjectsOfClaimedTerms(reader, claims).evaluate(), "s"),
+						"the next transaction must see the committed term");
+				assertEquals(Set.of(List.of(firstOwner, first), List.of(secondOwner, second)),
+						Set.copyOf(valuesOf(reader.prepareTupleQuery(claimed).evaluate(), "owner", "term")));
+				assertTrue(reader.hasStatement(demand, PREDICATE, large, false));
+				reader.commit();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static LmdbStore lateTermStore(boolean nativeEvaluation, File dataDir) {
+		return new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(nativeEvaluation)
+				.setForceSync(true)
+				.setTripleDBSize(64L * 1024 * 1024)
+				.setValueDBSize(1024L * 1024)
+				.setMapGrowthReadDrainTimeoutMillis(0)
+				.setAutoGrow(true));
+	}
+
+	private static TupleQuery subjectsOfClaimedTerms(RepositoryConnection reader, IRI claims) {
+		return reader.prepareTupleQuery("SELECT ?s WHERE { ?owner <" + claims.stringValue() + "> <<(?s <"
+				+ PREDICATE.stringValue() + "> ?o)>> }");
+	}
+
+	/** SPARQL cannot read triple terms without a statement that has them. */
+	private static TupleQuery subjectsOfTerms(RepositoryConnection reader) {
+		TripleRef terms = new TripleRef(Var.of("s"), Var.of("p", PREDICATE, true, true), Var.of("o"), Var.of("term"));
+		return new SailTupleQuery(
+				new ParsedTupleQuery(new QueryRoot(
+						new Projection(terms, new ProjectionElemList(new ProjectionElem("s"))))),
+				(SailRepositoryConnection) reader);
+	}
+
+	private static List<List<Value>> valuesOf(TupleQueryResult result, String... names) {
+		List<List<Value>> rows = new ArrayList<>();
+		try (result) {
+			while (result.hasNext()) {
+				BindingSet row = result.next();
+				List<Value> values = new ArrayList<>();
+				for (String name : names) {
+					values.add(row.getValue(name));
+				}
+				rows.add(values);
+			}
+		}
+		return rows;
 	}
 
 	@Test

@@ -25,6 +25,7 @@ import java.io.File;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -207,12 +208,15 @@ class LmdbDataRevisionRestartTest {
 	}
 
 	@Test
-	void pipelineAnchoredPlanReplansAfterFirstPostRestartCommit(@TempDir File dataDir) {
+	void pipelineAnchoredPlanReplansAfterFirstPostRestartCommit(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 				// The foreground filter sample of the FILTER below has a 2 ms wall clock by default; a cut sample
 				// (the cold first planning of a JVM) makes the planning unreproducible and it is not published.
-				.setOptimizerSamplingMaxMillis(60_000L);
+				.setOptimizerSamplingMaxMillis(60_000L)
+				// The background sampler starts one second after the learned statistics are open and stores a sample of
+				// the same FILTER. That is new evidence at a moment of the timer, not of this test.
+				.setBackgroundRawSamplingEnabled(false);
 		String query = "SELECT ?s WHERE { ?s <urn:p> ?o FILTER(?o = 7) }";
 		SailRepository repository = repository(dataDir, config);
 		try (RepositoryConnection connection = repository.getConnection()) {
@@ -222,6 +226,11 @@ class LmdbDataRevisionRestartTest {
 		repository.shutDown();
 		repository = repository(dataDir, config);
 		try (RepositoryConnection connection = repository.getConnection()) {
+			// The plan is tied to the committed data only when it was planned with the predicate domains. The reopened
+			// store publishes them on its start-up thread, and a plan cached before that is not served after it. Here
+			// only the commit may cost a plan its place in the cache.
+			LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) repository.getSail(), 30, TimeUnit.SECONDS);
+
 			assertEquals(Set.of(), rows(connection, query, "s"));
 			assertEquals(Set.of(), rows(connection, query, "s"));
 
@@ -244,6 +253,8 @@ class LmdbDataRevisionRestartTest {
 					"the replacement plan must be publishable after the hard-dependency replan. outcome="
 							+ settled.getStringMetricPlanned("optimizer.planCacheLookupOutcome") + " reason="
 							+ settled.getStringMetricPlanned("optimizer.planCacheRefreshReason")
+							+ " replanReason=" + settled.getStringMetricPlanned("optimizer.planCacheReplanReason")
+							+ " admission=" + settled.getStringMetricPlanned("optimizer.planCacheAdmission")
 							+ " first outcome=" + replacement.getStringMetricPlanned("optimizer.planCacheLookupOutcome")
 							+ " reason=" + replacement.getStringMetricPlanned("optimizer.planCacheRefreshReason"));
 			assertEquals("USE", settled.getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
