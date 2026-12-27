@@ -139,6 +139,48 @@ for goal in goals:"""))
         self.assertNotIn("clean", self.invoke(selector="ExampleTest#failure", status=1))
         self.assertIn("clean", self.fail_assertion(True))
 
+    def record_production_inputs(self):
+        self.maven.write_text(self.maven.read_text().replace(
+            "main.parent.mkdir(parents=True, exist_ok=True)", """
+    main.parent.mkdir(parents=True, exist_ok=True)
+    inputs = sorted(Path('core/sail/lmdb/src/main/java').rglob('*.java'))
+    if Path('incomplete-inputs').exists():
+        inputs = inputs[:-1]
+    main.with_name('inputFiles.lst').write_text(''.join(str(p.resolve()) + '\\n' for p in inputs))
+"""))
+
+    def test_corrected_test_after_clean_assertion_preserves_compiled_main(self):
+        self.record_production_inputs()
+        for named, direct in ((True, GOALS), (False, LEGACY_GOALS)):
+            with self.subTest(named=named):
+                self.prepare(named)
+                self.assertIn('clean', self.fail_assertion(named))
+                failed = json.loads(self.receipt.read_text())
+                self.assertEqual('compiled', failed['retry'])
+                self.assertNotIn('direct_verified', failed)
+                main = self.build / 'classes/Main.class'
+                test = self.build / 'test-classes/ExampleTest.class'
+                production, old = main.stat().st_ctime_ns, test.stat().st_ctime_ns
+                before = self.test.stat()
+                self.test.write_text(f'class ExampleTest {{ int fixed{int(named)}; }}')
+                os.utime(self.test, ns=(before.st_atime_ns, before.st_mtime_ns))
+                calls = len(self.calls.read_text().splitlines())
+                args = self.invoke(named=named, selector='ExampleTest#corrected')
+                self.assertEqual('verify', args[-1])
+                self.assertNotIn('clean', args, 'Only the test changed after a witnessed main compilation')
+                self.assertNotEqual(old, test.stat().st_ctime_ns)
+                self.assertEqual(production, main.stat().st_ctime_ns)
+                self.assertEqual(calls + 2, len(self.calls.read_text().splitlines()))
+                self.assertEqual(direct, self.invoke(named=named)[-len(direct):])
+
+    def test_test_correction_requires_complete_production_inputs(self):
+        self.record_production_inputs()
+        self.prepare(True)
+        (self.root / 'incomplete-inputs').touch()
+        self.assertIn('clean', self.fail_assertion(True))
+        self.test.write_text('class ExampleTest { int corrected; }')
+        self.assertIn('clean', self.invoke())
+
     def test_rewriting_the_ant_file_cannot_hide_postcompile_class_mutation(self):
         self.prepare(True)
         (self.root / 'during').write_text('test-classes/ExampleTest.class')

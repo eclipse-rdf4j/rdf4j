@@ -507,6 +507,19 @@ def _compiler_outputs_match(build: Path) -> bool:
         return False
 
 
+def _compiled_main_matches(root: Path, module: str, build: Path, sources: dict[str, str]) -> bool:
+    """Check the compiler's full production inventory before discarding only failed tests."""
+    manifest = build / "maven-status/maven-compiler-plugin/compile/default-compile/inputFiles.lst"
+    try:
+        recorded = manifest.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return False
+    expected = {str(root / name) for name in sources
+                if name.startswith(module + "/src/main/java/") and name.endswith(".java")}
+    return (bool(expected) and len(recorded) == len(expected) and set(recorded) == expected
+            and _compiler_outputs_match(build))
+
+
 def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path, *,
              resources: dict[str, str] | None = None) -> dict[str, str]:
     repository = paths.repository if paths else root / ".m2_repo"
@@ -743,6 +756,13 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         choice.compiled_retry = (retry in ("compiled", "compiled-tests") and not changed and module == "core/sail/lmdb"
                                  and previous["sourceKeys"] == keys)
         verified_main = retry in ("main", "compiled-tests")
+        if retry == "compiled" and module == "core/sail/lmdb" and test_changes and changed == test_changes:
+            # A clean compilation ended at Surefire. After an actual test correction
+            # retain only the witnessed main output, never the failed tests or a
+            # direct-execution proof. Reject even reverted changes outside the edit.
+            old_keys = previous["sourceKeys"]
+            verified_main = (all(old_keys.get(p) == keys.get(p) for p in keys.keys() - test_changes)
+                             and _compiled_main_matches(repo_root, module, module_build, sources))
         if retry and not verified_main and not choice.compiled_retry:
             choice.verify_flags = ("clean",)
             choice.reason = "retry target with verified prerequisites"
