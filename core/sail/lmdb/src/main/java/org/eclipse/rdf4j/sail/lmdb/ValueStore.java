@@ -8893,10 +8893,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			for (TripleIndex index : termWriteIndexes) {
 				// One logical insertion/deletion can rewrite an existing chunk and split off a second one.
 				long chunkPuts = multiply(footprint.tripleRecords, 2L);
-				long chunkBytes = multiply(chunkPuts, leafEntryBytes(TripleIndex.MAX_KEY_LENGTH, 4096L));
-				long chunkOverflowPages = multiply(chunkPuts, overflowPages(4096L, pageSize));
+				// A chunk always fits into a leaf page, so it needs no overflow pages.
+				long chunkBytes = multiply(chunkPuts,
+						leafEntryBytes(TripleIndex.MAX_KEY_LENGTH, Chunks.MAX_VALUE_LENGTH));
 				PreparedDatabaseReservation triples = preparedDatabaseReservation(txn, index.getDB(true), stat,
-						chunkPuts, Math.max(footprint.tripleEntryBytes, chunkBytes), chunkOverflowPages);
+						chunkPuts, Math.max(footprint.tripleEntryBytes, chunkBytes), 0L);
 				pages = add(pages, triples.pages());
 				reserveOnlyPages = add(reserveOnlyPages, triples.reserveOnlyPages());
 				replaceablePages = add(replaceablePages, triples.replaceablePages());

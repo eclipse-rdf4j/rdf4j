@@ -52,6 +52,12 @@ public class Chunks {
 	 */
 	static final int MIN_CHUNK_SIZE = MAX_CHUNK_SIZE / 4;
 
+	/**
+	 * Bound on the encoded value section of a chunk: the tuple count, and for each of four columns two header bytes, a
+	 * varint and an offset of up to 63 bits per tuple except the last, which is the key.
+	 */
+	static final int MAX_VALUE_LENGTH = 1 + 4 * (2 + 9 + ((MAX_CHUNK_SIZE - 1) * 63 + 7) / 8);
+
 	static final MpmcRingBuffer<ChunkOutput> chunkPool = new MpmcRingBuffer<>(16);
 
 	/** Counts the key tuple and the header-declared value tuples without decompressing the chunk. */

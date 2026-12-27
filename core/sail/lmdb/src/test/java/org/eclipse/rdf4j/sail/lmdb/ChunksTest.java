@@ -45,6 +45,7 @@ import java.util.Random;
 import java.util.TreeSet;
 
 import org.eclipse.rdf4j.sail.lmdb.util.ChunkInput;
+import org.eclipse.rdf4j.sail.lmdb.util.ChunkOutput;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -393,5 +394,25 @@ class ChunksTest {
 			rc = mdb_cursor_get(cursor, keyVal, dataVal, MDB_NEXT);
 		}
 		return count;
+	}
+
+	/** Map reservations rely on this bound, and on chunks staying inside a leaf page. */
+	@Test
+	void largestChunkReachesTheMaximumValueLength() {
+		ChunkOutput output = new ChunkOutput(Chunks.MAX_CHUNK_SIZE, 4, 0);
+		for (int i = 0; i < Chunks.MAX_CHUNK_SIZE; i++) {
+			// The offsets of each column use all 63 bits, and so does the distance between its minimum and the key.
+			long element = i < Chunks.MAX_CHUNK_SIZE - 2 ? 0 : Long.MAX_VALUE;
+			output.addTuple(new long[] { element, element, element, element });
+		}
+		ByteBuffer key = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
+		ByteBuffer value = ByteBuffer.allocate(4096);
+		output.write(key, value);
+
+		assertEquals(TripleIndex.MAX_KEY_LENGTH, key.position());
+		assertEquals(Chunks.MAX_VALUE_LENGTH, value.position());
+		int nodeHeader = 8;
+		int largestNodeOfSmallestPage = (4096 - 16) / 2 - 2;
+		assertTrue(nodeHeader + key.position() + value.position() <= largestNodeOfSmallestPage);
 	}
 }
