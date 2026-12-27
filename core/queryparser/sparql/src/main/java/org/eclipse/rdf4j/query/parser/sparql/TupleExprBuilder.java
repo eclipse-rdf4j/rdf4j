@@ -2027,14 +2027,19 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	public Object visit(ASTMinusGraphPattern node, Object data) throws VisitorException {
 		GraphPattern parentGP = graphPattern;
 
+		// A FILTER applies to its whole group, also when it is written before the MINUS. In an OPTIONAL it is the
+		// condition of the left join, which can read the variables of the left side.
+		List<ValueExpr> groupConstraints = graphPattern.removeAllConstraints();
 		TupleExpr leftArg = graphPattern.buildTupleExpr();
 
 		graphPattern = new GraphPattern(parentGP);
 		node.jjtGetChild(0).jjtAccept(this, null);
 		TupleExpr rightArg = graphPattern.buildTupleExpr();
 
-		parentGP = new GraphPattern();
+		// The patterns after the MINUS still belong to the active graph.
+		parentGP = new GraphPattern(parentGP);
 		parentGP.addRequiredTE(new Difference(leftArg, rightArg));
+		parentGP.addConstraints(groupConstraints);
 		graphPattern = parentGP;
 
 		return null;
