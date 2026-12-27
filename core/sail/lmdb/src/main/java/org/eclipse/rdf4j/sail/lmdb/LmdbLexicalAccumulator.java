@@ -29,8 +29,9 @@ import org.lwjgl.system.MemoryUtil;
  */
 final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDataReader<Boolean>,
 		Function<ValueStoreRecordVisitor.Record, Boolean> {
-	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk and headroom for the reader and cursor.
-	static final long WORKER_BYTES = 128L << 10;
+	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk, <2 KiB scalar masks,
+	// 16 KiB for optional ordered pairs, and headroom for the reader and cursor.
+	static final long WORKER_BYTES = 144L << 10;
 	private static final int MAX_UNITS = 16 << 10;
 	// Short folds rarely need full page scratch. Keep the worst-case worker reservation even before growth.
 	private static final int INITIAL_UNITS = 256;
@@ -63,8 +64,22 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private int termBands, pageBands;
 	private final int[] termBins = new int[7];
 	private final int[] pageBins = new int[7];
-	private final long[] termPrefixes = new long[4];
-	private final long[] pagePrefixes = new long[4];
+	private final long[] termPrefixes = new long[LmdbPageSummaries.SCALAR_MASK_WORDS];
+	private final long[] pagePrefixes = new long[LmdbPageSummaries.SCALAR_MASK_WORDS];
+	private long touchedHashWords;
+	private long[] pagePairs;
+	private boolean collectPairs;
+
+	void collectPairs(boolean enabled) {
+		collectPairs = enabled;
+		if (enabled && pagePairs == null) {
+			pagePairs = new long[LmdbPageSummaries.ScalarPairs.WORDS];
+		}
+	}
+
+	long[] pagePairs() {
+		return collectPairs ? pagePairs : null;
+	}
 
 	private final int[] tagWeights = new int[26 * 26];
 	private final short[] seenTags = new short[tagWeights.length];
@@ -150,6 +165,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		pageBands = 0;
 		Arrays.fill(pageBins, 0);
 		Arrays.fill(pagePrefixes, 0);
+		if (collectPairs) {
+			Arrays.fill(pagePairs, 0L);
+		}
 		lastUnits = 0;
 		languageMin = languageMax = 0;
 		shortest = Integer.MAX_VALUE;
@@ -407,6 +425,22 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			characters.add(id, current, units, points, weight);
 			return true;
 		}
+		if (collectPairs && units > 1) {
+			// A continuation repeats the last key, including when the decoder reused its previous result.
+			// Truncation leaves no safe negative evidence for this physical shard.
+			if (units > MAX_UNITS) {
+				Arrays.fill(pagePairs, -1L);
+			} else {
+				int previous = Character.codePointAt(current, 0, units);
+				for (int i = Character.charCount(previous); i < units;) {
+					int point = Character.codePointAt(current, i, units);
+					int hash = LmdbPageSummaries.ScalarPairs.hash(previous, point);
+					pagePairs[hash >>> 6] |= 1L << hash;
+					previous = point;
+					i += Character.charCount(point);
+				}
+			}
+		}
 		pageBands |= termBands;
 		if (termBands != 0) {
 			for (int bands = termBands >>> 10; bands != 0; bands &= bands - 1) {
@@ -415,6 +449,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			}
 			for (int i = 0; i < 4; i++) {
 				pagePrefixes[i] |= termPrefixes[i];
+			}
+			for (long words = touchedHashWords; words != 0; words &= words - 1) {
+				int at = 4 + Long.numberOfTrailingZeros(words);
+				pagePrefixes[at] |= termPrefixes[at];
 			}
 		}
 		boolean first = shortest == Integer.MAX_VALUE;
@@ -796,9 +834,14 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		int count = 0;
 		int point = 0;
 		int bands = 0;
-		if (termBands != 0) {
-			Arrays.fill(termPrefixes, 0);
+		// A repeated key can span pages. Only a fresh decode clears its contribution.
+		if (touchedHashWords != 0) {
+			Arrays.fill(termPrefixes, 0, 4, 0L);
 			Arrays.fill(termBins, 0);
+			for (long words = touchedHashWords; words != 0; words &= words - 1) {
+				termPrefixes[4 + Long.numberOfTrailingZeros(words)] = 0;
+			}
+			touchedHashWords = 0;
 		}
 		int pending = 0;
 		int minimum = 0;
@@ -846,6 +889,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 						termBins[band - 10] |= 1 << LmdbPageSummaries.scalarBin(point, band);
 						int high = LmdbPageSummaries.scalarPrefix(point);
 						termPrefixes[high >>> 6] |= 1L << high;
+						int hash = LmdbPageSummaries.scalarHash(point);
+						int word = hash >>> 6;
+						touchedHashWords |= 1L << word;
+						termPrefixes[4 + word] |= 1L << hash;
 					}
 				} else if (b < 0x80) {
 					point = b;

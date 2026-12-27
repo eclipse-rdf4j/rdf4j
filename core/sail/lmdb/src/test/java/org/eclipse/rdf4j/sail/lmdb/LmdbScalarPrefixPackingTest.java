@@ -46,7 +46,10 @@ class LmdbScalarPrefixPackingTest {
 			header[6] = Long.MIN_VALUE;
 			int tag = 0x1f800 | (1 << 11) << 17;
 			header[header.length - 1] = (long) tag << 32;
-			long[] words = { 1L << 7, 0, 0, 0 };
+			long[] words = new long[LmdbPageSummaries.SCALAR_MASK_WORDS];
+			words[0] = 1L << 7;
+			int hash = LmdbPageSummaries.scalarHash(0x07c6);
+			words[4 + (hash >>> 6)] = 1L << hash;
 			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
 				assertThat(hold).isNotNull();
 				prefixes.add(0, words, 0, tag);

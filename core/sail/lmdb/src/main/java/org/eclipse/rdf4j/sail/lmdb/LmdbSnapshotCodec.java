@@ -148,10 +148,8 @@ final class LmdbSnapshotCodec {
 		var projection = base.nodePredicateIndexOrNull();
 		if (projection == null) {
 			out.writeByte(0);
-		} else if (out.postings == null) {
-			out.writeByte(1);
-			projection.writeSnapshot(out, out.payload(), direct);
 		} else {
+			check(out.postings != null);
 			out.writeByte(2);
 			out.postings.write(section -> projection.writeSnapshot(section, section.projectionPayload(), direct));
 		}
@@ -164,11 +162,10 @@ final class LmdbSnapshotCodec {
 
 	static LmdbInMemoryAdjacencyIndex read(LmdbSnapshotInput in, long revision, LmdbAdjacencyCoverage coverage,
 			LmdbAdjacencyMemoryAccount account, long regionBytes, LmdbNodePredicateOptions projection,
-			LmdbSnapshotRouting.Attempt routing, boolean independentProjection, boolean split) throws IOException {
+			LmdbSnapshotRouting.Attempt routing, boolean split) throws IOException {
 		int encoded = in.readInt();
 		boolean direct = encoded < 0;
-		// Older experimental split snapshots were explicitly routed only.
-		check(split ? direct : !direct || routing != null);
+		check(split == direct);
 		int np = direct ? ~encoded : encoded;
 		int nc = in.readInt();
 		check(coverage.isFull() && np >= 0 && nc >= 0);
@@ -198,18 +195,13 @@ final class LmdbSnapshotCodec {
 					catalog = LmdbAdjacencyArenaCatalog.of(arena, csf);
 					owner = new LmdbAdjacencySharedCharge(dictionary, arena);
 					arena = null;
-					// 0/1 preserve the original boolean wire values. Only the section-capable format
-					// can authenticate the rest of a refused projection without allocating it.
 					int tag = in.readUnsignedByte();
-					if (tag == 1) {
-						check(!independentProjection);
-						nodes = LmdbNodePredicateIndex.readSnapshot(in, account, projection, routing, direct, false);
-					} else if (tag == 2 && in.postings != null) {
+					if (tag == 2 && in.postings != null) {
 						var decoded = new LmdbNodePredicateIndex[1];
 						try {
 							in.postings.readProjection(section -> {
 								decoded[0] = LmdbNodePredicateIndex.readSnapshot(section, account, projection, routing,
-										direct, independentProjection);
+										direct);
 								return decoded[0] != null;
 							});
 						} finally {

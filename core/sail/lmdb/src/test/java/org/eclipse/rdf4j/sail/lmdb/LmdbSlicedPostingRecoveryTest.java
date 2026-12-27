@@ -141,7 +141,7 @@ class LmdbSlicedPostingRecoveryTest {
 				var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 				assertTrue(plane.characters.hasTrigrams());
 				assertSame(plane.characters, incoming(base, values, "urn:alias").characters);
-				byte[] descriptor = files.save(base, lineage.scoped());
+				byte[] descriptor = files.save(base, lineage.structural());
 				byte[] revised = LmdbPostingSectionTest.otherVersion(root.resolve("adjacency.snapshot.meta"),
 						descriptor);
 				values.prepareAdjacencyCheckpoint(Arrays.copyOf(revised, 64));

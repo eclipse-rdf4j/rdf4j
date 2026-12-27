@@ -17,6 +17,8 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.Nativ
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -127,12 +129,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 					LmdbSnapshotCodec.write(out, block.data);
 				}
 			}
-			// A negative run count introduces an optional directory. A legacy
-			// image begins with the original nonnegative run count.
+			out.writeInt(plane.prefixes == null ? 0 : plane.prefixes.data.length / Prefixes.STRIDE);
 			if (plane.prefixes != null) {
-				out.writeInt(-plane.prefixes.data.length / Prefixes.STRIDE);
 				LmdbSnapshotCodec.write(out, plane.prefixes.data);
 				out.write(plane.prefixes.slices);
+				out.writeBoolean(plane.prefixes.groups != null);
+				if (plane.prefixes.groups != null) {
+					LmdbSnapshotCodec.write(out, plane.prefixes.groups.bits);
+				}
+				var pairs = plane.prefixes.groups == null ? null : plane.prefixes.groups.pairs;
+				out.writeBoolean(pairs != null);
+				if (pairs != null) {
+					LmdbSnapshotCodec.write(out, pairs.bits);
+				}
 			}
 			out.writeInt(Math.toIntExact(plane.runPages));
 			if (plane.runs != null) {
@@ -429,6 +438,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 					source.prefixes.charge.retain();
 					target.prefixes = source.prefixes;
 					retained += target.prefixes.charge.bytes();
+					if (source.prefixes.groups != null) {
+						source.prefixes.groups.charge.retain();
+						retained += source.prefixes.groups.charge.bytes();
+						var pairs = source.prefixes.groups.pairs;
+						if (pairs != null) {
+							pairs.charge.retain();
+							retained += pairs.charge.bytes();
+						}
+					}
 				}
 				target.bytes += retained;
 				table.bytes += retained;
@@ -670,10 +688,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 				throw failure;
 			}
 		}
-		int runs = in.readInt();
-		if (runs < 0) {
-			LmdbSnapshotCodec.check(runs >= -pages && !LmdbAdjacencyPlane.isOutgoing(slot % 4));
-			int count = -runs;
+		int count = in.readInt();
+		LmdbSnapshotCodec.check(count >= 0 && count <= pages);
+		if (count != 0) {
+			LmdbSnapshotCodec.check(!LmdbAdjacencyPlane.isOutgoing(slot % 4));
 			var prefixes = allocatePrefixes(p, count);
 			long last = -1;
 			for (int i = 0; i < count; i++) {
@@ -698,8 +716,40 @@ final class LmdbPageSummaries implements AutoCloseable {
 			} else {
 				in.readFully(prefixes.slices);
 			}
-			runs = in.readInt();
+			int present = in.readUnsignedByte();
+			LmdbSnapshotCodec.check(present <= 1);
+			if (present != 0) {
+				LmdbSnapshotCodec.check(pages >= GROUP);
+				var groups = prefixes == null ? null : ScalarGroups.create(account, pages);
+				if (groups == null) {
+					for (long left = ScalarGroups.words(pages); left > 0; left--) {
+						in.readLong();
+					}
+				} else {
+					attachGroups(p, groups);
+					LmdbSnapshotCodec.read(in, groups.bits);
+				}
+			}
+			int paired = in.readUnsignedByte();
+			LmdbSnapshotCodec.check(paired <= present);
+			if (paired != 0) {
+				long words = (long) count * ScalarPairs.WORDS;
+				LmdbSnapshotCodec.check(words <= Integer.MAX_VALUE - 8);
+				var pairs = prefixes == null || prefixes.groups == null ? null
+						: ScalarPairs.create(account, count, null);
+				if (pairs == null) {
+					for (long left = words; left > 0; left--) {
+						in.readLong();
+					}
+				} else {
+					prefixes.groups.pairs = pairs;
+					p.bytes += pairs.charge.bytes();
+					bytes += pairs.charge.bytes();
+					LmdbSnapshotCodec.read(in, pairs.bits);
+				}
+			}
 		}
+		int runs = in.readInt();
 		LmdbSnapshotCodec.check(runs >= 0 && runs <= pages);
 		int previous = -1;
 		for (int i = 0; i < runs; i++) {
@@ -770,11 +820,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	// One bit per incompatible page distinguishes it from an unknown gap, even without a payload.
 	// The eight surrogate high bytes cannot occur in valid UTF-8. Use them as a
 	// conservative hash of supplementary prefixes without colliding with any BMP prefix.
 	static int scalarPrefix(int point) {
 		return point < 0x10000 ? point >>> 8 : 0xd8 | ((point >>> 8) & 7);
+	}
+
+	static final int SCALAR_HASH_WORDS = 64;
+	static final int SCALAR_MASK_WORDS = 4 + SCALAR_HASH_WORDS;
+
+	// Hash the full scalar, including its plane. A collision can only require residual verification.
+	static int scalarHash(int point) {
+		return (point * 0x9e3779b9) >>> 20;
 	}
 
 	// Each nonempty band has 32 provisional bins. At page close we know which
@@ -793,16 +850,173 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return 1 << (start + (bin * slots >>> 5));
 	}
 
-	// One inclusive page fence and four membership words per physical shard. The
+	// One bit for each hash of two adjacent, ordered Unicode scalars. False positives are
+	// verified against the original expression. Page contributions never join separate terms.
+	static final class ScalarPairs {
+		static final int WORDS = 2048;
+		private final LmdbAdjacencySharedCharge charge;
+		private final long[] bits;
+		private final int[] ends;
+
+		static int hash(int left, int right) {
+			long x = ((long) left << 21) | right;
+			x = (x ^ (x >>> 30)) * 0xbf58476d1ce4e5b9L;
+			x = (x ^ (x >>> 27)) * 0x94d049bb133111ebL;
+			return (int) ((x ^ (x >>> 31)) >>> 47);
+		}
+
+		static ScalarPairs create(LmdbAdjacencyMemoryAccount account, int count, KeyDomain domain) {
+			if (count > (Integer.MAX_VALUE - 8) / WORDS) {
+				return null;
+			}
+			long bytes = 192L + count * ((long) WORDS * Long.BYTES + (domain == null ? 0 : Integer.BYTES));
+			var charge = account.tryChargeLexicalMetadata(bytes);
+			if (charge == null) {
+				return null;
+			}
+			try {
+				return new ScalarPairs(charge, count, domain);
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+		}
+
+		private ScalarPairs(Charge charge, int count, KeyDomain domain) {
+			this.charge = new LmdbAdjacencySharedCharge(charge);
+			bits = new long[count * WORDS];
+			// The coordinator receives finished pages out of order. Restored planes need only
+			// the authoritative fences already held by Prefixes.
+			ends = domain == null ? null : new int[count];
+			if (ends != null) {
+				long end = domain.pageCount();
+				for (int i = count - 1; i >= 0; i--) {
+					ends[i] = Math.toIntExact(end);
+					end = domain.shardStartPage(end - 1);
+				}
+			}
+		}
+
+		void add(int page, long[] words) {
+			int at = Arrays.binarySearch(ends, page + 1);
+			int base = (at < 0 ? ~at : at) * WORDS;
+			for (int i = 0; i < WORDS; i++) {
+				long word = words[i];
+				if (word != 0 && (((long) ScalarGroups.WORD.getOpaque(bits, base + i)) & word) != word) {
+					ScalarGroups.WORD.getAndBitwiseOr(bits, base + i, word);
+				}
+			}
+		}
+	}
+
+	// One 2048-bit filter per final incoming predicate group, including a short tail.
+	// The merge schedules pages by dictionary key, so two workers may update the same word.
+	static final class ScalarGroups implements AutoCloseable {
+		private static final VarHandle WORD = MethodHandles.arrayElementVarHandle(long[].class);
+		private static final int WIDTH = 32;
+		private final LmdbAdjacencySharedCharge charge;
+		private final long[] bits;
+		private final int pages;
+		private int planned;
+		ScalarPairs pairs;
+
+		void preparePairs(LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
+			int count = 0;
+			for (long end = domain.pageCount(); end > 0; end = domain.shardStartPage(end - 1)) {
+				count++;
+			}
+			pairs = ScalarPairs.create(account, count, domain);
+		}
+
+		private static long words(long pages) {
+			return Math.ceilDiv(pages, GROUP) * WIDTH;
+		}
+
+		static ScalarGroups create(LmdbAdjacencyMemoryAccount account, long pages) {
+			if (pages < GROUP || pages > Integer.MAX_VALUE - GROUP || words(pages) > Integer.MAX_VALUE - 8) {
+				return null;
+			}
+			long size = 192L + words(pages) * Long.BYTES;
+			var charge = account.tryChargeLexicalMetadata(size);
+			if (charge == null) {
+				return null;
+			}
+			try {
+				return new ScalarGroups(charge, (int) pages);
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+		}
+
+		private ScalarGroups(Charge charge, int pages) {
+			this.charge = new LmdbAdjacencySharedCharge(charge);
+			this.pages = pages;
+			bits = new long[Math.toIntExact(words(pages))];
+		}
+
+		// Called serially, in the same fragment order as publication, before the queues are drained.
+		int plan(long count) {
+			int first = planned;
+			if (first < 0 || count < 0 || count > pages - first) {
+				planned = -1;
+				return -1;
+			}
+			planned += (int) count;
+			return first;
+		}
+
+		void add(int page, int word, long source) {
+			long folded = Long.compress(source | (source >>> 1), 0x5555555555555555L);
+			WORD.getAndBitwiseOr(bits, page / GROUP * WIDTH + (word >>> 1), folded << ((word & 1) * 32));
+		}
+
+		private void unknown(int page) {
+			int first = page / GROUP * WIDTH;
+			Arrays.fill(bits, first, first + WIDTH, -1L);
+		}
+
+		private boolean excludes(int page, int point) {
+			int bit = scalarHash(point) >>> 1;
+			return (bits[page / GROUP * WIDTH + (bit >>> 6)] & (1L << bit)) == 0;
+		}
+
+		@Override
+		public void close() {
+			if (pairs != null) {
+				pairs.charge.close();
+			}
+			charge.close();
+		}
+	}
+
+	boolean takeGroups(int slot, ScalarGroups groups) {
+		var plane = planes[slot];
+		if (plane == null || plane.prefixes == null || groups.planned != plane.pages || groups.pages != plane.pages) {
+			return false;
+		}
+		attachGroups(plane, groups);
+		return true;
+	}
+
+	private void attachGroups(Plane plane, ScalarGroups groups) {
+		plane.prefixes.groups = groups;
+		long retained = groups.charge.bytes() + (groups.pairs == null ? 0 : groups.pairs.charge.bytes());
+		plane.bytes += retained;
+		bytes += retained;
+	}
+
+	// One inclusive page fence, high bytes and a full scalar hash per physical shard. The
 	// fence binds the proof to lexical page ordinals, including when the same
 	// immutable plane is reused for a differently partitioned predicate.
 	static final class Prefixes {
-		private static final int STRIDE = 5;
+		private static final int STRIDE = 1 + SCALAR_MASK_WORDS;
 		private final LmdbAdjacencySharedCharge charge;
 		private final long[] data;
 		private int next;
 
 		private final byte[] slices;
+		private ScalarGroups groups;
 		private final int pages;
 
 		// Adjacent pages share one byte for their high nibbles. A short last
@@ -819,6 +1033,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		void add(int page, long[] masks, int offset, int tag) {
+			if (groups != null && (masks == null || tag == -1)) {
+				groups.unknown(page);
+			}
 			int absent = tag == -1 ? 0 : ~(tag >>> 17) & 0xfff;
 			slices[page] = (byte) absent;
 			slices[pages + (page >>> 1)] |= (byte) ((absent >>> 8) << ((page & 1) * 4));
@@ -828,8 +1045,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (page > data[next]) {
 				next += STRIDE;
 			}
-			for (int i = 0; i < 4; i++) {
-				data[next + 1 + i] |= masks == null ? -1L : masks[offset + i];
+			if (masks == null) {
+				if (groups != null && groups.pairs != null) {
+					int first = next / STRIDE * ScalarPairs.WORDS;
+					Arrays.fill(groups.pairs.bits, first, first + ScalarPairs.WORDS, -1L);
+				}
+				Arrays.fill(data, next + 1, next + STRIDE, -1L);
+			} else {
+				for (int i = 0; i < SCALAR_MASK_WORDS; i++) {
+					data[next + 1 + i] |= masks[offset + i];
+				}
 			}
 		}
 
@@ -855,7 +1080,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return (absent & sliceBit(~absentBands & 127, band, bin)) != 0;
 		}
 
-		private int absent(long page, int point, int limit) {
+		private int shard(long page) {
 			int lo = 0;
 			int hi = data.length / STRIDE - 1;
 			while (lo < hi) {
@@ -866,11 +1091,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 					hi = mid;
 				}
 			}
+			return lo;
+		}
+
+		private int absent(long page, int point, int limit) {
 			int high = scalarPrefix(point);
-			int at = lo * STRIDE;
-			return (data[at + 1 + (high >>> 6)] & (1L << high)) == 0
-					? (int) Math.min(limit, data[at] + 1 - page)
-					: 0;
+			int at = shard(page) * STRIDE;
+			int hash = scalarHash(point);
+			if ((data[at + 1 + (high >>> 6)] & (1L << high)) == 0
+					|| (data[at + 5 + (hash >>> 6)] & (1L << hash)) == 0) {
+				return (int) Math.min(limit, data[at] + 1 - page);
+			}
+			return 0;
 		}
 	}
 
@@ -918,6 +1150,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	// One bit per incompatible page distinguishes it from an unknown gap, even without a payload.
 	// Only blocks containing resource summaries need room for packed UTF-16 prefixes.
 	static final class Block {
 		private LmdbLexicalMembership membership;
@@ -985,7 +1218,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		// The group header already reserves twelve words for a literal block. Only the first
 		// five describe the range. Each remaining word records one absent scalar band per page.
-		// Older images, repacked pages and short blocks supply no negative evidence.
+		// Repacked pages and short blocks supply no negative evidence.
 		private boolean hasBandWords() {
 			return width == LITERAL_WORDS && data.length > summary();
 		}
@@ -1001,7 +1234,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		// A literal header's count occupies only the low seven bits. A zero
-		// absence byte (old images, partial coverage, repacks) proves nothing.
+		// absence byte (partial coverage, repacks) proves nothing.
 		void sealSlices(int present) {
 			if (literals == GROUP && hasBandWords()) {
 				data[summary()] |= (long) (~present & 255) << 8;
@@ -1094,6 +1327,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final Block[] blocks;
 		private Prefixes prefixes;
 
+		int pairGap(long page, int left, int right, int limit) {
+			if (prefixes == null || prefixes.groups == null || prefixes.groups.pairs == null
+					|| page < 0 || limit <= 0 || page > pages - limit) {
+				return 0;
+			}
+			int shard = prefixes.shard(page);
+			int bit = ScalarPairs.hash(left, right);
+			int word = shard * ScalarPairs.WORDS + (bit >>> 6);
+			return (prefixes.groups.pairs.bits[word] & (1L << bit)) == 0
+					? (int) Math.min(limit, prefixes.data[shard * Prefixes.STRIDE] + 1 - page)
+					: 0;
+		}
+
 		int prefixGap(long page, int point, int limit) {
 			if (point < 0x400 || point > Character.MAX_CODE_POINT
 					|| point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE
@@ -1106,7 +1352,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 			while (count < limit) {
 				var block = block(page + count);
 				int end = count + Math.min(limit - count, GROUP - (int) ((page + count) % GROUP));
-				if (block != null && block.excludes(point)) {
+				if (prefixes != null && prefixes.groups != null && prefixes.groups.excludes((int) page + count, point)
+						|| block != null && block.excludes(point)) {
 					count = end;
 				} else {
 					while (count < end && prefixes != null
@@ -1241,6 +1488,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 					runsDirectory.close();
 				}
 				if (prefixes != null) {
+					if (prefixes.groups != null) {
+						prefixes.groups.close();
+					}
 					prefixes.charge.close();
 				}
 				directory.close();

@@ -144,6 +144,21 @@ class LmdbScalarPageProofTest {
 						.directAdjacencyStore()
 						.snapshotMetrics().pass3SourceVisits == 0;
 				assertThat(restored).isEqualTo(backend.equals("irKernel"));
+				// The neighbouring scalar shares every high-byte, band and page bin with the hit.
+				int point = needle.codePointAt(0) + 1;
+				var miss = (SailTupleQuery) db.prepareTupleQuery(QUERY.replace("Ж", Character.toString(point)));
+				miss.setLmdbResultCacheRequested(false);
+				miss.setForcedLmdbExecutionStrategy(backend);
+				var probe = miss.explain(Explanation.Level.Telemetry);
+				assertBackend(probe, backend);
+				try (var rows = miss.evaluate()) {
+					assertThat(rows.hasNext()).isFalse();
+				}
+				var metrics = probe.toGenericPlanNode();
+				assertThat(work(metrics, "lexicalPrefixPagesSkippedActual")).as("%s U+%04X", backend, point)
+						.isEqualTo(work(metrics, "lexicalPagesConsideredActual"));
+				assertThat(work(metrics, "lexicalPrefixPagesSkippedActual")).isGreaterThanOrEqualTo(64);
+				assertThat(work(metrics, "dictionaryBatchRootsActual")).isZero();
 				var query = (SailTupleQuery) db.prepareTupleQuery(QUERY.replace("Ж", needle));
 				query.setLmdbResultCacheRequested(false);
 				query.setForcedLmdbExecutionStrategy(backend);
@@ -210,9 +225,15 @@ class LmdbScalarPageProofTest {
 	}
 
 	@Test
-	void orderedSubjectScansInconclusiveScalarPages(@TempDir File dir) throws Exception {
-		// A different letter in the same scalar band prevents any page-level negative.
+	void orderedSubjectRejectsSameBandDecoysByShard(@TempDir File dir) throws Exception {
 		checkTitlePages(dir, true, "ж");
+	}
+
+	@Test
+	void orderedSubjectScansInconclusiveScalarPages(@TempDir File dir) throws Exception {
+		// ж covers the same band as Ж. The second scalar supplies the missing shard hash bit.
+		assertThat(LmdbPageSummaries.scalarHash(0x2ed8)).isEqualTo(LmdbPageSummaries.scalarHash('Ж'));
+		checkTitlePages(dir, true, "ж\u2ed8");
 	}
 
 	private void checkTitlePages(File dir, boolean ordered, String decoy) throws Exception {
@@ -241,7 +262,7 @@ class LmdbScalarPageProofTest {
 				seed.shutDown();
 			}
 			if (ordered) {
-				checkOrdered(dir, generic, decoy.equals("ж"));
+				checkOrdered(dir, generic, decoy);
 				return;
 			}
 			check(dir, generic, false, "irKernelInterpreted");
@@ -251,7 +272,7 @@ class LmdbScalarPageProofTest {
 		}
 	}
 
-	private void checkOrdered(File dir, RepositoryConnection generic, boolean crowded) throws Exception {
+	private void checkOrdered(File dir, RepositoryConnection generic, String decoy) throws Exception {
 		var store = new LmdbStore(dir, MappedPostingFixture.config(true));
 		var repo = new SailRepository(store);
 		String ordered = QUERY + " ORDER BY STR(?s) LIMIT 65536";
@@ -278,9 +299,11 @@ class LmdbScalarPageProofTest {
 			assertThat(work(root, "lexicalScanPagesActual")).isEqualTo(pages - rejected);
 			assertThat(work(warm, "lexicalMembershipPagesActual")).isEqualTo(pages - rejected);
 			assertThat(work(warm, "lexicalScanPagesActual")).isZero();
-			if (crowded) {
+			if (decoy.equals("ж\u2ed8")) {
 				assertThat(rejected).isZero();
 				assertThat(work(root, "lexicalScanPagesActual")).isGreaterThanOrEqualTo(60);
+			} else if (decoy.equals("ж")) {
+				assertThat(rejected).as("same-band shard pruning").isGreaterThanOrEqualTo(50);
 			} else {
 				assertThat(rejected).as("cold ordered titles %s", first).isGreaterThanOrEqualTo(60);
 			}
@@ -409,7 +432,9 @@ class LmdbScalarPageProofTest {
 				var root = plan.toGenericPlanNode();
 				assertThat(work(root, "lexicalCandidateIdsActual")).as("%s", plan).isGreaterThanOrEqualTo(511);
 				assertThat(work(root, "lexicalCandidatePagesSkippedActual")).isZero();
-				assertThat(work(root, "nativeIrPagesVisitedActual")).isEqualTo(pages);
+				long pairSkipped = work(root, "lexicalPrefixPagesSkippedActual");
+				assertThat(pairSkipped).as("%s", plan).isGreaterThan(50);
+				assertThat(work(root, "nativeIrPagesVisitedActual") + pairSkipped).isEqualTo(pages);
 			} finally {
 				repo.shutDown();
 			}

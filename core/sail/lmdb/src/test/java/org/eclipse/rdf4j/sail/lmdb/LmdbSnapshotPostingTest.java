@@ -113,11 +113,11 @@ class LmdbSnapshotPostingTest {
 			}
 			labels.finishPublication();
 			assertHotStreams(labels, count);
-			descriptor = write(labels::writeSnapshot);
+			descriptor = write(out -> LmdbCharacterSnapshotFixture.write(out, labels, account));
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		assertThat(Files.size(root.resolve("payload"))).isPositive();
-		try (var restored = read(descriptor, in -> LmdbCharacterSummary.readSnapshot(in, account))) {
+		try (var restored = read(descriptor, in -> LmdbCharacterSnapshotFixture.read(in, account))) {
 			assertHotStreams(restored, count);
 			var layout = new LmdbLexicalAnchors.Layout();
 			restored.recordAnchorLayout(layout);
@@ -172,10 +172,10 @@ class LmdbSnapshotPostingTest {
 			labels.sealPostings();
 			labels.finishPublication();
 			assertHotStreams(labels, count);
-			descriptor = write(labels::writeSnapshot);
+			descriptor = write(out -> LmdbCharacterSnapshotFixture.write(out, labels, account));
 		}
 		assertThat(account.totalChargedBytes()).isZero();
-		try (var restored = read(descriptor, in -> LmdbCharacterSummary.readSnapshot(in, account))) {
+		try (var restored = read(descriptor, in -> LmdbCharacterSnapshotFixture.read(in, account))) {
 			assertHotStreams(restored, count);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
@@ -216,7 +216,8 @@ class LmdbSnapshotPostingTest {
 			labels.sealPostings();
 			labels.finishPublication();
 			assertThat(labels.hasTrigrams()).isTrue();
-			assertRefusalAndRecovery(write(labels::writeSnapshot), LmdbCharacterSummary::readSnapshot);
+			assertRefusalAndRecovery(write(out -> LmdbCharacterSnapshotFixture.write(out, labels, writer)),
+					LmdbCharacterSnapshotFixture::read);
 
 			for (byte c = 'a'; c <= 'h'; c++) {
 				tags.add(new byte[] { 'a', c }, 2, 1);

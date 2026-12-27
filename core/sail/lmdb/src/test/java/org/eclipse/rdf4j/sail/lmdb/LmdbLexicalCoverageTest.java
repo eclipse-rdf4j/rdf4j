@@ -140,11 +140,8 @@ class LmdbLexicalCoverageTest {
 		var before = LmdbSnapshotFiles.configuration(new byte[32], LmdbNodePredicateOptions.ALL_PLANES);
 		System.setProperty(DETAIL, "true");
 		var after = LmdbSnapshotFiles.configuration(new byte[32], LmdbNodePredicateOptions.ALL_PLANES);
-		assertThat(after.legacy()).isEqualTo(before.legacy());
-		assertThat(after.scoped()).isEqualTo(before.scoped());
-		assertThat(after.core()).isEqualTo(before.core());
+		assertThat(after.sessionSettings()).isEqualTo(before.sessionSettings());
 		assertThat(after.structural()).isEqualTo(before.structural());
-		assertThat(after.runtimeBound()).isEqualTo(before.runtimeBound());
 	}
 
 	@Test

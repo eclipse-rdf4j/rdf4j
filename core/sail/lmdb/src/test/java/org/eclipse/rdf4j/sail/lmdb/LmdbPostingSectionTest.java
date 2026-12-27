@@ -230,10 +230,12 @@ class LmdbPostingSectionTest {
 		}
 	}
 
-	int format() throws Exception {
+	private void assertLayout(boolean split) throws Exception {
 		try (var in = new DataInputStream(Files.newInputStream(dir.toPath().resolve("adjacency.snapshot.meta")))) {
 			in.readLong();
-			return in.readInt();
+			assertEquals(6, in.readInt());
+			in.skipNBytes(Long.BYTES + 32);
+			assertEquals(split ? 1 : 0, in.readUnsignedByte());
 		}
 	}
 
@@ -275,7 +277,7 @@ class LmdbPostingSectionTest {
 	void sectionedImageIsTheDefault() throws Exception {
 		seed();
 		open(true, true);
-		assertEquals(4, format());
+		assertLayout(false);
 		open(false, true);
 	}
 
@@ -318,16 +320,16 @@ class LmdbPostingSectionTest {
 
 	void splitImageWithUnsupportedCompanion() throws Exception {
 		loadSeed(dir, true);
-		writeImageForStore(dir, true, N + 4, 1, true, true);
-		assertEquals(5, format());
+		writeImageForStore(dir, true, N + 4, 1, true);
+		assertLayout(true);
 	}
 
 	static void writeImageForStore(File dir, boolean stale, int expected, int workers) throws Exception {
-		writeImageForStore(dir, stale, expected, workers, false, false);
+		writeImageForStore(dir, stale, expected, workers, false);
 	}
 
 	private static void writeImageForStore(File dir, boolean stale, int expected, int workers,
-			boolean independent, boolean changedSemantics) throws Exception {
+			boolean changedSemantics) throws Exception {
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
@@ -351,16 +353,15 @@ class LmdbPostingSectionTest {
 				var meta = root.resolve("adjacency.snapshot.meta");
 				if (changedSemantics) {
 					byte[] digest = files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work());
-					int format = Boolean.getBoolean(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting") ? 5 : 4;
-					byte[] parent = differentPostings(meta, digest, true, format);
+					byte[] parent = differentPostings(meta, digest, true);
 					byte[] companion = files.saveRecovered(base, parent);
 					byte[] changed = differentPostings(root.resolve("adjacency.snapshot.postings.meta"), companion,
-							!stale, 4);
+							!stale);
 					byte[] reference = files.saveReference(changed);
 					assertFalse(Arrays.equals(reference, new byte[32]));
 					values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());
 				} else {
-					byte[] descriptor = files.save(base, independent ? lineage.core() : lineage.scoped());
+					byte[] descriptor = files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work());
 					byte[] revised = stale ? otherVersion(meta, descriptor) : descriptor;
 					values.prepareAdjacencyCheckpoint(Arrays.copyOf(revised, 64));
 				}
@@ -372,22 +373,25 @@ class LmdbPostingSectionTest {
 	}
 
 	static byte[] otherVersion(Path file, byte[] digest) throws IOException {
-		return differentPostings(file, digest, false, 4);
+		return differentPostings(file, digest, false);
 	}
 
-	private static byte[] differentPostings(Path file, byte[] digest, boolean semantics, int format)
+	private static byte[] differentPostings(Path file, byte[] digest, boolean semantics)
 			throws IOException {
 		final int frame = 1 << 20;
 		final int hash = 32;
 		byte[] bytes = Files.readAllBytes(file);
 		var data = ByteBuffer.wrap(bytes);
-		assertEquals(format, data.getInt(Long.BYTES));
+		assertEquals(6, data.getInt(Long.BYTES));
 		int trailer = hash * Math.ceilDiv(bytes.length, frame + hash);
 		int length = bytes.length - trailer;
 		var sha = LmdbSnapshotCodec.sha256();
 		sha.update(bytes, length, trailer);
 		assertArrayEquals(digest, sha.digest());
 		int offset = 2 * Long.BYTES + Integer.BYTES + hash;
+		if (file.getFileName().toString().equals("adjacency.snapshot.meta")) {
+			offset++; // Layout flag is only present on the primary descriptor.
+		}
 		assertTrue(data.getInt(offset) > 0 && data.getInt(offset) < Integer.MAX_VALUE);
 		if (semantics) {
 			assertTrue(data.getInt(offset) > 1);
@@ -1110,7 +1114,7 @@ class LmdbPostingSectionTest {
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, value = "true")
 	void independentMaskChangeAndPostingReplacementSurviveTogether() throws Exception {
 		seed();
-		writeImageForStore(dir, true, N + 3, 1, true, false);
+		writeImageForStore(dir, true, N + 3, 1, false);
 		Path primary = dir.toPath().resolve("adjacency.snapshot");
 		Path descriptor = dir.toPath().resolve("adjacency.snapshot.meta");
 		var primaryKey = LmdbSnapshotFileKey.read(primary);
@@ -1330,8 +1334,8 @@ class LmdbPostingSectionTest {
 
 	private void checkPostingRepair(boolean split, boolean changeVendor) throws Exception {
 		seed();
-		writeImageForStore(dir, false, N + 3, 1, true, true);
-		assertEquals(split ? 5 : 4, format());
+		writeImageForStore(dir, false, N + 3, 1, true);
+		assertLayout(split);
 		if (changeVendor) {
 			System.setProperty("java.vendor", "reader");
 		} else if (split) {
@@ -1938,7 +1942,7 @@ class LmdbPostingSectionTest {
 				byte[] parent = otherVersion(metadata, files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work()));
 				byte[] companion = files.saveRecovered(base, parent);
 				if (staleStamp) {
-					companion = differentPostings(root.resolve("adjacency.snapshot.postings.meta"), companion, true, 4);
+					companion = differentPostings(root.resolve("adjacency.snapshot.postings.meta"), companion, true);
 				}
 				byte[] reference = files.saveReference(companion);
 				values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());

@@ -1627,6 +1627,12 @@ public interface NativeLmdbQuerySource {
 			return 0;
 		}
 
+		/** Leading pages certified to lack this adjacent ordered pair. Zero leaves all pages eligible. */
+		@InternalUseOnly
+		default int lexicalPairGap(long page, int left, int right, int limit) {
+			return 0;
+		}
+
 		/** Complete aligned group of consecutive pages. No individual winner IDs are implied. */
 		@InternalUseOnly
 		default boolean readLexicalGroup(long firstPage, long[] target) {

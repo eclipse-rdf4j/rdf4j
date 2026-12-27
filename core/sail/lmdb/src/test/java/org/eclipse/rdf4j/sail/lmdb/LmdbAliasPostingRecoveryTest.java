@@ -135,7 +135,7 @@ class LmdbAliasPostingRecoveryTest {
 				assertNull(mixed.characters);
 				assertNotNull(mixed.changes);
 				assertTrue(LmdbLexicalChanges.postings(mixed).hasTrigrams());
-				byte[] descriptor = files.save(base, lineage.scoped());
+				byte[] descriptor = files.save(base, lineage.structural());
 				byte[] revised = LmdbPostingSectionTest.otherVersion(root.resolve("adjacency.snapshot.meta"),
 						descriptor);
 				values.prepareAdjacencyCheckpoint(Arrays.copyOf(revised, 64));

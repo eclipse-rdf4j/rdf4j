@@ -128,12 +128,12 @@ class LmdbSnapshotLexicalReconciliationTest {
 			pending.sealPostings();
 			pending.finishPublication();
 			assertThat(pending.candidates("00820", false)).containsExactly(literal);
-			descriptor = write(pending::writeSnapshot);
+			descriptor = write(out -> LmdbCharacterSnapshotFixture.write(out, pending, account));
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		var plane = new LmdbPageSummaries.Plane(1, account.tryCharge(MemoryKind.JAVA_METADATA, 256));
 		try {
-			try (var restored = read(descriptor, in -> LmdbCharacterSummary.readSnapshot(in, account))) {
+			try (var restored = read(descriptor, in -> LmdbCharacterSnapshotFixture.read(in, account))) {
 				assertThat(restored.covers(3)).isTrue();
 				assertThat(restored.candidates("00820", false)).containsExactly(literal);
 				assertThat(restored.candidates("abc", false)).isNull();
@@ -256,10 +256,10 @@ class LmdbSnapshotLexicalReconciliationTest {
 			assertThat(text.candidates("0082", false)).containsExactly(first);
 			// The two four-digit windows both exist. No value has a five-digit run.
 			assertThat(text.candidates("00820", false)).isEmpty();
-			descriptor = write(text::writeSnapshot);
+			descriptor = write(out -> LmdbCharacterSnapshotFixture.write(out, text, account));
 		}
 		assertThat(account.totalChargedBytes()).isZero();
-		try (var restored = read(descriptor, in -> LmdbCharacterSummary.readSnapshot(in, account))) {
+		try (var restored = read(descriptor, in -> LmdbCharacterSnapshotFixture.read(in, account))) {
 			assertThat(restored.covers(8)).isTrue();
 			assertThat(restored.candidates("0082", false)).containsExactly(first);
 			assertThat(restored.candidates("0820", false)).containsExactly(second);

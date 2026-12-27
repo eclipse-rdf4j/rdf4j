@@ -1242,7 +1242,7 @@ class LmdbAdjacencySnapshotTest {
 			configuration = LmdbSnapshotFiles.configuration(store.getBackingStore().valueStore().cleanupStoreIdentity(),
 					projection);
 			var writer = new LmdbSnapshotFiles(directory.toPath(), budget).bindFiles(configuration);
-			digest = new LmdbSnapshotFiles(copy, budget).save(base, writer.scoped());
+			digest = new LmdbSnapshotFiles(copy, budget).save(base, writer.structural());
 			assertThat(budget.totalChargedBytes()).isZero();
 		} finally {
 			repo.shutDown();

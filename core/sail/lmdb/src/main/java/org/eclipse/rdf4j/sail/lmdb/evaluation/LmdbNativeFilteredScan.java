@@ -185,6 +185,22 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 				}
 			}
 		}
+		// With unit fanout on both sides the ordinary row prices can tie. Only the incoming
+		// scan can skip pages using required scalars and pairs, even for the first cold search.
+		if (use == Use.STANDALONE && !demand.bounded() && Double.isFinite(objectCost)
+				&& objectCost == subjectCost && pattern.p.isConstant() && reverse.rootFilters == 1
+				&& both.size() == 1 && both.getFirst().mask == 1L << pattern.o.slot
+				&& LmdbNativeStructuralPlan.cleanInput(row)) {
+			var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(both.getFirst().filter),
+					pattern.o.slot);
+			var operation = filter == null ? null : filter.pageOperation();
+			if (operation != null && operation.kind() == NativeLexicalOps.Kind.CONTAINS.ordinal()
+					&& (operation.width() > 1 || operation.width() == 1 && operation.point(0) >= 0x400)
+					&& LmdbNativePageFilterCursor.eligible(pattern, both.getFirst().filter, both.getFirst().mask,
+							row)) {
+				return reverse;
+			}
+		}
 		// One identifier per subject can tie the scalar estimates. Only the incoming driver
 		// can batch the object checks and retain complete page masks for later joins.
 		if (use == Use.FOLDED_JOIN && !demand.bounded() && Double.isFinite(objectCost) && objectCost == subjectCost) {

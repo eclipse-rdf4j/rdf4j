@@ -142,11 +142,11 @@ class LmdbLexicalSaturationTraceTest {
 				.setValueDBSize(256L << 20);
 	}
 
-	private static byte[] image(LmdbCharacterSummary chars) throws IOException {
+	private static byte[] image(LmdbCharacterSummary chars, LmdbAdjacencyMemoryAccount account) throws IOException {
 		var bytes = new ByteArrayOutputStream();
 		var payload = new ByteArrayOutputStream();
 		try (var out = new LmdbSnapshotOutput(bytes, payload)) {
-			chars.writeSnapshot(out);
+			LmdbCharacterSnapshotFixture.write(out, chars, account);
 		}
 		payload.writeTo(bytes);
 		return bytes.toByteArray();
@@ -235,7 +235,7 @@ class LmdbLexicalSaturationTraceTest {
 					assertNull(sibling.characters);
 					sibling.retainCharacters(plane, Math.toIntExact(ordinal * 4 + planeId));
 				}
-				var before = image(chars);
+				var before = image(chars, account);
 				var memory = account.totalChargedBytes();
 				var peak = account.highWaterBytes();
 				events.list.clear();
@@ -254,7 +254,7 @@ class LmdbLexicalSaturationTraceTest {
 				assertThat(messages("Adjacency lexical coverage:")).isEqualTo(coverage);
 				assertEquals(memory, account.totalChargedBytes());
 				assertEquals(peak, account.highWaterBytes());
-				assertThat(image(chars)).isEqualTo(before);
+				assertThat(image(chars, account)).isEqualTo(before);
 				assertThat(messages(TRACE)).singleElement()
 						.asString()
 						.contains("ordinal=" + ordinal, "plane=1", "family=unicode", "saturated=1", "omitted=0")

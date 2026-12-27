@@ -373,13 +373,39 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	void scan(NativeLexicalOps operation, NativeBooleanFilter filter) {
 		scan = operation.pageReducer();
-		if (filter != null && operation.kind() == NativeLexicalOps.Kind.CONTAINS.ordinal()
-				&& operation.width() == 1 && operation.point(0) >= 0x400) {
-			int point = operation.point(0);
-			scalarBand = Integer.highestOneBit(Math.min(0x10000, point));
-			scalarGap = limit -> view.lexicalPrefixGap(nextScalarPage, point, limit);
+		if (filter != null && (operation.kind() == NativeLexicalOps.Kind.CONTAINS.ordinal()
+				|| operation.kind() == NativeLexicalOps.Kind.STARTS.ordinal()
+				|| operation.kind() == NativeLexicalOps.Kind.ENDS.ordinal())) {
+			for (int i = 0; i < operation.width(); i++) {
+				int point = operation.point(i);
+				if (point >= 0x400) {
+					scalarBand |= Integer.highestOneBit(Math.min(0x10000, point));
+				}
+			}
+			if (scalarBand != 0 || operation.width() > 1) {
+				scalarGap = limit -> missingPrefix(operation, limit);
+			}
 		}
 		scanFilter = filter;
+	}
+
+	// A necessary pair may exclude a whole shard. Individual scalars can still exclude smaller
+	// ranges. Combine only proofs of absence, and leave positive bits to the original matcher.
+	private int missingPrefix(NativeLexicalOps operation, int limit) {
+		int skip = 0;
+		for (int i = 1; i < operation.width() && skip < limit; i++) {
+			skip = Math.max(skip,
+					view.lexicalPairGap(nextScalarPage, operation.point(i - 1), operation.point(i), limit));
+		}
+		if (scalarBand != 0) {
+			for (int i = 0; i < operation.width() && skip < limit; i++) {
+				int point = operation.point(i);
+				if (point >= 0x400) {
+					skip = Math.max(skip, view.lexicalPrefixGap(nextScalarPage, point, limit));
+				}
+			}
+		}
+		return skip;
 	}
 
 	private long batchWeight(AdjacencyPageCursor page, long[] matches) {

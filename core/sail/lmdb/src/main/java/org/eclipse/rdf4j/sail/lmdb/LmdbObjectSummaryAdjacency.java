@@ -193,6 +193,16 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	@Override
+	public int lexicalPairGap(long page, int left, int right, int limit) {
+		if (base == null || limit <= 0 || LmdbAdjacencyPlane.isOutgoing(plane)) {
+			return 0;
+		}
+		long physical = physicalPage(page, limit);
+		var facts = physical < 0 ? null : base.eager(summaryOrdinal(), plane);
+		return facts != null && facts.pages == basePages() ? facts.pairGap(physical, left, right, limit) : 0;
+	}
+
+	@Override
 	public int lexicalPrefixGap(long page, int scalar, int limit) {
 		if (base == null || limit <= 0 || LmdbAdjacencyPlane.isOutgoing(plane)) {
 			return 0;

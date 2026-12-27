@@ -17,7 +17,6 @@ import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -45,7 +44,6 @@ final class LmdbAdjacencyCheckpoint {
 	private final ValueStore values;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final LmdbNodePredicateOptions projection;
-	private final String openingLocale = Locale.getDefault().toLanguageTag();
 	private final LmdbSnapshotFiles.Configuration configuration;
 
 	// A concurrent discard or commit must win over a late allocation refusal from the restore worker.
@@ -100,7 +98,6 @@ final class LmdbAdjacencyCheckpoint {
 	private Thread writer;
 	private LmdbSnapshotJournal journal;
 	private byte[] descriptorDigest;
-	private boolean stamped;
 	private PostingReference recovered;
 	private WeakReference<LmdbInMemoryAdjacencyIndex> recoverable;
 
@@ -131,7 +128,7 @@ final class LmdbAdjacencyCheckpoint {
 		this.account = account;
 		this.projection = projection;
 		this.configuration = files
-				.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection, openingLocale));
+				.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
 	}
 
 	@FunctionalInterface
@@ -187,13 +184,13 @@ final class LmdbAdjacencyCheckpoint {
 			long imageStart = System.nanoTime();
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
 			if (requireExistingPostings) {
-				LmdbSnapshotCodec.check(work.stamped && index.summaries() != null && !index.lacksSummaries());
+				LmdbSnapshotCodec.check(index.summaries() != null && !index.lacksSummaries());
 			}
 			boolean supplement = !work.hasReplay && index.summaries() != null && index.summaries().hasMissingOwners();
 			// A joint suffix binds its companion to the original parent. Attach only to that geometry,
 			// before folding the authenticated edits. A later open must verify the same pair again.
 			boolean replayable = work.hasReplay;
-			boolean compact = work.stamped && LmdbTrigramIndex.unicodeEnabled();
+			boolean compact = LmdbTrigramIndex.unicodeEnabled();
 			if ((requireExistingPostings || work.stalePostings || supplement || compact)
 					&& reference != null && index.summaries() != null) {
 				try {
@@ -224,7 +221,7 @@ final class LmdbAdjacencyCheckpoint {
 				// The parent and the frame containing the type were authenticated before optional
 				// decoding. A reader declining those postings can still carry their original digest.
 				// Reopen verifies the whole companion again before attaching any owner.
-				replayable |= work.stamped && work.typedCompanion;
+				replayable |= work.typedCompanion;
 			}
 			if (requireExistingPostings) {
 				LmdbSnapshotCodec.check(!work.staleRegularStamp && !work.refusedCompact && !work.repairCompact);
@@ -315,7 +312,6 @@ final class LmdbAdjacencyCheckpoint {
 				lastStart = System.nanoTime();
 				journal = suffix;
 				descriptorDigest = digest;
-				stamped = work.stamped;
 				if (reference != null) {
 					recovered = new PostingReference(digest, reference, false, replayable);
 				}
@@ -643,7 +639,6 @@ final class LmdbAdjacencyCheckpoint {
 						}
 					} else if (written != null) {
 						descriptorDigest = written;
-						stamped = work.stamped;
 						// A fresh primary superseded the opening seal before its writer started.
 						if (compact != null && startupSeal == StartupSeal.SUPERSEDED) {
 							recovered = new PostingReference(written, compact, true, true);
@@ -694,7 +689,6 @@ final class LmdbAdjacencyCheckpoint {
 			journal.close();
 			journal = null;
 			descriptorDigest = null;
-			stamped = false;
 			recovered = null;
 			recoverable = null;
 		}
@@ -749,13 +743,9 @@ final class LmdbAdjacencyCheckpoint {
 			if (descriptorDigest == null || !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()) {
 				return null;
 			}
-			// Only stamped descriptors are locale-independent. Recheck all other inputs, including
-			// worker and projection settings omitted from the structural key, against this opening.
-			var locale = stamped ? openingLocale : Locale.getDefault().toLanguageTag();
-			var current = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection,
-					locale));
-			if (!Arrays.equals(configuration.legacy(), current.legacy())
-					|| stamped && !Arrays.equals(configuration.structural(), current.structural())) {
+			var current = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+			if (!Arrays.equals(configuration.sessionSettings(), current.sessionSettings())
+					|| !Arrays.equals(configuration.structural(), current.structural())) {
 				return null;
 			}
 			boolean sameParent = recovered != null && recovered.parent == descriptorDigest;

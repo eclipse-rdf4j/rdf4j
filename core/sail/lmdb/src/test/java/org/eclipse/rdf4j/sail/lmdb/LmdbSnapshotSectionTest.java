@@ -36,6 +36,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -48,6 +49,61 @@ class LmdbSnapshotSectionTest {
 
 	private static LmdbSnapshotInput input(byte[] bytes) {
 		return new LmdbSnapshotInput(new ByteArrayInputStream(bytes), null);
+	}
+
+	@Test
+	void rejectsUnsectionedProjectionWriter(@TempDir Path directory) throws IOException {
+		var budget = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var store = new TripleStore(directory.toFile(), new LmdbStoreConfig("spoc,posc"), null)) {
+			store.startTransaction();
+			store.storeTriple(ValueIds.createId(ValueIds.T_URI, 1), ValueIds.createId(ValueIds.T_URI, 2),
+					ValueIds.createId(ValueIds.T_URI, 3), 0, true);
+			store.commit();
+			try (var family = new LmdbAdjacencyBuildTxnFamily(store, 1);
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), budget,
+							1L << 20, 1L << 16, 1, null, LmdbNodePredicateOptions.ALL_PLANES);
+					var out = new LmdbSnapshotOutput(new ByteArrayOutputStream(), OutputStream.nullOutputStream())) {
+				assertNotNull(base.nodePredicateIndexOrNull());
+				assertThrows(IOException.class, () -> LmdbSnapshotCodec.write(base, out));
+			}
+		}
+		assertEquals(0, budget.totalChargedBytes());
+	}
+
+	@Test
+	void rejectsUnsectionedTrigramWriter() throws IOException {
+		var budget = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var summary = LmdbCharacterSummary.create(budget, MemoryKind.JAVA_METADATA);
+				var out = new LmdbSnapshotOutput(new ByteArrayOutputStream(), OutputStream.nullOutputStream())) {
+			summary.enableTrigrams(budget);
+			assertTrue(summary.hasTrigrams());
+			assertThrows(IOException.class, () -> summary.writeSnapshot(out));
+		}
+		assertEquals(0, budget.totalChargedBytes());
+	}
+
+	@Test
+	void rejectsUnsectionedTrigramReader() throws IOException {
+		var budget = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		try (var summary = LmdbCharacterSummary.create(budget, MemoryKind.JAVA_METADATA);
+				var trigrams = LmdbTrigramIndex.create(budget);
+				var out = new LmdbSnapshotOutput(descriptor, OutputStream.nullOutputStream())) {
+			summary.writeSnapshot(out);
+			byte[] prefix = descriptor.toByteArray();
+			descriptor.reset();
+			descriptor.write(prefix, 0, prefix.length - 1);
+			out.writeBoolean(true);
+			trigrams.writeSnapshot(out);
+		}
+		try (var source = input(descriptor.toByteArray())) {
+			assertThrows(IOException.class, () -> {
+				try (var ignored = LmdbCharacterSummary.readSnapshot(source, budget)) {
+					fail("accepted unframed trigram payload");
+				}
+			});
+		}
+		assertEquals(0, budget.totalChargedBytes());
 	}
 
 	@Test
