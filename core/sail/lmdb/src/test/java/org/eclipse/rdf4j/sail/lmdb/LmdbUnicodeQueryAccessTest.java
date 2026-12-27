@@ -19,6 +19,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntFunction;
 
@@ -84,6 +85,7 @@ class LmdbUnicodeQueryAccessTest {
 			var cases = new ArrayList<Executable>();
 			for (var condition : List.of(new Search("東1京", 4, 2), new Search("08020", 2, 1), new Search("😀!→", 1, 1),
 					new Search("loǥ", 1, 1), new Search("helmet", 1, 1), new Search("🤖!→", 0, 0),
+					new Search("🚁!→", 0, 0),
 					new Search("東1", 5, 3))) {
 				cases.add(() -> condition.check(db, generic));
 			}
@@ -317,6 +319,194 @@ class LmdbUnicodeQueryAccessTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "\"The", "1A2B3C", "AC-DC", "i\u0307stanbuł" })
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void heldOutNeedlesUseSelectiveIncomingWindows(String needle, @TempDir File directory) throws Exception {
+		boolean title = needle.equals("\"The");
+		boolean lower = needle.startsWith("i");
+		String predicate = title ? "http://www.wikidata.org/prop/direct/P1476"
+				: "http://www.w3.org/2000/01/rdf-schema#label";
+		String haystack = lower ? "LCASE(STR(?label))" : "STR(?label)";
+		String query = title
+				? "SELECT ?s ?o WHERE { ?s <" + predicate
+						+ "> ?o FILTER(CONTAINS(STR(?o), \"\\\"The\")) } ORDER BY STR(?s) LIMIT 65536"
+				: "SELECT ?item ?label WHERE { ?item <" + predicate
+						+ "> ?label . FILTER(CONTAINS(" + haystack + ", \"" + needle + "\")) } LIMIT 25";
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			// Fund the mixed Unicode windows and a two-batch common folded stream. Keep
+			// ordinary wildcard pairs broad enough that they cannot drive these searches.
+			var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL - 1, LmdbLexicalAnchors.ALL);
+			seedFolded(directory, generic, LOWER_KEYS, predicate, 1, sampling, i -> {
+				String text = switch (i) {
+				case 0 -> lower ? "İSTANBUŁ" : needle;
+				case LOWER_KEYS - 1 -> needle;
+				case 1 -> lower ? "ISTANBUŁ" : needle.toLowerCase(Locale.ROOT);
+				case 2 -> switch (needle) {
+				case "\"The" -> "\"Th The";
+				case "AC-DC" -> "AC- C-D -DC";
+				// The folded posting can use "stanbu", but the full filter still requires both ends.
+				case "i\u0307stanbuł" -> "stanbu";
+				default -> "1A2 A2B 2B3 B3C";
+				};
+				default -> switch (needle) {
+				case "\"The" -> "The ";
+				case "AC-DC" -> "AC/DC ";
+				default -> "A1B2C3 ";
+				};
+				};
+				return VF.createLiteral("😀" + text + i, "en");
+			});
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection(); var reference = generic.prepareTupleQuery(query).evaluate()) {
+				var expected = reference.stream().toList();
+				assertThat(expected).hasSize(4);
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var base = direct.publishedStateForTest().base();
+				var plane = base.eager(base.bindPredicate(backing.valueStore().getId(VF.createIRI(predicate))),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				var profile = plane.characters.profile(needle, lower);
+				var actual = (SailTupleQuery) db.prepareTupleQuery(query);
+				actual.setLmdbResultCacheRequested(false);
+				var report = actual.explain(Explanation.Level.Telemetry);
+				var root = report.toGenericPlanNode();
+				try (var answers = actual.evaluate()) {
+					var rows = answers.stream().toList();
+					if (title) {
+						assertThat(rows).containsExactlyElementsOf(expected);
+					} else {
+						assertThat(rows).containsExactlyInAnyOrderElementsOf(expected);
+					}
+				}
+				assertThat(work(root, "lexicalDigitPostingOpensActual")).isZero();
+				assertThat(profile).isNotNull();
+				assertThat(work(root, "lexicalCandidateScansActual")).isOne();
+				assertThat(profile.maximumIds()).isBetween(4L, 64L);
+				assertThat(work(root, "lexicalCandidateIdsActual")).isBetween(4L, 64L);
+				assertThat(work(root, "dictionaryBatchRootsActual")).isZero();
+				if (title) {
+					assertThat(work(root, "nativeTopKCandidatesActual")).isEqualTo(4);
+					var missed = query.replace("The", "THE");
+					var other = (SailTupleQuery) db.prepareTupleQuery(missed);
+					other.setForcedLmdbExecutionStrategy("irKernelInterpreted");
+					other.setLmdbResultCacheRequested(false);
+					var trace = other.explain(Explanation.Level.Telemetry);
+					assertThat(trace.toString()).contains("strategy: irKernelInterpreted");
+					var empty = trace.toGenericPlanNode();
+					assertThat(work(empty, "lexicalCandidateIdsActual")).isBetween(4L, 64L);
+					assertThat(work(empty, "dictionaryBatchRootsActual")).isZero();
+					try (var answers = other.evaluate();
+							var control = generic.prepareTupleQuery(missed).evaluate()) {
+						assertThat(control.hasNext()).isFalse();
+						assertThat(answers.hasNext()).isFalse();
+					}
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void dottedIUsesOnlyMandatoryFoldedFragment(@TempDir File directory) throws Exception {
+		String needle = "i\u0307stanbuł";
+		String predicate = "http://www.w3.org/2000/01/rdf-schema#label";
+		String query = "SELECT ?item ?label WHERE { ?item <" + predicate
+				+ "> ?label . FILTER(CONTAINS(LCASE(STR(?label)), '" + needle + "')) } LIMIT 25";
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			seedFolded(directory, generic, LOWER_KEYS, predicate, i -> VF.createLiteral(switch (i) {
+			case 0 -> "İSTANBUŁ";
+			case 1 -> "ISTANBUŁ";
+			case 2 -> "İSTANBUL";
+			case LOWER_KEYS - 1 -> "explicit " + needle;
+			default -> "background-" + i;
+			}, "en"));
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection(); var reference = generic.prepareTupleQuery(query).evaluate()) {
+				var expected = reference.stream().toList();
+				assertThat(expected).hasSize(4);
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				direct = store.getBackingStore().directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var checks = new ArrayList<Executable>();
+				for (var route : List.of("auto", "irKernel", "irKernelInterpreted")) {
+					checks.add(() -> {
+						var actual = (SailTupleQuery) db.prepareTupleQuery(query);
+						actual.setLmdbResultCacheRequested(false);
+						if (!route.equals("auto")) {
+							actual.setForcedLmdbExecutionStrategy(route);
+						}
+						var report = actual.explain(Explanation.Level.Telemetry);
+						try (var answers = actual.evaluate()) {
+							assertThat(answers.stream().toList()).as(route)
+									.containsExactlyInAnyOrderElementsOf(expected);
+						}
+						var root = report.toGenericPlanNode();
+						assertThat(work(root, "lexicalCandidateScansActual")).as("%s %s", route, report).isOne();
+						assertThat(work(root, "lexicalCandidateIdsActual")).as(route).isEqualTo(4);
+						assertThat(work(root, "dictionaryBatchRootsActual")).as(route).isZero();
+						if (!route.equals("auto")) {
+							String engine = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+							assertThat(work(root, "nativeIr" + engine + "FillEntriesActual")).as(route).isPositive();
+							assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).as(route).isEqualTo(4);
+						}
+					});
+				}
+				assertAll(checks);
+				// A blank node makes STR fail. Rebinding a retained query must apply the
+				// original expression even if both constants select the same posting.
+				for (var conn : List.of(db, generic)) {
+					conn.add(VF.createIRI("urn:blank"), VF.createIRI(predicate), VF.createBNode());
+				}
+				String parameterized = query.replace("'" + needle + "'", "?needle");
+				var actual = (SailTupleQuery) db.prepareTupleQuery(parameterized);
+				actual.setLmdbResultCacheRequested(false);
+				var oracleQuery = generic.prepareTupleQuery(parameterized);
+				for (String bound : List.of(needle, needle + "!", needle)) {
+					actual.setBinding("needle", VF.createLiteral(bound));
+					oracleQuery.setBinding("needle", VF.createLiteral(bound));
+					try (var rows = actual.evaluate(); var oracleRows = oracleQuery.evaluate()) {
+						assertThat(rows.stream().toList()).hasSize(bound.equals(needle) ? 4 : 0)
+								.containsExactlyInAnyOrderElementsOf(oracleRows.stream().toList());
+					}
+				}
+				// An IRI is not a valid second argument to CONTAINS.
+				actual.setBinding("needle", VF.createIRI("urn:invalid"));
+				oracleQuery.setBinding("needle", VF.createIRI("urn:invalid"));
+				try (var rows = actual.evaluate(); var oracleRows = oracleQuery.evaluate()) {
+					assertThat(rows.hasNext()).isFalse();
+					assertThat(oracleRows.hasNext()).isFalse();
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
 	private static Literal foldedLabel(int index) {
 		return VF.createLiteral(switch (index) {
 		case 0 -> "Tromsø";
@@ -342,6 +532,11 @@ class LmdbUnicodeQueryAccessTest {
 
 	private static void seedFolded(File directory, RepositoryConnection generic, int subjects, String iri,
 			int copies, IntFunction<Literal> labels) throws Exception {
+		seedFolded(directory, generic, subjects, iri, copies, new LmdbTrigramIndex.Sampling(2052, 0), labels);
+	}
+
+	private static void seedFolded(File directory, RepositoryConnection generic, int subjects, String iri,
+			int copies, LmdbTrigramIndex.Sampling sampling, IntFunction<Literal> labels) throws Exception {
 		var config = MappedPostingFixture.config(false).setInlineLiterals(false).setValueOverlayEnabled(false);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
@@ -382,7 +577,7 @@ class LmdbUnicodeQueryAccessTest {
 				assertThat(plane.characters).isNull();
 				plane.characters = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
 				var chars = plane.characters;
-				chars.enableTrigrams(account, new LmdbTrigramIndex.Sampling(2052, 0),
+				chars.enableTrigrams(account, sampling,
 						695_154_989L, LmdbTrigramIndex.Alphabet.of(""), false);
 				for (int i = 0; i < LOWER_KEYS; i++) {
 					var value = labels.apply(i);
@@ -474,7 +669,16 @@ class LmdbUnicodeQueryAccessTest {
 				assertThat(scans).as(description).isZero();
 				return;
 			}
-			assertThat(scans).as(description).isOne();
+			if (!route.equals("auto") && needle.equals("🚁!→")) {
+				// No helicopter appears anywhere. All shards can prove the miss before opening a posting.
+				long pages = work(root, "lexicalPagesConsideredActual");
+				assertThat(pages).as(description).isGreaterThanOrEqualTo(KEYS / 1024L);
+				assertThat(work(root, "lexicalPrefixPagesSkippedActual")).as(description).isEqualTo(pages);
+				assertThat(work(root, "lexicalPagesRejectedActual")).as(description).isEqualTo(pages);
+				assertThat(scans).as(description).isZero();
+			} else {
+				assertThat(scans).as(description).isOne();
+			}
 			assertThat(ids).as(description).isBetween((long) distinctObjects, KEYS / 256L);
 			if (needle.equals("東1京") || needle.equals("tromsø") || needle.equals("asσ")) {
 				// Exercise residual rejection without relying on an exact collision count.
@@ -515,6 +719,9 @@ class LmdbUnicodeQueryAccessTest {
 			case 7 -> VF.createLiteral("A😀!→Z");
 			case 8 -> VF.createLiteral("loǥ");
 			case 9 -> VF.createLiteral("LOǤ");
+			// The absent robot triple must reach the posting even after shard scalar and pair checks.
+			// Offer both adjacent pairs in one literal without making the original condition true.
+			case 10 -> VF.createLiteral("A🤖! and !→Z");
 			default -> VF.createLiteral("n-" + Integer.toOctalString(i));
 			};
 			for (var writer : stores) {

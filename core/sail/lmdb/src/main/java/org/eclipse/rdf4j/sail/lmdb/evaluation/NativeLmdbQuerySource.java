@@ -2166,6 +2166,12 @@ public interface NativeLmdbQuerySource {
 				return rowAt(rowCount() - 1);
 			}
 
+			/** True only when the last row cannot continue on a subsequent page. */
+			@InternalUseOnly
+			default boolean lastRowComplete() {
+				return false;
+			}
+
 			/** Upper bound on each physical row's quad count. A logical row may span several pages. */
 			@InternalUseOnly
 			default long headerMaxRowDegree() {
@@ -3632,6 +3638,11 @@ public interface NativeLmdbQuerySource {
 		}
 	}
 
+	/** Expected work only. Neither value can certify coverage, size a buffer or prove a miss. */
+	@InternalUseOnly
+	record LexicalSegmentEstimate(long expectedIds, long expectedSegmentProbes) {
+	}
+
 	@InternalUseOnly
 	interface AccessMetadata {
 		AccessMetadata UNAVAILABLE = new AccessMetadata() {
@@ -3669,6 +3680,12 @@ public interface NativeLmdbQuerySource {
 		/** Zero-based rank within the same cached plane. Empty ends the bounded pricing sample. */
 		default OptionalLong largestIncomingPredicate(int rank) {
 			return rank == 0 ? largestIncomingPredicate() : OptionalLong.empty();
+		}
+
+		/** Optional advice for a complete folded segment driver without a posting profile. */
+		@InternalUseOnly
+		default LexicalSegmentEstimate foldedSegmentEstimate(long predicate, String needle) {
+			return null;
 		}
 
 		/** Incoming object postings without opening a cursor. Null when no complete driver can be priced. */

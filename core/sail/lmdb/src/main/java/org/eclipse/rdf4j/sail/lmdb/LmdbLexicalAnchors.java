@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.SlabCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPostingTelemetry.Witnesses;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 
@@ -1477,12 +1478,37 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			this.visible = visible;
 		}
 
+		LexicalSegmentEstimate estimate() {
+			if (frequencies == null || runs != null || groups.isEmpty() || unicode() || partialLast(keys)) {
+				return null;
+			}
+			// Promotion omits the prefix and collisions can inflate the count. Never infer an empty
+			// posting from zero, or use a clamped hot counter to size the remaining work.
+			int events = frequency(keys[0]);
+			if (events <= 0 || events >= SATURATED - 1) {
+				return null;
+			}
+			// populationBytes restores packing savings. Allow at least one head per nonempty group.
+			long segments = Math.max(groups.size(), Math.ceilDiv(populationBytes() - TRACKING_BYTES,
+					(long) CAPACITY * Integer.BYTES));
+			return new LexicalSegmentEstimate(events, segments * keys.length);
+		}
+
 		LexicalPostingProfile profile() {
 			return LmdbLexicalAnchors.this.profile(keys);
 		}
 
 		boolean needsRepair() {
 			return keys.length == 1 && partialLast(keys);
+		}
+
+		// A lone segmented window does not constrain both ends of a longer needle. The
+		// low bits identify a nonterminal sampled window even with successor storage off.
+		int oppositeEnd(String needle) {
+			if (keys.length != 1 || runs != null || successorBits != 0 || needle.length() < 6) {
+				return -1;
+			}
+			return (keys[0] & MASK) == 0 ? 0 : needle.offsetByCodePoints(needle.length(), -3);
 		}
 
 		ToIntFunction<long[]> open() {

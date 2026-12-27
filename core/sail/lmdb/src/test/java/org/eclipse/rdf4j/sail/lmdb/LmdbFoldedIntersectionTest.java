@@ -66,7 +66,11 @@ class LmdbFoldedIntersectionTest {
 			assertEquals(profile.minimumReads(), stream.minimumPostingReads());
 			assertEquals(0, profile.sortUnits());
 			assertTrue(profile.searchSteps() >= 105_250);
-			assertEquals(3 + 4 + 16 + 26, checks[0]);
+			// Three driver frames. Each peer opens its tail, checks the next frame's
+			// fence and jumps directly to its oldest frame containing the shared IDs.
+			assertEquals(3 + 3 * 3, checks[0]);
+			assertEquals(0, stream.applyAsInt(batch));
+			assertEquals(3 + 3 * 3, checks[0]);
 			assertThrows(CancellationException.class, () -> index.candidateBatches("helmet", true, () -> {
 				throw new CancellationException();
 			}).applyAsInt(batch));
@@ -304,9 +308,11 @@ class LmdbFoldedIntersectionTest {
 			checks[0] = 0;
 			var cursor = index.candidateBatches("abcd", true, () -> checks[0]++);
 			assertEquals(0, cursor.applyAsInt(batch));
+			// Each driver frame polls once. One peer tail and one fence check
+			// suffice to rule out the entire strictly higher chain.
+			assertEquals(17 + 2, checks[0]);
 			assertEquals(0, cursor.applyAsInt(batch));
-			// The first driver ID seeks through the whole peer. Both lists are exhausted once.
-			assertEquals(17 + 24, checks[0]);
+			assertEquals(17 + 2, checks[0]);
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

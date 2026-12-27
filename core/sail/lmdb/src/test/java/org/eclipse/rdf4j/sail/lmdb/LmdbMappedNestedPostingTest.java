@@ -45,7 +45,11 @@ class LmdbMappedNestedPostingTest {
 	private static final String PAIR = MappedPostingFixture.PAIR;
 	private static final String A = "CONTAINS(STR(?o), 'qzx')";
 
-	private record Case(String second, String mandatory, int rows, int probes, int attempts, boolean repair) {
+	private record Case(String second, String mandatory, int rows, int probes, int attempts, boolean repair,
+			boolean nested) {
+		Case(String second, String mandatory, int rows, int probes, int attempts, boolean repair) {
+			this(second, mandatory, rows, probes, attempts, repair, false);
+		}
 	}
 
 	@Test
@@ -79,8 +83,12 @@ class LmdbMappedNestedPostingTest {
 			assertThat(postings.profile("qzx", false).maximumIds()).isEqualTo(wide ? 900 : 2);
 			assertThat(postings.profile("abc", false).maximumIds()).isEqualTo(wide ? 900 : 3);
 			if (!wide) {
+				// A single object overlaps both branches and binds two subjects. The second branch
+				// must still reject object 1 after pruning, despite its positive abc posting.
+				check(reader, labels, new Case("abc", PAIR, 2, 4, 0, false, true));
 				// The unpriced one-character arm must still find label 4096 in the repair tile.
 				check(reader, labels, new Case("4", PAIR, 5, 272, 1, true));
+				check(reader, labels, new Case("4", PAIR, 4, 272, 1, true, true));
 			} else {
 				// The punctuation pair has no usable stream. Keep the union as a fallback.
 				check(reader, labels, new Case("abc", "--", 1800, 1799, 1, false));
@@ -96,7 +104,14 @@ class LmdbMappedNestedPostingTest {
 
 	private static void check(RepositoryConnection reader, List<Literal> labels, Case scenario) {
 		String other = "CONTAINS(STR(?o), '" + scenario.mandatory + "')";
-		String either = "(" + A + " || CONTAINS(STR(?o), '" + scenario.second + "'))";
+		String right = "CONTAINS(STR(?o), '" + scenario.second + "')";
+		if (scenario.nested) {
+			String residual = "!CONTAINS(STR(?o), '1')";
+			String reversed = "(" + residual + " && " + right + ")";
+			right = "(" + right + " && " + residual + ")";
+			verify(reader, labels, "(" + reversed + " || " + A + ") && " + other, scenario);
+		}
+		String either = "(" + A + " || " + right + ")";
 		for (String condition : List.of(either + " && " + other, other + " && " + either)) {
 			verify(reader, labels, condition, scenario);
 		}
@@ -114,7 +129,8 @@ class LmdbMappedNestedPostingTest {
 		expected.add(List.of(VF.createIRI("urn:other"), labels.get(0)));
 		for (int i = 0; i < labels.size(); i++) {
 			String text = labels.get(i).getLabel();
-			if (text.contains(scenario.mandatory) && (text.contains("qzx") || text.contains(scenario.second))) {
+			boolean second = text.contains(scenario.second) && (!scenario.nested || !text.contains("1"));
+			if (text.contains(scenario.mandatory) && (text.contains("qzx") || second)) {
 				expected.add(List.of(VF.createIRI("urn:item"), labels.get(i)));
 			}
 		}

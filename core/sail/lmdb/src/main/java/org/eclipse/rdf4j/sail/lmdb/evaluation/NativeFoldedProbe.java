@@ -192,7 +192,7 @@ final class NativeFoldedProbe {
 			if (needle.indexOf(point) == at) {
 				lowerScalars |= 1L << at;
 				size++;
-				if (count != 0 && point >= 0x400) {
+				if (count != 0 && point >= 0x400 && coveredSpellings(point, count)) {
 					scalars |= 1L << at;
 					size += 1 + count;
 				}
@@ -264,20 +264,59 @@ final class NativeFoldedProbe {
 		if (point >= 'a' && point <= 'z' && point != 'i') {
 			return point == 'k' ? 3 : 2;
 		}
-		if (point >= 0x430 && point <= 0x44f) {
+		if (point == 'i' || point == 0x0307 || point == 'σ' || point == 'ς'
+				|| Character.toLowerCase(point) != point) {
+			return 0;
+		}
+		if (point == 'ß') {
 			return 2;
 		}
-		if (point >= '0' && point <= '9' || point >= 0x7c0 && point <= 0x7f5
-				|| point >= 0x3041 && point <= 0x3096 || point >= 0x30a1 && point <= 0x30fa
-				|| point >= 0x4e00 && point <= 0x9fff || point >= 0xac00 && point <= 0xd7a3
+		if (alternative(point) >= 0) {
+			return 3;
+		}
+		int upper = Character.toUpperCase(point);
+		if (upper != point && Character.toLowerCase(upper) == point) {
+			return 2;
+		}
+		if (Character.isLetterOrDigit(point) || point >= 0x7c0 && point <= 0x7f5
 				|| point >= 0x1f300 && point <= 0x1faff) {
 			return 1;
 		}
 		return 0;
 	}
 
+	// Raw scalar masks start at U+0400. A capital such as Ⱥ is below this
+	// threshold even though its lowercase is above it. Pair masks cover both.
+	private static boolean coveredSpellings(int point, int count) {
+		for (int i = 1; i < count; i++) {
+			if (raw(point, i) < 0x400) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	static int raw(int point, int variant) {
-		return variant == 0 ? point : variant == 1 ? point - 32 : 0x212a;
+		if (variant == 0) {
+			return point;
+		}
+		if (variant == 1) {
+			return point == 'ß' ? 0x1e9e : Character.toUpperCase(point);
+		}
+		return alternative(point);
+	}
+
+	// Extra single-scalar preimages beyond the lower and upper forms. The exhaustive
+	// locale test checks these against the same whole-string conversion as the filter.
+	private static int alternative(int point) {
+		return switch (point) {
+		case 'k' -> 0x212a;
+		case 'å' -> 0x212b;
+		case 'ǆ', 'ǉ', 'ǌ', 'ǳ' -> Character.toTitleCase(point);
+		case 'θ' -> 0x03f4;
+		case 'ω' -> 0x2126;
+		default -> -1;
+		};
 	}
 
 	// Test the combined raw and lowercase evidence first on the currently bound plane.

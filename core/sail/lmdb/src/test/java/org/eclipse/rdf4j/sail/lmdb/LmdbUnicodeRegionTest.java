@@ -364,6 +364,52 @@ class LmdbUnicodeRegionTest {
 		assertEquals(0L, account.totalChargedBytes());
 	}
 
+	@Test
+	@DefaultLocale("tr")
+	void dottedILocaleDeclinesFoldedCandidates() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = index(account, LARGE)) {
+			add(index, 1, "İSTANBUŁ");
+			publish(index);
+			String needle = "i\u0307stanbuł";
+			assertNull(index.profile(needle, true));
+			assertNull(index.candidates(needle, true));
+			assertNull(index.candidateBatches(needle, true, null));
+			assertNotNull(index.profile("stanbu", false));
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	void dottedIFragmentPreservesCompleteStreamAcrossBatchBoundary() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = index(account, LARGE)) {
+			for (int i = 1; i <= 4097; i++) {
+				add(index, i, i % 2 == 0 ? "İSTA" : "i\u0307sta");
+			}
+			publish(index);
+			String needle = "i\u0307sta";
+			assertNull(index.candidates(needle, true));
+			assertEquals(index.profile("sta", true), index.profile(needle, true));
+			var stream = index.candidateBatches(needle, true, null);
+			assertNotNull(stream);
+			var ids = new long[4096];
+			var seen = new HashSet<Long>();
+			for (int n; (n = stream.applyAsInt(ids)) > 0;) {
+				for (int i = 0; i < n; i++) {
+					assertTrue(seen.add(ids[i]));
+				}
+			}
+			assertEquals(4097, seen.size());
+			for (int i = 1; i <= 4097; i++) {
+				assertTrue(seen.contains(id(i)));
+			}
+			// Do not join short runs across the combining mark.
+			assertNull(index.profile("ab\u0307cd", true));
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
 	private static LmdbTrigramIndex index(LmdbAdjacencyMemoryAccount account, long keys) {
 		return LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, keys, LmdbTrigramIndex.Alphabet.of(""), false);
 	}

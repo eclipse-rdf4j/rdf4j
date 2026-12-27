@@ -2795,6 +2795,43 @@ final class LmdbNativeLexicalCandidates {
 									recipe.needle(), profile.maximumIds(), lower, minimum);
 		}
 
+		// Declining an Offer must never turn this advice into an executable posting or allocation bound.
+		LmdbNativeCostQuote segmentEstimate(RowState row) {
+			if (probe != Probe.NONE || row.remainingDemand().bounded() || mask != (1L << labels.o.slot)
+					|| !LmdbNativePageFilterCursor.eligible(labels, filter, mask, row)) {
+				return null;
+			}
+			var choices = anchors(filter, labels.o.slot);
+			if (choices == null || choices.size != 1 || !directFoldedStr(filter, choices.options[0])) {
+				return null;
+			}
+			var metadata = row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null) {
+				return null;
+			}
+			long predicate = labels.p.constant;
+			var estimate = metadata.foldedSegmentEstimate(predicate, choices.options[0].needle());
+			if (estimate == null || estimate.expectedIds() <= 0 || estimate.expectedSegmentProbes() <= 0) {
+				return null;
+			}
+			long statements = labels.population.predicateRows();
+			long objects = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+			if (objects <= 0 || objects > statements || estimate.expectedIds() >= objects) {
+				return null;
+			}
+			double ids = estimate.expectedIds();
+			double rows = ids * ((double) statements / objects);
+			var work = LmdbNativeCostVector.builder()
+					.add(Feature.MEMBERSHIP_TEST, 0, estimate.expectedSegmentProbes(), Double.POSITIVE_INFINITY)
+					.add(Feature.ADJACENCY_PROBE, 0, ids, Double.POSITIVE_INFINITY)
+					.add(Feature.INTERPRETED_ROW, 0, ids, Double.POSITIVE_INFINITY)
+					.add(NativeScalarCosts.additionalFilter(filter).scale(ids))
+					.add(Feature.SCANNED_ROW, 0, rows, Double.POSITIVE_INFINITY)
+					.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, Double.POSITIVE_INFINITY);
+			return new LmdbNativeCostQuote(LmdbNativeCostVector.point(Feature.OPEN, 1), work.build(), rows, false,
+					false);
+		}
+
 		// Price the posting driver before opening it. Only the array path sorts all inputs up front.
 		Offer offer(RowState row) {
 			if ((probe != Probe.NONE && probe != Probe.JOIN) || row.remainingDemand().bounded()
@@ -3387,7 +3424,7 @@ final class LmdbNativeLexicalCandidates {
 		if (expr instanceof And both) {
 			return collect(both.getRightArg(), plan, slot, collect(both.getLeftArg(), plan, slot, choices));
 		}
-		var recipe = containsRecipe(expr, plan, slot);
+		var recipe = necessaryRecipe(expr, plan, slot);
 		if (recipe == null) {
 			return choices;
 		}
@@ -3447,28 +3484,42 @@ final class LmdbNativeLexicalCandidates {
 		return recipe == null || recipe.mode() == CaseMode.UPPER || !recipe.supportsDefaultLocale() ? null : recipe;
 	}
 
-	// A literal prefix implies containment. Only the original filter can certify the boundary.
-	// The algebra optimizer may already have rewritten an anchored regex to starts-with.
-	private static Recipe unionArm(ValueExpr expr, NativeScalarPlan plan, int slot) {
-		if (expr instanceof Regex regex && LmdbNativeStructuralFilter.boundedRegex(regex)) {
+	// The algebra optimizer can rewrite regex literals as CONTAINS, STRSTARTS or
+	// STRENDS. Only the original filter can decide boundaries, flags and errors.
+	private static Recipe necessaryRecipe(ValueExpr expr, NativeScalarPlan plan, int slot) {
+		if (expr instanceof And) {
+			return mandatoryArm(collect(expr, plan, slot, null));
+		}
+		if (expr instanceof Regex regex) {
 			String pattern = LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getPatternArg());
-			return pattern.startsWith("^") && pattern.indexOf('.') < 0
-					? postingRecipe(regex.getArg(), pattern.substring(1), plan, slot)
-					: null;
+			String flags = regex.getFlagsArg() == null ? ""
+					: LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getFlagsArg());
+			String needle = NativeRegexAnchor.required(pattern, flags);
+			var recipe = postingRecipe(regex.getArg(), needle, plan, slot);
+			if (recipe == null || flags.indexOf('i') < 0 || recipe.mode() == CaseMode.LOWER) {
+				return recipe;
+			}
+			var folded = LmdbNativeStringMatcher.compile(needle, Kind.CONTAINS, CaseMode.LOWER);
+			return folded != null && folded.supportsDefaultLocale() ? folded : null;
 		}
 		if (expr instanceof FunctionCall call && call.getArgs().size() == 2
 				&& LmdbNativeFunctionLibrary.entry(call) != null
-				&& KernelScalar.operation(call) == KernelScalar.Operation.STARTS_WITH) {
+				&& (KernelScalar.operation(call) == KernelScalar.Operation.STARTS_WITH
+						|| KernelScalar.operation(call) == KernelScalar.Operation.ENDS_WITH)) {
 			return postingRecipe(call.getArgs().getFirst(),
 					LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1)), plan, slot);
 		}
 		return containsRecipe(expr, plan, slot);
 	}
 
+	// Keep the entire disjunction as residual. A conjunction can supply a single
+	// mandatory condition even if the other operands require value verification.
+	private static Recipe mandatoryArm(Anchors choices) {
+		return choices != null && choices.size == 1 ? choices.options[0] : null;
+	}
+
 	private static Recipe unionArm(NativeBooleanFilter filter, int slot) {
-		filter = LmdbNativeStructuralPlan.inspect(filter);
-		var plan = scalarPlan(filter instanceof FragmentTruthFilter fragment ? fragment.exactFilter() : filter, slot);
-		return plan == null ? null : unionArm(plan.expression(), plan, slot);
+		return mandatoryArm(anchors(filter, slot));
 	}
 
 	private enum UnionUse {
@@ -3590,14 +3641,14 @@ final class LmdbNativeLexicalCandidates {
 			NativeScalarPlan plan, Or or, UnionUse use) {
 		var nested = or.getLeftArg() instanceof Or ? or.getLeftArg() : or.getRightArg();
 		if (use.canExtend() && nested instanceof Or inner) {
-			var pair = union(filter, slot, row, predicate, unionArm(inner.getLeftArg(), plan, slot),
-					unionArm(inner.getRightArg(), plan, slot), use.allowCorrections());
+			var pair = union(filter, slot, row, predicate, necessaryRecipe(inner.getLeftArg(), plan, slot),
+					necessaryRecipe(inner.getRightArg(), plan, slot), use.allowCorrections());
 			var leaf = inner == or.getLeftArg() ? or.getRightArg() : or.getLeftArg();
-			return extend(filter, slot, row, predicate, pair, unionArm(leaf, plan, slot),
+			return extend(filter, slot, row, predicate, pair, necessaryRecipe(leaf, plan, slot),
 					use.allowCorrections());
 		}
-		return union(filter, slot, row, predicate, unionArm(or.getLeftArg(), plan, slot),
-				unionArm(or.getRightArg(), plan, slot), use.allowCorrections());
+		return union(filter, slot, row, predicate, necessaryRecipe(or.getLeftArg(), plan, slot),
+				necessaryRecipe(or.getRightArg(), plan, slot), use.allowCorrections());
 	}
 
 	// Only extend a mandatory conjunct, never the standalone or streaming driver. All three
@@ -4167,6 +4218,7 @@ final class LmdbNativeLexicalCandidates {
 			filter = fragment.exactFilter();
 		}
 		return filter instanceof LmdbNativeCompiledBoolean scalar
+				&& scalar.scalarPlan().scalarOperation() == KernelScalar.Operation.CONTAINS
 				&& scalar.scalarPlan().expression() instanceof FunctionCall contains
 				&& contains.getArgs().getFirst() instanceof FunctionCall lower
 				&& lower.getArgs().getFirst() instanceof Str;

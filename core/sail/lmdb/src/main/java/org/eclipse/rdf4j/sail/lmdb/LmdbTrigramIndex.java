@@ -22,6 +22,7 @@ import java.util.function.ToIntFunction;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 
 /**
@@ -33,6 +34,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final int ASCII_LETTERS = 52;
 	private static final int MAX_EXTRA = 76;
 	private static final int POSTING_LIMIT = 4096;
+	private static final int LINEAR_SEEK_STEPS = 16;
 	// Bound the number of batches revisited by a probe, independent of the shared memory account.
 	private static final int MAX_BATCHES = 16;
 	private int batchLimit;
@@ -928,12 +930,34 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Every list used for intersection must cover every matching object on this snapshot.
 	// A missing list contributes no constraint, even when some of its IDs are known.
 	// Null declines enumeration. Empty proves absence. Positive IDs require the original FILTER.
-	private static boolean supported(String needle, boolean lower) {
-		// Context-dependent lowercase expansion can break individual folded triples.
-		return !lower || needle.indexOf(0x307) < 0 && switch (Locale.getDefault().getLanguage()) {
-		case "tr", "az", "lt" -> false;
-		default -> true;
-		};
+	private static String postingNeedle(String needle, boolean lower) {
+		if (!lower) {
+			return needle;
+		}
+		Locale locale = Locale.getDefault();
+		if (needle.indexOf(0x0307) < 0) {
+			return switch (locale.getLanguage()) {
+			case "tr", "az", "lt" -> null;
+			default -> needle;
+			};
+		}
+		if (needle.length() > Long.SIZE || !Locale.ROOT.equals(locale) && !"en".equals(locale.getLanguage())) {
+			return null;
+		}
+		// Whole-string lowercase can insert a dot after i for U+0130. Select one
+		// contiguous run away from both outputs of the expansion and contextual
+		// sigma. Its ASCII letters must appear together after scalar folding.
+		// Only the posting lookup changes. The original FILTER verifies every hit.
+		int start = 0, length = 0;
+		for (int i = 0, run = 0; i < needle.length(); i++) {
+			char c = needle.charAt(i);
+			run = c >= 'a' && c <= 'z' && c != 'i' ? run + 1 : 0;
+			if (run > length) {
+				start = i + 1 - run;
+				length = run;
+			}
+		}
+		return length < 3 ? null : needle.substring(start, start + length);
 	}
 
 	// Reuse only physical list positions from this immutable index. Check every window's
@@ -1006,7 +1030,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long[] candidates(String needle, boolean lower) {
-		if (!compatible || !supported(needle, lower)) {
+		needle = postingNeedle(needle, lower);
+		if (!compatible || needle == null) {
 			return null;
 		}
 		// Read only the immutable directory before touching IDs. Even a late empty window
@@ -1068,7 +1093,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint, VisibleRange visible) {
-		if (!compatible || !supported(needle, lower)) {
+		needle = postingNeedle(needle, lower);
+		if (!compatible || needle == null) {
 			return null;
 		}
 		if (!hasText()) {
@@ -1088,7 +1114,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			// reserve a hard ID ceiling from a complete region or digit posting.
 			var longer = this.anchors.select(needle, checkpoint, anchors == 0 ? visible : null);
 			if (longer != null && !longer.needsRepair()) {
-				return longer.open();
+				var source = longer.open();
+				if (anchors > 0 && large[0].extended()) {
+					int start = longer.oppositeEnd(needle);
+					var peer = complementaryPosting(needle, start);
+					if (peer != null) {
+						return LmdbPostingTelemetry.observe(start == 0 ? "Prefix" : "Suffix",
+								complement(source, peer, checkpoint));
+					}
+				}
+				return source;
 			}
 			if (anchors > 0) {
 				var window = cheaperWindow(needle, large[0], checkpoint);
@@ -1122,8 +1157,84 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return LmdbPostingTelemetry.observe("Trigram", new Batches(large, selected, checkpoint, visible));
 	}
 
+	// A complete folded edge trigram can eliminate a prefix-only or suffix-only
+	// witness without looking up its root or resolving it through the dictionary.
+	private Posting complementaryPosting(String needle, int start) {
+		if (start < 0) {
+			return null;
+		}
+		int a = folded(needle.codePointAt(start));
+		int b = folded(needle.codePointAt(needle.offsetByCodePoints(start, 1)));
+		int c = folded(needle.codePointAt(needle.offsetByCodePoints(start, 2)));
+		if ((a | b | c) < 0) {
+			return null;
+		}
+		int position = foldedPosition(a, b, c);
+		int page = position >>> SHIFT;
+		var block = blocks[page];
+		if (missing[page] || block == null) {
+			return null;
+		}
+		var peer = block.postings[position & (WIDTH - 1)];
+		// Extended postings require strict unsigned order at growth and restore. A worker
+		// splice joins at most 32 disjoint, ordered segments. Frames.seek walks their
+		// logical batches and skips physical blocks only in the aligned oldest segment.
+		return peer != null && peer.extended() ? peer : null;
+	}
+
+	// Walk backwards within each increasing stretch so the existing descending
+	// cursor can serve all its IDs. Compact from the end to preserve source order.
+	private ToIntFunction<long[]> complement(ToIntFunction<long[]> source, Posting peer, Runnable checkpoint) {
+		var probe = new Frames();
+		var owner = anchors;
+		return ids -> {
+			// A callback may close the view during a fully rejected batch. Keep both
+			// inputs alive across retries, then release them before returning to the caller.
+			peer.charge.retain();
+			try (var pin = owner.retain()) {
+				while (true) {
+					int count = source.applyAsInt(ids);
+					if (count <= 0) {
+						return count;
+					}
+					int end = count;
+					long previous = 0;
+					for (int i = count - 1; i >= 0; i--) {
+						if ((i & 127) == 0) {
+							if (checkpoint != null) {
+								checkpoint.run();
+							} else if (Thread.currentThread().isInterrupted()) {
+								return -1;
+							}
+						}
+						long id = ids[i];
+						if (i == count - 1 || Long.compareUnsigned(id, previous) > 0) {
+							probe.reset(peer);
+						}
+						previous = id;
+						int keep = probe.seek(id, checkpoint);
+						if (keep < 0) {
+							return -1;
+						}
+						if (keep != 0) {
+							ids[--end] = id;
+						}
+					}
+					if (end < count) {
+						System.arraycopy(ids, end, ids, 0, count - end);
+						return count - end;
+					}
+				}
+			} finally {
+				peer.release();
+			}
+		};
+	}
+
 	private LmdbLexicalAnchors.PricedWindow cheaperWindow(String needle, Posting driver, Runnable checkpoint) {
-		if (!driver.extended() || mixedRegions == null || !mixedRegions.unicode() || needle.length() <= 3) {
+		// A single folded stream may already hide a much cheaper complete punctuation window
+		// before its seventeenth batch. Keep bounded multi-list intersections on their existing path.
+		if (mixedRegions == null || !mixedRegions.unicode() || needle.length() <= 3) {
 			return null;
 		}
 		return mixedRegions.cheaperWindow(needle, checkpoint, driver.entries(), driver.minimumReads(),
@@ -1235,7 +1346,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// The caller already has a streaming profile. Match the stream's precedence and decline
 	// worker splices, where a logical frame may have different fences from a sealed block.
 	LmdbLexicalPostingBlock orderedFrames(String needle, boolean lower, long ids) {
-		if (!compatible || !hasText() || !supported(needle, lower)) {
+		needle = postingNeedle(needle, lower);
+		if (!compatible || !hasText() || needle == null) {
 			return null;
 		}
 		var lists = new Posting[4];
@@ -1249,8 +1361,38 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						: null;
 	}
 
+	// Match candidateBatches precedence without opening the segment or draining any postings.
+	LexicalSegmentEstimate foldedSegmentEstimate(String needle) {
+		needle = postingNeedle(needle, true);
+		if (!compatible || !hasText() || needle == null || smallLists(new SmallWindows(needle)) != null) {
+			return null;
+		}
+		var lists = new Posting[4];
+		int count = sealedAnchors(needle, lists).count();
+		if (count >= 2 && !lists[0].extended()) {
+			return null;
+		}
+		var longer = anchors.select(needle, null, null);
+		var estimate = longer == null ? null : longer.estimate();
+		if (estimate == null || count == 0 || !lists[0].extended()) {
+			return estimate;
+		}
+		var peer = complementaryPosting(needle, longer.oppositeEnd(needle));
+		if (peer == null) {
+			return estimate;
+		}
+		// Price a short walk and binary search per ID, plus one frame traversal per full-sized
+		// batch. Order breaks can restart the cursor. This is advice only, with no pruning discount.
+		long ids = estimate.expectedIds();
+		int seek = LINEAR_SEEK_STEPS + searchDepth(POSTING_LIMIT - LINEAR_SEEK_STEPS);
+		long frames = Math.ceilDiv(ids, POSTING_LIMIT) * peer.batches();
+		return new LexicalSegmentEstimate(ids, estimate.expectedSegmentProbes() + ids * seek
+				+ frames * (peer.older == null ? 1 : seek));
+	}
+
 	LexicalPostingProfile profile(String needle, boolean lower) {
-		if (!compatible || !supported(needle, lower)) {
+		needle = postingNeedle(needle, lower);
+		if (!compatible || needle == null) {
 			return null;
 		}
 		var windows = new SmallWindows(needle);
@@ -1363,9 +1505,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private int position;
 		private long current;
 
-		// A dedicated peer cursor receives strictly decreasing unsigned targets. Retain the
+		// A dedicated peer cursor receives nonincreasing unsigned targets. Retain the
 		// first value at or below each target, including across driver frame boundaries.
 		int seek(long target, Runnable checkpoint) {
+			int steps = 0;
 			while (remaining > 0) {
 				if (position == 0) {
 					if (checkpoint != null) {
@@ -1373,13 +1516,39 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					} else if (Thread.currentThread().isInterrupted()) {
 						return -1;
 					}
+					// A spliced logical frame can straddle two physical blocks. Only use
+					// the block fence when this entire remaining suffix is aligned.
+					if (page != null && first == 0 && segment.older == null
+							&& Long.compareUnsigned(target, page.base) < 0) {
+						// Skip only headers and poll again after at most 256 of them.
+						do {
+							page = page.previous;
+						} while (page != null && (page.count & 255) != 0
+								&& Long.compareUnsigned(target, page.base) < 0);
+						remaining = page == null ? 0 : page.count;
+						continue;
+					}
 					position = size;
 					current = id(position - 1);
 				}
 				if (Long.compareUnsigned(current, target) <= 0) {
 					return current == target ? 1 : 0;
 				}
-				if (--position == 0) {
+				// Near neighbors favor a merge. For a sparse probe, find the
+				// last ID at or below target inside this one ordered frame.
+				if (--position > 0 && ++steps == LINEAR_SEEK_STEPS) {
+					int lo = 0;
+					while (lo < position) {
+						int mid = (lo + position) >>> 1;
+						if (Long.compareUnsigned(id(mid), target) <= 0) {
+							lo = mid + 1;
+						} else {
+							position = mid;
+						}
+					}
+					steps = 0;
+				}
+				if (position == 0) {
 					advance();
 				} else {
 					current = id(position - 1);
@@ -1389,6 +1558,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		void reset(Posting list) {
+			position = 0;
 			segment = list;
 			page = null;
 			size = list.tailSize();
@@ -2271,6 +2441,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return LmdbLexicalPostingBlock.sealOrdinals(account, ordinals, common, sealed, nativeBlock);
 		}
 
+		private long firstLocalId() {
+			if (sealed == null) {
+				return id(0);
+			}
+			var page = sealed;
+			while (page.previous != null) {
+				LmdbLexicalIdSort.checkpoint();
+				page = page.previous;
+			}
+			return page.base;
+		}
+
 		private long localEntries() {
 			return sealed == null ? size : (long) sealed.count * POSTING_LIMIT + size;
 		}
@@ -2870,7 +3052,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				LmdbLexicalIdSort.checkpoint();
 				System.arraycopy(source.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
 				sizes[slot] = source.sizes[slot];
-				transfer(source, slot, null, right, earliest, false);
+				transfer(source, slot, null, right, earliest, null);
 				return true;
 			}
 			// A repeated boundary, overlap or shared incoming header needs normal replay.
@@ -2881,36 +3063,47 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					|| !left.ordered() || !right.ordered()) {
 				return false;
 			}
-			// A later worker can arrive first. Prepending changes the earliest destination
-			// link and the inline prefix. Every owner on the path to that link must be private.
-			boolean prepend = Long.compareUnsigned(left.id(left.size - 1), source.inlineId(slot * LIMIT)) >= 0;
-			if (prepend && (!charge.exclusive() || !idCharge.exclusive()
-					|| borrowedIds || ids == null || source.ids == null
-					|| Long.compareUnsigned(right.id(right.size - 1), inlineId(slot * LIMIT)) >= 0)) {
-				return false;
-			}
 			long length = left.entries() + right.entries();
 			if (length > (long) (Integer.MAX_VALUE - 32) * POSTING_LIMIT) {
 				return false;
 			}
+			// Find the first segment above the incoming range. Changing its older link
+			// requires exclusive ownership of the entire path from the head.
+			long first = source.inlineId(slot * LIMIT);
+			Posting above = null;
 			for (var segment = left; segment != null; segment = segment.older) {
-				if (++depth > 32 || prepend && (segment.owner != owner || !segment.charge.exclusive())) {
+				if (++depth > 32) {
 					return false;
 				}
-				if (prepend) {
-					earliest = segment;
+				if (Long.compareUnsigned(segment.id(segment.size - 1), first) >= 0) {
+					if (segment.owner != owner || !segment.charge.exclusive()) {
+						return false;
+					}
+					above = segment;
+				}
+			}
+			boolean prepend = above != null && above.older == null;
+			if (above != null) {
+				if (!charge.exclusive() || prepend && (!idCharge.exclusive() || borrowedIds
+						|| ids == null || source.ids == null)) {
+					return false;
+				}
+				// Only an interior join needs the local lower fence. Ordered sealed
+				// pages store their first ID as the base, so no payload decoding is needed.
+				long upper = prepend ? inlineId(slot * LIMIT) : above.firstLocalId();
+				if (Long.compareUnsigned(right.id(right.size - 1), upper) >= 0) {
+					return false;
 				}
 			}
 			LmdbLexicalIdSort.checkpoint();
 			if (prepend) {
 				System.arraycopy(source.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
 			}
-			transfer(source, slot, left, right, earliest, prepend);
+			transfer(source, slot, above == null ? left : above.older, right, earliest, above);
 			return true;
 		}
 
-		private void transfer(Block source, int slot, Posting left, Posting right, Posting earliest,
-				boolean prepend) {
+		private void transfer(Block source, int slot, Posting below, Posting right, Posting earliest, Posting above) {
 			long transferred = right.bytes();
 			// Move the two references without changing their charges. No fallible work
 			// remains between detaching the input and installing the new head.
@@ -2920,8 +3113,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			for (var segment = right; segment != null; segment = segment.older) {
 				segment.owner = owner;
 			}
-			earliest.older = prepend ? right : left;
-			postings[slot] = prepend ? left : right;
+			earliest.older = below;
+			if (above == null) {
+				postings[slot] = right;
+			} else {
+				above.older = right;
+			}
 			postingBytes += transferred;
 		}
 

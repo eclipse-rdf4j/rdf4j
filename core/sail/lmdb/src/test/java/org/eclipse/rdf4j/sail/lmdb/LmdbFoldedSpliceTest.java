@@ -45,6 +45,74 @@ class LmdbFoldedSpliceTest {
 		disjointWorkers(dir, true, true);
 	}
 
+	@Test
+	void middleWorkerFitsBetweenDisjointSegmentsWithoutMergeRoom() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		int width = 22_013;
+		try (var lower = worker(account, 1, width);
+				var higher = worker(account, 2 * width + 1, 3 * width);
+				var middle = worker(account, width + 1, 2 * width);
+				var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
+			assertThat(hold).isNotNull();
+			lower.absorbWorker(higher);
+			assertThat(account.searchBudgetRefusals()).isZero();
+			lower.absorbWorker(middle);
+			verify(lower, 1, 3 * width);
+			assertThat(account.searchBudgetRefusals()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void middleChainPreservesBothNeighborsAndSerialFrames() throws IOException {
+		for (int width : new int[] { 2397, 8453 }) {
+			var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+			try (var dest = worker(account, 3 * width + 1, 4 * width)) {
+				try (var lower = worker(account, 1, width);
+						var upper = worker(account, 4 * width + 1, 5 * width);
+						var middle = worker(account, 2 * width + 1, 3 * width);
+						var prefix = worker(account, width + 1, 2 * width);
+						var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
+					assertThat(hold).isNotNull();
+					dest.absorbWorker(lower);
+					dest.absorbWorker(upper);
+					middle.absorbWorker(prefix);
+					account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+					try {
+						dest.absorbWorker(middle);
+					} finally {
+						account.clearRefusalForTest();
+					}
+					assertThat(account.refusedCount()).isZero();
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(dest.bytes());
+				dest.finishPublication();
+				verify(dest, 1, 5 * width);
+				try (var serial = worker(account, 1, 5 * width)) {
+					serial.finishPublication();
+					assertThat(section(dest, account, 2)).isEqualTo(section(serial, account, 2));
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void middleWorkerWithTouchingBoundaryRetainsBothWeightsAndOneMembership() {
+		for (boolean upper : new boolean[] { true, false }) {
+			var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+			try (var lower = worker(account, 1, 24_000);
+					var higher = worker(account, 48_001, 72_000);
+					var middle = worker(account, upper ? 24_001 : 24_000, upper ? 48_001 : 48_000)) {
+				lower.absorbWorker(higher);
+				lower.absorbWorker(middle);
+				assertThat(lower.count(0x5000_0000_0063_6f6dL)).isEqualTo(144_002);
+				verifyIds(lower, 1, 72_000);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
 	private static void disjointWorkers(Path dir, boolean reverse, boolean split) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		int roots = 65_536 + 37;

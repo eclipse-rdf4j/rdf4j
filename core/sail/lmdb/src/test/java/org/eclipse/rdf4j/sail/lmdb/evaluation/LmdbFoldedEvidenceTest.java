@@ -241,6 +241,49 @@ class LmdbFoldedEvidenceTest {
 	}
 
 	@Test
+	void nordicPairsUseAllSpellingsWithoutExpandingTheWholeNeedle() {
+		var view = mock(NativeAdjacency.class);
+		when(view.lexicalMaskGap(eq(7L), any(), eq(3))).thenAnswer(call -> {
+			int hash = ((int[]) call.getArgument(1))[1];
+			return hash == NativeLexicalProbe.pairHash('S', 'Ø') ? 0 : 3;
+		});
+		assertEquals(0, advance(view, "sø"));
+		verify(view, times(4)).lexicalMaskGap(eq(7L), any(), eq(3));
+		when(view.lexicalMaskGap(7, new int[] { 0, NativeLexicalProbe.pairHash('S', 'Ø') }, 3)).thenReturn(2);
+		assertEquals(-2, advance(view, "sø"));
+		var recipe = LmdbNativeStringMatcher.compile("tromsø", Kind.CONTAINS, CaseMode.LOWER);
+		// Each of the five pairs has four alternatives plus one size word.
+		assertEquals(25, NativeFoldedProbe.rawEnd(NativeFoldedProbe.generatedWords(recipe)));
+	}
+
+	@Test
+	void caseAliasesIncludeTitlecaseAndSupplementaryLetters() {
+		for (String variants : List.of("øØ", "åÅÅ", "æÆ", "ßẞ", "ǆǄǅ", "ωΩΩ", "θΘϴ", "𐐨𐐀")) {
+			var points = variants.codePoints().toArray();
+			assertEquals(points.length, NativeFoldedProbe.spellings(points[0]), variants);
+			for (int i = 0; i < points.length; i++) {
+				assertEquals(points[i], NativeFoldedProbe.raw(points[0], i), variants);
+			}
+		}
+	}
+
+	@Test
+	void lowerScalarAboveTheMaskCutoffCanHaveAnUnindexedCapital() {
+		for (String raw : List.of("Ⱥ", "Ⱦ")) {
+			String needle = raw.toLowerCase(Locale.ROOT);
+			var recipe = LmdbNativeStringMatcher.compile(needle, Kind.CONTAINS, CaseMode.LOWER);
+			var words = NativeFoldedProbe.encode(recipe);
+			// Raw scalar masks only describe values at or above U+0400.
+			assertEquals(0, NativeFoldedProbe.rawEnd(words), raw);
+			assertEquals(1, words[2]);
+			assertEquals(NativeLexicalProbe.scalarHash(needle.codePointAt(0)), words[3]);
+			// The pair masks do include the original uppercase spelling.
+			var pair = LmdbNativeStringMatcher.compile(needle + "a", Kind.CONTAINS, CaseMode.LOWER);
+			assertEquals(-4, NativeFoldedProbe.encode(pair)[0]);
+		}
+	}
+
+	@Test
 	void coversEveryScalarPreimageInSupportedLocales() {
 		for (var locale : List.of(Locale.ENGLISH, Locale.ROOT)) {
 			for (int raw = 0; raw <= Character.MAX_CODE_POINT; raw++) {

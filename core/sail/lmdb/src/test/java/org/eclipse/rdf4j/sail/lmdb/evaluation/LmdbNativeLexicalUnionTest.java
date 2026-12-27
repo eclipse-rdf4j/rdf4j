@@ -1202,9 +1202,11 @@ final class LmdbNativeLexicalUnionTest {
 	}
 
 	@Test
-	void onlyLiteralRegexPrefixesSupplyUnionPostings() throws Exception {
+	void onlyPricedMandatoryRegexTextSuppliesUnionPostings() throws Exception {
 		start();
 		var right = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar("helmet"));
+		// The only funded raw lists are widget and helmet. Missing values include wid,
+		// widge and the case-insensitive fragment dget. Neither OR arm can drive alone.
 		for (String pattern : List.of("^widget", "widget", "^widget|helmet", "^wid.et", "^widget$", "^widget?")) {
 			for (String flags : List.of("", "i")) {
 				var regex = new Regex(new Str(Var.of("o")), new ValueConstant(Values.literal(pattern)),
@@ -1216,7 +1218,7 @@ final class LmdbNativeLexicalUnionTest {
 				assertThat(LmdbNativeLexicalCandidates.recipe(filter, 1)).isNull();
 				assertThat(LmdbNativeLexicalCandidates.union(filter, 1, row, 11) != null)
 						.as("pattern=%s flags=%s", pattern, flags)
-						.isEqualTo(pattern.equals("^widget") && flags.isEmpty());
+						.isEqualTo(flags.isEmpty() && List.of("widget", "^widget", "^widget$").contains(pattern));
 			}
 		}
 		verify(source, never()).newProbe(any());
