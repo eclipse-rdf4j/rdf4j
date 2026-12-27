@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -40,6 +41,124 @@ class LmdbWeightOnlyPostingFoldTest {
 	@Test
 	void equalTotalsCannotHideAReplacement(@TempDir File directory) throws Exception {
 		exercise(directory, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
+	void pinnedPostingsSurviveReplacementBetweenSplitAndMerge(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		var keep = vf.createIRI("urn:keep");
+		var item = vf.createIRI("urn:item");
+		var graph = vf.createIRI("urn:expanded");
+		var common = vf.createLiteral("東京", "ja");
+		var before = vf.createLiteral("東京駅", "ja");
+		var after = vf.createLiteral("東京都庁", "ja");
+		int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(4L << 30));
+		var repository = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repository.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			writer.begin();
+			writer.add(item, label, common);
+			writer.add(item, label, before);
+			// Both identities remain valid in the dictionary across every publication.
+			writer.add(item, keep, before);
+			writer.add(item, keep, after);
+			for (int i = 0; i < 262_144; i++) {
+				writer.add(item, label, vf.createLiteral("x" + Integer.toString(1_000_000 + i, 36), "en"));
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			var values = backing.valueStore();
+			long predicate = values.getId(label);
+			long shared = values.getId(common);
+			long first = values.getId(before);
+			long last = values.getId(after);
+			long start = direct.publishedStateForTest().baseRevision();
+			try (var original = direct.acquire(start);
+					var rows = direct.adjacency(original, predicate, false, true)) {
+				var base = original.state().base();
+				long ordinal = base.bindPredicate(predicate);
+				long pages = base.keyDomain(ordinal, in).pageCount();
+				verifyVisible(rows, shared, 1, first, last, 3);
+				writer.begin();
+				for (int i = 0; i < 80_000; i++) {
+					writer.add(vf.createIRI("urn:extra:" + i), label, common, graph);
+				}
+				writer.commit();
+				fold(direct, start + 1);
+				try (var split = direct.acquire(start + 1);
+						var expanded = direct.adjacency(split, predicate, false, true)) {
+					long large = split.state().base().keyDomain(ordinal, in).pageCount();
+					assertThat(large).isGreaterThan(pages);
+					verifyVisible(expanded, shared, 80_001, first, last, 3);
+					writer.begin();
+					writer.remove(item, label, before);
+					writer.add(item, label, after);
+					writer.commit();
+					fold(direct, start + 2);
+					try (var replaced = direct.acquire(start + 2);
+							var swapped = direct.adjacency(replaced, predicate, false, true)) {
+						verifyVisible(swapped, shared, 80_001, last, first, 4);
+						writer.remove((IRI) null, label, common, graph);
+						fold(direct, start + 3);
+						try (var merged = direct.acquire(start + 3);
+								var latest = direct.adjacency(merged, predicate, false, true)) {
+							assertThat(merged.state().base().keyDomain(ordinal, in).pageCount()).isLessThan(large);
+							verifyVisible(latest, shared, 1, last, first, 4);
+							verifyVisible(rows, shared, 1, first, last, 3);
+							verifyVisible(expanded, shared, 80_001, first, last, 3);
+							verifyVisible(swapped, shared, 80_001, last, first, 4);
+						}
+					}
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void fold(LmdbDirectAdjacencyStore direct, long revision) throws Exception {
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		direct.consolidateNowForTest();
+		assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision);
+	}
+
+	private static void verifyVisible(NativeAdjacency rows, long common, long weight, long visible, long absent,
+			int visibleLength) {
+		assertThat(rows.find(absent)).isEqualTo(NativeAdjacency.NOT_FOUND);
+		assertThat(rows.size(rows.find(common))).isEqualTo(weight);
+		assertThat(rows.size(rows.find(visible))).isOne();
+		// A replacement invalidates the histogram. Membership corrections are still exact
+		// after visibility checks and must not be mistaken for a weighted histogram.
+		assertThat(rows.languageCount("ja")).isEqualTo(visibleLength == 3 ? weight + 1 : -1);
+		assertThat(rows.keyCount()).isEqualTo(262_146);
+		long japanese = 0;
+		long length = 0;
+		for (long rank = 0; rank < rows.keyCount(); rank++) {
+			long id = rows.keyAt(rank);
+			long degree = rows.size(rows.find(id));
+			boolean hit = id == common || id == visible;
+			japanese += hit ? degree : 0;
+			length += degree * (hit ? id == common ? 2 : visibleLength : 5);
+		}
+		assertThat(japanese).isEqualTo(weight + 1);
+		assertThat(length).isEqualTo(262_144L * 5 + weight * 2 + visibleLength);
+		assertThat(rows.lexicalLengthSum(-1)).isEqualTo(262_144L * 5 + weight * 2 + visibleLength);
+		assertThat(candidates(rows, 3)).filteredOn(id -> rows.find(id) != NativeAdjacency.NOT_FOUND)
+				.containsExactlyInAnyOrder(common, visible);
 	}
 
 	private static void exercise(File directory, boolean replace) throws Exception {
@@ -148,6 +267,10 @@ class LmdbWeightOnlyPostingFoldTest {
 	}
 
 	private static List<Long> candidates(NativeAdjacency rows) {
+		return candidates(rows, 2);
+	}
+
+	private static List<Long> candidates(NativeAdjacency rows, int maximum) {
 		var found = new ArrayList<Long>();
 		var array = rows.lexicalCandidates("東京", false);
 		if (array != null) {
@@ -163,7 +286,7 @@ class LmdbWeightOnlyPostingFoldTest {
 				for (int i = 0; i < count; i++) {
 					found.add(ids[i]);
 				}
-				assertThat(found).hasSizeLessThanOrEqualTo(2);
+				assertThat(found).hasSizeLessThanOrEqualTo(maximum);
 			}
 			assertThat(count).isZero();
 		}
