@@ -174,7 +174,7 @@ class LmdbOrderedLexicalAccessTest {
 		seed(directory, generic, 0);
 	}
 
-	private static void seed(File directory, RepositoryConnection generic, int extraContexts) throws Exception {
+	static void seed(File directory, RepositoryConnection generic, int extraContexts) throws Exception {
 		var config = MappedPostingFixture.config(false).setInlineLiterals(false).setValueOverlayEnabled(false);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);

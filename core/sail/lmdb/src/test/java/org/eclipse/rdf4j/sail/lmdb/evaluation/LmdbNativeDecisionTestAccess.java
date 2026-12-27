@@ -56,6 +56,14 @@ public final class LmdbNativeDecisionTestAccess {
 	public record Selected(TupleExpr target, String point, String label, String id, Captured quote) {
 	}
 
+	public static long projectedRows() {
+		return NativeProjectedBindingSet.CREATED.get();
+	}
+
+	public static long materializedValues() {
+		return NativeProjectedBindingSet.MATERIALIZED_VALUES.get();
+	}
+
 	private LmdbNativeDecisionTestAccess() {
 	}
 
