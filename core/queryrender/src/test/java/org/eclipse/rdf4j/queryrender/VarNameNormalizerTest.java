@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.UpdateExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.Window;
 import org.eclipse.rdf4j.query.algebra.WindowElem;
@@ -53,6 +54,33 @@ public class VarNameNormalizerTest {
 				.isEqualTo(VarNameNormalizer.normalizeModelVariables(second));
 		assertThat(first.toString()).isEqualTo(firstBefore);
 		assertThat(second.toString()).isEqualTo(secondBefore);
+	}
+
+	@Test
+	void keepsBothGraphsOfAnAddUpdate() {
+		assertKeepsBothGraphs("ADD");
+	}
+
+	@Test
+	void keepsBothGraphsOfACopyUpdate() {
+		assertKeepsBothGraphs("COPY");
+	}
+
+	@Test
+	void keepsBothGraphsOfAMoveUpdate() {
+		assertKeepsBothGraphs("MOVE");
+	}
+
+	/** The normalizer prints a clone, so a graph that the clone drops is missing from the text. */
+	private static void assertKeepsBothGraphs(String operation) {
+		UpdateExpr update = QueryParserUtil
+				.parseUpdate(QueryLanguage.SPARQL, operation + " <urn:source> TO <urn:destination>", null)
+				.getUpdateExprs()
+				.get(0);
+
+		assertThat(VarNameNormalizer.normalizeModelVariables(update))
+				.isEqualTo(update.toString())
+				.contains("urn:source", "urn:destination");
 	}
 
 	@Test

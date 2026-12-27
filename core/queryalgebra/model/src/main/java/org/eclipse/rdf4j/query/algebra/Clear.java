@@ -81,6 +81,7 @@ public class Clear extends AbstractQueryModelNode implements UpdateExpr {
 		if (getGraph() != null) {
 			clone.setGraph(getGraph().clone());
 		}
+		clone.setScope(getScope());
 		return clone;
 	}
 
@@ -88,6 +89,9 @@ public class Clear extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param graph The graph to set.
 	 */
 	public void setGraph(ValueConstant graph) {
+		if (graph != null) {
+			graph.setParentNode(this);
+		}
 		this.graph = graph;
 	}
 
