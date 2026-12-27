@@ -8,6 +8,18 @@ The SHapes Constraint Language (SHACL) is a language for validating RDF graphs.
 <!--more-->
 This documentation is for RDF4J 2.5 and onwards, as the SHACL Engine was experimental until this release.
 
+## Choosing an approach
+
+RDF4J offers three ways to validate data with SHACL:
+
+| | When is the data validated? | What is validated? | Supported SHACL features |
+|---|---|---|---|
+| [ShaclSail](#how-to-load-and-update-shacl-shapes) | on every `commit()` | the changes of a transaction and the data that they affect | all [supported features](#supported-shacl-features) |
+| [ShaclValidator](#standalone-validation-with-shaclvalidator) | on request | the data of a Sail or of files | all [supported features](#supported-shacl-features) |
+| [ShaclRepositoryValidator](#validating-a-repository-without-a-shaclsail) (experimental) | on request | the data of any Repository, also a remote SPARQL endpoint | [a subset](#differences-to-the-shaclsail) |
+
+Most of this page describes the ShaclSail.
+
 ## Understanding the RDF4J SHACL Engine
 
 The SHACL Engine works by analyzing the changes made in a transaction and creating a set of validation
@@ -146,6 +158,97 @@ Supported inputs for shapes and data are:
 - `String` content (explicit `RDFFormat`, or auto-detect using `baseURI`)
 
 Note: Input streams are not closed by the validator; callers are responsible for closing them.
+
+To validate the data of a `Repository` that is not backed by a Sail, for instance a remote SPARQL endpoint, see
+[Validating a repository without a ShaclSail](#validating-a-repository-without-a-shaclsail).
+
+## Validating a repository without a ShaclSail
+
+The `ShaclRepositoryValidator` validates the data that is currently in any `Repository`, without a `ShaclSail`. It only
+uses the Repository API: the shapes are translated to SPARQL queries that are evaluated on the data repository. The data
+repository can therefore be any repository, for instance a `SPARQLRepository` for a remote SPARQL endpoint. The data is
+not copied and never modified.
+
+This is an experimental feature, available as of RDF4J 6.3.0. Its API and behavior may change without warning from one
+release to the next.
+
+The shapes are provided in a repository of their own:
+
+```java
+import java.io.File;
+import org.eclipse.rdf4j.repository.Repository;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sparql.SPARQLRepository;
+import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.Rio;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.eclipse.rdf4j.sail.shacl.ShaclRepositoryValidator;
+import org.eclipse.rdf4j.sail.shacl.results.ValidationReport;
+
+// the data can be in any repository, here a remote SPARQL endpoint
+Repository data = new SPARQLRepository("http://example.com/sparql");
+
+// the shapes are loaded into a repository of their own
+Repository shapes = new SailRepository(new MemoryStore());
+try (RepositoryConnection connection = shapes.getConnection()) {
+    connection.add(new File("shapes.ttl"), RDFFormat.TURTLE);
+}
+
+ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+if (!report.conforms()) {
+    Rio.write(report.asModel(), System.out, RDFFormat.TURTLE);
+}
+```
+
+The shapes can also be provided as a `Model`:
+
+```java
+import java.io.FileInputStream;
+import java.io.InputStream;
+import org.eclipse.rdf4j.model.Model;
+
+Model shapesModel;
+try (InputStream in = new FileInputStream("shapes.ttl")) {
+    shapesModel = Rio.parse(in, "", RDFFormat.TURTLE);
+}
+
+ValidationReport report = new ShaclRepositoryValidator().validate(data, shapesModel);
+```
+
+The `ValidationReport` is the same as described in [Validation results](#validation-results).
+
+Unlike the ShaclSail the validator is not tied to a transaction. It validates the data that is in the repository when
+the queries are evaluated.
+
+### How the shapes are found
+
+The shapes are read like the shapes graphs of the ShaclSail, see [Shapes graph](#shapes-graph). If the shapes contain
+`sh:shapesGraph` statements, these link a data graph to the shapes graphs that are used to validate it, and a shape is
+only used for the data graphs that it is linked to.
+
+Without such statements the shapes of all graphs of the shapes repository (the default graph and all named graphs) are
+used to validate all the data in the data repository, which is the union of its default graph and all its named graphs.
+
+### Differences to the ShaclSail
+
+The repository validator supports fewer SHACL features than the ShaclSail. As of RDF4J 6.3.0 the following are not
+supported:
+
+- `sh:not`
+- `sh:equals`, `sh:disjoint`, `sh:lessThan` and `sh:lessThanOrEquals`
+- `sh:qualifiedMinCount`, `sh:qualifiedMaxCount` and `sh:qualifiedValueShape`
+- `sh:or` and `sh:and` in property shapes (they are supported in node shapes)
+- `sh:maxCount` with a value greater than 1
+- `dash:hasValueIn`
+
+The simple `rdfs:subClassOf` [reasoning](#reasoning) of the ShaclSail is not available either: a class target such as
+`sh:targetClass ex:Person` only matches the nodes that have `ex:Person` as a direct `rdf:type`.
+
+Every shape is validated with one or more SPARQL queries on the data repository, and a `sh:sparql` constraint is
+evaluated once for every target node. The optimizations of the ShaclSail that depend on a transaction, as described in
+[Performance](#performance), do not apply. With a remote repository the number of requests can be significant.
 
 ## Supported SHACL features
 
