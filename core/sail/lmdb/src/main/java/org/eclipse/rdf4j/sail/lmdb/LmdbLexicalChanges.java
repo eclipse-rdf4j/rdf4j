@@ -94,7 +94,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	boolean coversExceptions(KeyDomain domain, long quads, boolean compact) {
 		if (keys.length == 0) {
-			return false;
+			// A typed, all-dictionary domain has no exception IDs. The compact section also
+			// verifies every saved root against the complete ordered domain before adoption.
+			return compact && original.covers(quads);
 		}
 		for (long key : keys) {
 			int kind = ValueIds.termKind(key);
@@ -330,10 +332,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					}
 					keys[used++] = id;
 				}
-				if (excluded == 0) {
-					// A failed all-text page cannot certify the absence of any posting.
-					return null;
-				}
+				// A typed literal can contribute a posting without a string page proof. The compact
+				// merge below must independently cover every remaining root and its full weight.
 				covered -= excluded;
 			}
 			try (var index = completeLiterals.combine(covered, used)) {

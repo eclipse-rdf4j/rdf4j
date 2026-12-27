@@ -319,9 +319,16 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 
 	// These candidates carry physical IDs only. Counts, weights and page summaries need their own proofs.
 	private LmdbCharacterSummary postingIndex() {
-		return basePages() >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane) && basePostingKeysVisible()
-				? base.characters(summaryOrdinal(), plane)
-				: null;
+		if (basePages() < 0 || LmdbAdjacencyPlane.isOutgoing(plane) || !basePostingKeysVisible()) {
+			return null;
+		}
+		var domain = base.eager(summaryOrdinal(), plane);
+		if (domain == null || domain.changes == null) {
+			return domain == null ? null : domain.characters;
+		}
+		// Candidate-only typed literals may cover every key but carry no string page facts.
+		var index = LmdbLexicalChanges.postings(domain);
+		return domain.changes.exceptionCount() == 0 && index.hasCompactPostings() ? index : null;
 	}
 
 	@Override

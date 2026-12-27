@@ -741,7 +741,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				return false;
 			}
 			var fragment = chunk.fragment;
-			accepted &= !accumulator.hasInlineExceptions();
+			accepted &= !accumulator.hasUnprovenLiterals();
 			if (accepted && !iri && fragment.runs != null) {
 				runs.finish(fragment.runs, chunk.offset / WORDS);
 			}
@@ -1170,7 +1170,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return 0;
 		}
 		var summary = languages.characters(chunk.slot);
-		if (summary == null || !summary.admitMixedPage(cursor.roots())) {
+		if (summary == null) {
+			return 0;
+		}
+		boolean compact = summary.hasCompactPostings();
+		if (!compact && !summary.admitMixedPage(cursor.roots())) {
 			return 0;
 		}
 		int accepted = 0;
@@ -1178,8 +1182,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		try {
 			for (int i = 0; i < cursor.roots() && !acc.unavailable(); i++) {
 				long id = cursor.rootAt(i);
-				if (ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL
-						&& acc.collectMixedLiteral(id, cursor.rootQuadCount(i), summary)) {
+				boolean literal = ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL;
+				// Only the roots omitted from compact postings need a correction. Publication checks
+				// their distinct IDs and the complete indexed weight across all workers.
+				if (compact && (!literal || LmdbCompactLiteralPostings.inlineException(id))) {
+					if (!summary.admitMixedPage(1)) {
+						summary.discardCompact();
+						break;
+					}
+					continue;
+				}
+				if (literal && acc.collectMixedLiteral(id, cursor.rootQuadCount(i), summary)) {
 					accepted++;
 				}
 			}
@@ -1392,7 +1405,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (acc.unavailable()) {
 			return ~visited;
 		}
-		compatible &= !acc.hasInlineExceptions();
+		compatible &= !acc.hasUnprovenLiterals();
 		writePage(cursor, acc, target, offset, iris, resources, compatible, missing);
 		return compatible ? visited : ~visited;
 	}

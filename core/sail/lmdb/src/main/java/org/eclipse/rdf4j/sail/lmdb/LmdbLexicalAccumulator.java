@@ -80,7 +80,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	private LmdbLanguageHistogram languages;
 	private LmdbCharacterSummary characters;
-	private boolean inlineExceptions;
+	private boolean incompletePage;
+	private boolean allowTyped;
+	private boolean candidateOnly;
 
 	void collectCharacters(LmdbCharacterSummary characters) {
 		this.characters = characters;
@@ -95,7 +97,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	void reset() {
-		inlineExceptions = false;
+		incompletePage = false;
 		if (runs != null) {
 			runs.reset();
 		}
@@ -133,7 +135,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	// Called after writing the page facts. A mixed page contributes only to candidate
 	// postings, never to the page extrema, language histogram or compressed literal runs.
 	boolean collectMixedLiteral(long id, long weight, LmdbCharacterSummary summary) throws IOException {
-		if (!prepare(id, false)) {
+		if (!prepare(id, false, summary.hasCompactPostings())) {
 			return false;
 		}
 		summary.add(id, current, units, points, weight);
@@ -150,7 +152,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	int collectCompact(long id, LmdbCompactLiteralPostings postings) throws IOException {
-		if (!prepare(id, false) || units > current.length || !postings.add(id, current, units)) {
+		if (!prepare(id, false, true) || units > current.length || !postings.add(id, current, units)) {
 			return -1;
 		}
 		return points;
@@ -188,6 +190,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	private boolean prepare(long id, boolean asIri) throws IOException {
+		return prepare(id, asIri, false);
+	}
+
+	private boolean prepare(long id, boolean asIri, boolean compact) throws IOException {
 		if (!beginRow()) {
 			return false;
 		}
@@ -195,6 +201,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		if (id == lastId && asIri == iri) {
+			if (candidateOnly && !compact) {
+				return false;
+			}
 			// A continuation may start with a borrowed record from the previous page.
 			if (!iri && runs != null) {
 				runs.decline();
@@ -203,6 +212,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		} else {
 			lastId = 0;
 			iri = asIri;
+			allowTyped = compact;
+			candidateOnly = false;
 			if (!iri) {
 				namespaceId = 0;
 			}
@@ -328,21 +339,28 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	// Keep collecting the other literal roots, but never publish page facts across a skipped value.
 	boolean deferInlineException() {
 		if (characters != null && characters.hasCompactPostings() && characters.admitMixedPage(1)) {
-			inlineExceptions = true;
+			incompletePage = true;
 			missingRecord = false;
 			return !unavailable && !stopped();
 		}
 		return false;
 	}
 
-	boolean hasInlineExceptions() {
-		return inlineExceptions;
+	boolean hasUnprovenLiterals() {
+		return incompletePage;
 	}
 
 	boolean accept(long id, long weight) throws IOException {
 		runWeight = weight;
-		if (weight < 0 || !prepare(id, false)) {
+		if (weight < 0 || !prepare(id, false, weight > 0 && characters != null && characters.hasCompactPostings())) {
 			return false;
+		}
+		// STR uses the stored lexical form even for a decimal or geometry. Its postings cannot certify
+		// string operations, extrema, language counts or runs on this page.
+		if (candidateOnly) {
+			incompletePage = true;
+			characters.add(id, current, units, points, weight);
+			return true;
 		}
 		boolean first = shortest == Integer.MAX_VALUE;
 		if (units != 0) {
@@ -556,7 +574,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 		datatype = ValueIds.coreDatatypeOfCoreLiteral(id);
 		if (ValueIds.isCoreLiteralReference(id) && (!format.usesCoreDatatypeLiteralReferences()
-				|| datatype != CoreDatatype.XSD.STRING && datatype != CoreDatatype.RDF.LANGSTRING
+				|| datatype == CoreDatatype.NONE
+				|| !allowTyped && datatype != CoreDatatype.XSD.STRING && datatype != CoreDatatype.RDF.LANGSTRING
 						&& datatype != CoreDatatype.RDF.DIRLANGSTRING)) {
 			return false;
 		}
@@ -689,8 +708,15 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return datatype == CoreDatatype.NONE
 					|| datatype == (direction == 0 ? CoreDatatype.RDF.LANGSTRING : CoreDatatype.RDF.DIRLANGSTRING);
 		}
-		return direction == 0
-				&& (datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.NONE && reference == 0);
+		if (direction != 0) {
+			return false;
+		}
+		if (datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.NONE && reference == 0) {
+			return true;
+		}
+		candidateOnly = allowTyped && datatype != CoreDatatype.RDF.LANGSTRING
+				&& datatype != CoreDatatype.RDF.DIRLANGSTRING;
+		return candidateOnly;
 	}
 
 	/** Same scalar and overlong checks as NativeLexicalOps, with decoder state preserved across overlay chunks. */
@@ -779,7 +805,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		if (!iri && runs != null) {
-			if (length > MAX_UNITS) {
+			if (candidateOnly || length > MAX_UNITS) {
 				runs.decline();
 			} else {
 				runs.append(address, size, record, packed, runWeight);
