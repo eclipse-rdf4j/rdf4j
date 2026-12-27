@@ -172,3 +172,13 @@ Inspect `prepare.log`, `restore.log` and the receipt's `sessions.prepare`, `obse
 and `postingExtension` fields. The latter records the added owner ordinals, keys, reads and
 compact SHA-256. The per-open timeout also covers the observer's wait and content checks.
 In this mode `writerWaitNs` includes those checks. Use this trial for correctness only.
+
+The preparatory check rejects partial posting coverage by default. If the comparison
+explicitly allows saturation or reduced anchor sampling, also set
+`"allowPartialPostings": true`. The receipt then records `postingExtension.qualified` as
+`false` and `partialPostingsAcknowledged` as `true` when coverage is partial. Inspect
+`saturatedBucketsByOwner` for the final count per physical owner. Aliases share that count.
+`initialAnchorCoverage` is null for a compact-only build. The repair coverage counters
+use a scale of 65,536 and are null without a repair. Missing blocks, refusals, discarded
+buckets, inconsistent aliases and unexpected writes remain errors. Qualification here
+covers this fixture's posting checks only.

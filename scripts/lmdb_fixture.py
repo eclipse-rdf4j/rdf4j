@@ -153,7 +153,7 @@ def _proof(log, store, restore, count, companion, *, prepare=False):
 
 def _coverage(log, phase):
     # Engine emissions describe the opening state. The pinned observer hashes the settled compact owners.
-    owners, totals, settled, opened = {}, [], [], []
+    owners, totals, settled, opened, workers = {}, [], [], [], []
     with log.open() as lines:
         for line in lines:
             if 'Adjacency lexical coverage: ' in line:
@@ -165,6 +165,8 @@ def _coverage(log, phase):
                               and row['known'] == row['pages'] and int(row['pages']) > 0,
                               'invalid owner coverage')
                 owners[slot] = row
+            elif 'Adjacency lexical: ' in line:
+                workers.append(line)
             elif 'Adjacency lexical totals: ' in line:
                 totals.append(line)
             elif 'Restored LMDB adjacency checkpoint for ' in line:
@@ -184,13 +186,47 @@ def _coverage(log, phase):
                         numericRepair='skipped', replayBytes='0', lexicalPages=f'{pages}/{pages}')
         seeds.require(len(opened) == 1 and all(re.findall(rf'\b{k}=([\w/]+)\b', opened[0]) == [v]
                                                for k, v in expected.items()), 'non-posting restore work')
-    return owners, compact[0], settled[0]
+    saturation, anchor = _posting_quality(owners, workers if phase == 'build' else None)
+    return owners, compact[0], settled[0], saturation, anchor
 
 
-def _extension(build, prep, final, saved):
-    original, compact, initial = build
-    before, intermediate, settled = _coverage(prep, 'restore')
-    after, restored, last = _coverage(final, 'restore')
+def _posting_quality(owners, workers):
+    saturation = {}
+    for row in owners.values():
+        owner = int(row['ownerOrdinal'])
+        direct = owners[owner]
+        count = int(row.get('saturatedBuckets', -1))
+        seeds.require(count >= 0 and row.get('incompleteBuckets') == str(count)
+                      and all(row.get(k) == '0' for k in ('refusedBuckets', 'discardedBuckets', 'missingBlocks'))
+                      and (count == 0 or row['installed'] == 'regular')
+                      and row['installed'] == direct['installed']
+                      and row['saturatedBuckets'] == direct['saturatedBuckets'], 'unexplained posting gaps or aliases')
+        if count:
+            saturation[owner] = count  # Alias rows report their physical owner's same buckets.
+    anchor = None
+    if workers is not None:
+        seeds.require(len(workers) == 1, 'missing build posting quality')
+        values = dict(re.findall(r'\b(\w+)=([\d/]+)\b', workers[0]))
+        expected = sum(saturation.values())
+        regular = sum(row['installed'] == 'regular' and int(row['ownerOrdinal']) == slot
+                      for slot, row in owners.items())
+        seeds.require(values.get('trigramIndexes') == str(regular)
+                      and values.get('incompleteBuckets') == values.get('saturatedBuckets') == str(expected)
+                      and all(values.get(k) == '0' for k in ('refusedBuckets', 'discardedBuckets', 'missingBlocks',
+                              'refusals', 'searchHeapRefusals', 'searchBudgetRefusals', 'bothCauses')),
+                      'inconsistent posting quality or refused work')
+        anchor = values.get('anchorCoverage', '')
+        seeds.require(re.fullmatch(r'\d+/65536', anchor) and int(anchor.split('/')[0]) <= 65536
+                      and (regular or anchor == '0/65536'), 'invalid initial anchor coverage')
+        if not regular:
+            anchor = None  # Compact-only builds have no initial trigram index to assess.
+    return saturation, anchor
+
+
+def _extension(build, prep, final, saved, *, allow_partial_postings=False):
+    original, compact, initial, _, anchor = build
+    before, intermediate, settled, _, _ = _coverage(prep, 'restore')
+    after, restored, last, saturated, _ = _coverage(final, 'restore')
     seeds.require(original.keys() == before.keys() == after.keys() and compact == intermediate == restored
                   and 'lexical=ready,' in initial and 'lexical=restored,' in last,
                   'owner set, compact contents or readiness changed')
@@ -222,15 +258,27 @@ def _extension(build, prep, final, saved):
         seeds.require(all(row[k] == new[k] for k in stable), 'unrelated coverage change')
     keys = sum(int(before[i]['keys']) for i in additions)
     reads = 0
+    repair_anchor = repair_folded = None
     if saved:
         work = r'\blexical=ready, postingRepairKeys=(\d+), postingRepairReads=(\d+),'
         found = re.findall(work, saved)
         seeds.require(len(found) == 1 and found == re.findall(work, settled) and int(found[0][0]) == keys
                       and 0 < int(found[0][1]) <= keys, 'wrong posting repair scope')
         reads = int(found[0][1])
+        samples = r'\bpostingRepairAnchorCoverage=(\d+), postingRepairFoldedCoverage=(\d+)\b'
+        widths = re.findall(samples, saved)
+        seeds.require(len(widths) == 1 and widths == re.findall(samples, settled)
+                      and all(int(n) <= 65536 for n in widths[0]), 'unconfirmed posting sampling')
+        repair_anchor, repair_folded = map(int, widths[0])
     else:
         seeds.require(not additions and 'lexical=restored,' in settled, 'unproven extension')
-    return dict(owners=sorted(additions), keys=keys, reads=reads, compactSha256=compact[0])
+    qualified = (not saturated and anchor in (None, '65536/65536')
+                 and (not saved or repair_anchor == repair_folded == 65536))
+    seeds.require(qualified or allow_partial_postings is True, 'partial posting coverage requires explicit consent')
+    return dict(owners=sorted(additions), keys=keys, reads=reads, compactSha256=compact[0],
+                qualified=qualified, partialPostingsAcknowledged=not qualified, initialAnchorCoverage=anchor,
+                repairAnchorCoverage=repair_anchor, repairFoldedCoverage=repair_folded,
+                saturatedBucketsByOwner=saturated)
 
 
 def _runtime(files):
@@ -308,8 +356,10 @@ class _Arm:
         self.group = None
         self.build_log = None
 
-    def run(self, command, log, *, mode, runtime, timeout, prepare_log=None):
+    def run(self, command, log, *, mode, runtime, timeout, prepare_log=None, allow_partial_postings=False):
         """Optionally prepare the first restore. The new companion is provisional until the strict repeat."""
+        seeds.require(type(allow_partial_postings) is bool and (not allow_partial_postings or prepare_log is not None),
+                      'partial postings require explicit preparation')
         args = (tuple(command), runtime, timeout)
         if prepare_log is None:
             self._run(*args, Path(log), mode)
@@ -328,7 +378,7 @@ class _Arm:
             interim = self.state
             evidence = seeds.sha(prepared)
             self._run(*args, Path(log), 'restore')
-            proof = _extension(original, prepared, Path(log), saved)
+            proof = _extension(original, prepared, Path(log), saved, allow_partial_postings=allow_partial_postings)
             seeds.require(seeds.sha(build) == digest and seeds.sha(prepared) == evidence, 'altered opening log')
             complete = True
             return dict(proof, reference=list(interim[_REFERENCE][:4]))

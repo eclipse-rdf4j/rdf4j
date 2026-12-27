@@ -93,5 +93,11 @@ and identified as regular, entirely literal domains. The final process must conf
 exact additions and restore the closed image without repair. Omitting `prepare_log` retains
 the usual single strict restore per call.
 
+The preparatory call can additionally pass `allow_partial_postings=True` to acknowledge
+saturation or reduced sampling. The returned proof keeps `qualified` false for partial
+coverage and reports saturated buckets once per owner. Missing blocks, refusals and
+disagreement between aliases still invalidate the arm. The sample CLI exposes this as
+the profile field `allowPartialPostings`.
+
 Run `python3 -I -B scripts/test_lmdb_fixture.py -v` from the repository root for disposable checks.
 The cloning tests require APFS and run against tiny synthetic files.

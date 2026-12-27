@@ -27,6 +27,9 @@ finally:
 def _posting_options(plan):
     extend = plan.get('preparePostingExtension', False)
     require(type(extend) is bool, 'preparePostingExtension must be a JSON boolean')
+    partial = plan.get('allowPartialPostings', False)
+    require(type(partial) is bool and (not partial or extend),
+            'allowPartialPostings requires a JSON boolean and explicit posting preparation')
     options = ['-Drdf4j.lmdb.adjacency.lexicalCoverage=true'] if extend else []
     if 'unicodePostings' not in plan:
         return options
@@ -143,7 +146,8 @@ def verify(args, sample, loader):
             for mode in ('build', 'restore'):
                 prep = out / 'prepare.log' if extend and mode == 'restore' else None
                 proof = arm.run(command, out / (mode + '.log'), mode=mode, runtime=runtime,
-                                timeout=plan['timeoutSeconds'], prepare_log=prep)
+                                timeout=plan['timeoutSeconds'], prepare_log=prep,
+                                allow_partial_postings=bool(prep) and plan.get('allowPartialPostings', False))
                 if prep:
                     # The required final open proved the same payloads. Its clean reference may have a new inode.
                     sessions['prepare'] = _session(arm.store, prep, seed.stored, processors, True)

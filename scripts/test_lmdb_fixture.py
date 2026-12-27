@@ -82,15 +82,31 @@ if not restore and action == 'unapproved':
     state = 'not-retained'
 installed = 'regular' if changed or action == 'noop' else 'none'
 phase = 'restore' if restore else 'build'
+partial = action in ('partial', 'refusal', 'skew')
+def buckets(count, refused=0):
+    return (f'missingBlocks=0 incompleteBuckets={count} saturatedBuckets={count} '
+            f'refusedBuckets={refused} discardedBuckets=0')
+if not restore:
+    print(f'Adjacency lexical: trigramIndexes={int(partial or action == "noop")} '
+          f'anchorCoverage={46707 if partial else 65536 if action == "noop" else 0}/65536 '
+          f'refusals=0 searchHeapRefusals=0 searchBudgetRefusals=0 bothCauses=0 {buckets(11 if partial else 0)}')
+if partial:
+    for slot in (2, 3, 4):
+        count = 1 if slot == 4 and action == 'skew' else 11
+        print(f'Adjacency lexical coverage: phase={phase} revision=0 ordinal={slot} plane=1 predicateId={slot} '
+              f'keys=262144 quads=262144 pages=1 known=1 ownerOrdinal=2 ownerPlane=1 eligible=regular '
+              f'offered=unknown installed=regular indexedRoots=-1 reason=installed {buckets(count)}')
+
 compact_origin = 'companion' if restore and action != 'wrong-origin' else 'installed'
 literals = 1000 if action == 'mixed' else 262144
 print(f'Adjacency lexical coverage: phase={phase} revision=0 ordinal=0 plane=1 predicateId=80 keys=2 quads=2 '
       f'pages=1 known=1 ownerOrdinal=0 ownerPlane=1 eligible=compact offered=compact installed=compact '
-      f'indexedRoots=2 reason={compact_origin}')
+      f'indexedRoots=2 reason={compact_origin} {buckets(0)}')
 print(f'Adjacency lexical coverage: phase={phase} revision=0 ordinal=1 plane=1 predicateId=81 keys=262144 quads=262144 '
       f'pages=1 known=1 ownerOrdinal=1 ownerPlane=1 eligible=regular offered=none installed={installed} '
-      f'literalRoots={literals} indexedRoots={-1 if installed == "regular" else 0} reason={state}')
-print(f'Adjacency lexical totals: phase={phase} revision=0 domains=2 pages=2 known=2')
+      f'literalRoots={literals} indexedRoots={-1 if installed == "regular" else 0} reason={state} '
+      f'{buckets(3 if partial and changed else 0, int(changed and action == "refusal"))}')
+print(f'Adjacency lexical totals: phase={phase} revision=0 domains={5 if partial else 2} pages=2 known=2')
 status = 'lexical=restored' if restore else 'lexical=ready'
 if add:
     def swap(path, data):
@@ -106,7 +122,9 @@ if add:
     swap(descriptor, frame + trailer)
     swap(ref, bytes.fromhex('89524446344a520a89524446344a430a') + sha256(trailer).digest())
     keys = 1 if action == 'wrong-work' else 262144
-    status = f'lexical=ready, postingRepairKeys={keys}, postingRepairReads={keys}'
+    width = 8192 if action == 'sampled' else 65536
+    status = (f'lexical=ready, postingRepairKeys={keys}, postingRepairReads={keys}, '
+              f'postingRepairAnchorCoverage={width}, postingRepairFoldedCoverage=65536')
     print(f'Saved LMDB adjacency posting repair for {db} at revision 0 in 1 ms, {status}, postingRepairSeeks=1')
 if changed and action == 'twice':
     print('Adjacency posting repair progress: keys=7')
@@ -179,6 +197,8 @@ class Lease(Setup):
                 arm.run(command, self.root / (action + '-build'), mode='build', **config)
                 result = arm.run(command, self.root / (action + '-final'), mode='restore',
                                  prepare_log=self.root / (action + '-prep'), **config)
+                self.assertTrue(result['qualified'])
+                self.assertFalse(result['partialPostingsAcknowledged'])
                 self.assertEqual(owners, result['owners'])
                 self.assertEqual(len(owners) * 262144, result['reads'])
                 self.assertTrue((self.root / (action + '-final')).exists())
@@ -186,6 +206,28 @@ class Lease(Setup):
                     arm.run(command, self.root / (action + '-extra'), mode='restore',
                             prepare_log=self.root / (action + '-again'), **config)
         self.assertFalse(list(self.work.iterdir()))
+
+    def test_saturated_owner_requires_explicit_partial_result(self):
+        def qualify(name, action, **options):
+            with fixture(self.cache, self.work, self.seed) as arm:
+                config = dict(runtime=self.runtime, timeout=10)
+                arm.run(extension(action), self.root / (name + '-build'), mode='build', **config)
+                return arm.run(extension(action), self.root / (name + '-final'), mode='restore',
+                               prepare_log=self.root / (name + '-prep'), **options, **config)
+
+        with self.assertRaisesRegex(ValueError, 'partial'):
+            qualify('default', 'partial')
+        with self.assertRaisesRegex(ValueError, 'partial'):
+            qualify('sampled', 'sampled')
+        proof = qualify('allowed', 'partial', allow_partial_postings=True)
+        self.assertFalse(proof['qualified'])
+        self.assertTrue(proof['partialPostingsAcknowledged'])
+        self.assertEqual({2: 11, 1: 3}, proof['saturatedBucketsByOwner'])
+        self.assertEqual('46707/65536', proof['initialAnchorCoverage'])
+        self.assertEqual(65536, proof['repairAnchorCoverage'])
+        for action in ('refusal', 'skew'):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                qualify(action, action, allow_partial_postings=True)
 
     def test_posting_extension_fails_closed(self):
         for action in ('mixed', 'wrong-origin', 'projection', 'unapproved', 'primary', 'one-file', 'wrong-work',

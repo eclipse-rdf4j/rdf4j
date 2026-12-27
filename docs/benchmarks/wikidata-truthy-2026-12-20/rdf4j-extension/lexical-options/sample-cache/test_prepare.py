@@ -127,6 +127,15 @@ class Trial(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _posting_options({'preparePostingExtension': value})
 
+    def test_partial_postings_requires_preparation_and_explicit_boolean(self):
+        from verify_adjacency import _posting_options
+        for profile in ({'allowPartialPostings': True},
+                        {'allowPartialPostings': 'true', 'preparePostingExtension': True}):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                _posting_options(profile)
+        self.assertEqual(_posting_options({'preparePostingExtension': True}),
+                         _posting_options({'preparePostingExtension': True, 'allowPartialPostings': True}))
+
     def test_unicode_postings_option_preserves_unspecified_reader_policy(self):
         from verify_adjacency import _posting_options
         self.assertEqual([], _posting_options({}))
