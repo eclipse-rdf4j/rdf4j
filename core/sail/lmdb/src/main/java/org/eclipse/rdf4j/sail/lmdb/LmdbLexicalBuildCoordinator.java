@@ -212,7 +212,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				throw new IllegalStateException("Sealed lexical domain page count mismatch");
 			}
 			job.deferred = true;
-			job.finish(index);
+			job.finish(index, base);
 			job.install(base, predicates);
 			return base.summaries() == null ? null : job.result;
 		}
@@ -711,30 +711,51 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		return scalarGroups == null ? null : scalarGroups[slot];
 	}
 
+	// STR can match an IRI, but these masks only describe complete string-literal pages.
+	// Inline short strings remain eligible. The exact kind and integer columns cover explicit objects only.
+	private static boolean needsScalarMasks(LmdbInMemoryAdjacencyIndex base, int p, int plane, long pages) {
+		if (pages < LEXICAL_GROUP_PAGES || LmdbAdjacencyPlane.isOutgoing(plane)) {
+			return false;
+		}
+		if (base == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base.planeStatistics() == null) {
+			return true;
+		}
+		long predicate = base.predicateCatalog().rawForOrdinal(p);
+		var statistics = base.planeStatistics();
+		long literals = statistics.objectKindCount(predicate, 1 << ValueIds.TERM_KIND_LITERAL, false);
+		return literals < 0 || literals > 0 && !statistics.hasOrderedIntegerDomain(predicate);
+	}
+
 	// Allocate only before the first claim. A missing fragment cannot then shift a later fragment
 	// into an earlier group. Individual predicates can decline independently under pressure.
-	private void prepareGroups() {
+	private void prepareGroups(LmdbInMemoryAdjacencyIndex base) {
 		if (!deferred || sealed == null || sealed.predicateCount() != winners.length / 4) {
 			return;
 		}
-		groupDirectory = account.tryChargeLexicalMetadata(64L + 8L * winners.length);
-		if (groupDirectory == null) {
-			return;
-		}
-		scalarGroups = new ScalarGroups[winners.length];
-		for (int slot = 1; slot < scalarGroups.length && !stop; slot += 2) {
-			if (literalSource(slot / 4, slot % 4) == 0) {
-				var domain = sealed.keyDomain(slot / 4, slot % 4);
-				var groups = ScalarGroups.create(account, domain.pageCount());
-				scalarGroups[slot] = groups;
-				if (groups != null) {
-					groups.preparePairs(account, domain);
+		for (int slot = 1; slot < winners.length && !stop; slot += 2) {
+			if (literalSource(slot / 4, slot % 4) != 0) {
+				continue;
+			}
+			var domain = sealed.keyDomain(slot / 4, slot % 4);
+			if (!needsScalarMasks(base, slot / 4, slot % 4, domain.pageCount())) {
+				continue;
+			}
+			if (scalarGroups == null) {
+				groupDirectory = account.tryChargeLexicalMetadata(64L + 8L * winners.length);
+				if (groupDirectory == null) {
+					return;
 				}
+				scalarGroups = new ScalarGroups[winners.length];
+			}
+			var groups = ScalarGroups.create(account, domain.pageCount());
+			scalarGroups[slot] = groups;
+			if (groups != null) {
+				groups.preparePairs(account, domain);
 			}
 		}
 	}
 
-	private void prepareMerge() {
+	private void prepareMerge(LmdbInMemoryAdjacencyIndex base) {
 		int count = 0;
 		for (Fragment f : fragments) {
 			if (f != null) {
@@ -758,7 +779,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		scratch += bytes;
 		findLiteralSources();
-		prepareGroups();
+		prepareGroups(base);
 		Comparator<Head> order = Comparator.comparingLong(head -> head.key);
 		if (sealed != null && LmdbLexicalCoverage.traceBuild()) {
 			var seen = new BitSet(LmdbLexicalCoverage.TRACE_SLOTS);
@@ -1814,7 +1835,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					if (completion != null) {
 						result = completion.run();
 					} else {
-						finish(base.csfBase());
+						finish(base.csfBase(), base);
 						install(base, winners.length / 4);
 					}
 				} catch (IOException | RuntimeException | Error e) {
@@ -1894,6 +1915,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	void finish(ImmutablePagedQuadCsfIndex index) throws IOException {
+		finish(index, null);
+	}
+
+	private void finish(ImmutablePagedQuadCsfIndex index, LmdbInMemoryAdjacencyIndex base) throws IOException {
 		if (!enabled()) {
 			return;
 		}
@@ -1903,7 +1928,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		sealed = index;
 		generationStart = System.nanoTime();
 		if (idle == 0 && !discarded && !mapIncomplete) {
-			prepareMerge();
+			prepareMerge(base);
 		}
 		if (deferred) {
 			// The merge has now proved which predicates need only one physical posting index.
@@ -1981,7 +2006,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				int source = literalSource(p, plane);
 				int groupBand = Integer.MAX_VALUE;
 				int groupSlices = 0;
-				var prefixes = source == 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
+				var prefixes = source == 0 && needsScalarMasks(base, p, plane, expected)
 						? table.beginPrefixes(slot, geometry)
 						: null;
 				if (prefixes != null && groups(slot) != null && table.takeGroups(slot, groups(slot))) {
