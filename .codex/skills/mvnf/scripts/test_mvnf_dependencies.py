@@ -6,7 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mvnf_dependencies import guaranteed_prerequisites, initial_install_flags, selective_install_flags
+from mvnf_dependencies import (
+    covers_prerequisites,
+    guaranteed_prerequisites,
+    initial_install_flags,
+    selective_install_flags,
+)
+from mvnf_shared import _matches_install
 
 
 class SelectiveInstallTest(unittest.TestCase):
@@ -43,6 +49,42 @@ class SelectiveInstallTest(unittest.TestCase):
 
     def flags(self, *changes: str):
         return selective_install_flags(self.root, "target", frozenset(changes))
+
+    def test_switch_only_towards_proven_predecessors(self) -> None:
+        self.assertTrue(covers_prerequisites(self.root, "target", "bridge"))
+        self.assertFalse(covers_prerequisites(self.root, "bridge", "target"))
+        self.assertFalse(covers_prerequisites(self.root, "target", "missing"))
+
+    def test_switch_does_not_promote_optional_edges_to_guaranteed_installs(self) -> None:
+        self.project("bridge", "bridge", '<profiles><profile><id>extra</id>' + self.dependencies("api")
+                     + '</profile></profiles>')
+        self.project("unrelated", "unrelated", self.dependencies("bridge"))
+        self.assertTrue(covers_prerequisites(self.root, "target", "unrelated"))
+        self.project("unrelated", "unrelated", self.dependencies("api"))
+        self.assertFalse(covers_prerequisites(self.root, "target", "unrelated"))
+
+    def inherited_plugin(self) -> None:
+        self.project(".", "root", """
+            <packaging>pom</packaging>
+            <modules><module>api</module><module>bridge</module><module>target</module></modules>
+            <profiles><profile><id>extra</id>""" + self.dependencies("api") + """</profile></profiles>
+            <build><pluginManagement><plugins><plugin><artifactId>maven-dependency-plugin</artifactId>"""
+                     + self.dependencies("bridge") + "</plugin></plugins></pluginManagement></build>")
+        self.project("target", "target", """
+            <build><plugins><plugin><artifactId>maven-dependency-plugin</artifactId></plugin></plugins></build>""")
+
+    def test_producer_cannot_omit_a_child_activated_plugin_dependency(self) -> None:
+        self.inherited_plugin()
+        flags = initial_install_flags(self.root, "target")
+        partial = {"sample/root/1/root-1.pom", "sample/api/1/api-1.pom", "sample/api/1/api-1.jar"}
+        self.assertFalse(_matches_install(self.root.resolve(), "target", flags, partial))
+        complete = partial | {"sample/bridge/1/bridge-1.pom", "sample/bridge/1/bridge-1.jar"}
+        self.assertTrue(_matches_install(self.root.resolve(), "target", flags, complete))
+
+    def test_switch_cannot_assume_inherited_plugin_was_active_in_parent(self) -> None:
+        self.inherited_plugin()
+        self.assertEqual(frozenset((".", "api")), guaranteed_prerequisites(self.root, "bridge"))
+        self.assertFalse(covers_prerequisites(self.root, "bridge", "target"))
 
     def test_target_change_needs_only_verify(self) -> None:
         self.assertEqual((), self.flags("target/src/main/java/example/Main.java"))

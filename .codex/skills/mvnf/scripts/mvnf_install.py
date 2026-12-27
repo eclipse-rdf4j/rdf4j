@@ -16,7 +16,12 @@ from pathlib import Path
 
 from maven_workspace import WorkspacePaths, install_receipt, reactor_projects, validate_workspace_owned_path
 from mvnf_compiler import prepare_test_outputs
-from mvnf_dependencies import initial_install_flags, read_reusable_model, selective_install_flags
+from mvnf_dependencies import (
+    covers_prerequisites,
+    initial_install_flags,
+    read_reusable_model,
+    selective_install_flags,
+)
 from mvnf_shared import prepare_shared_install, prerequisite_producer, publish_shared_install
 
 
@@ -475,6 +480,25 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                 choice.reason = "restored dependencies into pristine workspace"
             return choice
         if previous.get("context") != context:
+            old = previous.get("module")
+            if (isinstance(old, str) and old != module and old.startswith("core/") and module.startswith("core/")
+                    and not previous.get("retry") and previous["sources"] == sources and verify_cmd[:1] == ["mvn"]
+                    and isinstance(previous.get("run"), str)
+                    and _default_model(repo_root, verify_cmd) and verify_cmd.count("-pl") == 1):
+                # Reproduce the exact previous context, changing only the target. A switch
+                # never trusts an existing target build or a previous direct-test proof.
+                prior_cmd = verify_cmd.copy()
+                prior_cmd[prior_cmd.index("-pl") + 1] = old
+                prior = _context(repo_root, old, install_cmd, prior_cmd, version_output, named=paths is not None)
+                repository = paths.repository if paths else repo_root / ".m2_repo"
+                if (previous.get("context") == prior and previous.get("repository") == _repository_digest(repository)
+                        and covers_prerequisites(repo_root, old, module)):
+                    choice.install = False
+                    choice.verify_flags = ("clean",)
+                    choice.reason = "switched target with verified prerequisites"
+                    choice.previous = previous["run"]
+                    choice.reused_outputs = {"repository": previous["repository"]}
+                    return choice
             return rebuild("build context changed")
         if any(previous.get(k) != v for k, v in _outputs(repo_root, paths, module_build).items()):
             return rebuild("workspace outputs changed")
@@ -545,7 +569,7 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
             # could have been compiled even if the final digests match.
             print("[mvnf] Build inputs changed during this run. No install receipt saved.")
             return
-        data = dict(context=choice.context, sources=choice.sources, run=run_id, sourceKeys=keys,
+        data = dict(context=choice.context, module=module, sources=choice.sources, run=run_id, sourceKeys=keys,
                     sourceStart=started, **_outputs(root, paths, module_build))
         if retry:
             data["retry"] = "main" if "classes" in choice.reused_outputs else "prerequisites"

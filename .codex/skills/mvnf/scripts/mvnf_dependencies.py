@@ -94,7 +94,7 @@ def _project_edges(
     profiles: set[str] = set()
     current: set[str] = set()
 
-    def include(ref: ET.Element, default_group: str = "", required: bool = False) -> None:
+    def include(ref: ET.Element, default_group: str = "", required: bool = False, *, managed: bool = False) -> None:
         group = _coordinate(ref.findtext("groupId", default_group), project)
         artifact = _coordinate(ref.findtext("artifactId"), project)
         dependency = coordinates.get((group, artifact))
@@ -102,6 +102,10 @@ def _project_edges(
             if required:
                 raise _Uncertain
             return
+        # A child can activate a managed plugin that was dormant in its parent.
+        # Require the explicit predecessor union for installation and reuse.
+        if managed:
+            profiles.add("conditional")
         # Missing versions may be supplied by dependency management, BOM imports or profiles.
         # Do not infer a reactor dependency from an artifact name or silently ignore version drift.
         if _coordinate(ref.findtext("version"), project) != dependency.version:
@@ -129,13 +133,11 @@ def _project_edges(
             include(dependency)
         for extension in model.findall("build/extensions/extension"):
             include(extension)
-        plugins = model.findall("build/plugins/plugin")
-        if not unconditional:
-            plugins.extend(model.findall("build/pluginManagement/plugins/plugin"))
-        for plugin in plugins:
-            include(plugin, "org.apache.maven.plugins")
+        managed = [] if unconditional else model.findall("build/pluginManagement/plugins/plugin")
+        for plugin in model.findall("build/plugins/plugin") + managed:
+            include(plugin, "org.apache.maven.plugins", managed=plugin in managed)
             for dependency in plugin.findall("dependencies/dependency"):
-                include(dependency)
+                include(dependency, managed=plugin in managed)
             # A dependency-plugin artifactItem may read another project from the repository,
             # but Maven does not order the reactor by arbitrary plugin configuration.
             for item in plugin.findall(".//artifactItems/artifactItem"):
@@ -150,7 +152,8 @@ def _project_edges(
 
 
 def _select(
-    root: Path, module: str, changed: frozenset[str] | None, *, unconditional: bool = False
+    root: Path, module: str, changed: frozenset[str] | None, *, unconditional: bool = False,
+    installed: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     projects = reactor_projects(root)
     by_path = {p.module_dir.relative_to(root).as_posix(): p for p in projects}
@@ -215,6 +218,13 @@ def _select(
     affected.discard(module)
     if not affected:
         return ()
+    if installed:
+        # With an explicit union the entire union must be installed. For
+        # Maven's active closure a shared parent or dependency carries its
+        # own active predecessors under the identical installation recipe.
+        required = predecessors[module] if profiles == {"opt-in"} else affected
+        if required <= installed:
+            return ()
     if changed is None and profiles == {"opt-in"}:
         # Compute the active closure before excluding the target. This avoids installing e.g.
         # benchmark-only plugin dependencies. Keep the explicit union for conditional edges,
@@ -224,10 +234,11 @@ def _select(
 
 
 def _flags(
-    repo_root: Path, module: str, changed: frozenset[str] | None, *, unconditional: bool = False
+    repo_root: Path, module: str, changed: frozenset[str] | None, *, unconditional: bool = False,
+    installed: frozenset[str] = frozenset(),
 ) -> tuple[str, ...] | None:
     try:
-        return _select(repo_root.resolve(), module, changed, unconditional=unconditional)
+        return _select(repo_root.resolve(), module, changed, unconditional=unconditional, installed=installed)
     except (MavenWorkspaceError, OSError, ValueError, ET.ParseError, RecursionError):
         return None
 
@@ -254,3 +265,8 @@ def guaranteed_prerequisites(repo_root: Path, module: str) -> frozenset[str] | N
     if flags is None:
         return None
     return frozenset(flags[1].split(",")) if flags else frozenset()
+
+
+def covers_prerequisites(repo_root: Path, previous: str, module: str) -> bool:
+    installed = guaranteed_prerequisites(repo_root, previous)
+    return bool(installed) and _flags(repo_root, module, None, installed=installed) == ()

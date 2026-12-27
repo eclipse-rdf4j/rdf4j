@@ -74,7 +74,7 @@ elif args[-1] == "verify":
 """)
         self.maven.chmod(0o700)
 
-    def invoke(self, target="first", *, clean=False, extra=(), expected=0, **settings):
+    def invoke(self, target="first", *, clean=False, extra=(), expected=0, standard=False, **settings):
         command = [sys.executable, "-B", str(Path(__file__).with_name("mvnf.py")), "--workspace", "local",
                    "--mvn", str(self.maven), "core/" + target, "--retain-logs"]
         if clean:
@@ -83,6 +83,10 @@ elif args[-1] == "verify":
         self.calls.write_text("")
         env = dict(os.environ, **settings)
         env.pop("MAVEN_ARGS", None)
+        if standard:
+            option = command.index("--mvn")
+            del command[option:option + 2]
+            env["PATH"] = str(self.root) + os.pathsep + env["PATH"]
         result = subprocess.run(command, cwd=self.root, env=env, text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=20)
         self.assertEqual(expected, result.returncode, result.stdout)
@@ -127,6 +131,47 @@ elif args[-1] == "verify":
         self.assert_rebuilt(self.invoke("second"), "second")
         self.assert_rebuilt(self.invoke("first"), "first")
         self.assertEqual(["verify"], [cmd[-1] for cmd in self.invoke()])
+
+    def test_default_switch_reuses_identical_prerequisites_but_cleans_each_target(self):
+        self.invoke(standard=True)
+        for module in ("second", "first"):
+            stale = self.head / "build/example" / module / "1/test-classes/Partial.class"
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_bytes(b"incomplete")
+            commands = self.invoke(module, standard=True)
+            self.assertFalse(stale.exists())
+            self.assertEqual(["verify"], [cmd[-1] for cmd in commands])
+            self.assertIn("clean", commands[0])
+            self.assertNotIn("-am", commands[0])
+
+    def test_switch_requires_matching_inputs_and_repository(self):
+        source = self.root / "core/api/src/main/java/Example.java"
+        source.parent.mkdir(parents=True)
+        source.write_text("class A {}")
+        os.utime(source, (1, 1))
+        self.invoke(standard=True)
+        source.write_text("class B {}")
+        os.utime(source, (1, 1))
+        self.assert_rebuilt(self.invoke("second", standard=True), "second")
+        (self.head / "repository/example/api/1/api-1.jar").write_bytes(b"stale")
+        self.assert_rebuilt(self.invoke("first", standard=True), "first")
+        self.assert_rebuilt(self.invoke("second", standard=True, JDK_JAVAC_OPTIONS="-g:none"), "second")
+
+    def test_switch_cannot_assume_previous_target_was_installed(self):
+        pom = self.root / "core/second/pom.xml"
+        pom.write_text(pom.read_text().replace("<artifactId>api</artifactId>", "<artifactId>first</artifactId>"))
+        self.invoke(standard=True)
+        self.assertTrue(self.receipt.exists())
+        install, verify = self.invoke("second", standard=True)
+        self.assertEqual("core/api,core/first", install[install.index("-pl") + 1])
+        self.assertIn("clean", verify)
+
+    def test_switch_after_failure_cannot_consume_partial_proof(self):
+        (self.root / "fail-target").touch()
+        self.invoke(expected=1, standard=True)
+        self.assertEqual("prerequisites", json.loads(self.receipt.read_text())["retry"])
+        (self.root / "fail-target").unlink()
+        self.assert_rebuilt(self.invoke("second", standard=True), "second")
 
     def test_new_toolchain_requires_clean_prerequisites_and_target(self):
         self.invoke()

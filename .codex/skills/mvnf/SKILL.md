@@ -36,6 +36,10 @@ with reliable file identities and change times and cooperative ownership of the 
   target in its verification lifecycle. Java edits and conventional core resource edits trigger a clean
   rebuild of the affected projects. Changes under the selected module's `src/test` remove test outputs
   while preserving production classes.
+- Switching between core modules with the standard offline command can reuse the last verified dependencies
+  when the source tree and local repository still match and the earlier install covered every prerequisite
+  of the new target. A switch always runs a clean verification of the new target. If the runner cannot
+  establish coverage it installs dependencies first.
 - A matching receipt skips installation. Eligible focused LMDB unit tests on the verified Maven 3.10.0 and
   Java 27 setup run the required test setup and Surefire directly. Direct execution requires an ordinary
   selector such as `LmdbShutdownProgressTest#asynchronousRefundsReportOnlyNewLowsOnTheClosingStore`, with
