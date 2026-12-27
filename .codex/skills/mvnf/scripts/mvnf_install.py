@@ -373,8 +373,8 @@ def _receipt(root: Path, paths: WorkspacePaths | None) -> Path:
     return install_receipt(paths)
 
 
-def _core_resources(root: Path, module: str, build: Path, sources: dict[str, str], *,
-                    main_only: bool) -> dict[str, str]:
+def _core_resources_match(root: Path, module: str, build: Path, sources: dict[str, str],
+                          resources: dict[str, str], *, main_only: bool) -> bool:
     # Ordinary core JARs inherit unfiltered resource copies from the root POM.
     # A passing test can still have consumed or overwritten the output copy.
     expected = {}
@@ -388,7 +388,19 @@ def _core_resources(root: Path, module: str, build: Path, sources: dict[str, str
         for name, digest in sources.items():
             if name.startswith(prefix):
                 expected[str(build / target / name[len(prefix):])] = digest
-    return expected
+    if module == "core/sail/lmdb" and not main_only:
+        # JMH generates two test resources. Exempt only outputs the compiler
+        # recorded, and require both their presence and no source collision.
+        # The existing classpath digests still protect them on every reuse.
+        manifest = build / "maven-status/maven-compiler-plugin/testCompile/default-testCompile/createdFiles.lst"
+        if manifest.is_file():
+            with manifest.open("rb") as lines:
+                for line in lines:
+                    name = line.rstrip().replace(b"\\", b"/")
+                    if name in (b"META-INF/BenchmarkList", b"META-INF/CompilerHints"):
+                        if resources.pop(str(build / "test-classes" / name.decode("ascii")), None) is None:
+                            return False
+    return resources == expected
 
 
 def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path, *,
@@ -411,7 +423,7 @@ def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path, *,
         # Its identity must still match the one verified before running the tests.
         if (path == properties and not lmdb) or (paths is not None and path.startswith(agents)):
             resource_stamps.update(record)
-        if path == properties and resources is not None:
+        if path == properties and not lmdb and resources is not None:
             resources[path] = _source_digest(Path(path))
         if path != properties:
             for prefix, digest in prefixes.items():
@@ -646,7 +658,7 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
             return
         # Check a new direct proof before trusting its first set of outputs.
         # A failed test-only edit can reuse main outputs only, never its test resources.
-        check_copies = module.startswith("core/") and module != "core/sail/lmdb" and (
+        check_copies = module.startswith("core/") and (
             choice.direct_verified == run_id or (retry and "classes" in choice.reused_outputs))
         resources = {} if check_copies else None
         data = dict(context=choice.context, module=module, sources=choice.sources, run=run_id, sourceKeys=keys,
@@ -654,8 +666,8 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
         if retry and resources is not None:
             prefix = str(module_build / "classes") + os.sep
             resources = {p: digest for p, digest in resources.items() if p.startswith(prefix)}
-        if resources is not None and resources != _core_resources(
-                root, module, module_build, choice.sources, main_only=retry):
+        if resources is not None and not _core_resources_match(
+                root, module, module_build, choice.sources, resources, main_only=retry):
             print("[mvnf] Resource copies diverged. Rechecking the clean target next time.")
             data["retry"] = "prerequisites"
         elif retry:

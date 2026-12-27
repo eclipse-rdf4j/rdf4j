@@ -153,6 +153,18 @@ if Path('ordinary-profile').exists() or ('{self.artifact}' != 'rdf4j-sail-lmdb' 
     goals = [g for g in goals if not g.startswith(('properties:', 'antrun:'))]
 if Path('missing').exists():
     goals = [g for g in goals if not g.startswith('compiler:')]
+if '{self.artifact}' == 'rdf4j-sail-lmdb':
+    (target / 'classes/maven-config.properties').write_text(str(len(Path('calls').read_text())))
+    if args[-1] == 'verify':
+        generated = target / 'test-classes/META-INF'
+        generated.mkdir(exist_ok=True)
+        for name in ('BenchmarkList', 'CompilerHints'):
+            (generated / name).write_text(name)
+        manifest = target / 'maven-status/maven-compiler-plugin/testCompile/default-testCompile/createdFiles.lst'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text('META-INF/BenchmarkList\\nMETA-INF/CompilerHints\\n')
+        if Path('consume-hints').exists():
+            (generated / 'CompilerHints').unlink()
 if Path('mutate-properties').exists():
     (target / 'classes/maven-config.properties').write_text('modified')
 if not named and not Path("wrong-profile").exists():
@@ -285,12 +297,33 @@ class DirectCoreTest(DirectFixture):
         self.assertIn("All selected tests were skipped", self.output)
         results.write_text(json.dumps([[], 0, 0]))
         for _ in range(2):
-            self.assertEqual("verify", self.invoke()[-1])
+            self.assertEqual("verify", self.invoke(status=2)[-1])
+            self.assertIn("Surefire reported zero tests", self.output)
+            self.assertNotIn("Tests passed.", self.output)
         results.unlink()
         self.assertEqual("verify", self.invoke()[-1])
         out = self.workspace / "build/org.eclipse.rdf4j/rdf4j-model/1/classes/Main.class"
         out.write_bytes(b"not the previous output")
         self.assertEqual("verify", self.invoke()[-1])
+
+    def test_empty_factory_and_filtered_method_never_report_success(self):
+        empty = '<testsuite name="ExampleTest" tests="0" failures="0" errors="0"/>'
+        results = self.root / "results.json"
+        for named, goals in ((True, GOALS[-2:]), (False, [LEGACY_GOALS[1], *LEGACY_GOALS[-2:]])):
+            with self.subTest(named=named):
+                results.write_text(json.dumps([[empty], 0, 0]))
+                self.assertEqual("verify", self.invoke(selector="ExampleTest#empty", status=2, named=named)[-1])
+                self.assertIn("Surefire reported zero tests", self.output)
+                self.assertNotIn("Tests passed.", self.output)
+                results.unlink()
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                results.write_text(json.dumps([[], 0, 0]))
+                args = self.invoke(selector="ExampleTest#filtered", status=2, named=named)
+                self.assertEqual(goals, args[-len(goals):])
+                self.assertIn("Surefire reported zero tests", self.output)
+                self.assertNotIn("Tests passed.", self.output)
+                results.unlink()
+                self.assertEqual("verify", self.invoke(named=named)[-1])
 
     def test_core_needs_a_new_verify_after_settings_change(self):
         self.assertEqual("verify", self.invoke()[-1])
@@ -314,6 +347,35 @@ class DirectCoreTest(DirectFixture):
 
 
 class DirectLmdbTest(DirectFixture):
+    def test_lmdb_rechecks_copied_resources_before_promoting_verified_outputs(self):
+        resource = self.module / "src/test/resources/logback-test.xml"
+        resource.parent.mkdir()
+        resource.write_text("valid")
+        marker = self.root / "mutate-resource"
+        for named, goals in ((True, GOALS), (False, LEGACY_GOALS)):
+            with self.subTest(named=named):
+                marker.write_text("stale")
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                marker.unlink()
+                self.assertEqual(["clean", "verify"], self.invoke(named=named)[-2:])
+                self.assertEqual(goals, self.invoke(named=named)[-len(goals):])
+                self.assertEqual(goals, self.invoke(named=named)[-len(goals):])
+
+    def test_missing_compiler_reported_metadata_requires_rebuild(self):
+        marker = self.root / "consume-hints"
+        marker.touch()
+        self.assertEqual("verify", self.invoke()[-1])
+        marker.unlink()
+        self.assertEqual(["clean", "verify"], self.invoke()[-2:])
+        self.assertEqual(GOALS, self.invoke()[-len(GOALS):])
+
+    def test_lmdb_generated_output_cannot_mask_a_source_resource(self):
+        resource = self.module / "src/main/resources/maven-config.properties"
+        resource.parent.mkdir(parents=True)
+        resource.write_text("from sources")
+        self.assertEqual("verify", self.invoke()[-1])
+        self.assertEqual(["clean", "verify"], self.invoke()[-2:])
+
     def test_lmdb_cannot_authorize_the_shorter_core_setup(self):
         (self.root / "ordinary-profile").touch()
         self.assertEqual("verify", self.invoke()[-1])

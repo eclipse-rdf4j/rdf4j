@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
+from maven_workspace import MavenWorkspaceError
 from mvnf_dependencies import read_reusable_model
 
 
@@ -226,9 +227,13 @@ def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, 
     except (OSError, ET.ParseError, LookupError, ValueError):
         return None
     totals = [match.groups() for line in lines if (match := _TOTAL.fullmatch(line))]
-    if not tests or len(totals) != 1 or failed != bool(failures):
+    if len(totals) != 1 or failed != bool(failures):
         return None
     level, *counts = totals[0]
     if (level == "ERROR") != failed or counts != [str(tests), str(failures), "0", str(skipped)]:
         return None
+    # Surefire can succeed without a single case for a misspelled method,
+    # a tag filter or an empty test factory. Only the aggregate is decisive.
+    if not tests:
+        raise MavenWorkspaceError(f"Surefire reported zero tests. Check the selector and filters. See {log}")
     return tests - skipped
