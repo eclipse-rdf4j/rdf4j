@@ -121,6 +121,10 @@ assert not (reports/'old.txt').exists()
 reports.mkdir(exist_ok=True)
 xmls = ['<testsuite name="ExampleTest" tests="1" failures="0" errors="0"><testcase/></testsuite>']
 tests, skipped = 1, 0
+if '-Dtest=ExampleTest#assertion' in args:
+    xmls = ['<testsuite tests="1" failures="1" errors="0"><testcase><failure/></testcase></testsuite>']
+    if Path('change-output').exists():
+        (target / 'test-classes/ExampleTest.class').write_bytes(b'changed')
 if Path("results.json").exists():
     xmls, tests, skipped = json.loads(Path("results.json").read_text())
 for index, xml in enumerate(xmls):
@@ -153,6 +157,12 @@ if not named and not Path("wrong-profile").exists():
     goals = [g for g in goals if not g.startswith("dependency:")]
 for goal in goals:
     print('[INFO] --- ' + goal + ' @ {self.artifact} ---')
+    if '-Dtest=ExampleTest#assertion' in args and goal.startswith('surefire:'):
+        print('[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0')
+        print('[ERROR] BUILD FAILURE')
+        print('[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test '
+              '(default-test) on project {self.artifact}: There are test failures.')
+        raise SystemExit(1)
 level = 'WARNING' if 0 < skipped < tests else 'INFO'
 print(f'[{{level}}] Tests run: {{tests}}, Failures: 0, Errors: 0, Skipped: {{skipped}}')
 if Path('conflict').exists():
@@ -180,10 +190,25 @@ print('[INFO] BUILD SUCCESS')
         self.assertEqual(status, result.returncode, result.stdout)
         return json.loads(self.calls.read_text().splitlines()[-1])
 
+    def check_completed_failure(self, named, goals):
+        self.assertEqual('verify', self.invoke(named=named)[-1])
+        before = len(self.calls.read_text().splitlines())
+        for _ in range(2):
+            self.assertEqual(goals, self.invoke(selector='ExampleTest#assertion', named=named, status=1)[-len(goals):])
+            self.assertNotIn('Tests passed.', self.output)
+        self.assertEqual(goals, self.invoke(named=named)[-len(goals):])
+        subsequent = [json.loads(line) for line in self.calls.read_text().splitlines()[before:]]
+        self.assertEqual(6, len(subsequent), "only the Maven version and one fresh test command per run")
+
 
 class DirectCoreTest(DirectFixture):
     module_path = "core/model"
     artifact = "rdf4j-model"
+
+    def test_core_direct_failure_preserves_verified_classes(self):
+        for named, goals in ((True, GOALS[-2:]), (False, [LEGACY_GOALS[1], *LEGACY_GOALS[-2:]])):
+            with self.subTest(named=named):
+                self.check_completed_failure(named, goals)
 
     def test_ordinary_core_runs_only_required_goals(self):
         for named, goals in ((True, GOALS[-2:]), (False, [LEGACY_GOALS[1], *LEGACY_GOALS[-2:]])):
@@ -306,6 +331,26 @@ class DirectLmdbTest(DirectFixture):
                 self.assertEqual("verify", self.invoke()[-1])
                 self.assertEqual("verify", self.invoke()[-1])
                 flag.unlink()
+
+    def test_direct_failure_preserves_verified_classes(self):
+        for named, goals in ((True, GOALS), (False, LEGACY_GOALS)):
+            with self.subTest(named=named):
+                self.check_completed_failure(named, goals)
+
+    def test_unproven_failure_cannot_retain_compiled_classes(self):
+        for marker in ('skip-setup', 'no-report', 'change-output', 'results.json'):
+            with self.subTest(marker=marker):
+                self.assertEqual('verify', self.invoke()[-1])
+                flag = self.root / marker
+                if marker == 'results.json':
+                    # The XML says one success. The console says one failure.
+                    flag.write_text(json.dumps([['<testsuite tests="1" failures="0" errors="0">'
+                                                '<testcase/></testsuite>'], 1, 0]))
+                else:
+                    flag.touch()
+                self.invoke(selector='ExampleTest#assertion', status=1)
+                flag.unlink()
+                self.assertFalse((self.workspace / "verified-install.json").exists())
 
     def test_failed_direct_test_consumes_receipt_without_replay(self):
         self.invoke()

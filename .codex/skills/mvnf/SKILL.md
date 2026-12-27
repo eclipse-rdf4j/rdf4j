@@ -54,6 +54,10 @@ with reliable file identities and change times and cooperative ownership of the 
 - An invalid or missing receipt, an unsupported input layout, a failed verification or a detected edit during
   verification cannot authorize a direct rerun. Use `--clean` for a clean integrated root install and normal
   verification. Keep the full CI checks for release qualification.
+- A direct rerun that finishes with assertion failures still returns failure. When the exact Surefire
+  failure, execution goals and fresh report counts agree, the earlier successful build remains eligible
+  after all inputs and reused outputs are checked again. The next invocation always executes new tests.
+  An interrupted process, test error, inconsistent report or missing setup cannot retain this proof.
 - A failed normal verification of a recognized core module can retain independently checked prerequisites.
   The retry always runs the verification lifecycle. It cleans the target unless verified main classes
   survived the failed attempt unchanged, in which case it discards the partial test outputs. Failed targets

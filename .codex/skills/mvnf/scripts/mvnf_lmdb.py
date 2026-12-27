@@ -60,7 +60,7 @@ _LEGACY_GOALS = (
 )
 _LEGACY_VERIFY = tuple(goal for goal in _VERIFY if goal != _STAGE_AGENT)
 _LEGACY_SETUP = tuple(goal for goal in _LEGACY_VERIFY if goal in _SETUP or goal.startswith("spotless:"))
-_TOTAL = re.compile(r"\[(?:INFO|WARNING)\] Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)")
+_TOTAL = re.compile(r"\[(INFO|WARNING|ERROR)\] Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)")
 _RULES = (
     "org.apache.maven.enforcer.rules.version.RequireMavenVersion",
     "org.apache.maven.enforcer.rules.dependency.BannedDependencies",
@@ -163,8 +163,9 @@ def _supported(root: Path, models: list[Path], command: list[str], version: str,
     return True
 
 
-def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, named: bool) -> int | None:
-    """Return the executed test count, zero for all skipped, or None for incomplete proof."""
+def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, named: bool,
+                   failed: bool = False) -> int | None:
+    """Validate the requested outcome and return executed tests, or None if the evidence is incomplete."""
     try:
         if not (build / "test-classes").is_dir():
             return None
@@ -174,6 +175,15 @@ def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, 
     except (OSError, UnicodeError):
         return None
     expected = profile.setup if direct else profile.verify
+    if failed:
+        # Only a previously verified direct invocation can carry its proof across
+        # a failed assertion. Maven stops at Surefire, before the final Spotless check.
+        failure = ("[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test "
+                   f"(default-test) on project {profile.artifact}: There are test failures.")
+        if not direct or [line for line in lines if line.startswith("[ERROR] Failed to execute goal ")] != [failure]:
+            return None
+        if not named:
+            expected = expected[:-1]
     observed = [line for line in lines if line.startswith("[INFO] --- ")]
     # The initial prerequisite install can request clean verify on the selected target.
     if not direct and observed[:1] == [f"[INFO] --- clean:3.5.0:clean (default-clean) @ {profile.artifact} ---"]:
@@ -187,12 +197,13 @@ def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, 
         if named and ("[INFO] Spotless apply skipped" not in lines or "[INFO] Spotless check skipped" not in lines):
             return None
     statuses = {"[INFO] BUILD SUCCESS", "[INFO] BUILD FAILURE", "[ERROR] BUILD FAILURE"}
-    if [line for line in lines if line in statuses] != ["[INFO] BUILD SUCCESS"]:
+    outcome = "[ERROR] BUILD FAILURE" if failed else "[INFO] BUILD SUCCESS"
+    if [line for line in lines if line in statuses] != [outcome]:
         return None
     # Do not infer a test result from a filename or a selector. JUnit can
     # distribute nested and repeated invocations across multiple suites.
     reports = build / "surefire-reports"
-    tests = skipped = 0
+    tests = skipped = failures = 0
     try:
         if reports.is_symlink():
             return None
@@ -202,16 +213,22 @@ def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, 
             suite = ET.parse(path).getroot()
             cases = suite.findall("{*}testcase")
             omitted = sum(case.find("{*}skipped") is not None for case in cases)
+            assertions = sum(case.find("{*}failure") is not None and case.find("{*}skipped") is None
+                             for case in cases)
             if (suite.tag.rsplit("}", 1)[-1] != "testsuite" or suite.get("tests") != str(len(cases))
                     or suite.get("skipped", "0") != str(omitted)
-                    or suite.get("failures") != "0" or suite.get("errors") != "0"
-                    or suite.find(".//{*}failure") is not None or suite.find(".//{*}error") is not None):
+                    or suite.get("failures") != str(assertions) or suite.get("errors") != "0"
+                    or len(suite.findall(".//{*}failure")) != assertions or suite.find(".//{*}error") is not None):
                 return None
             tests += len(cases)
+            failures += assertions
             skipped += omitted
     except (OSError, ET.ParseError, LookupError, ValueError):
         return None
     totals = [match.groups() for line in lines if (match := _TOTAL.fullmatch(line))]
-    if not tests or totals != [(str(tests), "0", "0", str(skipped))]:
+    if not tests or len(totals) != 1 or failed != bool(failures):
+        return None
+    level, *counts = totals[0]
+    if (level == "ERROR") != failed or counts != [str(tests), str(failures), "0", str(skipped)]:
         return None
     return tests - skipped
