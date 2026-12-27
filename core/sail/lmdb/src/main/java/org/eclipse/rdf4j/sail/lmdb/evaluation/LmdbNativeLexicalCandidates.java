@@ -1045,11 +1045,14 @@ final class LmdbNativeLexicalCandidates {
 				payloadSlot = link.s.slot == requestSlot ? link.o.slot : link.s.slot;
 				if (tail != null) {
 					long bound = produced | pattern.producedMask() | link.producedMask();
+					// The final edge may extend the first payload or independently join the
+					// request. Either way it must introduce exactly one fresh binding.
+					long shared = tail.producedMask() & bound;
 					if (!LmdbNativeValueRunExtrema.unrestricted(tail) || !tail.s.hasSlot()
-							|| (tail.producedMask() & bound) != (1L << payloadSlot)) {
+							|| (shared != payload && shared != (1L << payloadSlot))) {
 						return null;
 					}
-					tailSlot = tail.s.slot == payloadSlot ? tail.o.slot : tail.s.slot;
+					tailSlot = tail.s.slot == Long.numberOfTrailingZeros(shared) ? tail.o.slot : tail.s.slot;
 				}
 			}
 			// One probe and transient posting workspace, bounded recipes, plus retained ID/handle pairs.
@@ -1124,7 +1127,8 @@ final class LmdbNativeLexicalCandidates {
 
 		// Enumerate a selective mandatory prefix by request ID. Only terms reached by the
 		// join consume slots. Each pair of request and payload contexts is still a solution.
-		private boolean groupByRequest(NativeAdjacency links, NativeAdjacency outgoing, NativeAdjacency next) {
+		private boolean groupByRequest(NativeAdjacency links, NativeAdjacency outgoing, NativeAdjacency next,
+				boolean sibling) {
 			if (!links.supportsKeyEnumeration()) {
 				return false;
 			}
@@ -1151,6 +1155,8 @@ final class LmdbNativeLexicalCandidates {
 					return false;
 				}
 				inputs += (int) (width * count);
+				// A sibling depends only on the request. Share its lookup, never its multiplicity.
+				long siblingRun = sibling ? next.find(request) : 0;
 				for (int i = 0; i < count; i++) {
 					long id = outgoing.neighborAt(values, i);
 					if (ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
@@ -1162,7 +1168,7 @@ final class LmdbNativeLexicalCandidates {
 						long copies = 1;
 						if (next != null) {
 							row.cursorCancellation().checkpointNow();
-							run = next.find(owner);
+							run = sibling ? siblingRun : next.find(owner);
 							if (run == NativeAdjacency.NOT_FOUND) {
 								continue;
 							}
@@ -1198,15 +1204,16 @@ final class LmdbNativeLexicalCandidates {
 			boolean byRequest = tail != null || link != null && link.population.predicateRows() > 0
 					&& link.population.predicateRows() <= Long.SIZE
 					&& source.population.predicateRows() > Math.max(MAX_TERMS, link.population.predicateRows());
+			boolean sibling = tail != null && (tail.s.slot == requestSlot || tail.o.slot == requestSlot);
 			try (var lookup = row.source.newProbe(row.cursorCancellation());
 					var needles = lookup.adjacency(source.p.constant, byRequest);
 					var links = link == null ? null : lookup.adjacency(link.p.constant, link.s.slot == requestSlot);
-					var next = tail == null ? null : lookup.adjacency(tail.p.constant, tail.s.slot == payloadSlot)) {
+					var next = tail == null ? null : lookup.adjacency(tail.p.constant, tail.o.slot == tailSlot)) {
 				if (needles == null || link != null && links == null || tail != null && next == null) {
 					return false;
 				}
 				if (byRequest) {
-					return groupByRequest(links, needles, next);
+					return groupByRequest(links, needles, next, sibling);
 				}
 				if (!needles.supportsKeyEnumeration()) {
 					return false;
