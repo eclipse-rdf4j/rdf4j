@@ -119,6 +119,14 @@ public interface QueryEvaluationContext {
 		return false;
 	}
 
+	/**
+	 * The order in which the store's ordered statement scans return values, for operators that merge such scans. It is
+	 * not SPARQL order: a store can use its insertion order and reject a value that it does not hold. Operators that
+	 * order or compare solutions use {@link org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator}.
+	 *
+	 * @return the store's order, or <var>null</var> if it has none
+	 * @see org.eclipse.rdf4j.query.algebra.evaluation.TripleSource#getComparator()
+	 */
 	@Experimental
 	default Comparator<Value> getComparator() {
 		return null;
