@@ -49,6 +49,8 @@ class LmdbNativeFilterProducerOrderTest {
 	private static final long CONNECTED_OPENS = 4L * PATIENTS * OBSERVATIONS;
 	private static final Pattern SELECTED_OPENS = Pattern
 			.compile("outcome: SELECTED\\R(?:(?!\\h+outcome:).*\\R)*?\\h+opens: (\\d+)");
+	private static final Pattern SCANNED_ROWS = Pattern.compile("rowsScannedActual: (\\d+)");
+	private static final double PRICE_FACTOR = 4;
 	/** The filtered pattern of an observation, followed by a pattern of a patient: they share no variable. */
 	private static final Pattern DISCONNECTED = Pattern
 			.compile("(?:range=posc\\[|ExactDomainDrive\\(slot=\\?code)[^>]*-> Pattern\\(s=\\?patient");
@@ -56,6 +58,15 @@ class LmdbNativeFilterProducerOrderTest {
 			?patient <urn:encounter> ?enc .
 			?patient a <urn:patient> .
 			?enc <urn:observation> ?obs .
+			""";
+	private static final String OPTIONAL_PATH = """
+			?patient a <urn:patient> .
+			OPTIONAL {
+			  ?patient <urn:encounter>/<urn:observation> ?obs .
+			  ?obs <urn:value> ?n .
+			  BIND(?n AS ?copy)
+			}
+			FILTER(?copy > 60)
 			""";
 	private static final String EXCLUDED = """
 			MINUS { ?patient <urn:name> ?name . FILTER(CONTAINS(LCASE(STR(?name)), "test")) }
@@ -112,14 +123,37 @@ class LmdbNativeFilterProducerOrderTest {
 		System.setProperty("rdf4j.optimizer.lmdb.cascades.mode", mode);
 		assertConnected("SELECT (COUNT(" + (distinct ? "DISTINCT " : "") + """
 				?patient) AS ?count) WHERE {
-				  ?patient a <urn:patient> .
-				  OPTIONAL {
-				    ?patient <urn:encounter>/<urn:observation> ?obs .
-				    ?obs <urn:value> ?n .
-				    BIND(?n AS ?copy)
-				  }
-				  FILTER(?copy > 60)
-				""" + EXCLUDED + "}", distinct ? 32 : 32 * OBSERVATIONS, CONNECTED_OPENS);
+				""" + OPTIONAL_PATH + EXCLUDED + "}", distinct ? 32 : 32 * OBSERVATIONS, CONNECTED_OPENS);
+	}
+
+	/**
+	 * The plan of the exact search was priced at 80 to 144 thousand rows of work and opened 786,434 and 1,572,866
+	 * statements, because the native compiler ran another join order than the one with that price. The counted opens
+	 * and rows of the execution must stay within a factor of the price, at both sizes.
+	 */
+	@ParameterizedTest
+	@ValueSource(ints = { 128, 256 })
+	void exactSearchPriceCoversTheCountedWork(int observations) throws Exception {
+		load(16, observations);
+		System.setProperty("rdf4j.optimizer.lmdb.cascades.mode", "exact");
+		assertPriceCoversTheCountedWork(observations);
+	}
+
+	private void assertPriceCoversTheCountedWork(int observations) {
+		String sparql = "SELECT (COUNT(?patient) AS ?count) WHERE { " + OPTIONAL_PATH + EXCLUDED + "}";
+		try (var connection = repository.getConnection()) {
+			assertThat(count(query(connection, sparql))).isEqualTo(32L * observations);
+			double planned = query(connection, sparql).explain(Explanation.Level.Optimized)
+					.toGenericPlanNode()
+					.getCostEstimate();
+			String executed = query(connection, sparql).explain(Explanation.Level.Telemetry).toString();
+			long opens = selectedOpens(executed);
+			long rows = sum(SCANNED_ROWS, executed);
+			// A single number for the work: every open is a lookup, every scanned row is read.
+			assertThat((double) opens + rows)
+					.as("%s opens and %s scanned rows against a price of %s%n%s", opens, rows, planned, executed)
+					.isBetween(planned / PRICE_FACTOR, planned * PRICE_FACTOR);
+		}
 	}
 
 	@Test
@@ -222,16 +256,24 @@ class LmdbNativeFilterProducerOrderTest {
 	}
 
 	private static long selectedOpens(String executed) {
-		Matcher attempts = SELECTED_OPENS.matcher(executed);
-		long opens = 0L;
-		while (attempts.find()) {
-			opens += Long.parseLong(attempts.group(1));
+		return sum(SELECTED_OPENS, executed);
+	}
+
+	private static long sum(Pattern number, String executed) {
+		Matcher matches = number.matcher(executed);
+		long sum = 0L;
+		while (matches.find()) {
+			sum += Long.parseLong(matches.group(1));
 		}
-		return opens;
+		return sum;
 	}
 
 	/** One encounter for each patient. A quarter has only values below the range, another quarter is excluded. */
 	private void load(int values) throws Exception {
+		load(values, OBSERVATIONS);
+	}
+
+	private void load(int values, int observations) throws Exception {
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			connection.begin();
@@ -244,11 +286,11 @@ class LmdbNativeFilterProducerOrderTest {
 				if (i == 5) {
 					connection.add(encounter, vf.createIRI("urn:closed"), vf.createLiteral("moved"));
 				}
-				for (int j = 0; j < OBSERVATIONS; j++) {
+				for (int j = 0; j < observations; j++) {
 					var obs = vf.createIRI("urn:o" + i + "-" + j);
 					connection.add(encounter, vf.createIRI("urn:observation"), obs);
 					connection.add(obs, vf.createIRI("urn:value"),
-							vf.createLiteral(i % 4 == 1 ? 10 : 61 + (i * OBSERVATIONS + j) % values));
+							vf.createLiteral(i % 4 == 1 ? 10 : 61 + (i * observations + j) % values));
 					connection.add(obs, vf.createIRI("urn:code"), vf.createLiteral("c" + j % 16));
 				}
 			}
