@@ -102,6 +102,8 @@ public final class ChunkInput {
 	private int unpackedStride;
 	private int unpackedFrom; // index of the first tuple held in unpacked; MAX_VALUE if there is none
 
+	private boolean runEnded; // the last readRun() stopped at a tuple with another prefix
+
 	/**
 	 * Creates a chunk decoder for the supplied buffers.
 	 *
@@ -353,12 +355,91 @@ public final class ChunkInput {
 			}
 		}
 		for (int e = splitPoint; e < elements; e++) {
-			unpackColumn(e, 0, target, offset + e, TUPLE_STRIDE);
+			unpackColumn(e, 0, count, target, offset + e, TUPLE_STRIDE);
 			target[offset + count * TUPLE_STRIDE + e] = keyTuple[e];
 		}
 		position = rows;
 		pending = false;
 		return rows;
+	}
+
+	/**
+	 * Decodes the tuples that follow the current one and start with the same elements, column by column. This is much
+	 * cheaper than one call of {@link #next()} for each of them. {@link #current()} is not updated. Public only for the
+	 * record iterators in the parent package, which read the rows of a lookup with it.
+	 *
+	 * @param prefix       holds the first {@code prefixLength} elements of the current tuple
+	 * @param prefixLength number of elements the tuples have to share
+	 * @param maxTuples    greatest number of tuples to decode
+	 * @param target       receives the tuples in ascending order, one every {@value #TUPLE_STRIDE} longs
+	 * @param offset       index in {@code target} of the first decoded tuple
+	 * @param fields       position of each element within its tuple in {@code target}
+	 * @return the number of decoded tuples; if it is smaller than {@code maxTuples}, {@link #runEnded()} tells why
+	 */
+	@InternalUseOnly
+	public int readRun(long[] prefix, int prefixLength, int maxTuples, long[] target, int offset, int[] fields) {
+		runEnded = false;
+		if (!initialised) {
+			init();
+		}
+		final int from = pending ? position - 1 : position;
+		final int count = valueCount;
+		int end = Math.min(count + 1, from + maxTuples);
+		if (empty || from >= end) {
+			return 0;
+		}
+		// As tuples are sorted, all of them have the prefix if the greatest one has it.
+		for (int e = 0; e < prefixLength; e++) {
+			if (keyTuple[e] != prefix[e]) {
+				final int runEnd = e < splitPoint ? from : endOfRun(from, Math.min(end, count), prefix, prefixLength);
+				runEnded = runEnd < end;
+				end = runEnd;
+				break;
+			}
+		}
+		final int tuples = end - from;
+		if (tuples == 0) {
+			return 0;
+		}
+		for (int e = 0; e < elements; e++) {
+			final int start = offset + fields[e];
+			if (e < splitPoint) {
+				final long shared = keyTuple[e];
+				for (int i = 0; i < tuples; i++) {
+					target[start + i * TUPLE_STRIDE] = shared;
+				}
+			} else {
+				unpackColumn(e, from, Math.min(end, count), target, start - from * TUPLE_STRIDE, TUPLE_STRIDE);
+				if (end > count) {
+					target[start + (tuples - 1) * TUPLE_STRIDE] = keyTuple[e];
+				}
+			}
+		}
+		position = end;
+		pending = false;
+		return tuples;
+	}
+
+	/**
+	 * Whether the last {@link #readRun} stopped at a tuple with another prefix, so that no later tuple has the prefix
+	 * either. Otherwise it decoded as many tuples as allowed or reached the end of the chunk. Public only for the
+	 * callers of {@link #readRun}.
+	 */
+	@InternalUseOnly
+	public boolean runEnded() {
+		return runEnded;
+	}
+
+	/** Returns the index of the first value tuple from {@code from} on without the prefix, or {@code to}. */
+	private int endOfRun(int from, int to, long[] prefix, int prefixLength) {
+		for (int i = from; i < to; i++) {
+			for (int e = prefixLength - 1; e >= splitPoint; e--) {
+				if (read(e, i) != prefix[e]) {
+					return i;
+				}
+			}
+		}
+		return to;
 	}
 
 	/** Fills in and returns the current tuple with the suffix of tuple {@code index}, read directly. */
@@ -384,14 +465,16 @@ public final class ChunkInput {
 			unpacked = new long[MAX_ELEMENTS * unpackedStride];
 		}
 		for (int e = splitPoint; e < elements; e++) {
-			unpackColumn(e, from, unpacked, e * unpackedStride, 1);
+			unpackColumn(e, from, valueCount, unpacked, e * unpackedStride, 1);
 		}
 		unpackedFrom = from;
 	}
 
-	/** Writes element {@code e} of every value tuple {@code i} from {@code from} on to {@code offset + i * stride}. */
-	private void unpackColumn(int e, int from, long[] target, int offset, int stride) {
-		final int count = valueCount;
+	/**
+	 * Writes element {@code e} of each value tuple {@code i} from {@code from} up to, but not including, {@code to} to
+	 * {@code offset + i * stride}.
+	 */
+	private void unpackColumn(int e, int from, int to, long[] target, int offset, int stride) {
 		final int width = bitWidths[e];
 		final long minimum = minimums[e];
 		int i = from;
@@ -400,7 +483,7 @@ public final class ChunkInput {
 			final long mask = masks[e];
 			final int shift = shifts[e];
 			// Every element that starts before lastLoadAddress can be loaded in place; read() handles the others.
-			final int end = width == 0 ? 0 : Math.min(count, ((int) (lastLoadAddress - start) << 3) / width);
+			final int end = width == 0 ? 0 : Math.min(to, ((int) (lastLoadAddress - start) << 3) / width);
 			for (; i < end; i++) {
 				final int bit = i * width;
 				target[offset + i * stride] = minimum
@@ -408,11 +491,11 @@ public final class ChunkInput {
 			}
 		}
 		if (width == 0) {
-			for (; i < count; i++) {
+			for (; i < to; i++) {
 				target[offset + i * stride] = minimum;
 			}
 		}
-		for (; i < count; i++) {
+		for (; i < to; i++) {
 			target[offset + i * stride] = read(e, i);
 		}
 	}

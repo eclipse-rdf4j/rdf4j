@@ -235,6 +235,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	private int consecutiveFiltered;
 	/** True when every bound field except a trailing context lies in the scanned prefix. */
 	private boolean onlyTrailingContextCanFilter;
+	private boolean onlyPrefixBound; // no field after the range prefix is bound, so all rows with the prefix match
 	private int contextRejects;
 	private int denseContextRuns;
 	private int eagerContextSeeksRemaining;
@@ -390,6 +391,10 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		while (rangePrefixLength < 4 && state.patternTuple[rangePrefixLength] != -1) {
 			rangePrefixLength++;
 		}
+		onlyPrefixBound = true;
+		for (int i = rangePrefixLength; i < 4; i++) {
+			onlyPrefixBound &= state.patternTuple[i] == -1;
+		}
 		onlyTrailingContextCanFilter = onlyTrailingContextCanFilter();
 		resetSkipScan();
 		positioned = false;
@@ -517,6 +522,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				pollCancellationAtEntry();
 				int rows = 0;
 				int nextCheckpoint = interval;
+				boolean readRuns = buffer != null && checkpoint == null && canReadRuns();
 				while (rows < maxRows) {
 					long[] row = nextUnderReadLock();
 					if (row == null) {
@@ -530,6 +536,16 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 						System.arraycopy(row, 0, buffer, (rowOffset + rows) * 4, 4);
 					}
 					rows++;
+					if (readRuns) {
+						int capacity = stagedCapacity < 0 ? maxRows : Math.min(stagedCapacity, maxRows);
+						rows += readRun(buffer, rowOffset + rows, capacity - rows);
+						if (state.chunkInput.runEnded()) {
+							sourceRowsScannedActual++;
+							sourceRowsFilteredActual++;
+							finish();
+							break;
+						}
+					}
 					if (checkpoint != null && rows == nextCheckpoint && rows < maxRows) {
 						if (!checkpoint.mayContinueDuringRead()) {
 							break;
@@ -545,6 +561,31 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		} finally {
 			txnLockManager.unlockRead(stamp);
 		}
+	}
+
+	/**
+	 * Whether the rows after a match can be decoded at once: they are neighbours and need no check of their own. Not
+	 * for writers, which must see every tuple to rebuild chunks.
+	 */
+	private boolean canReadRuns() {
+		return onlyPrefixBound && range == null && txnRef.isReadOnly();
+	}
+
+	/**
+	 * Copies the matches that follow the last returned row in the same chunk, at most {@code maxRows}, to
+	 * {@code buffer}. A cancellation is noticed between runs, so within the rows of a chunk.
+	 */
+	private int readRun(long[] buffer, int rowOffset, int maxRows) {
+		int rows = state.chunkInput.readRun(state.patternTuple, rangePrefixLength, maxRows, buffer, rowOffset * 4,
+				index.getIndexMap());
+		if (rows > 0) {
+			// a scan that has to move to a new snapshot continues after this row
+			System.arraycopy(buffer, (rowOffset + rows - 1) * 4, quad, 0, 4);
+			sourceRowsScannedActual += rows;
+			sourceRowsMatchedActual += rows;
+			pollCandidates(rows);
+		}
+		return rows;
 	}
 
 	private long[] nextUnderReadLock() throws IOException {
@@ -929,7 +970,13 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 
 	/** Charge each decoded tuple and each chunk transition, rather than every positioning retry. */
 	private void pollCandidate() {
-		if ((++cancellationTick & 63) == 0) {
+		pollCandidates(1);
+	}
+
+	private void pollCandidates(int count) {
+		int previousTick = cancellationTick;
+		cancellationTick += count;
+		if ((previousTick ^ cancellationTick) >>> 6 != 0) {
 			checkLocalCancellation();
 		}
 		if (cancellation != null) {

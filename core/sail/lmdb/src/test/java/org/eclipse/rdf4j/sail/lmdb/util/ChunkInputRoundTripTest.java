@@ -139,6 +139,90 @@ class ChunkInputRoundTripTest {
 	}
 
 	/**
+	 * Reads runs of tuples with a common prefix after steps and seeks, with limits that split them, and checks what is
+	 * decoded, what is left alone, and that single steps continue after the run.
+	 */
+	@Test
+	void readsRunsOfTuplesWithACommonPrefix() {
+		SplittableRandom random = new SplittableRandom(2315);
+		int[] outcomes = new int[3]; // ended by another prefix, by the limit, by the end of the chunk
+		for (int round = 0; round < 1500; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				int size = 1 + random.nextInt(MAX_UNCACHED_TUPLES);
+				long[][] tuples = random.nextInt(4) == 0 ? generate(random, size, splitPoint)
+						: generateClustered(random, size, splitPoint);
+				ByteOrder order = ORDERS[random.nextInt(ORDERS.length)];
+				ByteBuffer[] encoded = encode(tuples, splitPoint, order, random.nextBoolean());
+				ChunkInput input = new ChunkInput(encoded[0].duplicate().order(order),
+						encoded[1].duplicate().order(order), ELEMENTS, splitPoint);
+				int[] fields = shuffledFields(random);
+				int position = 0;
+				while (position < tuples.length) {
+					if (random.nextInt(3) == 0) {
+						position = random.nextInt(position, tuples.length);
+						assertEquals(0, input.seek(tuples[position]));
+					}
+					if (random.nextInt(4) != 0) {
+						assertArrayEquals(tuples[position], Arrays.copyOf(input.next(), ELEMENTS));
+						position++;
+					}
+					// the run continues the last tuple, or starts with the next one if none was read
+					long[] first = tuples[Math.max(0, position - 1)];
+					int prefixLength = random.nextInt(ELEMENTS + 1);
+					int limit = random.nextInt(random.nextBoolean() ? 6 : 80);
+					int end = position;
+					while (end < tuples.length && end - position < limit
+							&& Arrays.equals(first, 0, prefixLength, tuples[end], 0, prefixLength)) {
+						end++;
+					}
+					int offset = random.nextInt(4);
+					long[] target = new long[offset + (end - position + 1) * ELEMENTS];
+					Arrays.fill(target, UNTOUCHED);
+					long[] prefix = first.clone();
+					Arrays.fill(prefix, prefixLength, ELEMENTS, UNTOUCHED); // must not be looked at
+
+					assertEquals(end - position, input.readRun(prefix, prefixLength, limit, target, offset, fields));
+
+					boolean ended = end < tuples.length && end - position < limit;
+					assertEquals(ended, input.runEnded());
+					outcomes[ended ? 0 : end < tuples.length ? 1 : 2]++;
+					long[] expected = new long[target.length];
+					Arrays.fill(expected, UNTOUCHED);
+					for (int i = position; i < end; i++) {
+						for (int e = 0; e < ELEMENTS; e++) {
+							expected[offset + (i - position) * ELEMENTS + fields[e]] = tuples[i][e];
+						}
+					}
+					assertArrayEquals(expected, target);
+					position = end;
+					if (position < tuples.length) {
+						assertArrayEquals(tuples[position], Arrays.copyOf(input.next(), ELEMENTS));
+						position++;
+					}
+				}
+				assertNull(input.next());
+				assertEquals(0, input.readRun(tuples[0], 0, 5, new long[0], 0, fields));
+				input.rewind();
+				verifyIteration(input, tuples);
+			}
+		}
+		for (int outcome : outcomes) {
+			assertTrue(outcome > 1000, () -> Arrays.toString(outcomes));
+		}
+	}
+
+	private static int[] shuffledFields(SplittableRandom random) {
+		int[] fields = { 0, 1, 2, 3 };
+		for (int i = fields.length - 1; i > 0; i--) {
+			int j = random.nextInt(i + 1);
+			int field = fields[i];
+			fields[i] = fields[j];
+			fields[j] = field;
+		}
+		return fields;
+	}
+
+	/**
 	 * Interleaves seeks, single steps and rewinds on one decoder over chunks whose columns repeat few distinct values,
 	 * so that seeks have to compare every suffix column to find their tuple, and checks each step against a model of
 	 * the decoder's position.
