@@ -66,6 +66,8 @@ import ch.qos.logback.core.read.ListAppender;
 class LmdbPostingSectionTest {
 	private static final int N = 262144;
 	@TempDir
+	static Path seedRoot;
+	@TempDir
 	File dir;
 
 	static LmdbStoreConfig config(boolean enable) {
@@ -87,11 +89,30 @@ class LmdbPostingSectionTest {
 		return new String(ch);
 	}
 
-	void seed() {
-		seed(false);
+	void seed() throws IOException {
+		copySeed(seedRoot, dir);
 	}
 
-	private void seed(boolean reserve) {
+	// Both test classes own separate JUnit roots. Publish only after shutdown and copy just the native data
+	// and its format settings. Each test writes the checkpoint against its own pair of file identities.
+	private static synchronized void copySeed(Path root, File destination) throws IOException {
+		var prepared = root.resolve("prepared");
+		if (Files.notExists(prepared)) {
+			var staging = Files.createTempDirectory(root, "loading-");
+			loadSeed(staging.toFile(), false);
+			Files.move(staging, prepared);
+		}
+		var target = destination.toPath();
+		for (var name : List.of(StoreProperties.FILE_NAME, LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE)) {
+			Files.copy(prepared.resolve(name), target.resolve(name));
+		}
+		for (var name : List.of("triples", "values")) {
+			var environment = Files.createDirectory(target.resolve(name));
+			Files.copy(prepared.resolve(name).resolve("data.mdb"), environment.resolve("data.mdb"));
+		}
+	}
+
+	private static void loadSeed(File dir, boolean reserve) {
 		var repo = new SailRepository(new LmdbStore(dir, config(false)));
 		try (var c = repo.getConnection()) {
 			c.begin();
@@ -227,6 +248,40 @@ class LmdbPostingSectionTest {
 	}
 
 	@Test
+	void seededCopiesShareTheOriginalGenerationButKeepIndependentEdits(@TempDir File second) throws IOException {
+		seed();
+		byte[] generation = checkSeed(dir, true);
+		var another = new LmdbPostingSectionTest();
+		another.dir = second;
+		another.seed();
+		for (var name : List.of("triples/data.mdb", "values/data.mdb", StoreProperties.FILE_NAME)) {
+			assertFalse(Files.isSameFile(dir.toPath().resolve(name), second.toPath().resolve(name)), name);
+		}
+		assertFalse(Files.exists(second.toPath().resolve("adjacency.snapshot")));
+		assertArrayEquals(generation, checkSeed(second, false), "load the native posting fixture once per class");
+	}
+
+	private static byte[] checkSeed(File directory, boolean edit) throws IOException {
+		var store = new LmdbStore(directory, config(false));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var subject = vf.createIRI("urn:private");
+			assertEquals(N + 3, connection.size());
+			assertFalse(connection.hasStatement(subject, null, null, false));
+			byte[] generation = store.getBackingStore().valueStore().cleanupStoreIdentity();
+			assertNotNull(generation);
+			if (edit) {
+				connection.add(subject, vf.createIRI("urn:label"), vf.createLiteral("changed"));
+				assertEquals(N + 4, connection.size());
+			}
+			return generation;
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void sectionedImageIsTheDefault() throws Exception {
 		seed();
 		open(true, true);
@@ -263,12 +318,16 @@ class LmdbPostingSectionTest {
 	 * are both verified on ordinary open. No already sealed store is modified.
 	 */
 	void writeImage(boolean stale) throws Exception {
-		seed();
+		writeImage(seedRoot, dir, stale);
+	}
+
+	static void writeImage(Path root, File dir, boolean stale) throws Exception {
+		copySeed(root, dir);
 		writeImageForStore(dir, stale, N + 3, 1);
 	}
 
 	void splitImageWithUnsupportedCompanion() throws Exception {
-		seed(true);
+		loadSeed(dir, true);
 		writeImageForStore(dir, true, N + 4, 1, true, true);
 		assertEquals(5, format());
 	}

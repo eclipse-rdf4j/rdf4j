@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -55,12 +56,12 @@ import ch.qos.logback.core.read.ListAppender;
 class LmdbPostingRepairRaceTest {
 	private static final int N = 262144;
 	@TempDir
+	static Path seedRoot;
+	@TempDir
 	File dir;
 
 	private void writeImage(boolean stale) throws Exception {
-		var fixture = new LmdbPostingSectionTest();
-		fixture.dir = dir;
-		fixture.writeImage(stale);
+		LmdbPostingSectionTest.writeImage(seedRoot, dir, stale);
 	}
 
 	private static void bindings(RepositoryConnection c, boolean fresh) {
