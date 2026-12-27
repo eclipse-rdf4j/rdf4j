@@ -22852,6 +22852,62 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public OrderedIntegerDomain orderedObjectIntegers(long subj, long pred, long obj, long context) {
+			if (pred <= 0L || obj > 0L) {
+				return null;
+			}
+			String index = withNativeSourceRead(
+					() -> tripleStore.getIndexName(txn, StatementOrder.O, subj, pred, -1, -1));
+			// Another access path may have the order, but only this one finds the first object with a single seek.
+			boolean seeks = index != null && index.length() == 4 && index.indexOf('p') < index.indexOf('o')
+					&& (subj <= 0L || index.indexOf('s') < index.indexOf('o'));
+			Optional<RdfTermDomain> stored = !seeks ? Optional.empty()
+					: withNativeSourceRead(() -> hasStatementsInSource() ? storedObjectDomain(pred) : Optional.empty());
+			if (stored.isEmpty()) {
+				return orderedIntegerDomain(subj, pred, obj, context, TripleIndex.OBJ_IDX);
+			}
+			RdfTermDomain.IntegerRange range = stored.get().orderedIdRange();
+			return range == null || !withNativeSourceRead(() -> firstObjectIsOrderedInteger(subj, pred)) ? null
+					: new OrderedIntegerDomain(index, range.minInclusive(), range.maxInclusive());
+		}
+
+		/** The objects of the predicate as this snapshot records them; empty when the snapshot is not served them. */
+		private Optional<RdfTermDomain> storedObjectDomain(long pred) {
+			if (snapshotRevision < 0L || !valueStore.usesOrderedNumericIds()) {
+				return Optional.empty();
+			}
+			try (TripleStore.PlanningReadPin triples = tripleStore.pinPlanningTxn(txn);
+					SailClosable values = valueStore.pinPlanningReads(readView.valueSnapshot())) {
+				// An enclosing pin stays in force; what it is served describes another snapshot.
+				return tripleStore.borrowedPlanningTxn() == txn ? tripleStore.getPersistedRdfTermDomain(pred)
+						: Optional.empty();
+			} catch (MapResizeConflictException invalidated) {
+				return Optional.empty();
+			} catch (IOException e) {
+				throw new SailException(e);
+			}
+		}
+
+		/**
+		 * Whether every object is inlined, given that all are integers in {@link RdfTermDomain#orderedIdRange() range}.
+		 * One that an older writer stored as a term has an ID that counts up from zero, below every inlined integer of
+		 * the range, so it would be the first in object order. Without a matching row nothing is out of order, as in
+		 * the inferred statements of a predicate that only has explicit ones.
+		 */
+		private boolean firstObjectIsOrderedInteger(long subj, long pred) {
+			try (RecordIterator first = tripleStore.getTriples(txn, StatementOrder.O, subj, pred, -1, -1,
+					explicit)) {
+				if (first == null) {
+					return false;
+				}
+				long[] quad = first.next();
+				return quad == null || ValueIds.isOrderedInteger(quad[TripleIndex.OBJ_IDX]);
+			} catch (IOException e) {
+				throw new SailException(e);
+			}
+		}
+
+		@Override
 		public boolean hasStatementsInSource() {
 			return explicit || mayHaveInferred;
 		}

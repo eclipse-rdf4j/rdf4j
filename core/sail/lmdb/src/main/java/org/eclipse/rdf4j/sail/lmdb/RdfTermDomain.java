@@ -150,6 +150,35 @@ final class RdfTermDomain {
 		return Optional.ofNullable(integerRange);
 	}
 
+	/**
+	 * The bounds of a predicate whose every object is an integer that a store with ordered numeric IDs inlines in value
+	 * order, or {@code null} when one of them may have another ID: a number of another datatype, a lexical variant, or
+	 * an integer outside the inlined range. The lower bound stays clear of the IDs of stored terms, which count up from
+	 * zero; see {@link LmdbSailStore} for the use of that margin.
+	 */
+	IntegerRange orderedIdRange() {
+		if (integerRange == null || !has(Fact.CANONICAL_INTEGER) || singleValueKind() != ValueKind.LITERAL
+				|| integerRange.minInclusive < -(ValueIds.ORDERED_BIAS >> 1)
+				|| integerRange.maxInclusive >= ValueIds.ORDERED_BIAS) {
+			return null;
+		}
+		for (CoreDatatype.XSD datatype : XSD_DATATYPES) {
+			if (hasDatatype(datatype) && !hasOrderedId(datatype)) {
+				return null;
+			}
+		}
+		return integerRange;
+	}
+
+	private static boolean hasOrderedId(CoreDatatype.XSD datatype) {
+		return switch (datatype) {
+		case INTEGER, LONG, INT, SHORT, BYTE, POSITIVE_INTEGER, NEGATIVE_INTEGER, NON_NEGATIVE_INTEGER,
+				NON_POSITIVE_INTEGER ->
+			true;
+		default -> false;
+		};
+	}
+
 	boolean has(Fact fact) {
 		return (mask & fact.mask()) != 0;
 	}

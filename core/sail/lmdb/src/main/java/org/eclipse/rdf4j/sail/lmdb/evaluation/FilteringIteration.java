@@ -54,6 +54,7 @@ import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.NativeExecutionObservation;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -379,7 +380,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	NativePrimitiveInputSemantics inputSemantics = NativePrimitiveInputSemantics.NONE;
 	LmdbNativeInteriorPlans.Request consumerRequest;
 	private LmdbNativeInteriorPlans.Selection consumerInput;
-	private static final String ORDERED_VALUE_PREFIX = "orderedValuePrefix";
+	private static final String ORDERED_VALUE_PREFIX = LmdbNativeSortPlanning.KEY_ORDER;
 
 	/** A bare BGP fragment with no optional-only variables (no OPTIONAL, or none binding new names). */
 	static NativeBareRowsStep bareFragment(NativeLmdbQuerySource source, SlotPlan arg, NativeSlotLayout layout,
@@ -1323,14 +1324,17 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 			TupleExpr slice = orderedOwner();
 			PackedPhysicalStrategy selection = slice == null ? null : PackedPhysicalStrategy.selected(slice);
 			String forced = forcedExecutionStrategyName();
-			String preference = forced != null ? forced : bindSortSelection(slice, selection, row);
-			SlotPlan orderedPrefix = preference == null ? orderedPrefix(row) : null;
+			String planned = forced != null ? null : bindSortSelection(slice, selection, row);
+			// A heap reads every row of its input, so an index in the order of the key is never the longer way.
+			var orderedPrefix = LmdbNativeSortPlanning.FULL_SORT.equals(planned) ? null : orderedPrefix(row);
 			if (orderedPrefix != null) {
-				// The planner has no arm for this scan: it runs only when no planned sort program binds here.
-				List<BindingSet> prefix = evaluateOrderedPrefix(row, orderedPrefix, values, comparator, emitCap);
+				List<BindingSet> prefix = orderAscending[0]
+						? evaluateOrderedPrefix(row, orderedPrefix.plan(), values, comparator, emitCap)
+						: evaluateDescendingPrefix(row, orderedPrefix, (PatternPlan) arg, values, comparator, emitCap);
 				recordSortReceipt(slice, selection, ORDERED_VALUE_PREFIX);
 				return prefix;
 			}
+			String preference = forced != null ? forced : ORDERED_VALUE_PREFIX.equals(planned) ? null : planned;
 			try {
 				LmdbNativeDispatchLoop.Selection<List<BindingSet>> ordered = new LmdbNativeDispatchLoop<>(
 						LmdbNativeDecisionPoint.ORDER,
@@ -1556,7 +1560,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 			return false;
 		}
 		TupleExpr owner = orderedOwner();
-		return bindSortSelection(owner, owner == null ? null : PackedPhysicalStrategy.selected(owner), row) == null;
+		return !LmdbNativeSortPlanning.FULL_SORT.equals(
+				bindSortSelection(owner, owner == null ? null : PackedPhysicalStrategy.selected(owner), row));
 	}
 
 	/** Reports the sort that ran against the planner's selection, naming a selection that could not bind. */
@@ -1566,18 +1571,30 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 		}
 		String fallback = selection != null && !LmdbNativeSortPlanning.ADAPTIVE.equals(selection.strategy())
 				&& !executed.equals(selection.strategy())
-						? "the selected sort could not bind to this input or execution policy"
-								+ LmdbPhysicalExecutionReceipt.offerOutcome(owner, selection.strategy())
+						? ORDERED_VALUE_PREFIX.equals(executed)
+								? "an index in the order of the first key replaced the selected sort"
+								: "the selected sort could not bind to this input or execution policy"
+										+ LmdbPhysicalExecutionReceipt.offerOutcome(owner, selection.strategy())
 						: null;
 		LmdbPhysicalExecutionReceipt.record(owner, executed, executed, fallback);
 	}
 
-	private SlotPlan orderedPrefix(RowState row) {
-		if (limit < 0L || orderSlots.length == 0 || !orderAscending[0] || forcedExecutionStrategyName() != null
-				|| !topKDistinctSafe()) {
+	private LmdbNativeOrderPlanner.IntegerKeyOrder orderedPrefix(RowState row) {
+		if (limit < 0L || orderSlots.length == 0 || forcedExecutionStrategyName() != null || !topKDistinctSafe()) {
 			return null;
 		}
-		return LmdbNativeOrderPlanner.ascendingIntegerKey(arg, orderSlots[0], row);
+		SlotPlan rows = arg instanceof FilterPlan filter ? filter.arg : arg;
+		boolean stored = rows instanceof PatternPlan || joinFillsTheWindowEarly(row);
+		return LmdbNativeOrderPlanner.integerKeyOrder(arg, orderSlots[0], orderAscending[0], stored, row);
+	}
+
+	/**
+	 * Reading the driver of a join in key order gives up its faster producers and seeks the joined rows one by one.
+	 * That pays when the window is expected to be full after a small part of the driver.
+	 */
+	private boolean joinFillsTheWindowEarly(RowState row) {
+		long emitCap = NativeSliceMath.limitPlusOffset(limit, Math.max(0L, offset));
+		return orderedInputRows(row, emitCap) >= 8d * emitCap;
 	}
 
 	private List<BindingSet> evaluateOrderedPrefix(RowState row, SlotPlan ordered, AggContext values,
@@ -1605,7 +1622,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 					continue;
 				}
 				long key = row.slots[orderSlots[0]];
-				try (var run = querySort(row, packed.length, comparator, -1, null)) {
+				try (var run = querySort(row, packed.length, comparator, rowsStillWanted(emitCap, results), null)) {
 					run.cancellationPoll(row.cancellation::check);
 					long ordinal = 0L;
 					do {
@@ -1629,6 +1646,74 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 				seen.commitMetrics();
 			}
 		}
+	}
+
+	/**
+	 * Reads the rows with the largest keys first. An index is only read forwards, so the keys are cut into ranges from
+	 * the largest down, each read as a whole and sorted. The first range is one integer wide; the next one is as wide
+	 * as the keys seen so far say the missing rows need, at most twice the last. An empty range doubles, so a gap
+	 * between two keys costs one seek per bit.
+	 */
+	private List<BindingSet> evaluateDescendingPrefix(RowState row, LmdbNativeOrderPlanner.IntegerKeyOrder ordered,
+			PatternPlan pattern, AggContext values, PackedRowComparator comparator, long emitCap) {
+		LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch", ORDERED_VALUE_PREFIX,
+				"Ranges of a descending integer key complete each run of its values");
+		LmdbNativeExplain.recordExecutionPath(originalExpr, ORDERED_VALUE_PREFIX);
+		var results = new ArrayList<BindingSet>();
+		NativeDistinctTracker seen = distinct ? new NativeDistinctTracker(sortLayout.sourceSlots, row.keyAuthority())
+				: null;
+		long[] packed = new long[sortLayout.liveToPlan.length];
+		long high = ordered.maxValue();
+		long width = 1L;
+		long rows = 0L;
+		try {
+			while (results.size() < emitCap && high >= ordered.minValue()) {
+				row.cancellation.check();
+				// Ordered integers have 56 bits, so neither the difference nor the doubled width overflows.
+				long low = Math.max(ordered.minValue(), high - width + 1L);
+				long before = rows;
+				try (var run = querySort(row, packed.length, comparator, rowsStillWanted(emitCap, results), null)) {
+					run.cancellationPoll(row.cancellation::check);
+					for (LmdbRootScanPartition scan : ordered.scans()) {
+						try (RowCursor cursor = pattern.openPartition(row,
+								LmdbNativeOrderPlanner.objectRange(scan, pattern, low, high))) {
+							while (row.advance(cursor)) {
+								sortLayout.pack(row.slots, packed);
+								run.add(packed, rows++);
+							}
+						}
+					}
+					if (rows > before) {
+						try (NativeSortedRows sorted = run.sortedRows()) {
+							while (results.size() < emitCap && sorted.next(packed)) {
+								row.cancellation.check();
+								emitOrderedResult(packed, values, seen, results);
+							}
+						}
+					}
+				}
+				high = low - 1L;
+				width *= 2L;
+				if (rows > before) {
+					double integersPerRow = ((double) ordered.maxValue() - high) / rows;
+					width = (long) Math.max(1d,
+							Math.min(width, Math.ceil((emitCap - results.size()) * integersPerRow)));
+				}
+			}
+			return slice(results);
+		} catch (IOException e) {
+			throw new QueryEvaluationException(e);
+		} finally {
+			if (seen != null) {
+				seen.commitMetrics();
+			}
+		}
+	}
+
+	/** The most rows of the next run that can still be results, or -1 when duplicates may be dropped from it. */
+	private int rowsStillWanted(long emitCap, List<BindingSet> results) {
+		long wanted = emitCap - results.size();
+		return distinct || !safeTopKCapacity(wanted, sortLayout.liveToPlan.length) ? -1 : (int) wanted;
 	}
 
 	private void emitOrderedResult(long[] packed, AggContext values, NativeDistinctTracker seen, List<BindingSet> out) {
@@ -3294,8 +3379,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 			return;
 		}
 		if (previewsOrderedPrefix(row)) {
-			LmdbNativeStrategyPreview.direct("ORDER BY dispatch", ORDERED_VALUE_PREFIX,
-					"An ascending integer key completes each leading-key run", null);
+			LmdbNativeStrategyPreview.direct("ORDER BY dispatch", ORDERED_VALUE_PREFIX, orderAscending[0]
+					? "An ascending integer key completes each leading-key run"
+					: "Ranges of a descending integer key complete each run of its values", null);
 			return;
 		}
 		// A sealed projection keeps the ordinary evaluator's sequence among rows that tie on every key: the engine

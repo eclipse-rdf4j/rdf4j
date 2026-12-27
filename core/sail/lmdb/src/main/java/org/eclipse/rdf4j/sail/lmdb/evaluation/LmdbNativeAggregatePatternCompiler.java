@@ -441,7 +441,20 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return new LmdbKeyRange(low, high, indexName, varyingField);
 	}
 
-	private byte[] rangePrefix(String indexName, PatternPlan pattern, int varyingField) {
+	/** The scan range of the ordered integers from {@code low} up to and including {@code high}, or {@code null}. */
+	static LmdbKeyRange orderedIntegerRange(String indexName, PatternPlan pattern, int varyingField, long low,
+			long high) {
+		byte[] prefix = rangePrefix(indexName, pattern, varyingField);
+		if (prefix == null) {
+			return null;
+		}
+		byte[] end = high == ValueIds.ORDERED_BIAS - 1L ? prefixSuccessor(prefix)
+				: orderedIntegerBoundary(prefix, high + 1L);
+		return end == null ? null
+				: new LmdbKeyRange(orderedIntegerBoundary(prefix, low), end, indexName, varyingField);
+	}
+
+	private static byte[] rangePrefix(String indexName, PatternPlan pattern, int varyingField) {
 		ByteBuffer buffer = ByteBuffer.allocate(4 * (Long.BYTES + 1));
 		for (int i = 0; i < indexName.length(); i++) {
 			int field = indexField(indexName.charAt(i));
@@ -457,7 +470,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return null;
 	}
 
-	private byte[] orderedIntegerBoundary(byte[] prefix, long value) {
+	private static byte[] orderedIntegerBoundary(byte[] prefix, long value) {
 		long rawValue = (value + ValueIds.ORDERED_BIAS) << 7;
 		ByteBuffer buffer = ByteBuffer.allocate(prefix.length + Long.BYTES + 1);
 		buffer.put(prefix);
@@ -465,7 +478,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return Arrays.copyOf(buffer.array(), buffer.position());
 	}
 
-	private byte[] prefixSuccessor(byte[] prefix) {
+	private static byte[] prefixSuccessor(byte[] prefix) {
 		byte[] successor = Arrays.copyOf(prefix, prefix.length);
 		for (int i = successor.length - 1; i >= 0; i--) {
 			int value = successor[i] & 0xFF;
@@ -493,7 +506,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return Math.max(0D, base * fraction);
 	}
 
-	private int indexField(char field) {
+	private static int indexField(char field) {
 		return switch (field) {
 		case 's' -> TripleIndex.SUBJ_IDX;
 		case 'p' -> TripleIndex.PRED_IDX;
@@ -503,7 +516,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		};
 	}
 
-	private Term term(PatternPlan pattern, int field) {
+	private static Term term(PatternPlan pattern, int field) {
 		return switch (field) {
 		case TripleIndex.SUBJ_IDX -> pattern.s;
 		case TripleIndex.PRED_IDX -> pattern.p;

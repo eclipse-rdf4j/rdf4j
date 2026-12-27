@@ -361,10 +361,16 @@ class LmdbBoundedOrderPlanningTest {
 							"the local sort quote must enter the memo once in interpreted-row work units"),
 					() -> assertTrue(slice.getLongMetricPlanned(TelemetryMetricNames.PHYSICAL_QUOTE_COUNT) >= 2,
 							() -> "bounded heap and full sort must both be priced for this slice\n" + explanation),
-					() -> assertEquals("orderedTopK",
+					// Every price is an integer, so the index on the object already has them in value order.
+					() -> assertEquals("orderedValuePrefix",
 							slice.getStringMetricPlanned(TelemetryMetricNames.SELECTED_PHYSICAL_RECIPE)),
-					() -> assertEquals("orderedTopK",
+					() -> assertEquals("orderedValuePrefix",
 							slice.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE)),
+					() -> {
+						String priced = slice.getStringMetricPlanned("optimizer.nativePricedOrderArms");
+						assertTrue(priced.contains("orderedTopK") && priced.contains("orderedFullSort")
+								&& priced.contains("orderedValuePrefix"), priced);
+					},
 					() -> {
 						for (String strategy : List.of("orderedFullSort", "orderedTopK")) {
 							var forced = connection.prepareTupleQuery(sparql);

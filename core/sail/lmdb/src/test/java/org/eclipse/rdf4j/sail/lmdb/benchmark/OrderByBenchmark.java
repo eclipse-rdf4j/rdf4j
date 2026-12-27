@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -225,11 +226,20 @@ public class OrderByBenchmark {
 			return actual.folded();
 		}
 
+		/** The top-K workload measures the bounded heap, which an index in the order of its key would replace. */
+		private SailTupleQuery prepare(SailRepositoryConnection connection, Workload workload) {
+			SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(queries.get(workload));
+			if (workload == Workload.TOP_K) {
+				query.setForcedLmdbExecutionStrategy("orderedTopK");
+			}
+			return query;
+		}
+
 		QueryDigest runWorkload(Workload workload) {
 			long rowCount = 0L;
 			long digest = DIGEST_OFFSET;
 			try (SailRepositoryConnection connection = repository.getConnection();
-					TupleQueryResult result = connection.prepareTupleQuery(queries.get(workload)).evaluate()) {
+					TupleQueryResult result = prepare(connection, workload).evaluate()) {
 				while (result.hasNext()) {
 					BindingSet bindings = result.next();
 					long actualKey = resultKey(workload, bindings);
@@ -255,11 +265,10 @@ public class OrderByBenchmark {
 
 		private WorkloadEvidence captureEvidence(Workload workload) {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
-				String query = queries.get(workload);
-				String optimized = connection.prepareTupleQuery(query)
+				String optimized = prepare(connection, workload)
 						.explain(Explanation.Level.Optimized)
 						.toString();
-				GenericPlanNode telemetry = connection.prepareTupleQuery(query)
+				GenericPlanNode telemetry = prepare(connection, workload)
 						.explain(Explanation.Level.Telemetry)
 						.toGenericPlanNode();
 				String executionPath = findExecutionPath(telemetry);

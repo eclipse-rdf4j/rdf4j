@@ -20,6 +20,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -1064,6 +1065,15 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public OrderedIntegerDomain orderedIntegerDomain(long subj, long pred, long obj, long context,
 			int varyingField) {
+		return commonDomain(source -> source.orderedIntegerDomain(subj, pred, obj, context, varyingField));
+	}
+
+	@Override
+	public OrderedIntegerDomain orderedObjectIntegers(long subj, long pred, long obj, long context) {
+		return commonDomain(source -> source.orderedObjectIntegers(subj, pred, obj, context));
+	}
+
+	private OrderedIntegerDomain commonDomain(Function<NativeLmdbQuerySource, OrderedIntegerDomain> proof) {
 		if (activeSources.isEmpty()) {
 			return null;
 		}
@@ -1071,7 +1081,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		long min = Long.MAX_VALUE;
 		long max = Long.MIN_VALUE;
 		for (NativeLmdbQuerySource source : activeSources) {
-			OrderedIntegerDomain domain = source.orderedIntegerDomain(subj, pred, obj, context, varyingField);
+			OrderedIntegerDomain domain = proof.apply(source);
 			if (domain == null || commonIndex != null && !commonIndex.equals(domain.indexFieldSeq())) {
 				return null;
 			}

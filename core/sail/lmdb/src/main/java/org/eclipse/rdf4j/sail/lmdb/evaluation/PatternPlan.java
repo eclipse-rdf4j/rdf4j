@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
@@ -353,6 +354,18 @@ final class PatternPlan implements SlotPlan {
 			}
 		}
 		return new long[] { subj, pred, obj, context };
+	}
+
+	/** Reads one partition of a pattern with a {@link #partitionableScanQuad partitionable} scan. */
+	RowCursor openPartition(RowState row, LmdbRootScanPartition partition) throws IOException {
+		long[] quad = partitionableScanQuad(row);
+		return new PatternRowCursor(this, row,
+				PatternCursor.single(row.source.partitionStatements(quad[TripleIndex.SUBJ_IDX],
+						quad[TripleIndex.PRED_IDX], quad[TripleIndex.OBJ_IDX], quad[TripleIndex.CONTEXT_IDX], partition,
+						selectedAccess, adjacencyAccessObserver(row), row.cursorCancellation()))
+						.withResidualRange(partition.range())
+						.withCursorCancellation(row.cursorCancellation())
+						.withCancellation(row.cancellation));
 	}
 
 	/**

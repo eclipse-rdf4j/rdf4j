@@ -23,7 +23,8 @@ enum LmdbNativeOrderArm implements LmdbNativeRegisteredStrategy<LmdbNativeOrderA
 	GENERATED(LmdbNativeAttemptMetrics.PATH_IR_KERNEL, "order-bearing compiled stream"),
 	INTERPRETED(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED, "order-bearing interpreted stream"),
 	FACTORIZED_HEAP(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K, "bounded independent tail runs"),
-	FACTORIZED_SORT(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT, "complete independent tail runs");
+	FACTORIZED_SORT(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT, "complete independent tail runs"),
+	KEY_ORDER(LmdbNativeSortPlanning.KEY_ORDER, "index in the value order of the first key");
 
 	static final List<LmdbNativeOrderArm> REGISTERED = List.of(values());
 	private final String id;
@@ -74,12 +75,12 @@ enum LmdbNativeOrderArm implements LmdbNativeRegisteredStrategy<LmdbNativeOrderA
 	/** Heap and complete sort have reducer-local quotes. Factorization owns and changes the source work too. */
 	record Frame(double rows, long capacity, int width, double emitted, boolean heap, boolean wildcard,
 			boolean compiled, boolean interpreted, boolean factors, int factorWidth, LmdbNativeCostQuote factorized,
-			LmdbOrderedKernelPlanning kernels) {
+			LmdbOrderedKernelPlanning kernels, LmdbNativeCostQuote keyOrder) {
 		Frame(double rows, long capacity, int width, double emitted, boolean heap, boolean wildcard,
 				boolean compiled, boolean interpreted, boolean factors, int factorWidth,
 				LmdbNativeCostQuote factorized) {
 			this(rows, capacity, width, emitted, heap, wildcard, compiled, interpreted, factors, factorWidth,
-					factorized, null);
+					factorized, null, null);
 		}
 
 		boolean admits(LmdbNativeOrderArm arm) {
@@ -94,6 +95,7 @@ enum LmdbNativeOrderArm implements LmdbNativeRegisteredStrategy<LmdbNativeOrderA
 				factors && LmdbNativeSortPlanning.safeCapacity(capacity, factorWidth > 0 ? factorWidth : width + 1);
 			case FACTORIZED_SORT -> factors && !LmdbNativeSortPlanning.safeCapacity(capacity,
 					factorWidth > 0 ? factorWidth : width + 1 + 2 * LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS);
+			case KEY_ORDER -> keyOrder != null;
 			};
 		}
 	}
@@ -106,6 +108,7 @@ enum LmdbNativeOrderArm implements LmdbNativeRegisteredStrategy<LmdbNativeOrderA
 		return switch (this) {
 		case HEAP, FULL -> LmdbNativeSortPlanning.quote(this == HEAP, frame.rows(), frame.capacity(), frame.emitted());
 		case FACTORIZED_HEAP, FACTORIZED_SORT -> frame.factorized();
+		case KEY_ORDER -> frame.keyOrder();
 		case GENERATED_WILDCARD, INTERPRETED_WILDCARD, GENERATED, INTERPRETED -> {
 			var offer = frame.kernels == null ? null : frame.kernels.offers().get(this);
 			yield offer == null ? null : offer.quote();

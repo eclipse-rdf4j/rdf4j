@@ -23,6 +23,8 @@ import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -342,8 +344,29 @@ final class LmdbNativeOrderPlanner {
 	private LmdbNativeOrderPlanner() {
 	}
 
-	/** Value order needs both a leading physical key and a compatible RDF comparison domain. */
-	static SlotPlan ascendingIntegerKey(SlotPlan input, int key, RowState row) {
+	/**
+	 * An integer key whose index order is its value order, with bounds that may be wider than its values. An ascending
+	 * key has the plan that delivers its rows in that order. A descending one has the scans to read in ranges of it.
+	 */
+	record IntegerKeyOrder(SlotPlan plan, LmdbRootScanPartition[] scans, long minValue, long maxValue) {
+	}
+
+	/**
+	 * Value order needs both a leading physical key and a compatible RDF comparison domain. The adjacency proves that
+	 * domain for the rows it holds; {@code stored} also accepts what the store itself knows about the predicate.
+	 */
+	static IntegerKeyOrder integerKeyOrder(SlotPlan input, int key, boolean ascending, boolean stored, RowState row) {
+		if (!ascending) {
+			LmdbRootScanPartition[] scans;
+			try {
+				scans = objectRangeScans(input, key, row);
+			} catch (IOException e) {
+				throw new QueryEvaluationException(e);
+			}
+			var domain = scans == null ? null : orderedIntegerObjects((PatternPlan) input, stored, row);
+			return domain == null ? null
+					: new IntegerKeyOrder(null, scans, domain.minValue(), domain.maxValue());
+		}
 		if (!SlotPlan.encounterOrderReplaySafe(input)) {
 			return null;
 		}
@@ -351,28 +374,85 @@ final class LmdbNativeOrderPlanner {
 		if (ordered.order.exactPrefixLength(new int[] { key }, ordered.plan.producedMask()) == 0) {
 			return null;
 		}
-		return hasOrderedIntegerKey(ordered.plan, key, row) ? ordered.plan : null;
+		var domain = orderedIntegerKey(ordered.plan, key, stored, row);
+		return domain == null ? null
+				: new IntegerKeyOrder(ordered.plan, null, domain.minValue(), domain.maxValue());
 	}
 
-	private static boolean hasOrderedIntegerKey(SlotPlan plan, int key, RowState row) {
+	private static NativeLmdbQuerySource.OrderedIntegerDomain orderedIntegerKey(SlotPlan plan, int key,
+			boolean stored, RowState row) {
 		return switch (plan) {
 		case PatternPlan pattern -> {
-			int field = pattern.quadPositionOfSlot(key);
-			boolean fixedContext = pattern.contexts.isFixed();
-			if (field < 0 || !pattern.p.isConstant() || fixedContext && pattern.contexts.ids.length != 1) {
-				yield false;
-			}
-			long context = fixedContext ? pattern.contexts.ids[0] : pattern.c.lookup(row.slots);
-			yield row.source.orderedIntegerDomain(pattern.s.lookup(row.slots), pattern.p.lookup(row.slots),
-					pattern.o.lookup(row.slots), context, field) != null;
+			// The ordered scan starts at the first object, also when a filter leaves only a range of them.
+			boolean fromFirst = pattern.range == null || pattern.range.lowKey() == null;
+			yield pattern.quadPositionOfSlot(key) == TripleIndex.OBJ_IDX && scansOnlyBoundTerms(pattern, row)
+					? orderedIntegerObjects(pattern, stored && fromFirst, row)
+					: null;
 		}
-		case FilterPlan filter -> hasOrderedIntegerKey(filter.arg, key, row);
-		case ExtensionPlan extension -> hasOrderedIntegerKey(extension.arg, key, row);
-		case JoinPlan join -> hasOrderedIntegerKey(join.left, key, row);
-		case LeftJoinPlan join -> hasOrderedIntegerKey(join.left, key, row);
-		case MultiJoinPlan join when join.children.length > 0 -> hasOrderedIntegerKey(join.children[0], key, row);
-		default -> false;
+		case FilterPlan filter -> orderedIntegerKey(filter.arg, key, stored, row);
+		case ExtensionPlan extension -> orderedIntegerKey(extension.arg, key, stored, row);
+		case JoinPlan join -> orderedIntegerKey(join.left, key, stored, row);
+		case LeftJoinPlan join -> orderedIntegerKey(join.left, key, stored, row);
+		case MultiJoinPlan join when join.children.length > 0 -> orderedIntegerKey(join.children[0], key, stored, row);
+		default -> null;
 		};
+	}
+
+	private static NativeLmdbQuerySource.OrderedIntegerDomain orderedIntegerObjects(PatternPlan pattern,
+			boolean stored, RowState row) {
+		boolean fixedContext = pattern.contexts.isFixed();
+		if (!pattern.p.isConstant() || fixedContext && pattern.contexts.ids.length != 1) {
+			return null;
+		}
+		long context = fixedContext ? pattern.contexts.ids[0] : pattern.c.lookup(row.slots);
+		long subject = pattern.s.lookup(row.slots);
+		long predicate = pattern.p.lookup(row.slots);
+		long object = pattern.o.lookup(row.slots);
+		return stored ? row.source.orderedObjectIntegers(subject, predicate, object, context)
+				: row.source.orderedIntegerDomain(subject, predicate, object, context, TripleIndex.OBJ_IDX);
+	}
+
+	/** An index that has the object ahead of a bound term is in object order too, but passes other terms' rows. */
+	private static boolean scansOnlyBoundTerms(PatternPlan pattern, RowState row) {
+		String index = orderComponentsOf(pattern.indexName);
+		if (index.length() != 4) {
+			// The source names no more than the order it guarantees, and chooses the access itself.
+			return true;
+		}
+		int object = index.indexOf('o');
+		return index.indexOf('p') < object
+				&& (pattern.s.lookup(row.slots) == UNKNOWN || index.indexOf('s') < object);
+	}
+
+	/**
+	 * The physical scans of a pattern when each can be cut to a range of its integer objects, one for every member of
+	 * the source, or {@code null}.
+	 */
+	private static LmdbRootScanPartition[] objectRangeScans(SlotPlan plan, int key, RowState row) throws IOException {
+		if (!(plan instanceof PatternPlan pattern) || pattern.quadPositionOfSlot(key) != TripleIndex.OBJ_IDX) {
+			return null;
+		}
+		long[] quad = pattern.partitionableScanQuad(row);
+		LmdbRootScanPartition[] scans = quad == null ? null
+				: row.source.planRootScanPartitions(quad[TripleIndex.SUBJ_IDX], quad[TripleIndex.PRED_IDX],
+						quad[TripleIndex.OBJ_IDX], quad[TripleIndex.CONTEXT_IDX], 1, pattern.selectedAccess);
+		if (scans == null) {
+			return null;
+		}
+		for (LmdbRootScanPartition scan : scans) {
+			if (scan.range().lowKey() != null || scan.range().highKeyExclusive() != null
+					|| objectRange(scan, pattern, 0L, 0L) == null) {
+				return null;
+			}
+		}
+		return scans;
+	}
+
+	/** Cuts a scan to the objects between two integers, both included. */
+	static LmdbRootScanPartition objectRange(LmdbRootScanPartition scan, PatternPlan pattern, long low, long high) {
+		var range = LmdbNativeAggregatePatternCompiler.orderedIntegerRange(scan.range().indexFieldSeq(), pattern,
+				TripleIndex.OBJ_IDX, low, high);
+		return range == null ? null : new LmdbRootScanPartition(scan.member(), range);
 	}
 
 	static NativeTupleDistinctPlan tuple(SlotPlan arg, int[] keySlots, RowState row) {

@@ -3275,6 +3275,14 @@ public interface NativeLmdbQuerySource {
 		return null;
 	}
 
+	/**
+	 * Proves that the objects of the matching statements are integers whose IDs are in value order, and bounds them.
+	 * The bounds may be wider than the objects. {@code null} means that no sound proof is available.
+	 */
+	default OrderedIntegerDomain orderedObjectIntegers(long subj, long pred, long obj, long context) {
+		return orderedIntegerDomain(subj, pred, obj, context, TripleIndex.OBJ_IDX);
+	}
+
 	boolean hasStatementsInSource();
 
 	/** A sibling source over the same committed snapshot, owned by the caller and closed when done. */

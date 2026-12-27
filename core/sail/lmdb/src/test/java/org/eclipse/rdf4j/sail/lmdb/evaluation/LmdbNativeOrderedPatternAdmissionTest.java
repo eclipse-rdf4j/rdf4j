@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -49,6 +50,8 @@ class LmdbNativeOrderedPatternAdmissionTest {
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String NS = "urn:ordered-pattern-admission:";
 	private static final String AGE = NS + "age", TAG = NS + "tag";
+	/** The age as an unsigned integer. No index has those in value order, so ordering by it always takes a sort. */
+	private static final String UNSIGNED_AGE = NS + "unsigned-age";
 	private final Map<String, String> previous = new LinkedHashMap<>();
 	private SailRepository repository;
 	private SailRepository memory;
@@ -82,6 +85,8 @@ class LmdbNativeOrderedPatternAdmissionTest {
 				for (int i = 1; i <= 16; i++) {
 					var subject = values.createIRI(NS + i);
 					connection.add(subject, values.createIRI(AGE), values.createLiteral(i));
+					connection.add(subject, values.createIRI(UNSIGNED_AGE),
+							values.createLiteral("" + i, CoreDatatype.XSD.UNSIGNED_INT));
 					connection.add(subject, values.createIRI(TAG), values.createIRI(NS + "tag-" + i));
 				}
 				connection.commit();
@@ -344,7 +349,7 @@ class LmdbNativeOrderedPatternAdmissionTest {
 	}
 
 	private Measured measureSinglePattern(boolean limited) throws Exception {
-		String query = "SELECT ?s ?age WHERE { ?s <" + AGE + "> ?age } ORDER BY DESC(?age)"
+		String query = "SELECT ?s ?age WHERE { ?s <" + UNSIGNED_AGE + "> ?age } ORDER BY DESC(?age)"
 				+ (limited ? " LIMIT 5" : "");
 		List<String> expected = IntStream.iterate(16, i -> i > (limited ? 11 : 0), i -> i - 1)
 				.mapToObj(i -> NS + i + "|" + i)

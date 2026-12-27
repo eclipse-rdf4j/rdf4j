@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -64,6 +65,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
@@ -1609,7 +1611,23 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 			kernels = null;
 		}
 		return LmdbNativeSortPlanning.catalog(region, rows, lower, upper, boundaryObjective, factor, kernels,
-				compiled, interpreted, wildcard, unresolvedFactors);
+				compiled, interpreted, wildcard, unresolvedFactors, keyOrderQuote(region, rows));
+	}
+
+	/** The quote for reading a single pattern in the order of its object, or null unless that is value order. */
+	private LmdbNativeCostQuote keyOrderQuote(LmdbNativeSortPlanning.Region region, double rows) {
+		if (region.limit() < 0L || rows <= region.capacity() || !(region.input() instanceof StatementPattern pattern)
+				|| !(region.order().getElements().getFirst().getExpr() instanceof Var key)
+				|| pattern.getContextVar() != null || pattern.getSubjectVar().hasValue()
+				|| pattern.getObjectVar().hasValue() || !pattern.getObjectVar().getName().equals(key.getName())
+				|| pattern.getSubjectVar().getName().equals(key.getName())
+				|| !(pattern.getPredicateVar().getValue() instanceof IRI predicate)) {
+			return null;
+		}
+		long id = nativeSource.idOf(predicate);
+		var domain = id <= 0L ? null : nativeSource.orderedObjectIntegers(-1L, id, -1L, -1L);
+		return domain == null ? null
+				: LmdbNativeSortPlanning.keyOrderQuote(region, rows, domain.minValue(), domain.maxValue());
 	}
 
 	public LmdbProjectedJoinWitness projectedJoinWitness(Projection projection,

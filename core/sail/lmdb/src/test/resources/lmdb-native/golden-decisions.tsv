@@ -40,9 +40,8 @@ chainThree	spoc,posc	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	ir
 chainThree	spoc,posc	lmdbOnly	Projection	executionPath	-	irKernel	-	-	-
 objectBoundOnly	spoc,posc	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	batch	-	batch,nestedLoop	prefixRun,wcoj,factorizedRows,wildcardPredicateBatch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernel,irKernelInterpreted,adaptiveFilterPlacement
 objectBoundOnly	spoc,posc	lmdbOnly	Projection	executionPath	-	batch	-	-	-
-orderedLimit	spoc,posc	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	normal	orderedTopK	-	orderedTopK,orderedFullSort	irKernel,irKernelInterpreted
-orderedLimit	spoc,posc	lmdbOnly	Slice 	Decision 2: row/join dispatch (ORDER BY fallback input)	normal	batch	-	batch,nestedLoop	wcoj,factorizedRows,wildcardPredicateBatch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernel,irKernelInterpreted,adaptiveFilterPlacement
-orderedLimit	spoc,posc	lmdbOnly	Slice (limit=10)	executionPath	-	batch | orderedTopK	-	-	-
+orderedLimit	spoc,posc	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	direct	orderedValuePrefix	-	orderedValuePrefix	
+orderedLimit	spoc,posc	lmdbOnly	Slice (limit=10)	executionPath	-	orderedValuePrefix	-	-	-
 distinctCities	spoc,posc	lmdbOnly	Distinct	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,orderedDistinct,packedFtree(serial),irKernel,irKernelInterpreted,irKernelDistinct,irKernelDistinctInterpreted,nestedLoop	prefixRun,wcoj,packedFtree(parallel),batch,batch(mergeJoin),batch(hashJoin),parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernelDistinctParallel,irKernelDistinctParallelInterpreted,adaptiveFilterPlacement
 distinctCities	spoc,posc	lmdbOnly	Distinct	executionPath	-	chunkPipeline	-	-	-
 groupedFanOut	spoc,posc	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	
@@ -99,9 +98,8 @@ chainThree	spoc,posc	adjacency	Projection	Decision 1: row/join dispatch	normal	i
 chainThree	spoc,posc	adjacency	Projection	executionPath	-	irKernel	-	-	-
 objectBoundOnly	spoc,posc	adjacency	Projection	Decision 1: row/join dispatch	normal	batch	-	batch,nestedLoop	prefixRun,wcoj,factorizedRows,wildcardPredicateBatch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernel,irKernelInterpreted,adaptiveFilterPlacement
 objectBoundOnly	spoc,posc	adjacency	Projection	executionPath	-	batch	-	-	-
-orderedLimit	spoc,posc	adjacency	Slice 	Decision 1: ORDER BY dispatch	normal	orderedTopK	-	orderedTopK,orderedFullSort	irKernel,irKernelInterpreted
-orderedLimit	spoc,posc	adjacency	Slice 	Decision 2: row/join dispatch (ORDER BY fallback input)	normal	batch	-	batch,nestedLoop	wcoj,factorizedRows,wildcardPredicateBatch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernel,irKernelInterpreted,adaptiveFilterPlacement
-orderedLimit	spoc,posc	adjacency	Slice (limit=10)	executionPath	-	batch | orderedTopK	-	-	-
+orderedLimit	spoc,posc	adjacency	Slice 	Decision 1: ORDER BY dispatch	direct	orderedValuePrefix	-	orderedValuePrefix	
+orderedLimit	spoc,posc	adjacency	Slice (limit=10)	executionPath	-	orderedValuePrefix	-	-	-
 distinctCities	spoc,posc	adjacency	Distinct	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,orderedDistinct,packedFtree(serial),irKernel,irKernelInterpreted,irKernelDistinct,irKernelDistinctInterpreted,nestedLoop	prefixRun,wcoj,packedFtree(parallel),batch,batch(mergeJoin),batch(hashJoin),parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernelDistinctParallel,irKernelDistinctParallelInterpreted,adaptiveFilterPlacement
 distinctCities	spoc,posc	adjacency	Distinct	executionPath	-	chunkPipeline	-	-	-
 groupedFanOut	spoc,posc	adjacency	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	
@@ -212,9 +210,8 @@ chainThree	spoc,posc,ospc,cspo	lmdbOnly	Projection	Decision 1: row/join dispatch
 chainThree	spoc,posc,ospc,cspo	lmdbOnly	Projection	executionPath	-	irKernel	-	-	-
 objectBoundOnly	spoc,posc,ospc,cspo	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	batch	-	batch,nestedLoop	prefixRun,wcoj,factorizedRows,wildcardPredicateBatch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernel,irKernelInterpreted,adaptiveFilterPlacement
 objectBoundOnly	spoc,posc,ospc,cspo	lmdbOnly	Projection	executionPath	-	batch	-	-	-
-orderedLimit	spoc,posc,ospc,cspo	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	normal	orderedTopK	-	orderedTopK,orderedFullSort	irKernel,irKernelInterpreted
-orderedLimit	spoc,posc,ospc,cspo	lmdbOnly	Slice 	Decision 2: row/join dispatch (ORDER BY fallback input)	normal	batch	-	batch,nestedLoop	wcoj,factorizedRows,wildcardPredicateBatch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernel,irKernelInterpreted,adaptiveFilterPlacement
-orderedLimit	spoc,posc,ospc,cspo	lmdbOnly	Slice (limit=10)	executionPath	-	batch | orderedTopK	-	-	-
+orderedLimit	spoc,posc,ospc,cspo	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	direct	orderedValuePrefix	-	orderedValuePrefix	
+orderedLimit	spoc,posc,ospc,cspo	lmdbOnly	Slice (limit=10)	executionPath	-	orderedValuePrefix	-	-	-
 distinctCities	spoc,posc,ospc,cspo	lmdbOnly	Distinct	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,orderedDistinct,packedFtree(serial),irKernel,irKernelInterpreted,irKernelDistinct,irKernelDistinctInterpreted,nestedLoop	prefixRun,wcoj,packedFtree(parallel),batch,batch(mergeJoin),batch(hashJoin),parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernelDistinctParallel,irKernelDistinctParallelInterpreted,adaptiveFilterPlacement
 distinctCities	spoc,posc,ospc,cspo	lmdbOnly	Distinct	executionPath	-	chunkPipeline	-	-	-
 groupedFanOut	spoc,posc,ospc,cspo	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	
@@ -271,9 +268,8 @@ chainThree	spoc,posc,ospc,cspo	adjacency	Projection	Decision 1: row/join dispatc
 chainThree	spoc,posc,ospc,cspo	adjacency	Projection	executionPath	-	irKernel	-	-	-
 objectBoundOnly	spoc,posc,ospc,cspo	adjacency	Projection	Decision 1: row/join dispatch	normal	batch	-	batch,nestedLoop	prefixRun,wcoj,factorizedRows,wildcardPredicateBatch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernel,irKernelInterpreted,adaptiveFilterPlacement
 objectBoundOnly	spoc,posc,ospc,cspo	adjacency	Projection	executionPath	-	batch	-	-	-
-orderedLimit	spoc,posc,ospc,cspo	adjacency	Slice 	Decision 1: ORDER BY dispatch	normal	orderedTopK	-	orderedTopK,orderedFullSort	irKernel,irKernelInterpreted
-orderedLimit	spoc,posc,ospc,cspo	adjacency	Slice 	Decision 2: row/join dispatch (ORDER BY fallback input)	normal	batch	-	batch,nestedLoop	wcoj,factorizedRows,wildcardPredicateBatch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernel,irKernelInterpreted,adaptiveFilterPlacement
-orderedLimit	spoc,posc,ospc,cspo	adjacency	Slice (limit=10)	executionPath	-	batch | orderedTopK	-	-	-
+orderedLimit	spoc,posc,ospc,cspo	adjacency	Slice 	Decision 1: ORDER BY dispatch	direct	orderedValuePrefix	-	orderedValuePrefix	
+orderedLimit	spoc,posc,ospc,cspo	adjacency	Slice (limit=10)	executionPath	-	orderedValuePrefix	-	-	-
 distinctCities	spoc,posc,ospc,cspo	adjacency	Distinct	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,orderedDistinct,packedFtree(serial),irKernel,irKernelInterpreted,irKernelDistinct,irKernelDistinctInterpreted,nestedLoop	prefixRun,wcoj,packedFtree(parallel),batch,batch(mergeJoin),batch(hashJoin),parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,irKernelDistinctParallel,irKernelDistinctParallelInterpreted,adaptiveFilterPlacement
 distinctCities	spoc,posc,ospc,cspo	adjacency	Distinct	executionPath	-	chunkPipeline	-	-	-
 groupedFanOut	spoc,posc,ospc,cspo	adjacency	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	

@@ -39,6 +39,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 public final class LmdbNativeSortPlanning {
 	static final String TOP_K = LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K;
 	static final String FULL_SORT = LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT;
+	/** Reads the rows of an index in the value order of the first key, and stops after the requested ones. */
+	public static final String KEY_ORDER = "orderedValuePrefix";
 	public static final String ADAPTIVE = "adaptiveOrderedSlice";
 	public static final String VARIANT = "orderedSlice";
 
@@ -498,10 +500,38 @@ public final class LmdbNativeSortPlanning {
 		}
 	}
 
+	/**
+	 * What reading the only pattern of a region in the order of its first key costs, given the integers that key can
+	 * be. Only the ties of the key are sorted. A window over all rows leaves nothing to skip and has no quote.
+	 */
+	static LmdbNativeCostQuote keyOrderQuote(Region region, double rows, double minValue, double maxValue) {
+		if (!Double.isFinite(rows) || region.limit() < 0L || rows <= region.capacity()) {
+			return null;
+		}
+		double integers = maxValue - minValue + 1d;
+		var keys = region.order().getElements();
+		boolean ascending = keys.getFirst().isAscending();
+		// Later keys order the ties of the first one, so its last run is read to the end.
+		double wanted = Math.min(rows, region.capacity() + (keys.size() > 1 ? rows / integers : 0d));
+		// A descending key is read in ranges that double until they hold the wanted rows, the last one up to twice.
+		double visited = ascending ? wanted : Math.min(rows, 2d * wanted);
+		double seeks = ascending ? 1d : 1d + Math.log(1d + wanted * Math.max(1d, integers / rows)) / Math.log(2d);
+		double sorted = ascending && keys.size() == 1 ? 0d : comparisons(false, visited, 0L);
+		double emitted = Math.min(region.limit(), Math.max(0d, rows - region.offset()));
+		return LmdbNativeCostQuote.streaming(LmdbNativeCostVector.builder()
+				.add(Feature.OPEN, 1d)
+				.add(Feature.INDEX_SEEK, seeks)
+				.add(Feature.SCANNED_ROW, 0d, visited, rows)
+				.add(Feature.BATCH_ROW, 0d, visited, rows)
+				.add(Feature.SORT_N_LOG2_N, 0d, sorted, LmdbNativeCostQuote.UNBOUNDED_COUNT)
+				.add(Feature.OUTPUT_MATERIALIZATION, emitted)
+				.build(), emitted).ordered(true);
+	}
+
 	static Choice catalog(Region region, double rows, double floor, double upper, double boundaryObjective,
 			LmdbNativeOrderedFactorPlanning factor, LmdbOrderedKernelPlanning kernels, boolean compiled,
 			boolean interpreted, boolean wildcard,
-			boolean unresolvedFactors) {
+			boolean unresolvedFactors, LmdbNativeCostQuote keyOrder) {
 		Decision general = select(region, rows, floor, upper);
 		if (general == null) {
 			return null;
@@ -509,7 +539,7 @@ public final class LmdbNativeSortPlanning {
 		var frame = new LmdbNativeOrderArm.Frame(rows, region.capacity, region.width, general.emittedRows,
 				safeCapacity(region.capacity, region.width), wildcard, compiled, interpreted,
 				factor != null || unresolvedFactors,
-				factor == null ? 0 : factor.width(), factor == null ? null : factor.sealed(), kernels);
+				factor == null ? 0 : factor.width(), factor == null ? null : factor.sealed(), kernels, keyOrder);
 		var priced = new ArrayList<LmdbNativeOrderArm>();
 		var deferred = new ArrayList<LmdbNativeOrderArm>();
 		LmdbNativePricedStrategy.Offer factorOffer = null;
@@ -536,6 +566,9 @@ public final class LmdbNativeSortPlanning {
 			competition.add(generalOffer);
 			if (factorOffer != null) {
 				competition.add(factorOffer);
+			}
+			if (keyOrder != null) {
+				competition.add(new LmdbNativePricedStrategy.Offer(KEY_ORDER, keyOrder));
 			}
 			if (kernels != null) {
 				for (var arm : priced) {

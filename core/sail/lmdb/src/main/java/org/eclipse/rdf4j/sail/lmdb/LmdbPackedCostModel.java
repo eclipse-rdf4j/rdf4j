@@ -3818,7 +3818,9 @@ final class LmdbPackedCostModel
 			return false;
 		}
 		var decision = choice.general();
-		String selected = single ? decision.strategy() : LmdbNativeSortPlanning.ADAPTIVE;
+		// Only an index in key order replaces the producer of a single pattern.
+		String selected = !single ? LmdbNativeSortPlanning.ADAPTIVE
+				: choice.inclusive() ? LmdbNativeSortPlanning.KEY_ORDER : decision.strategy();
 		if (choice.inclusive()) {
 			output.setInclusivePhysicalCost(choice.visitRows(), choice.seeks(), choice.iteratorOpens(),
 					choice.processedRows(),

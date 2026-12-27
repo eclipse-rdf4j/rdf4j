@@ -1177,6 +1177,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public OrderedIntegerDomain orderedObjectIntegers(long subj, long pred, long obj, long context) {
+		return anySynthetic(subj, pred, obj, context) ? null
+				: delegate.orderedObjectIntegers(subj, pred, obj, context);
+	}
+
+	@Override
 	public boolean hasStatementsInSource() {
 		return delegate.hasStatementsInSource();
 	}
