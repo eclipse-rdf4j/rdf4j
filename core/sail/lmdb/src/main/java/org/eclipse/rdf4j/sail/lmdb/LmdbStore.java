@@ -69,6 +69,7 @@ import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.base.SnapshotSailStore;
 import org.eclipse.rdf4j.sail.helpers.AbstractNotifyingSail;
 import org.eclipse.rdf4j.sail.helpers.DirectoryLockManager;
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -815,7 +816,7 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 		if (deferredFiles != null) {
 			try {
-				deferredFiles.drain();
+				deferredFiles.drain(SailShutdownProgress.current());
 				if (deferredFiles.quota.totalChargedBytes() == 0) {
 					deferredFiles = null;
 				}

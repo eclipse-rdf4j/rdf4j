@@ -26,6 +26,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -93,7 +94,11 @@ final class LmdbRangeBacking implements AutoCloseable {
 			return pending != null;
 		}
 
-		synchronized void drain() throws IOException {
+		void drain() throws IOException {
+			drain(null);
+		}
+
+		synchronized void drain(SailShutdownProgress progress) throws IOException {
 			IOException failure = null;
 			LmdbRangeBacking previous = null;
 			for (var item = pending; item != null;) {
@@ -106,6 +111,11 @@ final class LmdbRangeBacking implements AutoCloseable {
 						previous.next = next;
 					}
 					item.next = null;
+					// Native teardown has detached the memory account. Each verified unlink is
+					// real progress even if a different file still cannot be retired.
+					if (progress != null) {
+						progress.advanced();
+					}
 				} catch (IOException e) {
 					previous = item;
 					if (failure == null) {

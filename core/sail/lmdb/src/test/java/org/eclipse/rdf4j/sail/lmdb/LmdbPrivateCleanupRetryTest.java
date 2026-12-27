@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.helpers.DirectoryLockManager;
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -269,6 +270,73 @@ class LmdbPrivateCleanupRetryTest {
 				connection.addStatement(item, RDF.TYPE, item);
 			}
 			connection.commit();
+		}
+	}
+
+	@Test
+	void deferredUnlinkReportsOnlyVerifiedShutdownProgress(@TempDir Path root) throws Exception {
+		var staging = Files.createDirectory(root.resolve("staging"));
+		var config = new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(root.resolve("store").toFile(), config);
+		store.init();
+		try {
+			seed(store);
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.awaitCommitCleanupForTest();
+			var build = direct.constructOnDisk(staging, 11L << 20, 64L << 20);
+			direct.requestRebuild();
+			assertThat(direct.awaitApplierIdleForTest(60, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.applierStateForTest().status()).isEqualTo(AdjacencyState.Status.SERVING);
+			Path first;
+			Path second;
+			try (var paths = Files.list(staging)) {
+				var files = paths.limit(2).toList();
+				assertThat(files).hasSize(2);
+				first = files.get(0);
+				second = files.get(1);
+			}
+			long one = Files.size(first);
+			long two = Files.size(second);
+			var savedFirst = Files.move(first, root.resolve("first"));
+			var savedSecond = Files.move(second, root.resolve("second"));
+			Files.writeString(second, "replacement");
+			store.shutDown();
+			assertThat(backing.nativeStoresClosed()).isTrue();
+			assertThat(build.residency.usage().mapped()).isZero();
+			assertThat(build.storage.totalChargedBytes()).isEqualTo(one + two).isPositive();
+
+			// Only the already closed store's private deletion queue remains. Neither
+			// a failed retry nor an empty pass should extend a stalled server shutdown.
+			var progress = new SailShutdownProgress();
+			long start = progress.lastNanos();
+			progress.bind().run(store::shutDown);
+			assertThat(progress.lastNanos()).isEqualTo(start);
+			Files.move(savedFirst, first);
+			progress.bind().run(store::shutDown);
+			assertThat(first).doesNotExist();
+			assertThat(Files.readString(second)).isEqualTo("replacement");
+			assertThat(build.storage.totalChargedBytes()).isEqualTo(two);
+			long partial = progress.lastNanos();
+			assertThat(partial - start).as("first private extent retired despite remaining failure").isPositive();
+			progress.bind().run(store::shutDown);
+			assertThat(progress.lastNanos()).isEqualTo(partial);
+			Files.move(second, root.resolve("decoy"));
+			Files.move(savedSecond, second);
+			progress.bind().run(store::shutDown);
+			assertThat(second).doesNotExist();
+			assertThat(build.storage.totalChargedBytes()).isZero();
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+			long completed = progress.lastNanos();
+			assertThat(completed - partial).as("last private extent retired").isPositive();
+			progress.bind().run(store::shutDown);
+			assertThat(progress.lastNanos()).isEqualTo(completed);
+		} finally {
+			store.shutDown();
 		}
 	}
 
