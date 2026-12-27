@@ -3515,20 +3515,36 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String needle : List.of("gr41", "ος", "i̇", "東京", "gro0824")) {
+			// gr00 has all its pairs in the input but no full match. gro0824 is too long for every page.
+			for (String needle : List.of("gr41", "ος", "i̇", "東京", "gr00", "gro0824")) {
 				var select = (SailTupleQuery) connection
 						.prepareTupleQuery("SELECT ?s ?id WHERE { ?s <urn:inventory> ?id "
 								+ "FILTER(CONTAINS(LCASE(STR(?id)), '" + needle + "')) }");
 				select.setIncludeInferred(false);
 				select.setLmdbResultCacheRequested(false);
 				select.setForcedLmdbExecutionStrategy(strategy);
-				assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+				var trace = select.explain(Explanation.Level.Telemetry);
+				assertThat(trace.toString()).as(needle)
 						.contains("direction=object-to-subject")
-						.contains("lexicalPackedRootsActual=")
 						.doesNotContain("nativeIrValueFilterEvaluationsActual=", "dictionaryBatchRootsActual=");
+				if (needle.equals("gro0824")) {
+					var root = trace.toGenericPlanNode();
+					long pages = root.getLongMetricActual("lexicalPagesConsideredActual");
+					assertThat(pages).isPositive();
+					assertThat(root.getLongMetricActual("lexicalPrefixPagesSkippedActual")).isEqualTo(pages);
+					assertThat(root.getLongMetricActual("lexicalPagesRejectedActual")).isEqualTo(pages);
+					assertThat(root.getLongMetricActual("lexicalRowsRejectedActual")).isEqualTo(5126L);
+					assertThat(trace.toString()).doesNotContain("lexicalPackedRootsActual=");
+				} else {
+					assertThat(trace.toString()).as(needle).contains("lexicalPackedRootsActual=");
+				}
 				try (var rows = select.evaluate()) {
-					assertThat(rows.stream().count()).as(needle)
-							.isEqualTo(needle.equals("gr41") ? 13 : needle.equals("gro0824") ? 0 : 1);
+					long expected = switch (needle) {
+					case "gr41" -> 13;
+					case "gro0824", "gr00" -> 0;
+					default -> 1;
+					};
+					assertThat(rows.stream().count()).as(needle).isEqualTo(expected);
 				}
 			}
 		} finally {
