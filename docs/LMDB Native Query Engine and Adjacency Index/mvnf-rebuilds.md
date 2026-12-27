@@ -92,3 +92,76 @@ again. If the [runner](../../.codex/skills/mvnf/SKILL.md) cannot verify the
 toolchain, inputs, outputs or lifecycle, expect normal verification and
 possibly a new install. Use `--clean` for an integrated root install and
 normal verification of the selection. Keep full CI for release qualification.
+
+## Check two workspaces sharing prerequisites
+
+Use a **separate disposable checkout** with no `.mvnf` directory. Start
+with an offline `.m2_repo` containing external dependencies and plugins
+but no RDF4J `6.2.0-SNAPSHOT` artifacts. Leave existing caches alone.
+Use the same Maven and JDK versions as above. From the checkout root,
+run both workers against the same source tree and wait for both to finish.
+
+```sh
+run_model_pair() (
+    run_model_lane() {
+        JDK_JAVA_OPTIONS=-XX:ActiveProcessorCount=1 \
+            python3 -B .codex/skills/mvnf/scripts/mvnf.py --workspace "$1" \
+                --threads 1 core/model --retain-logs -- -DskipITs -Dtest=SimpleIRITest
+    }
+    run_model_lane alpha604 &
+    first=$!
+    run_model_lane bravo604 &
+    second=$!
+    result=0
+    wait "$first" || result=1
+    wait "$second" || result=1
+    exit "$result"
+)
+run_model_pair
+```
+
+Save each worker's printed Surefire reports before the next pair. In
+`.mvnf/workspaces/<worker>/logs/<run-id>/install.log`, look for one
+prerequisite install and one `Reusing verified install from shared snapshot`.
+Either worker can install first. Both compile their own `core/model` target.
+
+Now add this method to [SimpleIRITest](../../core/model/src/test/java/org/eclipse/rdf4j/model/impl/SimpleIRITest.java)
+with a static import of `org.junit.jupiter.api.Assertions.assertEquals` and
+an import of `org.junit.jupiter.api.Test`.
+
+```java
+@Test
+void freshEditedModelIri() {
+    assertEquals("urn:model604:new", iri("urn:model604:", "new").stringValue());
+}
+```
+
+Run `run_model_pair` once with the edit, save the reports, then run
+`run_model_pair` again without changing anything. Compare each worker's
+`verify.log` and fresh XML. Both edited runs must include `freshEditedModelIri`.
+
+| Observed on `cbec66e491` | Main / test sources compiled per worker | Surefire passed per worker |
+| --- | ---: | ---: |
+| Cold pair, one install of 11 projects | 50 / 37 | 5/5 |
+| One test edited, no install | 0 / 37 | 6/6 |
+| Same edit, direct Surefire, no install | 0 / 0 | 6/6 |
+
+All 53 prerequisite files matched by SHA-256 across the snapshot and both
+private repositories. The nine JARs had matching modification times and
+distinct inodes. Each worker preserved all 92 main class files through both
+reruns. All six XML reports were fresh.
+
+### Why one test edit recompiles the test sources
+
+In a separate three-class control, compiling just the edited source and
+replacing only the files it emitted left an unchanged caller using an
+inlined 7 after the constant became 8. Adding an `Integer` overload left
+the caller selecting `Number`. Removing a nested class left its old class
+file visible. A timestamp-only check also ran the previous method body
+after a backdated edit, with a passing test count.
+
+Normal `mvnf` verification handled all four cases, including edits with the
+original source timestamp and size. All five methods passed in each of seven
+runs. Keep the full test compilation on edits until a narrower build can
+account for dependent callers, removed outputs and annotation processors
+such as LMDB's JMH generator.
