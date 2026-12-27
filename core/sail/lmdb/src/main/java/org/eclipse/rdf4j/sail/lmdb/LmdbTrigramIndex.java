@@ -1119,7 +1119,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
-		return LmdbPostingTelemetry.observe("Trigram", new Batches(large, selected, checkpoint));
+		return LmdbPostingTelemetry.observe("Trigram", new Batches(large, selected, checkpoint, visible));
 	}
 
 	private LmdbLexicalAnchors.PricedWindow cheaperWindow(String needle, Posting driver, Runnable checkpoint) {
@@ -1432,7 +1432,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	// Every driver segment owns its IDs minus those in earlier segments. A worker merge or
 	// a remove/reinsert can place the same ID in nonadjacent segments in arbitrary order.
+	interface FrameRange extends VisibleRange {
+		boolean excludes(long first, long last);
+	}
+
 	private static final class Batches implements LexicalPostingBatches {
+		private final FrameRange range;
 		private final Posting[] lists;
 		private final int count;
 		private final Posting optional;
@@ -1444,7 +1449,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private final Frames probe = new Frames();
 		private boolean tail = true;
 
-		Batches(Posting[] lists, Selected selected, Runnable checkpoint) {
+		Batches(Posting[] lists, Selected selected, Runnable checkpoint, VisibleRange visible) {
+			range = selected.count() == 1 && lists[0].extended() && visible instanceof FrameRange proof ? proof : null;
 			this.lists = lists;
 			count = selected.count();
 			optional = selected.optional();
@@ -1562,7 +1568,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		@Override
 		public long minimumPostingReads() {
-			return peers != null ? lists[0].entries() : lists[0].minimumReads();
+			// Page proofs can skip the body of every complete frame.
+			return range != null ? 0 : peers != null ? lists[0].entries() : lists[0].minimumReads();
 		}
 
 		@Override
@@ -1575,6 +1582,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					} else if (Thread.currentThread().isInterrupted()) {
 						return -1;
 					}
+				}
+				// Only extended postings guarantee strictly increasing unsigned IDs inside each
+				// frame. Inspect its endpoints before copying or sorting any candidate array.
+				if (range != null && driver.size == POSTING_LIMIT
+						&& range.excludes(driver.id(0), driver.id(driver.size - 1))) {
+					driver.advance();
+					tail = false;
+					continue;
 				}
 				if (peers != null) {
 					int kept = intersect(batch);

@@ -218,7 +218,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 			} else if (union != null && cursor.view != null) {
 				cursor.candidates = union.resolve(cursor.view, row);
 			} else if (lookup && cursor.view != null) {
-				cursor.candidates = LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row, null, 0, start);
+				cursor.candidates = LmdbNativeLexicalCandidates.resolvePage(cursor.view, recipe, row, start, memory);
 			}
 			if (cursor.candidates != null) {
 				cursor.candidates.useLanguageMembership(pattern, language, row);

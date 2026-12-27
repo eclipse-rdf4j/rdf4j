@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.LongBinaryOperator;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
@@ -61,16 +62,16 @@ final class LmdbNativeLexicalCandidates {
 
 	// A rejected open need not imply a scan. A second posting, bound lookup or other strategy may still win.
 	private static ToIntFunction<long[]> openBatches(NativeAdjacency view, Recipe recipe, RowState row) {
-		return openBatches(view, recipe, row, false);
+		return openBatches(view, recipe, row, false, null, null);
 	}
 
 	private static ToIntFunction<long[]> openBatches(NativeAdjacency view, Recipe recipe, RowState row,
-			boolean bounded) {
+			boolean bounded, int[] raw, NativeFoldedProbe folded) {
 		boolean lower = recipe.mode() == CaseMode.LOWER;
 		var cancellation = row.cursorCancellation();
 		var target = row.telemetryTarget;
 		boolean observe = target != null && target.isRuntimeTelemetryEnabled();
-		if (!observe && !bounded) {
+		if (!observe && !bounded && raw == null && folded == null) {
 			return view.lexicalCandidateBatches(recipe.needle(), lower, cancellation::checkpointNow);
 		}
 		var probe = new NativeAdjacency.LexicalPostingProbe() {
@@ -79,6 +80,34 @@ final class LmdbNativeLexicalCandidates {
 			long refused;
 			private int previousDemand;
 			private int requested;
+
+			@Override
+			public LongBinaryOperator postingMaskGap(NativeAdjacency owner, String needle, boolean lowercase) {
+				if (owner != view || lowercase != lower || !needle.equals(recipe.needle())
+						|| raw == null && folded == null) {
+					return null;
+				}
+				return (page, count) -> {
+					int limit = Math.toIntExact(count);
+					// A posting frame can straddle shard or shared-page fences. Each mask lookup
+					// certifies only its own prefix. Stop at the first unproven page.
+					int gap = 0;
+					while (gap < limit) {
+						int remaining = limit - gap;
+						int part = folded == null ? view.lexicalMaskGap(page + gap, raw, remaining)
+								: folded.gap(view, page + gap, remaining);
+						if (part <= 0 || part > remaining) {
+							break;
+						}
+						gap += part;
+					}
+					if (observe && gap == limit) {
+						// Physical entries are not visible row weights. Do not invent filter feedback.
+						LmdbNativeExplain.addRuntimeMetric(target, "lexicalPostingFramesSkippedActual", 1);
+					}
+					return gap;
+				};
+			}
 
 			@Override
 			public int preferredBatchSize() {
@@ -4228,7 +4257,7 @@ final class LmdbNativeLexicalCandidates {
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, Start start) {
-		return resolve(view, recipe, row, joinMemory, checkRows, start, null, null);
+		return resolve(view, recipe, row, joinMemory, checkRows, start, null, null, null);
 	}
 
 	static boolean pairRecipe(Recipe recipe) {
@@ -4278,11 +4307,17 @@ final class LmdbNativeLexicalCandidates {
 	static LmdbNativeLexicalCandidates resolveJoined(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, long predicate, long pairKey) {
 		var pair = pairKey == 0 ? null : new LearnedPair(predicate, pairKey);
-		return resolve(view, recipe, row, joinMemory, checkRows, null, pair, null);
+		return resolve(view, recipe, row, joinMemory, checkRows, null, pair, null, null);
+	}
+
+	static LmdbNativeLexicalCandidates resolvePage(NativeAdjacency view, Recipe recipe, RowState row,
+			Start start, Reservation memory) {
+		return resolve(view, recipe, row, null, 0, start, null, null, memory);
 	}
 
 	private static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
-			Reservation joinMemory, long checkRows, Start start, LearnedPair pair, SubjectRestriction restriction) {
+			Reservation joinMemory, long checkRows, Start start, LearnedPair pair, SubjectRestriction restriction,
+			Reservation pageMemory) {
 		row.cursorCancellation().checkpointNow();
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 		int count;
@@ -4300,7 +4335,15 @@ final class LmdbNativeLexicalCandidates {
 				either = null;
 			}
 			boolean bounded = start != null && start.probe() == Probe.NONE && row.remainingDemand().bounded();
-			var batches = openBatches(view, recipe, row, bounded);
+			// Reserve the query callback and bound range only on a mandatory unbounded scan.
+			// Share the existing workspace's mask with the per-run fallback.
+			boolean frames = pageMemory != null && start != null && start.probe() == Probe.NONE && !bounded
+					&& recipe.kind() == Kind.CONTAINS && pageMemory.tryGrowIfAvailable(512);
+			int[] raw = frames && recipe.mode() == CaseMode.NONE
+					? NativeLexicalProbe.compile(NativeLexicalOps.contains(recipe.needle()))
+					: null;
+			var folded = frames && recipe.mode() == CaseMode.LOWER ? NativeFoldedProbe.compile(recipe) : null;
+			var batches = openBatches(view, recipe, row, bounded, raw, folded);
 			if (batches == null) {
 				if (either != null) {
 					return either.tryResolve(view, row);
@@ -4313,8 +4356,13 @@ final class LmdbNativeLexicalCandidates {
 			}
 			if (joinMemory == null) {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
-				return requireLiteral(new LmdbNativeLexicalCandidates(new long[LIMIT], new long[LIMIT], batches),
-						recipe);
+				var result = new LmdbNativeLexicalCandidates(new long[LIMIT], new long[LIMIT], batches);
+				if (!frames) {
+					return requireLiteral(result, recipe);
+				}
+				result.literalProbe = raw;
+				result.foldedProbe = folded;
+				return result;
 			}
 			// Beyond the small-list path, decline if even the candidate IDs outnumber the
 			// statements on the fixed-object side. Never evaluate a partial candidate set.
@@ -4534,7 +4582,7 @@ final class LmdbNativeLexicalCandidates {
 						return domains;
 					}
 					var pair = pairKey == 0 ? null : new LearnedPair(predicate, pairKey);
-					var candidates = resolve(incoming, recipe, row, scratch, length, null, pair, this);
+					var candidates = resolve(incoming, recipe, row, scratch, length, null, pair, this, null);
 					if (candidates == null) {
 						return domains;
 					}

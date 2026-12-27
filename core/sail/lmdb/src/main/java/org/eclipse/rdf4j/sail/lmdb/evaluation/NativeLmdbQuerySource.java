@@ -1574,6 +1574,16 @@ public interface NativeLmdbQuerySource {
 		interface LexicalPostingProbe extends Runnable {
 			void skippedWindow(boolean saturated, boolean refused);
 
+			/**
+			 * Optional certified absence for this exact mandatory search and binding. The returned operator takes a
+			 * local page and a positive page count and reports the length of the impossible prefix. Null or a shorter
+			 * prefix cannot exclude a frame. Call only while the view remains pinned.
+			 */
+			@InternalUseOnly
+			default LongBinaryOperator postingMaskGap(NativeAdjacency owner, String needle, boolean lower) {
+				return null;
+			}
+
 			/** Advisory size of the next pull. A shorter batch must retain all remaining candidates for resumption. */
 			@InternalUseOnly
 			default int preferredBatchSize() {

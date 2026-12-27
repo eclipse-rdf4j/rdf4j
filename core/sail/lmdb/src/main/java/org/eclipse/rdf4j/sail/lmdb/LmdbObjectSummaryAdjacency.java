@@ -357,7 +357,11 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		var summary = postingIndex();
 		return summary == null ? correctedBatches(null, needle, lower, checkpoint)
-				: summary.candidateBatches(needle, lower, checkpoint, visibleRange(checkpoint));
+				: summary.candidateBatches(needle, lower, checkpoint, postingRange(needle, lower, checkpoint));
+	}
+
+	VisibleRange postingRange(String needle, boolean lower, Runnable checkpoint) {
+		return visibleRange(checkpoint);
 	}
 
 	// A missing segment has no ordinal to inspect. Seek only the affected interval in
