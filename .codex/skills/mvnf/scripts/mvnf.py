@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 import mvnf_lmdb
-from mvnf_install import BuildChoice, choose_build, verify_install
+from mvnf_install import BuildChoice, choose_build, maven_environment, verify_install
 from maven_workspace import (
     MavenWorkspaceError,
     MavenWorkspaceInterrupted,
@@ -274,6 +274,7 @@ def _run(
             registration,
             cmd,
             cwd=str(cwd),
+            env=maven_environment(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

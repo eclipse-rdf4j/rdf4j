@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("mvnf.py")
@@ -451,6 +452,27 @@ class DirectLmdbTest(DirectFixture):
         (self.root / "ordinary-profile").touch()
         self.assertEqual("verify", self.invoke()[-1])
         self.assertEqual("verify", self.invoke()[-1])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shell depth")
+    def test_shell_depth_is_stable_for_maven_and_receipt(self):
+        self.maven.write_text(self.maven.read_text().replace(
+            "args = sys.argv[1:]", """args = sys.argv[1:]
+with open('environment', 'a') as out:
+    print(json.dumps([os.environ.get('SHLVL'), os.environ.get('BUILD_SETTING')]), file=out)"""))
+        for named, goals in ((True, GOALS), (False, LEGACY_GOALS)):
+            with self.subTest(named=named), patch.dict(os.environ, SHLVL="1", BUILD_SETTING="stable"):
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                before = len(self.calls.read_text().splitlines())
+                with patch.dict(os.environ, SHLVL="2"):
+                    args = self.invoke(named=named, selector="ExampleTest#another")
+                self.assertEqual(goals, args[-len(goals):])
+                self.assertIn("-Dtest=ExampleTest#another", args)
+                self.assertEqual(before + 2, len(self.calls.read_text().splitlines()))
+                with patch.dict(os.environ, BUILD_SETTING="changed"):
+                    self.assertEqual("verify", self.invoke(named=named)[-1])
+        observed = [json.loads(line) for line in (self.root / "environment").read_text().splitlines()]
+        self.assertEqual(len(self.calls.read_text().splitlines()), len(observed))
+        self.assertEqual({(None, "stable"), (None, "changed")}, {tuple(row) for row in observed})
 
     def test_unchanged_named_lmdb_runs_fresh_setup_and_surefire(self):
         self.assertEqual("verify", self.invoke()[-1])

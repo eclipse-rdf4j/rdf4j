@@ -31,6 +31,18 @@ class InstallInputsTest(unittest.TestCase):
                    f"Java version: 27, vendor: Azul, runtime: {self.root}/jdk")
         return _context(self.root, "module", [sys.executable, "-o"], list(args), version, named=named)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX shell depth")
+    def test_shell_nesting_keeps_compiler_profile_and_toolchain_checks(self) -> None:
+        with patch.dict(os.environ, SHLVL="1"):
+            before = self.context()
+        with patch.dict(os.environ, SHLVL="2"):
+            self.assertEqual(before, self.context())
+            self.assertNotEqual(before, self.context("-Dmaven.compiler.release=26"))
+            self.assertNotEqual(before, self.context("-Pother"))
+            for key in ("JAVA_HOME", "MAVEN_OPTS", "JDK_JAVA_OPTIONS", "SHLVL_CONFIG"):
+                with self.subTest(key=key), patch.dict(os.environ, {key: str(self.root / "changed")}):
+                    self.assertNotEqual(before, self.context())
+
     def test_out_of_tree_inputs_change_the_build_proof(self) -> None:
         for name in (
             "edl-v1.0.txt", "tools/runtime-osgi/build.xml", "tools/workbench/package-lock.json",

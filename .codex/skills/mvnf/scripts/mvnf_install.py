@@ -236,12 +236,26 @@ def _external_layout(args: list[str]) -> bool:
                and arg != "-Dmaven.repo.local=.m2_repo" for arg in args)
 
 
+def maven_environment() -> dict[str, str] | None:
+    # Shell launchers can increment SHLVL and Maven can read env.SHLVL.
+    # Start every probe and build at the same depth used for the receipt.
+    if os.name != "posix":
+        return None
+    environment = os.environ.copy()
+    environment.pop("SHLVL", None)
+    return environment
+
+
 def _context(root: Path, module: str, install: list[str], verify: list[str], version: str, *, named: bool) -> str:
     # Never persist raw environment values, Maven settings or credentials in the receipt.
     # These identify a shell invocation or a workspace, including each CLI
     # request from an editor. They are not compiler or reactor settings.
     volatile = {"_", "MVNF_WORKSPACE", "CODEX_TOOL_CALL_ID", "CODEX_THREAD_ID"}
-    environment = {k: v for k, v in os.environ.items() if k not in volatile}
+    environment = maven_environment()
+    if environment is None:
+        environment = os.environ.copy()
+    for key in volatile:
+        environment.pop(key, None)
     ignored = ("-Dtest=", "-Dit.test=")
     if named:
         ignored += ("-Drdf4j.test.tmpRoot=", "-Dmaven.repo.local.head=", "-Drdf4j.build.root=")
