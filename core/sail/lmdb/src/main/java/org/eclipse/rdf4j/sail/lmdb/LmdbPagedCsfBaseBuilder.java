@@ -310,13 +310,13 @@ final class LmdbPagedCsfBaseBuilder {
 						lexical.install(index, sortedPredicates.length);
 					}
 					buildDegreeSynopses(index, account);
+					if (metrics != null) {
+						metrics.recordCursorTelemetry(sourceFamily.telemetry());
+						metrics.finishParallelBuild(System.nanoTime() - started);
+					}
 				} catch (RuntimeException | Error failure) {
 					index.close();
 					throw failure;
-				}
-				if (metrics != null) {
-					metrics.recordCursorTelemetry(sourceFamily.telemetry());
-					metrics.finishParallelBuild(System.nanoTime() - started);
 				}
 				success = true;
 				return index;

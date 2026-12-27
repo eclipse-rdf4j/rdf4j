@@ -1841,6 +1841,29 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
+	@RestoreSystemProperties
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	void failedTelemetryReleasesUnpublishedBaseAndDeferredWriters() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var failure = new IllegalStateException("late telemetry failure");
+		try (var family = new FragmentedFamily()) {
+			var source = mock(AdjacencySourceFamily.class, delegatesTo(family));
+			when(source.telemetry()).thenThrow(failure);
+			assertThatThrownBy(() -> LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), account,
+					1L << 20, 1L << 16, 2, new LmdbAdjacencyMetrics(), LmdbNodePredicateOptions.OUTGOING,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, snapshot, true)).isSameAs(failure);
+		}
+		verify(snapshot).retain();
+		verify(snapshot).close();
+		verify(snapshot, never()).openWorker(any());
+		assertThat(account.totalChargedBytes()).isZero();
+		// A stranded worker promise would keep the heap guard active even for an unrelated account.
+		System.setProperty("rdf4j.query.breaker.warn.free.mb", Integer.toString(Integer.MAX_VALUE));
+		assertThat(new LmdbAdjacencyMemoryAccount(1024).fitsSearchGrowth(1)).isTrue();
+	}
+
+	@Test
 	void rangeBuildTelemetryReportsDesiredEffectiveAndObservedWork() throws Exception {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		LmdbAdjacencyMetrics metrics = new LmdbAdjacencyMetrics();
