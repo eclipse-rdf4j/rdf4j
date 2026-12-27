@@ -299,6 +299,60 @@ class CsfRangeCursorTest {
 	}
 
 	@Test
+	void sparseRootSeekDoesNotLosePartOfNextShardAfterSummaryDeclines() {
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(CsfRangeCursorTest::feed, builder -> {
+			for (int i = 0; i < 2048; i++) {
+				builder.beginRow(0, 0, ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + i));
+				builder.pair(258, 0);
+				builder.endRow();
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var domain = index.keyDomain(0, 0);
+			assertThat(domain.pageCount()).isEqualTo(3);
+			var cursor = domain.pageCursor();
+			assertThat(cursor.advance()).isTrue();
+			long wanted = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 1024);
+			assertThat(cursor.skipBeforeNextRoot(first -> wanted)).isOne();
+			assertThat(cursor.tryAdvanceCommonContextShard()).isFalse();
+			assertThat(cursor.advance()).isTrue();
+			assertThat(cursor.firstRoot()).isEqualTo(wanted);
+			assertThat(cursor.advance()).isFalse();
+		}
+	}
+
+	@Test
+	void sparseRootSeekDoesNotClassifyThePreviousShard() {
+		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 0; i < 2048; i++) {
+				builder.beginRow(0, 0,
+						i == 0 ? 258 : ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + i));
+				builder.pair(258, 0);
+				builder.endRow();
+			}
+		}, builder -> {
+			for (int i = 2048; i < 4096; i++) {
+				builder.beginRow(0, 0, ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + i));
+				builder.pair(258, 0);
+				builder.endRow();
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var domain = index.keyDomain(0, 0);
+			assertThat(domain.pageCount()).isEqualTo(4);
+			var cursor = domain.pageCursor();
+			assertThat(cursor.advance()).isTrue();
+			long wanted = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 3072);
+			assertThat(cursor.skipBeforeNextRoot(first -> wanted)).isEqualTo(2);
+			assertThat(cursor.tryAdvanceIntegerShard((min, max) -> Long.compareUnsigned(max, wanted) < 0 ? -1 : 0))
+					.isZero();
+			assertThat(cursor.advance()).isTrue();
+			assertThat(cursor.firstRoot()).isEqualTo(wanted);
+			assertThat(cursor.advance()).isFalse();
+		}
+	}
+
+	@Test
 	void sparseRootSeekPreservesContinuationsAndClippedPagesWithoutOpeningPayload() {
 		long high = Long.MIN_VALUE + 130;
 		try (var index = CsfFragmentTestSupport.buildFragments(1, List.of(CsfRangeCursorTest::feed, builder -> {

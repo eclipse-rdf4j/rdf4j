@@ -6793,6 +6793,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				shardIndex = owner.shardForPage(low);
 				localPage = low - owner.firstPage(shardIndex);
 			}
+			// The new local page may belong to a different shard. Resolve it like a clipped cursor.
+			current = null;
 			ready = false;
 			shardReady = false;
 			return skipped;
