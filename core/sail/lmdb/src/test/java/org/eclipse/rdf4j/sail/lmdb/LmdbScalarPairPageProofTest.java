@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbBoundLexicalProofTest;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -167,6 +168,11 @@ class LmdbScalarPairPageProofTest {
 		checkScan(db, backend, positive, pages, pattern, "CONTAINS(STR(?o),'Ж߆')");
 		checkScan(db, backend, positive, pages, pattern, "CONTAINS(STR(?o),'߆🧪🧪')");
 		if (positive) {
+			// Force folded scans on the domain with a repeated root. Every ordinary page has ߆Ж.
+			// Unsupported i breaks adjacency before the absent third scalar.
+			checkScan(db, backend, false, pages, pattern, "CONTAINS(LCASE(STR(?o)),'߆жi汗')");
+			// Ordinary pages contain tl, le and both non-ASCII scalars. Only the later ж߆ pair can reject.
+			checkScan(db, backend, true, pages, pattern, "CONTAINS(LCASE(STR(?o)),'title-ж߆')");
 			checkScan(db, backend, true, pages, pattern, "CONTAINS(LCASE(STR(?o)),'ж߆')");
 		}
 
@@ -175,6 +181,7 @@ class LmdbScalarPairPageProofTest {
 		checkCount(db, backend, pattern, "CONTAINS(STR(?o),'ЖЖ')", 0);
 		checkCount(db, backend, pattern, "STRSTARTS(STR(?o),'Title-Ж߆')", positive ? 2 : 0);
 		checkCount(db, backend, pattern, "STRENDS(STR(?o),'🧪🧪-hit')", positive ? 2 : 0);
+		checkCount(db, backend, pattern, "CONTAINS(LCASE(STR(?o)),'߆жi汗')", 0);
 		// The stored pair is uppercase. A raw absence cannot reject its case-transformed match.
 		checkCount(db, backend, pattern, "CONTAINS(LCASE(STR(?o)),'ж߆')", positive ? 2 : 0);
 	}
@@ -258,6 +265,70 @@ class LmdbScalarPairPageProofTest {
 			assertThat(rejected).isEqualTo(pages);
 			assertThat(work(root, "lexicalScanPagesActual")).isZero();
 			assertThat(work(root, "dictionaryBatchRootsActual")).isZero();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	void checksContextualCaseAndStrErrorsAgainstGenericEvaluation(@TempDir File dir) throws Exception {
+		checkFoldedTerms(dir);
+	}
+
+	@Test
+	@DefaultLocale("tr")
+	void declinesUnsupportedCaseLocaleWithoutLosingRows(@TempDir File dir) throws Exception {
+		checkFoldedTerms(dir);
+	}
+
+	private static void checkFoldedTerms(File dir) throws Exception {
+		var store = new LmdbStore(dir, MappedPostingFixture.config(true));
+		var repo = new SailRepository(store);
+		var reference = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var generic = reference.getConnection()) {
+			var title = VF.createIRI("urn:title");
+			for (var db : List.of(actual, generic)) {
+				db.begin();
+				var marker = VF.createIRI("urn:marker");
+				int next = 0;
+				for (String text : List.of("123K", "123İ", "123I", "123ΟΣ", "123ΟΣΑ", "123A\u0301", "123Á", "123Ж߆")) {
+					var item = VF.createIRI("urn:item:" + next++);
+					db.add(item, title, VF.createLiteral(text, "en"));
+					db.add(item, marker, item);
+				}
+				var blank = VF.createIRI("urn:blank");
+				var iri = VF.createIRI("urn:iri");
+				db.add(blank, title, VF.createBNode("123k"));
+				db.add(blank, marker, blank);
+				db.add(iri, title, VF.createIRI("urn:123K"));
+				db.add(iri, marker, iri);
+				db.commit();
+			}
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			for (String needle : List.of("123k", "123i", "123ı", "123i\u0307", "123ος", "123οσ", "123a\u0301", "123á",
+					"123ж߆", "123K", "123zzz")) {
+				String text = "SELECT ?s WHERE { ?s <urn:title> ?o FILTER(CONTAINS(LCASE(STR(?o)), '" + needle
+						+ "')) }";
+				try (var rows = generic.prepareTupleQuery(text).evaluate()) {
+					var expected = rows.stream().toList();
+					for (String backend : List.of("auto", "irKernel", "irKernelInterpreted")) {
+						// Supply a real fusion opportunity for forced kernels. Each subject has one marker.
+						String input = backend.equals("auto") ? text
+								: text.replace("FILTER", ". ?s <urn:marker> ?m FILTER");
+						var query = (SailTupleQuery) actual.prepareTupleQuery(input);
+						query.setLmdbResultCacheRequested(false);
+						if (!backend.equals("auto")) {
+							query.setForcedLmdbExecutionStrategy(backend);
+						}
+						try (var result = query.evaluate()) {
+							assertThat(result.stream().toList()).as("%s %s", backend, needle)
+									.containsExactlyInAnyOrderElementsOf(expected);
+						}
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			reference.shutDown();
 		}
 	}
 

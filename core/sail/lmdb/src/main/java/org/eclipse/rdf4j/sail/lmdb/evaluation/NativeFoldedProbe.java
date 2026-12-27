@@ -18,56 +18,93 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 
 /** Necessary raw evidence for direct CONTAINS(LCASE(STR(?o)), constant). Never certifies a match. */
 final class NativeFoldedProbe {
-	// At most two pairs (nine spellings each) and two scalars (two each), including array headers.
-	static final long BYTES = 1536;
-	private final int[][][] windows = new int[4][][];
+	// At most 64 scalar windows (two alternatives) and 63 pairs (nine), each with a header, plus
+	// a terminator. Reserve before compilation for the 823 words, object, worker scratch and alignment.
+	static final long BYTES = 4096;
 	private final Recipe recipe;
+	private final int[] words;
+	// Private to this worker's page program. lexicalMaskGap consumes both words synchronously.
+	private final int[] probe = new int[2];
 
-	private NativeFoldedProbe(Recipe recipe) {
+	private NativeFoldedProbe(Recipe recipe, int[] words) {
 		this.recipe = recipe;
+		this.words = words;
 	}
 
 	static NativeFoldedProbe compile(Recipe recipe) {
+		int[] words = encode(recipe);
+		return words == null ? null : new NativeFoldedProbe(recipe, words);
+	}
+
+	/**
+	 * Each window starts with its signed alternative count (positive for scalars, negative for pairs), then its raw
+	 * evidence words. Zero terminates the sequence. The returned constants are independent of scratch.
+	 */
+	static int[] encode(Recipe recipe) {
 		if (recipe.mode() != CaseMode.LOWER || recipe.kind() != Kind.CONTAINS || !recipe.supportsDefaultLocale()) {
 			return null;
 		}
 		String needle = recipe.needle();
-		if (needle.length() < 2 || needle.length() > 64) {
+		if (needle.length() < 2 || needle.length() > Long.SIZE) {
 			return null;
 		}
-		var result = new NativeFoldedProbe(recipe);
-		int pairs = 0;
-		int scalars = 0;
+		// Track first occurrences by UTF-16 offset. A pair is identified by its right endpoint.
+		long pairs = 0;
+		long scalars = 0;
+		int size = 1;
 		int previous = -1;
-		for (int at = 0; at < needle.length() && (pairs < 2 || scalars < 2);) {
+		for (int at = 0; at < needle.length();) {
 			int point = needle.codePointAt(at);
-			at += Character.charCount(point);
 			int count = spellings(point);
-			if (count == 0) {
-				previous = -1;
-				continue;
-			}
-			if (previous >= 0 && pairs < 2) {
-				int left = spellings(previous);
-				var alternatives = new int[left * count][2];
-				for (int i = 0; i < left; i++) {
-					for (int j = 0; j < count; j++) {
-						alternatives[i * count + j][1] = NativeLexicalProbe.pairHash(raw(previous, i), raw(point, j));
-					}
+			if (count != 0) {
+				if (previous >= 0 && !earlierPair(needle, at, previous, point)) {
+					pairs |= 1L << at;
+					size += 1 + spellings(previous) * count;
 				}
-				result.windows[pairs++] = alternatives;
-			}
-			if (point >= 0x400 && scalars < 2) {
-				var alternatives = new int[count][2];
-				for (int i = 0; i < count; i++) {
-					alternatives[i][0] = 1;
-					alternatives[i][1] = NativeLexicalProbe.scalar(raw(point, i));
+				if (point >= 0x400 && needle.indexOf(point) == at) {
+					scalars |= 1L << at;
+					size += 1 + count;
 				}
-				result.windows[2 + scalars++] = alternatives;
 			}
-			previous = point;
+			previous = count == 0 ? -1 : point;
+			at += Character.charCount(point);
 		}
-		return pairs + scalars == 0 ? null : result;
+		if (size == 1) {
+			return null;
+		}
+		int[] words = new int[size];
+		int next = 0;
+		for (; pairs != 0; pairs &= pairs - 1) {
+			int at = Long.numberOfTrailingZeros(pairs);
+			int left = needle.codePointBefore(at);
+			int right = needle.codePointAt(at);
+			int first = spellings(left);
+			int second = spellings(right);
+			words[next++] = -first * second;
+			for (int i = 0; i < first; i++) {
+				for (int j = 0; j < second; j++) {
+					words[next++] = NativeLexicalProbe.pairHash(raw(left, i), raw(right, j));
+				}
+			}
+		}
+		for (; scalars != 0; scalars &= scalars - 1) {
+			int point = needle.codePointAt(Long.numberOfTrailingZeros(scalars));
+			int count = spellings(point);
+			words[next++] = count;
+			for (int i = 0; i < count; i++) {
+				words[next++] = NativeLexicalProbe.scalar(raw(point, i));
+			}
+		}
+		return words;
+	}
+
+	private static boolean earlierPair(String needle, int at, int left, int right) {
+		for (int i = needle.indexOf(right); i < at; i = needle.indexOf(right, i + Character.charCount(right))) {
+			if (i > 0 && needle.codePointBefore(i) == left) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// In English and ROOT, dotted capital I expands to i and a combining dot, and final sigma is
@@ -97,21 +134,17 @@ final class NativeFoldedProbe {
 			return 0;
 		}
 		int skip = 0;
-		for (var window : windows) {
-			if (window == null) {
-				continue;
-			}
+		for (int start = 0; words[start] != 0 && skip < limit;) {
+			int alternatives = words[start++];
+			int end = start + Math.abs(alternatives);
+			probe[0] = alternatives > 0 ? 1 : 0;
 			int common = limit;
-			for (var probe : window) {
+			for (int i = start; i < end && common > skip; i++) {
+				probe[1] = words[i];
 				common = Math.min(common, view.lexicalMaskGap(page, probe, limit));
-				if (common <= skip) {
-					break;
-				}
 			}
 			skip = Math.max(skip, common);
-			if (skip == limit) {
-				break;
-			}
+			start = end;
 		}
 		return skip;
 	}
