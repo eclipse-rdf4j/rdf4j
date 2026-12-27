@@ -52,7 +52,9 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -711,6 +713,80 @@ final class LmdbNativeLexicalUnionTest {
 		};
 		assertThat(driver.offer(row).ids()).isEqualTo(expected);
 		verify(source, never()).newProbe(any());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "sparse", "bounded", "unknown", "ordered", "expensive" })
+	void kernelGroupRequiresAnEligibleWideCompetitor(String mode) throws Exception {
+		var driver = commonStream();
+		switch (mode) {
+		case "sparse" -> when(metadata.lexicalPostings(11, "quartz", false))
+				.thenReturn(new LexicalPostingProfile(1, 0, 1, 0, 0));
+		case "bounded" -> row.demand = new NativeRowDemand(1024);
+		case "unknown" -> when(metadata.lexicalPostings(11, "helmet", false)).thenReturn(null);
+		case "ordered" -> row = row.forCostingEncounterOrder();
+		case "expensive" -> when(metadata.lexicalPostings(11, "helmet", false))
+				.thenReturn(new LexicalPostingProfile(3, 0, 3, 1_000_000_000, 0));
+		default -> throw new AssertionError(mode);
+		}
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedUnion(driver.filter(), 1, row, 11)).isNull();
+		verify(source, never()).newProbe(any());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "declined", "cancel", "missing", "complete", "unused" })
+	void kernelGroupIsLazyAndRefundsItsExactReservation(String mode) throws Exception {
+		var driver = commonStream();
+		var group = LmdbNativeLexicalCandidates.Start.fixedUnion(driver.filter(), 1, row, 11);
+		assertThat(group).isNotNull();
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(4);
+		when(page.rowAt(0)).thenReturn(30L);
+		when(page.rowAt(1)).thenReturn(32L);
+		when(page.rowAt(2)).thenReturn(35L);
+		when(page.rowAt(3)).thenReturn(36L);
+		if (mode.equals("cancel") || mode.equals("missing")) {
+			when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+				if (mode.equals("cancel")) {
+					row.cancellation.requestCancellation();
+				}
+				return null;
+			});
+		}
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		long bytes = LmdbNativeLexicalCandidates.PageCandidates.UNION_BYTES;
+		when(memory.tryReserve(bytes)).thenReturn(!mode.equals("declined"));
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.candidates(group, memory);
+			verify(memory, never()).tryReserve(anyLong());
+			if (mode.equals("cancel")) {
+				assertThatThrownBy(() -> program.reducedWeight(0, page))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else if (!mode.equals("unused")) {
+				assertThat(program.reducedWeight(0, page)).isEqualTo(-1);
+				for (int i = 0; i < 2; i++) {
+					var mask = program.candidateRows(page, 4);
+					if (mode.equals("complete")) {
+						assertThat(mask[0]).isEqualTo(0b0110L);
+					} else {
+						assertThat(mask).isNull();
+					}
+				}
+			}
+		}
+		assertThat(row.pageProgram).isNull();
+		if (!mode.equals("unused")) {
+			verify(memory).tryReserve(bytes);
+		}
+		if (mode.equals("declined") || mode.equals("unused")) {
+			verify(view, never()).lexicalCandidates("helmet", false);
+			verify(memory, never()).release(anyLong());
+		} else {
+			verify(view).lexicalCandidates("widget", false);
+			verify(memory).release(bytes);
+		}
+		verify(view, never()).publishTrigramCount(anyLong(), anyLong());
 	}
 
 	private LmdbNativeLexicalCandidates.Start commonStream() throws Exception {

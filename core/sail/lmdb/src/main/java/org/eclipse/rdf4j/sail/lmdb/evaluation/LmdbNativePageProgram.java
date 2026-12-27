@@ -78,6 +78,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private KernelRuntime.MemoryAccount candidateMemory;
 	private LmdbNativeLexicalCandidates.PageCandidates candidates;
 	private boolean reduceCandidates;
+	private LmdbNativeLexicalCandidates.Union candidateGroup;
+
+	void candidates(LmdbNativeLexicalCandidates.Union group, KernelRuntime.MemoryAccount memory) {
+		candidateGroup = group;
+		candidateMemory = memory;
+		reduceCandidates = true;
+	}
 
 	void candidates(long predicate, LmdbNativeStringMatcher.Recipe recipe, KernelRuntime.MemoryAccount memory) {
 		candidates(predicate, recipe, memory, false);
@@ -98,7 +105,20 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private void openCandidates() {
 		// Defer opening until the first ambiguous page. Page-wide proofs
 		// and exact learned masks retain priority, including under a short LIMIT.
-		if (candidateRecipe != null) {
+		if (candidateGroup != null) {
+			var group = candidateGroup;
+			candidateGroup = null;
+			long bytes = LmdbNativeLexicalCandidates.PageCandidates.UNION_BYTES;
+			if (candidateMemory.tryReserve(bytes)) {
+				try {
+					candidates = group.pageMask(view, row);
+				} finally {
+					if (candidates == null) {
+						candidateMemory.release(bytes);
+					}
+				}
+			}
+		} else if (candidateRecipe != null) {
 			var recipe = candidateRecipe;
 			candidateRecipe = null;
 			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(view, candidatePredicate, recipe, row,
@@ -793,8 +813,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		if (candidates != null) {
 			long rejected = candidates.rejected();
+			long bytes = candidates.charge();
 			candidates = null;
-			candidateMemory.release(LmdbNativeLexicalCandidates.PageCandidates.BYTES);
+			candidateMemory.release(bytes);
 			if (rejected != 0) {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", rejected);
 			}

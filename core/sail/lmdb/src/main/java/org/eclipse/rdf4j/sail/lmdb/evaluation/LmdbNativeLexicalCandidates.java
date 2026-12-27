@@ -1024,6 +1024,10 @@ final class LmdbNativeLexicalCandidates {
 			return true;
 		}
 
+		long charge() {
+			return charge;
+		}
+
 		long rejected() {
 			return rejected;
 		}
@@ -1882,7 +1886,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 	}
 
-	record PostingWork(Anchors search, long savedRoots, LmdbNativeCostVector setup) {
+	record PostingWork(Anchors search, long savedRoots, LmdbNativeCostVector setup, Union group) {
 	}
 
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
@@ -1913,7 +1917,11 @@ final class LmdbNativeLexicalCandidates {
 			if (!canCombine(row)) {
 				return null;
 			}
-			var either = requiredUnion(filter, labels.o.slot, row, labels.p.constant);
+			return smallAlternative(filter, labels.o.slot, row, labels.p.constant);
+		}
+
+		private static Union smallAlternative(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
+			var either = requiredUnion(filter, slot, row, predicate);
 			return either != null && !either.streaming() && smallPosting(either.profile()) ? either : null;
 		}
 
@@ -1926,11 +1934,12 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var metadata = row.source.accessMetadata();
 			return metadata == null || metadata.scope() == null ? null
-					: preferredUnion(row, either, metadata.lexicalPostings(labels.p.constant, driver.needle(),
+					: preferredUnion(filter, row, either, metadata.lexicalPostings(labels.p.constant, driver.needle(),
 							driver.mode() == CaseMode.LOWER));
 		}
 
-		private Union preferredUnion(RowState row, Union either, LexicalPostingProfile driver) {
+		private static Union preferredUnion(NativeBooleanFilter filter, RowState row, Union either,
+				LexicalPostingProfile driver) {
 			if (either == null || !Union.valid(driver) || driver.maximumIds() <= LIMIT) {
 				return null;
 			}
@@ -2310,7 +2319,7 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			var either = posting.profile.maximumIds() > LIMIT
-					? preferredUnion(row, smallAlternative(row), posting.profile)
+					? preferredUnion(filter, row, smallAlternative(row), posting.profile)
 					: null;
 			return either == null ? posting.profile : either.profile();
 		}
@@ -2380,26 +2389,55 @@ final class LmdbNativeLexicalCandidates {
 			return !row.encounterOrderRequired && !row.preserveScanDirection && !row.directLmdbSweep;
 		}
 
-		// A fixed incoming page program can use one necessary posting on a miss in the learned masks.
+		static Union fixedUnion(NativeBooleanFilter filter, int objectSlot, RowState row, long predicate) {
+			if (!conjunction(filter)) {
+				return null;
+			}
+			var work = fixedIncoming(filter, objectSlot, row, predicate);
+			return work == null ? null : work.group;
+		}
+
+		// A fixed incoming page program can use a necessary posting on a miss in the learned masks.
 		// Only price a bounded consumer when the window must exhaust the predicate.
 		static PostingWork fixedIncoming(NativeBooleanFilter filter, int objectSlot, RowState row, long predicate) {
 			var demand = row.remainingDemand();
 			if (!reorderable(row) || demand.bounded() && demand.rows() <= 1 || !filter.capabilities().replaySafe()
 					|| filter.capabilities().effects() != EffectClass.PURE
-					|| !LmdbNativeStructuralPlan.cleanInput(row) || conjunction(filter)) {
+					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 				return null;
 			}
 			var search = anchors(filter, objectSlot);
-			if (search == null || search.size != 1) {
-				return null;
-			}
-			var recipe = search.options[0];
-			boolean lower = directFoldedStr(filter, recipe);
-			if (recipe.mode() != CaseMode.NONE && !lower) {
+			if (search == null) {
 				return null;
 			}
 			var metadata = row.source.accessMetadata();
-			var profile = metadata == null ? null : metadata.lexicalPostings(predicate, recipe.needle(), lower);
+			Union group = null;
+			LexicalPostingProfile profile;
+			if (conjunction(filter)) {
+				if (demand.bounded() || metadata == null || metadata.scope() == null) {
+					return null;
+				}
+				var driver = search.forRows(metadata, predicate, row, filter);
+				if (driver == null || driver.profile.maximumIds() <= LIMIT) {
+					return null;
+				}
+				group = preferredUnion(filter, row, smallAlternative(filter, objectSlot, row, predicate),
+						driver.profile);
+				if (group == null) {
+					return null;
+				}
+				profile = group.profile();
+			} else {
+				if (search.size != 1) {
+					return null;
+				}
+				var recipe = search.options[0];
+				boolean lower = directFoldedStr(filter, recipe);
+				if (recipe.mode() != CaseMode.NONE && !lower) {
+					return null;
+				}
+				profile = metadata == null ? null : metadata.lexicalPostings(predicate, recipe.needle(), lower);
+			}
 			if (demand.bounded() && (!smallPosting(profile) || !Union.valid(profile))) {
 				return null;
 			}
@@ -2428,7 +2466,7 @@ final class LmdbNativeLexicalCandidates {
 			if (ids > 1) {
 				setup.add(Feature.SORT_N_LOG2_N, ids * (Long.SIZE - Long.numberOfLeadingZeros(ids - 1)));
 			}
-			return profitable(filter, search, saved, setup.build());
+			return profitable(filter, search, saved, setup.build(), group);
 		}
 
 		static PostingWork incoming(NativeBooleanFilter filter, int objectSlot, RowState row, boolean batch) {
@@ -2449,14 +2487,14 @@ final class LmdbNativeLexicalCandidates {
 				long avoided = accumulate(search, row, batch, metadata, predicate.getAsLong(), setup);
 				saved += Math.min(Long.MAX_VALUE - saved, avoided);
 			}
-			return saved == 0 ? null : profitable(filter, search, saved, setup.build());
+			return saved == 0 ? null : profitable(filter, search, saved, setup.build(), null);
 		}
 
 		private static PostingWork incoming(NativeBooleanFilter filter, Anchors search, RowState row, boolean batch,
 				NativeLmdbQuerySource.AccessMetadata metadata, long id) {
 			var setup = LmdbNativeCostVector.builder();
 			long saved = accumulate(search, row, batch, metadata, id, setup);
-			return saved == 0 ? null : profitable(filter, search, saved, setup.build());
+			return saved == 0 ? null : profitable(filter, search, saved, setup.build(), null);
 		}
 
 		private static long accumulate(Anchors search, RowState row, boolean batch,
@@ -2486,11 +2524,11 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private static PostingWork profitable(NativeBooleanFilter filter, Anchors search, long saved,
-				LmdbNativeCostVector setup) {
+				LmdbNativeCostVector setup, Union group) {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			double evaluation = prior.coefficient(Feature.GENERATED_ROW)
 					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
-			return prior.expected(setup) < saved * evaluation ? new PostingWork(search, saved, setup) : null;
+			return prior.expected(setup) < saved * evaluation ? new PostingWork(search, saved, setup, group) : null;
 		}
 
 		static Start match(SlotPlan input) {

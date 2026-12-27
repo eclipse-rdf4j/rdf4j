@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -198,6 +199,10 @@ class LmdbLexicalAlternativesTest {
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 	void narrowAlternativesDriveACommonConjunct(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -226,6 +231,10 @@ class LmdbLexicalAlternativesTest {
 			String common = contains("quar");
 			String nested = "(" + either + " && " + common + ") && ";
 			String second = contains("uart");
+			assertAll(() -> verifyKernel(actual, generic, nested + second, "?s ?o", "irKernel"),
+					() -> verifyKernel(actual, generic, nested + second, "?s ?o", "irKernelInterpreted"),
+					() -> verifyKernel(actual, generic, nested + second, "(COUNT(*) AS ?n)", "irAggregate"),
+					() -> verifyKernel(actual, generic, nested + second, "(COUNT(*) AS ?n)", "irAggregateInterpreted"));
 			// An overlap, a language restriction or a possible expression error must not hide a
 			// necessary disjunction. An alternative that is not itself necessary cannot stand in for it.
 			assertAll(() -> verifyCount(actual, generic, nested + "LANG(?o) = 'en'"),
@@ -260,6 +269,26 @@ class LmdbLexicalAlternativesTest {
 				oracle.shutDown();
 			}
 		}
+	}
+
+	private static void verifyKernel(RepositoryConnection actual, RepositoryConnection generic, String condition,
+			String select, String strategy) {
+		String query = "SELECT " + select + " WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";
+		SailTupleQuery prepared = (SailTupleQuery) actual.prepareTupleQuery(query);
+		prepared.setForcedLmdbExecutionStrategy(strategy);
+		try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(query).evaluate()) {
+			var rows = QueryResults.asList(a);
+			assertThat(rows).as(query).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			assertThat(rows).hasSize(select.startsWith("?") ? 6 : 1);
+		}
+		String work = prepared.explain(Explanation.Level.Telemetry).toString();
+		String tier = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+		assertThat(work).as(strategy + " " + query)
+				.contains("strategy: " + strategy)
+				.containsPattern("nativeIr" + tier + "FillEntriesActual=[1-9]")
+				.containsPattern("nativeIrRootsVisitedActual=6\\b")
+				.containsPattern("nativeIrValueFilterEvaluationsActual=6\\b")
+				.containsPattern("lexicalCandidateIdsActual=6\\b");
 	}
 
 	private static void verifyCount(RepositoryConnection actual, RepositoryConnection generic, String condition) {

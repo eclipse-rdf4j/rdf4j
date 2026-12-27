@@ -670,6 +670,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		long membershipKey = 0;
 		long rowKey = 0;
 		LmdbNativeStructuralFilter.MaskTree tree = null;
+		LmdbNativeLexicalCandidates.Union group = null;
 		if (filter >= 0) {
 			var hook = filters[filter];
 			if (hook.argSlots.length != 1) {
@@ -690,9 +691,14 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				}
 				tree = single == null ? null : single.tree();
 			}
+			if (!adjacencyRequests[adjacency].bySubject) {
+				group = LmdbNativeLexicalCandidates.Start.fixedUnion(hook.source.filter, hook.argSlots[0], scratch,
+						adjacencyRequests[adjacency].predicate);
+			}
 			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
-			if (predicate == null && scan == null && tree == null && (hook.scalar == null || hook.scalar.tree() == null
-					|| hook.scalar.tree().strings().isEmpty())) {
+			if (group == null && predicate == null && scan == null && tree == null
+					&& (hook.scalar == null || hook.scalar.tree() == null
+							|| hook.scalar.tree().strings().isEmpty())) {
 				return null;
 			}
 		} else {
@@ -755,7 +761,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				program.dictionary(this, scan);
 			}
 		}
-		if (program != null && filter >= 0 && tree == null && !adjacencyRequests[adjacency].bySubject) {
+		if (program != null && group != null) {
+			program.candidates(group, memory);
+		} else if (program != null && filter >= 0 && tree == null && !adjacencyRequests[adjacency].bySubject) {
 			var hook = filters[filter];
 			long id = adjacencyRequests[adjacency].predicate;
 			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], scratch, id);
