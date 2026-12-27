@@ -376,6 +376,7 @@ class BuildChoice:
     previous: str = ""
     pristine: bool = False
     direct_verified: str = ""
+    lmdb_export: dict | None = None
     compiled_retry: bool = False
     test_only: bool = False
     reused_outputs: dict[str, str] | None = None
@@ -716,6 +717,12 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         if not changed and not retry and module.startswith("core/") and isinstance(previous.get("direct_verified"), str):
             choice.direct_verified = previous["direct_verified"]
         test_changes = {name for name in changed if name.startswith(module + "/src/test/")}
+        # Only the selected module's test tree can change without a new production proof.
+        # Direct Surefire eligibility still follows direct_verified independently.
+        if (paths and module == previous.get("module") == "core/sail/lmdb" and not retry
+                and previous.get("direct_verified") and changed == test_changes
+                and isinstance(previous.get("lmdbExport"), dict)):
+            choice.lmdb_export = previous["lmdbExport"]
         if changed != test_changes:
             flags = (selective_install_flags(repo_root, module, changed - test_changes)
                      if _default_model(repo_root, verify_cmd) else None)
@@ -809,6 +816,26 @@ def _compiled_before_tests(root: Path, paths: WorkspacePaths | None, build: Path
         return False
 
 
+def _log_stamp(logs: Path) -> str:
+    return _digest([_stamp(logs / name) for name in ("invocation.json", "verify.log", "maven-version.log")])
+
+
+def _lmdb_export(choice: BuildChoice, paths: WorkspacePaths, build: Path) -> dict | None:
+    """Retain the compile and package witnesses separately from the latest test verification."""
+    prior = choice.lmdb_export
+    if choice.direct_verified != paths.run_id:
+        return prior
+    jar = build / f"{build.parent.name}-{build.name}.jar"
+    if not jar.is_file() or choice.compiled_retry or (choice.test_only and not prior):
+        return None
+    current = [paths.run_id, _log_stamp(paths.log_dir)]
+    stamp = _digest(_stamp(jar))
+    # A refresh can legitimately repackage the verified classes or leave the JAR untouched.
+    # Never recapture stamps of previous logs during a later invocation.
+    return dict(compile=prior.get("compile") if prior else current, verify=current, jar=stamp,
+                package=prior.get("package") if prior and prior.get("jar") == stamp else current)
+
+
 def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None, module: str, module_build: Path,
                    install: list[str], verify: list[str], version: str, run_id: str, *, retry: bool = False,
                    assertions: bool = False) -> None:
@@ -887,6 +914,10 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
                              and "classes" in choice.reused_outputs else "prerequisites")
         elif choice.direct_verified:
             data["direct_verified"] = choice.direct_verified
+            if paths and module == "core/sail/lmdb":
+                proof = _lmdb_export(choice, paths, module_build)
+                if proof:
+                    data["lmdbExport"] = proof
         data["checksum"] = _digest(data)
         receipt = _receipt(root, paths)
         temporary = receipt.with_name(f".{run_id}.tmp")

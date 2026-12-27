@@ -52,13 +52,13 @@ def _invocation(logs: Path, workspace: str) -> tuple[str, str]:
     return threads, args[0]
 
 
-def _evidence(root: Path, current: ws.WorkspacePaths, producer: ws.WorkspacePaths, jar: Path):
+def _evidence(root: Path, current: ws.WorkspacePaths, producers: set[ws.WorkspacePaths], jar: Path):
     # The per-run logs survive a direct rerun, but only its fresh XML survives.
     # Refuse substituted evidence even when the totals and timestamps look plausible.
     reports = ws.validate_workspace_owned_path(jar.parent / "surefire-reports", root)
     _require(not any(reports.glob("*.dump*")))
     files = {jar}
-    for logs in (current.log_dir, producer.log_dir):
+    for logs in {p.log_dir for p in producers | {current}}:
         files.update(logs / name for name in ("invocation.json", "verify.log", "maven-version.log"))
     suites = set(reports.glob("TEST-*.xml"))
     receipt = ws.install_receipt(current)
@@ -93,7 +93,14 @@ def _proof(root: Path, base: Path, run: str, digest: str, java: Path):
     _require((gav.group_id, gav.artifact_id) == ("org.eclipse.rdf4j", "rdf4j-sail-lmdb"))
     build = ws.project_build_directory(current, gav)
     jar = build / f"{gav.artifact_id}-{gav.version}.jar"
-    evidence = _evidence(root, current, producer, jar)
+    proof = receipt["lmdbExport"]
+    compiler = paths(proof["compile"][0])
+    packager = paths(proof["package"][0])
+    witnesses = {"compile": compiler, "package": packager, "verify": producer}
+    evidence = _evidence(root, current, set(witnesses.values()), jar)
+    _require(proof["jar"] == install._digest(evidence[jar]))
+    for role, witness in witnesses.items():
+        _require(proof[role] == [witness.run_id, install._log_stamp(witness.log_dir)])
     logs = current.log_dir
     version = (logs / "maven-version.log").read_text()
     runtimes = re.findall(r"^Java version: 27[.].*, runtime: (.+)$", version, re.MULTILINE)
@@ -108,16 +115,21 @@ def _proof(root: Path, base: Path, run: str, digest: str, java: Path):
     _require(profile and lmdb.verified_tests(logs / "verify.log", build, profile, selector=selector,
                                             direct=current != producer, named=True))
 
-    # A direct rerun replaces XML. Its receipt must still point to a real
-    # production compile followed by packaging, not a test-only refresh.
-    original = producer.log_dir
-    _require(_invocation(original, base.name)[0] == threads and (original / "maven-version.log").read_text() == version)
-    text = (original / "verify.log").read_text()
-    compile_logs = re.findall(r"^\[INFO\] Compiling [1-9][0-9]* source files? with javac \[debug release 25\] to (.+)$",
-                              text, re.MULTILINE)
-    _require(any((gav.module_dir / dest).resolve() == build / "classes" for dest in compile_logs))
-    _require(text.splitlines().count(f"[INFO] Building jar: {jar}") == 1 and jar.is_file()
-             and text.splitlines().count("[INFO] BUILD SUCCESS") == 1 and "[ERROR] BUILD FAILURE" not in text)
+    # A test refresh can replace XML and the packaged JAR without compiling main sources.
+    # Verify each retained lifecycle independently. The current XML always proves this run.
+    for witness in set(witnesses.values()):
+        original = witness.log_dir
+        _require(_invocation(original, base.name)[0] == threads
+                 and (original / "maven-version.log").read_text() == version)
+        text = (original / "verify.log").read_text()
+        _require(text.splitlines().count("[INFO] BUILD SUCCESS") == 1 and "[ERROR] BUILD FAILURE" not in text)
+        if witness == compiler:
+            compile_logs = re.findall(
+                r"^\[INFO\] Compiling [1-9][0-9]* source files? with javac \[debug release 25\] to (.+)$",
+                text, re.MULTILINE)
+            _require(any((gav.module_dir / dest).resolve() == build / "classes" for dest in compile_logs))
+        if witness == packager or witness == compiler:
+            _require(text.splitlines().count(f"[INFO] Building jar: {jar}") == 1 and jar.is_file())
 
     keys, resources, directories = {}, {}, {}
     sources = install._sources(root, previous=receipt, keys=keys, started_ns=time.time_ns(), directories=directories)

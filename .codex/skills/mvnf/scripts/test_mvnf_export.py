@@ -189,3 +189,127 @@ class ExportTest(DirectFixture):
         self.invoke()
         (self.java / "release").write_bytes(b"different")
         self.reject()
+
+    def test_test_refresh_retains_verified_production_compile(self):
+        self.invoke()
+        main = self.build / "classes/Main.class"
+        original = main.stat()
+        self.assertEqual({CLASS: BYTECODE}, self.read(lambda *_: {CLASS: BYTECODE}))
+        (self.root / "no-main").touch()
+        self.test.write_text("class ExampleTest { int changed; }")
+        self.assertEqual("verify", self.invoke()[-1])
+        self.assertIn("selected tests changed", self.output)
+        self.assertEqual(original.st_ctime_ns, main.stat().st_ctime_ns)
+        self.assertEqual({CLASS: BYTECODE}, self.read(lambda *_: {CLASS: BYTECODE}))
+
+    def test_refresh_can_keep_the_identical_packaged_jar_across_direct_runs(self):
+        self.maven.write_text(self.maven.read_text().replace(
+            "if goal.startswith('jar:'):", "if goal.startswith('jar:') and not Path('keep-jar').exists():"))
+        self.invoke()
+        (self.root / "no-main").touch()
+        for index in range(2):
+            if index:
+                (self.root / "keep-jar").touch()
+            self.test.write_text(f"class ExampleTest {{ int field{index}; }}")
+            self.assertEqual("verify", self.invoke()[-1])
+            self.assertEqual(GOALS, self.invoke(selector="ExampleTest#other")[-len(GOALS):])
+            self.assertEqual({CLASS: BYTECODE}, self.read(lambda *_: {CLASS: BYTECODE}))
+
+    def test_replaced_original_version_log_before_refresh_is_not_recertified(self):
+        self.invoke()
+        origin = self.workspace / "logs" / json.loads(self.receipt.read_bytes())["run"]
+        version = origin / "maven-version.log"
+        before = version.stat()
+        version.write_bytes(version.read_bytes())
+        os.utime(version, ns=(before.st_atime_ns, before.st_mtime_ns))
+        (self.root / "no-main").touch()
+        self.test.write_text("class ExampleTest { int other; }")
+        self.invoke()
+        self.reject()
+
+    def test_refresh_cannot_lend_replaced_package_log(self):
+        self.invoke()
+        (self.root / "no-main").touch()
+        self.test.write_text("class ExampleTest { int other; }")
+        self.invoke()
+        refresh = self.workspace / "logs" / json.loads(self.receipt.read_bytes())["run"]
+        self.assertEqual({CLASS: BYTECODE}, self.read(lambda *_: {CLASS: BYTECODE}))
+        file = refresh / "verify.log"
+        before = file.stat()
+        file.write_bytes(file.read_bytes())
+        os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(GOALS, self.invoke()[-len(GOALS):])
+        self.reject()
+
+    def test_refresh_still_requires_an_original_compile_and_matching_package(self):
+        (self.root / "no-main").touch()
+        self.invoke()
+        self.test.write_text("class ExampleTest { int other; }")
+        self.invoke()
+        self.reject()
+
+    def test_failed_refresh_loses_its_compile_origin(self):
+        self.invoke()
+        (self.root / "no-main").touch()
+        self.test.write_text("class ExampleTest { int other; }")
+        self.invoke(selector="ExampleTest#failure", status=1)
+        self.assertIn("retry", json.loads(self.receipt.read_bytes()))
+        self.reject()
+        self.assertEqual("verify", self.invoke()[-1])
+        self.reject()
+
+    def test_changed_main_or_dependency_before_refresh_breaks_lineage(self):
+        files = (self.build / "classes/Main.class", self.workspace / "repository/installed.jar")
+        for index, file in enumerate(files):
+            with self.subTest(path=file):
+                (self.root / "no-main").unlink(missing_ok=True)
+                self.invoke("--clean")
+                self.assertEqual({CLASS: BYTECODE}, self.read(lambda *_: {CLASS: BYTECODE}))
+                before = file.stat()
+                file.write_bytes(b"changed")
+                os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.test.write_text(f"class ExampleTest {{ int other{index}; }}")
+                (self.root / "no-main").touch()
+                self.invoke()
+                self.assertNotIn("selected tests changed", self.output)
+                self.reject()
+
+    def test_wrong_original_release_cannot_reach_export_through_refresh(self):
+        self.maven.write_text(self.maven.read_text().replace("debug release 25", "debug release 26"))
+        self.invoke()
+        (self.root / "no-main").touch()
+        self.test.write_text("class ExampleTest { int other; }")
+        self.invoke()
+        self.reject()
+
+    def test_missing_original_compile_log_after_refresh(self):
+        self.invoke()
+        origin = self.workspace / "logs" / json.loads(self.receipt.read_bytes())["run"]
+        (self.root / "no-main").touch()
+        self.test.write_text("class ExampleTest { int other; }")
+        self.invoke()
+        (origin / "verify.log").unlink()
+        self.reject()
+
+    def test_refresh_rechecks_original_compile_evidence_after_callback(self):
+        self.invoke()
+        origin = self.workspace / "logs" / json.loads(self.receipt.read_bytes())["run"]
+        (self.root / "no-main").touch()
+        self.test.write_text("class ExampleTest { int other; }")
+        self.invoke()
+
+        def changed(build, sources):
+            (origin / "verify.log").unlink()
+            return {CLASS: BYTECODE}
+
+        with self.assertRaises(MavenWorkspaceError):
+            self.read(changed)
+        self.assertFalse((origin / "verify.log").exists())
+
+    def test_direct_run_cannot_adopt_a_replaced_jar(self):
+        self.maven.write_text(self.maven.read_text().replace(
+            "if goal.startswith('jar:'):", "if goal.startswith('jar:') or Path('replace-jar').exists():"))
+        self.invoke()
+        (self.root / "replace-jar").touch()
+        self.assertEqual(GOALS, self.invoke()[-len(GOALS):])
+        self.reject()
