@@ -955,7 +955,7 @@ final class LmdbNativeLexicalCandidates {
 			if (choices != null && choices.options[0].mode() != CaseMode.LOWER) {
 				return false;
 			}
-			var recipe = foldedPageRecipe(filter, slot);
+			var recipe = foldedMaskRecipe(filter, slot);
 			if (recipe == null || !memory.tryReserve(NativeFoldedProbe.BYTES)) {
 				return false;
 			}
@@ -3275,6 +3275,13 @@ final class LmdbNativeLexicalCandidates {
 	// Direct folded scans may have useful scalar evidence even without a posting-sized
 	// needle. Keep this out of anchor collection, costing, union and membership lookup.
 	static Recipe foldedPageRecipe(NativeBooleanFilter filter, int slot) {
+		var recipe = foldedMaskRecipe(filter, slot);
+		return recipe != null && directFoldedStr(filter, recipe) ? recipe : null;
+	}
+
+	// Both LCASE(?o) and LCASE(STR(?o)) require the same lowercase evidence on a matching
+	// literal. A possible match still needs the original type and language checks.
+	static Recipe foldedMaskRecipe(NativeBooleanFilter filter, int slot) {
 		filter = LmdbNativeStructuralPlan.inspect(filter);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
@@ -3284,7 +3291,7 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 		var recipe = containsRecipe(plan.expression(), plan, slot, 1);
-		return recipe != null && directFoldedStr(filter, recipe) ? recipe : null;
+		return recipe != null && recipe.mode() == CaseMode.LOWER ? recipe : null;
 	}
 
 	private static Recipe containsRecipe(ValueExpr expr, NativeScalarPlan plan, int slot) {

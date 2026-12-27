@@ -105,7 +105,7 @@ final class LmdbNativeKernelBindings {
 			if (slots.length != 1) {
 				return null;
 			}
-			var recipe = LmdbNativeLexicalCandidates.foldedPageRecipe(filter, slots[0]);
+			var recipe = LmdbNativeLexicalCandidates.foldedMaskRecipe(filter, slots[0]);
 			return recipe != null ? NativeFoldedProbe.prepare(recipe) : null;
 		}
 

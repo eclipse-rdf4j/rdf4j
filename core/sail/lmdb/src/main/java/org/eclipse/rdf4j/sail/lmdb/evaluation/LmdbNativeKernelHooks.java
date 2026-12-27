@@ -899,8 +899,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var hook = filters[filter];
 			long id = adjacencyRequests[adjacency].predicate;
 			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], scratch, id);
-			if (recipe == null && hook.folded != null) {
-				recipe = LmdbNativeLexicalCandidates.foldedPageRecipe(hook.source.filter, hook.argSlots[0]);
+			var evidence = hook.folded == null ? null
+					: LmdbNativeLexicalCandidates.foldedMaskRecipe(hook.source.filter, hook.argSlots[0]);
+			if (recipe == null) {
+				recipe = evidence;
 			}
 			if (recipe != null) {
 				boolean folded = LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe);
@@ -914,6 +916,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				}
 				if (folded) {
 					program.foldedMembership(matchingRows(), recipe, this, hook.source.filter, hook.folded);
+				} else if (evidence != null) {
+					program.foldedMask(evidence, hook.folded);
 				}
 				program.candidates(id, recipe, memory, priced);
 				if (countSibling != null && countSibling.filter == filter && folded && priced

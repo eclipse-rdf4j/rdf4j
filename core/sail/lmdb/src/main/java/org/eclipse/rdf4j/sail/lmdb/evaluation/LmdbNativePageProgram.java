@@ -230,13 +230,17 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			NativeBooleanFilter filter, NativeFoldedProbe.Prepared prepared) {
 		rowMembership(LmdbNativeLexicalCandidates.foldedRowKey(recipe), scratch);
 		// A bounded consumer may reject whole spans but must still stop inside a surviving page.
-		gapRecipe = recipe;
-		preparedFolded = prepared;
+		foldedMask(recipe, prepared);
 		if (!row.remainingDemand().bounded()) {
 			foldedRecipe = recipe;
 			scanFilter = filter;
 			dictionaryOwner = owner;
 		}
+	}
+
+	void foldedMask(LmdbNativeStringMatcher.Recipe recipe, NativeFoldedProbe.Prepared prepared) {
+		gapRecipe = recipe;
+		preparedFolded = prepared;
 	}
 
 	boolean foldedEvidence(LmdbNativeStringMatcher.Recipe recipe, LmdbQueryMemoryManager.Reservation reservation) {
