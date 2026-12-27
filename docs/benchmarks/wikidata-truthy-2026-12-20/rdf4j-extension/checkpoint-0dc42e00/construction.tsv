@@ -1,0 +1,2 @@
+workers	peakActive	keys	processed	eligible	installedEligible	sharedLiteralPages	literalRows	dictionaryReads	inlineReads	retainedBytes	searchHeapRefusals	searchBudgetRefusals	incompleteBuckets	saturatedBuckets	refusedBuckets	missingBlocks	workerMillis	cpuMillis
+7	7	5215832027	6938192	6715856	6715856	0	2680232330	3413346657	39332965	47412026546	478	0	0	0	0	0	4785563	3779125

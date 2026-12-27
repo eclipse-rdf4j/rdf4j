@@ -1,5 +1,15 @@
 # RDF4J extension
 
+The [format-8 HTTP comparison](checkpoint-format8/README.md) covers all 492 scored
+requests and 48 separate diagnostics. It records the first-pass gains, warm
+regressions and gaps in the restored posting lists.
+
+The [full Truthy run on 27 December](checkpoint-0dc42e00/http.md) includes all 105
+upstream queries and 18 extension queries over four passes. The [first build and
+reopen](checkpoint-0dc42e00/README.md) show how the OS reclaimed mapped pages during
+construction, how seven lexical workers used the available cores and which parts of
+the checkpoint the reader still reconstructs at startup.
+
 The [format-7 checkpoint measurement](checkpoint-24dc978f/README.md) compares a fresh
 adjacency build with a verified mapped reopen on full Truthy. It breaks down the 90 GiB
 budget, explains which mapped pages received the 25% charge and checks the ID lists
