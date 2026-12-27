@@ -150,10 +150,28 @@ class Trial(unittest.TestCase):
         self.assertEqual(observed['elapsedNs'], 10)
         self.assertEqual(observed['image']['adjacency.snapshot'], seeds.identity(db / 'adjacency.snapshot'))
         self.assertEqual(observed['native'][1], seeds.identity(db / 'triples/data.mdb')[:2])
+        log.write_text(row.replace('restored=false', 'restored=true'))
+        with self.assertRaises(ValueError):
+            _session(db, log, 3, 3, False)
         for token in ('processors=3', 'visits=6', 'elapsedNs=10'):
             log.write_text(row.replace(token, token + '0'))
             with self.assertRaises(ValueError):
                 _session(db, log, 3, 3, False)
+
+    def test_companion_session_includes_all_immutable_bodies(self):
+        from verify_adjacency import _session
+        db, log = self.root / 'db', self.root / 'log'
+        image = ('adjacency.snapshot', 'adjacency.snapshot.meta',
+                 'adjacency.snapshot.postings', 'adjacency.snapshot.postings.meta')
+        for key in ('triples/data.mdb', 'values/data.mdb', *image, 'adjacency.snapshot.redo'):
+            p = db / key
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'fixture')
+        log.write_text('Verified closed sample statements=3 restored=true processors=3 visits=0 '
+                       'readyNs=1 queryNs=2 writerWaitNs=3 closeNs=4 elapsedNs=10')
+        observed = _session(db, log, 3, 3, True)
+        self.assertEqual({key: seeds.identity(db / key) for key in image}, observed['image'])
+        self.assertEqual(seeds.identity(db / 'adjacency.snapshot.redo'), observed['reference'])
 
     def test_cli_publishes_verified_handoff_only(self):
         target = self.root / 'trial'

@@ -121,6 +121,114 @@ class Reuse(Setup):
 
 @unittest.skipUnless(sys.platform == 'darwin', 'APFS clonefile required')
 class Lease(Setup):
+    def test_concurrent_validators_own_disjoint_clones(self):
+        # Let every worker reach the same admission boundary before opening any files.
+        task = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from lmdb_fixture import Seed, fixture
+cache, scratch = map(Path, sys.argv[2:4])
+seed = Seed(**json.loads(sys.argv[4]))
+print("ready", flush=True)
+assert sys.stdin.readline().strip() == "start"
+with fixture(cache, scratch, seed) as arm:
+    print("clone", arm.store, flush=True)
+"""
+        args = [sys.executable, '-I', '-B', '-c', task, Path(__file__).resolve().parent,
+                self.cache, self.work, json.dumps(dataclasses.asdict(self.seed))]
+        workers = []
+        try:
+            for _ in range(3):
+                workers.append(subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                stderr=subprocess.STDOUT, text=True))
+            for child in workers:
+                self.assertEqual(child.stdout.readline().strip(), 'ready')
+            for child in workers:
+                child.stdin.write('start\n')
+                child.stdin.flush()
+            outputs = [child.communicate(timeout=40)[0] for child in workers]
+            self.assertEqual([0] * len(workers), [child.returncode for child in workers], outputs)
+            self.assertEqual(len(workers), len({line for output in outputs
+                                                 for line in output.splitlines() if line.startswith('clone ')}))
+        finally:
+            for child in workers:
+                if child.poll() is None:
+                    child.terminate()
+                    child.communicate(timeout=40)
+        self.assertFalse(list(self.work.iterdir()))
+
+    def test_timeout_allows_supervisor_to_close_before_disposal(self):
+        # mvnf forwards SIGTERM to Maven's own process group. A direct SIGKILL skips that contract.
+        supervisor = """
+import signal, sys
+from pathlib import Path
+def close(sig, frame):
+    Path(sys.argv[1]).write_text((Path(sys.argv[-1]) / 'values/data.mdb').read_text())
+    raise SystemExit(128 + sig)
+signal.signal(signal.SIGTERM, close)
+print('ready', flush=True)
+signal.pause()
+"""
+        receipt = self.root / 'close'
+        command = (sys.executable, '-I', '-B', '-c', supervisor, receipt, '{snapshot}', '{store}')
+        log = self.root / 'timeout'
+        with fixture(self.cache, self.work, self.seed) as arm:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                arm.run(command, log, mode='seed', runtime=self.runtime, timeout=1)
+        self.assertIn('ready', log.read_text())
+        self.assertTrue(receipt.exists(), 'supervisor killed before its cleanup handler')
+        self.assertEqual('values/data.mdb', receipt.read_text())
+        self.assertFalse(list(self.work.iterdir()))
+
+    def test_timeout_reaches_separate_mvnf_child_group(self):
+        # Use the real mvnf signal forwarder with a tiny command instead of Maven. If the
+        # supervisor dies, EOF on its pipe also lets the synthetic reader exit unaided.
+        runner = Path(__file__).resolve().parents[1] / '.codex/skills/mvnf/scripts'
+        supervisor = """
+from pathlib import Path
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from maven_workspace import registered_run, tracked_maven_process
+reader = '''
+import signal, sys
+from pathlib import Path
+def close(sig, frame):
+    Path(sys.argv[1]).write_bytes(Path(sys.argv[2]).read_bytes())
+    raise SystemExit(128 + sig)
+signal.signal(signal.SIGTERM, close)
+print('reader ready', flush=True)
+sys.stdin.buffer.read(1)
+'''
+root = Path(sys.argv[2])
+command = [sys.executable, '-I', '-B', '-c', reader, root / 'closed', Path(sys.argv[-1]) / 'values/data.mdb']
+with registered_run(root, 'tiny', ['probe']) as run:
+    with tracked_maven_process(run, command, stdin=subprocess.PIPE) as child:
+        child.wait()
+"""
+        command = (sys.executable, '-I', '-B', '-c', supervisor, runner, self.root, '{snapshot}', '{store}')
+        log = self.root / 'mvntimeout'
+        with fixture(self.cache, self.work, self.seed) as arm:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                arm.run(command, log, mode='seed', runtime=self.runtime, timeout=2)
+        self.assertIn('reader ready', log.read_text())
+        self.assertTrue((self.root / 'closed').exists(), 'reader never received the forwarded signal')
+        self.assertEqual('values/data.mdb', (self.root / 'closed').read_text())
+        self.assertFalse(list((self.root / '.mvnf/runs').glob('*.json')))
+        self.assertFalse(list(self.work.iterdir()))
+
+    def test_rejects_posting_work_even_when_writer_never_saves(self):
+        task = COMPANION + """
+if restore:
+    print('Adjacency posting repair progress: scanned=20')
+"""
+        command = (*ARGS[:4], task, 'progress', '{snapshot}', '{store}')
+        with fixture(self.cache, self.work, self.seed) as arm:
+            arm.run(command, self.root / 'fresh', mode='build', runtime=self.runtime, timeout=10)
+            with self.assertRaisesRegex(ValueError, 'posting rebuild'):
+                arm.run(command, self.root / 'again', mode='restore', runtime=self.runtime, timeout=10)
+        self.assertFalse(list(self.work.iterdir()))
+
     def test_reuses_clean_posting_companion_across_two_reopens(self):
         with fixture(self.cache, self.work, self.seed) as arm:
             for index, mode in enumerate(('build', 'restore', 'restore')):

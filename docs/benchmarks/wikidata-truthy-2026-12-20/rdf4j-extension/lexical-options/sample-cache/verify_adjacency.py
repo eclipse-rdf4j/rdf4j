@@ -60,13 +60,20 @@ def _session(db, log, count, processors, restore):
     row = dict(re.findall(r'([a-zA-Z]+)=(\d+)\b', rows[0]))
     metrics = {k: int(row[k]) for k in ('statements', 'processors', 'visits', 'readyNs', 'queryNs',
                                         'writerWaitNs', 'closeNs', 'elapsedNs')}
-    require(metrics['statements'] == count and metrics['processors'] == processors
+    require(re.findall(r'\brestored=(\S+)', rows[0]) == [str(restore).lower()]
+            and metrics['statements'] == count and metrics['processors'] == processors
             and metrics['visits'] == (0 if restore else 2 * count)
             and metrics['elapsedNs'] == sum(metrics[k] for k in ('readyNs', 'queryNs', 'writerWaitNs', 'closeNs')),
             'unexpected sample observations')
     native = [db, db / 'triples/data.mdb', db / 'values/data.mdb']
     metrics['native'] = [[p.stat().st_dev, p.stat().st_ino] for p in native]
-    metrics['image'] = {k: seeds.identity(db / k) for k in ('adjacency.snapshot', 'adjacency.snapshot.meta')}
+    bodies = ['adjacency.snapshot', 'adjacency.snapshot.meta']
+    reference = db / 'adjacency.snapshot.redo'
+    if reference.exists():
+        bodies.extend(['adjacency.snapshot.postings', 'adjacency.snapshot.postings.meta'])
+        # A fresh clean seal can replace this file atomically while keeping its digest identical.
+        metrics['reference'] = seeds.identity(reference)
+    metrics['image'] = {k: seeds.identity(db / k) for k in bodies}
     return metrics
 
 
@@ -116,7 +123,8 @@ def verify(args, sample, loader):
             require(all(sessions['build'][k] == sessions['restore'][k] for k in ('native', 'image')),
                     'different native pair or image')
             pages = _coverage(out / 'restore.log')
-            hashes = {name: seeds.sha(arm.store / name) for name in ('adjacency.snapshot', 'adjacency.snapshot.meta')}
+            # The fixture has already hashed and rechecked every closed body and clean reference.
+            hashes = dict(arm.image)
     seeds.emit(out / 'checkpoint.json', dict(dose=args.dose, manifest=seed.manifest_sha256,
                reader=plan['bootSha256'], statements=seed.stored, restoredPages=pages, hashes=hashes,
                processors=processors, sessions=sessions, observedRestores=1, lastSealVerified=False))

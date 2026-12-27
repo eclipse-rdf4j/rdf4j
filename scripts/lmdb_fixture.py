@@ -51,7 +51,14 @@ def _stopped(db):
     # Include this process as a positive control. Unknown status, extra open handles or failed lsof all deny use.
     paths = [db / name for name in (*_PAIR, 'triples/lock.mdb', 'values/lock.mdb', *_IMAGE, *_COMPANION)
              if os.path.lexists(db / name)]
+    # Concurrent validators of an idle seed would otherwise observe one another's control handles.
+    # Serialize only the probe, without adding a file to the immutable seed or locking an LMDB file.
+    import fcntl
+
     with ExitStack() as handles:
+        directory = os.open(db, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        handles.callback(os.close, directory)
+        fcntl.flock(directory, fcntl.LOCK_EX)
         for path in paths:
             seeds.identity(path)
             handles.enter_context(path.open('rb'))
@@ -115,7 +122,8 @@ def _proof(log, store, restore, count, companion):
         for line in output:
             if 'Restored LMDB adjacency posting repair for ' in line:
                 postings.append(line)
-            seeds.require('Saved LMDB adjacency posting repair for ' not in line,
+            seeds.require('Saved LMDB adjacency posting repair for ' not in line
+                          and 'Adjacency posting repair progress:' not in line,
                           'unexpected posting rebuild')
             if 'Restored LMDB adjacency checkpoint for ' in line:
                 opened.append(line)
@@ -151,6 +159,26 @@ def _alive(group):
         return True
     except ProcessLookupError:
         return False
+
+
+def _stop(child):
+    # A foreground mvnf coordinator forwards TERM to its own Maven process group. Let it
+    # finish that cleanup before escalating, then wait for the entire direct group to drain.
+    for sig, grace in ((signal.SIGTERM, 15), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            break
+        end = time.monotonic() + grace
+        try:
+            child.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            continue
+        while _alive(child.pid) and time.monotonic() < end:
+            time.sleep(0.02)
+        if not _alive(child.pid):
+            return
+    child.wait(timeout=5)
 
 
 def _room(path):
@@ -239,11 +267,9 @@ class _Arm:
                     raise subprocess.CalledProcessError(child.returncode, args)
             finally:
                 if _alive(self.group):
-                    try:
-                        os.killpg(self.group, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                child.wait()
+                    _stop(child)
+                    # Fail closed if an independently supervised reader still holds the native pair.
+                    _stopped(db)
                 if not _alive(self.group):
                     self.group = None
         _room(db)

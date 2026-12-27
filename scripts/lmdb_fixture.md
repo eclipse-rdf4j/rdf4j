@@ -33,7 +33,10 @@ Use the `one` or `ten` seed under `cache/seeds/<dose>/` described by the
 Keep the manifest SHA-256 and loader identity from the approved capture alongside the independently
 pinned sample digest and counts. The manifest covers the exact load options and repository inventory.
 The helper checks the identity and checksums on the private copy without opening the original in RDF4J.
-This can warm the filesystem cache. Measure input preparation separately.
+An advisory directory lock serializes just the open-handle check on the seed, so independent
+coordinators using the helper can validate it concurrently. The check still rejects another reader
+or writer. Each coordinator gets a separate scratch root. Cloning can warm the filesystem cache.
+Measure input preparation separately.
 
 Pass `None` to skip all reuse and run your own fresh import. An invalid requested seed or runtime
 raises an error. Never silently switch a failed restore to a fresh build. Use `mode='seed'` for a
@@ -42,6 +45,8 @@ files. The test itself must assert results and perform its own route checks. For
 `mvnf` run, select exactly one fixture-aware method, retain the verify log, and pass the two
 expanded system properties after `--`. A wrapper must forward the store path to that method,
 stream its Java logs and await every fork. Ordinary tests do not consume this fixture automatically.
+Switching the required-restore property can invalidate the build receipt. Keep both checks intact.
+The sample preparation CLI compiles once and runs the two JVMs directly without a Maven reinstall.
 
 ## Contract for the caller
 
@@ -59,14 +64,18 @@ stream its Java logs and await every fork. Ordinary tests do not consume this fi
   their matching 48-byte clean reference, and a confirmed posting restore on each subsequent open.
   LMDB stores the clean reference under the redo filename and can replace it atomically on shutdown.
   Its contents must stay identical. Replay events, missing or rewritten posting files and background
-  repairs invalidate the trial. Use separate supervisors for write workloads and permanent full datasets.
+  repairs invalidate the trial, including a logged repair that stops before saving. Keep
+  `LmdbPostingRepair` INFO logs enabled. Use separate supervisors for write workloads and permanent
+  full datasets.
 * A successful first process yields only a candidate image. The next open requires the engine's own
   clean-close proof, matching file identities, settings, descriptor and payload hashes, one restore
   and zero source visits. Any failed command ends reuse. No checkpoint is copied between native pairs.
 * Leave more than 256 GiB free. The helper checks the disk floor around cloning and while the child
   runs. Use storage limits appropriate to the workload. Keep all work within the context manager.
   Normal return, failure, timeout and ordinary termination dispose of owned temporary files after the
-  child group exits. Unknown group status or replaced directory identity prevents deletion. A forced
+  child group exits. The helper sends TERM first so a supervisor can close its forks. It escalates
+  to KILL after a bounded grace period and checks the store again before cleanup. Unknown group
+  status, open files after termination or replaced directory identity prevents deletion. A forced
   kill of the coordinator cannot execute cleanup. Inspect that individual trial before recovery.
 
 Run `python3 -I -B scripts/test_lmdb_fixture.py -v` from the repository root for disposable checks.

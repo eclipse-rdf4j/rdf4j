@@ -136,6 +136,9 @@ ASK result, and one source visit per statement in each direction on the initial 
 The second open must restore with zero replay bytes, zero source visits and every eligible
 lexical page installed. The helper checks file identities and image digests around both
 sessions. The success receipt is `checkpoint.json` alongside compile, build and restore logs.
+Its `hashes` include every verified file. A primary image has two files. A posting companion adds two
+immutable files and the clean reference in `adjacency.snapshot.redo`. Each session records the
+reference identity separately because a clean close can replace it while retaining identical bytes.
 Each session records the native and image identities, CPU count, source visits, elapsed
 nanoseconds from store construction through close, and four intervals. The intervals cover
 structural readiness, readiness checks plus size and ASK, remaining writer wait, and close.
