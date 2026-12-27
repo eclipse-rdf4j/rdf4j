@@ -224,8 +224,13 @@ class LmdbLexicalAlternativesTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String either = "(" + contains("helm") + " || CONTAINS(STR(?o), 'Widg'))";
 			String common = contains("quar");
+			String miss = "CONTAINS(STR(?o), 'quar')";
+			assertAll(() -> verifyAsk(actual, generic, either + " && " + miss, false),
+					() -> verifyAsk(actual, generic, miss + " && " + either, false));
 			for (String condition : List.of(either + " && " + common, common + " && " + either,
 					either + ") FILTER(" + common, common + ") FILTER(" + either)) {
+				verifyCount(actual, generic, condition);
+				verifyAsk(actual, generic, condition, true);
 				String query = "SELECT ?s ?o WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";
 				var prepared = actual.prepareTupleQuery(query);
 				try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(query).evaluate()) {
@@ -246,6 +251,37 @@ class LmdbLexicalAlternativesTest {
 				oracle.shutDown();
 			}
 		}
+	}
+
+	private static void verifyCount(RepositoryConnection actual, RepositoryConnection generic, String condition) {
+		String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";
+		var prepared = actual.prepareTupleQuery(query);
+		try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(query).evaluate()) {
+			var rows = QueryResults.asList(a);
+			assertThat(rows).as(query).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			assertThat(rows).singleElement()
+					.satisfies(row -> assertThat(row.getValue("n").stringValue()).isEqualTo("6"));
+		}
+		assertThat(prepared.explain(Explanation.Level.Telemetry).toString()).as(query)
+				.contains("predicatePostingCountsActual=1")
+				.containsPattern("lexicalCandidateScansActual=1\\b")
+				.containsPattern("lexicalCandidateIdsActual=6\\b")
+				.containsPattern("nativeRowTermDomainInputRowsActual=6\\b");
+	}
+
+	private static void verifyAsk(RepositoryConnection actual, RepositoryConnection generic, String condition,
+			boolean expected) {
+		String query = "ASK WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";
+		var prepared = actual.prepareBooleanQuery(query);
+		assertThat(prepared.evaluate()).as(query)
+				.isEqualTo(generic.prepareBooleanQuery(query).evaluate())
+				.isEqualTo(expected);
+		assertThat(prepared.explain(Explanation.Level.Telemetry).toString()).as(query)
+				.contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+				.containsPattern("lexicalCandidateScansActual=1\\b")
+				.containsPattern("lexicalCandidateIdsActual=6\\b")
+				.containsPattern("nativeRowTermDomainInputRowsActual=" + (expected ? "[12]" : "6") + "\\b")
+				.doesNotContainPattern("lexicalTrigramPostingCursorsActual=[1-9]");
 	}
 
 	private static String contains(String term) {

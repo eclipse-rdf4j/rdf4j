@@ -539,6 +539,107 @@ final class LmdbNativeLexicalUnionTest {
 		}
 	}
 
+	@Test
+	void countsTheUnionWithTheOriginalResidualAndExactWeights() throws Exception {
+		var driver = commonStream();
+		var plan = new FilterPlan(driver.labels(), driver.filter(), 2L);
+		assertThat(LmdbNativeLexicalPageBounds.count(plan, new AggregateSpec[] { AggregateSpec.star("n") }, row))
+				.isEqualTo(3);
+		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
+		verify(view, never()).lexicalCandidateBatches(eq("quartz"), eq(false), any());
+		verify(view, never()).neighborAt(anyLong(), anyLong());
+		verify(view, never()).publishTrigramCount(anyLong(), anyLong());
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "budget", "cancel", "stale" })
+	void declinesAnUnavailableGroupBeforeCountingAnyWeight(String reason) throws Exception {
+		var driver = commonStream();
+		var input = new FilterPlan(driver.labels(), driver.filter(), 2L);
+		var counts = new AggregateSpec[] { AggregateSpec.star("n") };
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			if (reason.equals("budget")) {
+				long oneArm = 65536L + 4096L + LmdbNativeLexicalCandidates.WORKSPACE_BYTES;
+				LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(oneArm, oneArm);
+			} else {
+				when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+					if (reason.equals("cancel")) {
+						row.cancellation.requestCancellation();
+					}
+					return null;
+				});
+			}
+			if (reason.equals("cancel")) {
+				assertThatThrownBy(() -> LmdbNativeLexicalPageBounds.count(input, counts, row))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else {
+				assertThat(LmdbNativeLexicalPageBounds.count(input, counts, row)).isNull();
+			}
+			if (reason.equals("budget")) {
+				verify(source, never()).newProbe(any());
+			} else {
+				verify(view).lexicalCandidates("widget", false);
+				verify(view).close();
+				verify(probe).close();
+			}
+			verify(view, never()).find(anyLong());
+			verify(view, never()).publishTrigramCount(anyLong(), anyLong());
+			assertThat(tested).isEmpty();
+			assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@Test
+	void opensTheCheapArraysAndStopsOnTheFirstWitness() throws Exception {
+		var driver = commonStream();
+		when(metadata.lexicalPostings(11, "quartz", false))
+				.thenReturn(new LexicalPostingProfile(8192, 8192, 0, 98304, 0));
+		row.demand = NativeRowDemand.FIRST;
+		try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+			assertThat(cursor).isNotNull();
+			assertThat(cursor.next()).isTrue();
+			assertThat(row.slots[0]).isEqualTo(132L);
+			assertThat(tested).containsExactly(32L);
+		}
+		verify(view, never()).lexicalCandidateBatches(eq("quartz"), eq(false), any());
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "largerDemand", "expensive", "correction" })
+	void keepsTheStreamWhenAUnionCannotStartCheaply(String reason) throws Exception {
+		var driver = commonStream();
+		when(metadata.lexicalPostings(11, "quartz", false))
+				.thenReturn(new LexicalPostingProfile(8192, 8192, 0, 98304, 0));
+		row.demand = reason.equals("largerDemand") ? new NativeRowDemand(2) : NativeRowDemand.FIRST;
+		if (reason.equals("expensive")) {
+			when(metadata.lexicalPostings(11, "helmet", false))
+					.thenReturn(new LexicalPostingProfile(3, 0, 3, 1000, 0));
+		} else if (reason.equals("correction")) {
+			stream("helmet", 3, output -> {
+				throw new AssertionError("Do not drain corrections before the first row");
+			});
+		}
+		try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+			assertThat(cursor).isNotNull();
+			verify(view).lexicalCandidateBatches(eq("quartz"), eq(false), any());
+			verify(view, never()).lexicalCandidates("widget", false);
+			verify(view, never()).lexicalCandidateBatches(eq("helmet"), eq(false), any());
+		}
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
 	private LmdbNativeLexicalCandidates.Start commonStream() throws Exception {
 		var either = start();
 		var required = new LmdbNativeCompiledBoolean(2L, input -> input.id(1) == 35

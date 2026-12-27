@@ -736,9 +736,10 @@ final class LmdbNativeLexicalPageBounds {
 		var recipe = !bySubject && input.filterMask == 1L << slot
 				? LmdbNativeLexicalCandidates.recipe(input.filter, slot, row, pattern.p.constant)
 				: null;
+		var start = recipe == null ? null : LmdbNativeLexicalCandidates.Start.countDriver(input);
 		var union = recipe == null && !bySubject && input.filterMask == 1L << slot
 				? LmdbNativeLexicalCandidates.union(input.filter, slot, row, pattern.p.constant)
-				: null;
+				: start == null ? null : start.preferredUnion(row, recipe);
 		if (trigram == 0 && recipe != null) {
 			trigram = LmdbNativeLexicalCandidates.foldedCountKey(input.filter, recipe);
 		}
@@ -769,8 +770,7 @@ final class LmdbNativeLexicalPageBounds {
 					long hits = union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
 					if (hits < 0 && (recipe != null || union != null)) {
 						var candidates = union != null ? union.resolve(view, row)
-								: LmdbNativeLexicalCandidates.resolve(view, recipe, row, null, 0,
-										LmdbNativeLexicalCandidates.Start.countDriver(input));
+								: LmdbNativeLexicalCandidates.resolve(view, recipe, row, null, 0, start);
 						if (candidates != null) {
 							candidates.useLanguageMembership(pattern, guard, row);
 							long total = 0;

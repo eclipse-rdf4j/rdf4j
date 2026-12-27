@@ -1904,7 +1904,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private boolean canCombine(RowState row) {
-			return probe == Probe.NONE && conjunction(filter) && !row.remainingDemand().bounded()
+			return probe == Probe.NONE && conjunction(filter)
 					&& !row.encounterOrderRequired && filter.capabilities().replaySafe()
 					&& filter.capabilities().effects() == EffectClass.PURE;
 		}
@@ -1926,21 +1926,32 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var metadata = row.source.accessMetadata();
 			return metadata == null || metadata.scope() == null ? null
-					: preferredUnion(either, metadata.lexicalPostings(labels.p.constant, driver.needle(),
+					: preferredUnion(row, either, metadata.lexicalPostings(labels.p.constant, driver.needle(),
 							driver.mode() == CaseMode.LOWER));
 		}
 
-		private Union preferredUnion(Union either, LexicalPostingProfile driver) {
+		private Union preferredUnion(RowState row, Union either, LexicalPostingProfile driver) {
 			if (either == null || !Union.valid(driver) || driver.maximumIds() <= LIMIT) {
 				return null;
 			}
-			double extra = LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double extra = prior.expected(NativeScalarCosts.additionalFilter(filter));
+			var demand = row.remainingDemand();
+			if (demand.bounded()) {
+				// A first witness may arrive immediately. Price all array setup and the first
+				// residual against one open, never the full drain of the competing stream.
+				return demand.rows() == 1 && driver.independentDriver()
+						&& Union.boundedPrice(either, 0) + extra < prior.coefficient(Feature.OPEN) ? either : null;
+			}
 			return Anchors.price(either.profile(), extra, false) < Anchors.price(driver, extra, false) ? either : null;
 		}
 
 		// An unpriced conjunct may need a stream to repair missing coverage. A bounded,
 		// complete union is also sufficient. The original filter still verifies every survivor.
 		private Union repairAlternative(RowState row, Recipe driver) {
+			if (row.remainingDemand().bounded()) {
+				return null;
+			}
 			var either = smallAlternative(row);
 			if (either == null) {
 				return null;
@@ -1956,7 +1967,7 @@ final class LmdbNativeLexicalCandidates {
 		// The winning driver is already paid for. Only an unbounded, independent drain can
 		// amortize another complete posting before resolving handles and the full residual.
 		private long[] narrow(NativeAdjacency view, RowState row, Recipe driver, long[] ids) {
-			if (!canCombine(row)) {
+			if (row.remainingDemand().bounded() || !canCombine(row)) {
 				return ids;
 			}
 			var choices = anchors(filter, labels.o.slot);
@@ -2299,7 +2310,7 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			var either = posting.profile.maximumIds() > LIMIT
-					? preferredUnion(smallAlternative(row), posting.profile)
+					? preferredUnion(row, smallAlternative(row), posting.profile)
 					: null;
 			return either == null ? posting.profile : either.profile();
 		}
