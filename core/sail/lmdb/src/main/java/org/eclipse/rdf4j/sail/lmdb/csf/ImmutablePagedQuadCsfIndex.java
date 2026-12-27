@@ -1210,6 +1210,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return handle > 0 && handle >>> 48 == 0 && (int) (handle >>> 40) == HANDLE_SLOT;
 	}
 
+	/** One-based page coordinate already encoded by a CSF handle, or zero for an ordinary arena handle. */
+	@InternalUseOnly
+	public static long rootPageToken(long handle) {
+		return isHandle(handle) ? (handle & MAX_LOCAL_REFERENCE) >>> LOCAL_ROW_BITS : 0;
+	}
+
 	public static long localReference(long handle) {
 		if (!isHandle(handle)) {
 			throw new IllegalArgumentException("not a CSF run handle: " + handle);
@@ -3532,6 +3538,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long decodedLocalReference(long ordinalToken) {
 			int ordinal = checkedDecodedOrdinal(ordinalToken, Math.toIntExact(rowCount));
 			return referenceAtOrdinal(ordinal);
+		}
+
+		/** Only a regular decoded layout has an arithmetic page coordinate. Never search for telemetry. */
+		@InternalUseOnly
+		public long decodedRootPageToken(long token) {
+			return directOrdinalLayout ? decodedLocalReference(token) >>> LOCAL_ROW_BITS : 0;
 		}
 
 		public boolean neighborsDecoded() {

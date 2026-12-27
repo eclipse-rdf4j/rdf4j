@@ -111,8 +111,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (candidateGroup != null) {
 			var group = candidateGroup;
 			candidateGroup = null;
-			long bytes = LmdbNativeLexicalCandidates.PageCandidates.UNION_BYTES;
-			if (candidateMemory.tryReserve(bytes)) {
+			long bytes = group.pageMaskBytes();
+			if (bytes > 0 && candidateMemory.tryReserve(bytes)) {
 				try {
 					candidates = group.pageMask(view, row);
 					if (candidates != null) {

@@ -67,6 +67,75 @@ import org.junitpioneer.jupiter.DefaultLocale;
 import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
+
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "first", "drain", "disabled" })
+	void recordsOnlyConsumedPostingRoots(String path) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var labels = mock(NativeAdjacency.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11, false)).thenReturn(labels);
+		var calls = new AtomicInteger();
+		when(labels.lexicalCandidateBatches(eq("helmet"), eq(true), any())).thenReturn(ids -> {
+			if (calls.getAndIncrement() != 0) {
+				return 0;
+			}
+			ids[0] = 31;
+			ids[1] = 32;
+			ids[2] = 33;
+			ids[3] = 34;
+			return 4;
+		});
+		when(labels.find(31)).thenReturn(NativeAdjacency.NOT_FOUND);
+		when(labels.find(32)).thenReturn(32L);
+		when(labels.find(33)).thenReturn(33L);
+		when(labels.find(34)).thenReturn(34L);
+		when(labels.size(anyLong())).thenReturn(2L);
+		when(labels.neighborAt(anyLong(), anyLong())).thenReturn(101L);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var target = new SingletonSet();
+		boolean enabled = !path.equals("disabled");
+		target.setRuntimeTelemetryEnabled(enabled);
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance(), target);
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 5000D);
+		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal("helmet")));
+		var scalar = NativeScalarPlan.create(expr, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L,
+				input -> input.id(1) == 32 ? LmdbNativeTruth.FALSE : LmdbNativeTruth.TRUE, scalar);
+		var start = new LmdbNativeLexicalCandidates.Start(pattern, filter, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		boolean first = path.equals("first");
+		var out = new ArrayList<Long>();
+		try (var cursor = LmdbNativePageFilterCursor.open(start, row)) {
+			while (cursor.next()) {
+				out.add(row.id(1));
+				if (first) {
+					break;
+				}
+			}
+		}
+		assertThat(out).isEqualTo(first ? List.of(33L) : List.of(33L, 33L, 34L, 34L));
+		int roots = first ? 2 : 3;
+		verify(labels, times(roots + 1)).find(anyLong());
+		verify(labels, times(roots)).size(anyLong());
+		verify(labels, times(enabled ? roots : 0)).rootPageToken(anyLong());
+		verify(labels, never()).openPageCursor();
+		assertThat(target.getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo(enabled ? 4 : -1);
+		assertThat(target.getLongMetricActual("lexicalProbeRootsActual")).isEqualTo(enabled ? roots : -1);
+		assertThat(target.getLongMetricActual("lexicalProbeUnlocatedRootsActual")).isEqualTo(enabled ? roots : -1);
+		assertThat(target.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(enabled ? roots : -1);
+		assertThat(target.getLongMetricActual("lexicalProbePageRunsActual")).isEqualTo(enabled ? 0 : -1);
+		assertThat(target.getLongMetricActual("lexicalProbePageTransitionsActual")).isEqualTo(enabled ? 0 : -1);
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { 127, 128, 4096 })
 	void learnedPairJoinBoundsActualReverseProbes(int copies) throws Exception {
@@ -296,7 +365,9 @@ final class LmdbNativePageFilterCursorTest {
 			when(check.neighborAt(32, 1)).thenReturn(202L);
 			var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
 			layout.freeze(List.of("s", "o"));
-			var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			var target = new SingletonSet();
+			target.setRuntimeTelemetryEnabled(true);
+			var row = new RowState(source, layout, EmptyBindingSet.getInstance(), target);
 			Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
 			if (path.equals("limited")) {
 				row.demand = NativeRowDemand.FIRST;
@@ -353,6 +424,8 @@ final class LmdbNativePageFilterCursorTest {
 			default -> List.of(101L);
 			});
 			assertThat(reads.get()).isEqualTo(out.isEmpty() ? 0 : 1);
+			assertThat(target.getLongMetricActual("lexicalProbeRootsActual")).isOne();
+			assertThat(target.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(reads.get());
 			if (path.startsWith("ordered")) {
 				assertThat(probes.get()).isBetween(1, 14);
 				verify(check, never()).neighborAt(anyLong(), anyLong());

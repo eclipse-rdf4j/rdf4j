@@ -146,6 +146,20 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 		}
 	}
 
+	// A token addresses the whole base. The first outgoing subject follows all prior predicates' planes.
+	private static long firstPageToken(LmdbAdjacencyReadView view, long predicate) {
+		var base = view.base();
+		long ordinal = base.bindPredicate(predicate);
+		assertThat(ordinal).isNotNegative();
+		long token = 1;
+		for (int p = 0; p < ordinal; p++) {
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				token += base.csfBase().keyDomain(p, plane).pageCount();
+			}
+		}
+		return token;
+	}
+
 	private void checkSharedProbes(LmdbAdjacencyReadView view, boolean edited) {
 		LmdbDirectNativeAdjacency head = null;
 		try {
@@ -166,6 +180,8 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 					assertThat(run).isEqualTo(NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND);
 				} else {
 					assertThat(run).isPositive();
+					long token = edited && p == 1 ? 0 : firstPageToken(view, uri(10_000 + p));
+					assertThat(direct.rootPageToken(run)).isEqualTo(token);
 					assertThat(direct.neighborAt(run, 0))
 							.isEqualTo(edited && p == 1 ? uri(300_000) : uri(200_000 + p));
 				}
@@ -566,6 +582,7 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 				return;
 			}
 			assertThat(adjacency).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			assertThat(adjacency.rootPageToken(adjacency.find(FIRST_SUBJECT))).isOne();
 			try (var words = adjacency.openRootWordCursor(FIRST_SUBJECT + 128, FIRST_SUBJECT + 384, null)) {
 				assertThat(words).isNotNull();
 				assertThat(words.advance()).isTrue();

@@ -910,8 +910,8 @@ final class LmdbNativeLexicalCandidates {
 
 		// The union owns this array. Page fences use unsigned IDs, unlike the signed
 		// order used to deduplicate the two lists. Keep every mask in page order.
-		private PageCandidates(Union.SmallUnion group) {
-			charge = UNION_BYTES;
+		private PageCandidates(Union.SmallUnion group, long charge) {
+			this.charge = charge;
 			ids = group.ids();
 			size = group.size();
 			for (int i = 0; i < size; i++) {
@@ -1187,6 +1187,7 @@ final class LmdbNativeLexicalCandidates {
 	private final long[] ids;
 	private final long[] handles;
 	private final ToIntFunction<long[]> batches;
+	private ProbeWork probes;
 	private boolean checkedBatch;
 	private long languageKey;
 	private int size;
@@ -1970,13 +1971,18 @@ final class LmdbNativeLexicalCandidates {
 	record Start(PatternPlan labels, NativeBooleanFilter filter, long mask, PatternPlan check, Probe probe) {
 		// Checking the root avoids collecting another set of anchors for a single needle.
 		private static boolean conjunction(NativeBooleanFilter filter) {
+			return junction(filter, false);
+		}
+
+		private static boolean junction(NativeBooleanFilter filter, boolean includeOr) {
 			filter = LmdbNativeStructuralPlan.inspect(filter);
 			if (filter instanceof FragmentTruthFilter fragment) {
 				filter = fragment.exactFilter();
 			}
-			return filter instanceof BooleanCombinationFilter both && both.conjunction
+			return filter instanceof BooleanCombinationFilter both && (includeOr || both.conjunction)
 					|| filter instanceof LmdbNativeCompiledBoolean scalar && scalar.scalarPlan() != null
-							&& scalar.scalarPlan().expression() instanceof And;
+							&& (scalar.scalarPlan().expression() instanceof And
+									|| includeOr && scalar.scalarPlan().expression() instanceof Or);
 		}
 
 		static Start countDriver(FilterPlan input) {
@@ -2466,7 +2472,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		static Union fixedUnion(NativeBooleanFilter filter, int objectSlot, RowState row, long predicate) {
-			if (!conjunction(filter)) {
+			if (!junction(filter, true)) {
 				return null;
 			}
 			var work = fixedIncoming(filter, objectSlot, row, predicate);
@@ -2483,13 +2489,22 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			var search = anchors(filter, objectSlot);
-			if (search == null) {
-				return null;
-			}
-			var metadata = row.source.accessMetadata();
+			// A union checks both recipes before requesting metadata. Unsupported leaves need no lookup.
+			var metadata = search == null ? null : row.source.accessMetadata();
 			Union group = null;
 			LexicalPostingProfile profile;
-			if (conjunction(filter)) {
+			if (search == null) {
+				// No arm of OR is necessary on its own. Only drain both providers when the
+				// complete group fits the page budget and there is no early-stop demand.
+				if (demand.bounded()) {
+					return null;
+				}
+				group = union(filter, objectSlot, row, predicate, UnionUse.STANDALONE);
+				if (group == null || !group.streaming() || group.pageMaskBytes() == 0) {
+					return null;
+				}
+				profile = group.profile(true);
+			} else if (conjunction(filter)) {
 				if (demand.bounded() || metadata == null || metadata.scope() == null) {
 					return null;
 				}
@@ -3189,12 +3204,27 @@ final class LmdbNativeLexicalCandidates {
 			return boundedPrice(group, extra) < prior.coefficient(Feature.OPEN) ? group : null;
 		}
 
+		long pageMaskBytes() {
+			if (!streaming()) {
+				return PageCandidates.UNION_BYTES;
+			}
+			long ids = left.profile.maximumIds();
+			if (third != null || peer != null || right.profile.maximumIds() > PageCandidates.CAPACITY - ids) {
+				return 0;
+			}
+			return PageCandidates.WINDOW_BYTES + retainedBytes(ids + right.profile.maximumIds());
+		}
+
 		PageCandidates pageMask(NativeAdjacency view, RowState row) {
+			long bytes = pageMaskBytes();
+			if (bytes == 0) {
+				return null;
+			}
 			var group = smallUnion(view, row);
 			if (group == null) {
 				return null;
 			}
-			var result = new PageCandidates(group);
+			var result = new PageCandidates(group, bytes);
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", group.size());
 			return result;
@@ -3231,19 +3261,27 @@ final class LmdbNativeLexicalCandidates {
 			return right.profile.maximumIds() > LIMIT;
 		}
 
+		private static long retainedBytes(long ids) {
+			// Reserve the retained set, sorting scratch and one input batch.
+			return WORKSPACE_BYTES + (LIMIT + 2 * ids) * Long.BYTES + 4096L;
+		}
+
 		long bytes() {
 			// Both providers can retain corrections. Also charge the output ID and handle batch,
 			// the smaller side's candidate ceiling, sorting scratch, and cursor state.
 			if (streaming() && peer != null) {
 				long ids = left.profile.maximumIds() + right.profile.maximumIds();
-				// Reserve the retained set, sorting scratch and input batch beside the live peer.
-				return peer.bytes() + WORKSPACE_BYTES + (LIMIT + 2 * ids) * Long.BYTES + 4096L;
+				return peer.bytes() + retainedBytes(ids);
 			}
 			return streaming() ? 2 * WORKSPACE_BYTES + 2L * LIMIT * Long.BYTES
 					+ 2L * left.profile.maximumIds() * Long.BYTES + 4096L : BYTES;
 		}
 
 		LexicalPostingProfile profile() {
+			return profile(false);
+		}
+
+		private LexicalPostingProfile profile(boolean materialized) {
 			var first = left.profile;
 			var second = right.profile;
 			if (third != null) {
@@ -3255,7 +3293,7 @@ final class LmdbNativeLexicalCandidates {
 						saturatingAdd(second.searchSteps(), extra.searchSteps()), false);
 			}
 			long ids = first.maximumIds() + second.maximumIds();
-			boolean incremental = streaming() && peer == null;
+			boolean incremental = streaming() && peer == null && !materialized;
 			long retained = incremental ? first.maximumIds() : ids;
 			long sort = retained <= 1 ? 0 : retained * (Long.SIZE - Long.numberOfLeadingZeros(retained - 1));
 			long depth = !incremental ? 0 : Long.SIZE - Long.numberOfLeadingZeros(retained);
@@ -3267,8 +3305,8 @@ final class LmdbNativeLexicalCandidates {
 			long entries = saturatingAdd(retained, saturatingAdd(first.smallListEntries(), second.smallListEntries()));
 			long sorts = saturatingAdd(sort, saturatingAdd(first.sortUnits(), second.sortUnits()));
 			long steps = saturatingAdd(searches, saturatingAdd(first.searchSteps(), second.searchSteps()));
-			// A bounded correction stream is fully drained during startup.
-			if (!streaming()) {
+			// Materialized correction streams are fully drained during startup.
+			if (!streaming() || materialized) {
 				entries = saturatingAdd(entries, reads);
 				reads = 0;
 			}
@@ -3405,7 +3443,10 @@ final class LmdbNativeLexicalCandidates {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalUnionInputIdsActual", count);
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalUnionDuplicatesActual",
 						count - distinct);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionInputIdsActual", distinct);
+				if (peer != null) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionInputIdsActual",
+							distinct);
+				}
 			}
 			return new SmallUnion(ids, distinct);
 		}
@@ -4194,6 +4235,45 @@ final class LmdbNativeLexicalCandidates {
 		}
 	}
 
+	// A posting batch may be prefetched well past LIMIT. Count only roots actually consumed by the nested
+	// cursor, once per positive run, before any subject or language rejection. This is not a page scan.
+	private static final class ProbeWork {
+		long roots;
+		long unlocated;
+		long verified;
+		long pageRuns;
+		long transitions;
+		long previous;
+
+		void visit(long page) {
+			roots++;
+			if (page == 0) {
+				unlocated++;
+			} else if (page != previous) {
+				pageRuns++;
+				if (previous != 0) {
+					transitions++;
+				}
+			}
+			previous = page;
+		}
+	}
+
+	void observeProbes() {
+		probes = new ProbeWork();
+	}
+
+	void reportProbes(RowState row) {
+		if (probes != null) {
+			var target = row.telemetryTarget;
+			LmdbNativeExplain.addObservedMetric(target, "lexicalProbeRootsActual", probes.roots);
+			LmdbNativeExplain.addObservedMetric(target, "lexicalProbeUnlocatedRootsActual", probes.unlocated);
+			LmdbNativeExplain.addObservedMetric(target, "lexicalProbePageRunsActual", probes.pageRuns);
+			LmdbNativeExplain.addObservedMetric(target, "lexicalProbePageTransitionsActual", probes.transitions);
+			LmdbNativeExplain.addObservedMetric(target, "lexicalProbeValuesVerifiedActual", probes.verified);
+		}
+	}
+
 	boolean advance(NativeAdjacency view, RowState row, int slot, NativeBooleanFilter filter) {
 		return advance(view, row, slot, filter, null, 0);
 	}
@@ -4237,7 +4317,14 @@ final class LmdbNativeLexicalCandidates {
 	private boolean accept(RowState row, int slot, NativeBooleanFilter filter, int copies) {
 		int mark = row.mark();
 		try {
-			return row.bind(slot, ids[index]) && filter.acceptRun(row, feedbackRows(copies));
+			if (!row.bind(slot, ids[index])) {
+				return false;
+			}
+			if (probes != null) {
+				// One exact residual evaluation, independent of run weight and dictionary caching.
+				probes.verified++;
+			}
+			return filter.acceptRun(row, feedbackRows(copies));
 		} finally {
 			row.rollback(mark);
 		}
@@ -4265,6 +4352,9 @@ final class LmdbNativeLexicalCandidates {
 				continue;
 			}
 			weight = view.size(handles[index]);
+			if (probes != null) {
+				probes.visit(view.rootPageToken(handles[index]));
+			}
 			if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
 				continue;
 			}

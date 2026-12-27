@@ -216,6 +216,10 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 								LmdbNativeAggregateCompiler.UNKNOWN, pattern.p.constant,
 								LmdbNativeAggregateCompiler.UNKNOWN, LmdbNativeAggregateCompiler.UNKNOWN);
 			}
+			if (cursor.candidates != null && row.telemetryTarget != null
+					&& row.telemetryTarget.isRuntimeTelemetryEnabled()) {
+				cursor.candidates.observeProbes();
+			}
 			opened = true;
 			return cursor;
 		} catch (IOException | RuntimeException | Error failure) {
@@ -424,6 +428,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 			batchEntrySlots = null;
 			Throwable failure = release(null);
 			KernelRuntime.rethrowCloseFailure(KernelRuntime.closeResource(filter::close, failure));
+			if (candidates != null) {
+				candidates.reportProbes(row);
+			}
 		}
 	}
 }

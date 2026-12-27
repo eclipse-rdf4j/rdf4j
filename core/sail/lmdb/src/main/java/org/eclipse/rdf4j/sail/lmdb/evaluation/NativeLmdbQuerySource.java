@@ -2989,6 +2989,15 @@ public interface NativeLmdbQuerySource {
 		 */
 		long find(long key);
 
+		/**
+		 * Positive token for the resolved root's starting CSF page within this view. Zero when unavailable without
+		 * another lookup. Used only to measure logical locality, including revisits, never physical I/O.
+		 */
+		@InternalUseOnly
+		default long rootPageToken(long runHandle) {
+			return 0;
+		}
+
 		/** Opens one retained physical factor source, or null when borrowing is unavailable. */
 		default BorrowedFactorBatch.Source openFactorSource() {
 			return null;

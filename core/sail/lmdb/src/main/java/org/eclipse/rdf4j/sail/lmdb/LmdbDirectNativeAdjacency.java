@@ -317,6 +317,11 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public long rootPageToken(long runHandle) {
+		return sourceIndexOf(runHandle) == 0 ? ImmutablePagedQuadCsfIndex.rootPageToken(localOf(runHandle)) : 0;
+	}
+
+	@Override
 	public Object runHandleSpace() {
 		ensureOpen();
 		// Source zero is the immutable base catalog. Other slots depend on the overlay generation list.

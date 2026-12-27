@@ -109,6 +109,12 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	}
 
 	@Override
+	@InternalUseOnly
+	public long rootPageToken(long runHandle) {
+		return lookup.decodedRootPageToken(runHandle);
+	}
+
+	@Override
 	public Object runHandleSpace() {
 		// The shared decoded lookup owns the ordinal mapping. Context cursors remain reader-local.
 		return lookup;

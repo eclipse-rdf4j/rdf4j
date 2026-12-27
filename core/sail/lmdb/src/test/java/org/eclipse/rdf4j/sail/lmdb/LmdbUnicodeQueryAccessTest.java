@@ -291,6 +291,15 @@ class LmdbUnicodeQueryAccessTest {
 						assertThat(work(root, "dictionaryBatchRootsActual")).as(route).isZero();
 						if (route.equals("auto")) {
 							assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isEqualTo(ids);
+							// The first two candidates share a root page. The third is at the far end of the
+							// incoming domain. A rejected candidate still costs a probe, unlike duplicate contexts.
+							assertThat(root.getLongMetricActual("lexicalProbeRootsActual")).isEqualTo(ids);
+							assertThat(root.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(ids);
+							assertThat(root.getLongMetricActual("lexicalProbeUnlocatedRootsActual")).isZero();
+							assertThat(root.getLongMetricActual("lexicalProbePageRunsActual"))
+									.isEqualTo(ids == 0 ? 0 : 2);
+							assertThat(root.getLongMetricActual("lexicalProbePageTransitionsActual"))
+									.isEqualTo(ids == 0 ? 0 : 1);
 						} else {
 							String engine = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
 							assertThat(work(root, "nativeIr" + engine + "FillEntriesActual")).as(route).isPositive();

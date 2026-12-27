@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -1051,6 +1052,100 @@ final class LmdbNativeLexicalUnionTest {
 		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "limit", "ordered", "capacity", "cost", "unsupported", "sparse" })
+	void streamedPageUnionDeclinesBeforeOpeningEitherProvider(String mode) throws Exception {
+		var driver = start();
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(262144));
+		stream("widget", mode.equals("capacity") ? 16_382 : 4097, batch -> {
+			throw new AssertionError("unexpected pull");
+		});
+		switch (mode) {
+		case "limit" -> row.demand = new NativeRowDemand(8192);
+		case "ordered" -> row = row.forCostingEncounterOrder();
+		case "cost" -> when(metadata.lexicalPostings(11, "helmet", false))
+				.thenReturn(new LexicalPostingProfile(3, 0, 3, 1_000_000_000, 0));
+		case "unsupported" -> when(metadata.lexicalPostings(11, "helmet", false)).thenReturn(null);
+		case "sparse" -> when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(4100));
+		}
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedUnion(driver.filter(), 1, row, 11)).isNull();
+		verify(source, never()).newProbe(any());
+		verify(view, never()).lexicalCandidates("helmet", false);
+		verify(view, never()).lexicalCandidateBatches(eq("widget"), eq(false), any());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "complete", "capacity", "denied", "overflow", "negative", "missing", "cancel" })
+	void streamedPageUnionRequiresFundedCompleteInputs(String mode) throws Exception {
+		var driver = start();
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(262144));
+		int upper = mode.equals("capacity") ? 16_381 : 4097;
+		var pulls = new AtomicInteger();
+		long[] borrowed = { 32, 34, Long.MIN_VALUE + 1 };
+		when(view.lexicalCandidates("helmet", false)).thenReturn(borrowed);
+		stream("widget", upper, batch -> {
+			switch (pulls.getAndIncrement()) {
+			case 0:
+				Arrays.fill(borrowed, 0);
+				Arrays.setAll(batch, i -> 1000L + i);
+				batch[0] = 34;
+				return batch.length;
+			case 1:
+				batch[0] = 31;
+				return 1;
+			default:
+				if (mode.equals("cancel")) {
+					row.cancellation.requestCancellation();
+				}
+				return mode.equals("overflow") ? 1 : mode.equals("negative") ? -1 : 0;
+			}
+		});
+		if (mode.equals("missing")) {
+			when(view.lexicalCandidateBatches(eq("widget"), eq(false), any())).thenReturn(null);
+		}
+		var group = LmdbNativeLexicalCandidates.Start.fixedUnion(driver.filter(), 1, row, 11);
+		assertThat(group).isNotNull();
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		long bytes = group.pageMaskBytes();
+		assertThat(bytes).isGreaterThan(LmdbNativeLexicalCandidates.PageCandidates.UNION_BYTES);
+		when(memory.tryReserve(bytes)).thenReturn(!mode.equals("denied"));
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(5);
+		when(page.rowAt(0)).thenReturn(31L);
+		when(page.rowAt(1)).thenReturn(32L);
+		when(page.rowAt(2)).thenReturn(33L);
+		when(page.rowAt(3)).thenReturn(34L);
+		when(page.rowAt(4)).thenReturn(Long.MIN_VALUE + 1);
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.candidates(group, memory);
+			verify(memory, never()).tryReserve(anyLong());
+			if (mode.equals("cancel")) {
+				assertThatThrownBy(() -> program.candidateRows(page, 5))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else {
+				for (int i = 0; i < 2; i++) {
+					var bits = program.candidateRows(page, 5);
+					if (mode.equals("complete") || mode.equals("capacity")) {
+						assertThat(bits[0]).isEqualTo(0b11011L);
+					} else {
+						assertThat(bits).isNull();
+					}
+				}
+			}
+		}
+		assertThat(pulls.get()).isEqualTo(mode.equals("denied") || mode.equals("missing") ? 0 : 3);
+		verify(memory).tryReserve(bytes);
+		if (mode.equals("denied")) {
+			verify(view, never()).lexicalCandidates("helmet", false);
+			verify(view, never()).lexicalCandidateBatches(eq("widget"), eq(false), any());
+			verify(memory, never()).release(anyLong());
+		} else {
+			verify(memory).release(bytes);
+		}
+		assertThat(row.pageProgram).isNull();
+	}
+
 	@Test
 	void streamsBothAlternativesWithoutLosingOverlapAcrossBatchCuts() throws Exception {
 		var start = start();
@@ -1467,6 +1562,10 @@ final class LmdbNativeLexicalUnionTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 	void automaticStreamingUnionPreservesBagInBothOrders(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -1507,6 +1606,41 @@ final class LmdbNativeLexicalUnionTest {
 				try (var rows = count.evaluate()) {
 					assertThat(rows.next().getValue("n").stringValue()).isEqualTo("10001");
 				}
+				if (first.equals("alp")) {
+					// Check the fixed incoming page program independently of the automatic streaming driver.
+					for (String strategy : List.of("irKernel", "irKernelInterpreted", "irAggregate",
+							"irAggregateInterpreted")) {
+						boolean aggregate = strategy.startsWith("irAggregate");
+						String query = "SELECT " + (aggregate ? "(COUNT(*) AS ?n)" : "?s") + where;
+						var forced = (SailTupleQuery) connection.prepareTupleQuery(query);
+						forced.setForcedLmdbExecutionStrategy(strategy);
+						forced.setLmdbResultCacheRequested(false);
+						try (var results = forced.evaluate()) {
+							if (aggregate) {
+								assertThat(results.next().getValue("n").stringValue()).isEqualTo("10001");
+								assertThat(results.hasNext()).isFalse();
+							} else {
+								int[] copy = new int[seen.length];
+								while (results.hasNext()) {
+									String subject = results.next().getValue("s").stringValue();
+									copy[Integer.parseInt(subject.substring("urn:i".length()))]++;
+								}
+								assertThat(copy).containsExactly(seen);
+							}
+						}
+						var work = forced.explain(Explanation.Level.Telemetry);
+						String tier = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+						assertThat(work.toString()).contains("strategy: " + strategy)
+								.containsPattern("nativeIr" + tier + "FillEntriesActual=[1-9]");
+						assertThat(work.toJson())
+								.containsPattern("\"lexicalBatchAttemptsActual\"\\s*:\\s*2\\b")
+								.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*10000\\b")
+								.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*10000\\b")
+								.containsPattern("\"lexicalUnionInputIdsActual\"\\s*:\\s*11500\\b")
+								.containsPattern("\"lexicalUnionDuplicatesActual\"\\s*:\\s*1500\\b");
+					}
+				}
+
 				for (var query : List.of(select, count)) {
 					String telemetry = query.explain(Explanation.Level.Telemetry).toJson();
 					assertThat(telemetry)
