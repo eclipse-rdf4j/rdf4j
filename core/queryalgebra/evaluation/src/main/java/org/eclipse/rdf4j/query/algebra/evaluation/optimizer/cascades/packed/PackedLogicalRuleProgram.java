@@ -16,6 +16,7 @@ import java.math.BigInteger;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
@@ -4270,23 +4271,33 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 			Object constant = objects.value(finiteValueObjectIds[ordinal]);
 			// A filter driver also owns the produced binding, beyond preserving the comparison's truth set.
 			// Language tags compare without case, but LANG and projection expose the actual producer's spelling.
-			if (!termIdentitySafe(constant)
-					|| constant instanceof Literal literal && literal.getLanguage().isPresent()) {
+			if (!termIdentitySafe(constant) || containsLanguageTag(constant)) {
 				return false;
 			}
 		}
 		return true;
 	}
 
+	private static boolean containsLanguageTag(Object constant) {
+		if (constant instanceof TripleTerm triple) {
+			return containsLanguageTag(triple.getObject());
+		}
+		return constant instanceof Literal literal && literal.getLanguage().isPresent();
+	}
+
 	/**
 	 * Whether a constant's SPARQL value equality agrees with RDF term equality for membership: IRIs, blank nodes,
-	 * xsd:string and language-tagged literals. Language-tag case is ignored by both comparisons, but remains observable
-	 * in a produced value. The finite-filter driver therefore also requires {@link #finiteDomainTermIdentitySafe()};
-	 * the finite code/type membership check retains its existing domain.
+	 * xsd:string and language-tagged literals, and triple terms with such an object, because the components of a triple
+	 * term are compared by value too. Language-tag case is ignored by both comparisons, but remains observable in a
+	 * produced value. The finite-filter driver therefore also requires {@link #finiteDomainTermIdentitySafe()}; the
+	 * finite code/type membership check retains its existing domain.
 	 */
 	private static boolean termIdentitySafe(Object constant) {
 		if (!(constant instanceof Value value)) {
 			return false;
+		}
+		if (value instanceof TripleTerm triple) {
+			return termIdentitySafe(triple.getObject());
 		}
 		if (!(value instanceof Literal literal)) {
 			return true;
