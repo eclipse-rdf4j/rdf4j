@@ -233,6 +233,39 @@ print('[INFO] BUILD SUCCESS')
         self.assertEqual(status, result.returncode, result.stdout)
         return json.loads(self.calls.read_text().splitlines()[-1])
 
+    def add_unrelated_sibling(self):
+        pom = self.root / "core/pom.xml"
+        pom.write_text(pom.read_text().replace("</modules>", "<module>other</module></modules>"))
+        other = pom.parent / "other"
+        other.mkdir()
+        (other / "pom.xml").write_text(
+            "<project><modelVersion>4.0.0</modelVersion><parent>"
+            "<groupId>org.eclipse.rdf4j</groupId><artifactId>rdf4j-core</artifactId>"
+            "<version>1</version></parent><artifactId>other</artifactId></project>"
+        )
+        source = other / "src/main/java/Other.java"
+        resource = other / "src/main/resources/names.ttl"
+        for path in (source, resource):
+            path.parent.mkdir(parents=True)
+        return source, resource
+
+    def check_unrelated_sibling(self, setups):
+        source, resource = self.add_unrelated_sibling()
+        for named, goals in setups:
+            with self.subTest(named=named):
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                for path in (source, resource):
+                    before = len(self.calls.read_text().splitlines())
+                    path.write_text("change" + str(named))
+                    args = self.invoke(named=named, selector="ExampleTest#another")
+                    self.assertEqual(goals, args[-len(goals):], self.output)
+                    self.assertEqual(before + 2, len(self.calls.read_text().splitlines()))
+                # A simultaneous local test change must still trigger the full test compiler.
+                self.test.write_text("class ExampleTest { /* " + str(named) + " */ }")
+                resource.unlink()
+                self.assertEqual("verify", self.invoke(named=named)[-1])
+                self.assertEqual(goals, self.invoke(named=named)[-len(goals):])
+
     def check_completed_failure(self, named, goals):
         self.assertEqual('verify', self.invoke(named=named)[-1])
         before = len(self.calls.read_text().splitlines())
@@ -247,6 +280,9 @@ print('[INFO] BUILD SUCCESS')
 class DirectCoreTest(DirectFixture):
     module_path = "core/model"
     artifact = "rdf4j-model"
+
+    def test_direct_core_after_unrelated_sibling_edits(self):
+        self.check_unrelated_sibling(((True, GOALS[-2:]), (False, [LEGACY_GOALS[1], *LEGACY_GOALS[-2:]])))
 
     def test_changed_copied_resource_cannot_promote_full_verify(self):
         resource = self.module / "src/test/resources/logback-test.xml"
@@ -472,6 +508,9 @@ class DirectCoreTest(DirectFixture):
 
 
 class DirectLmdbTest(DirectFixture):
+    def test_direct_lmdb_after_unrelated_sibling_edits(self):
+        self.check_unrelated_sibling(((True, GOALS), (False, LEGACY_GOALS)))
+
     def test_verified_direct_run_prepares_only_the_selected_temp_directory(self):
         def temporary_modules(args):
             base = Path(next(arg.split("=", 1)[1] for arg in args if arg.startswith("-Drdf4j.test.tmpRoot=")))

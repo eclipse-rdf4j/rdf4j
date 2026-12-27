@@ -176,9 +176,17 @@ Then edit a parser outside the model's dependency graph.
 | Unrelated parser edit | 0 | 0 / 0 |
 
 The seven projects were the model API, model vocabulary and the common
-exception, IO, order, iterator and text modules. The unrelated edit took
-the normal verify path. All 53 prerequisite files and 175 class files
-kept their bytes, timestamps and identities.
+exception, IO, order, iterator and text modules. After the unrelated
+Turtle parser edit, Maven staged Mockito and ran Surefire directly. All
+six tests ran again. Maven invoked neither compiler goal. All 53
+prerequisite files and 175 class files kept their bytes, timestamps and
+identities.
+
+This shortcut applies when the runner can prove before the run that
+the edited project lies outside the target's dependency graph. Changing
+a local test at the same time still invokes test compilation. An edit
+during verification can invalidate that run's proof. The runner checks
+the inputs again before permitting another direct run.
 
 ### Why one test edit recompiles the test sources
 

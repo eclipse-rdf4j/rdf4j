@@ -727,15 +727,7 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         changed = frozenset(name for name in before.keys() | sources.keys() if before.get(name) != sources.get(name))
         choice.previous = previous["run"]
         retry = previous.get("retry")
-        if not changed and not retry and module.startswith("core/") and isinstance(previous.get("direct_verified"), str):
-            choice.direct_verified = previous["direct_verified"]
         test_changes = {name for name in changed if name.startswith(module + "/src/test/")}
-        # Only the selected module's test tree can change without a new production proof.
-        # Direct Surefire eligibility still follows direct_verified independently.
-        if (paths and module == previous.get("module") == "core/sail/lmdb" and not retry
-                and previous.get("direct_verified") and changed == test_changes
-                and isinstance(previous.get("lmdbExport"), dict)):
-            choice.lmdb_export = previous["lmdbExport"]
         if changed != test_changes:
             flags = (selective_install_flags(repo_root, module, changed - test_changes)
                      if _default_model(repo_root, verify_cmd) else None)
@@ -750,6 +742,14 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                 choice.reason = "rebuild affected dependencies" if flags else "recheck local sources"
                 return choice
             # Every change outside selected tests is in a proven unrelated module.
+        # The target and all of its prerequisites are unchanged. A local test edit
+        # still needs compilation, but it can retain the existing main build proof.
+        if not retry and module.startswith("core/") and isinstance(previous.get("direct_verified"), str):
+            if not test_changes:
+                choice.direct_verified = previous["direct_verified"]
+            if (paths and module == previous.get("module") == "core/sail/lmdb"
+                    and previous["direct_verified"] and isinstance(previous.get("lmdbExport"), dict)):
+                choice.lmdb_export = previous["lmdbExport"]
         choice.install = False
         # Re-run the entire verification lifecycle on unchanged assertion retries.
         # Both compilers can check their existing outputs. No direct goals or sharing.

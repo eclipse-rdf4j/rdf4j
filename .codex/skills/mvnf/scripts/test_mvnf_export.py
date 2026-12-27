@@ -75,6 +75,25 @@ class ExportTest(DirectFixture):
             self.read(lambda *_: self.fail("validation reached despite invalid evidence"), **changes)
         self.assertEqual(before, self.receipt.read_bytes())
 
+    def test_unrelated_edit_refreshes_sources_but_keeps_compile_and_package_witnesses(self):
+        sibling, _ = self.add_unrelated_sibling()
+        self.invoke()
+        original = json.loads(self.receipt.read_bytes())
+        sibling.write_bytes(b"class Other {}")
+        self.reject()
+        self.assertEqual(GOALS, self.invoke(selector="ExampleTest#next")[-len(GOALS):])
+        current = json.loads(self.receipt.read_bytes())
+        self.assertNotEqual(original["run"], current["run"])
+        self.assertEqual(original["run"], current["direct_verified"])
+        self.assertEqual(original["lmdbExport"], current["lmdbExport"])
+
+        def validate(build, sources):
+            key = sibling.relative_to(self.root).as_posix()
+            self.assertEqual(hashlib.sha256(sibling.read_bytes()).hexdigest(), sources[key])
+            return {CLASS: BYTECODE}
+
+        self.assertEqual({CLASS: BYTECODE}, self.read(validate))
+
     def test_explicit_module_rerun_and_changed_environment(self):
         self.invoke("--threads", "2")
         args = self.invoke("--threads", "2", "--", "-Dtest=ExampleTest#next", "-DskipITs", selector=None)
