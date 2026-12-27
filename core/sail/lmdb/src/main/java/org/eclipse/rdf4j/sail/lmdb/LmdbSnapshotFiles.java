@@ -250,9 +250,8 @@ final class LmdbSnapshotFiles {
 			if (writerMaxBytes == liveMaxBytes) {
 				return this;
 			}
-			// Keep all actual admission checks on the live account. A larger reader should rebuild
-			// for better coverage. Only substitute the authenticated original limit for comparison.
-			LmdbSnapshotCodec.check(writer != null && writerMaxBytes > liveMaxBytes);
+			// Authenticate the original limit in either direction. All allocations still need live admission.
+			LmdbSnapshotCodec.check(writer != null && writerMaxBytes > 0);
 			String[] original = writer.inputs().clone();
 			original[0] = Long.toString(writerMaxBytes);
 			return bind(writer.original(), original);
@@ -646,14 +645,15 @@ final class LmdbSnapshotFiles {
 		return null;
 	}
 
-	void loadRecovered(byte[] parent, byte[] reference, LmdbPageSummaries summaries,
+	boolean loadRecovered(byte[] parent, byte[] reference, LmdbPageSummaries summaries,
 			Work work) throws IOException {
 		try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, MAX_HASH_BYTES + 2L * FRAME);
 				var meta = open(descriptor.resolveSibling(Role.POSTING_META.name));
 				var data = open(payload.resolveSibling(Role.POSTINGS.name))) {
 			var input = new LmdbSnapshotInput(new FrameReader(meta, reference), data, work.lexical);
+			// The sealed companion may have been built with a different allowance from either reader or parent.
 			LmdbSnapshotCodec.check(input.readLong() == Role.POSTING_META.marker && input.readInt() == FORMAT
-					&& input.readLong() == account.maxBytes() && MessageDigest.isEqual(parent, input.readNBytes(HASH)));
+					&& input.readLong() > 0 && MessageDigest.isEqual(parent, input.readNBytes(HASH)));
 			LmdbSnapshotCodec.check(Role.POSTINGS.matches(data, false));
 			var padding = ByteBuffer.allocate(HEADER - Long.BYTES);
 			read(data, padding);
@@ -662,9 +662,14 @@ final class LmdbSnapshotFiles {
 			}
 			try (var reader = new LmdbSnapshotSection.Reader(input, account,
 					version -> compatible(input, version, work.stamped, true))) {
+				// A compatible primary can still have a sealed alternate for another reader.
+				if (!work.stalePostings && !reader.supported()) {
+					return false;
+				}
 				LmdbSnapshotCodec.check(reader.supported());
 				input.postings = reader;
 				summaries.readRecovered(input);
+				return true;
 			}
 		}
 	}

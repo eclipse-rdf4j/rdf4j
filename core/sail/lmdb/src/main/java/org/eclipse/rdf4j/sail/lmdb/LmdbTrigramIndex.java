@@ -167,7 +167,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
-	record Sampling(int anchors, int folded) {
+	record Sampling(int anchors, int folded, int nativeAnchors) {
+		Sampling(int anchors, int folded) {
+			this(anchors, folded, anchors);
+		}
+
 		Sampling(int anchors) {
 			this(anchors, anchors);
 		}
@@ -228,6 +232,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (extra.length > MAX_EXTRA) {
 			return null;
 		}
+		// Match the writer's large-owner placement gate. Smaller owners retain the original
+		// coverage even when their peers can pack immutable segments into native slabs.
+		if (sampling.nativeAnchors() > sampling.anchors() && Saturation.eligible(keys, alphabet)
+				&& LmdbLexicalAnchors.nativePostingsEnabled()) {
+			sampling = new Sampling(sampling.nativeAnchors(), sampling.folded());
+		}
 		int n = ASCII_LETTERS + extra.length;
 		int f = 26 + extra.length;
 		int size = (n * n * (n + 1) + f * f * (f + 3) + MIXED_BUCKETS + WIDTH - 1) >>> SHIFT;
@@ -282,6 +292,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	private boolean hasText() {
 		return blocks.length != 0;
+	}
+
+	boolean largeTextOwner() {
+		return hasText() && !outsideLetters && extra.length == 0;
 	}
 
 	boolean collectingDigits() {
@@ -1437,6 +1451,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (!borrowed[b] && blocks[b] != null && !blocks[b].trimPrivateTails()) {
 				return;
 			}
+		}
+	}
+
+	void nextUnicodeStripe() {
+		if (mixedRegions != null) {
+			mixedRegions.nextUnicodeStripe();
 		}
 	}
 

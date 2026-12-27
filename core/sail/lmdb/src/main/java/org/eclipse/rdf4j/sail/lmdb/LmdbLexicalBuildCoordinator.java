@@ -1018,7 +1018,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private Sampling sampling = new Sampling(0);
 	private boolean noPostingDemand;
 
-	private static final long MIN_POSTING_KEYS = 262144;
+	static final long MIN_POSTING_KEYS = 262144;
 	private long minimumPostingKeys = MIN_POSTING_KEYS;
 	private long minimumDigitKeys = MIN_POSTING_KEYS;
 	private boolean deferParallelDigits;
@@ -1087,12 +1087,31 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		return fundedSampling(keys, sampleBytes);
 	}
 
+	// Keep the full unsampled estimate and the matching construction margin for each additional owner.
+	// Shared-account admission still applies to each allocation.
+	static long repairKeyCapacity(LmdbAdjacencyMemoryAccount account) {
+		return searchHeadroom(account.availableBytes(), account.searchForecastHeap(),
+				account.lexicalPublicationBytes()) / 2 / 64;
+	}
+
 	// Recovery has already selected the owners. Forecast once for their combined key count,
 	// before the workers can consume each other's headroom. Allocation is still charged normally.
 	static Sampling repairSampling(LmdbAdjacencyMemoryAccount account, long keys) {
-		long available = searchHeadroom(account.availableBytes(), account.searchForecastHeap(),
-				account.lexicalPublicationBytes());
-		return fundedSampling(keys, available / 2);
+		long remaining = account.availableBytes();
+		long publication = account.lexicalPublicationBytes();
+		long available = searchHeadroom(remaining, account.searchForecastHeap(), publication);
+		var ordinary = fundedSampling(keys, available / 2);
+		// Only sparse repairs of large native owners can use this offer. Still forecast the full
+		// 64 bytes in half of shared capacity, but allow half the sampled bytes on heap for
+		// mutable heads, directories, tags and transient copies. Keep folded work and owner
+		// admission at the original price. Actual growth still checks both limits.
+		int sparse = LmdbLexicalAnchors.ALL / 8;
+		if (!LmdbLexicalAnchors.nativePostingsEnabled() || ordinary.anchors() == 0 || ordinary.anchors() >= sparse) {
+			return ordinary;
+		}
+		long sampleBytes = Math.min(available, (remaining - publication) / 2);
+		int offer = Math.min(sparse, fundedSampling(keys, sampleBytes).anchors());
+		return new Sampling(ordinary.anchors(), ordinary.folded(), offer);
 	}
 
 	private static Sampling fundedSampling(long keys, long sampleBytes) {

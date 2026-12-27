@@ -177,6 +177,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (!postingOwner(slot) || !LmdbLexicalChanges.postings(p).hasTrigrams()) {
 				continue;
 			}
+			// Do not duplicate compatible primary owners. Keep previously loaded companion owners
+			// when this replacement adds more coverage to their immutable file.
+			if (replaced != null && !replaced.needsPostingRepair(slot)
+					&& !LmdbLexicalChanges.postings(p).fromCompanion()) {
+				continue;
+			}
 			out.writeInt(slot);
 			LmdbLexicalChanges.postings(p).writeRecovered(out);
 			any = true;
@@ -187,6 +193,44 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	private boolean needsPostingRepair(int slot) {
 		return postingOwner(slot) && LmdbLexicalChanges.postings(planes[slot]).needsPostings();
+	}
+
+	private boolean missingOwner(int slot) {
+		var p = planes[slot];
+		return p != null && p.characters != null && p.characters.missingPostings() && postingOwner(slot);
+	}
+
+	boolean hasMissingOwners() {
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (missingOwner(slot)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Called on the verified private base, after loading any compatible companion and projections.
+	// Give previously funded owners priority. Do not reinterpret omissions in an older partial companion.
+	boolean admitMissingOwners(LmdbInMemoryAdjacencyIndex base, boolean loadedCompanion) {
+		long room = LmdbLexicalBuildCoordinator.repairKeyCapacity(account);
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (needsPostingRepair(slot) && !missingOwner(slot)) {
+				room = loadedCompanion ? 0 : Math.max(0, room - base.keyDomain(slot / 4, slot % 4).keyCount());
+			}
+		}
+		boolean admitted = false;
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (missingOwner(slot)) {
+				long count = base.keyDomain(slot / 4, slot % 4).keyCount();
+				if (count <= room) {
+					room -= count;
+					admitted = true;
+				} else {
+					planes[slot].characters.cancelPostingRepair();
+				}
+			}
+		}
+		return admitted;
 	}
 
 	// Count physical owners before the first wave can consume headroom. A borrower may
@@ -214,7 +258,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	// Repair against the exact restored geometry. Keep the published planes intact while old readers or a fold
-	// may still be borrowing them. Only the incoming object IDs of the originally indexed predicates are read.
+	// may still be borrowing them. Only incoming objects of the selected physical owners are read.
 	boolean recoverPostings(LmdbInMemoryAdjacencyIndex base, LmdbPostingRepair repair) throws IOException {
 		var table = create(base.predicateCatalog().size(), account);
 		if (table == null) {
@@ -483,14 +527,22 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (index.needsPostings() && (original != null || !LmdbTrigramIndex.unicodeEnabled()
 						|| p.known != p.pages || p.literals == 0 || p.literals == p.pages
 						|| !p.changes.coversResources(base.keyDomain(slot / 4, slot % 4), quads))) {
-					index.excludeCorrectedPostings();
+					index.cancelPostingRepair();
 				}
 				size = p.changes.bytes();
 			} else {
 				if (original != null && original.changes != null) {
-					index.excludeCorrectedPostings();
+					index.cancelPostingRepair();
 				}
 				LmdbSnapshotCodec.check(index.covers(quads));
+				// Offer only a complete, direct literal owner. A later corrected borrower can
+				// still revoke this offer for every alias, before any reader sees the table.
+				if (source == slot && in.postings != null && !index.hasTrigrams()
+						&& !LmdbAdjacencyPlane.isOutgoing(slot % 4) && p.known == p.pages && p.literals == p.pages
+						&& base.keyDomain(slot / 4, slot % 4)
+								.keyCount() >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
+					index.offerMissingPostings();
+				}
 				p.characters = index.retain();
 				size = index.bytes();
 			}

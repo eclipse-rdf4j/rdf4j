@@ -36,6 +36,8 @@ final class LmdbPostingRepair {
 	private static final Logger logger = LoggerFactory.getLogger(LmdbPostingRepair.class);
 	static final int MIN_SLICE_KEYS = 1 << 17;
 	private static final int BATCH = 256;
+	private static final int STRIPE_KEYS = 1 << 20;
+	private static final int MAX_STRIPES = 12;
 	private static final long LANE_BYTES = LmdbLexicalAccumulator.WORKER_BYTES + 1024 + 32 + 2L * BATCH * Long.BYTES;
 
 	private final ValueStore.LexicalBuildSnapshot snapshot;
@@ -89,6 +91,7 @@ final class LmdbPostingRepair {
 							+ ", postingRepairLargestReaders=" + repair.largestReaders
 							+ ", postingRepairAnchorCoverage=" + sampling.anchors()
 							+ ", postingRepairFoldedCoverage=" + sampling.folded()
+							+ ", postingRepairLargeNativeOffer=" + sampling.nativeAnchors()
 							+ (repair.resumed == 0 ? "" : ", postingRepairResumed=" + repair.resumed);
 				}
 			}
@@ -114,7 +117,7 @@ final class LmdbPostingRepair {
 	}
 
 	boolean add(KeyDomain domain, LmdbCharacterSummary target, LmdbLexicalChanges changes) throws IOException {
-		owners.add(new Owner(domain, target, changes));
+		owners.add(new Owner(domain, target, changes, sampling, alphabet));
 		return owners.size() < capacity || finish();
 	}
 
@@ -122,6 +125,7 @@ final class LmdbPostingRepair {
 		if (owners.isEmpty()) {
 			return true;
 		}
+		int planned = 0;
 		for (int from = 0; from < owners.size();) {
 			if (!current()) {
 				return false;
@@ -130,7 +134,11 @@ final class LmdbPostingRepair {
 			if (lanes == 0) {
 				return false;
 			}
-			int end = Owner.batchEnd(owners, from, lanes);
+			if (lanes != planned) {
+				Owner.plan(owners, from, lanes);
+				planned = lanes;
+			}
+			int end = owners.get(from).end;
 			if (!run(owners.subList(from, end), lanes)) {
 				return false;
 			}
@@ -141,20 +149,7 @@ final class LmdbPostingRepair {
 	}
 
 	private boolean run(List<Owner> batch, int lanes) throws IOException {
-		// Give each independent owner a reader before dividing the largest remaining range.
-		for (int i = batch.size(); i < lanes; i++) {
-			Owner largest = null;
-			for (var owner : batch) {
-				if (owner.keys / (owner.count + 1) >= MIN_SLICE_KEYS
-						&& (largest == null || owner.keys / owner.count > largest.keys / largest.count)) {
-					largest = owner;
-				}
-			}
-			if (largest == null) {
-				break;
-			}
-			largest.count++;
-		}
+		Owner.assign(batch, 0, batch.size(), lanes);
 		var parts = new ArrayList<Part>(lanes);
 		for (var owner : batch) {
 			long start = 0;
@@ -268,36 +263,71 @@ final class LmdbPostingRepair {
 		final LmdbCharacterSummary target;
 		final LmdbLexicalChanges changes;
 		final long keys;
-		int count = 1;
+		final Sampling offer;
+		int count;
+		int end;
+		long cost;
 		long weight;
 		long length;
 
-		Owner(KeyDomain domain, LmdbCharacterSummary target, LmdbLexicalChanges changes) {
+		Owner(KeyDomain domain, LmdbCharacterSummary target, LmdbLexicalChanges changes, Sampling forecast,
+				Alphabet alphabet) {
 			this.domain = domain;
 			this.target = target;
 			this.changes = changes;
 			keys = domain.keyCount();
+			offer = changes == null ? target.foldedRepairOffer(keys, alphabet, forecast) : forecast;
 		}
 
-		// Preserve discovery order. A dominant owner gets its own wave only if it can use at least two
-		// readers and each neighboring wave costs less than a quarter of its unsplit key count.
-		static int batchEnd(List<Owner> owners, int from, int lanes) {
-			int end = Math.min(owners.size(), from + lanes);
-			int largest = from;
-			long second = 0;
-			for (int i = from + 1; i < end; i++) {
-				if (owners.get(i).keys > owners.get(largest).keys) {
-					second = owners.get(largest).keys;
-					largest = i;
-				} else {
-					second = Math.max(second, owners.get(i).keys);
+		// Two large owners can hide each other's skew. Price contiguous waves in discovery order
+		// by the longest rank interval in each, keeping a full wave on ties. Demand already checked
+		// the sum of all keys. This queue never exceeds the admitted reader count.
+		static void plan(List<Owner> owners, int from, int lanes) {
+			for (int i = owners.size() - 1; i >= from; i--) {
+				var owner = owners.get(i);
+				int limit = Math.min(owners.size(), i + lanes);
+				owner.end = limit;
+				owner.cost = assign(owners, i, limit, lanes)
+						+ (limit == owners.size() ? 0 : owners.get(limit).cost);
+				for (int cut = i + 1; cut < limit; cut++) {
+					long tail = owners.get(cut).cost;
+					if (tail < owner.cost) {
+						long cost = assign(owners, i, cut, lanes) + tail;
+						if (cost < owner.cost) {
+							owner.cost = cost;
+							owner.end = cut;
+						}
+					}
 				}
 			}
-			long keys = owners.get(largest).keys;
-			if (keys / 2 >= MIN_SLICE_KEYS && second < keys / 4) {
-				return largest == from ? from + 1 : largest;
+		}
+
+		// Planning and dispatch use the same partition. Only counts are scratch during planning,
+		// and dispatch resets them before creating any private index or opening any cursor.
+		static long assign(List<Owner> owners, int from, int end, int lanes) {
+			for (int i = from; i < end; i++) {
+				owners.get(i).count = 1;
 			}
-			return end;
+			for (int n = end - from; n < lanes; n++) {
+				Owner largest = null;
+				for (int i = from; i < end; i++) {
+					var owner = owners.get(i);
+					if (owner.keys / (owner.count + 1) >= MIN_SLICE_KEYS
+							&& (largest == null || owner.keys / owner.count > largest.keys / largest.count)) {
+						largest = owner;
+					}
+				}
+				if (largest == null) {
+					break;
+				}
+				largest.count++;
+			}
+			long longest = 0;
+			for (int i = from; i < end; i++) {
+				var owner = owners.get(i);
+				longest = Math.max(longest, Math.ceilDiv(owner.keys, owner.count));
+			}
+			return longest;
 		}
 
 		boolean accept(Part part) {
@@ -357,15 +387,30 @@ final class LmdbPostingRepair {
 			return null;
 		}
 
+		private long stripeEnd(int stripe, int stripes) {
+			long length = to - from;
+			return from + length / stripes * stripe + Math.min(stripe, length % stripes);
+		}
+
 		private boolean scan(LmdbLexicalAccumulator reader) throws IOException {
 			// Feature selection depends on the size of the whole predicate, including when split.
 			if (postings == null) {
-				postings = LmdbTrigramIndex.create(account, sampling, owner.keys, alphabet, true);
+				postings = LmdbTrigramIndex.create(account, owner.offer, owner.keys, alphabet, true);
 				if (postings == null) {
 					return false;
 				}
 			}
 			long position = resume < 0 ? from : resume;
+			// A busy wave can give even a large owner a single reader. Limit supplemental
+			// stripes across the whole owner, including its physical reader partitions.
+			int stripes = (int) Math.max(1, Math.min(MAX_STRIPES / owner.count, Math.ceilDiv(to - from, STRIPE_KEYS)));
+			int stripe = 1;
+			long end = stripeEnd(stripe, stripes);
+			// A reader refusal can occur on the very first lookup of a new stripe. It
+			// already crossed the boundary, so never reset the counters again on resume.
+			while (stripe < stripes && end <= position) {
+				end = stripeEnd(++stripe, stripes);
+			}
 			var rows = owner.domain.cursor(position, to);
 			// Only a stop requested by this reader is a normal partial result. Let poll failures propagate.
 			class Stopped extends RuntimeException {
@@ -379,10 +424,14 @@ final class LmdbPostingRepair {
 			long[] batch = new long[2 * BATCH];
 			long pending = 0;
 			while (position < to) {
+				if (position == end) {
+					postings.nextUnicodeStripe();
+					end = stripeEnd(++stripe, stripes);
+				}
 				int size;
 				try {
 					// Use the page rank interval for long continuations instead of decoding every fragment.
-					size = rows.fillRootCounts(batch, 0, batch, BATCH, BATCH);
+					size = rows.fillRootCounts(batch, 0, batch, BATCH, (int) Math.min(BATCH, end - position));
 				} catch (Stopped stopped) {
 					return false;
 				}

@@ -449,6 +449,97 @@ class LmdbPostingSectionTest {
 	}
 
 	@Test
+	void largerBudgetReusesCompatiblePostingOwner() throws Exception {
+		reusePostingOwnerAt(768L << 20);
+	}
+
+	@Test
+	void smallerBudgetReadmitsCompatiblePostingOwner() throws Exception {
+		reusePostingOwnerAt(384L << 20);
+	}
+
+	private void reusePostingOwnerAt(long limit) throws Exception {
+		writeImage(true);
+		repairDeclinedPostings();
+		var root = dir.toPath();
+		var primary = root.resolve("adjacency.snapshot");
+		var side = root.resolve("adjacency.snapshot.postings");
+		var primaryKey = LmdbSnapshotFileKey.read(primary);
+		var sideKey = LmdbSnapshotFileKey.read(side);
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyMaxBytes(limit));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			assertTrue(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			assertEquals(limit, direct.memoryAccount().maxBytes());
+			assertTrue(direct.memoryAccount().highWaterBytes() <= limit);
+			var status = base.lexicalDiagnostics();
+			assertTrue(status.contains("lexical=restored,"), status);
+			assertFalse(status.contains("postingRepairKeys"), status);
+			var id = backing.valueStore().getId(c.getValueFactory().createIRI("urn:label"));
+			var plane = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertTrue(plane.characters.covers(N + 3));
+			assertNotNull(plane.characters.candidateBatches("東京", false, null));
+			String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), '東京')) }";
+			try (var result = c.prepareTupleQuery(query).evaluate()) {
+				assertEquals("2", result.next().getValue("n").stringValue());
+				assertFalse(result.hasNext());
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+		assertEquals(primaryKey, LmdbSnapshotFileKey.read(primary));
+		assertEquals(sideKey, LmdbSnapshotFileKey.read(side));
+		open(false, true);
+		assertEquals(sideKey, LmdbSnapshotFileKey.read(side));
+	}
+
+	@Test
+	void companionAdmissionRefusalPreservesItsSealForLaterReaders() throws Exception {
+		writeImage(true);
+		repairDeclinedPostings();
+		var side = dir.toPath().resolve("adjacency.snapshot.postings");
+		var key = LmdbSnapshotFileKey.read(side);
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = store.getBackingStore().directAdjacencyStore();
+			var account = direct.memoryAccount();
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				assertTrue(direct.buildNowForTest());
+				assertTrue(account.refusedCount() > 0);
+				assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+				var base = direct.publishedStateForTest().base();
+				var id = store.getBackingStore().valueStore().getId(c.getValueFactory().createIRI("urn:label"));
+				var plane = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertFalse(plane.characters.hasTrigrams());
+				assertTrue(plane.characters.covers(N + 3));
+				String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), '東京')) }";
+				try (var result = c.prepareTupleQuery(query).evaluate()) {
+					assertEquals("2", result.next().getValue("n").stringValue());
+					assertFalse(result.hasNext());
+				}
+			} finally {
+				account.clearRefusalForTest();
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+		open(false, true);
+		assertEquals(key, LmdbSnapshotFileKey.read(side));
+	}
+
+	@Test
 	void damagedOrMissingAuxiliaryFilesOnlyRepairPostings(@TempDir Path scratch) throws Exception {
 		writeImage(true);
 		Path root = dir.toPath();
@@ -1069,5 +1160,284 @@ class LmdbPostingSectionTest {
 		assertEquals(replacement, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
 		assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));
 		assertEquals(descriptor, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta")));
+	}
+
+	@Test
+	void missingPostingsRecoverWithoutChangingFeatureVersion() throws Exception {
+		seed();
+		saveWithLimitedPostingRoom(12);
+		var root = dir.toPath();
+		var primary = root.resolve("adjacency.snapshot");
+		var descriptor = root.resolve("adjacency.snapshot.meta");
+		var side = root.resolve("adjacency.snapshot.postings");
+		var payload = LmdbSnapshotFileKey.read(primary);
+		var metadata = LmdbSnapshotFileKey.read(descriptor);
+		repairDeclinedPostings();
+		var saved = LmdbSnapshotFileKey.read(side);
+		open(false, true);
+		assertEquals(saved, LmdbSnapshotFileKey.read(side));
+		assertEquals(payload, LmdbSnapshotFileKey.read(primary));
+		assertEquals(metadata, LmdbSnapshotFileKey.read(descriptor));
+	}
+
+	private void saveWithLimitedPostingRoom(long roomMiB) throws Exception {
+		var store = new LmdbStore(dir, config(false));
+		var repository = new SailRepository(store);
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		var root = dir.toPath();
+		var primary = root.resolve("adjacency.snapshot");
+		var side = root.resolve("adjacency.snapshot.postings");
+		try (var connection = repository.getConnection()) {
+			var backing = store.getBackingStore();
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore());
+					var snapshot = backing.valueStore().tryLexicalBuildSnapshot();
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, 1, null, projection, backing.valueStore()::literalDatatypeIds,
+							snapshot, true)) {
+				// Simulate other users of the same account between publication and deferred admission.
+				long held = account.availableBytes() - (roomMiB << 20);
+				try (var hold = account.tryCharge(MemoryKind.PENDING, held)) {
+					assertNotNull(hold);
+					base.startLexical(() -> {
+					});
+					base.awaitLexicalForTest();
+				}
+				var label = connection.getValueFactory().createIRI("urn:label");
+				var plane = base.eager(base.bindPredicate(backing.valueStore().getId(label)),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertNotNull(plane, base.lexicalDiagnostics());
+				assertNotNull(plane.characters);
+				assertTrue(plane.characters.covers(N + 3));
+				assertNotNull(plane.languages);
+				assertFalse(plane.characters.hasTrigrams(), "the image must have no funded posting owner");
+				if (roomMiB > 12) {
+					var peer = connection.getValueFactory().createIRI("urn:peer");
+					long id = backing.valueStore().getId(peer);
+					var funded = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertTrue(funded.characters.hasTrigrams(), "retain an independently funded primary");
+				}
+				var checkpoint = LmdbAdjacencyCheckpoint.open(root, backing.valueStore(), account, projection);
+				try {
+					checkpoint.published(base, base.baseRevision()).run();
+					assertTrue(ApplierStepping.awaitCondition(() -> Files.isRegularFile(primary),
+							30, TimeUnit.SECONDS));
+				} finally {
+					checkpoint.stopWriter();
+				}
+				var seal = checkpoint.finish(base.baseRevision());
+				assertNotNull(seal);
+				backing.valueStore().prepareAdjacencyCheckpoint(seal);
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+		assertFalse(Files.exists(side));
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void unfundedPrimaryPreservesAlternateCompanion() throws Exception {
+		seed();
+		saveWithLimitedPostingRoom(12);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		repairDeclinedPostings();
+		var side = dir.toPath().resolve("adjacency.snapshot.postings");
+		var key = LmdbSnapshotFileKey.read(side);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		open(false, false);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		open(false, true);
+		assertEquals(key, LmdbSnapshotFileKey.read(side));
+	}
+
+	@Test
+	void unfundedPrimaryHonorsLowerBudgetAndRepairsDamagedCompanion() throws Exception {
+		seed();
+		saveWithLimitedPostingRoom(12);
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyMaxBytes(256L << 20)
+				.setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repo.getConnection()) {
+			direct = store.getBackingStore().directAdjacencyStore();
+			var account = direct.memoryAccount();
+			try (var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes() - (32L << 20))) {
+				assertNotNull(hold);
+				assertTrue(direct.buildNowForTest());
+			}
+			assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			var base = direct.publishedStateForTest().base();
+			assertFalse(base.lexicalPending());
+			assertTrue(base.lexicalDiagnostics().contains("lexical=restored"), base.lexicalDiagnostics());
+			var label = connection.getValueFactory().createIRI("urn:label");
+			long id = store.getBackingStore().valueStore().getId(label);
+			var before = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertTrue(before.characters.covers(N + 3));
+			assertFalse(before.characters.hasTrigrams());
+			String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), '東京')) }";
+			try (var answer = connection.prepareTupleQuery(query).evaluate()) {
+				assertEquals("2", answer.next().getValue("n").stringValue());
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+		var side = dir.toPath().resolve("adjacency.snapshot.postings");
+		assertFalse(Files.exists(side));
+		repairDeclinedPostings();
+		corruptTail(side);
+		repairDeclinedPostings();
+		open(false, true);
+	}
+
+	@Test
+	void unfundedOwnerSharesItsIndexAndRetainsFundedPeers() throws Exception {
+		seed();
+		var repository = new SailRepository(new LmdbStore(dir, config(false)));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var borrower = vf.createIRI("urn:alias");
+			var other = vf.createIRI("urn:other");
+			var peer = vf.createIRI("urn:peer");
+			connection.begin();
+			for (int i = 0; i < 2 * N; i++) {
+				var label = vf.createLiteral(letters(i), "en");
+				connection.add(other, peer, label);
+				if (i < N) {
+					connection.add(other, borrower, label);
+				}
+			}
+			for (String g : List.of("urn:g1", "urn:g2")) {
+				connection.add(vf.createIRI("urn:hit"), borrower, vf.createLiteral("東京!", "ja"), vf.createIRI(g));
+			}
+			connection.add(other, borrower, vf.createLiteral("東 京!", "ja"), vf.createIRI("urn:g1"));
+			connection.commit();
+		} finally {
+			repository.shutDown();
+		}
+		saveWithLimitedPostingRoom(84);
+		verifyPeers(true);
+		var side = dir.toPath().resolve("adjacency.snapshot.postings");
+		var key = LmdbSnapshotFileKey.read(side);
+		verifyPeers(false);
+		assertEquals(key, LmdbSnapshotFileKey.read(side));
+	}
+
+	private void verifyPeers(boolean repair) throws Exception {
+		var store = new LmdbStore(dir, config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			assertTrue(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			var diagnostics = base.lexicalDiagnostics();
+			assertTrue(diagnostics.contains(repair ? "postingRepairReads=" + (N + 2) + "," : "lexical=restored"),
+					diagnostics);
+			int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			var values = backing.valueStore();
+			var vf = c.getValueFactory();
+			var owner = base.eager(base.bindPredicate(values.getId(vf.createIRI("urn:label"))), incoming);
+			var peer = base.eager(base.bindPredicate(values.getId(vf.createIRI("urn:peer"))), incoming);
+			var borrower = base.eager(base.bindPredicate(values.getId(vf.createIRI("urn:alias"))), incoming);
+			assertTrue(peer.characters.hasTrigrams());
+			assertSame(owner.characters, borrower.characters);
+			assertNotNull(owner.characters.candidateBatches("東京", false, null));
+			String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:alias> ?o FILTER(CONTAINS(STR(?o), '東京')) }";
+			try (var result = c.prepareTupleQuery(query).evaluate()) {
+				assertEquals("2", result.next().getValue("n").stringValue());
+			}
+			assertTrue(ApplierStepping.awaitCondition(() -> Files.isRegularFile(
+					dir.toPath().resolve("adjacency.snapshot.postings")), 30, TimeUnit.SECONDS));
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+	}
+
+	@Test
+	void unfundedOwnerExtendsExistingCompanionOnlyOnce() throws Exception {
+		seed();
+		var repository = new SailRepository(new LmdbStore(dir, config(false)));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var second = vf.createIRI("urn:second");
+			var other = vf.createIRI("urn:other");
+			connection.begin();
+			for (int i = 0; i < N; i++) {
+				connection.add(other, second, vf.createLiteral("Z" + letters(i), "en"));
+			}
+			connection.add(other, second, vf.createLiteral("東京!", "ja"));
+			connection.add(other, second, vf.createLiteral("東 京!", "ja"));
+			connection.commit();
+		} finally {
+			repository.shutDown();
+		}
+		saveWithLimitedPostingRoom(12);
+		var first = verifyExtension(1, null);
+		var second = verifyExtension(2, first);
+		assertEquals(second, verifyExtension(2, null));
+	}
+
+	private Object verifyExtension(int expectedOwners, Object previous) throws Exception {
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repository = new SailRepository(store);
+		var side = dir.toPath().resolve("adjacency.snapshot.postings");
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repository.getConnection()) {
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			var account = direct.memoryAccount();
+			boolean first = expectedOwners == 1;
+			try (var hold = first ? account.tryCharge(MemoryKind.PENDING, account.availableBytes() - (60L << 20))
+					: null) {
+				if (first) {
+					assertNotNull(hold);
+					// Limit owner selection, then return the budget before construction.
+					backing.valueStore().beforeLexicalWorkerForTest = hold::close;
+				}
+				assertTrue(direct.buildNowForTest());
+			} finally {
+				backing.valueStore().beforeLexicalWorkerForTest = null;
+			}
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			var base = direct.publishedStateForTest().base();
+			var status = base.lexicalDiagnostics();
+			boolean repaired = first || previous != null;
+			assertTrue(status.contains(repaired ? "postingRepairReads=" + (N + 2) + "," : "lexical=restored"), status);
+			int owners = 0;
+			for (String name : List.of("urn:label", "urn:second")) {
+				long id = backing.valueStore().getId(connection.getValueFactory().createIRI(name));
+				var plane = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				if (plane.characters.hasTrigrams()) {
+					assertNotNull(plane.characters.candidateBatches("東京", false, null));
+					owners++;
+				}
+				String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + name
+						+ "> ?o FILTER(CONTAINS(STR(?o),'東京')) }";
+				try (var result = connection.prepareTupleQuery(query).evaluate()) {
+					assertEquals(name.equals("urn:label") ? "2" : "1", result.next().getValue("n").stringValue());
+				}
+			}
+			assertEquals(expectedOwners, owners, status);
+			assertTrue(ApplierStepping.awaitCondition(() -> {
+				try {
+					return Files.isRegularFile(side) && !LmdbSnapshotFileKey.read(side).equals(previous);
+				} catch (IOException failure) {
+					throw new UncheckedIOException(failure);
+				}
+			}, 30, TimeUnit.SECONDS));
+		} finally {
+			repository.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+		return LmdbSnapshotFileKey.read(side);
 	}
 }

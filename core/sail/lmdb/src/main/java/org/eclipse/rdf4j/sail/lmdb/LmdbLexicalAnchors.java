@@ -72,6 +72,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private static final int REFUSED = 1 << 19;
 	private Charge tracking;
 	private int[] frequencies;
+	private PriorStripes priorStripes;
 	private RegionBounds regionBounds;
 	// A populated worker may lose a group before it can afford the frequency directory.
 	// Keep one hole inline, or charge a bitmap instead of the counters. Never retain both arrays.
@@ -567,10 +568,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					return;
 				}
 				if (segment == null || segment.sealed || segment.size == segment.ids.length) {
-					Segment grown = admitGrowth() ? grow(base, segment) : null;
+					Segment grown = admitGrowth() ? grow(base, segment, owner) : null;
 					// Retry the same unrecorded event before a refusal becomes permanent.
 					if (grown == null && owner != null && owner.reclaimProvisionalDigits()) {
-						grown = admitGrowth() ? grow(base, segment) : null;
+						grown = admitGrowth() ? grow(base, segment, owner) : null;
 					}
 					if (grown == null) {
 						allocationRefused = true;
@@ -607,12 +608,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return LmdbTrigramIndex.reserve(account, baseBytes);
 	}
 
-	private Segment grow(long base, Segment old) {
+	private Segment grow(long base, Segment old, LmdbTrigramIndex owner) {
 		boolean resize = old != null && !old.sealed;
 		boolean rollover = resize && old.size == CAPACITY;
 		if (rollover) {
 			// Only large builders amortize a shared slab. Never require one to preserve coverage.
-			if (nativePostings && frequencies != null && packNative(base, old)) {
+			if (nativePostings && (frequencies != null || owner != null && owner.largeTextOwner())
+					&& packNative(base, old)) {
 				return old;
 			}
 			// The exclusive writer can reuse its buffer. Charge only the immutable packed copy.
@@ -673,6 +675,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	private boolean packNative(long base, Segment head) {
 		boolean fresh = writerSlab == null || writerSlab.full();
+		// A large domain split among workers can fill many segments before any worker needs a directory.
+		// Share smaller slabs until promotion. Leave the original heap path available under pressure.
+		int size = frequencies == null ? 16 * Segment.PACKED_BYTES : Slab.SIZE;
+		if (fresh && frequencies == null && !account.fitsSearchGrowth(TRACKING_BYTES + size + 512L,
+				TRACKING_BYTES + 512L)) {
+			return false;
+		}
 		var header = reserveSegment(256L, CAPACITY, head.bits());
 		if (header == null) {
 			nativePostings = false;
@@ -681,7 +690,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		boolean installed = false;
 		Slab slab = null;
 		try {
-			slab = fresh ? Slab.allocate(account) : writerSlab;
+			slab = fresh ? Slab.allocate(account, size) : writerSlab;
 			if (slab == null) {
 				nativePostings = false;
 				return false;
@@ -700,7 +709,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			head.next = packed;
 			head.size = 0;
 			writerSlab = slab;
-			bytes += header.bytes() + (fresh ? slab.charge.bytes() : 0);
+			long reserved = fresh ? slab.charge.bytes() : 0;
+			bytes += header.bytes() + reserved;
+			if (frequencies == null) {
+				// Promotion counts unpacked entries, independent of prepaid slack and slab headers.
+				packedSavings += CAPACITY * Integer.BYTES - reserved;
+			}
 			installed = true;
 			return true;
 		} finally {
@@ -878,15 +892,68 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (frequencies == null && !track()) {
 			return false;
 		}
+		mergeFrequencies(part.frequencies);
+		return true;
+	}
+
+	private void mergeFrequencies(int[] other) {
 		for (int i = 0; i < BUCKETS; i++) {
 			// Merging keeps every posting. Only a writer that skipped an ID can invalidate coverage.
 			int left = frequencies[i];
-			int right = part.frequencies[i];
+			int right = other[i];
 			frequencies[i] = left >= SATURATED || right >= SATURATED
 					? (left | right) & (SATURATED | REFUSED)
 					: Math.min(SATURATED - 1, left + right);
 		}
-		return true;
+	}
+
+	// A serial repair can span multiple disjoint rank ranges. Count each range like a private
+	// worker, without multiplying payload heads or giving up the original probe ranking.
+	private record PriorStripes(Charge charge, int[] totals) {
+	}
+
+	void nextUnicodeStripe() {
+		if (!unicode() || frequencies == null) {
+			return;
+		}
+		// Leave room for growth comparable to this writer. As always, actual segment
+		// allocations compete with other predicates and must acquire their own charges.
+		if (allocationRefused || !account.fitsSearchGrowth(bytes() + (priorStripes == null ? TRACKING_BYTES : 0))) {
+			finishStripes();
+			return;
+		}
+		if (priorStripes == null) {
+			var charge = LmdbTrigramIndex.reserve(account, TRACKING_BYTES);
+			if (charge == null) {
+				return;
+			}
+			try {
+				priorStripes = new PriorStripes(charge, new int[BUCKETS]);
+				bytes += charge.bytes();
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+		}
+		int[] totals = priorStripes.totals;
+		for (int i = 0; i < BUCKETS; i++) {
+			int count = frequencies[i];
+			// A prior miss has no complete prefix. Keep its flags and all refusal
+			// corrections in place, including both causes on the same fingerprint.
+			if (count < SATURATED) {
+				totals[i] = Math.min(SATURATED - 1, totals[i] + count);
+				frequencies[i] = 0;
+			}
+		}
+	}
+
+	private void finishStripes() {
+		if (priorStripes != null) {
+			mergeFrequencies(priorStripes.totals);
+			bytes -= priorStripes.charge.bytes();
+			priorStripes.charge.close();
+			priorStripes = null;
+		}
 	}
 
 	// Keep heads writable and in insertion order. The owning worker has finished its
@@ -903,6 +970,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	void sealWorker() {
+		finishStripes();
 		writerSlab = null;
 		// A small replacement can release an entire rollover buffer. Bootstrap with
 		// the cheapest eligible head. Respect a prior refusal on this writer.
@@ -1297,6 +1365,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					bytes += charge.bytes() + (retained ? source.payload.bytes() + source.slabReservation() : 0);
 					if (source.packed != null) {
 						packedSavings += CAPACITY * Integer.BYTES - Segment.PACKED_BYTES;
+					} else if (frequencies == null && source.slab != null) {
+						packedSavings += CAPACITY * Integer.BYTES - source.slabReservation();
 					}
 				} catch (RuntimeException | Error e) {
 					if (retained) {
@@ -1896,6 +1966,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private void clear() {
+		finishStripes();
 		dropRegionBounds();
 		writerSlab = null;
 		while (runs != null) {
@@ -1945,7 +2016,22 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		out.writeBoolean(usedSmallRollover);
 		out.writeBoolean(nativePostings);
 		out.writeInt(successorBits);
-		out.writeLong(packedSavings);
+		// Repacking changes slab count, alignment and slack. Persist the adjustment for logical slots
+		// and subtract the new mapping overhead on restore, so edits promote at the same population.
+		long savings = packedSavings;
+		int slots = 0;
+		for (var head : groups.values()) {
+			LmdbSnapshotCodec.checkCancelled();
+			for (var part = head; part != null; part = part.next) {
+				if (part.slab != null) {
+					slots++;
+					if (frequencies == null) {
+						savings += part.slabReservation() - Segment.PACKED_BYTES;
+					}
+				}
+			}
+		}
+		out.writeLong(savings);
 		out.writeInt(refusedBucket);
 		out.writeLong(unknownTiles);
 		if (unknownTiles != 0) {
@@ -1993,7 +2079,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 		out.writeBoolean(false);
-		writePackedSlabs(out);
+		writePackedSlabs(out, slots);
 		out.writeInt(groups.size());
 		for (var entry : groups.entrySet()) {
 			LmdbSnapshotCodec.checkCancelled();
@@ -2040,16 +2126,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// Repack only live slots. Do not dump a partially retired slab or keep holes left by transposition.
 	private static final int SLOTS = Slab.SIZE / Segment.PACKED_BYTES;
 
-	private void writePackedSlabs(LmdbSnapshotOutput out) throws IOException {
-		int slots = 0;
-		for (var head : groups.values()) {
-			LmdbSnapshotCodec.checkCancelled();
-			for (var part = head; part != null; part = part.next) {
-				if (part.slab != null) {
-					slots++;
-				}
-			}
-		}
+	private void writePackedSlabs(LmdbSnapshotOutput out, int slots) throws IOException {
 		out.writeInt(slots);
 		if (slots == 0) {
 			return;
@@ -2209,7 +2286,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				for (; loaded < count; loaded++) {
 					int sized = Math.min(SLOTS, slots - loaded * SLOTS) * Segment.PACKED_BYTES;
 					slabs[loaded] = readSlab(in, sized);
-					bytes += slabs[loaded].charge.bytes();
+					long reserved = slabs[loaded].charge.bytes();
+					bytes += reserved;
+					if (frequencies == null) {
+						packedSavings += sized - reserved;
+					}
 				}
 				int read = 0;
 				int size = in.readInt();
@@ -2364,7 +2445,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 
 		boolean full() {
-			return SIZE - used < Segment.PACKED_BYTES;
+			return data.byteSize() - used < Segment.PACKED_BYTES;
 		}
 
 		long bytes() {

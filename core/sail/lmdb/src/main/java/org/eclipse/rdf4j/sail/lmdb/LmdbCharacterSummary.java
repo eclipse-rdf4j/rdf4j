@@ -36,7 +36,11 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private int mixedRoots;
 	private final LmdbAdjacencySharedCharge charge;
 	private LmdbTrigramIndex trigrams;
-	private boolean pendingPostingRepair;
+	// Private restore state, shared by all borrowers of the physical index.
+	private static final byte DECLINED = 1;
+	private static final byte UNFUNDED = 2;
+	private static final byte RECOVERED = 3;
+	private byte postingRepair;
 	private long weight;
 	private long length;
 
@@ -98,7 +102,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 					result.trigrams = LmdbTrigramIndex.readSnapshot(in, account);
 				} else if (in.declinePostings()) {
 					in.postings.skip();
-					result.pendingPostingRepair = true;
+					result.postingRepair = DECLINED;
 				} else {
 					in.postings.read(section -> result.trigrams = LmdbTrigramIndex.readSnapshot(section, account));
 				}
@@ -117,30 +121,70 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	void verifyRecovered(LmdbSnapshotInput in) throws IOException {
-		LmdbSnapshotCodec.check(pendingPostingRepair && trigrams == null && weight > 0 && weight == in.readLong()
+		LmdbSnapshotCodec.check(needsPostings() && trigrams == null && weight > 0 && weight == in.readLong()
 				&& length == in.readLong());
 	}
 
 	// Called only before the restored table is published, after every extent and both EOFs are verified.
 	void adoptRecovered(LmdbTrigramIndex owned) {
 		trigrams = owned;
-		pendingPostingRepair = false;
+		postingRepair = RECOVERED;
 	}
 
 	// A signed correction can refer to a dictionary generation older than the visible roots.
 	// Disable reconstruction for the whole shared owner while the table is still private.
-	void excludeCorrectedPostings() {
-		pendingPostingRepair = false;
+	void cancelPostingRepair() {
+		postingRepair = 0;
+	}
+
+	void offerMissingPostings() {
+		if (postingRepair == 0 && trigrams == null && mixedRoots == 0 && weight > 0) {
+			postingRepair = UNFUNDED;
+		}
+	}
+
+	boolean missingPostings() {
+		return postingRepair == UNFUNDED;
+	}
+
+	boolean fromCompanion() {
+		return postingRepair == RECOVERED;
 	}
 
 	boolean needsPostings() {
-		return pendingPostingRepair;
+		return postingRepair == DECLINED || missingPostings();
 	}
 
 	LmdbCharacterSummary copyForPostingRepair(LmdbAdjacencyMemoryAccount account, boolean mixed) {
-		return pendingPostingRepair && trigrams == null && (mixed || mixedRoots == 0) && weight > 0
+		return needsPostings() && trigrams == null && (mixed || mixedRoots == 0) && weight > 0
 				? copyForFold(account)
 				: null;
+	}
+
+	// Price each physical owner once. The ordinary sample spends up to 64 bytes per key in
+	// half the available room. In the other half allow a full-width ID per possible folded
+	// occurrence, plus two IDs per key for merge and copy overlap. Growth still charges live.
+	Sampling foldedRepairOffer(long keys, Alphabet alphabet, Sampling forecast) {
+		int slots = forecast.anchors() * (64 / Long.BYTES) / LmdbLexicalAnchors.ALL - 2;
+		if (slots < 1 || forecast.folded() == LmdbLexicalAnchors.ALL || keys <= 0 || weight < keys
+				|| length <= 0 || alphabet != Alphabet.of("")) {
+			return forecast;
+		}
+		// A folded trigram ends on a letter, never the first scalar. With the default alphabet
+		// we can exclude each distinct ASCII nonletter once and each leading ASCII letter.
+		// Repeats, non-ASCII and extra statement weights only increase this upper estimate.
+		long possible = length;
+		for (int c = 0; c < ASCII; c++) {
+			boolean letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z';
+			long excluded = sum(c, letter ? CharacterMeasure.STARTS : CharacterMeasure.CONTAINS);
+			if (excluded < 0 || excluded > possible) {
+				return forecast;
+			}
+			possible -= excluded;
+		}
+		return possible > 0 && Math.ceilDiv(possible, keys) <= slots
+				? new Sampling(forecast.anchors(), LmdbLexicalAnchors.ALL, forecast.nativeAnchors())
+				: forecast;
 	}
 
 	boolean matchesPostingTotals(long rebuiltWeight, long rebuiltLength) {

@@ -175,16 +175,26 @@ final class LmdbAdjacencyCheckpoint {
 			}
 			long imageStart = System.nanoTime();
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
-			if (work.stalePostings && reference != null && index.summaries() != null) {
+			boolean supplement = !work.hasReplay && index.summaries() != null && index.summaries().hasMissingOwners();
+			if ((work.stalePostings || supplement) && reference != null && index.summaries() != null) {
 				try {
-					files.loadRecovered(digest, reference, index.summaries(), work);
-					logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
+					if (files.loadRecovered(digest, reference, index.summaries(), work)) {
+						logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
+					} else {
+						supplement = false;
+					}
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
 					LmdbSnapshotCodec.checkCancelled();
 					logger.info("Declining optional recovered postings for {}: {}", account.repositoryId(),
 							unavailable.toString());
-					reference = null;
+					// Keep the authenticated reference on a live refusal. Future opens still verify every byte.
+					if (unavailable instanceof LmdbSnapshotCodec.AdmissionRefusedException
+							|| unavailable instanceof LmdbAdjacencyMemoryRefusedException) {
+						supplement = false;
+					} else {
+						reference = null;
+					}
 				}
 			}
 			long imageNanos = System.nanoTime() - imageStart;
@@ -251,6 +261,7 @@ final class LmdbAdjacencyCheckpoint {
 				source.primary().ensureSnapshotValid();
 				LmdbSnapshotCodec.check(values.allowsAdjacencyCheckpoint());
 			}
+			boolean extend = supplement && index.summaries().admitMissingOwners(index, reference != null);
 			synchronized (this) {
 				if (stopping) {
 					return null;
@@ -263,11 +274,12 @@ final class LmdbAdjacencyCheckpoint {
 				descriptorDigest = digest;
 				stamped = work.stamped;
 				if (replayBytes == 0) {
-					// A compatible primary leaves its companion unused. Keep only the reference authenticated
+					// A compatible primary may leave its companion unused. Keep only the reference authenticated
 					// by this parent's clean seal. A future reader must still verify the companion before use.
 					if (reference != null) {
 						recovered = new PostingReference(digest, reference);
-					} else if (work.stalePostings) {
+					}
+					if (extend || work.stalePostings && reference == null) {
 						recoverable = new WeakReference<>(index);
 					}
 				}

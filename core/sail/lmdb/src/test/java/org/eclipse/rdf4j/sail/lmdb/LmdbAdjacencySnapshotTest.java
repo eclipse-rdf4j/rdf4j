@@ -1276,10 +1276,13 @@ class LmdbAdjacencySnapshotTest {
 	}
 
 	@Test
-	void changingAdmissionBudgetDoesNotPinTheOldCoverage(@TempDir File directory) throws Exception {
+	void largerAdmissionBudgetReusesVerifiedPrimary(@TempDir File directory) throws Exception {
 		create(directory);
+		var primary = LmdbSnapshotFileKey.read(image(directory));
 		var larger = config(true).setDirectAdjacencyMaxBytes(512L << 20);
-		verifyOpen(directory, larger, false, 12291, 8390656);
+		verifyOpen(directory, larger, true, 12291, 8390656);
+		verifyOpen(directory, config(true), true, 12291, 8390656);
+		assertThat(LmdbSnapshotFileKey.read(image(directory))).isEqualTo(primary);
 	}
 
 	@Test

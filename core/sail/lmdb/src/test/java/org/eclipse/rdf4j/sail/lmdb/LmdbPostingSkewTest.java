@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "3")
@@ -144,5 +145,123 @@ class LmdbPostingSkewTest {
 		long prefix = rank / 6400L << 48 | rank / 80 % 80L << 40 | rank % 80L << 32;
 		long suffix = rank % SLICE == 0 ? 0x78797a06L : 0x2e2e2e06L;
 		return ValueIds.createId(ValueIds.T_SHORTSTRING, prefix | suffix);
+	}
+
+	@Test
+	void twoSkewedOwnersDoNotHideOneAnotherInAFullWave(TestReporter reporter) throws Exception {
+		long retained = checkWaves(false, false, 3);
+		long serial = checkWaves(false, false, 1);
+		reporter.publishEntry("skewed posting repair", "retainedBytes=" + retained + " serialBytes=" + serial);
+		assertThat(retained).isPositive().isLessThan(2 * serial);
+	}
+
+	@Test
+	void balancedOwnersKeepOneReaderEach() throws Exception {
+		checkWaves(true, false, 3);
+		checkWaves(true, false, 2);
+	}
+
+	@Test
+	void readerLossAfterFirstWaveRepartitionsOnlyUnopenedOwners() throws Exception {
+		checkWaves(false, true, 3);
+	}
+
+	private static long checkWaves(boolean balanced, boolean loseReaders, int permits) throws Exception {
+		int lanes = Math.min(permits, LmdbLexicalBuildCoordinator.workerLimit());
+		int middle = balanced ? BIG : 2 * SLICE;
+		int last = balanced ? BIG : 1;
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		when(snapshot.availableWorkers()).thenReturn(lanes, lanes, loseReaders ? 1 : lanes);
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		when(snapshot.openWorker(any())).thenAnswer(call -> new LmdbLexicalAccumulator(
+				mock(ValueStore.WorkerDictionaryReader.class), format, call.getArgument(0)));
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var table = mock(LmdbPageSummaries.class);
+		when(base.summaries()).thenReturn(table);
+		long total = BIG + middle + last;
+		when(table.postingRepairDemand(base)).thenReturn(new LmdbPostingRepair.Demand(total, balanced ? 9 : 6));
+		var targets = new ArrayList<LmdbCharacterSummary>();
+		var largest = new ConcurrentSkipListMap<Long, Long>();
+		var other = new ConcurrentSkipListMap<Long, Long>();
+		List<Consumer<ImmutablePagedQuadCsfIndex.Builder>> fragments = List.of(builder -> {
+			fill(builder, 0, last);
+			fill(builder, 1, BIG);
+		});
+		try (var index = CsfFragmentTestSupport.buildFragments(2, fragments, (b, m) -> () -> {
+		})) {
+			var real = index.keyDomain(1, 1);
+			var domains = List.of(observed(real, BIG, largest), observed(real, middle, other), index.keyDomain(0, 1));
+			when(table.recoverPostings(eq(base), any())).thenAnswer(call -> {
+				LmdbPostingRepair repair = call.getArgument(1);
+				for (var domain : domains) {
+					var target = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+					targets.add(target);
+					target.add(id(0), "000xyz".toCharArray(), 6, 6, domain.keyCount());
+					if (!repair.add(domain, target)) {
+						return false;
+					}
+				}
+				return repair.finish();
+			});
+			String report = LmdbPostingRepair.rebuild(base, snapshot, account, () -> true);
+			assertThat(report).startsWith("ready, postingRepairKeys=" + total + ",");
+			assertThat(report).contains("postingRepairWorkers=" + lanes + ",");
+			if (balanced) {
+				for (var target : targets) {
+					assertThat(target.candidates("xyz", false))
+							.containsExactly(id(0), id(SLICE), id(2 * SLICE), id(3 * SLICE));
+				}
+			} else {
+				assertThat(targets.get(0).candidates("xyz", false))
+						.containsExactly(id(0), id(SLICE), id(2 * SLICE), id(3 * SLICE));
+				assertThat(targets.get(1).candidates("xyz", false)).containsExactly(id(0), id(SLICE));
+				assertThat(targets.get(2).candidates("xyz", false)).containsExactly(id(0));
+			}
+			checkCoverage(largest, BIG);
+			checkCoverage(other, middle);
+			if (balanced) {
+				assertThat(largest).hasSize(1);
+				assertThat(other).hasSize(1);
+				// With two slots only the third owner is in a wave by itself.
+				assertThat(report).contains("postingRepairSplitOwners=" + (lanes == 2 ? 1 : 0) + ",");
+			} else if (lanes == 3) {
+				assertThat(largest).as("three readers for the largest owner").hasSize(3);
+				if (loseReaders) {
+					assertThat(other).hasSize(1);
+					assertThat(report).contains("postingRepairSplitOwners=1", "postingRepairLargestReaders=3");
+				} else {
+					assertThat(other).as("two readers for its large neighbor").hasSize(2);
+					assertThat(report).contains("postingRepairSplitOwners=2", "postingRepairLargestReaders=3");
+				}
+			}
+			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(account.maxBytes());
+			return account.chargedBytes(MemoryKind.LEXICAL_SEARCH);
+		} finally {
+			targets.forEach(LmdbCharacterSummary::close);
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static KeyDomain observed(KeyDomain real, long keys, ConcurrentSkipListMap<Long, Long> ranges) {
+		var domain = mock(KeyDomain.class);
+		when(domain.keyCount()).thenReturn(keys);
+		when(domain.cursor(anyLong(), anyLong())).thenAnswer(call -> {
+			long from = call.getArgument(0);
+			long to = call.getArgument(1);
+			assertThat(ranges.putIfAbsent(from, to)).isNull();
+			return real.cursor(from, to);
+		});
+		return domain;
+	}
+
+	private static void checkCoverage(ConcurrentSkipListMap<Long, Long> ranges, long expected) {
+		long next = 0;
+		for (var range : ranges.entrySet()) {
+			assertThat(range.getKey()).isEqualTo(next);
+			assertThat(range.getValue() - next).isGreaterThanOrEqualTo(SLICE);
+			next = range.getValue();
+		}
+		assertThat(next).isEqualTo(expected);
 	}
 }
