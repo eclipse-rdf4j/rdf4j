@@ -110,9 +110,39 @@ resource that disappeared before the build finished. If the log says
 The runner also takes the normal build path if it cannot verify a directory
 or if an active Maven startup script can change the effective settings.
 
+Keep the same checkout, toolchain, environment and thread count. Change the
+selector within the same eligible module. A second worker can run this
+alongside the `mychecks` command above.
+
+```sh
+python3 .codex/skills/mvnf/scripts/mvnf.py --workspace peer --threads 4 'LmdbSnapshotForkReuseTest#liveAllocationsStillBlockAdmission' --retain-logs
+```
+
+Only a workspace with empty build and repository directories can borrow.
+Let the runner manage immutable snapshots in `.mvnf`. Preserve the run logs
+and capture XML evidence before the next request replaces that worker's
+reports. Separate checkouts isolate source edits and have separate caches.
+
+### When an unchanged test triggers installation
+
+Editing the runner's Python tests or guide alone preserves reuse. Replacing
+one of the seven [runner files](../../.codex/skills/mvnf/scripts/mvnf_install.py)
+can invalidate the receipt even when the bytes match. The runner checks file
+identities and timestamps because changes can affect what a receipt proves.
+
+An ordinary run with an older focused receipt then performs a root clean
+install. A named worker on a recognized core module with default settings
+can rebuild just the prerequisites and run a clean target verification.
+Keep using that worker. Fresh workers cannot borrow the old snapshot.
+
+An unrelated module's Java test edit can prevent borrowing. A worker with a
+local receipt can skip installation if it proves the module is unrelated,
+then run normal verification. Changes in toolchain, flags or workspace
+outputs can also force a rebuild.
+
 ### Checking a rerun
 
-Run the same command twice. The second invocation should print
+Run the `mychecks` command twice. The second invocation should print
 `Running fresh rdf4j-sail-lmdb setup and Surefire`. In a named workspace,
 inspect the new run's `install.log` and `verify.log` under
 `.mvnf/workspaces/mychecks/logs`. The first records the earlier install it
@@ -129,6 +159,13 @@ the runner from `d26a549f71`, both ordinary requests following a clean
 the compiler. Separate test-only edits left all 3,701 production class files
 unchanged, including their file identities and timestamps.
 
+For a clean integrated install, let named workers finish. Record the revision,
+local changes and fresh reports. This runs only the selected test class.
+
+```sh
+env -u MVNF_WORKSPACE python3 .codex/skills/mvnf/scripts/mvnf.py --clean --retain-logs LmdbSnapshotForkReuseTest
+```
+
 ### Why the original build compiled LMDB twice
 
 In a Maven 3.10.0 reproduction, the compiler reported a changed dependency
@@ -136,10 +173,14 @@ during module verification immediately after a root quick install.
 Comparing the compiler's `dependencies.lst` files showed that 32 of 62 main
 classpath entries and 51 of 132 test entries switched from reactor build
 paths to local repository paths. Their JAR bytes, timestamps, sizes and
-classpath positions matched. Examples included `rdf4j-sail-base`,
-`rdf4j-queryalgebra-evaluation` and the `rdf4j-queryrender` tests JAR.
-Recompiling main sources also changed the main output directory on the
-test classpath.
+classpath positions matched. The 51 included all 32 main JARs plus 19
+test-only entries, including the `rdf4j-queryrender` tests JAR. For example,
+`rdf4j-sail-base` stayed at main position 4 and test position 19, counting
+from one. Its path under the workspace changed from
+`build/org.eclipse.rdf4j/` to `repository/org/eclipse/rdf4j/`. Recompiling
+795 main sources changed the class directory stamp at test position 1. Maven
+also recompiled 1,618 test sources. The next unchanged verification compiled
+zero sources and ran both selected tests on that revision.
 
 For a supported cold build, `mvnf` installs prerequisites with the target
 excluded. Verification compiles the target once against those installed

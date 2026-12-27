@@ -165,6 +165,36 @@ for goal in goals:"""))
         self.assertNotIn("direct_verified", receipt)
         self.assertNotIn("clean", self.fail_assertion(True))
 
+    def test_pristine_borrower_retries_verified_assertions_locally(self):
+        self.maven.write_text(self.maven.read_text().replace(
+            "if 'install' in args:", """
+workspace = Path(next(a.split('=', 1)[1] for a in args if a.startswith('-Dmaven.repo.local.head='))).parent
+if 'install' in args:
+    (workspace / 'repository/installed.jar').touch()
+    for name in ('rdf4j', 'rdf4j-core', 'rdf4j-core-sail'):
+        base = workspace / 'repository/org/eclipse/rdf4j' / name / '1'
+        base.mkdir(parents=True)
+        (base / (name + '-1.pom')).touch()""").replace("root = Path('.mvnf/workspaces/probe')", "root = workspace"))
+        self.assertEqual("verify", self.invoke("--workspace", "producer", named=False)[-1])
+        self.assertNotIn("clean", self.fail_assertion(True))
+        self.assertIn("shared snapshot", self.output)
+        receipt = self.workspace / "verified-install.json"
+        build = self.workspace / "build/org.eclipse.rdf4j/rdf4j-sail-lmdb/1"
+        (build / "surefire-reports/old.txt").touch()
+        before = len(self.calls.read_text().splitlines())
+        self.assertNotIn("clean", self.fail_assertion(True))
+        self.assertEqual(2, len(self.calls.read_text().splitlines()) - before)
+        evidence = json.loads(receipt.read_text())
+        self.assertEqual("compiled", evidence["retry"])
+        self.assertNotIn("direct_verified", evidence)
+
+        # The same snapshot does not authorize a retry if the test changed its class.
+        (self.root / "during").write_text("test-classes/ExampleTest.class")
+        self.invoke("--workspace", "mutated", named=False, selector="ExampleTest#assertion", status=1)
+        self.assertIn("shared snapshot", self.output)
+        mutated = self.workspace.parent / "mutated/verified-install.json"
+        self.assertEqual("prerequisites", json.loads(mutated.read_text())["retry"])
+
     def test_fresh_fork_dump_invalidates_prior_direct_assertion_proof(self):
         self.assertEqual('verify', self.invoke()[-1])
         (self.root / 'dump').touch()

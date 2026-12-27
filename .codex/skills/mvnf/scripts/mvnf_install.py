@@ -352,7 +352,7 @@ class BuildChoice:
     context: str = ""
     sources: dict[str, str] | None = None
     previous: str = ""
-    publish: bool = False
+    pristine: bool = False
     direct_verified: str = ""
     compiled_retry: bool = False
     test_only: bool = False
@@ -360,6 +360,10 @@ class BuildChoice:
     source_keys: dict[str, str] | None = None
     source_start: int = 0
     source_directories: dict[str, tuple[int, ...]] | None = None
+
+    @property
+    def publish(self) -> bool:
+        return self.pristine and self.install
 
     def check_test_jars(self, root: Path, paths: WorkspacePaths | None, module: str) -> None:
         # An empty fixture directory can skip test-jar packaging. A successful clean install
@@ -393,7 +397,7 @@ class BuildChoice:
             if any(repository.iterdir()):
                 self.reused_outputs = {"repository": _repository_digest(repository)}
             else:
-                self.publish = False
+                self.pristine = False
         except OSError as exc:
             self.sources = None
             print(f"[mvnf] Could not check dependencies before verify ({exc}). No install receipt will be saved.")
@@ -551,7 +555,7 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
         sources = _sources(repo_root, previous=hints, keys=keys, started_ns=started, directories=directories)
         choice = BuildChoice(clean=clean, context=context, sources=sources, source_keys=keys, source_start=started,
                              source_directories=directories)
-        choice.publish = paths is not None and not any(paths.repository.iterdir()) and not any(paths.build_root.iterdir())
+        choice.pristine = paths is not None and not any(paths.repository.iterdir()) and not any(paths.build_root.iterdir())
         if clean:
             choice.reason = "explicit clean"
             return choice
@@ -581,7 +585,7 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                     choice.verify_flags = ("clean",)
                     choice.reason = "initial prerequisite install"
                     return choice
-            if not choice.publish:
+            if not choice.pristine:
                 return rebuild("unverified existing workspace")
             if _default_model(repo_root, verify_cmd):
                 flags = initial_install_flags(repo_root, module)
@@ -621,7 +625,7 @@ def choose_build(repo_root: Path, paths: WorkspacePaths | None, module: str, mod
                     repo_root, paths, module, identity, choice.install_flags, source_current=current_inputs):
                 if admission is not None:
                     admission.close()  # Each borrower can run its own verify concurrently.
-                choice.publish = False
+                # Only the repository was copied. The local build is still pristine.
                 choice.install = False
                 choice.previous = "shared snapshot"
                 choice.reason = "restored dependencies into pristine workspace"
@@ -795,11 +799,11 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
                 print("[mvnf] Build inputs changed during this run. No install receipt saved.")
                 return
         # Check a new direct proof before trusting its first set of outputs.
-        # A pristine named producer begins with an empty build. A later producer
+        # A pristine named worker begins with an empty build. A later worker
         # needs the observed clean goal or an unchanged guarded local retry.
         compiled = (retry and assertions and module == "core/sail/lmdb"
                     and (choice.verify_flags == ("clean",) or choice.compiled_retry
-                         or choice.test_only or choice.publish))
+                         or choice.test_only or choice.pristine))
         check_copies = module.startswith("core/") and (
             compiled or choice.direct_verified == run_id or (retry and "classes" in choice.reused_outputs))
         resources = {} if check_copies else None
@@ -836,7 +840,7 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
         with temporary.open("x", encoding="utf-8") as out:
             json.dump(data, out, sort_keys=True, separators=(",", ":"))
         temporary.replace(receipt)
-        if paths and choice.publish and choice.install and "retry" not in data:
+        if paths and choice.publish and "retry" not in data:
             publish_shared_install(
                 root, paths, module,
                 _prerequisite_identity(choice, module), choice.install_flags,
