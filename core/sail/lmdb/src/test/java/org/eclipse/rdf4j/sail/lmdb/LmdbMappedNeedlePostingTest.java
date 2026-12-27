@@ -46,6 +46,41 @@ class LmdbMappedNeedlePostingTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@Test
+	void prefixCountsComparePostingWorkWithPageProofs(@TempDir File directory) throws Exception {
+		var labels = new ArrayList<Literal>(SIZE);
+		for (int i = 0; i < SIZE; i++) {
+			labels.add(VF.createLiteral((i == 0 ? "Com" : i == 1 ? "Rare" : "xCom") + "-label-" + i));
+		}
+		seed(directory, labels);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
+		var repo = new SailRepository(store);
+		try (var reader = repo.getConnection()) {
+			assertTrue(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+			assertEquals(0, store.getBackingStore().directAdjacencyStore().snapshotMetrics().pass3SourceVisits);
+			for (String filter : new String[] { "REGEX(?o, '^%s')", "STRSTARTS(?o, '%s')" }) {
+				for (String prefix : new String[] { "Com", "Rare" }) {
+					var query = (SailTupleQuery) reader.prepareTupleQuery(
+							"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER "
+									+ filter.formatted(prefix) + " }");
+					query.setIncludeInferred(false);
+					query.setLmdbResultCacheRequested(false);
+					boolean broad = prefix.equals("Com");
+					var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					long candidates = work(plan, "lexicalCandidateIdsActual");
+					assertEquals(broad ? 0 : 1, candidates, filter.formatted(prefix));
+					assertTrue(work(plan, broad ? "lexicalCountPagesActual" : "predicatePostingCountsActual") > 0,
+							plan::toString);
+					try (var result = query.evaluate()) {
+						assertEquals(broad ? "2" : "1", result.next().getValue("n").stringValue());
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
 	void filtersShareCandidatesWithoutSharingTruth(@TempDir File directory) throws Exception {
 		var labels = new ArrayList<Literal>(SIZE);
 		for (int i = 0; i < SIZE; i++) {

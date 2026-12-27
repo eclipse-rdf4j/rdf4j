@@ -764,9 +764,14 @@ final class LmdbNativeLexicalPageBounds {
 				if (guard.absent()) {
 					return BigInteger.ZERO;
 				}
+				// A containment posting cannot prove a prefix. Compare its candidate lookups
+				// with one bounds check per page before opening a potentially broad stream.
+				boolean prefixPages = union == null && recipe != null && predicate != null && operation != null
+						&& operation.startsNeedle() != null
+						&& preferPrefixPages(row, pattern.p.constant, operation.startsNeedle(), view, predicate);
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
-				if (recipe != null || union != null || postings || measure != null || trigram != 0) {
+				if (!prefixPages && (recipe != null || union != null || postings || measure != null || trigram != 0)) {
 					long hits = union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
 					if (hits < 0 && (recipe != null || union != null)) {
 						var candidates = union != null ? union.resolve(view, row)
@@ -843,8 +848,8 @@ final class LmdbNativeLexicalPageBounds {
 						return null;
 					}
 				}
-				if (!LmdbNativeDistinctRootCount.eligible(view)
-						|| !worthReducing(view, predicate, row.source.nativeValueCodec())) {
+				if (!prefixPages && (!LmdbNativeDistinctRootCount.eligible(view)
+						|| !worthReducing(view, predicate, row.source.nativeValueCodec()))) {
 					return null;
 				}
 				try (var pages = view.openPageCursor();
@@ -973,6 +978,15 @@ final class LmdbNativeLexicalPageBounds {
 				}
 			}
 		}
+	}
+
+	private static boolean preferPrefixPages(RowState row, long predicate, String prefix, NativeAdjacency view,
+			LmdbNativePagePredicate bounds) {
+		var metadata = row.source.accessMetadata();
+		var profile = metadata == null ? null : metadata.lexicalPostings(predicate, prefix, false);
+		return profile != null && profile.maximumIds() > 0 && LmdbNativeDistinctRootCount.eligible(view)
+				&& profile.maximumIds() >= view.pageCount()
+				&& worthReducing(view, bounds, row.source.nativeValueCodec());
 	}
 
 	// Only bypass parallel competition when a bounded sample indicates little residual work. The sample
