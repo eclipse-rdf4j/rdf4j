@@ -56,6 +56,11 @@ class LmdbDerivedConditionResultTest {
 	private static final String STAR = "?s ex:q1 ?v1 . ?s ex:q2 ?v2 . ?s ex:q3 ?v3 ";
 	private static final String ODD = "\"[13579]$\"";
 
+	/** The outer rows bind ?z where ?v3 has a rank. */
+	private static final String RANKED = "?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } ";
+	private static final String INNER_STAR = "?t ex:q1 ?w1 . ?t ex:q2 ?w2 ";
+	private static final String BODY_TESTS_Z = INNER_STAR + "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?z))";
+
 	private final Map<String, String> previous = new LinkedHashMap<>();
 	private SailRepository lmdb;
 	private SailRepository memory;
@@ -111,6 +116,14 @@ class LmdbDerivedConditionResultTest {
 					}
 				}
 			}
+			// two outer rows, one with a score, and the one match of a body, with a label but without a mark
+			connection.add(iri("a"), iri("w"), VF.createLiteral(1));
+			connection.add(iri("a"), iri("score"), VF.createLiteral(5));
+			connection.add(iri("b"), iri("w"), VF.createLiteral(1));
+			connection.add(iri("body"), iri("h1"), iri("x1"));
+			connection.add(iri("body"), iri("h2"), iri("x2"));
+			connection.add(iri("x1"), iri("label"), VF.createLiteral(7));
+			connection.add(iri("x2"), iri("remark"), VF.createLiteral(7));
 			connection.commit();
 		}
 	}
@@ -255,12 +268,64 @@ class LmdbDerivedConditionResultTest {
 		assertRowsOfTheMemoryStore(pattern);
 	}
 
+	/**
+	 * The body has one match for every outer row, and its OPTIONAL has a match or none. The test in the body is on the
+	 * score of the outer row, which only {@code b} does not have.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "EXISTS, label, b", "EXISTS, remark, b", "NOT EXISTS, label, a", "NOT EXISTS, remark, a" })
+	void theOuterRowDecidesATestOfItsVariableInABody(String test, String optional, String expected) {
+		String query = "PREFIX ex: <" + NS + "> SELECT ?o WHERE { ?o ex:w ?w OPTIONAL { ?o ex:score ?z } FILTER " + test
+				+ " { ?s ex:h1 ?v1 . ?s ex:h2 ?v2 OPTIONAL { ?v1 ex:" + optional + " ?l } FILTER(!BOUND(?z)) } }";
+		List<String> rows = List.of("o=" + iri(expected) + " ");
+
+		assertThat(rows(memory, query)).as("the rows of the memory store").isEqualTo(rows);
+		assertThat(rows(lmdb, query)).isEqualTo(rows);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			// the filter tests a variable of the outer row that the OPTIONAL does not have
+			RANKED + "FILTER EXISTS { " + BODY_TESTS_Z + " }",
+			RANKED + "FILTER NOT EXISTS { " + BODY_TESTS_Z + " }",
+			RANKED + "FILTER EXISTS { " + INNER_STAR + "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?z) && ?w1 != ?w2) }",
+			RANKED + "FILTER EXISTS { " + INNER_STAR
+					+ "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?z)) FILTER(!BOUND(?l)) }",
+			RANKED + "FILTER EXISTS { ?s ex:q2 ?v2 FILTER NOT EXISTS { " + BODY_TESTS_Z + " } }",
+			RANKED + "FILTER EXISTS { { " + BODY_TESTS_Z + " } UNION { ?t ex:nothing ?n } }",
+			RANKED + "FILTER EXISTS { SELECT ?w1 ?z { " + BODY_TESTS_Z + " } }",
+			RANKED + "BIND(EXISTS { " + BODY_TESTS_Z + " } AS ?e)",
+			RANKED + "LATERAL { " + BODY_TESTS_Z + " }",
+			RANKED + "OPTIONAL { " + BODY_TESTS_Z + " }",
+			"VALUES (?v3 ?z) { (ex:o1 UNDEF) (ex:o2 1) } FILTER EXISTS { " + BODY_TESTS_Z + " }",
+			// the OPTIONAL has the variable, and the outer row can bind it as well
+			"?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?l } FILTER EXISTS { " + INNER_STAR
+					+ "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?l)) }",
+			"?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?l } FILTER NOT EXISTS { " + INNER_STAR
+					+ "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?l)) }",
+			"VALUES (?v3 ?l) { (ex:o1 UNDEF) (ex:o2 1) } FILTER EXISTS { " + INNER_STAR
+					+ "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?l)) }",
+			// an earlier pattern of the same group can bind the variable
+			STAR + "OPTIONAL { ?v2 ex:rank ?z } OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?z))",
+			STAR + "OPTIONAL { ?v2 ex:near ?l } OPTIONAL { ?v1 ex:near ?l } FILTER(!BOUND(?l))",
+			// a BIND in the body reads the variable of the outer row
+			RANKED + "FILTER EXISTS { " + INNER_STAR + "BIND(COALESCE(?z, 7) AS ?x) FILTER(?x = 7) }",
+			RANKED + "FILTER EXISTS { " + INNER_STAR + "BIND(!BOUND(?z) AS ?x) FILTER(?x) }",
+			RANKED + "FILTER EXISTS { " + INNER_STAR
+					+ "BIND(IF(BOUND(?z), STR(?w1), STR(?w2)) AS ?x) FILTER(REGEX(?x, \"9$\")) }" })
+	void theRowsOfATestOfAVariableBoundElsewhereAreThoseOfAMemoryStore(String pattern) {
+		assertRowsOfTheMemoryStore(pattern);
+	}
+
 	/** A binding the caller sets on the query is there in every row, also where the condition is tested. */
 	@ParameterizedTest
 	@CsvSource(delimiter = '|', quoteCharacter = '~', value = {
 			"l | OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?l))",
 			"v1 | OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?l))",
 			"v2 | OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?l))",
+			"z | OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?z))",
+			"z | FILTER EXISTS { " + BODY_TESTS_Z + " }",
+			"z | FILTER NOT EXISTS { " + BODY_TESTS_Z + " }",
 			"v1 | BIND(STR(?v1) AS ?x) FILTER(REGEX(?x, '[13579]$'))",
 			"v2 | BIND(STR(?v1) AS ?x) FILTER(REGEX(?x, '[13579]$'))",
 			"t | OPTIONAL { ?v1 ex:rank ?t . ?v1 ex:tag ?l } FILTER(!BOUND(?l))",

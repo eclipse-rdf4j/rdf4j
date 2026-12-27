@@ -60,7 +60,8 @@ import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
  * unbound exactly when {@code f} fails, and only {@code BOUND(x)} can tell an unbound variable from a failed
  * expression.</li>
  * <li>{@code Filter(!BOUND(l), LeftJoin(L, R))} becomes {@code Filter(NOT EXISTS(R), L)} when a row of {@code R} always
- * binds {@code l}. No row that passes binds a variable of {@code R} alone, so none of those may be used elsewhere.</li>
+ * binds {@code l} and nothing else can, not even the row of an enclosing EXISTS. No row that passes binds a variable of
+ * {@code R} alone, so none of those may be used elsewhere.</li>
  * </ul>
  * A filter is restated only if the join below has an operand the new condition does not need: the expression of a BIND
  * is evaluated twice for a row that passes, which pays off only if the condition is then tested on fewer rows.
@@ -263,9 +264,11 @@ final class LmdbDerivedFilterConditionOptimizer implements QueryOptimizer {
 
 	/** Reads {@code OPTIONAL R FILTER(!BOUND(l))} as {@code FILTER NOT EXISTS R}, or returns null. */
 	private static Filter asNotExists(Filter filter, TupleExpr root, Set<String> callerNames) {
-		if (!(filter.getCondition() instanceof Not not) || !(not.getArg() instanceof Bound)) {
+		if (!(filter.getCondition() instanceof Not not) || !(not.getArg() instanceof Bound bound)
+				|| bound.getArg().hasValue()) {
 			return null;
 		}
+		String tested = bound.getArg().getName();
 		TupleExpr node = filter.getArg();
 		while (node instanceof Filter crossed && isMovable(crossed)) {
 			node = crossed.getArg();
@@ -283,7 +286,12 @@ final class LmdbDerivedFilterConditionOptimizer implements QueryOptimizer {
 		Set<String> optionalOnly = new HashSet<>(shared);
 		shared.retainAll(requiredNames);
 		optionalOnly.removeAll(requiredNames);
-		if (!someOperandIsNotNeeded(required, shared) || optionalOnly.stream().anyMatch(callerNames::contains)
+		if (!optionalOnly.contains(tested) || !absent.getAssuredBindingNames().contains(tested)) {
+			// The OPTIONAL does not decide whether this variable is bound, the outer row of an EXISTS can.
+			return null;
+		}
+		Set<String> visibleOutside = BindingScopeAnalysis.outerScope(filter, callerNames).possible();
+		if (!someOperandIsNotNeeded(required, shared) || optionalOnly.stream().anyMatch(visibleOutside::contains)
 				|| new UseFinder(optionalOnly, absent, filter.getCondition()).isUsedIn(root)) {
 			return null;
 		}
@@ -293,7 +301,10 @@ final class LmdbDerivedFilterConditionOptimizer implements QueryOptimizer {
 		return restated;
 	}
 
-	/** Asks {@link OptionalNegatedBoundSemantics} through the shape of the filter it is made for. */
+	/**
+	 * Asks {@link OptionalNegatedBoundSemantics} through the shape of the filter it is made for. The answer is only
+	 * valid for a variable that the OPTIONAL can bind: the shape does not have any other variable in the first place.
+	 */
 	private static boolean passesUnmatchedRowsOnly(ValueExpr negatedBound, LeftJoin optional) {
 		Filter tested = new Filter(optional.clone(), negatedBound.clone());
 		BindingUniverse universe = BindingUniverse.from(tested, PhysicalProperties.ANY);

@@ -19,9 +19,12 @@ import java.util.List;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
@@ -35,6 +38,7 @@ import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -46,6 +50,9 @@ class LmdbDerivedFilterConditionTest {
 	private static final String ABSENT = "OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?l))";
 	private static final String ABSENT_WITH_T = STAR
 			+ "OPTIONAL { ?v1 ex:tag ?t . ?v1 ex:rank ?l } FILTER(!BOUND(?l))";
+	/** A star of an EXISTS body, and an OPTIONAL that does not have the variable the filter tests. */
+	private static final String BODY_TESTS_Z = "?t ex:q1 ?w1 . ?t ex:q2 ?w2 "
+			+ "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?z))";
 	private static final BindingSet T_OF_THE_CALLER = new ListBindingSet(List.of("t"),
 			SimpleValueFactory.getInstance().createLiteral(1));
 
@@ -140,6 +147,84 @@ class LmdbDerivedFilterConditionTest {
 		assertThat(optionals(root)).as(root.toString()).isNotEmpty();
 	}
 
+	/**
+	 * Whether the row outside binds the variable is a question the OPTIONAL inside cannot answer, so the test stays and
+	 * the query does not get another NOT EXISTS.
+	 */
+	@ParameterizedTest
+	@CsvSource(delimiter = '|', value = {
+			// the variable is not one of the OPTIONAL
+			"z | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } FILTER EXISTS { " + BODY_TESTS_Z + " }",
+			"z | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } FILTER NOT EXISTS { " + BODY_TESTS_Z + " }",
+			"z | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } FILTER EXISTS { ?s ex:q2 ?v2 FILTER NOT EXISTS { "
+					+ BODY_TESTS_Z + " } }",
+			"z | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } FILTER EXISTS { SELECT ?w1 ?z { " + BODY_TESTS_Z + " } }",
+			"z | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } LATERAL { " + BODY_TESTS_Z + " }",
+			"z | ?s ex:q3 ?v3 OPTIONAL { SERVICE <urn:x:other> { ?v3 ex:rank ?z } } FILTER EXISTS { " + BODY_TESTS_Z
+					+ " }",
+			"z | VALUES (?v3 ?z) { (ex:a UNDEF) (ex:b 1) } FILTER EXISTS { " + BODY_TESTS_Z + " }",
+			// it is one of the OPTIONAL, and the outer row can have a value for it
+			"l | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?l } FILTER EXISTS { ?t ex:q1 ?v1 . ?t ex:q2 ?v2 " + ABSENT + " }",
+			"l | ?s ex:q3 ?v3 OPTIONAL { SERVICE <urn:x:other> { ?v3 ex:rank ?l } } "
+					+ "FILTER EXISTS { ?t ex:q1 ?v1 . ?t ex:q2 ?v2 " + ABSENT + " }",
+			"l | VALUES (?v3 ?l) { (ex:a UNDEF) (ex:b 1) } FILTER EXISTS { ?t ex:q1 ?v1 . ?t ex:q2 ?v2 " + ABSENT
+					+ " }",
+			"l | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?l } FILTER EXISTS { SELECT ?v1 ?l { ?t ex:q1 ?v1 . ?t ex:q2 ?v2 "
+					+ ABSENT + " } }",
+			// an earlier pattern of the same group can bind it
+			"l | " + STAR + "OPTIONAL { ?v2 ex:near ?l } " + ABSENT })
+	void aTestOfAVariableThatCanHaveAValueWithoutTheOptionalStays(String name, String pattern) {
+		QueryRoot root = beforeTheSearch(pattern, EmptyBindingSet.getInstance());
+
+		assertThat(testedNames(root)).as(root.toString()).contains(name);
+		assertThat(existsTests(root)).as(root.toString())
+				.hasSizeLessThanOrEqualTo(pattern.split("EXISTS", -1).length - 1);
+	}
+
+	/** Only the OPTIONAL that binds the variable is read as a NOT EXISTS, the one after it stays. */
+	@Test
+	void theOptionalThatBindsTheTestedVariableIsTheNotExists() {
+		QueryRoot root = beforeTheSearch(
+				STAR + "OPTIONAL { ?v2 ex:rank ?z } OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?z))",
+				EmptyBindingSet.getInstance());
+
+		assertThat(optionals(root)).as(root.toString())
+				.singleElement()
+				.satisfies(optional -> assertThat(VarNameCollector.process(optional.getRightArg()))
+						.containsExactlyInAnyOrder("v1", "l"));
+		assertThat(existsTests(root)).as(root.toString())
+				.singleElement()
+				.satisfies(exists -> assertThat(VarNameCollector.process(exists.getSubQuery()))
+						.containsExactlyInAnyOrder("v2", "z"));
+	}
+
+	/** With and without the step that writes the value into the query. */
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void aTestOfAVariableTheCallerSetsIsNotAnAbsentOptional(boolean assigned) {
+		BindingSet z = new ListBindingSet(List.of("z"), SimpleValueFactory.getInstance().createLiteral(1));
+		BindingSet written = assigned ? z : EmptyBindingSet.getInstance();
+
+		QueryRoot group = beforeTheSearch(STAR + "OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?z))", written, z);
+		assertThat(existsTests(group)).as(group.toString()).isEmpty();
+		QueryRoot body = beforeTheSearch("?s ex:q3 ?v3 FILTER NOT EXISTS { " + BODY_TESTS_Z + " }", written, z);
+		assertThat(existsTests(body)).as(body.toString()).hasSizeLessThanOrEqualTo(1);
+	}
+
+	/** The outer row can bind the variable of the BIND, so the filter reads that variable and not the expression. */
+	@Test
+	void aVariableTheOuterRowBindsIsNotTheOneOfTheBind() {
+		QueryRoot root = beforeTheSearch("?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?x } FILTER EXISTS { "
+				+ "?t ex:q1 ?v1 . ?t ex:q2 ?v2 BIND(STR(?v1) AS ?x) FILTER(REGEX(?x, \"[13]$\")) }",
+				EmptyBindingSet.getInstance());
+
+		assertThat(filters(root)).as(root.toString())
+				.anySatisfy(filter -> {
+					assertThat(filter.getCondition()).isInstanceOf(Regex.class);
+					assertThat(VarNameCollector.process(filter.getCondition())).containsExactly("x");
+				});
+	}
+
 	/** The first optimizer writes the value into the pattern, which then has one variable less. */
 	@Test
 	void anOptionalWithAValueTheCallerSetsIsANotExists() {
@@ -199,5 +284,28 @@ class LmdbDerivedFilterConditionTest {
 			}
 		});
 		return optionals;
+	}
+
+	private static List<String> testedNames(QueryRoot root) {
+		List<String> names = new ArrayList<>();
+		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Bound bound) {
+				names.add(bound.getArg().getName());
+			}
+		});
+		return names;
+	}
+
+	private static List<Exists> existsTests(QueryRoot root) {
+		List<Exists> tests = new ArrayList<>();
+		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Exists exists) {
+				tests.add(exists);
+				super.meet(exists);
+			}
+		});
+		return tests;
 	}
 }
