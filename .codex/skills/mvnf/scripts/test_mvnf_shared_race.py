@@ -91,7 +91,7 @@ elif args[-1] == "verify":
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.addCleanup(self.pool.shutdown)
 
-    def start(self, name, *, observe_cache=False, edit_during_copy=None):
+    def start(self, name, *, observe_cache=False, edit_during_copy=None, edit_staged=False):
         launcher = [sys.executable, "-B", "-u"]
         if observe_cache:
             # Observe entry to the real global cache lock in this subprocess.
@@ -124,6 +124,32 @@ sys.argv.pop(0)
 sys.path.insert(0, os.path.dirname(sys.argv[0]))
 runpy.run_path(sys.argv[0], run_name='__main__')
 """, str(edit_during_copy)])
+        if edit_staged:
+            # A real borrower rechecks its inputs after the stage was hashed.
+            launcher.extend(["-c", """
+import os, runpy, sys
+from pathlib import Path
+active = False
+def observe(event, args):
+    global active
+    if event == 'os.mkdir' and args[0] == 'files':
+        active = True
+    if not active or event != 'os.scandir' or args[0] != str(Path.cwd() / 'core/dependency/src'):
+        return
+    active = False
+    stage, = Path('.mvnf/shared-installs-v1').glob('stage-*/files')
+    for name in ('dependency-1.jar', 'dependency-1.pom'):
+        file = stage / 'example/dependency/1' / name
+        before = file.stat()
+        assert file.read_text() == 'producer'
+        file.write_text('replaced')
+        os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+    Path('edited-stage').touch()
+sys.addaudithook(observe)
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""])
         worker = subprocess.Popen(
             [*launcher, str(Path(__file__).with_name("mvnf.py")), "--workspace", name,
              "core/target", "--mvn", str(self.fake), "--retain-logs", "--", "-Dtest=Test#" + name],
@@ -280,6 +306,18 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             yield reader
         finally:
             os.close(cache)
+
+    def test_changed_private_stage_cannot_certify_a_stale_dependency(self):
+        (self.root / "core/dependency/src").mkdir()
+        producer, _ = self.start("producer")
+        self.finish(producer)
+        consumer, decision = self.start("consumer", edit_staged=True)
+        output = self.finish(consumer)
+        self.assertTrue((self.root / "edited-stage").is_file())
+        dependency = self.workspaces / "consumer/repository/example/dependency/1/dependency-1.jar"
+        self.assertEqual("consumer", dependency.read_text(), decision + output)
+        self.assertTrue((self.root / "consumer.installed").exists())
+        self.assertNotIn("shared snapshot", output)
 
     def test_changing_tail_during_restore_requires_private_install(self):
         self.check_changed_during_restore(".m2_repo/maven-metadata-local.xml")

@@ -122,7 +122,7 @@ def _signature(info: os.stat_result):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _copy_verified_tree(source: int, destination: int, key: str, *, publish: bool) -> tuple[str, set[str]]:
+def _copy_verified_tree(source: int, destination: int, key: str, *, publish: bool) -> tuple[str, set[str], tuple]:
     """Hash the actual copied filenames and bytes. Reject links and changing producers."""
     digest = hashlib.sha256(bytes.fromhex(key))
     artifacts = set()
@@ -132,6 +132,7 @@ def _copy_verified_tree(source: int, destination: int, key: str, *, publish: boo
     def visit(parent: int, target: int, prefix: str, depth: int):
         nonlocal remaining, entries
         before = _signature(os.fstat(parent))
+        copied_entries = {}
         for name in sorted(os.listdir(parent)):
             entries -= 1
             if entries < 0 or depth > 48:
@@ -143,7 +144,7 @@ def _copy_verified_tree(source: int, destination: int, key: str, *, publish: boo
                 digest.update(b"d")
                 os.mkdir(name, 0o700, dir_fd=target)
                 with _directory(parent, name) as child, _directory(target, name) as output:
-                    visit(child, output, path + "/", depth + 1)
+                    copied_entries[name] = visit(child, output, path + "/", depth + 1)
                 continue
             if name.endswith((".jar", ".war", ".pom")):
                 artifacts.add(path)
@@ -165,12 +166,36 @@ def _copy_verified_tree(source: int, destination: int, key: str, *, publish: boo
                 if not stat.S_ISREG(result.st_mode) or result.st_nlink != 1 or result.st_size != info.st_size:
                     raise ValueError("invalid private installation copy")
                 os.fchmod(copied.fileno(), 0o400 if publish else 0o600)
+                # Bind the bytes being hashed, before checking the remaining files and source inputs.
+                copied_entries[name] = (_signature(os.fstat(copied.fileno())), None)
                 digest.update(b"f" + hashlib.file_digest(copied, "sha256").digest())
         if before != _signature(os.fstat(parent)):
             raise ValueError("changing installation tree")
+        return _signature(os.fstat(target)), copied_entries
 
-    visit(source, destination, "", 0)
-    return digest.hexdigest(), artifacts
+    staged = visit(source, destination, "", 0)
+    return digest.hexdigest(), artifacts, staged
+
+
+def _stage_matches(staging: int, staged: tuple) -> bool:
+    """Recheck the same descriptor-relative tree immediately before handing it over."""
+    def matches(parent: int, signature: tuple, children: dict) -> bool:
+        if _signature(os.fstat(parent)) != signature or set(os.listdir(parent)) != children.keys():
+            return False
+        for name, (expected, members) in children.items():
+            if members is None:
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _signature(info) != expected:
+                    return False
+            else:
+                with _directory(parent, name) as nested:
+                    if not matches(nested, expected, members):
+                        return False
+        return _signature(os.fstat(parent)) == signature
+
+    with _directory(staging, "files") as output:
+        return matches(output, *staged) and os.path.samestat(
+            os.fstat(output), os.stat("files", dir_fd=staging, follow_symlinks=False))
 
 
 def _owned(fd: int) -> bool:
@@ -305,7 +330,7 @@ def _transfer(root: Path, paths: WorkspacePaths, module: str, identity: str,
             os.mkdir("files", 0o700, dir_fd=staging)
             output = directory(staging, "files")
             if publish:
-                digest, artifacts = _copy_verified_tree(repository, output, key, publish=True)
+                digest, artifacts, staged = _copy_verified_tree(repository, output, key, publish=True)
                 # A later file may have changed before its own copy began.
                 # Recheck the verified head before the private stage becomes visible.
                 if source_current is not None and not source_current():
@@ -318,16 +343,19 @@ def _transfer(root: Path, paths: WorkspacePaths, module: str, identity: str,
                         # Reproducibility failed. Refuse both generations for this key.
                         os.mkdir("conflict", 0o700, dir_fd=prior)
                     return False
+                if not _stage_matches(staging, staged):
+                    return False
                 os.rename("files", digest, src_dir_fd=staging, dst_dir_fd=staging)
                 os.rename(stage, key, src_dir_fd=cache, dst_dir_fd=cache)
                 stage = None
             else:
-                digest, _ = _copy_verified_tree(source, output, key, publish=False)
+                digest, _, staged = _copy_verified_tree(source, output, key, publish=False)
                 # The source tree or base repository can change even during an
                 # uncontended transfer. Check before exposing the private head.
                 if source_current is not None and not source_current():
                     return False
-                if digest != expected_digest or os.listdir(build) or os.listdir(repository):
+                if (digest != expected_digest or not _stage_matches(staging, staged)
+                        or os.listdir(build) or os.listdir(repository)):
                     return False
                 # A single atomic rename replaces only the original empty private head.
                 current = os.stat("repository", dir_fd=workspace, follow_symlinks=False)

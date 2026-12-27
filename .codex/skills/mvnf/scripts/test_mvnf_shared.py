@@ -117,6 +117,43 @@ class SharedInstallTest(unittest.TestCase):
         self.assertFalse(self.hit())
         self.assertEqual(self.produced.read_bytes(), b"published")
 
+    def test_changed_staged_output_cannot_publish(self):
+        def change_output():
+            stage, = self.cache.glob("stage-*/files")
+            output = stage / self.artifact
+            output.chmod(0o600)
+            output.write_bytes(b"rewritten")
+            return True
+
+        mvnf_shared.publish_shared_install(self.root, self.writer, self.module, self.key, source_current=change_output)
+        self.assertEqual([], list(self.cache.iterdir()))
+        self.assertEqual(b"published", self.produced.read_bytes())
+
+    def test_changed_staged_inventory_never_reaches_the_borrower(self):
+        self.publish()
+
+        def change_output():
+            stage, = self.cache.glob("stage-*/files")
+            if action == "add":
+                (stage / "other.jar").write_bytes(b"other")
+            elif action == "remove":
+                (stage / self.artifact).unlink()
+            elif action == "replace":
+                stage.rename(stage.parent / "original")
+                stage.mkdir()
+            elif action == "link":
+                (stage / "extra").symlink_to(self.writer.repository)
+            return True
+
+        for action in ("add", "remove", "replace", "link"):
+            with self.subTest(action=action):
+                self.assertFalse(mvnf_shared.prepare_shared_install(
+                    self.root, self.reader, self.module, self.key, source_current=change_output))
+                self.assertEqual([], list(self.reader.repository.iterdir()))
+                self.assertEqual([], list(self.cache.glob("stage-*")))
+        self.assertTrue(self.hit())
+        self.assertEqual(self.borrowed.read_bytes(), b"published")
+
     def test_same_identity_with_different_bytes_is_quarantined(self):
         self.publish()
         self.publish()
