@@ -49,6 +49,9 @@ with reliable file identities and change times and cooperative ownership of the 
   selector such as `LmdbShutdownProgressTest#asynchronousRefundsReportOnlyNewLowsOnTheClosingStore`, with
   no extra arguments. The equivalent explicit module form also works, for example
   `python3 .codex/skills/mvnf/scripts/mvnf.py core/sail/lmdb -- -DskipITs -Dtest=LmdbShutdownProgressTest`.
+  The module form accepts `-DskipITs` or `-DskipITs=true` before or after a single `-Dtest=...`.
+  Use this form for lists and nested classes, for example
+  `python3 .codex/skills/mvnf/scripts/mvnf.py core/model -- '-Dtest=SimpleIRITest,SimpleBNodeTest' -DskipITs`.
   The runner compares the fresh Surefire XML with the Maven summary. A different lifecycle, integration
   test, launcher or unsupported toolchain uses normal verification. The project's Java release target remains 25.
 - An invalid or missing receipt, an unsupported input layout, a failed verification or a detected edit during

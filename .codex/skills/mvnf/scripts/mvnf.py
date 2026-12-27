@@ -585,12 +585,13 @@ def main() -> int:
             _TargetScope(repo_root).require_local(module_dir)
             module = module_dir.relative_to(repo_root).as_posix()
             test_selector = None
-            # This explicit module form produces exactly the same Maven arguments
-            # as a unit selector. Without -DskipITs, Failsafe must still run.
-            if (not args.it and len(passthrough_args) == 2 and passthrough_args[0] == "-DskipITs"
-                    and passthrough_args[1].startswith("-Dtest=") and passthrough_args[1][7:]):
-                test_selector = passthrough_args[1][7:]
-                passthrough_args = []
+            # The two distinct unit-test properties can appear in either order.
+            # Inspect a copy so all other arguments retain their original order.
+            if not args.it and len(passthrough_args) == 2:
+                skip, tests = sorted(passthrough_args)
+                if skip in ("-DskipITs", "-DskipITs=true") and tests.startswith("-Dtest=") and tests[7:]:
+                    test_selector = tests[7:]
+                    passthrough_args = []
         else:
             module, test_selector = _infer_module_and_selector(repo_root, args.target.strip(), args.module)
 
