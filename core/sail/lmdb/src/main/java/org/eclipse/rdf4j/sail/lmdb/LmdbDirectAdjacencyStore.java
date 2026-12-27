@@ -4619,6 +4619,51 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 						: null;
 	}
 
+	int skippablePostingFrames(LmdbAdjacencyReadView view, long predicate, boolean explicit, String needle,
+			long ids, boolean lower, int minimum) {
+		if (!explicit || minimum <= 0 || minimum > Long.SIZE || needle.length() > Long.SIZE) {
+			return 0;
+		}
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		if (ordinal < 0 || hasApplicableRows(view, incoming, predicate)) {
+			return 0;
+		}
+		var base = view.base();
+		var facts = base.eager(ordinal, incoming);
+		if (facts == null || facts.characters == null || facts.changes != null) {
+			return 0;
+		}
+		// Only the direct cursor currently installs FrameRange. Never promote a plane to price it.
+		var shared = base.csfBase().sharedPartitionLookupIfPresent(ordinal, incoming);
+		if (shared != null && shared.neighborsDecoded()) {
+			return 0;
+		}
+		var frame = facts.characters.orderedFrames(needle, lower, ids);
+		if (frame == null) {
+			return 0;
+		}
+		var keys = base.keyDomain(ordinal, incoming);
+		if (keys == null || facts.pages != keys.pageCount()) {
+			return 0;
+		}
+		// Read only resident block fences, never posting payloads. Charge each frame once,
+		// even when neighbouring frames share a page. A clipped proof earns no discount.
+		int skipped = 0;
+		int remaining = 256;
+		for (int i = 0; frame != null && i < 32 && remaining > 0; i++, frame = frame.previous) {
+			long first = keys.firstPageEndingAtOrAfter(frame.base);
+			long count = keys.firstPageStartingAfter(frame.last) - first;
+			if (count > 0 && count <= NativeLmdbQuerySource.NativeAdjacency.LEXICAL_GROUP_PAGES && count <= remaining) {
+				remaining -= (int) count;
+				if (facts.shorterThan(first, (int) count, minimum)) {
+					skipped++;
+				}
+			}
+		}
+		return skipped;
+	}
+
 	LexicalPostingProfile lexicalPostings(LmdbAdjacencyReadView view, long predicate, boolean explicit, String needle,
 			boolean lower) {
 		long ordinal = completeBasePredicateOrdinal(view, predicate, false);

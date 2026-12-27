@@ -1064,6 +1064,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public int skippablePostingFrames(long predicate, String needle, long ids, boolean lower, int minimum) {
+		return synthetic(predicate) ? 0
+				: backingAccessMetadata().skippablePostingFrames(predicate, needle, ids, lower, minimum);
+	}
+
+	@Override
 	public OptionalLong exactDegreeSquareSum(StorageRequest request) {
 		return requestUsesBackingIds(request) ? backingAccessMetadata().exactDegreeSquareSum(request)
 				: OptionalLong.empty();

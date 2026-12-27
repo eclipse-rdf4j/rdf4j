@@ -35,7 +35,7 @@ final class LmdbLexicalPostingBlock {
 	private static final int DIRECTORY_BYTES = BASE_BYTES + GROUPS * Integer.BYTES;
 
 	private final LmdbAdjacencySharedCharge charge;
-	private final long base;
+	final long base;
 	private final int shift;
 	private final char[] narrow;
 	private final int[] wide;
@@ -47,7 +47,7 @@ final class LmdbLexicalPostingBlock {
 	final LmdbLexicalPostingBlock previous;
 	final long bytes;
 	final int count;
-	private final long last;
+	final long last;
 	final boolean ordered;
 
 	static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids,

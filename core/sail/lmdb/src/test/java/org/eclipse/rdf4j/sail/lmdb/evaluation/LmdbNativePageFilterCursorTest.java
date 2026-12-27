@@ -59,6 +59,7 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -1604,6 +1605,92 @@ final class LmdbNativePageFilterCursorTest {
 		} finally {
 			row.memoryScope.close();
 		}
+	}
+
+	@Test
+	void frameDiscountKeepsFullScanSortAndExpansionCeilings() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(100_000));
+		long ids = 16 * 4096 + 1;
+		long sort = (ids - 1) * 12;
+		when(metadata.lexicalPostings(11, "aaa", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(ids, ids, 0, sort, 0));
+		when(metadata.skippablePostingFrames(11, "aaa", ids, false, 3)).thenReturn(8);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 200_000D, null,
+				new PatternPlan.Population(200_000, -1, -1));
+		var start = new LmdbNativeLexicalCandidates.Start(pattern, containsFilter("aaa"), 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		var offer = start.offer(row);
+		assertThat(offer.ids()).isEqualTo(ids);
+		var work = offer.quote().streaming();
+		assertThat(work.expected(Feature.SORT_N_LOG2_N)).isEqualTo(sort / 2D);
+		assertThat(work.high(Feature.SORT_N_LOG2_N)).isEqualTo(sort);
+		assertThat(work.high(Feature.INDEX_SEEK)).isEqualTo(32D);
+		assertThat(work.high(Feature.ADJACENCY_PROBE)).isEqualTo(ids);
+		assertThat(work.high(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(100_000 + ids);
+		assertThat(work.high(Feature.SCANNED_ROW)).isEqualTo(100_000 + 2 * ids + 32);
+		verify(source, never()).newProbe(any());
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void optionalFrameMaskRefusalKeepsTheResidualAndMultiplicity(boolean funded) {
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance(), target);
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 200_000D, null,
+				new PatternPlan.Population(200_000, -1, -1));
+		var filter = containsFilter("aaa");
+		var start = new LmdbNativeLexicalCandidates.Start(pattern, filter, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		var view = mock(NativeAdjacency.class);
+		when(view.lexicalCandidateBatches(eq("aaa"), eq(false), any())).thenAnswer(call -> {
+			NativeAdjacency.LexicalPostingProbe probe = call.getArgument(2);
+			var gap = probe.postingMaskGap(view, "aaa", false);
+			assertThat(gap != null).isEqualTo(funded);
+			var calls = new AtomicInteger();
+			return (ToIntFunction<long[]>) batch -> {
+				if (calls.getAndIncrement() != 0) {
+					return 0;
+				}
+				batch[0] = 101;
+				batch[1] = 102;
+				return 2;
+			};
+		});
+		when(view.find(anyLong())).thenReturn(1L);
+		when(view.size(1)).thenReturn(2L);
+		long bytes = LmdbNativeLexicalCandidates.WORKSPACE_BYTES;
+		long limit = bytes + (funded ? 512 : 511);
+		var budget = LmdbQueryMemoryManager.createForTesting(limit, limit);
+		try (var ledger = budget.openQuery(); var memory = ledger.reserveIfAvailable(bytes)) {
+			var recipe = LmdbNativeLexicalCandidates.recipe(filter, 1);
+			var candidates = LmdbNativeLexicalCandidates.resolvePage(view, recipe, row, start, memory);
+			var exact = mock(NativeBooleanFilter.class);
+			when(exact.acceptRun(row, 2L)).thenAnswer(call -> row.slots[1] == 102);
+			assertThat(candidates.advance(view, row, 1, exact)).isTrue();
+			assertThat(candidates.id()).isEqualTo(102);
+			assertThat(candidates.weight()).isEqualTo(2);
+			assertThat(candidates.advance(view, row, 1, exact)).isFalse();
+			verify(exact, times(2)).acceptRun(row, 2L);
+			verify(view).lexicalCandidateBatches(eq("aaa"), eq(false), any());
+			assertThat(row.boundMask()).isZero();
+		}
+		assertThat(budget.peakUsedBytes()).isEqualTo(funded ? limit : bytes);
+		assertThat(budget.usedBytes()).isZero();
 	}
 
 	@Test

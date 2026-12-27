@@ -3676,6 +3676,16 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/**
+		 * Estimate work saved for a single CONTAINS driver without a row limit. Count only complete, ordered posting
+		 * frames whose pages are too short to match the raw or folded minimum length. Zero means no discount. The
+		 * cursor still checks every frame before skipping it.
+		 */
+		@InternalUseOnly
+		default int skippablePostingFrames(long predicate, String needle, long ids, boolean lower, int minimum) {
+			return 0;
+		}
+
 		default AccessCapabilities capabilities(StorageRequest request) {
 			return AccessCapabilities.UNKNOWN;
 		}

@@ -1232,6 +1232,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return first == 0 ? null : new SmallLists(first, scratch, bound, entries, sorting);
 	}
 
+	// The caller already has a streaming profile. Match the stream's precedence and decline
+	// worker splices, where a logical frame may have different fences from a sealed block.
+	LmdbLexicalPostingBlock orderedFrames(String needle, boolean lower, long ids) {
+		if (!compatible || !hasText() || !supported(needle, lower)) {
+			return null;
+		}
+		var lists = new Posting[4];
+		if (sealedAnchors(needle, lists).count() != 1) {
+			return null;
+		}
+		var driver = lists[0];
+		return driver.older == null && driver.extended() && driver.entries() == ids && driver.sealed.ordered
+				&& anchors.select(needle, null, null) == null && cheaperWindow(needle, driver, null) == null
+						? driver.sealed
+						: null;
+	}
+
 	LexicalPostingProfile profile(String needle, boolean lower) {
 		if (!compatible || !supported(needle, lower)) {
 			return null;

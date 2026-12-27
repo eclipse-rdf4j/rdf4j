@@ -414,6 +414,10 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
+	LmdbLexicalPostingBlock orderedFrames(String needle, boolean lower, long ids) {
+		return compact != null || trigrams == null || weight < 0 ? null : trigrams.orderedFrames(needle, lower, ids);
+	}
+
 	LexicalPostingProfile profile(String needle, boolean lower) {
 		if (compact != null && weight >= 0) {
 			return compact.profile(needle, lower);

@@ -15384,6 +15384,13 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public int skippablePostingFrames(long predicate, String needle, long ids, boolean lower, int minimum) {
+			return scope() == null ? 0
+					: directAdjacency.skippablePostingFrames(exactAdjacencyView(false),
+							predicate, explicit, needle, ids, lower, minimum);
+		}
+
+		@Override
 		public OptionalLong exactDegreeSquareSum(StorageRequest request) {
 			return scope() == null ? OptionalLong.empty()
 					: accessDegreeSquareSum(exactAdjacencyView(false), explicit, request);
@@ -18479,6 +18486,14 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> directEligible()
 					? directAdjacency.lexicalPostings(adjacencyView, predicate, explicit, needle, lower)
 					: null);
+		}
+
+		@Override
+		public int skippablePostingFrames(long predicate, String needle, long ids, boolean lower, int minimum) {
+			return withNativeSourceRead(() -> directEligible()
+					? directAdjacency.skippablePostingFrames(adjacencyView, predicate, explicit, needle, ids, lower,
+							minimum)
+					: 0);
 		}
 
 		@Override

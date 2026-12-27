@@ -394,6 +394,11 @@ final class NativeFoldedProbe {
 		}
 	}
 
+	static int minimumLength(Recipe recipe) {
+		int[] words = encode(recipe);
+		return words == null ? 0 : words[rawEnd(words) + 1] >>> 16;
+	}
+
 	int gap(NativeAdjacency view, long page, int limit) {
 		if (!recipe.supportsDefaultLocale()) {
 			return 0;

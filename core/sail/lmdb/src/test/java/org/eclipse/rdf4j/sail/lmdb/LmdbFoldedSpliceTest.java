@@ -71,6 +71,8 @@ class LmdbFoldedSpliceTest {
 			}
 			dest.finishPublication();
 			verify(dest, 1, end);
+			// A worker boundary cuts through a logical frame. The physical fences cannot price it.
+			assertThat(dest.orderedFrames("com", true, end)).isNull();
 			assertThat(account.searchBudgetRefusals()).isZero();
 			assertThat(account.totalChargedBytes()).isEqualTo(dest.bytes());
 			try (var file = Files.newOutputStream(payload); var out = new LmdbSnapshotOutput(descriptor, file)) {
@@ -94,6 +96,15 @@ class LmdbFoldedSpliceTest {
 			assertThat(in.read()).isEqualTo(-1);
 			assertThat(file.position()).isEqualTo(file.size());
 			verify(restored, 1, end);
+			// Snapshot output repacks the same IDs into complete frames starting at the first ID.
+			var frame = restored.orderedFrames("com", true, end);
+			for (int last = end - end % 4096; last > 0; last -= 4096) {
+				assertThat(frame).isNotNull();
+				assertThat(frame.base).isEqualTo(id(last - 4095));
+				assertThat(frame.last).isEqualTo(id(last));
+				frame = frame.previous;
+			}
+			assertThat(frame).isNull();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -216,6 +227,8 @@ class LmdbFoldedSpliceTest {
 				dest.absorbWorker(reverse ? a : d);
 				assertThat(account.searchBudgetRefusals()).isZero();
 				assertThat(dest.count(0x5000_0000_0063_6f6dL)).isEqualTo(160_000L);
+				// Neither appending nor prepending a second chain produces aligned frame fences.
+				assertThat(dest.orderedFrames("com", true, 80_000)).isNull();
 				var stream = dest.candidateBatches("com", true, null);
 				assertThat(stream).isNotNull();
 				long[] batch = new long[4096];

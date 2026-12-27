@@ -1594,6 +1594,22 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return sharedMasks == null ? firstSlot : sharedMasks.firstSlot;
 		}
 
+		// Use the same per-page literal length proof as maskGap. Skip remapped coverage
+		// entirely for pricing. No hash probes or cross-shard extrapolation are needed.
+		boolean shorterThan(long first, int count, int minimum) {
+			if (sharedMasks != null || first < 0 || count <= 0 || first > pages - count) {
+				return false;
+			}
+			for (int i = 0; i < count; i++) {
+				int page = (int) first + i;
+				var block = block(page);
+				if (block == null || block.pageLongest(page) >= minimum) {
+					return false;
+				}
+			}
+			return true;
+		}
+
 		// Each probe stores a minimum length and scalar count, packed scalar words, then ordered
 		// pair hashes. A scalar packs 8 prefix, 12 hash, 3 band and 5 bin bits, low to high.
 		int maskGap(long page, int[] probe, int limit) {

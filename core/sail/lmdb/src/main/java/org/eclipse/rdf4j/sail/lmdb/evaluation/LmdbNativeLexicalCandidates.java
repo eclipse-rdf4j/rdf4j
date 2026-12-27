@@ -2713,6 +2713,31 @@ final class LmdbNativeLexicalCandidates {
 			return probes + evaluations * filterCost < traversal;
 		}
 
+		private int skippableFrames(RowState row, Anchors choices, LexicalPostingProfile profile) {
+			if (probe != Probe.NONE || choices == null || choices.size != 1 || !profile.independentDriver()
+					|| profile.minimumReads() != profile.maximumIds() || profile.sortUnits() == 0
+					|| profile.searchSteps() != 0 || junction(filter, true)) {
+				return 0;
+			}
+			var recipe = choices.options[0];
+			if (recipe.kind() != Kind.CONTAINS || recipe.needle().length() > Long.SIZE
+					|| !recipe.supportsDefaultLocale()) {
+				return 0;
+			}
+			boolean lower = recipe.mode() == CaseMode.LOWER;
+			int minimum;
+			if (lower) {
+				minimum = NativeFoldedProbe.minimumLength(recipe);
+			} else {
+				var raw = NativeLexicalProbe.compile(NativeLexicalOps.contains(recipe.needle()));
+				minimum = raw == null ? 0 : NativeLexicalProbe.minimumLength(raw);
+			}
+			return minimum == 0 ? 0
+					: row.source.accessMetadata()
+							.skippablePostingFrames(labels.p.constant,
+									recipe.needle(), profile.maximumIds(), lower, minimum);
+		}
+
 		// Price the posting driver before opening it. Only the array path sorts all inputs up front.
 		Offer offer(RowState row) {
 			if ((probe != Probe.NONE && probe != Probe.JOIN) || row.remainingDemand().bounded()
@@ -2720,7 +2745,8 @@ final class LmdbNativeLexicalCandidates {
 					|| mask != (1L << labels.o.slot)) {
 				return null;
 			}
-			var profile = profile(row, anchors(filter, labels.o.slot));
+			var choices = anchors(filter, labels.o.slot);
+			var profile = profile(row, choices);
 			if (profile == null) {
 				return null;
 			}
@@ -2744,14 +2770,27 @@ final class LmdbNativeLexicalCandidates {
 					.add(Feature.OPEN, 1)
 					.add(Feature.SCANNED_ROW, 0, profile.smallListEntries(), profile.smallListEntries());
 			var work = LmdbNativeCostVector.builder();
-			(streamed ? work : setup).add(Feature.SORT_N_LOG2_N, 0, profile.sortUnits(), profile.sortUnits());
+			// Keep the stream discriminator, all cardinality ceilings and the full high price.
+			// Only remove certified batch copies and sorts. Runtime still checks both fences
+			// and can decline the mask workspace. Do not extrapolate beyond inspected headers.
+			int skipped = streamed ? skippableFrames(row, choices, profile) : 0;
+			long avoided = (long) skipped * LIMIT;
+			long sorting = avoided * Integer.numberOfTrailingZeros(LIMIT);
+			if (skipped <= 0 || avoided > ids || sorting > profile.sortUnits()) {
+				work.add(Feature.SCANNED_ROW, profile.minimumReads());
+				(streamed ? work : setup).add(Feature.SORT_N_LOG2_N, 0, profile.sortUnits(), profile.sortUnits());
+			} else {
+				long endpoints = 2 * (ids / LIMIT);
+				work.add(Feature.SCANNED_ROW, 0, ids - avoided + endpoints, ids + endpoints)
+						.add(Feature.INDEX_SEEK, 0, endpoints, endpoints)
+						.add(Feature.SORT_N_LOG2_N, 0, profile.sortUnits() - sorting, profile.sortUnits());
+			}
 			var residual = NativeScalarCosts.additionalFilter(filter);
 			if (profile.ordinalGaps() >= 0 && residual.expected(Feature.DECODED_ROW) > 0) {
 				// Same envelope for every layout. Only the expected verification work varies.
 				work.add(Feature.LEXICAL_ORDINAL_GAP, 0, profile.ordinalGaps(), ids - 1);
 			}
-			work.add(Feature.SCANNED_ROW, profile.minimumReads())
-					.add(Feature.MEMBERSHIP_TEST, 0, profile.searchSteps(), profile.searchSteps())
+			work.add(Feature.MEMBERSHIP_TEST, 0, profile.searchSteps(), profile.searchSteps())
 					.add(Feature.ADJACENCY_PROBE, 0, ids, ids)
 					.add(Feature.INTERPRETED_ROW, 0, ids, ids)
 					.add(residual.scale(ids))

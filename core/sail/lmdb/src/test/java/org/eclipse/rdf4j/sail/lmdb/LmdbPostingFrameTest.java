@@ -38,6 +38,103 @@ class LmdbPostingFrameTest {
 	private static final String NEEDLE = "abc!!!!!!!!!!!!!!!!!!!!";
 
 	@Test
+	void pricesElidedFramesBeforeChoosingScan(@TempDir File directory, TestReporter reporter) throws Exception {
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			// Put the match in the tail. A short spacer keeps long distractors off every driver
+			// page. Those distractors supply the pairs separately, never the trigram.
+			var hit = vf.createIRI("urn:hit");
+			var value = vf.createLiteral(NEEDLE, "en");
+			int fullFrames = 56;
+			int frameSize = 4096;
+			int driverRows = fullFrames * frameSize;
+			for (int i = 0; i < 64 * frameSize; i++) {
+				if (i % frameSize == 0) {
+					connection.begin();
+				}
+				String text = (i < driverRows ? "ABC!!!!---"
+						: i < driverRows + frameSize ? "xyz" : "ab-bc!!!!!!!!!!!!!!!!!!!!") + i;
+				connection.add(vf.createIRI("urn:i" + i), label, vf.createLiteral(text, "en"));
+				if (i % frameSize == frameSize - 1) {
+					connection.commit();
+				}
+			}
+			connection.begin();
+			connection.add(hit, label, value);
+			connection.add(hit, label, value, vf.createIRI("urn:other"));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			long predicate = store.getBackingStore().valueStore().getId(label);
+			try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision())) {
+				for (boolean lower : new boolean[] { false, true }) {
+					for (String n : List.of(NEEDLE, "abc!!!!!")) {
+						var profile = direct.lexicalPostings(pin, predicate, true, n, lower);
+						assertThat(profile.maximumIds()).isEqualTo(driverRows + 1L);
+						assertThat(profile.minimumReads()).isEqualTo(driverRows + 1L);
+					}
+				}
+			}
+			var costs = new SoftAssertions();
+			for (String n : List.of(NEEDLE, "abc!!!!!")) {
+				for (String expression : List.of("STR(?o)", "LCASE(STR(?o))")) {
+					var query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(" + expression + ",'" + n
+									+ "')) }");
+					query.setLmdbResultCacheRequested(false);
+					try (var rows = query.evaluate()) {
+						var result = rows.stream().toList();
+						assertThat(result).hasSize(2);
+						for (var row : result) {
+							assertThat(row.getValue("s")).isEqualTo(hit);
+							assertThat(row.getValue("o")).isEqualTo(value);
+						}
+					}
+					var telemetry = query.explain(Explanation.Level.Telemetry);
+					reporter.publishEntry(expression + n, telemetry.toJson());
+					var plan = telemetry.toGenericPlanNode();
+					var price = NativeProposalFeatures.first(plan).get("nestedLoop(lexical)");
+					var decision = plan.getStringMetricActual("nativeDecision.ROW.0");
+					long ids = work(plan, "lexicalTrigramPostingIdsActual");
+					long roots = work(plan, "lexicalProbeRootsActual");
+					long skipped = work(plan, "lexicalPostingFramesSkippedActual");
+					System.out.printf("%s posting IDs=%d root probes=%d skipped frames=%d%n", expression, ids, roots,
+							skipped);
+					if (!n.equals(NEEDLE)) {
+						costs.assertThat(skipped).isZero();
+						// A repeated filter can serve from learned membership without a page
+						// scan. Check the physical winner and unchanged posting price.
+						costs.assertThat(decision).startsWith("winner=irKernel");
+						costs.assertThat(price.get("SORT_N_LOG2_N")).isEqualTo((double) driverRows * 12);
+						costs.assertThat(price.get("SCANNED_ROW")).isEqualTo(458755D);
+						continue;
+					}
+					costs.assertThat(decision).startsWith("winner=nestedLoop(lexical)");
+					// Only 32 headers may inform planning. Charge both endpoints of all 56 frames,
+					// retain full expansion and root estimates, and leave the tail unsorted.
+					costs.assertThat(price.get("INDEX_SEEK")).isEqualTo(2D * fullFrames);
+					costs.assertThat(price.get("SORT_N_LOG2_N")).isEqualTo((fullFrames - 32D) * frameSize * 12);
+					costs.assertThat(price.get("SCANNED_ROW")).isEqualTo(458755D - 32D * frameSize + 2D * fullFrames);
+					costs.assertThat(price.get("ADJACENCY_PROBE")).isEqualTo(driverRows + 1D);
+					costs.assertThat(work(plan, "lexicalTrigramPostingCursorsActual")).as(expression).isOne();
+					costs.assertThat(ids).as(expression + " posting IDs").isOne();
+					costs.assertThat(roots).as(expression + " visible roots").isEqualTo(ids);
+					costs.assertThat(roots).as(expression + " root probes").isOne();
+					costs.assertThat(skipped * 4096 + ids).as(expression + " full stream").isEqualTo(driverRows + 1L);
+					costs.assertThat(skipped).as(expression + " skipped frames").isEqualTo((long) fullFrames);
+				}
+			}
+			costs.assertAll();
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void rejectsWholeOrderedFramesBeforeProbing(@TempDir File directory, TestReporter reporter) throws Exception {
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
