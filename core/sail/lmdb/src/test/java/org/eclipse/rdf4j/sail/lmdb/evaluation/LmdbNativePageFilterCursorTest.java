@@ -1061,6 +1061,53 @@ final class LmdbNativePageFilterCursorTest {
 		verify(source, never()).newProbe(any());
 	}
 
+	@Test
+	@DefaultLocale("en")
+	void boundedFoldedPriceUsesOnlySnapshotIncomingDegreesWithoutOpeningCandidates() throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(8192));
+		when(source.exactPredicateCount(11)).thenReturn(OptionalLong.of(49154));
+		when(metadata.lexicalPostings(11, "qxzy", true))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(3, 0, 6, 12, 0));
+		long unknown = NativeLmdbQuerySource.UNKNOWN_ID;
+		var incoming = new NativeLmdbQuerySource.StorageRequest(unknown, 11, unknown, unknown, false,
+				NativeLmdbQuerySource.GraphScope.QUADS, null, null);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.demand = new NativeRowDemand(25);
+		var condition = lowerCaseFilter("qxzy");
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as("no scope").isNull();
+		verify(metadata, never()).exactDegreeSquareSum(any());
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		long balanced = 8191L * 36 + 64;
+		// A single candidate can own enough quads in the skewed case. No bound is safe after refusal.
+		when(metadata.exactDegreeSquareSum(incoming))
+				.thenReturn(OptionalLong.empty(), OptionalLong.of(1), OptionalLong.of(8191L + 40963L * 40963),
+						OptionalLong.of(balanced), OptionalLong.of(balanced))
+				.thenThrow(new CancellationException());
+		for (var reason : List.of("unknown", "inconsistent", "hub")) {
+			assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as(reason).isNull();
+		}
+		row.encounterOrderRequired = true;
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).isNull();
+		verify(metadata, times(3)).exactDegreeSquareSum(incoming);
+		row.encounterOrderRequired = false;
+		var price = LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11);
+		assertThat(price).isNotNull();
+		assertThat(price.savedRoots()).isEqualTo(8189);
+		row.demand = new NativeRowDemand(24);
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).as("can fill").isNull();
+		assertThatThrownBy(() -> LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11))
+				.isInstanceOf(CancellationException.class);
+		verify(source, never()).newProbe(any());
+		verify(source, never()).exactDegree(anyLong(), anyLong(), eq(false));
+	}
+
 	private static NativeBooleanFilter lowerCaseFilter(String needle) {
 		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
 		var contains = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal(needle)));

@@ -2100,10 +2100,17 @@ final class LmdbNativeLexicalCandidates {
 			}
 			long ids = profile.maximumIds();
 			if (demand.bounded()) {
-				// Each excluded object saves at least one quad. Assign every extra quad to
-				// the candidates if there are any. This estimate never replaces verification.
 				long statements = row.source.exactPredicateCount(predicate).orElse(-1L);
-				if (statements < saved + ids || ids > 0 && statements - saved >= demand.rows()) {
+				long objects = saved + ids;
+				if (statements < objects || ids >= demand.rows()) {
+					return null;
+				}
+				// Charge all extra quads to the candidates first. For shared labels, the
+				// incoming degree ceiling can still rule out an early stop. Divide to avoid
+				// overflowing the product and keep a possible exact fill on the prefix path.
+				if (ids > 0 && statements - saved >= demand.rows()
+						&& LmdbNativeAdjacencyOverlap.degreeCeiling(metadata, predicate, false, statements,
+								objects) > (demand.rows() - 1) / ids) {
 					return null;
 				}
 			}

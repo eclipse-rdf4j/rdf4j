@@ -20,6 +20,7 @@ import java.util.TreeSet;
 import java.util.function.BiFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
@@ -49,13 +50,16 @@ final class LmdbNativeAdjacencyOverlap {
 		if (rows == subjects) {
 			return 1;
 		}
-		var metadata = row.source.accessMetadata();
+		return degreeCeiling(row.source.accessMetadata(), predicate, true, rows, subjects);
+	}
+
+	static long degreeCeiling(AccessMetadata metadata, long predicate, boolean bySubject, long rows, long keys) {
 		if (metadata == null || metadata.scope() == null) {
-			return rows - subjects + 1;
+			return rows - keys + 1;
 		}
-		var request = new StorageRequest(UNKNOWN_ID, predicate, UNKNOWN_ID, UNKNOWN_ID, true, GraphScope.QUADS,
+		var request = new StorageRequest(UNKNOWN_ID, predicate, UNKNOWN_ID, UNKNOWN_ID, bySubject, GraphScope.QUADS,
 				null, null);
-		return degreeCeiling(rows, subjects, metadata.exactDegreeSquareSum(request).orElse(-1L));
+		return degreeCeiling(rows, keys, metadata.exactDegreeSquareSum(request).orElse(-1L));
 	}
 
 	record Estimate(double lowerRows, OptionalDouble expectedRows, double upperRows, OptionalDouble variance,

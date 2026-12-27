@@ -229,11 +229,13 @@ class LmdbUnicodeQueryAccessTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "128, qxzy, 25, 4, 3", "8192, qxzy, 25, 4, 3", "128, qxzv, 2, 0, 0" })
+	@CsvSource({ "128, qxzy, 25, 4, 3, 1, false", "8192, qxzy, 25, 4, 3, 1, false",
+			"128, qxzv, 2, 0, 0, 1, false", "128, qxzy, 25, 14, 3, 6, false", "128, qxzy, 25, 14, 3, 6, true" })
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 	void boundedFoldedSearchUsesACompleteRarePostingBeforeReadingTheDictionary(int subjects,
-			String needle, int limit, int matches, int ids, @TempDir File directory) throws Exception {
+			String needle, int limit, int matches, int ids, int copies, boolean interpretedFirst,
+			@TempDir File directory) throws Exception {
 		String predicate = "http://www.w3.org/2000/01/rdf-schema#label";
 		String query = """
 				SELECT ?item ?label WHERE {
@@ -243,7 +245,7 @@ class LmdbUnicodeQueryAccessTest {
 				""".formatted(needle);
 		var oracle = new SailRepository(new MemoryStore());
 		try (var generic = oracle.getConnection()) {
-			seedFolded(directory, generic, subjects, predicate, i -> VF.createLiteral(switch (i) {
+			seedFolded(directory, generic, subjects, predicate, copies, i -> VF.createLiteral(switch (i) {
 			case 0 -> "QxZy";
 			case 1 -> "qxz-xzy";
 			case LOWER_KEYS - 1 -> "another qxzy";
@@ -269,7 +271,9 @@ class LmdbUnicodeQueryAccessTest {
 				assertThat(profile.maximumIds()).isEqualTo(ids);
 				assertThat(profile.minimumReads()).isZero();
 				var checks = new ArrayList<Executable>();
-				for (var route : List.of("auto", "irKernel", "irKernelInterpreted")) {
+				// A prior unpruned IR scan can train full-page masks. Exercise each backend first.
+				var routes = List.of("auto", "irKernel", "irKernelInterpreted");
+				for (var route : interpretedFirst ? routes.reversed() : routes) {
 					checks.add(() -> {
 						var actual = (SailTupleQuery) db.prepareTupleQuery(query + "LIMIT " + limit);
 						actual.setLmdbResultCacheRequested(false);
@@ -324,6 +328,11 @@ class LmdbUnicodeQueryAccessTest {
 	// exceed their single folded batch. The mixed msø window remains necessary and includes false positives.
 	private static void seedFolded(File directory, RepositoryConnection generic, int subjects, String iri,
 			IntFunction<Literal> labels) throws Exception {
+		seedFolded(directory, generic, subjects, iri, 1, labels);
+	}
+
+	private static void seedFolded(File directory, RepositoryConnection generic, int subjects, String iri,
+			int copies, IntFunction<Literal> labels) throws Exception {
 		var config = MappedPostingFixture.config(false).setInlineLiterals(false).setValueOverlayEnabled(false);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
@@ -338,6 +347,9 @@ class LmdbUnicodeQueryAccessTest {
 				var subject = VF.createIRI("urn:s:" + (i % subjects));
 				for (var writer : writers) {
 					writer.add(subject, predicate, label);
+					for (int occurrence = 1; occurrence < copies; occurrence++) {
+						writer.add(VF.createIRI("urn:s:" + ((i + occurrence) % subjects)), predicate, label);
+					}
 					if (i == 0) {
 						writer.add(subject, predicate, label, predicate);
 						writer.add(VF.createIRI("urn:other"), predicate, label);
@@ -366,7 +378,7 @@ class LmdbUnicodeQueryAccessTest {
 				for (int i = 0; i < LOWER_KEYS; i++) {
 					var value = labels.apply(i);
 					char[] text = value.getLabel().toCharArray();
-					chars.add(ids.getId(value), text, text.length, text.length, i == 0 ? 3 : 1);
+					chars.add(ids.getId(value), text, text.length, text.length, copies + (i == 0 ? 2 : 0));
 				}
 				chars.sealPostings();
 				chars.finishPublication();
