@@ -4,7 +4,7 @@ Use this check to distinguish a fresh test run from a fresh compilation.
 The old root install compiled LMDB against reactor JARs. Module verification
 then resolved identical JARs under repository paths. Maven Compiler 3.16.0
 treated those path changes as dependency changes and compiled LMDB again.
-The [classpath comparison](../docs/LMDB%20Native%20Query%20Engine%20and%20Adjacency%20Index/integration-developer-tooling.md#why-the-original-build-compiled-lmdb-twice)
+The [classpath comparison](integration-developer-tooling.md#why-the-original-build-compiled-lmdb-twice)
 accounts for 32 of 62 main entries and 51 of 132 test entries, including
 those same 32. Focused builds now install prerequisites first and compile
 LMDB against the installed paths during verification.
@@ -67,7 +67,7 @@ one-method runs had different fork commands and fresh XML.
 ## Change only a test
 
 In the same workspace, change `assertEquals(1536, seen)` to expect 1537
-in the selected [method](../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbLexicalAccumulatorTest.java).
+in the selected [method](../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbLexicalAccumulatorTest.java).
 Run `run_lmdb_selection "$focus"` and confirm the assertion fails. Restore
 that one edit and confirm the same command passes. Both edits should rebuild
 all LMDB test sources while preserving production classes. This matters even
@@ -88,7 +88,7 @@ An unchanged assertion retry can run normal compiler goals that report
 from goal invocations.
 
 Reuse covers verified build inputs and outputs. Every invocation runs tests
-again. If the [runner](../.codex/skills/mvnf/SKILL.md) cannot verify the
+again. If the [runner](../../.codex/skills/mvnf/SKILL.md) cannot verify the
 toolchain, inputs, outputs or lifecycle, expect normal verification and
 possibly a new install. Use `--clean` for an integrated root install and
 normal verification of the selection. Keep full CI for release qualification.

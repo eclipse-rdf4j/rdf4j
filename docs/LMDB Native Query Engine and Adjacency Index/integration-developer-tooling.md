@@ -142,7 +142,7 @@ outputs can also force a rebuild.
 
 ### Checking a rerun
 
-The [focused verification walkthrough](../../scripts/mvnf-rebuilds.md) includes
+The [focused verification walkthrough](mvnf-rebuilds.md) includes
 the exact selectors for a broader run, two one-method reruns and a test-only
 edit. A fresh direct run requires an initial clean class inventory. On POSIX,
 the runner checks both sets of class files against the compiler's output lists
