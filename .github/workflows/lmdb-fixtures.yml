@@ -33,6 +33,11 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check sample generation, seed preflight and restore evidence
+        # Exercise the seed and reader checks without inheriting a JVM configuration.
+        env:
+          JAVA_TOOL_OPTIONS: ''
+          JDK_JAVA_OPTIONS: ''
+          _JAVA_OPTIONS: ''
         working-directory: docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache
         run: python3 -B -m unittest -v test_cache test_prepare
       - name: Check isolated APFS clones, checkpoint reuse and cleanup
