@@ -1,0 +1,376 @@
+{
+  "format": 1,
+  "oracle": "2cd67422176ba08b79d088749889eae123d09d67d1987103a93d530ae108cc9c",
+  "runs": [
+    {
+      "commit": "56d82188dff13a21d5975b890055e951fa219848",
+      "dose": "one",
+      "reader": "0f0512f69253ca1364c0c0a0135a8a3e5dc6a1ba7e91de6dca1c0f233514b24f",
+      "checkpointSha256": "f343f514d3f97c62fb81c40ce6368a4c3c49473583e0de36db0545f8c7d0729f",
+      "profileSha256": "d5b4af3d45433e4b2df9aa845eec7630213666480c312776d0bec63ea1778b94",
+      "seedSha256": "079a9620b4f080917d33cda5a6b84a5f7352da4432a2f55c8b7774f3073d3221",
+      "sampleSha256": "0e293680613b0ca5b8f5a8eeb4a9c23b95ddf864c7930f11671fede6fc6e96d4",
+      "statements": 79047355,
+      "values": 22454024,
+      "sessions": {
+        "build": {
+          "visits": 158094710,
+          "readyNs": 5316263041,
+          "writerWaitNs": 25353385750,
+          "closeNs": 668773459,
+          "elapsedNs": 31366103375
+        },
+        "prepare": {
+          "visits": 0,
+          "readyNs": 6769583750,
+          "writerWaitNs": 256152792,
+          "closeNs": 304028250,
+          "elapsedNs": 7398705083
+        },
+        "restore": {
+          "visits": 0,
+          "readyNs": 6739352833,
+          "writerWaitNs": 246192833,
+          "closeNs": 118858500,
+          "elapsedNs": 8135518375
+        }
+      },
+      "pages": 164460,
+      "postings": {
+        "compactSha256": "aff6c0b86b2f2fe26f2a1d6983eee810b556a2d732efd4a9e4d714fc23d5ee93",
+        "initialAnchorCoverage": "65536/65536",
+        "keys": 0,
+        "owners": [],
+        "partialPostingsAcknowledged": false,
+        "qualified": true,
+        "reads": 0,
+        "repairAnchorCoverage": null,
+        "repairFoldedCoverage": null,
+        "saturatedBucketsByOwner": {}
+      },
+      "lastSealVerified": false,
+      "reportedCoverage": true,
+      "jvmOptions": [
+        "-XX:ActiveProcessorCount=16",
+        "-Xmx16g",
+        "-XX:MaxDirectMemorySize=94g",
+        "--enable-native-access=ALL-UNNAMED",
+        "--add-modules=jdk.incubator.vector",
+        "-Xlog:gc+init=info:stdout:uptime,level,tags,pid",
+        "-Djava.io.tmpdir={reader}",
+        "-Duser.home={reader}",
+        "-Dorg.eclipse.rdf4j.appdata.basedir={reader}/app",
+        "-Drdf4j.lmdb.janinoCodegen.enabled=true",
+        "-Drdf4j.lmdb.kernelInterpreter.enabled=false",
+        "-Drdf4j.lmdb.directAdjacency.mappedPageChargePercent=25",
+        "-Drdf4j.lmdb.directAdjacency.snapshot.minFreeBytes=214748364800",
+        "-Drdf4j.lmdb.directAdjacency.snapshot.streamBuildBytes=34359738368",
+        "-Drdf4j.lmdb.adjacency.lexicalWorkers=12",
+        "-Drdf4j.lmdb.adjacency.lexicalCoverage=true",
+        "-Drdf4j.lmdb.adjacency.nativeLexicalPostings=true",
+        "-Drdf4j.lmdb.adjacency.unicodePostings=true",
+        "-Drdf4j.lmdb.adjacency.featureFirstPostings=false",
+        "-Drdf4j.lmdb.adjacency.digitPostings=false",
+        "{snapshot}",
+        "-Drdf4j.benchmark.mixedOracle=true"
+      ],
+      "inputs": {
+        "MixedRoutes.java": "e20a3ee143613e2cff62006c71953c57158a9e52c624ceedf316604365303992",
+        "SampleAdjacency.java": "afbb52b61a3e793fe62eb9778b1480d83e50f2f3a781d282113027b2e6c8285b",
+        "SampleMixed.java": "6853b56a20104d5ab55883adc30b6e6dd2701d2be19542ae780c9b0e9f9bdc4d",
+        "SamplePostingExtension.java": "0a0f151c24766de868597a568b801e30d7f1b69e0231be6b3f2c7bb7a0ef8bac",
+        "java": "c0ee546ff50ac50d5e836b53905f6d51e7119e0641bc8cee80cde7a0a00cc07f",
+        "javac": "e0456802551e9c4c0a7cc0117e43c64e66ac7aa3f494c01c6e20fdfbc0660073",
+        "mixed_panel.py": "58cd96201241fbf7f145645b32a54b21343507e1188f30217ca57e370a031177",
+        "release": "dee3cd29b244770e69ea63ed62492dd0508fee83787e01e6a830af6097f4815e",
+        "verify_adjacency.py": "884ef58b31cc6f160011f6ef62a032a62747aa0ccfb4ebf601ac0a13746180ff"
+      }
+    },
+    {
+      "commit": "56d82188dff13a21d5975b890055e951fa219848",
+      "dose": "ten",
+      "reader": "0f0512f69253ca1364c0c0a0135a8a3e5dc6a1ba7e91de6dca1c0f233514b24f",
+      "checkpointSha256": "2ebbf5b051d5817604c3feb8d9fcea0ea1d73f022af8c399d21511f13e635b94",
+      "profileSha256": "c8cb97e2bb5eb97785d9764ee5ed871daeb27596bf8f751e5a558c73dd7a64c9",
+      "seedSha256": "49a6397b3d2de5eb806aba060062acea9f8bbd5548dc20713190aec33d6621b2",
+      "sampleSha256": "f4c3ab256eea5b1469ddefedd6a79fb8390c5a5e991d9e7096f126fd4108fb86",
+      "statements": 791424263,
+      "values": 193058730,
+      "sessions": {
+        "build": {
+          "visits": 1582848526,
+          "readyNs": 30309737333,
+          "writerWaitNs": 97210974333,
+          "closeNs": 4503872417,
+          "elapsedNs": 132080256500
+        },
+        "prepare": {
+          "visits": 0,
+          "readyNs": 17346077292,
+          "writerWaitNs": 15068066708,
+          "closeNs": 544281917,
+          "elapsedNs": 33049679542
+        },
+        "restore": {
+          "visits": 0,
+          "readyNs": 21790382917,
+          "writerWaitNs": 1193805958,
+          "closeNs": 300093541,
+          "elapsedNs": 28124925375
+        }
+      },
+      "pages": 794042,
+      "postings": {
+        "compactSha256": "e8f89b85d6f45dceffda97d9ee5dc6cf29e584c3eae87735c7e442e04781dc56",
+        "initialAnchorCoverage": "46672/65536",
+        "keys": 13680856,
+        "owners": [
+          0,
+          21,
+          35,
+          42,
+          43,
+          49,
+          56,
+          3567,
+          9215
+        ],
+        "partialPostingsAcknowledged": true,
+        "qualified": false,
+        "reads": 13489341,
+        "repairAnchorCoverage": 65536,
+        "repairFoldedCoverage": 65536,
+        "saturatedBucketsByOwner": {
+          "0": 3,
+          "1": 11,
+          "6": 1,
+          "18": 2
+        }
+      },
+      "lastSealVerified": false,
+      "reportedCoverage": false,
+      "jvmOptions": [
+        "-XX:ActiveProcessorCount=16",
+        "-Xmx16g",
+        "-XX:MaxDirectMemorySize=94g",
+        "--enable-native-access=ALL-UNNAMED",
+        "--add-modules=jdk.incubator.vector",
+        "-Xlog:gc+init=info:stdout:uptime,level,tags,pid",
+        "-Djava.io.tmpdir={reader}",
+        "-Duser.home={reader}",
+        "-Dorg.eclipse.rdf4j.appdata.basedir={reader}/app",
+        "-Drdf4j.lmdb.janinoCodegen.enabled=true",
+        "-Drdf4j.lmdb.kernelInterpreter.enabled=false",
+        "-Drdf4j.lmdb.directAdjacency.mappedPageChargePercent=25",
+        "-Drdf4j.lmdb.directAdjacency.snapshot.minFreeBytes=214748364800",
+        "-Drdf4j.lmdb.directAdjacency.snapshot.streamBuildBytes=34359738368",
+        "-Drdf4j.lmdb.adjacency.lexicalWorkers=12",
+        "-Drdf4j.lmdb.adjacency.lexicalCoverage=true",
+        "-Drdf4j.lmdb.adjacency.nativeLexicalPostings=true",
+        "-Drdf4j.lmdb.adjacency.unicodePostings=true",
+        "-Drdf4j.lmdb.adjacency.featureFirstPostings=false",
+        "-Drdf4j.lmdb.adjacency.digitPostings=false",
+        "{snapshot}",
+        "-Drdf4j.benchmark.mixedOracle=true"
+      ],
+      "inputs": {
+        "MixedRoutes.java": "e20a3ee143613e2cff62006c71953c57158a9e52c624ceedf316604365303992",
+        "SampleAdjacency.java": "afbb52b61a3e793fe62eb9778b1480d83e50f2f3a781d282113027b2e6c8285b",
+        "SampleMixed.java": "6853b56a20104d5ab55883adc30b6e6dd2701d2be19542ae780c9b0e9f9bdc4d",
+        "SamplePostingExtension.java": "0a0f151c24766de868597a568b801e30d7f1b69e0231be6b3f2c7bb7a0ef8bac",
+        "java": "c0ee546ff50ac50d5e836b53905f6d51e7119e0641bc8cee80cde7a0a00cc07f",
+        "javac": "e0456802551e9c4c0a7cc0117e43c64e66ac7aa3f494c01c6e20fdfbc0660073",
+        "mixed_panel.py": "58cd96201241fbf7f145645b32a54b21343507e1188f30217ca57e370a031177",
+        "release": "dee3cd29b244770e69ea63ed62492dd0508fee83787e01e6a830af6097f4815e",
+        "verify_adjacency.py": "a84e39e33ab4a826be11e015e834ef465fbcacf2cb3d3a177e0be9364eec8bad"
+      }
+    },
+    {
+      "commit": "d72192ce8416010827531a0e5c1d0c5f2263b5d3",
+      "dose": "one",
+      "reader": "9345534a3502a5d9bca74ef9ed5b0a2f0b09b92e3e6fc976dc96c8ee24e8c43f",
+      "checkpointSha256": "a5a8652a3291c765c19360d2b77f22b2bfa98e98884050f1848cc58f1f69ba89",
+      "profileSha256": "0dd147a35cf0bd1731eeb6878719702d4d7f9cb79e96309cadcdb37727c72361",
+      "seedSha256": "079a9620b4f080917d33cda5a6b84a5f7352da4432a2f55c8b7774f3073d3221",
+      "sampleSha256": "0e293680613b0ca5b8f5a8eeb4a9c23b95ddf864c7930f11671fede6fc6e96d4",
+      "statements": 79047355,
+      "values": 22454024,
+      "sessions": {
+        "build": {
+          "visits": 158094710,
+          "readyNs": 6028865583,
+          "writerWaitNs": 28776508417,
+          "closeNs": 229430875,
+          "elapsedNs": 35070140708
+        },
+        "prepare": {
+          "visits": 0,
+          "readyNs": 5917098458,
+          "writerWaitNs": 238324750,
+          "closeNs": 136331833,
+          "elapsedNs": 6345649000
+        },
+        "restore": {
+          "visits": 0,
+          "readyNs": 5960360000,
+          "writerWaitNs": 232795500,
+          "closeNs": 134195833,
+          "elapsedNs": 7076525917
+        }
+      },
+      "pages": 164460,
+      "postings": {
+        "compactSha256": "aff6c0b86b2f2fe26f2a1d6983eee810b556a2d732efd4a9e4d714fc23d5ee93",
+        "initialAnchorCoverage": "65536/65536",
+        "keys": 0,
+        "owners": [],
+        "partialPostingsAcknowledged": false,
+        "qualified": true,
+        "reads": 0,
+        "repairAnchorCoverage": null,
+        "repairFoldedCoverage": null,
+        "saturatedBucketsByOwner": {}
+      },
+      "lastSealVerified": false,
+      "reportedCoverage": true,
+      "jvmOptions": [
+        "-XX:ActiveProcessorCount=16",
+        "-Xmx16g",
+        "-XX:MaxDirectMemorySize=94g",
+        "--enable-native-access=ALL-UNNAMED",
+        "--add-modules=jdk.incubator.vector",
+        "-Xlog:gc+init=info:stdout:uptime,level,tags,pid",
+        "-Djava.io.tmpdir={reader}",
+        "-Duser.home={reader}",
+        "-Dorg.eclipse.rdf4j.appdata.basedir={reader}/app",
+        "-Drdf4j.lmdb.janinoCodegen.enabled=true",
+        "-Drdf4j.lmdb.kernelInterpreter.enabled=false",
+        "-Drdf4j.lmdb.directAdjacency.mappedPageChargePercent=25",
+        "-Drdf4j.lmdb.directAdjacency.snapshot.minFreeBytes=214748364800",
+        "-Drdf4j.lmdb.directAdjacency.snapshot.streamBuildBytes=34359738368",
+        "-Drdf4j.lmdb.adjacency.lexicalWorkers=12",
+        "-Drdf4j.lmdb.adjacency.lexicalCoverage=true",
+        "-Drdf4j.lmdb.adjacency.nativeLexicalPostings=true",
+        "-Drdf4j.lmdb.adjacency.unicodePostings=true",
+        "-Drdf4j.lmdb.adjacency.featureFirstPostings=false",
+        "-Drdf4j.lmdb.adjacency.digitPostings=false",
+        "{snapshot}",
+        "-Drdf4j.benchmark.mixedOracle=true"
+      ],
+      "inputs": {
+        "MixedRoutes.java": "e20a3ee143613e2cff62006c71953c57158a9e52c624ceedf316604365303992",
+        "SampleAdjacency.java": "afbb52b61a3e793fe62eb9778b1480d83e50f2f3a781d282113027b2e6c8285b",
+        "SampleMixed.java": "6853b56a20104d5ab55883adc30b6e6dd2701d2be19542ae780c9b0e9f9bdc4d",
+        "SamplePostingExtension.java": "0a0f151c24766de868597a568b801e30d7f1b69e0231be6b3f2c7bb7a0ef8bac",
+        "java": "c0ee546ff50ac50d5e836b53905f6d51e7119e0641bc8cee80cde7a0a00cc07f",
+        "javac": "e0456802551e9c4c0a7cc0117e43c64e66ac7aa3f494c01c6e20fdfbc0660073",
+        "mixed_panel.py": "58cd96201241fbf7f145645b32a54b21343507e1188f30217ca57e370a031177",
+        "release": "dee3cd29b244770e69ea63ed62492dd0508fee83787e01e6a830af6097f4815e",
+        "verify_adjacency.py": "f8e0f7167ed905ced94bfda343f83cf189cfb0f500c79e60cf0e424196881f7e"
+      }
+    },
+    {
+      "commit": "d72192ce8416010827531a0e5c1d0c5f2263b5d3",
+      "dose": "ten",
+      "reader": "9345534a3502a5d9bca74ef9ed5b0a2f0b09b92e3e6fc976dc96c8ee24e8c43f",
+      "checkpointSha256": "aad19071e4825b78a4afde851f153cb7b6ca211a3748a4e9c485605d025e5e34",
+      "profileSha256": "1d85a8916525c5023a936ff72e7968df71f2496a54eaf6d6790c1f7610a1fe2e",
+      "seedSha256": "49a6397b3d2de5eb806aba060062acea9f8bbd5548dc20713190aec33d6621b2",
+      "sampleSha256": "f4c3ab256eea5b1469ddefedd6a79fb8390c5a5e991d9e7096f126fd4108fb86",
+      "statements": 791424263,
+      "values": 193058730,
+      "sessions": {
+        "build": {
+          "visits": 1582848526,
+          "readyNs": 34571131209,
+          "writerWaitNs": 100965791750,
+          "closeNs": 2759448250,
+          "elapsedNs": 138330454792
+        },
+        "prepare": {
+          "visits": 0,
+          "readyNs": 16307534833,
+          "writerWaitNs": 14654963167,
+          "closeNs": 358623542,
+          "elapsedNs": 31372075000
+        },
+        "restore": {
+          "visits": 0,
+          "readyNs": 19778265208,
+          "writerWaitNs": 1152664166,
+          "closeNs": 268421667,
+          "elapsedNs": 24499246000
+        }
+      },
+      "pages": 794042,
+      "postings": {
+        "compactSha256": "e8f89b85d6f45dceffda97d9ee5dc6cf29e584c3eae87735c7e442e04781dc56",
+        "initialAnchorCoverage": "44680/65536",
+        "keys": 15625055,
+        "owners": [
+          0,
+          21,
+          35,
+          37,
+          42,
+          43,
+          49,
+          51,
+          56,
+          59,
+          3567,
+          5050,
+          9215
+        ],
+        "partialPostingsAcknowledged": true,
+        "qualified": false,
+        "reads": 15430062,
+        "repairAnchorCoverage": 65536,
+        "repairFoldedCoverage": 65536,
+        "saturatedBucketsByOwner": {
+          "0": 3,
+          "1": 11,
+          "18": 1,
+          "37": 2
+        }
+      },
+      "lastSealVerified": false,
+      "reportedCoverage": false,
+      "jvmOptions": [
+        "-XX:ActiveProcessorCount=16",
+        "-Xmx16g",
+        "-XX:MaxDirectMemorySize=94g",
+        "--enable-native-access=ALL-UNNAMED",
+        "--add-modules=jdk.incubator.vector",
+        "-Xlog:gc+init=info:stdout:uptime,level,tags,pid",
+        "-Djava.io.tmpdir={reader}",
+        "-Duser.home={reader}",
+        "-Dorg.eclipse.rdf4j.appdata.basedir={reader}/app",
+        "-Drdf4j.lmdb.janinoCodegen.enabled=true",
+        "-Drdf4j.lmdb.kernelInterpreter.enabled=false",
+        "-Drdf4j.lmdb.directAdjacency.mappedPageChargePercent=25",
+        "-Drdf4j.lmdb.directAdjacency.snapshot.minFreeBytes=214748364800",
+        "-Drdf4j.lmdb.directAdjacency.snapshot.streamBuildBytes=34359738368",
+        "-Drdf4j.lmdb.adjacency.lexicalWorkers=12",
+        "-Drdf4j.lmdb.adjacency.lexicalCoverage=true",
+        "-Drdf4j.lmdb.adjacency.nativeLexicalPostings=true",
+        "-Drdf4j.lmdb.adjacency.unicodePostings=true",
+        "-Drdf4j.lmdb.adjacency.featureFirstPostings=false",
+        "-Drdf4j.lmdb.adjacency.digitPostings=false",
+        "{snapshot}",
+        "-Drdf4j.benchmark.mixedOracle=true"
+      ],
+      "inputs": {
+        "MixedRoutes.java": "e20a3ee143613e2cff62006c71953c57158a9e52c624ceedf316604365303992",
+        "SampleAdjacency.java": "afbb52b61a3e793fe62eb9778b1480d83e50f2f3a781d282113027b2e6c8285b",
+        "SampleMixed.java": "6853b56a20104d5ab55883adc30b6e6dd2701d2be19542ae780c9b0e9f9bdc4d",
+        "SamplePostingExtension.java": "0a0f151c24766de868597a568b801e30d7f1b69e0231be6b3f2c7bb7a0ef8bac",
+        "java": "c0ee546ff50ac50d5e836b53905f6d51e7119e0641bc8cee80cde7a0a00cc07f",
+        "javac": "e0456802551e9c4c0a7cc0117e43c64e66ac7aa3f494c01c6e20fdfbc0660073",
+        "mixed_panel.py": "58cd96201241fbf7f145645b32a54b21343507e1188f30217ca57e370a031177",
+        "release": "dee3cd29b244770e69ea63ed62492dd0508fee83787e01e6a830af6097f4815e",
+        "verify_adjacency.py": "f8e0f7167ed905ced94bfda343f83cf189cfb0f500c79e60cf0e424196881f7e"
+      }
+    }
+  ]
+}
