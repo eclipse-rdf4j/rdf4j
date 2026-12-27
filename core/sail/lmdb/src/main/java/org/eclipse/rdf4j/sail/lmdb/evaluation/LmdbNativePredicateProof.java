@@ -707,7 +707,7 @@ final class LmdbNativePredicateProof {
 			MaskedFilter[] replacements = null;
 			for (int i = 0; i < join.filters.length; i++) {
 				var prior = join.filters[i];
-				var fused = provePair(join, row, prior.filter, prior.mask);
+				var fused = provePair(join, row, prior.filter, prior.mask, null);
 				if (fused != null) {
 					if (replacements == null) {
 						replacements = join.filters.clone();
@@ -732,12 +732,18 @@ final class LmdbNativePredicateProof {
 		} else {
 			return input;
 		}
+		CopyBinding alias = null;
+		if (Long.bitCount(mask) == 2 && producers instanceof ExtensionPlan extension
+				&& extension.copies.length == 1 && extension.arg instanceof MultiJoinPlan) {
+			alias = extension.copies[0];
+			producers = extension.arg;
+		}
 		if ((Long.bitCount(mask) == 2 || Long.bitCount(mask) == 3) && producers instanceof MultiJoinPlan join
 				&& LmdbAdjacencyAggregatePlan.enabled() && LmdbNativeStructuralPlan.cleanInput(row)) {
 			if (input != join && join.filters.length != 0) {
 				return input;
 			}
-			var fused = provePair(join, row, filter, mask);
+			var fused = provePair(join, row, filter, mask, alias);
 			return fused == null ? input : replaceFilter(input, filter, fused, mask, row, false);
 		}
 		if (Long.bitCount(mask) != 1 || !LmdbAdjacencyAggregatePlan.enabled()
@@ -1244,21 +1250,37 @@ final class LmdbNativePredicateProof {
 	}
 
 	private static OrderedPairFilter provePair(MultiJoinPlan join, RowState row,
-			NativeBooleanFilter original, long mask) throws IOException {
+			NativeBooleanFilter original, long mask, CopyBinding alias) throws IOException {
 		var root = LmdbNativeStructuralPlan.inspect(original);
 		if (!(root instanceof OrderedSlotCompareFilter || root instanceof BooleanCombinationFilter
 				|| scalarPair(root, mask, null) != null)
 				|| root.capabilities().effects() != EffectClass.PURE || root.batchReadMask() != mask) {
 			return null;
 		}
-		if (mask < 0 || (Long.bitCount(mask) != 2 && Long.bitCount(mask) != 3) || (join.producedMask & mask) != mask) {
+		// A fresh ID copy preserves the source domain. Trace only its proof through the BIND.
+		// The filter, its operand order and its evaluation depth still refer to the target slot.
+		long sources = mask;
+		if (alias != null) {
+			if (alias.sourceSlot < 0 || alias.targetSlot < 0 || alias.computed != null || alias.computedValue != null
+					|| alias.semanticValue != null || alias.termChecked || alias.setNullOnError) {
+				return null;
+			}
+			long target = 1L << alias.targetSlot;
+			long source = 1L << alias.sourceSlot;
+			if ((mask & target) == 0 || (mask & source) != 0 || (join.producedMask & target) != 0) {
+				return null;
+			}
+			sources = (mask ^ target) | source;
+		}
+		if (mask < 0 || (Long.bitCount(mask) != 2 && Long.bitCount(mask) != 3)
+				|| (join.producedMask & sources) != sources) {
 			return null;
 		}
 		// Every possible first binder must supply the certified encoding, even if another pattern
 		// would eventually eliminate its exceptional values. Join order is chosen independently.
 		// An index range preserves a universal value guarantee, never the population or its weights.
 		for (var child : join.children) {
-			long bound = child.producedMask() & mask;
+			long bound = child.producedMask() & sources;
 			if (!(child instanceof PatternPlan pattern) || bound != 0
 					&& (!LmdbNativeValueRunExtrema.unrestrictedExceptRange(pattern)
 							|| bound != (1L << pattern.o.slot))) {
@@ -1278,17 +1300,18 @@ final class LmdbNativePredicateProof {
 			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation())) {
 				for (var child : join.children) {
-					if ((child.producedMask() & mask) == 0) {
+					if ((child.producedMask() & sources) == 0) {
 						continue;
 					}
 					row.cancellation.check();
 					var pattern = (PatternPlan) child;
-					int index = argumentIndex(mask, pattern.o.slot);
+					int slot = alias != null && pattern.o.slot == alias.sourceSlot ? alias.targetSlot : pattern.o.slot;
+					int index = argumentIndex(mask, slot);
 					try (var view = probe.adjacency(pattern.p.constant, false)) {
 						var domain = view == null ? null : PairDomain.from(view);
 						domains[index] = domains[index] == null ? domain : domains[index].combine(domain);
 						if (domains[index] == null || operands != null
-								&& !certifyOperands(root, mask, pattern.o.slot, view, operands, MAX_LOGIC_DEPTH)) {
+								&& !certifyOperands(root, mask, slot, view, operands, MAX_LOGIC_DEPTH)) {
 							return null;
 						}
 					}
