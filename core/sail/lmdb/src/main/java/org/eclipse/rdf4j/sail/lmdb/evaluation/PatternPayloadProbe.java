@@ -38,6 +38,8 @@ final class PatternPayloadProbe {
 	final Term[] terms;
 	final int[] varyingIdx;
 	private final int minProbes = LmdbRuntimeProperties.active().leftJoinHashMinProbes();
+	/** Constants that also bind a slot. No stored row carries them, so the cursor binds them itself. */
+	private final Term[] boundConstants;
 	final boolean rejectNullContext;
 	final long[] batch = new long[FILL_ROWS * 4];
 
@@ -61,6 +63,7 @@ final class PatternPayloadProbe {
 		this.filter = filter;
 		this.terms = new Term[] { pattern.s, pattern.p, pattern.o, pattern.c };
 		this.varyingIdx = varyingIdx;
+		this.boundConstants = Arrays.stream(terms).filter(term -> term.bindConstant).toArray(Term[]::new);
 		this.rejectNullContext = pattern.rejectsNullContextAtBind();
 	}
 
@@ -134,7 +137,7 @@ final class PatternPayloadProbe {
 		}
 		long key = terms[boundIdx].lookup(row.slots);
 		if (matches.rowsActive()) {
-			return new PayloadCursor(row, matches, matches.head(key), payloadSlots, filter);
+			return new PayloadCursor(row, matches, matches.head(key), payloadSlots, boundConstants, filter);
 		}
 		return matches.contains(key) ? null : PayloadCursor.miss(row);
 	}
@@ -226,23 +229,25 @@ final class PayloadCursor implements RowCursor {
 	final RowState row;
 	final KeyedMatches payloads;
 	final int[] payloadSlots;
+	private final Term[] boundConstants;
 	final NativeBooleanFilter filter;
 	int nextEntry;
 	int activeMark = -1;
 	boolean matched;
 	boolean nullEmitted;
 
-	PayloadCursor(RowState row, KeyedMatches payloads, int head, int[] payloadSlots,
+	PayloadCursor(RowState row, KeyedMatches payloads, int head, int[] payloadSlots, Term[] boundConstants,
 			NativeBooleanFilter filter) {
 		this.row = row;
 		this.payloads = payloads;
 		this.nextEntry = head;
 		this.payloadSlots = payloadSlots;
+		this.boundConstants = boundConstants;
 		this.filter = filter;
 	}
 
 	static PayloadCursor miss(RowState row) {
-		return new PayloadCursor(row, null, 0, new int[0], null);
+		return new PayloadCursor(row, null, 0, new int[0], new Term[0], null);
 	}
 
 	@Override
@@ -269,6 +274,11 @@ final class PayloadCursor implements RowCursor {
 	boolean bind(int entry) {
 		for (int i = 0; i < payloadSlots.length; i++) {
 			if (!row.bind(payloadSlots[i], payloads.payload(entry, i))) {
+				return false;
+			}
+		}
+		for (Term term : boundConstants) {
+			if (!row.bindOrCheckTerm(term.slot, term.constant)) {
 				return false;
 			}
 		}
