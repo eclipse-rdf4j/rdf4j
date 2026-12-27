@@ -13,8 +13,10 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -420,9 +422,9 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 			return false;
 		}
 		Set<String> mandatoryOptionalAnchorBindings = new HashSet<>();
-		Set<String> removableMandatoryOptionalAnchorBindings = new HashSet<>();
+		Set<ValueExpr> conditionsReplacedByAnchor = Collections.newSetFromMap(new IdentityHashMap<>());
 		TupleExpr mandatoryArg = makeUnboundRejectingOptionalsMandatory(arg, conditions, outerVisibleBindingNames,
-				mandatoryOptionalAnchorBindings, removableMandatoryOptionalAnchorBindings, preserveLanguageSpelling);
+				mandatoryOptionalAnchorBindings, conditionsReplacedByAnchor, preserveLanguageSpelling);
 		if (mandatoryArg != arg) {
 			arg = mandatoryArg;
 			filter.setArg(arg);
@@ -436,6 +438,9 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		List<BindingSetAssignment> anchors = new ArrayList<>();
 		List<ValueExpr> remainingConditions = new ArrayList<>();
 		for (ValueExpr condition : conditions) {
+			if (conditionsReplacedByAnchor.contains(condition)) {
+				continue;
+			}
 			BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(condition,
 					LmdbFilterSimplifierOptimizer::isPotentialSmallLiteralAnchorValue);
 			BindingSetAssignment materializedAnchor = null;
@@ -451,12 +456,9 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 				remainingConditions.add(condition);
 				continue;
 			}
-			if (shouldDropMandatoryOptionalFilter(anchor, mandatoryOptionalAnchorBindings,
-					removableMandatoryOptionalAnchorBindings)) {
-				continue;
-			}
-			if (shouldRetainMandatoryOptionalFilter(anchor, mandatoryOptionalAnchorBindings,
-					removableMandatoryOptionalAnchorBindings)) {
+			String anchoredName = singleBindingName(anchor);
+			if (anchoredName != null && mandatoryOptionalAnchorBindings.contains(anchoredName)) {
+				// Another condition on this variable supplied the anchor of the former OPTIONAL, this one did not.
 				remainingConditions.add(condition);
 				continue;
 			}
@@ -515,12 +517,13 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 			return true;
 		}
 
-		if (anchors.isEmpty()) {
+		if (anchors.isEmpty() && remainingConditions.size() == conditions.size()) {
 			return false;
 		}
 
-		TupleExpr anchoredArg = prependAnchors(arg, anchors);
-		filter.setArg(anchoredArg);
+		if (!anchors.isEmpty()) {
+			filter.setArg(prependAnchors(arg, anchors));
+		}
 		filter.setCondition(LmdbJoinPlanSupport.combinedCondition(remainingConditions));
 		FilterBindingScope.preserve(filter, conditionScope);
 		return false;
@@ -598,9 +601,15 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		return false;
 	}
 
+	/**
+	 * @param conditionsReplacedByAnchor receives (by identity) every condition whose own anchor was joined to the
+	 *                                   former OPTIONAL. The anchor holds only values for which SPARQL equality is term
+	 *                                   identity, so the join accepts exactly the rows of the condition, and the
+	 *                                   condition must not be evaluated again whatever other conjuncts stand beside it.
+	 */
 	private static TupleExpr makeUnboundRejectingOptionalsMandatory(TupleExpr arg, List<ValueExpr> conditions,
 			Set<String> outerVisibleBindingNames, Set<String> mandatoryOptionalAnchorBindings,
-			Set<String> removableMandatoryOptionalAnchorBindings, boolean preserveLanguageSpelling) {
+			Set<ValueExpr> conditionsReplacedByAnchor, boolean preserveLanguageSpelling) {
 		TupleExpr current = arg;
 		for (ValueExpr condition : conditions) {
 			BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(condition,
@@ -609,14 +618,11 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 			if (bindingName == null) {
 				continue;
 			}
-			MandatoryOptionalRewrite rewrite = makeOptionalBindingMandatory(current, bindingName, anchor,
-					outerVisibleBindingNames);
-			if (rewrite.tupleExpr != current) {
-				current = rewrite.tupleExpr;
+			TupleExpr rewritten = makeOptionalBindingMandatory(current, bindingName, anchor, outerVisibleBindingNames);
+			if (rewritten != current) {
+				current = rewritten;
 				mandatoryOptionalAnchorBindings.add(bindingName);
-				if (rewrite.aliasFilterIsRedundant) {
-					removableMandatoryOptionalAnchorBindings.add(bindingName);
-				}
+				conditionsReplacedByAnchor.add(condition);
 			}
 		}
 		return current;
@@ -629,44 +635,29 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 	 * it must not be substituted from an enclosing context (an outer value makes the filter a test on that value, which
 	 * an unmatched OPTIONAL row can pass).
 	 */
-	private static MandatoryOptionalRewrite makeOptionalBindingMandatory(TupleExpr arg, String bindingName,
+	private static TupleExpr makeOptionalBindingMandatory(TupleExpr arg, String bindingName,
 			BindingSetAssignment anchor, Set<String> outerVisibleBindingNames) {
 		if (!(arg instanceof LeftJoin leftJoin)) {
-			return MandatoryOptionalRewrite.unchanged(arg);
+			return arg;
 		}
 
 		if (leftJoin.hasCondition() || !QueryEvaluationUtility.isRepeatable(leftJoin.getRightArg())
 				|| leftJoin.getLeftArg().getBindingNames().contains(bindingName)
 				|| !leftJoin.getRightArg().getAssuredBindingNames().contains(bindingName)
 				|| outerVisibleBindingNames.contains(bindingName)) {
-			return MandatoryOptionalRewrite.unchanged(arg);
+			return arg;
 		}
 
 		if (extensionElementNames(leftJoin.getRightArg()).contains(bindingName)) {
-			return MandatoryOptionalRewrite.unchanged(arg);
+			return arg;
 		}
 
-		BindingSetAssignment placementAnchor = directExtensionSourceAnchor(bindingName, anchor,
-				leftJoin.getRightArg());
-		boolean aliasFilterIsRedundant = placementAnchor != null;
-		if (placementAnchor == null) {
-			placementAnchor = anchor;
-		}
-		TupleExpr hoisted = hoistMandatoryRightArgAheadOfScopedFanout(leftJoin.getLeftArg(), placementAnchor,
+		TupleExpr hoisted = hoistMandatoryRightArgAheadOfScopedFanout(leftJoin.getLeftArg(), anchor,
 				leftJoin.getRightArg());
 		if (hoisted != null) {
-			return new MandatoryOptionalRewrite(hoisted, aliasFilterIsRedundant);
+			return hoisted;
 		}
-		return new MandatoryOptionalRewrite(
-				new Join(leftJoin.getLeftArg(), new Join(placementAnchor, leftJoin.getRightArg())),
-				aliasFilterIsRedundant);
-	}
-
-	private record MandatoryOptionalRewrite(TupleExpr tupleExpr, boolean aliasFilterIsRedundant) {
-
-		private static MandatoryOptionalRewrite unchanged(TupleExpr tupleExpr) {
-			return new MandatoryOptionalRewrite(tupleExpr, false);
-		}
+		return new Join(leftJoin.getLeftArg(), new Join(anchor, leftJoin.getRightArg()));
 	}
 
 	private static BindingSetAssignment directExtensionSourceAnchor(String bindingName, BindingSetAssignment anchor,
@@ -746,20 +737,6 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 
 		TupleExpr mandatoryRightArg = new Join(anchor, rightArg);
 		return new Join(new Join(seedArg, mandatoryRightArg), fanoutArg);
-	}
-
-	private static boolean shouldRetainMandatoryOptionalFilter(BindingSetAssignment anchor,
-			Set<String> mandatoryOptionalAnchorBindings, Set<String> removableMandatoryOptionalAnchorBindings) {
-		String bindingName = singleBindingName(anchor);
-		return bindingName != null && mandatoryOptionalAnchorBindings.contains(bindingName)
-				&& !removableMandatoryOptionalAnchorBindings.contains(bindingName);
-	}
-
-	private static boolean shouldDropMandatoryOptionalFilter(BindingSetAssignment anchor,
-			Set<String> mandatoryOptionalAnchorBindings, Set<String> removableMandatoryOptionalAnchorBindings) {
-		String bindingName = singleBindingName(anchor);
-		return bindingName != null && mandatoryOptionalAnchorBindings.contains(bindingName)
-				&& removableMandatoryOptionalAnchorBindings.contains(bindingName);
 	}
 
 	private static String singleBindingName(BindingSetAssignment anchor) {
