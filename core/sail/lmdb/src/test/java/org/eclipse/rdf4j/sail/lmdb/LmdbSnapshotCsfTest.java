@@ -99,11 +99,11 @@ class LmdbSnapshotCsfTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 25, 100 })
+	@ValueSource(ints = { 15, 25, 100 })
 	@ClearSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT)
 	void sharedShardsKeepTheMappedExtentChargedAfterClosingTheBase(int percent, @TempDir Path directory)
 			throws IOException {
-		if (percent != 25) {
+		if (percent != 15) {
 			System.setProperty(LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, Integer.toString(percent));
 		}
 		var changes = new LmdbAdjacencyMemoryAccount(32L << 20);
@@ -116,7 +116,7 @@ class LmdbSnapshotCsfTest {
 		assertThat(changes.totalChargedBytes()).isZero();
 
 		var mapped = new LmdbAdjacencyMemoryAccount(32L << 20);
-		long expected = Files.size(payload) * percent / 100;
+		long expected = Math.ceilDiv(Files.size(payload) * percent, 100L);
 		ImmutablePagedQuadCsfIndex survivor;
 		try (var base = restore(descriptor, payload, LmdbAdjacencyCsfMemoryBudget.incremental(mapped))) {
 			assertThat(mapped.chargedBytes(MemoryKind.BASE)).isEqualTo(expected).isPositive();
