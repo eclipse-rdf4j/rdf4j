@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
@@ -136,9 +137,21 @@ class LmdbPhysicalLearningKeyStabilityTest {
 	private static final Golden JOIN_GOLDEN = new Golden(
 			"7ffb08138ab3d80795b36801b568d0eb3cead0cfdc8a404ba0352040629058ac",
 			"72504996af341e2040895fce449ab67b6f741ea0155e7d3d7812df39ed825955", NO_EVENTS);
-	private static final Golden OPTIONAL_GOLDEN = new Golden(
+	/**
+	 * The OPTIONAL has a pin for each of its two forms, because the form decides which operators teach: the Projection
+	 * has an identity only over a table of the right side. The planner moved from the table to lookups for the near tie
+	 * of {@link #load} with ac8da854d9 (2026-12-27); the pin of the table is the one from before that change.
+	 * <p>
+	 * The key of the LeftJoin itself differs between the forms as well: read as a table, the OPTIONAL is stored under
+	 * the identity of an inner join. That is a defect, not the intended identity, and the pin of the table moves when
+	 * it is repaired.
+	 */
+	private static final Golden OPTIONAL_TABLE_GOLDEN = new Golden(
 			"4038bc8da14abd5350e520e9d3e862b93147ae86389ceeccde06444c246520e8",
 			"6c44a89e1228b75885880105db32b5fadc04f4e57cc656446b904606998aa902", NO_EVENTS);
+	private static final Golden OPTIONAL_LOOKUP_GOLDEN = new Golden(
+			"fe1fce84dd5fa463555d98acc5298a795f339292426aee01a678957e250ba63a",
+			"11e4ed128542140efeadd2ffb907ac137a40ce141c3a98c071cf6b63f4aad358", NO_EVENTS);
 	private static final Golden GROUP_GOLDEN = new Golden(
 			"f3d0eba27a794c118c916c4c917df29ad8189c81e2d1d11a4b860c32061becd3",
 			"f85ba99d616a37c311bb4e34a8ea5e309ca1de41e7fd67c8f8503504f2eedd45", NO_EVENTS);
@@ -415,7 +428,48 @@ class LmdbPhysicalLearningKeyStabilityTest {
 
 	@Test
 	void optionalIdentitiesWithoutInternalNamesStayByteIdentical(@TempDir Path directory) {
-		assertPinned(directory, "optional", OPTIONAL, "LeftJoin", OPTIONAL_GOLDEN);
+		// The two forms are nearly equal in price for these rows, so either may win; its identities are pinned.
+		withStore(directory.resolve("as-loaded"), false, (store, connection) -> {
+			List<QueryModelNode> plan = explain(connection, parse(OPTIONAL));
+			assertPinned(keys(plan), "optional", "LeftJoin",
+					readsATable(plan) ? OPTIONAL_TABLE_GOLDEN : OPTIONAL_LOOKUP_GOLDEN);
+		});
+		// Many left rows for the few rows of the right side.
+		withStore(directory.resolve("table"), false, (store, connection) -> {
+			assertPinned(keys(explainOptional(store, connection, true)), "optional-table", "LeftJoin",
+					OPTIONAL_TABLE_GOLDEN);
+		});
+		// Few left rows for the many rows of the right side.
+		withStore(directory.resolve("lookups"), false, (store, connection) -> {
+			assertPinned(keys(explainOptional(store, connection, false)), "optional-lookups", "LeftJoin",
+					OPTIONAL_LOOKUP_GOLDEN);
+		});
+	}
+
+	/** Plans the OPTIONAL over so many more rows on one side that the wanted form is clearly the cheaper one. */
+	private static List<QueryModelNode> explainOptional(LmdbStore store, SailRepositoryConnection connection,
+			boolean table) {
+		connection.begin(IsolationLevels.SNAPSHOT_READ);
+		for (int row = 0; row < 1_200; row++) {
+			IRI subject = VF.createIRI("urn:keystab:more" + row);
+			if (table) {
+				connection.add(subject, VF.createIRI(P), VF.createIRI("urn:keystab:m" + row % 12 + "-0"));
+			} else {
+				connection.add(subject, VF.createIRI(Q), VF.createLiteral(row));
+			}
+		}
+		connection.commit();
+		assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+		List<QueryModelNode> plan = explain(connection, parse(OPTIONAL));
+		assertEquals(table, readsATable(plan), "COVERAGE_PREREQUISITE: the form of the OPTIONAL");
+		return plan;
+	}
+
+	private static boolean readsATable(List<QueryModelNode> plan) {
+		List<QueryModelNode> optionals = plan.stream().filter(LeftJoin.class::isInstance).toList();
+		assertEquals(1, optionals.size(), "COVERAGE_PREREQUISITE: one OPTIONAL");
+		return "independent-hash"
+				.equals(optionals.get(0).getStringMetricPlanned("optimizer.physicalJoinImplementation"));
 	}
 
 	@Test
@@ -431,22 +485,27 @@ class LmdbPhysicalLearningKeyStabilityTest {
 	private record Golden(String logical, String physical, String event) {
 	}
 
-	/** Same epoch-zeroed persisted-byte digests as the PLAIN pin, for a shape that must carry the named contract. */
 	private static void assertPinned(Path directory, String label, String query, String contractNode, Golden golden) {
-		withStore(directory, false, (store, connection) -> {
-			Keys keys = keys(explain(connection, parse(query)));
-			assertTrue(keys.anonymousNames().isEmpty(), "COVERAGE_PREREQUISITE: no internal variable names");
-			System.out.println("KEYSTAB pin " + label + " logical=" + contractNodes(keys.logicalBytes()) + " physical="
-					+ contractNodes(keys.physicalBytes()) + " event=" + contractNodes(keys.eventBytes()));
-			assertTrue(keys.logical().stream().anyMatch(line -> line.startsWith(contractNode + "|")),
-					"COVERAGE_PREREQUISITE: a logical contract on " + contractNode);
-			Golden actual = new Golden(digest(keys.logicalBytes()), digest(keys.physicalBytes()),
-					digest(keys.eventBytes()));
-			System.out.println("KEYSTAB pin " + label + " " + actual);
-			assertEquals(golden.logical(), actual.logical(), "persisted logical identities of " + label);
-			assertEquals(golden.physical(), actual.physical(), "persisted physical residual keys of " + label);
-			assertEquals(golden.event(), actual.event(), "persisted physical event keys of " + label);
-		});
+		withStore(directory, false, (store, connection) -> assertPinned(keys(explain(connection, parse(query))), label,
+				contractNode, golden));
+	}
+
+	/** Same epoch-zeroed persisted-byte digests as the PLAIN pin, for a shape that must carry the named contract. */
+	private static void assertPinned(Keys keys, String label, String contractNode, Golden golden) {
+		assertTrue(keys.anonymousNames().isEmpty(), "COVERAGE_PREREQUISITE: no internal variable names");
+		System.out.println("KEYSTAB pin " + label + " logical=" + contractNodes(keys.logicalBytes()) + " physical="
+				+ contractNodes(keys.physicalBytes()) + " event=" + contractNodes(keys.eventBytes()));
+		// The content behind the digests: tells a changed identity from another set of operators.
+		keys.logical().forEach(line -> System.out.println("KEYSTAB pin-logical " + label + " " + line));
+		keys.physical().forEach(line -> System.out.println("KEYSTAB pin-physical " + label + " " + line));
+		assertTrue(keys.logical().stream().anyMatch(line -> line.startsWith(contractNode + "|")),
+				"COVERAGE_PREREQUISITE: a logical contract on " + contractNode);
+		Golden actual = new Golden(digest(keys.logicalBytes()), digest(keys.physicalBytes()),
+				digest(keys.eventBytes()));
+		System.out.println("KEYSTAB pin " + label + " " + actual);
+		assertEquals(golden.logical(), actual.logical(), "persisted logical identities of " + label);
+		assertEquals(golden.physical(), actual.physical(), "persisted physical residual keys of " + label);
+		assertEquals(golden.event(), actual.event(), "persisted physical event keys of " + label);
 	}
 
 	private static List<String> contractNodes(List<String> persisted) {
