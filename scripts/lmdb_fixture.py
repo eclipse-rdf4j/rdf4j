@@ -445,7 +445,7 @@ class _Arm:
             if not complete:
                 self.state = None
 
-    def _run(self, command, runtime, timeout, log, mode, *, prepare=False):
+    def _run(self, command, runtime, timeout, log, mode, *, prepare=False, claim=None):
         self.check()
         log = Path(log)
         seeds.require(log.parent.resolve(strict=True) == log.parent and not os.path.lexists(log)
@@ -474,6 +474,8 @@ class _Arm:
                                              else [str(db) if token == '{store}' else token])]
         self.check()
         with log.open('xb') as dest:
+            if claim is not None:
+                claim()
             child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=dest, stderr=subprocess.STDOUT,
                                      start_new_session=True)
             self.group = child.pid

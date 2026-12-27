@@ -80,6 +80,7 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
     fixtures._room(root.parent, floor)
     pins = fixtures._runtime(runtime, {}, 'before')
     seeds.require(Path(argv[0]) in dict(pins), 'pin the absolute executable')
+    seeds.require(os.access(argv[0], os.X_OK), 'reader is not executable')
     contract = [str(cache), str(root), asdict(seed), argv, [(str(p), h) for p, h in pins]]
     settings = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
     closed, claimed = root / 'closed.json', root / 'claimed.json'
@@ -105,7 +106,8 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
                                           floor=floor), 'cannot validate seed clone')
                 arm = fixtures._Arm(root, cache, seed, check, floor)
             else:
-                seeds.require(0 < seeds.identity(closed)[2] < 1 << 20, 'invalid retained receipt')
+                prior = seeds.identity(closed)
+                seeds.require(0 < prior[2] < 1 << 20, 'invalid retained receipt')
                 raw = closed.read_bytes()
                 seeds.require(hashlib.sha256(raw).hexdigest() == expected_sha256, 'wrong retained receipt')
                 receipt = json.loads(raw, object_pairs_hook=samples.unique)
@@ -125,10 +127,23 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
                                for name, record in manifest['files'].items() if name not in mutable})
             if creating:
                 arm.run(argv, logs[1], mode='build', runtime=runtime, timeout=timeout)
+                arm.run(argv, logs[0], mode='restore', runtime=runtime, timeout=timeout)
             else:
-                # A failed or interrupted child cannot authorize another invocation.
-                closed.rename(claimed)
-            arm.run(argv, logs[0], mode='restore', runtime=runtime, timeout=timeout)
+                def verify_claim(path):
+                    seeds.require(os.path.samestat(owner, root.lstat()) and seeds.identity(path) == prior
+                                  and seeds.sha(path) == expected_sha256, 'retained claim changed')
+
+                def claim():
+                    # Finish preflight under the lease. Never undo the claim on a possible launch.
+                    verify_claim(closed)
+                    seeds.require(not os.path.lexists(claimed) and os.access(argv[0], os.X_OK),
+                                  'unexpected claim or unavailable reader')
+                    fixtures._room(root, floor)
+                    check()
+                    os.rename(closed.name, claimed.name, src_dir_fd=fd, dst_dir_fd=fd)
+                    verify_claim(claimed)
+
+                arm._run(argv, runtime, timeout, logs[0], 'restore', claim=claim)
             _restored(logs[0], arm.store)
             files = _inventory(arm)
             seeds.require((prepared not in manifest['files'] or prepared in arm.state)
@@ -136,11 +151,14 @@ def _run(cache, root, seed, command, log, *, runtime, timeout, floor, create_log
                           'retained seed provenance changed')
             check()
             seeds.require(os.path.samestat(owner, root.lstat()), 'retained root changed')
+            if not creating:
+                verify_claim(claimed)
             seeds.emit(closed, dict(settings=settings, image=arm.image, files=files, lastSealVerified=False,
                                     invocation=uuid.uuid4().hex))
             pin = seeds.sha(closed)
             if not creating:
-                claimed.unlink()
+                verify_claim(claimed)
+                os.unlink(claimed.name, dir_fd=fd)
             retire = False
             return pin
         finally:

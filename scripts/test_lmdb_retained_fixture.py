@@ -120,6 +120,59 @@ if restore:
         self.assertEqual(pin, sha(self.receipt))
         self.assertNotEqual(pin, self.local('accepted', pin))
 
+    def test_unavailable_executable_keeps_verified_receipt(self):
+        reader = self.root / 'reader'
+        reader.write_text(f'#!{self.exe}\nimport os, sys\nos.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n')
+        reader.chmod(0o700)
+        self.command[0] = str(reader)
+        self.runtime[str(reader)] = sha(reader)
+        pin = self.invoke('first')
+        reader.chmod(0o600)
+        with self.assertRaises((ValueError, PermissionError)):
+            self.local('unavailable', pin)
+        self.assertTrue(self.receipt.is_file())
+        self.assertEqual(pin, sha(self.receipt))
+        self.assertFalse((self.path / 'claimed.json').exists())
+        self.assertFalse((self.root / 'unavailable').exists())
+        reader.chmod(0o700)
+        self.invoke('available', pin)
+
+    def test_signal_during_inventory_does_not_claim_a_closed_pair(self):
+        pin = self.invoke('first')
+        # The isolated owner receives a real TERM when it first opens the retained pair for validation.
+        barrier = """
+import os, signal, sys
+watch = {sys.argv[2]}
+def interrupt(event, args):
+    if event == 'open' and args[0] in watch:
+        watch.clear()
+        os.kill(os.getpid(), signal.SIGTERM)
+sys.addaudithook(interrupt)
+"""
+        result = subprocess.run([self.exe, '-I', '-B', '-c', barrier + OWNER, Path(__file__).resolve().parent,
+                                 self.store / 'values/data.mdb'], input=json.dumps(self.options('interrupted', pin)),
+                                text=True, capture_output=True, timeout=40)
+        self.assertEqual(143, result.returncode, result.stderr)
+        self.assertFalse((self.root / 'interrupted').exists())
+        self.assertTrue(self.receipt.is_file())
+        self.assertEqual(pin, sha(self.receipt))
+        self.assertFalse((self.path / 'claimed.json').exists())
+        self.invoke('verified', pin)
+
+    def test_replaced_claim_is_preserved_and_cannot_publish_a_pin(self):
+        self.command[4] += """
+claim = db.parents[1] / 'claimed.json'
+if restore and claim.exists():
+    claim.rename(claim.with_suffix('.original'))
+    claim.write_text('foreign')
+"""
+        pin = self.local('first')
+        with self.assertRaisesRegex(ValueError, 'claim'):
+            self.local('changed', pin)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual('foreign', (self.path / 'claimed.json').read_text())
+        self.assertEqual(pin, sha(self.path / 'claimed.original'))
+
     def test_seed_and_retained_provenance_are_checked(self):
         pin = self.local('first')
         source = self.source / 'values/data.mdb'
