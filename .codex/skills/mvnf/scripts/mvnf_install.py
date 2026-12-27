@@ -383,11 +383,14 @@ def _outputs(root: Path, paths: WorkspacePaths | None, module_build: Path) -> di
     classes = {"classes": hashlib.sha256(), "test-classes": hashlib.sha256()}
     prefixes = {str(module_build / name) + os.sep: digest for name, digest in classes.items()}
     properties = str(module_build / "classes/maven-config.properties")
+    agents = str(module_build / "test-agents") + os.sep
     lmdb = (module_build == root / "core/sail/lmdb/target" or
             (paths is not None and module_build.parent.name == "rdf4j-sail-lmdb"))
     for path, record in _records(tree, frozenset(module_build / d for d in _REPORTS)):
         build.update(record)
-        if path == properties and not lmdb:
+        # Named direct runs stage Mockito, but Maven may keep an existing agent.
+        # Its identity must still match the one verified before running the tests.
+        if (path == properties and not lmdb) or (paths is not None and path.startswith(agents)):
             resource_stamps.update(record)
         if path != properties:
             for prefix, digest in prefixes.items():

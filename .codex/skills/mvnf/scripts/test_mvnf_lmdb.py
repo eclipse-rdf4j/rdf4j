@@ -114,6 +114,8 @@ if resource.exists() and args[-1] == 'verify':
     copy.write_bytes(resource.read_bytes())
 if Path('mutate-dependency').exists():
     Path('.m2_repo/example.jar').write_bytes(b'changed')
+if named and Path('mutate-agent').exists():
+    (target / 'test-agents/mockito-core-1.jar').write_bytes(b'changed')
 if Path('mutate-resource').exists():
     copy.write_text(Path('mutate-resource').read_text())
 reports = target / 'surefire-reports'
@@ -336,6 +338,16 @@ class DirectLmdbTest(DirectFixture):
         for named, goals in ((True, GOALS), (False, LEGACY_GOALS)):
             with self.subTest(named=named):
                 self.check_completed_failure(named, goals)
+
+    def test_direct_run_cannot_certify_a_modified_workspace_agent(self):
+        for selector, status in (('ExampleTest#assertion', 1), ('ExampleTest', 0)):
+            with self.subTest(selector=selector):
+                self.assertEqual('verify', self.invoke()[-1])
+                flag = self.root / 'mutate-agent'
+                flag.touch()
+                self.assertEqual(GOALS, self.invoke(selector=selector, status=status)[-len(GOALS):])
+                flag.unlink()
+                self.assertFalse((self.workspace / 'verified-install.json').exists())
 
     def test_unproven_failure_cannot_retain_compiled_classes(self):
         for marker in ('skip-setup', 'no-report', 'change-output', 'results.json'):
