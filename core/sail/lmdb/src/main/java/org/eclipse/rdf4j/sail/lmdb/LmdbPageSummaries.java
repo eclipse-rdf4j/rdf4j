@@ -2664,16 +2664,24 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return false;
 			}
 			int skip = old.firstRoot() == current.firstRoot() ? 0 : 1;
+			var block = original.block(oldPosition);
+			System.arraycopy(block.data, block.offset(oldPosition), words, 0, block.literalWidth());
+			// adjustGap already accounted for the logical deltas. Update only this private page copy,
+			// visiting the removed boundary beside its continuations to reuse the decoded literal.
+			worker.collectCharacters(null);
+			if (skip == 1 && !worker.removeBoundaryRoot(old.rootAt(0), old.rootQuadCount(0), words)) {
+				return false;
+			}
 			for (int i = 0; i < rows; i++) {
-				if ((i % 128 == 0 && worker.stopped()) || old.rootAt(i + skip) != current.rootAt(i)
-						|| old.rootQuadCount(i + skip) != current.rootQuadCount(i)) {
+				if ((i % 128 == 0 && worker.stopped()) || old.rootAt(i + skip) != current.rootAt(i)) {
+					return false;
+				}
+				long delta = current.rootQuadCount(i) - old.rootQuadCount(i + skip);
+				if (delta != 0 && !worker.reweight(current.rootAt(i), delta, words, null)) {
 					return false;
 				}
 			}
-			int removed = skip == 0 ? rows : 0;
-			var block = original.block(oldPosition);
-			System.arraycopy(block.data, block.offset(oldPosition), words, 0, block.literalWidth());
-			return worker.removeBoundaryRoot(old.rootAt(removed), old.rootQuadCount(removed), words);
+			return skip == 1 || worker.removeBoundaryRoot(old.rootAt(rows), old.rootQuadCount(rows), words);
 		}
 
 		private boolean adjustPage(PageCursor old, PageCursor current) throws IOException {
