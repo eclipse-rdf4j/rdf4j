@@ -24,6 +24,13 @@ class _Uncertain(ValueError):
     pass
 
 
+def _vector_module_option(options: ET.Element) -> bool:
+    # This literal names a module of the fingerprinted JDK and cannot add external paths.
+    return (not options.attrib and not (options.text or "").strip() and len(options) == 1
+            and options[0].tag == "arg" and not options[0].attrib and not len(options[0])
+            and options[0].text == "--add-modules=jdk.incubator.vector" and not (options[0].tail or "").strip())
+
+
 def read_reusable_model(pom: Path) -> ET.Element:
     """Check inputs for both planning and receipts, even after a full install.
 
@@ -54,7 +61,7 @@ def read_reusable_model(pom: Path) -> ET.Element:
                     "compileSourceRoots", "testCompileSourceRoots")
     # Free-form javac arguments may refer to external class, source and processor
     # paths or argument files whose contents can change independently of the POM.
-    compiler_inputs = ("executable", "compilerArgs", "compilerArgument", "compilerArguments",
+    compiler_inputs = ("executable", "compilerArgument", "compilerArguments",
                        "testCompilerArgument", "testCompilerArguments")
     for plugin in model.iter("plugin"):
         name = plugin.findtext("artifactId", "")
@@ -62,10 +69,11 @@ def read_reusable_model(pom: Path) -> ET.Element:
         # build/filters and the fingerprinted source tree. Shade filters are unrelated.
         if name.strip() == "maven-resources-plugin" and plugin.find(".//configuration/filters") is not None:
             raise OSError(f"Untracked resource filters in {pom}")
-        if name.strip() == "maven-compiler-plugin" and any(
-            plugin.find(".//configuration/" + key) is not None for key in compiler_inputs
-        ):
-            raise OSError(f"Untracked compiler configuration in {pom}")
+        if name.strip() == "maven-compiler-plugin":
+            args = plugin.findall(".//configuration/compilerArgs")
+            if (any(plugin.find(".//configuration/" + key) is not None for key in compiler_inputs)
+                    or len(args) > 1 or (args and not _vector_module_option(args[0]))):
+                raise OSError(f"Untracked compiler configuration in {pom}")
         steps = plugin.findall("executions/execution/goals/goal") + plugin.findall("executions/execution/phase")
         if (any(marker in name for marker in SOURCE_GENERATOR_MARKERS)
                 or any((step.text or "").strip() in generators for step in steps)

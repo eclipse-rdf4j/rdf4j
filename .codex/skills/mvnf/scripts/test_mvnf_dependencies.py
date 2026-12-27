@@ -224,6 +224,28 @@ class SelectiveInstallTest(unittest.TestCase):
                 self.project("bridge", "bridge", f"<build>{model}</build>")
                 self.assertIsNone(self.flags("api/src/main/java/A.java"))
 
+    def test_vector_module_selection_does_not_change_compiler_inputs(self) -> None:
+        arg = "<arg>--add-modules=jdk.incubator.vector</arg>"
+        for options in (
+            arg,
+            arg + "<arg>@external.args</arg>",
+            arg + "</compilerArgs><compilerArgs><arg>@external.args</arg>",
+            "<arg>--add-modules=${vector.module}</arg>",
+            "<arg>--add-modules=jdk.incubator.vector @external.args</arg>",
+            "<arg implementation='other'>--add-modules=jdk.incubator.vector</arg>",
+        ):
+            with self.subTest(options=options):
+                self.project("bridge", "bridge", (
+                    "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>"
+                    f"<configuration><compilerArgs>{options}</compilerArgs></configuration></plugin></plugins></build>"
+                ))
+                if options == arg:
+                    read_reusable_model(self.root / "bridge/pom.xml")
+                    self.assertIsNotNone(initial_install_flags(self.root, "target"))
+                else:
+                    with self.assertRaises(OSError):
+                        read_reusable_model(self.root / "bridge/pom.xml")
+
     def test_custom_compiler_paths_cannot_authorize_an_unchanged_receipt(self) -> None:
         for options in (
             "<compilerArgs><arg>--source-path</arg><arg>extra</arg></compilerArgs>",
