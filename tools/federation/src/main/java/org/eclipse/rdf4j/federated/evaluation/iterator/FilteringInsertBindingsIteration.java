@@ -25,7 +25,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Filters iteration according to specified filterExpr and inserts original bindings into filtered results.
+ * Inserts original bindings into the results and filters them according to specified filterExpr.
  *
  * @author Andreas Schwarte
  */
@@ -69,11 +69,7 @@ public class FilteringInsertBindingsIteration implements CooperativeCancellation
 			close();
 			throw new NoSuchElementException("The iteration has been closed.");
 		}
-		BindingSet next = res1;
-		QueryBindingSet res = new QueryBindingSet(bindings.size() + next.size());
-		res.addAll(bindings);
-		res.addAll(next);
-		return res;
+		return res1;
 	}
 
 	protected boolean accept(BindingSet bindings) throws QueryEvaluationException {
@@ -130,7 +126,10 @@ public class FilteringInsertBindingsIteration implements CooperativeCancellation
 					close();
 					throw e;
 				}
-				BindingSet candidate = result;
+				// the filter can name variables that only the original bindings have a value for
+				QueryBindingSet candidate = new QueryBindingSet(bindings.size() + result.size());
+				candidate.addAll(bindings);
+				candidate.addAll(result);
 
 				if (accept(candidate)) {
 					nextElement = candidate;
