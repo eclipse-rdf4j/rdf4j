@@ -743,9 +743,17 @@ def main() -> int:
                 if reusable:
                     run_id = workspace_paths.run_id if workspace_paths else registration.run_id
                     if profile is not None:
-                        executed = mvnf_lmdb.verified_tests(
-                            log_paths[1], module_build_directory, profile, direct=direct, named=named,
-                        )
+                        try:
+                            executed = mvnf_lmdb.verified_tests(
+                                log_paths[1], module_build_directory, profile, direct=direct, named=named,
+                            )
+                        except mvnf_lmdb.EmptySelection:
+                            choice.direct_verified = ""
+                            verify_install(
+                                choice, repo_root, workspace_paths, module, module_build_directory,
+                                install_cmd, verify_cmd, version_output, run_id, retry=True,
+                            )
+                            raise
                     if direct and executed is None:
                         print(f"[mvnf] Could not verify fresh test setup and results. See {log_paths[1]}")
                         return 2

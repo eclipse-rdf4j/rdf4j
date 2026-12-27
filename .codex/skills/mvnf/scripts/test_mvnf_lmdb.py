@@ -306,6 +306,39 @@ class DirectCoreTest(DirectFixture):
         out.write_bytes(b"not the previous output")
         self.assertEqual("verify", self.invoke()[-1])
 
+    def test_reconciled_zero_preserves_only_guarded_retry_outputs(self):
+        for named in (True, False):
+            with self.subTest(named=named):
+                results = self.root / "results.json"
+                # The fake installer normally leaves its repository empty. Retry
+                # requires a real artifact identity before Surefire starts.
+                repository = self.workspace / "repository" if named else self.root / ".m2_repo"
+                repository.mkdir(parents=True, exist_ok=True)
+                (repository / "installed.jar").touch()
+                receipt = (self.workspace / "verified-install.json" if named
+                           else self.root / ".mvnf/legacy-install.json")
+                for expected in ("prerequisites", "main"):
+                    results.write_text(json.dumps([[], 0, 0]))
+                    self.invoke(selector="ExampleTest#typo", status=2, named=named)
+                    self.assertIn("Surefire reported zero tests", self.output)
+                    self.assertTrue(receipt.is_file(), self.output)
+                    data = json.loads(receipt.read_text())
+                    self.assertEqual(expected, data["retry"])
+                    self.assertNotIn("direct_verified", data)
+                    results.unlink()
+                    before = len(self.calls.read_text().splitlines())
+                    self.assertEqual("verify", self.invoke(named=named)[-1])
+                    after = self.calls.read_text().splitlines()[before:]
+                    self.assertEqual(2, len(after), "only the Maven version and a fresh verification")
+                results.write_text(json.dumps([[], 0, 0]))
+                marker = self.root / "mutate-resource"
+                marker.write_text("unexpected")
+                self.invoke(selector="ExampleTest#typo", status=2, named=named)
+                self.assertFalse(receipt.exists())
+                self.assertIn("Reused artifacts changed during verify", self.output)
+                marker.unlink()
+                results.unlink()
+
     def test_empty_factory_and_filtered_method_never_report_success(self):
         empty = '<testsuite name="ExampleTest" tests="0" failures="0" errors="0"/>'
         results = self.root / "results.json"

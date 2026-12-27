@@ -164,6 +164,10 @@ def _supported(root: Path, models: list[Path], command: list[str], version: str,
     return True
 
 
+class EmptySelection(MavenWorkspaceError):
+    """Surefire finished with a confirmed total of zero selected tests."""
+
+
 def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, named: bool,
                    failed: bool = False) -> int | None:
     """Validate the requested outcome and return executed tests, or None if the evidence is incomplete."""
@@ -235,5 +239,5 @@ def verified_tests(log: Path, build: Path, profile: Lifecycle, *, direct: bool, 
     # Surefire can succeed without a single case for a misspelled method,
     # a tag filter or an empty test factory. Only the aggregate is decisive.
     if not tests:
-        raise MavenWorkspaceError(f"Surefire reported zero tests. Check the selector and filters. See {log}")
+        raise EmptySelection(f"Surefire reported zero tests. Check the selector and filters. See {log}")
     return tests - skipped
