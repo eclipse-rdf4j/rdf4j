@@ -234,6 +234,105 @@ class LmdbNativeHashPostingTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void screensSharedObjectBeforeAnotherMandatoryProbe(@TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var mirror = vf.createIRI("urn:mirror");
+			var tag = vf.createIRI("urn:tag");
+			var graph = vf.createIRI("urn:g");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 8192; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					var other = vf.createIRI("urn:j" + i);
+					String prefix = i == 0 || i == 4097 ? "Qxzy " : i == 3 ? "qxz xzy " : "other ";
+					var value = vf.createLiteral(prefix + i, "en");
+					connection.add(item, label, value);
+					connection.add(item, mirror, value);
+					connection.add(other, mirror, value);
+					connection.add(item, tag, vf.createLiteral("first " + i));
+					connection.add(item, tag, vf.createLiteral("next " + i));
+					if (i != 4097) {
+						connection.add(other, tag, vf.createLiteral("last " + i));
+					}
+					if (i == 0) {
+						connection.add(item, label, value, graph);
+						connection.add(item, mirror, value, graph);
+						connection.add(item, tag, vf.createLiteral("first " + i), graph);
+					}
+					if (i < 2048) {
+						connection.add(item, label, vf.createLiteral("qxzy only " + i));
+					}
+				}
+				var bad = vf.createBNode();
+				connection.add(graph, label, bad);
+				connection.add(graph, mirror, bad);
+				connection.add(graph, tag, vf.createLiteral("tag"));
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String text = "SELECT ?item ?other ?label ?tag WHERE { ?item <urn:label> ?label . "
+					+ "?other <urn:mirror> ?label . ?other <urn:tag> ?tag "
+					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'qxzy')) }";
+			var expected = reference(generic, text);
+			assertThat(expected).hasSize(16);
+			assertThat(expected).filteredOn(row -> row.getValue("tag").stringValue().equals("first 0")).hasSize(8);
+			for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
+				var work = measuredSharedRows(actual, text, expected, route, reporter);
+				String path = work.toString();
+				assertThat(path).containsPattern("nativeExecutionPath=irKernel(Interpreted)?,");
+				if (!route.equals("auto")) {
+					assertThat(path).contains("nativeExecutionPath=" + route + ",");
+				}
+				var plan = work.toGenericPlanNode();
+				boolean interpreted = path.contains("nativeExecutionPath=irKernelInterpreted,");
+				assertThat(metric(plan, interpreted ? "nativeIrInterpretedFillEntriesActual"
+						: "nativeIrGeneratedFillEntriesActual")).isPositive();
+				assertThat(metric(plan, "nativeIrValueFilterEvaluationsActual")).as(route).isBetween(1L, 128L);
+				assertThat(metric(plan, "lexicalIrProbePostingIdsActual")).isBetween(3L, 64L);
+				assertThat(metric(plan, "lexicalPostingProbesActual")).isGreaterThan(8000L);
+				assertThat(metric(plan, "lexicalPostingRejectsActual")).isGreaterThan(8000L);
+				assertThat(metric(plan, "nativeIrRowsPackedActual")).isEqualTo(expected.size());
+				assertThat(budget.usedBytes()).isZero();
+			}
+			long capacity = LmdbNativeLexicalCandidates.Union.BYTES - 1;
+			var limited = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
+			LmdbNativeHashJoin.queryMemoryOverride = limited;
+			var ordinary = measuredSharedRows(actual, text, expected, "irKernelInterpreted", reporter);
+			assertThat(ordinary.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
+					.doesNotContain("lexicalPostingProbesActual=");
+			assertThat(metric(ordinary.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+					.isGreaterThan(8000L);
+			assertThat(limited.usedBytes()).isZero();
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			// A matched mirror can lack a tag. An absent mirror must also preserve its label.
+			String nullable = text.replace("?other <urn:mirror> ?label . ?other <urn:tag> ?tag",
+					"OPTIONAL { ?other <urn:mirror> ?label . OPTIONAL { ?other <urn:tag> ?tag } }");
+			var outer = reference(generic, nullable);
+			assertThat(outer).filteredOn(row -> !row.hasBinding("other")).hasSize(2048);
+			assertThat(outer).filteredOn(row -> row.hasBinding("other") && !row.hasBinding("tag")).hasSize(1);
+			measuredSharedRows(actual, nullable, outer, "auto", reporter);
+			assertThat(budget.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	void recordsAutomaticJoinedLabels(@TempDir File directory, TestReporter reporter) {
 		checkJoinedLabels(directory, reporter, false);
 	}

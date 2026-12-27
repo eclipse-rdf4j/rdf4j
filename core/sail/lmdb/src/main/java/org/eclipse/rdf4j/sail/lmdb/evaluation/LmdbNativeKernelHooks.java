@@ -414,10 +414,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return restrictLexicalJoin(kernel, domainCount, probe, row, adjacencyRequests, filters, memory);
 	}
 
-	// Only a serial, uninterrupted enumeration -> unary filter -> incoming inner probe.
+	// Require a serial enumeration -> unary filter -> incoming inner probe prefix.
 	// The same object column must survive unchanged into the mandatory probe.
 	private void restrictSharedObject(LmdbNativeKernelIr.Kernel kernel, RowState row) throws IOException {
-		if (kernel.pipeline.size() != 3 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
+		if (kernel.pipeline.size() < 3 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
 				|| emit.distinct || emit.mods.limit >= 0 || emit.mods.offset != 0 || emit.mods.orderKeys != null
 				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan)
 				|| scan.wildcard || scan.ctxActive() || scan.sipDriven || scan.valueCol < 0
@@ -425,11 +425,18 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				|| !(kernel.pipeline.get(1) instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
 				|| filter.args[0].index != scan.valueCol
-				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()
+				|| !(kernel.pipeline.get(2) instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()
 				|| probe.key.kind != LmdbNativeKernelIr.Operand.COL || probe.key.index != scan.valueCol
 				|| probe.valueCol == scan.keyCol || probe.valueCol == scan.valueCol
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
+		}
+		// A failed inner probe cannot reach any later mandatory expansion. Leave every
+		// surviving row to the original pipeline, including any repeated subjects or graphs.
+		for (int i = 3; i < kernel.pipeline.size(); i++) {
+			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.Probe next) || next.ctxActive()) {
+				return;
+			}
 		}
 		var first = adjacencyRequests[scan.adjacency];
 		var second = adjacencyRequests[probe.adjacency];
