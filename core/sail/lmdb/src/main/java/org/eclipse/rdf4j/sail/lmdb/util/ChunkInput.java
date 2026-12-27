@@ -60,6 +60,11 @@ public final class ChunkInput {
 	private static final int DIRECT_ROWS_AFTER_SEEK = 8;
 	/** Widest element that fits into one 8-byte load at any bit offset. */
 	private static final int MAX_SINGLE_LOAD_BIT_WIDTH = 57;
+	/** Number of bits {@link #insert} moves at once: whole bytes that fit into a load at any bit offset. */
+	private static final int COPY_BITS = 56;
+	private static final long COPY_MASK = (1L << COPY_BITS) - 1;
+	/** From this many value tuples on, the tuple count would need a longer varint after an insertion. */
+	private static final int MAX_INSERT_COUNT = 240;
 	private static final boolean NATIVE_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
 	private long keyAddress;
@@ -306,6 +311,11 @@ public final class ChunkInput {
 		return NATIVE_LITTLE_ENDIAN ? bits : Long.reverseBytes(bits);
 	}
 
+	/** Stores 8 bytes as a little-endian number; the counterpart of {@link #load}. */
+	private static void store(long address, long bits) {
+		MemoryUtil.memPutLongUnaligned(address, NATIVE_LITTLE_ENDIAN ? bits : Long.reverseBytes(bits));
+	}
+
 	/** Reads element {@code e} of value tuple {@code index}. */
 	private long read(int e, int index) {
 		final int width = bitWidths[e];
@@ -440,6 +450,130 @@ public final class ChunkInput {
 			}
 		}
 		return to;
+	}
+
+	/**
+	 * Returns the number of tuples in the chunk. Public only for the chunk writers in the parent package.
+	 */
+	@InternalUseOnly
+	public int tupleCount() {
+		if (!initialised) {
+			init();
+		}
+		return empty ? 0 : valueCount + 1;
+	}
+
+	/**
+	 * Encodes the value section of this chunk with one more tuple, without decoding the others: in every column, the
+	 * bits before the new element are copied and those after it are shifted by the column's width. That requires every
+	 * element to be representable with the column's minimum, shift and width. The result has the same bytes as if
+	 * {@link ChunkOutput} had encoded all tuples, and the chunk's key stays the same. The read position is unaffected.
+	 * Public only for the chunk writers in the parent package.
+	 *
+	 * @param newTuple tuple that is not in the chunk
+	 * @param target   native address to write to; up to {@value Long#BYTES} bytes after the section are overwritten
+	 *                 too, so it must not overlap this chunk
+	 * @return the length of the new value section, or -1 if the tuple is above the chunk's key or does not fit into its
+	 *         columns, or if the chunk has no value section
+	 */
+	@InternalUseOnly
+	public int insert(long[] newTuple, long target) {
+		if (!initialised) {
+			init();
+		}
+		final int count = valueCount;
+		final int first = splitPoint;
+		final int n = elements;
+		if (count == 0 || count >= MAX_INSERT_COUNT || first == n || compareKeyTo(newTuple) <= 0) {
+			return -1;
+		}
+		for (int e = 0; e < first; e++) {
+			if (newTuple[e] != keyTuple[e]) {
+				return -1;
+			}
+		}
+		for (int e = first; e < n; e++) {
+			final long distance = newTuple[e] - minimums[e];
+			final long offset = distance >>> shifts[e];
+			if (distance < 0 || offset << shifts[e] != distance || (offset & ~masks[e]) != 0) {
+				return -1;
+			}
+		}
+		final int index = lowerBound(0, newTuple);
+		final int headerLength = (int) (columnAddresses[first] - valueAddress);
+		// the header only differs in the tuple count, which stays a one-byte varint
+		MemoryUtil.memPutByte(target, (byte) (count + 1));
+		MemoryUtil.memCopy(valueAddress + 1, target + 1, headerLength - 1);
+		long out = target + headerLength;
+		for (int e = first; e < n; e++) {
+			if (bitWidths[e] != 0) {
+				out = insertIntoColumn(columnAddresses[e], bitWidths[e], count, index,
+						(newTuple[e] - minimums[e]) >>> shifts[e], out);
+			}
+		}
+		while (out < target + ChunkOutput.MIN_VALUE_LENGTH) {
+			MemoryUtil.memPutByte(out++, (byte) 0);
+		}
+		return (int) (out - target);
+	}
+
+	/**
+	 * Copies a packed column of {@code count} offsets to {@code out} and inserts {@code offset} at {@code index}.
+	 *
+	 * @return the address after the column's last byte
+	 */
+	private long insertIntoColumn(long start, int width, int count, int index, long offset, long out) {
+		int bit = index * width; // the next bit to copy
+		final int wholeBytes = bit >>> 3;
+		MemoryUtil.memCopy(start, out, wholeBytes);
+		out += wholeBytes;
+		// Fewer than 8 bits stay pending in the accumulator after each step.
+		int pendingBits = bit & 7;
+		long accumulator = loadBits(start + wholeBytes, 0) & ((1L << pendingBits) - 1);
+		int offsetBits = width;
+		if (width > COPY_BITS) {
+			// the offset and the pending bits can exceed 64 bits: add its low 32 bits first
+			accumulator |= (offset & 0xFFFFFFFFL) << pendingBits;
+			store(out, accumulator);
+			out += Integer.BYTES;
+			accumulator >>>= Integer.SIZE;
+			offset >>>= Integer.SIZE;
+			offsetBits -= Integer.SIZE;
+		}
+		accumulator |= offset << pendingBits;
+		pendingBits += offsetBits;
+		store(out, accumulator);
+		final int completeBytes = pendingBits >>> 3;
+		out += completeBytes;
+		accumulator >>>= completeBytes << 3;
+		pendingBits &= 7;
+
+		int remaining = (count - index) * width;
+		for (; remaining >= COPY_BITS; remaining -= COPY_BITS) {
+			accumulator |= (loadBits(start + (bit >>> 3), bit & 7) & COPY_MASK) << pendingBits;
+			store(out, accumulator);
+			out += COPY_BITS >>> 3;
+			accumulator >>>= COPY_BITS;
+			bit += COPY_BITS;
+		}
+		if (remaining > 0) {
+			accumulator |= (loadBits(start + (bit >>> 3), bit & 7) & ((1L << remaining) - 1)) << pendingBits;
+			pendingBits += remaining;
+		}
+		if (pendingBits > 0) {
+			store(out, accumulator);
+			out += (pendingBits + 7) >>> 3;
+		}
+		return out;
+	}
+
+	/**
+	 * Loads the bits of the value section from bit {@code bitOffset} of {@code address} on, at least 57 of them unless
+	 * the section ends before. The bits above those are undefined. Like {@link #read}, it never reads past the section.
+	 */
+	private long loadBits(long address, int bitOffset) {
+		final long loadAddress = Math.min(address, lastLoadAddress);
+		return load(loadAddress) >>> (bitOffset + ((int) (address - loadAddress) << 3));
 	}
 
 	/** Fills in and returns the current tuple with the suffix of tuple {@code index}, read directly. */

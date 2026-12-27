@@ -176,12 +176,23 @@ public class Chunks {
 			ByteBuffer valueScratch) throws IOException {
 		var existing = new ChunkInput(existingKey.duplicate(), existingData.duplicate(), elements, splitPoint);
 		if (tupleCount(existingData, elements, splitPoint) < MAX_CHUNK_SIZE) {
-			// The tuple fits into the chunk: rewrite it with the tuple inserted in order.
-			var chunk = getChunk(elements, splitPoint);
-			if (existing.seek(tuple, chunk::addTuple) == 0) {
-				chunkPool.offer(chunk);
+			if (existing.seek(tuple) == 0) {
 				return MDB_KEYEXIST;
 			}
+			valueScratch.clear();
+			int length = existing.insert(tuple, MemoryUtil.memAddress(valueScratch));
+			if (length >= 0) {
+				// The columns can hold the tuple, so the other tuples need not be decoded; the key stays the same.
+				keyScratch.clear();
+				keyVal.mv_data(keyScratch.put(existingKey.duplicate()).flip());
+				dataVal.mv_data(valueScratch.limit(length));
+				E(mdb_cursor_put(cursor, keyVal, dataVal, MDB_CURRENT));
+				return MDB_SUCCESS;
+			}
+			// The tuple fits into the chunk, but not into its columns: rewrite it with the tuple inserted in order.
+			var chunk = getChunk(elements, splitPoint);
+			existing.rewind();
+			existing.seek(tuple, chunk::addTuple);
 			chunk.addTuple(tuple);
 			long[] existingTuple;
 			while ((existingTuple = existing.next()) != null) {

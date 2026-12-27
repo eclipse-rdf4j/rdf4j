@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.E;
+import static org.lwjgl.util.lmdb.LMDB.MDB_CURRENT;
+import static org.lwjgl.util.lmdb.LMDB.MDB_GET_CURRENT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_KEYEXIST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
@@ -44,9 +46,9 @@ import org.lwjgl.util.lmdb.MDBVal;
  * </p>
  * <p>
  * All buffers start small and grow geometrically up to the configured limits; storage is retained across flushes.
- * Decoded chunks and range boundaries are owned by this updater, not borrowed from mutable LMDB pages. Instances are
- * confined to one writer; flush before changing the same database independently or switching cursors or transactions. A
- * failed flush must be followed by transaction abort and {@link #reset(int, int)} before reuse.
+ * Copied and decoded chunks and range boundaries are owned by this updater, not borrowed from mutable LMDB pages.
+ * Instances are confined to one writer; flush before changing the same database independently or switching cursors or
+ * transactions. A failed flush must be followed by transaction abort and {@link #reset(int, int)} before reuse.
  */
 public final class ChunkUpdater {
 	static final int DEFAULT_MAX_ANCHORS = 64;
@@ -69,6 +71,9 @@ public final class ChunkUpdater {
 	/** Keeps tuple offsets (+1) and the hash table size (2^29) within int range. */
 	static final int MAX_PENDING_LIMIT = 1 << 28;
 
+	/** New rows of a chunk up to which adding them in encoded form is cheaper than encoding the chunk anew. */
+	private static final int MAX_ENCODED_INSERTIONS = 4;
+	private static final int VALUE_SCRATCH_HALF = 2048;
 	private static final int TUPLE_STRIDE = 4;
 	private static final int INITIAL_ANCHOR_CAPACITY = 16;
 	private static final int INITIAL_PENDING_CAPACITY = 256;
@@ -92,11 +97,14 @@ public final class ChunkUpdater {
 	private final long[] lowerScratch = new long[TUPLE_STRIDE];
 	private final long[] upperScratch = new long[TUPLE_STRIDE];
 	private final long[] tupleScratch = new long[TUPLE_STRIDE];
-	private final ChunkInput chunkInput = new ChunkInput();
+	/** Reads the intermediate results of {@link #insertEncoded}. */
+	private final ChunkInput stepInput = new ChunkInput();
 	private ByteBuffer keyScratch = MemoryUtil.memAlloc(TripleIndex.MAX_KEY_LENGTH);
-	private ByteBuffer valueScratch = MemoryUtil.memAlloc(4096);
+	private ByteBuffer valueScratch = MemoryUtil.memAlloc(2 * VALUE_SCRATCH_HALF);
 	private ChunkOutput output;
 	private AnchorState lastAnchor;
+	/** The range whose stored chunk the cursor was last moved to, or {@code null}; see {@link #isOnChunk}. */
+	private AnchorState cursorAnchor;
 	private int anchorCount;
 	private int pendingCount;
 	private int tupleLength;
@@ -110,6 +118,8 @@ public final class ChunkUpdater {
 	private int chunkTarget;
 	/** Number of chunks read from LMDB into an anchor range so far, for tests. */
 	private long anchorLoads;
+	/** Number of rows added to a chunk without decoding it so far, for tests. */
+	private long encodedInsertions;
 	/** Number of stored rows marked removed so far, for tests. */
 	private long removedRows;
 	/** Number of cursor searches made by {@link #remove} so far, for tests. */
@@ -166,6 +176,11 @@ public final class ChunkUpdater {
 		return anchorLoads;
 	}
 
+	/** Number of rows this updater has added to chunks in encoded form since it was created. */
+	long encodedInsertions() {
+		return encodedInsertions;
+	}
+
 	/** Number of stored rows this updater has marked removed since it was created. */
 	long removedRows() {
 		return removedRows;
@@ -177,7 +192,8 @@ public final class ChunkUpdater {
 	}
 
 	/**
-	 * Enables the optimization for already sorted insertions. Each range checks ordering before skipping its sort.
+	 * Enables the optimizations for already sorted insertions: a range is written as soon as a tuple of another range
+	 * follows, and its sort is skipped if its tuples are in order. Unsorted tuples are still added correctly.
 	 */
 	void setSortedInsertion(boolean sortedInsertion) {
 		this.sortedInsertion = sortedInsertion;
@@ -185,8 +201,9 @@ public final class ChunkUpdater {
 
 	/**
 	 * Adds a tuple to its cached anchor range, returning {@code MDB_KEYEXIST} for an existing or pending duplicate.
-	 * Cache misses read and decode the selected chunk once. Cache hits require no native cursor operations. Both cache
-	 * limits trigger an automatic flush before admitting more buffered state.
+	 * Cache misses copy the selected chunk once; it is decoded only if its new rows cannot be added in encoded form.
+	 * Cache hits require no native cursor operations. Both cache limits trigger an automatic flush before admitting
+	 * more buffered state.
 	 *
 	 * @throws IOException if a native lookup or automatic flush fails
 	 */
@@ -200,10 +217,18 @@ public final class ChunkUpdater {
 			return MDB_KEYEXIST;
 		}
 		AnchorState anchor = findAnchor(tuple);
-		if (anchor != null && containsExisting(anchor, tuple)) {
-			return MDB_KEYEXIST;
+		if (anchor != null) {
+			if (!anchor.decoded && anchor.pendingIndexes.size() >= MAX_ENCODED_INSERTIONS) {
+				// With this addition the chunk is encoded anew, which needs all of its rows.
+				decode(anchor);
+			}
+			if (containsExisting(anchor, tuple)) {
+				return MDB_KEYEXIST;
+			}
 		}
-		if (pendingCount == maxPendingTuples || anchor == null && anchorCount == maxAnchors) {
+		if (pendingCount == maxPendingTuples || anchor == null && (anchorCount == maxAnchors
+				|| sortedInsertion && pendingCount > 0)) {
+			// In sorted input no later tuple belongs to the cached ranges, and the cursor is still on the latest one.
 			flush(cursor, keyVal, dataVal);
 			return add(cursor, keyVal, dataVal, tuple);
 		}
@@ -335,11 +360,28 @@ public final class ChunkUpdater {
 
 	/** Whether {@code tuple} is a stored row of {@code anchor} that is not marked removed. */
 	private boolean containsExisting(AnchorState anchor, long[] tuple) {
+		if (!anchor.decoded) {
+			anchor.chunk.rewind();
+			return anchor.chunk.seek(tuple) == 0;
+		}
 		int row = existingRow(anchor, tuple);
 		return row >= 0 && (anchor.removedBits & (1L << row)) == 0;
 	}
 
-	/** Index of {@code tuple} among the stored rows of {@code anchor}, or -1. */
+	/** Decodes the stored rows of {@code anchor}, unless that has been done. */
+	private static void decode(AnchorState anchor) {
+		if (anchor.decoded) {
+			return;
+		}
+		if (anchor.existingTuples == null) {
+			// Allocated lazily: gap ranges and most ranges that receive few rows never need decoded chunk storage.
+			anchor.existingTuples = new long[Chunks.MAX_CHUNK_SIZE * TUPLE_STRIDE];
+		}
+		anchor.chunk.readAll(anchor.existingTuples, 0);
+		anchor.decoded = true;
+	}
+
+	/** Index of {@code tuple} among the decoded stored rows of {@code anchor}, or -1. */
 	private int existingRow(AnchorState anchor, long[] tuple) {
 		long[] existing = anchor.existingTuples;
 		int low = 0;
@@ -419,6 +461,7 @@ public final class ChunkUpdater {
 				System.arraycopy(tuple, 0, anchor.lower, 0, tupleLength);
 			}
 		}
+		decode(anchor);
 		int row = existingRow(anchor, tuple);
 		if (row < 0 || (anchor.removedBits & (1L << row)) != 0) {
 			return MDB_NOTFOUND;
@@ -449,6 +492,7 @@ public final class ChunkUpdater {
 	 */
 	private boolean locateStored(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuple) throws IOException {
 		writeKey(keyVal, tuple);
+		cursorAnchor = null;
 		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE)) != MDB_SUCCESS) {
 			return false;
 		}
@@ -504,6 +548,7 @@ public final class ChunkUpdater {
 	 */
 	private AnchorState loadAnchor(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuple) throws IOException {
 		writeKey(keyVal, tuple);
+		cursorAnchor = null;
 		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
 		boolean hasUpper = false;
 		if (rc == MDB_SUCCESS) {
@@ -559,15 +604,12 @@ public final class ChunkUpdater {
 			return null;
 		}
 		AnchorState candidate = anchors[index - 1];
-		return candidate.existingCount > 0
-				&& compare(candidate.existingTuples, (candidate.existingCount - 1) * TUPLE_STRIDE, key, 0) == 0
-						? candidate
-						: null;
+		return candidate.existingCount > 0 && candidate.chunk.compareKeyTo(key) == 0 ? candidate : null;
 	}
 
 	/**
 	 * Caches a range. With {@code hasExisting}, the chunk at the cursor's position (in {@code keyVal}/{@code dataVal})
-	 * is decoded, the range starts at its first tuple and ends at its key, {@link #upperScratch}, if {@code hasUpper};
+	 * is copied, the range starts at its first tuple and ends at its key, {@link #upperScratch}, if {@code hasUpper};
 	 * without it the range is a gap starting at {@link #lowerScratch}.
 	 */
 	private AnchorState cacheAnchor(MDBVal keyVal, MDBVal dataVal, boolean hasExisting, boolean hasUpper) {
@@ -586,15 +628,12 @@ public final class ChunkUpdater {
 		if (hasUpper) {
 			System.arraycopy(upperScratch, 0, anchor.upper, 0, tupleLength);
 		}
+		anchor.decoded = !hasExisting;
 		if (hasExisting) {
-			long[] target = anchor.existingTuples;
-			if (target == null) {
-				// Allocated lazily: gap anchors never need decoded chunk storage.
-				target = anchor.existingTuples = new long[Chunks.MAX_CHUNK_SIZE * TUPLE_STRIDE];
-			}
-			chunkInput.reset(keyVal.mv_data(), dataVal.mv_data(), tupleLength, splitPoint);
-			anchor.existingCount = chunkInput.readAll(target, 0);
-			System.arraycopy(target, 0, anchor.lower, 0, tupleLength);
+			anchor.copyChunk(keyVal, dataVal, tupleLength, splitPoint);
+			anchor.existingCount = anchor.chunk.tupleCount();
+			System.arraycopy(anchor.chunk.next(), 0, anchor.lower, 0, tupleLength);
+			cursorAnchor = anchor;
 		} else {
 			System.arraycopy(lowerScratch, 0, anchor.lower, 0, tupleLength);
 		}
@@ -643,6 +682,13 @@ public final class ChunkUpdater {
 			if (size == 0 && removed == 0) {
 				continue;
 			}
+			// If the cursor is still on the chunk, LMDB overwrites it without searching the tree again.
+			int putFlags = anchor == cursorAnchor && isOnChunk(cursor, keyVal, dataVal, anchor) ? MDB_CURRENT : 0;
+			cursorAnchor = null;
+			if (!anchor.decoded && insertEncoded(cursor, keyVal, dataVal, anchor, putFlags)) {
+				continue;
+			}
+			decode(anchor);
 			if (!anchor.ordered) {
 				indexes.sortThis(pendingOrder);
 			}
@@ -656,17 +702,23 @@ public final class ChunkUpdater {
 				// The full existing chunk stays as it is; the appended tuples start new chunks after it.
 				existingIndex = existingCount;
 				survivors = 0;
+				putFlags = 0;
 			} else if (existingCount > 0 && (survivors + size == 0
 					|| !lastOfRangeIsKey(existing, existingCount, removed, tuples, indexes))) {
 				// The chunk's key is its last row: unless the rewritten range still ends with it, the record is
 				// dropped and the output chunks are written under their own last rows.
 				deleteChunk(cursor, keyVal, dataVal, existing, existingCount);
+				putFlags = 0;
 			}
 			if (survivors + size == 0) {
 				continue;
 			}
 			balanced = !appendOnly;
 			rangeRemaining = survivors + size;
+			if (rangeRemaining > Chunks.MAX_CHUNK_SIZE) {
+				// The range is written as several chunks; the first ones get new keys.
+				putFlags = 0;
+			}
 			output.reset(tupleLength, splitPoint);
 			chunkTarget = nextChunkTarget();
 			for (int j = 0; j < size; j++) {
@@ -680,9 +732,57 @@ public final class ChunkUpdater {
 			while (existingIndex < existingCount) {
 				appendExisting(cursor, keyVal, dataVal, existing, removed, existingIndex++);
 			}
-			writeChunk(cursor, keyVal, dataVal);
+			writeChunk(cursor, keyVal, dataVal, putFlags);
 		}
 		clearBuffers();
+	}
+
+	/**
+	 * Adds the new tuples of a range to its stored chunk in encoded form, one after the other. That is possible if the
+	 * chunk has room for them, keeps its key and has columns all of them fit into. The result is the same as if all
+	 * rows were decoded and encoded again.
+	 *
+	 * @return whether the chunk was written
+	 */
+	private boolean insertEncoded(long cursor, MDBVal keyVal, MDBVal dataVal, AnchorState anchor, int putFlags)
+			throws IOException {
+		IntArrayList indexes = anchor.pendingIndexes;
+		int size = indexes.size();
+		if (anchor.existingCount + size > Chunks.MAX_CHUNK_SIZE) {
+			return false;
+		}
+		// Each step reads the result of the previous one, so two halves of the scratch buffer take turns.
+		long scratch = MemoryUtil.memAddress(valueScratch.clear());
+		int target = 0;
+		int length = 0;
+		ChunkInput source = anchor.chunk;
+		for (int i = 0; i < size; i++) {
+			if (i > 0) {
+				source = stepInput;
+				source.reset(MemoryUtil.memAddress(anchor.key()), anchor.keyLength, scratch + target, length,
+						tupleLength, splitPoint);
+				target ^= VALUE_SCRATCH_HALF;
+			}
+			System.arraycopy(pendingTuples, indexes.get(i), tupleScratch, 0, tupleLength);
+			length = source.insert(tupleScratch, scratch + target);
+			if (length < 0) {
+				return false;
+			}
+		}
+		encodedInsertions += size;
+		keyVal.mv_data(anchor.key());
+		dataVal.mv_data(valueScratch.position(target).limit(target + length));
+		E(mdb_cursor_put(cursor, keyVal, dataVal, putFlags));
+		return true;
+	}
+
+	/**
+	 * Whether the cursor is on the stored chunk of {@code anchor}. The caller may have moved it since the chunk was
+	 * loaded, and LMDB does not compare keys before it overwrites the current record.
+	 */
+	private static boolean isOnChunk(long cursor, MDBVal keyVal, MDBVal dataVal, AnchorState anchor) {
+		return mdb_cursor_get(cursor, keyVal, dataVal, MDB_GET_CURRENT) == MDB_SUCCESS
+				&& keyVal.mv_data().equals(anchor.key());
 	}
 
 	/** Size of the next output chunk of the current range, given the {@link #rangeRemaining} tuples still to write. */
@@ -731,7 +831,7 @@ public final class ChunkUpdater {
 
 	private void append(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuples, int offset) throws IOException {
 		if (output.size() == chunkTarget) {
-			writeChunk(cursor, keyVal, dataVal);
+			writeChunk(cursor, keyVal, dataVal, 0);
 			output.reset(tupleLength, splitPoint);
 			chunkTarget = nextChunkTarget();
 		}
@@ -740,11 +840,11 @@ public final class ChunkUpdater {
 		rangeRemaining--;
 	}
 
-	private void writeChunk(long cursor, MDBVal keyVal, MDBVal dataVal) throws IOException {
+	private void writeChunk(long cursor, MDBVal keyVal, MDBVal dataVal, int putFlags) throws IOException {
 		output.write(keyScratch.clear(), valueScratch.clear());
 		keyVal.mv_data(keyScratch.flip());
 		dataVal.mv_data(valueScratch.flip());
-		E(mdb_cursor_put(cursor, keyVal, dataVal, 0));
+		E(mdb_cursor_put(cursor, keyVal, dataVal, putFlags));
 	}
 
 	/**
@@ -773,6 +873,7 @@ public final class ChunkUpdater {
 		pendingCount = 0;
 		markedRemovals = 0;
 		lastAnchor = null;
+		cursorAnchor = null;
 	}
 
 	/** Sparse clear for small batches, vectorized bulk fill once the table is densely used. */
@@ -794,18 +895,60 @@ public final class ChunkUpdater {
 			keyScratch = null;
 			MemoryUtil.memFree(valueScratch);
 			valueScratch = null;
+			for (AnchorState anchor : anchors) {
+				if (anchor != null) {
+					anchor.free();
+				}
+			}
 		}
 	}
 
 	private static final class AnchorState {
+		private static final int VALUE_OFFSET = TripleIndex.MAX_KEY_LENGTH;
+
 		private final long[] lower = new long[TUPLE_STRIDE];
 		private final long[] upper = new long[TUPLE_STRIDE];
 		private final IntArrayList pendingIndexes = new IntArrayList();
+		/** Reads the stored chunk from {@link #encoded}; valid if {@link #existingCount} is positive. */
+		private ChunkInput chunk;
+		/** Copy of the stored chunk: its key at 0, its value section at {@link #VALUE_OFFSET}. */
+		private ByteBuffer encoded;
+		private int keyLength;
+		/** The stored rows once {@link #decoded}. */
 		private long[] existingTuples;
+		private boolean decoded;
 		private int existingCount;
 		/** Bit {@code i} marks stored row {@code i} as removed; a chunk has at most 64 rows. */
 		private long removedBits;
 		private boolean hasUpper;
 		private boolean ordered;
+
+		private void copyChunk(MDBVal keyVal, MDBVal dataVal, int tupleLength, int splitPoint) {
+			ByteBuffer key = keyVal.mv_data();
+			ByteBuffer value = dataVal.mv_data();
+			int valueLength = value.remaining();
+			if (encoded == null || encoded.capacity() < VALUE_OFFSET + valueLength) {
+				free();
+				encoded = MemoryUtil
+						.memAlloc(VALUE_OFFSET + Math.max(valueLength, Chunks.MAX_VALUE_LENGTH));
+			}
+			keyLength = key.remaining();
+			long address = MemoryUtil.memAddress0(encoded);
+			MemoryUtil.memCopy(MemoryUtil.memAddress(key), address, keyLength);
+			MemoryUtil.memCopy(MemoryUtil.memAddress(value), address + VALUE_OFFSET, valueLength);
+			if (chunk == null) {
+				chunk = new ChunkInput();
+			}
+			chunk.reset(address, keyLength, address + VALUE_OFFSET, valueLength, tupleLength, splitPoint);
+		}
+
+		private ByteBuffer key() {
+			return encoded.clear().limit(keyLength);
+		}
+
+		private void free() {
+			MemoryUtil.memFree(encoded);
+			encoded = null;
+		}
 	}
 }

@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CREATE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_KEYEXIST;
+import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
@@ -294,6 +295,24 @@ class ChunkUpdaterTest {
 		assertTuples(4, 2, expected.toArray(long[][]::new));
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void overwritesOnlyItsOwnChunkWhenTheCallerMovesTheCursor(boolean encoded) throws Exception {
+		long[] added = encoded ? tuple(1, 30) : tuple(1, 1_000_000);
+		seed(2, tuple(1, 10), tuple(1, 20), tuple(1, 40), tuple(1, 2_000_000));
+		seed(2, tuple(2, 10), tuple(2, 20));
+		updater.setSortedInsertion(true);
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal data = MDBVal.malloc(stack);
+			assertEquals(MDB_SUCCESS, updater.add(cursor, key, data, added));
+			E(mdb_cursor_get(cursor, key, data, MDB_LAST));
+			updater.flush(cursor, key, data);
+		}
+		assertTuples(4, 2, tuple(1, 10), tuple(1, 20), added, tuple(1, 40), tuple(1, 2_000_000), tuple(2, 10),
+				tuple(2, 20));
+	}
+
 	@Test
 	void flushesAutomaticallyUnderAnchorAndTuplePressure() throws Exception {
 		List<long[]> expected = new ArrayList<>();
@@ -545,6 +564,59 @@ class ChunkUpdaterTest {
 		assertTrue(3000.0 / sizes.size() >= Chunks.MAX_CHUNK_SIZE / 2.0,
 				"average chunk fill after random batches: " + 3000.0 / sizes.size());
 		assertTuples(4, 2, additions.toArray(long[][]::new));
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1, 2 })
+	void singleInsertionsKeepChunksAsIfNewlyEncoded(int splitPoint) throws Exception {
+		updater.reset(4, splitPoint);
+		TreeSet<long[]> expected = new TreeSet<>(Arrays::compare);
+		Random random = new Random(splitPoint);
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal data = MDBVal.malloc(stack);
+			for (int i = 0; i < 4000; i++) {
+				long[] tuple = { random.nextInt(3), random.nextInt(300), 4L * random.nextInt(1 << 20), 0 };
+				int status = expected.add(tuple) ? MDB_SUCCESS : MDB_KEYEXIST;
+				assertEquals(status, updater.add(cursor, key, data, tuple));
+				if (i % 7 == 0) {
+					// also tuples that are stored or still pending
+					long[] known = expected.ceiling(new long[] { tuple[0], tuple[1], 0, 0 });
+					assertEquals(MDB_KEYEXIST, updater.add(cursor, key, data, known));
+				}
+				if (i % 5 == 0) {
+					updater.flush(cursor, key, data);
+				}
+			}
+			updater.flush(cursor, key, data);
+		}
+		assertTuples(4, splitPoint, expected.toArray(long[][]::new));
+		assertNewlyEncoded(4, splitPoint);
+		assertTrue(updater.encodedInsertions() > 0, "no row was added in encoded form");
+	}
+
+	/** Asserts that every stored chunk has the bytes that encoding its tuples gives. */
+	private void assertNewlyEncoded(int tupleLength, int splitPoint) throws IOException {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal data = MDBVal.malloc(stack);
+			ByteBuffer expectedKey = stack.malloc(TripleIndex.MAX_KEY_LENGTH);
+			ByteBuffer expectedData = stack.malloc(4096);
+			ChunkOutput output = new ChunkOutput(Chunks.MAX_CHUNK_SIZE, tupleLength, splitPoint);
+			int rc = E(mdb_cursor_get(cursor, key, data, MDB_FIRST));
+			while (rc == MDB_SUCCESS) {
+				ChunkInput input = new ChunkInput(key.mv_data(), data.mv_data(), tupleLength, splitPoint);
+				output.reset(tupleLength, splitPoint);
+				long[] tuple;
+				while ((tuple = input.next()) != null) {
+					assertTrue(output.addTuple(tuple));
+				}
+				output.write(expectedKey.clear(), expectedData.clear());
+				assertEquals(expectedKey.flip(), key.mv_data());
+				assertEquals(expectedData.flip(), data.mv_data());
+				rc = E(mdb_cursor_get(cursor, key, data, MDB_NEXT));
+			}
+		}
 	}
 
 	private List<Integer> chunkSizes(int tupleLength, int splitPoint) throws IOException {
