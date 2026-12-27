@@ -216,6 +216,17 @@ class LmdbMixedPostingAdmissionTest {
 	@Test
 	@RestoreSystemProperties
 	void mixedBorrowingReportsOneSharedPeakForParallelWriters(@TempDir File directory) throws Exception {
+		verifyParallelWriters(directory, false);
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void parallelMixedWritersBorrowForNativePostings(@TempDir File directory) throws Exception {
+		verifyParallelWriters(directory, true);
+	}
+
+	private static void verifyParallelWriters(File directory, boolean nativePostings) throws Exception {
+		System.setProperty("rdf4j.lmdb.adjacency.nativeLexicalPostings", Boolean.toString(nativePostings));
 		System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
 		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
 		System.setProperty(LmdbLexicalCoverage.DETAIL, "true");
@@ -239,6 +250,10 @@ class LmdbMixedPostingAdmissionTest {
 					.asString()
 					.contains("owners=1 ", "heapRefusals=0 budgetRefusals=0")
 					.containsPattern("borrowedPeakBytes=[1-9][0-9]*");
+			if (nativePostings) {
+				assertThat(budget.getFirst()).containsPattern("liveNativeBytes=[1-9][0-9]*")
+						.containsPattern("liveHeapBytes=[1-9][0-9]*");
+			}
 		} finally {
 			coordinator.detachAppender(events);
 			events.stop();

@@ -157,6 +157,103 @@ class LmdbAdjacencyMemoryAccountTest {
 
 	@Test
 	@RestoreSystemProperties
+	void parallelMixedCountersProtectAnAdmittedButUnallocatedDirectory() throws Exception {
+		System.setProperty(WARN_FREE_MB, "0");
+		long mib = 1L << 20;
+		long directory = 256L + (1L << 18) * Integer.BYTES;
+		long grant = 32 * mib;
+		long priority = 64 * mib;
+		var root = new LmdbAdjacencyMemoryAccount(4096 * mib);
+		var mixed = root.guardedBudget(grant, priority);
+		try (var worker = Executors.newSingleThreadExecutor();
+				var lane = root.tryReserveLexicalScratch(64);
+				var active = root.tryChargeSearch(priority);
+				var slab = mixed.tryChargeSearch(512, 4 * mib);
+				var held = mixed.tryChargeSearch(grant - 512)) {
+			assertThat(lane).isNotNull();
+			assertThat(active).isNotNull();
+			assertThat(slab).isNotNull();
+			assertThat(held).isNotNull();
+			var ready = new CyclicBarrier(2);
+			var release = new CyclicBarrier(2);
+			// Hold the first grant across a scheduling boundary before the worker can create its array.
+			var outstanding = worker.submit(() -> {
+				try (var first = reserveCounters(mixed, directory)) {
+					ready.await(10, TimeUnit.SECONDS);
+					release.await(10, TimeUnit.SECONDS);
+					return first != null;
+				}
+			});
+			ready.await(10, TimeUnit.SECONDS);
+			try {
+				assertThat(mixed.searchGrowth(1, 1, 0).heapBytes()).isEqualTo(grant + directory);
+				// Budget one and a half counter arrays above the protected floor. The first grant
+				// is still awaiting its array. A second must decline even on a native writer.
+				Runtime vm = Runtime.getRuntime();
+				long free = vm.maxMemory() - vm.totalMemory() + vm.freeMemory();
+				long usable = free - LmdbAdjacencyMemoryAccount.lexicalHeapReserve(vm.maxMemory(), "0") - 64;
+				try (var pressure = root.tryReserveLexicalScratch(usable - priority - directory * 3 / 2)) {
+					assertThat(pressure).isNotNull();
+					assertThat(root.fitsSearchGrowth(priority)).isTrue();
+					try (var second = reserveCounters(mixed, directory)) {
+						assertThat(second).as("pending mixed directory consumes priority heap").isNull();
+					}
+					assertThat(mixed.searchHeapRefusals()).isOne();
+					assertThat(mixed.searchBudgetRefusals()).isZero();
+				}
+			} finally {
+				release.await(10, TimeUnit.SECONDS);
+			}
+			assertThat(outstanding.get(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(mixed.searchGrowth(1, 1, 0).heapBytes()).isEqualTo(grant);
+			mixed.finishHeadroom();
+		}
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	private static Charge reserveCounters(LmdbAdjacencyMemoryAccount account, long bytes) {
+		return account.tryChargeSearchDirectory(bytes);
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void mixedCounterPromiseEndsOnMaterializationOrAbandonmentOnly() {
+		System.setProperty(WARN_FREE_MB, "0");
+		var root = new LmdbAdjacencyMemoryAccount(16L << 20);
+		var mixed = root.guardedBudget(1L << 20, 2L << 20);
+		long bytes = 256L + (1L << 18) * Integer.BYTES;
+		try (var first = reserveCounters(mixed, bytes);
+				var abandoned = reserveCounters(mixed, bytes)) {
+			assertThat(first).isNotNull();
+			assertThat(abandoned).isNotNull();
+			assertThat(root.totalChargedBytes()).isEqualTo(2 * bytes);
+			// An impossible WARN floor affects a probe only while a heap promise is outstanding.
+			System.setProperty(WARN_FREE_MB, "2147483647");
+			assertThat(root.fitsSearchGrowth(1)).isFalse();
+			first.searchArrayAllocated();
+			first.searchArrayAllocated();
+			assertThat(root.fitsSearchGrowth(1)).isFalse();
+			assertThat(mixed.totalChargedBytes()).isEqualTo(2 * bytes);
+			mixed.finishHeadroom();
+			abandoned.close();
+			abandoned.close();
+			assertThat(root.fitsSearchGrowth(1)).isTrue();
+			assertThat(mixed.totalChargedBytes()).isEqualTo(bytes);
+			try (var ordinary = reserveCounters(root, bytes);
+					var retired = reserveCounters(mixed, bytes);
+					var mapping = reserveCounters(root.mappingBudget(bytes), bytes)) {
+				assertThat(ordinary).isNotNull();
+				assertThat(retired).isNotNull();
+				assertThat(mapping).isNotNull();
+				assertThat(root.fitsSearchGrowth(1)).isTrue();
+			}
+		}
+		assertThat(mixed.totalChargedBytes()).isZero();
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@RestoreSystemProperties
 	void extraHeapCannotConsumePriorityRoomButSlabPayloadCanUseNativeCapacity() {
 		System.setProperty(WARN_FREE_MB, "0");
 		long mib = 1L << 20;

@@ -328,6 +328,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				: null;
 	}
 
+	// Only the completed same-key fold can reuse the original region coverage, including
+	// its refusal masks. Neither a generic merge nor a supplemental digit pass proves this.
+	void retainReweightedPostings(LmdbTrigramIndex source) {
+		retainReweightedDigits(source);
+		if (compatible && source.compatible && mixedRegions == null && source.mixedRegions != null) {
+			mixedRegions = source.mixedRegions.retain();
+		}
+	}
+
 	// Only on a private index after a complete pass over the same objects or an identity-preserving fold.
 	void retainReweightedDigits(LmdbTrigramIndex source) {
 		if (compatible && source.compatible && digits == null && source.digits != null

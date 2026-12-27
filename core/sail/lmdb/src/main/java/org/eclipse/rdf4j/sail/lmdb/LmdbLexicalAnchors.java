@@ -751,12 +751,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private boolean track() {
-		var charge = LmdbTrigramIndex.reserve(account, TRACKING_BYTES);
+		var charge = account.tryChargeSearchDirectory(TRACKING_BYTES);
 		if (charge == null) {
 			return false;
 		}
 		try {
 			int[] directory = new int[BUCKETS];
+			charge.searchArrayAllocated();
 			installTracking(charge, directory, null);
 			return true;
 		} catch (RuntimeException | Error failure) {
@@ -939,12 +940,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return;
 		}
 		if (priorStripes == null) {
-			var charge = LmdbTrigramIndex.reserve(account, TRACKING_BYTES);
+			var charge = account.tryChargeSearchDirectory(TRACKING_BYTES);
 			if (charge == null) {
 				return;
 			}
 			try {
-				priorStripes = new PriorStripes(charge, new int[BUCKETS]);
+				int[] totals = new int[BUCKETS];
+				charge.searchArrayAllocated();
+				priorStripes = new PriorStripes(charge, totals);
 				bytes += charge.bytes();
 			} catch (RuntimeException | Error failure) {
 				charge.close();
@@ -2783,6 +2786,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private abstract class PinnedMatches implements ToIntFunction<long[]> {
+		final Runnable checkpoint;
+
+		PinnedMatches(Runnable checkpoint) {
+			this.checkpoint = checkpoint;
+		}
+
+		final boolean proceed() {
+			if (checkpoint == null) {
+				return !Thread.currentThread().isInterrupted();
+			}
+			checkpoint.run();
+			return true;
+		}
+
 		@Override
 		public final int applyAsInt(long[] ids) {
 			// A checkpoint can close the owning view. Pin only while reading a batch so that
@@ -2804,25 +2821,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private final int[] keys;
 		private final int[] at;
 		private final int[] ends;
-		private final Runnable checkpoint;
 		private Block block;
 		private boolean initialized;
 		private int work;
 
 		PackedMatches(Block first, int[] keys, Runnable checkpoint) {
+			super(checkpoint);
 			this.block = first;
 			this.keys = keys;
-			this.checkpoint = checkpoint;
 			at = new int[keys.length];
 			ends = new int[keys.length];
-		}
-
-		private boolean proceed() {
-			if (checkpoint == null) {
-				return !Thread.currentThread().isInterrupted();
-			}
-			checkpoint.run();
-			return true;
 		}
 
 		private boolean openBlock() {
@@ -2928,6 +2936,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		@Override
 		int readBatch(long[] ids) {
+			// Resuming inside the current block bypasses the opening checkpoint.
+			if (initialized && !proceed()) {
+				return -1;
+			}
 			int limit = batchSize(ids, checkpoint);
 			int used = 0;
 			outer: while (block != null && used < limit) {
@@ -3011,13 +3023,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private final int partialIndex;
 		private final Repair repair;
 		private final long[] other;
-		private final Runnable checkpoint;
 		private final long[] bits = new long[(MASK + 1) / Long.SIZE];
 		private int word = bits.length;
 		private long base;
 
 		Matches(Iterator<Map.Entry<Long, Segment>> groups, int[] keys, Runnable checkpoint, Witnesses witnesses,
 				Repair repair) {
+			super(checkpoint);
 			this.repair = repair;
 			this.witnesses = witnesses;
 			this.groups = groups;
@@ -3030,11 +3042,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			this.keys = keys;
 			partialIndex = partialLast(keys) ? keys.length - 1 : -1;
 			other = keys.length > 1 ? new long[bits.length] : null;
-			this.checkpoint = checkpoint;
 		}
 
 		@Override
 		int readBatch(long[] ids) {
+			// A buffered tail can be returned without visiting another segment or probe.
+			if (word < bits.length && !proceed()) {
+				return -1;
+			}
 			int limit = batchSize(ids, checkpoint);
 			int used = 0;
 			while (used < limit) {
@@ -3077,9 +3092,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 							}
 						}
 						for (var part = head; part != null; part = part.next) {
-							if (checkpoint != null) {
-								checkpoint.run();
-							} else if (Thread.currentThread().isInterrupted()) {
+							if (!proceed()) {
 								return -1;
 							}
 							possible |= part.collect(keys[i], target, witnesses);
@@ -3088,6 +3101,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 							if (i != 0) {
 								possible |= includeUnknown(base, target);
 							} else if (base == repair.base()) {
+								// Visibility was collected at open. A wholly refused group has no
+								// segment to poll before the first repaired ID is returned.
+								if (head == null && !proceed()) {
+									return -1;
+								}
 								repair.apply(base, target);
 								possible = true;
 							}

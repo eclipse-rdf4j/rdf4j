@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
@@ -19,21 +20,27 @@ import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntFunction;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -80,6 +87,276 @@ class LmdbUnicodePostingLifecycleTest {
 		// Distinct non-ASCII pairs do not preallocate any three-scalar posting in the target group.
 		default -> "" + (char) (0xac00 + (i >>> 8)) + (char) (0xac00 + (i & 255));
 		}, "ja");
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	void cancelledPackedPostingCannotResumeInsideBlock() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var anchors = new LmdbLexicalAnchors(account)) {
+			// Disjoint groups make the packed feature directory cheaper than keeping segments.
+			for (int group = 2; group < 902; group++) {
+				char[] label = { '東', (char) (0x5000 + group) };
+				for (int i = 0; i < 1024; i++) {
+					anchors.add(ValueIds.createCoreLiteralReferenceId((group << 14) + i, CoreDatatype.XSD.STRING),
+							label, label.length);
+				}
+			}
+			anchors.sealWorker();
+			anchors.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			anchors.recordLayout(layout);
+			assertThat(layout.featureBlocks).isPositive();
+			assertThat(layout.residualGroups()).isZero();
+			boolean[] stop = { false };
+			String needle = "東" + (char) 0x5002;
+			var cursor = anchors.candidates(needle, () -> {
+				if (stop[0]) {
+					throw new CancellationException();
+				}
+			});
+			var interrupted = anchors.candidates(needle, null);
+			long[] batch = new long[1];
+			assertThat(cursor.applyAsInt(batch)).isOne();
+			assertThat(interrupted.applyAsInt(batch)).isOne();
+			stop[0] = true;
+			assertThatThrownBy(() -> cursor.applyAsInt(batch)).isInstanceOf(CancellationException.class);
+			Thread.currentThread().interrupt();
+			try {
+				assertThat(interrupted.applyAsInt(batch)).isNegative();
+			} finally {
+				Thread.interrupted();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void cancelledSegmentCannotResumeInsideWord() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var anchors = new LmdbLexicalAnchors(account)) {
+			char[] label = "東京".toCharArray();
+			for (int i = 1; i <= 2; i++) {
+				anchors.add(ValueIds.createCoreLiteralReferenceId(i, CoreDatatype.XSD.STRING), label, label.length);
+			}
+			anchors.sealWorker();
+			anchors.finishPublication();
+			boolean[] stop = { false };
+			var cursor = anchors.candidates("東京", () -> {
+				if (stop[0]) {
+					throw new CancellationException();
+				}
+			});
+			long[] batch = new long[1];
+			assertThat(cursor.applyAsInt(batch)).isOne();
+			stop[0] = true;
+			assertThatThrownBy(() -> cursor.applyAsInt(batch)).isInstanceOf(CancellationException.class);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void cancelledBeforeFirstBatchOfSoleRefusedWord() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		long id = ValueIds.createCoreLiteralReferenceId(15, CoreDatatype.XSD.STRING);
+		try (var index = LmdbLexicalAnchors.regions(account, true)) {
+			assertThat(index).isNotNull();
+			try (var pressure = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+				assertThat(pressure).isNotNull();
+				index.add(id, MIXED.toCharArray(), MIXED.length());
+			}
+			index.sealWorker();
+			index.finishPublication();
+			assertThat(index.candidates(MIXED, null)).isNull();
+			LmdbLexicalAnchors.VisibleRange visible = (first, last, emit) -> {
+				assertThat(id).isBetween(first, last);
+				emit.accept(id);
+				return true;
+			};
+			var batch = new long[64];
+			var valid = index.candidates(MIXED, null, visible);
+			assertThat(valid).isNotNull();
+			assertThat(valid.applyAsInt(batch)).isOne();
+			assertThat(batch[0]).isEqualTo(id);
+			boolean[] stop = { false };
+			var cancelled = index.candidates(MIXED, () -> {
+				if (stop[0]) {
+					throw new CancellationException();
+				}
+			}, visible);
+			assertThat(cancelled).isNotNull();
+			stop[0] = true;
+			assertThatThrownBy(() -> cancelled.applyAsInt(batch)).isInstanceOf(CancellationException.class);
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void sameKeysRetainSealedUnicodeAfterSourceCloses() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		long key = ValueIds.createCoreLiteralReferenceId(1, CoreDatatype.XSD.STRING);
+		char[] text = MIXED.toCharArray();
+		LmdbCharacterSummary copy;
+		try (var source = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			source.enableTrigrams(account);
+			source.add(key, text, text.length, text.length, 1);
+			source.sealPostings();
+			source.finishPublication();
+			assertThat(drain(source.candidateBatches(MIXED, false, null))).containsExactly(key);
+			copy = source.copyForFold(account);
+			// The generic merge cannot certify that the same physical IDs are still visible.
+			assertThat(copy.candidateBatches(MIXED, false, null)).isNull();
+			copy.reweight(text, text.length, text.length, 1);
+			assertThat(copy.covers(2)).isTrue();
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+				assertThat(hold).isNotNull();
+				long refusals = account.searchBudgetRefusals();
+				copy.retainReweightedPostings(source);
+				assertThat(account.searchBudgetRefusals()).isEqualTo(refusals);
+			}
+		}
+		try (copy) {
+			assertThat(copy.candidateBatches(MIXED, false, null)).isNotNull();
+			assertThat(drain(copy.candidateBatches(MIXED, false, null))).containsExactly(key);
+			assertThat(copy.bytes()).isEqualTo(account.totalChargedBytes());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 4096, 65_536 })
+	void soleUnicodeHoleStraddlesBatchWhilePinned(int boundary, @TempDir File directory) throws Exception {
+		int prefix = 2048, funded = boundary - 32, gap = boundary + 20_496;
+		var fixture = new MappedPostingFixture(gap + 4096, prefix, funded, gap, 0);
+		IntFunction<Literal> labels = i -> {
+			if (i >= prefix && i < prefix + funded) {
+				// All but one funded ID are genuine collisions of the only possible three-scalar window.
+				return VF.createLiteral((i == prefix ? MIXED : COLLISION) + "-" + i, "ja");
+			}
+			if (i == gap || i == gap + 1) {
+				return VF.createLiteral(i == gap ? MIXED : COLLISION, "ja");
+			}
+			return VF.createLiteral("" + (char) (0xac00 + (i >>> 8)) + (char) (0xac00 + (i & 255)), "ja");
+		};
+		var tile = fixture.seed(directory, labels);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection(); var old = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.eagerFoldingForTest(false);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			var base = direct.publishedStateForTest().base();
+			assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
+			var ids = backing.valueStore();
+			long predicate = ids.getId(LABEL);
+			long hit = ids.getId(labels.apply(gap));
+			long collision = ids.getId(labels.apply(gap + 1));
+			long mask = ~(63L << LmdbLexicalAnchors.offsetShift(hit));
+			var word = tile.stream().filter(id -> (id & mask) == (hit & mask)).toList();
+			assertThat(word).hasSize(64).contains(hit, collision);
+			var expected = new ArrayList<>(tile.subList(0, funded));
+			expected.addAll(word);
+			var summary = base.eager(base.bindPredicate(predicate), INCOMING).characters;
+			var layout = new LmdbLexicalAnchors.Layout();
+			summary.recordAnchorLayout(layout);
+			assertThat(layout.refusedBuckets).isOne();
+			assertThat(summary.candidates(MIXED, false)).isNull();
+			assertThat(summary.candidateBatches(MIXED, false, null)).isNull();
+			old.begin(IsolationLevels.SNAPSHOT);
+			checkCrossing(old, 3, expected.size());
+			try (var pin = direct.acquire(base.baseRevision());
+					var rows = direct.adjacency(pin, predicate, false, true)) {
+				boolean[] stop = { false };
+				var cancelled = rows.lexicalCandidateBatches(MIXED, false, () -> {
+					if (stop[0]) {
+						throw new CancellationException();
+					}
+				});
+				var stream = rows.lexicalCandidateBatches(MIXED, false, null);
+				assertThat(cancelled).isNotNull();
+				assertThat(stream).isNotNull();
+				var batch = new long[4096];
+				for (int at = 0; at < boundary; at += batch.length) {
+					assertThat(cancelled.applyAsInt(batch)).isEqualTo(batch.length);
+					assertThat(stream.applyAsInt(batch)).isEqualTo(batch.length);
+					for (int j = 0; j < batch.length; ++j) {
+						assertThat(batch[j]).isEqualTo(expected.get(at + j));
+					}
+				}
+				stop[0] = true;
+				assertThatThrownBy(() -> cancelled.applyAsInt(batch)).isInstanceOf(CancellationException.class);
+				// A second subject for the gap hit changes weight, not the candidate ID set.
+				writer.add(OTHER, LABEL, labels.apply(gap));
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(base.baseRevision());
+				checkCrossing(writer, 4, expected.size());
+				direct.consolidateNowForTest();
+				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(base.baseRevision() + 1);
+				checkCrossing(writer, 4, expected.size());
+				checkCrossing(old, 3, expected.size(), funded);
+				assertThat(drain(stream)).containsExactlyElementsOf(word.subList(32, 64));
+			}
+			old.rollback();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static void checkCrossing(RepositoryConnection connection, int count, int candidates) {
+		checkCrossing(connection, count, candidates, 0);
+	}
+
+	private static void checkCrossing(RepositoryConnection connection, int count, int candidates, int collisions) {
+		var expected = new ArrayList<Hit>();
+		try (var statements = connection.getStatements(null, LABEL, null, false)) {
+			while (statements.hasNext()) {
+				var statement = statements.next();
+				var value = (Literal) statement.getObject();
+				if (value.getLabel().contains(MIXED)) {
+					expected.add(new Hit((IRI) statement.getSubject(), value));
+				}
+			}
+		}
+		assertThat(expected).hasSize(count);
+		var select = posting(connection, MIXED, expected.toArray(Hit[]::new));
+		if (collisions > 0) {
+			// Only the pinned generation has learned this exact expression. The different needle
+			// with the same fingerprint must still open the posting and verify each candidate.
+			var learned = explainCount(connection, MIXED, count);
+			assertThat(work(learned, "predicateTrigramCountsActual")).isOne();
+			assertThat(work(learned, "lexicalCandidateScansActual")).isZero();
+			assertThat(work(learned, "lexicalCandidateIdsActual")).isZero();
+		}
+		var plan = collisions > 0 ? explainCount(connection, COLLISION, collisions)
+				: explainCount(connection, MIXED, count);
+		assertThat(work(plan, "predicatePostingCountsActual")).isOne();
+		for (var node : List.of(select, plan)) {
+			assertThat(work(node, "lexicalBatchAttemptsActual")).isOne();
+			assertThat(work(node, "lexicalCandidateScansActual")).isOne();
+			assertThat(work(node, "lexicalRefusedWindowsActual")).isOne();
+			assertThat(work(node, "lexicalIncompleteWithStreamActual")).isOne();
+			assertThat(work(node, "lexicalSegmentPostingIdsActual")).isEqualTo(candidates);
+			assertThat(work(node, "lexicalCandidateIdsActual")).isEqualTo(candidates);
+		}
+	}
+
+	private static GenericPlanNode explainCount(RepositoryConnection connection, String needle, int count) {
+		var aggregate = (SailTupleQuery) connection.prepareTupleQuery(
+				"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), '" + needle + "')) }");
+		aggregate.setIncludeInferred(false);
+		aggregate.setLmdbResultCacheRequested(false);
+		var plan = aggregate.explain(Explanation.Level.Telemetry);
+		try (var result = aggregate.evaluate()) {
+			assertThat(result.next().getValue("n").stringValue()).isEqualTo(Integer.toString(count));
+			assertThat(result.hasNext()).isFalse();
+		}
+		return plan.toGenericPlanNode();
 	}
 
 	@Test

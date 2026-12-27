@@ -337,6 +337,7 @@ final class LmdbAdjacencyMemoryAccount {
 		private MemoryKind kind;
 		private long bytes;
 		private boolean closed;
+		private boolean pendingSearchArray;
 
 		private Charge(LmdbAdjacencyMemoryAccount account, MemoryKind kind, long bytes) {
 			this.account = account;
@@ -456,10 +457,23 @@ final class LmdbAdjacencyMemoryAccount {
 			return account;
 		}
 
+		// Drop only the short-lived heap promise. The array still owns its full search charge.
+		synchronized void searchArrayAllocated() {
+			if (pendingSearchArray) {
+				synchronized (LEXICAL_HEAP) {
+					pendingLexicalHeapBytes -= bytes;
+				}
+				pendingSearchArray = false;
+			}
+		}
+
 		@Override
 		public synchronized void close() {
 			if (closed) {
 				return;
+			}
+			if (pendingSearchArray) {
+				searchArrayAllocated();
 			}
 			if (bytes > 0) {
 				account.release(kind, bytes);
@@ -627,6 +641,20 @@ final class LmdbAdjacencyMemoryAccount {
 	Charge tryChargeSearch(long bytes) {
 		requireKindAndNonNegative(MemoryKind.LEXICAL_SEARCH, bytes);
 		return tryReserveSearch(bytes, bytes) ? new Charge(this, MemoryKind.LEXICAL_SEARCH, bytes) : null;
+	}
+
+	// Mixed workers can each admit a large frequency directory before any array appears in
+	// a heap sample. Publish the promise before releasing the shared child lock. Until it
+	// materializes or closes, the caller holds this exact charge without resizing or transfer.
+	synchronized Charge tryChargeSearchDirectory(long bytes) {
+		var charge = tryChargeSearch(bytes);
+		if (charge != null && headroomThreshold != 0 && temporaryHeadroom != 0) {
+			synchronized (LEXICAL_HEAP) {
+				pendingLexicalHeapBytes += bytes;
+				charge.pendingSearchArray = true;
+			}
+		}
+		return charge;
 	}
 
 	SlabCharge tryChargeSearch(long heapBytes, long nativeBytes) {
