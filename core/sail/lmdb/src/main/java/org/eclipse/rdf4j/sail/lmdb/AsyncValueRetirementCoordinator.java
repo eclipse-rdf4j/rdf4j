@@ -846,6 +846,11 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		Thread current;
 		lock.lock();
 		try {
+			if (stopping && !shutdownJoinFailed && admissionSpillers == 0 && (worker == null || !worker.isAlive())) {
+				// The shutdown stopped the cleanup before it closed the connections. An interrupt since then must not
+				// keep the caller from draining and closing the native stores.
+				return;
+			}
 			if (!stopping || shutdownJoinFailed) {
 				shutdownDeadline = System.nanoTime() + shutdownTimeoutNanos;
 				shutdownJoinFailed = false;

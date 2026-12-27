@@ -575,13 +575,15 @@ class LmdbRetirementForeignWriterWindowTest {
 			});
 			assertTrue(awaitNativeBeginOrCompletion(recovery, recovered));
 			shutdown = Thread.ofPlatform().name("foreign-close-shutdown").start(() -> {
+				Throwable failure = null;
 				try {
 					repository.shutDown();
-					closed.complete(null);
-				} catch (Throwable failure) {
-					closed.complete(failure);
+				} catch (Throwable thrown) {
+					failure = thrown;
 				} finally {
+					// Completed last: the test reads the flag as soon as it sees the outcome.
 					interruptAtReturn.set(Thread.currentThread().isInterrupted());
+					closed.complete(failure);
 				}
 			});
 			boolean draining = awaitShutdownWaitOrCompletion(shutdown, closed);

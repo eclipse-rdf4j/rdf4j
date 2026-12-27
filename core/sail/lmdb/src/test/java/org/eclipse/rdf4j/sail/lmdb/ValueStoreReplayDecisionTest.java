@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -21,9 +23,15 @@ import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDFS;
+import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -85,6 +93,121 @@ class ValueStoreReplayDecisionTest {
 			assertTrue(values.storeValue(value) != 0);
 		} finally {
 			values.close();
+		}
+	}
+
+	/**
+	 * With asynchronous statement writes, the triple-store worker can end its attempt while the owning thread still
+	 * writes values under the same decision.
+	 */
+	@Test
+	@Timeout(value = 20, unit = TimeUnit.SECONDS)
+	void workerThatEndsItsAttemptLeavesTheDecisionToTheValueWriter(@TempDir File directory) throws Exception {
+		ValueStore values = new ValueStore(directory, new LmdbStoreConfig());
+		try {
+			TxnReplayPolicy.Decision decision = TxnReplayPolicy.Decision.frozenReplay(new TxnReplayPolicy());
+			WriterTransaction transaction = new WriterTransaction();
+			values.setReplayDecision(decision, transaction);
+			values.startTransaction(true, transaction);
+			var worker = Executors.newSingleThreadExecutor();
+			try {
+				worker.submit(() -> {
+					values.clearReplayDecision(decision, transaction);
+					return null;
+				}).get(10, TimeUnit.SECONDS);
+			} finally {
+				worker.shutdownNow();
+			}
+			assertTrue(values.ownsFrozenCapacity(values.frozenCapacity(null), decision));
+
+			values.rollback(transaction);
+			values.startTransaction(true);
+			assertNull(values.currentWriterTransaction().replayDecision, "the value writer's own end drops it");
+			values.rollback();
+		} finally {
+			values.close();
+		}
+	}
+
+	@Test
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void failedWorkerDoesNotEndTheFrozenModeOfTheRunningValueBatch(@TempDir File directory) throws Exception {
+		CountDownLatch valuesHeld = new CountDownLatch(1);
+		CountDownLatch workerFailed = new CountDownLatch(1);
+		AtomicBoolean armed = new AtomicBoolean();
+		AtomicReference<TxnReplayPolicy.Decision> decision = new AtomicReference<>();
+		AtomicReference<Throwable> capacity = new AtomicReference<>();
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setBulkOperationSize(2);
+		LmdbStore store = new LmdbStore(directory, config) {
+			@Override
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
+						(path, props, settings) -> new ValueStore(path, props, settings) {
+							@Override
+							void storeValues(Value[] values, long[] ids, int count) throws IOException {
+								if (armed.get() && decision.get() == null) {
+									decision.set(currentWriterTransaction().replayDecision);
+								} else if (armed.compareAndSet(true, false)) {
+									// A later batch of the owning thread: the worker fails while this one is written.
+									valuesHeld.countDown();
+									await(workerFailed);
+									try {
+										capacity.set(frozenCapacity(null));
+									} catch (RuntimeException failure) {
+										capacity.set(failure);
+									}
+								}
+								super.storeValues(values, ids, count);
+							}
+						}, TripleStore::new);
+			}
+		};
+		store.init();
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitStartedIndexWorkers(store);
+			// A store with rows takes the ordinary batches instead of the first import's prepared ones.
+			addStatements(store, "first", 1);
+			LmdbSailStore backing = store.getBackingStore();
+			backing.beforeAsyncOperationForTest = () -> {
+				await(valuesHeld);
+				throw new IllegalStateException("the worker fails");
+			};
+			backing.afterAsyncFailureForTest = failure -> workerFailed.countDown();
+			armed.set(true);
+			assertThrows(IllegalStateException.class, () -> addStatements(store, "second", 8));
+			backing.beforeAsyncOperationForTest = null;
+			backing.afterAsyncFailureForTest = null;
+
+			assertTrue(decision.get().frozenReplay);
+			FrozenStatementCapacityException frozen = assertInstanceOf(FrozenStatementCapacityException.class,
+					capacity.get());
+			assertTrue(backing.valueStore().ownsFrozenCapacity(frozen, decision.get()));
+			addStatements(store, "third", 8);
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	private static void await(CountDownLatch latch) {
+		try {
+			assertTrue(latch.await(20, TimeUnit.SECONDS), "the worker must fail while values are written");
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(interrupted);
+		}
+	}
+
+	private static void addStatements(LmdbStore store, String name, int count) {
+		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		try (SailConnection connection = store.getConnection()) {
+			connection.begin(IsolationLevels.SNAPSHOT_READ);
+			for (int i = 0; i < count; i++) {
+				connection.addStatement(vf.createIRI("urn:replay:" + name + i), RDFS.LABEL,
+						vf.createLiteral(name + " value " + i));
+			}
+			connection.commit();
 		}
 	}
 }

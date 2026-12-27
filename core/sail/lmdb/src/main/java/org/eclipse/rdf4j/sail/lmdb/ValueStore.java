@@ -9736,11 +9736,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (decision != null && decision.failed()) {
 			return;
 		}
-		if (requested != null && requested.replayDecision == decision) {
-			requested.replayDecision = null;
-		}
 		synchronized (writerAdmission) {
 			WriterPublication publication = writerPublication;
+			if (requested != null && publication != null && publication.transaction == requested
+					&& publication.owner != Thread.currentThread()) {
+				// The triple-store worker ended its attempt while the owning thread still writes values under this
+				// decision. Without it, that thread would leave the frozen mode in the middle of a batch. It drops
+				// the decision with its own transaction.
+				return;
+			}
+			if (requested != null && requested.replayDecision == decision) {
+				requested.replayDecision = null;
+			}
 			if (replayDecision == decision && (publication == null || requested == null
 					|| publication.transaction == requested)) {
 				replayDecision = null;
