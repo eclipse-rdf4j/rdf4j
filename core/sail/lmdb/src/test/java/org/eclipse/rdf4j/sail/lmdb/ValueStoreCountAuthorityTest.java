@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -354,14 +355,27 @@ class ValueStoreCountAuthorityTest {
 	void persistedUnusedBatchRetainsPayloadsProtectedByCurrentLazyValues() throws Exception {
 		List<Long> owners = seedUnusedDictionaryOwners(20);
 		try (ClosingValueStore store = new ClosingValueStore(directory.resolve("values").toFile(),
-				new LmdbStoreConfig())) {
+				new LmdbStoreConfig().setValueCacheSize(0))) {
 			store.completeStoreInitialization(ids -> {
 			});
-			LmdbValue retained = store.getLazyValue(owners.getFirst());
+			// These inherited untagged literals refer to a separate datatype ID. No runtime evidence
+			// proves which datatype owned that ID in the previous process before the parent was retired.
+			List<byte[]> inherited = snapshotNativePayloads(store, owners);
+			assertNull(store.getLazyValue(owners.getFirst()));
+			assertNull(store.getValue(owners.getFirst()));
+			store.startTransaction(true);
+			long live = store.storeValue(SimpleValueFactory.getInstance().createBNode("current-reader"));
+			store.commit();
+			LmdbValue retained = store.getLazyValue(live);
+			assertFalse(retained.isInitialized(), "use a genuinely deferred current value to pin the cohort");
+			assertTrue(retained.isExternallyOwned());
 			store.reserveWriteCapacity(store.estimatePersistedUnusedBatchWriteBytes(10));
 			assertEquals(0, store.reclaimPersistedUnusedIdsBatch(10));
 			assertEquals(20L, store.getLmdbStats().get("unused_ids").entries());
-			assertEquals("unused-owner-0", retained.stringValue());
+			for (int i = 0; i < owners.size(); i++) {
+				assertArrayEquals(inherited.get(i), store.getData(owners.get(i)));
+			}
+			assertEquals("current-reader", retained.stringValue());
 			Reference.reachabilityFence(retained);
 		}
 	}
@@ -392,6 +406,9 @@ class ValueStoreCountAuthorityTest {
 						new LmdbStoreConfig())) {
 			store.completeStoreInitialization(ids -> {
 			});
+			// Test physical rollback, independently of whether an unpaired compound can still prove
+			// ownership of its inherited children after reopen.
+			List<byte[]> payloads = snapshotNativePayloads(store, owners);
 			store.reserveWriteCapacity(store.estimatePersistedUnusedBatchWriteBytes(20));
 			inject.set(true);
 			try {
@@ -402,8 +419,9 @@ class ValueStoreCountAuthorityTest {
 			assertEquals(4, deleted.get(), "the failure must follow three real pending payload deletions");
 			assertEquals(80L, store.getLmdbStats().get("unused_ids").entries());
 			assertEquals(0L, store.getLmdbStats().get("free_ids").entries());
-			for (long id : owners) {
-				assertTrue(store.getValue(id) != null, "aborted reclamation must retain payload " + id);
+			for (int i = 0; i < owners.size(); i++) {
+				assertArrayEquals(payloads.get(i), store.getData(owners.get(i)),
+						"aborted reclamation must retain the exact native payload " + owners.get(i));
 			}
 		}
 	}
@@ -428,6 +446,16 @@ class ValueStoreCountAuthorityTest {
 		assertArrayEquals(malformed,
 				LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts",
 						ValueStoreRecordCodec.idKey(owners.getFirst())));
+	}
+
+	private static List<byte[]> snapshotNativePayloads(ValueStore store, List<Long> owners) throws IOException {
+		List<byte[]> payloads = new ArrayList<>();
+		for (long id : owners) {
+			byte[] original = store.getData(id);
+			assertNotNull(original, "the reverse record must exist before the test: " + id);
+			payloads.add(original);
+		}
+		return payloads;
 	}
 
 	private List<Long> seedUnusedDictionaryOwners(int count) throws Exception {

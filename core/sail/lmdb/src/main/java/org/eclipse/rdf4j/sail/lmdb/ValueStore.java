@@ -7942,11 +7942,6 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					return null;
 				}
 				if (state == RawIdState.RETIRED) {
-					if (lazy && exposure == null && inheritedUnusedRevision != 0L) {
-						// Reopened stores may still have statements referring to an inherited pending record.
-						// Preserve their existing protection while a raw lazy lookup owns this epoch.
-						lazyRevisions.retainLegacy(source, cleaner);
-					}
 					ValueStoreRevision.Lazy origin = cacheable ? caches.historicalRevision()
 							: new ValueStoreRevision.Lazy(new ValueStoreRevision.Default(this));
 					LmdbValue historical = cachedValue(id, admitted);

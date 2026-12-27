@@ -175,8 +175,9 @@ class ValueStoreAsyncCleanupTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void incompleteRetiredTripleCannotEscapeAsFutureLookup(boolean inspectWhileMissing, @TempDir Path directory)
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void incompleteRetiredTripleCannotEscapeAsFutureLookup(boolean inspectWhileMissing, boolean eagerFirst,
+			@TempDir Path directory)
 			throws Exception {
 		try (ClosingValueStore values = new ClosingValueStore(directory, config(true).setValueCacheSize(0))) {
 			Value child = VF.createBNode("removed-child");
@@ -198,8 +199,9 @@ class ValueStoreAsyncCleanupTest {
 				assertNull(values.getValue(termId));
 			}
 			assertEquals(childId, store(values, VF.createBNode("replacement-child")));
-			assertNull(values.getLazyValue(termId), "the replacement must not manufacture a hybrid parent");
-			assertNull(values.getValue(termId));
+			assertNull(eagerFirst ? values.getValue(termId) : values.getLazyValue(termId),
+					"the replacement must not manufacture a hybrid parent");
+			assertNull(eagerFirst ? values.getLazyValue(termId) : values.getValue(termId));
 		}
 	}
 
@@ -231,6 +233,26 @@ class ValueStoreAsyncCleanupTest {
 			}
 			assertNull(values.getValue(owner, ValuePosition.OBJECT));
 			assertNull(values.getLazyValue(owner, ValuePosition.PREDICATE));
+		}
+	}
+
+	@Test
+	void reopenedRetiredSelfContainedLeafCanBeReadWithoutPinningReclamation(@TempDir Path directory) throws Exception {
+		Value leaf = VF.createBNode("self-contained");
+		long id;
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true))) {
+			id = store(values, leaf);
+			values.startTransaction(true);
+			values.gcIds(Set.of(id), new HashSet<>());
+			values.commit();
+		}
+		try (ClosingValueStore reopened = new ClosingValueStore(directory, config(true))) {
+			LmdbValue historical = reopened.getLazyValue(id);
+			assertEquals(leaf, historical);
+			assertEquals(leaf, reopened.getValue(id));
+			assertEquals(1, reopened.reclaimPersistedUnusedIdsBatch(1));
+			assertEquals(id, store(reopened, VF.createBNode("new-leaf")));
+			assertEquals(leaf, historical);
 		}
 	}
 
