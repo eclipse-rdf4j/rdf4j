@@ -105,6 +105,106 @@ class LmdbSnapshotJournalTest {
 	}
 
 	@Test
+	void truncatedReferenceCannotBeReinterpretedAsRawEvents(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(65536);
+		var files = new LmdbSnapshotFiles(root, account);
+		byte[] reference = new byte[32];
+		reference[0] = 1;
+		var target = root.resolve("adjacency.snapshot.redo");
+		files.saveJournal(events(2), reference);
+		byte[] original = Files.readAllBytes(target);
+		// Removing seven bytes leaves a body the exact length of three raw events. Even an internally
+		// consistent digest for this damaged fixture cannot make a mixed file an ordinary journal.
+		byte[] damaged = Arrays.copyOf(original, Long.BYTES + 3 * EVENT);
+		Files.write(target, damaged);
+		byte[] stamp = LmdbSnapshotCodec.sha256().digest(Arrays.copyOfRange(damaged, Long.BYTES, damaged.length));
+		try (var journal = new LmdbSnapshotJournal(account, 0, 3 * EVENT)) {
+			assertThatIOException().isThrownBy(() -> files.loadJournal(stamp, journal));
+			assertThat(journal.size()).isZero();
+		}
+		assertThatIOException().isThrownBy(() -> files.saveJournal(events(1)));
+		assertThat(Files.readAllBytes(target)).isEqualTo(damaged);
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void jointSuffixAccountsOnlyEventsAndAuthenticatesTheWholeBody(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(65536);
+		var files = new LmdbSnapshotFiles(root, account);
+		var target = root.resolve("adjacency.snapshot.redo");
+		byte[] reference = new byte[32];
+		reference[2] = 42;
+		byte[] digest = files.saveJournal(events(3), reference);
+		byte[] saved = Files.readAllBytes(target);
+		assertThat(saved).hasSize(2 * Long.BYTES + 32 + 3 * EVENT);
+		assertThat(ByteBuffer.wrap(saved).getLong(Long.BYTES)).isEqualTo(3 * EVENT);
+		assertThat(digest)
+				.isEqualTo(LmdbSnapshotCodec.sha256().digest(Arrays.copyOfRange(saved, Long.BYTES, saved.length)));
+		try (var journal = new LmdbSnapshotJournal(account, 0, 3 * EVENT)) {
+			assertThat(files.loadJournal(digest, journal)).isEqualTo(reference);
+			assertThat(journal.contents().equals(events(3))).isTrue();
+			assertThat(journal.size()).isEqualTo(3 * EVENT);
+		}
+		try (var small = new LmdbSnapshotJournal(account, 0, 3 * EVENT - 1)) {
+			assertThatIOException().isThrownBy(() -> files.loadJournal(digest, small));
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+		var low = new LmdbAdjacencyMemoryAccount(3 * EVENT);
+		try (var refused = new LmdbSnapshotJournal(low, 0, 3 * EVENT)) {
+			assertThatIOException().isThrownBy(() -> files.loadJournal(digest, refused));
+			assertThat(low.totalChargedBytes()).isZero();
+		}
+		for (int offset : new int[] { 0, Long.BYTES, 2 * Long.BYTES, saved.length - 1 }) {
+			byte[] corrupt = saved.clone();
+			corrupt[offset] ^= 1;
+			Files.write(target, corrupt);
+			try (var journal = new LmdbSnapshotJournal(account, 0, 3 * EVENT)) {
+				assertThatIOException().isThrownBy(() -> files.loadJournal(digest, journal));
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+		for (int remaining = 0; remaining < 3 * EVENT; remaining++) {
+			Files.write(target, Arrays.copyOf(saved, 2 * Long.BYTES + 32 + remaining));
+			try (var journal = new LmdbSnapshotJournal(account, 0, 3 * EVENT)) {
+				assertThatIOException().isThrownBy(() -> files.loadJournal(digest, journal));
+				assertThat(journal.size()).isZero();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void oldSuffixShapesAreByteIdenticalAndReplaceJointFiles(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(65536);
+		var files = new LmdbSnapshotFiles(root, account);
+		var target = root.resolve("adjacency.snapshot.redo");
+		byte[] reference = new byte[32];
+		reference[3] = 19;
+		long oldHeader = 0x89524446344a520aL;
+		long oldMarker = 0x89524446344a430aL;
+		files.saveJournal(events(1), reference);
+		assertThat(ByteBuffer.wrap(Files.readAllBytes(target)).getLong()).isNotEqualTo(oldHeader);
+		byte[] clean = files.saveReference(reference);
+		assertThat(Files.readAllBytes(target))
+				.isEqualTo(ByteBuffer.allocate(48).putLong(oldHeader).putLong(oldMarker).put(reference).array());
+		try (var journal = new LmdbSnapshotJournal(account, 0, 0)) {
+			assertThat(files.loadJournal(clean, journal)).isEqualTo(reference);
+			assertThat(journal.size()).isZero();
+		}
+		files.saveJournal(events(1), reference);
+		byte[] raw = files.saveJournal(events(2));
+		assertThat(raw).isEqualTo(LmdbSnapshotCodec.sha256().digest(events(2).array()));
+		assertThat(Files.readAllBytes(target))
+				.isEqualTo(ByteBuffer.allocate(Long.BYTES + 2 * EVENT).putLong(oldHeader).put(events(2)).array());
+		try (var journal = new LmdbSnapshotJournal(account, 0, 2 * EVENT)) {
+			assertThat(files.loadJournal(raw, journal)).isNull();
+			assertThat(journal.contents().equals(events(2))).isTrue();
+		}
+		assertThat(files.saveJournal(events(0))).isEqualTo(new byte[32]);
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void interruptedSealCleansUpOnlyItsOwnTemporaryFile(@TempDir Path root) throws IOException {
 		var files = new LmdbSnapshotFiles(root, new LmdbAdjacencyMemoryAccount(65536));
 		byte[] prior = files.saveJournal(events(1));
@@ -112,6 +212,7 @@ class LmdbSnapshotJournalTest {
 		Thread.currentThread().interrupt();
 		try {
 			assertThatIOException().isThrownBy(() -> files.saveJournal(events(2)));
+			assertThatIOException().isThrownBy(() -> files.saveJournal(events(2), new byte[32]));
 		} finally {
 			Thread.interrupted();
 		}

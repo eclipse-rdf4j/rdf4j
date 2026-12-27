@@ -38,6 +38,7 @@ class LmdbSnapshotBudgetTest {
 	void reopensInIndependentProcesses(String phase, @TempDir Path root) throws Exception {
 		Path store = Files.createDirectory(root.resolve("store"));
 		run(root, "create");
+		var reference = LmdbSnapshotRedoProof.capture(store);
 		run(root, "edit");
 		Path payload = store.resolve("adjacency.snapshot");
 		Path meta = store.resolve("adjacency.snapshot.meta");
@@ -47,7 +48,7 @@ class LmdbSnapshotBudgetTest {
 		var image = Files.readAllBytes(payload);
 		var descriptor = Files.readAllBytes(meta);
 		var journal = Files.readAllBytes(redo);
-		assertThat(journal).hasSize(8 + 2 * 33);
+		reference.assertReplay(2);
 		run(root, phase);
 		assertThat(LmdbSnapshotFileKey.read(payload)).isEqualTo(key);
 		assertThat(LmdbSnapshotFileKey.read(meta)).isEqualTo(header);
@@ -60,7 +61,7 @@ class LmdbSnapshotBudgetTest {
 			assertThat(Files.readAllBytes(redo)).isEqualTo(journal);
 		}
 		if (edit && !recycled) {
-			assertThat(Files.size(redo)).isEqualTo(8 + 4 * 33);
+			reference.assertReplay(4);
 		}
 		run(root, recycled ? "recycled" : edit ? "updated" : "original");
 	}

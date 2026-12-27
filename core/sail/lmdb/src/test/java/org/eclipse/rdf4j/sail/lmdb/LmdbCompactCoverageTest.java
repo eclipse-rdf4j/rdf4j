@@ -486,6 +486,206 @@ class LmdbCompactCoverageTest {
 	}
 
 	@Test
+	void unrelatedReplayRetainsCompactCandidates(@TempDir File dir) throws Exception {
+		seed(dir, false);
+		check(dir, true, false);
+		var root = dir.toPath();
+		var descriptor = root.resolve("adjacency.snapshot.meta");
+		var companion = root.resolve("adjacency.snapshot.postings.meta");
+		var primaryKey = LmdbSnapshotFileKey.read(descriptor);
+		var compactKey = LmdbSnapshotFileKey.read(companion);
+		for (int pass = 0; pass < 3; pass++) {
+			var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+			var repo = new SailRepository(store);
+			LmdbAdjacencyMemoryAccount account;
+			try (var c = repo.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				var direct = backing.directAdjacencyStore();
+				account = direct.memoryAccount();
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				assertThat(base.lexicalDiagnostics()).doesNotContain("postingRepairReads=");
+				var vf = c.getValueFactory();
+				var other = vf.createIRI("urn:other");
+				long p = backing.valueStore().getId(vf.createIRI("urn:label"));
+				long hit = backing.valueStore().getId(vf.createLiteral("Tromsø", "en"));
+				var facts = base.eager(base.bindPredicate(p), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).characters;
+				assertThat(facts.hasCompactPostings()).as("compact owner at open %s", pass).isTrue();
+				assertThat(facts.candidates("msø", false)).containsExactly(hit);
+				if (pass == 0) {
+					c.add(other, other, vf.createLiteral("added", "en"));
+				} else {
+					assertThat(base.lexicalDiagnostics()).contains("restored+replay");
+				}
+				assertThat(c.hasStatement(other, other, vf.createLiteral("added", "en"), false)).isTrue();
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(LmdbSnapshotFileKey.read(descriptor)).isEqualTo(primaryKey);
+			assertThat(LmdbSnapshotFileKey.read(companion)).isEqualTo(compactKey);
+		}
+	}
+
+	@Test
+	void confirmedChangeBeforeTheWriterStartsKeepsTheOriginalGeometry(@TempDir File dir) throws Exception {
+		seed(dir, false);
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(false));
+		var repository = new SailRepository(store);
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		try (var c = repository.getConnection()) {
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			var checkpoint = LmdbAdjacencyCheckpoint.open(dir.toPath(), values, account, projection);
+			LmdbInMemoryAdjacencyIndex base;
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1)) {
+				base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+						1L << 20, 1L << 16, 1, null, projection, values::literalDatatypeIds);
+			}
+			try (base) {
+				var save = checkpoint.published(base, 0);
+				try (var dictionary = values.tryLexicalBuildSnapshot()) {
+					assertThat(LmdbLexicalBuildCoordinator.rebuild(base, dictionary, account)).startsWith("ready");
+				}
+				// The base is already immutable. Confirm a real edit before releasing the deferred writer.
+				var vf = c.getValueFactory();
+				var subject = vf.createIRI("urn:later");
+				var predicate = vf.createIRI("urn:other");
+				var object = vf.createLiteral("added later", "en");
+				c.add(subject, predicate, object);
+				var capture = new LmdbDirectAdjacencyCommitDelta(account, 1L << 20);
+				capture.begin(0);
+				capture.recordAdd(values.getId(subject), values.getId(predicate), values.getId(object), 0, true);
+				try (var delta = capture.seal(1)) {
+					checkpoint.confirmed(1, delta);
+				}
+				save.run();
+				assertThat(ApplierStepping.awaitCondition(checkpoint::idleForTest, 30, TimeUnit.SECONDS)).isTrue();
+			} finally {
+				checkpoint.stopWriter();
+			}
+			byte[] seal = checkpoint.finish(1);
+			assertThat(seal).hasSize(64);
+			values.prepareAdjacencyCheckpoint(seal);
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		check(dir, false, false);
+		check(dir, false, false);
+	}
+
+	@Test
+	void refusalAndCorruptionNeverDiscardTheRequiredReplay(@TempDir File dir) throws Exception {
+		seed(dir, false);
+		check(dir, true, false);
+		var root = dir.toPath();
+		var meta = root.resolve("adjacency.snapshot.postings.meta");
+		byte[] companion = Files.readAllBytes(meta);
+		byte[] damaged = companion.clone();
+		damaged[damaged.length - 1] ^= 1;
+		for (int pass = 0; pass < 4; pass++) {
+			if (pass == 2) {
+				Files.write(meta, damaged);
+			} else if (pass == 3) {
+				Files.write(meta, companion);
+			}
+			var store = new LmdbStore(dir,
+					LmdbPostingSectionTest.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
+			var repo = new SailRepository(store);
+			LmdbAdjacencyMemoryAccount account;
+			try (var c = repo.getConnection()) {
+				var direct = store.getBackingStore().directAdjacencyStore();
+				account = direct.memoryAccount();
+				if (pass == 1) {
+					account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				}
+				try {
+					assertThat(direct.buildNowForTest()).isTrue();
+					var base = direct.publishedStateForTest().base();
+					base.awaitLexicalForTest();
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					assertThat(base.lexicalDiagnostics()).doesNotContain("postingRepairReads=");
+					assertThat(base.summaries().hasCompactPostings()).isEqualTo(pass == 0 || pass == 3);
+					if (pass == 1) {
+						assertThat(account.refusedCount()).isPositive();
+					}
+					var vf = c.getValueFactory();
+					if (pass == 0) {
+						c.add(vf.createIRI("urn:new"), vf.createIRI("urn:label"), vf.createLiteral("new msø", "en"));
+					} else {
+						assertThat(base.lexicalDiagnostics()).contains("restored+replay");
+					}
+					String query = "SELECT ?s WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'msø')) }";
+					try (var rows = c.prepareTupleQuery(query).evaluate()) {
+						assertThat(rows.stream().map(row -> row.getValue("s").stringValue()))
+								.containsExactlyInAnyOrder("urn:s0", "urn:new");
+					}
+				} finally {
+					account.clearRefusalForTest();
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void jointSealSurvivesAdmissionChangesAndRejectsSubstitution(@TempDir File dir) throws Exception {
+		seed(dir, false);
+		check(dir, true, false);
+		var target = dir.toPath().resolve("adjacency.snapshot.redo");
+		byte[] clean = Files.readAllBytes(target);
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var vf = c.getValueFactory();
+			var extra = vf.createIRI("urn:other");
+			c.add(extra, extra, extra);
+		} finally {
+			repo.shutDown();
+		}
+		byte[] joint = Files.readAllBytes(target);
+		assertThat(joint).hasSize(clean.length + LmdbSnapshotJournal.EVENT);
+		assertThat(ByteBuffer.wrap(joint, 16, 32)).isEqualTo(ByteBuffer.wrap(clean, 16, 32));
+		try {
+			System.clearProperty(LmdbTrigramIndex.UNICODE_POSTINGS);
+			assertThat(LmdbCompactLiteralPostings.eligible(16)).isFalse();
+			assertThat(LmdbCompactLiteralPostings.supportsDomain(16)).isTrue();
+			check(dir, false, false);
+			System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+			check(dir, false, false, false);
+		} finally {
+			System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		}
+		assertThat(Files.readAllBytes(target)).isEqualTo(joint);
+		check(dir, false, false);
+
+		// Substitution inside the authenticated prefix must reject this seal, including its events.
+		joint[2 * Long.BYTES] ^= 1;
+		Files.write(target, joint);
+		var rebuilt = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+		var reader = new SailRepository(rebuilt);
+		LmdbAdjacencyMemoryAccount account;
+		try (var c = reader.getConnection()) {
+			assertThat(rebuilt.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var direct = rebuilt.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isPositive();
+			var extra = c.getValueFactory().createIRI("urn:other");
+			assertThat(c.hasStatement(extra, extra, extra, false)).isTrue();
+		} finally {
+			reader.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void overlayAndPinnedSnapshotSeeTheirOwnVisibleMatches(@TempDir File dir) throws Exception {
 		seed(dir, false);
 		check(dir, true, false);
@@ -514,6 +714,28 @@ class LmdbCompactCoverageTest {
 					}
 				} else {
 					assertThat(base.lexicalDiagnostics()).contains("restored+replay");
+					long predicate = values.getId(p);
+					var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertThat(LmdbLexicalChanges.postings(plane).hasCompactPostings()).isTrue();
+					try (var pin = direct.acquire(base.baseRevision());
+							var incoming = direct.adjacency(pin, predicate, false, true)) {
+						// The uncorrected array must not escape. Only the stream joins the old and new keys.
+						assertThat(incoming.lexicalCandidates("msø", false)).isNull();
+						var stream = incoming.lexicalCandidateBatches("msø", false, null);
+						assertThat(stream).isNotNull();
+						var found = new HashSet<Long>();
+						var ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+						int count;
+						while ((count = stream.applyAsInt(ids)) > 0) {
+							for (int i = 0; i < count; i++) {
+								assertThat(found.add(ids[i])).isTrue();
+							}
+						}
+						assertThat(count).isZero();
+						assertThat(found).containsExactlyInAnyOrder(
+								values.getId(vf.createLiteral("Tromsø", "en")),
+								values.getId(vf.createLiteral("new msø", "en")));
+					}
 				}
 				String query = "SELECT ?s WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'msø')) }";
 				try (var rows = c.prepareTupleQuery(query).evaluate()) {

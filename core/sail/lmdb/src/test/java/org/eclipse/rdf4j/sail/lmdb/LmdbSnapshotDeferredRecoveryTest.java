@@ -58,12 +58,13 @@ class LmdbSnapshotDeferredRecoveryTest {
 	void deferredSealFollowsTheNativeCommitAcrossPinnedReads(Outcome outcome, @TempDir File directory)
 			throws Exception {
 		seed(directory);
+		var reference = LmdbSnapshotRedoProof.capture(directory.toPath());
 		var payload = new ImageFile(directory.toPath().resolve("adjacency.snapshot"));
 		var descriptor = new ImageFile(directory.toPath().resolve("adjacency.snapshot.meta"));
 		byte[] originalSeal = editUnderPressure(directory, outcome);
 		payload.assertUnchanged();
 		descriptor.assertUnchanged();
-		assertThat(directory.toPath().resolve("adjacency.snapshot.redo")).doesNotExist();
+		reference.assertUnchanged();
 
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
@@ -223,6 +224,7 @@ class LmdbSnapshotDeferredRecoveryTest {
 			Path descriptor = directory.toPath().resolve("adjacency.snapshot.meta");
 			assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(payload)
 					&& Files.isRegularFile(descriptor)
+					&& direct.checkpointIdleForTest()
 					&& direct.snapshotMetrics().buildCounterBytes == 0, 5, TimeUnit.SECONDS)).isTrue();
 		} finally {
 			repo.shutDown();

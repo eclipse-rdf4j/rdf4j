@@ -50,7 +50,8 @@ import org.slf4j.LoggerFactory;
 final class LmdbSnapshotFiles {
 	private static final Logger logger = LoggerFactory.getLogger(LmdbSnapshotFiles.class);
 	private static final long CLEAN_POSTINGS = 0x89524446344a430aL;
-	// A real journal always consists of complete 33-byte events. This length can never be a replay.
+	private static final long JOINT_REDO = 0x89524446344a410aL;
+	// A 40-byte prefix followed by zero or more 33-byte events never has a raw journal's length.
 	private static final int REFERENCE = Long.BYTES + 32;
 	private static final int FRAME = 1 << 20;
 	private static final int HASH = 32;
@@ -89,22 +90,29 @@ final class LmdbSnapshotFiles {
 
 		private boolean matches(FileChannel file, boolean partial) throws IOException {
 			long size = file.size();
-			if (size < (partial ? Long.BYTES : minimum)
-					|| !partial && this == REDO && size != Long.BYTES + REFERENCE
-							&& (size - Long.BYTES) % LmdbSnapshotJournal.EVENT != 0) {
+			if (size < (partial ? Long.BYTES : minimum)) {
 				return false;
 			}
 			var buffer = ByteBuffer.allocate(Long.BYTES);
 			read(file, buffer);
-			if (buffer.flip().getLong() != marker) {
+			long found = buffer.flip().getLong();
+			boolean joint = this == REDO && found == JOINT_REDO;
+			if (!joint && found != marker) {
 				return false;
 			}
-			if (!partial && this == REDO && size == Long.BYTES + REFERENCE) {
-				read(file, buffer.clear());
-				file.position(Long.BYTES);
-				return buffer.flip().getLong() == CLEAN_POSTINGS;
+			long body = size - Long.BYTES;
+			if (partial || this != REDO || !joint && body % LmdbSnapshotJournal.EVENT == 0) {
+				return true;
 			}
-			return true;
+			// A truncated joint suffix must never look like a legacy journal, even when the remaining
+			// length is a multiple of the event width. The length is checked before any journal allocation.
+			long events = body - REFERENCE;
+			if (joint ? events <= 0 || events % LmdbSnapshotJournal.EVENT != 0 : events != 0) {
+				return false;
+			}
+			read(file, buffer.clear());
+			file.position(Long.BYTES);
+			return buffer.flip().getLong() == (joint ? events : CLEAN_POSTINGS);
 		}
 	}
 
@@ -605,15 +613,34 @@ final class LmdbSnapshotFiles {
 	}
 
 	byte[] saveJournal(ByteBuffer journal) throws IOException {
-		if (!journal.hasRemaining()) {
+		return saveJournal(journal, null);
+	}
+
+	byte[] saveJournal(ByteBuffer journal, byte[] postings) throws IOException {
+		LmdbSnapshotCodec.check(journal.remaining() % LmdbSnapshotJournal.EVENT == 0);
+		var hash = LmdbSnapshotCodec.sha256();
+		long marker = Role.REDO.marker;
+		ByteBuffer prefix = null;
+		if (postings != null) {
+			LmdbSnapshotCodec.check(postings.length == HASH);
+			if (journal.hasRemaining()) {
+				marker = JOINT_REDO;
+			}
+			long length = journal.hasRemaining() ? journal.remaining() : CLEAN_POSTINGS;
+			prefix = ByteBuffer.allocate(REFERENCE).putLong(length).put(postings).flip();
+			hash.update(prefix.duplicate());
+		} else if (!journal.hasRemaining()) {
 			return new byte[HASH];
 		}
-		var hash = LmdbSnapshotCodec.sha256();
 		hash.update(journal.duplicate());
 		try (var file = new Staged(changes, Role.REDO)) {
-			new DiskHeadroom(file.temporary.getParent()).requireAvailable((long) journal.remaining() + Long.BYTES);
+			long bytes = Long.BYTES + (long) journal.remaining() + (prefix == null ? 0 : REFERENCE);
+			new DiskHeadroom(file.temporary.getParent()).requireAvailable(bytes);
 			try (var channel = file.output()) {
-				write(channel, ByteBuffer.allocate(Long.BYTES).putLong(Role.REDO.marker).flip());
+				write(channel, ByteBuffer.allocate(Long.BYTES).putLong(marker).flip());
+				if (prefix != null) {
+					write(channel, prefix);
+				}
 				write(channel, journal);
 				channel.force(true);
 			}
@@ -628,7 +655,7 @@ final class LmdbSnapshotFiles {
 		LmdbSnapshotCodec.check(postings.length == HASH);
 		if (!Thread.currentThread().isInterrupted()) {
 			try {
-				return saveJournal(ByteBuffer.allocate(REFERENCE).putLong(CLEAN_POSTINGS).put(postings).flip());
+				return saveJournal(ByteBuffer.allocate(0), postings);
 			} catch (IOException | UnsupportedOperationException unavailable) {
 				logger.info("Keeping the clean adjacency checkpoint without recovered postings at {}: {}",
 						changes, unavailable.toString());
@@ -642,17 +669,24 @@ final class LmdbSnapshotFiles {
 			try (var file = open(changes)) {
 				LmdbSnapshotCodec.check(Role.REDO.matches(file, false));
 				long size = file.size() - Long.BYTES;
-				var data = size == REFERENCE ? ByteBuffer.allocate(REFERENCE) : journal.allocate(size);
-				read(file, data);
 				var hash = LmdbSnapshotCodec.sha256();
-				hash.update(data.duplicate().flip());
-				LmdbSnapshotCodec.check(MessageDigest.isEqual(stamp, hash.digest()));
-				if (size == REFERENCE) {
-					LmdbSnapshotCodec.check(data.flip().getLong() == CLEAN_POSTINGS);
-					byte[] reference = new byte[HASH];
-					data.get(reference);
-					return reference;
+				byte[] reference = null;
+				if (size % LmdbSnapshotJournal.EVENT != 0) {
+					var prefix = ByteBuffer.allocate(REFERENCE);
+					read(file, prefix);
+					hash.update(prefix.duplicate().flip());
+					size -= REFERENCE;
+					LmdbSnapshotCodec.check(prefix.flip().getLong() == (size == 0 ? CLEAN_POSTINGS : size));
+					reference = new byte[HASH];
+					prefix.get(reference);
 				}
+				if (size > 0) {
+					var data = journal.allocate(size);
+					read(file, data);
+					hash.update(data.flip());
+				}
+				LmdbSnapshotCodec.check(file.position() == file.size() && MessageDigest.isEqual(stamp, hash.digest()));
+				return reference;
 			}
 		}
 		return null;
