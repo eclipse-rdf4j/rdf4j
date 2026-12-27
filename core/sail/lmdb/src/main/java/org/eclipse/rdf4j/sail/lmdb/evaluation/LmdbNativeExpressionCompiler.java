@@ -475,9 +475,6 @@ public final class LmdbNativeExpressionCompiler {
 			});
 		}
 		if (expr instanceof If branch) {
-			if (!LmdbNativeAggregateFilterCompiler.cannotProduceError(branch.getCondition())) {
-				return null;
-			}
 			LmdbNativeCompiledTruth condition = compileTruth(branch.getCondition());
 			LmdbNativeCompiledTruth result = compileTruth(branch.getResult());
 			LmdbNativeCompiledTruth alternative = compileTruth(branch.getAlternative());
@@ -1319,9 +1316,6 @@ public final class LmdbNativeExpressionCompiler {
 
 	private LmdbNativeCompiledValue compileValueExpression(ValueExpr expr) {
 		if (expr instanceof If branch) {
-			if (!LmdbNativeAggregateFilterCompiler.cannotProduceError(branch.getCondition())) {
-				return null;
-			}
 			LmdbNativeCompiledTruth condition = compileTruth(branch.getCondition());
 			LmdbNativeCompiledValue result = compileValue(branch.getResult());
 			LmdbNativeCompiledValue alternative = compileValue(branch.getAlternative());
