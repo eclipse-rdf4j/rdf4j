@@ -161,7 +161,7 @@ public class LmdbNativeSpecializationTest {
 						slots -> membership(slots.id(2), uri1, uri3)),
 				new LmdbNativeCompiledBoolean(0b1001L,
 						slots -> and(even(slots.id(0)), positive(slots.id(3)))),
-				new ValueSetFilter(null, 2, new long[] { uri1, uri3 }),
+				new ValueSetFilter(null, 2, new long[] { uri1, uri3 }, null, true, false),
 				new CachedCompareFilter(1, zero, false, Compare.CompareOp.GT, true,
 						ignored -> {
 							throw new AssertionError("ordered integers must not materialize");

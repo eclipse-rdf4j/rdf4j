@@ -177,8 +177,8 @@ class LmdbNativePackedFtreeFilteredSliceQuoteTest {
 								: new MaskedFilter[] { new MaskedFilter(new ValueSetFilter(source, 0,
 										Arrays.stream(accepted)
 												.map(ordinal -> ValueIds.createId(ValueIds.T_URI, ordinal))
-												.toArray()),
-										1L) });
+												.toArray(),
+										null, true, false), 1L) });
 				LmdbNativePackedFtree.Plan plan = LmdbNativePackedFtree.Planner.plan(join, row,
 						new int[] { 0, 1, 2 });
 				assertThat(plan).isNotNull();

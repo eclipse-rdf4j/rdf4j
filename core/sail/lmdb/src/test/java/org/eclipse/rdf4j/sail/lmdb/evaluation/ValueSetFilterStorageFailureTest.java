@@ -80,7 +80,7 @@ class ValueSetFilterStorageFailureTest {
 		stored(SEVEN);
 		when(source.lazyValue(CONSTANT)).thenThrow(failure);
 
-		assertFails(new ValueSetFilter(source, 0, new long[] { CONSTANT }), failure);
+		assertFails(new ValueSetFilter(source, 0, new long[] { CONSTANT }, null, true, false), failure);
 	}
 
 	/** The comparison of an ill-typed number is an error, but the constant after it can still be equal. */
@@ -90,7 +90,7 @@ class ValueSetFilterStorageFailureTest {
 		stored(illTyped);
 
 		ValueSetFilter equalToTheSecond = new ValueSetFilter(source, 0, new long[] { CONSTANT, OTHER_CONSTANT },
-				new Value[] { SEVEN, illTyped });
+				new Value[] { SEVEN, illTyped }, true, false);
 		for (ValueSetFilter filter : variants(equalToTheSecond)) {
 			assertThat(filter.accept(row())).isTrue();
 		}

@@ -415,7 +415,7 @@ class LmdbNativePackedFtreeStructuredGroupsTest {
 		graph.add(P2, 101, 1001, 0);
 		graph.add(P2, 102, 1002, 0);
 		NativeLmdbQuerySource source = graph.source();
-		ValueSetFilter workerOwnedFilter = new ValueSetFilter(source, 1, new long[] { 101, 102 });
+		ValueSetFilter workerOwnedFilter = new ValueSetFilter(source, 1, new long[] { 101, 102 }, null, true, false);
 		MultiJoinPlan join = new MultiJoinPlan(
 				new SlotPlan[] { pattern(0, P1, 1), pattern(1, P2, 2) },
 				new MaskedFilter[] { new MaskedFilter(workerOwnedFilter, 1L << 1) });

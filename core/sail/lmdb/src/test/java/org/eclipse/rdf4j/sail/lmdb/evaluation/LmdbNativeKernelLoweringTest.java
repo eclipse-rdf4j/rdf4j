@@ -338,7 +338,8 @@ class LmdbNativeKernelLoweringTest {
 						pattern(Term.slot(2), Term.slot(3)) }, new MaskedFilter[0]);
 				var vf = SimpleValueFactory.getInstance();
 				ValueSetFilter in = new ValueSetFilter(source, 3, new long[] { 50L, 60L, 70L },
-						new Value[] { vf.createLiteral(50), vf.createLiteral(60), vf.createLiteral(70) });
+						new Value[] { vf.createLiteral(50), vf.createLiteral(60), vf.createLiteral(70) }, true,
+						false);
 				StatementPatternExistsFilter condition = new StatementPatternExistsFilter(source, Term.slot(1),
 						Term.constant(PRED + 256), Term.unbound(), Term.unbound(),
 						ContextConstraint.UNRESTRICTED, false);

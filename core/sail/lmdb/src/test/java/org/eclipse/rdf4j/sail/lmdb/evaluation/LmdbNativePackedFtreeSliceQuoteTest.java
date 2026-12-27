@@ -75,7 +75,8 @@ class LmdbNativePackedFtreeSliceQuoteTest {
 		RowState row = row(source);
 		PatternPlan seed = edge(0, 1L, 1, roots * 3D);
 		MultiJoinPlan join = new MultiJoinPlan(new PatternPlan[] { seed, edge(0, 2L, 2, roots * 3D) },
-				new MaskedFilter[] { new MaskedFilter(new ValueSetFilter(source, 0, new long[] { 11L, 12L }), 1L) });
+				new MaskedFilter[] { new MaskedFilter(
+						new ValueSetFilter(source, 0, new long[] { 11L, 12L }, null, true, false), 1L) });
 		LmdbNativePackedFtree.Plan plan = LmdbNativePackedFtree.Planner.plan(join, row, new int[] { 0, 1, 2 });
 		assertThat(plan).isNotNull();
 		assertThat(plan.root.slot).isZero();

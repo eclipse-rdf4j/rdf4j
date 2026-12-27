@@ -1545,14 +1545,6 @@ final class ValueSetFilter implements NativeBooleanFilter {
 	/** Worker-confined fallback for raw worker sources that do not carry a NativeExecutionContext. */
 	final State workerState;
 
-	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted) {
-		this(source, slot, accepted, null);
-	}
-
-	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues) {
-		this(source, slot, accepted, queryValues, true, false);
-	}
-
 	/** An accepted id may be {@code UNKNOWN}: the store does not hold that constant, and its query value decides. */
 	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues, boolean checkBound,
 			boolean strictEquality) {

@@ -317,6 +317,6 @@ class LmdbNativeLimitedInputTest {
 	}
 
 	private SlotPlan filter(SlotPlan input) {
-		return new FilterPlan(input, new ValueSetFilter(row.source, D, new long[] { 7L }), 1L << D);
+		return new FilterPlan(input, new ValueSetFilter(row.source, D, new long[] { 7L }, null, true, false), 1L << D);
 	}
 }

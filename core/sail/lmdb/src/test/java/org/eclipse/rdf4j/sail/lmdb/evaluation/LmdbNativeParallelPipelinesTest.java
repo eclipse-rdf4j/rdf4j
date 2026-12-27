@@ -845,7 +845,7 @@ public class LmdbNativeParallelPipelinesTest {
 				Map.of(101L, vf.createLiteral("worker-equal"), 202L, vf.createLiteral("worker-equal")));
 		PatternPlan root = pattern(Term.slot(0), 7L, Term.constant(8L), 1D);
 		MultiValuePatternPlan original = storedObjectDomain(querySource, 202L, 204L);
-		ValueSetFilter valueEquality = new ValueSetFilter(querySource, 1, new long[] { 202L });
+		ValueSetFilter valueEquality = new ValueSetFilter(querySource, 1, new long[] { 202L }, null, true, false);
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { root, original },
 				new MaskedFilter[] { new MaskedFilter(valueEquality, 1L << 1) });
 

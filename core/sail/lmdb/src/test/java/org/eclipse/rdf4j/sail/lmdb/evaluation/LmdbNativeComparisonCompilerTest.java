@@ -342,7 +342,7 @@ class LmdbNativeComparisonCompilerTest {
 		SyntheticValueSource compiledSource = new SyntheticValueSource(store, PlanValueCatalog.EMPTY);
 		Value seven = SimpleValueFactory.getInstance().createLiteral(7);
 		ValueSetFilter filter = new ValueSetFilter(compiledSource, 0,
-				new long[] { LmdbNativeAggregateCompiler.UNKNOWN }, new Value[] { seven });
+				new long[] { LmdbNativeAggregateCompiler.UNKNOWN }, new Value[] { seven }, true, false);
 
 		SyntheticValueSource firstEvaluation = compiledSource.forEvaluation();
 		SyntheticValueSource secondEvaluation = compiledSource.forEvaluation();
