@@ -132,7 +132,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				&& (recipe.needle().length() < 2 || !LmdbNativeLexicalCandidates.Start.reorderable(row)
 						|| row.remainingDemand().bounded() && !reduceCandidates) ? null : recipe;
 		candidateMemory = memory;
-		if (foldedRecipe != null) {
+		if (gapRecipe != null) {
 			scalarGap = this::foldedGap;
 		}
 	}
@@ -188,6 +188,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private static final long FOLDED_SCAN_BYTES = 6144;
 	private LmdbNativeStringMatcher.Recipe foldedRecipe;
 	private NativeLexicalOps.PageReducer foldedScan;
+	private LmdbNativeStringMatcher.Recipe gapRecipe;
 	private NativeFoldedProbe foldedProbe;
 	private int[] foldedWords;
 	private NativeFoldedProbe.Prepared preparedFolded;
@@ -195,19 +196,19 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	@Override
 	public void specializeFolded(int[] words) {
 		// Defer validation and worker scratch until the ordinary budget check at the first actual gap.
-		foldedWords = foldedRecipe == null ? null : words;
+		foldedWords = gapRecipe == null ? null : words;
 	}
 
 	// Defer the optional charge until an actual shard boundary. Exact learned masks and a
 	// candidate seek may discharge the request without opening any folded evidence.
 	private int foldedGap(int limit) {
 		if (foldedProbe == null) {
-			if (foldedRecipe == null || !candidateMemory.tryReserve(NativeFoldedProbe.BYTES)) {
+			if (gapRecipe == null || !candidateMemory.tryReserve(NativeFoldedProbe.BYTES)) {
 				scalarGap = null;
 				return 0;
 			}
 			try {
-				foldedProbe = NativeFoldedProbe.compile(foldedRecipe, foldedWords, preparedFolded);
+				foldedProbe = NativeFoldedProbe.compile(gapRecipe, foldedWords, preparedFolded);
 			} finally {
 				if (foldedProbe == null) {
 					scalarGap = null;
@@ -228,12 +229,27 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	void foldedMembership(long[] scratch, LmdbNativeStringMatcher.Recipe recipe, LmdbNativeKernelHooks owner,
 			NativeBooleanFilter filter, NativeFoldedProbe.Prepared prepared) {
 		rowMembership(LmdbNativeLexicalCandidates.foldedRowKey(recipe), scratch);
+		// A bounded consumer may reject whole spans but must still stop inside a surviving page.
+		gapRecipe = recipe;
+		preparedFolded = prepared;
 		if (!row.remainingDemand().bounded()) {
 			foldedRecipe = recipe;
-			preparedFolded = prepared;
 			scanFilter = filter;
 			dictionaryOwner = owner;
 		}
+	}
+
+	boolean foldedEvidence(LmdbNativeStringMatcher.Recipe recipe, LmdbQueryMemoryManager.Reservation reservation) {
+		if (!reservation.tryGrowIfAvailable(NativeFoldedProbe.BYTES)) {
+			return false;
+		}
+		foldedProbe = NativeFoldedProbe.compile(recipe);
+		if (foldedProbe == null) {
+			reservation.release(NativeFoldedProbe.BYTES);
+			return false;
+		}
+		scalarGap = this::foldedGap;
+		return true;
 	}
 
 	/** The chunk cursor owns the entire reservation until it closes this program. */
@@ -247,13 +263,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			return false;
 		}
 		foldedMembership(new long[16], recipe, null, filter);
-		if (foldedRecipe != null && reservation.tryGrowIfAvailable(NativeFoldedProbe.BYTES)) {
-			foldedProbe = NativeFoldedProbe.compile(foldedRecipe);
-			if (foldedProbe == null) {
-				reservation.release(NativeFoldedProbe.BYTES);
-			} else {
-				scalarGap = this::foldedGap;
-			}
+		if (foldedRecipe != null) {
+			foldedEvidence(foldedRecipe, reservation);
 		}
 		var codec = row.source.nativeValueCodec();
 		var store = codec == null ? null : codec.storeForSource(row.source);

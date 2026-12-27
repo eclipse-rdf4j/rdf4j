@@ -185,6 +185,15 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 				}
 			}
 		}
+		// Even a tiny slice can skip a certified incoming span without scanning its first surviving page.
+		if (use == Use.STANDALONE && demand.bounded() && Double.isFinite(objectCost) && objectCost == subjectCost
+				&& pattern.p.isConstant() && reverse.rootFilters == 1 && both.size() == 1
+				&& both.getFirst().mask == 1L << pattern.o.slot
+				&& LmdbNativePageFilterCursor.eligible(pattern, both.getFirst().filter, both.getFirst().mask, row)) {
+			if (LmdbNativeLexicalCandidates.foldedPageRecipe(both.getFirst().filter, pattern.o.slot) != null) {
+				return reverse;
+			}
+		}
 		// With unit fanout on both sides the ordinary row prices can tie. Only the incoming
 		// scan can skip pages using required scalars and pairs, even for the first cold search.
 		if (use == Use.STANDALONE && !demand.bounded() && Double.isFinite(objectCost)

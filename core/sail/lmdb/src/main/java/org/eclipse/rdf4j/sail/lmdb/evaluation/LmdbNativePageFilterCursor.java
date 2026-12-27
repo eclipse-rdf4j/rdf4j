@@ -71,6 +71,20 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		return open(input, filter, mask, row, null, null, null);
 	}
 
+	/** Only the selected incoming scan can use its bounded mask without repricing the traversal. */
+	static LmdbNativePageFilterCursor tryOpenIncoming(PatternPlan pattern, MaskedFilter root, RowState row)
+			throws IOException {
+		var recipe = pattern.p.isConstant() && row.remainingDemand().bounded() && root.mask == 1L << pattern.o.slot
+				? LmdbNativeLexicalCandidates.foldedPageRecipe(root.filter, pattern.o.slot)
+				: null;
+		// A larger LIMIT can still be priced to drain a complete small posting.
+		if (recipe != null && LmdbNativeLexicalCandidates.Start.fixedIncoming(root.filter, pattern.o.slot, row,
+				pattern.p.constant) != null) {
+			recipe = null;
+		}
+		return open(pattern, root.filter, root.mask, row, null, recipe, null);
+	}
+
 	static LmdbNativePageFilterCursor open(LmdbNativeLexicalCandidates.Start start, RowState row) throws IOException {
 		return open(start.labels(), start.filter(), start.mask(), row, start, null, null);
 	}
@@ -155,7 +169,11 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				: LmdbNativeStructuralFilter.incomingFilter(pattern, filter, row);
 		var learned = incoming != null && incoming.hasMembership(row.source, pattern.p.constant) ? incoming : null;
 		var evidence = incoming == null ? null : incoming.evidenceMask();
-		boolean tryPostings = !bySubject && prefix == null && (postingsOnly || row.pricedLexicalPattern != pattern);
+		// A short slice can test necessary masks on demand. Do not open an unpriced posting
+		// or evaluate the whole surviving page before returning its first matching row.
+		boolean bounded = folded != null && row.remainingDemand().bounded();
+		boolean tryPostings = !bounded && !bySubject && prefix == null
+				&& (postingsOnly || row.pricedLexicalPattern != pattern);
 		var recipe = !tryPostings ? null
 				: folded != null ? folded
 						: LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot, row, pattern.p.constant,
@@ -169,7 +187,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 			recipe = null;
 			union = null;
 		}
-		boolean canScanPages = folded != null && recipe != null
+		boolean canScanPages = bounded || folded != null && recipe != null
 				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
 						: predicate != null || learned != null || evidence != null);
 		if (recipe == null && union == null && !canScanPages) {
@@ -236,7 +254,11 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 						cursor.program.requireCompositeEvidence(evidence);
 					}
 				}
-				if (driver != null) {
+				if (bounded) {
+					if (!cursor.program.foldedEvidence(folded, memory)) {
+						return null;
+					}
+				} else if (driver != null) {
 					if (!cursor.program.foldedDriver(driver, filter, memory)) {
 						return null;
 					}

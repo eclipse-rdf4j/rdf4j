@@ -512,7 +512,7 @@ final class LmdbWildcardPredicateBatch {
 		}
 		if (!scan.bySubject() && scan.rootFilters() == 1) {
 			MaskedFilter root = scan.filters().getFirst();
-			BatchCursor pages = LmdbNativePageFilterCursor.tryOpen(pattern, root.filter, root.mask, row);
+			BatchCursor pages = LmdbNativePageFilterCursor.tryOpenIncoming(pattern, root, row);
 			if (pages != null) {
 				return wrapResidualFilters(scan, row, pages);
 			}
