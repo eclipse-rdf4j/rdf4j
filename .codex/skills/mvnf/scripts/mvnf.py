@@ -145,23 +145,30 @@ def _find_test_files(scope: _TargetScope, search_root: Path, class_name: str) ->
     matches: list[Path] = []
     expected_names = {f"{simple}.java", f"{simple}.kt"}
 
-    for current_root, directories, files in os.walk(search_root, topdown=True, followlinks=False):
-        current_path = Path(current_root)
-        if "pom.xml" in files and scope.prune(current_path):
-            directories.clear()
+    # An unpacked test or a source-only diff under logs can also contain
+    # src/test. In a reactor only the declared modules own test trees.
+    # Keep the directory search for standalone POMs without a module list.
+    standalone = len(scope.declared) == 1
+    roots = [search_root] if standalone else [
+        module / "src/test" for module in scope.declared if module.is_relative_to(search_root)
+    ]
+    for tree in roots:
+        if not tree.is_dir() or tree.resolve() != tree:
             continue
-        directories[:] = sorted(
-            directory
-            for directory in directories
-            if directory not in _TEST_DISCOVERY_EXCLUDED_DIRECTORIES
-        )
-        relative_parts = current_path.relative_to(search_root).parts
-        if not any(
-            relative_parts[index : index + 2] == ("src", "test")
-            for index in range(len(relative_parts) - 1)
-        ):
-            continue
-        matches.extend(current_path / filename for filename in files if filename in expected_names)
+        for current_root, directories, files in os.walk(tree, topdown=True, followlinks=False):
+            current_path = Path(current_root)
+            if "pom.xml" in files and scope.prune(current_path):
+                directories.clear()
+                continue
+            directories[:] = sorted(
+                directory for directory in directories if directory not in _TEST_DISCOVERY_EXCLUDED_DIRECTORIES
+            )
+            candidates = expected_names.intersection(files)
+            if not candidates:
+                continue
+            if standalone and "/src/test/" not in f"/{current_path.relative_to(tree).as_posix()}/":
+                continue
+            matches.extend(current_path / filename for filename in candidates)
 
     unique = sorted({match.resolve() for match in matches})
 

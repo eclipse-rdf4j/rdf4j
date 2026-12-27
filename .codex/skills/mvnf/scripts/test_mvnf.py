@@ -394,6 +394,51 @@ class MvnfWorkspaceTest(unittest.TestCase):
                 self.assertTrue((repo / "module-path/target/surefire-reports/TEST-Keep.xml").is_file())
                 self.assertFalse((repo / ".mvnf").exists())
 
+    def test_reactor_selectors_never_treat_archived_source_fragments_as_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self._write_minimal_repo(root)
+            test = Path("src/test/java/sample/SelectedTest.java")
+            for directory in ("module-path", "logs/saved/module-path", "module-path/draft/module-path"):
+                path = root / directory / test
+                path.parent.mkdir(parents=True)
+                path.touch()
+            (root / "logs/saved/module-path/pom.xml").write_text("<project/>", encoding="utf-8")
+            for name in ("SelectedTest", "sample.SelectedTest#newCase"):
+                for forced in (None, "module-path"):
+                    with self.subTest(selector=name, module=forced):
+                        self.assertEqual(
+                            ("module-path", name),
+                            mvnf._infer_module_and_selector(root, name, forced),
+                        )
+
+    def test_selector_visits_declared_test_trees_including_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "pom.xml").write_text(
+                "<project><modules><module>core</module></modules><profiles><profile>"
+                "<modules><module>extra</module></modules></profile></profiles></project>",
+                encoding="utf-8",
+            )
+            for module in ("core", "extra"):
+                directory = root / module
+                sources = directory / "src/test/kotlin/p"
+                sources.mkdir(parents=True)
+                (directory / "pom.xml").write_text("<project/>", encoding="utf-8")
+                (sources / "SharedTest.kt").touch()
+            (sources / "ProfileTest.kt").touch()
+            with mock.patch.object(mvnf.os, "walk", wraps=os.walk) as scan:
+                self.assertEqual(("extra", "ProfileTest"), mvnf._infer_module_and_selector(root, "ProfileTest", None))
+            self.assertTrue(scan.call_count)
+            for call in scan.call_args_list:
+                self.assertIn(Path(call.args[0]), {root / name / "src/test" for name in ("core", "extra")})
+            with self.assertRaisesRegex(SystemExit, "multiple modules"):
+                mvnf._infer_module_and_selector(root, "SharedTest", None)
+            self.assertEqual(
+                ("extra", "p.SharedTest"),
+                mvnf._infer_module_and_selector(root, "p.SharedTest", "extra"),
+            )
+
     def test_minimal_reactor_can_declare_one_module_inside_a_nested_project(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             outer = Path(tmp_dir).resolve()
