@@ -22,6 +22,8 @@ import java.nio.file.Path;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbSpocWindowTest {
 	private static final int DEGREE = 32;
@@ -152,6 +154,62 @@ class LmdbSpocWindowTest {
 	@Test
 	void eachDirectionExceedsTheAccount(@TempDir Path root) throws IOException {
 		exercise(root, 1, 1024 * 1024, 64);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "2,true", "3,true", "3,false" })
+	void retryReturnedQuotaBeforeBothRowLeadingDecisions(int surplus, boolean returned, @TempDir Path root)
+			throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var staging = Files.createDirectory(root.resolve("staging"));
+		var moved = root.resolve("moved");
+		long window = new LmdbRangeBacking.Build(staging, account, account.maxBytes(),
+				new LmdbRangeBacking.FilesOwner(0), 0).windowLimit;
+		var files = new LmdbRangeBacking.FilesOwner(window + ((long) surplus << 20));
+		var old = new LmdbRangeBacking.Build(staging, account, account.maxBytes(), files, 0);
+		try (var source = new Source(old, 8192, 32);
+				var base = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), old.child,
+						65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+			assertThat(old.bytes[0]).isPositive();
+			assertThat(old.bytes[1]).isPositive();
+			Files.move(staging, moved);
+		}
+		assertThat(files.hasPendingUnlinks()).isTrue();
+		assertThat(old.residency.usage().mapped()).isZero();
+		long remaining = files.quota.availableBytes() - old.windowLimit;
+		if (surplus == 2) {
+			assertThat(remaining).as("entry declines").isNegative();
+		} else {
+			assertThat(remaining).as("batch declines").isPositive().isLessThan(old.bytes[0]);
+		}
+		long pending = files.quota.totalChargedBytes();
+		assertThat(pending).isEqualTo(old.bytes[0] + old.bytes[1]);
+		var target = returned ? Files.move(moved, staging) : Files.createDirectory(root.resolve("replacement"));
+		var current = new LmdbRangeBacking.Build(target, account, account.maxBytes(), files, 0);
+		try (var source = new Source(current, 8192, 32);
+				var base = LmdbPagedCsfBaseBuilder.build(source, LmdbAdjacencyCoverage.full(), current.child,
+						65536, 65536, 1, null, LmdbNodePredicateOptions.DISABLED)) {
+			assertThat(source.scans).containsExactly(1, 1);
+			assertThat(current.bytes[1]).isEqualTo(old.bytes[1]);
+			if (returned) {
+				assertThat(files.hasPendingUnlinks()).isFalse();
+				assertThat(current.bytes[0]).as("SPOC after unlink").isEqualTo(old.bytes[0]);
+			} else {
+				assertThat(files.hasPendingUnlinks()).isTrue();
+				assertThat(current.bytes[0]).isZero();
+				assertThat(files.quota.totalChargedBytes()).isEqualTo(pending + current.bytes[1]);
+			}
+			assertThat(base.csfBase().totalQuadCount(0)).isEqualTo(source.planeStatementCount(0));
+		} finally {
+			if (!returned) {
+				Files.move(moved, staging);
+			}
+			files.drain();
+		}
+		assertThat(files.quota.totalChargedBytes()).isZero();
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(staging).isEmptyDirectory();
+		assertThat(target).isEmptyDirectory();
 	}
 
 	private static void exercise(Path directory, int workers, int rows, int predicates) throws IOException {

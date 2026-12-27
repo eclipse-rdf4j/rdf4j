@@ -236,6 +236,12 @@ final class LmdbRangeBacking implements AutoCloseable {
 			return !hybrid() || predicateFirst && !exhausted;
 		}
 
+		boolean acceptsRowShards(long reserve) {
+			// This is only a staging hint. A previous generation may still have a reclaimable file.
+			return hybrid() && !exhausted && storage.maxBytes() > reserve
+					&& (files.hasPendingUnlinks() || storage.availableBytes() > reserve);
+		}
+
 		private Charge reserveScratch(long bytes) throws IOException {
 			// Deferred files still own both a cleanup ticket and disk quota. Retry before either
 			// account can reject this extent and disable mapping for the rest of the build.
@@ -329,14 +335,19 @@ final class LmdbRangeBacking implements AutoCloseable {
 
 	static ImmutablePagedQuadCsfIndex consume(ImmutablePagedQuadCsfIndex source, Build build, MemoryBudget budget,
 			int plane, Output output) throws IOException {
+		return consume(source, build, budget, plane, output, 0);
+	}
+
+	static ImmutablePagedQuadCsfIndex consume(ImmutablePagedQuadCsfIndex source, Build build, MemoryBudget budget,
+			int plane, Output output, long reserve) throws IOException {
 		// Scanners remain parallel. Only one fragment per build may use the output and verification windows.
 		synchronized (build) {
-			return seal(source, build, budget, plane, build.placement[output.ordinal()][plane]);
+			return seal(source, build, budget, plane, build.placement[output.ordinal()][plane], reserve);
 		}
 	}
 
 	private static ImmutablePagedQuadCsfIndex seal(ImmutablePagedQuadCsfIndex source, Build build, MemoryBudget budget,
-			int plane, Build.Placement placement) throws IOException {
+			int plane, Build.Placement placement, long reserve) throws IOException {
 		var directory = build.directory;
 		var account = build.child;
 		ImmutablePagedQuadCsfIndex mapped = null;
@@ -349,6 +360,11 @@ final class LmdbRangeBacking implements AutoCloseable {
 				var scratch = build.reserveScratch(scratchBytes + dirty)) {
 			Header header;
 			try {
+				// reserveScratch has retried retired files under the build lock. A row batch that would
+				// spend the incoming window stays anonymous without exhausting the ordered writer.
+				if (reserve > 0 && dirty > build.storage.availableBytes() - reserve) {
+					return source;
+				}
 				if (build.hybrid() && (scratch == null || !build.admit(dirty))) {
 					if (scratch == null && !build.exhausted) {
 						build.fallback = "scratch";

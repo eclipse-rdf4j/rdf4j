@@ -377,8 +377,7 @@ final class LmdbPagedCsfBaseBuilder {
 						var placement = owner != null && owner.accepts(shape.predicateFirst()) ? owner : null;
 						// Protect one real incoming window from competing row-leading writers.
 						long reserve = owner != null && ordered ? owner.windowLimit : 0;
-						boolean rowShards = owner != null && owner.hybrid() && !shape.predicateFirst()
-								&& owner.accepts(true) && owner.storage.availableBytes() > reserve;
+						boolean rowShards = owner != null && !shape.predicateFirst() && owner.acceptsRowShards(reserve);
 						var windowStages = rowShards || placement != null && placement.hybrid()
 								? cappedStages(stages)
 								: stages;
@@ -442,16 +441,10 @@ final class LmdbPagedCsfBaseBuilder {
 			var charge = owner.child.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, owner.windowLimit);
 			return charge == null ? null : charge::close;
 		}, source -> {
-			synchronized (owner) {
-				if (!owner.accepts(true)
-						|| owner.storage.availableBytes() - reserve < LmdbRangeBacking.dirtyBytes(source)) {
-					return source;
-				}
-				try {
-					return LmdbRangeBacking.consume(source, owner, budget, plane);
-				} catch (IOException failure) {
-					throw new UncheckedIOException(failure);
-				}
+			try {
+				return LmdbRangeBacking.consume(source, owner, budget, plane, LmdbRangeBacking.Output.PRIMARY, reserve);
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
 			}
 		});
 	}
