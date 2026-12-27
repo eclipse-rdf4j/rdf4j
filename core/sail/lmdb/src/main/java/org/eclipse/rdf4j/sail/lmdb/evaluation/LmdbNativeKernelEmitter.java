@@ -4801,14 +4801,27 @@ final class LmdbNativeKernelEmitter {
 			emitEarlyPhysicalProofMethod(site);
 		}
 
+		private String literalSpecialization(ProjectionSite site, int[] probe) {
+			String name = "LITERAL_" + site.id;
+			methods.add("    private static final int[] " + name + " = new int[] "
+					+ Arrays.toString(probe).replace('[', '{').replace(']', '}') + ";\n");
+			return ", " + name + ", " + wordTest(name, probe);
+		}
+
+		private String wildcardArguments(ProjectionSite site) {
+			int filter = site.schedule.wildcardFilter();
+			if (filter < 0) {
+				return "";
+			}
+			int[] probe = site.schedule.wildcardProbe();
+			return ", hooks, " + filter + (probe == null ? "" : literalSpecialization(site, probe));
+		}
+
 		private String pageSpecialization(ProjectionSite site, int filterId) {
 			var incoming = site.schedule.incomingFilter(kernel);
 			int[] probe = incoming == null ? null : incoming.literalProbe;
 			if (probe != null) {
-				String name = "LITERAL_" + site.id;
-				methods.add("    private static final int[] " + name + " = new int[] "
-						+ Arrays.toString(probe).replace('[', '{').replace(']', '}') + ";\n");
-				return ", " + name + ", " + wordTest(name, probe);
+				return literalSpecialization(site, probe);
 			}
 			if (filterId < 0) {
 				return "";
@@ -4858,13 +4871,13 @@ final class LmdbNativeKernelEmitter {
 			var shard = new TreeMap<Integer, Long>();
 			var group = new TreeMap<Integer, Long>();
 			var pairs = new TreeMap<Integer, Long>();
-			for (int i = 1; i <= probe[0]; i++) {
+			for (int i = 1; i <= NativeLexicalProbe.scalarCount(probe); i++) {
 				int hash = probe[i] >>> 8 & 4095;
 				requireBit(shard, probe[i] & 255);
 				requireBit(shard, 256 + hash);
 				requireBit(group, hash >>> 1);
 			}
-			for (int i = probe[0] + 1; i < probe.length; i++) {
+			for (int i = NativeLexicalProbe.scalarCount(probe) + 1; i < probe.length; i++) {
 				requireBit(pairs, probe[i]);
 			}
 			String field = name + "_WORDS";
@@ -4991,16 +5004,13 @@ final class LmdbNativeKernelEmitter {
 							+ pageSpecialization(site, pageSite.filter()) + ")";
 				}
 				if (keys.wildcard) {
-					int filter = schedule.wildcardFilter();
 					return "KernelProjectionCursor.wildcardKeys(wa" + keys.adjacency + ", "
-							+ keys.runtimePredicate.token() + (filter < 0 ? "" : ", hooks, " + filter) + ")";
+							+ keys.runtimePredicate.token() + wildcardArguments(site) + ")";
 				}
 				return "KernelProjectionCursor.fixed(a" + keys.adjacency + ")";
 			}
 			if (producer instanceof EnumerateWildcard wildcard) {
-				int filter = schedule.wildcardFilter();
-				return "KernelProjectionCursor.wildcard(wa" + wildcard.view
-						+ (filter < 0 ? "" : ", hooks, " + filter) + ")";
+				return "KernelProjectionCursor.wildcard(wa" + wildcard.view + wildcardArguments(site) + ")";
 			}
 			if (producer instanceof Probe probe) {
 				if (reusableProjection(schedule)) {

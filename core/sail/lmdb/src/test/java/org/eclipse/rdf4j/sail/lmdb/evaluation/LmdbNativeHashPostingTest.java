@@ -37,6 +37,8 @@ import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -46,6 +48,60 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbNativeHashPostingTest {
 	private static final String SELECT = "SELECT ?item ?label WHERE { ?item <urn:member> <urn:company> . "
 			+ "?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelInterpreted", "irKernel" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void coldSharedIrMaskScreensBeforeResolvingLabels(String route, @TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var mirror = vf.createIRI("urn:mirror");
+			var graph = vf.createIRI("urn:g");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 73728; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					var value = vf.createLiteral((i == 7169 ? "Ж߆ " : i == 7170 ? "߆Ж " : "other ") + i, "en");
+					connection.add(item, label, value);
+					connection.add(item, mirror, value);
+					connection.add(vf.createIRI("urn:j" + i), mirror, value);
+					if (i == 7169) {
+						connection.add(item, label, value, graph);
+						connection.add(item, mirror, value, graph);
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String text = "SELECT ?item ?other ?label WHERE { ?item <urn:label> ?label . "
+					+ "?other <urn:mirror> ?label FILTER(STRSTARTS(STR(?label),'Ж߆')) }";
+			var expected = reference(generic, text);
+			assertThat(expected).hasSize(6);
+			var work = measuredSharedRows(actual, text, expected, route, reporter);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(work.toString()).contains("nativeExecutionPath=" + route + ",");
+			var plan = work.toGenericPlanNode();
+			assertThat(metric(plan, route.endsWith("Interpreted") ? "nativeIrInterpretedFillEntriesActual"
+					: "nativeIrGeneratedFillEntriesActual")).isPositive();
+			assertThat(metric(plan, "lexicalMembershipProbesActual")).as(work.toString()).isGreaterThan(4000L);
+			assertThat(metric(plan, "nativeIrValueFilterEvaluationsActual")).isBetween(1L, 2048L);
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
@@ -679,7 +735,7 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
 	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
 	void learnedPositionsScreenHashBatchesAfterTheJoin(@TempDir File directory) {
-		checkLearnedPositions(directory, false);
+		checkJoinedPositions(directory, false, false);
 	}
 
 	@Test
@@ -688,7 +744,26 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootScan.enabled", value = "false")
 	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
 	void learnedPositionsScreenMergedObjectKeys(@TempDir File directory) {
-		checkLearnedPositions(directory, true);
+		checkJoinedPositions(directory, true, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	void coldMasksScreenHashBatchesAfterTheJoin(@TempDir File directory) {
+		checkJoinedPositions(directory, false, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootScan.enabled", value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	void coldMasksScreenMergedObjectKeys(@TempDir File directory) {
+		checkJoinedPositions(directory, true, true);
 	}
 
 	private static String verifyMerge(SailRepositoryConnection actual, String text, List<BindingSet> expected) {
@@ -712,7 +787,7 @@ class LmdbNativeHashPostingTest {
 		return work;
 	}
 
-	private static void checkLearnedPositions(File directory, boolean merge) {
+	private static void checkJoinedPositions(File directory, boolean merge, boolean cold) {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -736,7 +811,10 @@ class LmdbNativeHashPostingTest {
 			var connections = List.of(actual, generic);
 			actual.begin();
 			generic.begin();
-			for (int i = 0; i < 12288; i++) {
+			// The smallest mirror retains three of every four IDs. Give it at least one
+			// complete group of 64 physical pages so the builder can actually admit masks.
+			int fixtureRows = cold ? 98304 : 12288;
+			for (int i = 0; i < fixtureRows; i++) {
 				var item = vf.createIRI("urn:i" + i);
 				boolean hit = i < 8192 && i % 128 == 127;
 				// The extra 2,048 Qxzy labels have no mirrors. Their posting alone is too expensive.
@@ -745,10 +823,13 @@ class LmdbNativeHashPostingTest {
 					prefix = i == 127 || i == 4095 || i >= 8192 && i < 10240 ? "Qxzy "
 							: i == 3 ? "qxz xzy " : i == 19 ? "qxz XZY " : "";
 				}
+				if (cold) {
+					prefix = i == 127 ? "Ж߆ " : i == 129 ? "߆Ж " : "";
+				}
 				var value = vf.createLiteral(prefix + (hit ? "가붷가" : "other") + i, "ko");
 				for (var connection : connections) {
 					connection.add(item, label, value);
-					if (i < 8192) {
+					if (i < (cold && merge ? fixtureRows : 8192)) {
 						connection.add(item, member, company);
 						// Different ranks on purpose. Each predicate learns a different needle.
 						if (i % 4 != 0) {
@@ -765,6 +846,21 @@ class LmdbNativeHashPostingTest {
 			actual.commit();
 			generic.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			if (cold) {
+				String driver = merge ? "?other <urn:mirror> ?label" : "?item <urn:member> <urn:company>";
+				String text = "SELECT ?item ?label WHERE { " + driver
+						+ " . ?item <urn:label> ?label FILTER(STRSTARTS(STR(?label),'Ж߆')) }";
+				var expected = reference(generic, text);
+				assertThat(expected).hasSize(4);
+				var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				var work = merge ? measuredMerge(actual, text, expected) : measuredHash(actual, text, expected);
+				assertThat(budget.usedBytes()).isZero();
+				var plan = work.toGenericPlanNode();
+				assertThat(metric(plan, "lexicalMembershipProbesActual")).as(work.toString()).isGreaterThan(4000L);
+				assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 2048L);
+				return;
+			}
 			String body = "?item <urn:label> ?label FILTER(CONTAINS(STR(?label),'가붷'))";
 			var seed = (SailTupleQuery) actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
 			seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);

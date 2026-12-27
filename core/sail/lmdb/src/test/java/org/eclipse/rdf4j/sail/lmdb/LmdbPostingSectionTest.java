@@ -233,7 +233,7 @@ class LmdbPostingSectionTest {
 	private void assertLayout(boolean split) throws Exception {
 		try (var in = new DataInputStream(Files.newInputStream(dir.toPath().resolve("adjacency.snapshot.meta")))) {
 			in.readLong();
-			assertEquals(6, in.readInt());
+			assertEquals(7, in.readInt());
 			in.skipNBytes(Long.BYTES + 32);
 			assertEquals(split ? 1 : 0, in.readUnsignedByte());
 		}
@@ -382,7 +382,7 @@ class LmdbPostingSectionTest {
 		final int hash = 32;
 		byte[] bytes = Files.readAllBytes(file);
 		var data = ByteBuffer.wrap(bytes);
-		assertEquals(6, data.getInt(Long.BYTES));
+		assertEquals(7, data.getInt(Long.BYTES));
 		int trailer = hash * Math.ceilDiv(bytes.length, frame + hash);
 		int length = bytes.length - trailer;
 		var sha = LmdbSnapshotCodec.sha256();
@@ -1036,11 +1036,13 @@ class LmdbPostingSectionTest {
 							rows.stream().map(r -> r.getValue("s").stringValue()).toList());
 				}
 				var work = q.explain(Explanation.Level.Telemetry).toString();
-				// The two-scalar Han pair cannot use small ASCII trigram arrays. Five hash collisions
-				// must be verified and discarded while the hit contributes both graph bindings.
+				// The Han pair has six physical candidates. The masks reject all five collisions
+				// before dictionary access. The one verified hit contributes both graph bindings.
 				for (var metric : List.of("lexicalCandidateScansActual=1", "lexicalFeaturePostingCursorsActual=1",
 						"lexicalFeaturePostingIdsActual=6", "lexicalCandidateIdsActual=6",
-						"nativeRowTermDomainEvaluationsActual=6", "outputRowsActual=2")) {
+						"lexicalProbeRootsActual=6", "lexicalPostingMaskRejectsActual=5",
+						"lexicalProbeValuesVerifiedActual=1",
+						"nativeRowTermDomainEvaluationsActual=1", "outputRowsActual=2")) {
 					assertTrue(work.contains(metric + ","), work);
 				}
 				try (var rows = c.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where).evaluate()) {

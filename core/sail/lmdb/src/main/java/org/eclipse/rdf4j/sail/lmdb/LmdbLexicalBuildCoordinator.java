@@ -454,7 +454,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		void collectPrefixes(int offset, LmdbLexicalAccumulator acc, ScalarGroups groups, int finalPage) {
 			if (prefixes != null) {
 				if (groups != null && groups.pairs != null && finalPage >= 0) {
-					groups.pairs.add(finalPage, acc.pagePairs());
+					groups.recordPairs(finalPage, acc.pagePairs());
 				}
 				int first = maskOffset(offset);
 				for (int j = 0; j < SCALAR_MASK_WORDS; j++) {
@@ -750,7 +750,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			var groups = ScalarGroups.create(account, domain.pageCount());
 			scalarGroups[slot] = groups;
 			if (groups != null) {
-				groups.preparePairs(account, domain);
+				groups.prepareMasks(account, domain);
 			}
 		}
 	}
@@ -2029,7 +2029,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				int groupBand = Integer.MAX_VALUE;
 				int groupSlices = 0;
 				var prefixes = source == 0 && needsScalarMasks(base, p, plane, expected)
-						? table.beginPrefixes(slot, geometry)
+						? table.beginPrefixes(slot, geometry, groups(slot))
 						: null;
 				if (prefixes != null && groups(slot) != null && table.takeGroups(slot, groups(slot))) {
 					scalarGroups[slot] = null;
@@ -2096,6 +2096,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 				if (page != expected) {
 					throw new IllegalStateException("Lexical fragment page count differs from sealed domain");
+				}
+				if (prefixes != null) {
+					prefixes.sealLengths(table.plane(slot));
 				}
 				if (source != 0) {
 					eligible += expected;

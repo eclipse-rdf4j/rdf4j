@@ -129,7 +129,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		// Enumeration can open an unpriced posting even when reduction declined it. Keep folded
 		// dictionary and exact-mask evaluation available without opening one for a restricted consumer.
 		candidateRecipe = recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER
-				&& (!LmdbNativeLexicalCandidates.Start.reorderable(row)
+				&& (recipe.needle().length() < 2 || !LmdbNativeLexicalCandidates.Start.reorderable(row)
 						|| row.remainingDemand().bounded() && !reduceCandidates) ? null : recipe;
 		candidateMemory = memory;
 		if (foldedRecipe != null) {
@@ -190,6 +190,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private NativeLexicalOps.PageReducer foldedScan;
 	private NativeFoldedProbe foldedProbe;
 	private int[] foldedWords;
+	private NativeFoldedProbe.Prepared preparedFolded;
 
 	@Override
 	public void specializeFolded(int[] words) {
@@ -206,7 +207,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				return 0;
 			}
 			try {
-				foldedProbe = NativeFoldedProbe.compile(foldedRecipe, foldedWords);
+				foldedProbe = NativeFoldedProbe.compile(foldedRecipe, foldedWords, preparedFolded);
 			} finally {
 				if (foldedProbe == null) {
 					scalarGap = null;
@@ -221,9 +222,15 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	void foldedMembership(long[] scratch, LmdbNativeStringMatcher.Recipe recipe, LmdbNativeKernelHooks owner,
 			NativeBooleanFilter filter) {
+		foldedMembership(scratch, recipe, owner, filter, null);
+	}
+
+	void foldedMembership(long[] scratch, LmdbNativeStringMatcher.Recipe recipe, LmdbNativeKernelHooks owner,
+			NativeBooleanFilter filter, NativeFoldedProbe.Prepared prepared) {
 		rowMembership(LmdbNativeLexicalCandidates.foldedRowKey(recipe), scratch);
 		if (!row.remainingDemand().bounded()) {
 			foldedRecipe = recipe;
+			preparedFolded = prepared;
 			scanFilter = filter;
 			dictionaryOwner = owner;
 		}
@@ -455,7 +462,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	void requireLiteralProbe(int[] probe) {
 		if (probe != null) {
-			for (int i = 1; i <= probe[0]; i++) {
+			for (int i = 1; i <= NativeLexicalProbe.scalarCount(probe); i++) {
 				scalarBand |= 1 << (10 + (probe[i] >>> 20 & 7));
 			}
 			literalProbe = probe;

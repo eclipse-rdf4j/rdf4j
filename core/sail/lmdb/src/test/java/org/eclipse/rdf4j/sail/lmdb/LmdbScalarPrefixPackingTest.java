@@ -21,6 +21,7 @@ import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -30,6 +31,51 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbScalarPrefixPackingTest {
+
+	@Test
+	void lowerMasksKeepCaseVariantsExpansionsAndTermBoundaries(@TempDir Path root) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(true).setValueOverlayEnabled(true);
+		var dir = Files.createDirectory(root.resolve("lower")).toFile();
+		var store = new ValueStore(dir, StoreProperties.forDictionary(dir), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		try {
+			String[] labels = { "HeLMeT", "İ", "ΟΣ", "ΣΟ", "KЖ", "𐐀🧪", "TROMSØ", "A", "B" };
+			long[] ids = new long[labels.length];
+			store.startTransaction(true);
+			for (int i = 0; i < labels.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral(labels[i]));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var worker = snapshot.openWorker(() -> false)) {
+				worker.collectPairs(true);
+				for (int i = 0; i < labels.length; i++) {
+					assertThat(worker.accept(ids[i], 1)).isTrue();
+					var mask = worker.pagePairs();
+					assertThat(mask.length).as("raw pairs, lowercase pairs and lowercase scalars")
+							.isEqualTo(2 * 2048 + 64);
+					int[] lower = labels[i].toLowerCase(Locale.ROOT).codePoints().toArray();
+					for (int j = 0; j < lower.length; j++) {
+						int hash = LmdbPageSummaries.scalarHash(lower[j]);
+						assertThat(mask[4096 + (hash >>> 6)] & (1L << hash)).isNotZero();
+						if (j != 0) {
+							assertThat(hasLowerPair(mask, lower[j - 1], lower[j])).isTrue();
+						}
+					}
+				}
+				assertThat(hasLowerPair(worker.pagePairs(), 'a', 'b')).isFalse();
+				worker.reset();
+				assertThat(worker.accept(ids[7], 1)).isTrue();
+				assertThat(hasLowerPair(worker.pagePairs(), 'h', 'e')).isFalse();
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	private static boolean hasLowerPair(long[] mask, int first, int second) {
+		int bit = LmdbPageSummaries.ScalarPairs.hash(first, second);
+		return (mask[2048 + (bit >>> 6)] & (1L << bit)) != 0;
+	}
 
 	@Test
 	void refusedPageCannotBorrowLaterPagesBandLayout() {

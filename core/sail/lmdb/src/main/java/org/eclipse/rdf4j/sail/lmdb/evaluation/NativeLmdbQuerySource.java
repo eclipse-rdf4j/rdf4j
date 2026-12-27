@@ -1895,6 +1895,13 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
+		/** Use bound generated comparisons when this plane can locate the cursor in its own summaries. */
+		@InternalUseOnly
+		default boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe,
+				NativeLexicalProbe.WordTest compiled) {
+			return lexicalMaskExcludesPage(cursor, probe);
+		}
+
 		/** Certified absence only, using a positive run handle from find on this same binding. */
 		@InternalUseOnly
 		default boolean lexicalMaskExcludesRun(long handle, int[] probe) {

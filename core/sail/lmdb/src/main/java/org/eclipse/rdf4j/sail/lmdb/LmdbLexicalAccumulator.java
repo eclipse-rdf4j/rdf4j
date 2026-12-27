@@ -18,6 +18,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordView;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
@@ -30,8 +31,8 @@ import org.lwjgl.system.MemoryUtil;
 final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDataReader<Boolean>,
 		Function<ValueStoreRecordVisitor.Record, Boolean> {
 	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk, <2 KiB scalar masks,
-	// 16 KiB for optional ordered pairs, and headroom for the reader and cursor.
-	static final long WORKER_BYTES = 144L << 10;
+	// 32 KiB for the two ordered pair masks, 512 B for lowercase scalars and room for the cursor.
+	static final long WORKER_BYTES = 161L << 10;
 	private static final int MAX_UNITS = 16 << 10;
 	// Short folds rarely need full page scratch. Keep the worst-case worker reservation even before growth.
 	private static final int INITIAL_UNITS = 256;
@@ -413,6 +414,52 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return incompletePage;
 	}
 
+	// Never join the last scalar of one literal with the first of another. Both mask families
+	// cover the same page, including a continuation whose decoder result has been reused.
+	private void recordPairs() {
+		if (units > MAX_UNITS) {
+			Arrays.fill(pagePairs, -1L);
+			return;
+		}
+		int previous = -1;
+		int lower = -1;
+		for (int i = 0; i < units;) {
+			int point = Character.codePointAt(current, i, units);
+			i += Character.charCount(point);
+			if (previous >= 0) {
+				int bit = NativeLexicalProbe.pairHash(previous, point);
+				pagePairs[bit >>> 6] |= 1L << bit;
+			}
+			// English and ROOT expand dotted I and select one of two contextual forms for
+			// capital sigma. Record both possible sigma edges, including adjacent capitals.
+			int next = point < 128 ? (point >= 'A' && point <= 'Z' ? point + 32 : point) : Character.toLowerCase(point);
+			recordLower(lower, next);
+			if (previous == 'Σ') {
+				recordLower('ς', next);
+			}
+			if (point == 'Σ') {
+				recordLower(lower, 'ς');
+				if (previous == 'Σ') {
+					recordLower('ς', 'ς');
+				}
+			} else if (point == 'İ') {
+				recordLower(next, 0x0307);
+				next = 0x0307;
+			}
+			previous = point;
+			lower = next;
+		}
+	}
+
+	private void recordLower(int left, int right) {
+		int scalar = NativeLexicalProbe.scalarHash(right);
+		pagePairs[NativeLexicalProbe.LOWER_SCALAR_WORD + (scalar >>> 6)] |= 1L << scalar;
+		if (left >= 0) {
+			int bit = NativeLexicalProbe.pairHash(left, right);
+			pagePairs[NativeLexicalProbe.LOWER_PAIR_WORD + (bit >>> 6)] |= 1L << bit;
+		}
+	}
+
 	boolean accept(long id, long weight) throws IOException {
 		runWeight = weight;
 		if (weight < 0 || !prepare(id, false, weight > 0 && characters != null && characters.hasCompactPostings())) {
@@ -425,21 +472,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			characters.add(id, current, units, points, weight);
 			return true;
 		}
-		if (collectPairs && units > 1) {
-			// A continuation repeats the last key, including when the decoder reused its previous result.
-			// Truncation leaves no safe negative evidence for this physical shard.
-			if (units > MAX_UNITS) {
-				Arrays.fill(pagePairs, -1L);
-			} else {
-				int previous = Character.codePointAt(current, 0, units);
-				for (int i = Character.charCount(previous); i < units;) {
-					int point = Character.codePointAt(current, i, units);
-					int hash = LmdbPageSummaries.ScalarPairs.hash(previous, point);
-					pagePairs[hash >>> 6] |= 1L << hash;
-					previous = point;
-					i += Character.charCount(point);
-				}
-			}
+		if (collectPairs && units > 0) {
+			recordPairs();
 		}
 		pageBands |= termBands;
 		if (termBands != 0) {

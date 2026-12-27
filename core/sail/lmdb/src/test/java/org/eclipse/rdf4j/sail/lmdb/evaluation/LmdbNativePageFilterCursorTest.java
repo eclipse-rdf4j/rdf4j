@@ -17,8 +17,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -28,6 +30,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
@@ -1183,6 +1186,87 @@ final class LmdbNativePageFilterCursorTest {
 		verify(source, never()).exactDegree(anyLong(), anyLong(), eq(false));
 	}
 
+	@Test
+	@DefaultLocale("en")
+	void forkedFoldedWordsRequireExactRecipeAndLocale() {
+		var filter = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(lowerCaseFilter("ж߆"), 2L),
+				new int[] { 1 });
+		var recipe = LmdbNativeLexicalCandidates.recipe(filter.source.filter, 1);
+		int[] constants = NativeFoldedProbe.generatedWords(recipe);
+		int[] snapshot = constants.clone();
+		var context = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class),
+				mock(LmdbNativeValueCodec.class), null);
+		var workers = LmdbNativeKernelPartitions.forkFilterHooks(new LmdbNativeKernelBindings.FilterHook[] { filter },
+				context);
+		try {
+			var worker = workers[0];
+			assertThat(worker.source.filter).isNotSameAs(filter.source.filter);
+			assertThat(worker.foldedWords()).isSameAs(filter.foldedWords()).containsExactly(constants);
+			var bound = LmdbNativeLexicalCandidates.recipe(worker.source.filter, 1);
+			var different = LmdbNativeLexicalCandidates.recipe(lowerCaseFilter("ж߇"), 1);
+			var changed = NativeFoldedProbe.workerWords(different, constants, worker.folded);
+			assertThat(changed).containsExactly(NativeFoldedProbe.encode(different)).isNotSameAs(constants);
+			try (var hashes = mockStatic(NativeLexicalProbe.class, CALLS_REAL_METHODS)) {
+				assertThat(NativeFoldedProbe.workerWords(bound, constants, worker.folded)).isSameAs(constants);
+				assertThat(NativeFoldedProbe.workerWords(bound, null, worker.folded)).isSameAs(filter.foldedWords());
+				for (int i = 0; i < constants.length; i++) {
+					int[] stale = constants.clone();
+					stale[i] ^= 1;
+					assertThat(NativeFoldedProbe.workerWords(bound, stale, worker.folded))
+							.isSameAs(filter.foldedWords());
+				}
+				Locale saved = Locale.getDefault();
+				try {
+					Locale.setDefault(Locale.forLanguageTag("tr"));
+					assertThat(NativeFoldedProbe.workerWords(bound, constants, worker.folded)).isNull();
+				} finally {
+					Locale.setDefault(saved);
+				}
+				hashes.verifyNoInteractions();
+			}
+			assertThat(constants).containsExactly(snapshot);
+			assertThat(filter.foldedWords()).containsExactly(snapshot);
+		} finally {
+			workers[0].source.filter.close();
+			filter.source.filter.close();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	void boundFoldedHooksDoNotHashAtFirstGap() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var view = mock(NativeAdjacency.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(view.pageCount()).thenReturn(3L);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.demand = NativeRowDemand.ALL;
+		var request = new LmdbNativeKernelBindings.AdjacencyRequest(11, false, true);
+		var filter = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(lowerCaseFilter("ж߆"), 2L),
+				new int[] { 1 });
+		var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[] { request },
+				new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+				new LmdbNativeKernelBindings.FilterHook[] { filter }, new int[0], List.of());
+		var hooks = new LmdbNativeKernelHooks(row, bindings);
+		var recipe = LmdbNativeLexicalCandidates.recipe(filter.source.filter, 1);
+		int[] constants = NativeFoldedProbe.generatedWords(recipe);
+		var pages = mock(AdjacencyPageCursor.class);
+		when(pages.trySkipShardPages(any())).thenAnswer(call -> call.<IntUnaryOperator>getArgument(0).applyAsInt(3));
+		when(view.lexicalMaskGap(0, new int[] { 1, NativeLexicalProbe.scalar('߆') }, 3)).thenReturn(3);
+		try (var program = hooks.pageProgram(view, 0, 0, -1);
+				var hashes = mockStatic(NativeLexicalProbe.class, CALLS_REAL_METHODS)) {
+			program.specializeFolded(constants);
+			assertThat(program.tryAdvanceShard(pages, false, 0)).isEqualTo(-3);
+			hashes.verifyNoInteractions();
+		} finally {
+			hooks.closeFilters();
+			row.closeDecodedInputs();
+		}
+	}
+
 	private static NativeBooleanFilter lowerCaseFilter(String needle) {
 		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
 		var contains = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal(needle)));
@@ -1378,6 +1462,56 @@ final class LmdbNativePageFilterCursorTest {
 		var either = new BooleanCombinationFilter(left, right, false);
 		assertThat(LmdbNativeLexicalCandidates.Start.incoming(either, 1, row, true)).isNull();
 		verify(source, never()).newProbe(any());
+	}
+
+	@Test
+	void wildcardChecksAllMandatoryRawPairsOnceWithoutBridgingLiterals() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var planes = mock(NativeLmdbQuerySource.WildcardAdjacency.class);
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		when(planes.lexicalPlane()).thenReturn(view);
+		// The first three conjuncts share two scalars and both required pairs. Neither the
+		// boundary ああ nor any pair joining the third and fourth conjunct is required.
+		var left = new BooleanCombinationFilter(containsFilter("Жあ"), containsFilter("あЖ"), true);
+		var right = new BooleanCombinationFilter(containsFilter("ЖあЖ"), containsFilter("漢字"), true);
+		var choices = LmdbNativeLexicalCandidates.anchors(new BooleanCombinationFilter(left, right, true), 1);
+		int[] expected = { (3 << 16) | 4, NativeLexicalProbe.scalar('Ж'), NativeLexicalProbe.scalar('あ'),
+				NativeLexicalProbe.scalar('漢'), NativeLexicalProbe.scalar('字'),
+				NativeLexicalProbe.pairHash('Ж', 'あ'), NativeLexicalProbe.pairHash('あ', 'Ж'),
+				NativeLexicalProbe.pairHash('漢', '字') };
+		when(view.lexicalMaskExcludesPage(eq(page), eq(expected))).thenReturn(true, false);
+		try (var program = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, choices, row, null, null)) {
+			assertThat(program.candidateRows(page, 3)).containsOnly(0L);
+			assertThat(program.candidateRows(page, 3)).isNull();
+			verify(view, times(2)).lexicalMaskExcludesPage(eq(page), any());
+
+			var compiled = mock(NativeLexicalProbe.WordTest.class);
+			when(view.lexicalMaskExcludesPage(eq(page), eq(expected), eq(compiled))).thenReturn(true);
+			program.specializeLiteral(expected.clone(), compiled);
+			assertThat(program.candidateRows(page, 3)).containsOnly(0L);
+			program.specializeLiteral(NativeLexicalOps.contains("different").probe(), compiled);
+			assertThat(program.candidateRows(page, 3)).isNull();
+			verify(view).lexicalMaskExcludesPage(eq(page), eq(expected), eq(compiled));
+			verify(view, times(3)).lexicalMaskExcludesPage(eq(page), any());
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	void wildcardSkipsFoldedAndAlternativeRawSpellingRequirements() {
+		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
+		var folded = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal("жж")));
+		var either = new Or(containsExpr("ab"), containsExpr("bc"));
+		var expr = new And(new And(folded, either), containsExpr("漢字"));
+		var plan = NativeScalarPlan.create(expr, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false,
+				false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, plan);
+		var choices = LmdbNativeLexicalCandidates.anchors(filter, 1);
+		assertThat(choices.literalProbe()).containsExactly(NativeLexicalOps.contains("漢字").probe());
 	}
 
 	private static FunctionCall containsExpr(String text) {
@@ -2228,7 +2362,7 @@ final class LmdbNativePageFilterCursorTest {
 		});
 		var position = new AtomicInteger(-1);
 		var skipped = new AtomicInteger();
-		when(view.lexicalMaskGap(0L, new int[] { 0, NativeLexicalProbe.pairHash('C', 'a') }, 1)).thenReturn(1);
+		when(view.lexicalMaskGap(0L, new int[] { 2 << 16, NativeLexicalProbe.pairHash('C', 'a') }, 1)).thenReturn(1);
 		when(pages.trySkipShardPages(any())).thenAnswer(call -> {
 			if (position.get() >= 2) {
 				return 0;
@@ -2388,6 +2522,19 @@ final class LmdbNativePageFilterCursorTest {
 				}
 			}
 		}
+	}
+
+	@Test
+	void requiredLengthSurvivesHashDeduplicationAndConjunction() {
+		var shorter = NativeLexicalOps.contains("🧪🧪").probe();
+		var longer = NativeLexicalOps.contains("🧪".repeat(6)).probe();
+		assertThat(shorter[0] >>> 16).isEqualTo(2);
+		assertThat(longer[0] >>> 16).isEqualTo(6);
+		assertThat(shorter).hasSameSizeAs(longer);
+		assertThat(NativeLexicalProbe.conjoin(shorter, longer)).containsExactly(longer);
+		assertThat(NativeLexicalProbe.conjoin(longer, shorter)).containsExactly(longer);
+		assertThat(NativeLexicalOps.regex("^🧪.Ж").probe()[0] >>> 16).isEqualTo(3);
+		assertThat(NativeLexicalOps.contains("Bergen").probe()[0] >>> 16).isEqualTo(6);
 	}
 
 	@Test

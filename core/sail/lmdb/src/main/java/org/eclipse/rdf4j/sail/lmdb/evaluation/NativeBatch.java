@@ -438,6 +438,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	private final PatternPlan sharedLabels;
 	private LmdbNativeLexicalCandidates.PostingFilter posting;
 	private LmdbNativeLexicalCandidates.MembershipFilter membership;
+	private LmdbNativeLexicalCandidates.MembershipFilter exclusions;
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row) {
 		this(arg, filter, row, LmdbNativeSpecialization.allSlotsMask(row.slots.length));
@@ -540,6 +541,21 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			if (first && sharedLabels == null) {
 				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
 			}
+			if (first && posting == null && batch.selectedCount >= 64
+					&& LmdbNativeValueRunExtrema.unrestricted(labels)) {
+				exclusions = LmdbNativeLexicalCandidates.MembershipFilter.openExclusions(labels.p.constant,
+						labels.o.slot, filter, row);
+			}
+			if (exclusions != null) {
+				if (exclusions.exclude(batch, row, filter)) {
+					var retired = exclusions;
+					exclusions = null;
+					retired.close();
+				}
+				if (batch.selectedCount == 0) {
+					continue;
+				}
+			}
 			if (first && posting != null) {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 			}
@@ -588,6 +604,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			System.arraycopy(entrySlots, 0, row.slots, 0, entrySlots.length);
 			row.recomputeBoundMask();
 			failure = KernelRuntime.closeResource(membership, failure);
+			failure = KernelRuntime.closeResource(exclusions, failure);
 			failure = KernelRuntime.closeResource(posting, failure);
 		}
 		if (failure instanceof RuntimeException runtimeException) {

@@ -32,6 +32,13 @@ public final class NativeLexicalProbe {
 		boolean excludesGroup(long[] words, int base);
 	}
 
+	/** Offset after the raw shard pair mask, in longs relative to the shard's pair base. */
+	public static final int LOWER_PAIR_WORD = (1 << 17) / Long.SIZE;
+	/** Offset after both shard pair masks. The lowercase scalar mask uses all 12 hash bits. */
+	public static final int LOWER_SCALAR_WORD = 2 * LOWER_PAIR_WORD;
+	/** Offset after the raw group scalar mask. Both group masks use the upper 11 scalar hash bits. */
+	public static final int LOWER_GROUP_WORD = (1 << 11) / Long.SIZE;
+
 	private NativeLexicalProbe() {
 	}
 
@@ -63,7 +70,16 @@ public final class NativeLexicalProbe {
 		return op == null ? null : op.probe();
 	}
 
-	// Count followed by distinct scalar words and then distinct ordered pair bits. Bounded by MAX_POINTS.
+	// The high half of the header is the minimum raw code-point length. The low half counts
+	// distinct scalar words, followed by ordered pairs. Neither count measures the needle length.
+	public static int scalarCount(int[] probe) {
+		return probe[0] & 0xffff;
+	}
+
+	public static int minimumLength(int[] probe) {
+		return probe[0] >>> 16;
+	}
+
 	// A wildcard breaks adjacency. No positions from separate literal runs can form a required pair.
 	static int[] encode(NativeLexicalOps op) {
 		int width = op.literalWidth();
@@ -78,7 +94,7 @@ public final class NativeLexicalProbe {
 				end = append(words, 1, end, scalar(point));
 			}
 		}
-		words[0] = end - 1;
+		words[0] = (width << 16) | (end - 1);
 		int firstPair = end;
 		int previous = -1;
 		for (int i = 0; i < width; i++) {
@@ -89,6 +105,31 @@ public final class NativeLexicalProbe {
 			previous = point;
 		}
 		return end == 1 ? null : end == words.length ? words : Arrays.copyOf(words, end);
+	}
+
+	// Union the necessary bits of two mandatory literals. Keep the scalar and pair namespaces
+	// distinct and never join the end of one literal to the start of another.
+	static int[] conjoin(int[] left, int[] right) {
+		if (left == null) {
+			return right;
+		}
+		if (right == null || Arrays.equals(left, right)) {
+			return left;
+		}
+		int[] words = Arrays.copyOf(left, left.length + right.length - 1);
+		int end = scalarCount(left) + 1;
+		for (int i = 1; i <= scalarCount(right); i++) {
+			end = append(words, 1, end, right[i]);
+		}
+		words[0] = (Math.max(minimumLength(left), minimumLength(right)) << 16) | (end - 1);
+		int firstPair = end;
+		int pairs = left.length - scalarCount(left) - 1;
+		System.arraycopy(left, scalarCount(left) + 1, words, firstPair, pairs);
+		end += pairs;
+		for (int i = scalarCount(right) + 1; i < right.length; i++) {
+			end = append(words, firstPair, end, right[i]);
+		}
+		return end == words.length ? words : Arrays.copyOf(words, end);
 	}
 
 	private static int append(int[] words, int start, int end, int word) {

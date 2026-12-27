@@ -701,8 +701,7 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 		// The incoming folded STR path batches dictionary spills and learns a mask on intact pages.
 		if (root instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && !keys.bySubject) {
-			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, slot);
-			if (recipe != null && LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
+			if (LmdbNativeLexicalCandidates.foldedPageRecipe(hook.source.filter, slot) != null) {
 				return workers;
 			}
 		}

@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.IntUnaryOperator;
@@ -40,11 +41,67 @@ import org.junitpioneer.jupiter.DefaultLocale;
 @DefaultLocale("en")
 class LmdbFoldedEvidenceTest {
 	@Test
+	void generatedLowercaseChecksIncludeWindowsWithoutRawEquivalents() {
+		var view = mock(NativeAdjacency.class);
+		when(view.lexicalMaskGap(eq(7L), any(), eq(3), any())).thenReturn(3);
+		for (String needle : List.of("i", "ж", "ø", "ς", "σ", "i\u0307", "aib", "øς", "a\u0301")) {
+			assertEquals(-3, advance(view, needle), needle);
+			var recipe = LmdbNativeStringMatcher.compile(needle, Kind.CONTAINS, CaseMode.LOWER);
+			var prepared = NativeFoldedProbe.prepare(recipe);
+			assertArrayEquals(NativeFoldedProbe.generatedWords(recipe), prepared.words());
+		}
+		assertEquals(0, advance(view, ""));
+		assertNull(LmdbNativeStringMatcher.compile("\ud835x", Kind.CONTAINS, CaseMode.LOWER));
+		assertNull(LmdbNativeStringMatcher.compile("abc\uddc0", Kind.CONTAINS, CaseMode.LOWER));
+		verify(view, times(9)).lexicalMaskGap(eq(7L), any(), eq(3), any());
+		verify(view, never()).lexicalMaskGap(anyLong(), any(), eq(3));
+	}
+
+	@Test
+	void generatedHelmetConstantsContainLowercaseProofAndRawAlternatives() {
+		var recipe = LmdbNativeStringMatcher.compile("helmet", Kind.CONTAINS, CaseMode.LOWER);
+		var words = NativeFoldedProbe.generatedWords(recipe);
+		int[] suffix = { 0, 6 << 16, 5, NativeLexicalProbe.scalarHash('h'), NativeLexicalProbe.scalarHash('e'),
+				NativeLexicalProbe.scalarHash('l'), NativeLexicalProbe.scalarHash('m'),
+				NativeLexicalProbe.scalarHash('t'),
+				NativeLexicalProbe.pairHash('h', 'e'), NativeLexicalProbe.pairHash('e', 'l'),
+				NativeLexicalProbe.pairHash('l', 'm'), NativeLexicalProbe.pairHash('m', 'e'),
+				NativeLexicalProbe.pairHash('e', 't') };
+		assertArrayEquals(suffix, Arrays.copyOfRange(words, words.length - suffix.length, words.length));
+		assertEquals(25 + suffix.length, words.length);
+	}
+
+	@Test
+	void lowercasePlanTestsAllFivePairsAndMinimumLengthTogether() {
+		var view = mock(NativeAdjacency.class);
+		when(view.lexicalMaskGap(eq(7L), any(), eq(3), any())).thenAnswer(call -> {
+			assertArrayEquals(new int[] { 6 << 16 }, call.getArgument(1));
+			NativeLexicalProbe.WordTest check = call.getArgument(3);
+			long[] masks = new long[4096 + 64];
+			Arrays.fill(masks, -1L);
+			assertEquals(false, check.excludesShard(null, 0, masks, 0));
+			for (int i = 1; i < 6; i++) {
+				int bit = NativeLexicalProbe.pairHash("helmet".charAt(i - 1), "helmet".charAt(i));
+				masks[2048 + (bit >>> 6)] &= ~(1L << bit);
+				assertEquals(true, check.excludesShard(null, 0, masks, 0));
+				masks[2048 + (bit >>> 6)] = -1L;
+			}
+			assertEquals(false, check.excludesShard(null, 0, null, 0));
+			return 3;
+		});
+		assertEquals(-3, advance(view, "helmet"));
+		verify(view, never()).lexicalMaskGap(anyLong(), any(), eq(3));
+	}
+
+	@Test
 	void encodesDistinctSupplementaryAndBasicWindowsAsIndependentWords() {
 		var recipe = LmdbNativeStringMatcher.compile("🧪жi🧪ж", Kind.CONTAINS, CaseMode.LOWER);
 		int[] expected = { -2, NativeLexicalProbe.pairHash(0x1f9ea, 'ж'), NativeLexicalProbe.pairHash(0x1f9ea, 'Ж'),
 				1, NativeLexicalProbe.scalar(0x1f9ea), 2, NativeLexicalProbe.scalar('ж'),
-				NativeLexicalProbe.scalar('Ж'), 0 };
+				NativeLexicalProbe.scalar('Ж'), 0, 5 << 16, 3, NativeLexicalProbe.scalarHash(0x1f9ea),
+				NativeLexicalProbe.scalarHash('ж'), NativeLexicalProbe.scalarHash('i'),
+				NativeLexicalProbe.pairHash(0x1f9ea, 'ж'), NativeLexicalProbe.pairHash('ж', 'i'),
+				NativeLexicalProbe.pairHash('i', 0x1f9ea) };
 		assertArrayEquals(expected, NativeFoldedProbe.encode(recipe));
 		assertNull(NativeFoldedProbe.encode(LmdbNativeStringMatcher.compile("🧪".repeat(32) + "ж",
 				Kind.CONTAINS, CaseMode.LOWER)));
@@ -132,12 +189,13 @@ class LmdbFoldedEvidenceTest {
 	}
 
 	@Test
-	void unsupportedPointsBreakAdjacencyAndDoNotRewriteConstants() {
+	void unsupportedRawSpellingsUseOnlyLowercaseEvidence() {
 		var view = mock(NativeAdjacency.class);
 		for (String needle : List.of("aib", "a\u0307b", "aςb", "aσb", "aIb", "aЖb", "aİb", "aΣb", "a\u0301b")) {
 			assertEquals(0, advance(view, needle));
 		}
-		verifyNoInteractions(view);
+		verify(view, never()).lexicalMaskGap(anyLong(), any(), eq(3));
+		verify(view, times(9)).lexicalMaskGap(eq(7L), any(), eq(3), any());
 	}
 
 	@Test

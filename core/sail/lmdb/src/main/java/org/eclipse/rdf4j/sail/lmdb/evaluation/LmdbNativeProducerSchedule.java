@@ -248,7 +248,7 @@ final class LmdbNativeProducerSchedule {
 		void key(StringBuilder key, Kernel kernel) {
 			for (LmdbNativeProducerSchedule schedule : ordered) {
 				schedule.key(key);
-				// Only the selected incoming page site emits constants. Include every word, even on hash collisions.
+				// Include every emitted word, even on hash collisions and after predicate rebinding.
 				var filter = schedule.incomingFilter(kernel);
 				if (filter != null && filter.literalProbe != null) {
 					key.append("lp1").append(Arrays.toString(filter.literalProbe)).append(';');
@@ -256,6 +256,11 @@ final class LmdbNativeProducerSchedule {
 					key.append("fp1").append(Arrays.toString(filter.foldedProbe)).append(';');
 				} else if (filter != null && filter.maskProbes != null) {
 					key.append("mp1").append(Arrays.deepToString(filter.maskProbes)).append(';');
+				} else if (filter == null) {
+					int[] wildcard = schedule.wildcardProbe();
+					if (wildcard != null) {
+						key.append("wp1").append(Arrays.toString(wildcard)).append(';');
+					}
 				}
 			}
 		}
@@ -521,6 +526,22 @@ final class LmdbNativeProducerSchedule {
 			return filter.filterId;
 		}
 		return -1;
+	}
+
+	/** A wildcard changes planes at runtime. Only mandatory tests may be combined across conjuncts. */
+	int[] wildcardProbe() {
+		if (wildcardFilter() < 0) {
+			return null;
+		}
+		var filter = (FilterValue) programs.get(ROOT).getFirst();
+		if (filter.literalProbe != null || filter.maskProbes == null || filter.maskShape.indexOf('|') >= 0) {
+			return filter.literalProbe;
+		}
+		int[] required = null;
+		for (int[] probe : filter.maskProbes) {
+			required = NativeLexicalProbe.conjoin(required, probe);
+		}
+		return required;
 	}
 
 	FilterValue incomingFilter(Kernel kernel) {

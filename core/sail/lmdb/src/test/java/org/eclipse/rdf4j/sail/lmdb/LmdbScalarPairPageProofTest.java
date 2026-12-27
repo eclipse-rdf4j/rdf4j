@@ -95,13 +95,14 @@ class LmdbScalarPairPageProofTest {
 				boolean restored = backend.equals("irKernel");
 				assertThat(direct.snapshotMetrics().pass3SourceVisits == 0).isEqualTo(restored);
 				if (restored) {
-					assertThat(direct.publishedStateForTest().base().lexicalDiagnostics()).contains("lexical=restored");
+					try (var read = direct.acquire(store.getBackingStore().getTripleStore().getDataRevision())) {
+						assertThat(read.base().lexicalDiagnostics()).contains("lexical=restored");
+					}
 				}
 				check(store, db, backend, true);
 				check(store, db, backend, false);
 				checkWildcard(db, restored ? "irKernelWildcard" : "irKernelWildcardInterpreted");
-				var base = direct.publishedStateForTest().base();
-				try (var pin = direct.acquire(base.baseRevision());
+				try (var pin = direct.acquire(store.getBackingStore().getTripleStore().getDataRevision());
 						var planes = direct.bindWildcardAdjacency(pin, false, true, null)) {
 					LmdbBoundLexicalProofTest.assertWildcardWindow(planes,
 							store.getBackingStore().valueStore().getId(VF.createIRI("urn:positive")));
@@ -144,18 +145,20 @@ class LmdbScalarPairPageProofTest {
 			throws Exception {
 		var property = VF.createIRI(positive ? "urn:positive" : "urn:absent");
 		var backing = store.getBackingStore();
-		var base = backing.directAdjacencyStore().publishedStateForTest().base();
-		long ordinal = base.bindPredicate(backing.valueStore().getId(property));
-		var domain = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
-		long pages = domain.pageCount();
-		assertThat(pages).isGreaterThanOrEqualTo(64);
-		assertThat(domain.keyCount()).isEqualTo(positive ? COUNT + 1 : COUNT);
-		assertThat(domain.shardStartPage(pages - 1)).isPositive();
-
 		var direct = backing.directAdjacencyStore();
 		var ids = backing.valueStore();
-		try (var pin = direct.acquire(base.baseRevision());
+		long pages;
+		try (var pin = direct.acquire(backing.getTripleStore().getDataRevision());
 				var incoming = direct.adjacency(pin, ids.getId(property), false, true)) {
+			var base = pin.base();
+			long ordinal = base.bindPredicate(backing.valueStore().getId(property));
+			var domain = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			pages = domain.pageCount();
+			assertThat(pages).isGreaterThanOrEqualTo(64);
+			assertThat(domain.keyCount()).isEqualTo(positive ? COUNT + 1 : COUNT);
+			assertThat(domain.shardStartPage(pages - 1)).isPositive();
+			var facts = base.eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertThat(facts.pairGap(0, 'Ж', 'Ж', 1)).isZero();
 			long decoy = ids.getId(VF.createLiteral("Title-߆Ж-0", "ru"));
 			LmdbBoundLexicalProofTest.assertPostingMiss(incoming, decoy);
 			if (positive) {
@@ -184,8 +187,6 @@ class LmdbScalarPairPageProofTest {
 			checkScan(db, backend, true, pages, pattern, "CONTAINS(LCASE(STR(?o)),'ж߆')");
 		}
 
-		var facts = base.eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
-		assertThat(facts.pairGap(0, 'Ж', 'Ж', 1)).isZero();
 		checkCount(db, backend, pattern, "CONTAINS(STR(?o),'ЖЖ')", 0);
 		checkCount(db, backend, pattern, "STRSTARTS(STR(?o),'Title-Ж߆')", positive ? 2 : 0);
 		checkCount(db, backend, pattern, "STRENDS(STR(?o),'🧪🧪-hit')", positive ? 2 : 0);
@@ -215,6 +216,23 @@ class LmdbScalarPairPageProofTest {
 		assertThat(work(root, route)).as("%s", trace).isPositive();
 		assertThat(work(root, "lexicalPrefixPagesSkippedActual")).as("%s", trace).isGreaterThan(64L);
 		assertThat(work(root, "nativeIrRootsVisitedActual")).as("%s", trace).isBetween(1L, 12000L);
+		// Ti occurs on every literal page. Only the second required pair excludes the ordinary shards.
+		var both = (SailTupleQuery) db.prepareTupleQuery("""
+				SELECT ?s ?p ?o WHERE {
+					?s ?p ?o FILTER(CONTAINS(STR(?o),'Ti') && CONTAINS(STR(?o),'Ж߆'))
+				}
+				""");
+		both.setLmdbResultCacheRequested(false);
+		both.setForcedLmdbExecutionStrategy(backend);
+		try (var rows = both.evaluate()) {
+			assertThat(rows.stream().map(row -> row.getValue("s")).toList())
+					.containsExactlyInAnyOrder(VF.createIRI("urn:hit:1"), VF.createIRI("urn:hit:2"));
+		}
+		var combined = both.explain(Explanation.Level.Telemetry);
+		var result = combined.toGenericPlanNode();
+		assertThat(work(result, route)).as("%s", combined).isPositive();
+		assertThat(work(result, "nativeIrRootsVisitedActual")).as("%s", combined).isBetween(1L, 12000L);
+		assertThat(work(result, "lexicalPrefixPagesSkippedActual")).as("%s", combined).isGreaterThan(64L);
 		var iri = (SailTupleQuery) db.prepareTupleQuery(
 				"SELECT ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o),'東京')) }");
 		iri.setLmdbResultCacheRequested(false);

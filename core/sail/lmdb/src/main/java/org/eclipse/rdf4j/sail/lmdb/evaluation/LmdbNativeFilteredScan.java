@@ -37,8 +37,8 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		if (filter.mask != 1L << pattern.o.slot) {
 			return null;
 		}
-		var recipe = LmdbNativeLexicalCandidates.recipe(filter.filter, pattern.o.slot);
-		if (recipe == null || !LmdbNativeLexicalCandidates.directFoldedStr(filter.filter, recipe)) {
+		var recipe = LmdbNativeLexicalCandidates.foldedPageRecipe(filter.filter, pattern.o.slot);
+		if (recipe == null) {
 			return null;
 		}
 		var scan = choose(new FilterPlan(pattern, filter.filter, filter.mask), row, 0, 0, Use.FOLDED_JOIN);

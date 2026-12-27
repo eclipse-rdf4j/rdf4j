@@ -37,6 +37,76 @@ import org.junit.jupiter.api.Test;
 
 class LmdbColdJoinedMaskTest {
 	@Test
+	void declinesSmallUnindexedPlaneWithoutProbing() throws IOException {
+		var source = mock(NativeLmdbQuerySource.class);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var plan = NativeScalarPlan.create(contains("Ж߆"), name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
+				false, 0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, plan);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+		when(source.newProbe(any())).thenReturn(lookup);
+		when(lookup.adjacency(11, false)).thenReturn(view);
+		when(view.pageCount()).thenReturn(12L);
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		try (var screen = MembershipFilter.openExclusions(11, 1, filter, row)) {
+			assertThat(screen).isNull();
+		}
+		verify(view, never()).trigramPosition(anyLong());
+		verify(view).close();
+		verify(lookup).close();
+		assertThat(ledger.usedBytes()).isZero();
+	}
+
+	@Test
+	void sparseBatchKeepsUnknownsAndStopsUnproductiveProbes() throws IOException {
+		var source = mock(NativeLmdbQuerySource.class);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var plan = NativeScalarPlan.create(contains("Ж߆"), name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
+				false, 0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> {
+			throw new AssertionError("residual evaluation belongs to the caller");
+		}, plan);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+		when(source.newProbe(any())).thenReturn(lookup);
+		when(lookup.adjacency(11, false)).thenReturn(view);
+		when(view.pageCount()).thenReturn(96L);
+		when(view.trigramPosition(anyLong())).thenReturn(-1L);
+		when(view.trigramPosition(42)).thenReturn(1L);
+		when(view.trigramPosition(43)).thenReturn(2L);
+		when(view.lexicalMaskExcludesAt(eq(1L), any(int[].class))).thenReturn(true);
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		row.demand = NativeRowDemand.FIRST;
+		assertThat(MembershipFilter.openExclusions(11, 1, filter, row)).isNull();
+		verify(source, never()).newProbe(any());
+		row.demand = NativeRowDemand.ALL;
+		try (var screen = MembershipFilter.openExclusions(11, 1, filter, row)) {
+			assertThat(screen).isNotNull();
+			var batch = new NativeBatch(2, 4096);
+			batch.finishRows(4096);
+			for (int i = 0; i < batch.rowCount; i++) {
+				batch.selection[i] = batch.rowCount - 1 - i;
+				batch.set(1, batch.selection[i], i < 4 ? 42 + (i & 1) : i + 100);
+			}
+			assertThat(screen.exclude(batch, row, filter)).isTrue();
+			assertThat(batch.selectedCount).isEqualTo(4094);
+			assertThat(batch.selection).startsWith(4094, 4092, 4091);
+			assertThat(batch.selection[batch.selectedCount - 1]).isZero();
+			verify(view, never()).trigramPosition(4195);
+		}
+		verify(view).close();
+		verify(lookup).close();
+		assertThat(ledger.usedBytes()).isZero();
+	}
+
+	@Test
 	void partialOrOnlyRejectsAndRetiresWhenUnproductive() throws IOException {
 		var source = mock(NativeLmdbQuerySource.class);
 		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);

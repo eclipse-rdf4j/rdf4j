@@ -137,7 +137,7 @@ class LmdbScalarShardSnapshotTest {
 				1L << point, 0, 0, 0, 0, 0 };
 	}
 
-	// Independent format-6 descriptor with one literal group, two shards and a plane alias.
+	// Independent format-7 descriptor with one literal group, two shards and a plane alias.
 	private static byte[] image() throws IOException {
 		var bytes = new ByteArrayOutputStream();
 		try (var out = new DataOutputStream(bytes)) {

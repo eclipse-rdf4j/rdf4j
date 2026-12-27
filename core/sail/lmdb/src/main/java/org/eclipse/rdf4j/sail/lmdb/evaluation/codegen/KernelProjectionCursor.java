@@ -815,9 +815,13 @@ public final class KernelProjectionCursor implements AutoCloseable {
 
 	@InternalUseOnly
 	public static Source wildcard(NativeLmdbQuerySource.WildcardAdjacency view, KernelHooks hooks, int filter) {
-		var source = new PlaneSource(null, null, view, null, -1L, -1L, false);
-		source.pageProgram = hooks == null ? null : hooks.wildcardProgram(view, filter);
-		return source;
+		return wildcard(view, hooks, filter, null, null);
+	}
+
+	@InternalUseOnly
+	public static Source wildcard(NativeLmdbQuerySource.WildcardAdjacency view, KernelHooks hooks, int filter,
+			int[] probe, NativeLexicalProbe.WordTest compiled) {
+		return wildcardSource(view, -1L, hooks, filter, probe, compiled);
 	}
 
 	public static Source wildcardKeys(NativeLmdbQuerySource.WildcardAdjacency view, long predicate) {
@@ -828,11 +832,22 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	@InternalUseOnly
 	public static Source wildcardKeys(NativeLmdbQuerySource.WildcardAdjacency view, long predicate,
 			KernelHooks hooks, int filter) {
-		if (predicate == -1L) {
-			return emptySource();
-		}
+		return wildcardKeys(view, predicate, hooks, filter, null, null);
+	}
+
+	@InternalUseOnly
+	public static Source wildcardKeys(NativeLmdbQuerySource.WildcardAdjacency view, long predicate,
+			KernelHooks hooks, int filter, int[] probe, NativeLexicalProbe.WordTest compiled) {
+		return predicate == -1L ? emptySource() : wildcardSource(view, predicate, hooks, filter, probe, compiled);
+	}
+
+	private static Source wildcardSource(NativeLmdbQuerySource.WildcardAdjacency view, long predicate,
+			KernelHooks hooks, int filter, int[] probe, NativeLexicalProbe.WordTest compiled) {
 		var source = new PlaneSource(null, null, view, null, -1L, predicate, false);
 		source.pageProgram = hooks == null ? null : hooks.wildcardProgram(view, filter);
+		if (source.pageProgram != null && compiled != null) {
+			source.pageProgram.specializeLiteral(probe, compiled);
+		}
 		return source;
 	}
 

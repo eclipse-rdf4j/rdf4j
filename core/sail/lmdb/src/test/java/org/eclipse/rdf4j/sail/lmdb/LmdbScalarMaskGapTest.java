@@ -13,16 +13,27 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.util.Arrays;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.ScalarGroups;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.ScalarPairs;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.SharedPageRangeConsumer;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.junit.jupiter.api.Test;
 
 class LmdbScalarMaskGapTest {
@@ -130,6 +141,65 @@ class LmdbScalarMaskGapTest {
 	}
 
 	@Test
+	void shortShardAndGroupBypassGeneratedWordComparisons() {
+		var domain = mock(KeyDomain.class);
+		when(domain.pageCount()).thenReturn(192L);
+		when(domain.shardStartPage(191)).thenReturn(64L);
+		try (var table = LmdbPageSummaries.create(1, account)) {
+			var prefixes = table.beginPrefixes(1, domain);
+			var groups = ScalarGroups.create(account, 192);
+			groups.plan(192);
+			assertThat(table.takeGroups(1, groups)).isTrue();
+			var words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = -2;
+			words[5] = 1;
+			for (int page = 0; page < 192; page++) {
+				words[4] = page == 190 ? 6 : 5;
+				assertThat(table.install(1, 192, page, words, 0)).isTrue();
+				prefixes.add(page, null, 0, -1);
+			}
+			var plane = table.plane(1);
+			prefixes.sealLengths(plane);
+			var compiled = mock(NativeLexicalProbe.WordTest.class);
+			int[] required = { 6 << 16, ScalarPairs.hash('B', 'e') };
+			assertThat(plane.maskGap(7, required, 185, compiled)).isEqualTo(57);
+			verifyNoInteractions(compiled);
+			assertThat(plane.maskGap(64, required, 64, compiled)).isEqualTo(64);
+			verify(compiled).excludesShard(any(), anyInt(), any(), anyInt());
+			verifyNoMoreInteractions(compiled);
+			assertThat(plane.maskGap(128, required, 64, compiled)).isEqualTo(62);
+			verify(compiled).excludesGroup(any(), anyInt());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void lengthRejectsOnlyCertifiedShortGroupsAndPages() {
+		try (var table = LmdbPageSummaries.create(1, account)) {
+			var words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = -2;
+			words[5] = 1;
+			for (int page = 0; page < 131; page++) {
+				if (page == 129) {
+					continue;
+				}
+				words[4] = page == 68 ? 6 : 5;
+				assertThat(table.install(1, 131, page, words, 0)).isTrue();
+			}
+			var plane = table.plane(1);
+			// All hash evidence is unavailable. Page 68 can fit the needle, page 129 is unknown.
+			int[] required = { 6 << 16, ScalarPairs.hash('B', 'e') };
+			assertThat(plane.maskGap(0, required, 131)).isEqualTo(68);
+			assertThat(plane.maskGap(2, required, 11)).isEqualTo(11);
+			assertThat(plane.maskGap(68, required, 63)).isZero();
+			assertThat(plane.maskGap(69, required, 62)).isEqualTo(60);
+			assertThat(plane.maskGap(129, required, 2)).isZero();
+			assertThat(plane.maskGap(130, required, 1)).isOne();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void completeBlockHeaderRemainsUsableWithoutTheOptionalShardDirectory() {
 		try (var table = LmdbPageSummaries.create(1, account)) {
 			var words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
@@ -150,6 +220,10 @@ class LmdbScalarMaskGapTest {
 	}
 
 	private static int gap(Plane plane, long page, int limit, int[] points, int... pairs) {
+		return plane.maskGap(page, probe(points, pairs), limit);
+	}
+
+	private static int[] probe(int[] points, int... pairs) {
 		int[] probe = new int[1 + points.length + pairs.length / 2];
 		probe[0] = points.length;
 		int at = 1;
@@ -161,7 +235,87 @@ class LmdbScalarMaskGapTest {
 		for (int i = 0; i < pairs.length; i += 2) {
 			probe[at++] = ScalarPairs.hash(pairs[i], pairs[i + 1]);
 		}
-		return plane.maskGap(page, probe, limit);
+		return probe;
+	}
+
+	@Test
+	void stalePostingSemanticsWidenLowerMasksThroughResave() throws Exception {
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		var csf = mock(ImmutablePagedQuadCsfIndex.class);
+		var domain = mock(KeyDomain.class);
+		when(domain.pageCount()).thenReturn(192L);
+		when(domain.shardStartPage(191)).thenReturn(128L);
+		when(base.predicateCatalog()).thenReturn(catalog);
+		when(catalog.size()).thenReturn(2L);
+		when(base.csfBase()).thenReturn(csf);
+		when(base.keyDomain(0, 1)).thenReturn(domain);
+		when(base.keyDomain(1, 1)).thenReturn(domain);
+		when(csf.quadCount(0, 1)).thenReturn(192L);
+		byte[] image;
+		try (var table = fixture()) {
+			image = saveMasks(table);
+		}
+		// The section version simulates a declined semantic stamp without depending on the host JDK.
+		boolean stale = false;
+		for (int expected : new int[] { 1, 2, 1 }) {
+			try (var input = new LmdbSnapshotInput(new ByteArrayInputStream(image), null);
+					var section = new LmdbSnapshotSection.Reader(input, account, expected)) {
+				input.postings = section;
+				assertThat(input.declinePostings()).isEqualTo(expected != 1);
+				stale |= expected != 1;
+				try (var table = LmdbPageSummaries.readSnapshot(input, base, account)) {
+					assertThat(input.read()).isEqualTo(-1);
+					var plane = table.plane(1);
+					assertThat(table.plane(5)).isSameAs(plane);
+					assertThat(plane.pairGap(0, A, B, 192)).isEqualTo(128);
+					assertThat(plane.pairGap(128, A, B, 64)).isZero();
+					assertThat(plane.prefixGap(0, C, 192)).isEqualTo(64);
+					checkLowerWords(plane, stale ? -1L : 0L);
+					image = saveMasks(table);
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private byte[] saveMasks(LmdbPageSummaries table) throws Exception {
+		var bytes = new ByteArrayOutputStream();
+		try (var output = new LmdbSnapshotOutput(bytes, OutputStream.nullOutputStream());
+				var writer = new LmdbSnapshotSection.Writer(output, account, 1)) {
+			output.postings = writer;
+			table.writeSnapshot(output);
+		}
+		return bytes.toByteArray();
+	}
+
+	private static void checkLowerWords(Plane plane, long expected) {
+		var check = new NativeLexicalProbe.WordTest() {
+			int shards;
+			int groups;
+
+			@Override
+			public boolean excludesShard(long[] words, int base, long[] pairs, int pairBase) {
+				shards++;
+				for (int i = NativeLexicalProbe.LOWER_PAIR_WORD; i < ScalarPairs.WORDS; i++) {
+					assertThat(pairs[pairBase + i]).as("shard word %s", i).isEqualTo(expected);
+				}
+				return false;
+			}
+
+			@Override
+			public boolean excludesGroup(long[] words, int base) {
+				groups++;
+				assertThat(Arrays.copyOfRange(words, base + NativeLexicalProbe.LOWER_GROUP_WORD,
+						base + 2 * NativeLexicalProbe.LOWER_GROUP_WORD)).containsOnly(expected);
+				return false;
+			}
+		};
+		for (int page : new int[] { 1, 64, 128 }) {
+			assertThat(plane.maskGap(page, probe(new int[] { B }), 1, check)).isZero();
+		}
+		assertThat(check.shards).isEqualTo(3);
+		assertThat(check.groups).isEqualTo(3);
 	}
 
 	private LmdbPageSummaries fixture() {

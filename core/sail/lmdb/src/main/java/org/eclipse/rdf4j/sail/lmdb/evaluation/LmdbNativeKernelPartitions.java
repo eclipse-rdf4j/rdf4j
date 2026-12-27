@@ -559,8 +559,7 @@ final class LmdbNativeKernelPartitions {
 			if (fork == null) {
 				closeForkedHooks(forked, new ParallelKernelDecline("filter-fork-unavailable"));
 			}
-			forked[i] = new FilterHook(new MaskedFilter(fork, source.mask, source.adaptive, source.plannedDepth),
-					hooks[i].argSlots);
+			forked[i] = hooks[i].withFilter(fork, hooks[i].argSlots);
 		}
 		return forked;
 	}

@@ -84,6 +84,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private long pairSketch;
 	private long[] pairAnswers;
 	private SharedRows sharedRows;
+	private LmdbNativeLexicalCandidates.MembershipFilter sharedExclusions;
+	private int sharedFilterId;
 	private CountSibling countSibling;
 	/** Lazy and worker-local. A query owns every matcher and its reservation. */
 	private LmdbNativeStringMatcher[][] storedMatchers;
@@ -582,6 +584,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		} finally {
 			memory.release(workspace - retained);
 		}
+		if (sharedRows == null) {
+			// The mandatory incoming probe uses the same object ID. Always translate
+			// in its own pinned predicate domain, never reuse the outgoing rank.
+			sharedExclusions = LmdbNativeLexicalCandidates.MembershipFilter.openExclusions(second.predicate,
+					hook.argSlots[0], hook.source.filter, row);
+			sharedFilterId = filter.filterId;
+		}
 	}
 
 	private static final class SharedRows implements PageProgram {
@@ -886,6 +895,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var hook = filters[filter];
 			long id = adjacencyRequests[adjacency].predicate;
 			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], scratch, id);
+			if (recipe == null && hook.folded != null) {
+				recipe = LmdbNativeLexicalCandidates.foldedPageRecipe(hook.source.filter, hook.argSlots[0]);
+			}
 			if (recipe != null) {
 				boolean folded = LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe);
 				var local = scan != null || folded
@@ -897,7 +909,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					return program;
 				}
 				if (folded) {
-					program.foldedMembership(matchingRows(), recipe, this, hook.source.filter);
+					program.foldedMembership(matchingRows(), recipe, this, hook.source.filter, hook.folded);
 				}
 				program.candidates(id, recipe, memory, priced);
 				if (countSibling != null && countSibling.filter == filter && folded && priced
@@ -1072,6 +1084,17 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		// expression truth in the scalar memo or the filter's selectivity observations.
 		if (sharedRows != null && sharedRows.filterId == filterId && id > 0 && sharedRows.rejects(id)) {
 			return KernelTermKindProof.FALSE_BIT;
+		}
+		if (sharedExclusions != null && sharedFilterId == filterId) {
+			boolean reject = sharedExclusions.rejects(scratch, id);
+			if (sharedExclusions.sparseRejections()) {
+				var retired = sharedExclusions;
+				sharedExclusions = null;
+				retired.close();
+			}
+			if (reject) {
+				return KernelTermKindProof.FALSE_BIT;
+			}
 		}
 		if (!samples(filterId) || id == UNKNOWN || filters[filterId].argSlots.length != 1) {
 			return KernelTermKindProof.ALL_OUTCOMES;
@@ -2256,6 +2279,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				failure = problem;
 			}
 		}
+		failure = KernelRuntime.closeResource(sharedExclusions, failure);
+		sharedExclusions = null;
 		try {
 			scratch.closeDecodedInputs();
 		} catch (RuntimeException | Error problem) {

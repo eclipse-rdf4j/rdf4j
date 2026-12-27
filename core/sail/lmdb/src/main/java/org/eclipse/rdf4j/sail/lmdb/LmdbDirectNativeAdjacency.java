@@ -26,6 +26,7 @@ import java.util.function.ToIntFunction;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
@@ -979,13 +980,19 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 
 	@Override
 	public boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe) {
+		return lexicalMaskExcludesPage(cursor, probe, null);
+	}
+
+	@Override
+	public boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe,
+			NativeLexicalProbe.WordTest compiled) {
 		ensureOpen();
 		if (probe == null || !baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 				|| !(cursor instanceof DirectPageCursor direct) || direct.overlay != null) {
 			return false;
 		}
 		long page = baseKeys.pageOfCursor(direct.delegate);
-		return page >= 0 && lexicalMaskGap(page, probe, 1) > 0;
+		return page >= 0 && lexicalMaskGap(page, probe, 1, compiled) > 0;
 	}
 
 	@Override

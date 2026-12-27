@@ -140,7 +140,7 @@ class LmdbGeneratedFoldedProbeTest {
 			assertThat(stale[i]).isEqualTo(words[i] ^ 1);
 		}
 		assertThat(NativeFoldedProbe.workerWords(recipe, new int[0])).containsExactly(words);
-		var boundary = LmdbNativeStringMatcher.compile("abcdefghjlmno2", Kind.CONTAINS, CaseMode.LOWER);
+		var boundary = LmdbNativeStringMatcher.compile("abcdefgdae", Kind.CONTAINS, CaseMode.LOWER);
 		assertThat(NativeFoldedProbe.generatedWords(boundary)).hasSize(NativeLexicalProbe.MAX_GENERATED_WORDS);
 		var large = LmdbNativeStringMatcher.compile("abcdefghijklmnopqrstuvwxyz", Kind.CONTAINS, CaseMode.LOWER);
 		assertThat(NativeFoldedProbe.generatedWords(large)).isNull();
@@ -148,7 +148,9 @@ class LmdbGeneratedFoldedProbeTest {
 				.hasSizeGreaterThan(NativeLexicalProbe.MAX_GENERATED_WORDS);
 		assertThat(
 				NativeFoldedProbe.generatedWords(LmdbNativeStringMatcher.compile("iΣi", Kind.CONTAINS, CaseMode.LOWER)))
-						.isNull();
+						.containsExactly(0, 3 << 16, 2, NativeLexicalProbe.scalarHash('i'),
+								NativeLexicalProbe.scalarHash('Σ'),
+								NativeLexicalProbe.pairHash('i', 'Σ'), NativeLexicalProbe.pairHash('Σ', 'i'));
 	}
 
 	@Test

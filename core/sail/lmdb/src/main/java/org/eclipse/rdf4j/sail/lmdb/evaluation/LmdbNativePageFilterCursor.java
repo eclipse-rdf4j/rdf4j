@@ -179,8 +179,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				&& start.preferBoundTraversal(row, union.profile().minimumReads()))) {
 			return null;
 		}
+		boolean lookup = recipe != null && recipe.needle().length() >= 2;
 		long bytes = 65536L + 4096L + (union != null ? union.bytes()
-				: recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+				: lookup ? LmdbNativeLexicalCandidates.WORKSPACE_BYTES : 0);
 		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 		if (memory == null) {
 			return null;
@@ -198,7 +199,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				cursor.candidates = LmdbNativeLexicalCandidates.empty();
 			} else if (union != null && cursor.view != null) {
 				cursor.candidates = union.resolve(cursor.view, row);
-			} else if (recipe != null && cursor.view != null) {
+			} else if (lookup && cursor.view != null) {
 				cursor.candidates = LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row, null, 0, start);
 			}
 			if (cursor.candidates != null) {

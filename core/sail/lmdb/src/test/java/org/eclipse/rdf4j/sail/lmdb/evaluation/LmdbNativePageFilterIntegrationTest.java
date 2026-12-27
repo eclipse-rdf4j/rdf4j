@@ -125,6 +125,66 @@ final class LmdbNativePageFilterIntegrationTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, value = "")
+	void wildcardUsesBoundGeneratedWords(@TempDir File directory, @TempDir Path dump) throws Exception {
+		System.setProperty(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, dump.toString());
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.prepareUpdate("""
+						INSERT DATA {
+							<urn:one> <urn:labels> "Bergen"@en .
+							<urn:two> <urn:titles> "Tromsø"@no .
+						}
+						""").execute();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				for (String needle : List.of("Bergen", "Tromsø", "Bergen")) {
+					var query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), '" + needle + "')) }");
+					query.setLmdbResultCacheRequested(false);
+					query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+					try (var result = query.evaluate()) {
+						assertThat(result.stream().map(row -> row.getValue("o").stringValue()).toList())
+								.containsExactly(needle);
+					}
+				}
+			}
+			var declarations = new HashSet<String>();
+			try (var files = Files.list(dump)) {
+				for (var file : files.toList()) {
+					String code = Files.readString(file);
+					if (code.contains("KernelProjectionCursor.wildcard(")) {
+						assertThat(code).contains("boolean excludesShard(", "boolean excludesGroup(")
+								.doesNotContain("pairHash(", "scalarHash(", "Bergen", "Tromsø");
+						code.lines()
+								.filter(line -> line.contains("private static final int[] LITERAL_"))
+								.forEach(declarations::add);
+					}
+				}
+			}
+			for (String needle : List.of("Tromsø", "Bergen")) {
+				String words = Arrays.toString(NativeLexicalOps.contains(needle).probe())
+						.replace('[', '{')
+						.replace(']', '}');
+				assertThat(declarations).anyMatch(line -> line.endsWith("new int[] " + words + ";"));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, value = "")
 	void literalProbeIsBoundedAndCacheSafe(@TempDir File directory, @TempDir Path dump) throws Exception {
 		System.setProperty(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, dump.toString());
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
@@ -262,14 +322,14 @@ final class LmdbNativePageFilterIntegrationTest {
 		long[] shard = new long[68 + 3];
 		long[] pairs = new long[2048 + 5];
 		long[] group = new long[32 + 7];
-		for (int i = 1; i <= words[0]; i++) {
+		for (int i = 1; i <= NativeLexicalProbe.scalarCount(words); i++) {
 			int prefix = words[i] & 255;
 			int hash = words[i] >>> 8 & 4095;
 			shard[3 + (prefix >>> 6)] |= 1L << prefix;
 			shard[7 + (hash >>> 6)] |= 1L << hash;
 			group[7 + (hash >>> 7)] |= 1L << (hash >>> 1);
 		}
-		for (int i = words[0] + 1; i < words.length; i++) {
+		for (int i = NativeLexicalProbe.scalarCount(words) + 1; i < words.length; i++) {
 			pairs[5 + (words[i] >>> 6)] |= 1L << words[i];
 		}
 		assertThat(test.excludesShard(shard, 3, pairs, 5)).isFalse();

@@ -17,7 +17,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -40,14 +39,14 @@ class LmdbDottedEvidenceTest {
 	@Test
 	void missingFinalScalarSkipsUnanchoredDot() {
 		var view = mock(NativeAdjacency.class);
-		when(view.lexicalMaskGap(7, new int[] { 2, scalar('Ж'), scalar(0x1f9ea) }, 3)).thenReturn(2);
+		when(view.lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea) }, 3)).thenReturn(2);
 		assertEquals(-2, advance(view, NativeLexicalOps.regex("Ж.🧪")));
 	}
 
 	@Test
 	void anchoredPairsStayWithinLiteralRuns() {
 		var view = mock(NativeAdjacency.class);
-		int[] expected = { 2, scalar(0x1f9ea), scalar('Ж'), pairHash('a', 'b'), pairHash(0x1f9ea, 'Ж') };
+		int[] expected = { (7 << 16) | 2, scalar(0x1f9ea), scalar('Ж'), pairHash('a', 'b'), pairHash(0x1f9ea, 'Ж') };
 		when(view.lexicalMaskGap(7, expected, 3)).thenReturn(3);
 		assertEquals(-3, advance(view, NativeLexicalOps.regex("^ab..🧪Ж.")));
 		verify(view).lexicalMaskGap(7, expected, 3);
@@ -59,12 +58,13 @@ class LmdbDottedEvidenceTest {
 		for (String pattern : List.of("Ж.🧪", "^Ж..🧪.")) {
 			assertEquals(0, advance(view, NativeLexicalOps.regex(pattern)));
 		}
-		verify(view, times(2)).lexicalMaskGap(7, new int[] { 2, scalar('Ж'), scalar(0x1f9ea) }, 3);
+		verify(view).lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea) }, 3);
+		verify(view).lexicalMaskGap(7, new int[] { (5 << 16) | 2, scalar('Ж'), scalar(0x1f9ea) }, 3);
 		for (var op : List.of(NativeLexicalOps.starts("Ж.🧪"), NativeLexicalOps.ends("Ж.🧪"),
 				NativeLexicalOps.contains("Ж.🧪"))) {
 			var raw = mock(NativeAdjacency.class);
 			assertEquals(0, advance(raw, op));
-			verify(raw).lexicalMaskGap(7, new int[] { 2, scalar('Ж'), scalar(0x1f9ea),
+			verify(raw).lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea),
 					pairHash('Ж', '.'), pairHash('.', 0x1f9ea) }, 3);
 		}
 	}
@@ -83,7 +83,7 @@ class LmdbDottedEvidenceTest {
 		assertEquals(0, advance(view, NativeLexicalPipeline.compile(lower, name -> 0, op).operation()));
 		verifyNoInteractions(view);
 		assertEquals(0, advance(view, op));
-		verify(view).lexicalMaskGap(7, new int[] { 2, scalar('ж'), scalar(0x1f9ea) }, 3);
+		verify(view).lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('ж'), scalar(0x1f9ea) }, 3);
 	}
 
 	@Test

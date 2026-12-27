@@ -87,19 +87,40 @@ final class LmdbNativeKernelBindings {
 	static final class FilterHook {
 		final MaskedFilter source;
 		final KernelScalar.Binding scalar;
+		final NativeFoldedProbe.Prepared folded;
 		final int[] argSlots; // engine slots receiving testFilter's a0..aN, ascending mask order
 
 		FilterHook(MaskedFilter source, int[] argSlots) {
+			this(source, argSlots, prepareFolded(source.filter, argSlots));
+		}
+
+		private FilterHook(MaskedFilter source, int[] argSlots, NativeFoldedProbe.Prepared folded) {
+			this.folded = folded;
 			this.source = source;
 			this.scalar = source.filter.scalarBinding();
 			this.argSlots = argSlots;
 		}
 
+		private static NativeFoldedProbe.Prepared prepareFolded(NativeBooleanFilter filter, int[] slots) {
+			if (slots.length != 1) {
+				return null;
+			}
+			var recipe = LmdbNativeLexicalCandidates.foldedPageRecipe(filter, slots[0]);
+			return recipe != null ? NativeFoldedProbe.prepare(recipe) : null;
+		}
+
+		int[] foldedWords() {
+			return folded == null ? null : folded.words();
+		}
+
 		FilterHook bindForWorker(NativeScalarPlan.WorkerContext context) {
 			NativeBooleanFilter fork = source.filter.forkForParallelWorker(context);
-			return fork == null ? null
-					: new FilterHook(new MaskedFilter(fork, source.mask, source.adaptive, source.plannedDepth),
-							argSlots.clone());
+			return fork == null ? null : withFilter(fork, argSlots.clone());
+		}
+
+		FilterHook withFilter(NativeBooleanFilter fork, int[] slots) {
+			return new FilterHook(new MaskedFilter(fork, source.mask, source.adaptive, source.plannedDepth), slots,
+					folded);
 		}
 	}
 

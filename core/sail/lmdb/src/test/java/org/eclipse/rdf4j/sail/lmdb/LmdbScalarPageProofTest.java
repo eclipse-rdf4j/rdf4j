@@ -391,9 +391,12 @@ class LmdbScalarPageProofTest {
 				// Parallel partitions can end in a partial page. Check the actual incoming
 				// directory independently of the query counters on every worker configuration.
 				var backing = store.getBackingStore();
-				var base = backing.directAdjacencyStore().publishedStateForTest().base();
-				long ordinal = base.bindPredicate(backing.valueStore().getId(property));
-				long pages = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).pageCount();
+				long pages;
+				try (var read = backing.directAdjacencyStore().acquire(backing.getTripleStore().getDataRevision())) {
+					var base = read.base();
+					long ordinal = base.bindPredicate(backing.valueStore().getId(property));
+					pages = base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).pageCount();
+				}
 				assertThat(pages).isGreaterThanOrEqualTo(64);
 				for (String backend : List.of("automatic", "irKernel", "irKernelInterpreted", "batch")) {
 					var q = (SailTupleQuery) db.prepareTupleQuery(query);
@@ -512,26 +515,35 @@ class LmdbScalarPageProofTest {
 				assertThat(expected).extracting(row -> row.getValue("s"))
 						.containsExactly(blank, tied, tied, tied, later);
 				var alternatives = expected.subList(1, 4);
-				// Observe the cache before explaining the new needle so explanation cannot warm its own shape.
-				for (String needle : List.of("Ж", "Ω", "Ж")) {
+				// Ж and Я embed distinct scalar masks. Below U+0400 the one-character filter
+				// instead reads its needle from the binding, so Ω and ψ must share a kernel.
+				record Probe(String needle, int rows, boolean reuse) {
+				}
+				JaninoPipelineTestAccess.resetAll();
+				for (var probe : List.of(new Probe("Ж", 5, false), new Probe("Ω", 1, false),
+						new Probe("Ж", 5, true), new Probe("ψ", 0, true), new Probe("Я", 0, false),
+						new Probe("Ω", 1, true))) {
+					String needle = probe.needle();
 					String text = ordered.replace("Ж", needle) + " LIMIT 65536";
 					var query = (SailTupleQuery) db.prepareTupleQuery(text);
 					query.setLmdbResultCacheRequested(false);
 					query.setForcedLmdbExecutionStrategy("irKernel");
-					long before = cacheHits();
+					long hits = cacheCounter("hits:");
+					long misses = cacheCounter("misses:");
 					long opens = JaninoPipelineTestAccess.opened();
 					try (var result = query.evaluate(); var control = generic.prepareTupleQuery(text).evaluate()) {
 						var actual = result.stream().toList();
 						var wanted = control.stream().toList();
-						assertThat(actual).hasSize(needle.equals("Ω") ? 1 : 5)
+						assertThat(actual).hasSize(probe.rows())
 								.containsExactlyInAnyOrderElementsOf(wanted);
 						assertThat(actual).extracting(row -> row.getValue("s"))
 								.containsExactlyElementsOf(wanted.stream().map(row -> row.getValue("s")).toList());
 					}
 					assertThat(JaninoPipelineTestAccess.opened()).as(needle).isGreaterThan(opens);
-					if (needle.equals("Ω")) {
-						assertThat(cacheHits()).isGreaterThan(before);
-					}
+					// Check before explain can warm its own shape.
+					assertThat(cacheCounter("hits:") - hits).as("hits for %s", needle).isEqualTo(probe.reuse() ? 1 : 0);
+					assertThat(cacheCounter("misses:") - misses).as("misses for %s", needle)
+							.isEqualTo(probe.reuse() ? 0 : 1);
 					assertBackend(query.explain(Explanation.Level.Telemetry), "irKernel");
 				}
 				// The slice cuts through three equal keys. Any two distinct bindings from that tie are legal.
@@ -561,9 +573,10 @@ class LmdbScalarPageProofTest {
 		}
 	}
 
-	private static long cacheHits() {
+	private static long cacheCounter(String key) {
 		String summary = JaninoPipelineTestAccess.cacheSummary();
-		return Long.parseLong(summary, "hits:".length(), summary.indexOf(','), 10);
+		int begin = summary.indexOf(key) + key.length();
+		return Long.parseLong(summary, begin, summary.indexOf(',', begin), 10);
 	}
 
 	private void check(File dir, RepositoryConnection generic, boolean restored, String route) throws Exception {

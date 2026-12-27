@@ -182,6 +182,25 @@ final class LmdbNativeLexicalCandidates {
 			if (mask == null) {
 				return null;
 			}
+			return borrow(pattern.p.constant, pattern.o.slot, row, mask, capacity, exclusionsOnly, false);
+		}
+
+		// After exact membership and posting admission have declined, retain the original
+		// filter for every possible match. No prior learning or complete coverage is needed.
+		static MembershipFilter openExclusions(long predicate, int slot, NativeBooleanFilter filter, RowState row)
+				throws IOException {
+			if (!Start.unrestricted(row) || row.hashedExpressionDomains || !filter.capabilities().replaySafe()
+					|| !LmdbAdjacencyAggregatePlan.enabled()
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+				return null;
+			}
+			var condition = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(filter), slot);
+			var mask = condition == null ? null : condition.evidenceMask();
+			return mask == null ? null : borrow(predicate, slot, row, mask, 0, true, true);
+		}
+
+		private static MembershipFilter borrow(long predicate, int slot, RowState row, MaskTree mask, int capacity,
+				boolean exclusionsOnly, boolean requireGroups) throws IOException {
 			long bytes = 65536L + 256 + (capacity > 0
 					? 2L * PostingFilter.WINDOW * Long.BYTES + (long) capacity * Integer.BYTES
 					: 32L + 2L * SAMPLE * Long.BYTES);
@@ -195,21 +214,31 @@ final class LmdbNativeLexicalCandidates {
 				var cancellation = row.cursorCancellation();
 				cancellation.checkpointNow();
 				probe = row.source.newProbe(cancellation);
-				view = probe.adjacency(pattern.p.constant, false);
+				view = probe.adjacency(predicate, false);
 				cancellation.checkpointNow();
-				if (view != null) {
-					return new MembershipFilter(mask, memory, probe, view, capacity, pattern.o.slot, exclusionsOnly);
+				// Ask for a stable directory first. On a direct overlay even pageCount()
+				// could construct a merged domain, while a position lookup must decline.
+				if (view != null && (!requireGroups || view.shardStartPage(0) == 0
+						&& view.pageCount() >= NativeAdjacency.LEXICAL_GROUP_PAGES)) {
+					return new MembershipFilter(mask, memory, probe, view, capacity, slot, exclusionsOnly);
 				}
 			} catch (IOException | RuntimeException | Error failure) {
 				KernelRuntime.rethrowCloseFailureIfNotPrimary(release(view, probe, memory, failure), failure);
 				throw failure;
 			}
-			KernelRuntime.rethrowCloseFailure(release(null, probe, memory, null));
+			KernelRuntime.rethrowCloseFailure(release(view, probe, memory, null));
 			return null;
 		}
 
 		int decision(RowState row) {
-			long id = row.slots[slot];
+			return decision(row, row.slots[slot]);
+		}
+
+		boolean rejects(RowState row, long id) {
+			return decision(row, id) < 0;
+		}
+
+		private int decision(RowState row, long id) {
 			if (id <= 0) {
 				return 0;
 			}
@@ -247,6 +276,43 @@ final class LmdbNativeLexicalCandidates {
 				samples++;
 			}
 			return outcome;
+		}
+
+		// Consecutive keys may all belong to the same possible page. Sample two
+		// standard pages before retiring a probe with fewer than one in eight rejections.
+		boolean sparseRejections() {
+			if (samples < 2 * PostingFilter.WINDOW) {
+				return false;
+			}
+			boolean retire = misses * 8L > samples * 7L;
+			samples = 0;
+			misses = 0;
+			return retire;
+		}
+
+		// Preserve the untested suffix on retirement, including repeated graph bindings.
+		boolean exclude(NativeBatch batch, RowState row, NativeBooleanFilter filter) {
+			int kept = 0;
+			boolean retire = false;
+			for (int i = 0; i < batch.selectedCount; i++) {
+				row.cancellation.poll(i);
+				int physical = batch.selection[i];
+				if (!rejects(row, batch.get(slot, physical))) {
+					batch.selection[kept++] = physical;
+				}
+				if (sparseRejections()) {
+					int remaining = batch.selectedCount - i - 1;
+					System.arraycopy(batch.selection, i + 1, batch.selection, kept, remaining);
+					kept += remaining;
+					retire = true;
+					break;
+				}
+			}
+			if (kept < batch.selectedCount) {
+				filter.recordPageOutcome(false, batch.selectedCount - kept);
+				batch.selectedCount = kept;
+			}
+			return retire;
 		}
 
 		boolean unproductive() {
@@ -856,6 +922,7 @@ final class LmdbNativeLexicalCandidates {
 		private final KernelRuntime.MemoryAccount memory;
 		private static final long[] EMPTY_ROWS = new long[16];
 		private final int[] literalProbe;
+		private NativeLexicalProbe.WordTest wordTest;
 		private long skippedPages;
 		private final SharedPosting shared;
 		private int ordinal = -1;
@@ -875,18 +942,15 @@ final class LmdbNativeLexicalCandidates {
 				KernelRuntime.MemoryAccount memory, SharedPosting shared) {
 			this.shared = shared;
 			this.wildcard = wildcard;
-			// The choices are mandatory conjuncts. A case conversion may introduce absent raw text.
-			int[] probe = null;
-			for (int i = 0; i < choices.size && probe == null; i++) {
-				var option = choices.options[i];
-				if (option.mode() == CaseMode.NONE) {
-					probe = NativeLexicalProbe.compile(NativeLexicalOps.contains(option.needle()));
-				}
-			}
-			this.literalProbe = probe;
+			this.literalProbe = choices.literalProbe();
 			this.choices = choices;
 			this.row = row;
 			this.memory = memory;
+		}
+
+		@Override
+		public void specializeLiteral(int[] probe, NativeLexicalProbe.WordTest compiled) {
+			wordTest = probe != null && Arrays.equals(probe, literalProbe) ? compiled : null;
 		}
 
 		@Override
@@ -927,7 +991,8 @@ final class LmdbNativeLexicalCandidates {
 			// Generated scans may skip callbacks after earlier proofs. Use the positioned cursor,
 			// never a callback count or a worker-local page number.
 			var plane = wildcard.lexicalPlane();
-			if (plane != null && plane.lexicalMaskExcludesPage(page, literalProbe)) {
+			if (plane != null && (wordTest == null ? plane.lexicalMaskExcludesPage(page, literalProbe)
+					: plane.lexicalMaskExcludesPage(page, literalProbe, wordTest))) {
 				skippedPages++;
 				return EMPTY_ROWS;
 			}
@@ -3004,6 +3069,20 @@ final class LmdbNativeLexicalCandidates {
 			options[size++] = first;
 		}
 
+		// Every choice is required for FILTER success. A case conversion can introduce a scalar
+		// absent from the raw label, so it can drive a posting but cannot supply these bits.
+		int[] literalProbe() {
+			int[] required = null;
+			for (int i = 0; i < size; i++) {
+				var option = options[i];
+				if (option.mode() == CaseMode.NONE) {
+					var literal = NativeLexicalOps.contains(option.needle());
+					required = NativeLexicalProbe.conjoin(required, NativeLexicalProbe.compile(literal));
+				}
+			}
+			return required;
+		}
+
 		private boolean stopCollecting() {
 			return size == options.length || --remaining < 0;
 		}
@@ -3165,18 +3244,41 @@ final class LmdbNativeLexicalCandidates {
 		return choices;
 	}
 
+	// Direct folded scans may have useful scalar evidence even without a posting-sized
+	// needle. Keep this out of anchor collection, costing, union and membership lookup.
+	static Recipe foldedPageRecipe(NativeBooleanFilter filter, int slot) {
+		filter = LmdbNativeStructuralPlan.inspect(filter);
+		if (filter instanceof FragmentTruthFilter fragment) {
+			filter = fragment.exactFilter();
+		}
+		var plan = scalarPlan(filter, slot);
+		if (plan == null || plan.scalarOperation() != KernelScalar.Operation.CONTAINS) {
+			return null;
+		}
+		var recipe = containsRecipe(plan.expression(), plan, slot, 1);
+		return recipe != null && directFoldedStr(filter, recipe) ? recipe : null;
+	}
+
 	private static Recipe containsRecipe(ValueExpr expr, NativeScalarPlan plan, int slot) {
+		return containsRecipe(expr, plan, slot, 2);
+	}
+
+	private static Recipe containsRecipe(ValueExpr expr, NativeScalarPlan plan, int slot, int minimum) {
 		if (!(expr instanceof FunctionCall call) || call.getArgs().size() != 2
 				|| LmdbNativeFunctionLibrary.entry(call) == null
 				|| KernelScalar.operation(call) != KernelScalar.Operation.CONTAINS) {
 			return null;
 		}
-		return postingRecipe(call.getArgs().getFirst(),
-				LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1)), plan, slot);
+		return stringRecipe(call.getArgs().getFirst(),
+				LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1)), plan, slot, minimum);
 	}
 
 	private static Recipe postingRecipe(ValueExpr input, String needle, NativeScalarPlan plan, int slot) {
-		if (needle == null || needle.length() < 2 || needle.length() > 64) {
+		return stringRecipe(input, needle, plan, slot, 2);
+	}
+
+	private static Recipe stringRecipe(ValueExpr input, String needle, NativeScalarPlan plan, int slot, int minimum) {
+		if (needle == null || needle.length() < minimum || needle.length() > 64) {
 			return null;
 		}
 		var stored = LmdbNativeExpressionCompiler.storedString(input, plan.frozenSlotResolver(), Kind.CONTAINS, needle);

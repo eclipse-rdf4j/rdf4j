@@ -131,29 +131,33 @@ class LmdbMixedPostingAdmissionTest {
 				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 				assertThat(direct.snapshotMetrics().pass1SourceVisits).isZero();
 			}
-			var base = direct.publishedStateForTest().base();
-			assertThat(ApplierStepping.awaitCondition(
-					() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
-					30, TimeUnit.SECONDS)).isTrue();
-			assertThat(base.summaries().hasCompactPostings()).isTrue();
-			long ordinal = base.bindPredicate(values.getId(label));
-			assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(KEYS + (generation == 3 ? 2 : 3));
-			var plane = base.eager(ordinal, INCOMING);
-			if (generation == 0 && !fresh) {
-				assertThat(plane.changes).isNull();
-			} else {
-				assertThat(plane.changes).as("fresh=%s generation=%d", fresh, generation).isNotNull();
-				assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isTrue();
-				if (generation < 3) {
-					assertThat(plane.changes.exceptionCount()).isEqualTo(3);
+			LmdbInMemoryAdjacencyIndex base;
+			try (var read = direct.acquire(store.getBackingStore().getTripleStore().getDataRevision())) {
+				base = read.base();
+				assertThat(ApplierStepping.awaitCondition(
+						() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
+						30, TimeUnit.SECONDS)).isTrue();
+				assertThat(base.summaries().hasCompactPostings()).isTrue();
+				long ordinal = base.bindPredicate(values.getId(label));
+				assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(KEYS + (generation == 3 ? 2 : 3));
+				var plane = base.eager(ordinal, INCOMING);
+				if (generation == 0 && !fresh) {
+					assertThat(plane.changes).isNull();
+				} else {
+					assertThat(plane.changes).as("fresh=%s generation=%d", fresh, generation).isNotNull();
+					assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isTrue();
+					if (generation < 3) {
+						assertThat(plane.changes.exceptionCount()).isEqualTo(3);
+					}
 				}
-			}
-			if (generation == 1 && !fresh) {
-				assertThat(base.lexicalDiagnostics()).contains("postingRepairKeys=" + KEYS + ",",
-						"postingRepairReads=" + KEYS + ",");
-			} else if (generation > 0) {
-				assertThat(base.lexicalDiagnostics()).contains(generation == 3 ? "restored+replay" : "lexical=restored")
-						.doesNotContain("postingRepairReads=");
+				if (generation == 1 && !fresh) {
+					assertThat(base.lexicalDiagnostics()).contains("postingRepairKeys=" + KEYS + ",",
+							"postingRepairReads=" + KEYS + ",");
+				} else if (generation > 0) {
+					assertThat(base.lexicalDiagnostics())
+							.contains(generation == 3 ? "restored+replay" : "lexical=restored")
+							.doesNotContain("postingRepairReads=");
+				}
 			}
 			var original = List.of("urn:also", "urn:s:0");
 			var replacement = List.of("urn:new");
@@ -260,72 +264,76 @@ class LmdbMixedPostingAdmissionTest {
 					direct.pauseApplierForTest(false);
 				}
 			}
-			var base = direct.publishedStateForTest().base();
-			assertThat(ApplierStepping.awaitCondition(
-					() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
-					30, TimeUnit.SECONDS)).isTrue();
-			var values = store.getBackingStore().valueStore();
-			var ordinal = base.bindPredicate(values.getId(db.getValueFactory().createIRI("urn:mixed")));
-			if (restore) {
-				assertThat(base.lexicalDiagnostics()).contains(replay ? "lexical=restored+replay" : "lexical=restored")
-						.doesNotContain("postingRepairReads=");
-			}
-			var mixed = base.eager(ordinal, INCOMING);
-			assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(KEYS + 1);
-			if (!replay) {
-				assertThat(mixed.changes.exceptionCount()).isEqualTo(1);
-			}
-			var index = LmdbLexicalChanges.postings(mixed);
-			assertThat(index.hasTrigrams()).isTrue();
-			assertThat(account.searchBudgetRefusals()).isZero();
-			assertThat(account.searchHeapRefusals()).isZero();
-			// Make the changed posting the first query after replay. The unchanged needle
-			// must still carry both bindings while the replacement has only one.
-			for (String needle : List.of("\"The", "🐘The")) {
-				var expected = replay && needle.equals("\"The") ? List.of("urn:new")
-						: List.of("urn:first", "urn:second");
-				var result = query(db, "mixed", needle, expected);
-				var plan = result.toGenericPlanNode();
-				var ids = plan.getLongMetricActual("lexicalCandidateIdsActual");
-				System.out.printf("UNICODE restore=%s needle=%s ids=%s bytes=%d peak=%d%n", restore, needle, ids,
-						index.bytes(), account.highWaterBytes());
-				assertThat(result.toString()).contains("LEXICAL_CANDIDATES");
-				if (replay) {
-					// The original three candidates plus at most two signed corrections.
-					assertThat(ids).isBetween(1L, 5L);
-				} else {
-					assertThat(ids).isEqualTo(3L);
+			try (var read = direct.acquire(store.getBackingStore().getTripleStore().getDataRevision())) {
+				var base = read.base();
+				assertThat(ApplierStepping.awaitCondition(
+						() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
+						30, TimeUnit.SECONDS)).isTrue();
+				var values = store.getBackingStore().valueStore();
+				var ordinal = base.bindPredicate(values.getId(db.getValueFactory().createIRI("urn:mixed")));
+				if (restore) {
+					assertThat(base.lexicalDiagnostics())
+							.contains(replay ? "lexical=restored+replay" : "lexical=restored")
+							.doesNotContain("postingRepairReads=");
 				}
-			}
-			assertThat(query(db, "primary", "helmet", List.of("urn:s:0")).toString()).contains("LEXICAL_CANDIDATES");
-			if (generation == 1) {
-				direct.eagerFoldingForTest(false);
-				var vf = db.getValueFactory();
-				var title = vf.createIRI("urn:mixed");
-				try (var old = repository.getConnection(); var pin = direct.acquire(base.baseRevision())) {
-					old.begin(IsolationLevels.SNAPSHOT);
-					query(old, "mixed", "\"The", List.of("urn:first", "urn:second"));
-					db.begin();
-					db.remove((Resource) null, title, vf.createLiteral("\"The title"));
-					db.add(vf.createIRI("urn:new"), title, vf.createLiteral("\"The new title"));
-					db.commit();
-					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
-					query(db, "mixed", "\"The", List.of("urn:new"));
-					assertThat(query(old, "mixed", "\"The", List.of("urn:first", "urn:second")).toString())
-							.contains("LEXICAL_CANDIDATES");
-					AdjacencyEngagementTestAccess.foldHead(store);
-					var folded = direct.publishedStateForTest().base();
-					assertThat(folded.baseRevision()).isGreaterThan(base.baseRevision());
-					long next = folded.bindPredicate(values.getId(title));
-					assertThat(folded.keyDomain(next, INCOMING).keyCount()).isEqualTo(KEYS + 1);
-					var changed = query(db, "mixed", "\"The", List.of("urn:new"));
-					assertThat(changed.toString()).contains("LEXICAL_CANDIDATES");
-					assertThat(changed.toGenericPlanNode().getLongMetricActual("lexicalCandidateIdsActual"))
-							.isBetween(1L, 5L);
-					assertThat(query(old, "mixed", "\"The", List.of("urn:first", "urn:second")).toString())
-							.contains("LEXICAL_CANDIDATES");
-					assertThat(pin.base()).isSameAs(base);
-					old.rollback();
+				var mixed = base.eager(ordinal, INCOMING);
+				assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(KEYS + 1);
+				if (!replay) {
+					assertThat(mixed.changes.exceptionCount()).isEqualTo(1);
+				}
+				var index = LmdbLexicalChanges.postings(mixed);
+				assertThat(index.hasTrigrams()).isTrue();
+				assertThat(account.searchBudgetRefusals()).isZero();
+				assertThat(account.searchHeapRefusals()).isZero();
+				// Make the changed posting the first query after replay. The unchanged needle
+				// must still carry both bindings while the replacement has only one.
+				for (String needle : List.of("\"The", "🐘The")) {
+					var expected = replay && needle.equals("\"The") ? List.of("urn:new")
+							: List.of("urn:first", "urn:second");
+					var result = query(db, "mixed", needle, expected);
+					var plan = result.toGenericPlanNode();
+					var ids = plan.getLongMetricActual("lexicalCandidateIdsActual");
+					System.out.printf("UNICODE restore=%s needle=%s ids=%s bytes=%d peak=%d%n", restore, needle, ids,
+							index.bytes(), account.highWaterBytes());
+					assertThat(result.toString()).contains("LEXICAL_CANDIDATES");
+					if (replay) {
+						// The original three candidates plus at most two signed corrections.
+						assertThat(ids).isBetween(1L, 5L);
+					} else {
+						assertThat(ids).isEqualTo(3L);
+					}
+				}
+				assertThat(query(db, "primary", "helmet", List.of("urn:s:0")).toString())
+						.contains("LEXICAL_CANDIDATES");
+				if (generation == 1) {
+					direct.eagerFoldingForTest(false);
+					var vf = db.getValueFactory();
+					var title = vf.createIRI("urn:mixed");
+					try (var old = repository.getConnection(); var pin = direct.acquire(base.baseRevision())) {
+						old.begin(IsolationLevels.SNAPSHOT);
+						query(old, "mixed", "\"The", List.of("urn:first", "urn:second"));
+						db.begin();
+						db.remove((Resource) null, title, vf.createLiteral("\"The title"));
+						db.add(vf.createIRI("urn:new"), title, vf.createLiteral("\"The new title"));
+						db.commit();
+						AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+						query(db, "mixed", "\"The", List.of("urn:new"));
+						assertThat(query(old, "mixed", "\"The", List.of("urn:first", "urn:second")).toString())
+								.contains("LEXICAL_CANDIDATES");
+						AdjacencyEngagementTestAccess.foldHead(store);
+						var folded = direct.publishedStateForTest().base();
+						assertThat(folded.baseRevision()).isGreaterThan(base.baseRevision());
+						long next = folded.bindPredicate(values.getId(title));
+						assertThat(folded.keyDomain(next, INCOMING).keyCount()).isEqualTo(KEYS + 1);
+						var changed = query(db, "mixed", "\"The", List.of("urn:new"));
+						assertThat(changed.toString()).contains("LEXICAL_CANDIDATES");
+						assertThat(changed.toGenericPlanNode().getLongMetricActual("lexicalCandidateIdsActual"))
+								.isBetween(1L, 5L);
+						assertThat(query(old, "mixed", "\"The", List.of("urn:first", "urn:second")).toString())
+								.contains("LEXICAL_CANDIDATES");
+						assertThat(pin.base()).isSameAs(base);
+						old.rollback();
+					}
 				}
 			}
 		} finally {
