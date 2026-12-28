@@ -2730,6 +2730,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		RecordIterator broad = predicate > 0
 				? openCompletePredicateSlice(view, subject, predicate, object, context, explicit, null, cancellation)
 				: tryOpenUniversal(view, null, subject, predicate, object, context, explicit, cancellation);
+		if (broad == null) {
+			// A writer became dirty after the check above, so the caller must read this range from LMDB.
+			return null;
+		}
 		RecordIterator ordered = new LmdbDirectAdjacencySpillSortIterator(broad, range.indexFieldSeq(), cancellation);
 		return new LmdbKeyRangeFilteringIterator(ordered, range, cancellation);
 	}

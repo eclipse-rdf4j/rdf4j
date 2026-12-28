@@ -481,7 +481,7 @@ final class LmdbNativeChunkPipeline {
 				template[TripleIndex.CONTEXT_IDX] = boundOrZero(root.c, row);
 				targets = new ArrayList<>(1);
 			}
-			targets.add(new SipTarget(quadPos, seekable, template, keyIndex));
+			targets.add(new SipTarget(quadPos, seekable, template, keyIndex, rootIndex));
 		}
 		return targets == null ? null : targets.toArray(new SipTarget[0]);
 	}
@@ -518,16 +518,19 @@ final class LmdbNativeChunkPipeline {
 		final long[] template;
 		/** Position of this target's slot within the stage's ascending key-slot order (its {@code GroupKey} index). */
 		final int keyIndex;
+		/** The root index that makes this target seekable. The root scan can still open in another order. */
+		final String rootIndex;
 
 		SipTarget(int quadPos, boolean seekable, long[] template) {
-			this(quadPos, seekable, template, 0);
+			this(quadPos, seekable, template, 0, null);
 		}
 
-		SipTarget(int quadPos, boolean seekable, long[] template, int keyIndex) {
+		SipTarget(int quadPos, boolean seekable, long[] template, int keyIndex, String rootIndex) {
 			this.quadPos = quadPos;
 			this.seekable = seekable;
 			this.template = template;
 			this.keyIndex = keyIndex;
+			this.rootIndex = rootIndex;
 		}
 	}
 
@@ -536,6 +539,7 @@ final class LmdbNativeChunkPipeline {
 		LmdbNativeIdDomain domain;
 		final int quadPos;
 		final boolean seekable;
+		final String rootIndex;
 		final long[] template;
 		final FactorizedTail.MemoBudget budget;
 		final long retainedValues;
@@ -549,6 +553,7 @@ final class LmdbNativeChunkPipeline {
 			this.domain = domain;
 			this.quadPos = target.quadPos;
 			this.seekable = target.seekable;
+			this.rootIndex = target.rootIndex;
 			this.template = target.template;
 			this.budget = budget;
 			this.retainedValues = retainedValues;
@@ -845,7 +850,9 @@ final class LmdbNativeChunkPipeline {
 		/**
 		 * Applies the semi-join masks to one raw quad. A miss on a seekable mask after a run of consecutive misses
 		 * seeks the scan to the smallest mask key above the current one (ascending leading-field runs make everything
-		 * in between a guaranteed miss); a key beyond the largest mask key exhausts the scan entirely.
+		 * in between a guaranteed miss); a key beyond the largest mask key exhausts the scan entirely. Both conclusions
+		 * need the index order that the plan saw. The adjacency can become available after planning and then serve the
+		 * same scan in another order; the mask still filters its rows one by one.
 		 */
 		private int masksVerdict(int offset) {
 			for (int m = 0; m < masks.size();) {
@@ -872,6 +879,9 @@ final class LmdbNativeChunkPipeline {
 				metrics.recordChunkSipMaskedRow();
 				if (mask.seekable && ++consecutiveMaskMisses >= SEEK_COST_KEYS) {
 					consecutiveMaskMisses = 0;
+					if (mask.rootIndex == null || !mask.rootIndex.equals(cursor.indexName())) {
+						return MASK_SKIP;
+					}
 					if (!candidate) {
 						return MASK_EXHAUSTED;
 					}

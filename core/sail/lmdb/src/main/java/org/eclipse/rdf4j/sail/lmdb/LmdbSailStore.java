@@ -18693,10 +18693,6 @@ class LmdbSailStore implements SailStore {
 
 		StatementAccess declined(AdjacencyAccessObserver observer, StatementOrder order, long subj, long pred,
 				long obj, long context, boolean ranged) {
-			if (universalOrder) {
-				throw new IllegalStateException(
-						"Universal adjacency declined unsupported LMDB statement order " + order);
-			}
 			if (observer != null) {
 				observer.ineligible(ranged ? "INELIGIBLE_ADJACENCY[rangeOpenReturnedNull]"
 						: "INELIGIBLE_ADJACENCY[openReturnedNull]", order, subj, pred, obj, context);
@@ -18785,6 +18781,10 @@ class LmdbSailStore implements SailStore {
 		return LmdbPhysicalCostObjective.indexTraversalCost(profile, rows, 1D);
 	}
 
+	/**
+	 * Opens the LMDB scan. The adjacency can promise an order that no LMDB index has, and then decline the open because
+	 * a writer became dirty after the promise. The plan depends on that order, so the same rows are sorted into it.
+	 */
 	private RecordIterator openStatementIndex(Txn txn, boolean explicit, String preferred, StatementOrder order,
 			boolean encounterOrder, long subj, long pred, long obj, long context,
 			NativeLmdbQuerySource.CursorCancellation cancellation) throws IOException {
@@ -18795,8 +18795,20 @@ class LmdbSailStore implements SailStore {
 				return named;
 			}
 		}
-		return order == null ? tripleStore.getTriples(txn, subj, pred, obj, context, explicit, cancellation)
-				: tripleStore.getTriples(txn, order, subj, pred, obj, context, explicit, cancellation);
+		if (order == null) {
+			return tripleStore.getTriples(txn, subj, pred, obj, context, explicit, cancellation);
+		}
+		if (directAdjacency == null
+				|| tripleStore.statementAccessResiduals(txn, order, subj, pred, obj, context) >= 0) {
+			return tripleStore.getTriples(txn, order, subj, pred, obj, context, explicit, cancellation);
+		}
+		RecordIterator unordered = tripleStore.getTriples(txn, subj, pred, obj, context, explicit, cancellation);
+		try {
+			return new LmdbDirectAdjacencySpillSortIterator(unordered, order, cancellation);
+		} catch (RuntimeException | Error failure) {
+			KernelRuntime.closeCursor(unordered, failure);
+			throw failure;
+		}
 	}
 
 	private String compatibleIndex(Txn txn, StatementPattern pattern, StatementOrder order, boolean encounterOrder,

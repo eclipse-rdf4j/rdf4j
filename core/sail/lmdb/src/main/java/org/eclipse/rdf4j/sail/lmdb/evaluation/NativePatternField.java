@@ -366,6 +366,11 @@ final class PatternCursor implements AutoCloseable {
 				encounterOrderRequired);
 	}
 
+	/** The order of the scan that is open now, or an empty name when no scan is open. */
+	String indexName() {
+		return current == null ? "" : current.getIndexName();
+	}
+
 	RecordIterator openIterator(long context) throws IOException {
 		if (selectedAccess != null) {
 			return source.statementsUsingIndex(selectedAccess, null, range, encounterOrderRequired, subj, pred, obj,

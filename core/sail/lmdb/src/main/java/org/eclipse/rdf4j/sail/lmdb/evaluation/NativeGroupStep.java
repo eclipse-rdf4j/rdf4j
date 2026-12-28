@@ -3306,6 +3306,11 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		String indexName = row.source.indexName(order, pattern.s.lookup(row.slots), pattern.p.lookup(row.slots),
 				pattern.o.lookup(row.slots), pattern.c.lookup(row.slots));
+		if (indexName.isEmpty() && row.slots[groupSlots[0]] == UNKNOWN) {
+			// No access path has this order. The source could still sort the whole scan, but another group strategy is
+			// cheaper than that.
+			return null;
+		}
 		PatternPlan ordered = pattern.withOrder(order, indexName);
 		AggContext context = new AggContext(source, strictCompare, true);
 		try (NativeReplayBindingList.Builder results = collectResults()) {
