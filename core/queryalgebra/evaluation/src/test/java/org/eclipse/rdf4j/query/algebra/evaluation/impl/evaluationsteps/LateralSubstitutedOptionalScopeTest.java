@@ -15,11 +15,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.withSettings;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -27,7 +29,9 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -48,6 +52,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.BadlyDesignedLeftJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.HashJoinIteration;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.LeftJoinIterator;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -209,6 +214,50 @@ class LateralSubstitutedOptionalScopeTest {
 		assertThat(results).hasSize(1);
 		assertThat(results.get(0).getValue("y")).isEqualTo(OBJECT_2);
 		assertThat(results.get(0).getValue("o")).isEqualTo(OBJECT_2);
+	}
+
+	/** The store's batch join tests the condition itself, with the predicate that this step hands over. */
+	@Test
+	void lateralSubstitutedInputIsVisibleToTheConditionOfABatchJoin() {
+		StatementPattern leftArg = statementPattern("s", "a");
+		StatementPattern rightArg = statementPattern("s", "y");
+		BindingSetAssignment values = new BindingSetAssignment();
+		values.setBindingNames(Set.of("o"));
+		values.setBindingSets(List.of(new ListBindingSet(List.of("o"), OBJECT_2)));
+		Exists condition = new Exists(values);
+		LeftJoin leftJoin = new LeftJoin(leftArg, rightArg, condition);
+		new Lateral(new SingletonSet(), leftJoin, Set.of("o"));
+		AtomicReference<Predicate<BindingSet>> batchCondition = new AtomicReference<>();
+		BatchCorrelatedJoinProvider provider = new BatchCorrelatedJoinProvider() {
+			@Override
+			public boolean supports(QueryEvaluationStep rightStep, String[] sharedVariables, Mode mode,
+					boolean hasCondition) {
+				return hasCondition;
+			}
+
+			@Override
+			public CloseableIteration<BindingSet> tryBatchJoin(BatchCorrelationRequest request,
+					QueryEvaluationStep rightStep) {
+				batchCondition.set(request.condition());
+				return request.outer();
+			}
+		};
+		EvaluationStrategy strategy = mock(EvaluationStrategy.class,
+				withSettings().extraInterfaces(BatchCorrelatedJoinProvider.Host.class));
+		doReturn(provider).when((BatchCorrelatedJoinProvider.Host) strategy).batchCorrelatedJoinProvider();
+		QueryEvaluationContext context = new QueryEvaluationContext.Minimal(null);
+		QueryEvaluationStep operand = bindings -> rows(bindings);
+		QueryValueEvaluationStep conditionStep = bindings -> BooleanLiteral.valueOf(bindings.hasBinding("o"));
+		doReturn(operand).when(strategy).precompile(eq((TupleExpr) leftArg), eq(context));
+		doReturn(operand).when(strategy).precompile(eq((TupleExpr) rightArg), eq(context));
+		doReturn(conditionStep).when(strategy).precompile(eq((ValueExpr) condition), eq(context));
+
+		evaluate(LeftJoinQueryEvaluationStep.supply(strategy, leftJoin, context), lateralInput());
+
+		assertThat(batchCondition.get()).as("the batch join must be used").isNotNull();
+		assertThat(batchCondition.get().test(extend(lateralInput(), "y", OBJECT_2)))
+				.as("the condition must see the substituted ?o")
+				.isTrue();
 	}
 
 	@Test

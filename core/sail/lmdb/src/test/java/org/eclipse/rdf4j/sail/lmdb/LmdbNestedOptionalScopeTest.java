@@ -116,6 +116,60 @@ class LmdbNestedOptionalScopeTest {
 		assertThat(rows(engine, COPIES, query, directory)).containsExactlyElementsOf(expected);
 	}
 
+	/**
+	 * The FILTER of an OPTIONAL has one conjunct that reads the right side and one that reads only the left side. The
+	 * first can become a FILTER of the right side, and the second can then be tested on the left row alone.
+	 * <p>
+	 * The left side is {(a,1), (a,2), (b,1), (c,1), (d,2)} for (s, y), with k = y. For x, a has 4, c has 3 and d has 5,
+	 * and b has none.
+	 */
+	private static Stream<Arguments> mixedConditions() {
+		String one = "EXISTS { VALUES ?k { '1'^^xsd:int } }";
+		return Stream.of(
+				// ?x > 3 holds for a and d, the EXISTS for y=1
+				Arguments.of("?s ex:num ?x FILTER(?x > 3 && " + one + ")",
+						List.of("s=a x=4 y=1", "s=a y=2", "s=b y=1", "s=c y=1", "s=d y=2"), 1),
+				Arguments.of("?s ex:num ?x FILTER(?x > 3 && NOT " + one + ")",
+						List.of("s=a x=4 y=2", "s=a y=1", "s=b y=1", "s=c y=1", "s=d x=5 y=2"), 2),
+				Arguments.of("?s ex:num ?x MINUS { ?s ex:none ?z } FILTER(?x > 3 && ?y > 1)",
+						List.of("s=a x=4 y=2", "s=a y=1", "s=b y=1", "s=c y=1", "s=d x=5 y=2"), 2),
+				// every row of the right side has k=7 and no row of the left side has it, so no two rows are compatible
+				Arguments.of("?s ex:num ?x BIND('7'^^xsd:int AS ?k) FILTER(?x > 3 && " + one + ")",
+						List.of("s=a y=1", "s=a y=2", "s=b y=1", "s=c y=1", "s=d y=2"), 0))
+				.flatMap(testCase -> Stream.of(Engine.values())
+						.map(engine -> Arguments.of(engine, testCase.get()[0], testCase.get()[1], testCase.get()[2])));
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("mixedConditions")
+	void eachConjunctOfAMixedConditionReadsTheMergedRow(Engine engine, String optionalPart, List<String> expected,
+			int matched, @TempDir File directory) {
+		SailRepository repository = new SailRepository(engine.create(directory));
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			for (String fact : List.of("a pair 1", "a pair 2", "a num 4", "b pair 1", "c pair 1", "c num 3", "d pair 2",
+					"d num 5")) {
+				String[] terms = fact.split(" ");
+				connection.add(iri(terms[0]), iri(terms[1]), VF.createLiteral(Integer.parseInt(terms[2])));
+			}
+			connection.commit();
+			String prefixes = "PREFIX ex: <" + NS + "> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+			String pattern = "{ ?s ex:pair ?y BIND(?y AS ?k) OPTIONAL { " + optionalPart + " } ";
+			assertThat(rows(connection, prefixes + "SELECT ?s ?y ?x " + pattern + "}"))
+					.containsExactlyElementsOf(expected);
+			assertThat(rows(connection, prefixes + "SELECT (COUNT(*) AS ?n) " + pattern + "FILTER(?x + 0 > 0) }"))
+					.containsExactly("n=" + matched);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static List<String> rows(SailRepositoryConnection connection, String query) {
+		try (TupleQueryResult result = connection.prepareTupleQuery(query).evaluate()) {
+			return result.stream().map(LmdbNestedOptionalScopeTest::row).sorted().toList();
+		}
+	}
+
 	private static List<String> rows(Engine engine, int copies, String query, File directory) {
 		SailRepository repository = new SailRepository(engine.create(directory));
 		try (SailRepositoryConnection connection = repository.getConnection()) {

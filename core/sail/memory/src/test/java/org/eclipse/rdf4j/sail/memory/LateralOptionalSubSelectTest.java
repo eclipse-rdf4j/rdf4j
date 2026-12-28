@@ -137,6 +137,24 @@ class LateralOptionalSubSelectTest {
 	}
 
 	@Test
+	void lateralOptionalConditionSeesTheSubstitutedInputWhenTheOptionalPartIsReplayed() {
+		// RAND() in the optional part makes the engine evaluate that part once and replay its rows. RAND() < 2 is
+		// always true and only keeps the condition at the OPTIONAL, so the rows are those of the test above.
+		String query = PREFIX + """
+				SELECT ?s ?o ?y {
+				   ?s ex:predicate ?o
+				   LATERAL {
+				     OPTIONAL { ?s ex:predicate ?y BIND(RAND() AS ?r) FILTER(IF(RAND() < 2, ?y = ?o, false)) }
+				   }
+				}
+				""";
+		assertThat(rows(query)).containsExactly(
+				"{o=http://example.org/object1, s=http://example.org/subject1, y=http://example.org/object1}",
+				"{o=http://example.org/object2, s=http://example.org/subject2, y=http://example.org/object2}",
+				"{o=http://example.org/object3, s=http://example.org/subject3, y=http://example.org/object3}");
+	}
+
+	@Test
 	void optionalOverLimitedSubSelectOutsideLateralKeepsBottomUpSemantics() {
 		// Without LATERAL the sub-select is a scope boundary: LIMIT 1 picks one label for the whole query, which is
 		// compatible with subject1 only; the other rows stay bare.

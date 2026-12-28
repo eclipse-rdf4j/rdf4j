@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.BuiltinFunctionErrors;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
@@ -142,9 +143,10 @@ public class ConjunctiveConstraintSplitterOptimizer implements QueryOptimizer {
 					}
 				}
 				if (condition != null && analysis.leftJoinConditionUsesLeftFrame(node) != analysis
-						.leftJoinConditionUsesLeftFrame(node, condition)) {
-					// Removing a right-observing conjunct must not switch the remaining condition from the
-					// matched frame to old left values. Keep the original gate as one semantic unit.
+						.leftJoinConditionUsesLeftFrame(node, condition)
+						&& !hasSameAnswerOnLeftRow(condition, arg, rightInput, rightFacts)) {
+					// Without its right-observing conjuncts the remaining condition is tested on the left row, not on
+					// the matched row. Where the two rows can differ, keep the original gate as one semantic unit.
 					return;
 				}
 				for (RelocatedConstraint constraint : relocatedConstraints) {
@@ -166,6 +168,32 @@ public class ConjunctiveConstraintSplitterOptimizer implements QueryOptimizer {
 			} else {
 				conjunctiveConstraints.add(valueExpr);
 			}
+		}
+
+		/**
+		 * Whether a condition, of which the left operand binds every name, has the same answer on the left row as on
+		 * every matched row. That holds if the right operand cannot bind, overwrite or drop a name that the condition
+		 * reads: the matched row then has the value of the left row. The outputs count as well as the overwritten
+		 * names, because the facts do not report the alias of a projection as an overwritten name.
+		 * <p>
+		 * The left row can be tested before the right operand is opened, so also when it has no match. A function call
+		 * that can end the whole query must not be reached for such a row. A UNION that is a scope of its own keeps the
+		 * gate too: below a FILTER it would no longer count as an operand that is evaluated without the left row.
+		 */
+		private static boolean hasSameAnswerOnLeftRow(ValueExpr condition, TupleExpr arg,
+				QueryAlgebraBindingAnalysis.ReadOnlyContext rightInput,
+				QueryAlgebraBindingAnalysis.OutputFacts rightFacts) {
+			if (TupleExprs.isVariableScopeChange(arg)) {
+				return false;
+			}
+			for (String name : TupleExprs.conditionBindingDomain(condition).names()) {
+				if (rightFacts.possibleOutputs().contains(name) || rightFacts.overwrittenInputNames().contains(name)
+						|| rightInput.maybeBoundNames().contains(name)
+								&& !rightFacts.retainedInputNames().contains(name)) {
+					return false;
+				}
+			}
+			return BuiltinFunctionErrors.areRowLocal(condition);
 		}
 
 		/**

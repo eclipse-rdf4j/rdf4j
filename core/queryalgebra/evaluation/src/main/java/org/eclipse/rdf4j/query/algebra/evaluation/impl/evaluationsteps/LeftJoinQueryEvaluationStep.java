@@ -323,7 +323,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		// row's binding of a name its own left side does not assure, so such operands are replayed as well.
 		if (replay) {
 			QueryValueEvaluationStep scopedCondition = leftJoin.hasCondition()
-					? new ScopedQueryValueEvaluationStep(leftJoin.getBindingNames(),
+					? new ScopedQueryValueEvaluationStep(conditionScopeBindingNames(leftJoin),
 							scopedOccurrence(strategy.precompile(leftJoin.getCondition(), context), context))
 					: null;
 			List<String> joinAttributes = List.of(HashJoinIteration.hashJoinAttributeNames(leftJoin));
@@ -380,7 +380,8 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 								condition != null)) {
 					leftJoin.setAlgorithm(BatchCorrelatedJoinProvider.class.getSimpleName());
 					Predicate<BindingSet> batchCondition = condition == null ? null
-							: new ScopedQueryValueEvaluationStep(leftJoin.getBindingNames(), condition).asPredicate();
+							: new ScopedQueryValueEvaluationStep(conditionScopeBindingNames(leftJoin), condition)
+									.asPredicate();
 					QueryEvaluationStep batchStep = bs -> {
 						for (String name : guardNames) {
 							if (bs.hasBinding(name)) {

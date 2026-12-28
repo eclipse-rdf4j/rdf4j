@@ -21,6 +21,7 @@ import static org.mockito.Mockito.mock;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -123,6 +124,31 @@ class LeftJoinQueryEvaluationStepTest {
 				new Exists(statementPattern("right", "hidden")));
 		assertFalse(OptionalConditionEvaluation.canPrefilter(implicit),
 				"the condition can observe right-only structural inputs absent before the right evaluation");
+	}
+
+	@Test
+	void prefilterConditionSeesTheTargetOfABindOnTheLeft() {
+		Extension left = new Extension(statementPattern("root", "left"), new ExtensionElem(Var.of("root"), "copy"));
+		LeftJoin join = new LeftJoin(left, statementPattern("root", "right"), new Bound(Var.of("copy")));
+		Value root = VALUE_FACTORY.createIRI("urn:root");
+		QueryBindingSet row = new QueryBindingSet(4);
+		row.addBinding("root", root);
+		row.addBinding("left", VALUE_FACTORY.createLiteral("left"));
+		row.addBinding("copy", root);
+		row.addBinding("sibling", root);
+		AtomicReference<BindingSet> conditionInput = new AtomicReference<>();
+		QueryEvaluationStep prepared = LeftJoinQueryEvaluationStep.determineRightEvaluationStep(join,
+				bindings -> new CloseableIteratorIteration<>(List.of(bindings).iterator()), bindings -> {
+					conditionInput.set(new QueryBindingSet(bindings));
+					return BooleanLiteral.valueOf(bindings.hasBinding("copy"));
+				}, join.getBindingNames());
+		assertTrue(prepared instanceof PreFilterQueryEvaluationStep);
+
+		try (var iteration = prepared.evaluate(row)) {
+			assertTrue(iteration.hasNext(), "the condition must see the copy that BIND made");
+		}
+		assertEquals(Set.of("root", "left", "copy"), Set.copyOf(conditionInput.get().getBindingNames()),
+				"the names of the join are in scope, an inherited name of a sibling is not");
 	}
 
 	@Test
