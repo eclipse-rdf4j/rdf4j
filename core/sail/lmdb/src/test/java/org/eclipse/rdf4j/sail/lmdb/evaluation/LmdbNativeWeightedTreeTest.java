@@ -30,6 +30,7 @@ import java.util.HashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -118,6 +119,55 @@ class LmdbNativeWeightedTreeTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	/** The tree revisits a shared node once per path to it. Long chains must be priced by paths, not by edges. */
+	@Test
+	void leavesLongChainsOverSharedNodesToOtherStrategies(@TempDir File dataDir) {
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				var vf = connection.getValueFactory();
+				var knows = vf.createIRI("urn:ex:knows");
+				connection.begin();
+				for (int from = 0; from < 500; from++) {
+					for (int i = 0; i < 10; i++) {
+						connection.add(vf.createIRI("urn:ex:n" + from), knows,
+								vf.createIRI("urn:ex:n" + (from * 7 + i * 31) % 500));
+					}
+				}
+				connection.add(vf.createIRI("urn:ex:lonely"), vf.createIRI("urn:ex:rare"), vf.createIRI("urn:ex:x"));
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				// Every node has ten outgoing edges, so each further hop multiplies the count by ten.
+				assertThat(chainStrategy(connection, "*", 3, "", 500_000L)).contains("strategy: structuralCount(");
+				assertThat(chainStrategy(connection, "*", 7, "", 5_000_000_000L))
+						.doesNotContain("strategy: structuralCount(");
+				assertThat(chainStrategy(connection, "DISTINCT ?v0", 6, "?v6 :rare ?z", 0L))
+						.doesNotContain("strategy: structuralCount(");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static String chainStrategy(SailRepositoryConnection connection, String argument, int hops, String tail,
+			long expected) {
+		var sparql = new StringBuilder("PREFIX : <urn:ex:> SELECT (COUNT(" + argument + ") AS ?c) WHERE { ");
+		for (int i = 0; i < hops; i++) {
+			sparql.append("?v").append(i).append(" :knows ?v").append(i + 1).append(" . ");
+		}
+		var query = connection.prepareTupleQuery(sparql + tail + " }");
+		try (var rows = query.evaluate()) {
+			assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+		}
+		return query.explain(Explanation.Level.Telemetry).toString();
 	}
 
 	private static void checkUnforced(SailRepositoryConnection connection, String body, long expected) {
