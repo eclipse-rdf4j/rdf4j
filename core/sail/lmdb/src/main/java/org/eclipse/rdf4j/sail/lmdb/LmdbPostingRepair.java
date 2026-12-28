@@ -133,52 +133,94 @@ final class LmdbPostingRepair {
 	// incomplete proof must never invalidate the already completed primary owners.
 	boolean additional(LmdbInMemoryAdjacencyIndex base, int slot, long count, LmdbCharacterSummary target,
 			LmdbLexicalChanges changes) throws IOException {
-		int limit = Math.min(snapshot.availableWorkers(), LmdbLexicalBuildCoordinator.repairWorkerLimit());
-		for (int width = (int) Math.min(limit, Math.max(1, count / MIN_SLICE_KEYS)); width > 0; width--) {
-			try (var reservation = width == 1 ? account.buildScratch(LANE_BYTES, current)
-					: account.tryReserveLexicalScratch(width * LANE_BYTES)) {
-				if (reservation == null) {
-					continue;
-				}
-				var nextRepair = new LmdbPostingRepair(snapshot, account, current, width,
-						LmdbLexicalBuildCoordinator.repairSampling(account, count), reservation);
-				try {
-					if (!nextRepair.add(base, slot, target, changes) || !nextRepair.finish()) {
-						if (!nextRepair.current()) {
-							LmdbLexicalCoverage.restoreDecision(slot, "supplement-interrupted");
+		return new Supplements(snapshot, account, current, this).build(base, slot, count, target, changes);
+	}
+
+	// Fresh builds have no primary repair wave. Use the same one-owner admission,
+	// worker partition and verification, but report the extra dictionary work separately.
+	static final class Supplements {
+		private final ValueStore.LexicalBuildSnapshot snapshot;
+		private final LmdbAdjacencyMemoryAccount account;
+		private final BooleanSupplier current;
+		private final LmdbPostingRepair primary;
+		long keys;
+		long reads;
+		int added;
+
+		Supplements(ValueStore.LexicalBuildSnapshot snapshot, LmdbAdjacencyMemoryAccount account,
+				BooleanSupplier current, LmdbPostingRepair primary) {
+			this.snapshot = snapshot;
+			this.account = account;
+			this.current = current;
+			this.primary = primary;
+		}
+
+		void decision(int slot, String reason) {
+			if (primary != null) {
+				LmdbLexicalCoverage.restoreDecision(slot, reason);
+			} else if (LmdbLexicalCoverage.traceBuild()) {
+				LmdbLexicalCoverage.buildDecision(slot, reason);
+			}
+		}
+
+		boolean build(LmdbInMemoryAdjacencyIndex base, int slot, long count, LmdbCharacterSummary target,
+				LmdbLexicalChanges changes) throws IOException {
+			int limit = Math.min(snapshot.availableWorkers(), LmdbLexicalBuildCoordinator.repairWorkerLimit());
+			for (int width = (int) Math.min(limit, Math.max(1, count / MIN_SLICE_KEYS)); width > 0; width--) {
+				try (var reservation = width == 1 ? account.buildScratch(LANE_BYTES, current)
+						: account.tryReserveLexicalScratch(width * LANE_BYTES)) {
+					if (reservation == null) {
+						continue;
+					}
+					var nextRepair = new LmdbPostingRepair(snapshot, account, current, width,
+							LmdbLexicalBuildCoordinator.repairSampling(account, count), reservation);
+					try {
+						if (!nextRepair.add(base, slot, target, changes) || !nextRepair.finish()) {
+							decision(slot, nextRepair.current() ? "supplement-declined" : "supplement-interrupted");
+							return false;
 						}
-						return false;
-					}
-					if (nextRepair.proofs != null) {
-						// A single additional owner can contribute at most one proof.
-						nextRepair.proofs.next = proofs;
-						proofs = nextRepair.proofs;
-						nextRepair.proofs = null;
-					}
-					added++;
-					LmdbLexicalCoverage.restoreDecision(slot, "supplement-built");
-					return true;
-				} finally {
-					nextRepair.closePool();
-					for (var proof = nextRepair.proofs; proof != null; proof = proof.next) {
-						proof.charge.close();
-					}
-					keys += nextRepair.keys;
-					reads += nextRepair.reads;
-					seeks += nextRepair.seeks;
-					advances += nextRepair.advances;
-					resumed += nextRepair.resumed;
-					peak = Math.max(peak, nextRepair.peak);
-					splitOwners += nextRepair.splitOwners;
-					if (nextRepair.largestKeys > largestKeys) {
-						largestKeys = nextRepair.largestKeys;
-						largestReaders = nextRepair.largestReaders;
+						if (primary != null) {
+							if (nextRepair.proofs != null) {
+								// A single additional owner can contribute at most one proof.
+								nextRepair.proofs.next = primary.proofs;
+								primary.proofs = nextRepair.proofs;
+								nextRepair.proofs = null;
+							}
+							primary.added++;
+						}
+						added++;
+						decision(slot, "supplement-built");
+						return true;
+					} finally {
+						nextRepair.closePool();
+						for (var proof = nextRepair.proofs; proof != null; proof = proof.next) {
+							proof.charge.close();
+						}
+						keys += nextRepair.keys;
+						reads += nextRepair.reads;
+						if (primary != null) {
+							primary.recordSupplement(nextRepair);
+						}
 					}
 				}
 			}
+			decision(slot, limit == 0 ? "no-reader" : "scratch-refused");
+			return false;
 		}
-		LmdbLexicalCoverage.restoreDecision(slot, limit == 0 ? "no-reader" : "scratch-refused");
-		return false;
+	}
+
+	private void recordSupplement(LmdbPostingRepair nextRepair) {
+		keys += nextRepair.keys;
+		reads += nextRepair.reads;
+		seeks += nextRepair.seeks;
+		advances += nextRepair.advances;
+		resumed += nextRepair.resumed;
+		peak = Math.max(peak, nextRepair.peak);
+		splitOwners += nextRepair.splitOwners;
+		if (nextRepair.largestKeys > largestKeys) {
+			largestKeys = nextRepair.largestKeys;
+			largestReaders = nextRepair.largestReaders;
+		}
 	}
 
 	boolean current() {

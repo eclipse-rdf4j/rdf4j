@@ -486,6 +486,9 @@ final class LmdbAdjacencyCheckpoint {
 		}
 		var budget = account.mappingBudget(target.headroom());
 		var restored = new LmdbSnapshotFiles.Work();
+		// Recreate derived mixed correction sets against the newly mapped page geometry
+		// before reading the authenticated companion, just as on a strict restart.
+		restored.requireExistingPostings = base.summaries() != null && base.summaries().needsFreshCompanion();
 		try (var mapped = files.load(written, configuration, cut, base.coverage(), target.regionBytes(),
 				projection, restored, budget)) {
 			LmdbSnapshotCodec.check(mapped.statementCount() == base.statementCount()
@@ -495,10 +498,12 @@ final class LmdbAdjacencyCheckpoint {
 									&& mapped.summaries().knownPages() == base.summaries().knownPages()));
 			// A whole-base exchange must retain the complete serving coverage. If its just-written
 			// companion is absent, stale or declined, keep the existing scanned index instead.
-			if (base.summaries() != null && base.summaries().hasCompactPostings()) {
+			if (restored.requireExistingPostings) {
 				LmdbSnapshotCodec.check(compact != null && !restored.stalePostings
 						&& files.loadRecovered(written, compact, mapped, restored, budget)
-						&& restored.typedCompanion && !restored.refusedCompact && !restored.repairCompact);
+						&& restored.typedCompanion && !restored.staleRegularStamp
+						&& !restored.refusedCompact && !restored.repairCompact);
+				mapped.summaries().requireExistingPostings();
 			}
 			LmdbPagedCsfBaseBuilder.buildDegreeSynopses(mapped, budget);
 			LmdbSnapshotCodec.checkCancelled();
@@ -621,13 +626,13 @@ final class LmdbAdjacencyCheckpoint {
 				return;
 			}
 			written = files.saveCurrent(base, configuration, work);
-			if (base.baseRevision() == 0 && base.summaries() != null && base.summaries().hasCompactPostings()) {
+			if (base.baseRevision() == 0 && base.summaries() != null && base.summaries().needsFreshCompanion()) {
 				try {
 					compact = files.saveRecovered(base, written);
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
 					LmdbSnapshotCodec.checkCancelled();
-					logger.info("Cannot save optional compact postings for {}: {}", account.repositoryId(),
+					logger.info("Cannot save optional companion postings for {}: {}", account.repositoryId(),
 							unavailable.toString());
 				}
 			}

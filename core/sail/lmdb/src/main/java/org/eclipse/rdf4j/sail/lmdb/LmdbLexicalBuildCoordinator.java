@@ -2215,6 +2215,32 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		boolean attached = false;
 		try {
 			install(base, predicateCount, table);
+			if (table != null && transferred && minimumPostingKeys > MIN_POSTING_KEYS
+					&& LmdbTrigramIndex.unicodeEnabled() && !LmdbTrigramIndex.digitsEnabled() && !stop) {
+				// All producer threads have joined and install has retained the page facts. Release
+				// the temporary publication promises before repricing skipped incoming domains.
+				throwFailure(releaseFragments());
+				releaseWriters(0);
+				if (mixedOffer != null) {
+					mixedOffer.account.finishHeadroom();
+				}
+				var supplements = new LmdbPostingRepair.Supplements(snapshot, account, () -> !stop, null);
+				long started = System.nanoTime();
+				long before = table.bytes;
+				try {
+					table.supplementFresh(base, this, supplements);
+				} catch (IOException failure) {
+					logger.warn("Cannot complete optional fresh posting supplements for revision {}",
+							base.baseRevision(), failure);
+				}
+				long elapsed = millis(System.nanoTime() - started);
+				result += ", lexicalSupplemented=" + supplements.added + ", supplementKeys=" + supplements.keys
+						+ ", supplementReads=" + supplements.reads + ", supplementMillis=" + elapsed;
+				logger.info("Adjacency lexical supplements: owners={} keys={} dictionaryReads={} retainedBytes={} "
+						+ "elapsedMillis={}", supplements.added, supplements.keys, supplements.reads,
+						table.bytes - before,
+						elapsed);
+			}
 			synchronized (this) {
 				if (stop || Thread.currentThread().isInterrupted()) {
 					result = "cancelled";
@@ -2231,6 +2257,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				table.close();
 			}
 		}
+	}
+
+	// Keep the frozen source and grant decisions until all supplements have been considered.
+	boolean skippedPostingOwner(int slot, long keys) {
+		return !stop && keys >= MIN_POSTING_KEYS && keys < minimumPostingKeys
+				&& literalSource(slot / 4, slot % 4) == 0 && characterSource(slot / 4, slot % 4) == 0
+				&& (mixedOffer == null || !mixedOffer.includes(slot));
 	}
 
 	// Classification runs only during the detailed census, after publication has drained the workers.
@@ -2677,6 +2710,26 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
+	private Throwable releaseFragments() {
+		Throwable cleanup = null;
+		for (int i = 0; i < fragments.length; i++) {
+			Fragment f = fragments[i];
+			if (f != null) {
+				fragments[i] = null;
+				if (f.runs != null) {
+					for (var runs : f.runs) {
+						if (runs != null) {
+							cleanup = close(cleanup, runs.charge::close);
+						}
+					}
+				}
+				cleanup = close(cleanup, f.index::close);
+				cleanup = close(cleanup, f.charge::close);
+			}
+		}
+		return cleanup;
+	}
+
 	private void discard() {
 		synchronized (draining) {
 			synchronized (this) {
@@ -2694,22 +2747,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					mixedOffer.account.finishHeadroom();
 				}
 			}
-			Throwable cleanup = null;
-			for (int i = 0; i < fragments.length; i++) {
-				Fragment f = fragments[i];
-				if (f != null) {
-					fragments[i] = null;
-					if (f.runs != null) {
-						for (var runs : f.runs) {
-							if (runs != null) {
-								cleanup = close(cleanup, runs.charge::close);
-							}
-						}
-					}
-					cleanup = close(cleanup, f.index::close);
-					cleanup = close(cleanup, f.charge::close);
-				}
-			}
+			Throwable cleanup = releaseFragments();
 			if (scalarGroups != null) {
 				for (var groups : scalarGroups) {
 					if (groups != null) {

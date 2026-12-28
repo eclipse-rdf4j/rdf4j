@@ -231,6 +231,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return false;
 	}
 
+	// Both kinds are omitted from a fresh primary. Derived mixed owners have no additive
+	// character proof, so only their posting payload belongs in the typed companion.
+	boolean needsFreshCompanion() {
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (postingOwner(slot)) {
+				var plane = planes[slot];
+				var owner = LmdbLexicalChanges.postings(plane);
+				if (owner.hasCompactPostings()
+						|| replaced == null && plane.changes != null && plane.changes.derived()
+								&& owner.hasTrigrams()) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	void writeRecovered(LmdbSnapshotOutput out, byte[] compactStamp) throws IOException {
 		boolean any = false;
 		for (int slot = 0; slot < planes.length; slot++) {
@@ -249,8 +266,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				any = true;
 				continue;
 			}
-			// On a fresh save all ordinary owners are in the primary descriptor.
-			if (!owner.hasTrigrams() || replaced == null && compactStamp != null) {
+			// A fresh typed companion must not repeat trigrams written into the primary.
+			if (!owner.hasTrigrams() || replaced == null && compactStamp != null
+					&& (p.changes == null || !p.changes.derived())) {
 				continue;
 			}
 			// Do not duplicate compatible primary owners. Keep previously loaded companion owners
@@ -319,6 +337,93 @@ final class LmdbPageSummaries implements AutoCloseable {
 		p.changes = null;
 		p.bytes -= released;
 		bytes -= released;
+	}
+
+	// The fresh table is still private. Reprice only the domains skipped by the initial
+	// forecast, after the higher priority searches and page summaries have been funded.
+	void supplementFresh(LmdbInMemoryAdjacencyIndex base, LmdbLexicalBuildCoordinator build,
+			LmdbPostingRepair.Supplements supplements) throws IOException {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		for (int slot = incoming; slot < planes.length && !Thread.currentThread().isInterrupted(); slot += 4) {
+			Plane plane = planes[slot];
+			if (plane == null || plane.known != plane.pages || plane.literals == 0 || plane.changes != null
+					|| plane.sharesCharacters() || plane.firstSlot >= 0 && plane.firstSlot != slot) {
+				continue;
+			}
+			var domain = base.keyDomain(slot / 4, incoming);
+			long keys = domain.keyCount();
+			if (!build.skippedPostingOwner(slot, keys)) {
+				continue;
+			}
+			if (keys > LmdbLexicalBuildCoordinator.repairKeyCapacity(account)) {
+				supplements.decision(slot, "retained-capacity");
+				continue;
+			}
+			long growth;
+			if (plane.characters != null) {
+				var original = plane.characters;
+				if (plane.literals != plane.pages || original.hasTrigrams() || original.hasCompactPostings()
+						|| !original.covers(base.csfBase().quadCount(slot / 4, incoming))) {
+					continue;
+				}
+				original.offerMissingPostings();
+				try (var copy = original.copyForPostingRepair(account, false)) {
+					if (copy == null) {
+						supplements.decision(slot, "owner-copy-refused");
+						continue;
+					}
+					if (!supplements.build(base, slot, keys, copy, null)) {
+						continue;
+					}
+					long before = original.bytes();
+					original.takePostings(copy);
+					growth = original.bytes() - before;
+				} finally {
+					original.cancelPostingRepair();
+				}
+				// A shared plane already observes the owner's size. Distinct borrower planes
+				// retain the same character object, but keep their own local footprint.
+				for (int i = slot + 4; i < planes.length; i += 4) {
+					var alias = planes[i];
+					if (alias != null && alias.characters == original && alias != plane
+							&& (alias.firstSlot < 0 || alias.firstSlot == i)) {
+						alias.bytes += growth;
+					}
+				}
+			} else {
+				if (plane.firstSlot >= 0 || plane.pages == plane.literals || plane.sum < 0
+						|| plane.pages - plane.literals > LmdbLexicalChanges.BATCH_SIZE
+						|| base.planeStatistics() == null) {
+					continue;
+				}
+				long predicate = base.predicateCatalog().rawForOrdinal(slot / 4);
+				if (base.planeStatistics().inlineLiteralRoots(predicate) < 0) {
+					continue;
+				}
+				plane.changes = LmdbLexicalChanges.missingMixed(plane, domain, predicate, base.planeStatistics(),
+						account);
+				if (plane.changes == null) {
+					continue;
+				}
+				boolean accepted = false;
+				try {
+					var candidate = LmdbLexicalChanges.postings(plane);
+					accepted = supplements.build(base, slot, keys, candidate, plane.changes);
+					if (!accepted) {
+						continue;
+					}
+					candidate.cancelPostingRepair();
+					growth = plane.changes.bytes();
+				} finally {
+					if (!accepted) {
+						plane.changes.close();
+						plane.changes = null;
+					}
+				}
+			}
+			plane.bytes += growth;
+			bytes += growth;
+		}
 	}
 
 	// Called on the verified private base, after loading any compatible companion and projections.

@@ -69,6 +69,7 @@ import ch.qos.logback.core.read.ListAppender;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", value = "true")
 class LmdbPostingSectionTest {
+	private static final int SNAPSHOT_FORMAT = 9;
 	private static final int N = 262144;
 	@TempDir
 	static Path seedRoot;
@@ -233,7 +234,7 @@ class LmdbPostingSectionTest {
 	private void assertLayout(boolean split) throws Exception {
 		try (var in = new DataInputStream(Files.newInputStream(dir.toPath().resolve("adjacency.snapshot.meta")))) {
 			in.readLong();
-			assertEquals(8, in.readInt());
+			assertEquals(SNAPSHOT_FORMAT, in.readInt());
 			in.skipNBytes(Long.BYTES + 32);
 			assertEquals(split ? 1 : 0, in.readUnsignedByte());
 		}
@@ -392,7 +393,7 @@ class LmdbPostingSectionTest {
 		final int hash = 32;
 		byte[] bytes = Files.readAllBytes(file);
 		var data = ByteBuffer.wrap(bytes);
-		assertEquals(8, data.getInt(Long.BYTES));
+		assertEquals(SNAPSHOT_FORMAT, data.getInt(Long.BYTES));
 		int trailer = hash * Math.ceilDiv(bytes.length, frame + hash);
 		int length = bytes.length - trailer;
 		var sha = LmdbSnapshotCodec.sha256();

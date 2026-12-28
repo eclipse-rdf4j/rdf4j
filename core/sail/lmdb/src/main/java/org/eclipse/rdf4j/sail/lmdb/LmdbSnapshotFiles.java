@@ -381,7 +381,7 @@ final class LmdbSnapshotFiles {
 				if (metadata == Role.DESCRIPTOR) {
 					output.writeBoolean(split);
 				}
-				boolean typed = metadata == Role.POSTING_META && base.summaries().hasCompactPostings();
+				boolean typed = metadata == Role.POSTING_META && base.summaries().needsFreshCompanion();
 				int version = typed ? COMPACT_COMPANION_VERSION : postingVersion();
 				try (var postings = new LmdbSnapshotSection.Writer(output, account, version)) {
 					output.write(PostingSemantics.stamp(version));
