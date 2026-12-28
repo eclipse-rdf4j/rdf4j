@@ -30,6 +30,9 @@ import org.slf4j.LoggerFactory;
  */
 final class LmdbRelationshipProofs {
 	private static final Logger logger = LoggerFactory.getLogger(LmdbRelationshipProofs.class);
+	// Shared object domains can put many unrelated predicates in one bucket. Bounding the
+	// search only loses optional proofs. Keep unmatched predicates available to later peers.
+	private static final int MAX_CANDIDATES = 8;
 	private final int[] representatives;
 
 	LmdbRelationshipProofs(int predicates) {
@@ -89,7 +92,7 @@ final class LmdbRelationshipProofs {
 				}
 				int bucket = bucket(csf, p, n);
 				int candidate = heads[bucket] - 1;
-				while (candidate >= 0) {
+				for (int tried = 0; candidate >= 0 && tried < MAX_CANDIDATES; tried++) {
 					if (Thread.currentThread().isInterrupted()) {
 						return;
 					}
@@ -114,7 +117,7 @@ final class LmdbRelationshipProofs {
 					}
 					candidate = next[candidate] - 1;
 				}
-				if (candidate < 0) {
+				if (representatives[p] == 0) {
 					next[p] = heads[bucket];
 					heads[bucket] = p + 1;
 				}
@@ -210,6 +213,10 @@ final class LmdbRelationshipProofs {
 		var page = csf.keyDomain(p, PLANE_INCOMING_EXPLICIT).pageCursor();
 		if (page.advance()) {
 			hash = 31 * hash + page.firstRoot();
+		}
+		var subjects = csf.keyDomain(p, PLANE_OUTGOING_EXPLICIT).pageCursor();
+		if (subjects.advance()) {
+			hash = 31 * hash + subjects.firstRoot();
 		}
 		return Math.floorMod(Long.hashCode(hash), n);
 	}
