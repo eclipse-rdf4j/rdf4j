@@ -48,3 +48,43 @@ often the engine attempted that operation.
   These measurements predate subsequent UNION arithmetic and inverse pricing
   corrections. They describe an experimental build and cannot establish
   performance or correctness of the integrated branch.
+
+## Warmup sensitivity on the later 809 build
+
+Ten warmups made both configurations faster. The explicit Vector API saved 29.502 ms
+over all 105 queries in one pair. Q83 alone saved 38.199 ms and did not reach an
+instrumented vector kernel in a separate diagnostic run. The four queries that did
+reach the vector span kernel took 0.368 ms longer in total. This experiment gives
+no reliable evidence of a suite-wide SIMD benefit.
+
+| Sum of query medians (ms) | Scalar 1 warmup | Vector 1 warmup | Scalar 10 warmups | Vector 10 warmups |
+|---|---:|---:|---:|---:|
+| All 105 | 3547.012 | 3575.140 | 3234.666 | 3205.164 |
+| Excluding Q82 and Q83 | 1572.306 | 1575.032 | 1221.715 | 1232.854 |
+| Q25, Q26, Q35 and Q36 | 36.027 | 31.364 | 11.398 | 11.766 |
+| Q51 | 257.328 | 322.634 | 254.498 | 299.033 |
+| Q83 | 1769.636 | 1769.669 | 1802.656 | 1764.457 |
+
+[Per-query warmup curves and measurements](warmup.tsv) include every request in
+the ten-warmup pair. The one-warmup control repeats the three-pair protocol above.
+Its full-suite vector changes were +5.21%, −1.25% and +0.79%. The ten-warmup
+experiment ran vector first, scalar second, one fresh JVM per mode. Each query
+ran ten times immediately before its three measured requests. No competing JVM
+CPU was observed in the periodic samples. As in the earlier runs,
+all 1,365 responses in each arm matched the validated baseline, including
+65 exports differing from the older strict reference.
+
+Within each ten-warmup JVM, the four span queries fell from 26.243 to 11.766 ms
+with vectors and from 31.406 to 11.398 ms without them, comparing the medians
+of requests 2–4 and 11–13 per query. All four consistently used parallel structural
+counting. A separate one-warmup compilation trace placed C1 installation of
+`CsfSpanVectorKernel.count` during Q25 warmup and C2 installation during the
+first Q26 measurement. Compilation, cache effects and other JVM warmup costs
+were not isolated. The warmed pair alone cannot establish causation.
+
+Both configurations resolved the module on Java 27 and toggled
+`-Drdf4j.lmdb.vector.enabled` on the same experimental 809 artifact, SHA-256
+`fe738cc618b5acd76fd572fa6fe483953fed9bba5309e32ce6e62ef634093b22`.
+The 809 build also changed the execution strategy for Q19, Q20 and Q29 from
+interpreted parallel aggregation to parallel structural counting. Compare
+vector and scalar within a build to avoid confounding strategy changes.
