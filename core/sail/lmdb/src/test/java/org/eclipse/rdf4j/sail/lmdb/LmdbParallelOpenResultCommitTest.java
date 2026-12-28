@@ -216,8 +216,9 @@ class LmdbParallelOpenResultCommitTest {
 	void mapGrowthEndsPartlyReadResultWithRetryConflict(Plan plan) throws Exception {
 		open(plan, new LmdbStoreConfig("spoc,posc,ospc").setMapGrowthReadDrainTimeoutMillis(0));
 
+		List<String> before;
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			List<String> before = rows(evaluate(plan, connection));
+			before = rows(evaluate(plan, connection));
 			long parallelRuns = plan.parallelRuns.getAsLong();
 			try (TupleQueryResult result = evaluate(plan, connection)) {
 				read(result, new ArrayList<>(), ROWS_READ_BEFORE_COMMIT);
@@ -228,6 +229,10 @@ class LmdbParallelOpenResultCommitTest {
 				assertThatThrownBy(() -> read(result, new ArrayList<>(), Integer.MAX_VALUE))
 						.hasRootCauseInstanceOf(LmdbSailStore.MapResizeConflictException.class);
 			}
+		}
+		// The workers of the ended result stop in the background, and only closing their connection waits for them.
+		// Until then they count towards the limit on parallel workers, which is low on a machine with few processors.
+		try (SailRepositoryConnection connection = repository.getConnection()) {
 			assertThat(rows(evaluate(plan, connection))).as("a retry after the growth")
 					.containsExactlyInAnyOrderElementsOf(before);
 		}
