@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -1129,6 +1131,31 @@ class LmdbAdjacencySnapshotTest {
 		} finally {
 			repo.shutDown();
 		}
+	}
+
+	@Test
+	void checkpointWritesUseActualSpaceInsteadOfRetainedMemory(@TempDir File directory) throws Exception {
+		create(directory);
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(Files.createDirectory(directory.toPath().resolve("copy")), account);
+		byte[] configuration = new byte[32];
+		try {
+			repo.init();
+			var base = ready(store).applierStateForTest().base();
+			// Vary only the residency estimate. The real encoder still writes the same small image.
+			var estimated = spy(base);
+			doReturn(Long.MAX_VALUE).when(estimated).retainedBytes();
+			byte[] digest = files.save(estimated, configuration);
+			try (var restored = files.load(digest, configuration, 0, LmdbAdjacencyCoverage.full(),
+					1L << 20, LmdbNodePredicateOptions.ALL_PLANES)) {
+				assertThat(restored.csfBase().totalQuadCount(0)).isEqualTo(base.csfBase().totalQuadCount(0));
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

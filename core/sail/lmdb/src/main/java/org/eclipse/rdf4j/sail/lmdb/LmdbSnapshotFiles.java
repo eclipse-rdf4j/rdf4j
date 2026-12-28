@@ -202,8 +202,8 @@ final class LmdbSnapshotFiles {
 		return digest.digest();
 	}
 
-	// A preliminary estimate can miss concurrent growth. Recheck the actual volume periodically while writing,
-	// and reserve enough room for the bytes about to be issued even on a nearly full disk.
+	// Check actual writes against the volume reserve. Retained memory includes structures that are
+	// never serialized and may also exclude bytes in the mapped payload.
 	private final class DiskHeadroom {
 		private final FileStore volume;
 		private long remaining;
@@ -364,8 +364,7 @@ final class LmdbSnapshotFiles {
 		try (var meta = new Staged(descriptor.resolveSibling(metadata.name), metadata);
 				var body = new Staged(payload.resolveSibling(bytes.name), bytes)) {
 			var disk = new DiskHeadroom(body.temporary.getParent());
-			disk.requireAvailable(
-					Math.max(HEADER, metadata == Role.DESCRIPTOR ? base.retainedBytes() : base.summaries().bytes));
+			disk.requireAvailable(HEADER);
 			byte[] digest;
 			try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, writerScratch(base));
 					var data = body.output();
