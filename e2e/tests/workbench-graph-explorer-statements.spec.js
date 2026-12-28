@@ -13,6 +13,7 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const {
+    addQueryToGraph,
     deleteRepository,
     memoryRepositoryConfiguration,
     repositoryPageUrl,
@@ -323,11 +324,7 @@ async function graphLayerTransform(explorer) {
 }
 
 async function loadAllStatements(explorer) {
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill('CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }');
-    await explorer.getByRole('button', { name: 'Run query' }).click();
-    await expect(explorer.getByRole('button', { name: 'Run query' })).toBeEnabled({ timeout: 30000 });
-    await explorer.getByRole('button', { name: 'Close query editor' }).click();
+    await addQueryToGraph(explorer, 'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }');
 }
 
 test('a click beside a link opens its statement, with the predicate and what is said about the statement', async ({ page }) => {

@@ -12,6 +12,7 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const {
+    addQueryToGraph,
     chooseGraphView,
     deleteRepository,
     memoryRepositoryConfiguration,
@@ -333,13 +334,14 @@ test('Control+A and Command+A select every drawn node without taking over native
     expect(await find.evaluate((input) => [input.selectionStart, input.selectionEnd, input.value.length]))
         .toEqual([0, 5, 5]);
 
-    await explorer.getByRole('button', { name: 'Query editor' }).click();
-    const query = explorer.locator('#sparql');
+    await explorer.locator('.graph-toolbar').getByRole('button', { name: 'Add to graph' }).click();
+    const query = page.getByRole('dialog', { name: 'Add to graph' }).getByRole('textbox', { name: 'What to add' });
     const queryText = 'SELECT * WHERE { ?s ?p ?o }';
     await query.fill(queryText);
     await query.press('ControlOrMeta+a');
     expect(await query.evaluate((textarea) => [textarea.selectionStart, textarea.selectionEnd, textarea.value.length]))
         .toEqual([0, queryText.length, queryText.length]);
+    await page.getByRole('button', { name: 'Close add to graph' }).click();
     await expect(summary(page)).toHaveText(`${drawnCount} nodes selected`);
 
     // A selected graph node is left alone when another data view owns the keyboard.
@@ -432,12 +434,8 @@ test.describe('the large renderer', () => {
         await page.goto(repositoryPageUrl(LARGE_REPOSITORY_ID, 'graph'));
         await waitForRoute(page, 'graph');
         const explorer = explorerOf(page);
-        await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-        await explorer.locator('#sparql').fill(
+        await addQueryToGraph(explorer,
             'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(?p != <http://www.w3.org/2000/01/rdf-schema#label>) }');
-        await explorer.getByRole('button', { name: 'Run query' }).click();
-        await expect(explorer.getByRole('button', { name: 'Run query' })).toBeEnabled({ timeout: 30000 });
-        await explorer.getByRole('button', { name: 'Close query editor' }).click();
         await expect(explorer.locator('.graph-node, canvas.large-graph-interactive').first()).toBeAttached({ timeout: 30000 });
         await expect(explorer.locator('.large-graph-hint[aria-busy="true"]')).toHaveCount(0, { timeout: 30000 });
         await page.waitForTimeout(1000);

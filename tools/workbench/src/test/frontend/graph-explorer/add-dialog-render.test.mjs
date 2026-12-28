@@ -168,7 +168,7 @@ test("the toolbar starts with Add to graph", () => {
   const noop = () => {};
   const ref = { current: null };
   const html = renderToStaticMarkup(createElement(ExplorerToolbar, {
-    onAdd: noop, queryPanelOpen: false, onToggleQueryPanel: noop, viewMode: "graph", onViewMode: noop,
+    onAdd: noop, configOpen: false, onToggleConfig: noop, viewMode: "graph", onViewMode: noop,
     canUndo: false, canRedo: false, onUndo: noop, onRedo: noop, hasNodes: false, hasLinks: false,
     showValues: false, onToggleValues: noop, showAllEdgeLabels: false, onToggleLabels: noop,
     filtersOpen: false, filterCount: 0, onToggleFilters: noop, layoutBusy: false, layoutItems: [], toolItems: [],

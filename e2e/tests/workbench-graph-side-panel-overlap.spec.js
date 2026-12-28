@@ -56,8 +56,8 @@ test('the details card stays beside the filters when the graph panel narrows wit
     await expect(details.locator('h3')).toHaveText('Alice');
     await expect(filters, 'a wide panel keeps both open').toBeVisible();
 
-    // The query editor and a smaller window narrow the graph panel below 820px, where the filters cover the canvas.
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
+    // Config and a smaller window narrow the graph panel below 820px, where the filters cover the canvas.
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
     await page.setViewportSize({ width: 1340, height: 900 });
     const panelWidth = await explorer.locator('.graph-panel').evaluate(panel => panel.clientWidth);
     expect(panelWidth).toBeGreaterThan(640);

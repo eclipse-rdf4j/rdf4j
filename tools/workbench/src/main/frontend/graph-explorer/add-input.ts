@@ -233,7 +233,7 @@ export function needsRoom(text: string, input: AddInput): boolean {
 
 /**
  * Whether what is pasted or dropped on `target` belongs to it and not to "Add to graph": it is in a dialog, or in a
- * field that takes text itself (Find, the query editor, a preference).
+ * field that takes text itself (Find, a preference).
  */
 export function takesTextItself(target: unknown): boolean {
   const element = target as { closest?: (selectors: string) => unknown } | null;

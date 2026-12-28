@@ -110,6 +110,7 @@ export type WorkspaceViewState = {
    * `labelPolicy`.
    */
   labelPolicyFollowsPreferences?: boolean;
+  /** `query` is the Config panel, which held a query editor when views were first saved. */
   panels: { query: boolean; filters: boolean; navigator: boolean; history: boolean; inspector: boolean };
   focusedEdgeId: string | null;
 };
@@ -138,7 +139,6 @@ export function mapCollectionViewIds(view: WorkspaceViewState, mapId: (id: strin
 export type WorkspacePayload = {
   graph: WorkspaceGraph;
   transform: WorkspaceTransform;
-  query: string;
   provenanceBatches: WorkspaceLoadBatch[];
   namedGroups: WorkspaceNamedGroup[];
   selectedNodeIds: string[];
@@ -554,8 +554,6 @@ function parseWorkspaceObject(parsed: unknown, options: {repositoryReferences?: 
       ? { x: 0, y: 0, k: 1 }
       : parseTransform(payload.transform);
   if (!transform) return null;
-  const query = payload?.query === undefined ? "" : stringValue(payload.query);
-  if (query === null) return null;
 
   const rawBatches = payload?.provenanceBatches ?? [];
   if (!Array.isArray(rawBatches) || rawBatches.length > MAX_BATCHES) return null;
@@ -617,7 +615,6 @@ function parseWorkspaceObject(parsed: unknown, options: {repositoryReferences?: 
   return {
     graph: { nodes: nodeList, edges: edgeList, revision, ...(graphRecord.statementLinks !== undefined ? { statementLinks } : {}) },
     transform,
-    query,
     provenanceBatches: batches as WorkspaceLoadBatch[],
     namedGroups: groups,
     selectedNodeIds,
@@ -834,8 +831,6 @@ function fitRest(payload: WorkspacePayload, graphFit: Fit<WorkspaceGraph>): Fit<
   if (graphFit.value === null) return graphFit;
   const graph = graphFit.value;
   const leftOut = [...graphFit.leftOut];
-  const query = typeof payload.query === "string" ? payload.query : "";
-  if (query.length > MAX_STRING_LENGTH) leftOut.push("the query in the editor");
   const allBatches = Array.isArray(payload.provenanceBatches) ? payload.provenanceBatches : [];
   const batches = allBatches.filter((batch) => parseBatch(batch));
   if (batches.length < allBatches.length) {
@@ -861,7 +856,6 @@ function fitRest(payload: WorkspacePayload, graphFit: Fit<WorkspaceGraph>): Fit<
       ...payload,
       graph: withLoadsMoved(graph, history.moved),
       transform: parseTransform(payload.transform) ? payload.transform : { x: 0, y: 0, k: 1 },
-      query: query.length > MAX_STRING_LENGTH ? "" : query,
       provenanceBatches: history.batches,
       namedGroups: groups.length === allGroups.length ? allGroups : groups,
     },
