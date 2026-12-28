@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryIdentityDigest;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedSearchCompletionStatus;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -67,44 +68,72 @@ final class LmdbPipelinePlanCache {
 	private static final Logger LOGGER = LoggerFactory.getLogger(LmdbPipelinePlanCache.class);
 	private static final int DEFAULT_CAPACITY = 256;
 	private static final int DEFAULT_SEGMENTS = 16;
+	/** One entry of an index of the cache: its hash map node and at most three slots of the map's table. */
+	private static final long INDEX_ENTRY_BYTES = object(3, 4) + slots(3);
 	/**
-	 * Fixed charge of one published family for the records that no per-object accounting covers. The template, the
-	 * input identity and the keys are charged per object at publication; the family retains no source graph. Upper
-	 * bounds with 8-byte references, a 12-byte header and 8-byte alignment: PlanFamily 40, AtomicReference 24, its
-	 * refresh-claim ConcurrentHashMap 80 plus a first claim (table 144, node 40, Long 24, AtomicBoolean 16) 224,
-	 * FamilyVersion 80, exact-alias map 32, ExactAlias 48, VariantDispatcher with its list 56, PlanVariant 104,
-	 * ApplicabilityGuard with its two arrays 88, PlanVersion 80, ExactTupleRecipe 32, physical fingerprint (at most 83
-	 * characters) 208, EstimatedCostInterval 32, SearchCertificate 80, EvidenceSnapshot with its dependency set and
-	 * three dependencies 280, PlanStabilityEnvelope with its two arrays 72, RuntimePosterior 56, the family,
-	 * exact-alias and recency index entries 64 + 64 + 104, three reverse-evidence entries 192 and, conservatively once
-	 * per family, the three shared reverse-evidence key sets 840: 2,880 bytes in all.
-	 */
-	static final long ENTRY_OBJECT_BYTES = 3_072L;
-	/**
-	 * The part of {@link #ENTRY_OBJECT_BYTES} that belongs to one plan version rather than to its family: PlanVersion
-	 * 80, ExactTupleRecipe 32, physical fingerprint 208 and EstimatedCostInterval 32. Every retained version, the
-	 * published one and each one a detached refresh adds, carries this charge, and shedding a version releases it; the
+	 * One plan version's records: PlanVersion, ExactTupleRecipe, the physical fingerprint (at most 83 Latin-1
+	 * characters) and EstimatedCostInterval. Every retained version, the published one and each one a detached refresh
+	 * adds, carries this charge, and shedding a version releases it. It is a part of {@link #ENTRY_OBJECT_BYTES}; the
 	 * rest of the entry charge belongs to the family for as long as the family is retained.
 	 */
-	static final long VERSION_OBJECT_BYTES = 352L;
+	static final long VERSION_OBJECT_BYTES = object(5, 24) + object(1, 9)
+			+ object(1, 6) + RetainedMemoryLayout.arrayBytes(83, Byte.BYTES)
+			+ object(0, 16);
 	/**
-	 * The part of {@link #ENTRY_OBJECT_BYTES} that belongs to one plan variant: PlanVariant 104, ApplicabilityGuard
-	 * with its two arrays 88, SearchCertificate 80, EvidenceSnapshot with its dependency set and three dependencies
-	 * 280, PlanStabilityEnvelope with its two arrays 72 and RuntimePosterior 56. The entry charge covers the published
-	 * variant; every further variant carries this charge.
+	 * One refresh claim: its hash map node, boxed variant id, RefreshClaim, AtomicBoolean and AtomicLong. A family
+	 * keeps one for every variant it has claimed a refresh for.
 	 */
-	static final long VARIANT_OBJECT_BYTES = 680L;
+	private static final long REFRESH_CLAIM_BYTES = object(3, 4) + object(0, 8)
+			+ object(2, 0) + object(0, 4) + object(0, 8);
 	/**
-	 * One challenger's runtime posterior in its variant's posterior map: RuntimePosterior 56, the boxed version key 24
-	 * and the map's entry or slots 40, an upper bound for both the hash map and the immutable map.
+	 * One plan variant's records: PlanVariant with its lists of at most three challengers and two rollback versions,
+	 * ApplicabilityGuard with its two arrays, SearchCertificate, EvidenceSnapshot with its dependency set and three
+	 * dependencies, PlanStabilityEnvelope with its two arrays and RuntimePosterior; and the claim of its detached
+	 * refresh with three slots of the claims' table. The entry charge covers the published variant; every further
+	 * variant carries this charge.
 	 */
-	static final long CHALLENGER_POSTERIOR_BYTES = 120L;
+	static final long VARIANT_OBJECT_BYTES = object(11, 9)
+			+ 2L * object(1, 1) + referenceArray(3) + referenceArray(2)
+			+ object(2, 25) + 2L * RetainedMemoryLayout.arrayBytes(1, Double.BYTES)
+			+ object(3, 41)
+			+ object(1, 48) + object(1, 4) + referenceArray(6) + 3L * object(2, 8)
+			+ object(3, 1) + 2L * RetainedMemoryLayout.arrayBytes(1, Double.BYTES)
+			+ object(0, 42)
+			+ REFRESH_CLAIM_BYTES + slots(3);
 	/**
-	 * One exact alias appended to a pipeline family beyond the published one: ExactAlias 48, its exact-alias index
-	 * entry 64, and the family alias map's entry and table slots 56 (LinkedHashMap entry 40 and two slots, table at
-	 * load factor 3/4). The alias key itself is charged per object.
+	 * Fixed charge of one published family for the records that no per-object accounting covers, under the object
+	 * layout of the running JVM ({@link RetainedMemoryLayout}). The template, the input identity and the keys are
+	 * charged per object at publication; the family retains no source graph. It is the sum of
+	 * <ul>
+	 * <li>one version and one variant, above;</li>
+	 * <li>PlanFamily, its AtomicReference and its counter of serves; its ConcurrentHashMap of refresh claims with the
+	 * table and the values view (the first claim is a part of the first variant);</li>
+	 * <li>FamilyVersion, its map of one exact alias, ExactAlias, and VariantDispatcher with its list;</li>
+	 * <li>the family's entries in the indexes of the cache: family, exact alias, recency (a linked node and its boxed
+	 * time) and one in each of the three reverse-evidence sets.</li>
+	 * </ul>
+	 * The reverse-evidence sets themselves are not charged: their keys are constants, so the cache has the same few of
+	 * them however many families it holds.
 	 */
-	static final long APPENDED_ALIAS_BYTES = 168L;
+	static final long ENTRY_OBJECT_BYTES = VERSION_OBJECT_BYTES + VARIANT_OBJECT_BYTES
+			+ object(4, 8) + object(1, 0) + object(0, 8)
+			+ object(8, 20) + referenceArray(16) + object(1, 0)
+			+ object(5, 24) + object(4, 0) + object(0, 32) + object(1, 0) + object(2, 0)
+			+ 2L * INDEX_ENTRY_BYTES + object(5, 4) + slots(3) + object(0, 8)
+			+ 3L * INDEX_ENTRY_BYTES;
+	/**
+	 * One challenger's runtime posterior in its variant's posterior map: RuntimePosterior, the boxed version key and
+	 * the map's entry with two table slots, an upper bound for both the hash map and the immutable map.
+	 */
+	static final long CHALLENGER_POSTERIOR_BYTES = object(0, 42) + object(0, 8)
+			+ object(3, 4) + slots(2);
+	/**
+	 * One exact alias appended to a pipeline family beyond the published one: ExactAlias, its exact-alias index entry,
+	 * and the family alias map's entry with two table slots (a LinkedHashMap at load factor 3/4). The alias key itself
+	 * is charged per object.
+	 */
+	static final long APPENDED_ALIAS_BYTES = object(0, 32) + INDEX_ENTRY_BYTES
+			+ object(5, 4) + slots(2);
 	private static final String[] RESULT_PROPERTIES = resultPropertyNames();
 
 	private final Segment[] segments;
@@ -116,6 +145,20 @@ final class LmdbPipelinePlanCache {
 	private final AtomicLong hits = new AtomicLong();
 	private final AtomicLong misses = new AtomicLong();
 	private final AtomicLong waits = new AtomicLong();
+
+	/** An object with {@code references} reference fields and {@code primitiveBytes} of primitive fields. */
+	private static long object(int references, int primitiveBytes) {
+		return RetainedMemoryLayout.objectBytes(references, primitiveBytes);
+	}
+
+	private static long referenceArray(int length) {
+		return RetainedMemoryLayout.arrayBytes(length, RetainedMemoryLayout.referenceBytes());
+	}
+
+	/** {@code count} slots of a table that is itself not counted. */
+	private static long slots(int count) {
+		return (long) count * RetainedMemoryLayout.referenceBytes();
+	}
 
 	LmdbPipelinePlanCache(long evidenceBudgetBytes, int maximumVariants, int refreshThreads,
 			double maximumCanaryFraction) {
@@ -1215,7 +1258,7 @@ final class LmdbPipelinePlanCache {
 		@Override
 		public boolean accountRetainedMemory(RetainedMemoryAccount account) {
 			account = PackedCacheMemory.ownedAccount(account);
-			account.add(this, 24L);
+			account.add(this, RetainedMemoryLayout.objectBytes(0, Long.BYTES));
 			return true;
 		}
 	}
@@ -1328,10 +1371,10 @@ final class LmdbPipelinePlanCache {
 		@Override
 		public boolean accountRetainedMemory(RetainedMemoryAccount account) {
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 24L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(1, 0))) {
 				return true;
 			}
-			account.add(key, 64L);
+			account.add(key, RetainedMemoryLayout.objectBytes(4, 2));
 			for (Map<LmdbQueryValueIdentity, Integer> entries : List.of(key.remove(), key.defaults(), key.named())) {
 				account.add(entries, 192L + 96L * entries.size());
 				for (Map.Entry<LmdbQueryValueIdentity, Integer> entry : entries.entrySet()) {
@@ -1400,12 +1443,12 @@ final class LmdbPipelinePlanCache {
 
 		public boolean accountRetainedMemory(RetainedMemoryAccount account) {
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 24L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(1, 0))) {
 				return true;
 			}
 			account.add(values, 48L + 8L * values.size());
 			for (BoundValue value : values) {
-				account.add(value, 32L);
+				account.add(value, RetainedMemoryLayout.objectBytes(2, 0));
 				LmdbQueryValueIdentity.string(account, value.name());
 				value.identity().accountRetainedMemory(account);
 			}
@@ -1443,22 +1486,22 @@ final class LmdbPipelinePlanCache {
 		@Override
 		public boolean accountRetainedMemory(RetainedMemoryAccount account) {
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 24L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(2, 0))) {
 				return true;
 			}
 			account.add(entries, 48L + 8L * entries.size());
 			if (subjectDomainRead != null) {
-				account.add(subjectDomainRead, 32L);
+				account.add(subjectDomainRead, RetainedMemoryLayout.objectBytes(0, 12));
 			}
 			for (PredicateRangeEntry entry : entries) {
-				account.add(entry, 32L);
+				account.add(entry, RetainedMemoryLayout.objectBytes(2, 0));
 				if (!LmdbQueryValueIdentity.accountModel(entry.predicate(), account)) {
 					return false;
 				}
 				RdfTermDomain domain = entry.domain();
-				account.add(domain, 48L);
+				account.add(domain, RetainedMemoryLayout.objectBytes(2, 8));
 				if (domain.integerRange().isPresent()) {
-					account.add(domain.integerRange().get(), 32L);
+					account.add(domain.integerRange().get(), RetainedMemoryLayout.objectBytes(0, 16));
 				}
 				if (domain.isFinite()) {
 					Set<Value> finite = domain.finiteValues();
@@ -1579,7 +1622,7 @@ final class LmdbPipelinePlanCache {
 			if (dataset == null || bindings == null || ranges == null) {
 				return false;
 			}
-			if (!account.add(this, 64L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(6, 0))) {
 				return true;
 			}
 			dataset.accountRetainedMemory(account);
@@ -1693,7 +1736,7 @@ final class LmdbPipelinePlanCache {
 		@Override
 		public boolean accountRetainedMemory(RetainedMemoryAccount account) {
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 80L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(4, 5))) {
 				return true;
 			}
 			LmdbQueryValueIdentity.string(account, configuration);

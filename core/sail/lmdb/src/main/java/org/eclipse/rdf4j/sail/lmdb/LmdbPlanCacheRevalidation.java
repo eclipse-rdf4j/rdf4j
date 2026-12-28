@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
@@ -89,11 +90,11 @@ final class LmdbPlanCacheRevalidation {
 	/** Why a planning kept no log: none was taken. */
 	static final String NO_READ_LOG = "no-read-log";
 	/**
-	 * Fixed charge of one basis with its revision records, upper bounds with 8-byte references, a 12-byte header and
-	 * 8-byte alignment: Basis 40, Revision 32, PlanningRevisions 56, LearnedRevisions 48. Its log is charged per object
-	 * beside it.
+	 * Fixed charge of one basis with its revision records: Basis, Revision, PlanningRevisions and LearnedRevisions. Its
+	 * log is charged per object beside it.
 	 */
-	static final long BASIS_BYTES = 176L;
+	static final long BASIS_BYTES = RetainedMemoryLayout.objectBytes(3, 8) + RetainedMemoryLayout.objectBytes(1, 9)
+			+ RetainedMemoryLayout.objectBytes(1, 33) + RetainedMemoryLayout.objectBytes(0, 32);
 	/** Within-tolerance audit differences the counters keep for the measurement (the most recent ones). */
 	static final int WITHIN_TOLERANCE_DIFFERENCES_KEPT = 64;
 

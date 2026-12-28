@@ -51,16 +51,17 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbPlanCacheRevalidationSlackTest {
 
 	private static final int FAMILIES = 32;
-	/** Learned keys a planning reads for a log larger than the difference between a flight and its family. */
+	/** Learned keys a planning reads for a log larger than a flight and than a family. */
 	private static final int LARGE_LOG_READS = 64;
-	/** Learned keys a planning reads for a log between the difference of a flight and its family, and the flight. */
+	/** Learned keys for a log larger than what a flight and its family differ by, and smaller than the flight. */
 	private static final int MEDIUM_LOG_READS = 12;
 
 	@TempDir
 	Path directory;
 	private String previousSwitch;
 	private LmdbOperatorFeedbackStats stats;
-	private int requests;
+	/** Numbers the anonymous names; three digits throughout, so that every key's family is charged the same. */
+	private int requests = 100;
 
 	@BeforeEach
 	void rememberSwitch() {
@@ -282,12 +283,13 @@ class LmdbPlanCacheRevalidationSlackTest {
 	@Test
 	void aPublicationWhoseLogNeedsTheSlackDropsColderLogsFirst() throws Exception {
 		Sizes sizes = sizes(LARGE_LOG_READS);
-		assertTrue(sizes.reservation() < sizes.core() + sizes.log() - 8L && sizes.core() <= sizes.reservation(),
+		// The room of a second key: its flight and then its family without the log, whichever is larger.
+		long second = Math.max(sizes.reservation(), sizes.core());
+		assertTrue(second + 8L < sizes.core() + sizes.log(),
 				"COVERAGE_PREREQUISITE: a flight fits next to one log and a second log needs the slack: " + sizes);
 		// The second key's flight fits next to the first family and its log; after the publication, two families and
 		// one log fit, but not two logs.
-		long budget = LmdbPlanDecisionCache.doorkeeperBytes(FAMILIES) + sizes.core() + sizes.log()
-				+ sizes.reservation() + 8L;
+		long budget = LmdbPlanDecisionCache.doorkeeperBytes(FAMILIES) + sizes.core() + sizes.log() + second + 8L;
 		System.setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
 		LmdbPipelinePlanCache cache = new LmdbPipelinePlanCache(FAMILIES, 1, budget);
 		try {
@@ -315,10 +317,12 @@ class LmdbPlanCacheRevalidationSlackTest {
 	@Test
 	void aLogThatStillDoesNotFitIsNotKeptAndItsFamilyIsPublishedAnyway() throws Exception {
 		Sizes sizes = sizes(LARGE_LOG_READS);
-		assertTrue(sizes.reservation() + 8L < sizes.log(),
+		// The room of a second key: its flight and then its family without the log, whichever is larger.
+		long second = Math.max(sizes.reservation(), sizes.core());
+		assertTrue(second + 8L < sizes.log(),
 				"COVERAGE_PREREQUISITE: a log needs more than the slack a flight leaves: " + sizes);
 		// Each key's flight just fits next to the families without their logs; no log fits after its publication.
-		long budget = LmdbPlanDecisionCache.doorkeeperBytes(FAMILIES) + sizes.core() + sizes.reservation() + 8L;
+		long budget = LmdbPlanDecisionCache.doorkeeperBytes(FAMILIES) + sizes.core() + second + 8L;
 		System.setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
 		LmdbPipelinePlanCache cache = new LmdbPipelinePlanCache(FAMILIES, 1, budget);
 		try {
@@ -345,16 +349,20 @@ class LmdbPlanCacheRevalidationSlackTest {
 	@Test
 	void aFlightsReservationTakesTheSlackOfTheColdestLogWhileItPlans() throws Exception {
 		Sizes sizes = sizes();
-		assertTrue(sizes.log() + 8L <= sizes.reservation() && sizes.core() + sizes.log() <= sizes.reservation() + 8L,
-				"COVERAGE_PREREQUISITE: a family and its log fit where a flight did: " + sizes);
+		long firstLog = sizes(MEDIUM_LOG_READS).log();
+		// The room of the second key: its flight and then its family with the small log, whichever is larger.
+		long second = Math.max(sizes.reservation(), sizes.core() + sizes.log()) + 8L;
+		assertTrue(firstLog <= second && second < firstLog + sizes.reservation(),
+				"COVERAGE_PREREQUISITE: the first log fits next to its family, but not next to a flight as well: "
+						+ sizes + " first log=" + firstLog);
 		// The second key's flight fits next to the first family, but not next to its log; after the publication, the
 		// two families and the second one's log fit.
 		long doorkeeper = LmdbPlanDecisionCache.doorkeeperBytes(FAMILIES);
-		long budget = doorkeeper + sizes.core() + sizes.reservation() + 8L;
+		long budget = doorkeeper + sizes.core() + second;
 		System.setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
 		LmdbPipelinePlanCache cache = new LmdbPipelinePlanCache(FAMILIES, 1, budget);
 		try {
-			request(cache, 0);
+			request(cache, 0, MEDIUM_LOG_READS);
 			assertNotNull(variant(cache, 0).readLogBasis().log(), "COVERAGE_PREREQUISITE: the first log fits");
 			List<String> duringFlight = new ArrayList<>();
 			request(cache, 1, 1, () -> {

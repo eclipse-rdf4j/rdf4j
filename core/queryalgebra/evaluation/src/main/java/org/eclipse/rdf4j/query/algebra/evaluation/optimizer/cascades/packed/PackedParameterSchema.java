@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /**
@@ -154,13 +155,13 @@ final class PackedParameterSchema {
 		account.add(slots, 40L + 8L * slots.size());
 		ArrayDeque<ValueShape> pending = new ArrayDeque<>();
 		for (Slot slot : slots) {
-			account.add(slot, 48L);
+			account.add(slot, RetainedMemoryLayout.objectBytes(3, 12));
 			PackedCacheMemory.string(account, slot.bindingName());
 			pending.push(slot.valueShape());
 		}
 		while (!pending.isEmpty()) {
 			ValueShape shape = pending.pop();
-			if (!account.add(shape, 64L)) {
+			if (!account.add(shape, RetainedMemoryLayout.objectBytes(8, 0))) {
 				continue;
 			}
 			PackedCacheMemory.string(account, shape.datatype());

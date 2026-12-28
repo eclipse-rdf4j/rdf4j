@@ -19,6 +19,7 @@ import java.util.Objects;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /** Immutable owner of one query's canonical primitive relational and scalar rows. */
@@ -185,6 +186,39 @@ final class PackedQuery {
 		semanticsSchema = template.semanticsSchema;
 		semanticsVersion = template.semanticsVersion;
 		canonicalNameOrdinals = template.canonicalNameOrdinals;
+	}
+
+	private PackedQuery(PackedQuery template, PackedBindingFacts bindingFacts) {
+		rootRelId = template.rootRelId;
+		relations = template.relations;
+		scalars = template.scalars;
+		payloads = template.payloads;
+		bindingSets = template.bindingSets;
+		metadata = template.metadata;
+		objects = template.objects;
+		symbols = template.symbols;
+		this.bindingFacts = bindingFacts;
+		originalBindingSetRelations = template.originalBindingSetRelations;
+		originalBindingSets = template.originalBindingSets;
+		originalBindingSetsAttached = template.originalBindingSetsAttached;
+		parameterSchema = template.parameterSchema;
+		parameterVector = template.parameterVector;
+		rangeApplicability = template.rangeApplicability;
+		semanticsCodec = template.semanticsCodec;
+		semanticsSchema = template.semanticsSchema;
+		semanticsVersion = template.semanticsVersion;
+		canonicalNameOrdinals = template.canonicalNameOrdinals;
+	}
+
+	/**
+	 * This query for one planning, with binding masks of its own that start with the masks of {@code numbered} and
+	 * their numbers. A planning adds masks. A query that a cache holds is charged for the masks it had when it was
+	 * published, and other plannings read it at the same time, so a planning must not add its masks to it.
+	 *
+	 * @param numbered this query or another one with the same cache identity
+	 */
+	PackedQuery withOwnMasks(PackedQuery numbered) {
+		return new PackedQuery(this, new PackedBindingFacts(numbered.bindingFacts));
 	}
 
 	PackedQuery withRangeApplicability(PackedPredicateRangeProvider.RangeApplicability applicability) {
@@ -1089,7 +1123,9 @@ final class PackedQuery {
 	}
 
 	boolean accountRetainedMemory(RetainedMemoryAccount account) {
-		if (!account.add(this, 192L)) {
+		// The row demands are made at the first use, which may be after this query was charged: they are part of it.
+		long rowDemandBytes = RetainedMemoryLayout.arrayBytes(relationCount() + 1L, Double.BYTES);
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(17, 9) + rowDemandBytes)) {
 			return true;
 		}
 		relations.accountRetainedMemory(account);

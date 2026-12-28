@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /** Collision-safe, append-only logical-expression interner backed only by primitive arrays. */
@@ -595,7 +596,7 @@ final class PackedExpressionInterner {
 	}
 
 	void accountRetainedMemory(RetainedMemoryAccount account) {
-		if (!account.add(this, 192L)) {
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(14, 13))) {
 			return;
 		}
 		PackedCacheMemory.array(account, operatorTags);

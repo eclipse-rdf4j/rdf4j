@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.junit.jupiter.api.Test;
 
@@ -66,6 +67,33 @@ class PackedProviderCacheIdentityTest {
 		budget.release(first);
 		assertThat(budget.bytes()).isEqualTo(one);
 		budget.release(second);
+		assertThat(budget.bytes()).isZero();
+	}
+
+	/**
+	 * The ledger charges what the heap holds: the identity's objects, a String by the characters it has, and what the
+	 * ledger keeps for them (a node for each object, one root, their map slots and the array of the root's objects). A
+	 * budget of exactly these bytes admits the identity; one byte less refuses it.
+	 */
+	@Test
+	void anIdentityIsAdmittedByABudgetOfExactlyItsLayoutInTheRunningJvm() {
+		String payload = new String("a detached Latin-1 payload");
+		Identity identity = new Identity(new Object(), payload);
+		long mapSlots = 6L * RetainedMemoryLayout.referenceBytes();
+		long node = RetainedMemoryLayout.objectBytes(0, 2 * Long.BYTES) + mapSlots;
+		long root = RetainedMemoryLayout.objectBytes(1, Long.BYTES) + mapSlots
+				+ RetainedMemoryLayout.arrayBytes(3L, RetainedMemoryLayout.referenceBytes());
+		long exact = 32L + 16L + RetainedMemoryLayout.stringBytes(payload) + 3L * node + root;
+
+		PackedProviderIdentityBudget tooSmall = new PackedProviderIdentityBudget(exact - 1L);
+		assertThat(tooSmall.fitsAlone(identity, 0L)).isFalse();
+		assertThat(tooSmall.tryRetain(identity)).isFalse();
+		assertThat(tooSmall.bytes()).isZero();
+		PackedProviderIdentityBudget budget = new PackedProviderIdentityBudget(exact);
+		assertThat(budget.fitsAlone(identity, 0L)).isTrue();
+		assertThat(budget.tryRetain(identity)).isTrue();
+		assertThat(budget.bytes()).isEqualTo(exact);
+		budget.release(identity);
 		assertThat(budget.bytes()).isZero();
 	}
 

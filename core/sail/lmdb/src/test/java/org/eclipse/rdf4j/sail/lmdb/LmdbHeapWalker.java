@@ -41,6 +41,8 @@ final class LmdbHeapWalker {
 	/** The layout the running JVM reports, read from its own flags (independent of the cache's accounting). */
 	static final int REFERENCE;
 	static final int HEADER;
+	/** Every object and array ends on a multiple of it. */
+	static final int ALIGNMENT;
 
 	static {
 		Boolean oops = flag("UseCompressedOops");
@@ -49,15 +51,22 @@ final class LmdbHeapWalker {
 		REFERENCE = Boolean.TRUE.equals(oops) ? 4 : 8;
 		HEADER = Boolean.TRUE.equals(compact) ? 8
 				: Boolean.TRUE.equals(classPointers) || classPointers == null && Boolean.TRUE.equals(oops) ? 12 : 16;
+		String alignment = option("ObjectAlignmentInBytes");
+		ALIGNMENT = alignment == null ? 8 : Integer.parseInt(alignment);
 	}
 
 	/** The flag's value as the JVM reports it, or null when it does not know the flag. */
 	private static Boolean flag(String name) {
+		String value = option(name);
+		return value == null ? null : Boolean.valueOf(value);
+	}
+
+	private static String option(String name) {
 		try {
-			return Boolean.valueOf(java.lang.management.ManagementFactory
+			return java.lang.management.ManagementFactory
 					.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class)
 					.getVMOption(name)
-					.getValue());
+					.getValue();
 		} catch (RuntimeException e) {
 			return null;
 		}
@@ -159,7 +168,12 @@ final class LmdbHeapWalker {
 	}
 
 	private static long align(long bytes) {
-		return (bytes + 7L) & ~7L;
+		return (bytes + ALIGNMENT - 1L) / ALIGNMENT * ALIGNMENT;
+	}
+
+	/** Where the elements of an array start: on a multiple of eight, however the array itself is aligned. */
+	private static long arrayHeader() {
+		return (HEADER + 4L + 7L) / 8L * 8L;
 	}
 
 	private long sizeAndChildren(Object object, ArrayDeque<Object> stack) {
@@ -168,7 +182,7 @@ final class LmdbHeapWalker {
 			int length = Array.getLength(object);
 			Class<?> component = type.getComponentType();
 			if (component.isPrimitive()) {
-				return align(align(HEADER + 4L) + (long) length * primitiveSize(component));
+				return align(arrayHeader() + (long) length * primitiveSize(component));
 			}
 			for (int i = 0; i < length; i++) {
 				Object element = Array.get(object, i);
@@ -176,7 +190,7 @@ final class LmdbHeapWalker {
 					push(stack, element);
 				}
 			}
-			return align(align(HEADER + 4L) + (long) REFERENCE * length);
+			return align(arrayHeader() + (long) REFERENCE * length);
 		}
 		if (object instanceof String string) {
 			if (new String(string).intern() == string) {
@@ -188,7 +202,7 @@ final class LmdbHeapWalker {
 				latin1 = string.charAt(i) < 256;
 			}
 			return align(HEADER + 4 + 1 + 1 + REFERENCE)
-					+ align(align(HEADER + 4L) + string.length() * (latin1 ? 1L : 2L));
+					+ align(arrayHeader() + string.length() * (latin1 ? 1L : 2L));
 		}
 		if (object instanceof Number || object instanceof Boolean || object instanceof Character) {
 			return align(HEADER + (object instanceof Long || object instanceof Double ? 8
@@ -206,7 +220,7 @@ final class LmdbHeapWalker {
 			}
 			int size = map.size();
 			if (map instanceof ConcurrentHashMap) {
-				return align(HEADER + 40 + 4L * REFERENCE) + align(align(HEADER + 4L) + REFERENCE
+				return align(HEADER + 40 + 4L * REFERENCE) + align(arrayHeader() + REFERENCE
 						* (long) Math.max(16, Integer.highestOneBit(Math.max(1, size)) * 2))
 						+ size * align(HEADER + 4 + 3 * REFERENCE);
 			}
@@ -215,7 +229,7 @@ final class LmdbHeapWalker {
 				return mapObject;
 			}
 			long slots = Math.max(1L, Long.highestOneBit(Math.max(1L, (long) (size / 0.75f + 1.0f) - 1L)) << 1);
-			return mapObject + align(align(HEADER + 4L) + REFERENCE * slots)
+			return mapObject + align(arrayHeader() + REFERENCE * slots)
 					+ size * align(HEADER + 4 + 3 * REFERENCE);
 		}
 		if (object instanceof Collection<?> collection) {
@@ -225,8 +239,17 @@ final class LmdbHeapWalker {
 				}
 			}
 			int size = collection.size();
+			if (size != 0 && type.getName().startsWith("java.util.ImmutableCollections$")) {
+				// List.of and Set.of: two fields for at most two elements, or an array beside a flag or a count; the
+				// array of a set has two places for each element
+				return switch (type.getSimpleName()) {
+				case "List12", "Set12" -> align(HEADER + 2L * REFERENCE);
+				case "SetN" -> align(HEADER + REFERENCE + 4L) + align(arrayHeader() + 2L * REFERENCE * size);
+				default -> align(HEADER + REFERENCE + 1L) + align(arrayHeader() + (long) REFERENCE * size);
+				};
+			}
 			return size == 0 ? align(HEADER + 8)
-					: align(HEADER + 8 + REFERENCE) + align(align(HEADER + 4L) + (long) REFERENCE * size);
+					: align(HEADER + 8 + REFERENCE) + align(arrayHeader() + (long) REFERENCE * size);
 		}
 		if (type.getName().startsWith("java.")) {
 			return align(HEADER + 8);

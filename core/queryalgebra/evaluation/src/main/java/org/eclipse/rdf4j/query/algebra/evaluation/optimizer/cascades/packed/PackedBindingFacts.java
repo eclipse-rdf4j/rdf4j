@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /** Canonical primitive binding masks, independent of the query and invocation that derived them. */
@@ -39,6 +40,33 @@ final class PackedBindingFacts {
 	private final long[] scalarObservationsCompleteWords;
 	private final long[] scratch;
 	private int bindingValueCount;
+
+	/**
+	 * The same facts with masks of their own. The derived tables never change and are shared; the interner and the
+	 * scratch words change with every mask a planning asks for.
+	 */
+	PackedBindingFacts(PackedBindingFacts source) {
+		symbolCount = source.symbolCount;
+		scalarCount = source.scalarCount;
+		masks = new PackedMaskInterner(source.masks);
+		layout = source.layout;
+		relationOutputMaskIds = source.relationOutputMaskIds;
+		relationAssuredMaskIds = source.relationAssuredMaskIds;
+		requiredInputMaskIds = source.requiredInputMaskIds;
+		protectedInputMaskIds = source.protectedInputMaskIds;
+		nullableInputMaskIds = source.nullableInputMaskIds;
+		allSymbolMaskId = source.allSymbolMaskId;
+		independentOutputMaskIds = source.independentOutputMaskIds;
+		ordinaryWriteMaskIds = source.ordinaryWriteMaskIds;
+		derivedRelationGroupWords = source.derivedRelationGroupWords;
+		scalarDependencyMaskIds = source.scalarDependencyMaskIds;
+		scalarEmbeddedReferenceMaskIds = source.scalarEmbeddedReferenceMaskIds;
+		scalarSafeToRelocateWords = source.scalarSafeToRelocateWords;
+		scalarSafeWhenAssuredWords = source.scalarSafeWhenAssuredWords;
+		scalarObservationsCompleteWords = source.scalarObservationsCompleteWords;
+		scratch = new long[layout.wordCount()];
+		bindingValueCount = source.bindingValueCount;
+	}
 
 	PackedBindingFacts(PackedQuery query) {
 		symbolCount = query.symbolCount();
@@ -671,7 +699,7 @@ final class PackedBindingFacts {
 	}
 
 	void accountRetainedMemory(RetainedMemoryAccount account) {
-		if (!account.add(this, 160L)) {
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(16, 16))) {
 			return;
 		}
 		PackedCacheMemory.array(account, relationOutputMaskIds);

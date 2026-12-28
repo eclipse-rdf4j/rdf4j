@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /** Collision-safe interner for the query-selected one-, two-, or multiword binding-mask kernel. */
@@ -30,6 +31,20 @@ final class PackedMaskInterner {
 	private int[] tableSlots;
 	private int resizeThreshold;
 	private int size;
+
+	/** Masks with the numbers they have in the source; a mask added to one of the two is unknown to the other. */
+	PackedMaskInterner(PackedMaskInterner source) {
+		layout = source.layout;
+		symbolCount = source.symbolCount;
+		validLastWordBits = source.validLastWordBits;
+		wordZero = source.wordZero == null ? null : source.wordZero.clone();
+		wordOne = source.wordOne == null ? null : source.wordOne.clone();
+		multiWords = source.multiWords == null ? null : source.multiWords.clone();
+		hashes = source.hashes.clone();
+		tableSlots = source.tableSlots.clone();
+		resizeThreshold = source.resizeThreshold;
+		size = source.size;
+	}
 
 	PackedMaskInterner(int symbolCount, int expectedMasks) {
 		if (symbolCount < 0 || expectedMasks < 0) {
@@ -343,7 +358,7 @@ final class PackedMaskInterner {
 	}
 
 	void accountRetainedMemory(RetainedMemoryAccount account) {
-		if (!account.add(this, 80L)) {
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(6, 20))) {
 			return;
 		}
 		PackedCacheMemory.array(account, wordZero);

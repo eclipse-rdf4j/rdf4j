@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /**
@@ -51,7 +52,8 @@ public final class PackedCacheMemory {
 			if (identity instanceof String value) {
 				modeledBytes = (40L + 2L * value.length() + 7L) & ~7L;
 			}
-			return target.add(identity, modeledBytes);
+			// Many owners give one object as a fixed size that is a multiple of eight.
+			return target.add(identity, RetainedMemoryLayout.alignedBytes(modeledBytes));
 		}
 	}
 
@@ -61,21 +63,21 @@ public final class PackedCacheMemory {
 		}
 		long bytes;
 		if (array instanceof byte[] values) {
-			bytes = values.length;
+			bytes = RetainedMemoryLayout.arrayBytes(values.length, Byte.BYTES);
 		} else if (array instanceof short[] values) {
-			bytes = 2L * values.length;
+			bytes = RetainedMemoryLayout.arrayBytes(values.length, Short.BYTES);
 		} else if (array instanceof int[] values) {
-			bytes = 4L * values.length;
+			bytes = RetainedMemoryLayout.arrayBytes(values.length, Integer.BYTES);
 		} else if (array instanceof long[] values) {
-			bytes = 8L * values.length;
+			bytes = RetainedMemoryLayout.arrayBytes(values.length, Long.BYTES);
 		} else if (array instanceof double[] values) {
-			bytes = 8L * values.length;
+			bytes = RetainedMemoryLayout.arrayBytes(values.length, Double.BYTES);
 		} else if (array instanceof Object[] values) {
-			bytes = 8L * values.length;
+			bytes = RetainedMemoryLayout.arrayBytes(values.length, RetainedMemoryLayout.referenceBytes());
 		} else {
 			throw new IllegalArgumentException("unsupported cache array");
 		}
-		account.add(array, (24L + bytes + 7L) & ~7L);
+		account.add(array, bytes);
 	}
 
 	static void string(RetainedMemoryAccount account, String value) {
@@ -85,7 +87,7 @@ public final class PackedCacheMemory {
 	}
 
 	static void statementIndex(RetainedMemoryAccount account, PackedCostEstimate.StatementIndexSelection selected) {
-		if (account.add(selected, 40L)) {
+		if (account.add(selected, RetainedMemoryLayout.objectBytes(2, 13))) {
 			string(account, selected.indexName());
 			if (selected.source() != null) {
 				selected.source().accountRetainedMemory(account);
@@ -116,7 +118,7 @@ public final class PackedCacheMemory {
 			return true;
 		}
 		if (value instanceof PackedPhysicalInput.Invocation input) {
-			if (account.add(input, 32L)) {
+			if (account.add(input, RetainedMemoryLayout.objectBytes(3, 0))) {
 				if (input.child() != null) {
 					input.child().accountRetainedMemory(account);
 				}
@@ -128,7 +130,7 @@ public final class PackedCacheMemory {
 			return true;
 		}
 		if (value instanceof PackedCostEstimate.OperatorAccess region) {
-			if (account.add(region, 32L)) {
+			if (account.add(region, RetainedMemoryLayout.objectBytes(2, 5))) {
 				string(account, region.indexName());
 				region.choice().accountRetainedMemory(account);
 			}
@@ -139,10 +141,10 @@ public final class PackedCacheMemory {
 			return true;
 		}
 		if (value instanceof PlanningGraphDomain domain) {
-			if (account.add(domain, 48L)) {
+			if (account.add(domain, RetainedMemoryLayout.objectBytes(3, 1))) {
 				string(account, domain.scopePath());
 				PlanningGraphDomain.Selector selector = domain.selector();
-				if (selector != null && account.add(selector, 48L)) {
+				if (selector != null && account.add(selector, RetainedMemoryLayout.objectBytes(2, 3))) {
 					string(account, selector.name());
 					return selector.value() == null || codec.accountCacheValue(selector.value(), account);
 				}

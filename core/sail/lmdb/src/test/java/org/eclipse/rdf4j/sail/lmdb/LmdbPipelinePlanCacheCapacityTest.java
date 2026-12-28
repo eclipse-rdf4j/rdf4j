@@ -212,9 +212,7 @@ class LmdbPipelinePlanCacheCapacityTest {
 
 	@Test
 	void refreshedVersionsAreShrunkAndTheEntryChargeFollowsTheFamily() throws Exception {
-		// A large other family: its free space also holds the refreshes' transient reservations. The padding is a
-		// Latin-1 String that the family is charged one byte per char, while a transient reservation still prices it
-		// as UTF-16 (two bytes per char): the padding is twice what it was when both were priced the same.
+		// A large other family: its free space also holds the refreshes' transient reservations.
 		int padding = 64 * 1024;
 		Sizes other = measure(query("_anon_0", "urn:kz"), Decision.UNSUPPORTED, padding);
 		long refreshed;

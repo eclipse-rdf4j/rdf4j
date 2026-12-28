@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PhysicalPro
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey.UnkeyableOperatorException;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
@@ -46,6 +47,8 @@ record FilterSurfaceKey(int schemaVersion, Kind kind, String inputTopology, Stri
 		String deterministicExpressionClass) {
 
 	static final int SCHEMA_VERSION = 1;
+	/** The charge of one key without its strings, for every owner that is charged with it. */
+	static final long OBJECT_BYTES = RetainedMemoryLayout.objectBytes(7, 4);
 	private static final int MAXIMUM_STRING_BYTES = 1_000_000;
 
 	enum Kind {

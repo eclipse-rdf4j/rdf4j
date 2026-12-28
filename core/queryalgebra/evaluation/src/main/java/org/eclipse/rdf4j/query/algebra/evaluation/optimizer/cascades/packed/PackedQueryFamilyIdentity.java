@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /**
@@ -180,7 +181,7 @@ final class PackedQueryFamilyIdentity {
 		}
 		PackedCacheMemory.array(account, canonicalPackedIdentity);
 		for (AuthenticationToken token : canonicalPackedIdentity) {
-			account.add(token, 32L);
+			account.add(token, RetainedMemoryLayout.objectBytes(1, 9));
 			PackedCacheMemory.string(account, token.text());
 		}
 		return parameterSchema.accountRetainedMemory(account)

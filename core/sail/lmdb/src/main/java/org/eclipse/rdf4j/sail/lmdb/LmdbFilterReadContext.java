@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
@@ -72,7 +73,7 @@ record LmdbFilterReadContext(LmdbFilterOutcomeFeedbackDescriptor.ReadIdentity re
 
 		@Override
 		public boolean accountRetainedMemory(RetainedMemoryAccount account) {
-			if (account.add(this, 40L)) {
+			if (account.add(this, RetainedMemoryLayout.objectBytes(3, 1))) {
 				family.accountRetainedMemory(account);
 				accountStrings(account, operands);
 				if (actual != null) {

@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanRefreshWork;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedSearchCompletionStatus;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
@@ -531,10 +532,10 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		public boolean accountRetainedMemory(
 				RetainedMemoryAccount account) {
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 64L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(8, 5))) {
 				return true;
 			}
-			account.add(physicalPlanning, 48L);
+			account.add(physicalPlanning, RetainedMemoryLayout.objectBytes(1, 57));
 			return input.accountRetainedMemory(account) && work.accountRetainedMemory(account)
 					&& ranges.accountRetainedMemory(account) && assumptions.accountCacheMemory(account)
 					&& preparedReads.accountRetainedMemory(account);

@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /** Immutable-key side columns for boundary metadata that is not expression identity. */
@@ -366,7 +367,7 @@ final class PackedNodeMetadataArena {
 
 		private boolean accountRetainedMemory(RetainedMemoryAccount account,
 				PackedStatementPatternSemanticsCodec codec) {
-			if (!account.add(this, 184L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(19, 0))) {
 				return true;
 			}
 			PackedCacheMemory.array(account, present);
@@ -603,7 +604,7 @@ final class PackedNodeMetadataArena {
 	}
 
 	boolean accountRetainedMemory(RetainedMemoryAccount account, PackedStatementPatternSemanticsCodec codec) {
-		if (!account.add(this, 56L)) {
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(4, 1))) {
 			return true;
 		}
 		PackedCacheMemory.array(account, pathCertificates);

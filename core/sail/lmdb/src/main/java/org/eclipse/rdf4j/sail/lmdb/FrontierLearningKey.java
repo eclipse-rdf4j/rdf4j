@@ -267,7 +267,7 @@ final class FrontierLearningKey {
 	}
 
 	void accountCacheMemory(RetainedMemoryAccount account) {
-		if (!account.add(this, 88L)) {
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(7, 20))) {
 			return;
 		}
 		account.add(operatorFamily, 40L + 2L * operatorFamily.length());

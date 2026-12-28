@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
@@ -367,7 +368,7 @@ final class PackedObjectPool {
 		if (invocationOwners != null) {
 			return false;
 		}
-		if (!account.add(this, 80L)) {
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(5, 9))) {
 			return true;
 		}
 		PackedCacheMemory.array(account, values);

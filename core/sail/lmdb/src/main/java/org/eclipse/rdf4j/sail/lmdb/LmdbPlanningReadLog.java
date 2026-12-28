@@ -26,6 +26,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.base.InternedIRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
@@ -128,8 +129,12 @@ final class LmdbPlanningReadLog {
 			"consumer-bounds", "consumer-exact", "absent-logical", "absent-physical", "absent-event", "absent-fact",
 			"lifecycle-not-enforced", "legacy-absent", "legacy-operator" };
 
-	/** The log object and the headers of its eight arrays. */
-	static final long LOG_BYTES = 48L + 8L * 16L;
+	/**
+	 * The log object with its three weak references to the providers, and the headers and the padding of its eight
+	 * arrays: an array of one byte is a header and the most padding an array can end in.
+	 */
+	static final long LOG_BYTES = RetainedMemoryLayout.objectBytes(12, 9) + 3L * RetainedMemoryLayout.objectBytes(4, 0)
+			+ 8L * RetainedMemoryLayout.arrayBytes(1L, Byte.BYTES);
 	/** Four key references and a kind. */
 	static final long GROUP_BYTES = 4L * RetainedMemoryLayout.referenceBytes() + 1L;
 	/** A compact witness's key group: a 128-bit key digest and a kind. */
@@ -853,7 +858,9 @@ final class LmdbPlanningReadLog {
 				if (!seen.add(identity)) {
 					return false;
 				}
-				bytes[0] += identity instanceof String text ? RetainedMemoryLayout.stringBytes(text) : modeledBytes;
+				bytes[0] += identity instanceof String text
+						? RetainedMemoryLayout.stringBytes(text)
+						: RetainedMemoryLayout.alignedBytes(modeledBytes);
 				return true;
 			});
 		}
@@ -1724,8 +1731,11 @@ final class LmdbPlanningReadLog {
 					+ (long) Double.BYTES * doubles.length + (long) Long.BYTES * longs.length)) {
 				return true;
 			}
+			// The keys give their objects as fixed sizes that are multiples of eight.
+			RetainedMemoryAccount keys = (identity, modeledBytes) -> account.add(identity,
+					RetainedMemoryLayout.alignedBytes(modeledBytes));
 			for (Object ref : refs) {
-				accountKey(ref, account);
+				accountKey(ref, keys);
 			}
 			return true;
 		}
@@ -2111,7 +2121,9 @@ final class LmdbPlanningReadLog {
 					return false;
 				}
 				// the provider account prices every String by its layout: the log's own charge agrees with it
-				keys[0] += identity instanceof String text ? RetainedMemoryLayout.stringBytes(text) : modeledBytes;
+				keys[0] += identity instanceof String text
+						? RetainedMemoryLayout.stringBytes(text)
+						: RetainedMemoryLayout.alignedBytes(modeledBytes);
 				return true;
 			};
 			for (Object ref : refs) {
@@ -2139,7 +2151,7 @@ final class LmdbPlanningReadLog {
 		} else if (key instanceof LearningFeatureEnvelope) {
 			account.add(key, FEATURE_ENVELOPE_BYTES);
 		} else if (key instanceof FilterSurfaceKey surface) {
-			if (account.add(surface, 56L)) {
+			if (account.add(surface, FilterSurfaceKey.OBJECT_BYTES)) {
 				accountString(surface.inputTopology(), account);
 				accountString(surface.conditionKey(), account);
 				accountString(surface.bindingShape(), account);
@@ -2148,9 +2160,17 @@ final class LmdbPlanningReadLog {
 				accountString(surface.deterministicExpressionClass(), account);
 			}
 		} else if (key instanceof PatternKey pattern) {
-			if (account.add(pattern, 24L)) {
+			if (account.add(pattern, RetainedMemoryLayout.objectBytes(1, Integer.BYTES))) {
 				IRI predicate = pattern.predicate();
-				if (predicate != null && account.add(predicate, 24L)) {
+				if (predicate instanceof InternedIRI interned) {
+					if (account.add(interned, RetainedMemoryLayout.objectBytes(3, Integer.BYTES))) {
+						accountString(interned.getNamespace(), account);
+						accountString(interned.getLocalName(), account);
+						accountString(interned.stringValue(), account);
+					}
+				} else if (predicate != null
+						&& account.add(predicate, RetainedMemoryLayout.objectBytes(1, 2 * Integer.BYTES))) {
+					// a plain IRI: its string, the index of its local name and the hash its superclass has room for
 					accountString(predicate.stringValue(), account);
 				}
 			}

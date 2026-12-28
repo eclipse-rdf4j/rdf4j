@@ -21,4 +21,9 @@ public final class LmdbOwnedCacheCodecTestSupport {
 	public static PackedStatementPatternSemanticsCodec codec() {
 		return LmdbCacheValueCopies.CODEC;
 	}
+
+	/** The bytes the heap holds for everything reachable from {@code root}. */
+	public static long heapBytes(Object root) {
+		return new LmdbHeapWalker().walk(root);
+	}
 }

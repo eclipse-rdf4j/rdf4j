@@ -119,6 +119,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedStatementPatternSemanticsCodec;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -735,6 +736,12 @@ public final class LmdbCacheValueCopies {
 		return true;
 	}
 
+	/**
+	 * A plan node without its children: the fields every node has (208 bytes of numbers, eight flags and ten
+	 * references) and the most that a node without children adds to them (two longs; three references).
+	 */
+	private static final long NODE_BYTES = RetainedMemoryLayout.objectBytes(10 + 3, 208 + 8 + 16);
+
 	static boolean account(TupleExpr source, RetainedMemoryAccount account) {
 		account = PackedCacheMemory.ownedAccount(account);
 		List<QueryModelNode> nodes = ownedNodes(source);
@@ -743,7 +750,7 @@ public final class LmdbCacheValueCopies {
 		}
 		for (QueryModelNode node : nodes) {
 			// Covers the fixed node and owned child containers; unbounded String/value/map content is separate.
-			account.add(node, 256L + 32L * children(node, true).size());
+			account.add(node, NODE_BYTES + 32L * children(node, true).size());
 			if (!LmdbCacheFeedback.account(node.getRuntimeFeedbackContract(), account)) {
 				return false;
 			}

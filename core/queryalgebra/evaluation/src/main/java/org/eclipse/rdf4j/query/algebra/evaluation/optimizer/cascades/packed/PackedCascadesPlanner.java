@@ -473,6 +473,11 @@ public final class PackedCascadesPlanner {
 			PackedPlanCache.PlanEntry structural = cache.findStructuralPlan(fingerprint, context, tupleExpr,
 					sourceIdentity);
 			boolean compatibleStructuralOwner = structural != null && structural.query().hasSameCacheIdentity(query);
+			if (queryEntry != null && familyIdentity == null) {
+				// The template stays in the cache as it was charged. A cached plan of the same query names masks by its
+				// own numbers, which its validation below reads.
+				query = query.withOwnMasks(compatibleStructuralOwner ? structural.query() : query);
+			}
 			if (!detachedRefresh && compatibleStructuralOwner && structural.supportsStaleValidation()
 					&& costModel instanceof PackedStalePlanValidator validator) {
 				validationRequest = new PackedPlanValidationRequest(

@@ -15,14 +15,26 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
-/** Reference-counted detached identity ownership for one cache; never a source-authority registry. */
+/**
+ * Reference-counted detached identity ownership for one cache; never a source-authority registry. An identity is
+ * charged its objects and what this ledger itself keeps for them, both under the object layout of the running JVM
+ * ({@link RetainedMemoryLayout}).
+ */
 @InternalUseOnly
 public final class PackedProviderIdentityBudget {
 
-	private static final long ROOT_BYTES = 128L;
-	private static final long NODE_BYTES = 64L;
+	/**
+	 * What one entry takes of an identity hash map's table. The table holds a key and a value for each of its places,
+	 * and grows to twice its size when two thirds of the places are taken, so an entry has at most six references.
+	 */
+	private static final long MAP_ENTRY_BYTES = 6L * RetainedMemoryLayout.referenceBytes();
+	/** One {@link Root} and its map entry; the array of its objects is charged by its length. */
+	private static final long ROOT_BYTES = RetainedMemoryLayout.objectBytes(1, 8) + MAP_ENTRY_BYTES;
+	/** One {@link Node} and its map entry. */
+	private static final long NODE_BYTES = RetainedMemoryLayout.objectBytes(0, 16) + MAP_ENTRY_BYTES;
 	private final long limit;
 	private final IdentityHashMap<PackedProviderCacheIdentity, Root> roots = new IdentityHashMap<>();
 	private final IdentityHashMap<Object, Node> nodes = new IdentityHashMap<>();
@@ -59,7 +71,7 @@ public final class PackedProviderIdentityBudget {
 		if (!identity.accountRetainedMemory(graph)) {
 			return false;
 		}
-		long additional = add(ROOT_BYTES, multiply(16L, graph.objects.size()));
+		long additional = rootBytes(graph.objects.size());
 		for (Map.Entry<Object, Long> item : graph.objects.entrySet()) {
 			Node existing = nodes.get(item.getKey());
 			if (existing != null && (existing.bytes != item.getValue() || existing.references == Long.MAX_VALUE)) {
@@ -81,7 +93,7 @@ public final class PackedProviderIdentityBudget {
 				node.references++;
 			}
 		}
-		roots.put(identity, new Root(graph.objects));
+		roots.put(identity, new Root(graph.objects.keySet().toArray()));
 		bytes += additional;
 		return true;
 	}
@@ -101,7 +113,7 @@ public final class PackedProviderIdentityBudget {
 		if (!identity.accountRetainedMemory(graph)) {
 			return false;
 		}
-		long alone = add(ROOT_BYTES, multiply(16L, graph.objects.size()));
+		long alone = rootBytes(graph.objects.size());
 		for (long objectBytes : graph.objects.values()) {
 			alone = add(alone, add(NODE_BYTES, objectBytes));
 		}
@@ -120,8 +132,8 @@ public final class PackedProviderIdentityBudget {
 			return;
 		}
 		roots.remove(identity);
-		bytes -= ROOT_BYTES + 16L * root.objects.size();
-		for (Object object : root.objects.keySet()) {
+		bytes -= rootBytes(root.objects.length);
+		for (Object object : root.objects) {
 			Node node = nodes.get(object);
 			if (--node.references == 0L) {
 				nodes.remove(object);
@@ -138,15 +150,16 @@ public final class PackedProviderIdentityBudget {
 		return Long.MAX_VALUE - left < right ? Long.MAX_VALUE : left + right;
 	}
 
-	private static long multiply(long left, long right) {
-		return right > Long.MAX_VALUE / left ? Long.MAX_VALUE : left * right;
+	/** What the ledger keeps for one identity with {@code objects} objects, beside a node for each object. */
+	private static long rootBytes(int objects) {
+		return ROOT_BYTES + RetainedMemoryLayout.arrayBytes(objects, RetainedMemoryLayout.referenceBytes());
 	}
 
 	private static final class Root {
-		private final IdentityHashMap<Object, Long> objects;
+		private final Object[] objects;
 		private long references = 1L;
 
-		private Root(IdentityHashMap<Object, Long> objects) {
+		private Root(Object[] objects) {
 			this.objects = objects;
 		}
 	}
@@ -168,7 +181,9 @@ public final class PackedProviderIdentityBudget {
 			if (identity == null || modeledBytes < 0L) {
 				throw new IllegalArgumentException("invalid detached identity accounting");
 			}
-			return objects.putIfAbsent(identity, modeledBytes) == null;
+			// The owners price a String as UTF-16, whatever it holds; the heap has one byte for each Latin-1 character.
+			long bytes = identity instanceof String text ? RetainedMemoryLayout.stringBytes(text) : modeledBytes;
+			return objects.putIfAbsent(identity, bytes) == null;
 		}
 	}
 }

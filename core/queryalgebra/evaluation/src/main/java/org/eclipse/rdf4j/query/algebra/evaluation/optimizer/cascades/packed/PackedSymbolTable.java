@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /** Dense canonical binding-symbol IDs keyed by canonical object-pool string IDs. */
@@ -93,7 +94,7 @@ final class PackedSymbolTable {
 	}
 
 	void accountRetainedMemory(RetainedMemoryAccount account) {
-		if (!account.add(this, 80L)) {
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(2, 5))) {
 			return;
 		}
 		PackedCacheMemory.array(account, symbolByObjectId);

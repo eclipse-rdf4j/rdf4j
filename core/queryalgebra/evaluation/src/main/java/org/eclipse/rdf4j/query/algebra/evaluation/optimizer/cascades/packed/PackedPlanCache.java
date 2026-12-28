@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
@@ -455,6 +456,8 @@ public final class PackedPlanCache {
 	}
 
 	record Fingerprint(long high, long low) {
+		/** The charge of one fingerprint, for every owner that is charged with it. */
+		private static final long OBJECT_BYTES = RetainedMemoryLayout.objectBytes(0, 16);
 	}
 
 	/** Opaque immutable identity for complete-query caches layered above packed Cascades planning. */
@@ -472,10 +475,10 @@ public final class PackedPlanCache {
 		@Override
 		public boolean accountRetainedMemory(RetainedMemoryAccount account) {
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 32L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(2, 0))) {
 				return true;
 			}
-			account.add(fingerprint, 32L);
+			account.add(fingerprint, Fingerprint.OBJECT_BYTES);
 			return identity.accountRetainedMemory(account);
 		}
 
@@ -908,7 +911,7 @@ public final class PackedPlanCache {
 				return true;
 			}
 			account.add(owner, 160L);
-			account.add(fingerprint, 32L);
+			account.add(fingerprint, Fingerprint.OBJECT_BYTES);
 			account.add(context, 112L);
 			if (limits != null) {
 				limits.accountRetainedMemory(account);

@@ -19,9 +19,9 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * What the running JVM holds for the objects a cache charges: the HotSpot object layout (object header, reference size,
- * 8 byte alignment) read from the JVM's own flags, and the sizes of strings and hash maps under it. When the flags
- * cannot be read the layout is the largest one (16 byte header, 8 byte references), so a charge never falls below what
- * the heap holds.
+ * object alignment) read from the JVM's own flags, and the sizes of strings and hash maps under it. When the flags
+ * cannot be read the layout is a large one (16 byte header, 8 byte references, 16 byte alignment), so a charge does not
+ * fall below what the heap holds.
  * <p>
  * Public only because the LMDB sail's plan cache charges its retained families with it and lives in another module; it
  * is internal to the project and not a supported API.
@@ -31,17 +31,21 @@ public final class RetainedMemoryLayout {
 
 	private static final int REFERENCE_BYTES;
 	private static final int HEADER_BYTES;
+	/** Every object and array ends on a multiple of it, a power of two; more than 8 only when the JVM is told so. */
+	private static final int OBJECT_ALIGNMENT_BYTES;
 
 	static {
 		Boolean compressedOops = null;
 		Boolean compressedClassPointers = null;
 		Boolean compactHeaders = null;
+		String objectAlignment = null;
 		try {
 			Class<?> bean = Class.forName("com.sun.management.HotSpotDiagnosticMXBean");
 			Object diagnostics = ManagementFactory.getPlatformMXBean(bean.asSubclass(PlatformManagedObject.class));
 			compressedOops = flag(bean, diagnostics, "UseCompressedOops");
 			compressedClassPointers = flag(bean, diagnostics, "UseCompressedClassPointers");
 			compactHeaders = flag(bean, diagnostics, "UseCompactObjectHeaders");
+			objectAlignment = option(bean, diagnostics, "ObjectAlignmentInBytes");
 		} catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
 			// the flags that could be read stay; the others are unknown
 		}
@@ -52,6 +56,7 @@ public final class RetainedMemoryLayout {
 		HEADER_BYTES = Boolean.TRUE.equals(compactHeaders) ? 8
 				: Boolean.TRUE.equals(compressedClassPointers) || compressedClassPointers == null
 						&& Boolean.TRUE.equals(compressedOops) ? 12 : 16;
+		OBJECT_ALIGNMENT_BYTES = objectAlignment == null ? 16 : Integer.parseInt(objectAlignment);
 	}
 
 	private RetainedMemoryLayout() {
@@ -59,10 +64,16 @@ public final class RetainedMemoryLayout {
 
 	/** The flag's value, or null when the JVM does not know the flag or cannot say. */
 	private static Boolean flag(Class<?> bean, Object diagnostics, String name) throws ReflectiveOperationException {
+		String value = option(bean, diagnostics, name);
+		return value == null ? null : Boolean.valueOf(value);
+	}
+
+	/** The option's value as the JVM prints it, or null when the JVM does not know the option or cannot say. */
+	private static String option(Class<?> bean, Object diagnostics, String name) throws ReflectiveOperationException {
 		try {
 			Object option = bean.getMethod("getVMOption", String.class).invoke(diagnostics, name);
 			Object value = option.getClass().getMethod("getValue").invoke(option);
-			return value == null ? null : Boolean.valueOf(value.toString());
+			return value == null ? null : value.toString();
 		} catch (InvocationTargetException unknown) {
 			return null;
 		}
@@ -79,7 +90,12 @@ public final class RetainedMemoryLayout {
 	}
 
 	private static long align(long bytes) {
-		return (bytes + 7L) & ~7L;
+		return (bytes + OBJECT_ALIGNMENT_BYTES - 1L) & -OBJECT_ALIGNMENT_BYTES;
+	}
+
+	/** A size given for the default object alignment of eight bytes, under the alignment of the running JVM. */
+	public static long alignedBytes(long bytes) {
+		return OBJECT_ALIGNMENT_BYTES == 8 || bytes > Long.MAX_VALUE - OBJECT_ALIGNMENT_BYTES ? bytes : align(bytes);
 	}
 
 	/** An object with {@code fieldBytes} of instance fields. */
@@ -87,9 +103,16 @@ public final class RetainedMemoryLayout {
 		return align(HEADER_BYTES + fieldBytes);
 	}
 
+	/** An object with {@code references} reference fields and {@code primitiveBytes} of primitive fields. */
+	public static long objectBytes(int references, int primitiveBytes) {
+		return objectBytes(references * REFERENCE_BYTES + primitiveBytes);
+	}
+
 	/** An array of {@code length} elements of {@code elementBytes} each. */
 	public static long arrayBytes(long length, int elementBytes) {
-		return align(align(HEADER_BYTES + 4L) + length * elementBytes);
+		// the elements start on a multiple of eight, however the array itself is aligned
+		long elementsStart = (HEADER_BYTES + 4L + 7L) & ~7L;
+		return align(elementsStart + length * elementBytes);
 	}
 
 	/**

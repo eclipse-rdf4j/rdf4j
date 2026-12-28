@@ -14,7 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.IntFunction;
 
 import org.junit.jupiter.api.Test;
@@ -64,6 +66,13 @@ class LmdbHeapWalkerValidationTest {
 			}
 			return new HashMap<>(source);
 		}, 0.08);
+		// four of each: one alone is so small that the collector's own objects would count
+		check(report, "4 x List.of(2 elements)", i -> new Object[] { List.of("a", "b"), List.of("a", "b"),
+				List.of("a", "b"), List.of("a", "b") });
+		check(report, "4 x List.of(4 elements)", i -> new Object[] { List.of("a", "b", "c", "d"),
+				List.of("a", "b", "c", "d"), List.of("a", "b", "c", "d"), List.of("a", "b", "c", "d") });
+		check(report, "4 x Set.of(4 elements)", i -> new Object[] { Set.of("a", "b", "c", "d"),
+				Set.of("a", "b", "c", "d"), Set.of("a", "b", "c", "d"), Set.of("a", "b", "c", "d") });
 		check(report, "Pojo(long,int,boolean,2 refs,short)", i -> new Pojo());
 		System.out.println(report);
 	}

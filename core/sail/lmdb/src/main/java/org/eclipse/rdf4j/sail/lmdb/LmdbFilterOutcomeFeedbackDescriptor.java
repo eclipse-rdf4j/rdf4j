@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterSelectivityKeys;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.SailException;
@@ -56,14 +57,14 @@ record LmdbFilterOutcomeFeedbackDescriptor(Object ownerToken, long epoch, ReadId
 	public boolean accountRetainedMemory(RetainedMemoryAccount account) {
 		if (account.add(this, 80L)) {
 			account.add(ownerToken, 16L);
-			if (account.add(read, 48L)) {
+			if (account.add(read, RetainedMemoryLayout.objectBytes(3, 9))) {
 				account.add(read.explicitPlanes(), 24L + 8L * read.explicitPlanes().size());
 				accountStrings(account, read.defaultGraphs());
 				accountStrings(account, read.namedGraphs());
 			}
 			accountSurface(account, exact);
 			accountSurface(account, generalized);
-			if (pattern != null && account.add(pattern, 64L)) {
+			if (pattern != null && account.add(pattern, RetainedMemoryLayout.objectBytes(6, 4))) {
 				accountString(account, pattern.predicate());
 				accountString(account, pattern.topology());
 				accountString(account, pattern.bindingShape());
@@ -87,7 +88,7 @@ record LmdbFilterOutcomeFeedbackDescriptor(Object ownerToken, long epoch, ReadId
 	}
 
 	private static void accountSurface(RetainedMemoryAccount account, FilterSurfaceKey surface) {
-		if (surface != null && account.add(surface, 72L)) {
+		if (surface != null && account.add(surface, FilterSurfaceKey.OBJECT_BYTES)) {
 			accountString(account, surface.inputTopology());
 			accountString(account, surface.conditionKey());
 			accountString(account, surface.bindingShape());

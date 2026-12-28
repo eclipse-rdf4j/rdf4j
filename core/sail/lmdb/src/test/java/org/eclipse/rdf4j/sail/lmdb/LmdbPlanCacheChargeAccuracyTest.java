@@ -12,14 +12,21 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -28,6 +35,8 @@ import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbEstimateAuditQueryCorpus;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * What the plan cache charges for a family is what the heap holds for it: real plans of the audit corpus are published,
@@ -43,23 +52,42 @@ class LmdbPlanCacheChargeAccuracyTest {
 	/** The total over the families. */
 	private static final double UPPER = 1.15d;
 	/**
-	 * One family. A family is also charged its index entries (the family, exact-alias and recency maps, the reverse
-	 * evidence sets) and its records, ENTRY_OBJECT_BYTES (documented bottom-up at about 2.9 KB, of which the walker,
-	 * which walks what is reachable from the family, sees the records and not the index entries); on a family of 60 KB
-	 * that fixed part alone is a few percent, so the smallest families sit above the total's bound.
+	 * One family. A family is also charged its records and its index entries (the family, exact-alias and recency maps,
+	 * the reverse evidence sets), {@link LmdbPipelinePlanCache#ENTRY_OBJECT_BYTES}. The walker walks what is reachable
+	 * from the family: it sees the records and not the index entries. That fixed part weighs most on the smallest
+	 * families, so they sit above the total's bound.
 	 */
 	private static final double UPPER_FAMILY = 1.25d;
+
+	/** The records of a family that no ledger lists: the family's, versions' and variants' fixed charges cover them. */
+	private static final Set<Class<?>> COVERED_BY_A_FIXED_CHARGE = Set.of(LmdbPlanDecisionCache.FamilyVersion.class,
+			LmdbPlanDecisionCache.VariantDispatcher.class, LmdbPlanDecisionCache.PlanVariant.class,
+			LmdbPlanDecisionCache.ApplicabilityGuard.class, LmdbPlanDecisionCache.PlanVersion.class,
+			LmdbPlanDecisionCache.SearchCertificate.class, LmdbPlanDecisionCache.EvidenceSnapshot.class,
+			LmdbPlanDecisionCache.EvidenceDependency.class, LmdbPlanDecisionCache.PlanStabilityEnvelope.class,
+			LmdbPlanDecisionCache.RuntimePosterior.class, LmdbPlanDecisionCache.ExactAlias.class,
+			LmdbPlanDecisionCache.ExactTupleRecipe.class, LmdbPlanDecisionCache.EstimatedCostInterval.class,
+			// LmdbPlanCacheRevalidation.BASIS_BYTES
+			LmdbPipelinePlanCache.Revision.class, LmdbEstimatorRuntime.PlanningRevisions.class,
+			LmdbEstimatorRuntime.LearnedRevisions.class,
+			// LmdbDetachedPlanRefresh.retainedBytes()
+			LmdbDetachedPlanRefresh.class, LmdbDetachedPlanRefresh.EnginePolicy.class, QueryExecutionPolicy.class);
+	/** Keys whose charge is their layout, so that it is neither too low nor a bound that fits one JVM only. */
+	private static final Set<Class<?>> CHARGED_EXACTLY = Set.of(FilterSurfaceKey.class, FrontierLearningKey.class);
 
 	/** An identity ledger that classifies by object type and also prices Strings and HashMaps by their real layout. */
 	private static final class Ledger
 			implements org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount {
-		final java.util.IdentityHashMap<Object, Boolean> seen = new java.util.IdentityHashMap<>();
+		/** What the charge has for each object. */
+		final java.util.IdentityHashMap<Object, Long> seen = new java.util.IdentityHashMap<>();
+		/** The part of the family that was charged with each object. */
+		final java.util.IdentityHashMap<Object, String> chargedWith = new java.util.IdentityHashMap<>();
 		final Map<String, long[]> cells = new TreeMap<>();
 		String component = "?";
 
 		@Override
 		public boolean add(Object identity, long modeledBytes) {
-			if (identity == null || seen.put(identity, Boolean.TRUE) != null) {
+			if (identity == null || seen.containsKey(identity)) {
 				return false;
 			}
 			String type = identity instanceof org.eclipse.rdf4j.query.algebra.QueryModelNode ? "QueryModelNode"
@@ -71,6 +99,8 @@ class LmdbPlanCacheChargeAccuracyTest {
 					: identity instanceof java.util.HashMap<?, ?> map
 							? org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout.hashMapBytes(map.size())
 							: modeledBytes;
+			seen.put(identity, real);
+			chargedWith.put(identity, component);
 			long[] cell = cells.computeIfAbsent(component + " / " + type, k -> new long[3]);
 			cell[0]++;
 			cell[1] += modeledBytes;
@@ -79,8 +109,76 @@ class LmdbPlanCacheChargeAccuracyTest {
 		}
 	}
 
+	/**
+	 * The planner counts its work, so that every run measures the same plans: the default planner stops on a clock of
+	 * two milliseconds. The maximum planning time is a real clock even when work is counted: a slow machine must not
+	 * reach it.
+	 */
 	@Test
 	void theChargeOfAFamilyIsWithinFifteenPercentAboveTheHeapItHolds(@TempDir File dataDir) throws Exception {
+		compareCountingTheWork(dataDir, true);
+	}
+
+	/**
+	 * The lower bounds in JVMs with another object layout. Charges that are a number and not a layout are bounds for
+	 * the largest layout, so the upper bounds are for the default JVM only.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "-XX:-UseCompressedOops", "-XX:ObjectAlignmentInBytes=16", "-XX:-UseCompactObjectHeaders",
+			"-XX:-UseCompactObjectHeaders -XX:-UseCompressedOops",
+			"-XX:-UseCompactObjectHeaders -XX:ObjectAlignmentInBytes=16" })
+	void noChargeIsBelowTheHeapUnderAnotherObjectLayout(String options, @TempDir Path directory) throws Exception {
+		Path output = directory.resolve("accuracy.log");
+		List<String> command = new ArrayList<>();
+		command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+		command.addAll(List.of(options.split(" ")));
+		command.addAll(List.of("-Xmx2g", "-ea", "-cp",
+				System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+				Measurement.class.getName(), directory.resolve("store").toString()));
+		ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile());
+		builder.environment().keySet().removeAll(Set.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"));
+		Process process = builder.start();
+		try {
+			boolean finished = process.waitFor(5, TimeUnit.MINUTES);
+			String log = Files.readString(output);
+			assertTrue(finished, () -> "the measuring JVM has ended: " + log);
+			assertEquals(0, process.exitValue(), log);
+			assertTrue(log.contains("ACCURACY total"), log);
+		} finally {
+			process.destroyForcibly();
+			process.waitFor(10, TimeUnit.SECONDS);
+		}
+	}
+
+	/** The program of the measuring JVM. */
+	static final class Measurement {
+		public static void main(String[] arguments) {
+			try {
+				File store = new File(arguments[0]);
+				Files.createDirectories(store.toPath());
+				compareCountingTheWork(store, false);
+				System.exit(0);
+			} catch (Throwable failure) {
+				failure.printStackTrace(System.out);
+				System.exit(1);
+			}
+		}
+	}
+
+	private static void compareCountingTheWork(File dataDir, boolean upperBounds) throws Exception {
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties.set(
+				"rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", "1000",
+				"rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "60000")) {
+			compareTheChargeWithTheHeap(dataDir, upperBounds);
+		}
+	}
+
+	/** The basis of a variant without a log is a constant, one for each reason. */
+	private static boolean isBasisWithoutLog(Object object) {
+		return object instanceof LmdbPlanCacheRevalidation.Basis basis && basis.log() == null;
+	}
+
+	private static void compareTheChargeWithTheHeap(File dataDir, boolean upperBounds) throws Exception {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
 				.setFrontierCacheEvidenceBudgetBytes(1L << 31));
 		SailRepository repository = new SailRepository(store);
@@ -111,6 +209,10 @@ class LmdbPlanCacheChargeAccuracyTest {
 					+ families.size());
 			StringBuilder report = new StringBuilder();
 			List<String> outOfBounds = new ArrayList<>();
+			Map<String, String> chargedBelowTheirSize = new TreeMap<>();
+			Map<String, String> notChargedExactly = new TreeMap<>();
+			// Project objects no ledger lists, with the number of families that hold each.
+			Map<Object, Integer> unlisted = new IdentityHashMap<>();
 			long chargeTotal = 0L;
 			long walkerTotal = 0L;
 			long ledgerTotal = 0L;
@@ -154,6 +256,24 @@ class LmdbPlanCacheChargeAccuracyTest {
 				});
 				LmdbHeapWalker walker = new LmdbHeapWalker();
 				long heap = walker.walk(version) + walker.walk(entry.getKey());
+				for (Object[] walked : walker.largest) {
+					Class<?> type = walked[1].getClass();
+					Long charged = ledger.seen.get(walked[1]);
+					// charged 0: the object only marks its place, its owner charges its size with its own fixed bytes
+					// (PackedPlanRefreshWork in LmdbDetachedPlanRefresh.retainedBytes())
+					if (charged != null && charged != 0L && charged < (Long) walked[0]
+							&& (type.isArray() || type.getName().startsWith("org.eclipse.rdf4j."))) {
+						chargedBelowTheirSize.put(type.getName(), charged + " of " + walked[0] + " in the "
+								+ ledger.chargedWith.get(walked[1]) + " of family " + index);
+					}
+					if (charged != null && CHARGED_EXACTLY.contains(type) && !charged.equals(walked[0])) {
+						notChargedExactly.put(type.getName(), charged + " for " + walked[0]);
+					}
+					if (charged == null && !type.isArray() && type.getName().startsWith("org.eclipse.rdf4j.")
+							&& !COVERED_BY_A_FIXED_CHARGE.contains(type) && !isBasisWithoutLog(walked[1])) {
+						unlisted.merge(walked[1], 1, Integer::sum);
+					}
+				}
 				walker.byClass.forEach((name, cell) -> {
 					long[] total = byClass.computeIfAbsent(name, k -> new long[2]);
 					total[0] += cell[0];
@@ -169,7 +289,7 @@ class LmdbPlanCacheChargeAccuracyTest {
 				double ratio = (double) charge / heap;
 				report.append(String.format(java.util.Locale.ROOT,
 						"ACCURACY family %2d charge=%8d walker=%8d ratio=%.3f%n", index++, charge, heap, ratio));
-				if (ratio < LOWER || ratio > UPPER_FAMILY) {
+				if (ratio < LOWER || upperBounds && ratio > UPPER_FAMILY) {
 					outOfBounds.add(String.format(java.util.Locale.ROOT, "family %d ratio %.3f", index - 1, ratio));
 				}
 			}
@@ -189,15 +309,28 @@ class LmdbPlanCacheChargeAccuracyTest {
 			ledgerByType.entrySet()
 					.stream()
 					.sorted((a, b) -> Long.compare(b.getValue()[1], a.getValue()[1]))
-					.limit(25)
+					.limit(80)
 					.forEach(e -> report.append(String.format(java.util.Locale.ROOT,
 							"ACCURACY ledger %-52s objects=%7d charged=%9d real-layout=%9d%n", e.getKey(),
 							e.getValue()[0], e.getValue()[1], e.getValue()[2])));
 			System.out.println(report);
+			// An object that several families hold is a constant of the store or the JVM, which no family owns.
+			Map<String, Integer> chargedToNobody = new TreeMap<>();
+			unlisted.forEach((object, holders) -> {
+				if (holders == 1) {
+					chargedToNobody.merge(object.getClass().getName(), 1, Integer::sum);
+				}
+			});
 			assertAll(
-					() -> assertTrue(total >= LOWER && total <= UPPER, "total ratio " + total),
+					() -> assertTrue(total >= LOWER && (!upperBounds || total <= UPPER), "total ratio " + total),
 					() -> assertTrue(outOfBounds.isEmpty(), outOfBounds.size() + " families outside [" + LOWER + ", "
-							+ UPPER + "]: " + outOfBounds));
+							+ UPPER + "]: " + outOfBounds),
+					// the surplus of one kind of object must not hide that another is charged too little
+					() -> assertTrue(chargedBelowTheirSize.isEmpty(), "charged below their size: "
+							+ chargedBelowTheirSize),
+					() -> assertTrue(notChargedExactly.isEmpty(), "not charged their size: " + notChargedExactly),
+					() -> assertTrue(chargedToNobody.isEmpty(), "held by one family and charged to nobody: "
+							+ chargedToNobody));
 		} finally {
 			repository.shutDown();
 		}

@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
@@ -107,7 +108,7 @@ public final class PlanningGraphDomains {
 		if (!(value instanceof Attachment attachment)) {
 			return false;
 		}
-		if (!account.add(attachment, 32L)) {
+		if (!account.add(attachment, RetainedMemoryLayout.objectBytes(2, 0))) {
 			return true;
 		}
 		return accountDomain(attachment.evidence(), account, values)
@@ -117,12 +118,12 @@ public final class PlanningGraphDomains {
 	private static boolean accountDomain(PlanningGraphDomain domain,
 			RetainedMemoryAccount account,
 			BiPredicate<Value, RetainedMemoryAccount> values) {
-		if (!account.add(domain, 48L)) {
+		if (!account.add(domain, RetainedMemoryLayout.objectBytes(3, 1))) {
 			return true;
 		}
 		account.add(domain.scopePath(), 40L + 2L * domain.scopePath().length());
 		PlanningGraphDomain.Selector selector = domain.selector();
-		if (selector != null && account.add(selector, 48L)) {
+		if (selector != null && account.add(selector, RetainedMemoryLayout.objectBytes(2, 3))) {
 			if (selector.name() != null) {
 				account.add(selector.name(), 40L + 2L * selector.name().length());
 			}

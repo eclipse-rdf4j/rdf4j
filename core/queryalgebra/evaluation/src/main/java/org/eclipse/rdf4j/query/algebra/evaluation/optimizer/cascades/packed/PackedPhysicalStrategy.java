@@ -15,6 +15,7 @@ import java.io.Serializable;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 
@@ -72,7 +73,7 @@ public record PackedPhysicalStrategy(String provider, String strategy, String va
 	}
 
 	public void accountRetainedMemory(RetainedMemoryAccount account) {
-		if (account.add(this, 48L)) {
+		if (account.add(this, RetainedMemoryLayout.objectBytes(4, 8))) {
 			PackedCacheMemory.string(account, provider);
 			PackedCacheMemory.string(account, strategy);
 			PackedCacheMemory.string(account, variant);

@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderIdentityBudget;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /**
@@ -338,7 +339,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 				return providerCacheIdentity == null || providerCacheIdentity.accountRetainedMemory(account);
 			}
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 96L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(7, 16))) {
 				return true;
 			}
 			return providerCacheIdentity.accountRetainedMemory(account)
@@ -375,7 +376,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 						|| familyKey.providerCacheIdentity().accountRetainedMemory(account);
 			}
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 40L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(3, 0))) {
 				return true;
 			}
 			return familyKey.accountRetainedMemory(account) && accountKeyObject(completeSourceIdentity, account)
@@ -409,7 +410,7 @@ final class LmdbPlanDecisionCache implements AutoCloseable {
 				return providerCacheIdentity == null || providerCacheIdentity.accountRetainedMemory(account);
 			}
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 152L)) {
+			if (!account.add(this, RetainedMemoryLayout.objectBytes(8, 50))) {
 				return true;
 			}
 			return providerCacheIdentity.accountRetainedMemory(account)

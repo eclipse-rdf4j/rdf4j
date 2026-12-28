@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleTripleTerm;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.URIUtil;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbBNode;
@@ -182,12 +183,12 @@ final class LmdbQueryValueIdentity {
 		pending.push(this);
 		while (!pending.isEmpty()) {
 			LmdbQueryValueIdentity item = pending.pop();
-			if (!account.add(item, 64L)) {
+			if (!account.add(item, RetainedMemoryLayout.objectBytes(7, 4))) {
 				continue;
 			}
 			string(account, item.lexical);
 			string(account, item.qualifier);
-			if (item.numeric != null && account.add(item.numeric, 48L)) {
+			if (item.numeric != null && account.add(item.numeric, RetainedMemoryLayout.objectBytes(4, 8))) {
 				string(account, item.numeric.payload());
 			}
 			if (item.remote != null) {

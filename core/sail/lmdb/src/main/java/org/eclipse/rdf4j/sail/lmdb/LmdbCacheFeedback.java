@@ -63,7 +63,7 @@ final class LmdbCacheFeedback {
 	}
 
 	private static void surface(FilterSurfaceKey surface, RetainedMemoryAccount account) {
-		if (surface == null || !account.add(surface, 72L)) {
+		if (surface == null || !account.add(surface, FilterSurfaceKey.OBJECT_BYTES)) {
 			return;
 		}
 		LmdbQueryValueIdentity.string(account, surface.inputTopology());

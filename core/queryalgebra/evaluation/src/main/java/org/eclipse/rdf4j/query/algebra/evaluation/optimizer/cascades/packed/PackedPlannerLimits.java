@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /**
@@ -72,8 +73,8 @@ public record PackedPlannerLimits(long workLimit, long deadlineNanos, long maxRe
 	}
 
 	void accountRetainedMemory(RetainedMemoryAccount account) {
-		if (account.add(this, 56L) && autoSearchPolicy != null) {
-			account.add(autoSearchPolicy, 56L);
+		if (account.add(this, RetainedMemoryLayout.objectBytes(2, 32)) && autoSearchPolicy != null) {
+			account.add(autoSearchPolicy, RetainedMemoryLayout.objectBytes(0, 48));
 		}
 	}
 

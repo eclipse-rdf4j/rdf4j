@@ -175,6 +175,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedIntCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedLongCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedShortCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
@@ -2077,7 +2078,7 @@ public class QueryEvaluationUtility {
 		}
 
 		public void accountRetainedMemory(RetainedMemoryAccount account) {
-			if (account.add(this, 64L)) {
+			if (account.add(this, RetainedMemoryLayout.objectBytes(7, 2))) {
 				if (uri != null) {
 					account.add(uri, 40L + 2L * uri.length());
 				}

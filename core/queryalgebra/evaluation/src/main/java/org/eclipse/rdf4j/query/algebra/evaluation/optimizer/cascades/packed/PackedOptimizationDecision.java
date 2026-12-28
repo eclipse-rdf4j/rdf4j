@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.feedback.RetainedMemoryLayout;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /**
@@ -295,7 +296,7 @@ final class PackedOptimizationDecision {
 	}
 
 	boolean accountCacheStructure(RetainedMemoryAccount account) {
-		if (!account.add(this, 56L)) {
+		if (!account.add(this, RetainedMemoryLayout.objectBytes(4, 17))) {
 			return true;
 		}
 		PackedCacheMemory.array(account, candidates);
