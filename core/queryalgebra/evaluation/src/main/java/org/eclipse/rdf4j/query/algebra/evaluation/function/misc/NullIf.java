@@ -18,7 +18,9 @@ import org.eclipse.rdf4j.model.vocabulary.MISCF;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 
 /**
  * miscf:nullIf(a, b): returns {@code a} unless {@code a = b} (SPARQL {@code =} semantics, so {@code 1} equals
@@ -26,7 +28,22 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
  * SPARQL counterpart of SQL {@code NULL}.
  */
 @Experimental
-public class NullIf implements Function {
+public class NullIf implements Function, ValueOrderAware<Function> {
+
+	private final boolean strict;
+
+	public NullIf() {
+		this(true);
+	}
+
+	private NullIf(boolean strict) {
+		this.strict = strict;
+	}
+
+	@Override
+	public NullIf withValueOrder(ValueComparator order) {
+		return new NullIf(order.isStrict());
+	}
 
 	@Override
 	public String getURI() {
@@ -46,7 +63,7 @@ public class NullIf implements Function {
 		}
 		boolean equal;
 		try {
-			equal = QueryEvaluationUtil.compareEQ(args[0], args[1]);
+			equal = QueryEvaluationUtil.compareEQ(args[0], args[1], strict);
 		} catch (ValueExprEvaluationException e) {
 			// incomparable terms: fall back to RDF term equality
 			equal = args[0].equals(args[1]);

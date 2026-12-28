@@ -167,6 +167,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Now;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BindingSetAssignmentQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.EncodedTripleTermQueryEvaluationStep;
@@ -3467,7 +3468,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	public QueryValueEvaluationStep prepare(FunctionCall node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
-		var function = QueryEvaluationUtility.resolveFunction(node).orElse(null);
+		var function = QueryEvaluationUtility.resolveFunction(node)
+				.map(resolved -> ValueOrderAware.bind(resolved, this))
+				.orElse(null);
 		String unknownFunctionMessage = function == null ? "Unknown function '" + node.getURI() + "'" : null;
 		if (function == null) {
 			UnregisteredFunctionException.failIfConfigured(unknownFunctionMessage);

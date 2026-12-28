@@ -18,19 +18,19 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 
 /**
- * Collector behind {@code agg:argMin} / {@code agg:argMax}: keeps the value whose key is the smallest (largest) under
- * SPARQL ordering; ties keep the first value seen.
+ * Collector behind {@code agg:argMin} / {@code agg:argMax}: keeps the value whose key is the smallest (largest) in the
+ * given order; ties keep the first value seen.
  */
 class ArgExtremumCollector extends ExtensionCollector {
 
-	private static final ValueComparator COMPARATOR = new ValueComparator();
-
 	private final boolean min;
+	private final ValueComparator order;
 	private Value bestKey;
 	private Value bestValue;
 
-	ArgExtremumCollector(boolean min) {
+	ArgExtremumCollector(boolean min, ValueComparator order) {
 		this.min = min;
+		this.order = order;
 	}
 
 	@Override
@@ -42,7 +42,7 @@ class ArgExtremumCollector extends ExtensionCollector {
 			bestValue = value;
 			return;
 		}
-		int cmp = COMPARATOR.compare(key, bestKey);
+		int cmp = order.compare(key, bestKey);
 		if (min ? cmp < 0 : cmp > 0) {
 			bestKey = key;
 			bestValue = value;

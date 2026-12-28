@@ -76,6 +76,7 @@ import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
@@ -1211,10 +1212,12 @@ abstract class LmdbNativeAggregatePlannerBase {
 		java.util.List<ValueExpr> args = call.getArguments();
 		var unaryFactory = org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateFunctionRegistry
 				.getInstance()
-				.get(call.getIRI());
+				.get(call.getIRI())
+				.map(factory -> ValueOrderAware.bind(factory, strategy));
 		var nAryFactory = org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateNAryFunctionRegistry
 				.getInstance()
-				.get(call.getIRI());
+				.get(call.getIRI())
+				.map(factory -> ValueOrderAware.bind(factory, strategy));
 		Object selectedFactory = args.size() == 1 && unaryFactory.isPresent() ? unaryFactory.get()
 				: nAryFactory.orElse(null);
 		if (!BlankNodeEffects.of(selectedFactory).isEmpty() || args.stream().anyMatch(this::containsLabelledBNode)) {

@@ -38,7 +38,10 @@ import org.junit.jupiter.api.Test;
  */
 public class OrderByQueryEvaluationModeTest {
 
-	private static final String PREFIX = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";
+	private static final String PREFIX = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n"
+			+ "PREFIX agg: <http://rdf4j.org/aggregate#>\n"
+			+ "PREFIX mathf: <http://rdf4j.org/function/math#>\n"
+			+ "PREFIX miscf: <http://rdf4j.org/function/misc#>\n";
 	private static final String MIXED_CALENDAR_VALUES = "VALUES ?d { "
 			+ "\"2000-01-02Z\"^^xsd:date "
 			+ "\"2000-01-01T23:30:00\"^^xsd:dateTime "
@@ -123,6 +126,11 @@ public class OrderByQueryEvaluationModeTest {
 	private static final List<String> ALL_CALENDAR_STRICT_EXTREMA = List.of(
 			"date:2000-02-29Z",
 			"time:23:00:00.000000001-14:00");
+	private static final String P1D = "\"P1D\"^^xsd:duration";
+	private static final String PT2H = "\"PT2H\"^^xsd:duration";
+	private static final String PT24H = "\"PT24H\"^^xsd:duration";
+	private static final String DATE_2021 = "\"2021-01-01Z\"^^xsd:date";
+	private static final String DATE_TIME_2020 = "\"2020-06-01T00:00:00Z\"^^xsd:dateTime";
 
 	@Test
 	public void standardModeSortsCrossTypeTemporalsOnTimeline() {
@@ -169,6 +177,145 @@ public class OrderByQueryEvaluationModeTest {
 				.containsExactlyElementsOf(ALL_CALENDAR_STRICT_ORDER);
 	}
 
+	@Test
+	public void argExtremaOfDurationsNameTheRowsOfMinAndMax() {
+		String query = argExtremaQuery("(\"long\" " + P1D + ") (\"short\" " + PT2H + ")");
+
+		assertThat(evaluate(QueryEvaluationMode.STANDARD, query, "min", "argMin", "max", "argMax"))
+				.containsExactly("duration:PT2H", "string:short", "duration:P1D", "string:long");
+		// the strict mode has no order for the pair and compares the spelling
+		assertThat(evaluate(QueryEvaluationMode.STRICT, query, "min", "argMin", "max", "argMax"))
+				.containsExactly("duration:P1D", "string:long", "duration:PT2H", "string:short");
+	}
+
+	@Test
+	public void argExtremaOfMixedCalendarTypesNameTheRowsOfMinAndMax() {
+		String query = argExtremaQuery("(\"late\" " + DATE_2021 + ") (\"early\" " + DATE_TIME_2020 + ")");
+
+		assertThat(evaluate(QueryEvaluationMode.STANDARD, query, "min", "argMin", "max", "argMax"))
+				.containsExactly("dateTime:2020-06-01T00:00:00Z", "string:early", "date:2021-01-01Z", "string:late");
+		assertThat(evaluate(QueryEvaluationMode.STRICT, query, "min", "argMin", "max", "argMax"))
+				.containsExactly("date:2021-01-01Z", "string:late", "dateTime:2020-06-01T00:00:00Z", "string:early");
+	}
+
+	@Test
+	public void argExtremaBreakCalendarTiesAsMinAndMaxDo() {
+		String query = PREFIX + "SELECT (MIN(?d) AS ?min) (MAX(?d) AS ?max) (agg:argMin(?d, ?d) AS ?argMin) "
+				+ "(agg:argMax(?d, ?d) AS ?argMax) WHERE { VALUES ?d { "
+				+ "\"2000-01-01T00:00:00Z\"^^xsd:dateTimeStamp "
+				+ "\"2000-01-01T00:00:00Z\"^^xsd:dateTime "
+				+ "\"1999-12-31T19:00:00-05:00\"^^xsd:dateTime } }";
+		for (QueryEvaluationMode mode : List.of(QueryEvaluationMode.STRICT, QueryEvaluationMode.STANDARD)) {
+			assertThat(evaluate(mode, QueryExecutionPolicy.EXPERIMENTAL, query, "argMin", "argMax"))
+					.as("experimental policy in %s mode", mode)
+					.containsExactlyElementsOf(EXTREMA);
+			for (QueryExecutionPolicy policy : List.of(QueryExecutionPolicy.DEFAULT,
+					QueryExecutionPolicy.EXPERIMENTAL)) {
+				assertThat(evaluate(mode, policy, query, "argMin", "argMax"))
+						.as("%s in %s mode", policy, mode)
+						.isEqualTo(evaluate(mode, policy, query, "min", "max"));
+			}
+		}
+	}
+
+	@Test
+	public void greatestAndLeastAreTheExtremaOfTheirArguments() {
+		assertGreatestAndLeast(QueryEvaluationMode.STANDARD, P1D, PT2H, "duration:PT2H", "duration:P1D");
+		assertGreatestAndLeast(QueryEvaluationMode.STRICT, P1D, PT2H, "duration:P1D", "duration:PT2H");
+		assertGreatestAndLeast(QueryEvaluationMode.STANDARD, DATE_2021, DATE_TIME_2020,
+				"dateTime:2020-06-01T00:00:00Z", "date:2021-01-01Z");
+		assertGreatestAndLeast(QueryEvaluationMode.STRICT, DATE_2021, DATE_TIME_2020,
+				"date:2021-01-01Z", "dateTime:2020-06-01T00:00:00Z");
+	}
+
+	@Test
+	public void greatestAgreesWithTheGreaterThanOperator() {
+		String query = PREFIX + "SELECT ?greatest ?greater WHERE { VALUES (?a ?b) { (" + P1D + " " + PT2H + ") } "
+				+ "BIND(mathf:greatest(?a, ?b) AS ?greatest) BIND(IF(?a > ?b, ?a, ?b) AS ?greater) }";
+
+		assertThat(evaluate(QueryEvaluationMode.STANDARD, query, "greatest", "greater"))
+				.containsExactly("duration:P1D", "duration:P1D");
+		assertThat(evaluate(QueryEvaluationMode.STRICT, query, "greatest", "greater"))
+				.containsExactly("duration:PT2H", "unbound");
+	}
+
+	@Test
+	public void nullIfFollowsTheEqualsOperator() {
+		String dateTime = "\"2000-01-01T00:00:00Z\"^^xsd:dateTime";
+		String dateTimeStamp = "\"2000-01-01T00:00:00Z\"^^xsd:dateTimeStamp";
+
+		assertNullIf(QueryEvaluationMode.STANDARD, P1D, PT24H, "unbound");
+		assertNullIf(QueryEvaluationMode.STRICT, P1D, PT24H, "duration:P1D");
+		assertNullIf(QueryEvaluationMode.STANDARD, dateTime, dateTimeStamp, "unbound");
+		assertNullIf(QueryEvaluationMode.STRICT, dateTime, dateTimeStamp, "dateTime:2000-01-01T00:00:00Z");
+		assertNullIf(QueryEvaluationMode.STANDARD, P1D, PT2H, "duration:P1D");
+		assertNullIf(QueryEvaluationMode.STRICT, P1D, P1D, "unbound");
+	}
+
+	@Test
+	public void aQueryLeavesTheRegisteredImplementationsStrict() {
+		String arguments = argExtremaQuery("(\"long\" " + P1D + ") (\"short\" " + PT2H + ")");
+		List<String> strict = evaluate(QueryEvaluationMode.STRICT, arguments, "argMin", "argMax");
+		evaluate(QueryEvaluationMode.STANDARD, arguments, "argMin", "argMax");
+
+		assertThat(evaluate(QueryEvaluationMode.STRICT, arguments, "argMin", "argMax"))
+				.containsExactly("string:long", "string:short")
+				.isEqualTo(strict);
+	}
+
+	@Test
+	public void histogramBucketsAreInTheOrderOfOrderBy() {
+		String values = " WHERE { VALUES ?d { " + P1D + " " + PT2H + " } }";
+		String histogram = PREFIX + "SELECT (agg:histogram(?d) AS ?h)" + values;
+		String ordered = PREFIX + "SELECT ?d" + values + " ORDER BY ?d";
+
+		assertThat(evaluate(QueryEvaluationMode.STANDARD, ordered, "d"))
+				.containsExactly("duration:PT2H", "duration:P1D");
+		assertThat(evaluate(QueryEvaluationMode.STANDARD, histogram, "h").getFirst())
+				.containsSubsequence("PT2H", "P1D");
+		assertThat(evaluate(QueryEvaluationMode.STRICT, ordered, "d"))
+				.containsExactly("duration:P1D", "duration:PT2H");
+		assertThat(evaluate(QueryEvaluationMode.STRICT, histogram, "h").getFirst())
+				.containsSubsequence("P1D", "PT2H");
+	}
+
+	private static String argExtremaQuery(String rows) {
+		return PREFIX + "SELECT (MIN(?d) AS ?min) (agg:argMin(?task, ?d) AS ?argMin) (MAX(?d) AS ?max) "
+				+ "(agg:argMax(?task, ?d) AS ?argMax) WHERE { VALUES (?task ?d) { " + rows + " } }";
+	}
+
+	/** Compares the functions with MIN and MAX, in both argument orders, for constant and for bound arguments. */
+	private void assertGreatestAndLeast(QueryEvaluationMode mode, String a, String b, String least, String greatest) {
+		String functions = "BIND(mathf:least(%s, %s) AS ?least) BIND(mathf:greatest(%s, %s) AS ?greatest)";
+		for (List<String> arguments : List.of(List.of(a, b), List.of(b, a))) {
+			String first = arguments.get(0);
+			String second = arguments.get(1);
+			String extrema = PREFIX + "SELECT (MIN(?d) AS ?min) (MAX(?d) AS ?max) WHERE { VALUES ?d { " + first + " "
+					+ second + " } }";
+			String constant = PREFIX + "SELECT * WHERE { " + functions.formatted(first, second, first, second) + " }";
+			String bound = PREFIX + "SELECT * WHERE { VALUES (?a ?b) { (" + first + " " + second + ") } "
+					+ functions.formatted("?a", "?b", "?a", "?b") + " }";
+
+			assertThat(evaluate(mode, extrema, "min", "max")).as("%s MIN and MAX of %s", mode, arguments)
+					.containsExactly(least, greatest);
+			assertThat(evaluate(mode, constant, "least", "greatest")).as("%s constants %s", mode, arguments)
+					.containsExactly(least, greatest);
+			assertThat(evaluate(mode, bound, "least", "greatest")).as("%s bound %s", mode, arguments)
+					.containsExactly(least, greatest);
+		}
+	}
+
+	private void assertNullIf(QueryEvaluationMode mode, String a, String b, String expected) {
+		String constant = PREFIX + "SELECT ?r WHERE { VALUES ?row { 1 } BIND(miscf:nullIf(" + a + ", " + b
+				+ ") AS ?r) }";
+		String bound = PREFIX + "SELECT ?r (COALESCE(?a = ?b, false) AS ?equal) WHERE { VALUES (?a ?b) { (" + a + " "
+				+ b + ") } BIND(miscf:nullIf(?a, ?b) AS ?r) }";
+
+		assertThat(evaluate(mode, constant, "r")).as("%s nullIf(%s, %s)", mode, a, b).containsExactly(expected);
+		assertThat(evaluate(mode, bound, "r", "equal")).as("%s nullIf and = of %s, %s", mode, a, b)
+				.containsExactly(expected, "boolean:" + "unbound".equals(expected));
+	}
+
 	private List<String> evaluate(QueryEvaluationMode mode, String query, String... bindingNames) {
 		return evaluate(mode, QueryExecutionPolicy.DEFAULT, query, bindingNames);
 	}
@@ -187,6 +334,9 @@ public class OrderByQueryEvaluationModeTest {
 	}
 
 	private static String calendarTerm(Value value) {
+		if (value == null) {
+			return "unbound";
+		}
 		Literal literal = (Literal) value;
 		return literal.getDatatype().getLocalName() + ":" + literal.getLabel();
 	}

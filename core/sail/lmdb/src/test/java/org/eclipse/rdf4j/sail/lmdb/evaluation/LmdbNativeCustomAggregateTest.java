@@ -26,8 +26,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 import org.assertj.core.api.SoftAssertions;
+import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
@@ -434,6 +436,49 @@ public class LmdbNativeCustomAggregateTest {
 				+ "?s ex:group ?g ; ex:value ?v ; ex:weight ?w . } GROUP BY ?g");
 		assertSameRowsNonEmpty(PREFIX + "SELECT ?g (<" + NARY_IRI + ">(DISTINCT ?v, ?w) AS ?ws) WHERE { "
 				+ "?s ex:group ?g ; ex:value ?v ; ex:weight ?w . } GROUP BY ?g");
+	}
+
+	@Test
+	void argExtremaOfANativeGroupFollowTheEvaluationMode() {
+		String query = "PREFIX xsd: <" + XSD.NAMESPACE + ">\nPREFIX agg: <http://rdf4j.org/aggregate#>\n"
+				+ "SELECT (agg:argMin(?task, ?d) AS ?argMin) (agg:argMax(?task, ?d) AS ?argMax) "
+				+ "WHERE { VALUES (?task ?d) { "
+				+ "(\"long\" \"P1D\"^^xsd:duration) (\"short\" \"PT2H\"^^xsd:duration) } }";
+		assertThat(nativeGroupRow(query, QueryEvaluationMode.STANDARD, "argMin", "argMax"))
+				.containsExactly("short", "long");
+		assertThat(nativeGroupRow(query, QueryEvaluationMode.STRICT, "argMin", "argMax"))
+				.containsExactly("long", "short");
+	}
+
+	@Test
+	void histogramBucketsOfANativeGroupFollowTheEvaluationMode() {
+		String query = "PREFIX xsd: <" + XSD.NAMESPACE + ">\nPREFIX agg: <http://rdf4j.org/aggregate#>\n"
+				+ "SELECT (agg:histogram(?d) AS ?h) WHERE { VALUES ?d { "
+				+ "\"P1D\"^^xsd:duration \"PT2H\"^^xsd:duration } }";
+		assertThat(nativeGroupRow(query, QueryEvaluationMode.STANDARD, "h").getFirst())
+				.containsSubsequence("PT2H", "P1D");
+		assertThat(nativeGroupRow(query, QueryEvaluationMode.STRICT, "h").getFirst())
+				.containsSubsequence("P1D", "PT2H");
+	}
+
+	/** The only row of a query that must compile to a native group. */
+	private List<String> nativeGroupRow(String query, QueryEvaluationMode mode, String... names) {
+		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(
+					new SailDatasetTripleTermSource(repository.getValueFactory(), dataset), null, null, 0L,
+					new EvaluationStatistics(), false);
+			strategy.setQueryEvaluationMode(mode);
+			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(root,
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, (NativeLmdbQuerySource) dataset);
+			assertThat(outcome.isSupported()).as("native compilation in %s mode", mode).isTrue();
+			assertThat(((LmdbNativePhysicalPlan) outcome.step()).nativePhysicalPlan()).contains("NativeGroup(");
+			List<BindingSet> rows = evaluate(outcome.step());
+			assertThat(rows).hasSize(1);
+			return Stream.of(names)
+					.map(name -> rows.getFirst().getValue(name).stringValue())
+					.toList();
+		}
 	}
 
 	@Test
