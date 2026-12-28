@@ -655,7 +655,7 @@ final class LmdbNativeOrderPlanner {
 		long subject = original.s.lookup(row.slots);
 		long predicate = original.p.lookup(row.slots);
 		long object = original.o.lookup(row.slots);
-		long context = original.c.lookup(row.slots);
+		long context = original.scannedContext(original.c.lookup(row.slots));
 		String encounterIndex = original.statementOrder == null
 				? row.source.indexName(subject, predicate, object, context)
 				: row.source.indexName(original.statementOrder, subject, predicate, object, context);
@@ -696,7 +696,15 @@ final class LmdbNativeOrderPlanner {
 			if (pattern.statementOrder == null) {
 				return NativeSlotOrder.NONE;
 			}
-			return orderedPattern(pattern, pattern.statementOrder, row).order;
+			NativeOrderedPlan described = orderedPattern(pattern, pattern.statementOrder, row);
+			if (OrderedRecordIterator.isPhysicalIndexName(((PatternPlan) described.plan).indexName)
+					&& !OrderedRecordIterator.isPhysicalIndexName(pattern.indexName)) {
+				// The adjacency can serve the input again, and an input that was not planned on an LMDB index does not
+				// hold its scan to one. Then only the requested field is certain.
+				return patternOrder(pattern.withOrder(pattern.statementOrder,
+						OrderedRecordIterator.mergedIndexName(pattern.statementOrder)), row);
+			}
+			return described.order;
 		}
 		if (input instanceof FilterPlan filter) {
 			return currentOrder(filter.arg, row);
@@ -1301,8 +1309,7 @@ final class LmdbNativeOrderPlanner {
 		long pred = pattern.p.lookup(row.slots);
 		long obj = pattern.o.lookup(row.slots);
 		long context = pattern.c.lookup(row.slots);
-		String index = statementOrder == null ? row.source.indexName(subj, pred, obj, context)
-				: row.source.indexName(statementOrder, subj, pred, obj, context);
+		String index = scanIndexName(pattern, statementOrder, subj, pred, obj, context, row.source);
 		if (index.isEmpty()) {
 			return new NativeOrderedPlan(pattern, NativeSlotOrder.NONE);
 		}
@@ -1315,8 +1322,33 @@ final class LmdbNativeOrderPlanner {
 		return new NativeOrderedPlan(ordered, patternOrder(ordered, row));
 	}
 
+	/** The index of the scans that the pattern opens. They bind the graphs of a dataset one by one. */
+	private static String scanIndexName(PatternPlan pattern, StatementOrder order, long subj, long pred, long obj,
+			long context, NativeLmdbQuerySource source) {
+		if (order == null) {
+			return source.indexName(subj, pred, obj, pattern.scannedContext(context));
+		}
+		if (context != UNKNOWN || !pattern.contexts.isFixed() || pattern.contexts.isEmpty()) {
+			return source.indexName(order, subj, pred, obj, context);
+		}
+		if (order == StatementOrder.C) {
+			// The adjacency names no order for a bound field, although a merge of its graphs is in context order.
+			String unbound = source.indexName(order, subj, pred, obj, context);
+			if (!OrderedRecordIterator.isPhysicalIndexName(unbound)) {
+				return unbound;
+			}
+		}
+		// The choice depends on whether the context is bound, not on which graph it is.
+		return source.indexName(order, subj, pred, obj, pattern.contexts.ids[0]);
+	}
+
 	private static NativeSlotOrder patternOrder(PatternPlan pattern, RowState row) {
 		String index = orderComponentsOf(pattern.indexName);
+		if (index.indexOf('c') >= 0 && pattern.statementOrder != StatementOrder.C
+				&& pattern.mergesGraphs(pattern.c.lookup(row.slots))) {
+			// Same sequence as OrderedRecordIterator.mergeGraphs.
+			index = index.replace("c", "") + 'c';
+		}
 		if (index.isEmpty() || index.length() > 4) {
 			return NativeSlotOrder.NONE;
 		}

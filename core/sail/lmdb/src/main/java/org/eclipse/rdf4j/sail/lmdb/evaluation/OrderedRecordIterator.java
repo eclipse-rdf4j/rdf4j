@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.PriorityQueue;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -63,6 +64,21 @@ final class OrderedRecordIterator implements RecordIterator {
 
 	static RecordIterator merge(List<RecordIterator> iterators, StatementOrder order,
 			CursorCancellation cancellation) {
+		return mergeInOrder(iterators, cancellation, opened -> mergeOrder(opened, order));
+	}
+
+	/**
+	 * Merges the scans of one pattern over several graphs. Each scan binds a graph of its own, so an index with the
+	 * context before the requested field still has the rows of one scan in the requested order. Only the merge meets
+	 * different contexts, and it compares them after every other field unless the context is the requested order.
+	 */
+	static RecordIterator mergeGraphs(List<RecordIterator> iterators, StatementOrder order, long subj, long pred,
+			long obj, CursorCancellation cancellation) {
+		return mergeInOrder(iterators, cancellation, opened -> graphOrder(opened, order, subj, pred, obj));
+	}
+
+	private static RecordIterator mergeInOrder(List<RecordIterator> iterators, CursorCancellation cancellation,
+			Function<List<RecordIterator>, MergeOrder> order) {
 		if (iterators.isEmpty()) {
 			return EmptyRecordIterator.INSTANCE;
 		}
@@ -72,7 +88,7 @@ final class OrderedRecordIterator implements RecordIterator {
 		List<RecordIterator> owned = new ArrayList<>(iterators);
 		MergeOrder mergeOrder;
 		try {
-			mergeOrder = mergeOrder(owned, order);
+			mergeOrder = order.apply(owned);
 		} catch (RuntimeException | Error e) {
 			KernelRuntime.rethrowCloseFailureIfNotPrimary(closeIterators(owned, e), e);
 			throw e;
@@ -91,15 +107,65 @@ final class OrderedRecordIterator implements RecordIterator {
 	}
 
 	private static MergeOrder mergeOrder(List<RecordIterator> iterators, StatementOrder fallback) {
-		String index = iterators.getFirst().getIndexName();
-		for (int i = 1; i < iterators.size(); i++) {
-			if (!index.equals(iterators.get(i).getIndexName())) {
+		String index = null;
+		for (RecordIterator iterator : iterators) {
+			if (iterator == EmptyRecordIterator.INSTANCE) {
+				// It has no rows that could be out of order.
+				continue;
+			}
+			String candidate = iterator.getIndexName();
+			if (index != null && !index.equals(candidate)) {
 				return requestedOrder(fallback);
 			}
+			index = candidate;
 		}
-		if (!isPhysicalIndexName(index)) {
+		if (index == null || !isPhysicalIndexName(index)) {
 			return requestedOrder(fallback);
 		}
+		return new MergeOrder(components(index), index);
+	}
+
+	private static MergeOrder graphOrder(List<RecordIterator> iterators, StatementOrder order, long subj, long pred,
+			long obj) {
+		String shared = null;
+		for (RecordIterator iterator : iterators) {
+			if (iterator == EmptyRecordIterator.INSTANCE) {
+				continue;
+			}
+			String index = iterator.getIndexName();
+			if (index == null || !isPhysicalIndexName(index)) {
+				return requestedOrder(order);
+			}
+			String sequence = graphSequence(index, order, subj, pred, obj);
+			if (shared != null && !shared.equals(sequence)) {
+				return requestedOrder(order);
+			}
+			shared = sequence;
+		}
+		// The rows of several graphs do not follow the keys of one index, so the merge does not take the index's name.
+		return shared == null ? requestedOrder(order) : new MergeOrder(components(shared), mergedIndexName(order));
+	}
+
+	/** The fields that vary within one graph in the sequence of the index, then the bound ones. */
+	private static String graphSequence(String index, StatementOrder order, long subj, long pred, long obj) {
+		StringBuilder varying = new StringBuilder(4);
+		StringBuilder bound = new StringBuilder(4);
+		for (int i = 0; i < index.length(); i++) {
+			char field = index.charAt(i);
+			long value = switch (field) {
+			case 's' -> subj;
+			case 'p' -> pred;
+			case 'o' -> obj;
+			default -> NativeLmdbQuerySource.UNKNOWN_ID;
+			};
+			if (field != 'c') {
+				(value == NativeLmdbQuerySource.UNKNOWN_ID ? varying : bound).append(field);
+			}
+		}
+		return order == StatementOrder.C ? "c" + varying + bound : varying.append(bound).append('c').toString();
+	}
+
+	private static int[] components(String index) {
 		int[] components = new int[4];
 		for (int i = 0; i < components.length; i++) {
 			components[i] = switch (index.charAt(i)) {
@@ -110,7 +176,7 @@ final class OrderedRecordIterator implements RecordIterator {
 			default -> throw new AssertionError(index);
 			};
 		}
-		return new MergeOrder(components, index);
+		return components;
 	}
 
 	private static MergeOrder requestedOrder(StatementOrder order) {
@@ -119,6 +185,18 @@ final class OrderedRecordIterator implements RecordIterator {
 
 	static String mergedIndexName(StatementOrder order) {
 		return "merged-" + Character.toLowerCase(order.name().charAt(0));
+	}
+
+	/**
+	 * Whether a scan that was planned on an LMDB index opened on an access path that names another order. A scan
+	 * without a name makes no statement about its order, and an empty scan has none.
+	 */
+	static boolean losesPhysicalOrder(String planned, RecordIterator opened) {
+		if (planned == null || !isPhysicalIndexName(planned)) {
+			return false;
+		}
+		String actual = opened.getIndexName();
+		return actual != null && !actual.isEmpty() && !isPhysicalIndexName(actual);
 	}
 
 	static boolean isPhysicalIndexName(String index) {

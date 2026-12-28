@@ -237,7 +237,7 @@ final class LmdbNativeChunkPipeline {
 		long rootSubj = root.s.lookup(row.slots);
 		long rootPred = root.p.lookup(row.slots);
 		long rootObj = root.o.lookup(row.slots);
-		long rootCtx = root.c.lookup(row.slots);
+		long rootCtx = root.scannedContext(root.c.lookup(row.slots));
 		String rootIndex = root.statementOrder == null
 				? row.source.indexName(rootSubj, rootPred, rootObj, rootCtx)
 				: row.source.indexName(root.statementOrder, rootSubj, rootPred, rootObj, rootCtx);
@@ -257,7 +257,7 @@ final class LmdbNativeChunkPipeline {
 		long sweepSubj = PatternPlan.lookupUnbinding(pattern.s, row.slots, keyMask);
 		long sweepPred = PatternPlan.lookupUnbinding(pattern.p, row.slots, keyMask);
 		long sweepObj = PatternPlan.lookupUnbinding(pattern.o, row.slots, keyMask);
-		long sweepCtx = PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask);
+		long sweepCtx = pattern.scannedContext(PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask));
 		if (keyWidth > 1 && row.source.indexName(sweepSubj, sweepPred, sweepObj, sweepCtx).isEmpty()) {
 			// same multi-branch restriction for the walked side: its cursor must be in full index tuple order
 			return null;
@@ -454,7 +454,7 @@ final class LmdbNativeChunkPipeline {
 			long rootSubj = root.s.lookup(row.slots);
 			long rootPred = root.p.lookup(row.slots);
 			long rootObj = root.o.lookup(row.slots);
-			long rootCtx = root.c.lookup(row.slots);
+			long rootCtx = root.scannedContext(root.c.lookup(row.slots));
 			rootIndex = root.statementOrder == null
 					? row.source.indexName(rootSubj, rootPred, rootObj, rootCtx)
 					: row.source.indexName(root.statementOrder, rootSubj, rootPred, rootObj, rootCtx);
@@ -478,7 +478,8 @@ final class LmdbNativeChunkPipeline {
 				template[TripleIndex.SUBJ_IDX] = boundOrZero(root.s, row);
 				template[TripleIndex.PRED_IDX] = boundOrZero(root.p, row);
 				template[TripleIndex.OBJ_IDX] = boundOrZero(root.o, row);
-				template[TripleIndex.CONTEXT_IDX] = boundOrZero(root.c, row);
+				long rootContext = root.scannedContext(root.c.lookup(row.slots));
+				template[TripleIndex.CONTEXT_IDX] = rootContext == UNKNOWN ? 0L : rootContext;
 				targets = new ArrayList<>(1);
 			}
 			targets.add(new SipTarget(quadPos, seekable, template, keyIndex, rootIndex));

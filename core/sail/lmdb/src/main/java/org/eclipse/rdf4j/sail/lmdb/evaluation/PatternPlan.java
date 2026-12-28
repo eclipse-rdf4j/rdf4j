@@ -438,14 +438,18 @@ final class PatternPlan implements SlotPlan {
 		NativeLmdbQuerySource source = row.source;
 		NativeLmdbQuerySource.CursorCancellation cancellation = row.cursorCancellation();
 		if (selectedAccess != null) {
-			return source.statementsUsingIndex(selectedAccess, statementOrder, range, encounterOrderRequired,
-					subj, pred, obj, context, accessObserver, probe, cancellation);
+			RecordIterator opened = source.statementsUsingIndex(selectedAccess, statementOrder, range,
+					encounterOrderRequired, subj, pred, obj, context, accessObserver, probe, cancellation);
+			return statementOrder == null ? opened
+					: inPlannedOrder(opened, source, subj, pred, obj, context, accessObserver, cancellation);
 		}
 		if (directLmdbSweep) {
 			return source.lmdbStatements(subj, pred, obj, context, accessObserver, cancellation);
 		}
 		if (statementOrder != null) {
-			return source.statements(statementOrder, subj, pred, obj, context, accessObserver, cancellation);
+			return inPlannedOrder(
+					source.statements(statementOrder, subj, pred, obj, context, accessObserver, cancellation),
+					source, subj, pred, obj, context, accessObserver, cancellation);
 		}
 		if (range != null) {
 			return source.statements(subj, pred, obj, context, range, accessObserver, cancellation);
@@ -455,6 +459,22 @@ final class PatternPlan implements SlotPlan {
 		}
 		return probe != null ? probe.open(subj, pred, obj, context, accessObserver)
 				: source.statements(subj, pred, obj, context, accessObserver, cancellation);
+	}
+
+	/**
+	 * Keeps the order that the plan relies on. The name of an LMDB index promises all its fields in sequence, but the
+	 * source only guarantees the requested field: the adjacency declines while a writer is dirty, so a plan made then
+	 * sees the LMDB name, and once that writer has ended the adjacency serves the scan in its own order. Such a scan is
+	 * replaced by the promised one. {@link LmdbKeyRange} bounds need no attention here, the caller filters by them.
+	 */
+	private RecordIterator inPlannedOrder(RecordIterator opened, NativeLmdbQuerySource source, long subj, long pred,
+			long obj, long context, NativeLmdbQuerySource.AdjacencyAccessObserver accessObserver,
+			NativeLmdbQuerySource.CursorCancellation cancellation) throws IOException {
+		if (!OrderedRecordIterator.losesPhysicalOrder(indexName, opened)) {
+			return opened;
+		}
+		opened.close();
+		return source.lmdbStatements(statementOrder, subj, pred, obj, context, accessObserver, cancellation);
 	}
 
 	private PatternCursor openContexts(RowState row, NativeLmdbQuerySource.NativeProbe probe,
@@ -478,7 +498,8 @@ final class PatternPlan implements SlotPlan {
 				iterators.add(openIterator(row, probe, subj, pred, obj, contextId, accessObserver,
 						encounterOrderRequired, false));
 			}
-			return singleCursor(reusable, OrderedRecordIterator.merge(iterators, statementOrder, cancellation));
+			return singleCursor(reusable,
+					OrderedRecordIterator.mergeGraphs(iterators, statementOrder, subj, pred, obj, cancellation));
 		} catch (IOException | RuntimeException | Error e) {
 			for (RecordIterator iterator : iterators) {
 				iterator.close();
@@ -565,6 +586,19 @@ final class PatternPlan implements SlotPlan {
 	/** Produced slots that are still unbound in the given mask, i.e. bound freshly by this pattern. */
 	long freshProducedMask(long boundMask) {
 		return producedMask & ~boundMask;
+	}
+
+	/**
+	 * The context that a scan of this pattern binds. The only graph of a dataset is bound although the pattern leaves
+	 * its context open, and a scan with a bound context can use an index with another order.
+	 */
+	long scannedContext(long context) {
+		return context == UNKNOWN && contexts.isFixed() && contexts.ids.length == 1 ? contexts.ids[0] : context;
+	}
+
+	/** Whether an ordered scan of this pattern merges the scans of several graphs. */
+	boolean mergesGraphs(long context) {
+		return context == UNKNOWN && contexts.isFixed() && contexts.ids.length > 1;
 	}
 
 	/** The quad position (0=subj, 1=pred, 2=obj, 3=context) whose term binds the slot, or -1. */

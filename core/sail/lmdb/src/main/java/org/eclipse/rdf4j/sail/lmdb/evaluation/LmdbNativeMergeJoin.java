@@ -573,7 +573,7 @@ final class LmdbNativeMergeJoin {
 		long subj = PatternPlan.lookupUnbinding(pattern.s, row.slots, keyMask);
 		long pred = PatternPlan.lookupUnbinding(pattern.p, row.slots, keyMask);
 		long obj = PatternPlan.lookupUnbinding(pattern.o, row.slots, keyMask);
-		long ctx = PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask);
+		long ctx = pattern.scannedContext(PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask));
 		return !row.source.indexName(subj, pred, obj, ctx).isEmpty();
 	}
 
@@ -589,7 +589,7 @@ final class LmdbNativeMergeJoin {
 		long subj = PatternPlan.lookupUnbinding(pattern.s, row.slots, keyMask);
 		long pred = PatternPlan.lookupUnbinding(pattern.p, row.slots, keyMask);
 		long obj = PatternPlan.lookupUnbinding(pattern.o, row.slots, keyMask);
-		long ctx = PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask);
+		long ctx = pattern.scannedContext(PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask));
 		String indexName = row.source.indexName(order, subj, pred, obj, ctx);
 		return LmdbNativeChunkPipeline.leadingKeySequence(indexName, pattern, row, keyMask);
 	}
@@ -606,7 +606,7 @@ final class LmdbNativeMergeJoin {
 		long subj = PatternPlan.lookupUnbinding(pattern.s, row.slots, keyMask);
 		long pred = PatternPlan.lookupUnbinding(pattern.p, row.slots, keyMask);
 		long obj = PatternPlan.lookupUnbinding(pattern.o, row.slots, keyMask);
-		long ctx = PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask);
+		long ctx = pattern.scannedContext(PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask));
 		String indexName = row.source.indexName(order, subj, pred, obj, ctx);
 		if (!LmdbNativeChunkPipeline.sweepAligned(indexName, pattern, row, keySeqSlots, keyMask)) {
 			return null;

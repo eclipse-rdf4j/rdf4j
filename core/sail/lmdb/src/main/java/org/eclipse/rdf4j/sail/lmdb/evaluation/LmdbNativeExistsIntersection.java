@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -51,6 +52,8 @@ final class LmdbNativeExistsIntersection {
 
 	static final String PARALLEL_MIN_ESTIMATE_PROPERTY = "rdf4j.lmdb.existsIntersection.parallelMinEstimate";
 	static final long DEFAULT_PARALLEL_MIN_ESTIMATE = 500_000L;
+	/** The count of a range whose cursors a worker could not open. */
+	private static final long CURSOR_UNAVAILABLE = -1L;
 
 	static final AtomicLong PLANNED = new AtomicLong();
 	static final AtomicLong OPENED = new AtomicLong();
@@ -368,6 +371,8 @@ final class LmdbNativeExistsIntersection {
 			int ranges = uniqueSplits + 1;
 			int workers = reservation.limitTo(ranges);
 			AtomicInteger next = new AtomicInteger();
+			// The adjacency declines once a writer is dirty, which can happen after this source chose it.
+			AtomicBoolean cursorUnavailable = new AtomicBoolean();
 			NativeCancellationToken workerCancellation = new NativeCancellationToken(cancellation);
 			CursorCancellation workerOwner = NativeLmdbQuerySource.captureCursorCancellation(workerCancellation);
 			List<Future<RootIntersectionResult>> futures = new ArrayList<>(workers);
@@ -389,18 +394,27 @@ final class LmdbNativeExistsIntersection {
 							CursorCancellation scanCancellation = workerOwner.forWorker();
 							long count = 0L;
 							long visits = 0L;
-							for (int range; (range = next.getAndIncrement()) < ranges;) {
+							for (int range; !cursorUnavailable.get() && (range = next.getAndIncrement()) < ranges;) {
 								workerCancellation.check();
 								long lo = range == 0 ? 0L : splits[range - 1];
 								long hi = range == ranges - 1 ? Long.MAX_VALUE : splits[range];
 								if (adjacencyWorker) {
 									var result = mergeAdjacencyRange(workerSource, lo, hi, workerCancellation,
 											scanCancellation);
+									if (result == null) {
+										cursorUnavailable.set(true);
+										break;
+									}
 									count += result.count;
 									visits += result.rootsVisited;
 								} else {
-									count += mergeRange(workerSource, outerSubj, outerPred, outerObj, outerContext,
-											lo, hi, scanCancellation);
+									long matches = mergeRange(workerSource, outerSubj, outerPred, outerObj,
+											outerContext, lo, hi, scanCancellation);
+									if (matches == CURSOR_UNAVAILABLE) {
+										cursorUnavailable.set(true);
+										break;
+									}
+									count += matches;
 								}
 							}
 							return new RootIntersectionResult(count, visits);
@@ -428,6 +442,12 @@ final class LmdbNativeExistsIntersection {
 						workerCancellation, failure));
 			}
 			cancellation.check();
+			if (cursorUnavailable.get()) {
+				// The counts miss a range. The caller starts over without workers, or declines like it does when its
+				// own
+				// cursor is unavailable.
+				return null;
+			}
 			OPENED.incrementAndGet();
 			if (adjacency) {
 				ADJACENCY_ROOT_INTERSECTIONS.incrementAndGet();
@@ -441,6 +461,7 @@ final class LmdbNativeExistsIntersection {
 		}
 	}
 
+	/** One worker's merge of the root domains in a range, or null when the adjacency no longer serves them. */
 	private RootIntersectionResult mergeAdjacencyRange(NativeLmdbQuerySource workerSource, long lo,
 			long hiExclusive, NativeCancellationToken cancellation, CursorCancellation cursorCancellation)
 			throws IOException {
@@ -450,8 +471,7 @@ final class LmdbNativeExistsIntersection {
 						cancellation,
 						cursorCancellation)) {
 			if (outer == null || exists == null) {
-				throw new QueryEvaluationException(
-						"parallel exists-intersection worker could not open adjacency root domains");
+				return null;
 			}
 			return merge(outer, exists);
 		}
@@ -514,7 +534,10 @@ final class LmdbNativeExistsIntersection {
 		}
 	}
 
-	/** One worker's merge over streamed values in {@code [lo, hiExclusive)} using its own snapshot-sibling source. */
+	/**
+	 * One worker's merge over streamed values in {@code [lo, hiExclusive)} using its own snapshot-sibling source, or
+	 * {@link #CURSOR_UNAVAILABLE}.
+	 */
 	private long mergeRange(NativeLmdbQuerySource workerSource, long outerSubj, long outerPred, long outerObj,
 			long outerContext, long lo, long hiExclusive, CursorCancellation cursorCancellation) throws IOException {
 		try (LmdbPrefixRunCursor outer = workerSource.prefixRuns(outerPlan, outerSubj, outerPred, outerObj,
@@ -522,8 +545,7 @@ final class LmdbNativeExistsIntersection {
 				LmdbPrefixRunCursor exists = workerSource.prefixRuns(existsPlan, existsSubj, existsPred, existsObj,
 						existsContext, false, null, cursorCancellation)) {
 			if (outer == null || exists == null) {
-				throw new QueryEvaluationException(
-						"parallel exists-intersection worker could not open prefix-run cursors");
+				return CURSOR_UNAVAILABLE;
 			}
 			if (lo > 0 && (!outer.seekTo(lo) || !exists.seekTo(lo))) {
 				return 0;
