@@ -2074,6 +2074,7 @@ final class LmdbNativeKernelLowering {
 				}
 			}
 			int[] columnsBefore = slotColumn.clone();
+			int[] depthsBefore = slotColumnDepth.clone();
 			long assuredBefore = assuredMask;
 			// Give the arm a lexical depth even when its first operation is only a guard over an outer column. This
 			// makes that guard harvestable instead of letting it escape beside the outer producer.
@@ -2101,7 +2102,10 @@ final class LmdbNativeKernelLowering {
 				return false;
 			}
 			for (int slot = 0; slot < slotColumn.length; slot++) {
-				if (columnsBefore[slot] < 0 && slotColumn[slot] >= 0) {
+				if (columnsBefore[slot] >= 0) {
+					// The arm may have written this column again at a depth that was just harvested.
+					slotColumnDepth[slot] = depthsBefore[slot];
+				} else if (slotColumn[slot] >= 0) {
 					optionalColMask |= 1L << slotColumn[slot];
 					slotColumnDepth[slot] = homeDepth;
 				}
