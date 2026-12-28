@@ -6153,12 +6153,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		 */
 		@InternalUseOnly
 		public LongUnaryOperator ordinalReferences() {
-			owner.ensureOpen();
-			if (rows > 0 && pageCount() == 1 + ((rows - 1) >>> LOCAL_ROW_BITS)) {
-				var direct = directOrdinalReferences();
-				if (direct != null) {
-					return direct;
-				}
+			var direct = directOrdinalReferences();
+			if (direct != null) {
+				return direct;
 			}
 			var cursor = new OrdinalCursor();
 			return ordinal -> {
@@ -6167,25 +6164,70 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			};
 		}
 
-		/**
-		 * Borrows a zero-based key ordinal to positive local reference mapping while this snapshot is pinned. Returns
-		 * null for empty or irregular layouts, including continuation pages. No lookup accelerator is installed.
-		 */
+		/** Borrow a worker-local mapping for regular or nearly full pages. No retained lookup table is installed. */
 		LongUnaryOperator directOrdinalReferences() {
 			owner.ensureOpen();
-			var layout = SharedPartitionLookup.directOrdinalLayout(owner, partition, rows);
-			if (!layout.direct()) {
+			long pages = pageCount();
+			if (rows == 0 || pages == 0 || Thread.currentThread().isInterrupted()) {
 				return null;
 			}
-			long first = packLocalReference(layout.firstPage(), 0);
+			// A page cannot own more than 1,024 heads. Equality proves every page before the tail is full.
+			int tail = pageUniqueRows(pages - 1);
+			if (tail > 0 && rows - tail == (pages - 1) << LOCAL_ROW_BITS) {
+				long first = packLocalReference(pageStart(owner.partitionStart(partition)), 0);
+				return ordinal -> {
+					checkReferenceOrdinal(ordinal);
+					return first + ordinal;
+				};
+			}
+			// On fragmented domains stay with the ordinary single-page cursor. Occupancy is only a cost gate.
+			if (pages < 32 || (pages << LOCAL_ROW_BITS) - rows > pages * 32) {
+				return null;
+			}
+			var cursor = new OrdinalCursor();
+			int lastPage = pageStart(owner.partitionStart(partition) + owner.partitionSize(partition)) - 1;
 			return ordinal -> {
-				owner.ensureOpen();
-				if (ordinal < 0 || ordinal >= rows) {
-					throw new IndexOutOfBoundsException("key ordinal " + ordinal + " of " + rows);
+				checkReferenceOrdinal(ordinal);
+				if (ordinal < cursor.firstOrdinal || ordinal >= cursor.endOrdinal) {
+					owner.localReferenceAtOrdinal(partition, ordinal, cursor);
+					extendOrdinalInterval(cursor, lastPage);
 				}
-				// Every preceding page fills the low LOCAL_ROW_BITS of the packed reference.
-				return first + ordinal;
+				return packLocalReference(cursor.globalPage, 0) + (ordinal - cursor.firstOrdinal);
 			};
+		}
+
+		private void checkReferenceOrdinal(long ordinal) {
+			owner.ensureOpen();
+			if (ordinal < 0 || ordinal >= rows) {
+				throw new IndexOutOfBoundsException("key ordinal " + ordinal + " of " + rows);
+			}
+		}
+
+		/**
+		 * The deficit between physical slots and head ordinals never decreases. Equal deficits at two page starts
+		 * certify a single affine mapping through every preceding page and the heads of the last page. A partial or
+		 * continuation-only page breaks that interval. Bound discovery to one binary search on a cursor miss.
+		 */
+		private void extendOrdinalInterval(OrdinalCursor cursor, int lastPage) {
+			if (cursor.endOrdinal - cursor.firstOrdinal != CompactCsfPageFormat.MAX_ROWS_PER_PAGE) {
+				return;
+			}
+			int low = cursor.globalPage;
+			int high = lastPage;
+			while (low < high) {
+				int mid = (low + high + 1) >>> 1;
+				int shard = owner.shardForPage(mid);
+				long first = owner.firstRowOrdinal(shard)
+						+ owner.shardAt(shard).pageFirstRowOrdinal(mid - owner.firstPage(shard));
+				if (first == cursor.firstOrdinal + ((long) (mid - cursor.globalPage) << LOCAL_ROW_BITS)) {
+					low = mid;
+				} else {
+					high = mid - 1;
+				}
+			}
+			int shard = owner.shardForPage(low);
+			cursor.endOrdinal = cursor.firstOrdinal + ((long) (low - cursor.globalPage) << LOCAL_ROW_BITS)
+					+ owner.shardAt(shard).pageUniqueRows(low - owner.firstPage(shard));
 		}
 
 		/** Borrow complete root words and rank-addressed quad counts while the owning snapshot remains pinned. */
