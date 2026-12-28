@@ -1,6 +1,6 @@
 # DBLP scalar query comparisons
 
-Two comparisons measured the 105 SPARQLoscope queries on the same DBLP seed.
+Three comparisons measured the 105 SPARQLoscope queries on the same DBLP seed.
 The first reduced the average suite total by 13.1%. The second targeted Q51
 and reduced its average median from 309.6 to 189.6 ms. The remaining 104
 queries together took 46.5 ms longer on average in that second comparison.
@@ -15,6 +15,7 @@ candidate. The change compares the means of the two totals for each build.
 |---|---:|---:|---:|---:|---:|
 | 825, joins, grouping and exports | 4017.205 | 3557.733 | 3500.795 | 4101.487 | −13.06% |
 | 826, extrema namespace cache | 3502.224 | 3383.916 | 3426.732 | 3455.531 | −2.11% |
+| 827, witness page bounds | 3442.031 | 3305.884 | 3294.682 | 3331.153 | −2.55% |
 
 [All query medians](scalar-pairs.tsv) include regressions. Two pairs show
 direction and run-to-run variation. They do not establish statistical significance.
@@ -51,6 +52,22 @@ An independent instrumented control recorded 4,241,569 dictionary seeks
 per Q51 execution. Only 4,705 came from backing off after failed forward
 walks. These are logical cursor operations. Physical I/O was not isolated.
 
+### 827 — Bounds from the other predicate
+
+For Q51, a subject must occur in both predicates to contribute to the group.
+The second predicate can supply tighter lexical bounds when the first page
+contains outliers that do not survive the join. The two Q51 comparisons were
+252.655 → 148.370 ms and 161.700 → 174.883 ms. The improvement did not repeat
+in reverse order. Across all queries, 25 improved and 27 slowed in both orders.
+The additional suite improvement outside Q51 cannot be attributed to this
+optimization from the timing data.
+
+Q51 alone reported parallel extrema work in the two sets of 105 executed
+explanations. With 15 workers in both runs, labels examined fell from
+3,775,933 to 2,668,648 (−29.3%). The new bound skipped 1,117,262 comparisons.
+Some of these could also have been skipped by later checks. The net reduction
+was 1,107,285 labels. These counters measure logical work, not physical reads.
+
 ## Method and limitations
 
 Each run used a fresh JVM on Java 27 with release-25 classes, 16 visible CPUs,
@@ -68,4 +85,5 @@ comparison and SAMPLE policy. Explanations ran separately from query timing.
 |---|---|---|
 | 825 A | `da224434c1` | `21a13a612488de318c0a495782fe749cf4c1a9a0051d73f86a506a099db32c81` |
 | 825 B and 826 A | `dd619d2b9c` | `1af374cb4df8f41042fc91888061afcbee9e3127124a89c8dc82d85f3501a3b1` |
-| 826 B | `b44e394cf5` | `1c9c655ffa006dcb11b7ef335a139219420a469d72ee87d375ef35f1826e6620` |
+| 826 B and 827 A | `b44e394cf5` | `1c9c655ffa006dcb11b7ef335a139219420a469d72ee87d375ef35f1826e6620` |
+| 827 B | `11cdde7166` | `1313617c3377e3cbb2ce365c9e35dcb07587fd5c88c9a1b8e9b57668f747927b` |
