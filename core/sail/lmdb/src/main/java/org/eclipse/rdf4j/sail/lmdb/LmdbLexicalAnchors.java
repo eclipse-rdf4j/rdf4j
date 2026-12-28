@@ -1173,7 +1173,6 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (terminalOwner) {
 				retireCompleteCounters();
 			}
-			priceRegions(BUCKETS);
 			priceRestoredRegions();
 		}
 	}
@@ -1842,7 +1841,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	void priceRestoredRegions() {
 		if (regionBounds == null && canPriceRegions() && largeRegions()) {
-			priceRegions(RegionBounds.SMALL_BUCKETS);
+			priceRegions(BUCKETS);
+			if (regionBounds == null) {
+				priceRegions(RegionBounds.SMALL_BUCKETS);
+			}
 		}
 	}
 
@@ -2353,15 +2355,19 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	void readSnapshot(LmdbSnapshotInput in) throws IOException {
-		readNestedSnapshot(in);
+		readSnapshot(in, true);
 		// During a live handover preserve the room needed to finish the mapping.
-		if (!account.protectingMappingHeadroom()) {
-			priceRestoredRegions();
+		if (!account.protectingMappingHeadroom() && regionBounds == null && canPriceRegions() && largeRegions()) {
+			priceRegions(RegionBounds.SMALL_BUCKETS);
 		}
 	}
 
-	// A nested restore must leave space for subsequent owners before adding the fallback directory.
+	// Defer both directory sizes until all mandatory owners have been admitted.
 	void readNestedSnapshot(LmdbSnapshotInput in) throws IOException {
+		readSnapshot(in, false);
+	}
+
+	private void readSnapshot(LmdbSnapshotInput in, boolean priceImmediately) throws IOException {
 		coverage = in.readInt();
 		missing = in.readBoolean();
 		allocationRefused = in.readBoolean();
@@ -2425,9 +2431,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				bytes += runs.first.bytes();
 			}
 		}
-		readGroups(in);
+		readGroups(in, priceImmediately);
 		// Without a frequency directory the population is known only after loading all groups.
-		if (frequencies == null && canPriceRegions() && largeRegions()) {
+		if (priceImmediately && frequencies == null && canPriceRegions() && largeRegions()) {
 			priceRegions(BUCKETS);
 		}
 	}
@@ -2491,7 +2497,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private void readGroups(LmdbSnapshotInput in) throws IOException {
+	private void readGroups(LmdbSnapshotInput in, boolean priceImmediately) throws IOException {
 		int slots = in.readInt();
 		LmdbSnapshotCodec.check(slots >= 0);
 		int count = Math.ceilDiv(slots, SLOTS);
@@ -2516,7 +2522,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				// usually tell us up front whether a large directory is needed. A heap-only
 				// chain can cross the threshold later, requiring a bounded prefix revisit.
 				int remaining = 4 * MAX_RESIDUAL_CHECKS;
-				boolean watch = frequencies != null && canPriceRegions();
+				boolean watch = priceImmediately && frequencies != null && canPriceRegions();
 				if (watch && (size > MAX_RESIDUAL_CHECKS || slots > remaining)) {
 					reserveRegionBounds(BUCKETS);
 					watch = false;

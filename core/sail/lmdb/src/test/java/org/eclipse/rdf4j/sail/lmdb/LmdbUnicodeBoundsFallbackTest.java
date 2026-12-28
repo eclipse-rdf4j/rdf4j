@@ -28,6 +28,8 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -143,9 +145,11 @@ class LmdbUnicodeBoundsFallbackTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(ints = { 150, 2200 })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
-	void laterOwnerKeepsItsPostingsBeforeOptionalPricing(@TempDir Path directory) throws IOException {
+	void laterOwnerKeepsItsPostingsBeforeOptionalPricing(int laterGroups, @TempDir Path directory)
+			throws IOException {
 		var descriptor = new ByteArrayOutputStream();
 		Path file = directory.resolve("ordered");
 		var build = new LmdbAdjacencyMemoryAccount(64L << 20);
@@ -157,7 +161,7 @@ class LmdbUnicodeBoundsFallbackTest {
 			for (int i = 0; i < GROUPS; i++) {
 				char[] value = text(i).toCharArray();
 				first.add(id(i, 0), value, value.length, 1);
-				if (i < 150) {
+				if (i < laterGroups) {
 					add(second, id(i, 1), i == 0 ? ALIAS : SUFFIX);
 				}
 			}
