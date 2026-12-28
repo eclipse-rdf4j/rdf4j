@@ -90,6 +90,32 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 	}
 
 	@Test
+	void repeatedBoundKeysReuseShortNeighbors(@TempDir Path directory) throws Exception {
+		try (AutoCloseable owner = this::tearDown) {
+			setUp(directory.toFile());
+			try (var view = store.acquire(tripleStore.getDataRevision())) {
+				var base = view.base();
+				var lookup = base.csfBase()
+						.sharedPartitionLookup(base.bindPredicate(NUMBERS),
+								LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				long before = lookup.observedProbes();
+				try (var incoming = store.adjacency(view, NUMBERS, false, true);
+						var cursor = incoming.openBoundRunCursor()) {
+					for (int i = 0; i < 96; i += 3) {
+						for (int repeat = 0; repeat < 2; repeat++) {
+							assertThat(cursor.bind(integer(2L * i - ROWS))).isEqualTo(2);
+							assertThat(cursor.neighborAt(0)).isEqualTo(uri(100_000 + i));
+							assertThat(cursor.neighborAt(1)).isEqualTo(uri(300_000 + i));
+						}
+					}
+				}
+				assertThat(lookup.observedProbes() - before).as("one lookup and two neighbors per key")
+						.isEqualTo(32L * 3);
+			}
+		}
+	}
+
+	@Test
 	void independentBaseReadersCanUseEachOthersRuns(@TempDir Path directory) throws Exception {
 		try (AutoCloseable owner = this::tearDown) {
 			setUp(directory.toFile(), 4);
@@ -404,6 +430,15 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 				assertThat(results.hasNext()).isFalse();
 			}
 			assertThat(projected.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalCandidateScansActual=1", "lexicalProbeRootsActual=0",
+							"lexicalProbeValuesVerifiedActual=0", "nativeRowTermDomainEvaluationsActual=0");
+			// A single ASCII letter has no trigram driver. Exercise page pruning independently.
+			var shortPrefix = connection.prepareTupleQuery(
+					"SELECT (?o AS ?label) WHERE { ?s <urn:labels> ?o FILTER STRSTARTS(?o, 'o') }");
+			try (var results = shortPrefix.evaluate()) {
+				assertThat(results.hasNext()).isFalse();
+			}
+			assertThat(shortPrefix.explain(Explanation.Level.Telemetry).toString())
 					.contains("lexicalPagesRejectedActual=1", "nativeRowTermDomainEvaluationsActual=0");
 			try (var view = direct.acquire(revision);
 					var pinned = direct.adjacency(view, id, false, true)) {

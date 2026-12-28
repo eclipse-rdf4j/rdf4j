@@ -855,6 +855,10 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		if (runHandle == cachedHandle) {
 			return cachedSize;
 		}
+		// Rebinding the same root must not discard neighbors already decoded by neighborAt.
+		if (runHandle == shortHandle && runHandle != 0) {
+			return shortCount;
+		}
 		// Primary CSF handles already contain a page and row. A degree needs neither a
 		// composite source binding nor decoder state for neighbors and contexts.
 		if (baseCsf != null && sourceIndexOf(runHandle) == 0 && sources[0].isCsfHandle(localOf(runHandle))) {
