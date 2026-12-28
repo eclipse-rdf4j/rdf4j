@@ -1983,6 +1983,52 @@ class LmdbNativePackedFilterTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void unrelatedValuesPreservePackedPair(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					var subject = VF.createIRI("urn:s" + i);
+					con.add(subject, VF.createIRI("urn:left"),
+							VF.createLiteral(Integer.toString(i), CoreDatatype.XSD.INTEGER));
+					con.add(subject, VF.createIRI("urn:right"), VF.createLiteral(1));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String select = "SELECT ?s ?x ?y WHERE { ";
+			String body = " ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (?x < ?y) }";
+			// UNDEF does not guarantee a binder. Check its bag without requiring a reorderable join.
+			String nullable = select + "VALUES ?x { UNDEF 0 }" + body;
+			try (var a = actual.prepareTupleQuery(nullable).evaluate();
+					var b = generic.prepareTupleQuery(nullable).evaluate()) {
+				assertThat(QueryResults.asList(a)).hasSize(2)
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			}
+			for (String route : List.of("irKernelInterpreted", "irKernel")) {
+				// A competing first binder cannot inherit the integer proof from the pattern.
+				checkPair(actual, generic, select + "VALUES ?x { 0 <urn:other> }" + body, route, false);
+				String query = select + "VALUES ?s { <urn:s0> <urn:s0> <urn:s1> }" + body;
+				assertThat(checkPair(actual, generic, query, route, true))
+						.containsPattern("packedDirectComparisonsActual=[1-9]");
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private static String checkPair(RepositoryConnection actual, RepositoryConnection generic, String text,
 			String route,
 			boolean packed) {

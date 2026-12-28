@@ -1322,9 +1322,12 @@ final class LmdbNativePredicateProof {
 		// An index range preserves a universal value guarantee, never the population or its weights.
 		for (var child : join.children) {
 			long bound = child.producedMask() & sources;
-			if (!(child instanceof PatternPlan pattern) || bound != 0
-					&& (!LmdbNativeValueRunExtrema.unrestrictedExceptRange(pattern)
-							|| bound != (1L << pattern.o.slot))) {
+			if (bound == 0) {
+				continue;
+			}
+			if (!(child instanceof PatternPlan pattern)
+					|| !LmdbNativeValueRunExtrema.unrestrictedExceptRange(pattern)
+					|| bound != (1L << pattern.o.slot)) {
 				return null;
 			}
 		}
