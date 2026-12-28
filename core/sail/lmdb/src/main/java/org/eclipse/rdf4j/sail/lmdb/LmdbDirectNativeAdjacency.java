@@ -244,11 +244,21 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		ensureOpen();
 		if (basePostingKeysVisible()) {
 			var batches = super.lexicalCandidateBatches(needle, lower, checkpoint);
-			return baseOnly && baseKeys != null && baseCsf != null
-					&& plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-					&& batches instanceof LexicalPostingBatches postings
-							? new OrderedPostingRuns(postings, checkpoint)
-							: batches;
+			if (batches == null || !baseOnly || baseKeys == null || baseCsf == null
+					|| plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				return batches;
+			}
+			if (batches instanceof LexicalPostingBatches postings) {
+				return new OrderedPostingRuns(postings, checkpoint);
+			}
+			// A segmented anchor can resolve each ID independently even without an ordered driver or cost.
+			var summary = base.eager(basePredicateOrdinal, plane);
+			if (summary != null && summary.changes == null && summary.characters != null
+					&& (summary.characters.literalRanks() != null || summary.characters.contiguousLiteralBase(
+							baseKeys.keyCount(), baseCsf.quadCount(basePredicateOrdinal, plane)) != 0)) {
+				return new ResolvedPostingRuns(batches, checkpoint, null);
+			}
+			return batches;
 		}
 		return applicableGenerationCount == overlays.generationCount()
 				? correctedBatches(overlays, needle, lower, checkpoint)
@@ -257,29 +267,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 
 	// The ordinary posting stream remains available to joins, composites and bounded consumers.
 	// Bind outside the telemetry wrapper so its pricing and physical read counters stay intact.
-	private final class OrderedPostingRuns implements LexicalPostingBatches, ResolvedLexicalBatches {
+	private final class OrderedPostingRuns extends ResolvedPostingRuns implements LexicalPostingBatches {
 		private final LexicalPostingBatches postings;
-		private final Runnable checkpoint;
-		private final ImmutablePagedQuadCsfIndex.KeyDomain keys = baseKeys;
-		private final long boundPredicate = predicate;
-		private int merged = -1;
-		private boolean checkedLayout;
-		private LongUnaryOperator references;
-		private long firstLiteral;
-		private LmdbLiteralRanks corrections;
-		private final LmdbCompactLiteralPostings.RankedBatches ranks;
 
 		OrderedPostingRuns(LexicalPostingBatches postings, Runnable checkpoint) {
+			super(postings, checkpoint, LmdbPostingTelemetry.ranks(postings));
 			this.postings = postings;
-			ranks = LmdbPostingTelemetry.ranks(postings);
-			this.checkpoint = checkpoint;
-		}
-
-		private void checkBinding() {
-			ensureOpen();
-			if (!baseOnly || keys != baseKeys || predicate != boundPredicate) {
-				throw new IllegalStateException("Posting stream used after predicate rebind");
-			}
 		}
 
 		@Override
@@ -293,10 +286,38 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			return postings.visitDriver(visitor);
 		}
 
+	}
+
+	private class ResolvedPostingRuns implements ResolvedLexicalBatches {
+		private final ToIntFunction<long[]> source;
+		private final Runnable checkpoint;
+		private final ImmutablePagedQuadCsfIndex.KeyDomain keys = baseKeys;
+		private final long boundPredicate = predicate;
+		private int merged = -1;
+		private boolean checkedLayout;
+		private LongUnaryOperator references;
+		private long firstLiteral;
+		private LmdbLiteralRanks corrections;
+		private final LmdbCompactLiteralPostings.RankedBatches ranks;
+
+		ResolvedPostingRuns(ToIntFunction<long[]> source, Runnable checkpoint,
+				LmdbCompactLiteralPostings.RankedBatches ranks) {
+			this.source = source;
+			this.ranks = ranks;
+			this.checkpoint = checkpoint;
+		}
+
+		final void checkBinding() {
+			ensureOpen();
+			if (!baseOnly || keys != baseKeys || predicate != boundPredicate) {
+				throw new IllegalStateException("Posting stream used after predicate rebind");
+			}
+		}
+
 		@Override
 		public int applyAsInt(long[] ids) {
 			checkBinding();
-			return postings.applyAsInt(ids);
+			return source.applyAsInt(ids);
 		}
 
 		@Override

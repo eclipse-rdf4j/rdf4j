@@ -50,7 +50,7 @@ class LmdbLargePostingPositionTest {
 	private static final int HITS = 4097;
 
 	private static String text(int i, int stride) {
-		return (i % stride == 0 ? "qzx-" : "-") + i;
+		return (i % stride == 0 ? "qzx-HELMET-" : "hel-elm-lme-met-") + i;
 	}
 
 	@Test
@@ -201,6 +201,10 @@ class LmdbLargePostingPositionTest {
 				}
 				assertTrue(different > 0);
 				System.out.printf("CP884 pages=%d/%d differentPages=%d%n", x.pageCount(), y.pageCount(), different);
+				if (gapInterval == 2) {
+					checkLongAnchor(owner, hits);
+					checkLongAnchor(borrower, hits);
+				}
 				drain(owner, hits, true);
 				drain(borrower, hits, true);
 				direct.eagerFoldingForTest(false);
@@ -237,6 +241,29 @@ class LmdbLargePostingPositionTest {
 			repo.shutDown();
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void checkLongAnchor(NativeAdjacency view, Map<Long, Integer> hits) {
+		var stream = view.lexicalCandidateBatches("helmet", true, null);
+		assertNotNull(stream);
+		assertFalse(stream instanceof NativeAdjacency.LexicalPostingBatches);
+		assertTrue(stream instanceof ResolvedLexicalBatches, "Unpriced long anchor should return resolved handles");
+		var resolved = (ResolvedLexicalBatches) stream;
+		long[] ids = new long[4096];
+		long[] handles = new long[4096];
+		var remaining = new HashMap<>(hits);
+		for (int count; (count = resolved.readResolved(ids, handles)) > 0;) {
+			assertTrue(resolved.hasResolvedHandles());
+			assertEquals(0, resolved.mergedHandles());
+			for (int i = 0; i < count; i++) {
+				assertEquals(view.find(ids[i]), handles[i]);
+				var weight = remaining.remove(ids[i]);
+				if (weight != null) {
+					assertEquals(weight.longValue(), view.size(handles[i]));
+				}
+			}
+		}
+		assertTrue(remaining.isEmpty());
 	}
 
 	private static void checkMap(LmdbLiteralRanks map, long[] sorted, KeyDomain keys) {
