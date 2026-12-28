@@ -450,6 +450,10 @@ public final class StructuralCountCursor implements AutoCloseable {
 				long common;
 				if (other >= 0) {
 					common = overlap(start, start + size, other, other + w.exactKeyCount());
+				} else if (!unit) {
+					// A mixed weighted span needs the original degrees. Stop at the first hit plus miss.
+					int uniform = r.uniformOverlap(w);
+					common = uniform == 1 ? size : uniform;
 				} else {
 					var span = r.countAligned(w, null, false);
 					common = span == null ? -1 : span.matches();

@@ -21,6 +21,7 @@ import java.util.List;
 
 import org.codehaus.janino.SimpleCompiler;
 import org.eclipse.rdf4j.sail.lmdb.LmdbVectorSupport;
+import org.eclipse.rdf4j.sail.lmdb.LmdbVectorTestRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
@@ -212,8 +213,7 @@ final class LmdbWeightedIdVectorTest {
 		long after = LmdbVectorSupport.idCalls();
 		assertEquals(expected, KernelFactorPredicate.sumGeneric(b, guards, columns, prefix, weights, new long[n], n));
 		if (track && Boolean.getBoolean("rdf4j.lmdb.vector.diagnostics")) {
-			boolean vector = eligible && Boolean.getBoolean("rdf4j.lmdb.vector.enabled")
-					&& ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
+			boolean vector = eligible && LmdbVectorTestRuntime.expected();
 			assertEquals(vector, middle > before, "Janino");
 			assertEquals(vector, after > middle, "interpreter");
 		}

@@ -15,6 +15,9 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.concurrent.atomic.LongAdder;
+
+import org.eclipse.rdf4j.sail.lmdb.LmdbVectorSupport;
 
 /** Immutable membership shared across partitions and retained snapshots. A rank has meaning only in this domain. */
 final class CsfRootDomain {
@@ -768,8 +771,87 @@ final class CsfRootDomain {
 		return base == other.base;
 	}
 
+	// The low 19 bits encode the resource kind and position within a 4096-ordinal block.
+	// The same displacement therefore applies to membership words even across different origins.
+	boolean compatibleBlocks(CsfRootDomain other) {
+		return (base == other.base || !mixedResources() && ((base ^ other.base) & 0x7ffffL) == 0)
+				&& selectRanges != CONTIGUOUS && other.selectRanges != CONTIGUOUS;
+	}
+
+	long displacement(CsfRootDomain other) {
+		return (base >>> 13) - (other.base >>> 13);
+	}
+
+	private static final class Spans {
+		static final boolean VECTOR = LmdbVectorSupport.probe("CSF spans", () -> CsfSpanVectorKernel.probe());
+		static final LongAdder CALLS = Boolean.getBoolean("rdf4j.lmdb.vector.diagnostics") ? new LongAdder() : null;
+	}
+
+	static long vectorSpanCalls() {
+		return Spans.CALLS == null ? 0 : Spans.CALLS.sum();
+	}
+
+	private Block completeBlock(long word) {
+		return word >= 0 && blocks != null && word + BLOCK_WORDS <= wordCount
+				? blocks[(int) (word / BLOCK_WORDS)]
+				: null;
+	}
+
+	// An absent block can be a partial tail. Only a certified zero count proves emptiness.
+	long countBlock(long firstWord, CsfRootDomain left, long leftWord, CsfRootDomain right, long rightWord,
+			boolean union) {
+		Block driver = completeBlock(firstWord);
+		Block first = left.completeBlock(leftWord);
+		Block second = right == null ? null : right.completeBlock(rightWord);
+		if (driver == null || first == null || right != null && second == null) {
+			return -1;
+		}
+		if (!mixedResources()) {
+			if (driver.count == 0 || (!union || right == null)
+					&& (first.count == 0 || second != null && second.count == 0)) {
+				return 0;
+			}
+			if (right == null) {
+				if (first == driver || first.count == BLOCK_WORDS * Long.SIZE) {
+					return driver.count;
+				}
+				if (driver.count == BLOCK_WORDS * Long.SIZE) {
+					return first.count;
+				}
+			}
+		}
+		long[] root = driver.bits;
+		long[] a = first.bits;
+		long[] b = second == null ? null : second.bits;
+		if (root.length != BLOCK_WORDS || a.length != BLOCK_WORDS || b != null && b.length != BLOCK_WORDS) {
+			return -1;
+		}
+		LmdbVectorSupport.recordSpanBlock(Spans.VECTOR);
+		if (Spans.VECTOR) {
+			if (Spans.CALLS != null) {
+				Spans.CALLS.increment();
+			}
+			return CsfSpanVectorKernel.count(root, a, b, union);
+		}
+		long matches = 0;
+		long duplicates = 0;
+		for (int i = 0; i < BLOCK_WORDS; i++) {
+			long x = a[i];
+			if (b != null) {
+				if (union) {
+					duplicates += Long.bitCount(root[i] & x & b[i]);
+					x |= b[i];
+				} else {
+					x &= b[i];
+				}
+			}
+			matches += Long.bitCount(root[i] & x);
+		}
+		return duplicates << 32 | matches;
+	}
+
 	long spanWord(long word) {
-		if (word >= wordCount) {
+		if (word < 0 || word >= wordCount) {
 			return 0;
 		}
 		if (selectRanges == CONTIGUOUS) {

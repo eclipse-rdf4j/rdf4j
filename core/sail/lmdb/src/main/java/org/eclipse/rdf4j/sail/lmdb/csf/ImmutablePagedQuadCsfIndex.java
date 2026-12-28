@@ -37,6 +37,7 @@ import java.util.function.UnaryOperator;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbSnapshotInput;
+import org.eclipse.rdf4j.sail.lmdb.LmdbVectorSupport;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.RootWordCursor;
 import org.slf4j.Logger;
@@ -6179,60 +6180,137 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 
 			@Override
+			public int uniformOverlap(RootWordCursor.Ranked peer) {
+				ensureOpen();
+				if (!(peer instanceof Words other) || !sameClip(other)) {
+					return -1;
+				}
+				var root = route.domain;
+				var witness = other.keys().route.domain;
+				if (!root.alignedWith(witness) && !root.compatibleBlocks(witness)) {
+					return -1;
+				}
+				long shift = root.displacement(witness);
+				long start = root.bitmapCut(from);
+				long end = root.bitmapCut(Math.min(to, root.wordLimit() * Long.SIZE));
+				long first = start >>> 6;
+				long limitWord = (end + 63) >>> 6;
+				boolean hit = false;
+				boolean miss = false;
+				for (long i = first; i < limitWord;) {
+					pollSpan();
+					other.pollSpan();
+					long stop = Math.min(limitWord, i + 64);
+					for (; i < stop; i++) {
+						long bits = root.spanWord(i);
+						if (i == first) {
+							bits &= -1L << start;
+						}
+						if (i == limitWord - 1) {
+							bits &= -1L >>> -end;
+						}
+						if (bits != 0) {
+							long present = witness.spanWord(i + shift);
+							hit |= (bits & present) != 0;
+							miss |= (bits & ~present) != 0;
+							if (hit && miss) {
+								return -1;
+							}
+						}
+					}
+				}
+				return hit ? 1 : 0;
+			}
+
+			@Override
 			public SpanCount countAligned(RootWordCursor.Ranked first, RootWordCursor.Ranked second,
 					boolean alternatives) {
 				ensureOpen();
-				if (!(first instanceof Words a) || !aligned(a)
-						|| second != null && (!(second instanceof Words b) || !aligned(b))) {
+				if (!(first instanceof Words a) || !sameClip(a)
+						|| second != null && (!(second instanceof Words b) || !sameClip(b))) {
+					LmdbVectorSupport.declineSpan(false);
 					return null;
 				}
 				var root = route.domain;
 				long start = root.bitmapCut(from);
-				long end = root.bitmapCut(to);
+				long end = root.bitmapCut(Math.min(to, root.wordLimit() * Long.SIZE));
 				long firstWord = start >>> 6;
 				long limitWord = (end + 63) >>> 6;
-				// At most one block of work between cancellation polls, including both partial words.
-				if (limitWord - firstWord > 64) {
-					return null;
-				}
-				pollSpan();
-				a.pollSpan();
-				if (second != null) {
-					((Words) second).pollSpan();
-				}
 				var left = a.keys().route.domain;
 				var right = second == null ? null : ((Words) second).keys().route.domain;
 				int matched = 0;
 				int duplicates = 0;
-				for (long i = firstWord; i < limitWord; i++) {
-					long bits = root.spanWord(i);
-					if (i == firstWord) {
-						bits &= -1L << start;
+				// Only complete, aligned 4096-bit blocks have a direct array. Peel both clipped edges.
+				long firstBlock = ((start + 4095) >>> 12) << 6;
+				long lastBlock = (end >>> 6) & ~63L;
+				boolean multiple = limitWord - firstWord > 64;
+				if (multiple) {
+					if (firstBlock >= lastBlock || !root.compatibleBlocks(left)
+							|| right != null && !root.compatibleBlocks(right)) {
+						LmdbVectorSupport.declineSpan(firstBlock >= lastBlock);
+						return null;
 					}
-					if (i == limitWord - 1) {
-						bits &= -1L >>> -end;
+				} else if (!root.alignedWith(left) || right != null && !root.alignedWith(right)) {
+					LmdbVectorSupport.declineSpan(false);
+					return null;
+				} else {
+					LmdbVectorSupport.declineSpan(true);
+				}
+				long leftShift = root.displacement(left);
+				long rightShift = right == null ? 0 : root.displacement(right);
+				for (long i = firstWord; i < limitWord;) {
+					pollSpan();
+					a.pollSpan();
+					if (second != null) {
+						((Words) second).pollSpan();
 					}
-					if (bits == 0) {
-						continue;
+					long stop = Math.min(limitWord, i + 64);
+					if (i < firstBlock) {
+						stop = Math.min(stop, firstBlock);
+					} else if (multiple && i < lastBlock) {
+						long count = root.countBlock(i, left, i + leftShift, right, i + rightShift, alternatives);
+						if (count >= 0) {
+							matched += (int) count;
+							duplicates += (int) (count >>> 32);
+							i += 64;
+							continue;
+						}
+						LmdbVectorSupport.declineSpan(false);
+						if (root.mixedResources() || lastBlock - firstBlock == 64) {
+							// Keep mixed-resource and isolated compressed spans on the original cursor.
+							return null;
+						}
+						// Only this block needs scalar decoding. Keep later direct blocks eligible.
 					}
-					long x = left.spanWord(i);
-					if (right == null) {
-						matched += Long.bitCount(bits & x);
-					} else {
-						long y = right.spanWord(i);
-						matched += Long.bitCount(bits & (alternatives ? x | y : x & y));
-						if (alternatives) {
-							duplicates += Long.bitCount(bits & x & y);
+					for (; i < stop; i++) {
+						long bits = root.spanWord(i);
+						if (i == firstWord) {
+							bits &= -1L << start;
+						}
+						if (i == limitWord - 1) {
+							bits &= -1L >>> -end;
+						}
+						if (bits == 0) {
+							continue;
+						}
+						long x = left.spanWord(i + leftShift);
+						if (right == null) {
+							matched += Long.bitCount(bits & x);
+						} else {
+							long y = right.spanWord(i + rightShift);
+							matched += Long.bitCount(bits & (alternatives ? x | y : x & y));
+							if (alternatives) {
+								duplicates += Long.bitCount(bits & x & y);
+							}
 						}
 					}
 				}
 				return new SpanCount(matched, duplicates);
 			}
 
-			private boolean aligned(Words other) {
+			private boolean sameClip(Words other) {
 				other.ensureOpen();
-				return other.keys().owner == owner && from == other.from && to == other.to
-						&& route.domain.alignedWith(other.keys().route.domain);
+				return other.keys().owner == owner && from == other.from && to == other.to;
 			}
 
 			private void pollSpan() {

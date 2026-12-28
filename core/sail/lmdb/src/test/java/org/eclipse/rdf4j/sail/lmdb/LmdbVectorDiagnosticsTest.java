@@ -14,9 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.Random;
 import java.util.concurrent.Executors;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.RootWordCursor.Ranked;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelIdMasks;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -28,6 +31,65 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 class LmdbVectorDiagnosticsTest {
+	@Test
+	void countsSpansInTheirWorkerScopeOnly() throws Exception {
+		var query = new LmdbRuntimeProperties();
+		var nested = new LmdbRuntimeProperties();
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(2)) {
+			fillSpans(sizing);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				fillSpans(builder);
+				try (var index = builder.finishIndex(); var workers = Executors.newSingleThreadExecutor()) {
+					countSpan(index, 12288, 12288);
+					workers.submit(() -> {
+						try (var worker = query.activateNative()) {
+							countSpan(index, 12288, 12288);
+							countSpan(index, 4160, 4160);
+							try (var other = nested.activateSail()) {
+								countSpan(index, 12288, 12287);
+							}
+						}
+					}).get();
+				}
+			}
+		}
+		if (!Boolean.getBoolean("rdf4j.lmdb.vector.diagnostics")) {
+			assertThat(query.vectorDecisions).isNull();
+			assertThat(nested.vectorDecisions).isNull();
+			return;
+		}
+		if (LmdbVectorTestRuntime.expected()) {
+			assertThat(query.vectorDecisions.toString())
+					.contains("spans=used(calls=2,unavailable=0,short=1,unsuitable=0)");
+			assertThat(nested.vectorDecisions.toString())
+					.contains("spans=declined(calls=0,unavailable=0,short=0,unsuitable=1)");
+		} else {
+			assertThat(query.vectorDecisions.toString()).contains("spans=declined(calls=0,unavailable=3");
+			assertThat(nested.vectorDecisions.toString()).contains("spans=declined(calls=0,unavailable=1");
+		}
+	}
+
+	private static void fillSpans(ImmutablePagedQuadCsfIndex.Builder builder) {
+		var random = new Random(822);
+		for (int p = 0; p < 2; p++) {
+			for (int i = 1; i < 16384; i++) {
+				if (random.nextBoolean() || i == 1 || i == 16383) {
+					builder.beginRow(p, 0, ((long) i << 7) | 2);
+					builder.pair(130L, 0);
+					builder.endRow();
+				}
+			}
+		}
+	}
+
+	private static void countSpan(ImmutablePagedQuadCsfIndex index, long end, long otherEnd) {
+		long from = (4096L << 7) | 2;
+		try (var root = (Ranked) index.keyDomain(0, 0).openRootWordCursor(from, (end << 7) | 2, null);
+				var peer = (Ranked) index.keyDomain(1, 0).openRootWordCursor(from, (otherEnd << 7) | 2, null)) {
+			assertThat(root.countAligned(peer, null, false) != null).isEqualTo(end == otherEnd);
+		}
+	}
+
 	@Test
 	void workerDecisionsStayWithTheOwningEvaluation() throws Exception {
 		var outer = new LmdbRuntimeProperties();
@@ -50,8 +112,7 @@ class LmdbVectorDiagnosticsTest {
 			}).get();
 		}
 		assertThat(outer.vectorDecisions.toString()).contains("ids=declined", "packed=unreached");
-		if (Boolean.getBoolean("rdf4j.lmdb.vector.enabled")
-				&& ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent()) {
+		if (LmdbVectorTestRuntime.expected()) {
 			assertThat(outer.vectorDecisions.toString()).contains("dense=used(calls=1,unavailable=0,short=1");
 		} else {
 			assertThat(outer.vectorDecisions.toString()).contains("dense=declined(calls=0,unavailable=2");

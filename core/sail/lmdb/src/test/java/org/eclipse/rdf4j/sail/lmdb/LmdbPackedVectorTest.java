@@ -104,8 +104,7 @@ class LmdbPackedVectorTest {
 
 	private static void assertVectorUsage(long before) {
 		if (Boolean.getBoolean("rdf4j.lmdb.vector.diagnostics")) {
-			boolean enabled = Boolean.getBoolean("rdf4j.lmdb.vector.enabled")
-					&& ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
+			boolean enabled = LmdbVectorTestRuntime.expected();
 			assertEquals(enabled, LmdbVectorSupport.packedCalls() > before);
 		}
 	}

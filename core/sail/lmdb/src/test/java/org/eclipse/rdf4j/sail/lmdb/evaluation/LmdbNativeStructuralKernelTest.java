@@ -426,11 +426,16 @@ class LmdbNativeStructuralKernelTest {
 
 	private static StructuralCountCursor spanInput(ImmutablePagedQuadCsfIndex index, int predicate,
 			int from, int to, AtomicInteger visits) {
+		return spanInput(index, predicate, from, to, visits, null);
+	}
+
+	private static StructuralCountCursor spanInput(ImmutablePagedQuadCsfIndex index, int predicate,
+			int from, int to, AtomicInteger visits, Runnable poll) {
 		var view = mock(NativeAdjacency.class);
 		var domain = index.keyDomain(predicate, 0);
 		long lower = raw(2 * from);
 		long upper = raw(2 * to);
-		var word = spy(domain.openRootWordCursor(lower, upper, null));
+		var word = spy(domain.openRootWordCursor(lower, upper, poll));
 		doAnswer(call -> {
 			visits.incrementAndGet();
 			return call.callRealMethod();
@@ -676,6 +681,42 @@ class LmdbNativeStructuralKernelTest {
 							kernel.close();
 						}
 					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void weightedMixedWitnessStopsProofBeforeSecondBlock() {
+		try (var index = spanIndex()) {
+			for (var op : new Op[] { Op.EXISTS, Op.NOT_EXISTS }) {
+				var visits = new AtomicInteger();
+				var proofPolls = new AtomicInteger();
+				Runnable poll = () -> {
+					if (visits.get() == 0) {
+						proofPolls.incrementAndGet();
+					}
+				};
+				var program = new LmdbNativeStructuralKernel(new Binary(op, A, B), 2, 0, false);
+				try (var left = spanInput(index, 10, 0, 8449, visits, poll);
+						var right = spanInput(index, 11, 0, 8449, visits)) {
+					var inputs = new StructuralCountCursor[] { left, right };
+					left.countEntries = new StructuralCountCursor.CountEntries();
+					long expected = 0;
+					long roots = 0;
+					for (int i = 1; i < 8449; i++) {
+						if (i % 16 != 5 && (i % 16 != 6) == (op == Op.EXISTS)) {
+							expected += 2 + i % 2;
+							roots++;
+						}
+					}
+					assertThat(program.count(inputs, program::wide)).isEqualTo(BigInteger.valueOf(expected));
+					assertThat(left.countEntries.rootWordRows).isEqualTo(roots);
+					assertThat(visits.get()).isPositive();
+					// At most one rank lookup and the first block. Its first word has both hits and misses.
+					assertThat(proofPolls.get()).isBetween(1, 2);
+				} finally {
+					program.close();
 				}
 			}
 		}

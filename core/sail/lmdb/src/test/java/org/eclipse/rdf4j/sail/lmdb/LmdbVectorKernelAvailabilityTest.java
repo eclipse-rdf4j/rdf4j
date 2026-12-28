@@ -21,8 +21,7 @@ import org.junit.jupiter.api.Test;
 class LmdbVectorKernelAvailabilityTest {
 	@Test
 	void discoveryNeverRetriesWorkOrHidesProviderDefects() {
-		if (!Boolean.getBoolean("rdf4j.lmdb.vector.enabled")
-				|| ModuleLayer.boot().findModule("jdk.incubator.vector").isEmpty()) {
+		if (!LmdbVectorTestRuntime.expected()) {
 			assertFalse(LmdbVectorSupport.probe("disabled", () -> {
 				throw new AssertionError("Disabled kernel was invoked");
 			}));

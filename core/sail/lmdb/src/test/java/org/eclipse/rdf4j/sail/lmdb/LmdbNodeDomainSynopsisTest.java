@@ -95,8 +95,7 @@ class LmdbNodeDomainSynopsisTest {
 					assertThat(presence.intersectionCardinality(first, spans, dense, new long[64][], new long[0]))
 							.isEqualTo(expected);
 					if (Boolean.getBoolean("rdf4j.lmdb.vector.diagnostics")) {
-						boolean enabled = Boolean.getBoolean("rdf4j.lmdb.vector.enabled")
-								&& ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
+						boolean enabled = LmdbVectorTestRuntime.expected();
 						assertThat(LmdbVectorSupport.denseCalls() > before).isEqualTo(enabled);
 					}
 				}

@@ -3250,6 +3250,14 @@ public interface NativeLmdbQuerySource {
 				}
 
 				/**
+				 * Whether every clipped key belongs to the peer (1), none does (0), or the proof is unavailable or
+				 * mixed (-1). Requires compatible snapshot and coordinates. Neither cursor is advanced.
+				 */
+				default int uniformOverlap(Ranked peer) {
+					return -1;
+				}
+
+				/**
 				 * Count this membership intersected with the first and optionally second membership, without advancing
 				 * any cursor. Alternatives combine the two peers by bag union. Return null unless every participant
 				 * shares the snapshot, encoding, origin and bounded clip.
