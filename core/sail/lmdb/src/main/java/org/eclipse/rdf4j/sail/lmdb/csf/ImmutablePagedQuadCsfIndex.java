@@ -7229,6 +7229,56 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					: shardIndex + 1 < shardEnd && owner.shardAt(shardIndex + 1).pageIsContinuation(0);
 		}
 
+		/**
+		 * Compare complete pages of unit-weight pairs at the same stream position, ignoring context identity. Return
+		 * the number of equal pairs, -1 for a mismatch, or zero to resume independent traversal.
+		 */
+		@InternalUseOnly
+		public int compareUnitPairs(PageCursor other, long[] left, long[] right) {
+			int rows = roots();
+			if (owner != other.owner || rows != other.roots() || left == right || left.length < rows
+					|| right.length < rows || !hasUnitFiberWeights() || !other.hasUnitFiberWeights()
+					|| current.pageIsContinuation(page) || other.current.pageIsContinuation(other.page)
+					|| continuesOnNextPage() || other.continuesOnNextPage()) {
+				return 0;
+			}
+			int pairs = fibers();
+			if (pairs != other.fibers()) {
+				return -1;
+			}
+			int tails = pairs - rows;
+			if (tails > left.length || tails > right.length) {
+				return 0;
+			}
+			long a = current.validatedPageAddress(page);
+			long b = other.current.validatedPageAddress(other.page);
+			copyRootIds(a, rows, 0, rows, left, 0);
+			other.copyRootIds(b, rows, 0, rows, right, 0);
+			if (!Arrays.equals(left, 0, rows, right, 0, rows)
+					|| !sameColumn(a, b, CompactCsfPageFormat.FIRST_NEIGHBORS_OFFSET_AT, rows, left, right)) {
+				return -1;
+			}
+			if (tails > 0) {
+				// Matching degrees give the same row boundaries. Identical heads and decoded deltas
+				// then prove every remaining neighbor, regardless of packing or prefix accelerators.
+				copyDegrees(a, current.summaryInt(page, 0), rows, pairs, pairs, 0, rows, left, 0);
+				copyDegrees(b, other.current.summaryInt(other.page, 0), rows, pairs, pairs, 0, rows, right, 0);
+				if (!Arrays.equals(left, 0, rows, right, 0, rows)
+						|| !sameColumn(a, b, CompactCsfPageFormat.NEIGHBOR_TAILS_OFFSET_AT, tails, left, right)) {
+					return -1;
+				}
+			}
+			return pairs;
+		}
+
+		private static boolean sameColumn(long a, long b, int field, int size, long[] left, long[] right) {
+			long first = CsfPayloadLocator.payloadBase(a) + CompactCsfPageFormat.vectorOffset(a, field);
+			long second = CsfPayloadLocator.payloadBase(b) + CompactCsfPageFormat.vectorOffset(b, field);
+			PackedLongVector.nativeCopy(first, size, 0, size, left, 0);
+			PackedLongVector.nativeCopy(second, size, 0, size, right, 0);
+			return Arrays.equals(left, 0, size, right, 0, size);
+		}
+
 		/** Reduce the two degree columns only when every physical rank denotes the same complete root. */
 		@InternalUseOnly
 		public long alignedDegreeProduct(PageCursor other, long[] left, long[] right) {

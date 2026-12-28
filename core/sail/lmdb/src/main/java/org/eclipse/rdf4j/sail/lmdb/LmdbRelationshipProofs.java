@@ -17,7 +17,9 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_OUTGOING_EXPL
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.util.Arrays;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RowUpdateSource;
@@ -62,6 +64,7 @@ final class LmdbRelationshipProofs {
 			int[] next = new int[n];
 			int[] retained = prior == null ? null : new int[n];
 			var changes = prior == null ? null : new Changes(updates, n);
+			var buffers = new Buffers(scratch);
 			long fullComparisons = 0;
 			// Stable predicate ordinals survive a fold. Re-elect the first untouched member of each
 			// old class, even if its old representative changed. Never inspect a pending suffix.
@@ -108,7 +111,7 @@ final class LmdbRelationshipProofs {
 							same = changes.identical(csf, p, candidate);
 						} else {
 							fullComparisons++;
-							same = identical(csf, p, candidate, size);
+							same = identical(csf, p, candidate, size, buffers);
 						}
 						if (same) {
 							representatives[p] = representatives[candidate] = candidate + 1;
@@ -221,12 +224,67 @@ final class LmdbRelationshipProofs {
 		return Math.floorMod(Long.hashCode(hash), n);
 	}
 
-	private static boolean identical(ImmutablePagedQuadCsfIndex csf, int a, int b, long size) {
+	private static final class Buffers {
+		private static final int LENGTH = 1024;
+		private final Charge scratch;
+		private boolean attempted;
+		private long[] left;
+		private long[] right;
+
+		Buffers(Charge scratch) {
+			this.scratch = scratch;
+		}
+
+		boolean available() {
+			if (!attempted) {
+				attempted = true;
+				if (scratch.adjustTo(scratch.bytes() + 2L * (24 + LENGTH * Long.BYTES))) {
+					left = new long[LENGTH];
+					right = new long[LENGTH];
+				}
+			}
+			return left != null;
+		}
+	}
+
+	private static boolean identical(ImmutablePagedQuadCsfIndex csf, int a, int b, long size, Buffers buffers) {
 		var left = new Pairs(csf, a);
 		var right = new Pairs(csf, b);
 		for (long i = 0; i < size; i++) {
+			if (left.pageConsumed() && right.pageConsumed()) {
+				if (!left.nextPage() || !right.nextPage()) {
+					return false;
+				}
+				if (left.rows >= 8 && left.rows == right.rows && buffers.available()) {
+					int equal = left.pages.compareUnitPairs(right.pages, buffers.left, buffers.right);
+					if (equal < 0) {
+						return false;
+					}
+					if (equal > 0) {
+						left.skipCompletePage();
+						right.skipCompletePage();
+						i += equal - 1;
+						continue;
+					}
+				}
+			}
 			if (!left.advance() || !right.advance() || left.root != right.root || left.neighbor != right.neighbor) {
 				return false;
+			}
+			// The head proves matching roots. Consume only the shared physical span, so either
+			// stream can resume independently at its next row or continuation boundary.
+			int remaining = Math.min(left.fibers - left.offset, right.fibers - right.offset);
+			if (remaining >= 8 && buffers.available()) {
+				while (remaining > 0) {
+					int count = Math.min(remaining, Buffers.LENGTH);
+					if (Thread.currentThread().isInterrupted() || !left.copy(count, buffers.left)
+							|| !right.copy(count, buffers.right)
+							|| !Arrays.equals(buffers.left, 0, count, buffers.right, 0, count)) {
+						return false;
+					}
+					i += count;
+					remaining -= count;
+				}
 			}
 		}
 		return true;
@@ -246,14 +304,38 @@ final class LmdbRelationshipProofs {
 			pages = csf.keyDomain(p, PLANE_INCOMING_EXPLICIT).pageCursor();
 		}
 
+		boolean copy(int count, long[] target) {
+			// advance() requires unit fiber weights, so quad and fiber offsets agree.
+			if (pages.copyRootQuads(row - 1, offset, count, target, null) != count) {
+				return false;
+			}
+			offset += count;
+			neighbor = target[count - 1];
+			return true;
+		}
+
+		boolean pageConsumed() {
+			return row == rows && offset == fibers;
+		}
+
+		boolean nextPage() {
+			if (Thread.currentThread().isInterrupted() || !pages.advance() || !pages.hasUnitFiberWeights()) {
+				return false;
+			}
+			rows = pages.roots();
+			row = 0;
+			return true;
+		}
+
+		void skipCompletePage() {
+			row = rows;
+			offset = fibers = 0;
+		}
+
 		boolean advance() {
 			if (offset == fibers) {
-				if (row == rows) {
-					if (Thread.currentThread().isInterrupted() || !pages.advance() || !pages.hasUnitFiberWeights()) {
-						return false;
-					}
-					rows = pages.roots();
-					row = 0;
+				if (row == rows && !nextPage()) {
+					return false;
 				}
 				long key = pages.rootAt(row);
 				long first = pages.neighborAt(row, 0);

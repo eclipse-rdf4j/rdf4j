@@ -12,9 +12,19 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
+import java.util.List;
+
+import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
 import ch.qos.logback.classic.Level;
@@ -23,6 +33,116 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 class LmdbRelationshipProofWorkTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void comparesAlignedPagesWithoutScalarReads(boolean withTails) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(4, budget, budget, 1 << 18,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			for (int p = 0; p < 4; p++) {
+				for (int i = 1; i <= 1024; i++) {
+					builder.beginRow(p, 1, ValueIds.createId(ValueIds.T_LITERAL, 3000 + i));
+					builder.pair(ValueIds.createId(ValueIds.T_URI, p == 2 && i == 1024 ? i + 1 : i), p);
+					if (withTails && i % 16 == 0) {
+						builder.pair(ValueIds.createId(ValueIds.T_URI, i + (p == 3 && i == 1024 ? 4 : 3)), p);
+					}
+					builder.endRow();
+				}
+			}
+			try (var csf = builder.finishIndex()) {
+				var index = spy(csf);
+				// Both cursors must belong to the same index instance, including under Mockito.
+				var domain = spy(index.keyDomain(1, 1));
+				assertThat(domain.pageCount()).isOne();
+				var compared = spy(domain.pageCursor());
+				doReturn(domain.pageCursor(), compared).when(domain).pageCursor();
+				doReturn(domain).when(index).keyDomain(1, 1);
+				var proofs = new LmdbRelationshipProofs(4);
+				long before = account.totalChargedBytes();
+				proofs.build(index, account, null, null);
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				assertThat(proofs.equivalent(0, 1)).isTrue();
+				assertThat(proofs.equivalent(0, 2)).isFalse();
+				assertThat(proofs.equivalent(0, 3)).isEqualTo(!withTails);
+				verify(compared).advance();
+				verify(compared, atMost(0)).neighborAt(anyInt(), anyInt());
+				verify(compared, atMost(0)).rootAt(anyInt());
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void unequalFragmentsResumeAtTheSamePairAndRejectRepeatedBoundaryNeighbors() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		long object = ValueIds.createId(ValueIds.T_LITERAL, 3000);
+		try (var csf = CsfFragmentTestSupport.buildFragments(4, List.of(builder -> {
+			for (int p = 0; p < 4; p++) {
+				builder.beginRow(p, 1, object);
+				for (int i = 1; i <= (p == 0 ? 2051 : 1030); i++) {
+					builder.pair(ValueIds.createId(ValueIds.T_URI, i), 0);
+				}
+				builder.endRow();
+			}
+		}, builder -> {
+			for (int p = 1; p < 4; p++) {
+				builder.beginContinuationRow(p, 1, object);
+				for (int i = 1031; i <= 2051; i++) {
+					boolean repeated = p >= 2 && i == 1031;
+					builder.pair(ValueIds.createId(ValueIds.T_URI, repeated ? i - 1 : i), repeated ? 1 : 0);
+				}
+				builder.endRow();
+			}
+		}), LmdbAdjacencyCsfMemoryBudget.incremental(account))) {
+			assertThat(csf.keyDomain(1, 1).pageCount()).isGreaterThan(csf.keyDomain(0, 1).pageCount());
+			for (var memory : List.of(account, account.childBudget(16384 + 4 * 16))) {
+				var proofs = new LmdbRelationshipProofs(4);
+				long before = memory.totalChargedBytes();
+				proofs.build(csf, memory, null, null);
+				assertThat(memory.totalChargedBytes()).isEqualTo(before);
+				assertThat(proofs.equivalent(0, 1)).isTrue();
+				assertThat(proofs.equivalent(2, 3)).isFalse();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void comparesWideRowsInBatchesAndChecksTheLastNeighbor() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
+		int width = 2051;
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(3, budget, budget, 1 << 18,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			long object = ValueIds.createId(ValueIds.T_LITERAL, 3000);
+			for (int p = 0; p < 3; p++) {
+				builder.beginRow(p, 1, object);
+				for (int i = 1; i <= width; i++) {
+					builder.pair(ValueIds.createId(ValueIds.T_URI, p == 2 && i == width ? i + 1 : i), p);
+				}
+				builder.endRow();
+			}
+			try (var csf = builder.finishIndex()) {
+				var index = spy(csf);
+				var domain = spy(index.keyDomain(1, 1));
+				var compared = spy(domain.pageCursor());
+				// The first cursor supplies the bucket fence. Observe the actual comparison separately.
+				doReturn(domain.pageCursor(), compared).when(domain).pageCursor();
+				doReturn(domain).when(index).keyDomain(1, 1);
+				var proofs = new LmdbRelationshipProofs(3);
+				long before = account.totalChargedBytes();
+				proofs.build(index, account, null, null);
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				assertThat(proofs.equivalent(0, 1)).isTrue();
+				assertThat(proofs.equivalent(0, 2)).isFalse();
+				verify(compared).advance();
+				verify(compared, atMost(8)).neighborAt(anyInt(), anyInt());
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	void limitsComparisonsForSharedRoots() {
 		int predicates = 128;
