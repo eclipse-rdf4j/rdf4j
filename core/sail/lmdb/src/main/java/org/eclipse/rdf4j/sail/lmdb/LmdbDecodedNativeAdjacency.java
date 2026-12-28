@@ -128,14 +128,26 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		checkPostingView();
 		var batches = super.lexicalCandidateBatches(needle, lower, checkpoint);
-		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base == null
-				|| !(batches instanceof LexicalPostingBatches postings)) {
+		if (batches == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base == null) {
 			return batches;
 		}
-		var ranks = LmdbPostingTelemetry.ranks(postings);
-		return ranks != null && ranks.covers(base.eager(basePredicateOrdinal, plane), keys.keyCount())
-				? new DecodedPostingRuns(postings, ranks)
-				: batches;
+		var summary = base.eager(basePredicateOrdinal, plane);
+		if (batches instanceof LexicalPostingBatches postings) {
+			var ranks = LmdbPostingTelemetry.ranks(postings);
+			if (ranks != null) {
+				return ranks.covers(summary, keys.keyCount()) ? new DecodedPostingRuns(postings, ranks, null) : batches;
+			}
+		}
+		// Borrow only a complete immutable proof. The ordinary decoded mapper already handles affine keys.
+		var corrections = summary == null || summary.changes != null || summary.characters == null
+				? null
+				: summary.characters.literalRanks();
+		if (corrections == null) {
+			return batches;
+		}
+		return batches instanceof LexicalPostingBatches postings
+				? new DecodedPostingRuns(postings, null, corrections)
+				: new ResolvedPostingRuns(batches, null, corrections);
 	}
 
 	private void checkPostingView() {
@@ -144,15 +156,14 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 		}
 	}
 
-	// Read through the priced (possibly observed) stream. The decoded CSR uses logical ordinal + 1
-	// independently of page geometry, so a covered posting needs neither a point probe nor a page lookup.
-	private final class DecodedPostingRuns implements LexicalPostingBatches, ResolvedLexicalBatches {
+	// Preserve pricing and driver traversal only when the original stream supplies them.
+	private final class DecodedPostingRuns extends ResolvedPostingRuns implements LexicalPostingBatches {
 		private final LexicalPostingBatches postings;
-		private final LmdbCompactLiteralPostings.RankedBatches ranks;
 
-		DecodedPostingRuns(LexicalPostingBatches postings, LmdbCompactLiteralPostings.RankedBatches ranks) {
+		DecodedPostingRuns(LexicalPostingBatches postings, LmdbCompactLiteralPostings.RankedBatches ranks,
+				LmdbLiteralRanks corrections) {
+			super(postings, ranks, corrections);
 			this.postings = postings;
-			this.ranks = ranks;
 		}
 
 		@Override
@@ -165,11 +176,25 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 			checkPostingView();
 			return postings.visitDriver(visitor);
 		}
+	}
+
+	// Pull through the observed stream. The decoded CSR uses logical ordinal + 1 regardless of page cuts.
+	private class ResolvedPostingRuns implements ResolvedLexicalBatches {
+		private final ToIntFunction<long[]> source;
+		private final LmdbCompactLiteralPostings.RankedBatches ranks;
+		private final LmdbLiteralRanks corrections;
+
+		ResolvedPostingRuns(ToIntFunction<long[]> source, LmdbCompactLiteralPostings.RankedBatches ranks,
+				LmdbLiteralRanks corrections) {
+			this.source = source;
+			this.ranks = ranks;
+			this.corrections = corrections;
+		}
 
 		@Override
 		public int applyAsInt(long[] ids) {
 			checkPostingView();
-			return postings.applyAsInt(ids);
+			return source.applyAsInt(ids);
 		}
 
 		@Override
@@ -177,7 +202,8 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 			int count = applyAsInt(ids);
 			checkPostingView();
 			for (int lane = 0; lane < count; lane++) {
-				handles[lane] = ranks.rank(lane) + 1L;
+				long rank = ranks == null ? corrections.rank(ids[lane]) : ranks.rank(lane);
+				handles[lane] = rank < 0 ? NOT_FOUND : rank + 1;
 			}
 			return count;
 		}
