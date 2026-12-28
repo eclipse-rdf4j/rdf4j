@@ -401,7 +401,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					continue;
 				}
 				plane.changes = LmdbLexicalChanges.missingMixed(plane, domain, predicate, base.planeStatistics(),
-						account);
+						account, slot);
 				if (plane.changes == null) {
 					continue;
 				}
@@ -701,6 +701,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					int kind = typed ? in.readUnsignedByte() : 0;
 					long size;
 					if (kind == 1) {
+						work.compactSection = true;
 						var domain = base.keyDomain(slot / 4, slot % 4);
 						LmdbSnapshotCodec.check(!LmdbAdjacencyPlane.isOutgoing(slot % 4)
 								&& LmdbCompactLiteralPostings.supportsDomain(domain.keyCount())

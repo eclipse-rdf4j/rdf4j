@@ -101,7 +101,8 @@ final class LmdbAdjacencyCheckpoint {
 	private PostingReference recovered;
 	private WeakReference<LmdbInMemoryAdjacencyIndex> recoverable;
 
-	private record PostingReference(byte[] parent, byte[] digest, boolean fresh, boolean replayable) {
+	private record PostingReference(byte[] parent, byte[] digest, boolean fresh, boolean replayable,
+			boolean preserveCompact) {
 	}
 
 	static boolean enabled() {
@@ -190,11 +191,15 @@ final class LmdbAdjacencyCheckpoint {
 			// A joint suffix binds its companion to the original parent. Attach only to that geometry,
 			// before folding the authenticated edits. A later open must verify the same pair again.
 			boolean replayable = work.hasReplay;
+			boolean verifiedRegularOnly = false;
 			boolean compact = LmdbTrigramIndex.unicodeEnabled();
 			if ((requireExistingPostings || work.stalePostings || supplement || compact)
 					&& reference != null && index.summaries() != null) {
 				try {
 					if (files.restoreRecovered(digest, reference, index, work, suffixDigest)) {
+						// A fresh mixed-only companion uses the typed envelope too. Only a complete read
+						// rules out compact sections, including stale or refused ones.
+						verifiedRegularOnly = !work.compactSection;
 						supplement &= !work.refusedCompact;
 						logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
 					} else {
@@ -328,7 +333,8 @@ final class LmdbAdjacencyCheckpoint {
 				journal = suffix;
 				descriptorDigest = digest;
 				if (reference != null) {
-					recovered = new PostingReference(digest, reference, false, replayable);
+					recovered = new PostingReference(digest, reference, false, replayable,
+							replayable && !verifiedRegularOnly);
 				}
 				if (replayBytes == 0 && !requireExistingPostings) {
 					// Restoring one compact owner says nothing about the stale regular owners.
@@ -440,7 +446,7 @@ final class LmdbAdjacencyCheckpoint {
 			return;
 		}
 		try {
-			boolean preserveCompact = parent != null && recovered != null && recovered.replayable;
+			boolean preserveCompact = parent != null && recovered != null && recovered.preserveCompact;
 			writer = Thread.ofPlatform()
 					.daemon()
 					.name("lmdb-adjacency-checkpoint")
@@ -655,14 +661,15 @@ final class LmdbAdjacencyCheckpoint {
 					if (parent != null) {
 						if (written != null && parent == descriptorDigest && (repairedCompact && pending.size() != 0
 								|| pending.current(0) && pending.size() == 0 && startupSeal == StartupSeal.ATTEMPTED)) {
-							recovered = new PostingReference(parent, written, false, repairedCompact);
+							recovered = new PostingReference(parent, written, false, repairedCompact,
+									repairedCompact);
 							recoverable = null;
 						}
 					} else if (written != null) {
 						descriptorDigest = written;
 						// A fresh primary superseded the opening seal before its writer started.
 						if (compact != null && startupSeal == StartupSeal.SUPERSEDED) {
-							recovered = new PostingReference(written, compact, true, true);
+							recovered = new PostingReference(written, compact, true, true, true);
 						}
 					} else {
 						discard();

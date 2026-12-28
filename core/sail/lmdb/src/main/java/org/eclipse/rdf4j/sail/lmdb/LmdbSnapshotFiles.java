@@ -333,6 +333,7 @@ final class LmdbSnapshotFiles {
 		boolean allowPostingRefusal;
 		boolean requireExistingPostings;
 		boolean typedCompanion;
+		boolean compactSection;
 		boolean staleRegularStamp;
 		boolean repairCompact;
 		boolean refusedCompact;

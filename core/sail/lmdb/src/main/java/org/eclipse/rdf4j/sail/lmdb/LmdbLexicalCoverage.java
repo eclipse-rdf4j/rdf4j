@@ -19,6 +19,7 @@ import org.slf4j.LoggerFactory;
 /** Metadata census of an installed base. Detailed reporting visits posting headers without decoding payloads. */
 final class LmdbLexicalCoverage {
 	static final String DETAIL = "rdf4j.lmdb.adjacency.lexicalCoverage";
+	static final String BELOW_PRIORITY = "below-priority-admission-threshold";
 	static final byte REGULAR = 1;
 	static final byte COMPACT = 2;
 	static final byte DIGITS = 3;
@@ -283,6 +284,16 @@ final class LmdbLexicalCoverage {
 						failure = build.postingDecision(slot, keys, domain);
 					}
 				}
+				// A known page can be incompatible with lexical proofs. This gate precedes
+				// capacity in supplementFresh, independently of the original worker offer.
+				boolean belowPriority = BELOW_PRIORITY.equals(failure);
+				if (belowPriority && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+					if (domain == null || domain.known != domain.pages) {
+						failure = "missing-pages";
+					} else if (domain.literals == 0) {
+						failure = "no-literal-pages";
+					}
+				}
 				String line = "Adjacency lexical coverage: phase=" + phase + " revision=" + base.baseRevision()
 						+ " ordinal=" + p + " plane=" + plane + " predicateId=" + Long.toUnsignedString(id)
 						+ " keys=" + keys + " quads=" + quads + " pages=" + count
@@ -299,6 +310,7 @@ final class LmdbLexicalCoverage {
 						+ " missingBlocks=" + missing + " incompleteBuckets=" + holes.incompleteBuckets()
 						+ " saturatedBuckets=" + holes.saturatedBuckets + " refusedBuckets=" + holes.refusedBuckets
 						+ " discardedBuckets=" + holes.discardedBuckets
+						+ (belowPriority ? " forecast=" + BELOW_PRIORITY : "")
 						+ " reason=" + reason(domain, postings, kind, offer, restore, literals, failure);
 				if (verbose) {
 					logger.info(line);

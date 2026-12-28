@@ -97,6 +97,50 @@ class LmdbLexicalPostingReasonTest {
 	}
 
 	@Test
+	void finalProofIsIndependentOfTheInitialPostingForecast() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		var index = mock(ImmutablePagedQuadCsfIndex.class);
+		var stats = mock(LmdbAdjacencyPlaneStatistics.class);
+		var build = mock(LmdbLexicalBuildCoordinator.class);
+		var workers = mock(LmdbLanguageHistogram.Worker.class);
+		when(base.predicateCatalog()).thenReturn(catalog);
+		when(base.csfBase()).thenReturn(index);
+		when(base.planeStatistics()).thenReturn(stats);
+		when(catalog.size()).thenReturn(5L);
+		long keys = LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS;
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		try (var table = LmdbPageSummaries.create(5, account)) {
+			when(base.summaries()).thenReturn(table);
+			for (int p = 0; p < 5; p++) {
+				long id = ValueIds.createId(ValueIds.T_URI, p + 1);
+				int slot = 4 * p + incoming;
+				when(catalog.rawForOrdinal(p)).thenReturn(id);
+				when(index.rowCount(p, incoming)).thenReturn(keys);
+				when(stats.objectKindCount(id, 1 << ValueIds.TERM_KIND_LITERAL, true)).thenReturn(p == 2 ? 0 : keys);
+				var words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+				words[1] = p >= 3 ? 1 : 0;
+				words[5] = p >= 3 ? 1 : -1;
+				assertThat(table.install(slot, p == 1 ? 2 : 1, 0, words, 0)).isTrue();
+				when(build.postingDecision(slot, keys, table.plane(slot)))
+						.thenReturn("below-priority-admission-threshold");
+			}
+			when(workers.postingFailure(4 * 4 + incoming)).thenReturn("worker-directory-allocation-refused");
+			LmdbLexicalCoverage.report(base, false, workers, build);
+			var lines = messages("Adjacency lexical coverage: phase=build ");
+			assertThat(lines).hasSize(5);
+			assertThat(lines.get(0)).contains("literalPages=0 ", "forecast=below-priority-admission-threshold ",
+					"reason=no-literal-pages");
+			assertThat(lines.get(1)).contains("reason=missing-pages");
+			assertThat(lines.get(2)).contains("reason=no-literals");
+			assertThat(lines.get(3)).contains("reason=below-priority-admission-threshold");
+			assertThat(lines.get(4)).contains("reason=worker-directory-allocation-refused");
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void separatesAdmissionAllocationAndWeightFailures() {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		try (var worker = new LmdbLanguageHistogram.Worker(account, 16, null, slot -> slot == 9 ? 4096 : 32,
@@ -137,6 +181,38 @@ class LmdbLexicalPostingReasonTest {
 			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
 			assertThat(second.combineCharacters(5, 2)).isNull();
 			assertThat(second.postingFailure(5)).isEqualTo("compact-input-array-refused");
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void freshMixedRefusalIsNotARecoveryDecision() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		var stats = mock(LmdbAdjacencyPlaneStatistics.class);
+		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		var build = mock(LmdbLexicalBuildCoordinator.class);
+		int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long predicate = ValueIds.createId(ValueIds.T_URI, 1);
+		when(base.predicateCatalog()).thenReturn(catalog);
+		when(catalog.rawForOrdinal(0)).thenReturn(predicate);
+		when(base.planeStatistics()).thenReturn(stats);
+		when(base.keyDomain(0, slot)).thenReturn(domain);
+		when(stats.objectKindCount(predicate, 1 << ValueIds.TERM_KIND_LITERAL, true)).thenReturn(4L);
+		when(domain.keyCount()).thenReturn(4L);
+		when(build.skippedPostingOwner(slot, 4)).thenReturn(true);
+		try (var table = LmdbPageSummaries.create(1, account)) {
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = 1;
+			assertThat(table.install(slot, 2, 0, words, 0)).isTrue();
+			words[1] = 0;
+			words[5] = -1;
+			assertThat(table.install(slot, 2, 1, words, 0)).isTrue();
+			table.supplementFresh(base, build, new LmdbPostingRepair.Supplements(null, account, () -> true, null));
+			assertThat(messages("Adjacency lexical decision: ")).containsExactly(
+					"Adjacency lexical decision: phase=build ordinal=0 plane=" + slot
+							+ " reason=mixed-resource-count-too-low");
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

@@ -120,23 +120,28 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// contribute to the length subtotal checked during the full posting repair.
 	static LmdbLexicalChanges missingMixed(Plane plane, KeyDomain domain, long predicate,
 			LmdbAdjacencyPlaneStatistics stats, LmdbAdjacencyMemoryAccount account) {
+		return missingMixed(plane, domain, predicate, stats, account, -1);
+	}
+
+	static LmdbLexicalChanges missingMixed(Plane plane, KeyDomain domain, long predicate,
+			LmdbAdjacencyPlaneStatistics stats, LmdbAdjacencyMemoryAccount account, int buildSlot) {
 		int mask = 1 << ValueIds.TERM_KIND_LITERAL;
 		long literals = stats.objectKindCount(predicate, mask, true);
 		long distinct = domain.keyCount() - literals;
 		long pages = plane.pages - plane.literals;
 		if (pages < 1 || pages > BATCH_SIZE) {
-			return mixedRefusal(predicate, pages < 1 ? "mixed-no-gaps" : "mixed-page-limit");
+			return mixedRefusal(predicate, buildSlot, pages < 1 ? "mixed-no-gaps" : "mixed-page-limit");
 		}
 		if (plane.known != plane.pages) {
-			return mixedRefusal(predicate, "mixed-incomplete-page-proof");
+			return mixedRefusal(predicate, buildSlot, "mixed-incomplete-page-proof");
 		}
 		if (literals >= 0) {
 			if (distinct < pages || distinct > BATCH_SIZE) {
-				return mixedRefusal(predicate,
+				return mixedRefusal(predicate, buildSlot,
 						distinct < pages ? "mixed-resource-count-too-low" : "mixed-resource-limit");
 			}
 			if (stats.inlineLiteralRoots(predicate) >= literals) {
-				return mixedRefusal(predicate, "mixed-no-dictionary-literals");
+				return mixedRefusal(predicate, buildSlot, "mixed-no-dictionary-literals");
 			}
 		}
 		int capacity = literals < 0 ? 16 : (int) distinct;
@@ -144,7 +149,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		long storage = literals < 0 ? stagingBytes(capacity) : retainedBytes(capacity);
 		var charge = account.tryChargeSearch(gapBytes + storage);
 		if (charge == null) {
-			return mixedRefusal(predicate, "mixed-gap-allocation-refused");
+			return mixedRefusal(predicate, buildSlot, "mixed-gap-allocation-refused");
 		}
 		boolean retained = false;
 		try {
@@ -161,30 +166,31 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				}
 				var block = plane.block(page);
 				if (block == null) {
-					return mixedRefusal(predicate, "mixed-missing-block");
+					return mixedRefusal(predicate, buildSlot, "mixed-missing-block");
 				}
 				if (block.literal(block.offset(page))) {
 					continue;
 				}
 				var cursor = domain.pageCursor(page, page + 1L);
 				if (at == gaps.length || !cursor.advance() || cursor.roots() <= 0) {
-					return mixedRefusal(predicate, at == gaps.length ? "mixed-excess-gaps" : "mixed-empty-page");
+					return mixedRefusal(predicate, buildSlot,
+							at == gaps.length ? "mixed-excess-gaps" : "mixed-empty-page");
 				}
 				long first = domain.lowerBoundOrdinal(cursor.firstRoot());
 				long end = first + cursor.roots();
 				long pageLiterals = cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
 				// Decline continuations and overlapping ranges before admitting any correction.
 				if (first < 0 || end < first || end > domain.keyCount()) {
-					return mixedRefusal(predicate, "mixed-invalid-root-range");
+					return mixedRefusal(predicate, buildSlot, "mixed-invalid-root-range");
 				}
 				if (at > 0 && first < gaps[at - 1]) {
-					return mixedRefusal(predicate, "mixed-overlapping-gaps");
+					return mixedRefusal(predicate, buildSlot, "mixed-overlapping-gaps");
 				}
 				if (domain.quadsBeforeKey(end) - domain.quadsBeforeKey(first) != cursor.quads()) {
-					return mixedRefusal(predicate, "mixed-page-weight-mismatch");
+					return mixedRefusal(predicate, buildSlot, "mixed-page-weight-mismatch");
 				}
 				if (pageLiterals < 0 || pageLiterals >= cursor.quads()) {
-					return mixedRefusal(predicate, "mixed-invalid-literal-weight");
+					return mixedRefusal(predicate, buildSlot, "mixed-invalid-literal-weight");
 				}
 				gaps[at++] = first;
 				gaps[at++] = end;
@@ -196,24 +202,24 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					if (kind == ValueIds.TERM_KIND_LITERAL) {
 						if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING) {
 							if (KernelRuntime.packedStringLength(ValueIds.getValue(id)) < 0) {
-								return mixedRefusal(predicate, "mixed-invalid-packed-string");
+								return mixedRefusal(predicate, buildSlot, "mixed-invalid-packed-string");
 							}
 							continue;
 						}
 						var type = ValueIds.coreDatatypeOfCoreLiteral(id);
 						if (type != CoreDatatype.XSD.STRING && type != CoreDatatype.RDF.LANGSTRING
 								&& type != CoreDatatype.RDF.DIRLANGSTRING) {
-							return mixedRefusal(predicate, "mixed-unsupported-datatype");
+							return mixedRefusal(predicate, buildSlot, "mixed-unsupported-datatype");
 						}
 						continue;
 					}
 					if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE) {
-						return mixedRefusal(predicate, "mixed-unsupported-resource");
+						return mixedRefusal(predicate, buildSlot, "mixed-unsupported-resource");
 					}
 					if (used == keys.length) {
 						if (literals >= 0 || used == BATCH_SIZE
 								|| !charge.tryGrowSearchHeap(stagingBytes(2 * used) - stagingBytes(used))) {
-							return mixedRefusal(predicate, literals >= 0 ? "mixed-excess-resources"
+							return mixedRefusal(predicate, buildSlot, literals >= 0 ? "mixed-excess-resources"
 									: used == BATCH_SIZE ? "mixed-resource-limit" : "mixed-gap-growth-refused");
 						}
 						keys = Arrays.copyOf(keys, 2 * used);
@@ -222,18 +228,19 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					removed -= cursor.rootQuadCount(i);
 				}
 				if (removed != 0 || weight <= 0) {
-					return mixedRefusal(predicate, removed != 0 ? "mixed-resource-weight-mismatch"
+					return mixedRefusal(predicate, buildSlot, removed != 0 ? "mixed-resource-weight-mismatch"
 							: "mixed-no-literal-weight");
 				}
 			}
 			if (at != gaps.length || used == 0) {
-				return mixedRefusal(predicate, used == 0 ? "mixed-no-resources" : "mixed-gap-count-mismatch");
+				return mixedRefusal(predicate, buildSlot,
+						used == 0 ? "mixed-no-resources" : "mixed-gap-count-mismatch");
 			}
 			if (literals >= 0 && used != distinct) {
-				return mixedRefusal(predicate, "mixed-resource-count-mismatch");
+				return mixedRefusal(predicate, buildSlot, "mixed-resource-count-mismatch");
 			}
 			if (literals >= 0 && stats.objectKindCount(predicate, mask, false) != weight) {
-				return mixedRefusal(predicate, "mixed-literal-weight-mismatch");
+				return mixedRefusal(predicate, buildSlot, "mixed-literal-weight-mismatch");
 			}
 			if (keys.length != used) {
 				keys = Arrays.copyOf(keys, used);
@@ -242,12 +249,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			Arrays.sort(keys);
 			for (int i = 1; i < used; i++) {
 				if (keys[i - 1] == keys[i]) {
-					return mixedRefusal(predicate, "mixed-duplicate-resource");
+					return mixedRefusal(predicate, buildSlot, "mixed-duplicate-resource");
 				}
 			}
 			try (var index = LmdbCharacterSummary.missingMixed(account, weight, plane.sum)) {
 				if (index == null) {
-					return mixedRefusal(predicate, "mixed-character-allocation-refused");
+					return mixedRefusal(predicate, buildSlot, "mixed-character-allocation-refused");
 				}
 				var result = new LmdbLexicalChanges(index, keys, charge, gaps);
 				retained = true;
@@ -260,8 +267,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
-	private static LmdbLexicalChanges mixedRefusal(long predicate, String reason) {
-		LmdbLexicalCoverage.restoreMixedDecision(predicate, reason);
+	private static LmdbLexicalChanges mixedRefusal(long predicate, int buildSlot, String reason) {
+		if (buildSlot < 0) {
+			LmdbLexicalCoverage.restoreMixedDecision(predicate, reason);
+		} else if (LmdbLexicalCoverage.traceBuild()) {
+			LmdbLexicalCoverage.buildDecision(buildSlot, reason);
+		}
 		return null;
 	}
 

@@ -2300,7 +2300,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (keys >= MIN_POSTING_KEYS && keys < minimumPostingKeys
 				&& (mixedOffer == null || !mixedOffer.includes(source == 0 ? slot : source))
 				&& (keys < primaryDigitKeys() || !LmdbTrigramIndex.digitsEnabled())) {
-			return "below-priority-admission-threshold";
+			return LmdbLexicalCoverage.BELOW_PRIORITY;
 		}
 		if (domain != null && domain.literals < domain.pages
 				&& slot % 4 != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
