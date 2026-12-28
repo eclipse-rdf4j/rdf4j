@@ -6779,6 +6779,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	@Experimental
 	public static final class PageCursor extends CompactCsfPageReader {
 		private final ImmutablePagedQuadCsfIndex owner;
+		private final int partition;
 		private final int shardEnd;
 		private long pagesRemaining;
 		private int shardIndex;
@@ -6796,6 +6797,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private PageCursor(ImmutablePagedQuadCsfIndex owner, int partition, long fromPage, long toPage) {
 			this.owner = owner;
+			this.partition = partition;
 			this.shardIndex = owner.partitionStart(partition);
 			this.shardEnd = shardIndex + owner.partitionSize(partition);
 			if (fromPage < toPage && fromPage != 0) {
@@ -7235,14 +7237,21 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return -1;
 			}
 			long a = current.validatedPageAddress(page);
-			var domain = current.domainFor(a);
-			if (domain == null) {
-				return -1;
-			}
 			long b = other.current.validatedPageAddress(other.page);
-			if (domain != other.current.domainFor(b)
-					|| CsfPayloadLocator.firstRank(a) != CsfPayloadLocator.firstRank(b)) {
-				return -1;
+			var domain = current.domainFor(a);
+			if (domain != null && domain == other.current.domainFor(b)) {
+				if (CsfPayloadLocator.firstRank(a) != CsfPayloadLocator.firstRank(b)) {
+					return -1;
+				}
+			} else {
+				// Intact pages have no stored rank. In the same snapshot's canonical domain,
+				// equal first keys prove equal rank for these complete, equally sized pages.
+				var route = owner.routeFor(partition);
+				var peer = owner.routeFor(other.partition);
+				if (route == null || peer == null || route.domain != peer.domain
+						|| current.pageFirstRow(page) != other.current.pageFirstRow(other.page)) {
+					return -1;
+				}
 			}
 			long first = quads();
 			long second = other.quads();
