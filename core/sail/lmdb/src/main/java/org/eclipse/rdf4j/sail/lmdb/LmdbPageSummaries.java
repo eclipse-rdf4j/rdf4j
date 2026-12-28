@@ -780,7 +780,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				: LmdbLexicalChanges.postings(original).retain()) {
 			long size;
 			if (in.readBoolean()) {
-				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index);
+				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index, quads);
 				// Reconstruct only an independent literal index with a verified resource exception list.
 				if (index.needsPostings() && (original != null || !LmdbTrigramIndex.unicodeEnabled()
 						|| p.known != p.pages || p.literals == 0 || p.literals == p.pages
@@ -2233,7 +2233,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				target.changes = source.changes != null && merger.before != null
 						&& !worker.unavailable() && !worker.stopped()
 								? source.changes.retain()
-								: LmdbLexicalChanges.fold(source, prefix, predicate, account);
+								: LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
 				if (target.changes != null) {
 					target.characterSource = source.postingOrigin();
 					target.bytes += target.changes.bytes();

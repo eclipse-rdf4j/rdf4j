@@ -35,11 +35,13 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  */
 final class LmdbLexicalChanges implements AutoCloseable {
 	// Small overlays need only one pass. For larger ones, bound both directory work (including
-	// unrelated edits) and the number of corrections emitted in the first 4096-ID batch.
+	// unrelated edits) and live-query scratch. Funded immutable corrections can span batches.
 	private static final int SINGLE_PASS = 256;
 	static final int BATCH_SIZE = 4096;
 	private static final int DIRECTORY_LIMIT = 2 * BATCH_SIZE;
 	private final LmdbCharacterSummary original;
+	// One optional sealed prefix, never a chain. The combined order is signed for binary search.
+	private final LmdbLexicalChanges prefix;
 	private final long[] keys;
 	private final LmdbAdjacencySharedCharge charge;
 
@@ -66,6 +68,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge, long[] gaps) {
+		this(original, keys, charge, gaps, null);
+	}
+
+	private LmdbLexicalChanges(LmdbCharacterSummary original, long[] keys, Charge charge, long[] gaps,
+			LmdbLexicalChanges prefix) {
+		this.prefix = prefix == null ? null : prefix.retain();
 		this.gaps = gaps;
 		this.charge = new LmdbAdjacencySharedCharge(charge);
 		this.original = original.retain();
@@ -228,17 +236,29 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	void writeSnapshot(DataOutput out) throws IOException {
-		out.writeInt(keys.length);
+		out.writeInt(exceptionCount());
+		if (prefix != null) {
+			LmdbSnapshotCodec.write(out, prefix.keys);
+		}
 		LmdbSnapshotCodec.write(out, keys);
 	}
 
 	static LmdbLexicalChanges readSnapshot(DataInput in, LmdbAdjacencyMemoryAccount account,
 			LmdbCharacterSummary original) throws IOException {
+		return readSnapshot(in, account, original, 0L);
+	}
+
+	static LmdbLexicalChanges readSnapshot(DataInput in, LmdbAdjacencyMemoryAccount account,
+			LmdbCharacterSummary original, long quads) throws IOException {
 		int count = in.readInt();
-		LmdbSnapshotCodec.check(count >= 0 && count <= BATCH_SIZE);
+		// Legacy small sets can contain tombstones. Larger sets were checked against a folded domain.
+		LmdbSnapshotCodec.check(count >= 0 && count <= Integer.MAX_VALUE - 8
+				&& (count <= BATCH_SIZE || count <= quads));
 		var charge = account.tryChargeLexicalMetadata(retainedBytes(count));
 		LmdbSnapshotCodec.admit(charge != null);
-		try {
+		try (var heap = count > BATCH_SIZE
+				? LmdbSnapshotCodec.reserveLexicalHeap(account, keyArrayBytes(count))
+				: null) {
 			long[] keys = new long[count];
 			LmdbSnapshotCodec.read(in, keys);
 			// Correction lookup uses signed binary search even for unsigned CSF domains.
@@ -259,7 +279,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	int inlineExceptions() {
-		int count = 0;
+		int count = prefix == null ? 0 : prefix.inlineExceptions();
 		for (long id : keys) {
 			if (ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL && LmdbCompactLiteralPostings.inlineException(id)) {
 				count++;
@@ -269,7 +289,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	int exceptionCount() {
-		return keys.length;
+		return keys.length + (prefix == null ? 0 : prefix.keys.length);
+	}
+
+	private long keyAt(int position) {
+		if (prefix == null) {
+			return keys[position];
+		}
+		return position < prefix.keys.length ? prefix.keys[position] : keys[position - prefix.keys.length];
 	}
 
 	boolean coversExceptions(KeyDomain domain, long quads, boolean compact) {
@@ -278,7 +305,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			// verifies every saved root against the complete ordered domain before adoption.
 			return compact && original.covers(quads);
 		}
-		for (long key : keys) {
+		for (int i = 0; i < exceptionCount(); i++) {
+			long key = keyAt(i);
 			int kind = ValueIds.termKind(key);
 			if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE
 					&& !(compact && kind == ValueIds.TERM_KIND_LITERAL
@@ -295,7 +323,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	boolean contains(long key) {
-		return Arrays.binarySearch(keys, key) >= 0;
+		return Arrays.binarySearch(prefix != null && key < keys[0] ? prefix.keys : keys, key) >= 0;
 	}
 
 	LmdbLexicalChanges copyForPostingRepair(LmdbAdjacencyMemoryAccount account) {
@@ -303,12 +331,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			if (index == null) {
 				return null;
 			}
-			var reservation = account.tryChargeSearch(retainedBytes(keys.length) + gapBytes());
+			var reservation = account.tryChargeSearch(retainedBytes(exceptionCount()) + gapBytes());
 			if (reservation == null) {
 				return null;
 			}
 			try {
-				return new LmdbLexicalChanges(index, keys.clone(), reservation, gaps == null ? null : gaps.clone());
+				long[] copy = new long[exceptionCount()];
+				for (int i = 0; i < copy.length; i++) {
+					copy[i] = keyAt(i);
+				}
+				return new LmdbLexicalChanges(index, copy, reservation, gaps == null ? null : gaps.clone());
 			} catch (RuntimeException | Error failure) {
 				reservation.close();
 				throw failure;
@@ -406,8 +438,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// The directory includes unrelated keys and tombstones. Use its size only as an upper bound.
 	static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower) {
 		var index = postings(source);
-		int previous = source.changes == null ? 0 : source.changes.keys.length;
-		if (index == null || overlayRows > BATCH_SIZE - previous) {
+		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
+		if (index == null || overlayRows > 0 && overlayRows > BATCH_SIZE - previous) {
 			return null;
 		}
 		var base = index.profile(needle, lower);
@@ -425,7 +457,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	private static int capacity(Plane source, Incoming incoming, Runnable checkpoint) {
-		int previous = source.changes == null ? 0 : source.changes.keys.length;
+		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		if (previous == 0) {
 			if (incoming.versions > 0) {
 				return incoming.versions;
@@ -547,6 +579,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	static LmdbLexicalChanges fold(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
 			LmdbAdjacencyMemoryAccount account) {
+		return fold(source, rows, predicate, account, null);
+	}
+
+	static LmdbLexicalChanges fold(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
+			LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
 		var index = postings(source);
 		if (index == null || !index.hasTrigrams() && !index.hasCompactPostings()) {
 			return null;
@@ -566,8 +603,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (capacity < 0) {
 			return null;
 		}
+		if (domain != null && capacity > BATCH_SIZE) {
+			return foldLarge(source, index, incoming, capacity, account, domain);
+		}
 		// Corrections are IDs to verify against the current snapshot, never cached values or weights.
-		if (source.changes != null && capacity == source.changes.keys.length) {
+		if (source.changes != null && capacity == source.changes.exceptionCount()) {
 			return source.changes.retain();
 		}
 		// Include the temporary array as well as the sorted, deduplicated result.
@@ -593,8 +633,84 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
+	// Only a fold with the final domain can certify a larger set. Keep the live overlay scratch
+	// limit independent of the charged result. Filter stale exceptions against the folded roots,
+	// including when the old domain was larger. No dictionary or posting scan is needed.
+	private static LmdbLexicalChanges foldLarge(Plane source, LmdbCharacterSummary index, Incoming incoming,
+			int capacity, LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
+		var prior = source.changes;
+		int previous = prior == null ? 0 : prior.exceptionCount();
+		if (capacity > Integer.MAX_VALUE - 8) {
+			return null;
+		}
+		if (previous > BATCH_SIZE && !prior.derived()) {
+			var prefix = prior.prefix == null ? prior : prior.prefix;
+			int tail = capacity - prefix.keys.length;
+			if (tail < BATCH_SIZE && canAppend(prefix, incoming)) {
+				if (capacity == previous) {
+					return prior.retain();
+				}
+				var reservation = account.tryChargeSearch(retainedBytes(tail));
+				if (reservation == null) {
+					return null;
+				}
+				try {
+					long[] suffix = prior == prefix ? new long[tail] : Arrays.copyOf(prior.keys, tail);
+					appendIncoming(source, incoming, suffix, null, prefix.keys.length);
+					Arrays.sort(suffix);
+					return new LmdbLexicalChanges(index, suffix, reservation, null, prefix);
+				} catch (RuntimeException | Error failure) {
+					reservation.close();
+					throw failure;
+				}
+			}
+		}
+		long gaps = prior == null ? 0 : prior.gapBytes();
+		var charge = account.tryChargeSearch(stagingBytes(capacity) + gaps);
+		if (charge == null) {
+			return null;
+		}
+		try {
+			long[] changed = new long[capacity];
+			int count = appendIncoming(source, incoming, changed, null);
+			int used = 0;
+			for (int i = 0; i < count; i++) {
+				long key = i < previous ? prior.keyAt(i) : changed[i];
+				if (domain.contains(key)) {
+					changed[used++] = key;
+				}
+			}
+			if (used == previous && capacity == previous) {
+				charge.close();
+				return prior.retain();
+			}
+			Arrays.sort(changed, 0, used);
+			if (used < capacity) {
+				changed = Arrays.copyOf(changed, used);
+			}
+			charge.adjustTo(retainedBytes(used) + gaps);
+			return new LmdbLexicalChanges(index, changed, charge, gaps == 0 ? null : prior.gaps.clone());
+		} catch (RuntimeException | Error failure) {
+			charge.close();
+			throw failure;
+		}
+	}
+
+	// The prefix is already visibility-checked. Keep it immutable across small ordered appends.
+	// Any deletion or interleaving key takes the full domain reconciliation above.
+	private static boolean canAppend(LmdbLexicalChanges prefix, Incoming incoming) {
+		long last = prefix.keys[prefix.keys.length - 1];
+		boolean[] ordered = { true };
+		incoming.forEach(null, (generation, generationIndex, row) -> {
+			if (generation.tombstoneAt(row) || generation.rowKeyAt(row) <= last) {
+				ordered[0] = false;
+			}
+		});
+		return ordered[0];
+	}
+
 	long bytes() {
-		return original.bytes() + charge.bytes();
+		return original.bytes() + charge.bytes() + (prefix == null ? 0 : prefix.charge.bytes());
 	}
 
 	LmdbLexicalChanges retain() {
@@ -605,6 +721,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	@Override
 	public void close() {
 		if (charge.releaseLast()) {
+			if (prefix != null) {
+				prefix.close();
+			}
 			original.close();
 		}
 	}
@@ -613,16 +732,21 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// (plane, predicate, key). Count only new keys so an unchanged set can be borrowed without copying.
 	private static int appendIncoming(Plane source, Incoming incoming, long[] output,
 			Runnable checkpoint) {
-		int previous = source.changes == null ? 0 : source.changes.keys.length;
+		return appendIncoming(source, incoming, output, checkpoint, 0);
+	}
+
+	private static int appendIncoming(Plane source, Incoming incoming, long[] output,
+			Runnable checkpoint, int skip) {
+		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		int total = incoming.rows.latestRowCount();
 		int[] counts = { previous, 0 };
 		incoming.forEach(output == null || total > SINGLE_PASS ? checkpoint : null,
 				(generation, generationIndex, row) -> {
 					counts[1]++;
 					long key = generation.rowKeyAt(row);
-					if (previous == 0 || Arrays.binarySearch(source.changes.keys, key) < 0) {
+					if (previous == 0 || !source.changes.contains(key)) {
 						if (output != null) {
-							output[counts[0]] = key;
+							output[counts[0] - skip] = key;
 						}
 						counts[0]++;
 					}
@@ -633,15 +757,18 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	private static long[] collect(Plane source, Incoming incoming, int capacity,
 			Runnable checkpoint) {
-		if (source.changes != null && capacity == source.changes.keys.length) {
+		if (source.changes != null && capacity == source.changes.exceptionCount()) {
 			return source.changes.keys;
+		}
+		if (source.changes != null && source.changes.exceptionCount() > BATCH_SIZE) {
+			return null;
 		}
 		if (capacity > BATCH_SIZE) {
 			return compact(source, incoming, checkpoint);
 		}
 		long[] changed = new long[capacity];
 		if (source.changes != null) {
-			System.arraycopy(source.changes.keys, 0, changed, 0, source.changes.keys.length);
+			System.arraycopy(source.changes.keys, 0, changed, 0, source.changes.exceptionCount());
 		}
 		int count = appendIncoming(source, incoming, changed, checkpoint);
 		Arrays.sort(changed, 0, count);
@@ -718,22 +845,32 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (changed == null) {
 			return null;
 		}
+		var prefix = source.changes == null ? null : source.changes.prefix;
 		return new ToIntFunction<>() {
-			private boolean pending = changed.length > 0;
+			private int prefixOffset;
+			private int offset;
 			private long[] single = first;
 
 			@Override
 			public int applyAsInt(long[] ids) {
-				while (pending || single != null || batches != null) {
+				while (prefix != null && prefixOffset < prefix.keys.length || offset < changed.length
+						|| single != null || batches != null) {
 					if (checkpoint != null) {
 						checkpoint.run();
 					} else if (Thread.currentThread().isInterrupted()) {
 						return -1;
 					}
-					if (pending) {
-						System.arraycopy(changed, 0, ids, 0, changed.length);
-						pending = false;
-						return changed.length;
+					if (prefix != null && prefixOffset < prefix.keys.length) {
+						int n = Math.min(BATCH_SIZE, prefix.keys.length - prefixOffset);
+						System.arraycopy(prefix.keys, prefixOffset, ids, 0, n);
+						prefixOffset += n;
+						return n;
+					}
+					if (offset < changed.length) {
+						int n = Math.min(BATCH_SIZE, changed.length - offset);
+						System.arraycopy(changed, offset, ids, 0, n);
+						offset += n;
+						return n;
 					}
 					long[] input = single == null ? ids : single;
 					int n = single == null ? batches.applyAsInt(ids) : single.length;
@@ -749,7 +886,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					}
 					int used = 0;
 					for (int i = 0; i < n; i++) {
-						if (Arrays.binarySearch(changed, input[i]) < 0) {
+						if (prefix == null ? Arrays.binarySearch(changed, input[i]) < 0
+								: !source.changes.contains(input[i])) {
 							ids[used++] = input[i];
 						}
 					}

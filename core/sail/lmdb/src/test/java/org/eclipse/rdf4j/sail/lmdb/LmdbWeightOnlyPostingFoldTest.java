@@ -12,8 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -122,6 +128,133 @@ class LmdbWeightOnlyPostingFoldTest {
 							verifyVisible(swapped, shared, 80_001, last, first, 4);
 						}
 					}
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
+	void foldedPostingRemainsUsableAfterCorrectionOverflow(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		var item = vf.createIRI("urn:item");
+		var original = vf.createLiteral("東京", "ja");
+		var added = vf.createLiteral("東京駅", "ja");
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(4L << 30));
+		var repository = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repository.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			writer.begin();
+			writer.add(item, label, original);
+			for (int i = 0; i < 262_144; i++) {
+				writer.add(item, label, vf.createLiteral("x" + Integer.toString(1_000_000 + i, 36), "en"));
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			var values = backing.valueStore();
+			long predicate = values.getId(label);
+			long hit = values.getId(original);
+			long start = direct.publishedStateForTest().baseRevision();
+			try (var pin = direct.acquire(start); var base = direct.adjacency(pin, predicate, false, true)) {
+				assertThat(candidates(base)).containsExactly(hit);
+			}
+			// One subject keeps the row directory below its independent limit.
+			int limit = LmdbLexicalChanges.BATCH_SIZE;
+			writer.begin();
+			for (int i = 0; i < limit; i++) {
+				writer.add(item, label, vf.createLiteral("y" + Integer.toString(1_000_000 + i, 36), "en"));
+			}
+			writer.commit();
+			fold(direct, start + 1);
+			try (var pin = direct.acquire(start + 1); var atLimit = direct.adjacency(pin, predicate, false, true)) {
+				assertThat(atLimit.keyCount()).isEqualTo(262_145L + limit);
+				var previous = candidates(atLimit, limit + 1);
+				assertThat(previous).containsOnlyOnce(hit).hasSizeLessThanOrEqualTo(limit + 1);
+				// A live overlay may decline. Require bounded access again after the full fold.
+				writer.add(item, label, added);
+				fold(direct, start + 2);
+				long extra = values.getId(added);
+				assertThat(atLimit.find(extra)).isEqualTo(NativeAdjacency.NOT_FOUND);
+				assertThat(candidates(atLimit, limit + 1)).containsExactlyElementsOf(previous);
+				try (var result = writer.prepareTupleQuery(
+						"SELECT ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), \"東京\")) }").evaluate()) {
+					assertThat(result.stream().map(row -> row.getValue("o")).toList())
+							.containsExactlyInAnyOrder(original, added);
+				}
+				try (var view = direct.acquire(start + 2); var rows = direct.adjacency(view, predicate, false, true)) {
+					assertThat(rows.keyCount()).isEqualTo(262_146L + limit);
+					assertThat(rows.size(rows.find(hit))).isOne();
+					assertThat(rows.size(rows.find(extra))).isOne();
+					// Charge at most the original hit plus all changed IDs, even across batches.
+					assertThat(candidates(rows, limit + 2)).containsOnlyOnce(hit, extra)
+							.doesNotHaveDuplicates()
+							.hasSizeLessThanOrEqualTo(limit + 2);
+				}
+				// Cross a second batch boundary, then shrink the visible set again.
+				writer.begin();
+				for (int i = 0; i < limit; i++) {
+					writer.add(item, label, vf.createLiteral("z" + Integer.toString(1_000_000 + i, 36), "en"));
+				}
+				writer.commit();
+				fold(direct, start + 3);
+				try (var view = direct.acquire(start + 3); var rows = direct.adjacency(view, predicate, false, true)) {
+					assertThat(candidates(rows, 2 * limit + 2)).containsOnlyOnce(hit, extra).doesNotHaveDuplicates();
+					var kind = LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH;
+					long before = account.chargedBytes(kind);
+					var last = vf.createLiteral("東京都", "ja");
+					writer.add(item, label, last);
+					fold(direct, start + 4);
+					long fresh = values.getId(last);
+					try (var latest = direct.acquire(start + 4);
+							var grown = direct.adjacency(latest, predicate, false, true)) {
+						assertThat(candidates(grown, 2 * limit + 3)).containsOnlyOnce(hit, extra, fresh);
+						assertThat(account.chargedBytes(kind) - before).isLessThan(limit * Long.BYTES);
+						var base = latest.state().base();
+						var plane = base.eager(base.bindPredicate(predicate),
+								LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+						var encoded = new ByteArrayOutputStream();
+						plane.changes.writeSnapshot(new DataOutputStream(encoded));
+						var index = LmdbLexicalChanges.postings(plane);
+						try (var in = new DataInputStream(new ByteArrayInputStream(encoded.toByteArray()));
+								var saved = LmdbLexicalChanges.readSnapshot(in, account, index, grown.keyCount())) {
+							assertThat(saved.exceptionCount()).isEqualTo(2 * limit + 2);
+							assertThat(saved.contains(fresh)).isTrue();
+							assertThat(saved.contains(extra)).isTrue();
+							assertThat(in.read()).isEqualTo(-1);
+						}
+						try (var in = new DataInputStream(new ByteArrayInputStream(encoded.toByteArray()))) {
+							assertThatThrownBy(() -> LmdbLexicalChanges.readSnapshot(in, account, index, limit))
+									.isInstanceOf(IOException.class);
+						}
+					}
+					writer.begin();
+					writer.remove(item, label, last);
+					writer.remove(item, label, added);
+					for (int i = 0; i < limit; i++) {
+						writer.remove(item, label, vf.createLiteral("z" + Integer.toString(1_000_000 + i, 36), "en"));
+					}
+					writer.commit();
+					fold(direct, start + 5);
+					try (var shrunk = direct.acquire(start + 5);
+							var latest = direct.adjacency(shrunk, predicate, false, true)) {
+						assertThat(latest.find(extra)).isEqualTo(NativeAdjacency.NOT_FOUND);
+						assertThat(candidates(latest, limit + 1)).containsExactlyInAnyOrderElementsOf(previous);
+					}
+					assertThat(candidates(rows, 2 * limit + 2)).containsOnlyOnce(hit, extra).doesNotHaveDuplicates();
 				}
 			}
 		} finally {
