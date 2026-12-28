@@ -283,7 +283,7 @@ class LmdbAdjacencyPredicateFastPathTest {
 			assertThat(layout.refusedBuckets).isOne();
 			assertThat(summary.candidateBatches("東京", false, null)).isNull();
 			when(fixture.base.keyDomain(0L, incoming)).thenReturn(csf.keyDomain(0, incoming));
-			when(fixture.base.characters(0L, incoming)).thenReturn(summary);
+			fixture.incomingCharacters(summary);
 			try (var snapshot = fixture.view(2L, fixture.tombstone(1L, Q, incoming),
 					fixture.tombstone(3L, P, incoming));
 					var direct = fixture.store.bindRetainedAdjacency(snapshot, P, false, true);
@@ -347,7 +347,7 @@ class LmdbAdjacencyPredicateFastPathTest {
 			summary.finishPublication();
 			var keys = spy(csf.keyDomain(0, incoming));
 			when(fixture.base.keyDomain(0L, incoming)).thenReturn(keys);
-			when(fixture.base.characters(0L, incoming)).thenReturn(summary);
+			fixture.incomingCharacters(summary);
 			try (var snapshot = fixture.view(1L, fixture.tombstone(1L, Q, incoming));
 					var view = fixture.store.bindRetainedAdjacency(snapshot, P, false, true)) {
 				var stream = view.lexicalCandidateBatches("東京", false, null);
@@ -381,7 +381,7 @@ class LmdbAdjacencyPredicateFastPathTest {
 			}
 			long match = ValueIds.createId(ValueIds.T_LITERAL, id);
 			summary.add(match, "Helmet".toCharArray(), 6, 6, 1);
-			when(fixture.base.characters(0, incoming)).thenReturn(summary);
+			fixture.incomingCharacters(summary);
 			// Even a one-ID intersection would require walking sealed blocks without a checkpoint here.
 			assertThat(view.lexicalCandidates("helmet", true)).isNull();
 			var checked = new AtomicBoolean();
@@ -411,7 +411,7 @@ class LmdbAdjacencyPredicateFastPathTest {
 			for (int i = 0; i < 4097; i++) {
 				summary.add(ValueIds.createId(ValueIds.T_LITERAL, i + 1), text, text.length, text.length, 1);
 			}
-			when(fixture.base.characters(0, incoming)).thenReturn(summary);
+			fixture.incomingCharacters(summary);
 			assertThat(view.lexicalCandidates("helmet", true)).isNull();
 			var stream = view.lexicalCandidateBatches("helmet", true, () -> {
 			});
@@ -510,6 +510,13 @@ class LmdbAdjacencyPredicateFastPathTest {
 		private final LmdbInMemoryAdjacencyIndex base = mock(LmdbInMemoryAdjacencyIndex.class);
 		private final List<LmdbAdjacencyOverlaySet> ownedOverlays = new ArrayList<>();
 		private final LmdbDirectAdjacencyStore store;
+
+		private void incomingCharacters(LmdbCharacterSummary summary) {
+			var plane = mock(LmdbPageSummaries.Plane.class);
+			plane.characters = summary;
+			when(base.eager(0L, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)).thenReturn(plane);
+			when(base.characters(0L, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)).thenReturn(summary);
+		}
 
 		private Fixture() {
 			ImmutablePagedQuadCsfIndex csf = mock(ImmutablePagedQuadCsfIndex.class);
