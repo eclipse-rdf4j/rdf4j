@@ -212,6 +212,25 @@ public class LmdbNativeDistinctKernelArbitrationTest {
 	}
 
 	/**
+	 * One scan gives parallel workers nothing to fuse. It only makes them hold the read lock while a slow consumer
+	 * keeps their output full, which blocks every commit until the result is closed.
+	 */
+	@Test
+	public void singleScanDistinctIsNotOfferedInParallel() {
+		System.setProperty("rdf4j.lmdb.parallel.enabled", "true");
+		System.setProperty("rdf4j.lmdb.parallel.threads", "4");
+		System.setProperty("rdf4j.lmdb.parallel.minWorkEstimate", "1");
+		System.setProperty("rdf4j.lmdb.parallel.startupWork", "0");
+		System.setProperty("rdf4j.lmdb.irKernelParallel.enabled", "true");
+
+		String query = "SELECT DISTINCT ?c WHERE { ?a <" + EX + "pred2> ?c }";
+		assertThat(findMetric(explain(query), STRATEGY_PROPOSAL_COSTS_METRIC))
+				.contains("irKernelDistinctInterpreted=")
+				.doesNotContain("irKernelDistinctParallel");
+		assertThat(rows(query)).containsExactlyElementsOf(genericRows(query));
+	}
+
+	/**
 	 * The dead-value demotion turns the fan-out enumeration into a keys-only existence witness; a key whose entire
 	 * fan-out was deleted in a later commit must then vanish (tombstone skipping), not linger as a phantom witness.
 	 * Cars 0, 20 and 40 are the only contributors of b0, so removing their pred2 edges must remove b0.
