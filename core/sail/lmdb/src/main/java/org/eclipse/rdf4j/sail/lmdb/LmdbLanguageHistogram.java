@@ -696,6 +696,29 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			}
 		}
 
+		private void mergeInterleavedPostings(int slot, int parts, boolean trace) {
+			if (parts < 3 || parts > 64) {
+				return;
+			}
+			try (var scratch = account.tryChargeSearch(32L + parts * Long.BYTES)) {
+				if (scratch == null) {
+					return;
+				}
+				var inputs = new LmdbTrigramIndex[parts];
+				int at = 0;
+				for (Worker w = this; w != null; w = w.next) {
+					if (w.characters != null && w.characters[slot] != null) {
+						var index = w.characters[slot].exclusiveWorkerPostings();
+						if (index == null) {
+							return;
+						}
+						inputs[at++] = index;
+					}
+				}
+				LmdbTrigramIndex.mergeInterleavedPostings(inputs, trace ? slot : -1);
+			}
+		}
+
 		// Publication is terminal for this slot. Check the complete population before taking
 		// any worker index. An incomplete attempt leaves the builders intact.
 		LmdbCharacterSummary combineCharacters(int slot, long quads) {
@@ -791,6 +814,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 							if (trace) {
 								LmdbLexicalBuildCoordinator.reportPostingMerge(slot, completed, parts, started,
 										account);
+							}
+							if (completed == 0) {
+								mergeInterleavedPostings(slot, parts, trace);
 							}
 							result.takePostings(w.characters[slot], slot);
 							completed++;

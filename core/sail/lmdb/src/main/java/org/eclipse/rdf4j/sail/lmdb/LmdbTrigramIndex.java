@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.slf4j.LoggerFactory;
 
 /**
  * Case-sensitive triples, single-dot patterns and folded counts with optional candidate lists. Blocks follow the
@@ -2203,6 +2204,67 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	// A pairwise union repeatedly decodes and seals the growing prefix of striped runs. Reduce
+	// only their folded ID lists here. The ordinary worker merge still owns counts and coverage.
+	static void mergeInterleavedPostings(LmdbTrigramIndex[] inputs, int traceSlot) {
+		var first = inputs[0];
+		for (var input : inputs) {
+			if (input.account != first.account || !input.compatible || !input.largeTextOwner()
+					|| input.batchLimit != MAX_BATCHES) {
+				return;
+			}
+		}
+		long entries = 0;
+		int lists = 0;
+		for (int i = first.foldedBase; i < first.wildcardBase; i++) {
+			int page = i >>> SHIFT;
+			int slot = i & (WIDTH - 1);
+			var block = first.blocks[page];
+			if (block != null && block.postings[slot] != null && block.postings[slot].multiBatch()) {
+				LmdbLexicalIdSort.checkpoint();
+				long merged = block.mergeInterleaved(inputs, page, slot);
+				if (merged > 0) {
+					lists++;
+					entries += merged;
+				}
+			}
+		}
+		if (traceSlot >= 0) {
+			LoggerFactory.getLogger(LmdbTrigramIndex.class)
+					.info(
+							"Adjacency folded multiway merge: slot={} workers={} mergedLists={} mergedInputIds={}",
+							traceSlot, inputs.length, lists, entries);
+		}
+	}
+
+	// One pending unsigned ID per lane. Advancing the winner needs only a downward heap repair.
+	private static final class MergeHead {
+		private final WorkerRun run;
+		private long offset;
+		private long id;
+
+		MergeHead(Posting list, Block block, int slot) {
+			run = new WorkerRun(block, slot, list.entries(), true);
+			id = run.id(0);
+		}
+
+		static void sift(MergeHead[] heap, int at, int size) {
+			var head = heap[at];
+			while (at < size / 2) {
+				int child = 2 * at + 1;
+				if (child + 1 < size && Long.compareUnsigned(heap[child + 1].id, heap[child].id) < 0) {
+					child++;
+				}
+				if (Long.compareUnsigned(head.id, heap[child].id) <= 0) {
+					break;
+				}
+				heap[at] = heap[child];
+				at = child;
+			}
+			heap[at] = head;
+		}
+	}
+
 	void absorbWorker(LmdbTrigramIndex part) {
 		absorbWorker(part, -1);
 	}
@@ -3181,6 +3243,127 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			return true;
+		}
+
+		private long mergeInterleaved(LmdbTrigramIndex[] inputs, int page, int slot) {
+			long scratchBytes = 32L + inputs.length * 64L;
+			long entries = 0;
+			long lower = 0;
+			long upper = -1L;
+			for (var input : inputs) {
+				var block = input.blocks[page];
+				if (block == null || input.missing[page] || input.borrowed[page] || !block.charge.exclusive()
+						|| block.borrowedIds || block.ids == null || !block.idCharge.exclusive()) {
+					return 0;
+				}
+				var list = block.postings[slot];
+				if (list == null || list.older != null || list.owner != block.owner || !list.charge.exclusive()) {
+					return 0;
+				}
+				long start = block.inlineId(slot * LIMIT);
+				long end = list.id(list.size - 1);
+				lower = Long.compareUnsigned(lower, start) < 0 ? start : lower;
+				upper = Long.compareUnsigned(upper, end) > 0 ? end : upper;
+				entries += list.entries();
+				scratchBytes += WorkerRun.scratchBytes(list, list.entries(), true);
+			}
+			// Leave disjoint histories to zero-copy splicing and small lists to bounded replay.
+			if (Long.compareUnsigned(lower, upper) >= 0 || entries <= (long) MAX_BATCHES * POSTING_LIMIT
+					|| entries > (long) (Integer.MAX_VALUE - 1) * POSTING_LIMIT) {
+				return 0;
+			}
+			for (var input : inputs) {
+				if (!input.blocks[page].ascending(slot)) {
+					return 0;
+				}
+			}
+			try (var scratch = reserve(account, scratchBytes)) {
+				if (scratch == null) {
+					return 0;
+				}
+				// Stage a single slot in a private block. Refusal anywhere before transfer leaves
+				// every input intact for the ordinary pairwise path, including its inline prefix.
+				var reservation = reserve(account, BLOCK_PAYLOAD + WIDTH * Long.BYTES + INLINE_BYTES);
+				if (reservation == null) {
+					return 0;
+				}
+				Block staged;
+				try {
+					staged = new Block(account, reservation, null, false, true, WIDTH, largeTextOwner);
+				} catch (RuntimeException | Error failure) {
+					reservation.close();
+					throw failure;
+				}
+				try {
+					staged.unionRuns(inputs, page, slot, entries);
+					// Remaining input counts include duplicate IDs. A reused full tail can end
+					// almost empty. Trim the final distinct run before transferring ownership.
+					var tail = staged.postings[slot];
+					if (tail != null && tail.capacity() == POSTING_LIMIT && tail.size <= POSTING_LIMIT / 2
+							&& account.fitsSearchGrowth(Posting.bytes(tail.size, tail.common))) {
+						staged.resize(slot, tail, tail.size, tail.size, 0, tail.common);
+					}
+					var merged = staged.postings[slot];
+					if (merged == null) {
+						return 0;
+					}
+					LmdbLexicalIdSort.checkpoint();
+					for (var input : inputs) {
+						var block = input.blocks[page];
+						block.invalidate(slot);
+						block.sizes[slot] = 0;
+					}
+					System.arraycopy(staged.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
+					sizes[slot] = staged.sizes[slot];
+					transfer(staged, slot, null, merged, merged, null);
+					if (merged.extended()) {
+						inputs[0].extendedIndex = (page << SHIFT) + slot;
+					}
+					return entries;
+				} finally {
+					staged.release();
+				}
+			}
+		}
+
+		private void unionRuns(LmdbTrigramIndex[] inputs, int page, int slot, long remaining) {
+			int size = inputs.length;
+			var heap = new MergeHead[size];
+			for (int i = size - 1; i >= 0; i--) {
+				var block = inputs[i].blocks[page];
+				heap[i] = new MergeHead(block.postings[slot], block, slot);
+				MergeHead.sift(heap, i, size);
+			}
+			long previous = 0;
+			while (size > 0) {
+				if ((--remaining & 1023) == 0) {
+					LmdbLexicalIdSort.checkpoint();
+				}
+				var head = heap[0];
+				long id = head.id;
+				if (id != previous) {
+					var tail = postings[slot];
+					if (tail != null && tail.size < tail.capacity() && !tail.mustWiden(id)) {
+						if (tail.ordinalGaps >= 0) {
+							tail.recordGap(previous, id);
+						}
+						tail.append(id);
+					} else if (tail == null || tail.size != POSTING_LIMIT || remaining < POSTING_LIMIT - 1
+							|| !LmdbLexicalAnchors.nativePostingsEnabled() || !reuseMergeTail(tail, id)) {
+						record(slot, id, MAX_BATCHES);
+						if (sizes[slot] < 0) {
+							return;
+						}
+					}
+					previous = id;
+				}
+				if (++head.offset == head.run.length) {
+					heap[0] = heap[--size];
+				} else {
+					head.id = head.run.id(head.offset);
+				}
+				MergeHead.sift(heap, 0, size);
+			}
 		}
 
 		private boolean splice(Block source, int slot, Posting left, Posting right) {

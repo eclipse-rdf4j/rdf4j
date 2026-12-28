@@ -654,6 +654,10 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 
 	// Called only after all lexical builders have joined. Fold copies still borrow
 	// immutable blocks through merge and cannot consume a published generation.
+	LmdbTrigramIndex exclusiveWorkerPostings() {
+		return charge.exclusive() ? trigrams : null;
+	}
+
 	void takePostings(LmdbCharacterSummary worker) {
 		takePostings(worker, -1);
 	}
