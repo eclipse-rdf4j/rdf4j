@@ -16,6 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -26,7 +28,10 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.BindingProfile;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -150,6 +155,44 @@ class LmdbPlanCacheChargeAccuracyTest {
 		}
 	}
 
+	/**
+	 * A plan that calls a function without blank node effects refers to {@link BlankNodeEffects#NONE}. How many of the
+	 * resident families do so depends on which plannings were published; it is a constant when only one does. The codec
+	 * is an instance of an anonymous class: the field that makes it a constant is in the class around it. The evidence
+	 * profile is a component of a constant.
+	 */
+	@Test
+	void aConstantIsNoFamilysAlsoWhenOnlyOneFamilyHoldsIt() {
+		assertAll(
+				() -> assertEquals(Map.of(), chargedToNobody(heldBy(1, BlankNodeEffects.NONE))),
+				() -> assertEquals(Map.of(), chargedToNobody(heldBy(1, LmdbPlanningReadLog.Log.EMPTY))),
+				() -> assertEquals(Map.of(), chargedToNobody(heldBy(1, LmdbCacheValueCopies.CODEC))),
+				() -> assertEquals(Map.of(), chargedToNobody(heldBy(1, BindingProfile.ANY.evidenceProfile()))));
+	}
+
+	/** It equals the constant and is not the constant: what counts is the object. */
+	@Test
+	void anObjectOfOneFamilyThatEqualsAConstantIsReported() {
+		BlankNodeEffects ofOnePlan = new BlankNodeEffects(false, false, false, null);
+		assertEquals(BlankNodeEffects.NONE, ofOnePlan, "COVERAGE_PREREQUISITE");
+
+		assertEquals(Map.of(BlankNodeEffects.class.getName(), 1), chargedToNobody(heldBy(1, ofOnePlan)));
+	}
+
+	/** Otherwise the verdict on it would change with the number of families that happen to be resident. */
+	@Test
+	void anObjectThatIsNoConstantIsReportedAlsoWhenTwoFamiliesHoldIt() {
+		BlankNodeEffects ofTwoPlans = new BlankNodeEffects(false, false, false, null);
+
+		assertEquals(Map.of(BlankNodeEffects.class.getName(), 1), chargedToNobody(heldBy(2, ofTwoPlans)));
+	}
+
+	private static Map<Object, Integer> heldBy(int families, Object object) {
+		Map<Object, Integer> holders = new IdentityHashMap<>();
+		holders.put(object, families);
+		return holders;
+	}
+
 	/** The program of the measuring JVM. */
 	static final class Measurement {
 		public static void main(String[] arguments) {
@@ -178,6 +221,61 @@ class LmdbPlanCacheChargeAccuracyTest {
 		return object instanceof LmdbPlanCacheRevalidation.Basis basis && basis.log() == null;
 	}
 
+	/**
+	 * The objects, by class, that somebody has to be charged for: all but the constants. How many families hold an
+	 * object says nothing about it: a constant can have one holder, and an object that two plans share is retained by
+	 * the cache as well.
+	 *
+	 * @param unlisted project objects no ledger lists, by identity, with the number of families that hold each
+	 */
+	private static Map<String, Integer> chargedToNobody(Map<Object, Integer> unlisted) {
+		Map<String, Integer> chargedToNobody = new TreeMap<>();
+		for (Object object : unlisted.keySet()) {
+			if (!isConstant(object)) {
+				chargedToNobody.merge(object.getClass().getName(), 1, Integer::sum);
+			}
+		}
+		return chargedToNobody;
+	}
+
+	/**
+	 * Whether a static final field refers to this very object, so that it lives as long as its class and no family's
+	 * eviction frees it. Looked for in the object's class, its superclasses and the classes around them: an object of
+	 * an anonymous class can only be a constant of the class around it.
+	 */
+	private static boolean isConstant(Object object) {
+		if (object == BindingProfile.ANY.evidenceProfile()) {
+			// a component of a constant: every optimization goal that asks for no bindings refers to that profile
+			return true;
+		}
+		for (Class<?> type = object.getClass(); type != null; type = type.getSuperclass()) {
+			for (Class<?> owner = type; owner != null; owner = owner.getEnclosingClass()) {
+				if (owner.getName().startsWith("org.eclipse.rdf4j.") && hasConstant(owner, object)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private static boolean hasConstant(Class<?> owner, Object object) {
+		for (Field field : owner.getDeclaredFields()) {
+			int modifiers = field.getModifiers();
+			if (!Modifier.isStatic(modifiers) || !Modifier.isFinal(modifiers) || field.getType().isPrimitive()) {
+				continue;
+			}
+			field.setAccessible(true);
+			try {
+				if (field.get(null) == object) {
+					return true;
+				}
+			} catch (IllegalAccessException e) {
+				throw new AssertionError("cannot read " + field, e);
+			}
+		}
+		return false;
+	}
+
 	private static void compareTheChargeWithTheHeap(File dataDir, boolean upperBounds) throws Exception {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
 				.setFrontierCacheEvidenceBudgetBytes(1L << 31));
@@ -195,10 +293,23 @@ class LmdbPlanCacheChargeAccuracyTest {
 					queries.add(query.sparql());
 				}
 			}
+			// Why a query's plan was not published, in each round since it was last published or served by the cache.
+			Map<Integer, List<String>> notPublished = new TreeMap<>();
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				for (int round = 0; round < 3; round++) {
-					for (String query : queries) {
-						connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
+					for (int query = 0; query < queries.size(); query++) {
+						TupleExpr plan = (TupleExpr) connection.prepareTupleQuery(queries.get(query))
+								.explain(Explanation.Level.Telemetry)
+								.tupleExpr();
+						String admission = plan.getStringMetricPlanned("optimizer.planCacheAdmission");
+						if ("NONE".equals(admission)
+								|| "true".equals(plan.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"))) {
+							notPublished.remove(query);
+						} else {
+							notPublished.computeIfAbsent(query, k -> new ArrayList<>())
+									.add(admission + " moved="
+											+ plan.getStringMetricPlanned("optimizer.planCacheRevisionMoved"));
+						}
 					}
 				}
 			}
@@ -208,11 +319,16 @@ class LmdbPlanCacheChargeAccuracyTest {
 			assertTrue(families.size() >= 20, "COVERAGE_PREREQUISITE: some 20-30 families are resident: "
 					+ families.size());
 			StringBuilder report = new StringBuilder();
+			notPublished.forEach((query, reasons) -> report.append("ACCURACY not published: audit query " + query + ' '
+					+ reasons + '\n'));
 			List<String> outOfBounds = new ArrayList<>();
 			Map<String, String> chargedBelowTheirSize = new TreeMap<>();
 			Map<String, String> notChargedExactly = new TreeMap<>();
 			// Project objects no ledger lists, with the number of families that hold each.
 			Map<Object, Integer> unlisted = new IdentityHashMap<>();
+			Map<Object, Long> unlistedBytes = new IdentityHashMap<>();
+			// The same verdict on each family as if it were the only one that is resident.
+			Map<String, Map<String, Integer>> chargedToNobodyInOneFamily = new TreeMap<>();
 			long chargeTotal = 0L;
 			long walkerTotal = 0L;
 			long ledgerTotal = 0L;
@@ -256,6 +372,7 @@ class LmdbPlanCacheChargeAccuracyTest {
 				});
 				LmdbHeapWalker walker = new LmdbHeapWalker();
 				long heap = walker.walk(version) + walker.walk(entry.getKey());
+				Map<Object, Integer> unlistedInThisFamily = new IdentityHashMap<>();
 				for (Object[] walked : walker.largest) {
 					Class<?> type = walked[1].getClass();
 					Long charged = ledger.seen.get(walked[1]);
@@ -272,7 +389,13 @@ class LmdbPlanCacheChargeAccuracyTest {
 					if (charged == null && !type.isArray() && type.getName().startsWith("org.eclipse.rdf4j.")
 							&& !COVERED_BY_A_FIXED_CHARGE.contains(type) && !isBasisWithoutLog(walked[1])) {
 						unlisted.merge(walked[1], 1, Integer::sum);
+						unlistedBytes.put(walked[1], (Long) walked[0]);
+						unlistedInThisFamily.put(walked[1], 1);
 					}
+				}
+				Map<String, Integer> alone = chargedToNobody(unlistedInThisFamily);
+				if (!alone.isEmpty()) {
+					chargedToNobodyInOneFamily.put("family " + index, alone);
 				}
 				walker.byClass.forEach((name, cell) -> {
 					long[] total = byClass.computeIfAbsent(name, k -> new long[2]);
@@ -313,14 +436,11 @@ class LmdbPlanCacheChargeAccuracyTest {
 					.forEach(e -> report.append(String.format(java.util.Locale.ROOT,
 							"ACCURACY ledger %-52s objects=%7d charged=%9d real-layout=%9d%n", e.getKey(),
 							e.getValue()[0], e.getValue()[1], e.getValue()[2])));
+			unlisted.forEach((object, holders) -> report.append("ACCURACY in no ledger: " + object.getClass().getName()
+					+ " bytes=" + unlistedBytes.get(object) + " families=" + holders + " constant=" + isConstant(object)
+					+ '\n'));
 			System.out.println(report);
-			// An object that several families hold is a constant of the store or the JVM, which no family owns.
-			Map<String, Integer> chargedToNobody = new TreeMap<>();
-			unlisted.forEach((object, holders) -> {
-				if (holders == 1) {
-					chargedToNobody.merge(object.getClass().getName(), 1, Integer::sum);
-				}
-			});
+			Map<String, Integer> chargedToNobody = chargedToNobody(unlisted);
 			assertAll(
 					() -> assertTrue(total >= LOWER && (!upperBounds || total <= UPPER), "total ratio " + total),
 					() -> assertTrue(outOfBounds.isEmpty(), outOfBounds.size() + " families outside [" + LOWER + ", "
@@ -329,8 +449,11 @@ class LmdbPlanCacheChargeAccuracyTest {
 					() -> assertTrue(chargedBelowTheirSize.isEmpty(), "charged below their size: "
 							+ chargedBelowTheirSize),
 					() -> assertTrue(notChargedExactly.isEmpty(), "not charged their size: " + notChargedExactly),
-					() -> assertTrue(chargedToNobody.isEmpty(), "held by one family and charged to nobody: "
-							+ chargedToNobody));
+					() -> assertTrue(chargedToNobody.isEmpty(), "held by the cache and charged to nobody: "
+							+ chargedToNobody),
+					() -> assertTrue(chargedToNobodyInOneFamily.isEmpty(),
+							"held by one family and charged to nobody, each family on its own: "
+									+ chargedToNobodyInOneFamily));
 		} finally {
 			repository.shutDown();
 		}
