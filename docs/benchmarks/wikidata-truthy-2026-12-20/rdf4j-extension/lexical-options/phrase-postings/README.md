@@ -149,3 +149,38 @@ seconds from opening. A thread dump during the second save caught the
 node-predicate writer in a filesystem write. This single observation does
 not explain the elapsed difference. The controlled finding here is preserved
 query work and result parity. Save throughput needs separate investigation.
+
+### Full label replay
+
+[All twelve searches](full.tsv) used the same e8d4a20010 module as the
+10% control. A single worker read the entire explicit POSC range for
+rdfs:label on a disposable format-10 clone. It indexed 695,154,989 physical
+objects with 741,215,281 statements. The run used Java 27, a 32 GiB heap,
+a 90 GiB shared limit, native Unicode postings, feature-first and digit
+postings off, and fixed sampling inputs (2783, 0, 2783, 2783, false).
+Other predicates and the structural index were absent from this memory test.
+
+An independent English-locale lowercase substring check accumulated exact
+statement weights by object ID. Ten searches opened candidate streams. Each
+contained every matching ID and preserved the expected weight. The TSV counts
+stream entries before residual verification. Its SHA-256 covers the ordered
+decimal ID=weight pairs terminated by semicolons, using signed Java long order.
+The two rare spacing cases also matched independently archived sorted result
+rows, including subject, label and language.
+
+* `universit of` yielded 814 candidates and two matching rows.
+* `university  of` yielded 857 candidates and seven matching rows. Three
+  spaces produced the same candidate count with zero matches.
+* `helmet` yielded 28,007 candidates, 8,457 matching IDs and 8,740 rows.
+* `nassau på bahamas` and `bergen` declined streaming. Their exact scans
+  found one and 97,925 matching statements respectively.
+
+The posting account peaked at 7,210,887,902 bytes and retained 6,775,592,302
+bytes before close. There were zero heap refusals, shared-budget refusals or
+missing blocks. Close returned the entire charge and the source inventory
+was unchanged after clone cleanup.
+
+Both spacing searches and helmet had no posting cost profile in this replay.
+An available stream alone does not establish that the planner selects it.
+The full HTTP route, elapsed time and combined memory pressure still need
+measurement.
