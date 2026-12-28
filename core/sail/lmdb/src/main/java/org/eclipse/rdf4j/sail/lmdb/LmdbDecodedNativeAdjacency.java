@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Objects;
+import java.util.function.LongConsumer;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -46,6 +48,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	private final long predicate;
 	private final long basePredicateOrdinal;
 	private final LmdbAdjacencyPlaneStatistics statistics;
+	private boolean closed;
 
 	/** Lazily allocated only for context/lower-bound consumers; neighbor-only generated kernels never pay for it. */
 	private ImmutablePagedQuadCsfIndex.RowCursor rowCursor;
@@ -118,6 +121,66 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	public Object runHandleSpace() {
 		// The shared decoded lookup owns the ordinal mapping. Context cursors remain reader-local.
 		return lookup;
+	}
+
+	@Override
+	@InternalUseOnly
+	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
+		checkPostingView();
+		var batches = super.lexicalCandidateBatches(needle, lower, checkpoint);
+		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base == null
+				|| !(batches instanceof LexicalPostingBatches postings)) {
+			return batches;
+		}
+		var ranks = LmdbPostingTelemetry.ranks(postings);
+		return ranks != null && ranks.covers(base.eager(basePredicateOrdinal, plane), keys.keyCount())
+				? new DecodedPostingRuns(postings, ranks)
+				: batches;
+	}
+
+	private void checkPostingView() {
+		if (closed) {
+			throw new IllegalStateException("Decoded adjacency is closed");
+		}
+	}
+
+	// Read through the priced (possibly observed) stream. The decoded CSR uses logical ordinal + 1
+	// independently of page geometry, so a covered posting needs neither a point probe nor a page lookup.
+	private final class DecodedPostingRuns implements LexicalPostingBatches, ResolvedLexicalBatches {
+		private final LexicalPostingBatches postings;
+		private final LmdbCompactLiteralPostings.RankedBatches ranks;
+
+		DecodedPostingRuns(LexicalPostingBatches postings, LmdbCompactLiteralPostings.RankedBatches ranks) {
+			this.postings = postings;
+			this.ranks = ranks;
+		}
+
+		@Override
+		public long minimumPostingReads() {
+			return postings.minimumPostingReads();
+		}
+
+		@Override
+		public boolean visitDriver(LongConsumer visitor) {
+			checkPostingView();
+			return postings.visitDriver(visitor);
+		}
+
+		@Override
+		public int applyAsInt(long[] ids) {
+			checkPostingView();
+			return postings.applyAsInt(ids);
+		}
+
+		@Override
+		public int readResolved(long[] ids, long[] handles) {
+			int count = applyAsInt(ids);
+			checkPostingView();
+			for (int lane = 0; lane < count; lane++) {
+				handles[lane] = ranks.rank(lane) + 1L;
+			}
+			return count;
+		}
 	}
 
 	@Override
@@ -256,6 +319,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 
 	@Override
 	public void close() {
+		closed = true;
 		logShardMasks();
 	}
 
