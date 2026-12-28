@@ -654,6 +654,67 @@ class LmdbNativeStructuralKernelTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void weightedWitnessProofSkipsAllAndNoneButPreservesPartialDegrees() {
+		try (var index = spanIndex()) {
+			for (var op : new Op[] { Op.EXISTS, Op.NOT_EXISTS }) {
+				for (int driver = 0; driver < 2; driver++) {
+					var expr = new Binary(op, new Input(driver), new Input(1 - driver));
+					var plan = new LmdbNativeStructuralKernel(expr, 2, driver, false);
+					var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+					assertThat(compiled).isNotSameAs(plan);
+					for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+						try {
+							// Predicates 10 and 11 omit residues 5 and 6 respectively. Within [101,103)
+							// each has exactly one root, but their roots are disjoint.
+							checkWeightedWitness(index, kernel, plan, op, driver, 11, 101, 103);
+							checkWeightedWitness(index, kernel, plan, op, driver, 11, 39, 53);
+							checkWeightedWitness(index, kernel, plan, op, driver, 11, 29, 143);
+							// Identical noncontiguous membership and a weighted witness superset.
+							checkWeightedWitness(index, kernel, plan, op, driver, 7, 29, 8449);
+							checkWeightedWitness(index, kernel, plan, op, driver, 3, 29, 143);
+						} finally {
+							kernel.close();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void checkWeightedWitness(ImmutablePagedQuadCsfIndex index, StructuralCountKernel kernel,
+			LmdbNativeStructuralKernel plan, Op op, int driver, int peer, int from, int to) {
+		var visits = new AtomicInteger();
+		try (var left = spanInput(index, 10, from, to, visits);
+				var witness = spanInput(index, peer, from, to, visits)) {
+			var inputs = new StructuralCountCursor[2];
+			inputs[driver] = left;
+			inputs[1 - driver] = witness;
+			inputs[0].countEntries = new StructuralCountCursor.CountEntries();
+			long rows = 0;
+			long selected = 0;
+			long expected = 0;
+			for (int i = from; i < to; i++) {
+				if (i % 16 == 5) {
+					continue;
+				}
+				rows++;
+				boolean present = peer != 11 || i % 16 != 6;
+				if (present == (op == Op.EXISTS)) {
+					selected++;
+					expected += 2 + i % 2;
+				}
+			}
+			assertThat(kernel.count(inputs, plan::wide)).isEqualTo(BigInteger.valueOf(expected));
+			assertThat(inputs[0].countEntries.rootWordRows).isEqualTo(selected);
+			if (selected == 0 || selected == rows) {
+				assertThat(visits.get()).as("%s clipped span [%s,%s), peer %s", op, from, to, peer).isZero();
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void denseWitnessNeedsOnlyMembershipForUnitDriver() {
 		for (var op : new Op[] { Op.EXISTS, Op.NOT_EXISTS }) {
 			var program = new LmdbNativeStructuralKernel(new Binary(op, A, B), 2, 0, false);

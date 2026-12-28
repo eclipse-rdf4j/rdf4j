@@ -442,28 +442,28 @@ public final class StructuralCountCursor implements AutoCloseable {
 			}
 			// EXISTS and anti only need the presence of a witness, regardless of its weight.
 			boolean unit = driver.hasUnitDegrees();
-			if (unit && !optional && root instanceof RootWordCursor.Ranked r
-					&& witness instanceof RootWordCursor.Ranked w) {
+			if (!optional && root instanceof RootWordCursor.Ranked r && witness instanceof RootWordCursor.Ranked w) {
+				driver.checkCancelled();
+				long size = r.exactKeyCount();
 				long start = r.contiguousStart(w);
 				long other = start < 0 ? -1 : w.contiguousStart(r);
+				long common;
 				if (other >= 0) {
-					driver.checkCancelled();
-					long size = r.exactKeyCount();
-					long common = overlap(start, start + size, other, other + w.exactKeyCount());
-					long matched = exclude ? size - common : common;
-					if (inputs[0].countEntries != null) {
-						inputs[0].countEntries.rootWordRows += matched;
-					}
-					return BigInteger.valueOf(matched);
+					common = overlap(start, start + size, other, other + w.exactKeyCount());
+				} else {
+					var span = r.countAligned(w, null, false);
+					common = span == null ? -1 : span.matches();
 				}
-				var span = r.countAligned(w, null, false);
-				if (span != null) {
-					driver.checkCancelled();
-					long matched = exclude ? r.exactKeyCount() - span.matches() : span.matches();
-					if (inputs[0].countEntries != null) {
-						inputs[0].countEntries.rootWordRows += matched;
+				// Partial overlap still needs individual degrees unless every driver key has unit weight.
+				if (common >= 0 && (unit || common == 0 || common == size)) {
+					long selected = exclude ? size - common : common;
+					long quads = unit || selected == 0 ? selected : root.exactQuadCount();
+					if (quads >= 0) {
+						if (inputs[0].countEntries != null) {
+							inputs[0].countEntries.rootWordRows += selected;
+						}
+						return BigInteger.valueOf(quads);
 					}
-					return BigInteger.valueOf(matched);
 				}
 			}
 			// For sparse witnesses, count one copy of the left bag first. Only overlapping
