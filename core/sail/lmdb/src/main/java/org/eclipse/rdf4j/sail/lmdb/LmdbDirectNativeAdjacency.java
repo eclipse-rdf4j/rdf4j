@@ -360,6 +360,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public Object explicitRelationSpace() {
+		ensureOpen();
+		return baseOnly && LmdbAdjacencyPlane.isExplicit(plane) ? baseCsf : null;
+	}
+
+	@Override
 	public Object runHandleSpace() {
 		ensureOpen();
 		// Source zero is the immutable base catalog. Other slots depend on the overlay generation list.

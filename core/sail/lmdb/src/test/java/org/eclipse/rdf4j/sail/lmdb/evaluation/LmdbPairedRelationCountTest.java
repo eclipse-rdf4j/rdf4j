@@ -34,6 +34,53 @@ class LmdbPairedRelationCountTest {
 	private static final String PREFIX = "PREFIX : <urn:pair:> SELECT (COUNT(*) AS ?n) WHERE { ";
 
 	@Test
+	void reusesOnlyCertifiedRelationshipsOnTheSameBase(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		String pair = "?s :one ?o . ?s :copy ?o";
+		String hit = "structuralCountEquivalentRelationsActual";
+		try {
+			try (var connection = repository.getConnection()) {
+				populate(connection);
+				var vf = connection.getValueFactory();
+				var copy = vf.createIRI("urn:pair:copy");
+				connection.begin();
+				for (int i = 0; i < ROOTS; i++) {
+					connection.add(vf.createIRI("urn:pair:subject" + i), copy,
+							vf.createLiteral("paired relation label " + i, "en"));
+				}
+				connection.commit();
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				check(connection, pair, ROOTS, LmdbNativeStructuralCount.SERIAL);
+				var reverse = check(connection, "?s :copy ?o . ?s :one ?o", ROOTS, LmdbNativeStructuralCount.SERIAL);
+				assertThat(reverse.explain(Explanation.Level.Telemetry).toString())
+						.contains(hit + "=1")
+						.doesNotContain("structuralCountRangesActual=", "structuralCountPairedSingletonsActual=");
+				var mismatch = check(connection, "?s :one ?o . ?s :late ?o", ROOTS - 2,
+						LmdbNativeStructuralCount.SERIAL);
+				assertThat(mismatch.explain(Explanation.Level.Telemetry).toString()).doesNotContain(hit);
+				// Same predicate, same two marginal domains, changed pairing.
+				connection.begin();
+				for (int i = 0; i < 2; i++) {
+					var s = vf.createIRI("urn:pair:subject" + i);
+					connection.remove(s, copy, vf.createLiteral("paired relation label " + i, "en"));
+					connection.add(s, copy, vf.createLiteral("paired relation label " + (i ^ 1), "en"));
+				}
+				connection.commit();
+				check(connection, pair, ROOTS - 2, null);
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				var updated = check(connection, pair, ROOTS - 2, LmdbNativeStructuralCount.SERIAL);
+				assertThat(updated.explain(Explanation.Level.Telemetry).toString()).doesNotContain(hit);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
 	void resumesSingletonsAfterWideRow(@TempDir File directory) {
@@ -49,7 +96,7 @@ class LmdbPairedRelationCountTest {
 				for (int i = 0; i < ROOTS; i++) {
 					var s = vf.createIRI("urn:pair:s" + i);
 					var o = vf.createIRI("urn:pair:o" + i);
-					for (String name : List.of("left", "right")) {
+					for (String name : List.of("left", "right", "parallel")) {
 						var predicate = vf.createIRI("urn:pair:" + name);
 						connection.add(s, predicate, o);
 						if (i > 0 && i <= 300) {
@@ -63,13 +110,18 @@ class LmdbPairedRelationCountTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			try (var connection = repository.getConnection()) {
 				for (String route : List.of(LmdbNativeStructuralCount.SERIAL, LmdbNativeStructuralCount.PARALLEL)) {
-					var query = check(connection, "?s :left ?o . ?s :right ?o", ROOTS + 600, route);
-					String plan = query.explain(Explanation.Level.Telemetry)
-							.toJson()
-							.replaceAll("[\\s\\x22]", "")
-							.replace(':', '=');
-					assertThat(plan).contains("structuralCountPairedProofRowsActual=8794")
-							.contains("structuralCountPairedSingletonsActual=7893");
+					String other = route.equals(LmdbNativeStructuralCount.SERIAL) ? "right" : "parallel";
+					String body = "?s :left ?o . ?s :" + other + " ?o";
+					var query = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + body + " }");
+					query.setForcedLmdbExecutionStrategy(route);
+					String plan = query.explain(Explanation.Level.Telemetry).toJson();
+					assertThat(plan).containsPattern("\"structuralCountPairedProofRowsActual\"\\s*:\\s*8794\\b")
+							.containsPattern("\"structuralCountPairedSingletonsActual\"\\s*:\\s*7893\\b")
+							.doesNotContain("structuralCountEquivalentRelationsActual");
+					var repeated = check(connection, body, ROOTS + 600, route);
+					assertThat(repeated.explain(Explanation.Level.Telemetry).toString())
+							.contains("structuralCountEquivalentRelationsActual=1")
+							.doesNotContain("structuralCountRangesActual=", "structuralCountPairedSingletonsActual=");
 				}
 			}
 		} finally {

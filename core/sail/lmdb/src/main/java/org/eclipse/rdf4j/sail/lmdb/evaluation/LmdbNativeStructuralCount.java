@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.UNKNOWN_ID;
 
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
@@ -52,6 +53,79 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		long partitionKeys, double work, LmdbNativeCostVector lexicalWork) {
 	static final String SERIAL = "structuralCount(serial)";
 	static final String PARALLEL = "structuralCount(parallel)";
+
+	// Store only evidence about the relation, never a query, bound values or a reader lease.
+	private record Equivalent(WeakReference<Object> space, long first, long second, boolean outgoing) {
+	}
+
+	private static final class PairProof {
+		private static final Equivalent[] RECENT = new Equivalent[32];
+		private static int nextSlot;
+		private final Object space;
+		private final long first;
+		private final long second;
+		private final boolean outgoing;
+		private final long quads;
+		private long matched;
+
+		PairProof(Object space, Leaf left, Leaf right, long quads) {
+			this.space = space;
+			first = Math.min(left.predicate(), right.predicate());
+			second = Math.max(left.predicate(), right.predicate());
+			outgoing = left.bySubject();
+			this.quads = quads;
+		}
+
+		boolean known() {
+			synchronized (RECENT) {
+				for (var proof : RECENT) {
+					if (proof != null && proof.first == first && proof.second == second && proof.outgoing == outgoing
+							&& proof.space.refersTo(space)) {
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		// Once per disjoint range. Never count the weighted fallback towards a proof.
+		synchronized void accept(WeightedTreeCursor.PairedPrefix prefix) {
+			matched = Math.addExact(matched, prefix.count());
+		}
+
+		void publish(BigInteger result) {
+			// Each unit match consumes one distinct statement on EACH side. Equality with both
+			// complete sizes leaves no unmatched statement, duplicate context or unexamined suffix.
+			if (matched == quads && BigInteger.valueOf(quads).equals(result)) {
+				synchronized (RECENT) {
+					RECENT[nextSlot] = new Equivalent(new WeakReference<>(space), first, second, outgoing);
+					nextSlot = (nextSlot + 1) % RECENT.length;
+				}
+			}
+		}
+	}
+
+	private PairProof pairProof(RowState row) throws IOException {
+		if (!(program instanceof LmdbNativeWeightedTree tree) || !tree.pairedCount() || leaves.size() != 2) {
+			return null;
+		}
+		var a = leaves.getFirst();
+		var b = leaves.getLast();
+		if (a.bySubject() != b.bySubject() || a.graph() != null || b.graph() != null || a.filter() != null
+				|| b.filter() != null || a.diagonal() || b.diagonal() || a.complement() || b.complement()) {
+			return null;
+		}
+		try (var probe = row.source.newProbe(row.cursorCancellation());
+				var left = probe.adjacency(a.predicate(), a.bySubject());
+				var right = probe.adjacency(b.predicate(), b.bySubject())) {
+			Object space = left == null ? null : left.explicitRelationSpace();
+			if (space == null || right == null || right.explicitRelationSpace() != space
+					|| left.quadCount() <= 0 || left.quadCount() != right.quadCount()) {
+				return null;
+			}
+			return new PairProof(space, a, b, left.quadCount());
+		}
+	}
 
 	// Structural lowering proves independent non-root slots and interns equal predicate directions.
 	// Read only the executing snapshot's integer total. A missing or overflowed total leaves the scan intact.
@@ -407,6 +481,13 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	private BigInteger execute(RowState row, int workers, String route, StructuralCountKernel.GroupConsumer groups,
 			LmdbInverseChain inverse) throws IOException {
 		row.cancellation.check();
+		var proof = groups == null && inverse == null ? pairProof(row) : null;
+		if (proof != null && proof.known()) {
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountEquivalentRelationsActual", 1);
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountPairedProofRowsActual",
+					proof.quads);
+			return BigInteger.valueOf(proof.quads);
+		}
 		boolean observe = LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget);
 		// Include sibling transactions, probes, retained views, range boundaries and primitive batches.
 		long bytes = 65536L + leaves.size() * (4096L + StructuralCountCursor.WORKSPACE_BYTES);
@@ -443,7 +524,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					result = scan(row, row.source, row.source.newProbe(row.cursorCancellation()), kernel,
 							row.cancellation,
 							new long[] { 0L, -1L }, new AtomicInteger(), row.telemetryTarget, groups, ranges, 0,
-							inverse);
+							inverse, proof);
 				} else {
 					try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(true, workers)) {
 						if (tasks == null) {
@@ -455,8 +536,11 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							return null;
 						}
 						ranges = observe ? new RangeWork[cuts.length - 1] : null;
-						result = parallel(row, kernel, cuts, granted, groups, ranges, inverse);
+						result = parallel(row, kernel, cuts, granted, groups, ranges, inverse, proof);
 					}
+				}
+				if (proof != null) {
+					proof.publish(result);
 				}
 				if (result != null && ranges != null) {
 					RangeWork.publish(row.telemetryTarget, ranges, workers, granted, leaves.size());
@@ -650,7 +734,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	}
 
 	private BigInteger parallel(RowState row, JaninoKernel kernel, long[] cuts, int workers,
-			StructuralCountKernel.GroupConsumer groups, RangeWork[] ranges, LmdbInverseChain inverse)
+			StructuralCountKernel.GroupConsumer groups, RangeWork[] ranges, LmdbInverseChain inverse, PairProof proof)
 			throws IOException {
 		var stop = new NativeCancellationToken(row.cancellation);
 		var owner = NativeLmdbQuerySource.captureCursorCancellation(stop);
@@ -681,7 +765,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					try (var scope = context.activate();
 							var inherited = LmdbNativeProbeDeadline.inherit(deadline)) {
 						var result = scan(row, source, source.newProbe(owner.forWorker()), kernel, stop, cuts, next,
-								row.telemetryTarget, page, ranges, worker, inverse);
+								row.telemetryTarget, page, ranges, worker, inverse, proof);
 						if (page != null) {
 							page.flush();
 							ready.add(page);
@@ -889,7 +973,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	private BigInteger scan(RowState owner, NativeLmdbQuerySource source, NativeProbe probe, JaninoKernel kernel,
 			NativeCancellationToken cancellation,
 			long[] cuts, AtomicInteger next, TupleExpr target, StructuralCountKernel.GroupConsumer groups,
-			RangeWork[] ranges, int worker, LmdbInverseChain inverse)
+			RangeWork[] ranges, int worker, LmdbInverseChain inverse, PairProof proof)
 			throws IOException {
 		var views = new NativeAdjacency[leaves.size()];
 		var cursors = new StructuralCountCursor[views.length];
@@ -1000,6 +1084,9 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							&& tree.pairedCount()) {
 						var prefix = edges[0].pairedPrefix(edges[1], lower, upper);
 						if (prefix != null) {
+							if (proof != null) {
+								proof.accept(prefix);
+							}
 							partial = partial.add(BigInteger.valueOf(prefix.count()));
 							LmdbNativeExplain.addObservedMetric(target, "structuralCountPairedProofRowsActual",
 									prefix.count());

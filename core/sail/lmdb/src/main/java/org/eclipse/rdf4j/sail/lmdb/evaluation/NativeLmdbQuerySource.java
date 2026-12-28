@@ -1544,6 +1544,15 @@ public interface NativeLmdbQuerySource {
 	interface NativeAdjacency extends RunView, AutoCloseable {
 
 		/**
+		 * Identity shared by the explicit relations of one immutable base. Only usable together with the predicate and
+		 * direction. Decline if any visible change affects this relation.
+		 */
+		@InternalUseOnly
+		default Object explicitRelationSpace() {
+			return null;
+		}
+
+		/**
 		 * Opaque identity for sharing lookup results between independently pinned sibling views of the same predicate,
 		 * direction and inference plane at the same snapshot. Only identical non-null tokens permit reuse. Workers must
 		 * still use their own view for all reads.
