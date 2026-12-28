@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -39,6 +40,7 @@ import org.eclipse.rdf4j.http.client.QueryCircuitBreaker;
 import org.eclipse.rdf4j.http.client.QueryCircuitBreakerHandle;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -73,6 +75,7 @@ import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.sail.lmdb.NativeExecutionObservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregatePlanner.NativeHavingStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -828,7 +831,12 @@ final class NativeRootPipeline {
 				keys[i] = new OrderKey(evaluator, element.isAscending(), null, inputs, canDiscardScalar(pinned));
 			}
 		}
-		return new OrderSpec(keys, strategy, context, stableKeys);
+		Set<String> payload = new LinkedHashSet<>(
+				TupleExprs.declaredOutputBindingNames(order.getArg(), TupleExpr::getBindingNames));
+		for (OrderKey key : keys) {
+			payload.remove(key.variable());
+		}
+		return new OrderSpec(keys, strategy, context, stableKeys, payload.toArray(String[]::new));
 	}
 
 	/** The early consumer can evaluate a closed scalar expression while its producer is still open. */
@@ -1247,10 +1255,12 @@ final class NativeRootPipeline {
 	 * so it needs no arrival number. A secondary key that is safe to discard is evaluated by the first comparison that
 	 * reaches it, and at most once.
 	 */
-	private static class OrderEntry {
+	static class OrderEntry {
 		final BindingSet row;
 		/** The value of a single order key, or an {@code Object[]} with one element for each of several keys. */
 		private final Object keys;
+		/** What the memory ledger is charged for this entry, in the units of {@link NativeOrderRows}. */
+		int charge;
 
 		OrderEntry(BindingSet row, Object keys) {
 			this.row = row;
@@ -1263,6 +1273,11 @@ final class NativeRootPipeline {
 
 		void resolveDeferredKey(int index, Value value) {
 			((Object[]) keys)[index] = value;
+		}
+
+		/** The arrival number, which only a bounded selection keeps. */
+		long sequence() {
+			return 0L;
 		}
 
 		BlankNodeAllocationScope.SolutionSnapshot labels() {
@@ -1301,6 +1316,11 @@ final class NativeRootPipeline {
 			if (integerKeys && index < Long.SIZE) {
 				captureInteger(index);
 			}
+		}
+
+		@Override
+		long sequence() {
+			return sequence;
 		}
 
 		@Override
@@ -1768,7 +1788,7 @@ final class NativeRootPipeline {
 
 	/** Compile-time key evaluators and structural scope; no dynamic input or authority is retained here. */
 	private record OrderSpec(OrderKey[] keys, LmdbNativeEvaluationStrategy strategy,
-			QueryEvaluationContext context, boolean stableKeys) {
+			QueryEvaluationContext context, boolean stableKeys, String[] payload) {
 	}
 
 	/** Captures cancellation authority without changing the child's scalar context or source facade. */
@@ -1837,6 +1857,8 @@ final class NativeRootPipeline {
 		private final boolean boundedSelection;
 		private final Runnable checkpoint;
 		private boolean comparisonNeedsOwnerCheck;
+		/** Whether the last comparison can have loaded a term into one of its entries. */
+		private boolean comparisonLoadedTerms;
 
 		OrderState(OrderSpec spec, boolean strict, QueryExecutionPolicy policy,
 				NativeExecutionContext executionContext, boolean boundedSelection, Runnable checkpoint) {
@@ -1894,6 +1916,7 @@ final class NativeRootPipeline {
 		private Value key(OrderEntry entry, int index) {
 			Object key = entry.key(index);
 			if (key == DEFERRED_KEY) {
+				comparisonLoadedTerms = true;
 				Value value = spec.keys()[index].value(entry.row, executionContext);
 				entry.resolveDeferredKey(index, value);
 				return value;
@@ -1901,8 +1924,32 @@ final class NativeRootPipeline {
 			return (Value) key;
 		}
 
+		/** Loads the key that every comparison reads, so that the entry is charged for its text from the start. */
+		void loadFirstKey(OrderEntry entry) {
+			if (spec.keys().length > 0 && entry.key(0) instanceof LmdbValue stored && !stored.isInitialized()) {
+				try {
+					stored.init();
+				} catch (QueryEvaluationException | IllegalArgumentException problem) {
+					// The comparison that reads this key meets the same problem and has the rule for it.
+					LOGGER.debug(problem.getMessage(), problem);
+				}
+			}
+		}
+
+		private static boolean canLoad(Value value) {
+			return value instanceof LmdbValue stored && !stored.isInitialized() || value instanceof TripleTerm;
+		}
+
+		/** Evaluates every key that no comparison has needed yet, for an entry that leaves memory. */
+		void resolveKeys(OrderEntry entry) {
+			for (int i = 0; i < spec.keys().length; i++) {
+				key(entry, i);
+			}
+		}
+
 		int compare(OrderEntry left, OrderEntry right) {
 			comparisonNeedsOwnerCheck = false;
+			comparisonLoadedTerms = false;
 			int compared;
 			if (spec.stableKeys()) {
 				try {
@@ -1932,6 +1979,7 @@ final class NativeRootPipeline {
 				}
 			}
 			comparisonNeedsOwnerCheck = true;
+			comparisonLoadedTerms = true;
 			return contents.compare(left.row, right.row);
 		}
 
@@ -1945,11 +1993,16 @@ final class NativeRootPipeline {
 					return Long.compare(rankedLeft.integers[index], rankedRight.integers[index]);
 				}
 			}
+			comparisonLoadedTerms |= canLoad(leftKey) || canLoad(rightKey);
 			return values.compare(leftKey, rightKey);
 		}
 
 		boolean comparisonNeedsOwnerCheck() {
 			return comparisonNeedsOwnerCheck;
+		}
+
+		boolean comparisonLoadedTerms() {
+			return comparisonLoadedTerms;
 		}
 
 		void restore(OrderEntry entry) {
@@ -1981,6 +2034,16 @@ final class NativeRootPipeline {
 		private static final OrderCancellation INSTANCE = new OrderCancellation();
 
 		private OrderCancellation() {
+			super(null, null, false, false);
+		}
+	}
+
+	/** Stops a sort in memory whose comparisons load more text than the query may hold. It never leaves the sort. */
+	private static final class GrowthRefused extends RuntimeException {
+		private static final long serialVersionUID = 1L;
+		private static final GrowthRefused INSTANCE = new GrowthRefused();
+
+		private GrowthRefused() {
 			super(null, null, false, false);
 		}
 	}
@@ -2020,6 +2083,12 @@ final class NativeRootPipeline {
 		private int size;
 		private int index;
 		private OrderState order;
+		/** The memory charge of the staged entries, and their sorted runs on disk once they do not fit. */
+		private NativeOrderRows stage;
+		/** The ledger refused text that a comparison loaded: buffered rows have to leave memory. */
+		private boolean growthRefused;
+		/** The average charge of one staged entry of a sort that stayed in memory. */
+		private long averageBytes;
 		/** Actual source EOF, independent of an empty/short-circuited output. */
 		private boolean inputExhausted;
 		/** Single-consumer counters; local cancellation is checked independently at every boundary. */
@@ -2055,6 +2124,7 @@ final class NativeRootPipeline {
 			try {
 				checkpoint();
 				ensureMaterialized();
+				refill();
 				checkLocalStop();
 				synchronized (this) {
 					if (!closed && !cancellationRequested) {
@@ -2097,6 +2167,7 @@ final class NativeRootPipeline {
 			try {
 				checkpoint();
 				ensureMaterialized();
+				refill();
 				OrderEntry entry;
 				synchronized (this) {
 					checkLocalStop();
@@ -2119,6 +2190,10 @@ final class NativeRootPipeline {
 						rows[index++] = null;
 						result = entry.row;
 						published = true;
+					}
+					if ((index & 1023) == 0) {
+						// The rows are leaving this sort: let the operators above it use their memory.
+						stage.discard(1024L * averageBytes);
 					}
 				}
 			} catch (OrderCancellation stopped) {
@@ -2164,6 +2239,10 @@ final class NativeRootPipeline {
 				checkpoint();
 				if (retained != 0 && limit != 0L) {
 					order = new OrderState(keys, strict, policy, executionContext, retained >= 0, this::checkpoint);
+					stage = new NativeOrderRows(executionContext,
+							executionContext != null ? executionContext : cancellationOwner, keys.keys().length,
+							keys.payload(), retained < 0 ? Long.MAX_VALUE : retained, this::compare,
+							order::resolveKeys, order::entry, this::checkpoint, this::checkOwner);
 					staged = retained < 0 ? fullSort() : topK();
 				}
 			} catch (RuntimeException | Error failure) {
@@ -2188,16 +2267,28 @@ final class NativeRootPipeline {
 		}
 
 		private OrderEntry[] fullSort() {
+			// A store that stages its collections on disk past a number of rows bounds this sort in the same way.
+			long maxRows = keys.strategy().stagedRowLimit();
 			OrderEntry[] staged = new OrderEntry[16];
 			int count = 0;
 			while (hasInput()) {
 				OrderEntry entry = order.capture(source.next(), count);
+				order.loadFirstKey(entry);
+				if (count >= maxRows || !stage.admit(entry)) {
+					sortToDisk(staged, 0, count);
+					staged = new OrderEntry[16];
+					count = 0;
+					stage.admitAlone(entry);
+				}
 				if (count == staged.length) {
 					staged = Arrays.copyOf(staged, (int) Math.min(2L * count, Integer.MAX_VALUE));
 				}
 				staged[count++] = entry;
 			}
-			Arrays.sort(staged, 0, count, this::compare);
+			if (stage.spilled() || !sortInMemory(staged, 0, count)) {
+				return merged(staged, count);
+			}
+			averageBytes = stage.heldBytes() / Math.max(1, count);
 			size = count;
 			return staged;
 		}
@@ -2209,17 +2300,107 @@ final class NativeRootPipeline {
 			long sequence = 0L;
 			while (hasInput()) {
 				OrderEntry entry = order.capture(source.next(), sequence++);
-				if (heap.size() < retained) {
-					heap.add(entry);
-				} else if (compare(entry, heap.peek()) < 0) {
-					heap.poll();
-					heap.add(entry);
+				if (heap.size() == retained) {
+					if (compare(entry, heap.peek()) >= 0) {
+						continue;
+					}
+					stage.release(heap.poll());
+				}
+				order.loadFirstKey(entry);
+				// The few comparisons of one heap operation can load text beyond the budget before the heap leaves.
+				if (growthRefused || !stage.admit(entry)) {
+					spill(heap);
+					stage.admitAlone(entry);
+				}
+				heap.add(entry);
+				if (growthRefused) {
+					spill(heap);
 				}
 			}
 			OrderEntry[] staged = heap.toArray(new OrderEntry[0]);
-			Arrays.sort(staged, ordering);
+			heap.clear();
+			if (stage.spilled() || !sortInMemory(staged, 0, staged.length)) {
+				return merged(staged, staged.length);
+			}
+			averageBytes = stage.heldBytes() / Math.max(1, staged.length);
 			size = staged.length;
 			return staged;
+		}
+
+		private void spill(PriorityQueue<OrderEntry> heap) {
+			OrderEntry[] entries = heap.toArray(new OrderEntry[0]);
+			heap.clear();
+			sortToDisk(entries, 0, entries.length);
+			growthRefused = false;
+		}
+
+		/**
+		 * Sorts a range of buffered entries. False means that its comparisons load more text than the query may hold;
+		 * the entries are then in their old order.
+		 */
+		private boolean sortInMemory(OrderEntry[] entries, int from, int to) {
+			growthRefused = false;
+			// A sort that stops halfway can leave an entry in its own scratch array only.
+			OrderEntry[] original = stage.canGrow() ? Arrays.copyOfRange(entries, from, to) : null;
+			try {
+				Arrays.sort(entries, from, to, this::compareInSort);
+				return true;
+			} catch (GrowthRefused refused) {
+				System.arraycopy(original, 0, entries, from, to - from);
+				return false;
+			}
+		}
+
+		private int compareInSort(OrderEntry left, OrderEntry right) {
+			int compared = compare(left, right);
+			if (growthRefused) {
+				throw GrowthRefused.INSTANCE;
+			}
+			return compared;
+		}
+
+		/**
+		 * Writes buffered entries as sorted runs. A range whose text does not fit is split: each part that is written
+		 * frees memory for the next one, and a single entry needs no comparison.
+		 */
+		private void sortToDisk(OrderEntry[] entries, int from, int to) {
+			if (from == to) {
+				return;
+			}
+			if (sortInMemory(entries, from, to)) {
+				stage.spill(entries, from, to);
+				return;
+			}
+			int middle = from + to >>> 1;
+			sortToDisk(entries, from, middle);
+			sortToDisk(entries, middle, to);
+		}
+
+		/** Writes the last rows of a sort that went to disk and leaves one place for the row that is read next. */
+		private OrderEntry[] merged(OrderEntry[] staged, int count) {
+			sortToDisk(staged, 0, count);
+			stage.finish();
+			for (long skipped = 0L; skipped < offset && stage.next() != null; skipped++) {
+				checkpoint();
+			}
+			size = 0;
+			return new OrderEntry[1];
+		}
+
+		/** Reads the next row of a sort that went to disk. A sort in memory has staged all its rows. */
+		private void refill() {
+			if (index < size || stage == null || !stage.merging()) {
+				return;
+			}
+			OrderEntry next = stage.next();
+			synchronized (this) {
+				checkLocalStop();
+				if (next != null) {
+					rows[0] = next;
+					index = 0;
+					size = 1;
+				}
+			}
 		}
 
 		private boolean hasInput() {
@@ -2240,6 +2421,9 @@ final class NativeRootPipeline {
 				// A caught explicit error or an owning payload tie can hide a QueryInterruptedException.
 				// Observe the real token after that boundary, outside either comparator's catch.
 				checkOwner();
+			}
+			if (order.comparisonLoadedTerms() && stage.canGrow()) {
+				growthRefused |= !stage.recharge(left) | !stage.recharge(right);
 			}
 			return compared;
 		}
@@ -2366,9 +2550,13 @@ final class NativeRootPipeline {
 						return cleanupFailure;
 					}
 				}
-				Throwable failure = closeSource ? KernelRuntime.closeResource(source, null)
-						: KernelRuntime.closeResource(lease == null ? null : lease::close, prior);
-				if (!closeSource) {
+				Throwable failure;
+				if (closeSource) {
+					failure = KernelRuntime.closeResource(source, null);
+				} else {
+					// The rows are charged to the ledger of the query that the leases keep open.
+					failure = KernelRuntime.closeResource(stage, prior);
+					failure = KernelRuntime.closeResource(lease == null ? null : lease::close, failure);
 					failure = KernelRuntime.closeResource(cancellationLease == null ? null : cancellationLease::close,
 							failure);
 				}
@@ -2385,6 +2573,7 @@ final class NativeRootPipeline {
 						retirementThread = null;
 						rows = null;
 						order = null;
+						stage = null;
 					}
 					notifyAll();
 				}

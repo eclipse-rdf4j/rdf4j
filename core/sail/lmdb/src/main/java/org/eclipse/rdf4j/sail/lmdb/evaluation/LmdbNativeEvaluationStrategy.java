@@ -822,6 +822,11 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		return iterationCacheSyncThresholdArg > 0;
 	}
 
+	/** The most rows that one sort of this store keeps in memory, whatever its query may still use. */
+	long stagedRowLimit() {
+		return stagesOnDisk() ? iterationCacheSyncThresholdArg : Long.MAX_VALUE;
+	}
+
 	/** The generic full sort (sorted runs on disk, merged) over native rows, for {@link #stagesOnDisk()}. */
 	QueryEvaluationStep diskStagedOrder(Order node, QueryEvaluationContext context, boolean stableKeys,
 			QueryEvaluationStep input) {

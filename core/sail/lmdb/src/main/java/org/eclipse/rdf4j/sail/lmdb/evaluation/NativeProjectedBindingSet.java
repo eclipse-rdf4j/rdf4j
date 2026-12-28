@@ -1165,6 +1165,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet
 		return value;
 	}
 
+	/** The value this row already holds for a column, or null. It never creates or loads one. */
+	Value heldValue(String bindingName) {
+		int index = utf8 != null ? -1 : indexOf(bindingName);
+		return index < 0 ? null : values[index];
+	}
+
 	private int captureCapacity() {
 		return Integer.highestOneBit(2 * size - 1) << 1;
 	}

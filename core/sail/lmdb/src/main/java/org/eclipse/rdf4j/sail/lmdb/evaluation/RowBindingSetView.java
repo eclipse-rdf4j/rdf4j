@@ -458,6 +458,12 @@ final class RowBindingSetView extends AbstractBindingSet implements Serializable
 		return source.lazyValue(id, layout.positionMask(slot));
 	}
 
+	/** The value this view already holds for a column, or null. It never creates or loads one. */
+	Value heldValue(String bindingName) {
+		int slot = memoIds == null ? -1 : slot(bindingName);
+		return slot < 0 || memoIds[slot] != slots[slot] ? null : memoValues[slot];
+	}
+
 	private void requireRdfTerm(int slot) {
 		if (row != null && slot >= 0) {
 			row.requireRdfTerm(slot);
