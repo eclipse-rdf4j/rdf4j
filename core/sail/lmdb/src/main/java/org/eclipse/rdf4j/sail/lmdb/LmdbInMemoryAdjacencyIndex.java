@@ -78,9 +78,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	void buildRelationships(LmdbAdjacencyMemoryAccount account, LmdbInMemoryAdjacencyIndex previous,
-			LmdbAdjacencyOverlaySet folded) {
-		relationships.build(csfBase, account, previous == null ? null : previous.relationships, predicateCatalog,
-				folded, baseRevision);
+			ImmutablePagedQuadCsfIndex.RowUpdateSource updates) {
+		relationships.build(csfBase, account, previous == null ? null : previous.relationships, updates);
 	}
 
 	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();

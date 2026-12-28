@@ -20,12 +20,16 @@ import java.io.IOException;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RowUpdateSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * One-based representatives of identical explicit (subject, object) relations with unit pair weights. Zero means no
  * proof. Context identities may differ, so these certificates never cover GRAPH joins.
  */
 final class LmdbRelationshipProofs {
+	private static final Logger logger = LoggerFactory.getLogger(LmdbRelationshipProofs.class);
 	private final int[] representatives;
 
 	LmdbRelationshipProofs(int predicates) {
@@ -42,24 +46,25 @@ final class LmdbRelationshipProofs {
 	}
 
 	void build(ImmutablePagedQuadCsfIndex csf, LmdbAdjacencyMemoryAccount account,
-			LmdbRelationshipProofs prior, LmdbAdjacencyPredicateCatalog predicates,
-			LmdbAdjacencyOverlaySet folded, long revision) {
+			LmdbRelationshipProofs prior, RowUpdateSource updates) {
 		int n = representatives.length;
 		if (n < 2) {
 			return;
 		}
-		try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, 8192L + 12L * n)) {
+		try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, 16384L + 16L * n)) {
 			if (scratch == null) {
 				return;
 			}
 			int[] heads = new int[n];
 			int[] next = new int[n];
 			int[] retained = prior == null ? null : new int[n];
+			var changes = prior == null ? null : new Changes(updates, n);
+			long fullComparisons = 0;
 			// Stable predicate ordinals survive a fold. Re-elect the first untouched member of each
 			// old class, even if its old representative changed. Never inspect a pending suffix.
 			if (prior != null) {
 				for (int p = 0; p < prior.representatives.length; p++) {
-					if (folded.hasApplicableRows(revision, PLANE_INCOMING_EXPLICIT, predicates.rawForOrdinal(p))) {
+					if (changes.starts[p] != 0) {
 						continue;
 					}
 					int old = prior.representatives[p];
@@ -75,8 +80,7 @@ final class LmdbRelationshipProofs {
 				}
 			}
 			for (int p = 0; p < n; p++) {
-				if (prior != null && p < prior.representatives.length
-						&& !folded.hasApplicableRows(revision, PLANE_INCOMING_EXPLICIT, predicates.rawForOrdinal(p))) {
+				if (prior != null && p < prior.representatives.length && changes.starts[p] == 0) {
 					continue;
 				}
 				long size = csf.quadCount(p, PLANE_INCOMING_EXPLICIT);
@@ -93,10 +97,20 @@ final class LmdbRelationshipProofs {
 							&& csf.rowCount(p, PLANE_INCOMING_EXPLICIT) == csf.rowCount(candidate,
 									PLANE_INCOMING_EXPLICIT)
 							&& csf.rowCount(p, PLANE_OUTGOING_EXPLICIT) == csf.rowCount(candidate,
-									PLANE_OUTGOING_EXPLICIT)
-							&& identical(csf, p, candidate, size)) {
-						representatives[p] = representatives[candidate] = candidate + 1;
-						break;
+									PLANE_OUTGOING_EXPLICIT)) {
+						boolean same;
+						if (prior != null && p < prior.representatives.length
+								&& candidate < prior.representatives.length
+								&& prior.equivalent(p, candidate)) {
+							same = changes.identical(csf, p, candidate);
+						} else {
+							fullComparisons++;
+							same = identical(csf, p, candidate, size);
+						}
+						if (same) {
+							representatives[p] = representatives[candidate] = candidate + 1;
+							break;
+						}
 					}
 					candidate = next[candidate] - 1;
 				}
@@ -105,6 +119,79 @@ final class LmdbRelationshipProofs {
 					heads[bucket] = p + 1;
 				}
 			}
+			logger.debug("Explicit relationship proofs: changedRoots={}, fullComparisons={}",
+					changes == null ? 0 : changes.checked, fullComparisons);
+		}
+	}
+
+	// The same complete replacements that built this CSF, never the live applier head. A previous
+	// proof covers the complement of the union, including roots in physically repacked pages.
+	private static final class Changes {
+		private final RowUpdateSource updates;
+		private final int[] starts;
+		private long checked;
+
+		Changes(RowUpdateSource updates, int predicates) {
+			this.updates = updates;
+			starts = new int[predicates];
+			for (int i = updates.size() - 1; i >= 0; i--) {
+				int partition = updates.partitionAt(i);
+				if (partition % ImmutablePagedQuadCsfIndex.PLANE_COUNT == PLANE_INCOMING_EXPLICIT) {
+					starts[partition / ImmutablePagedQuadCsfIndex.PLANE_COUNT] = i + 1;
+				}
+			}
+		}
+
+		private boolean present(int index, int p) {
+			return index >= 0 && index < updates.size()
+					&& updates.partitionAt(index) == p * ImmutablePagedQuadCsfIndex.PLANE_COUNT
+							+ PLANE_INCOMING_EXPLICIT;
+		}
+
+		boolean identical(ImmutablePagedQuadCsfIndex csf, int a, int b) {
+			var left = new ImmutablePagedQuadCsfIndex.RowCursor();
+			var right = new ImmutablePagedQuadCsfIndex.RowCursor();
+			int i = starts[a] - 1;
+			int j = starts[b] - 1;
+			try (var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
+				while (present(i, a) || present(j, b)) {
+					if (Thread.currentThread().isInterrupted()) {
+						return false;
+					}
+					int order = !present(i, a) ? 1
+							: !present(j, b) ? -1
+									: Long.compareUnsigned(updates.rowAt(i), updates.rowAt(j));
+					long key = order <= 0 ? updates.rowAt(i++) : updates.rowAt(j);
+					if (order >= 0) {
+						j++;
+					}
+					checked++;
+					long x = csf.findLocalReference(a, PLANE_INCOMING_EXPLICIT, key, lookup);
+					long y = csf.findLocalReference(b, PLANE_INCOMING_EXPLICIT, key, lookup);
+					if (x == 0 || y == 0) {
+						if (x != y) {
+							return false;
+						}
+						continue;
+					}
+					csf.resolve(x, left);
+					csf.resolve(y, right);
+					long size = left.edgeCount();
+					if (size != right.edgeCount()) {
+						return false;
+					}
+					long previous = 0;
+					for (long k = 0; k < size; k++) {
+						long neighbor = left.neighborAt(k);
+						if (neighbor != right.neighborAt(k) || k > 0 && neighbor == previous
+								|| (k & 1023) == 0 && Thread.currentThread().isInterrupted()) {
+							return false;
+						}
+						previous = neighbor;
+					}
+				}
+			}
+			return true;
 		}
 	}
 

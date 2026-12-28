@@ -51,6 +51,67 @@ class LmdbAdjacencySnapshotDefaultTest {
 	private static final String WARN_FREE = "rdf4j.query.breaker.warn.free.mb";
 
 	@Test
+	void pairedFoldRechecksOnlyChangedRoots(@TempDir File directory) throws Exception {
+		var seed = new SailRepository(new LmdbStore(directory, config(false)));
+		try (var c = seed.getConnection()) {
+			var vf = c.getValueFactory();
+			c.begin();
+			for (int i = 0; i < 4096; i++) {
+				var s = vf.createIRI("urn:fold:" + i);
+				var o = vf.createLiteral("label " + i);
+				c.add(s, RDF.FIRST, o);
+				c.add(s, RDF.REST, o);
+			}
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, config(true));
+		var repository = new SailRepository(store);
+		var logger = (Logger) LoggerFactory.getLogger(LmdbRelationshipProofs.class);
+		var events = new ListAppender<ILoggingEvent>();
+		var previous = logger.getLevel();
+		try (var c = repository.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			long a = backing.valueStore().getId(RDF.FIRST);
+			long b = backing.valueStore().getId(RDF.REST);
+			events.start();
+			logger.addAppender(events);
+			logger.setLevel(Level.DEBUG);
+			try (var pin = direct.acquire(backing.getTripleStore().getDataRevision());
+					var first = direct.adjacency(pin, a, false, true);
+					var second = direct.adjacency(pin, b, false, true)) {
+				assertThat(first.equivalentUnitRelation(second)).isTrue();
+				c.begin();
+				c.add(RDF.TYPE, RDF.FIRST, RDF.LIST);
+				c.add(RDF.TYPE, RDF.REST, RDF.LIST);
+				c.commit();
+				direct.awaitCommitCleanupForTest();
+				direct.consolidateNowForTest();
+				assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+				try (var fresh = direct.acquire(backing.getTripleStore().getDataRevision());
+						var left = direct.adjacency(fresh, a, false, true);
+						var right = direct.adjacency(fresh, b, false, true)) {
+					assertThat(left.equivalentUnitRelation(right)).isTrue();
+					assertThat(left.quadCount()).isEqualTo(4097);
+					assertThat(first.quadCount()).isEqualTo(4096);
+					assertThat(first.equivalentUnitRelation(second)).isTrue();
+					assertThat(first.equivalentUnitRelation(right)).isFalse();
+				}
+				assertThat(events.list).extracting(ILoggingEvent::getFormattedMessage)
+						.anyMatch(line -> line.contains("changedRoots=1, fullComparisons=0"));
+			}
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	@ClearSystemProperty(key = ENABLED)
 	void firstJoinUsesBuiltAndRestoredRelationshipProof(@TempDir File directory) throws Exception {
 		LmdbSnapshotTestHeap.requireHeadroom();

@@ -214,7 +214,7 @@ final class LmdbPagedCsfConsolidator {
 				newCsf.close(); // replacement arena catalog owns its retained root reference
 				transferred = true;
 				try {
-					replacement.buildRelationships(account, oldBase, overlays);
+					replacement.buildRelationships(account, oldBase, updates);
 					replacement.retainDegreeSynopses(oldBase, overlays, account);
 					return new Result(replacement, rewrite, nodePredicateRewrite, overlays.generationCount(),
 							latest.size);
