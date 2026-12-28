@@ -252,7 +252,7 @@ class TripleStore implements Closeable {
 	private volatile List<PartialIndex> partialIndexes = List.of();
 	/** Partial indexes being filled by the background build; maintained by writers but not used for queries. */
 	private volatile List<PartialIndex> stagingPartialIndexes = List.of();
-	private final int splitPosition = 0; // split between key and value storage in the chunk representation
+	private final int splitPosition;
 	private volatile List<TripleIndex> indexes = new ArrayList<>();
 	private final TripleStoreIndexUpdater indexUpdater = new TripleStoreIndexUpdater(() -> indexes);
 	private final Map<String, TripleIndex> indexHandles = new LinkedHashMap<>();
@@ -737,6 +737,11 @@ class TripleStore implements Closeable {
 		this.pageWalkingEstimatorEnabled = config.getPageCardinalityEstimator()
 				&& !Boolean.getBoolean(DISABLE_PAGE_WALKING_ESTIMATOR_PROPERTY);
 		this.valueStore = valueStore;
+		// Standalone numeric indexes have no dictionary; use their explicitly supplied format instead.
+		boolean legacy = valueStore == null
+				? Integer.toString(LmdbStoreFormat.LEGACY_VERSION).equals(properties.getVersion())
+				: valueStore.getFormat().isLegacy();
+		this.splitPosition = LmdbStoreFormat.indexSplitPosition(legacy);
 		// create directory if it not exists
 		this.dir.mkdirs();
 
@@ -1751,22 +1756,30 @@ class TripleStore implements Closeable {
 
 	private void initializeStatementCounts() throws IOException {
 		try (MemoryStack stack = stackPush()) {
+			TripleIndex mainIndex = indexes.getFirst();
 			long version = readMetadataLong(stack, writeTxn, STATEMENT_COUNTS_FORMAT_KEY);
+			long storedExplicit = -1L;
+			long storedInferred = -1L;
 			if (version >= 0L) {
 				if (version != STATEMENT_COUNTS_VERSION) {
 					throw new IOException("Unsupported statement count format version: " + version);
 				}
-				readStatementCount(stack, writeTxn, true);
-				readStatementCount(stack, writeTxn, false);
-				return;
-			}
-			if (readMetadataLong(stack, writeTxn, EXPLICIT_STATEMENT_COUNT_KEY) >= 0L
+				storedExplicit = readStatementCount(stack, writeTxn, true);
+				storedInferred = readStatementCount(stack, writeTxn, false);
+				if (isChunked(mainIndex)) {
+					return;
+				}
+			} else if (readMetadataLong(stack, writeTxn, EXPLICIT_STATEMENT_COUNT_KEY) >= 0L
 					|| readMetadataLong(stack, writeTxn, INFERRED_STATEMENT_COUNT_KEY) >= 0L) {
 				throw new IOException("Statement counts exist without a format marker");
 			}
-			TripleIndex mainIndex = indexes.getFirst();
+			// A 6.1.0 writer can change a format-2 store between opens without updating our counters.
+			// Its full keys let us check both counts from LMDB statistics, without scanning the indexes.
 			long explicit = logicalIndexCount(writeTxn, mainIndex, true);
 			long inferred = logicalIndexCount(writeTxn, mainIndex, false);
+			if (storedExplicit == explicit && storedInferred == inferred) {
+				return;
+			}
 			writeMetadataLong(stack, EXPLICIT_STATEMENT_COUNT_KEY, explicit);
 			writeMetadataLong(stack, INFERRED_STATEMENT_COUNT_KEY, inferred);
 			writeMetadataLong(stack, STATEMENT_COUNTS_FORMAT_KEY, STATEMENT_COUNTS_VERSION);
@@ -1778,6 +1791,11 @@ class TripleStore implements Closeable {
 
 	private long logicalIndexCount(long txn, TripleIndex index, boolean explicit) throws IOException {
 		try (MemoryStack stack = stackPush()) {
+			if (!isChunked(index)) {
+				MDBStat stat = MDBStat.malloc(stack);
+				E(mdb_stat(txn, index.getDB(explicit), stat));
+				return stat.ms_entries();
+			}
 			PointerBuffer handle = stack.mallocPointer(1);
 			E(mdb_cursor_open(txn, index.getDB(explicit), handle));
 			long cursor = handle.get(0);

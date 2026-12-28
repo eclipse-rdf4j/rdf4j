@@ -920,6 +920,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 */
 	private final StoreProperties properties;
 	private final LmdbStoreFormat format;
+	private final int termIndexSplitPosition;
 	private final boolean deferPersistedUnusedRecovery;
 
 	@FunctionalInterface
@@ -1414,6 +1415,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		this.dir = dir;
 		this.properties = properties;
 		this.format = Objects.requireNonNull(format);
+		this.termIndexSplitPosition = LmdbStoreFormat.indexSplitPosition(format.isLegacy());
 		this.refCountRepairEnabled = !format.isLegacy() || config.getLegacyReferenceCountRepairEnabled();
 		this.deferPersistedUnusedRecovery = deferPersistedUnusedRecovery;
 		this.storeConfig = config;
@@ -3846,7 +3848,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private void initTripleTermIndexes(Set<String> indexSpecs) throws IOException {
 		for (String fieldSeq : TripleIndex.orderIndexSpecs(indexSpecs)) {
 			logger.trace("Initializing index '{}'...", fieldSeq);
-			var index = new TripleIndex("term-" + fieldSeq, fieldSeq, 0, false, env, writeTxn);
+			var index = new TripleIndex("term-" + fieldSeq, fieldSeq, termIndexSplitPosition, false, env,
+					writeTxn);
 			registerTripleTermIndex(fieldSeq, index);
 		}
 	}
@@ -4018,7 +4021,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				E(rc);
 			}
 		}
-		TripleIndex index = new TripleIndex("term-" + specification, specification, 0, false, env, writeTxn,
+		TripleIndex index = new TripleIndex("term-" + specification, specification, termIndexSplitPosition, false,
+				env, writeTxn,
 				(txn, name, ignored) -> openDatabaseWithTxn(txn, name, create ? MDB_CREATE : 0));
 		openedTermIndexes.put(specification, index);
 		return index;
@@ -4743,7 +4747,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		while (true) {
 			resizeMap(writeTxn, LmdbUtil.MIN_FREE_SPACE);
 			try {
-				return new TripleIndex("term-" + fieldSeq, fieldSeq, 0, false, env, writeTxn);
+				return new TripleIndex("term-" + fieldSeq, fieldSeq, termIndexSplitPosition, false, env,
+						writeTxn);
 			} catch (LmdbUtil.MapFullException mapFull) {
 				growMapAfterReindexMapFull(LmdbUtil.MIN_FREE_SPACE);
 			}
