@@ -47,6 +47,58 @@ class LmdbCompactStreamingTest {
 	private static final String FILTER = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'msø')) }";
 
 	@Test
+	void unboundedAggregatesReuseCompactHandles(@TempDir File dir) throws Exception {
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var c = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			var vf = c.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var subject = vf.createIRI("urn:subject");
+			c.begin();
+			for (int i = 0; i < 32768; i++) {
+				String prefix = i < 4096 ? "Tromsø" : i == 4096 ? "TroMsø" : "other";
+				c.add(subject, label, vf.createLiteral(prefix + "-" + i, i % 2 == 0 ? "no" : "en"));
+			}
+			c.add(vf.createIRI("urn:second"), label, vf.createLiteral("Tromsø-0", "no"));
+			c.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			var grouped = aggregate(c, "SELECT ?lang (COUNT(*) AS ?n)" + FILTER + " GROUP BY (LANG(?o) AS ?lang)",
+					"predicateLanguageGroupsActual", 2);
+			try (var results = grouped.evaluate()) {
+				assertThat(results.stream()
+						.map(row -> row.getValue("lang").stringValue() + "="
+								+ row.getValue("n").stringValue())).containsExactlyInAnyOrder("no=2049", "en=2048");
+			}
+			var count = aggregate(c, "SELECT (COUNT(*) AS ?n)" + FILTER, "predicatePostingCountsActual", 1);
+			try (var results = count.evaluate()) {
+				assertThat(results.stream().map(row -> row.getValue("n").stringValue())).containsExactly("4097");
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static SailTupleQuery aggregate(RepositoryConnection c, String sparql, String metric, int expected) {
+		var query = (SailTupleQuery) c.prepareTupleQuery(sparql);
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		assertThat(work(plan, metric)).as(metric).isEqualTo(expected);
+		assertThat(work(plan, "lexicalCompactPostingCursorsActual")).isOne();
+		assertThat(work(plan, "lexicalResolvedHandlesActual")).isEqualTo(4097);
+		assertThat(work(plan, "lexicalMergedHandlesActual")).isZero();
+		return query;
+	}
+
+	@Test
 	void usesSelectiveCompactStreamAfterArrayCutoff(@TempDir File dir) throws Exception {
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
 				.setDirectAdjacencyBuildOnStart(false)
