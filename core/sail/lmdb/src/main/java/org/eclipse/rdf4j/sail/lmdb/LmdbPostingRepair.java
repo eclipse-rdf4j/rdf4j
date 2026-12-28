@@ -260,7 +260,8 @@ final class LmdbPostingRepair {
 			if (!current()) {
 				return false;
 			}
-			for (var part : parts) {
+			for (int i = 0; i < parts.size(); i++) {
+				var part = parts.get(i);
 				// All peers have relinquished their dictionary leases. Try only the unread suffix
 				// once, serially, without waiting behind a queued ordinary reader.
 				if (part.resume >= 0) {
@@ -272,6 +273,28 @@ final class LmdbPostingRepair {
 					if (!current()) {
 						return false;
 					}
+				}
+				// A failed growth permanently poisons an affected block even if the heap recovers.
+				// Rebuild only the damaged private range, once, before merging any of its evidence.
+				if (part.heapLoss && current() && snapshot.availableWorkers() > 0
+						&& account.buildLexicalHeadroom(LANE_BYTES, this::current)) {
+					logger.info("Adjacency posting repair retry slot={} from={} to={} reason=heap-coverage-loss",
+							part.owner.slot, part.from, part.to);
+					part.postings.close();
+					part = new Part(part.owner, part.from, part.to);
+					parts.set(i, part);
+					part.call();
+					if (!current() || part.resume >= 0) {
+						return part.owner.decline("heap-retry-interrupted");
+					}
+				}
+				var proof = part.owner.proof;
+				if (proof != null) {
+					proof.uncertain |= part.unsupported;
+					proof.packed += part.packed;
+					proof.references += part.references;
+					proof.packedWeight += part.packedWeight;
+					proof.literalWeight += part.weight;
 				}
 				if (!part.owner.accept(part)) {
 					return part.owner.decline("part-merge-refused");
@@ -511,6 +534,9 @@ final class LmdbPostingRepair {
 		final long to;
 		long resume = -1;
 		long packedWeight;
+		long packed;
+		long references;
+		boolean heapLoss;
 		boolean unsupported;
 		LmdbTrigramIndex postings;
 		LmdbCompactLiteralPostings compact;
@@ -526,6 +552,7 @@ final class LmdbPostingRepair {
 		@Override
 		public Void call() throws IOException {
 			account.buildLexicalHeadroom(0, LmdbPostingRepair.this::current);
+			long refusals = account.searchHeapRefusals();
 			boolean continuing = resume >= 0;
 			boolean complete = false;
 			try (var reader = snapshot.openWorker(() -> cancelled || coordinator.isInterrupted())) {
@@ -535,12 +562,9 @@ final class LmdbPostingRepair {
 					} finally {
 						synchronized (LmdbPostingRepair.this) {
 							if (complete && owner.proof != null) {
-								var proof = owner.proof;
-								proof.uncertain |= continuing || unsupported || reader.repeats() != 0;
-								proof.packed += reader.inlineReads();
-								proof.references += reader.dictionaryReads();
-								proof.packedWeight += packedWeight;
-								proof.literalWeight += weight;
+								unsupported |= continuing || reader.repeats() != 0;
+								packed = reader.inlineReads();
+								references = reader.dictionaryReads();
 							}
 							keys += reader.dictionaryReads() + reader.inlineReads() + reader.repeats();
 							if (!continuing && resume >= 0) {
@@ -556,6 +580,12 @@ final class LmdbPostingRepair {
 				if (!complete && (continuing || resume < 0)) {
 					cancelled = true;
 				}
+			}
+			if (postings != null && account.searchHeapRefusals() != refusals) {
+				var coverage = new LmdbLexicalAnchors.Layout();
+				postings.recordCoverage(coverage);
+				heapLoss |= postings.missingBlocks() != 0 || coverage.discardedBuckets != 0
+						|| coverage.refusedBuckets != 0;
 			}
 			return null;
 		}

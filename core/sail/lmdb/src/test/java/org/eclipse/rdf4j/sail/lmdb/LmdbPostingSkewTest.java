@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
@@ -133,6 +134,69 @@ class LmdbPostingSkewTest {
 			assertThat(table.plane(9).characters.hasTrigrams()).isFalse();
 		} finally {
 			published.get().close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void transientHeapRefusalInsideShortSliceDoesNotPublishMissingBlocks() throws Exception {
+		checkRefusal(1, false);
+	}
+
+	@Test
+	void repeatedHeapRefusalKeepsConservativeCoverageAfterOneRetry() throws Exception {
+		checkRefusal(2, false);
+	}
+
+	@Test
+	void hardBudgetRefusalDoesNotReplayTheSlice() throws Exception {
+		checkRefusal(1, true);
+	}
+
+	private static void checkRefusal(int failures, boolean budget) throws Exception {
+		var account = spy(new LmdbAdjacencyMemoryAccount(256L << 20));
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		when(snapshot.availableWorkers()).thenReturn(1);
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		when(snapshot.openWorker(any())).thenAnswer(call -> new LmdbLexicalAccumulator(
+				mock(ValueStore.WorkerDictionaryReader.class), format, call.getArgument(0)));
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var table = mock(LmdbPageSummaries.class);
+		when(base.summaries()).thenReturn(table);
+		when(table.postingRepairDemand(base)).thenReturn(new LmdbPostingRepair.Demand(1, 1));
+		var scans = new AtomicInteger();
+		List<Consumer<ImmutablePagedQuadCsfIndex.Builder>> fragments = List.of(builder -> fill(builder, 0, 1));
+		try (var index = CsfFragmentTestSupport.buildFragments(1, fragments, (b, m) -> () -> {
+		}); var target = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			target.add(id(0), "000xyz".toCharArray(), 6, 6, 1);
+			var domain = mock(KeyDomain.class);
+			when(domain.keyCount()).thenReturn(1L);
+			when(domain.cursor(0, 1)).thenAnswer(call -> {
+				if (scans.incrementAndGet() <= failures) {
+					// Fail a real reservation after worker admission, without exhausting the VM.
+					doAnswer(request -> {
+						var refused = budget ? account.tryChargeSearch(0, 257L << 20)
+								: account.tryChargeSearch(Runtime.getRuntime().maxMemory(), 0);
+						assertThat(refused).isNull();
+						return null;
+					}).doCallRealMethod().when(account).tryChargeSearch(anyLong());
+				}
+				return index.keyDomain(0, 1).cursor(0, 1);
+			});
+			when(table.recoverPostings(eq(base), any())).thenAnswer(call -> {
+				LmdbPostingRepair repair = call.getArgument(1);
+				return repair.add(domain, target) && repair.finish();
+			});
+			assertThat(LmdbPostingRepair.rebuild(base, snapshot, account, () -> true)).startsWith("ready");
+			assertThat(account.searchHeapRefusals()).isEqualTo(budget ? 0 : failures);
+			assertThat(account.searchBudgetRefusals()).isEqualTo(budget ? 1 : 0);
+			if (budget || failures > 1) {
+				assertThat(target.missingBlocks()).isOne();
+			} else {
+				assertThat(target.missingBlocks()).isZero();
+				assertThat(target.candidates("xyz", false)).containsExactly(id(0));
+			}
+			assertThat(scans).hasValue(budget ? 1 : 2);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
