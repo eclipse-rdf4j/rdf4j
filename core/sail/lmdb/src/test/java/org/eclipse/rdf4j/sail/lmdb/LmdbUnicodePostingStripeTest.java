@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -148,11 +147,10 @@ class LmdbUnicodePostingStripeTest {
 			assertTrue(account.highWaterBytes() <= LIMIT);
 			checkComplete(target, "003");
 			checkComplete(target, "!%?");
-			// The first half alone contains 393,216 occurrences of this fingerprint.
-			// A later stripe must never turn a skipped ID into a certified miss.
-			var skipped = new Probe();
-			assertNull(target.candidateBatches("###", false, skipped));
-			assertEquals(1, skipped.saturated);
+			// The first half alone contains 393,216 occurrences. Funded workers clamp the
+			// frequency estimate and must retain every ID across the counter boundary.
+			checkComplete(target, "###");
+			checkComplete(target, "@@@");
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
