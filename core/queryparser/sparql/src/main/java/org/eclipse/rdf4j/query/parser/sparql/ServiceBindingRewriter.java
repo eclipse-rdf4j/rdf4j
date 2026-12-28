@@ -351,6 +351,8 @@ final class ServiceBindingRewriter {
 		} else if (root instanceof ASTDescribeQuery describe) {
 			markSelectorReads(describe.getDescribe(), outputs);
 		}
+		// An EXISTS outside the WHERE clause reads the projected or grouped row, which can have lost a binding.
+		outputs.rowReads().addAll(outputs.names());
 		for (int i = 0; i < root.jjtGetNumChildren(); i++) {
 			Node child = root.jjtGetChild(i);
 			if (child != where) {
@@ -449,10 +451,16 @@ final class ServiceBindingRewriter {
 						&& outputs.names().contains(selector.getName())) {
 					outputs.selectors().add(selector.getName());
 				}
+				if (pattern instanceof ASTServiceGraphPattern) {
+					// The mapping added to the request leaves only the API value or no binding for these names.
+					outputs.rowReads().clear();
+				}
 			} else {
 				Set<String> visible = WildcardProjectionProcessor.visibleVariables(pattern, true);
 				visible.retainAll(names);
-				outputs = new RowBindings(visible, tripleBindSelectors.getOrDefault(pattern, Set.of()));
+				// The cells of a local VALUES were checked to equal the API value.
+				outputs = new RowBindings(visible, tripleBindSelectors.getOrDefault(pattern, Set.of()),
+						pattern instanceof ASTInlineData ? Set.of() : visible);
 			}
 			possibleOutputs.put(pattern, outputs);
 		}
@@ -482,12 +490,16 @@ final class ServiceBindingRewriter {
 			if (resolvedReads.contains(read)) {
 				continue;
 			}
-			if (producers.names().contains(name)) {
+			if ((remoteBody ? producers.names() : producers.rowReads()).contains(name)
+					|| producers.selectors().contains(name)) {
+				// The independent SERVICE scope reads every possible output from the row. The caller does so only for a
+				// transported selector and for a name that one of its own patterns can bind.
 				if (remoteBody || producers.selectors().contains(name)) {
-					// A possible output or transported selector must be read from the actual row.
 					resolvedReads.add(read);
 				}
 			} else {
+				// An expression of the caller reads the API value even in a row where the SERVICE left the name
+				// unbound.
 				Value value = bindings.getValue(name);
 				// An IRI is valid in every triple component position. A literal can only be an object.
 				if (value instanceof IRI || value instanceof Literal && !tripleComponents.contains(name)) {
@@ -738,19 +750,22 @@ final class ServiceBindingRewriter {
 
 	/**
 	 * Names are possible row outputs, including bindings that can be absent after OPTIONAL. Selectors are the subset
-	 * tied to a transported SERVICE endpoint.
+	 * tied to a transported SERVICE endpoint. Row reads are the subset that a pattern of the caller can bind to another
+	 * value than the API binding, so an expression of the caller must read them from the row.
 	 */
-	private record RowBindings(Set<String> names, Set<String> selectors) {
+	private record RowBindings(Set<String> names, Set<String> selectors, Set<String> rowReads) {
 
-		private static final RowBindings EMPTY = new RowBindings(Set.of(), Set.of());
+		private static final RowBindings EMPTY = new RowBindings(Set.of(), Set.of(), Set.of());
 
 		private RowBindings copy() {
-			return new RowBindings(new LinkedHashSet<>(names), new LinkedHashSet<>(selectors));
+			return new RowBindings(new LinkedHashSet<>(names), new LinkedHashSet<>(selectors),
+					new LinkedHashSet<>(rowReads));
 		}
 
 		private void addAll(RowBindings other) {
 			names.addAll(other.names);
 			selectors.addAll(other.selectors);
+			rowReads.addAll(other.rowReads);
 		}
 	}
 }

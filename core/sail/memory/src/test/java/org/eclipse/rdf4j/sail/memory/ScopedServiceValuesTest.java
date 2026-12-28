@@ -25,10 +25,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Function;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -1121,6 +1124,105 @@ class ScopedServiceValuesTest {
 				}
 			}
 		}
+	}
+
+	/**
+	 * A FILTER or BIND of the caller reads the API binding, also in a row where the SERVICE left the name unbound, and
+	 * wherever it is written in its group.
+	 */
+	@ParameterizedTest
+	@CsvSource(delimiter = '|', value = {
+			// An OPTIONAL or MINUS stands between the FILTER and the SERVICE.
+			"SELECT ?s { FILTER(?label = 'needle') OPTIONAL { ?x <urn:none> ?y } "
+					+ "SERVICE SILENT <failure> { ?s <urn:label> ?label } } | {}",
+			"SELECT ?s { FILTER(?label = 'needle') OPTIONAL { ?x <urn:none> ?y } "
+					+ "SERVICE SILENT <service> { ?s <urn:label> ?label } } | {s=urn:match}",
+			"SELECT ?s { FILTER(?label = 'different') OPTIONAL { ?x <urn:none> ?y } "
+					+ "SERVICE SILENT <failure> { ?s <urn:label> ?label } } | none",
+			"SELECT ?s { FILTER(?label = 'different') OPTIONAL { ?x <urn:none> ?y } "
+					+ "SERVICE SILENT <service> { ?s <urn:label> ?label } } | none",
+			"SELECT ?s { FILTER(?label = 'needle') MINUS { VALUES ?z { 1 } } "
+					+ "SERVICE SILENT <failure> { ?s <urn:label> ?label } } | {}",
+			"SELECT ?s { FILTER(?label = 'needle') MINUS { VALUES ?z { 1 } } "
+					+ "SERVICE SILENT <service> { ?s <urn:label> ?label } } | {s=urn:match}",
+			"SELECT ?s { FILTER EXISTS { VALUES ?z { 1 } FILTER(?label = 'needle') } OPTIONAL { ?x <urn:none> ?y } "
+					+ "SERVICE SILENT <failure> { ?s <urn:label> ?label } } | {}",
+			"SELECT ?id { VALUES ?id { 1 } FILTER(BOUND(?label)) OPTIONAL { ?x <urn:none> ?y } "
+					+ "OPTIONAL { SERVICE <service> { ?s <urn:absent> ?label } } } | {id=1}",
+			"SELECT ?s ?id { { FILTER(?label = 'needle') OPTIONAL { ?x <urn:none> ?y } "
+					+ "SERVICE <service> { ?s <urn:label> ?label } } UNION { VALUES ?id { 1 } } } | {id=1} {s=urn:match}",
+			"SELECT (COUNT(DISTINCT *) AS ?n) { FILTER(?label = 'needle') OPTIONAL { ?x <urn:none> ?y } "
+					+ "SERVICE <service> { ?s <urn:label> ?label } } | {n=1}",
+			// Nothing stands between them.
+			"SELECT ?s { FILTER(?label = 'needle') SERVICE SILENT <failure> { ?s <urn:label> ?label } } | {}",
+			"SELECT ?s { FILTER(?label = 'needle') SERVICE SILENT <service> { ?s <urn:label> ?label } } | {s=urn:match}",
+			"SELECT ?s { FILTER(?label = 'different') SERVICE SILENT <failure> { ?s <urn:label> ?label } } | none",
+			"SELECT ?id { VALUES ?id { 1 } FILTER(BOUND(?label)) "
+					+ "OPTIONAL { SERVICE <service> { ?s <urn:absent> ?label } } } | {id=1}",
+			"SELECT ?s ?id { { FILTER(?label = 'needle') SERVICE <service> { ?s <urn:label> ?label } } "
+					+ "UNION { VALUES ?id { 1 } } } | {id=1} {s=urn:match}",
+			"SELECT (COUNT(DISTINCT *) AS ?n) { FILTER(?label = 'needle') "
+					+ "SERVICE <service> { ?s <urn:label> ?label } } | {n=1}",
+			// The FILTER is written last.
+			"SELECT ?s { OPTIONAL { ?x <urn:none> ?y } SERVICE SILENT <failure> { ?s <urn:label> ?label } "
+					+ "FILTER(?label = 'needle') } | {}",
+			"SELECT ?s { OPTIONAL { ?x <urn:none> ?y } SERVICE SILENT <service> { ?s <urn:label> ?label } "
+					+ "FILTER(?label = 'needle') } | {s=urn:match}",
+			"SELECT ?s { SERVICE SILENT <failure> { ?s <urn:label> ?label } MINUS { VALUES ?z { 1 } } "
+					+ "FILTER(?label = 'needle') } | {}",
+			"SELECT ?id { VALUES ?id { 1 } OPTIONAL { ?x <urn:none> ?y } "
+					+ "OPTIONAL { SERVICE <service> { ?s <urn:absent> ?label } } FILTER(BOUND(?label)) } | {id=1}",
+			"SELECT ?id { VALUES ?id { 1 } OPTIONAL { SERVICE <service> { ?s <urn:absent> ?label } } "
+					+ "FILTER(!BOUND(?label)) } | none",
+			"SELECT ?s ?id { { OPTIONAL { ?x <urn:none> ?y } SERVICE <service> { ?s <urn:label> ?label } "
+					+ "FILTER(?label = 'needle') } UNION { VALUES ?id { 1 } } } | {id=1} {s=urn:match}",
+			"SELECT (COUNT(DISTINCT *) AS ?n) { OPTIONAL { ?x <urn:none> ?y } "
+					+ "SERVICE <service> { ?s <urn:label> ?label } FILTER(?label = 'needle') } | {n=1}",
+			"SELECT ?s { SERVICE SILENT <failure> { ?s <urn:label> ?label } "
+					+ "FILTER NOT EXISTS { VALUES ?z { 'needle' } FILTER(?z = ?label) } } | none",
+			"SELECT ?s { VALUES ?label { 'needle' } SERVICE SILENT <failure> { ?s <urn:label> ?label } "
+					+ "FILTER(?label = 'needle') } | {}",
+			"SELECT ?id { VALUES ?id { 1 } { OPTIONAL { SERVICE <service> { ?s <urn:absent> ?label } } "
+					+ "FILTER(BOUND(?label)) } } | {id=1}",
+			// A BIND after the SERVICE.
+			"SELECT ?s ?copy { SERVICE SILENT <failure> { ?s <urn:label> ?label } BIND(STR(?label) AS ?copy) }"
+					+ " | {copy=needle}",
+			"SELECT ?s ?copy { SERVICE SILENT <service> { ?s <urn:label> ?label } BIND(STR(?label) AS ?copy) }"
+					+ " | {copy=needle, s=urn:match}"
+	}, quoteCharacter = '"')
+	void callerFilterReadsTheApiBindingBesideAnUnassuredServiceOutput(String query, String rows) throws IOException {
+		assertCallerReads(query, rows, "label", ignored -> VF.createLiteral("needle"));
+	}
+
+	private static void assertCallerReads(String query, String rows, String name,
+			Function<QueryEndpointPair, Value> value) throws IOException {
+		try (var fixture = new QueryEndpointPair();
+				var client = fixture.client.getConnection();
+				var local = fixture.queryEndpoint.getConnection()) {
+			String source = query.replace("<service>", "<" + fixture.serviceUrl + ">")
+					.replace("<failure>", "<" + fixture.base + "/failure>");
+			var nativeQuery = local.prepareTupleQuery(source);
+			var httpQuery = client.prepareTupleQuery(source);
+			nativeQuery.setBinding(name, value.apply(fixture));
+			httpQuery.setBinding(name, value.apply(fixture));
+			try (var expected = nativeQuery.evaluate(); var actual = httpQuery.evaluate()) {
+				assertThat(actual.getBindingNames()).containsExactlyElementsOf(expected.getBindingNames());
+				List<BindingSet> actualRows = QueryResults.asList(actual);
+				assertThat(actualRows).as("requests %s", fixture.queryRequests)
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
+				String found = actualRows.stream()
+						.map(ScopedServiceValuesTest::describe)
+						.sorted()
+						.collect(Collectors.joining(" "));
+				assertThat(found.isEmpty() ? "none" : found).isEqualTo(rows);
+			}
+		}
+	}
+
+	private static String describe(BindingSet row) {
+		var values = new TreeMap<String, String>();
+		row.forEach(binding -> values.put(binding.getName(), binding.getValue().stringValue()));
+		return values.toString();
 	}
 
 	@Test
