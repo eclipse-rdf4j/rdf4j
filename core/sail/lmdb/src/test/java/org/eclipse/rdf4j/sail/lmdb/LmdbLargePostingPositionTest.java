@@ -16,7 +16,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -24,6 +26,7 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -86,15 +89,25 @@ class LmdbLargePostingPositionTest {
 
 	@Test
 	void sharedRanksRequireTheRequestingLayoutAndRevision(TestInfo test, @TempDir File directory) throws Exception {
-		checkSharedRanks(test, directory, 64);
+		checkSharedRanks(test, directory, 64, 0);
 	}
 
 	@Test
 	void compactRanksFollowBorrowerPageCuts(TestInfo test, @TempDir File directory) throws Exception {
-		checkSharedRanks(test, directory, 16);
+		checkSharedRanks(test, directory, 16, 0);
 	}
 
-	private static void checkSharedRanks(TestInfo test, File directory, int stride) throws Exception {
+	@Test
+	void irregularHolesPreserveSharedRanks(TestInfo test, @TempDir File directory) throws Exception {
+		checkSharedRanks(test, directory, 64, 97);
+	}
+
+	@Test
+	void interleavedLiteralsPreserveSharedRanks(TestInfo test, @TempDir File directory) throws Exception {
+		checkSharedRanks(test, directory, 64, 2);
+	}
+
+	private static void checkSharedRanks(TestInfo test, File directory, int stride, int gapInterval) throws Exception {
 		int roots = (HITS - 1) * stride + 1;
 		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
 			Files.readAllLines(directory.toPath().resolve("lexical.log"))
@@ -116,6 +129,7 @@ class LmdbLargePostingPositionTest {
 			var q = vf.createIRI("urn:q");
 			var first = vf.createIRI("urn:first");
 			var second = vf.createIRI("urn:second");
+			var unrelated = vf.createIRI("urn:unrelated");
 			var extras = new IRI[8];
 			for (int i = 0; i < extras.length; i++) {
 				extras[i] = vf.createIRI("urn:extra:" + i);
@@ -125,6 +139,9 @@ class LmdbLargePostingPositionTest {
 				var label = vf.createLiteral(text(i, stride), "en");
 				c.add(first, p, label);
 				c.add(second, q, label);
+				if (gapInterval > 0 && i % gapInterval == 13 % gapInterval) {
+					c.add(first, unrelated, vf.createLiteral("gap-" + i, "fr"));
+				}
 				// Equal weights with different context and neighbor cardinalities change page boundaries.
 				if (i < WIDE) {
 					for (var extra : extras) {
@@ -159,6 +176,10 @@ class LmdbLargePostingPositionTest {
 				}
 			}
 			Arrays.sort(sorted);
+			if (gapInterval > 0) {
+				int shift = LmdbLexicalPostingBlock.ordinalShift(sorted[0]);
+				assertTrue(((sorted[roots - 1] - sorted[0]) >>> shift) >= roots);
+			}
 			assertEquals(HITS, hits.size());
 			try (var pin = direct.acquire(revision);
 					var owner = direct.adjacency(pin, left, false, true);
@@ -166,6 +187,9 @@ class LmdbLargePostingPositionTest {
 				var x = base.keyDomain(a, PLANE_INCOMING_EXPLICIT);
 				var y = base.keyDomain(b, PLANE_INCOMING_EXPLICIT);
 				assertNotEquals(x.pageCount(), y.pageCount());
+				if (gapInterval > 0) {
+					checkMap(summary.characters.literalRanks(), sorted, x);
+				}
 				verifyRanks(x, sorted, hits);
 				verifyRanks(y, sorted, hits);
 				int different = 0;
@@ -211,6 +235,32 @@ class LmdbLargePostingPositionTest {
 			}
 		} finally {
 			repo.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void checkMap(LmdbLiteralRanks map, long[] sorted, KeyDomain keys) {
+		assertNotNull(map);
+		long first = sorted[0];
+		long last = sorted[sorted.length - 1];
+		long step = 1L << LmdbLexicalPostingBlock.ordinalShift(first);
+		int next = 0;
+		for (long id = first; id <= last; id += step) {
+			assertEquals(id == sorted[next] ? next++ : -1, map.rank(id));
+		}
+		assertEquals(sorted.length, next);
+		assertEquals(-1, map.rank(first - step));
+		assertEquals(-1, map.rank(first ^ 2));
+		assertEquals(-1, map.rank(last + step));
+		var refused = new LmdbAdjacencyMemoryAccount(map.bytes() - 1);
+		assertNull(LmdbLiteralRanks.build(refused, keys, first, last));
+		assertEquals(0, refused.totalChargedBytes());
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try {
+			Thread.currentThread().interrupt();
+			assertThrows(CancellationException.class, () -> LmdbLiteralRanks.build(account, keys, first, last));
+		} finally {
+			Thread.interrupted();
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

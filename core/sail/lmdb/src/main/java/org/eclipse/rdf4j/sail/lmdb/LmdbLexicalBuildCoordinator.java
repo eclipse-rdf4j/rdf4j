@@ -2435,6 +2435,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					} else {
 						domain.characters = languageWorkers.combineCharacters(slot, quads);
 						if (domain.characters != null) {
+							if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+								domain.characters.prepareLiteralRanks(account, base.keyDomain(p, plane), quads);
+							}
 							domain.bytes += domain.characters.bytes();
 							table.bytes += domain.characters.bytes();
 						}

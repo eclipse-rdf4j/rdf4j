@@ -54,6 +54,18 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	// Only complete fresh contributions certify a single physical tag. Zero denotes no observations.
 	private long firstLiteral;
 	private long lastLiteral;
+	private LmdbLiteralRanks literalRanks;
+
+	void prepareLiteralRanks(LmdbAdjacencyMemoryAccount account, ImmutablePagedQuadCsfIndex.KeyDomain keys,
+			long quads) {
+		if (trigrams != null && firstLiteral > 0 && mixedRoots == 0 && covers(quads) && literalRanks == null) {
+			literalRanks = LmdbLiteralRanks.build(account, keys, firstLiteral, lastLiteral);
+		}
+	}
+
+	LmdbLiteralRanks literalRanks() {
+		return literalRanks;
+	}
 
 	private void includeLiteralRange(long first, long last) {
 		if (firstLiteral < 0) {
@@ -100,7 +112,8 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	long bytes() {
-		return charge.bytes() + (trigrams == null ? 0 : trigrams.bytes()) + (compact == null ? 0 : compact.bytes());
+		return charge.bytes() + (literalRanks == null ? 0 : literalRanks.bytes())
+				+ (trigrams == null ? 0 : trigrams.bytes()) + (compact == null ? 0 : compact.bytes());
 	}
 
 	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
@@ -807,6 +820,9 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	@Override
 	public void close() {
 		if (charge.releaseLast()) {
+			if (literalRanks != null) {
+				literalRanks.close();
+			}
 			if (this instanceof Builder builder && builder.deferredCharge != null) {
 				builder.deferredCharge.close();
 			}

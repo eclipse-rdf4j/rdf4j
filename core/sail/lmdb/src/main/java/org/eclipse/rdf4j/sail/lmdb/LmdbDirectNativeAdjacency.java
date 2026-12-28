@@ -266,6 +266,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		private boolean checkedLayout;
 		private LongUnaryOperator references;
 		private long firstLiteral;
+		private LmdbLiteralRanks corrections;
 		private final LmdbCompactLiteralPostings.RankedBatches ranks;
 
 		OrderedPostingRuns(LexicalPostingBatches postings, Runnable checkpoint) {
@@ -323,13 +324,23 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 				} else if (ranks == null && summary != null && summary.changes == null && summary.characters != null) {
 					firstLiteral = summary.characters.contiguousLiteralBase(keys.keyCount(),
 							baseCsf.quadCount(basePredicateOrdinal, plane));
-					if (firstLiteral != 0) {
+					corrections = summary.characters.literalRanks();
+					if (firstLiteral != 0 || corrections != null) {
 						references = keys.ordinalReferences();
 					}
 				}
 				checkedLayout = true;
 			}
 			if (references != null) {
+				if (corrections != null) {
+					for (int i = 0; i < count; i++) {
+						long rank = corrections.rank(ids[i]);
+						handles[i] = rank < 0 ? NOT_FOUND
+								: packHandle(0, sources[0].packCsfHandle(references.applyAsLong(rank)));
+					}
+					merged = 0;
+					return count;
+				}
 				int shift = LmdbLexicalPostingBlock.ordinalShift(firstLiteral);
 				for (int i = 0; i < count; i++) {
 					long delta = ids[i] - firstLiteral;
