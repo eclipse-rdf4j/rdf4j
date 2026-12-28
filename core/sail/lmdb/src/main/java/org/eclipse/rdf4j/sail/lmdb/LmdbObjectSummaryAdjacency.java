@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.BitSet;
 import java.util.function.ObjLongConsumer;
 import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
@@ -20,10 +21,59 @@ import java.util.function.ToLongFunction;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.ShardResult;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Shared logical publication proofs and physical range reductions over the original CSF keys. */
 abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.NativeAdjacency {
+	private static final Logger logger = LoggerFactory.getLogger(LmdbObjectSummaryAdjacency.class);
+	private volatile ShardCounters shardCounters;
+
+	// One view can feed several page partitions. Count overlapping probes as work, not as unique shards.
+	static final class ShardCounters {
+		private final BitSet seen = new BitSet();
+		private final BitSet rejected = new BitSet();
+		private final long[] counts = new long[ShardResult.values().length];
+		private long checks;
+		private long rejectedPageChecks;
+
+		synchronized void record(int shard, ShardResult result, int pages) {
+			checks++;
+			seen.set(shard);
+			counts[result.ordinal()]++;
+			if (result != ShardResult.PASS) {
+				rejected.set(shard);
+				rejectedPageChecks += pages;
+			}
+		}
+
+		synchronized void log(long predicate, int plane) {
+			logger.info("Lexical shard masks: predicateId={} plane={} checks={} distinctShards={} distinctRejected={}"
+					+ " length={} scalar={} bigram={} trigram={} other={} passed={} rejectedPageChecks={}",
+					predicate, plane, checks, seen.cardinality(), rejected.cardinality(),
+					counts[ShardResult.LENGTH.ordinal()], counts[ShardResult.SCALAR.ordinal()],
+					counts[ShardResult.BIGRAM.ordinal()], counts[ShardResult.TRIGRAM.ordinal()],
+					counts[ShardResult.OTHER.ordinal()], counts[ShardResult.PASS.ordinal()], rejectedPageChecks);
+		}
+	}
+
+	private synchronized ShardCounters initShardCounters() {
+		if (shardCounters == null) {
+			shardCounters = new ShardCounters();
+		}
+		return shardCounters;
+	}
+
+	final void logShardMasks() {
+		var counters = shardCounters;
+		if (counters != null) {
+			shardCounters = null;
+			counters.log(summaryPredicate(), plane);
+		}
+	}
+
 	final LmdbStoreFormat format;
 
 	final LmdbInMemoryAdjacencyIndex base;
@@ -205,7 +255,14 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		}
 		long physical = physicalPage(page, limit);
 		var facts = physical < 0 ? null : base.eager(summaryOrdinal(), plane);
-		return facts != null && facts.pages == basePages() ? facts.maskGap(physical, probe, limit, compiled) : 0;
+		if (facts == null || facts.pages != basePages()) {
+			return 0;
+		}
+		var counters = shardCounters;
+		if (counters == null && logger.isInfoEnabled()) {
+			counters = initShardCounters();
+		}
+		return facts.maskGap(physical, probe, limit, compiled, counters);
 	}
 
 	@Override

@@ -16,6 +16,7 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.ShardResult;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
@@ -69,17 +70,27 @@ final class NativeFoldedProbe {
 
 		@Override
 		public boolean excludesShard(long[] words, int base, long[] pairs, int pairBase) {
+			return shardResult(words, base, pairs, pairBase) != ShardResult.PASS;
+		}
+
+		@Override
+		public ShardResult shardResult(long[] words, int base, long[] pairs, int pairBase) {
 			if (pairs == null) {
-				return false;
+				return ShardResult.PASS;
 			}
 			for (int i = first; i < hashes.length; i++) {
 				int bit = hashes[i];
 				int offset = i < firstPair ? NativeLexicalProbe.LOWER_SCALAR_WORD : NativeLexicalProbe.LOWER_PAIR_WORD;
 				if ((pairs[pairBase + offset + (bit >>> 6)] & (1L << bit)) == 0) {
-					return true;
+					if (i < firstPair) {
+						return ShardResult.SCALAR;
+					}
+					return offset + (bit >>> 6) >= NativeLexicalProbe.TRIGRAM_WORD
+							? ShardResult.TRIGRAM
+							: ShardResult.BIGRAM;
 				}
 			}
-			return false;
+			return ShardResult.PASS;
 		}
 
 		@Override
@@ -407,8 +418,14 @@ final class NativeFoldedProbe {
 
 		@Override
 		public boolean excludesShard(long[] data, int base, long[] pairs, int pairBase) {
-			if (test.excludesShard(data, base, pairs, pairBase)) {
-				return true;
+			return shardResult(data, base, pairs, pairBase) != ShardResult.PASS;
+		}
+
+		@Override
+		public ShardResult shardResult(long[] data, int base, long[] pairs, int pairBase) {
+			var result = test.shardResult(data, base, pairs, pairBase);
+			if (result != ShardResult.PASS) {
+				return result;
 			}
 			if (pairs != null) {
 				window: for (int i = 0; i < firstScalar; i += 1 - words[i]) {
@@ -419,10 +436,10 @@ final class NativeFoldedProbe {
 							continue window;
 						}
 					}
-					return true;
+					return ShardResult.BIGRAM;
 				}
 			}
-			return data != null && excludesScalars(data, base, false);
+			return data != null && excludesScalars(data, base, false) ? ShardResult.SCALAR : ShardResult.PASS;
 		}
 
 		@Override

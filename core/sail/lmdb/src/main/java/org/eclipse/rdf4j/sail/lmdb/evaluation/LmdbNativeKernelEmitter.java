@@ -4918,14 +4918,17 @@ final class LmdbNativeKernelEmitter {
 					.append(field)
 					.append(" = new NativeLexicalProbe.WordTest() {\n")
 					.append("        public boolean excludesShard(long[] w, int b, long[] p, int a) {\n");
-			emitRequiredWords(source, shard, "w[b");
+			source.append(
+					"            return shardResult(w,b,p,a) != NativeLexicalProbe.ShardResult.PASS;\n        }\n")
+					.append("        public NativeLexicalProbe.ShardResult shardResult(long[] w, int b, long[] p, int a) {\n");
+			emitRequiredWords(source, shard, "w[b", NativeLexicalProbe.ShardResult.SCALAR);
 			if (!pairs.isEmpty()) {
-				source.append("            if (p == null) return false;\n");
-				emitRequiredWords(source, pairs, "p[a");
+				source.append("            if (p == null) return NativeLexicalProbe.ShardResult.PASS;\n");
+				emitRequiredWords(source, pairs, "p[a", NativeLexicalProbe.ShardResult.BIGRAM);
 			}
-			source.append("            return false;\n        }\n")
+			source.append("            return NativeLexicalProbe.ShardResult.PASS;\n        }\n")
 					.append("        public boolean excludesGroup(long[] w, int b) {\n");
-			emitRequiredWords(source, group, "w[b");
+			emitRequiredWords(source, group, "w[b", null);
 			methods.add(source.append("            return false;\n        }\n    };\n").toString());
 			return field;
 		}
@@ -4934,8 +4937,22 @@ final class LmdbNativeKernelEmitter {
 			words.merge(bit >>> 6, 1L << bit, (a, b) -> a | b);
 		}
 
-		private static void emitRequiredWords(StringBuilder source, Map<Integer, Long> words, String access) {
+		private static void emitRequiredWords(StringBuilder source, Map<Integer, Long> words, String access,
+				NativeLexicalProbe.ShardResult family) {
 			for (var entry : words.entrySet()) {
+				String miss = "true";
+				if (family != null) {
+					var result = family;
+					if (family == NativeLexicalProbe.ShardResult.BIGRAM) {
+						int word = entry.getKey();
+						if (word >= NativeLexicalProbe.TRIGRAM_WORD) {
+							result = NativeLexicalProbe.ShardResult.TRIGRAM;
+						} else if (word >= NativeLexicalProbe.LOWER_SCALAR_WORD) {
+							result = NativeLexicalProbe.ShardResult.SCALAR;
+						}
+					}
+					miss = "NativeLexicalProbe.ShardResult." + result.name();
+				}
 				String bits = "0x" + Long.toHexString(entry.getValue()) + "L";
 				source.append("            if ((")
 						.append(access)
@@ -4945,7 +4962,9 @@ final class LmdbNativeKernelEmitter {
 						.append(bits)
 						.append(") != ")
 						.append(bits)
-						.append(") return true;\n");
+						.append(") return ")
+						.append(miss)
+						.append(";\n");
 			}
 		}
 

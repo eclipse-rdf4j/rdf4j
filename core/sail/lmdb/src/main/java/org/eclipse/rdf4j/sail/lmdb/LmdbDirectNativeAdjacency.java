@@ -483,6 +483,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	private void releasePredicateState() {
+		logShardMasks();
 		long probes = observedBaseProbes;
 		observedBaseProbes = 0L;
 		decodedHandle = decodedToken = 0;

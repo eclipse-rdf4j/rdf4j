@@ -256,7 +256,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 
 	@Override
 	public void close() {
-		// Query-owned wrapper over immutable base-owned state; no lease or native allocation to release.
+		logShardMasks();
 	}
 
 	@Override

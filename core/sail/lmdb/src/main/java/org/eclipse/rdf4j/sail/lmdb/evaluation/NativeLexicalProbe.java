@@ -24,10 +24,25 @@ public final class NativeLexicalProbe {
 	// Cap the generated constant payload per site, independent of script and leaf count.
 	static final int MAX_GENERATED_WORDS = 64;
 
+	/** Result of one necessary-condition check. A pass still requires residual evaluation. */
+	@InternalUseOnly
+	public enum ShardResult {
+		PASS,
+		LENGTH,
+		SCALAR,
+		BIGRAM,
+		TRIGRAM,
+		OTHER
+	}
+
 	/** Generated tests on borrowed read-only mask words. The owner validates coverage and page coordinates. */
 	@InternalUseOnly
 	public interface WordTest {
 		boolean excludesShard(long[] words, int base, long[] pairs, int pairBase);
+
+		default ShardResult shardResult(long[] words, int base, long[] pairs, int pairBase) {
+			return excludesShard(words, base, pairs, pairBase) ? ShardResult.OTHER : ShardResult.PASS;
+		}
 
 		boolean excludesGroup(long[] words, int base);
 	}

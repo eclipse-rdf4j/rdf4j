@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.ShardResult;
 
 /**
  * Immutable after publication. A snapshot owns a directory of predicate directions. Unchanged directions retain one
@@ -1259,14 +1260,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 			charge.close();
 		}
 
-		private boolean excludesShard(int shard, int[] probe) {
+		private ShardResult shardResult(int shard, int[] probe) {
 			int offset = shard * STRIDE;
 			for (int i = 1; i <= NativeLexicalProbe.scalarCount(probe); i++) {
 				int high = probe[i] & 255;
 				int hash = probe[i] >>> 8 & 4095;
 				if ((data[offset + 1 + (high >>> 6)] & (1L << high)) == 0
 						|| (data[offset + 5 + (hash >>> 6)] & (1L << hash)) == 0) {
-					return true;
+					return ShardResult.SCALAR;
 				}
 			}
 			if (groups != null && groups.pairs != null) {
@@ -1274,11 +1275,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 				for (int i = 1 + NativeLexicalProbe.scalarCount(probe); i < probe.length; i++) {
 					int bit = probe[i];
 					if ((groups.pairs.bits[first + (bit >>> 6)] & (1L << bit)) == 0) {
-						return true;
+						return bit >>> 6 >= NativeLexicalProbe.TRIGRAM_WORD
+								? ShardResult.TRIGRAM
+								: ShardResult.BIGRAM;
 					}
 				}
 			}
-			return false;
+			return ShardResult.PASS;
 		}
 
 		private int pairGap(long page, int left, int right, int limit) {
@@ -1640,6 +1643,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		int maskGap(long page, int[] probe, int limit, NativeLexicalProbe.WordTest compiled) {
+			return maskGap(page, probe, limit, compiled, null);
+		}
+
+		int maskGap(long page, int[] probe, int limit, NativeLexicalProbe.WordTest compiled,
+				LmdbObjectSummaryAdjacency.ShardCounters counters) {
 			// A compiled test can supply all hashes directly and carry just the raw length bound.
 			if (probe == null || probe.length < (compiled == null ? 2 : 1)
 					|| NativeLexicalProbe.scalarCount(probe) >= probe.length
@@ -1663,13 +1671,27 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (origin != null) {
 				int shard = origin.shard(old);
 				limit = Math.min(limit, (int) origin.data[shard * Prefixes.STRIDE] + 1 - old);
+				ShardResult result;
 				if (minimum > (origin.longest[shard] & 255)) {
-					return limit;
+					result = ShardResult.LENGTH;
+				} else if (compiled == null) {
+					result = origin.shardResult(shard, probe);
+				} else {
+					var pairs = origin.groups == null ? null : origin.groups.pairs;
+					int base = shard * Prefixes.STRIDE + 1;
+					long[] bits = pairs == null ? null : pairs.bits;
+					int pairBase = shard * ScalarPairs.WORDS;
+					if (counters != null) {
+						result = compiled.shardResult(origin.data, base, bits, pairBase);
+					} else {
+						result = compiled.excludesShard(origin.data, base, bits, pairBase)
+								? ShardResult.OTHER : ShardResult.PASS;
+					}
 				}
-				var pairs = origin.groups == null ? null : origin.groups.pairs;
-				if (compiled == null ? origin.excludesShard(shard, probe)
-						: compiled.excludesShard(origin.data, shard * Prefixes.STRIDE + 1,
-								pairs == null ? null : pairs.bits, shard * ScalarPairs.WORDS)) {
+				if (counters != null) {
+					counters.record(shard, result, limit);
+				}
+				if (result != ShardResult.PASS) {
 					return limit;
 				}
 			}

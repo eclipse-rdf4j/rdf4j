@@ -34,6 +34,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
@@ -175,7 +181,23 @@ class LmdbScalarPairPageProofTest {
 
 		String pattern = " WHERE { ?s <" + property.stringValue() + "> ?o FILTER(";
 		checkNested(db, backend, positive, pages, pattern, "Ж߆");
-		checkScan(db, backend, false, pages, pattern, "CONTAINS(STR(?o),'1A2B3C')");
+		var logger = (Logger) LoggerFactory.getLogger(LmdbObjectSummaryAdjacency.class);
+		var previous = logger.getLevel();
+		var logs = new ListAppender<ILoggingEvent>();
+		logs.start();
+		logger.addAppender(logs);
+		try {
+			logger.setLevel(Level.INFO);
+			checkScan(db, backend, false, pages, pattern, "CONTAINS(STR(?o),'1A2B3C')");
+			assertThat(logs.list).extracting(ILoggingEvent::getFormattedMessage)
+					.as(backend)
+					.anySatisfy(line -> assertThat(line).contains("Lexical shard masks", "bigram=0")
+							.containsPattern("trigram=[1-9]"));
+		} finally {
+			logger.detachAppender(logs);
+			logger.setLevel(previous);
+			logs.stop();
+		}
 		checkCount(db, backend, pattern, "REGEX(STR(?o),'1A2B3C')", 0);
 		checkNested(db, backend, positive, pages, pattern, HIT);
 		checkScan(db, backend, positive, pages, pattern, "CONTAINS(STR(?o),'Ж߆')");

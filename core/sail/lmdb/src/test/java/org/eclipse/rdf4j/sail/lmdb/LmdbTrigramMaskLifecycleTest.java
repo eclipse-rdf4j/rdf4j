@@ -32,6 +32,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @Isolated
 @DefaultLocale("en")
@@ -95,6 +101,28 @@ class LmdbTrigramMaskLifecycleTest {
 					assertThat(view.lexicalMaskGap(hit >>> 32, OLD, 1)).isZero();
 					assertThat(view.lexicalMaskGap(absent >>> 32, OLD, 1)).isOne();
 					assertThat(view.lexicalMaskGap(hit >>> 32, NEW, 1)).isOne();
+					var logger = (Logger) LoggerFactory.getLogger(LmdbObjectSummaryAdjacency.class);
+					var level = logger.getLevel();
+					var logs = new ListAppender<ILoggingEvent>();
+					logs.start();
+					logger.addAppender(logs);
+					try {
+						logger.setLevel(Level.INFO);
+						try (var probe = direct.adjacency(pin, ids.getId(LABEL), false, true)) {
+							for (int i = 0; i < 2; i++) {
+								assertThat(probe.lexicalMaskGap(absent >>> 32, OLD, 1)).isOne();
+							}
+							assertThat(probe.lexicalMaskGap(hit >>> 32, OLD, 1)).isZero();
+						}
+						assertThat(logs.list).extracting(ILoggingEvent::getFormattedMessage)
+								.anySatisfy(line -> assertThat(line).contains("Lexical shard masks",
+										"checks=3", "distinctShards=2", "distinctRejected=1",
+										"length=0", "scalar=0", "bigram=0", "trigram=2", "passed=1"));
+					} finally {
+						logger.detachAppender(logs);
+						logger.setLevel(level);
+						logs.stop();
+					}
 					previous.begin(IsolationLevels.SNAPSHOT);
 					check(previous, "1A2", FIRST);
 					check(previous, "2B3");
