@@ -318,7 +318,22 @@ class LmdbScalarMaskGapTest {
 		assertThat(check.groups).isEqualTo(3);
 	}
 
+	@Test
+	void lowerScalarNarrowsPassingShard() {
+		try (var table = fixture(true)) {
+			int bit = NativeLexicalProbe.LOWER_SCALAR_WORD * Long.SIZE + NativeLexicalProbe.scalarHash('ø');
+			int[] probe = { 1 << 16, bit };
+			assertThat(table.plane(1).maskGap(0, probe, 128)).isEqualTo(64);
+			assertThat(table.plane(5).maskGap(64, probe, 64)).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private LmdbPageSummaries fixture() {
+		return fixture(false);
+	}
+
+	private LmdbPageSummaries fixture(boolean lower) {
 		var domain = mock(KeyDomain.class);
 		when(domain.pageCount()).thenReturn(192L);
 		when(domain.shardStartPage(191)).thenReturn(128L);
@@ -353,6 +368,7 @@ class LmdbScalarMaskGapTest {
 			int tag = ((127 ^ active) << 10) | (slices << 17);
 			var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
 			header[1] = -2;
+			header[4] = 6;
 			header[5] = 1;
 			header[6] = Long.MIN_VALUE;
 			header[header.length - 1] = (long) tag << 32;
@@ -364,9 +380,14 @@ class LmdbScalarMaskGapTest {
 					int bit = ScalarPairs.hash(points[i - 1], points[i]);
 					pair[bit >>> 6] |= 1L << bit;
 				}
-				groups.pairs.add(page, pair);
+				if (lower && page == 64) {
+					int hash = NativeLexicalProbe.scalarHash('ø');
+					pair[NativeLexicalProbe.LOWER_SCALAR_WORD + (hash >>> 6)] |= 1L << hash;
+				}
+				groups.recordPairs(page, pair);
 			}
 		}
+		prefixes.sealLengths(table.plane(1));
 		table.shareEquivalent(5, 1);
 		return table;
 	}

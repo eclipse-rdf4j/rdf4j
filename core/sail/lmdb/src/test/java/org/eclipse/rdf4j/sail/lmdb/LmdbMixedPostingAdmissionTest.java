@@ -343,6 +343,25 @@ class LmdbMixedPostingAdmissionTest {
 	}
 
 	@Test
+	void scatteredExceptionsKeepSpareGrantWithPrioritySibling(@TempDir File directory) throws Exception {
+		seed(directory, false, false);
+		var repository = new SailRepository(new LmdbStore(directory, options().setDirectAdjacencyEnabled(false)));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var mixed = vf.createIRI("urn:mixed");
+			// Existing dictionary IDs plus the three blank nodes straddle a 1024-root page boundary.
+			connection.begin();
+			for (int i = 0; i < 1024; i++) {
+				connection.add(mixed, mixed, vf.createIRI("urn:s:" + i));
+			}
+			connection.commit();
+		} finally {
+			repository.shutDown();
+		}
+		verify(directory, 78L << 20, true, false, false, 1027, 2);
+	}
+
+	@Test
 	void nearUniformOwnerWithPrioritySibling(@TempDir File directory) throws Exception {
 		seed(directory, false, false);
 		verify(directory, 78L << 20, true, false);
@@ -491,6 +510,11 @@ class LmdbMixedPostingAdmissionTest {
 
 	private static void verify(File directory, long room, boolean expected, boolean edit, boolean release)
 			throws Exception {
+		verify(directory, room, expected, edit, release, 3, 1);
+	}
+
+	private static void verify(File directory, long room, boolean expected, boolean edit, boolean release,
+			int exceptions, int mixedPages) throws Exception {
 		var store = new LmdbStore(directory, options().setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -521,11 +545,11 @@ class LmdbMixedPostingAdmissionTest {
 				var vf = connection.getValueFactory();
 				var ordinal = base.bindPredicate(values.getId(vf.createIRI("urn:mixed")));
 				var mixed = base.summaries().plane(Math.toIntExact(ordinal * 4 + INCOMING));
-				assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(KEYS + 3);
+				assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(KEYS + exceptions);
 				assertThat(mixed.known).isEqualTo(mixed.pages);
-				assertThat(mixed.pages - mixed.literals).isEqualTo(1);
+				assertThat(mixed.pages - mixed.literals).isEqualTo(mixedPages);
 				assertThat(mixed.characters).isNull();
-				long quads = 3L * KEYS + 4;
+				long quads = 3L * KEYS + 1 + exceptions;
 				if (base.csfBase().predicateCount() == 3) {
 					long typed = base.bindPredicate(values.getId(vf.createIRI("urn:typed")));
 					assertThat(typed).isLessThan(ordinal);
@@ -571,11 +595,11 @@ class LmdbMixedPostingAdmissionTest {
 					assertThat(second.toString()).doesNotContain("LEXICAL_CANDIDATES");
 					return;
 				}
-				assertThat(mixed.changes).as("bounded BNode corrections at fresh publication").isNotNull();
-				assertThat(mixed.changes.exceptionCount()).isEqualTo(3);
+				assertThat(mixed.changes).as("bounded resource corrections at fresh publication").isNotNull();
+				assertThat(mixed.changes.exceptionCount()).isEqualTo(exceptions);
 				assertThat(second.toString()).contains("LEXICAL_CANDIDATES");
 				assertThat(second.toGenericPlanNode().getLongMetricActual("lexicalCandidateIdsActual"))
-						.isEqualTo(4L);
+						.isEqualTo(1L + exceptions);
 			} finally {
 				values.beforeLexicalWorkerForTest = null;
 				direct.pauseApplierForTest(false);

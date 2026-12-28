@@ -124,16 +124,27 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		long literals = stats.objectKindCount(predicate, mask, true);
 		long distinct = domain.keyCount() - literals;
 		long pages = plane.pages - plane.literals;
-		if (pages < 1 || pages > BATCH_SIZE || plane.known != plane.pages || literals >= 0
-				&& (distinct < pages || distinct > BATCH_SIZE || stats.inlineLiteralRoots(predicate) >= literals)) {
-			return null;
+		if (pages < 1 || pages > BATCH_SIZE) {
+			return mixedRefusal(predicate, pages < 1 ? "mixed-no-gaps" : "mixed-page-limit");
+		}
+		if (plane.known != plane.pages) {
+			return mixedRefusal(predicate, "mixed-incomplete-page-proof");
+		}
+		if (literals >= 0) {
+			if (distinct < pages || distinct > BATCH_SIZE) {
+				return mixedRefusal(predicate,
+						distinct < pages ? "mixed-resource-count-too-low" : "mixed-resource-limit");
+			}
+			if (stats.inlineLiteralRoots(predicate) >= literals) {
+				return mixedRefusal(predicate, "mixed-no-dictionary-literals");
+			}
 		}
 		int capacity = literals < 0 ? 16 : (int) distinct;
 		long gapBytes = keyArrayBytes((int) pages * 2);
 		long storage = literals < 0 ? stagingBytes(capacity) : retainedBytes(capacity);
 		var charge = account.tryChargeSearch(gapBytes + storage);
 		if (charge == null) {
-			return null;
+			return mixedRefusal(predicate, "mixed-gap-allocation-refused");
 		}
 		boolean retained = false;
 		try {
@@ -141,7 +152,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			long[] keys = new long[capacity];
 			int used = 0;
 			int at = 0;
-			int remaining = BATCH_SIZE;
+			// Limit the number of actual exceptions, not the ordinary literal neighbours on
+			// their pages. The page count is independently bounded above.
 			long weight = domain.quadsBeforeKey(domain.keyCount());
 			for (int page = 0; page < plane.pages; page++) {
 				if ((page & 255) == 0 && Thread.currentThread().isInterrupted()) {
@@ -149,24 +161,30 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				}
 				var block = plane.block(page);
 				if (block == null) {
-					return null;
+					return mixedRefusal(predicate, "mixed-missing-block");
 				}
 				if (block.literal(block.offset(page))) {
 					continue;
 				}
 				var cursor = domain.pageCursor(page, page + 1L);
-				if (at == gaps.length || !cursor.advance() || cursor.roots() <= 0 || cursor.roots() > remaining) {
-					return null;
+				if (at == gaps.length || !cursor.advance() || cursor.roots() <= 0) {
+					return mixedRefusal(predicate, at == gaps.length ? "mixed-excess-gaps" : "mixed-empty-page");
 				}
-				remaining -= cursor.roots();
 				long first = domain.lowerBoundOrdinal(cursor.firstRoot());
 				long end = first + cursor.roots();
 				long pageLiterals = cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
 				// Decline continuations and overlapping ranges before admitting any correction.
-				if (first < 0 || end < first || end > domain.keyCount() || at > 0 && first < gaps[at - 1]
-						|| domain.quadsBeforeKey(end) - domain.quadsBeforeKey(first) != cursor.quads()
-						|| pageLiterals < 0 || pageLiterals >= cursor.quads()) {
-					return null;
+				if (first < 0 || end < first || end > domain.keyCount()) {
+					return mixedRefusal(predicate, "mixed-invalid-root-range");
+				}
+				if (at > 0 && first < gaps[at - 1]) {
+					return mixedRefusal(predicate, "mixed-overlapping-gaps");
+				}
+				if (domain.quadsBeforeKey(end) - domain.quadsBeforeKey(first) != cursor.quads()) {
+					return mixedRefusal(predicate, "mixed-page-weight-mismatch");
+				}
+				if (pageLiterals < 0 || pageLiterals >= cursor.quads()) {
+					return mixedRefusal(predicate, "mixed-invalid-literal-weight");
 				}
 				gaps[at++] = first;
 				gaps[at++] = end;
@@ -178,24 +196,25 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					if (kind == ValueIds.TERM_KIND_LITERAL) {
 						if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING) {
 							if (KernelRuntime.packedStringLength(ValueIds.getValue(id)) < 0) {
-								return null;
+								return mixedRefusal(predicate, "mixed-invalid-packed-string");
 							}
 							continue;
 						}
 						var type = ValueIds.coreDatatypeOfCoreLiteral(id);
 						if (type != CoreDatatype.XSD.STRING && type != CoreDatatype.RDF.LANGSTRING
 								&& type != CoreDatatype.RDF.DIRLANGSTRING) {
-							return null;
+							return mixedRefusal(predicate, "mixed-unsupported-datatype");
 						}
 						continue;
 					}
 					if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE) {
-						return null;
+						return mixedRefusal(predicate, "mixed-unsupported-resource");
 					}
 					if (used == keys.length) {
 						if (literals >= 0 || used == BATCH_SIZE
 								|| !charge.tryGrowSearchHeap(stagingBytes(2 * used) - stagingBytes(used))) {
-							return null;
+							return mixedRefusal(predicate, literals >= 0 ? "mixed-excess-resources"
+									: used == BATCH_SIZE ? "mixed-resource-limit" : "mixed-gap-growth-refused");
 						}
 						keys = Arrays.copyOf(keys, 2 * used);
 					}
@@ -203,12 +222,18 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					removed -= cursor.rootQuadCount(i);
 				}
 				if (removed != 0 || weight <= 0) {
-					return null;
+					return mixedRefusal(predicate, removed != 0 ? "mixed-resource-weight-mismatch"
+							: "mixed-no-literal-weight");
 				}
 			}
-			if (at != gaps.length || used == 0 || literals >= 0
-					&& (used != distinct || stats.objectKindCount(predicate, mask, false) != weight)) {
-				return null;
+			if (at != gaps.length || used == 0) {
+				return mixedRefusal(predicate, used == 0 ? "mixed-no-resources" : "mixed-gap-count-mismatch");
+			}
+			if (literals >= 0 && used != distinct) {
+				return mixedRefusal(predicate, "mixed-resource-count-mismatch");
+			}
+			if (literals >= 0 && stats.objectKindCount(predicate, mask, false) != weight) {
+				return mixedRefusal(predicate, "mixed-literal-weight-mismatch");
 			}
 			if (keys.length != used) {
 				keys = Arrays.copyOf(keys, used);
@@ -217,12 +242,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			Arrays.sort(keys);
 			for (int i = 1; i < used; i++) {
 				if (keys[i - 1] == keys[i]) {
-					return null;
+					return mixedRefusal(predicate, "mixed-duplicate-resource");
 				}
 			}
 			try (var index = LmdbCharacterSummary.missingMixed(account, weight, plane.sum)) {
 				if (index == null) {
-					return null;
+					return mixedRefusal(predicate, "mixed-character-allocation-refused");
 				}
 				var result = new LmdbLexicalChanges(index, keys, charge, gaps);
 				retained = true;
@@ -233,6 +258,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				charge.close();
 			}
 		}
+	}
+
+	private static LmdbLexicalChanges mixedRefusal(long predicate, String reason) {
+		LmdbLexicalCoverage.restoreMixedDecision(predicate, reason);
+		return null;
 	}
 
 	void writeSnapshot(DataOutput out) throws IOException {
@@ -273,7 +303,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	// A mixed base can re-index its literals without resolving any correction through the new dictionary.
-	// Decline signed literal changes and stale exception sets, even if the original had the same cardinality.
+	// Verify each residual ID and the exact remaining weight, including on equal-cardinality replacements.
 	boolean coversResources(KeyDomain domain, long quads) {
 		return coversExceptions(domain, quads, false);
 	}
@@ -309,8 +339,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			long key = keyAt(i);
 			int kind = ValueIds.termKind(key);
 			if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE
-					&& !(compact && kind == ValueIds.TERM_KIND_LITERAL
-							&& LmdbCompactLiteralPostings.inlineException(key))) {
+					&& !(kind == ValueIds.TERM_KIND_LITERAL
+							&& (!compact || LmdbCompactLiteralPostings.inlineException(key)))) {
 				return false;
 			}
 			long rank = domain.lowerBoundOrdinal(key);
@@ -480,15 +510,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			int slot, LmdbAdjacencyMemoryAccount account) {
 		boolean compact = LmdbCompactLiteralPostings.eligible(domain.keyCount());
 		if (compact && !workers.hasPostingSource(slot)) {
-			return null;
+			return decline(workers, slot, "compact-no-posting-source");
 		}
-		return mixedPages(plane, domain, account, compact,
+		return mixedPages(plane, domain, account, compact, workers, slot,
 				(covered, resources) -> workers.combineCharacters(slot, covered, resources));
 	}
 
 	static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbAdjacencyMemoryAccount account,
 			LongFunction<LmdbCharacterSummary> completeLiterals) {
-		return mixedPages(plane, domain, account, false, (covered, resources) -> completeLiterals.apply(covered));
+		return mixedPages(plane, domain, account, false, null, -1,
+				(covered, resources) -> completeLiterals.apply(covered));
 	}
 
 	@FunctionalInterface
@@ -496,18 +527,30 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		LmdbCharacterSummary combine(long quads, int resources);
 	}
 
+	private static LmdbLexicalChanges decline(LmdbLanguageHistogram.Worker workers, int slot, String reason) {
+		if (workers != null) {
+			workers.postingFailure(slot, reason);
+		}
+		return null;
+	}
+
 	private static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbAdjacencyMemoryAccount account,
-			boolean compact, LiteralSummary completeLiterals) {
-		if (plane.literals == 0 && !compact || plane.pages - plane.literals > BATCH_SIZE
-				|| plane.known != plane.pages) {
-			return null;
+			boolean compact, LmdbLanguageHistogram.Worker workers, int slot, LiteralSummary completeLiterals) {
+		if (plane.known != plane.pages) {
+			return decline(workers, slot, "mixed-missing-pages");
+		}
+		if (plane.literals == 0 && !compact) {
+			return decline(workers, slot, "mixed-no-literal-pages");
+		}
+		if (plane.pages - plane.literals > BATCH_SIZE) {
+			return decline(workers, slot, "mixed-page-limit");
 		}
 		// Reserve both the staging and final arrays as corrections arrive. A small mixed
 		// tail should not require two full 4,096-key arrays to retain its posting owner.
 		int capacity = 16;
 		var charge = account.tryChargeSearch(stagingBytes(capacity));
 		if (charge == null) {
-			return null;
+			return decline(workers, slot, "mixed-correction-allocation-refused");
 		}
 		boolean retained = false;
 		try {
@@ -524,19 +567,19 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				}
 				var cursor = domain.pageCursor(page, page + 1L);
 				if (!cursor.advance()) {
-					return null;
+					return decline(workers, slot, "mixed-missing-page");
 				}
 				long excluded = cursor.quads() - cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
-				if (excluded == 0 && !compact) {
-					return null;
-				}
+				boolean exceptional = excluded != 0;
 				for (int i = 0; i < cursor.roots(); i++) {
 					long id = cursor.rootAt(i);
 					if (ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL) {
-						if (!compact || !LmdbCompactLiteralPostings.inlineException(id)) {
+						if (workers == null || !LmdbCompactLiteralPostings.inlineException(id)
+								&& !workers.deferred(slot, id)) {
 							continue;
 						}
 						// Charge the weight of every fragment, but schedule the physical ID just once.
+						exceptional = true;
 						excluded += cursor.rootQuadCount(i);
 					}
 					if (used > 0 && keys[used - 1] == id) {
@@ -544,16 +587,19 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					}
 					if (used == capacity) {
 						if (capacity == BATCH_SIZE) {
-							return null;
+							return decline(workers, slot, "mixed-correction-limit");
 						}
 						int next = Math.min(BATCH_SIZE, capacity * 2);
 						if (!charge.tryGrowSearchHeap(stagingBytes(next) - stagingBytes(capacity))) {
-							return null;
+							return decline(workers, slot, "mixed-correction-growth-refused");
 						}
 						keys = Arrays.copyOf(keys, next);
 						capacity = next;
 					}
 					keys[used++] = id;
+				}
+				if (!exceptional && !compact) {
+					return decline(workers, slot, "mixed-unproven-literal-page");
 				}
 				// A typed literal can contribute a posting without a string page proof. The compact
 				// merge below must independently cover every remaining root and its full weight.
@@ -561,7 +607,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 			try (var index = completeLiterals.combine(covered, used)) {
 				if (index == null || !index.hasTrigrams() && !(compact && index.hasCompactPostings())) {
-					return null;
+					return decline(workers, slot, "mixed-incomplete-postings");
 				}
 				// The correction stream uses signed binary search even for unsigned CSF keys.
 				Arrays.sort(keys, 0, used);

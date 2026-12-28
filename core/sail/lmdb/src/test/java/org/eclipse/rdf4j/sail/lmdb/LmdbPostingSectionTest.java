@@ -1860,7 +1860,20 @@ class LmdbPostingSectionTest {
 		void run() throws IOException;
 	}
 
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void releasedConstructionBudgetExtendsBeforeReopen() throws Exception {
+		seedUnfundedPair();
+		var complete = verifyExtension(2, null, true, null, true);
+		assertEquals(complete, verifyExtension(2, null));
+	}
+
 	private Object singleFundedOwner() throws Exception {
+		seedUnfundedPair();
+		return verifyExtension(1, null);
+	}
+
+	private void seedUnfundedPair() throws Exception {
 		seed();
 		var repository = new SailRepository(new LmdbStore(dir, config(false)));
 		try (var connection = repository.getConnection()) {
@@ -1878,7 +1891,6 @@ class LmdbPostingSectionTest {
 			repository.shutDown();
 		}
 		saveWithLimitedPostingRoom(12);
-		return verifyExtension(1, null);
 	}
 
 	private Object verifyExtension(int expectedOwners, Object previous) throws Exception {
@@ -1887,6 +1899,11 @@ class LmdbPostingSectionTest {
 
 	private Object verifyExtension(int expectedOwners, Object previous, boolean published, BeforeClose beforeClose)
 			throws Exception {
+		return verifyExtension(expectedOwners, previous, published, beforeClose, false);
+	}
+
+	private Object verifyExtension(int expectedOwners, Object previous, boolean published, BeforeClose beforeClose,
+			boolean releaseDuringBuild) throws Exception {
 		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
 		var side = dir.toPath().resolve("adjacency.snapshot.postings");
@@ -1895,13 +1912,18 @@ class LmdbPostingSectionTest {
 			var backing = store.getBackingStore();
 			direct = backing.directAdjacencyStore();
 			var account = direct.memoryAccount();
-			boolean first = expectedOwners == 1 && previous == null;
-			try (var hold = first ? account.tryCharge(MemoryKind.PENDING, account.availableBytes() - (60L << 20))
+			boolean first = releaseDuringBuild || expectedOwners == 1 && previous == null;
+			try (var hold = first
+					? account.tryCharge(MemoryKind.PENDING,
+							account.availableBytes() - (60L << 20))
 					: null) {
 				if (first) {
 					assertNotNull(hold);
-					// Limit owner selection, then return the budget before construction.
-					backing.valueStore().beforeLexicalWorkerForTest = hold::close;
+					// Both fixtures start with one forecast grant. The single-owner setup releases
+					// only enough headroom for the original builder and keeps pressure through extension.
+					long retained = hold.bytes() - (24L << 20);
+					backing.valueStore().beforeLexicalWorkerForTest = releaseDuringBuild ? hold::close
+							: () -> assertTrue(hold.adjustTo(retained));
 				}
 				assertTrue(direct.buildNowForTest());
 			} finally {
@@ -1911,7 +1933,8 @@ class LmdbPostingSectionTest {
 			var base = direct.publishedStateForTest().base();
 			var status = base.lexicalDiagnostics();
 			boolean repaired = first || expectedOwners == 2 && previous != null;
-			assertTrue(status.contains(repaired ? "postingRepairReads=" + (N + 2) + "," : "lexical=restored"), status);
+			long reads = (releaseDuringBuild ? 2L : 1L) * (N + 2);
+			assertTrue(status.contains(repaired ? "postingRepairReads=" + reads + "," : "lexical=restored"), status);
 			int owners = 0;
 			for (String name : List.of("urn:label", "urn:second")) {
 				long id = backing.valueStore().getId(connection.getValueFactory().createIRI(name));

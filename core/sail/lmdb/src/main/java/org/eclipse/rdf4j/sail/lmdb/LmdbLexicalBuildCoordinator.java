@@ -1443,7 +1443,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	// which do not shrink with the sample. If the combined forecast exceeds available space,
 	// prioritize domains too large for the run cache. Otherwise keep the smaller predicates
 	// eligible even when more heap would allow their entire scan to use compressed runs.
-	private Sampling postingSampling(ImmutablePagedQuadCsfIndex index) {
+	private Sampling postingSampling(ImmutablePagedQuadCsfIndex index, LmdbInMemoryAdjacencyIndex base) {
 		if (index == null) {
 			return new Sampling(0);
 		}
@@ -1513,14 +1513,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			// Preserve the priority sample and at least its full 64-byte-per-key forecast. Only
 			// the remainder is available to extra owners, including their concurrent fragments.
 			long priority = Math.max(sampleBytes, priorityKeys * 64);
-			offerMixed(index, available - priority, priority, selected);
+			offerMixed(index, base, available - priority, priority, selected);
 		}
 		return selected;
 	}
 
-	// The ordinary restore offer needs completely literal pages. When a single page
-	// contains exceptions, the initial scan can still collect and prove their identities.
-	private void offerMixed(ImmutablePagedQuadCsfIndex index, long spare, long priority, Sampling selected) {
+	// Reserve only spare capacity for predicates with a bounded set of resource exceptions.
+	private void offerMixed(ImmutablePagedQuadCsfIndex index, LmdbInMemoryAdjacencyIndex base, long spare,
+			long priority, Sampling selected) {
 		long perKey = 64 + Math.ceilDiv(64L * selected.anchors(), LmdbLexicalAnchors.ALL);
 		long metadata = 1024L + Math.ceilDiv(index.predicateCount(), 64L) * Long.BYTES;
 		if (spare < metadata + MIN_POSTING_KEYS * perKey || headCharge == null
@@ -1540,7 +1540,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			var domain = index.keyDomain(p, plane);
 			long keys = domain.keyCount();
 			if (keys >= MIN_POSTING_KEYS && keys < minimumPostingKeys && keys <= room
-					&& literalSource(p, plane) == 0 && characterSource(p, plane) == 0 && nearUniform(domain)) {
+					&& literalSource(p, plane) == 0 && characterSource(p, plane) == 0
+					&& nearUniform(domain, base, p)) {
 				predicates.set(p);
 				room -= keys;
 			}
@@ -1580,11 +1581,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	// Summary-only admission. Decoding, weight checks and the bounded correction list
 	// at publication still decide whether this domain can actually drive a search.
-	private boolean nearUniform(ImmutablePagedQuadCsfIndex.KeyDomain domain) {
+	private boolean nearUniform(ImmutablePagedQuadCsfIndex.KeyDomain domain, LmdbInMemoryAdjacencyIndex base,
+			int predicate) {
 		if (domain.pageCount() < 2) {
 			return false;
 		}
-		boolean mixed = false;
+		int mixedPages = 0;
+		long resources = 0;
 		var pages = domain.pageCursor();
 		while (pages.advance()) {
 			if (stop || Thread.currentThread().isInterrupted()) {
@@ -1597,15 +1600,29 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			long literals = pages.kindQuads(true, ValueIds.TERM_KIND_LITERAL);
 			if (literals != pages.quads()) {
-				if (mixed || pages.roots() > LmdbLexicalChanges.BATCH_SIZE
+				if (++mixedPages > LmdbLexicalChanges.BATCH_SIZE
 						|| pages.quads() - literals != pages.kindQuads(true, ValueIds.TERM_KIND_IRI)
 								+ pages.kindQuads(true, ValueIds.TERM_KIND_BNODE)) {
 					return false;
 				}
-				mixed = true;
+				resources += Math.min(pages.roots(), pages.quads() - literals);
 			}
 		}
-		return mixed;
+		if (mixedPages == 0 || mixedPages == domain.pageCount()) {
+			return false;
+		}
+		if (resources <= LmdbLexicalChanges.BATCH_SIZE) {
+			return true;
+		}
+		// Repeated edges and continuations can overstate the number of distinct corrections.
+		// Use the explicit incoming census when the page summaries alone cannot prove the bound.
+		if (base == null || base.planeStatistics() == null) {
+			return false;
+		}
+		long id = base.predicateCatalog().rawForOrdinal(predicate);
+		long literals = base.planeStatistics().objectKindCount(id, 1 << ValueIds.TERM_KIND_LITERAL, true);
+		return literals >= 0 && literals < domain.keyCount()
+				&& domain.keyCount() - literals <= LmdbLexicalChanges.BATCH_SIZE;
 	}
 
 	private static boolean unsupportedLiteral(long id) {
@@ -1713,20 +1730,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return 0;
 		}
 		boolean compact = summary.hasCompactPostings();
-		if (!compact && !summary.admitMixedPage(cursor.roots())) {
-			return 0;
-		}
 		int accepted = 0;
 		acc.collectRuns(null);
 		try {
 			for (int i = 0; i < cursor.roots() && !acc.unavailable(); i++) {
 				long id = cursor.rootAt(i);
 				boolean literal = ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL;
-				// Only the roots omitted from compact postings need a correction. Publication checks
+				// Only the roots omitted from postings need a correction. Publication checks
 				// their distinct IDs and the complete indexed weight across all workers.
-				if (compact && (!literal || LmdbCompactLiteralPostings.inlineException(id))) {
+				if (!literal || LmdbCompactLiteralPostings.inlineException(id)) {
 					if (!summary.admitMixedPage(1)) {
-						summary.discardCompact();
+						if (compact) {
+							summary.discardCompact();
+						}
 						break;
 					}
 					continue;
@@ -2151,7 +2167,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		if (!deferred) {
-			sampling = postingSampling(index);
+			sampling = postingSampling(index, base);
 		}
 		sealed = index;
 		generationStart = System.nanoTime();
@@ -2160,7 +2176,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		if (deferred) {
 			// The merge has now proved which predicates need only one physical posting index.
-			sampling = postingSampling(index);
+			sampling = postingSampling(index, base);
 			launchDeferredWorkers();
 		} else {
 			while (idle < workers) {
@@ -2204,13 +2220,56 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 			if (attached || table == null && !stop) {
-				LmdbLexicalCoverage.report(base, false, languageWorkers);
+				LmdbLexicalCoverage.report(base, false, languageWorkers, this);
 			}
 		} finally {
 			if (!attached && table != null) {
 				table.close();
 			}
 		}
+	}
+
+	// Classification runs only during the detailed census, after publication has drained the workers.
+	// Reuse the frozen owner and admission decisions. Current free space cannot explain an earlier refusal.
+	String postingDecision(int slot, long keys, LmdbPageSummaries.Plane domain) {
+		if (discarded) {
+			return "build-discarded";
+		}
+		if (mapIncomplete) {
+			return "fragment-map-incomplete";
+		}
+		if (processed == 0) {
+			return "no-pages-processed";
+		}
+		if (languageWorkers == null) {
+			return "no-language-workers";
+		}
+		int source = literalSource(slot / 4, slot % 4);
+		if (source == 0) {
+			source = characterSource(slot / 4, slot % 4);
+		}
+		if (source != 0) {
+			String failure = languageWorkers.postingFailure(source);
+			if (failure != null) {
+				return failure;
+			}
+			if (domain == null || domain.postingOrigin() != source) {
+				return "representative-coverage-failed";
+			}
+		}
+		if (sealed == null) {
+			return "no-sealed-domain";
+		}
+		if (keys >= MIN_POSTING_KEYS && keys < minimumPostingKeys
+				&& (mixedOffer == null || !mixedOffer.includes(source == 0 ? slot : source))
+				&& (keys < primaryDigitKeys() || !LmdbTrigramIndex.digitsEnabled())) {
+			return "below-priority-admission-threshold";
+		}
+		if (domain != null && domain.literals < domain.pages
+				&& slot % 4 != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return "mixed-inferred-plane";
+		}
+		return null;
 	}
 
 	private void install(LmdbInMemoryAdjacencyIndex base, int predicateCount, LmdbPageSummaries table) {
@@ -2282,6 +2341,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 									known ? (int) (f.data[i + WORDS - 1] >>> 32) : -1);
 						}
 						if (!installedPage) {
+							if (complete && languageWorkers != null && !LmdbAdjacencyPlane.isOutgoing(plane)) {
+								languageWorkers.postingFailure(slot, eligiblePage || f.data[i + 5] == -1
+										? "page-allocation-refused"
+										: "page-coverage-failed");
+							}
 							if (eligiblePage) {
 								refusals++;
 							}

@@ -4907,6 +4907,10 @@ final class LmdbNativeKernelEmitter {
 			}
 			for (int i = NativeLexicalProbe.scalarCount(probe) + 1; i < probe.length; i++) {
 				requireBit(pairs, probe[i]);
+				int hash = probe[i] - NativeLexicalProbe.LOWER_SCALAR_WORD * Long.SIZE;
+				if (hash >= 0 && hash < 4096) {
+					requireBit(group, NativeLexicalProbe.LOWER_GROUP_WORD * Long.SIZE + (hash >>> 1));
+				}
 			}
 			return wordTest(name, shard, group, pairs);
 		}

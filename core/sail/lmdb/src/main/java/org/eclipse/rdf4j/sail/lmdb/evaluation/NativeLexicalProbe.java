@@ -120,10 +120,10 @@ public final class NativeLexicalProbe {
 	// A wildcard breaks adjacency. No positions from separate literal runs can form a required pair.
 	static int[] encode(NativeLexicalOps op) {
 		int width = op.literalWidth();
-		if (width == 0 || width == 1 && op.literalPoint(0) < 0x400) {
+		if (width == 0) {
 			return null;
 		}
-		int[] words = new int[width * 3];
+		int[] words = new int[width * 5];
 		int end = 1;
 		for (int i = 0; i < width; i++) {
 			int point = op.literalPoint(i);
@@ -140,6 +140,25 @@ public final class NativeLexicalProbe {
 				end = append(words, firstPair, end, pairHash(previous, point));
 			}
 			previous = point;
+		}
+		// Lowercase masks cover all code points, including those below the raw band cutoff.
+		// Use absolute shard bit offsets so both backends share the ordinary pair-array lookup.
+		// The writer adds both sigma forms and expands dotted I, whose outgoing edge starts
+		// at the combining dot. The shared trigrams below use simple lowercase instead.
+		int firstLower = end;
+		int left = -1;
+		for (int i = 0; i < width; i++) {
+			int point = op.literalPoint(i);
+			if (point < 0) {
+				left = -1;
+				continue;
+			}
+			int lower = Character.toLowerCase(point);
+			end = append(words, firstLower, end, LOWER_SCALAR_WORD * Long.SIZE + scalarHash(lower));
+			if (left >= 0) {
+				end = append(words, firstLower, end, LOWER_PAIR_WORD * Long.SIZE + pairHash(left, lower));
+			}
+			left = point == 'İ' ? 0x0307 : lower;
 		}
 		// Keep triples after the cheaper pair checks. Dots break the literal run.
 		int firstTriple = end;

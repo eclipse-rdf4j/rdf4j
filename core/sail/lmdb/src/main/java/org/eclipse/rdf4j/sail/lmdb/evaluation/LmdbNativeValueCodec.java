@@ -845,6 +845,18 @@ final class LmdbNativeValueCodec {
 		private final ValueStore store;
 		private final byte[] positions;
 		private int packedRoots;
+		private long mappedStarts;
+		private long mappedRuns;
+		private long previousPage;
+
+		void reportPages(NativeLmdbQuerySource source, long predicate, TupleExpr target) {
+			if (mappedStarts > 0) {
+				LmdbNativeExplain.addRuntimeMetric(target, "dictionaryMappedStartsActual", mappedStarts);
+				LmdbNativeExplain.addRuntimeMetric(target, "dictionaryMappedPageRunsActual", mappedRuns);
+				LmdbNativeFilteredScanQuote.observePages(source, predicate, mappedStarts, mappedRuns);
+			}
+		}
+
 		private int next;
 		private long sum;
 
@@ -993,11 +1005,21 @@ final class LmdbNativeValueCodec {
 				return store.tryReadDictionaryBatch(ids, count, this);
 			} catch (IOException e) {
 				throw new SailException(e);
+			} finally {
+				previousPage = 0;
 			}
 		}
 
 		@Override
 		public Boolean read(long address, int length) {
+			// One read barrier per batch. Count revisits, including each batch start, without
+			// comparing across leases. These are mapped record starts, not faults or overflow pages.
+			long page = address / MemoryUtil.PAGE_SIZE;
+			mappedStarts++;
+			if (next == 0 || page != previousPage) {
+				mappedRuns++;
+				previousPage = page;
+			}
 			// Keep long records on the scalar path so they cannot monopolize a batched read barrier.
 			if (length > LmdbNativeStringMatcher.CHUNK_BYTES) {
 				return false;

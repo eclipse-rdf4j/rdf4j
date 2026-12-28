@@ -56,6 +56,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	long missingPages;
 	private boolean refused;
 	private LmdbPageSummaries replaced;
+	private boolean deferMissing;
 
 	private LmdbPageSummaries(int size, LmdbAdjacencyMemoryAccount account, Charge charge) {
 		planes = new Plane[size];
@@ -295,6 +296,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		discardUnfundedMixed();
 		for (int slot = 0; slot < planes.length; slot++) {
 			if (missingOwner(slot)) {
+				LmdbLexicalCoverage.restoreDecision(slot, "existing-postings-only");
 				LmdbLexicalChanges.postings(planes[slot]).cancelPostingRepair();
 			}
 		}
@@ -312,40 +314,60 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	// Called on the verified private base, after loading any compatible companion and projections.
 	// Give previously funded owners priority. Do not reinterpret omissions in an older partial companion.
-	boolean admitMissingOwners(LmdbInMemoryAdjacencyIndex base, boolean loadedCompanion) {
-		long room = LmdbLexicalBuildCoordinator.repairKeyCapacity(account);
+	boolean admitMissingOwners(LmdbInMemoryAdjacencyIndex base) {
+		boolean incumbent = false;
 		for (int slot = 0; slot < planes.length; slot++) {
 			if (needsPostingRepair(slot) && !missingOwner(slot)) {
-				room = loadedCompanion ? 0 : Math.max(0, room - base.keyDomain(slot / 4, slot % 4).keyCount());
+				incumbent = true;
+				break;
 			}
 		}
+		// Protect previously funded owners first. When none need repair, seed the first
+		// wave at the original conservative price. Revisit overflow after the wave drains.
+		long room = LmdbLexicalBuildCoordinator.repairKeyCapacity(account);
 		boolean admitted = false;
-		// Preserve the existing order for direct and dictionary-only mixed owners.
-		// Offer the remaining capacity to mixed owners that also have packed text.
-		for (int pass = 0; pass < 3; pass++) {
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (!missingOwner(slot)) {
+				continue;
+			}
+			var p = planes[slot];
+			if (p.changes != null && base.planeStatistics()
+					.inlineLiteralRoots(base.predicateCatalog().rawForOrdinal(slot / 4)) < 0) {
+				declineMissing(slot, "unknown-inline-count");
+				continue;
+			}
+			long count = base.keyDomain(slot / 4, slot % 4).keyCount();
+			if (!incumbent && count <= room) {
+				room -= count;
+				LmdbLexicalChanges.postings(p).requestRegularRepair();
+				admitted = true;
+			} else {
+				deferMissing = true;
+			}
+		}
+		if (deferMissing) {
 			for (int slot = 0; slot < planes.length; slot++) {
-				var p = planes[slot];
-				if (!missingOwner(slot) || (p.changes == null) != (pass == 0)) {
-					continue;
-				}
-				long inline = pass == 0 ? 0
-						: base.planeStatistics()
-								.inlineLiteralRoots(base.predicateCatalog().rawForOrdinal(slot / 4));
-				if ((pass == 2) != (inline > 0)) {
-					continue;
-				}
-				long count = base.keyDomain(slot / 4, slot % 4).keyCount();
-				if (count <= room && inline >= 0) {
-					room -= count;
-					admitted = true;
-				} else if (p.changes != null && p.changes.derived()) {
-					releaseProvisionalMixed(p);
-				} else {
-					LmdbLexicalChanges.postings(p).cancelPostingRepair();
+				if (missingOwner(slot)) {
+					if (incumbent || admitted) {
+						LmdbLexicalCoverage.restoreDecision(slot, "deferred-until-refresh");
+					} else {
+						declineMissing(slot, "forecast-capacity");
+					}
 				}
 			}
+			return incumbent || admitted;
 		}
 		return admitted;
+	}
+
+	private void declineMissing(int slot, String reason) {
+		var p = planes[slot];
+		LmdbLexicalCoverage.restoreDecision(slot, reason);
+		if (p.changes != null && p.changes.derived()) {
+			releaseProvisionalMixed(p);
+		} else {
+			LmdbLexicalChanges.postings(p).cancelPostingRepair();
+		}
 	}
 
 	// Count physical owners before the first wave can consume headroom. A borrower may
@@ -354,7 +376,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		long keys = 0;
 		long lanes = 0;
 		for (int slot = 0; slot < planes.length; slot++) {
-			if (needsPostingRepair(slot)) {
+			if (needsPostingRepair(slot) && !(deferMissing && missingOwner(slot))) {
 				long count = base.keyDomain(slot / 4, slot % 4).keyCount();
 				// Compact builders use no ordinary anchor sampling budget.
 				if (!LmdbLexicalChanges.postings(planes[slot]).needsCompactRepair()) {
@@ -386,7 +408,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		try {
 			// Allocate only the original owners. Borrowers may have different page boundaries.
 			for (int slot = 0; slot < planes.length; slot++) {
-				if (!needsPostingRepair(slot)) {
+				if (!needsPostingRepair(slot) || deferMissing && missingOwner(slot)) {
 					continue;
 				}
 				var source = planes[slot];
@@ -395,20 +417,27 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				var target = table.allocate(slot, source.pages);
 				if (target == null) {
+					LmdbLexicalCoverage.restoreDecision(slot, "plane-allocation-refused");
 					return false;
 				}
-				if (source.changes == null) {
-					target.characters = source.characters.copyForPostingRepair(account, false);
-				} else {
-					target.changes = source.changes.copyForPostingRepair(account);
-				}
-				var index = LmdbLexicalChanges.postings(target);
+				var index = copyOwner(slot, source, target);
 				if (index == null || !repair.add(base, slot, index, target.changes)) {
 					return false;
 				}
 			}
 			if (!repair.finish()) {
 				return false;
+			}
+			if (deferMissing) {
+				repair.releasePrimary();
+				for (int slot = 0; slot < planes.length; slot++) {
+					if (!repair.current()) {
+						return false;
+					}
+					if (missingOwner(slot)) {
+						table.tryAdditional(base, repair, slot, planes[slot]);
+					}
+				}
 			}
 			boolean recovered = false;
 			for (int slot = 0; slot < planes.length; slot++) {
@@ -417,7 +446,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 					continue;
 				}
 				var index = LmdbLexicalChanges.postings(source);
-				if (index == null || !index.needsPostings()) {
+				int ownerSlot = source.postingOrigin() < 0 ? slot : source.postingOrigin();
+				if (index == null || !index.needsPostings()
+						|| deferMissing && index.missingPostings()
+								&& (table.planes[ownerSlot] == null
+										|| table.planes[ownerSlot] == planes[ownerSlot])) {
 					table.share(slot, source);
 					continue;
 				}
@@ -486,6 +519,49 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	private LmdbCharacterSummary copyOwner(int slot, Plane source, Plane target) {
+		if (source.changes == null) {
+			target.characters = source.characters.copyForPostingRepair(account, false);
+		} else {
+			target.changes = source.changes.copyForPostingRepair(account);
+		}
+		var index = LmdbLexicalChanges.postings(target);
+		if (index == null) {
+			LmdbLexicalCoverage.restoreDecision(slot, "owner-copy-refused");
+		}
+		return index;
+	}
+
+	// A failed optional build must neither cancel the primary wave nor leave a partial index.
+	private void tryAdditional(LmdbInMemoryAdjacencyIndex base, LmdbPostingRepair repair, int slot, Plane source)
+			throws IOException {
+		if (LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.known != source.pages) {
+			LmdbLexicalCoverage.restoreDecision(slot, "incomplete-page-proof");
+			return;
+		}
+		long count = base.keyDomain(slot / 4, slot % 4).keyCount();
+		if (count > LmdbLexicalBuildCoordinator.repairKeyCapacity(account)) {
+			LmdbLexicalCoverage.restoreDecision(slot, "retained-capacity");
+			return;
+		}
+		var target = allocate(slot, source.pages, true);
+		if (target == null) {
+			LmdbLexicalCoverage.restoreDecision(slot, "plane-allocation-refused");
+			return;
+		}
+		boolean accepted = false;
+		try {
+			var index = copyOwner(slot, source, target);
+			accepted = index != null && repair.additional(base, slot, count, index, target.changes);
+		} finally {
+			if (!accepted) {
+				planes[slot] = null;
+				bytes -= target.bytes;
+				target.close();
+			}
+		}
+	}
+
 	// Stage each owner once. Keep the primary proofs on any failure.
 	void readRecovered(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base, LmdbSnapshotFiles.Work work,
 			byte[] compactStamp) throws IOException {
@@ -495,7 +571,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging)) {
 			var pending = new LmdbTrigramIndex[planes.length];
 			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
-			var stale = typed ? new boolean[planes.length] : null;
+			var stale = typed ? new byte[planes.length] : null;
 			try {
 				int last = -1;
 				long total = bytes;
@@ -520,7 +596,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 						byte[] saved = in.readNBytes(compactStamp.length);
 						if (!MessageDigest.isEqual(saved, compactStamp)) {
 							in.postings.skip();
-							stale[slot] = true;
+							stale[slot] = 1;
 							last = slot;
 							continue;
 						}
@@ -539,6 +615,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 						LmdbSnapshotCodec.check(kind == 0);
 						owner.verifyRecovered(in);
 						if (work.staleRegularStamp) {
+							LmdbSnapshotCodec.check(typed);
+							stale[slot] = 2;
 							in.postings.skip();
 							last = slot;
 							continue;
@@ -568,7 +646,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 						plane.bytes += compact[i].bytes();
 						LmdbLexicalChanges.postings(plane).adoptCompact(compact[i]);
 						compact[i] = null;
-					} else if (typed && stale[i] && !work.refusedCompact) {
+					} else if (typed && stale[i] == 2 && !work.refusedCompact) {
+						LmdbLexicalChanges.postings(plane).requestRegularRepair();
+					} else if (typed && stale[i] == 1 && !work.refusedCompact) {
 						// Never overwrite a better image after this reader refused a different slot.
 						LmdbLexicalChanges.postings(plane).requestCompactRepair();
 						work.repairCompact = true;
@@ -637,13 +717,20 @@ final class LmdbPageSummaries implements AutoCloseable {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		for (int slot = plane; slot < planes.length; slot += 4) {
 			var p = planes[slot];
-			if (p == null || p.characters != null || p.changes != null || p.firstSlot >= 0
-					|| p.known != p.pages || p.literals == 0 || p.pages <= p.literals
-					|| p.pages - p.literals > LmdbLexicalChanges.BATCH_SIZE || p.sum < 0) {
+			if (p == null || p.characters != null || p.changes != null) {
 				continue;
 			}
 			var domain = base.keyDomain(slot / 4, plane);
 			if (domain.keyCount() < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
+				continue;
+			}
+			if (p.firstSlot >= 0 || p.known != p.pages || p.literals == 0 || p.pages <= p.literals
+					|| p.pages - p.literals > LmdbLexicalChanges.BATCH_SIZE || p.sum < 0) {
+				LmdbLexicalCoverage.restoreDecision(slot, p.firstSlot >= 0 ? "shared-owner"
+						: p.known != p.pages ? "incomplete-page-proof"
+								: p.literals == 0 ? "no-literal-pages"
+										: p.pages <= p.literals ? "no-exception-pages"
+												: p.sum < 0 ? "negative-length-subtotal" : "too-many-exception-pages");
 				continue;
 			}
 			long id = base.predicateCatalog().rawForOrdinal(slot / 4);
@@ -809,6 +896,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 						|| p.known != p.pages || p.literals == 0 || p.literals == p.pages
 						|| !p.changes.coversResources(base.keyDomain(slot / 4, slot % 4), quads))) {
 					LmdbSnapshotCodec.check(!in.requireExistingPostings || index.missingPostings());
+					LmdbLexicalCoverage.restoreDecision(slot, original != null ? "corrected-borrower"
+							: !LmdbTrigramIndex.unicodeEnabled() ? "unicode-disabled"
+									: p.known != p.pages ? "incomplete-page-proof"
+											: p.literals == 0 ? "no-literal-pages"
+													: p.literals == p.pages ? "no-exception-pages"
+															: "exception-coverage-failed");
 					index.cancelPostingRepair();
 				}
 				size = p.changes.bytes();
@@ -816,6 +909,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (original != null && original.changes != null) {
 					LmdbSnapshotCodec
 							.check(!in.requireExistingPostings || !index.needsPostings() || index.missingPostings());
+					if (index.needsPostings()) {
+						LmdbLexicalCoverage.restoreDecision(slot, "corrected-owner-alias");
+					}
 					index.cancelPostingRepair();
 				}
 				LmdbSnapshotCodec.check(index.covers(quads));
@@ -826,6 +922,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& base.keyDomain(slot / 4, slot % 4)
 								.keyCount() >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
 					index.offerMissingPostings();
+					if (!index.needsPostings()) {
+						LmdbLexicalCoverage.restoreDecision(slot, index.postingFailure == null
+								? "mixed-or-empty-character-owner"
+								: index.postingFailure);
+					}
 				}
 				p.characters = index.retain();
 				size = index.bytes();
@@ -1275,8 +1376,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 				for (int i = 1 + NativeLexicalProbe.scalarCount(probe); i < probe.length; i++) {
 					int bit = probe[i];
 					if ((groups.pairs.bits[first + (bit >>> 6)] & (1L << bit)) == 0) {
-						return bit >>> 6 >= NativeLexicalProbe.TRIGRAM_WORD
-								? ShardResult.TRIGRAM
+						int word = bit >>> 6;
+						if (word >= NativeLexicalProbe.TRIGRAM_WORD) {
+							return ShardResult.TRIGRAM;
+						}
+						return word >= NativeLexicalProbe.LOWER_SCALAR_WORD
+								? ShardResult.SCALAR
 								: ShardResult.BIGRAM;
 					}
 				}
@@ -1685,7 +1790,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 						result = compiled.shardResult(origin.data, base, bits, pairBase);
 					} else {
 						result = compiled.excludesShard(origin.data, base, bits, pairBase)
-								? ShardResult.OTHER : ShardResult.PASS;
+								? ShardResult.OTHER
+								: ShardResult.PASS;
 					}
 				}
 				if (counters != null) {
@@ -1694,9 +1800,6 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (result != ShardResult.PASS) {
 					return limit;
 				}
-			}
-			if (minimum == 0 && NativeLexicalProbe.scalarCount(probe) == 0) {
-				return 0;
 			}
 			var groups = origin == null ? null : origin.groups;
 			int count = 0;
@@ -1743,6 +1846,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (groups != null && groups.excludesHash(original, word >>> 8 & 4095)
 						|| complete && block.excludes(10 + (word >>> 20 & 7), word >>> 23)) {
 					return true;
+				}
+			}
+			if (groups != null) {
+				// The lower scalar words follow the pair masks in a shard. Each group
+				// folds adjacent shard bits together and stores them after its raw words.
+				for (int i = 1 + NativeLexicalProbe.scalarCount(probe); i < probe.length; i++) {
+					int hash = probe[i] - NativeLexicalProbe.LOWER_SCALAR_WORD * Long.SIZE;
+					if (hash >= 0 && hash < SCALAR_HASH_WORDS * Long.SIZE
+							&& groups.excludesHash(original, SCALAR_HASH_WORDS * Long.SIZE + hash)) {
+						return true;
+					}
 				}
 			}
 			return false;
@@ -2022,9 +2136,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private Charge reserve(long size) {
+		return reserve(size, false);
+	}
+
+	private Charge reserve(long size, boolean optional) {
 		var charge = LmdbAdjacencyMemoryAccount.fitsHeap(size) ? account.tryCharge(MemoryKind.JAVA_METADATA, size)
 				: null;
-		refused |= charge == null;
+		refused |= !optional && charge == null;
 		return charge;
 	}
 
@@ -2033,10 +2151,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private Plane allocate(int slot, long count) {
+		return allocate(slot, count, false);
+	}
+
+	private Plane allocate(int slot, long count, boolean optional) {
 		if (count <= 0 || count > Integer.MAX_VALUE - GROUP) {
 			return null;
 		}
-		var charge = reserve(planeBytes(count));
+		var charge = reserve(planeBytes(count), optional);
 		if (charge == null) {
 			return null;
 		}

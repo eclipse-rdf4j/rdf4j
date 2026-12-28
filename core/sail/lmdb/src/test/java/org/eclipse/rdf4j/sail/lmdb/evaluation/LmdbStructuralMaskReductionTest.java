@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -173,13 +174,13 @@ class LmdbStructuralMaskReductionTest {
 	}
 
 	@Test
-	void unsupportedNeedleDoesNotRequestShardOrPageProofs() {
+	void latinScalarRequestsShardAndPageProofsBeforeExactMembership() {
 		var pages = pages(3);
 		try (var bound = bind(contains("a"));
 				var cursor = StructuralCountCursor.open(view, 0, -1, false, false, bound, true, -1, null)) {
 			assertThat(cursor.degree(12)).isEqualTo(7);
-			verify(pages, never()).trySkipShardPages(any());
-			verify(view, never()).lexicalMaskGap(anyLong(), any(), anyInt());
+			verify(pages, atLeastOnce()).trySkipShardPages(any());
+			verify(view).lexicalMaskGap(2L, NativeLexicalOps.contains("a").probe(), 1);
 		}
 	}
 

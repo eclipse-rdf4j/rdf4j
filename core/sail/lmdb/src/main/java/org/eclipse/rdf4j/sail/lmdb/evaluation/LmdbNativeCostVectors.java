@@ -1296,6 +1296,8 @@ final class LmdbNativeCostVectors {
 								double visits = Math.ceil(batched / LmdbNativeValueCodec.DictionaryBatch.WIDTH);
 								evaluations -= Math.max(0D, batched - visits);
 								double residual = Math.min(batched, unverified);
+								filterWork = filterWork.plus(LmdbNativeFilteredScanQuote.pageWork(row.source,
+										root.p.constant, residual, prefixBounds.high()));
 								filterWork = filterWork.plus(boundedRows(Feature.DECODED_ROW, residual,
 										new LmdbNativeWork.RowBounds(0, prefixBounds.high())));
 							}

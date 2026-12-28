@@ -63,6 +63,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private int used;
 	private boolean sealed;
 	private boolean dictionaryBacked;
+	private String failure;
+
+	String failure() {
+		return failure;
+	}
+
+	private boolean decline(String reason) {
+		failure = reason;
+		return false;
+	}
 
 	// Price fresh construction separately from the ability to read or repair a verified owner.
 	// Explicit enablement keeps the smallest useful populations available for repeated probes.
@@ -333,15 +343,18 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	boolean add(long id, char[] text, int units) {
 		boolean reference = ValueIds.isLiteralReference(id);
 		if (sealed || !supported(id)) {
-			return false;
+			return decline("compact-unsupported-root");
 		}
 		if (roots > 0 && ids[roots - 1] == id) {
 			return true; // One immutable root can continue on a second page.
 		}
 		if (roots >= domainKeys || roots > 0 && ids[roots - 1] > id) {
-			return false;
+			return decline("compact-root-order-or-width");
 		}
-		if (roots == ids.length && !growIds() || !append(text, units, true)) {
+		if (roots == ids.length && !growIds()) {
+			return decline("compact-root-growth-refused");
+		}
+		if (!append(text, units, true)) {
 			return false;
 		}
 		dictionaryBacked |= reference;
@@ -362,7 +375,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				fold = true;
 			}
 			if (!windows.advance(asciiLower(scalar))) {
-				return false;
+				return decline("compact-unsupported-scalar");
 			}
 			i += Character.charCount(scalar);
 			long gram = windows.gram(3);
@@ -370,7 +383,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if ((slab == null ? used == entries.length
 						: (long) (used - nativeStart) * Integer.BYTES == nativeEntries.byteSize())
 						&& !grow()) {
-					return false;
+					return decline(used > Integer.MAX_VALUE / 2 ? "compact-event-limit"
+							: "compact-event-growth-refused");
 				}
 				int entry = key(gram) | roots;
 				if (slab == null) {
@@ -387,7 +401,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// neighbouring characters, so append the actual transformed string as well.
 		long scratch = 256L + 32L * units;
 		if (!charge.tryGrowSearchHeap(scratch)) {
-			return false;
+			return decline("compact-fold-scratch-refused");
 		}
 		try {
 			char[] folded = new String(text, 0, units).toLowerCase(Locale.ROOT).toCharArray();
@@ -399,6 +413,18 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	static LmdbCompactLiteralPostings merge(LmdbAdjacencyMemoryAccount account, LmdbCompactLiteralPostings[] parts,
 			int resources) {
+		return merge(account, parts, resources, null);
+	}
+
+	private static LmdbCompactLiteralPostings rejected(LmdbCharacterSummary result, String reason) {
+		if (result != null) {
+			result.postingFailure = reason;
+		}
+		return null;
+	}
+
+	static LmdbCompactLiteralPostings merge(LmdbAdjacencyMemoryAccount account, LmdbCompactLiteralPostings[] parts,
+			int resources, LmdbCharacterSummary result) {
 		int width = parts[0].domainKeys;
 		int mask = parts[0].ordinalMask;
 		int expected = width - resources;
@@ -407,7 +433,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		int maxRoots = 0;
 		for (var part : parts) {
 			if (part.sealed || part.domainKeys != width || part.ordinalMask != mask) {
-				return null;
+				return rejected(result, "compact-incompatible-fragments");
 			}
 			count += part.roots;
 			events += part.used;
@@ -415,12 +441,14 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		if (expected < 2 || count < expected || count > Integer.MAX_VALUE - 8L || events == 0
 				|| events > Integer.MAX_VALUE - 8L) {
-			return null;
+			return rejected(result, events == 0 ? "compact-no-events"
+					: expected < 2 ? "compact-too-few-roots"
+							: count < expected ? "compact-root-coverage-failed" : "compact-merge-limit");
 		}
 		// Domains may interleave. A continued root can occur in more than one worker.
 		try (var scratch = account.tryChargeSearch(mergeScratchBytes(count, maxRoots))) {
 			if (scratch == null) {
-				return null;
+				return rejected(result, "compact-merge-scratch-refused");
 			}
 			long[] sorted = new long[(int) count];
 			int at = 0;
@@ -436,11 +464,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				}
 			}
 			if (unique != expected) {
-				return null;
+				return rejected(result, "compact-distinct-root-coverage-failed");
 			}
 			var merged = allocate(account, expected, (int) events, mask);
 			if (merged == null) {
-				return null;
+				return rejected(result, "compact-merge-allocation-refused");
 			}
 			try {
 				System.arraycopy(sorted, 0, merged.ids, 0, expected);
@@ -463,7 +491,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 						merged.entries[merged.used++] = (entry & ~mask) | remap[entry & mask];
 					}
 				}
-				return merged.seal() ? merged : null;
+				return merged.seal() ? merged : rejected(result, merged.failure);
 			} finally {
 				if (!merged.sealed) {
 					merged.close();
@@ -478,16 +506,20 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	boolean seal(int resources) {
 		if (sealed || !dictionaryBacked || roots < 2 || roots != domainKeys - resources || used == 0) {
-			return false;
+			return decline(sealed ? "compact-already-sealed"
+					: !dictionaryBacked ? "compact-no-dictionary-roots"
+							: roots < 2 ? "compact-too-few-roots"
+									: roots != domainKeys - resources ? "compact-root-coverage-failed"
+											: "compact-no-events");
 		}
 		if (slab != null && !moveToHeap(used)) {
-			return false;
+			return decline("compact-seal-buffer-refused");
 		}
 		buildAccount = null;
 		// Reserve the transient primitive merge buffer before calling the JDK sort.
 		long retained = charge.bytes();
 		if (!charge.tryGrowSearchHeap(sortScratchBytes(used))) {
-			return false;
+			return decline("compact-sort-scratch-refused");
 		}
 		try {
 			Arrays.sort(entries, 0, used);

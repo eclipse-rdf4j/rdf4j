@@ -202,7 +202,7 @@ final class LmdbNativePageFilterIntegrationTest {
 						""").execute();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			String boundary = "АБВГДЕЖЗИЙКЛМНОПРСТУФХ";
+			String boundary = "АБВГДЕЖЗИЙКabc";
 			assertThat(NativeLexicalProbe.compile(NativeLexicalOps.contains(boundary))).hasSize(64);
 			try (var connection = repository.getConnection()) {
 				for (String needle : List.of("ЖQabc128", "ЖQabc129", "ЖQabc128", "ЖQabc1295", boundary,
@@ -321,7 +321,7 @@ final class LmdbNativePageFilterIntegrationTest {
 	private static void checkWordTest(int[] words, NativeLexicalProbe.WordTest test) {
 		long[] shard = new long[68 + 3];
 		long[] pairs = new long[NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS + 5];
-		long[] group = new long[32 + 7];
+		long[] group = new long[2 * NativeLexicalProbe.LOWER_GROUP_WORD + 7];
 		for (int i = 1; i <= NativeLexicalProbe.scalarCount(words); i++) {
 			int prefix = words[i] & 255;
 			int hash = words[i] >>> 8 & 4095;
@@ -331,6 +331,10 @@ final class LmdbNativePageFilterIntegrationTest {
 		}
 		for (int i = NativeLexicalProbe.scalarCount(words) + 1; i < words.length; i++) {
 			pairs[5 + (words[i] >>> 6)] |= 1L << words[i];
+			int hash = words[i] - NativeLexicalProbe.LOWER_SCALAR_WORD * Long.SIZE;
+			if (hash >= 0 && hash < 4096) {
+				group[7 + NativeLexicalProbe.LOWER_GROUP_WORD + (hash >>> 7)] |= 1L << (hash >>> 1);
+			}
 		}
 		assertThat(test.excludesShard(shard, 3, pairs, 5)).isFalse();
 		assertThat(test.excludesShard(shard, 3, null, 0)).isFalse();

@@ -1482,8 +1482,16 @@ final class LmdbNativePageFilterCursorTest {
 		var choices = LmdbNativeLexicalCandidates.anchors(new BooleanCombinationFilter(left, right, true), 1);
 		int[] expected = { (3 << 16) | 4, NativeLexicalProbe.scalar('Ж'), NativeLexicalProbe.scalar('あ'),
 				NativeLexicalProbe.scalar('漢'), NativeLexicalProbe.scalar('字'),
-				NativeLexicalProbe.pairHash('Ж', 'あ'), NativeLexicalProbe.pairHash('あ', 'Ж'),
-				NativeLexicalProbe.trigramHash('Ж', 'あ', 'Ж'), NativeLexicalProbe.pairHash('漢', '字') };
+				NativeLexicalProbe.pairHash('Ж', 'あ'),
+				NativeLexicalProbe.LOWER_SCALAR_WORD * 64 + NativeLexicalProbe.scalarHash('ж'),
+				NativeLexicalProbe.LOWER_SCALAR_WORD * 64 + NativeLexicalProbe.scalarHash('あ'),
+				NativeLexicalProbe.LOWER_PAIR_WORD * 64 + NativeLexicalProbe.pairHash('ж', 'あ'),
+				NativeLexicalProbe.pairHash('あ', 'Ж'),
+				NativeLexicalProbe.LOWER_PAIR_WORD * 64 + NativeLexicalProbe.pairHash('あ', 'ж'),
+				NativeLexicalProbe.trigramHash('Ж', 'あ', 'Ж'), NativeLexicalProbe.pairHash('漢', '字'),
+				NativeLexicalProbe.LOWER_SCALAR_WORD * 64 + NativeLexicalProbe.scalarHash('漢'),
+				NativeLexicalProbe.LOWER_SCALAR_WORD * 64 + NativeLexicalProbe.scalarHash('字'),
+				NativeLexicalProbe.LOWER_PAIR_WORD * 64 + NativeLexicalProbe.pairHash('漢', '字') };
 		when(view.lexicalMaskExcludesPage(eq(page), eq(expected))).thenReturn(true, false);
 		try (var program = new LmdbNativeLexicalCandidates.WildcardCandidates(planes, choices, row, null, null)) {
 			assertThat(program.candidateRows(page, 3)).containsOnly(0L);
@@ -2601,7 +2609,7 @@ final class LmdbNativePageFilterCursorTest {
 		});
 		var position = new AtomicInteger(-1);
 		var skipped = new AtomicInteger();
-		when(view.lexicalMaskGap(0L, new int[] { 2 << 16, NativeLexicalProbe.pairHash('C', 'a') }, 1)).thenReturn(1);
+		when(view.lexicalMaskGap(0L, NativeLexicalOps.contains("Ca").probe(), 1)).thenReturn(1);
 		when(pages.trySkipShardPages(any())).thenAnswer(call -> {
 			if (position.get() >= 2) {
 				return 0;
@@ -2801,7 +2809,7 @@ final class LmdbNativePageFilterCursorTest {
 		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
 		var operation = NativeLexicalOps.contains("ЖQ");
 		int[] expected = NativeLexicalProbe.compile(operation);
-		assertThat(expected).hasSize(3);
+		assertThat(expected).hasSize(6);
 		int[] generated = expected.clone();
 		when(view.lexicalMaskGap(eq(42L), any(), eq(3))).thenAnswer(call -> {
 			int[] words = call.getArgument(1);

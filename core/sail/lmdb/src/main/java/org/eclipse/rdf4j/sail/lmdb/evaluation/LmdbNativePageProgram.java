@@ -103,6 +103,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	private long candidatePredicate;
+	// The selected posting can belong to a sibling. Attribute dictionary reads to the scanned domain.
+	long dictionaryPredicate;
 	private NativeAdjacency candidateView;
 	private LmdbNativeStringMatcher.Recipe candidateRecipe;
 	private KernelRuntime.MemoryAccount candidateMemory;
@@ -1044,6 +1046,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			}
 		}
 		row.pageProgram = null;
+		if (dictionary != null) {
+			dictionary.reportPages(row.source, dictionaryPredicate, row.telemetryTarget);
+		}
 		var target = row.telemetryTarget;
 		if (generatedWords > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalGeneratedMaskWordsActual", generatedWords);

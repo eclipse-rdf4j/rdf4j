@@ -550,7 +550,13 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			}
 			if (characters[slot] == null) {
 				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
-				long keys = characters[slot] == null ? 0 : trigramKeys.applyAsLong(slot);
+				if (characters[slot] == null) {
+					if (LmdbLexicalCoverage.traceBuild()) {
+						LmdbLexicalCoverage.buildDecision(slot, "character-allocation-refused");
+					}
+					return null;
+				}
+				long keys = trigramKeys.applyAsLong(slot);
 				boolean mixed = mixedOffer != null && mixedOffer.includes(slot);
 				if (keys > 0 && (keys >= minimumTextKeys || mixed)) {
 					var budget = mixed ? mixedOffer.account() : account;
@@ -570,9 +576,30 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				} else if (LmdbCompactLiteralPostings.canOffer(account, keys)) {
 					characters[slot].postingOffer = LmdbLexicalCoverage.COMPACT;
 					characters[slot].enableCompact(account, keys);
+					if (!characters[slot].hasCompactPostings()) {
+						characters[slot].postingFailure = "compact-allocation-refused";
+					}
+				} else if (LmdbCompactLiteralPostings.eligible(keys)) {
+					characters[slot].postingFailure = "compact-headroom-refused";
+				}
+				if (characters[slot].postingOffer == LmdbLexicalCoverage.REGULAR && !characters[slot].hasTrigrams()) {
+					characters[slot].postingFailure = "regular-directory-refused";
+				} else if (characters[slot].postingOffer == LmdbLexicalCoverage.DIGITS
+						&& !characters[slot].hasTrigrams()) {
+					characters[slot].postingFailure = "digit-directory-refused";
 				}
 			}
 			return characters[slot];
+		}
+
+		boolean deferred(int slot, long id) {
+			for (Worker w = this; w != null; w = w.next) {
+				var part = w.characters == null ? null : w.characters[slot];
+				if (part != null && part.deferred(id)) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		// A compact publication needs at least one dictionary literal across all workers.
@@ -586,6 +613,46 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				}
 			}
 			return false;
+		}
+
+		// Called during publication, after all contributing workers drain. Preserve the
+		// originating failure even if a later proof also fails for lack of that input.
+		void postingFailure(int slot, String reason) {
+			LmdbCharacterSummary first = null;
+			for (Worker w = this; w != null; w = w.next) {
+				var part = w.characters == null ? null : w.characters[slot];
+				if (part != null) {
+					if (part.postingFailure != null) {
+						return;
+					}
+					first = part;
+				}
+			}
+			if (first != null) {
+				first.postingFailure = reason;
+			} else if (LmdbLexicalCoverage.traceBuild()) {
+				LmdbLexicalCoverage.buildDecision(slot, reason);
+			}
+		}
+
+		String postingFailure(int slot) {
+			boolean refused = false;
+			boolean collected = false;
+			for (Worker w = this; w != null; w = w.next) {
+				if (w.characters == null) {
+					refused = true;
+				} else if (slot < w.characters.length && w.characters[slot] != null) {
+					var part = w.characters[slot];
+					if (part.postingFailure != null) {
+						return part.postingFailure;
+					}
+					collected = true;
+				}
+			}
+			if (!collected && refused) {
+				return "worker-directory-allocation-refused";
+			}
+			return null;
 		}
 
 		byte postingOffer(int slot) {
@@ -654,6 +721,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 					if (result == null) {
 						result = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
 						if (result == null) {
+							postingFailure(slot, "publication-character-allocation-refused");
 							return null;
 						}
 					}
@@ -664,6 +732,8 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 					parts++;
 				}
 				if (result == null || !result.covers(quads)) {
+					postingFailure(slot,
+							result == null ? "no-character-fragments" : "character-weight-coverage-failed");
 					return null;
 				}
 				LmdbLexicalCoverage.CompactWork work = null;
@@ -679,7 +749,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 					result.takeCompact(single, resources);
 				} else if (compact) {
 					try (var scratch = account.tryChargeSearch(LmdbCompactLiteralPostings.inputBytes(parts))) {
-						if (scratch != null) {
+						if (scratch == null) {
+							postingFailure(slot, "compact-input-array-refused");
+						} else {
 							var inputs = new LmdbCompactLiteralPostings[parts];
 							int at = 0;
 							for (Worker w = this; w != null; w = w.next) {
@@ -699,6 +771,10 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 							}
 						}
 					}
+				}
+				if (result.postingFailure != null) {
+					postingFailure(slot, result.postingFailure);
+					result.postingFailure = null;
 				}
 				if (work != null) {
 					work.report(slot, result.compactPostings());
@@ -721,6 +797,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 						}
 					}
 					result.finishPublication();
+					if (!result.hasTrigrams()) {
+						postingFailure(slot, "no-compatible-merged-coverage");
+					}
 					if (trace) {
 						LmdbLexicalBuildCoordinator.reportPostingMerge(slot, completed, parts, started, account);
 					}

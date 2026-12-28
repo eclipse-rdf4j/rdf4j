@@ -338,6 +338,9 @@ class LmdbNativeIrAggregateParityMatrixTest {
 					}
 					var plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 					assertThat(longMetric(plan, "dictionaryBatchRootsActual")).as(expression).isEqualTo(16387L);
+					assertThat(longMetric(plan, "dictionaryMappedStartsActual")).as(expression).isEqualTo(16387L);
+					assertThat(longMetric(plan, "dictionaryMappedPageRunsActual")).as(expression)
+							.isBetween(513L, 16387L);
 					assertThat(longMetric(plan, "nativeIrParallelRootsVisitedActual")).isLessThan(100L);
 					if (!filter.isEmpty()) {
 						var structural = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
@@ -347,6 +350,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 						}
 						var counted = structural.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 						assertThat(longMetric(counted, "dictionaryBatchRootsActual")).as(expression).isPositive();
+						assertThat(longMetric(counted, "dictionaryMappedPageRunsActual")).as(expression).isPositive();
 					}
 				}
 			}

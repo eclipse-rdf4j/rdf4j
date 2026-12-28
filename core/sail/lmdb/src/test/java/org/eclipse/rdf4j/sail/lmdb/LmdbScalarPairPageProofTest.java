@@ -69,8 +69,9 @@ class LmdbScalarPairPageProofTest {
 			// Every ordinary page contains both scalars. Some labels contain the reverse pair,
 			// others separate them by ASCII or across two values. No scalar alone can reject the page.
 			// The last mark supplies the first pair of the three-scalar probe. The third
-			// contains a collision for ЖЖ, which must still be checked against the literal.
-			var marks = List.of("߆Ж", "Ж-x-߆-1A-A2-2B-B3-3C", "Ж-\u07de\u04a9", "߆🧪");
+			// supplies both a raw collision for ЖЖ and the real lowercase pair. Neither mask can
+			// settle the case-sensitive collision without checking the literal.
+			var marks = List.of("߆Ж", "Ж-x-߆-1A-A2-2B-B3-3C", "Ж-\u07de\u04a9-жж", "߆🧪");
 			assertThat(LmdbPageSummaries.ScalarPairs.hash(0x07de, 0x04a9))
 					.isEqualTo(LmdbPageSummaries.ScalarPairs.hash('Ж', 'Ж'));
 			for (int i = 0; i < COUNT; i++) {

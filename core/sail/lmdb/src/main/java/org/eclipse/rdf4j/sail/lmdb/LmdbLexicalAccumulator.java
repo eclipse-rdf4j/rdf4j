@@ -202,6 +202,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		if (!prepare(id, false, summary.hasCompactPostings())) {
 			return false;
 		}
+		if (units > MAX_UNITS && summary.deferOversized(id)) {
+			return false;
+		}
 		summary.add(id, current, units, points, weight);
 		return true;
 	}
@@ -402,7 +405,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	// Keep collecting the other literal roots, but never publish page facts across a skipped value.
 	boolean deferInlineException() {
-		if (characters != null && characters.hasCompactPostings() && characters.admitMixedPage(1)) {
+		if (characters != null && characters.admitMixedPage(1)) {
 			incompletePage = true;
 			missingRecord = false;
 			return !unavailable && !stopped();
@@ -472,6 +475,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		runWeight = weight;
 		if (weight < 0 || !prepare(id, false, weight > 0 && characters != null && characters.hasCompactPostings())) {
 			return false;
+		}
+		if (units > MAX_UNITS && weight > 0 && characters != null && characters.deferOversized(id)) {
+			incompletePage = true;
+			return true;
 		}
 		// STR uses the stored lexical form even for a decimal or geometry. Its postings cannot certify
 		// string operations, extrema, language counts or runs on this page.

@@ -30,6 +30,29 @@ import org.junit.jupiter.api.Test;
 
 class LmdbPrecomputedProbeTest {
 	@Test
+	void rawLiteralsRequireLowercaseScalarsAndPairsEvenBelowTheBandCutoff() {
+		int scalar = NativeLexicalProbe.LOWER_SCALAR_WORD * Long.SIZE;
+		int pair = NativeLexicalProbe.LOWER_PAIR_WORD * Long.SIZE;
+		var probe = NativeLexicalProbe.compile(NativeLexicalOps.contains("Tromsø"));
+		assertThat(NativeLexicalProbe.scalarCount(probe)).isZero();
+		for (int point : "tromsø".codePoints().toArray()) {
+			assertThat(probe).contains(scalar + NativeLexicalProbe.scalarHash(point));
+		}
+		for (int i = 1; i < "Tromsø".length(); i++) {
+			assertThat(probe).contains(NativeLexicalProbe.pairHash("Tromsø".charAt(i - 1), "Tromsø".charAt(i)),
+					pair + NativeLexicalProbe.pairHash("tromsø".charAt(i - 1), "tromsø".charAt(i)));
+		}
+		assertThat(NativeLexicalProbe.compile(NativeLexicalOps.contains("Ø")))
+				.contains(scalar + NativeLexicalProbe.scalarHash('ø'));
+		// The lower pair writer expands dotted I even though the shared trigram writer does not.
+		assertThat(NativeLexicalProbe.compile(NativeLexicalOps.contains("AİΣ")))
+				.contains(pair + NativeLexicalProbe.pairHash('a', 'i'),
+						pair + NativeLexicalProbe.pairHash(0x0307, 'σ'),
+						NativeLexicalProbe.trigramHash('A', 'İ', 'Σ'))
+				.doesNotContain(pair + NativeLexicalProbe.pairHash('i', 'σ'));
+	}
+
+	@Test
 	void compositeWorkerAcceptsOnlyMatchingOrderedConstants() {
 		int[] first = NativeLexicalProbe.compile(NativeLexicalOps.contains("Ж߆"));
 		int[] second = NativeLexicalProbe.compile(NativeLexicalOps.contains("Tromsø"));

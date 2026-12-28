@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -24,7 +25,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegme
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 
 /** Weighted contributions for one ASCII code point. Positions and lengths count Unicode scalars. */
-final class LmdbCharacterSummary implements AutoCloseable {
+sealed class LmdbCharacterSummary implements AutoCloseable {
 	private static final int ASCII = 128;
 	private static final int WIDTH = 5;
 	private static final int ADDITIVE = ASCII * WIDTH;
@@ -47,6 +48,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private byte postingRepair;
 	// Set only on the worker's original contribution, before admission can fail or a merge can transfer ownership.
 	byte postingOffer;
+	String postingFailure;
 	private long weight;
 	private long length;
 
@@ -55,12 +57,14 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	static LmdbCharacterSummary create(LmdbAdjacencyMemoryAccount account, MemoryKind kind) {
-		var reservation = account.tryCharge(kind, BYTES);
+		boolean building = kind == MemoryKind.BUILD_COUNTERS;
+		var reservation = account.tryCharge(kind, building ? BYTES + 32 : BYTES);
 		if (reservation == null) {
 			return null;
 		}
 		try {
-			return new LmdbCharacterSummary(new LmdbAdjacencySharedCharge(reservation));
+			var shared = new LmdbAdjacencySharedCharge(reservation);
+			return building ? new Builder(shared, account) : new LmdbCharacterSummary(shared);
 		} catch (RuntimeException | Error failure) {
 			reservation.close();
 			throw failure;
@@ -114,6 +118,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 						// Preserve the verified image. Do not offer this owner as missing and rebuild it under
 						// pressure.
 						result.postingRepair = REFUSED;
+						result.postingFailure = "restore-posting-allocation-refused";
 					}
 				} else {
 					in.postings.read(section -> result.trigrams = LmdbTrigramIndex.readSnapshot(section, account));
@@ -166,6 +171,10 @@ final class LmdbCharacterSummary implements AutoCloseable {
 			charge.close();
 			throw failure;
 		}
+	}
+
+	void requestRegularRepair() {
+		postingRepair = DECLINED;
 	}
 
 	void offerMissingPostings() {
@@ -274,6 +283,57 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		return trigrams == null ? 0 : trigrams.missingBlocks();
 	}
 
+	boolean deferOversized(long id) {
+		return false;
+	}
+
+	boolean deferred(long id) {
+		return false;
+	}
+
+	private static final class Builder extends LmdbCharacterSummary {
+		private final LmdbAdjacencyMemoryAccount builderAccount;
+		private LmdbAdjacencyMemoryAccount.Charge deferredCharge;
+		private long[] deferred;
+		private int deferredCount;
+
+		Builder(LmdbAdjacencySharedCharge charge, LmdbAdjacencyMemoryAccount account) {
+			super(charge);
+			builderAccount = account;
+		}
+
+		// Worker-only exceptions for values whose complete text cannot fit the bounded decoder.
+		// The publisher independently verifies their root weights and transfers only the IDs.
+		@Override
+		boolean deferOversized(long id) {
+			if (!hasTrigrams() || !admitMixedPage(1)) {
+				return false;
+			}
+			if (deferred == null) {
+				deferredCharge = builderAccount.tryChargeSearch(80L + Long.BYTES * LmdbLexicalChanges.BATCH_SIZE);
+				if (deferredCharge == null) {
+					postingFailure = "mixed-exception-scratch-refused";
+					return false;
+				}
+				deferred = new long[LmdbLexicalChanges.BATCH_SIZE];
+			}
+			int at = Arrays.binarySearch(deferred, 0, deferredCount, id);
+			if (at < 0) {
+				at = ~at;
+				System.arraycopy(deferred, at, deferred, at + 1, deferredCount - at);
+				deferred[at] = id;
+				deferredCount++;
+			}
+			return true;
+		}
+
+		@Override
+		boolean deferred(long id) {
+			return deferred != null && Arrays.binarySearch(deferred, 0, deferredCount, id) >= 0;
+		}
+
+	}
+
 	// Limit speculative work on heterogeneous predicates to one correction batch per worker.
 	boolean admitMixedPage(int roots) {
 		if (trigrams == null && compact == null || roots > LmdbLexicalChanges.BATCH_SIZE - mixedRoots) {
@@ -298,13 +358,15 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	void mergeCompact(LmdbAdjacencyMemoryAccount account, LmdbCompactLiteralPostings[] parts, int resources) {
-		compact = LmdbCompactLiteralPostings.merge(account, parts, resources);
+		compact = LmdbCompactLiteralPostings.merge(account, parts, resources, this);
 	}
 
 	void takeCompact(LmdbCharacterSummary part, int resources) {
 		if (part.compact != null && part.compact.seal(resources)) {
 			compact = part.compact;
 			part.compact = null;
+		} else if (part.compact != null) {
+			postingFailure = part.compact.failure();
 		}
 	}
 
@@ -532,6 +594,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		weight += delta;
 		length += points * delta;
 		if (compact != null && (!recordId || !compact.add(id, text, units))) {
+			postingFailure = recordId ? compact.failure() : "compact-unrecorded-root";
 			discardCompact();
 		}
 		if (trigrams != null) {
@@ -700,6 +763,9 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	@Override
 	public void close() {
 		if (charge.releaseLast()) {
+			if (this instanceof Builder builder && builder.deferredCharge != null) {
+				builder.deferredCharge.close();
+			}
 			discardCompact();
 			if (trigrams != null) {
 				trigrams.close();

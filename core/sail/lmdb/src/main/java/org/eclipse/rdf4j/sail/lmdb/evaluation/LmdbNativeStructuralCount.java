@@ -1023,6 +1023,11 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					partial = partial.add(((StructuralCountKernel) kernel).count(cursors, scalar::wide, groups));
 				}
 			}
+			for (int i = 0; i < filters.length; i++) {
+				if (filters[i] != null && !leaves.get(i).bySubject()) {
+					filters[i].reportPages(source, leaves.get(i).predicate(), target);
+				}
+			}
 			if (telemetry) {
 				if (entries != null) {
 					LmdbNativeExplain.addObservedMetric(target, "structuralCountInterpretedEntriesActual",

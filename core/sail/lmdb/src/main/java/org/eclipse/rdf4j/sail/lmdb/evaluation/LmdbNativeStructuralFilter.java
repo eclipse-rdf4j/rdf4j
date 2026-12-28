@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -430,6 +431,12 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		private long scannedPages;
 		private final LmdbNativeValueCodec.DictionaryBatch dictionary;
 		private long batchRoots;
+
+		void reportPages(NativeLmdbQuerySource source, long predicate, TupleExpr target) {
+			if (dictionary != null) {
+				dictionary.reportPages(source, predicate, target);
+			}
+		}
 
 		long batchRoots() {
 			return batchRoots;

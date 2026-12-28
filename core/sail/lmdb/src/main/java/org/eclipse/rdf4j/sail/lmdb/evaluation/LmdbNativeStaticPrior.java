@@ -47,6 +47,8 @@ final class LmdbNativeStaticPrior {
 		// LmdbNativePlanExecutionProfile.GENERIC_ROW_PREMIUM on top of the interpreted row
 		// Advisory only. Price a distant transition at one decoded-row unit, far below an index seek.
 		result[LmdbNativeCostVector.Feature.LEXICAL_ORDINAL_GAP.ordinal()] = 2D;
+		// Advisory warm transition penalty of one membership test. No assumed disk latency.
+		result[LmdbNativeCostVector.Feature.DICTIONARY_MAPPED_RUN.ordinal()] = 14D;
 		result[LmdbNativeCostVector.Feature.INTERPRETED_ROW.ordinal()] = 120D;
 		result[LmdbNativeCostVector.Feature.BATCH_ROW.ordinal()] = 150D;
 		result[LmdbNativeCostVector.Feature.GENERATED_ROW.ordinal()] = 110D;

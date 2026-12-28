@@ -43,7 +43,8 @@ final class LmdbNativeCostVector {
 		GENERATED_SOURCE_BYTE_CACHE_MISS,
 		REPLAY_PUBLICATION_ROW,
 		ADJACENCY_PROBE,
-		LEXICAL_ORDINAL_GAP
+		LEXICAL_ORDINAL_GAP,
+		DICTIONARY_MAPPED_RUN
 	}
 
 	private static final Feature[] FEATURES = Feature.values();

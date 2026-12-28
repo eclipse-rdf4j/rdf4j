@@ -21,6 +21,7 @@ import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalScratchCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
@@ -48,6 +49,8 @@ final class LmdbPostingRepair {
 	private final Thread coordinator = Thread.currentThread();
 	private final int capacity;
 	private final Sampling sampling;
+	private final LexicalScratchCharge scratch;
+	private int added;
 	private final List<Owner> owners = new ArrayList<>();
 	private final long interval = Long.getLong("rdf4j.lmdb.adjacency.lexicalProgressValues", 10_000_000L);
 	private long next = interval;
@@ -78,7 +81,7 @@ final class LmdbPostingRepair {
 			try (var scratch = account.tryReserveLexicalScratch(width * LANE_BYTES)) {
 				if (scratch != null) {
 					var sampling = LmdbLexicalBuildCoordinator.repairSampling(account, demand.keys());
-					var repair = new LmdbPostingRepair(snapshot, account, current, width, sampling);
+					var repair = new LmdbPostingRepair(snapshot, account, current, width, sampling, scratch);
 					boolean ready;
 					try {
 						ready = summaries.recoverPostings(base, repair);
@@ -102,6 +105,7 @@ final class LmdbPostingRepair {
 							+ ", postingRepairAnchorCoverage=" + sampling.anchors()
 							+ ", postingRepairFoldedCoverage=" + sampling.folded()
 							+ ", postingRepairLargeNativeOffer=" + sampling.nativeAnchors()
+							+ (repair.added == 0 ? "" : ", postingRepairAdded=" + repair.added)
 							+ (repair.resumed == 0 ? "" : ", postingRepairResumed=" + repair.resumed);
 				}
 			}
@@ -110,12 +114,69 @@ final class LmdbPostingRepair {
 	}
 
 	private LmdbPostingRepair(ValueStore.LexicalBuildSnapshot snapshot, LmdbAdjacencyMemoryAccount account,
-			BooleanSupplier current, int capacity, Sampling sampling) {
+			BooleanSupplier current, int capacity, Sampling sampling, LexicalScratchCharge scratch) {
 		this.snapshot = snapshot;
 		this.account = account;
 		this.current = current;
 		this.capacity = capacity;
 		this.sampling = sampling;
+		this.scratch = scratch;
+	}
+
+	void releasePrimary() {
+		closePool();
+		scratch.close();
+	}
+
+	// Give each additional owner a private cancellation scope. A refused worker or an
+	// incomplete proof must never invalidate the already completed primary owners.
+	boolean additional(LmdbInMemoryAdjacencyIndex base, int slot, long count, LmdbCharacterSummary target,
+			LmdbLexicalChanges changes) throws IOException {
+		int limit = Math.min(snapshot.availableWorkers(), LmdbLexicalBuildCoordinator.repairWorkerLimit());
+		for (int width = (int) Math.min(limit, Math.max(1, count / MIN_SLICE_KEYS)); width > 0; width--) {
+			try (var reservation = account.tryReserveLexicalScratch(width * LANE_BYTES)) {
+				if (reservation == null) {
+					continue;
+				}
+				var nextRepair = new LmdbPostingRepair(snapshot, account, current, width,
+						LmdbLexicalBuildCoordinator.repairSampling(account, count), reservation);
+				try {
+					if (!nextRepair.add(base, slot, target, changes) || !nextRepair.finish()) {
+						if (!nextRepair.current()) {
+							LmdbLexicalCoverage.restoreDecision(slot, "supplement-interrupted");
+						}
+						return false;
+					}
+					if (nextRepair.proofs != null) {
+						// A single additional owner can contribute at most one proof.
+						nextRepair.proofs.next = proofs;
+						proofs = nextRepair.proofs;
+						nextRepair.proofs = null;
+					}
+					added++;
+					LmdbLexicalCoverage.restoreDecision(slot, "supplement-built");
+					return true;
+				} finally {
+					nextRepair.closePool();
+					for (var proof = nextRepair.proofs; proof != null; proof = proof.next) {
+						proof.charge.close();
+					}
+					keys += nextRepair.keys;
+					reads += nextRepair.reads;
+					seeks += nextRepair.seeks;
+					advances += nextRepair.advances;
+					resumed += nextRepair.resumed;
+					peak = Math.max(peak, nextRepair.peak);
+					splitOwners += nextRepair.splitOwners;
+					if (nextRepair.largestKeys > largestKeys) {
+						largestKeys = nextRepair.largestKeys;
+						largestReaders = nextRepair.largestReaders;
+					}
+				}
+			}
+		}
+		LmdbLexicalCoverage.restoreDecision(slot, limit == 0 ? "no-reader" : "scratch-refused");
+		return false;
 	}
 
 	boolean current() {
@@ -129,6 +190,7 @@ final class LmdbPostingRepair {
 	boolean add(LmdbInMemoryAdjacencyIndex base, int slot, LmdbCharacterSummary target, LmdbLexicalChanges changes)
 			throws IOException {
 		var owner = new Owner(base.keyDomain(slot / 4, slot % 4), target, changes, sampling, alphabet);
+		owner.slot = slot;
 		if (changes != null && changes.derived() && slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 				&& !target.needsCompactRepair() && logger.isInfoEnabled()
 				&& Boolean.getBoolean(LmdbLexicalCoverage.DETAIL)
@@ -210,16 +272,16 @@ final class LmdbPostingRepair {
 					}
 				}
 				if (!part.owner.accept(part)) {
-					return false;
+					return part.owner.decline("part-merge-refused");
 				}
 			}
 			for (var owner : batch) {
 				if (!owner.target.matchesPostingTotals(owner.weight, owner.length)) {
-					return false;
+					return owner.decline("weight-or-length-mismatch");
 				}
 				owner.target.finishPublication();
 				if (!owner.target.hasTrigrams() && !owner.target.hasCompactPostings()) {
-					return false;
+					return owner.decline("posting-publication-refused");
 				}
 				if (owner.count > 1) {
 					splitOwners++;
@@ -293,7 +355,7 @@ final class LmdbPostingRepair {
 	private static final class MixedProof {
 		final int slot;
 		final Charge charge;
-		final MixedProof next;
+		MixedProof next;
 		long packed;
 		long references;
 		long packedWeight;
@@ -317,10 +379,10 @@ final class LmdbPostingRepair {
 			long keys = base.csfBase().rowCount(ordinal, slot % 4);
 			long quads = base.csfBase().quadCount(ordinal, slot % 4);
 			int corrections = changes.exceptionCount();
-			// The sole unproved page was checked in missingMixed. A successful full scan skipped only
+			// The unproved pages were checked in missingMixed. A successful full scan skipped only
 			// authenticated resource IDs. Reconcile against the independent plane census before logging.
-			if (plane.pages - plane.literals != 1 || corrections < 1 || corrections > changes.gapRoots()
-					|| changes.gapRoots() > LmdbLexicalChanges.BATCH_SIZE || packed + references + corrections != keys
+			if (plane.pages <= plane.literals || corrections < 1 || corrections > changes.gapRoots()
+					|| corrections > LmdbLexicalChanges.BATCH_SIZE || packed + references + corrections != keys
 					|| packed != base.planeStatistics().inlineLiteralRoots(predicate) || packedWeight < packed
 					|| references > literalWeight - packedWeight || corrections > quads - literalWeight) {
 				return;
@@ -340,6 +402,15 @@ final class LmdbPostingRepair {
 		final long keys;
 		final Sampling offer;
 		MixedProof proof;
+		int slot = -1;
+
+		boolean decline(String reason) {
+			if (slot >= 0) {
+				LmdbLexicalCoverage.restoreDecision(slot, reason);
+			}
+			return false;
+		}
+
 		int count;
 		int end;
 		long cost;
@@ -500,13 +571,13 @@ final class LmdbPostingRepair {
 				if (compact == null) {
 					compact = LmdbCompactLiteralPostings.create(account, owner.keys);
 					if (compact == null) {
-						return false;
+						return owner.decline("compact-allocation-refused");
 					}
 				}
 			} else if (postings == null) {
 				postings = LmdbTrigramIndex.createWorker(account, owner.offer, owner.keys, alphabet, true);
 				if (postings == null) {
-					return false;
+					return owner.decline("posting-allocation-refused");
 				}
 				if (owner.count <= MAX_STRIPES / 2 && to - from <= STRIPE_KEYS) {
 					postings.allowOverflowStripe(to - from);
@@ -557,14 +628,15 @@ final class LmdbPostingRepair {
 					if (count <= 0 || count > Long.MAX_VALUE - weight) {
 						return false;
 					}
-					if (ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL
-							|| compact != null && LmdbCompactLiteralPostings.inlineException(id)) {
-						// Only authenticated exceptions may bypass the literal index. They remain candidates.
-						if (owner.changes == null || !owner.changes.contains(id)) {
-							return false;
-						}
+					// The stored totals exclude all authenticated corrections. Keep them
+					// visible through the residual stream, including exceptional literals.
+					boolean literal = ValueIds.termKind(id) == ValueIds.TERM_KIND_LITERAL;
+					if (owner.changes != null && (!literal || !owner.changes.derived()) && owner.changes.contains(id)) {
 						position++;
 						continue;
+					}
+					if (!literal || compact != null && LmdbCompactLiteralPostings.inlineException(id)) {
+						return owner.decline("unverified-exception");
 					}
 					int points = compact == null ? reader.collectPostings(id, count, postings)
 							: reader.collectCompact(id, compact);
@@ -575,7 +647,7 @@ final class LmdbPostingRepair {
 						return false;
 					}
 					if (points < 0 || (Long.MAX_VALUE - length) / count < points) {
-						return false;
+						return owner.decline("invalid-lexical-record-or-length-overflow");
 					}
 					weight += count;
 					// All literals contribute postings and weight. For an owner reconstructed without

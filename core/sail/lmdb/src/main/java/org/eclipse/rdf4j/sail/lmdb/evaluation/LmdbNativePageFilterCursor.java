@@ -262,6 +262,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 					if (!cursor.program.foldedDriver(driver, filter, memory)) {
 						return null;
 					}
+					cursor.program.dictionaryPredicate = pattern.p.constant;
 					cursor.dictionaryFills = true;
 				} else if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language lang) {
 					long key = LmdbNativePagePredicate.Language.membershipKey(lang.tag(), row);

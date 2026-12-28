@@ -45,7 +45,8 @@ final class LmdbLexicalProbeCollisionTest {
 	void equalAbsenceWordsStillBindDistinctFilters(String backend, @TempDir File directory) {
 		String first = Character.toString(0x10000);
 		String missing = Character.toString(0x11055);
-		collision("Bb", "C4");
+		// Different repeated windows with identical scalar, pair and trigram requirements in both cases.
+		collision("aaaabaa", "aaabaaa");
 		collision(first, missing);
 
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
@@ -62,14 +63,14 @@ final class LmdbLexicalProbeCollisionTest {
 			for (int i = 0; i < 65_536; i++) {
 				db.add(vf.createIRI("urn:decoy:" + i), predicate, vf.createLiteral("Title-" + i, "en"));
 			}
-			db.add(vf.createIRI("urn:a"), predicate, vf.createLiteral("ЖBb" + first, "en"));
-			db.add(vf.createIRI("urn:b"), predicate, vf.createLiteral("ГC4", "en"));
+			db.add(vf.createIRI("urn:a"), predicate, vf.createLiteral("Жaaaabaa" + first, "en"));
+			db.add(vf.createIRI("urn:b"), predicate, vf.createLiteral("Гaaabaaa", "en"));
 			db.add(vf.createIRI("urn:c"), predicate, vf.createLiteral("漢", "en"));
 			db.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			alternate(db, backend, "Bb", "C4", false, List.of("urn:a"), List.of("urn:b"));
+			alternate(db, backend, "aaaabaa", "aaabaaa", false, List.of("urn:a"), List.of("urn:b"));
 			alternate(db, backend, first, missing, false, List.of("urn:a"), List.of());
-			alternate(db, backend, "Bb", "C4", true, List.of("urn:a", "urn:c"), List.of("urn:c"));
+			alternate(db, backend, "aaaabaa", "aaabaaa", true, List.of("urn:a", "urn:c"), List.of("urn:c"));
 		} finally {
 			repository.shutDown();
 		}

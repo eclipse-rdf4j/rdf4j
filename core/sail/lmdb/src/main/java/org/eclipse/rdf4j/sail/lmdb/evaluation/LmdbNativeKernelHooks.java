@@ -889,6 +889,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		pageSumBind = sumOfTrue;
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
+		if (program != null && !adjacencyRequests[adjacency].bySubject) {
+			program.dictionaryPredicate = adjacencyRequests[adjacency].predicate;
+		}
 		if (program != null && predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language lang) {
 			long key = LmdbNativePagePredicate.Language.membershipKey(lang.tag(), scratch);
 			if (key != 0) {

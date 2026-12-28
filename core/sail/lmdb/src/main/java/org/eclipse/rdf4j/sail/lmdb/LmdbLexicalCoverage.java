@@ -31,6 +31,26 @@ final class LmdbLexicalCoverage {
 		return logger.isInfoEnabled() && Boolean.getBoolean(DETAIL);
 	}
 
+	static void restoreDecision(int slot, String reason) {
+		if (traceBuild()) {
+			logger.info("Adjacency lexical decision: phase=restore ordinal={} plane={} reason={}", slot / 4, slot % 4,
+					reason);
+		}
+	}
+
+	// Gap reconstruction is keyed by the physical predicate, always on the explicit incoming plane.
+	static void restoreMixedDecision(long predicate, String reason) {
+		if (traceBuild()) {
+			logger.info("Adjacency lexical decision: phase=restore predicateId={} reason={}",
+					Long.toUnsignedString(predicate), reason);
+		}
+	}
+
+	static void buildDecision(int slot, String reason) {
+		logger.info("Adjacency lexical decision: phase=build ordinal={} plane={} reason={}", slot / 4, slot % 4,
+				reason);
+	}
+
 	static void claim(int slot, long keys, long elapsedMillis, LmdbAdjacencyMemoryAccount account) {
 		var growth = account.searchGrowth(1, 1, 0);
 		Runtime vm = Runtime.getRuntime();
@@ -165,6 +185,11 @@ final class LmdbLexicalCoverage {
 	}
 
 	static void report(LmdbInMemoryAdjacencyIndex base, boolean restore, LmdbLanguageHistogram.Worker workers) {
+		report(base, restore, workers, null);
+	}
+
+	static void report(LmdbInMemoryAdjacencyIndex base, boolean restore, LmdbLanguageHistogram.Worker workers,
+			LmdbLexicalBuildCoordinator build) {
 		if (!logger.isInfoEnabled() || base.csfBase() == null) {
 			return;
 		}
@@ -251,6 +276,13 @@ final class LmdbLexicalCoverage {
 					}
 					retained.report(phase, base.baseRevision(), slot, missing, holes);
 				}
+				String failure = null;
+				if (!small && !large && kind != 0 && slot >= 0) {
+					failure = workers == null ? null : workers.postingFailure(slot);
+					if (failure == null && build != null) {
+						failure = build.postingDecision(slot, keys, domain);
+					}
+				}
 				String line = "Adjacency lexical coverage: phase=" + phase + " revision=" + base.baseRevision()
 						+ " ordinal=" + p + " plane=" + plane + " predicateId=" + Long.toUnsignedString(id)
 						+ " keys=" + keys + " quads=" + quads + " pages=" + count
@@ -267,7 +299,7 @@ final class LmdbLexicalCoverage {
 						+ " missingBlocks=" + missing + " incompleteBuckets=" + holes.incompleteBuckets()
 						+ " saturatedBuckets=" + holes.saturatedBuckets + " refusedBuckets=" + holes.refusedBuckets
 						+ " discardedBuckets=" + holes.discardedBuckets
-						+ " reason=" + reason(domain, postings, kind, offer, restore, literals);
+						+ " reason=" + reason(domain, postings, kind, offer, restore, literals, failure);
 				if (verbose) {
 					logger.info(line);
 				} else {
@@ -292,7 +324,7 @@ final class LmdbLexicalCoverage {
 	}
 
 	private static String reason(LmdbPageSummaries.Plane domain, LmdbCharacterSummary postings, byte kind, byte offer,
-			boolean restore, long literals) {
+			boolean restore, long literals, String failure) {
 		if (postings != null && (postings.hasCompactPostings() || postings.hasTrigrams())) {
 			return postings.fromCompanion() ? "companion" : "installed";
 		}
@@ -302,15 +334,24 @@ final class LmdbLexicalCoverage {
 		if (literals == 0) {
 			return "no-literals";
 		}
+		if (failure != null) {
+			return failure;
+		}
 		if (domain == null || domain.known != domain.pages) {
 			return "missing-pages";
+		}
+		if (postings != null && postings.postingFailure != null) {
+			return postings.postingFailure;
 		}
 		if (postings != null && postings.needsPostings()) {
 			return postings.missingPostings() ? "unfunded" : "repair-pending";
 		}
 		if (restore) {
-			return "restore-absent";
+			return postings == null ? "snapshot-no-character-owner" : "snapshot-no-posting-section";
 		}
-		return offer == 0 ? "not-offered" : "not-retained";
+		if (offer == 0) {
+			return postings == null ? "no-character-contribution" : "outside-worker-admission";
+		}
+		return postings == null ? "no-published-character-owner" : "no-published-posting-coverage";
 	}
 }

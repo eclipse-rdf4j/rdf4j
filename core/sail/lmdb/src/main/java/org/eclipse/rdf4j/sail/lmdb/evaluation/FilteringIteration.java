@@ -2115,7 +2115,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 		var lexical = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(filter.filter),
 				pattern.o.slot);
-		if (lexical == null || lexical.singleKey() == 0) {
+		// A mixed-script or long literal can reject pages even when it has no lossless learned row key.
+		if (lexical == null
+				|| lexical.singleKey() == 0 && NativeLexicalProbe.compile(lexical.pageOperation()) == null) {
 			return null;
 		}
 		var scan = LmdbNativeFilteredScan.choose(filter, row, 0, 0);

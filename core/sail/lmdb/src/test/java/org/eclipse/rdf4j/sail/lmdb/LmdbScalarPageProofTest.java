@@ -515,14 +515,14 @@ class LmdbScalarPageProofTest {
 				assertThat(expected).extracting(row -> row.getValue("s"))
 						.containsExactly(blank, tied, tied, tied, later);
 				var alternatives = expected.subList(1, 4);
-				// Ж and Я embed distinct scalar masks. Below U+0400 the one-character filter
-				// instead reads its needle from the binding, so Ω and ψ must share a kernel.
+				// Lower scalar masks now specialize the kernel below U+0400 too. Ω and ψ differ,
+				// while Ω and ω have identical mask words and must still bind distinct filters.
 				record Probe(String needle, int rows, boolean reuse) {
 				}
 				JaninoPipelineTestAccess.resetAll();
 				for (var probe : List.of(new Probe("Ж", 5, false), new Probe("Ω", 1, false),
-						new Probe("Ж", 5, true), new Probe("ψ", 0, true), new Probe("Я", 0, false),
-						new Probe("Ω", 1, true))) {
+						new Probe("Ж", 5, true), new Probe("ψ", 0, false), new Probe("ω", 0, true),
+						new Probe("Я", 0, false), new Probe("Ω", 1, true))) {
 					String needle = probe.needle();
 					String text = ordered.replace("Ж", needle) + " LIMIT 65536";
 					var query = (SailTupleQuery) db.prepareTupleQuery(text);

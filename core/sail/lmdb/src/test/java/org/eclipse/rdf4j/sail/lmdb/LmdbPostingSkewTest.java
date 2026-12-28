@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -25,6 +26,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -50,6 +52,89 @@ class LmdbPostingSkewTest {
 	@Test
 	void fewerAvailableReadersAtDispatch() throws Exception {
 		exercise(LmdbLexicalBuildCoordinator.workerLimit(), 1);
+	}
+
+	@Test
+	void refreshReservesIncumbentBeforeAdditionalOwners() {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		try (var table = LmdbPageSummaries.create(2, account)) {
+			for (int i = 0; i < 2; i++) {
+				var domain = mock(KeyDomain.class);
+				when(domain.pageCount()).thenReturn(64L);
+				when(domain.keyCount()).thenReturn((long) SLICE + i);
+				when(base.keyDomain(i, 1)).thenReturn(domain);
+				int slot = 4 * i + 1;
+				table.beginPrefixes(slot, domain);
+				var owner = mock(LmdbCharacterSummary.class);
+				when(owner.needsPostings()).thenReturn(true);
+				when(owner.missingPostings()).thenReturn(i == 1);
+				table.plane(slot).characters = owner;
+			}
+			assertThat(table.admitMissingOwners(base)).isTrue();
+			assertThat(table.postingRepairDemand(base).keys()).isEqualTo(SLICE);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void additionalOwnerSurvivesAnUnprovableSibling() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		when(snapshot.availableWorkers()).thenReturn(1);
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		when(snapshot.openWorker(any())).thenAnswer(call -> new LmdbLexicalAccumulator(
+				mock(ValueStore.WorkerDictionaryReader.class), format, call.getArgument(0)));
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		when(base.predicateCatalog()).thenReturn(catalog);
+		when(catalog.size()).thenReturn(4L);
+		var table = LmdbPageSummaries.create(4, account);
+		var published = new AtomicReference<>(table);
+		when(base.summaries()).thenAnswer(call -> published.get());
+		doAnswer(call -> {
+			published.set(call.getArgument(0));
+			return null;
+		}).when(base).attachSummaries(any());
+		List<Consumer<ImmutablePagedQuadCsfIndex.Builder>> fragments = List.of(builder -> {
+			for (int i = 0; i < 3; i++) {
+				fill(builder, i, 1);
+			}
+		});
+		try (var index = CsfFragmentTestSupport.buildFragments(3, fragments, (b, m) -> () -> {
+		})) {
+			for (int i = 0; i < 3; i++) {
+				when(base.keyDomain(i, 1)).thenReturn(index.keyDomain(i, 1));
+				var words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+				words[1] = -2;
+				words[4] = 6;
+				words[5] = 1;
+				int slot = i * 4 + 1;
+				assertThat(table.install(slot, 1, 0, words, 0)).isTrue();
+				var owner = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+				table.plane(slot).characters = owner;
+				// The middle owner cannot reconcile with its stored weight.
+				owner.add(id(0), "000xyz".toCharArray(), 6, 6, i == 1 ? 2 : 1);
+				if (i == 0) {
+					owner.requestRegularRepair();
+				} else {
+					owner.offerMissingPostings();
+				}
+			}
+			table.shareEquivalent(13, 9);
+			assertThat(table.admitMissingOwners(base)).isTrue();
+			assertThat(LmdbPostingRepair.rebuild(base, snapshot, account, () -> true))
+					.startsWith("ready")
+					.contains("postingRepairAdded=1");
+			assertThat(published.get().plane(1).characters.hasTrigrams()).isTrue();
+			assertThat(published.get().plane(5).characters.hasTrigrams()).isFalse();
+			assertThat(published.get().plane(9).characters.hasTrigrams()).isTrue();
+			assertThat(published.get().plane(13)).isSameAs(published.get().plane(9));
+			assertThat(table.plane(9).characters.hasTrigrams()).isFalse();
+		} finally {
+			published.get().close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
