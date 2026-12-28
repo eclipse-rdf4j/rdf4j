@@ -452,4 +452,74 @@ class LmdbNativeWeightedTreeTest {
 		});
 		return new WeightedTreeCursor(view, null);
 	}
+
+	@Test
+	void pairedSmallRootsMergeOnceAcrossContextsAndReplay() {
+		var a = mock(NativeAdjacency.KeyRunCursor.class);
+		var b = mock(NativeAdjacency.KeyRunCursor.class);
+		long[] left = { 2, 4, 8, 8, Long.MIN_VALUE, Long.MIN_VALUE };
+		long[] right = { 8, 8, 8, 12, Long.MIN_VALUE };
+		try (var edge = pairedRoot(a, left, left.length); var pair = pairedRoot(b, right, right.length)) {
+			shortCopy(a, left);
+			shortCopy(b, right);
+			assertThat(edge.range(0L, -1L)).isTrue();
+			assertThat(pair.range(0L, -1L)).isTrue();
+			for (int pass = 1; pass <= 2; pass++) {
+				edge.bind(7L);
+				pair.bind(7L);
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(8L);
+				assertThat(edge.weight()).isEqualTo(2L);
+				assertThat(pair.weight()).isEqualTo(3L);
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(Long.MIN_VALUE);
+				assertThat(edge.weight()).isEqualTo(2L);
+				assertThat(pair.weight()).isOne();
+				assertThat(edge.next(pair)).isFalse();
+				verify(a, times(pass)).copyNeighbors(eq(0L), eq(left.length), any(), eq(0));
+				verify(b, times(pass)).copyNeighbors(eq(0L), eq(right.length), any(), eq(0));
+			}
+			verify(a, never()).neighborAt(anyLong());
+			verify(b, never()).neighborAt(anyLong());
+		}
+	}
+
+	private static void shortCopy(NativeAdjacency.KeyRunCursor runs, long[] ids) {
+		when(runs.copyNeighbors(eq(0L), eq(ids.length), any(), eq(0))).thenAnswer(call -> {
+			long[] target = call.getArgument(2);
+			System.arraycopy(ids, 0, target, 0, ids.length);
+			return ids.length;
+		});
+	}
+
+	@Test
+	void partialRightCopyFallsBackAndCanRebindMidRun() {
+		var a = mock(NativeAdjacency.KeyRunCursor.class);
+		var b = mock(NativeAdjacency.KeyRunCursor.class);
+		long[] left = { 3, 7, 7 };
+		long[] right = { 3, 3, 7 };
+		try (var edge = pairedRoot(a, left, left.length); var pair = pairedRoot(b, right, right.length)) {
+			shortCopy(a, left);
+			when(b.copyNeighbors(eq(0L), eq(right.length), any(), eq(0))).thenAnswer(call -> {
+				long[] target = call.getArgument(2);
+				target[0] = right[0];
+				return 1;
+			});
+			assertThat(edge.range(0L, -1L)).isTrue();
+			assertThat(pair.range(0L, -1L)).isTrue();
+			for (int pass = 0; pass < 2; pass++) {
+				edge.bind(7L);
+				pair.bind(7L);
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(3L);
+				assertThat(pair.weight()).isEqualTo(2L);
+			}
+			assertThat(edge.next(pair)).isTrue();
+			assertThat(edge.neighbor()).isEqualTo(7L);
+			assertThat(edge.weight()).isEqualTo(2L);
+			assertThat(pair.weight()).isOne();
+			assertThat(edge.next(pair)).isFalse();
+			verify(b, times(2)).copyNeighbors(eq(0L), eq(right.length), any(), eq(0));
+		}
+	}
 }

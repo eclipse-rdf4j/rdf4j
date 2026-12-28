@@ -33,6 +33,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	private long offset;
 	private long peekOffset = -1L;
 	private long peekValue;
+	private boolean shortReady;
 	private long neighbor;
 	private long weight;
 	private int polls;
@@ -113,6 +114,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 
 	public long bind(long key) {
 		offset = 0L;
+		shortReady = false;
 		peekOffset = -1L;
 		if (batch != null) {
 			// Overflow replay may rebind the same key after a partial batch.
@@ -176,7 +178,49 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		return offset - from;
 	}
 
+	// Paired root edges never fill the degree-driver columns. Decode each short row's
+	// neighbor deltas once instead of restarting the prefix sum at every ordinal.
+	private boolean shortRow() {
+		if (!shortReady && offset == 0) {
+			shortReady = roots.copyNeighbors(0, (int) size, keys, 0) == size;
+		}
+		return shortReady;
+	}
+
+	private boolean nextShort(WeightedTreeCursor other) {
+		while (offset < size && other.offset < other.size) {
+			long left = keys[(int) offset];
+			long right = other.keys[(int) other.offset];
+			int order = Long.compareUnsigned(left, right);
+			if (order <= 0) {
+				long from = offset;
+				do {
+					poll();
+					offset++;
+				} while (offset < size && keys[(int) offset] == left);
+				weight = offset - from;
+			}
+			if (order >= 0) {
+				long from = other.offset;
+				do {
+					other.poll();
+					other.offset++;
+				} while (other.offset < other.size && other.keys[(int) other.offset] == right);
+				other.weight = other.offset - from;
+			}
+			if (order == 0) {
+				neighbor = left;
+				return true;
+			}
+		}
+		return false;
+	}
+
 	public boolean next(WeightedTreeCursor other) {
+		if (other != null && roots != null && other.roots != null && size >= 2 && size < 8
+				&& other.size >= 2 && other.size < 8 && shortRow() && other.shortRow()) {
+			return nextShort(other);
+		}
 		while (offset < size && (other == null || other.offset < other.size)) {
 			neighbor = peek(other != null);
 			weight = take(neighbor, other != null);
