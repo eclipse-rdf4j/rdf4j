@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -35,6 +36,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
@@ -42,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategyFactory;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -49,6 +52,7 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.repository.sparql.federation.RepositoryFederatedService;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
@@ -74,9 +78,43 @@ final class SealedDifferentialFixture implements AutoCloseable {
 	private final String previousFlag;
 	/** When set, the native runs mark every MINUS as planned to run as the materialized hash (see below). */
 	private boolean forceMaterializedMinus;
+	/** When set, the side every hash join of a query hashes, on both engines, and whether joins are asked to be one. */
+	private String hashedSide;
+	private boolean hashJoinHint;
 
 	record Row(Map<String, Value> values, boolean tracked, Set<String> requests, Set<String> locals,
 			Map<String, Value> parameters, Map<String, Value> graphs) {
+	}
+
+	/**
+	 * The rows of one evaluation. One branch produces all of them, and the row class names it: the sealed branch
+	 * projects a row lazily unless a cell holds a value computed by the query, the ordinary projection never does. (A
+	 * native projection that needs no sealing, of patterns alone, does so too. It has no BIND that can fail.)
+	 *
+	 * @param sealed whether a row was projected lazily, so that all rows come from the sealed branch. It is false for
+	 *               sealed rows that each hold a computed value.
+	 */
+	record EngineRows(Map<Row, Integer> rows, boolean sealed) {
+		static EngineRows read(CloseableIteration<? extends BindingSet> iteration) {
+			Map<Row, Integer> result = new HashMap<>();
+			boolean lazy = false;
+			while (iteration.hasNext()) {
+				BindingSet row = iteration.next();
+				lazy |= row instanceof NativeProjectedBindingSet;
+				Map<String, Value> values = new LinkedHashMap<>();
+				for (String name : row.getBindingNames()) {
+					values.put(name, row.getValue(name));
+				}
+				BindingSetOrigin origin = BindingSetOrigin.of(row);
+				result.merge(new Row(Collections.unmodifiableMap(values), BindingSetOrigin.isTrackedInput(row),
+						Set.copyOf(origin.requestNames()), Set.copyOf(origin.localNames()),
+						Collections.unmodifiableMap(new LinkedHashMap<>(origin.retainedParametersForTransport())),
+						Collections.unmodifiableMap(new LinkedHashMap<>(
+								GraphFrameBindings.from(row).retainedParametersForTransport()))),
+						1, Integer::sum);
+			}
+			return new EngineRows(result, lazy);
+		}
 	}
 
 	static IRI iri(String local) {
@@ -268,19 +306,61 @@ final class SealedDifferentialFixture implements AutoCloseable {
 		});
 	}
 
+	/**
+	 * From now on both engines run the joins of every query in the order the query is written in: the store has no
+	 * optimizers any more. There is no way back, because the store keeps the pipeline it was given.
+	 */
+	void evaluateAsWritten() {
+		store.getEvaluationStrategyFactory().setOptimizerPipeline(List::of);
+	}
+
+	/**
+	 * Gives every join of the parsed queries, on both engines, the planned metrics a plan pins its hash join with.
+	 *
+	 * @param side the side to hash, {@code left} or {@code right}, or null to leave the queries unmarked
+	 * @param hint whether to ask for a hash join where the ordinary evaluator would evaluate the right operand once per
+	 *             left row
+	 */
+	void forceHashedSide(String side, boolean hint) {
+		hashedSide = side;
+		hashJoinHint = hint;
+	}
+
+	private void markHashedSide(TupleExpr expression) {
+		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Join node) {
+				node.setStringMetricPlanned("optimizer.hashJoinBuildSide", hashedSide);
+				if (hashJoinHint) {
+					node.setStringMetricPlanned("optimizer.joinAlgorithmHint", "hash");
+				}
+				super.meet(node);
+			}
+		});
+	}
+
 	private TupleQuery prepare(SailRepositoryConnection c, String query, boolean nativeEngine) {
 		TupleQuery tq = c.prepareTupleQuery(PREFIX + query);
+		if (hashedSide != null) {
+			markHashedSide(((SailTupleQuery) tq).getParsedQuery().getTupleExpr());
+		}
 		if (forceMaterializedMinus && nativeEngine) {
-			markMaterializedMinus(((org.eclipse.rdf4j.repository.sail.SailTupleQuery) tq).getParsedQuery()
-					.getTupleExpr());
+			markMaterializedMinus(((SailTupleQuery) tq).getParsedQuery().getTupleExpr());
 		}
 		return tq;
 	}
 
 	Map<Row, Integer> rowsWithProvenance(String query, boolean nativeEngine, Map<String, Value> input) {
+		return engineRows(query, nativeEngine, input).rows();
+	}
+
+	EngineRows engineRows(String query, boolean nativeEngine, Map<String, Value> input) {
 		System.setProperty(FLAG, Boolean.toString(nativeEngine));
 		var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, PREFIX + query, null);
 		TupleExpr expression = parsed.getTupleExpr();
+		if (hashedSide != null) {
+			markHashedSide(expression);
+		}
 		if (forceMaterializedMinus && nativeEngine) {
 			markMaterializedMinus(expression);
 		}
@@ -289,27 +369,12 @@ final class SealedDifferentialFixture implements AutoCloseable {
 		if (input != null) {
 			input.forEach(bindings::setBinding);
 		}
-		Map<Row, Integer> result = new HashMap<>();
 		try (SailRepositoryConnection c = repository.getConnection();
 				var rows = c.getSailConnection()
 						.evaluate(root, parsed.getDataset(), input == null ? EmptyBindingSet.getInstance() : bindings,
 								true)) {
-			while (rows.hasNext()) {
-				BindingSet row = rows.next();
-				Map<String, Value> values = new LinkedHashMap<>();
-				for (String name : row.getBindingNames()) {
-					values.put(name, row.getValue(name));
-				}
-				BindingSetOrigin origin = BindingSetOrigin.of(row);
-				result.merge(new Row(Collections.unmodifiableMap(values), BindingSetOrigin.isTrackedInput(row),
-						Set.copyOf(origin.requestNames()), Set.copyOf(origin.localNames()),
-						Collections.unmodifiableMap(new LinkedHashMap<>(origin.retainedParametersForTransport())),
-						Collections.unmodifiableMap(new LinkedHashMap<>(
-								GraphFrameBindings.from(row).retainedParametersForTransport()))),
-						1, Integer::sum);
-			}
+			return EngineRows.read(rows);
 		}
-		return result;
 	}
 
 	List<List<Value>> keySequence(String query, boolean nativeEngine, String keys) {

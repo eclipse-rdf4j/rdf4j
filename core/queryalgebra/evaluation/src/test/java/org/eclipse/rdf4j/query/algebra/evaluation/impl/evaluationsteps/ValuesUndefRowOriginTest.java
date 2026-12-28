@@ -17,13 +17,30 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -79,5 +96,96 @@ class ValuesUndefRowOriginTest {
 		BindingSet input = BindingSetOrigin.produced(row("s", VF.createIRI("urn:a")), List.of("s"));
 		assertThat(localNamesPerRow(input, EmptyBindingSet.getInstance()))
 				.containsExactly("x unbound, locals=[s, x]", "x bound, locals=[s, x]");
+	}
+
+	/**
+	 * The rows of {@code VALUES ?x { UNDEF 1 }} joined with {@code ?s <urn:q> ?v}, which has one solution, by the plan
+	 * as it is given: no optimizer runs.
+	 */
+	private static List<String> joinedRows(Function<TupleExpr[], TupleExpr> order) {
+		IRI q = VF.createIRI("urn:q");
+		Statement statement = VF.createStatement(VF.createIRI("urn:a"), q, VF.createLiteral(5));
+		TripleSource source = new EmptyTripleSource() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) {
+				return new CloseableIteratorIteration<>(List.of(statement).iterator());
+			}
+		};
+		BindingSetAssignment values = new BindingSetAssignment();
+		values.setBindingNames(Set.of("x"));
+		values.setBindingSets(List.of(row(), row("x", VF.createLiteral(1))));
+		StatementPattern pattern = new StatementPattern(Var.of("s"), Var.of("q", q), Var.of("v"));
+		QueryRoot root = new QueryRoot(order.apply(new TupleExpr[] { values, pattern }));
+		var step = new DefaultEvaluationStrategy(source, (FederatedServiceResolver) null)
+				.precompileRuntimeSubtree(root, new QueryEvaluationContext.Minimal((Dataset) null));
+		List<String> facts = new ArrayList<>();
+		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			while (rows.hasNext()) {
+				BindingSet result = rows.next();
+				Value x = result.getValue("x");
+				facts.add("s=" + result.getValue("s") + " v=" + result.getValue("v").stringValue() + " x="
+						+ (x == null ? "unbound" : x.stringValue()) + ", x "
+						+ (BindingSetOrigin.of(result).isLocal("x") ? "local" : "not local"));
+			}
+		}
+		return facts;
+	}
+
+	private static Join hashJoin(TupleExpr left, TupleExpr right, String hashedSide) {
+		Join join = new Join(left, right);
+		join.setStringMetricPlanned("optimizer.joinAlgorithmHint", "hash");
+		join.setStringMetricPlanned("optimizer.hashJoinBuildSide", hashedSide);
+		return join;
+	}
+
+	/**
+	 * Documents a limitation, not a requirement: whether the column of an UNDEF cell is still a local name after a join
+	 * depends on the join order. A pattern that reads the empty UNDEF row starts a new row and inherits only parameters
+	 * from the empty one; a pattern read first gives VALUES a row to copy. The solutions are the same in both orders.
+	 * <p>
+	 * When the evaluator keeps the flag in both orders, this test and the next one are meant to fail. Expect "x local"
+	 * everywhere then, and update {@code JoinOrderOrigin} and its users in the LMDB module, which force the join order
+	 * because of this.
+	 */
+	@Test
+	void theJoinOrderDecidesWhetherAnUndefColumnStaysLocal() {
+		assertThat(joinedRows(operands -> new Join(operands[0], operands[1])))
+				.as("VALUES first")
+				.containsExactlyInAnyOrder("s=urn:a v=5 x=unbound, x not local", "s=urn:a v=5 x=1, x local");
+		assertThat(joinedRows(operands -> new Join(operands[1], operands[0])))
+				.as("the pattern first")
+				.containsExactlyInAnyOrder("s=urn:a v=5 x=unbound, x local", "s=urn:a v=5 x=1, x local");
+	}
+
+	/**
+	 * The other half of the limitation above: a hash join copies the row of the side it scans and takes only names with
+	 * a value from the row of the side it hashed.
+	 */
+	@Test
+	void theHashedSideDecidesWhetherAnUndefColumnStaysLocal() {
+		assertThat(joinedRows(operands -> hashJoin(operands[1], operands[0], "right")))
+				.as("VALUES hashed")
+				.containsExactlyInAnyOrder("s=urn:a v=5 x=unbound, x not local", "s=urn:a v=5 x=1, x local");
+		assertThat(joinedRows(operands -> hashJoin(operands[1], operands[0], "left")))
+				.as("the pattern hashed")
+				.containsExactlyInAnyOrder("s=urn:a v=5 x=unbound, x local", "s=urn:a v=5 x=1, x local");
+	}
+
+	/**
+	 * The same limitation above an OPTIONAL: evaluated once per left row, its pattern reads the empty UNDEF row and
+	 * starts a new one; as a hash join it scans the left rows and copies them. The planner chooses between the two.
+	 */
+	@Test
+	void theAlgorithmOfAnOptionalDecidesWhetherAnUndefColumnStaysLocal() {
+		assertThat(joinedRows(operands -> new LeftJoin(operands[0], operands[1])))
+				.as("the pattern once per VALUES row")
+				.containsExactlyInAnyOrder("s=urn:a v=5 x=unbound, x not local", "s=urn:a v=5 x=1, x local");
+		assertThat(joinedRows(operands -> {
+			LeftJoin optional = new LeftJoin(operands[0], operands[1]);
+			optional.setStringMetricPlanned("optimizer.joinAlgorithmHint", "hash");
+			return optional;
+		})).as("the pattern hashed")
+				.containsExactlyInAnyOrder("s=urn:a v=5 x=unbound, x local", "s=urn:a v=5 x=1, x local");
 	}
 }
