@@ -122,19 +122,61 @@ final class LmdbNativeValueCodec {
 	}
 
 	/**
-	 * Datatype-IRI and namespace memos. A store uses only a handful of each — xsd:string dominates — so 64 slots is
-	 * ample. Same single-atomic-pair shape as {@link #cache}, for the same multi-writer reason.
+	 * Small datatype and namespace memos for shared codecs. Same single-atomic-pair shape as {@link #cache}, for the
+	 * same multi-writer reason.
 	 */
 	private static final int META_CACHE_SIZE = 64;
 	private final AtomicReferenceArray<CachedText> datatypeIris = new AtomicReferenceArray<>(META_CACHE_SIZE);
 	private final AtomicReferenceArray<CachedText> namespaces = new AtomicReferenceArray<>(META_CACHE_SIZE);
+	private final ScanNamespaces scanNamespaces;
+
+	// A worker owns this table exclusively across its two extrema phases. Retain only short
+	// prefixes. The reservation covers the arrays and worst-case UTF-16 storage.
+	static final long SCAN_NAMESPACE_BYTES = 1L << 20;
+
+	private static final class ScanNamespaces {
+		private static final int SIZE = 4096;
+		private final long[] ids = new long[SIZE];
+		private final String[] prefixes = new String[SIZE];
+		private final byte[] next = new byte[SIZE / 4];
+
+		private static int start(long id) {
+			return (int) ((id * 0x9E3779B97F4A7C15L) >>> 54) << 2;
+		}
+
+		String get(long id) {
+			int first = start(id);
+			for (int i = first; i < first + 4; i++) {
+				if (ids[i] == id) {
+					return prefixes[i];
+				}
+			}
+			return null;
+		}
+
+		void put(long id, String prefix) {
+			int first = start(id);
+			int slot = first + (next[first >>> 2]++ & 3);
+			ids[slot] = id;
+			prefixes[slot] = prefix;
+		}
+	}
+
+	static LmdbNativeValueCodec extremaWorker(ValueStore store) {
+		return new LmdbNativeValueCodec(store, 0, new ScanNamespaces());
+	}
 
 	LmdbNativeValueCodec(ValueStore valueStore) {
 		this(valueStore, CACHE_SIZE);
 	}
 
-	@SuppressWarnings("unchecked")
 	LmdbNativeValueCodec(ValueStore valueStore, int totalBudget) {
+		this(valueStore, totalBudget, null);
+	}
+
+	@SuppressWarnings("unchecked")
+	private LmdbNativeValueCodec(ValueStore valueStore, int totalBudget, ScanNamespaces scanNamespaces) {
+		this.scanNamespaces = scanNamespaces;
 		if (totalBudget < 0) {
 			throw new IllegalArgumentException("negative decode cache budget");
 		}
@@ -591,21 +633,35 @@ final class LmdbNativeValueCodec {
 		return iri;
 	}
 
+	private String cachedNamespace(long namespaceId) {
+		if (scanNamespaces != null) {
+			String prefix = scanNamespaces.get(namespaceId);
+			if (prefix != null) {
+				return prefix;
+			}
+		}
+		CachedText cached = namespaces.get(metaIndex(namespaceId));
+		return cached != null && cached.id == namespaceId ? cached.text : null;
+	}
+
 	private String namespace(long namespaceId) throws IOException {
-		int slot = metaIndex(namespaceId);
-		CachedText cached = namespaces.get(slot);
-		if (cached != null && cached.id == namespaceId) {
-			return cached.text;
+		String cached = cachedNamespace(namespaceId);
+		if (cached != null) {
+			return cached;
 		}
 		StoredPayload data = readStoredPayload(namespaceId);
 		if (data == null || data.type != NAMESPACE_VALUE) {
 			return "";
 		}
-		namespaces.set(slot, new CachedText(namespaceId, data.text));
+		if (scanNamespaces != null && data.text.length() <= 64) {
+			scanNamespaces.put(namespaceId, data.text);
+		} else {
+			namespaces.set(metaIndex(namespaceId), new CachedText(namespaceId, data.text));
+		}
 		return data.text;
 	}
 
-	/** Direct-mapped slot for a datatype or namespace id; both spaces are tiny, so collisions are rare and harmless. */
+	/** Direct-mapped slot for the shared datatype and namespace memos. */
 	private static int metaIndex(long id) {
 		return (int) ((id * 0x9E3779B97F4A7C15L) >>> 58) & (META_CACHE_SIZE - 1);
 	}
@@ -725,15 +781,15 @@ final class LmdbNativeValueCodec {
 		}
 
 		private Decision scan(long namespaceId, long address, int length, ValueStoreRecordVisitor.Record record) {
-			CachedText namespace = owner.namespaces.get(metaIndex(namespaceId));
-			if (namespace == null || namespace.id != namespaceId) {
+			String namespace = owner.cachedNamespace(namespaceId);
+			if (namespace == null) {
 				missing = namespaceId;
 				return Decision.DECLINE;
 			}
 			byte[] scratch = record == null ? null : utf8Scratch(LmdbNativeStringMatcher.CHUNK_BYTES);
 			result = operation == null
-					? NativeLexicalOps.iriPrefix(namespace.text, prefix, encoded, address, length, record, scratch)
-					: operation.scanIri(namespace.text, address, length, record, scratch);
+					? NativeLexicalOps.iriPrefix(namespace, prefix, encoded, address, length, record, scratch)
+					: operation.scanIri(namespace, address, length, record, scratch);
 			return result < 0 ? Decision.DECLINE : Decision.TRUE;
 		}
 	}

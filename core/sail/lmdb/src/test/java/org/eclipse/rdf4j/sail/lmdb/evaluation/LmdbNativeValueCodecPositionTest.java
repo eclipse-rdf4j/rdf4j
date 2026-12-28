@@ -13,16 +13,60 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeValueCodecPositionTest {
+
+	@Test
+	void repeatedNamespacesAvoidExtraReadsDuringExtremaScan(@TempDir File directory) throws Exception {
+		class CountingStore extends ValueStore {
+			int reads;
+
+			CountingStore() throws IOException {
+				super(directory, new LmdbStoreConfig().setValueOverlayEnabled(false));
+			}
+
+			@Override
+			public <T> T withData(long id, ValueDataReader<T> reader,
+					Function<ValueStoreRecordVisitor.Record, T> overlayReader) throws IOException {
+				reads++;
+				return super.withData(id, reader, overlayReader);
+			}
+		}
+		var store = new CountingStore();
+		try {
+			var ids = new long[8192];
+			var labels = new String[ids.length];
+			store.startTransaction(true);
+			for (int i = 0; i < ids.length; i++) {
+				labels[i] = "https://example.org/å/" + (i % 512) + "/paper" + i;
+				ids[i] = store.storeValue(store.createIRI(labels[i]));
+			}
+			store.commit();
+			var codec = LmdbNativeValueCodec.extremaWorker(store);
+			store.reads = 0;
+			for (int i = 0; i < ids.length; i++) {
+				assertThat(codec.decode(ids[i], 1).label()).isEqualTo(labels[i]);
+			}
+			assertThat(store.reads - ids.length).as("extra namespace reads").isBetween(512, 1024);
+		} finally {
+			store.close();
+		}
+	}
 
 	@Test
 	void objectChurnCannotEvictTheSubjectBank() throws Exception {

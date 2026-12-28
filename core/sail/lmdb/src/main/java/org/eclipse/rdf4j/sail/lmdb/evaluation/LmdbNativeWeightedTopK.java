@@ -134,7 +134,8 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 						}
 					} else {
 						try (var reader = row.source.openWorkerDictionaryReader()) {
-							if (!reduction.scan(edges, witnesses, 0, edges.pageCount(), row.cancellation, false)) {
+							if (!reduction.scan(edges, witnesses, 0, edges.pageCount(), row.cancellation, false,
+									false)) {
 								return null;
 							}
 						} finally {
@@ -203,16 +204,20 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 					: edgePages * (ROW_WORDS + 1) * Long.BYTES
 							+ workers * (4096L + counts.length * (288L + 4L * CACHED_CHARS))
 							+ 128L + counts.length * (256L + 4L * CACHED_CHARS);
-			try (var locals = owner.resultLedger().reserveIfAvailable(bytes * workers + scratch)) {
-				return locals != null && parallel(row, predicate, witness, edgePages, witnessPages, workers)
-						? workers
-						: 0;
+			try (var locals = owner.resultLedger().reserveIfAvailable(bytes * workers + scratch);
+					var prefixes = locals == null || countOnly || edgePages / workers < 64 ? null
+							: owner.resultLedger()
+									.reserveIfAvailable(workers * LmdbNativeValueCodec.SCAN_NAMESPACE_BYTES)) {
+				return locals != null
+						&& parallel(row, predicate, witness, edgePages, witnessPages, workers, prefixes != null)
+								? workers
+								: 0;
 			}
 		}
 	}
 
 	private boolean parallel(RowState row, long predicate, long witness, long edgePages, long witnessPages,
-			int workers) throws IOException {
+			int workers, boolean cachePrefixes) throws IOException {
 		var stop = new NativeCancellationToken(row.cancellation);
 		var cancellation = NativeLmdbQuerySource.captureCursorCancellation(stop);
 		var deadline = LmdbNativeProbeDeadline.currentOrNull();
@@ -268,7 +273,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 									return false;
 								}
 								parts[index] = worker(source);
-								return parts[index].scan(edges, witnesses, start, end, stop, true);
+								return parts[index].scan(edges, witnesses, start, end, stop, true, cachePrefixes);
 							} catch (Throwable failure) {
 								stop.requestCancellation();
 								throw failure;
@@ -404,7 +409,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	}
 
 	private boolean scan(NativeAdjacency edges, NativeAdjacency witnesses, long from, long to,
-			NativeCancellationToken cancellation, boolean bounded) {
+			NativeCancellationToken cancellation, boolean bounded, boolean cachePrefixes) {
 		try (var pages = bounded ? edges.openPageCursor(from, to) : edges.openPageCursor()) {
 			if (pages == null || !pages.advance()) {
 				return false;
@@ -416,7 +421,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 				if (degrees == null) {
 					return false;
 				}
-				refinement = bounded && !countOnly ? new Refinement((int) (to - from)) : null;
+				refinement = bounded && !countOnly ? new Refinement((int) (to - from), cachePrefixes) : null;
 				if (!scan(edges, pages, degrees, from, to, cancellation, refinement)) {
 					return false;
 				}
@@ -529,12 +534,13 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		private long comparisons;
 		private long matched;
 
-		Refinement(int pages) {
+		Refinement(int pages, boolean cachePrefixes) {
 			witnessed = new long[pages * ROW_WORDS];
 			present = new long[pages];
 			var dictionary = values.source.nativeValueCodec();
 			var store = dictionary == null ? null : dictionary.storeForSource(values.source);
-			codec = store == null ? null : new LmdbNativeValueCodec(store, 0);
+			codec = store == null ? null
+					: cachePrefixes ? LmdbNativeValueCodec.extremaWorker(store) : new LmdbNativeValueCodec(store, 0);
 		}
 
 		void observe(int group, long subject) {
