@@ -2622,6 +2622,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				return estimatedProposal(() -> structuralResult(sparse.execute(row), row, metrics, tag),
 						tag, LmdbNativeWork.exact(sparse.keys())).withProducerWork(quote, quote);
 			}
+			var proof = structural.storedPairQuote(row.source, workers);
+			if (proof != null) {
+				return estimatedProposal(
+						() -> structuralResult(structural.execute(row, workers, tag), row, metrics, tag),
+						tag, new LmdbNativeWork(0D, structural.work())).withProducerWork(proof, proof);
+			}
 			var elapsed = structural.quote(workers);
 			var total = workers == 1 ? elapsed : structural.quote(workers, 1);
 			return estimatedProposal(() -> structuralResult(structural.execute(row, workers, tag), row, metrics, tag),

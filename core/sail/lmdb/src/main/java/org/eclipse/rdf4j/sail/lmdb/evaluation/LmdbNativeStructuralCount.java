@@ -107,16 +107,38 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		}
 	}
 
-	private PairProof pairProof(RowState row) throws IOException {
+	private boolean canUsePairProof() {
 		if (!(program instanceof LmdbNativeWeightedTree tree) || !tree.pairedCount() || leaves.size() != 2) {
+			return false;
+		}
+		var a = leaves.getFirst();
+		var b = leaves.getLast();
+		return a.bySubject() == b.bySubject() && a.graph() == null && b.graph() == null && a.filter() == null
+				&& b.filter() == null && !a.diagonal() && !b.diagonal() && !a.complement() && !b.complement();
+	}
+
+	LmdbNativeCostQuote storedPairQuote(NativeLmdbQuerySource source, int workers) {
+		if (!canUsePairProof() || !source.hasStoredUnitRelationProof(leaves.getFirst().predicate(),
+				leaves.getLast().predicate(), leaves.getFirst().bySubject())) {
+			return null;
+		}
+		// Two views open before worker launch. Retain the full fallback ceiling if the binding loses the proof.
+		var cost = LmdbNativeCostVector.builder()
+				.add(Feature.OPEN, 2D, 2D, 2D + 2D * workers)
+				.add(Feature.WORKER_START, 0D, 0D, workers == 1 ? 0D : workers)
+				.add(Feature.SCANNED_ROW, 0D, 0D, work)
+				.add(Feature.DECODED_ROW, 0D, 0D, 2D * work)
+				.add(Feature.ADJACENCY_PROBE, 0D, 0D, work)
+				.build();
+		return new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), 1D, true, true);
+	}
+
+	private PairProof pairProof(RowState row) throws IOException {
+		if (!canUsePairProof()) {
 			return null;
 		}
 		var a = leaves.getFirst();
 		var b = leaves.getLast();
-		if (a.bySubject() != b.bySubject() || a.graph() != null || b.graph() != null || a.filter() != null
-				|| b.filter() != null || a.diagonal() || b.diagonal() || a.complement() || b.complement()) {
-			return null;
-		}
 		try (var probe = row.source.newProbe(row.cursorCancellation());
 				var left = probe.adjacency(a.predicate(), a.bySubject());
 				var right = probe.adjacency(b.predicate(), b.bySubject())) {

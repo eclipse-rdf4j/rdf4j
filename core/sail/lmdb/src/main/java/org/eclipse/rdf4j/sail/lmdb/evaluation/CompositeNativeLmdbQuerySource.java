@@ -759,6 +759,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+		var active = onlyActiveSource();
+		return active != null && active.hasStoredUnitRelationProof(first, second, bySubject);
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		if (activeSources.isEmpty()) {
 			return OptionalLong.of(0L);
@@ -1766,6 +1772,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public TrigramWork estimatedTrigramWork(long predicate, long key) {
 			return delegate.estimatedTrigramWork(predicate, key);
+		}
+
+		@Override
+		public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+			return delegate.hasStoredUnitRelationProof(first, second, bySubject);
 		}
 
 		@Override

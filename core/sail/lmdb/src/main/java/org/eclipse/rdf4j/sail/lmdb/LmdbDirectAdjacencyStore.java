@@ -4611,6 +4611,15 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				: OptionalLong.of(statistics.keyCount(predicate, plane(bySubject, explicit)));
 	}
 
+	boolean hasStoredUnitRelationProof(LmdbAdjacencyReadView view, long first, long second, boolean bySubject) {
+		long left = completeBasePredicateOrdinal(view, first, false);
+		long right = completeBasePredicateOrdinal(view, second, false);
+		int plane = plane(bySubject, true);
+		return left >= 0 && right >= 0 && view.base().csfBase() != null
+				&& !hasApplicableRows(view, plane, first) && !hasApplicableRows(view, plane, second)
+				&& view.base().relationships().equivalent(left, right);
+	}
+
 	/** The published counters cover exactly the revision visible to this reader. */
 	private LmdbAdjacencyPlaneStatistics predicateStatistics(LmdbAdjacencyReadView view, long predicate) {
 		return predicate > 0L && view != null && view.servesSnapshot() && !closed

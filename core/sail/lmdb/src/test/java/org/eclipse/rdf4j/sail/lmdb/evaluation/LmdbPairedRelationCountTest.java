@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -25,13 +26,57 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbPairedRelationCountTest {
 	private static final int ROOTS = 8194;
 	private static final String PREFIX = "PREFIX : <urn:pair:> SELECT (COUNT(*) AS ?n) WHERE { ";
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void pricesStoredProofWithoutScanningOrLaunchingWorkers(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			populate(connection);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var entries = new ArrayList<LmdbNativeDecisionRecord.Entry>();
+			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+				if (id.startsWith("structuralCount(")) {
+					record.entries()
+							.stream()
+							.filter(entry -> entry.id().startsWith("structuralCount("))
+							.forEach(entries::add);
+				}
+			});
+			check(connection, "?s :p ?o . ?s :q ?o", 3L * ROOTS, null);
+			assertThat(entries).extracting(LmdbNativeDecisionRecord.Entry::id)
+					.contains(LmdbNativeStructuralCount.SERIAL, LmdbNativeStructuralCount.PARALLEL);
+			for (var entry : entries) {
+				assertThat(entry.features().expected(Feature.OPEN)).isPositive();
+				for (var feature : List.of(Feature.SCANNED_ROW, Feature.DECODED_ROW, Feature.WORKER_START)) {
+					assertThat(entry.features().expected(feature)).as("%s %s", entry.id(), feature).isZero();
+				}
+			}
+			entries.clear();
+			check(connection, "?s :p ?o . ?s :rotated ?o", 2L * ROOTS, LmdbNativeStructuralCount.SERIAL);
+			assertThat(entries).isNotEmpty()
+					.allSatisfy(entry -> assertThat(entry.features().expected(Feature.SCANNED_ROW)).isPositive());
+		} finally {
+			LmdbNativeDispatchLoop.observeSelections(null);
+			repository.shutDown();
+		}
+	}
 
 	@Test
 	void reusesOnlyCertifiedRelationshipsOnTheSameBase(@TempDir File directory) {

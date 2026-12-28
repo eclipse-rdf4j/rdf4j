@@ -16405,6 +16405,13 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+			checkOpen();
+			return explicit && hasStatementsInSource() && directAdjacency != null
+					&& directAdjacency.hasStoredUnitRelationProof(exactAdjacencyView(true), first, second, bySubject);
+		}
+
+		@Override
 		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 			checkOpen();
 			if (!hasStatementsInSource()) {
@@ -18571,6 +18578,12 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
 					? directAdjacency.estimatedTrigramWork(adjacencyView, predicate, key)
 					: TrigramWork.UNKNOWN);
+		}
+
+		@Override
+		public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
+					&& directAdjacency.hasStoredUnitRelationProof(adjacencyView, first, second, bySubject));
 		}
 
 		@Override

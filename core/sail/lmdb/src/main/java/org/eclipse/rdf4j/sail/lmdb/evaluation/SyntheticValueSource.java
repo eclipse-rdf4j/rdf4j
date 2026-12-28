@@ -997,6 +997,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+		return !synthetic(first) && !synthetic(second) && delegate.hasStoredUnitRelationProof(first, second, bySubject);
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return synthetic(predicate) ? OptionalLong.empty()
 				: delegate.adjacencyKeyDomainCardinality(predicate, bySubject);

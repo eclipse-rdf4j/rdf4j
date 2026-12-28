@@ -3597,6 +3597,12 @@ public interface NativeLmdbQuerySource {
 		return TrigramWork.UNKNOWN;
 	}
 
+	/** Cost hint only. The executing pair must still verify the proof on its own bound views. */
+	@InternalUseOnly
+	default boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+		return false;
+	}
+
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */
 	default OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return OptionalLong.empty();
