@@ -428,6 +428,12 @@ test('confirmation dialog waits for the typed text and resolves false on Cancel 
     assert.ok(confirm.classList.contains('workbench-action--danger'));
     assert.equal(confirm.disabled, true);
     const input = dialog.querySelectorAll('input')[0];
+    // The text over the field is no label: a press on a label goes to its field, so the name could not be selected.
+    assert.equal(dialog.querySelectorAll('label').length, 0);
+    const prompt = harness.document.getElementById(input.getAttribute('aria-labelledby'));
+    assert.equal(prompt.tagName, 'DIV');
+    assert.equal(prompt.textContent, 'Type bsbm to confirm');
+    assert.equal(prompt.querySelectorAll('strong')[0].textContent, 'bsbm');
     input.value = 'bsb';
     input.trigger('input');
     assert.equal(confirm.disabled, true);

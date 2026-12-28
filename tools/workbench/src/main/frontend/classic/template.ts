@@ -299,10 +299,8 @@ namespace workbench {
         body: any;
         confirmLabel: string;
         danger?: boolean;
-        /** When set, the confirm button stays disabled until this exact text is typed. */
+        /** When set, the dialog asks for this exact text, and the confirm button stays disabled until it is typed. */
         requireText?: string;
-        /** Label of the typed confirmation; "Type <requireText> to confirm" when omitted. */
-        requireLabel?: string;
     }
 
     /**
@@ -419,16 +417,23 @@ namespace workbench {
             if (options.requireText) {
                 var field = doc.createElement('div');
                 field.className = 'workbench-field workbench-dialog__field';
-                var label = doc.createElement('label');
-                label.setAttribute('for', id + '-input');
-                label.textContent = options.requireLabel || 'Type ' + options.requireText + ' to confirm';
+                // Not a label: a press on a label goes to its field, and the text here is there to be copied.
+                var prompt = doc.createElement('div');
+                prompt.id = id + '-prompt';
+                prompt.className = 'workbench-dialog__prompt';
+                var required = doc.createElement('strong');
+                required.textContent = options.requireText;
+                prompt.appendChild(doc.createTextNode('Type '));
+                prompt.appendChild(required);
+                prompt.appendChild(doc.createTextNode(' to confirm'));
                 input = <HTMLInputElement>doc.createElement('input');
                 input.id = id + '-input';
                 input.type = 'text';
+                input.setAttribute('aria-labelledby', prompt.id);
                 input.setAttribute('autocomplete', 'off');
                 input.setAttribute('spellcheck', 'false');
                 input.setAttribute('data-workbench-confirm-text', options.requireText);
-                field.appendChild(label);
+                field.appendChild(prompt);
                 field.appendChild(input);
                 dialog.appendChild(field);
             }
