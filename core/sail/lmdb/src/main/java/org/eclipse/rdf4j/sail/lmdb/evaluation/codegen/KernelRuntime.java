@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DynamicAdjac
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 
 import jdk.jfr.Category;
 import jdk.jfr.Enabled;
@@ -910,7 +911,7 @@ public final class KernelRuntime {
 			return checkBound ? recordFilterDecision(hooks, filterId, false)
 					: hooks.testFilter(filterId, candidate, -1L, -1L);
 		}
-		if (ValueIds.getIdType(candidate) == ValueIds.T_DATE && ValueIds.getIdType(constant) == ValueIds.T_DATE) {
+		if (IdCapability.INLINE_DATE.test(candidate) && IdCapability.INLINE_DATE.test(constant)) {
 			long candidatePayload = ValueIds.getValue(candidate);
 			long constantPayload = ValueIds.getValue(constant);
 			if ((candidatePayload >>> 49 & 0x7fL) == (constantPayload >>> 49 & 0x7fL)) {
@@ -947,7 +948,7 @@ public final class KernelRuntime {
 		if (candidate == -1L) {
 			return recordFilterDecision(hooks, filterId, false);
 		}
-		if (ValueIds.isOrderedInteger(candidate) && ValueIds.isOrderedInteger(constant)) {
+		if (IdCapability.ORDERED_INTEGER.test(candidate) && IdCapability.ORDERED_INTEGER.test(constant)) {
 			int comparison = ValueIds.compareOrderedIntegers(candidate, constant);
 			if (constantOnLeft) {
 				comparison = -comparison;

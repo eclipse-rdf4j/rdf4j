@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation.fragment;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode.Argument;
@@ -50,6 +51,9 @@ public final class FragmentInterpreter {
 	private static final int V_ERROR = 1;
 	private static final int V_ESCAPE = 2;
 
+	private static final int DOUBLE_TAG = ValueIds.coreDatatypeTag(CoreDatatype.XSD.DOUBLE);
+	private static final int FLOAT_TAG = ValueIds.coreDatatypeTag(CoreDatatype.XSD.FLOAT);
+
 	/** Evaluates a predicate fragment over up to three argument ids (unused trailing arguments are {@code -1}). */
 	public static PredicateStatus testPredicate(FragmentIR ir, long a0, long a1, long a2, FragmentBinding binding) {
 		if (ir.resultKind() != FragmentResultKind.PREDICATE) {
@@ -85,12 +89,7 @@ public final class FragmentInterpreter {
 		if (node instanceof SameTerm sameTerm) {
 			long left = idValue(sameTerm.left(), a0, a1, a2, binding);
 			long right = idValue(sameTerm.right(), a0, a1, a2, binding);
-			if (left == -1L || right == -1L) {
-				return PredicateStatus.ERROR;
-			}
-			// term identity is id identity: the store encodes each term to exactly one id, so equality decides both
-			// directions — no numeric axis, no double exclusion (NaN is the same term as itself)
-			return left == right ? PredicateStatus.TRUE : PredicateStatus.FALSE;
+			return sameTerm(left, right);
 		}
 		if (node instanceof BooleanAnd and) {
 			PredicateStatus left = truth(and.left(), a0, a1, a2, binding);
@@ -142,6 +141,34 @@ public final class FragmentInterpreter {
 		throw new IllegalArgumentException("node is not a predicate: " + node);
 	}
 
+	/**
+	 * Equal ids are one term: no numeric axis, no double exclusion (NaN is the same term as itself). Different ids are
+	 * different terms only within the store, which has one id for each term. A term that the query made itself can have
+	 * another id than an equal term, so the exact tier compares it.
+	 */
+	static PredicateStatus sameTerm(long left, long right) {
+		if (!IdCapability.BOUND.test(left) || !IdCapability.BOUND.test(right)) {
+			return PredicateStatus.ERROR;
+		}
+		if (left == right) {
+			return PredicateStatus.TRUE;
+		}
+		return IdCapability.QUERY_TERM.test(left) || IdCapability.QUERY_TERM.test(right) ? PredicateStatus.ESCAPE
+				: PredicateStatus.FALSE;
+	}
+
+	/**
+	 * Whether the id alone shows that its value equals itself. NaN does not, and the bits of an id that the query made
+	 * do not tell whether it is NaN.
+	 */
+	static boolean equalsItself(long id) {
+		if (IdCapability.QUERY_TERM.test(id)) {
+			return false;
+		}
+		int datatype = ValueIds.encodedCoreDatatypeTag(id);
+		return datatype != DOUBLE_TAG && datatype != FLOAT_TAG;
+	}
+
 	private static PredicateStatus compareTruth(Compare compare, long a0, long a1, long a2, FragmentBinding binding) {
 		boolean leftNumeric = isNumericValued(compare.left());
 		boolean rightNumeric = isNumericValued(compare.right());
@@ -173,15 +200,14 @@ public final class FragmentInterpreter {
 		if (left == -1L || right == -1L) {
 			return PredicateStatus.ERROR;
 		}
-		if (ValueIds.isOrderedInteger(left) && ValueIds.isOrderedInteger(right)) {
+		if (IdCapability.ORDERED_INTEGER.test(left) && IdCapability.ORDERED_INTEGER.test(right)) {
 			int comparison = ValueIds.compareOrderedIntegers(left, right);
 			return compare.op().test(comparison) ? PredicateStatus.TRUE : PredicateStatus.FALSE;
 		}
 		FragmentCompareOp op = compare.op();
 		if (op == FragmentCompareOp.EQ || op == FragmentCompareOp.NE) {
-			if (left == right && !ValueIds.isDouble(left)) {
-				// Same non-double id: the same term, which SPARQL = accepts (RDFterm-equal). Doubles are excluded:
-				// a NaN id is self-unequal under numeric comparison.
+			if (left == right && equalsItself(left)) {
+				// The same term, which SPARQL = accepts (RDFterm-equal) unless it can be NaN.
 				return op == FragmentCompareOp.EQ ? PredicateStatus.TRUE : PredicateStatus.FALSE;
 			}
 			if (IdCapability.IDENTITY_SAFE.test(left) && IdCapability.IDENTITY_SAFE.test(right)) {
@@ -220,7 +246,7 @@ public final class FragmentInterpreter {
 				return V_ERROR;
 			}
 			if (decode.kind() == DecodeInline.InlineKind.ORDERED_INTEGER) {
-				if (!ValueIds.isOrderedInteger(id)) {
+				if (!IdCapability.ORDERED_INTEGER.test(id)) {
 					return V_ESCAPE;
 				}
 				cell[0] = ValueIds.orderedIntegerValue(id);

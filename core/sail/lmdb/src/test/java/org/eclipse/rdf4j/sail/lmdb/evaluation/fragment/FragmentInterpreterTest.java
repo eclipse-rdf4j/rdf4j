@@ -126,6 +126,42 @@ class FragmentInterpreterTest {
 				.isEqualTo(PredicateStatus.ERROR);
 	}
 
+	/** One term can have two ids when the query makes it, and the bits of such an id are not a type. */
+	@Test
+	void idsOfTheQueryAreLeftToTheExactTier() {
+		FragmentIR same = FragmentIR.predicate(new FragmentNode.SameTerm(new Argument(0), new Argument(1)));
+		FragmentIR eq = FragmentIR.predicate(new Compare(FragmentCompareOp.EQ, new Argument(0), new Argument(1)));
+		FragmentIR less = FragmentIR.predicate(new Compare(FragmentCompareOp.LT,
+				new DecodeInline(new Argument(0), DecodeInline.InlineKind.ORDERED_INTEGER),
+				new DecodeInline(new Argument(1), DecodeInline.InlineKind.ORDERED_INTEGER)));
+		long first = Long.MIN_VALUE + 1024L;
+		for (long id = first; id < first + 128; id++) {
+			for (long other : new long[] { uri(1), literal(4), orderedInt(7), first + 128 }) {
+				for (FragmentIR ir : new FragmentIR[] { same, eq, less }) {
+					assertThat(FragmentInterpreter.testPredicate(ir, id, other, UNBOUND, FragmentBinding.EMPTY))
+							.as("%s of %x and %x", ir.shapeKey(), id, other)
+							.isEqualTo(PredicateStatus.ESCAPE);
+				}
+			}
+			assertThat(FragmentInterpreter.testPredicate(same, id, id, UNBOUND, FragmentBinding.EMPTY))
+					.isEqualTo(PredicateStatus.TRUE);
+			assertThat(FragmentInterpreter.testPredicate(same, id, UNBOUND, UNBOUND, FragmentBinding.EMPTY))
+					.isEqualTo(PredicateStatus.ERROR);
+			assertThat(FragmentInterpreter.testPredicate(eq, id, id, UNBOUND, FragmentBinding.EMPTY))
+					.isEqualTo(PredicateStatus.ESCAPE);
+		}
+	}
+
+	/** The same id is the same term, but NaN does not equal itself. */
+	@Test
+	void sameFloatingPointIdDoesNotDecideEquality() {
+		FragmentIR eq = FragmentIR.predicate(new Compare(FragmentCompareOp.EQ, new Argument(0), new Argument(1)));
+		for (long id : new long[] { 1L, ValueIds.createId(ValueIds.T_FLOAT, 5) }) {
+			assertThat(FragmentInterpreter.testPredicate(eq, id, id, UNBOUND, FragmentBinding.EMPTY))
+					.isEqualTo(PredicateStatus.ESCAPE);
+		}
+	}
+
 	@Test
 	void threeValuedAndAbsorbsErrorOnFalse() {
 		FragmentNode isUri = new TypeGuard(new Argument(0), IdCapability.URI_REFERENCE);
@@ -262,6 +298,7 @@ class FragmentInterpreterTest {
 		assertThat(IdCapability.IDENTITY_SAFE.test(ValueIds.createId(ValueIds.T_BNODE, 3))).isTrue();
 		assertThat(IdCapability.IDENTITY_SAFE.test(1L)).isFalse(); // inline double (NaN/-0.0 hazards)
 		assertThat(IdCapability.IDENTITY_SAFE.test(literal(1))).isFalse();
+		assertThat(IdCapability.IDENTITY_SAFE.test(ValueIds.createId(ValueIds.T_TRIPLE, 3))).isFalse(); // by value
 		assertThat(IdCapability.IDENTITY_SAFE.test(orderedInt(1))).isFalse();
 		assertThat(IdCapability.IDENTITY_SAFE.test(UNBOUND)).isFalse();
 	}

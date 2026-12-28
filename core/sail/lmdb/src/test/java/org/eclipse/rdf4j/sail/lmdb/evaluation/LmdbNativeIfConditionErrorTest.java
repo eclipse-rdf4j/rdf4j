@@ -166,15 +166,19 @@ class LmdbNativeIfConditionErrorTest {
 		softly.assertAll();
 	}
 
-	/** The two cases of the review: the store holds neither {@code ex:unknown} nor {@code "gamma"}. */
+	/**
+	 * The store holds neither {@code ex:unknown} nor {@code "gamma ray"}. A string of up to six bytes would not do: its
+	 * id holds the text itself, so the store knows the id without a statement.
+	 */
 	@Test
 	void aComputedTermEqualsAConstantTheStoreDoesNotHold() {
 		loadLabels();
 		assertThat(rows(lmdb, PREFIXES + "SELECT (SUM(IF(?c = ex:unknown, 1, 0)) AS ?n) WHERE { ?s ex:label ?l "
 				+ "OPTIONAL { ?s ex:type ?t } BIND(COALESCE(?t, ex:unknown) AS ?c) }"))
 						.containsExactly("[n=" + integer(3) + "]");
-		assertThat(rows(lmdb, PREFIXES + "SELECT (SUM(IF(sameTerm(?m, \"gamma\"), 1, 0)) AS ?n) WHERE { "
-				+ "?s ex:label ?l BIND(LCASE(?l) AS ?m) }")).containsExactly("[n=" + integer(1) + "]");
+		assertThat(rows(lmdb, PREFIXES + "SELECT (SUM(IF(sameTerm(?m, \"gamma ray\"), 1, 0)) AS ?n) WHERE { "
+				+ "?s ex:label ?l BIND(LCASE(CONCAT(STR(?l), \" RAY\")) AS ?m) }"))
+						.containsExactly("[n=" + integer(2) + "]");
 	}
 
 	/** Each source binds ?c, in some or all rows, to a term that only the query itself produces. */
@@ -187,7 +191,8 @@ class LmdbNativeIfConditionErrorTest {
 			"BIND(LCASE(?l) AS ?c)",
 			"BIND(STRLANG(LCASE(STR(?l)), \"en\") AS ?c)",
 			"VALUES ?c { ex:unknown ex:T UNDEF }",
-			"VALUES ?c { \"gamma\" \"gamma\"@en \"GAMMA\" 7 }"
+			"VALUES ?c { \"gamma\" \"gamma\"@en \"GAMMA\" 7 }",
+			"BIND(LCASE(CONCAT(STR(?l), \" RAY\")) AS ?c)"
 	})
 	void anAbsentConstantIsComparedWithTheTermsOfTheQuery(String source) {
 		loadLabels();
@@ -254,6 +259,8 @@ class LmdbNativeIfConditionErrorTest {
 				"?c = \"gamma\"",
 				"sameTerm(?c, \"gamma\")",
 				"!sameTerm(?c, \"gamma\")",
+				"sameTerm(?c, \"gamma ray\")",
+				"?c = \"gamma ray\"",
 				"sameTerm(?c, \"gamma\"@en)",
 				"sameTerm(?c, \"gamma\"@EN)",
 				"sameTerm(?c, \"GAMMA\")",
@@ -285,7 +292,7 @@ class LmdbNativeIfConditionErrorTest {
 		softly.assertAll();
 	}
 
-	/** Four subjects, one of them with a type. "gamma", ex:unknown and ex:other are in no statement. */
+	/** Four subjects, one of them with a type. "gamma ray", ex:unknown and ex:other are in no statement. */
 	private void loadLabels() {
 		load((connection, vf) -> {
 			List<Literal> labels = List.of(vf.createLiteral("GAMMA"), vf.createLiteral("a"),

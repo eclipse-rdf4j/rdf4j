@@ -85,6 +85,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRunCounts;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.PredicateStatus;
 
 /**
  * Direct interpreter for IR-lowered aggregate kernels (plan: .agent/lmdb-kernel-interpreter-execplan.md, M1).
@@ -5948,7 +5949,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			if (!directScalarEvaluation) {
 				return hooks.testFilter(filter.filterId, a0, a1, a2);
 			}
-			boolean accepted = filter.direct.test(a0, a1, a2);
+			PredicateStatus status = filter.direct.status(a0, a1, a2);
+			if (status == PredicateStatus.ESCAPE) {
+				return hooks.testScalar(filter.filterId, a0, a1, a2);
+			}
+			boolean accepted = status == PredicateStatus.TRUE;
 			return filter.observed ? hooks.recordScalarOutcome(filter.filterId, accepted) : accepted;
 		}
 		return filter.scalar == null ? hooks.testFilter(filter.filterId, a0, a1, a2)

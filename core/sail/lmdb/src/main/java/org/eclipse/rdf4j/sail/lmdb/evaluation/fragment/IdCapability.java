@@ -36,21 +36,38 @@ public enum IdCapability {
 	INLINED,
 	/**
 	 * SPARQL {@code =}/{@code !=} is decidable from id identity alone: equal ids are the same term and unequal ids are
-	 * different, non-value-equal terms. Holds for URI, BNode, and triple references (canonical ids; matches the
-	 * engine's {@code safeResourceId}) — inline doubles are excluded because NaN ids are self-unequal and
+	 * different, non-value-equal terms. Holds for URI and BNode references (canonical ids; matches the engine's
+	 * {@code safeResourceId}) — inline doubles are excluded because NaN ids are self-unequal and
 	 * {@code +0.0}/{@code -0.0} are value-equal under distinct encodings, and literals are excluded because distinct
-	 * encodings (or unknown datatypes) can still be value-equal.
+	 * encodings (or unknown datatypes) can still be value-equal. Triple terms are excluded because {@code =} compares
+	 * their components by value: {@code <<( :a :b 1 )>>} equals {@code <<( :a :b 1.0 )>>}.
 	 */
-	IDENTITY_SAFE;
+	IDENTITY_SAFE,
+	/**
+	 * The id is in the range for terms that the query makes itself (BIND, VALUES) and the store does not hold. The bits
+	 * of such an id say nothing about the term, so every other capability except {@link #BOUND} is false for it. One
+	 * term can also have two of these ids: {@code "a"@en} and {@code "a"@EN} keep their spelling.
+	 */
+	QUERY_TERM;
+
+	/** The first id of a plan constant. The ids of terms made during the evaluation follow 2^40 later. */
+	private static final long FIRST_QUERY_TERM = Long.MIN_VALUE + 1024L;
+	private static final long QUERY_TERMS_END = FIRST_QUERY_TERM + (1L << 41);
 
 	/** Evaluates this capability against an id. Never errors and never escapes. */
 	public boolean test(long id) {
 		if (id == -1L || id == 0L) {
 			return false;
 		}
-		switch (this) {
-		case BOUND:
+		if (this == BOUND) {
 			return true;
+		}
+		if (id < QUERY_TERMS_END && id >= FIRST_QUERY_TERM) {
+			return this == QUERY_TERM;
+		}
+		switch (this) {
+		case QUERY_TERM:
+			return false;
 		case ORDERED_INTEGER:
 			return ValueIds.isOrderedInteger(id);
 		case INLINE_DATE:
@@ -68,7 +85,7 @@ public enum IdCapability {
 				return false;
 			}
 			int type = ValueIds.getIdType(id);
-			return type == ValueIds.T_URI || type == ValueIds.T_BNODE || type == ValueIds.T_TRIPLE;
+			return type == ValueIds.T_URI || type == ValueIds.T_BNODE;
 		}
 	}
 }

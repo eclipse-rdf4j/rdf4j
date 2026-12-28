@@ -76,9 +76,9 @@ public sealed interface FragmentNode {
 
 	/**
 	 * Predicate: three-way comparison. Numeric-valued operands (from {@link DecodeInline}) compare as longs. Id-valued
-	 * operands compare as terms: an unbound side is ERROR; equal bound ids are the same term; unequal ids decide EQ/NE
-	 * only when both sides are {@link IdCapability#IDENTITY_SAFE} or both are ordered integers (numeric order),
-	 * otherwise the comparison ESCAPEs to the exact tier.
+	 * operands compare as terms: an unbound side is ERROR; equal ids of the store are the same term, which decides
+	 * EQ/NE unless it can be NaN; unequal ids decide EQ/NE only when both sides are {@link IdCapability#IDENTITY_SAFE}
+	 * or both are ordered integers (numeric order), otherwise the comparison ESCAPEs to the exact tier.
 	 */
 	@Experimental
 	record Compare(FragmentCompareOp op, FragmentNode left, FragmentNode right) implements FragmentNode {
@@ -86,10 +86,10 @@ public sealed interface FragmentNode {
 
 	/**
 	 * Predicate: SPARQL {@code sameTerm} — RDF term identity over id-valued operands, never value equality. An unbound
-	 * side is ERROR; otherwise id equality decides both directions, because the store encodes each term to exactly one
-	 * id (the invariant the exact tier's sameTerm compiler relies on). Unlike {@link Compare} EQ, equal-valued inline
-	 * numerics of different datatypes ({@code "1"^^xsd:int} vs {@code "1"^^xsd:long}) are different ids and therefore
-	 * FALSE, and an id equal to itself is TRUE even for doubles (NaN is the same term as itself).
+	 * side is ERROR; equal ids are TRUE, even for doubles (NaN is the same term as itself). Unequal ids are FALSE when
+	 * both belong to the store, which has one id for each term, and ESCAPE when one of them is a
+	 * {@link IdCapability#QUERY_TERM}. Unlike {@link Compare} EQ, equal-valued inline numerics of different datatypes
+	 * ({@code "1"^^xsd:int} vs {@code "1"^^xsd:long}) are different ids and therefore FALSE.
 	 */
 	@Experimental
 	record SameTerm(FragmentNode left, FragmentNode right) implements FragmentNode {

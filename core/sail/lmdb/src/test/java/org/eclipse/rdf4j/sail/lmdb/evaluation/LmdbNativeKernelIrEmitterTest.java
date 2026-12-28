@@ -47,6 +47,7 @@ import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
@@ -555,6 +556,43 @@ class LmdbNativeKernelIrEmitterTest {
 		ContextBuilder noHooks = context().domains(new long[] { 1L, 2L, 3L }).hooks(null);
 		assertRows(compiled ? run(ir, noHooks) : runInterpreted(ir, noHooks),
 				new long[][] { { 1L }, { 2L }, { 3L } });
+	}
+
+	/** A term of the query can equal one with another id, so the kernel leaves that row to the exact evaluator. */
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void directSameTermLeavesTermsOfTheQueryToTheHooks(boolean compiled) throws Exception {
+		var left = new FragmentNode.Argument(0);
+		var right = new FragmentNode.Argument(1);
+		FragmentIR predicate = FragmentIR.predicate(new FragmentNode.BooleanAnd(new FragmentNode.IsBound(left),
+				new FragmentNode.BooleanAnd(new FragmentNode.IsBound(right), new FragmentNode.SameTerm(left, right))));
+		var direct = new KernelScalar.Direct(predicate, FragmentCompiler.compilePredicate(predicate));
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.TRUTH, row -> true, direct, null);
+		var filter = new FilterValue(7, new Operand[] { Operand.col(0), Operand.constant(0) }, true, null, binding);
+		Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+		long stored = ValueIds.createId(ValueIds.T_URI, 5);
+		long otherStored = ValueIds.createId(ValueIds.T_URI, 6);
+		long ofTheQuery = LmdbNativeAggregateCompiler.SYNTHETIC_VALUE_BASE;
+		long otherOfTheQuery = LmdbNativeAggregateCompiler.RUNTIME_INTERN_BASE;
+		TestHooks hooks = new TestHooks() {
+			@Override
+			public boolean supportsDirectScalarEvaluation() {
+				return true;
+			}
+		};
+		hooks.filterAccept = id -> id == ofTheQuery;
+		long[] domain = { ofTheQuery, otherOfTheQuery, stored, otherStored };
+
+		ContextBuilder withStored = context().domains(domain).constants(stored).hooks(hooks);
+		assertRows(compiled ? run(ir, withStored) : runInterpreted(ir, withStored),
+				new long[][] { { ofTheQuery }, { stored } });
+		assertEquals(2, hooks.filterCalls);
+
+		hooks.filterCalls = 0;
+		ContextBuilder withQueryTerm = context().domains(domain).constants(otherOfTheQuery).hooks(hooks);
+		assertRows(compiled ? run(ir, withQueryTerm) : runInterpreted(ir, withQueryTerm),
+				new long[][] { { ofTheQuery }, { otherOfTheQuery } });
+		assertEquals(3, hooks.filterCalls);
 	}
 
 	// ------------------------------------------------------------------
