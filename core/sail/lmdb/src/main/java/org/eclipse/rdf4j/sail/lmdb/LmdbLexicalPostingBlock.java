@@ -16,6 +16,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -286,6 +287,50 @@ final class LmdbLexicalPostingBlock {
 		private int entry;
 		private long first;
 		private long word;
+
+		// Ordered publication consumes a whole group. Copy only the encoded words, then expand
+		// backwards in the same charged buffer. Lane i never reads a word above i.
+		void readGroup(LmdbLexicalPostingBlock block, int group, long[] ids) {
+			int start = Objects.checkIndex(group, GROUPS) * Long.SIZE;
+			if (block.offsets == null) {
+				for (int i = 0; i < Long.SIZE; i++) {
+					ids[i] = block.id(start + i);
+				}
+				return;
+			}
+			if (!block.packed) {
+				int width = block.width;
+				MemorySegment.copy(block.offsets, ValueLayout.JAVA_LONG_UNALIGNED, (long) start * width,
+						ids, 0, Long.SIZE * width / Long.BYTES);
+				if (width != Long.BYTES) {
+					int bits = width * Byte.SIZE;
+					int lanes = Long.BYTES / width;
+					int swap = ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN ? lanes - 1 : 0;
+					long mask = -1L >>> (Long.SIZE - bits);
+					for (int i = Long.SIZE - 1; i >= 0; i--) {
+						int low = ((i % lanes) ^ swap) * bits;
+						ids[i] = block.base + (((ids[i / lanes] >>> low) & mask) << block.shift);
+					}
+				}
+				return;
+			}
+			int descriptor = block.offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
+			long base = block.offsets.getAtIndex(ValueLayout.JAVA_LONG, group);
+			int bits = descriptor & 127;
+			MemorySegment.copy(block.offsets, ValueLayout.JAVA_LONG, (long) (descriptor >>> 7) * Long.BYTES,
+					ids, 0, bits);
+			long mask = -1L >>> (Long.SIZE - bits);
+			for (int i = Long.SIZE - 1; i >= 0; i--) {
+				int bit = i * bits;
+				int index = bit / Long.SIZE;
+				int low = bit % Long.SIZE;
+				long value = ids[index] >>> low;
+				if (low + bits > Long.SIZE) {
+					value |= ids[index + 1] << (Long.SIZE - low);
+				}
+				ids[i] = base + ((value & mask) << block.shift);
+			}
+		}
 
 		long id(LmdbLexicalPostingBlock block, int index) {
 			if (!block.packed) {

@@ -17,8 +17,10 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.withSettings;
 
 import java.util.BitSet;
 import java.util.concurrent.CancellationException;
@@ -121,6 +123,37 @@ class LmdbFoldedMultiMergeTest {
 	}
 
 	@Test
+	void stripedPublicationReadsSealedInputsOncePerGroup() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int lanes = 3;
+		int perLane = 6 * 4096 + 3;
+		LmdbLanguageHistogram.Worker next = null;
+		for (int i = 0; i < lanes; i++) {
+			next = new LmdbLanguageHistogram.Worker(account, 4, next, slot -> 1L << 23,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL), slot -> false, 0, Long.MAX_VALUE);
+			var part = next.characters(1);
+			for (int j = 0; j < perLane; j++) {
+				part.add(mixedId(j * lanes + i + 1), TEXT, 3, 3, i + 1);
+			}
+			part.sealPostings();
+		}
+		var calls = new AtomicInteger();
+		try (var workers = next;
+				var readers = mockConstruction(LmdbLexicalPostingBlock.Reader.class,
+						withSettings().stubOnly().defaultAnswer(call -> {
+							calls.incrementAndGet();
+							return call.callRealMethod();
+						}));
+				var result = workers.combineCharacters(1, 6L * perLane)) {
+			assertThat(readers.constructed()).hasSize(lanes);
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(6L * perLane);
+			checkIds(result, lanes * perLane);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(calls).hasValue(lanes * 6 * 4096 / Long.SIZE);
+	}
+
+	@Test
 	void repeatedLanesRetainOnlyTheDistinctTail() {
 		long single = retainedBytes(1);
 		assertThat(retainedBytes(64)).isLessThanOrEqualTo(single);
@@ -144,6 +177,34 @@ class LmdbFoldedMultiMergeTest {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var workers = repeated(account)) {
 			checkRepeated(workers);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void groupScratchRefusalFallsBackBeforeConsumingAnyInput() {
+		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+		try (var workers = repeated(account)) {
+			long perLane = 64L + 128L + 16L * Long.BYTES + 24L + Long.SIZE * Long.BYTES;
+			var refused = new AtomicBoolean();
+			doAnswer(call -> {
+				refused.set(true);
+				return null;
+			}).when(account).tryChargeSearch(32L + 3 * perLane);
+			checkRepeated(workers);
+			assertThat(refused).isTrue();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void fullMutableTailStillFollowsEverySealedGroup() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int rows = 16 * 4096;
+		try (var workers = repeated(account, 3, rows);
+				var result = workers.combineCharacters(1, 6L * rows)) {
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(6L * rows);
+			checkIds(result, rows);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

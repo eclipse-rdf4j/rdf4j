@@ -2240,12 +2240,29 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// One pending unsigned ID per lane. Advancing the winner needs only a downward heap repair.
 	private static final class MergeHead {
 		private final WorkerRun run;
+		private final long[] group;
 		private long offset;
 		private long id;
 
 		MergeHead(Posting list, Block block, int slot) {
 			run = new WorkerRun(block, slot, list.entries(), true);
-			id = run.id(0);
+			group = list.sealed == null ? null : new long[Long.SIZE];
+			id = currentId();
+		}
+
+		private long currentId() {
+			// Multiway admission excludes spliced segments. The mutable tail can be exactly
+			// full, in which case the page array has one unused leading slot.
+			var list = run.posting;
+			if (offset >= run.length - list.size) {
+				return list.id((int) (offset % POSTING_LIMIT));
+			}
+			int lane = (int) (offset % Long.SIZE);
+			if (lane == 0) {
+				int frame = run.pages.length - list.sealed.count + (int) (offset / POSTING_LIMIT);
+				run.reader.readGroup(run.pages[frame], (int) (offset % POSTING_LIMIT) / Long.SIZE, group);
+			}
+			return group[lane];
 		}
 
 		static void sift(MergeHead[] heap, int at, int size) {
@@ -3268,6 +3285,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				entries += list.entries();
 				multiBatch |= list.multiBatch();
 				scratchBytes += WorkerRun.scratchBytes(list, list.entries(), true);
+				if (list.sealed != null) {
+					scratchBytes += 24L + Long.SIZE * Long.BYTES;
+				}
 			}
 			// Leave disjoint histories to zero-copy splicing and small lists to bounded replay.
 			// The first worker may have only a short tail overlapping much longer peers.
@@ -3346,7 +3366,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				long id = head.id;
 				if (id != previous) {
 					var tail = postings[slot];
-					if (tail != null && tail.size < tail.capacity() && !tail.mustWiden(id)) {
+					// Strictly ascending inputs and duplicate elimination already prove forward progress.
+					if (tail != null && tail.size < tail.capacity()
+							&& (tail.common == 0 || tail.common == Posting.prefix(id))) {
 						if (tail.ordinalGaps >= 0) {
 							tail.recordGap(previous, id);
 						}
@@ -3363,7 +3385,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				if (++head.offset == head.run.length) {
 					heap[0] = heap[--size];
 				} else {
-					head.id = head.run.id(head.offset);
+					head.id = head.currentId();
 				}
 				MergeHead.sift(heap, 0, size);
 			}

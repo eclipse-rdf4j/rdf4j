@@ -329,6 +329,7 @@ class LmdbEarlyNativeTrigramTest {
 			try {
 				assertThat(block.nativeBytes()).isPositive();
 				assertThat(block.ordered).isTrue();
+				checkGroups(reader, block, ids);
 				for (int i = 0; i < BATCH; i++) {
 					assertThat(reader.id(block, i)).isEqualTo(ids[i]);
 				}
@@ -339,6 +340,39 @@ class LmdbEarlyNativeTrigramTest {
 				block.release();
 			}
 			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void groupReaderMatchesEveryFlatWidthOnHeapAndNativeStorage() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var reader = new LmdbLexicalPostingBlock.Reader();
+		long[] ids = new long[BATCH];
+		for (long stride : new long[] { 1, 65_537, (1L << 40) + 1 }) {
+			// Descending groups force the flat encoding even when packing would be smaller.
+			for (int i = 0; i < BATCH; i++) {
+				ids[i] = 7 + (BATCH - 1 - i) * stride;
+			}
+			for (boolean nativeBlock : new boolean[] { false, true }) {
+				var block = LmdbLexicalPostingBlock.seal(account, ids, null, nativeBlock);
+				try {
+					assertThat(block.nativeBytes() > 0).isEqualTo(nativeBlock);
+					checkGroups(reader, block, ids);
+				} finally {
+					block.release();
+				}
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+		}
+	}
+
+	private static void checkGroups(LmdbLexicalPostingBlock.Reader reader, LmdbLexicalPostingBlock block, long[] ids) {
+		long[] group = new long[Long.SIZE];
+		for (int start = 0; start < BATCH; start += Long.SIZE) {
+			reader.readGroup(block, start / Long.SIZE, group);
+			for (int lane = 0; lane < group.length; lane++) {
+				assertThat(group[lane]).isEqualTo(ids[start + lane]);
+			}
 		}
 	}
 
