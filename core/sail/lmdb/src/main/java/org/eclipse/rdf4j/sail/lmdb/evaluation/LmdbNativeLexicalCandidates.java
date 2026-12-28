@@ -4568,13 +4568,10 @@ final class LmdbNativeLexicalCandidates {
 		return result;
 	}
 
-	private boolean excludesRun(NativeAdjacency view, long handle) {
-		if (foldedProbe == null) {
-			return literalProbe != null && view.lexicalMaskExcludesRun(handle, literalProbe);
-		}
-		// Use the already resolved run. A second key lookup would defeat the point of a cheap rejection.
-		long page = view.lexicalPageOfRun(handle);
-		return page >= 0 && foldedProbe.gap(view, page, 1) > 0;
+	private boolean excludesPosition(NativeAdjacency view, long position) {
+		return position >= 0 && (foldedProbe != null
+				? foldedProbe.gap(view, position >>> 32, 1) > 0
+				: literalProbe != null && view.lexicalMaskExcludesAt(position, literalProbe));
 	}
 
 	private static LmdbNativeLexicalCandidates resolveHandles(NativeAdjacency view, RowState row, long[] ids,
@@ -5048,13 +5045,20 @@ final class LmdbNativeLexicalCandidates {
 			if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
 				continue;
 			}
-			if (excludesRun(view, handles[index])) {
+			long position = languageKey != 0 || foldedProbe != null || literalProbe != null
+					? view.lexicalPositionOfRun(handles[index])
+					: -1L;
+			if (excludesPosition(view, position)) {
 				filter.recordPageOutcome(false, feedbackRows(copies));
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingMaskRejectsActual", 1);
 				continue;
 			}
 			if (languageKey != 0) {
-				long position = view.trigramPosition(ids[index]);
+				if (position < 0) {
+					position = view.trigramPosition(ids[index]);
+				} else {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguageRunPositionsActual", 1);
+				}
 				if (position >= 0 && view.trigramDecisionAt(languageKey, position) < 0) {
 					filter.recordPageOutcome(false, feedbackRows(copies));
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguageMembershipRejectsActual",

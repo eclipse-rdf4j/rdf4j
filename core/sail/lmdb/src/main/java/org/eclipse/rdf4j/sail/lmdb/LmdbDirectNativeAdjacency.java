@@ -1046,13 +1046,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
-	public long lexicalPageOfRun(long handle) {
+	public long lexicalPositionOfRun(long handle) {
 		ensureOpen();
 		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 				|| sourceIndexOf(handle) != 0) {
 			return -1L;
 		}
-		return baseKeys.pageOfRunHandle(localOf(handle));
+		return baseKeys.pageRowOfRunHandle(localOf(handle));
 	}
 
 	@Override

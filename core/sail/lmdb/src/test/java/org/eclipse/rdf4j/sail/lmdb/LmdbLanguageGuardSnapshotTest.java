@@ -371,6 +371,7 @@ class LmdbLanguageGuardSnapshotTest {
 						.contains("LEXICAL_CANDIDATES")
 						.containsPattern("lexicalCandidateIdsActual=1\\b")
 						.containsPattern("lexicalLanguageMembershipRejectsActual=1\\b")
+						.containsPattern("lexicalLanguageRunPositionsActual=1\\b")
 						.doesNotContain("lexicalAbsentLanguageActual=", "lexicalLanguageRejectsActual=",
 								"lexicalLanguageVerificationsActual=");
 				try (var rows = query.evaluate()) {
@@ -508,6 +509,11 @@ class LmdbLanguageGuardSnapshotTest {
 				assertThat(later >>> 32).isEqualTo(first >>> 32);
 				assertThat(incoming.trigramPosition(values.getId(english)) >>> 32).isEqualTo(first >>> 32);
 				assertThat(incoming.trigramPosition(values.getId(canadian)) >>> 32).isEqualTo(first >>> 32);
+				long last = values.getId(VF.createLiteral("Other 262143", "en"));
+				long position = incoming.trigramPosition(last);
+				assertThat(position >>> 32).isGreaterThan(first >>> 32);
+				assertThat(incoming.lexicalPositionOfRun(incoming.find(last))).isEqualTo(position);
+				assertThat(incoming.lexicalPositionOfRun(incoming.find(values.getId(FRENCH)))).isEqualTo(later);
 			}
 
 			String language = "SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(LANG(?o) = 'fr') }";

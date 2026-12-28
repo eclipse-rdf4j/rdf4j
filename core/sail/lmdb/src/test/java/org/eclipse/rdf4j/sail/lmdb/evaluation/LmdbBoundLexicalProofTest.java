@@ -206,7 +206,7 @@ public final class LmdbBoundLexicalProofTest {
 			assertThat(candidates.weight()).isEqualTo(weight);
 		}
 		if (lower) {
-			verify(view, never()).lexicalMaskExcludesRun(anyLong(), any());
+			verify(view, never()).lexicalMaskExcludesAt(anyLong(), any());
 		}
 		verify(view).find(id);
 		verify(view, never()).trigramPosition(anyLong());

@@ -1951,20 +1951,13 @@ public interface NativeLmdbQuerySource {
 			return lexicalMaskExcludesPage(cursor, probe);
 		}
 
-		/** Partition-local lexical page of a run found on this binding, or negative without clean base coverage. */
+		/** Same position as trigramPosition for a run found on this binding, or negative without clean coverage. */
 		@InternalUseOnly
-		default long lexicalPageOfRun(long handle) {
+		default long lexicalPositionOfRun(long handle) {
 			return -1L;
 		}
 
-		/** Certified absence only, using a positive run handle from find on this same binding. */
-		@InternalUseOnly
-		default boolean lexicalMaskExcludesRun(long handle, int[] probe) {
-			long page = lexicalPageOfRun(handle);
-			return probe != null && page >= 0 && lexicalMaskGap(page, probe, 1) > 0;
-		}
-
-		/** Certified absence only, using a position from trigramPosition on this same binding. */
+		/** Certified absence only, using a lexical position obtained on this same binding. */
 		@InternalUseOnly
 		default boolean lexicalMaskExcludesAt(long position, int[] probe) {
 			return false;
