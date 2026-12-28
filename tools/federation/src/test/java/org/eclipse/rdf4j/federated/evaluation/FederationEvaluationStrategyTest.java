@@ -56,7 +56,9 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -336,6 +338,33 @@ public class FederationEvaluationStrategyTest extends SPARQLBaseTest {
 				new ValueConstant(Values.literal(true)), inputValue);
 		Assertions.assertTrue(conditionTrue.isEmpty(),
 				"a joined bottom-up RHS row that conflicts with the input must be suppressed: " + conditionTrue);
+	}
+
+	@Test
+	void badlyDesignedOptionalConditionReadsANameOnlyTheRightOperandBinds() throws Exception {
+		Compare readsRight = new Compare(new Var("rightValue"), new ValueConstant(Values.literal("foreign")),
+				Compare.CompareOp.EQ);
+
+		List<BindingSet> results = evaluateBadlyDesignedOptionalWithCondition(readsRight,
+				Values.iri("urn:outside:input"));
+
+		Assertions.assertEquals(List.of(), results,
+				"the condition holds for the bottom-up RHS row, which conflicts with the input");
+	}
+
+	@Test
+	void badlyDesignedOptionalConditionReadsANameOfTheLeftOperand() throws Exception {
+		// The comparison with ?rightValue keeps the condition from being tested before the right operand is evaluated.
+		And readsBoth = new And(
+				new Compare(new Var("memberName"), new ValueConstant(Values.literal("Member")), Compare.CompareOp.EQ),
+				new Compare(new Var("rightValue"), new ValueConstant(Values.literal("foreign")),
+						Compare.CompareOp.EQ));
+
+		List<BindingSet> results = evaluateBadlyDesignedOptionalWithCondition(readsBoth,
+				Values.iri("urn:outside:input"));
+
+		Assertions.assertEquals(List.of(), results,
+				"the condition holds for the bottom-up RHS row, which conflicts with the input");
 	}
 
 	private List<BindingSet> evaluateBadlyDesignedOptionalWithCondition(ValueExpr condition, Value inputValue)

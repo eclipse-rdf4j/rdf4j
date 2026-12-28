@@ -1336,11 +1336,14 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 				activeProblemVars.add(problemVar);
 			}
 		}
+		// The operands are evaluated without the active problem variables, but the condition is tested on the merged
+		// row
+		// of both operands: it sees every name the join binds, and no name that only the input binds.
 		QueryEvaluationStep rightEvaluationStep = LeftJoinQueryEvaluationStep.determineRightEvaluationStep(
 				leftJoin,
 				rightPrepared,
 				joinCondition,
-				activeProblemVars);
+				leftJoin.getBindingNames());
 		leftJoin.setAlgorithm(BadlyDesignedLeftJoinIterator.class.getSimpleName());
 		return new BadlyDesignedLeftJoinIterator(
 				leftPrepared,
