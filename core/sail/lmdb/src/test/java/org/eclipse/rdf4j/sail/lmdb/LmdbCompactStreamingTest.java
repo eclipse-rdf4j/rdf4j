@@ -96,11 +96,14 @@ class LmdbCompactStreamingTest {
 				assertThat(work(plan, "lexicalCompactPostingIdsActual")).isEqualTo(profile.maximumIds());
 				assertThat(work(plan, "lexicalCandidateScansActual")).isOne();
 				assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(profile.maximumIds());
+				assertThat(work(plan, "lexicalResolvedHandlesActual")).isEqualTo(profile.maximumIds());
+				assertThat(work(plan, "lexicalMergedHandlesActual")).isZero();
 				var limited = (SailTupleQuery) c.prepareTupleQuery("SELECT ?o" + FILTER + " LIMIT 1");
 				limited.setIncludeInferred(false);
 				limited.setLmdbResultCacheRequested(false);
 				var prefix = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 				assertThat(work(prefix, "lexicalCompactPostingIdsActual")).isOne();
+				assertThat(work(prefix, "lexicalResolvedHandlesActual")).isZero();
 				checkVisible(c, label, query, 4096);
 
 				var removed = vf.createLiteral("Tromsø-0", "no");
@@ -224,6 +227,8 @@ class LmdbCompactStreamingTest {
 			var stream = summary.candidateBatches("abc", false, probe);
 			assertThat(stream).isInstanceOf(LexicalPostingBatches.class);
 			assertThat(((LexicalPostingBatches) stream).minimumPostingReads()).isEqualTo(matches);
+			var ranks = LmdbPostingTelemetry.ranks((LexicalPostingBatches) stream);
+			assertThat(ranks).isNotNull();
 			long[] buffer = new long[LmdbLexicalChanges.BATCH_SIZE];
 			assertThat(stream.applyAsInt(buffer)).isEqualTo(3);
 			assertThat(buffer).startsWith(id(3), id(5), id(7));
@@ -234,6 +239,7 @@ class LmdbCompactStreamingTest {
 				assertThat(count).isBetween(1, buffer.length);
 				for (int i = 0; i < count; i++) {
 					assertThat(buffer[i]).isEqualTo(id(3 + 2 * seen));
+					assertThat(ranks.rank(i)).isEqualTo(3 + 2 * seen);
 					seen++;
 				}
 			}

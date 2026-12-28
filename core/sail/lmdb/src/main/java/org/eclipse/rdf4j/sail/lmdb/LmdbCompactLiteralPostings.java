@@ -680,35 +680,57 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (probe == null || !probe.streaming()) {
 			return null;
 		}
-		return LmdbPostingTelemetry.observe("Compact", new LexicalPostingBatches() {
-			private int position;
+		return LmdbPostingTelemetry.observe("Compact", new RankedBatches(probe, checkpoint));
+	}
 
-			@Override
-			public long minimumPostingReads() {
-				return probe.size;
+	// Only the direct view can prove that these logical ranks describe its current CSF layout.
+	final class RankedBatches implements LexicalPostingBatches {
+		private final Probe probe;
+		private final Runnable checkpoint;
+		private int batchStart;
+		private int position;
+
+		private RankedBatches(Probe probe, Runnable checkpoint) {
+			this.probe = probe;
+			this.checkpoint = checkpoint;
+		}
+
+		boolean covers(LmdbPageSummaries.Plane plane, long keyCount) {
+			return plane != null && plane.changes == null && plane.postingOrigin() < 0
+					&& plane.characters != null && plane.characters.compactPostings() == LmdbCompactLiteralPostings.this
+					&& roots == keyCount;
+		}
+
+		int rank(int lane) {
+			return entries[batchStart + lane] & ordinalMask;
+		}
+
+		@Override
+		public long minimumPostingReads() {
+			return probe.size;
+		}
+
+		@Override
+		public int applyAsInt(long[] output) {
+			int count = Math.min(probe.size - position, Math.min(output.length, LmdbLexicalChanges.BATCH_SIZE));
+			if (count > 0 && checkpoint instanceof LexicalPostingProbe demand) {
+				count = Math.min(count, Math.max(1, demand.preferredBatchSize()));
 			}
-
-			@Override
-			public int applyAsInt(long[] output) {
-				int count = Math.min(probe.size - position, Math.min(output.length, LmdbLexicalChanges.BATCH_SIZE));
-				if (count > 0 && checkpoint instanceof LexicalPostingProbe demand) {
-					count = Math.min(count, Math.max(1, demand.preferredBatchSize()));
-				}
-				for (int i = 0; i < count; i++) {
-					if ((i & 255) == 0) {
-						if (checkpoint != null) {
-							checkpoint.run();
-						} else if (Thread.currentThread().isInterrupted()) {
-							throw new CancellationException("Interrupted while reading compact postings");
-						}
+			for (int i = 0; i < count; i++) {
+				if ((i & 255) == 0) {
+					if (checkpoint != null) {
+						checkpoint.run();
+					} else if (Thread.currentThread().isInterrupted()) {
+						throw new CancellationException("Interrupted while reading compact postings");
 					}
-					output[i] = ids[entries[probe.start + position + i] & ordinalMask];
 				}
-				// A failed checkpoint must leave the entire unreturned prefix available.
-				position += count;
-				return count;
+				output[i] = ids[entries[probe.start + position + i] & ordinalMask];
 			}
-		});
+			// A failed checkpoint must leave the entire unreturned prefix available.
+			batchStart = probe.start + position;
+			position += count;
+			return count;
+		}
 	}
 
 	long[] candidates(String needle, boolean lower) {

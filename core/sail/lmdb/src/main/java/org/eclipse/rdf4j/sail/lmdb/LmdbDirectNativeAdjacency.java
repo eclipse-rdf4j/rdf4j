@@ -263,9 +263,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		private final ImmutablePagedQuadCsfIndex.KeyDomain keys = baseKeys;
 		private final long boundPredicate = predicate;
 		private int merged = -1;
+		private boolean checkedLayout;
+		private LongUnaryOperator references;
+		private final LmdbCompactLiteralPostings.RankedBatches ranks;
 
 		OrderedPostingRuns(LexicalPostingBatches postings, Runnable checkpoint) {
 			this.postings = postings;
+			ranks = LmdbPostingTelemetry.ranks(postings);
 			this.checkpoint = checkpoint;
 		}
 
@@ -307,10 +311,30 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		public int readResolved(long[] ids, long[] handles) {
 			merged = -1;
 			int count = applyAsInt(ids);
-			if (count < 64) {
+			if (count <= 0) {
 				return count;
 			}
 			checkBinding();
+			if (ranks != null) {
+				// Do not price or inspect any pages on an ID-only or bounded traversal.
+				if (!checkedLayout) {
+					if (ranks.covers(base.eager(basePredicateOrdinal, plane), keys.keyCount())) {
+						references = keys.ordinalReferences();
+					}
+					checkedLayout = true;
+				}
+				if (references != null) {
+					for (int i = 0; i < count; i++) {
+						long reference = references.applyAsLong(ranks.rank(i));
+						handles[i] = packHandle(0, sources[0].packCsfHandle(reference));
+					}
+					merged = 0;
+					return count;
+				}
+			}
+			if (count < 64) {
+				return count;
+			}
 			// Frames may overlap. Price each independently and preserve lazy lookups
 			// when this frame is sparse, unordered or already has a cheaper lookup.
 			int hits = partitionLookup().tryMergeOrdered(ids, count, handles, checkpoint);

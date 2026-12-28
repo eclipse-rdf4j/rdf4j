@@ -6147,6 +6147,47 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return route == null ? null : route.domain;
 		}
 
+		/**
+		 * Worker-local reference lookup for already certified key ranks on this pinned domain. Keep the last ordinal
+		 * interval for partial pages and continuation chains.
+		 */
+		@InternalUseOnly
+		public LongUnaryOperator ordinalReferences() {
+			owner.ensureOpen();
+			if (rows > 0 && pageCount() == 1 + ((rows - 1) >>> LOCAL_ROW_BITS)) {
+				var direct = directOrdinalReferences();
+				if (direct != null) {
+					return direct;
+				}
+			}
+			var cursor = new OrdinalCursor();
+			return ordinal -> {
+				owner.ensureOpen();
+				return owner.localReferenceAtOrdinal(partition, ordinal, cursor);
+			};
+		}
+
+		/**
+		 * Borrows a zero-based key ordinal to positive local reference mapping while this snapshot is pinned. Returns
+		 * null for empty or irregular layouts, including continuation pages. No lookup accelerator is installed.
+		 */
+		LongUnaryOperator directOrdinalReferences() {
+			owner.ensureOpen();
+			var layout = SharedPartitionLookup.directOrdinalLayout(owner, partition, rows);
+			if (!layout.direct()) {
+				return null;
+			}
+			long first = packLocalReference(layout.firstPage(), 0);
+			return ordinal -> {
+				owner.ensureOpen();
+				if (ordinal < 0 || ordinal >= rows) {
+					throw new IndexOutOfBoundsException("key ordinal " + ordinal + " of " + rows);
+				}
+				// Every preceding page fills the low LOCAL_ROW_BITS of the packed reference.
+				return first + ordinal;
+			};
+		}
+
 		/** Borrow complete root words and rank-addressed quad counts while the owning snapshot remains pinned. */
 		@InternalUseOnly
 		public RootWordCursor openRootWordCursor(long lower, long upper, Runnable poll) {

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -21,9 +22,12 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -126,6 +130,70 @@ class LmdbCompactCoverageTest {
 			assertThat(index.candidates("🚀-a", true)).contains(id(4));
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void restoresDirectCompactRanksWithWeightedBindings(@TempDir File dir) throws Exception {
+		var seed = new SailRepository(
+				new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(false)));
+		var expected = new ArrayList<List<Value>>();
+		try (var c = seed.getConnection()) {
+			var vf = c.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var item = vf.createIRI("urn:item");
+			c.begin();
+			for (int i = 0; i < 65536; i++) {
+				var value = vf.createLiteral((i >= 61036 ? "Tromsø-" : "other-") + i, "no");
+				c.add(item, label, value);
+				if (value.getLabel().contains("msø")) {
+					expected.add(List.of(item, value));
+				}
+				if (i == 65535) {
+					var other = vf.createIRI("urn:second");
+					c.add(other, label, value);
+					expected.add(List.of(other, value));
+				}
+			}
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		for (boolean fresh : new boolean[] { true, false }) {
+			var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+			var repository = new SailRepository(store);
+			LmdbAdjacencyMemoryAccount account;
+			try (var c = repository.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var direct = store.getBackingStore().directAdjacencyStore();
+				account = direct.memoryAccount();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				if (fresh) {
+					awaitCompanion(dir, direct);
+				} else {
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
+							.doesNotContain("postingRepairReads=");
+				}
+				var query = (SailTupleQuery) c.prepareTupleQuery(
+						"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'msø')) }");
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				long candidates = work(plan, "lexicalCompactPostingIdsActual");
+				assertThat(candidates).isGreaterThanOrEqualTo(4500);
+				assertThat(work(plan, "lexicalResolvedHandlesActual")).isEqualTo(candidates);
+				assertThat(work(plan, "lexicalMergedHandlesActual")).isZero();
+				try (var result = query.evaluate()) {
+					assertThat(result.stream().map(row -> List.of(row.getValue("s"), row.getValue("o"))))
+							.containsExactlyInAnyOrderElementsOf(expected);
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
 	}
 
 	@Test

@@ -23,6 +23,7 @@ import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongUnaryOperator;
 import java.util.stream.LongStream;
 
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -463,6 +464,74 @@ class ImmutablePagedQuadCsfIndexTest {
 				assertThat(keys.contains(rows.get(i).row)).isTrue();
 			}
 			assertThat(keys.contains(id(1, 2))).isFalse();
+		}
+	}
+
+	@Test
+	void directOrdinalReferencesAvoidSharedLookupAndHonorDomainLifetime() {
+		LongUnaryOperator references;
+		var rows = irregularRows(65_537);
+		try (var index = build(1, 0, 1, rows)) {
+			var domain = index.keyDomain(0, 1);
+			references = domain.directOrdinalReferences();
+			assertThat(references).isNotNull();
+			for (int rank : new int[] { 0, 1, 1023, 1024, 65535, 65536 }) {
+				assertThat(references.applyAsLong(rank)).isPositive()
+						.isEqualTo(index.findLocalReference(0, 1, rows.get(rank).row));
+			}
+			assertThat(index.sharedPartitionLookupIfPresent(0, 1)).isNull();
+			assertThatThrownBy(() -> references.applyAsLong(-1)).isInstanceOf(IndexOutOfBoundsException.class);
+			assertThatThrownBy(() -> references.applyAsLong(domain.keyCount()))
+					.isInstanceOf(IndexOutOfBoundsException.class);
+		}
+		assertThatThrownBy(() -> references.applyAsLong(0)).isInstanceOf(IllegalStateException.class);
+	}
+
+	@Test
+	void directOrdinalReferencesHonorPartitionOriginAndClippedRanksWhilePinned() {
+		var rows = irregularRows(1027);
+		var budget = new TrackingBudget();
+		var index = CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
+			feed(builder, 0, 1, rows);
+			feed(builder, 1, 1, rows);
+		}), budget);
+		try (index) {
+			var domain = index.keyDomain(1, 1);
+			var references = domain.directOrdinalReferences();
+			assertThat(references).isNotNull();
+			index.retain();
+			try (var retained = index) {
+				assertThat(retained.keyDomain(0, 1).directOrdinalReferences().applyAsLong(0))
+						.isLessThan(references.applyAsLong(0));
+			}
+			var cursor = domain.cursor(1022, 1026);
+			for (int rank = 1022; rank < 1026; rank++) {
+				assertThat(cursor.advance()).isTrue();
+				assertThat(references.applyAsLong(rank)).isEqualTo(cursor.localReference());
+			}
+			assertThat(cursor.advance()).isFalse();
+		}
+		assertThat(budget.liveBytes).hasValue(0);
+	}
+
+	@Test
+	void directOrdinalReferencesRequireRegularHeadPages() {
+		var rows = irregularRows(2);
+		try (var index = buildFragments(0, 1, List.of(rows.subList(0, 1), rows.subList(1, 2)), new boolean[2])) {
+			assertThat(index.keyDomain(0, 0).directOrdinalReferences()).isNull();
+			assertThat(index.keyDomain(0, 1).directOrdinalReferences()).isNull();
+			var references = index.keyDomain(0, 1).ordinalReferences();
+			for (int rank : new int[] { 1, 0, 1 }) {
+				assertThat(references.applyAsLong(rank)).isEqualTo(index.findLocalReference(0, 1, rows.get(rank).row));
+			}
+		}
+		var tail = new Row(rows.get(1).row, new long[] { id(1, 2_000_000) }, new long[1]);
+		try (var index = buildFragments(0, 1, List.of(rows, List.of(tail)), new boolean[] { false, true })) {
+			assertThat(index.keyDomain(0, 1).directOrdinalReferences()).isNull();
+			var references = index.keyDomain(0, 1).ordinalReferences();
+			for (int rank : new int[] { 1, 0, 1 }) {
+				assertThat(references.applyAsLong(rank)).isEqualTo(index.findLocalReference(0, 1, rows.get(rank).row));
+			}
 		}
 	}
 

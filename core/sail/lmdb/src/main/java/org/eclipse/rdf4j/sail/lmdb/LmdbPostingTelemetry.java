@@ -49,6 +49,12 @@ final class LmdbPostingTelemetry {
 				: new Cursor(source, counts, witnesses);
 	}
 
+	// Inspect the optional rank capability only. Always pull through the observed cursor.
+	static LmdbCompactLiteralPostings.RankedBatches ranks(LexicalPostingBatches source) {
+		var delegate = source instanceof Priced measured ? measured.priced : source;
+		return delegate instanceof LmdbCompactLiteralPostings.RankedBatches ranked ? ranked : null;
+	}
+
 	private synchronized Counts counts(String family) {
 		return families.computeIfAbsent(family, ignored -> new Counts());
 	}
