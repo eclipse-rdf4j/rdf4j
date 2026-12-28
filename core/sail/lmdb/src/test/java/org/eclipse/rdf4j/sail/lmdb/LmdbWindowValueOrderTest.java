@@ -15,11 +15,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import org.assertj.core.api.SoftAssertions;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -27,7 +31,18 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Window;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategyFactory;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.rio.helpers.NTriplesUtil;
@@ -38,7 +53,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Window functions order and compare values by SPARQL order on an LMDB store, whose own order is that of its value ids.
@@ -53,27 +71,51 @@ class LmdbWindowValueOrderTest {
 			+ " ex:integer-1 }";
 	private static final String DURATIONS = " VALUES ?s { ex:duration-PT36H ex:duration-P2D ex:duration-P1D }";
 
+	/** How an LMDB store evaluates a query. */
+	private enum Engine {
+		NATIVE,
+		/** The store without native evaluation. */
+		GENERIC,
+		/** The evaluator and the optimizers of the memory store on LMDB data. */
+		STANDARD
+	}
+
 	@TempDir
 	static File dataDir;
 
-	private static LmdbStore lmdbStore;
+	private static final Map<Engine, LmdbStore> lmdbStores = new EnumMap<>(Engine.class);
+	private static final Map<Engine, SailRepository> lmdbs = new EnumMap<>(Engine.class);
 	private static MemoryStore memoryStore;
 	private static SailRepository lmdb;
 	private static SailRepository memory;
 
 	@BeforeAll
 	static void setUp() {
-		lmdbStore = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
 		memoryStore = new MemoryStore();
-		lmdb = new SailRepository(lmdbStore);
 		memory = new SailRepository(memoryStore);
-		load(lmdb);
 		load(memory);
+		for (Engine engine : Engine.values()) {
+			LmdbStore store = new LmdbStore(new File(dataDir, engine.name()), new LmdbStoreConfig("spoc,posc,ospc")
+					.setNativeEvaluationEnabled(engine == Engine.NATIVE));
+			if (engine == Engine.STANDARD) {
+				store.setEvaluationStrategyFactory(
+						new DefaultEvaluationStrategyFactory(store.getFederatedServiceResolver()));
+			}
+			lmdbStores.put(engine, store);
+			lmdbs.put(engine, new SailRepository(store));
+			load(lmdbs.get(engine));
+		}
+		lmdb = lmdbs.get(Engine.NATIVE);
 	}
 
 	@AfterAll
 	static void tearDown() throws Exception {
-		LmdbTestUtil.cleanup(null, lmdb == null ? null : lmdb::shutDown, memory == null ? null : memory::shutDown);
+		List<AutoCloseable> actions = new ArrayList<>();
+		lmdbs.values().forEach(repository -> actions.add(repository::shutDown));
+		actions.add(memory == null ? null : memory::shutDown);
+		lmdbs.clear();
+		lmdbStores.clear();
+		LmdbTestUtil.cleanup(null, actions.toArray(AutoCloseable[]::new));
 	}
 
 	@ParameterizedTest
@@ -176,8 +218,154 @@ class LmdbWindowValueOrderTest {
 		softly.assertAll();
 	}
 
+	static Stream<Arguments> modesAndEngines() {
+		return Stream.of(QueryEvaluationMode.values())
+				.flatMap(mode -> Stream.of(Engine.values()).map(engine -> Arguments.of(mode, engine)));
+	}
+
+	/** The rows of a sub-select arrive sorted by the partition key. Equal numbers of any datatype are one partition. */
+	@ParameterizedTest
+	@MethodSource("modesAndEngines")
+	void numericallyEqualKeysOfASortedSubSelectAreOnePartition(QueryEvaluationMode mode, Engine engine) {
+		useMode(mode);
+		Map<String, Integer> sizes = new TreeMap<>(Map.of("integer-10", 1, "decimal-2.5", 1, "integer-1", 3,
+				"decimal-1", 3, "double-1", 3));
+		SoftAssertions softly = new SoftAssertions();
+		for (String order : List.of("?k", "DESC(?k)", "?k ?s")) {
+			// the stored numbers, and products that are not stored
+			for (String key : List.of("?v", "?v * 3")) {
+				String query = "SELECT ?s (winf:count(?s, winf:partitionBy(?k)) AS ?n) WHERE { SELECT ?s ?v ?k WHERE {"
+						+ NUMBERS + " ?s ex:v ?v BIND(" + key + " AS ?k) } ORDER BY " + order + " }";
+				softly.assertThat(numbers(memory, query)).as("MemoryStore: " + query).isEqualTo(sizes);
+				softly.assertThat(numbers(lmdbs.get(engine), query)).as(query).isEqualTo(sizes);
+			}
+			String query = "SELECT ?s (winf:count(?s, winf:partitionBy(?v)) AS ?n) WHERE { SELECT ?s ?v WHERE {"
+					+ NUMBERS + " ?s ex:v ?v } ORDER BY " + order.replace("?k", "?v") + " }";
+			softly.assertThat(numbers(memory, query)).as("MemoryStore: " + query).isEqualTo(sizes);
+			softly.assertThat(numbers(lmdbs.get(engine), query)).as(query).isEqualTo(sizes);
+		}
+		softly.assertAll();
+	}
+
+	@ParameterizedTest
+	@MethodSource("modesAndEngines")
+	void partitionsOfASortedSubSelectAreThoseOfTheMemoryStore(QueryEvaluationMode mode, Engine engine) {
+		useMode(mode);
+		SoftAssertions softly = new SoftAssertions();
+		for (List<String> input : List.of(
+				List.of("?v", "SELECT ?s ?v WHERE { ?s ex:v ?v } ORDER BY ?v"),
+				List.of("?v", "SELECT ?s ?v WHERE { ?s ex:v ?v } ORDER BY DESC(?v) ?s"),
+				// computed keys: strings, IRIs and booleans that the store does not hold
+				List.of("?k", "SELECT ?s ?v ?k WHERE { ?s ex:v ?v BIND(CONCAT(\"c-\", STR(?v)) AS ?k) } ORDER BY ?k"),
+				List.of("?k", "SELECT ?s ?v ?k WHERE { ?s ex:v ?v BIND(DATATYPE(?v) AS ?k) } ORDER BY ?k"),
+				List.of("?k, ?v", "SELECT ?s ?v ?k WHERE { ?s ex:v ?v BIND(isNumeric(?v) AS ?k) } ORDER BY ?k ?v"),
+				// the rows without a key are one partition
+				List.of("?v", "SELECT ?s ?x ?v WHERE { ?s ex:v ?x OPTIONAL { ?s ex:v ?v FILTER(isNumeric(?v)) } } "
+						+ "ORDER BY ?v"),
+				// the input is not sorted by the partition key
+				List.of("?v", "SELECT ?s ?v WHERE { ?s ex:v ?v } ORDER BY ?s"))) {
+			String partition = "winf:partitionBy(" + input.getFirst() + ")";
+			String order = "winf:orderBy(STR(?s))";
+			for (String call : List.of(
+					"winf:count(?s, " + partition + ")",
+					"winf:max(STR(?s), " + partition + ")",
+					"winf:rowNumber(" + partition + ", " + order + ")",
+					"winf:lag(?s, 1, " + partition + ", " + order + ")",
+					"winf:count(?s, " + partition + ", " + order + ")")) {
+				String query = "SELECT ?s (" + call + " AS ?r) WHERE { " + input.getLast() + " }";
+				softly.assertThat(rows(lmdbs.get(engine), query)).as(query).hasSize(15).isEqualTo(rows(memory, query));
+			}
+		}
+		softly.assertAll();
+	}
+
+	/**
+	 * A window directly on a sort by its partition key computes a partition when its first row is asked for. The order
+	 * of the store's scans is no reason to read all rows first. The sub-select of a query keeps its projection between
+	 * the two, so the test takes the projection out of the parsed query.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "?v", "?v * 3" })
+	void aWindowDirectlyOnASortFinishesOnePartitionAtATime(String key) {
+		useMode(QueryEvaluationMode.STRICT);
+		CountingFunction counting = new CountingFunction();
+		FunctionRegistry.getInstance().add(counting);
+		try {
+			TupleExpr query = withoutSubSelectProjection("SELECT ?s (winf:count(<" + CountingFunction.URI
+					+ ">(?s), winf:partitionBy(?k)) AS ?n) WHERE { SELECT ?s ?v ?k WHERE {" + NUMBERS
+					+ " ?s ex:v ?v BIND(" + key + " AS ?k) } ORDER BY ?k }");
+			for (SailRepository repository : List.of(memory, lmdbs.get(Engine.NATIVE), lmdbs.get(Engine.GENERIC),
+					lmdbs.get(Engine.STANDARD))) {
+				assertThat(partitionSizes(repository, query, Integer.MAX_VALUE)).as(query.toString())
+						.containsExactlyInAnyOrder(3, 3, 3, 1, 1);
+			}
+			for (SailRepository repository : List.of(memory, lmdbs.get(Engine.STANDARD))) {
+				counting.calls.set(0);
+				assertThat(partitionSizes(repository, query, 1)).containsExactly(3);
+				assertThat(counting.calls).as("members read by " + repository.getSail() + " for " + query).hasValue(3);
+			}
+		} finally {
+			FunctionRegistry.getInstance().remove(counting);
+		}
+	}
+
+	private static TupleExpr withoutSubSelectProjection(String text) {
+		TupleExpr query = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, PREFIXES + text, null).getTupleExpr();
+		List<Window> windows = new ArrayList<>();
+		query.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Projection projection) {
+				super.meet(projection);
+				if (projection.isSubquery()) {
+					projection.replaceWith(projection.getArg());
+				}
+			}
+
+			@Override
+			public void meet(Window window) {
+				super.meet(window);
+				windows.add(window);
+			}
+		});
+		assertThat(windows).as(query.toString())
+				.singleElement()
+				.satisfies(window -> assertThat(window.getArg()).isInstanceOf(Order.class));
+		return query;
+	}
+
+	/** The integer ?n of the first rows, in the order of the result. */
+	private static List<Integer> partitionSizes(SailRepository repository, TupleExpr query, int limit) {
+		List<Integer> sizes = new ArrayList<>();
+		try (SailRepositoryConnection connection = repository.getConnection();
+				CloseableIteration<? extends BindingSet> rows = connection.getSailConnection()
+						.evaluate(query, null, EmptyBindingSet.getInstance(), false)) {
+			while (sizes.size() < limit && rows.hasNext()) {
+				sizes.add(((Literal) rows.next().getValue("n")).intValue());
+			}
+		}
+		return sizes;
+	}
+
+	/** Returns its argument and counts the calls. */
+	private static final class CountingFunction implements Function {
+		private static final String URI = "urn:rdf4j:test:lmdb:window-member";
+
+		private final AtomicInteger calls = new AtomicInteger();
+
+		@Override
+		public String getURI() {
+			return URI;
+		}
+
+		@Override
+		public Value evaluate(ValueFactory valueFactory, Value... args) {
+			calls.incrementAndGet();
+			return args[0];
+		}
+	}
+
 	private static void useMode(QueryEvaluationMode mode) {
-		lmdbStore.setDefaultQueryEvaluationMode(mode);
+		lmdbStores.values().forEach(store -> store.setDefaultQueryEvaluationMode(mode));
 		memoryStore.setDefaultQueryEvaluationMode(mode);
 	}
 

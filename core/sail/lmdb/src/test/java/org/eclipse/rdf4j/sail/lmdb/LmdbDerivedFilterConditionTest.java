@@ -50,6 +50,8 @@ class LmdbDerivedFilterConditionTest {
 	private static final String ABSENT = "OPTIONAL { ?v1 ex:tag ?l } FILTER(!BOUND(?l))";
 	private static final String ABSENT_WITH_T = STAR
 			+ "OPTIONAL { ?v1 ex:tag ?t . ?v1 ex:rank ?l } FILTER(!BOUND(?l))";
+	/** The pattern of an EXISTS or LATERAL body with an absent OPTIONAL. */
+	private static final String BODY = "?t ex:q1 ?v1 . ?t ex:q2 ?v2 " + ABSENT;
 	/** A star of an EXISTS body, and an OPTIONAL that does not have the variable the filter tests. */
 	private static final String BODY_TESTS_Z = "?t ex:q1 ?w1 . ?t ex:q2 ?w2 "
 			+ "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?z))";
@@ -179,6 +181,58 @@ class LmdbDerivedFilterConditionTest {
 		assertThat(testedNames(root)).as(root.toString()).contains(name);
 		assertThat(existsTests(root)).as(root.toString())
 				.hasSizeLessThanOrEqualTo(pattern.split("EXISTS", -1).length - 1);
+	}
+
+	/**
+	 * A body has a row around it, but nothing in that row can bind the variable of the OPTIONAL. The rewrite is as
+	 * valid there as at the top of the query.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"?s ex:q3 ?v3 FILTER EXISTS { " + BODY + " }",
+			"?s ex:q3 ?v3 FILTER NOT EXISTS { " + BODY + " }",
+			"?s ex:q3 ?v3 BIND(EXISTS { " + BODY + " } AS ?e)",
+			"?s ex:q3 ?v3 LATERAL { " + BODY + " }",
+			// the body shares variables with the row around it, also the one it shares with the OPTIONAL
+			"?s ex:q3 ?v3 FILTER EXISTS { ?s ex:q1 ?v1 . ?s ex:q2 ?v2 " + ABSENT + " }",
+			"?s ex:q3 ?v1 FILTER NOT EXISTS { " + BODY + " }",
+			"?s ex:q3 ?v1 LATERAL { " + BODY + " }",
+			// the row around it has another variable that can be unbound
+			"?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } FILTER EXISTS { " + BODY + " }",
+			"?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } LATERAL { " + BODY + " }",
+			// a body in a body
+			"?s ex:q3 ?v3 FILTER EXISTS { ?s ex:q2 ?w FILTER NOT EXISTS { " + BODY + " } }",
+			"?s ex:q3 ?v3 LATERAL { ?s ex:q2 ?w FILTER EXISTS { " + BODY + " } }",
+			// a sub-select in a body, with and without the variable
+			"?s ex:q3 ?v3 FILTER EXISTS { SELECT ?v1 { " + BODY + " } }",
+			"?s ex:q3 ?v3 FILTER EXISTS { SELECT ?v1 ?l { " + BODY + " } }",
+			"?s ex:q3 ?v3 LATERAL { SELECT ?v1 { " + BODY + " } }" })
+	void anAbsentOptionalInABodyIsANotExists(String pattern) {
+		QueryRoot root = beforeTheSearch(pattern, EmptyBindingSet.getInstance());
+
+		assertThat(testedNames(root)).as(root.toString()).doesNotContain("l");
+		assertThat(optionals(root)).as(root.toString())
+				.noneMatch(optional -> VarNameCollector.process(optional.getRightArg()).contains("l"));
+		assertThat(existsTests(root)).as(root.toString())
+				.hasSize(pattern.split("EXISTS", -1).length)
+				.anySatisfy(exists -> assertThat(VarNameCollector.process(exists.getSubQuery()))
+						.containsExactlyInAnyOrder("v1", "l"));
+	}
+
+	/**
+	 * The sub-select does not project the variable the filter tests, so that is not the variable of the outer row and
+	 * nothing binds it. The OPTIONAL has nothing to do with it: the query does not get another NOT EXISTS.
+	 */
+	@ParameterizedTest
+	@CsvSource(delimiter = '|', value = {
+			"1 | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } FILTER EXISTS { SELECT ?w1 { " + BODY_TESTS_Z + " } }",
+			"1 | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } FILTER NOT EXISTS { SELECT ?w1 { " + BODY_TESTS_Z + " } }",
+			"1 | ?s ex:q3 ?z FILTER EXISTS { SELECT ?w1 { " + BODY_TESTS_Z + " } }",
+			"0 | ?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } LATERAL { SELECT ?w1 { " + BODY_TESTS_Z + " } }" })
+	void aTestOfAVariableASubSelectHidesIsNotAnAbsentOptional(int existsInTheQuery, String pattern) {
+		QueryRoot root = beforeTheSearch(pattern, EmptyBindingSet.getInstance());
+
+		assertThat(existsTests(root)).as(root.toString()).hasSize(existsInTheQuery);
 	}
 
 	/** Only the OPTIONAL that binds the variable is read as a NOT EXISTS, the one after it stays. */

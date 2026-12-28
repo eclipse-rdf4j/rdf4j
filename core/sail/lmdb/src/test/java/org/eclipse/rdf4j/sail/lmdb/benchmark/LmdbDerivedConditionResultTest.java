@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
@@ -59,6 +60,7 @@ class LmdbDerivedConditionResultTest {
 	/** The outer rows bind ?z where ?v3 has a rank. */
 	private static final String RANKED = "?s ex:q3 ?v3 OPTIONAL { ?v3 ex:rank ?z } ";
 	private static final String INNER_STAR = "?t ex:q1 ?w1 . ?t ex:q2 ?w2 ";
+	private static final String ABSENT_TAG = "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?l))";
 	private static final String BODY_TESTS_Z = INNER_STAR + "OPTIONAL { ?w1 ex:tag ?l } FILTER(!BOUND(?z))";
 
 	private final Map<String, String> previous = new LinkedHashMap<>();
@@ -283,6 +285,42 @@ class LmdbDerivedConditionResultTest {
 		assertThat(rows(lmdb, query)).isEqualTo(rows);
 	}
 
+	/**
+	 * The same body in a sub-select that does not project the tested variable: the score of the outer row is not
+	 * visible there, so the test holds for both outer rows, whether or not the OPTIONAL has a match.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "FILTER EXISTS, label, 'a,b'", "FILTER EXISTS, remark, 'a,b'", "FILTER NOT EXISTS, label, ''",
+			"FILTER NOT EXISTS, remark, ''", "LATERAL, label, 'a,b'", "LATERAL, remark, 'a,b'" })
+	void aSubSelectHidesTheVariableOfTheOuterRowFromATestInABody(String place, String optional, String expected) {
+		String query = "PREFIX ex: <" + NS + "> SELECT ?o WHERE { ?o ex:w ?w OPTIONAL { ?o ex:score ?z } " + place
+				+ " { SELECT ?v1 { ?s ex:h1 ?v1 . ?s ex:h2 ?v2 OPTIONAL { ?v1 ex:" + optional
+				+ " ?l } FILTER(!BOUND(?z)) } } }";
+		List<String> rows = Stream.of(expected.split(","))
+				.filter(name -> !name.isEmpty())
+				.map(name -> "o=" + iri(name) + " ")
+				.toList();
+
+		assertThat(rows(memory, query)).as("the rows of the memory store").isEqualTo(rows);
+		assertThat(rows(lmdb, query)).isEqualTo(rows);
+	}
+
+	/** The variable of the OPTIONAL is tested in a body whose outer row cannot bind it. */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"?s ex:q3 ?w1 FILTER EXISTS { " + INNER_STAR + ABSENT_TAG + " }",
+			"?s ex:q3 ?w1 FILTER NOT EXISTS { " + INNER_STAR + ABSENT_TAG + " }",
+			"?s ex:q3 ?w1 BIND(EXISTS { " + INNER_STAR + ABSENT_TAG + " } AS ?e)",
+			"?s ex:q3 ?w1 LATERAL { " + INNER_STAR + ABSENT_TAG + " }",
+			"?s ex:q3 ?w1 FILTER EXISTS { SELECT ?w1 { " + INNER_STAR + ABSENT_TAG + " } }",
+			"?s ex:q3 ?w1 FILTER NOT EXISTS { SELECT ?w1 { " + INNER_STAR + ABSENT_TAG + " } }",
+			"?s ex:q3 ?w1 LATERAL { SELECT ?w1 ?w2 { " + INNER_STAR + ABSENT_TAG + " } }",
+			RANKED + "FILTER EXISTS { ?s ex:q1 ?w1 . ?s ex:q2 ?w1 " + ABSENT_TAG + " }",
+			"?s ex:q3 ?w1 FILTER EXISTS { ?s ex:q2 ?v2 FILTER NOT EXISTS { " + INNER_STAR + ABSENT_TAG + " } }" })
+	void theRowsOfAnAbsentOptionalInABodyAreThoseOfAMemoryStore(String pattern) {
+		assertRowsOfTheMemoryStore(pattern);
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = {
 			// the filter tests a variable of the outer row that the OPTIONAL does not have
@@ -294,6 +332,7 @@ class LmdbDerivedConditionResultTest {
 			RANKED + "FILTER EXISTS { ?s ex:q2 ?v2 FILTER NOT EXISTS { " + BODY_TESTS_Z + " } }",
 			RANKED + "FILTER EXISTS { { " + BODY_TESTS_Z + " } UNION { ?t ex:nothing ?n } }",
 			RANKED + "FILTER EXISTS { SELECT ?w1 ?z { " + BODY_TESTS_Z + " } }",
+			RANKED + "FILTER EXISTS { SELECT ?w1 { " + BODY_TESTS_Z + " } }",
 			RANKED + "BIND(EXISTS { " + BODY_TESTS_Z + " } AS ?e)",
 			RANKED + "LATERAL { " + BODY_TESTS_Z + " }",
 			RANKED + "OPTIONAL { " + BODY_TESTS_Z + " }",

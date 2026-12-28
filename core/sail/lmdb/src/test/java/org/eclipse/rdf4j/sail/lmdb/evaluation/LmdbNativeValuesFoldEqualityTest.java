@@ -45,8 +45,9 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * A filter that a native plan folds together with its VALUES table compares as the generic operator does: a list member
- * strictly in every evaluation mode, {@code =} strictly in the strict mode only. The two differ for durations, for
- * dates against dateTimes and for triple terms with such a component. Every result is compared with the memory store.
+ * strictly in every evaluation mode, {@code =} strictly in the strict mode only. The two differ for durations, for a
+ * dateTime against a dateTimeStamp and for triple terms with such a component. (A date is not equal to a dateTime in
+ * either mode, those terms are here as a control.) Every result is compared with the memory store.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValuesFoldEqualityTest {
@@ -112,6 +113,65 @@ class LmdbNativeValuesFoldEqualityTest {
 		assertThat(rows(lmdb, query)).isEqualTo(expected);
 	}
 
+	/**
+	 * The equality is on another term than the list, so it does not excuse a duration of the same length or a dateTime
+	 * of the same instant: those come from the list only, which is strict in both modes.
+	 */
+	@ParameterizedTest
+	@EnumSource(QueryEvaluationMode.class)
+	void aListBesideAnEqualityOnAnotherTermStaysStrict(QueryEvaluationMode mode) {
+		useMode(mode);
+		String duration = "\"P1D\"^^xsd:duration";
+		String dateTime = "\"2020-01-01T00:00:00Z\"^^xsd:dateTime";
+		String dateTimeStamp = "\"2020-01-01T00:00:00Z\"^^xsd:dateTimeStamp";
+		SoftAssertions softly = new SoftAssertions();
+		for (String second : List.of("", " ex:b")) {
+			// an equality with an IRI becomes a sameTerm, one with a string stays an equality
+			for (String equality : List.of("ex:a", "\"x\"")) {
+				String other = equality.equals("ex:a") ? "a" : "string";
+				String condition = "FILTER(?v = " + equality + " || ?v IN (?t, ex:b)) ";
+				assertSubjects(softly, "VALUES ?t { " + duration + second + " } ?s ex:v ?v " + condition,
+						other, "b", "duration-P1D");
+				assertSubjects(softly, "VALUES ?t { " + dateTime + second + " } ?s ex:v ?v " + condition,
+						other, "b", "dateTime", "dateTime-ms");
+				assertSubjects(softly, "VALUES ?t { " + dateTimeStamp + second + " } ?s ex:v ?v " + condition,
+						other, "b", "dateTimeStamp");
+			}
+		}
+		softly.assertAll();
+	}
+
+	/** Two terms for one instant are equal in the standard mode, and a list tells them apart in both modes. */
+	@ParameterizedTest
+	@EnumSource(QueryEvaluationMode.class)
+	void aDateTimeStampEqualsADateTimeInTheStandardModeOnly(QueryEvaluationMode mode) {
+		useMode(mode);
+		String[] dateTimes = { "b", "dateTime", "dateTime-ms" };
+		String[] stamps = { "b", "dateTimeStamp" };
+		String[] all = { "b", "dateTime", "dateTime-ms", "dateTimeStamp" };
+		boolean strict = mode == QueryEvaluationMode.STRICT;
+		SoftAssertions softly = new SoftAssertions();
+		String dateTime = "VALUES ?t { \"2020-01-01T00:00:00Z\"^^xsd:dateTime ex:b } ?s ex:v ?v ";
+		assertSubjects(softly, dateTime + "FILTER(?v = ?t)", strict ? dateTimes : all);
+		assertSubjects(softly, dateTime + "FILTER(?v IN (?t, ex:b))", dateTimes);
+		String dateTimeStamp = "VALUES ?t { \"2020-01-01T00:00:00Z\"^^xsd:dateTimeStamp ex:b } ?s ex:v ?v ";
+		assertSubjects(softly, dateTimeStamp + "FILTER(?v = ?t)", strict ? stamps : all);
+		assertSubjects(softly, dateTimeStamp + "FILTER(?v IN (?t, ex:b))", stamps);
+		softly.assertAll();
+	}
+
+	/** The distinct subjects of a pattern, and their count, in both stores. */
+	private static void assertSubjects(SoftAssertions softly, String body, String... subjects) {
+		List<String> expected = Stream.of(subjects).map(name -> "[s=\"" + EX + name + "\"]").sorted().toList();
+		String distinct = "SELECT DISTINCT ?s WHERE { " + body + "}";
+		softly.assertThat(rows(memory, distinct)).as("MemoryStore: " + distinct).isEqualTo(expected);
+		softly.assertThat(rows(lmdb, distinct)).as(distinct).isEqualTo(expected);
+		List<String> expectedCount = List.of("[c=\"" + subjects.length + "\"]");
+		String count = "SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE { " + body + "}";
+		softly.assertThat(rows(memory, count)).as("MemoryStore: " + count).isEqualTo(expectedCount);
+		softly.assertThat(rows(lmdb, count)).as(count).isEqualTo(expectedCount);
+	}
+
 	static Stream<Arguments> modesAndTerms() {
 		return Stream.of(QueryEvaluationMode.values())
 				.flatMap(mode -> Stream.of(
@@ -120,6 +180,7 @@ class LmdbNativeValuesFoldEqualityTest {
 						"\"P1D\"^^xsd:dayTimeDuration",
 						"\"2020-01-01Z\"^^xsd:date",
 						"\"2020-01-01T00:00:00Z\"^^xsd:dateTime",
+						"\"2020-01-01T00:00:00Z\"^^xsd:dateTimeStamp",
 						"7",
 						"\"7.0\"^^xsd:decimal",
 						"true",
@@ -144,6 +205,9 @@ class LmdbNativeValuesFoldEqualityTest {
 				"?v = ?t || ?v IN (?t, ex:a)",
 				"?v IN (?t, ex:a) || ?v = " + term,
 				"?v = ?t || ?v IN (ex:a, " + term + ")",
+				// the equality is on another term, so only the list decides about this one
+				"?v = ex:a || ?v IN (?t, ex:b)",
+				"?v = \"x\" || ?v IN (?t, ex:a)",
 				"sameTerm(?v, ?t)")) {
 			String filter = "FILTER(" + condition + ") ";
 			for (String body : List.of(
@@ -181,6 +245,7 @@ class LmdbNativeValuesFoldEqualityTest {
 			add(connection, "date", values.createLiteral("2020-01-01Z", XSD.DATE));
 			add(connection, "dateTime", values.createLiteral("2020-01-01T00:00:00Z", XSD.DATETIME));
 			add(connection, "dateTime-ms", values.createLiteral("2020-01-01T00:00:00.000Z", XSD.DATETIME));
+			add(connection, "dateTimeStamp", values.createLiteral("2020-01-01T00:00:00Z", XSD.DATETIMESTAMP));
 			add(connection, "integer", values.createLiteral("7", XSD.INTEGER));
 			add(connection, "integer-07", values.createLiteral("07", XSD.INTEGER));
 			add(connection, "decimal", values.createLiteral("7.0", XSD.DECIMAL));
