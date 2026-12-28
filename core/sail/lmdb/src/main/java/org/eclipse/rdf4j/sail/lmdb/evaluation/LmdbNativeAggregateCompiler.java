@@ -44,7 +44,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEv
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
-import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 
 /**
  * Native slot/ID aggregation for LMDB-local query fragments.
@@ -678,12 +678,15 @@ final class LmdbNativeAggregateCompiler {
 		return RDF4J.NIL.equals(value) || SESAME.NIL.equals(value);
 	}
 
+	/**
+	 * Whether the id is that of a stored IRI or blank node, whose identity decides {@code =} and {@code !=}. The type
+	 * bits of an id that the query gave out are a counter, so such an id never qualifies.
+	 */
 	static boolean safeResourceId(long id) {
-		int type = ValueIds.getIdType(id);
 		// Triple terms are excluded: SPARQL 1.2 "=" over triple terms recurses into components with value
 		// equality, so <<( :a :b 123 )>> and <<( :a :b 123.0 )>> are value-equal under distinct ids — id
 		// identity does not decide value equality for them (W3C eval-triple-terms/op-2).
-		return type == ValueIds.T_URI || type == ValueIds.T_BNODE;
+		return IdCapability.IDENTITY_SAFE.test(id);
 	}
 
 	static boolean allSafeExactIds(long[] ids) {

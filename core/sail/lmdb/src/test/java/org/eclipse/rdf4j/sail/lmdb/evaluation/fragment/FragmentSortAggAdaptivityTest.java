@@ -72,6 +72,20 @@ class FragmentSortAggAdaptivityTest {
 		assertThat(escape.exactValues).hasSize(2);
 	}
 
+	/** The type bits of an id that the query gave out are a counter, here with the look of an ordered integer. */
+	@Test
+	void termOfTheQueryIsSummedByItsValue() {
+		long id = Long.MIN_VALUE + 1024L + 72L;
+		assertThat(ValueIds.isOrderedInteger(id)).isTrue();
+		RecordingEscape escape = new RecordingEscape();
+		PrimitiveSumAccumulator accumulator = new PrimitiveSumAccumulator(0, escape);
+		accumulator.accumulate(0, orderedInt(42));
+		accumulator.accumulate(0, id);
+		assertThat(accumulator.primitive(0)).isFalse();
+		assertThat(escape.promotions).singleElement().satisfies(sum -> assertThat(sum).containsExactly(0, 0, 42, 0, 1));
+		assertThat(escape.exactValues).singleElement().satisfies(value -> assertThat(value).containsExactly(0, 0, id));
+	}
+
 	@Test
 	void overflowDegradesInsteadOfWrapping() {
 		RecordingEscape escape = new RecordingEscape();

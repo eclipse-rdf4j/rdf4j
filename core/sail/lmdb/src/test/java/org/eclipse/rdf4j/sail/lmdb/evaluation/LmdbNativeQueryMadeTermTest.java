@@ -91,6 +91,9 @@ class LmdbNativeQueryMadeTermTest {
 			"{ ?s ex:label ?i BIND(STRLANG(LCASE(STR(?i)), \"en\") AS ?c) } "
 					+ "UNION { ?s ex:k ?i BIND(STRLANG(\"delta ray\", \"en\") AS ?c) } "
 					+ "BIND(STRLANG(LCASE(STR(?l)), \"EN\") AS ?y) BIND(?y AS ?d)",
+			"{ ?s ex:label ?i BIND(STRLANG(LCASE(STR(?i)), \"en\") AS ?a) BIND(?a AS ?c) } "
+					+ "UNION { ?s ex:k ?i BIND(STRLANG(\"delta ray\", \"en\") AS ?a) BIND(?a AS ?c) } "
+					+ "BIND(STRLANG(LCASE(STR(?l)), \"EN\") AS ?y) BIND(?y AS ?d)",
 			"VALUES (?x ?y) { (\"delta ray\"@en \"delta ray\"@EN) (\"delta ray\" \"delta ray\"@en) } "
 					+ "BIND(?x AS ?c) BIND(?y AS ?d)"
 	})

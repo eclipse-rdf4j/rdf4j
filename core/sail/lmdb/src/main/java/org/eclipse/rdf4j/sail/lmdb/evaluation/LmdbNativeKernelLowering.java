@@ -1907,7 +1907,13 @@ final class LmdbNativeKernelLowering {
 		boolean scanVariablePredicates;
 		/** Fixed {@code FROM}/{@code FROM NAMED} context sets admitted by the aggregate execution route. */
 		boolean allowFixedContexts;
+		/** Slots that every row binds. That says nothing about the kind of term they hold. */
 		long assuredMask;
+		/**
+		 * Slots of {@link #assuredMask} that an object position or a constant bound, so that they can hold a literal.
+		 * The other assured slots are subjects. A slot never leaves this mask, which at worst costs a value comparison.
+		 */
+		private long valueSlotMask;
 		long aggregateInputAssuredMask;
 		String reason;
 
@@ -2018,6 +2024,9 @@ final class LmdbNativeKernelLowering {
 					appendPreservedOutput(slot, physical.constantIds[i], existing, column, currentDepthNodes());
 					if (assured) {
 						assuredMask |= 1L << slot;
+						if (existing != null || !safeResourceId(physical.constantIds[i])) {
+							valueSlotMask |= 1L << slot;
+						}
 					}
 					continue;
 				}
@@ -2033,6 +2042,9 @@ final class LmdbNativeKernelLowering {
 				currentDepthNodes().add(new LmdbNativeKernelIr.BindAlias(Operand.constant(constant), column));
 				if (assured) {
 					assuredMask |= 1L << slot;
+					if (!safeResourceId(physical.constantIds[i])) {
+						valueSlotMask |= 1L << slot;
+					}
 				}
 			}
 			return true;
@@ -4798,14 +4810,23 @@ final class LmdbNativeKernelLowering {
 			return false;
 		}
 
+		/** Whether every row binds the slot to an IRI or a blank node. No literal is equal to one of those. */
+		private boolean assuredResource(int slot) {
+			return ((assuredMask & ~valueSlotMask) >>> slot & 1L) == 1L;
+		}
+
+		/**
+		 * Compares ids in place of values. That is exact when one side is a stored IRI or blank node, whatever the
+		 * other side holds. Two ids of literals can have one value (1 and 1.0), and one id can be unequal to itself
+		 * (NaN), so every other comparison belongs to the hook.
+		 */
 		private boolean lowerIdFilter(NativeBooleanFilter filter) {
 			if (filter instanceof OrderedSlotCompareFilter) {
 				OrderedSlotCompareFilter compare = (OrderedSlotCompareFilter) filter;
 				if (compare.op != Compare.CompareOp.EQ && compare.op != Compare.CompareOp.NE) {
 					return false;
 				}
-				boolean sound = (assuredMask >>> compare.leftSlot & 1L) == 1L
-						|| (assuredMask >>> compare.rightSlot & 1L) == 1L;
+				boolean sound = assuredResource(compare.leftSlot) || assuredResource(compare.rightSlot);
 				Operand left = expressionOperand(compare.leftSlot);
 				Operand right = expressionOperand(compare.rightSlot);
 				if (!sound || left == null || right == null || operandMaybeNull(left)
@@ -4823,7 +4844,7 @@ final class LmdbNativeKernelLowering {
 				}
 				// safeResourceId is a pure id-type test — never materialize the constant here (tests assert
 				// zero lazyValue calls on native expression paths).
-				boolean sound = (assuredMask >>> compare.slot & 1L) == 1L || safeResourceId(compare.constant);
+				boolean sound = assuredResource(compare.slot) || safeResourceId(compare.constant);
 				Operand slotSide = expressionOperand(compare.slot);
 				if (!sound || slotSide == null || operandMaybeNull(slotSide)) {
 					return false;
@@ -5278,6 +5299,7 @@ final class LmdbNativeKernelLowering {
 				dstCols[i] = newColumn(payloadSlots[i]);
 			}
 			assuredMask |= payloadMask;
+			valueSlotMask |= plan.build.s.hasSlot() ? payloadMask & ~(1L << plan.build.s.slot) : payloadMask;
 			currentDepthNodes().add(new LmdbNativeKernelIr.HashProbe(0, keyOps, dstCols));
 			HASH_JOIN_LOWERINGS.incrementAndGet();
 			return true;
@@ -5360,6 +5382,11 @@ final class LmdbNativeKernelLowering {
 			int rootObjectCol = newColumn(root.o.slot);
 			currentDepthNodes().add(new LmdbNativeKernelIr.EnumerateAdjKeys(rootAdj, rootSubjectCol, rootObjectCol));
 			assuredMask |= 1L << root.s.slot | 1L << root.o.slot;
+			long subjects = 0L;
+			for (SlotPlan child : children) {
+				subjects |= 1L << ((PatternPlan) child).s.slot;
+			}
+			valueSlotMask |= vars & ~subjects;
 			long bound = 1L << root.s.slot | 1L << root.o.slot;
 			int remaining = children.length - 1;
 			while (remaining > 0) {

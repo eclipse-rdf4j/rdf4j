@@ -162,6 +162,21 @@ class FragmentInterpreterTest {
 		}
 	}
 
+	/**
+	 * One id is one triple term. The comparison of values also answers true for one and the same triple term without a
+	 * look at its parts, so the memory store and this tier agree even when a part is NaN.
+	 */
+	@Test
+	void sameTripleTermIdDecidesEquality() {
+		long id = ValueIds.createId(ValueIds.T_TRIPLE, 5);
+		assertThat(FragmentInterpreter.testPredicate(
+				FragmentIR.predicate(new Compare(FragmentCompareOp.EQ, new Argument(0), new Argument(1))), id, id,
+				UNBOUND, FragmentBinding.EMPTY)).isEqualTo(PredicateStatus.TRUE);
+		assertThat(FragmentInterpreter.testPredicate(
+				FragmentIR.predicate(new Compare(FragmentCompareOp.NE, new Argument(0), new Argument(1))), id, id,
+				UNBOUND, FragmentBinding.EMPTY)).isEqualTo(PredicateStatus.FALSE);
+	}
+
 	@Test
 	void threeValuedAndAbsorbsErrorOnFalse() {
 		FragmentNode isUri = new TypeGuard(new Argument(0), IdCapability.URI_REFERENCE);

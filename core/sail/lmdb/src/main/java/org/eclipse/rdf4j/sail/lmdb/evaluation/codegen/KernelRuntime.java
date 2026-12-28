@@ -990,7 +990,7 @@ public final class KernelRuntime {
 	 * in its escape bitmap and compares it through the exact tier.
 	 */
 	public static long dateSortKey(long id) {
-		if (id == -1L || (id & 1L) != 0L || ValueIds.getIdType(id) != ValueIds.T_DATE) {
+		if (!IdCapability.INLINE_DATE.test(id)) {
 			return SORT_KEY_ESCAPE;
 		}
 		long payload = ValueIds.getValue(id);

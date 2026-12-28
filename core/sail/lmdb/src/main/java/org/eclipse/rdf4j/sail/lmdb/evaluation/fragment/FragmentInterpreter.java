@@ -159,7 +159,9 @@ public final class FragmentInterpreter {
 
 	/**
 	 * Whether the id alone shows that its value equals itself. NaN does not, and the bits of an id that the query made
-	 * do not tell whether it is NaN.
+	 * do not tell whether it is NaN. A stored triple term does, as in {@code QueryEvaluationUtil.compareEQ}: that
+	 * answers true for one and the same triple term object without a look at its parts. SPARQL 1.2 compares the parts,
+	 * so with a NaN in it the triple term would not equal itself. If that comparison changes, this one must too.
 	 */
 	static boolean equalsItself(long id) {
 		if (IdCapability.QUERY_TERM.test(id)) {
