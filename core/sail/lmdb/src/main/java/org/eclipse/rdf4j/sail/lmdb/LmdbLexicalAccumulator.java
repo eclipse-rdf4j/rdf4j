@@ -211,7 +211,21 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	// The restored page and character statistics are still valid. Only feed the replacement posting builder.
 	int collectPostings(long id, long weight, LmdbTrigramIndex postings) throws IOException {
-		if (!prepare(id, false) || units > current.length) {
+		return collectPostings(id, weight, postings, false);
+	}
+
+	// STR candidates only. Never infer page facts or string compatibility from these postings.
+	// On failure the owner must include this ID as an exception or decline coverage.
+	int collectStrPostings(long id, long weight, LmdbTrigramIndex postings) throws IOException {
+		if (weight <= 0 || runs != null) {
+			return -1;
+		}
+		return collectPostings(id, weight, postings, true);
+	}
+
+	private int collectPostings(long id, long weight, LmdbTrigramIndex postings, boolean typedCandidates)
+			throws IOException {
+		if (!prepare(id, false, typedCandidates) || units > current.length) {
 			return -1;
 		}
 		postings.add(id, current, units, weight);
@@ -260,7 +274,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return prepare(id, asIri, false);
 	}
 
-	private boolean prepare(long id, boolean asIri, boolean compact) throws IOException {
+	private boolean prepare(long id, boolean asIri, boolean typedCandidates) throws IOException {
 		if (!beginRow()) {
 			return false;
 		}
@@ -268,7 +282,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		if (id == lastId && asIri == iri) {
-			if (candidateOnly && !compact) {
+			if (candidateOnly && !typedCandidates) {
 				return false;
 			}
 			// A continuation may start with a borrowed record from the previous page.
@@ -279,7 +293,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		} else {
 			lastId = 0;
 			iri = asIri;
-			allowTyped = compact;
+			allowTyped = typedCandidates;
 			candidateOnly = false;
 			if (!iri) {
 				namespaceId = 0;
