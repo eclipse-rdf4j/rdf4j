@@ -128,8 +128,9 @@ test('an empty graph keeps its graph scope through a reload', async ({ page }) =
     await page.reload();
     await waitForRoute(page, 'graph');
     const reloaded = explorerOf(page);
+    // Config was open when the graph was kept, so it opens by itself once the graph is back.
     const labels = reloaded.locator('.label-preferences > summary');
-    if (!(await labels.isVisible())) await reloaded.getByRole('button', { name: 'Config', exact: true }).click();
+    await expect(labels).toBeVisible();
     await labels.click();
     await expect(reloaded.getByLabel('Named graph IRI')).toHaveValue(`${EX}kept`);
 });

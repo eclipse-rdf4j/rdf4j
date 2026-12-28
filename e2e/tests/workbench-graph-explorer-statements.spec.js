@@ -63,18 +63,31 @@ test.afterAll(async ({ request }) => {
     await deleteRepository(request, serverBaseUrl(), REPOSITORY_ID);
 });
 
-/** A point `offset` pixels beside the middle of the edge (0: on the line itself). */
+/**
+ * A point `offset` pixels beside the middle of the edge. 0 is on the line itself: a whole pixel then, the one nearest to
+ * the line around its middle. Firefox drops the fraction of a pointer position, which can take it off a thin line.
+ */
 async function besideEdge(page, title, offset = 4) {
     return page.evaluate(([prefix, offset]) => {
         const edge = [...document.querySelectorAll('.graph-explorer .edge')]
             .find((candidate) => candidate.querySelector('title')?.textContent?.startsWith(prefix));
         const path = edge.querySelector('path');
-        const length = path.getTotalLength();
-        const middle = path.getPointAtLength(length / 2);
-        const ahead = path.getPointAtLength(length / 2 + 1);
+        const middle = path.getTotalLength() / 2;
         const matrix = path.getScreenCTM();
-        const screen = (point) => new DOMPoint(point.x, point.y).matrixTransform(matrix);
-        const [a, b] = [screen(middle), screen(ahead)];
+        const screenAt = (length) => {
+            const { x, y } = path.getPointAtLength(length);
+            return new DOMPoint(x, y).matrixTransform(matrix);
+        };
+        if (offset === 0) {
+            let nearest = null;
+            for (let along = -8; along <= 8; along += 0.25) {
+                const point = screenAt(middle + along), x = Math.round(point.x), y = Math.round(point.y);
+                const distance = Math.hypot(point.x - x, point.y - y);
+                if (!nearest || distance < nearest.distance) nearest = { x, y, distance };
+            }
+            return { x: nearest.x, y: nearest.y };
+        }
+        const [a, b] = [screenAt(middle), screenAt(middle + 1)];
         const norm = Math.hypot(b.x - a.x, b.y - a.y) || 1;
         return { x: a.x - ((b.y - a.y) / norm) * offset, y: a.y + ((b.x - a.x) / norm) * offset };
     }, [title, offset]);
