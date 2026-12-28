@@ -5570,11 +5570,6 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
             {!graph.nodes.length && workspaceRestored && !isQuerying && (
               <div className="empty-state">
                 <h3>The graph is empty</h3>
-                <p>
-                  Add anything to it: an IRI, a prefixed name, a list of them, Turtle or other RDF, or a query; pasting
-                  here is enough. Or search the repository with Find above, load a first sample of statements, or use
-                  Add to graph on the Query, Explore, Types and Named Graphs pages.
-                </p>
                 <div className="empty-actions">
                   <button className="workbench-action workbench-action--primary" type="button" onClick={loadFirstStatements}>
                     <Icon name="execute" />
