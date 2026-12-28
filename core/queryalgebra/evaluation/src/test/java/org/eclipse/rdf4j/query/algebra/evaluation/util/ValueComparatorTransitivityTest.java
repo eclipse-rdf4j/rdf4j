@@ -17,10 +17,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
 
 import javax.xml.datatype.DatatypeConstants;
+import javax.xml.datatype.Duration;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -31,13 +33,15 @@ import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.junit.jupiter.api.Test;
 
 /**
  * The {@link ValueComparator} backs ORDER BY in multiple query engines that use different (stable) sort algorithms. For
  * the engines to produce identical row orders, the comparator must be a total order: antisymmetric and transitive for
  * every pair of values, including mixed xsd:date / xsd:dateTime literals whose XMLGregorianCalendar comparison is
- * INDETERMINATE for near-in-time pairs but determinate for far-apart ones.
+ * INDETERMINATE for near-in-time pairs but determinate for far-apart ones, numbers of different datatypes, ill-typed
+ * literals and durations.
  */
 public class ValueComparatorTransitivityTest {
 
@@ -147,6 +151,110 @@ public class ValueComparatorTransitivityTest {
 				vf.createLiteral("22:00:00.000000001+14:00", XSD.TIME),
 				vf.createLiteral("23:00:00.000000001-14:00", XSD.TIME),
 				vf.createLiteral("1999-z", XSD.DATETIME));
+	}
+
+	/** A label that Java's integer parser rejects because of its padding, although it denotes a value. */
+	private static final String PADDED_FIVE = " 5\n";
+
+	/** Numbers in ascending order, no two of them equal, followed by the numeric literals without a value. */
+	private List<Value> numbers() {
+		return List.of(
+				vf.createLiteral("-INF", XSD.DOUBLE),
+				vf.createLiteral("-1" + "0".repeat(400), XSD.INTEGER),
+				vf.createLiteral("-18014398509481985", XSD.INTEGER),
+				vf.createLiteral("-1.8014398509481984E16", XSD.DOUBLE),
+				vf.createLiteral("-18014398509481983", XSD.INTEGER),
+				vf.createLiteral("-0.0", XSD.DOUBLE),
+				vf.createLiteral("0." + "0".repeat(400) + "1", XSD.DECIMAL),
+				vf.createLiteral("0.1", XSD.DECIMAL),
+				vf.createLiteral("0.10000000000000000001", XSD.DECIMAL),
+				vf.createLiteral("0.1", XSD.FLOAT),
+				vf.createLiteral(PADDED_FIVE, XSD.INTEGER),
+				vf.createLiteral("6.0", XSD.DECIMAL),
+				vf.createLiteral("7", XSD.INTEGER),
+				vf.createLiteral("9", XSD.INT),
+				vf.createLiteral("10", XSD.INTEGER),
+				vf.createLiteral("300", XSD.BYTE),
+				vf.createLiteral("99999999", XSD.INTEGER),
+				// the nearest float is 100000000
+				vf.createLiteral("100000002", XSD.FLOAT),
+				vf.createLiteral("100000001", XSD.INTEGER),
+				vf.createLiteral("100000001.5", XSD.DOUBLE),
+				vf.createLiteral("18014398509481983", XSD.INTEGER),
+				vf.createLiteral("1.8014398509481984E16", XSD.DOUBLE),
+				vf.createLiteral("18014398509481985", XSD.LONG),
+				vf.createLiteral("1E300", XSD.DOUBLE),
+				vf.createLiteral("1" + "0".repeat(400), XSD.DECIMAL),
+				vf.createLiteral("INF", XSD.FLOAT),
+				vf.createLiteral("NaN", XSD.DOUBLE),
+				vf.createLiteral("1,5", XSD.DECIMAL),
+				vf.createLiteral("abc", XSD.DOUBLE),
+				vf.createLiteral("x", XSD.DOUBLE),
+				vf.createLiteral("-", XSD.FLOAT),
+				vf.createLiteral("5.5", XSD.INT),
+				vf.createLiteral("", XSD.INTEGER),
+				vf.createLiteral("5x", XSD.INTEGER));
+	}
+
+	/** Booleans in ascending order, followed by those without a value. */
+	private List<Value> booleans() {
+		return List.of(vf.createLiteral("false", XSD.BOOLEAN), vf.createLiteral("1", XSD.BOOLEAN),
+				vf.createLiteral("TRUE", XSD.BOOLEAN), vf.createLiteral("abc", XSD.BOOLEAN));
+	}
+
+	/**
+	 * Durations of all three datatypes in the order of the standard mode, no two of them equal, followed by those
+	 * without a value. One month lasts 30 days from the first reference dateTime, but 28 from the second.
+	 */
+	private List<Value> durations() {
+		return List.of(
+				vf.createLiteral("-P3000000000Y", XSD.DURATION),
+				vf.createLiteral("-P1M", XSD.YEARMONTHDURATION),
+				vf.createLiteral("-P30D", XSD.DAYTIMEDURATION),
+				vf.createLiteral("-PT0.5S", XSD.DURATION),
+				vf.createLiteral("PT0S", XSD.DAYTIMEDURATION),
+				vf.createLiteral("PT0.000000001S", XSD.DURATION),
+				vf.createLiteral("P1M", XSD.DURATION),
+				vf.createLiteral("P30D", XSD.DURATION),
+				vf.createLiteral("P0Y31D", XSD.DURATION),
+				vf.createLiteral("PT2880H", XSD.DURATION),
+				vf.createLiteral("P121D", XSD.DURATION),
+				vf.createLiteral("P4M", XSD.DURATION),
+				vf.createLiteral("P1Y", XSD.YEARMONTHDURATION),
+				vf.createLiteral("P366D", XSD.DURATION),
+				vf.createLiteral("P800D", XSD.DAYTIMEDURATION),
+				vf.createLiteral("P3000000000Y", XSD.DURATION),
+				vf.createLiteral("P3000000000Y1D", XSD.DURATION),
+				vf.createLiteral("PT1" + "0".repeat(30) + "S", XSD.DURATION),
+				vf.createLiteral("soon", XSD.DAYTIMEDURATION),
+				vf.createLiteral("P", XSD.DURATION),
+				vf.createLiteral("soon", XSD.DURATION));
+	}
+
+	/** The order of the strict mode, in which durations have no value: by datatype, then by label. */
+	private static List<Value> byDatatypeAndLabel(List<Value> values) {
+		return values.stream()
+				.map(Literal.class::cast)
+				.sorted(Comparator.comparing((Literal literal) -> literal.getDatatype().stringValue())
+						.thenComparing(Literal::getLabel))
+				.map(Value.class::cast)
+				.toList();
+	}
+
+	private List<Value> strings() {
+		return List.of(vf.createLiteral("5"), vf.createLiteral("a"), vf.createLiteral("P1D"),
+				vf.createLiteral("a", "en"), vf.createLiteral("a", "EN"), vf.createLiteral("b", "en"),
+				vf.createLiteral("a", "fr"), vf.createLiteral("a", "en", Literal.BaseDirection.LTR),
+				vf.createLiteral("a", "en", Literal.BaseDirection.RTL));
+	}
+
+	private List<Value> otherDatatypes() {
+		return List.of(vf.createLiteral("a", XSD.TOKEN), vf.createLiteral("a", XSD.ANYURI),
+				vf.createLiteral("0a", XSD.HEXBINARY), vf.createLiteral("5", vf.createIRI("http://example.com/type")),
+				vf.createLiteral("5", vf.createIRI("urn:type")),
+				// between xsd:dayTimeDuration and xsd:duration, and between xsd:duration and xsd:yearMonthDuration
+				vf.createLiteral("5", vf.createIRI(XSD.NAMESPACE, "domain")),
+				vf.createLiteral("5", vf.createIRI(XSD.NAMESPACE, "year")));
 	}
 
 	@Test
@@ -324,6 +432,199 @@ public class ValueComparatorTransitivityTest {
 		assertStableSortAlgorithmsAgree(mixedTemporalFamily(), 20260706L);
 	}
 
+	@Test
+	public void testIllTypedIntegerDoesNotBreakTotalOrder() {
+		for (boolean strict : new boolean[] { true, false }) {
+			assertTotalOrder(List.of(vf.createLiteral("9", XSD.INTEGER), vf.createLiteral("10", XSD.INTEGER),
+					vf.createLiteral("5x", XSD.INTEGER)), strict);
+			// "5.5" is a decimal, but not an int
+			assertTotalOrder(List.of(vf.createLiteral("5.5", XSD.INT), vf.createLiteral("6.0", XSD.DECIMAL),
+					vf.createLiteral("7", XSD.INTEGER)), strict);
+			assertTotalOrder(List.of(vf.createLiteral("9", XSD.INTEGER), vf.createLiteral("10", XSD.INTEGER),
+					vf.createLiteral(PADDED_FIVE, XSD.INTEGER)), strict);
+			// the datatype xsd:double lies between xsd:decimal and xsd:integer
+			assertTotalOrder(List.of(vf.createLiteral("9", XSD.INTEGER), vf.createLiteral("10.0", XSD.DECIMAL),
+					vf.createLiteral("x", XSD.DOUBLE)), strict);
+		}
+	}
+
+	@Test
+	public void testIllTypedBooleanDoesNotBreakTotalOrder() {
+		for (boolean strict : new boolean[] { true, false }) {
+			assertAscending(booleans(), strict);
+		}
+	}
+
+	@Test
+	public void testExactNumbersThatRoundToOneFloatFormTotalOrder() {
+		for (boolean strict : new boolean[] { true, false }) {
+			assertTotalOrder(List.of(vf.createLiteral("99999999", XSD.INTEGER),
+					vf.createLiteral("100000001", XSD.INTEGER), vf.createLiteral("100000002", XSD.FLOAT)), strict);
+			assertTotalOrder(List.of(vf.createLiteral("18014398509481983", XSD.INTEGER),
+					vf.createLiteral("18014398509481985", XSD.INTEGER),
+					vf.createLiteral("1.8014398509481984E16", XSD.DOUBLE)), strict);
+		}
+	}
+
+	@Test
+	public void testNumbersOfAllDatatypesFormTotalOrder() {
+		for (boolean strict : new boolean[] { true, false }) {
+			assertAscending(numbers(), strict);
+		}
+	}
+
+	@Test
+	public void testEqualNumbersOfDifferentDatatypesRemainTied() {
+		List<List<Value>> ties = List.of(
+				List.of(vf.createLiteral("1", XSD.INTEGER), vf.createLiteral("01", XSD.INT),
+						vf.createLiteral("1.0", XSD.DECIMAL), vf.createLiteral("1", XSD.FLOAT),
+						vf.createLiteral("1.0E0", XSD.DOUBLE)),
+				List.of(vf.createLiteral("0", XSD.INTEGER), vf.createLiteral("-0.0", XSD.DECIMAL),
+						vf.createLiteral("-0", XSD.FLOAT), vf.createLiteral("0", XSD.DOUBLE)),
+				List.of(vf.createLiteral("0.1", XSD.DECIMAL), vf.createLiteral("0.1", XSD.DOUBLE)),
+				List.of(vf.createLiteral("0.25", XSD.DECIMAL), vf.createLiteral("0.25", XSD.FLOAT),
+						vf.createLiteral("0.25", XSD.DOUBLE)),
+				List.of(vf.createLiteral("1" + "0".repeat(23), XSD.INTEGER), vf.createLiteral("1E23", XSD.DOUBLE)),
+				List.of(vf.createLiteral("INF", XSD.FLOAT), vf.createLiteral("INF", XSD.DOUBLE)),
+				List.of(vf.createLiteral("NaN", XSD.FLOAT), vf.createLiteral("NaN", XSD.DOUBLE)));
+		for (boolean strict : new boolean[] { true, false }) {
+			ties.forEach(values -> assertTied(values, strict));
+			assertOrderWithTies(ties.stream().flatMap(List::stream).toList(), strict);
+		}
+	}
+
+	@Test
+	public void testIndeterminateDurationsFormTotalOrder() {
+		List<Value> values = List.of(vf.createLiteral("P4M", XSD.DURATION), vf.createLiteral("PT2880H", XSD.DURATION),
+				vf.createLiteral("P121D", XSD.DURATION));
+		assertTotalOrder(values, false);
+		assertTotalOrder(values, true);
+		values = List.of(vf.createLiteral("P30D", XSD.DURATION), vf.createLiteral("P0Y31D", XSD.DURATION),
+				vf.createLiteral("P1M", XSD.DURATION));
+		assertTotalOrder(values, false);
+		assertTotalOrder(values, true);
+	}
+
+	@Test
+	public void testDurationDatatypesTakeOnePlaceAmongTheDatatypes() {
+		List<Value> values = List.of(vf.createLiteral("P1Y", XSD.YEARMONTHDURATION),
+				vf.createLiteral("P800D", XSD.DAYTIMEDURATION), vf.createLiteral("a"));
+		assertTotalOrder(values, false);
+		assertTotalOrder(values, true);
+	}
+
+	@Test
+	public void testVeryLargeDurationsAreOrdered() {
+		List<Value> values = List.of(vf.createLiteral("P1D", XSD.DURATION),
+				vf.createLiteral("P3000000000M", XSD.DURATION), vf.createLiteral("P3000000000Y", XSD.DURATION));
+		assertAscending(values, false);
+		assertAscending(values, true);
+	}
+
+	@Test
+	public void testDurationsOfAllDatatypesFormTotalOrder() {
+		assertAscending(durations(), false);
+		assertAscending(byDatatypeAndLabel(durations()), true);
+	}
+
+	@Test
+	public void testEqualDurationsRemainTiedExtended() {
+		List<List<Value>> ties = List.of(
+				List.of(vf.createLiteral("P1D", XSD.DURATION), vf.createLiteral("PT24H", XSD.DURATION),
+						vf.createLiteral("P1D", XSD.DAYTIMEDURATION), vf.createLiteral("PT86400.0S", XSD.DURATION)),
+				List.of(vf.createLiteral("P1Y", XSD.DURATION), vf.createLiteral("P12M", XSD.YEARMONTHDURATION)),
+				List.of(vf.createLiteral("P0Y", XSD.DURATION), vf.createLiteral("-PT0S", XSD.DURATION)));
+		ties.forEach(values -> assertTied(values, false));
+		assertOrderWithTies(ties.stream().flatMap(List::stream).toList(), false);
+	}
+
+	/** The order may only add to the partial order of XML Schema, which {@link Duration#compare(Duration)} gives. */
+	@Test
+	public void testDeterminateXmlDurationComparisonsArePreserved() {
+		Random random = new Random(20261227L);
+		List<Literal> values = new ArrayList<>();
+		for (String label : List.of("P1M", "P28D", "P29D", "P30D", "P31D", "P2M", "P59D", "P62D", "P1Y", "P365D",
+				"P366D", "P4Y", "P1460D", "P1461D", "-P1M", "-P28D", "-P31D", "-P1Y", "-P2000Y", "-P1696Y8M", "-P1697Y",
+				"P400Y", "P146097D", "PT0S", "PT59.999S", "PT1M", "-PT0.001S", "-P1DT0.5S", "-PT61.5S")) {
+			values.add(vf.createLiteral(label, XSD.DURATION));
+		}
+		for (int i = 0; i < 120; i++) {
+			int months = random.nextInt(14);
+			// close to the length of the months of every other duration, so that many pairs are indeterminate
+			int days = random.nextBoolean() ? random.nextInt(40) : months * 30 + random.nextInt(60) - 30;
+			String label = (random.nextInt(4) == 0 ? "-P" : "P")
+					+ (random.nextBoolean() ? months / 12 + "Y" + months % 12 + "M" : Math.max(0, days) + "D")
+					+ "T" + random.nextInt(48) + "H" + random.nextInt(90) + "M" + random.nextInt(90) + "."
+					+ random.nextInt(1000) + "S";
+			values.add(vf.createLiteral(label, XSD.DURATION));
+		}
+
+		ValueComparator cmp = new ValueComparator();
+		cmp.setStrict(false);
+		int determinate = 0;
+		int indeterminate = 0;
+		for (Literal left : values) {
+			Duration leftDuration = XMLDatatypeUtil.parseDuration(left.getLabel());
+			for (Literal right : values) {
+				int xmlOrder = leftDuration.compare(XMLDatatypeUtil.parseDuration(right.getLabel()));
+				int order = signum(cmp.compare(left, right));
+				if (xmlOrder == DatatypeConstants.INDETERMINATE) {
+					indeterminate++;
+					assertTrue(order != 0, () -> label(left) + " and " + label(right) + " must not be tied");
+				} else {
+					determinate++;
+					assertEquals(xmlOrder, order, () -> label(left) + " vs " + label(right));
+				}
+			}
+		}
+		assertTrue(determinate > 1000 && indeterminate > 20, determinate + " / " + indeterminate);
+	}
+
+	/** SPARQL fixes the order of two literals that its operator {@code <} compares. */
+	@Test
+	public void testOrderFollowsTheLessThanOperator() {
+		List<Value> values = new ArrayList<>(numbers());
+		values.addAll(booleans());
+		values.addAll(strings());
+		values.addAll(List.of(vf.createLiteral("P1M", XSD.DURATION), vf.createLiteral("P27D", XSD.DURATION),
+				vf.createLiteral("P32D", XSD.DAYTIMEDURATION), vf.createLiteral("P1Y", XSD.YEARMONTHDURATION),
+				vf.createLiteral("PT1H", XSD.DURATION)));
+		for (boolean strict : new boolean[] { true, false }) {
+			ValueComparator cmp = new ValueComparator();
+			cmp.setStrict(strict);
+			int compared = 0;
+			for (Value left : values) {
+				for (Value right : values) {
+					if (QueryEvaluationUtility.compare(left, right, CompareOp.LT, strict).orElse(false)) {
+						compared++;
+						assertTrue(cmp.compare(left, right) < 0,
+								() -> label(left) + " < " + label(right) + " (strict=" + strict + ")");
+					}
+				}
+			}
+			assertTrue(compared > 250, "compared " + compared);
+		}
+	}
+
+	@Test
+	public void testStringsFormTotalOrder() {
+		assertTotalOrder(strings(), true);
+		assertTotalOrder(strings(), false);
+	}
+
+	@Test
+	public void testLiteralsOfAllKindsFormTotalOrder() {
+		List<Value> values = new ArrayList<>(numbers());
+		values.addAll(booleans());
+		values.addAll(durations());
+		values.addAll(strings());
+		values.addAll(otherDatatypes());
+		values.addAll(calendarEdgeCases());
+		assertTotalOrder(values, true);
+		assertTotalOrder(values, false);
+		assertStableSortAlgorithmsAgree(values, 20261227L);
+	}
+
 	private void assertStableSortAlgorithmsAgree(List<Value> values, long seed) {
 		for (QueryExecutionPolicy policy : new QueryExecutionPolicy[] { QueryExecutionPolicy.DEFAULT,
 				QueryExecutionPolicy.EXPERIMENTAL }) {
@@ -404,33 +705,76 @@ public class ValueComparatorTransitivityTest {
 				|| datatype == CoreDatatype.XSD.DATETIMESTAMP;
 	}
 
+	/** Asserts a total order in which the values, no two of them equal, are ascending. */
+	private void assertAscending(List<Value> ascending, boolean strict) {
+		assertTotalOrder(ascending, strict);
+		ValueComparator cmp = new ValueComparator();
+		cmp.setStrict(strict);
+		List<Value> sorted = new ArrayList<>(ascending);
+		Collections.shuffle(sorted, new Random(20261227L));
+		sorted.sort(cmp);
+		assertEquals(ascending, sorted, "strict=" + strict);
+	}
+
+	private void assertTied(List<Value> values, boolean strict) {
+		ValueComparator cmp = new ValueComparator();
+		cmp.setStrict(strict);
+		for (Value a : values) {
+			for (Value b : values) {
+				assertEquals(0, cmp.compare(a, b), () -> label(a) + " and " + label(b) + " (strict=" + strict + ")");
+			}
+		}
+	}
+
 	private void assertTotalOrder(List<Value> values, boolean strict) {
+		assertOrder(values, strict, true);
+	}
+
+	/** Like {@link #assertTotalOrder}, for values among which there are distinct terms with the same value. */
+	private void assertOrderWithTies(List<Value> values, boolean strict) {
+		assertOrder(values, strict, false);
+	}
+
+	private void assertOrder(List<Value> values, boolean strict, boolean tiesAreEqualTerms) {
 		for (QueryExecutionPolicy policy : new QueryExecutionPolicy[] { QueryExecutionPolicy.DEFAULT,
 				QueryExecutionPolicy.EXPERIMENTAL }) {
 			ValueComparator cmp = new ValueComparator(policy);
 			cmp.setStrict(strict);
 
-			for (Value a : values) {
-				for (Value b : values) {
-					int ab = signum(cmp.compare(a, b));
-					int ba = signum(cmp.compare(b, a));
+			int size = values.size();
+			int[][] order = new int[size][size];
+			for (int i = 0; i < size; i++) {
+				for (int j = 0; j < size; j++) {
+					order[i][j] = signum(cmp.compare(values.get(i), values.get(j)));
+				}
+			}
+
+			for (int i = 0; i < size; i++) {
+				Value a = values.get(i);
+				for (int j = 0; j < size; j++) {
+					Value b = values.get(j);
+					int ab = order[i][j];
+					int ba = order[j][i];
 					assertEquals(-ba, ab, () -> "antisymmetry violated (policy=" + policy + ", strict=" + strict
 							+ "): compare(" + label(a) + ", " + label(b) + ")=" + ab + " but compare(" + label(b)
 							+ ", " + label(a) + ")=" + ba);
-					if (ab == 0 && policy == QueryExecutionPolicy.EXPERIMENTAL) {
+					if (ab == 0 && tiesAreEqualTerms && policy == QueryExecutionPolicy.EXPERIMENTAL) {
 						assertEquals(a, b,
-								() -> "experimental calendar ordering returned zero for distinct RDF terms (strict="
+								() -> "experimental ordering returned zero for distinct RDF terms (strict="
 										+ strict + "): " + label(a) + " and " + label(b));
 					}
 				}
 			}
 
-			for (Value a : values) {
-				for (Value b : values) {
-					int ab = signum(cmp.compare(a, b));
-					for (Value c : values) {
-						int bc = signum(cmp.compare(b, c));
-						int ac = signum(cmp.compare(a, c));
+			for (int i = 0; i < size; i++) {
+				Value a = values.get(i);
+				for (int j = 0; j < size; j++) {
+					Value b = values.get(j);
+					int ab = order[i][j];
+					for (int k = 0; k < size; k++) {
+						Value c = values.get(k);
+						int bc = order[j][k];
+						int ac = order[i][k];
 						if (ab < 0 && bc < 0) {
 							assertTrue(ac < 0, () -> "transitivity violated (policy=" + policy + ", strict=" + strict
 									+ "): " + label(a) + " < " + label(b) + " and " + label(b) + " < " + label(c)

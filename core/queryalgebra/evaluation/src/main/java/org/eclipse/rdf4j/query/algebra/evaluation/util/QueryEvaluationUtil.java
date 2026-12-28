@@ -506,8 +506,8 @@ public class QueryEvaluationUtil {
 							}
 						}
 
-						int c = XMLDatatypeUtil.parseDuration(l.getLabel())
-								.compare(XMLDatatypeUtil.parseDuration(r.getLabel()));
+						int c = DurationOrder.compare(XMLDatatypeUtil.parseDuration(l.getLabel()),
+								XMLDatatypeUtil.parseDuration(r.getLabel()));
 						if (c != DatatypeConstants.INDETERMINATE) {
 							return _eq(c);
 						}
@@ -787,8 +787,8 @@ public class QueryEvaluationUtil {
 						return _lt(c);
 					}
 					if (!strict && common.isDurationDatatype()) {
-						int c = XMLDatatypeUtil.parseDuration(l.getLabel())
-								.compare(XMLDatatypeUtil.parseDuration(r.getLabel()));
+						int c = DurationOrder.compare(XMLDatatypeUtil.parseDuration(l.getLabel()),
+								XMLDatatypeUtil.parseDuration(r.getLabel()));
 						if (c != DatatypeConstants.INDETERMINATE) {
 							return _lt(c);
 						}

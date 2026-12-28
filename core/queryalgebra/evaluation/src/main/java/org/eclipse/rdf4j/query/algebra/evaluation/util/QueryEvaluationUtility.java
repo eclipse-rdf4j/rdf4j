@@ -2548,7 +2548,7 @@ public class QueryEvaluationUtility {
 		} else if (!strict && commonDatatype.isDurationDatatype()) {
 			Duration left = XMLDatatypeUtil.parseDuration(leftLit.getLabel());
 			Duration right = XMLDatatypeUtil.parseDuration(rightLit.getLabel());
-			int compare = left.compare(right);
+			int compare = DurationOrder.compare(left, right);
 			if (compare != DatatypeConstants.INDETERMINATE) {
 				return Order.from(compare);
 			} else {

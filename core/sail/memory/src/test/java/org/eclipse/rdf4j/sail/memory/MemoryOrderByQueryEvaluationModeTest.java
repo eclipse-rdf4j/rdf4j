@@ -14,8 +14,11 @@ package org.eclipse.rdf4j.sail.memory;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
@@ -177,6 +180,97 @@ public class MemoryOrderByQueryEvaluationModeTest {
 	public void strictModeSortsAllCalendarDatatypesAndBoundaries() {
 		assertThat(evaluate(QueryEvaluationMode.STRICT, ALL_CALENDAR_ORDER_QUERY, "d"))
 				.containsExactlyElementsOf(ALL_CALENDAR_STRICT_ORDER);
+	}
+
+	@Test
+	public void illTypedNumberDoesNotDisturbTheOrderOfTheNumbers() {
+		String query = PREFIX + "SELECT ?v WHERE { VALUES ?v { 10 \"5x\"^^xsd:integer 9 } } ORDER BY ?v";
+		assertOrderInEveryMode(query, List.of("integer:9", "integer:10", "integer:5x"));
+	}
+
+	/** Java's sort detects an inconsistent comparator only from 32 rows on, and then fails the query. */
+	@Test
+	public void illTypedNumberDoesNotFailTheSortOfManyRows() {
+		StringBuilder query = new StringBuilder(PREFIX).append("SELECT ?v WHERE { VALUES ?v {");
+		IntStream.rangeClosed(-15, -1).forEach(value -> query.append(' ').append(value));
+		query.append(" \"5x\"^^xsd:integer -16");
+		IntStream.rangeClosed(60, 73).forEach(value -> query.append(' ').append(value));
+		query.append(" 100 } } ORDER BY ?v");
+
+		List<String> expected = IntStream.concat(IntStream.rangeClosed(-16, -1),
+				IntStream.concat(IntStream.rangeClosed(60, 73), IntStream.of(100)))
+				.mapToObj(value -> "integer:" + value)
+				.collect(Collectors.toCollection(ArrayList::new));
+		expected.add("integer:5x");
+		assertThat(expected).hasSize(32);
+		assertOrderInEveryMode(query.toString(), expected);
+	}
+
+	@Test
+	public void illTypedBooleanDoesNotDisturbTheOrderOfTheBooleans() {
+		String query = PREFIX + "SELECT ?v WHERE { VALUES ?v { \"1\"^^xsd:boolean \"abc\"^^xsd:boolean"
+				+ " \"false\"^^xsd:boolean } } ORDER BY ?v";
+		assertOrderInEveryMode(query, List.of("boolean:false", "boolean:1", "boolean:abc"));
+	}
+
+	@Test
+	public void standardModeSortsManyDurationsWithoutXmlSchemaOrder() {
+		StringBuilder query = new StringBuilder(PREFIX).append("SELECT ?v WHERE { VALUES ?v {");
+		IntStream.rangeClosed(2, 16).forEach(hours -> appendDuration(query, "PT" + hours + "H"));
+		appendDuration(query, "P4M");
+		appendDuration(query, "PT1H");
+		IntStream.rangeClosed(2890, 2903).forEach(hours -> appendDuration(query, "PT" + hours + "H"));
+		appendDuration(query, "P121D");
+		query.append(" } } ORDER BY ?v");
+
+		List<String> expected = IntStream.concat(IntStream.rangeClosed(1, 16), IntStream.rangeClosed(2890, 2903))
+				.mapToObj(hours -> "duration:PT" + hours + "H")
+				.collect(Collectors.toCollection(ArrayList::new));
+		expected.addAll(List.of("duration:P121D", "duration:P4M"));
+		assertThat(expected).hasSize(32);
+		assertThat(evaluate(QueryEvaluationMode.STANDARD, query.toString(), "v")).containsExactlyElementsOf(expected);
+	}
+
+	@Test
+	public void standardModeKeepsTheDurationDatatypesTogether() {
+		for (String values : List.of(
+				"\"P1Y\"^^xsd:yearMonthDuration \"P800D\"^^xsd:dayTimeDuration \"a\"",
+				"\"a\" \"P1Y\"^^xsd:yearMonthDuration \"P800D\"^^xsd:dayTimeDuration",
+				"\"P800D\"^^xsd:dayTimeDuration \"a\" \"P1Y\"^^xsd:yearMonthDuration")) {
+			assertThat(evaluate(QueryEvaluationMode.STANDARD,
+					PREFIX + "SELECT ?v WHERE { VALUES ?v { " + values + " } } ORDER BY ?v", "v"))
+							.as(values)
+							.containsExactly("yearMonthDuration:P1Y", "dayTimeDuration:P800D", "string:a");
+		}
+	}
+
+	@Test
+	public void standardModeSortsVeryLargeDurations() {
+		assertThat(evaluate(QueryEvaluationMode.STANDARD, PREFIX + "SELECT ?v WHERE { VALUES ?v {"
+				+ " \"P3000000000Y\"^^xsd:duration \"P1D\"^^xsd:duration } } ORDER BY ?v", "v"))
+						.containsExactly("duration:P1D", "duration:P3000000000Y");
+	}
+
+	@Test
+	public void standardModeFiltersVeryLargeDurations() {
+		assertThat(evaluate(QueryEvaluationMode.STANDARD, PREFIX + "SELECT ?v WHERE { VALUES ?v {"
+				+ " \"P3000000000Y\"^^xsd:duration \"P1D\"^^xsd:duration \"PT1H\"^^xsd:duration }"
+				+ " FILTER(?v >= \"P1D\"^^xsd:duration) }", "v"))
+						.containsExactlyInAnyOrder("duration:P1D", "duration:P3000000000Y");
+	}
+
+	private static void appendDuration(StringBuilder query, String label) {
+		query.append(" \"").append(label).append("\"^^xsd:duration");
+	}
+
+	private void assertOrderInEveryMode(String query, List<String> expected) {
+		for (QueryEvaluationMode mode : QueryEvaluationMode.values()) {
+			for (QueryExecutionPolicy policy : List.of(QueryExecutionPolicy.DEFAULT,
+					QueryExecutionPolicy.EXPERIMENTAL)) {
+				assertThat(evaluate(mode, policy, query, "v")).as("%s, %s", mode, policy)
+						.containsExactlyElementsOf(expected);
+			}
+		}
 	}
 
 	@Test

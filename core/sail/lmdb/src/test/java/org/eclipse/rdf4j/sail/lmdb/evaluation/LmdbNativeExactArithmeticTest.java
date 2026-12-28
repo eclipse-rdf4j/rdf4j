@@ -54,6 +54,40 @@ class LmdbNativeExactArithmeticTest {
 	}
 
 	@Test
+	void orderingLeavesRoundedNumbersToTheGenericComparator() {
+		var smaller = LmdbNativeValueCodec.fromValue(VF.createLiteral("99999999", XSD.INTEGER));
+		var larger = LmdbNativeValueCodec.fromValue(VF.createLiteral("100000001", XSD.INTEGER));
+		// The nearest float of both integers and of this label is 100000000.
+		var rounded = LmdbNativeValueCodec.fromValue(VF.createLiteral("100000002", XSD.FLOAT));
+		assertThat(LmdbNativeExpressionOps.compareDecoded(smaller, larger)).isNegative();
+		assertThat(LmdbNativeExpressionOps.compareDecoded(smaller, rounded)).isNegative();
+		assertThat(LmdbNativeExpressionOps.compareDecoded(rounded, larger)).isNegative();
+
+		var beyondDouble = LmdbNativeValueCodec.fromValue(VF.createLiteral("18014398509481985", XSD.INTEGER));
+		var binary = LmdbNativeValueCodec.fromValue(VF.createLiteral("1.8014398509481984E16", XSD.DOUBLE));
+		assertThat(LmdbNativeExpressionOps.compareDecoded(beyondDouble, binary)).isNull();
+		assertThat(LmdbNativeExpressionOps.compareDecoded(binary, beyondDouble)).isNull();
+	}
+
+	@Test
+	void orderingDecidesAnIntegerThatEqualsItsDoubleWithoutTheGenericComparator() {
+		for (String label : new String[] { "0", "5", "-5", "300", "9007199254740991", "-9007199254740991" }) {
+			var integer = LmdbNativeValueCodec.fromValue(VF.createLiteral(label, XSD.INTEGER));
+			var binary = LmdbNativeValueCodec.fromValue(VF.createLiteral(label, XSD.DOUBLE));
+			assertThat(LmdbNativeExpressionOps.compareDecoded(integer, binary)).as(label).isZero();
+			assertThat(LmdbNativeExpressionOps.compareDecoded(binary, integer)).as(label).isZero();
+		}
+		// 2^53 is also the double nearest to 2^53 + 1
+		var next = LmdbNativeValueCodec.fromValue(VF.createLiteral("9007199254740993", XSD.INTEGER));
+		var power = LmdbNativeValueCodec.fromValue(VF.createLiteral("9007199254740992", XSD.DOUBLE));
+		assertThat(LmdbNativeExpressionOps.compareDecoded(next, power)).isNull();
+		// the double nearest to this decimal is 5
+		var decimal = LmdbNativeValueCodec.fromValue(VF.createLiteral("5.00000000000000000001", XSD.DECIMAL));
+		var five = LmdbNativeValueCodec.fromValue(VF.createLiteral("5", XSD.DOUBLE));
+		assertThat(LmdbNativeExpressionOps.compareDecoded(decimal, five)).isNull();
+	}
+
+	@Test
 	void integerArithmeticAvoidsConvertingOperandsToBigInteger() {
 		CountingDecimal left = new CountingDecimal("9007199254740993");
 		CountingDecimal right = new CountingDecimal("3");
