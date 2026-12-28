@@ -64,7 +64,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			}
 			}
 		}
-		if (!count || !extrema) {
+		if (!count || !extrema && owner.aggregates.length != 1) {
 			return null;
 		}
 		var groups = prepare(owner.arg, owner.groupSlots, owner.aggregates, row);
@@ -77,7 +77,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		if (!witness.bySubject() || witness.diagonal() || witness.graph() != null || witness.filter() != null) {
 			return null;
 		}
-		return LmdbNativeWeightedTopK.execute(owner, row, groups.bridge.predicate, witness.predicate());
+		return LmdbNativeWeightedTopK.execute(owner, row, groups.bridge.predicate, witness.predicate(), !extrema);
 	}
 
 	static LmdbNativeStructuralGroups prepare(SlotPlan arg, int[] groupSlots, AggregateSpec[] aggregates,

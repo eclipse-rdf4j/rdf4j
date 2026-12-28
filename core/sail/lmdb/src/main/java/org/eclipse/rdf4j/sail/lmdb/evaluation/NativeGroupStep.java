@@ -2364,7 +2364,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					String route = ranked.route();
 					metrics.deferStrategy(explainTarget, route);
 					LmdbNativeDispatchLoop.logDirect(explainTarget, decisionPoint(), route,
-							"Rank weighted groups by count using subject-page extrema");
+							aggregates.length == 1 ? "Rank weighted groups by count in one pass"
+									: "Rank weighted groups by count using subject-page extrema");
 					return ranked.rows();
 				}
 			}

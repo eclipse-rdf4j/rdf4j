@@ -325,6 +325,38 @@ class LmdbNativeAdjacencyTopKTest {
 					}
 				}
 			}
+			String countOnly = """
+					SELECT ?g (COUNT(?s) AS ?n)
+					{ ?s <urn:p> ?g ; <urn:q> ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
+					""";
+			var counts = QueryResults.asList(connection.prepareTupleQuery(countOnly).evaluate());
+			assertThat(counts).extracting(row -> row.getValue("g")).containsExactly(x, y);
+			assertThat(counts).extracting(row -> ((Literal) row.getValue("n")).longValue())
+					.containsExactly(4095L * 5 + extraContexts * 2L, 4095L * 2);
+			var sliced = connection.prepareTupleQuery(countOnly.replace("LIMIT 2", "OFFSET 1 LIMIT 1"));
+			assertThat(QueryResults.asList(sliced.evaluate())).containsExactly(counts.get(1));
+			var optional = connection
+					.prepareTupleQuery(countOnly.replace("; <urn:q> ?v", ". OPTIONAL { ?s <urn:q> ?v }"));
+			assertThat(QueryResults.asList(optional.evaluate()))
+					.extracting(row -> ((Literal) row.getValue("n")).longValue())
+					.containsExactly(4095L * 5 + extraContexts * 2L + 2L, 4095L * 2);
+			assertThat(metric(optional.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+					"adjacencyWeightedCountWorkersActual")).isNull();
+			var direct = connection.prepareTupleQuery(countOnly)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(metric(direct, "adjacencyWeightedCountWorkersActual")).isEqualTo(2L);
+			assertThat(metric(direct, "adjacencyWeightedCountGroupsActual")).isEqualTo(2L);
+			assertThat(metric(direct, "adjacencyWeightedCountPagesActual")).isPositive();
+			assertThat(metric(direct, "adjacencyWeightedCountRowsActual")).isGreaterThanOrEqualTo(8192L);
+			for (var other : new String[] { countOnly.replace("COUNT(?s)", "COUNT(DISTINCT ?s)"),
+					countOnly.replace("DESC(?n)", "ASC(?n)") }) {
+				var ordinary = connection.prepareTupleQuery(other).explain(Explanation.Level.Telemetry);
+				assertThat(metric(ordinary.toGenericPlanNode(), "adjacencyWeightedCountWorkersActual")).isNull();
+			}
+			assertThat(metric(direct, "adjacencyExtremaWorkersActual")).isNull();
+			assertThat(metric(direct, "nativeIrParallelExchangeRowsActual")).isNull();
+			assertThat(memory.usedBytes()).isZero();
 			String query = """
 					SELECT ?g (COUNT(?s) AS ?n) (MIN(?s) AS ?min) (MAX(?s) AS ?max) (SAMPLE(?s) AS ?sample)
 					{ ?s <urn:p> ?g ; <urn:q> ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
@@ -350,6 +382,10 @@ class LmdbNativeAdjacencyTopKTest {
 			try (var competing = memory.openQuery();
 					var pressure = competing.reserveIfAvailable(memory.maxBytes() - (256L << 10))) {
 				assertThat(pressure).isNotNull();
+				var ordinary = connection.prepareTupleQuery(countOnly);
+				assertThat(QueryResults.asList(ordinary.evaluate())).isEqualTo(counts);
+				assertThat(metric(ordinary.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+						"adjacencyWeightedCountWorkersActual")).isNull();
 				var fallback = connection.prepareTupleQuery(query);
 				assertThat(QueryResults.asList(fallback.evaluate()))
 						.extracting(row -> ((Literal) row.getValue("n")).longValue())
