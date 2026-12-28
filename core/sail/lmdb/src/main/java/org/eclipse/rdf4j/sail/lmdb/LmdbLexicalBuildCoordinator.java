@@ -1815,6 +1815,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					boolean iri = iris > 0 || resources;
 					chunk.bind(acc, languages, iri);
 					acc.collectPairs(!iri && chunk.finalPage >= 0 && groups(chunk.slot).pairs != null);
+					acc.deferAsciiGrams(account);
 					physicalRoots += cursor.roots();
 					int result;
 					acc.beginWindow();

@@ -16,6 +16,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -41,6 +42,21 @@ class LmdbLexicalWorkerPipelineTest {
 	private static final int KEYS = 262_144;
 	private static final int COM = 98_306;
 	private static final int COG = 32_769;
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	void oneAsciiScratchServesAllDensePages(@TempDir File directory, TestReporter reporter) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(true);
+		var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		try (var index = index()) {
+			var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+			build(store, index, false, reporter, 1, account);
+			verify(account).tryReserveLexicalScratch(LmdbAsciiGramBuffer.WORKER_BYTES);
+		} finally {
+			store.close();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "12")
@@ -72,7 +88,11 @@ class LmdbLexicalWorkerPipelineTest {
 
 	private static void build(ValueStore store, ImmutablePagedQuadCsfIndex index, boolean cancel, TestReporter reporter,
 			int expected) throws Exception {
-		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		build(store, index, cancel, reporter, expected, new LmdbAdjacencyMemoryAccount(128L << 20));
+	}
+
+	private static void build(ValueStore store, ImmutablePagedQuadCsfIndex index, boolean cancel, TestReporter reporter,
+			int expected, LmdbAdjacencyMemoryAccount account) throws Exception {
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
 		when(base.csfBase()).thenReturn(index);
 		for (int p = 0; p < index.predicateCount(); p++) {

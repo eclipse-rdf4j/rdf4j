@@ -70,6 +70,21 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private long touchedHashWords;
 	private long[] pagePairs;
 	private boolean collectPairs;
+	private LmdbAsciiGramBuffer asciiGrams;
+	private LmdbAdjacencyMemoryAccount.LexicalScratchCharge asciiCharge;
+	private boolean attemptedAscii;
+
+	// Only the worker owns this optional scratch. Sparse lanes keep the eager path.
+	void deferAsciiGrams(LmdbAdjacencyMemoryAccount account) {
+		if (!collectPairs || attemptedAscii) {
+			return;
+		}
+		attemptedAscii = true;
+		asciiCharge = account.tryReserveLexicalScratch(LmdbAsciiGramBuffer.WORKER_BYTES);
+		if (asciiCharge != null) {
+			asciiGrams = new LmdbAsciiGramBuffer();
+		}
+	}
 
 	void collectPairs(boolean enabled) {
 		collectPairs = enabled;
@@ -79,6 +94,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	long[] pagePairs() {
+		if (collectPairs && asciiGrams != null) {
+			asciiGrams.flushPage(pagePairs);
+			asciiGrams.flush(pagePairs);
+		}
 		return collectPairs ? pagePairs : null;
 	}
 
@@ -168,6 +187,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		Arrays.fill(pagePrefixes, 0);
 		if (collectPairs) {
 			Arrays.fill(pagePairs, 0L);
+			if (asciiGrams != null) {
+				// A rejected page may have stopped before its masks were consumed.
+				asciiGrams.clear();
+			}
 		}
 		lastUnits = 0;
 		languageMin = languageMax = 0;
@@ -436,6 +459,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private void recordPairs() {
 		if (units > MAX_UNITS) {
 			Arrays.fill(pagePairs, -1L);
+			return;
+		}
+		if (asciiGrams != null && asciiGrams.accept(current, units)) {
 			return;
 		}
 		int olderLower = -1;
@@ -1045,6 +1071,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	@Override
 	public void close() {
+		if (asciiCharge != null) {
+			asciiGrams = null;
+			asciiCharge.close();
+			asciiCharge = null;
+		}
 		reader.close();
 	}
 }

@@ -52,6 +52,52 @@ import com.sun.management.ThreadMXBean;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void deferredAndRefusedMasksMatchEagerPagesAfterDiscard(@TempDir File dir) throws Exception {
+		var store = newDictionary(dir);
+		String[] labels = { "ABABAB", "abcdef", "XYZ", "A", "ß", "Tromsø", "ΣΣİ", "𐐀猫", "a\0b",
+				"Contains an ASCII prefix and final Ж", "0123456789".repeat(1700) };
+		try {
+			store.startTransaction(true);
+			long[] ids = new long[labels.length];
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral(labels[i]));
+			}
+			store.commit();
+			long[][] expected = new long[4][];
+			for (int mode = 0; mode < 3; mode++) {
+				var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+				if (mode == 2) {
+					account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
+				}
+				try (var snapshot = store.tryLexicalBuildSnapshot(); var worker = snapshot.openWorker(() -> false)) {
+					worker.collectPairs(true);
+					if (mode != 0) {
+						worker.deferAsciiGrams(account);
+					}
+					for (int page = 0; page < expected.length; page++) {
+						worker.reset();
+						assertTrue(worker.accept(ids[2], 1)); // Unfinished page, never published.
+						worker.reset();
+						int end = page == 0 ? 2 : page == 1 ? ids.length - 1 : page == 2 ? ids.length : 1;
+						for (int i = 0; i < end; i++) {
+							assertTrue(worker.accept(ids[i], i + 1));
+						}
+						if (mode == 0) {
+							expected[page] = worker.pagePairs().clone();
+						}
+						assertArrayEquals(expected[page], worker.pagePairs());
+						assertArrayEquals(expected[page], worker.pagePairs());
+					}
+				}
+				assertEquals(mode == 2 ? LmdbAsciiGramBuffer.WORKER_BYTES : 0L, account.refusedBytes());
+				assertEquals(0L, account.totalChargedBytes());
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void compactWideDigitWorkersByBoundedOutput() {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		var digits = LmdbDigitPostings.create(account, 100_000);
