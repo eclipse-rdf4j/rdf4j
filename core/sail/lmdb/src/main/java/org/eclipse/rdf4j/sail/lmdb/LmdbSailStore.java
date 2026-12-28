@@ -15286,10 +15286,32 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public void close() {
 			if (closed.compareAndSet(false, true)) {
+				boolean interrupted = false;
 				try {
-					txn.close();
+					// Native retirement must not race an exclusive map resize or environment close.
+					StampedLongAdderLockManager lockManager = txn.lockManager();
+					long readStamp;
+					while (true) {
+						try {
+							readStamp = lockManager.readLock();
+							break;
+						} catch (InterruptedException e) {
+							interrupted = true;
+						}
+					}
+					try {
+						txn.close();
+					} finally {
+						lockManager.unlockRead(readStamp);
+					}
 				} finally {
-					lease.release();
+					try {
+						lease.release();
+					} finally {
+						if (interrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
 				}
 			}
 		}
