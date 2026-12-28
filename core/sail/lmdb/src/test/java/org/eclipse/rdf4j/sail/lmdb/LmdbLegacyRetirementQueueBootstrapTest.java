@@ -73,8 +73,8 @@ class LmdbLegacyRetirementQueueBootstrapTest {
 		assertUntrustedMarkerPreservesLiveOwners(store);
 		assertThat(LmdbCompatibilityFixtures.nativeGet(store, "ref_counts",
 				LmdbCompatibilityFixtures.idKey(namespaceId))).containsExactly(new byte[] { 99 });
-		LmdbStore.reconstructReferenceCountsOffline(store.toFile(),
-				new LmdbStoreConfig("spoc,posc").setLegacyReferenceCountRepairEnabled(true));
+		LmdbStore.reconstructReferenceCountsOffline(new Format2LmdbStore(store.toFile(),
+				new LmdbStoreConfig("spoc,posc").setLegacyReferenceCountRepairEnabled(true)));
 		assertReadableWritableAndReopen(store, "legacy-ref-count-version", true);
 
 		assertThat(LmdbCompatibilityFixtures.nativeGet(store, "ref_counts",
@@ -345,7 +345,7 @@ class LmdbLegacyRetirementQueueBootstrapTest {
 	}
 
 	private static LmdbStore newStore(Path directory, boolean repair) {
-		return new LmdbStore(directory.toFile(),
+		return new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig("spoc,posc").setLegacyReferenceCountRepairEnabled(repair));
 	}
 

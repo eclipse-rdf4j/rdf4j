@@ -374,21 +374,33 @@ format and does not promise recovery from corruption of the native databases the
 
 ## Store formats and returning to an older release
 
-Existing format-2 repositories keep their format, inlining capabilities and RDF-term encodings when this code opens or
-writes them. They are not automatically upgraded. Compatible maintenance metadata may change, but the repository can
-still be read and written by the older format-2 implementation. Use the repository's original `inlineLiterals` setting;
-a recorded setting cannot be changed by a new configuration. If an existing format-2 repository has no recorded inlining
-setting, supply its original configuration when opening it.
+RDF4J 6.1.0 and earlier releases write format 2. When such a repository is opened for the first time, it is converted to
+format 11. The conversion is automatic and cannot be undone. Afterwards, earlier releases such as RDF4J 6.1.0 refuse to
+open the repository.
 
-This compatibility guarantee covers repository data and format metadata. It does not cover Java-serialized query
-algebra across RDF4J versions.
+The conversion copies all explicit and inferred statements and all namespaces into a new store and compares the number
+of statements before the new store replaces the old one. Plan for the following before upgrading a large repository:
 
-Format-2 metadata cannot guarantee one stored ID per RDF term. ID-keyed native evaluation therefore uses the Java
-fallback for these repositories, even when native evaluation is enabled.
+- Opening takes longer once, roughly ten seconds per million statements. Progress is logged.
+- The disk needs room for a second copy of the repository.
+- The old files are moved to the subdirectory `format-2-backup` of the data directory. They are not updated or included
+  in backups made with the backup service. Delete the directory once you no longer need it; until then the repository
+  uses more disk space than before.
+- Language tags are stored in lower case, as in every new repository: `"colour"@en-GB` becomes `"colour"@en-gb`.
+  Statements that differ only in the case of a language tag were already treated as equal and become one statement.
+- Backup chains and journals of the old store end with the conversion. Create a new full backup.
 
-Batched RDF additions to existing format-2 repositories continue to use their original encodings and native batch
-writes. The standalone bulk loader requires an empty target and publishes a new format-11 repository. It cannot
-replace or upgrade an existing repository in place. These write paths do not depend on the experimental query profile.
+If the conversion is interrupted, the repository is either still the old one, and the conversion starts again, or the
+replacement is completed when it is opened the next time. If it fails, for example because the disk is full, the
+repository stays unchanged and can still be opened with the earlier release.
+
+To return to an earlier release, shut the repository down and move the contents of `format-2-backup` into an empty data
+directory. Changes made after the conversion are not part of it; export them as RDF if you need them.
+
+Use the repository's original `inlineLiterals` setting; a recorded setting cannot be changed by a new configuration.
+
+The standalone bulk loader requires an empty target and publishes a new format-11 repository. It cannot replace or
+upgrade an existing repository in place.
 
 A successful standalone bulk load also publishes `config.ttl`, using the final target directory name as its repository
 ID. That name must satisfy the local repository manager's portable-name rules. The configuration records the effective
@@ -459,7 +471,7 @@ A new, empty repository uses format 11. It checks integer ranges before assignin
 neighbouring IDs together in one record, which makes the value store smaller.
 Earlier format-2 implementations such as RDF4J 6.1.0 cannot open it, even when optional query optimizations and
 accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-11 writer and import it
-into a fresh repository created with 6.1.0. A native backup preserves the store format and cannot be used to downgrade.
+into a fresh repository created with 6.1.0. A native backup of a format-11 repository cannot be used to downgrade.
 
 Formats 3 through 10 are unsupported, including the formats of the RDF4J 6.2.0 milestone builds. Export RDF with the version that
 created the repository and import it into a new repository. Restart interrupted imports from their original input

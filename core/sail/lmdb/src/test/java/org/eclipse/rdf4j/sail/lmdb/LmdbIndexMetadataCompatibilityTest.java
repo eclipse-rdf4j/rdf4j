@@ -83,7 +83,7 @@ class LmdbIndexMetadataCompatibilityTest {
 		}
 		boolean add = true;
 		for (String indexes : new String[] { "posc", "ospc", "cpos,posc", null }) {
-			LmdbStore store = new LmdbStore(directory.toFile(), config(indexes));
+			LmdbStore store = new Format2LmdbStore(directory.toFile(), config(indexes));
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 			try (var connection = repository.getConnection()) {
@@ -123,7 +123,7 @@ class LmdbIndexMetadataCompatibilityTest {
 		}
 		boolean add = true;
 		for (String indexes : new String[] { "spoc,posc,ospc", "cspo,psoc,spoc", "ospc,posc,spoc" }) {
-			LmdbStore store = new LmdbStore(directory.toFile(), config(null).setTripleIndexes(indexes));
+			LmdbStore store = new Format2LmdbStore(directory.toFile(), config(null).setTripleIndexes(indexes));
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 			try (var connection = repository.getConnection()) {
@@ -168,7 +168,7 @@ class LmdbIndexMetadataCompatibilityTest {
 		var term = factory.createTripleTerm(factory.createIRI("urn:retired-reindex:inner"), predicate,
 				factory.createLiteral("retired triple term"));
 		// Seed a durable retirement record explicitly; ordinary stores retain the async default.
-		LmdbStore store = new LmdbStore(directory.toFile(), config("cspo").setAsyncValueCleanup(false));
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config("cspo").setAsyncValueCleanup(false));
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		// Post-ready maintenance drains retirement records no pinned reader still needs. Let it finish first, or a
@@ -194,7 +194,7 @@ class LmdbIndexMetadataCompatibilityTest {
 				LmdbCompatibilityFixtures.unsigned(termId)) != null,
 				"The original CSPO-first store must retain the real retired owner before reindexing");
 		// Count reconstruction and physical retirement are explicit maintenance; startup never drains the backlog.
-		LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), config(null));
+		LmdbStore.reconstructReferenceCountsOffline(new Format2LmdbStore(directory.toFile(), config(null)));
 		StoreProperties properties = new StoreProperties(directory.toFile());
 		properties.load();
 		ValueStore dictionary = new ValueStore(directory.resolve("values").toFile(), properties, config(null));
@@ -208,7 +208,7 @@ class LmdbIndexMetadataCompatibilityTest {
 			dictionary.close();
 		}
 		for (String indexes : new String[] { "posc", null }) {
-			store = new LmdbStore(directory.toFile(), config(indexes));
+			store = new Format2LmdbStore(directory.toFile(), config(indexes));
 			repository = new SailRepository(store);
 			repository.init();
 			try (var connection = repository.getConnection()) {
@@ -246,7 +246,7 @@ class LmdbIndexMetadataCompatibilityTest {
 	}
 
 	private void writeAndClose(String termIndexes, boolean add) throws Exception {
-		LmdbStore store = new LmdbStore(directory.toFile(), config(termIndexes));
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config(termIndexes));
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		var vf = SimpleValueFactory.getInstance();

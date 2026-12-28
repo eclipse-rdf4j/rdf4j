@@ -120,7 +120,7 @@ public class LmdbOrderedNumericIdsTest {
 
 	@Test
 	public void newStoreRecordsOrderedEncodingAndServesQueries(@TempDir File dataDir) {
-		SailRepository repository = new SailRepository(new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")));
+		SailRepository repository = new SailRepository(new Format2LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")));
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				connection.begin();
@@ -164,7 +164,7 @@ public class LmdbOrderedNumericIdsTest {
 			properties.store(output, "format 2 protocol fixture");
 		}
 
-		SailRepository repository = new SailRepository(new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")));
+		SailRepository repository = new SailRepository(new Format2LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")));
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			connection.begin();
 			connection.add(connection.getValueFactory().createIRI("http://example.com/s"),

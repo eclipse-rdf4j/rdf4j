@@ -47,37 +47,13 @@ The earlier cursor-renewal path could make a read appear to continue after a res
 generation consistency: eligible unobserved work may be replayed, while an observed or otherwise ineligible result is
 invalidated rather than allowed to proceed on a different native view.
 
-## Reference-count repair for existing format-2 stores
+## Reference counts of format-2 stores
 
-Existing LMDB format-2 stores keep reference-count repair disabled by default so opening and closing them preserves
-the marker schema understood by earlier versions. LMDB logs a warning with instructions to enable repair and a link to
-[issue #6095](https://github.com/eclipse-rdf4j/rdf4j/issues/6095), which describes historical component reference counts
-being reset across transactions. Corrected counting applies to new writes in either mode; repairing already persisted
-counts requires opting in:
-
-```java
-LmdbStoreConfig config = new LmdbStoreConfig()
-        .setLegacyReferenceCountRepairEnabled(true);
-```
-
-The corresponding RDF configuration property is
-`<http://rdf4j.org/config/sail/lmdb#legacyReferenceCountRepairEnabled> true`.
-
-While repair is disabled, RDF additions, removals, commits, and rollbacks retain their normal semantics. Dictionary
-reclamation is deferred because historical counts are unverified. With explicit `asyncValueCleanup=false`, removed-value
-candidates remain in the durable retirement queue. With the default asynchronous cleanup enabled, newly collected candidates retain
-its best-effort policy, and bounded producer capacity can fill while reclamation is disabled. Enabling repair reconstructs
-counts from live dictionary owners before checking statement liveness and reclaiming candidates. Deferred dictionary
-records can consume additional disk space.
-
-Enabled repair uses integrity metadata that earlier reference-count readers cannot read. Before downgrading, close the
-store and reopen it once with `setLegacyReferenceCountRepairEnabled(false)`, then close it normally. Disabled mode
-preserves an absent or historical one-byte marker. If a previous opener wrote recognized structured integrity metadata,
-disabled mode removes that metadata without declaring the counts repaired, so an earlier repair reader sees an absent
-marker and performs its own atomic reconstruction. Unknown metadata schemas are rejected.
-
-Format-11 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
-this setting. This option does not change the persisted format or let RDF4J 6.1.0 open a format-11 store.
+Stores written by RDF4J 6.1.0 and earlier can hold wrong reference counts for the parts of values, see
+[issue #6095](https://github.com/eclipse-rdf4j/rdf4j/issues/6095). Such a store is
+[converted](../lmdb-store/#store-formats-and-returning-to-an-older-release) when it is opened for the first time, which
+counts all references anew. The setting `legacyReferenceCountRepairEnabled` is therefore no longer needed and has no
+effect on converted or new stores.
 
 ## Map sizing and reader lifetime
 

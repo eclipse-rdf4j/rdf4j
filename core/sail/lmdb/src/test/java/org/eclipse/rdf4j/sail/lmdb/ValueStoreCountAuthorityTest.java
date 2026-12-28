@@ -66,7 +66,7 @@ class ValueStoreCountAuthorityTest {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-610-default.zip", directory);
 		} else {
-			LmdbStore created = new LmdbStore(directory.toFile(), config);
+			LmdbStore created = new Format2LmdbStore(directory.toFile(), config);
 			created.init();
 			created.shutDown();
 		}
@@ -106,7 +106,7 @@ class ValueStoreCountAuthorityTest {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-601-minimal.zip", directory);
 		} else {
-			LmdbStore created = new LmdbStore(directory.toFile(), config);
+			LmdbStore created = new Format2LmdbStore(directory.toFile(), config);
 			created.init();
 			created.shutDown();
 		}
@@ -119,7 +119,7 @@ class ValueStoreCountAuthorityTest {
 				.array();
 		LmdbCompatibilityFixtures.nativePut(directory, "ref_counts", new byte[] { 0 }, certificate);
 		for (int reopen = 0; reopen < 2; reopen++) {
-			LmdbStore conservative = new LmdbStore(directory.toFile(), config);
+			LmdbStore conservative = new Format2LmdbStore(directory.toFile(), config);
 			conservative.init();
 			try {
 				assertFalse(conservative.getStartupStatus().exactReferenceCounts());
@@ -140,7 +140,7 @@ class ValueStoreCountAuthorityTest {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-601-minimal.zip", directory);
 		} else {
-			LmdbStore created = new LmdbStore(directory.toFile(), config);
+			LmdbStore created = new Format2LmdbStore(directory.toFile(), config);
 			created.init();
 			created.shutDown();
 		}
@@ -156,7 +156,7 @@ class ValueStoreCountAuthorityTest {
 		var subject = vf.createIRI("urn:unknown-certificate:subject");
 		var predicate = vf.createIRI("urn:unknown-certificate:predicate");
 		var object = vf.createLiteral("new owner under conservative count authority");
-		LmdbStore store = new LmdbStore(directory.toFile(), config);
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try (var connection = repository.getConnection()) {
@@ -170,7 +170,7 @@ class ValueStoreCountAuthorityTest {
 		assertArrayEquals(certificate, LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts", new byte[] { 0 }),
 				"an unsupported certificate cannot be rewritten by an untracked owner mutation");
 		assertNull(LmdbCompatibilityFixtures.nativeGet(directory, "gc_meta", ReferenceCountProof.KEY));
-		LmdbStore reopened = new LmdbStore(directory.toFile(), config);
+		LmdbStore reopened = new Format2LmdbStore(directory.toFile(), config);
 		repository = new SailRepository(reopened);
 		repository.init();
 		try (var connection = repository.getConnection()) {
@@ -299,7 +299,7 @@ class ValueStoreCountAuthorityTest {
 				.setValueDBSize(64L * 1024 * 1024)
 				.setSketchEstimatorEnabled(false)
 				.setValueHashCacheEnabled(false);
-		LmdbStore owner = new LmdbStore(directory.toFile(), config);
+		LmdbStore owner = new Format2LmdbStore(directory.toFile(), config);
 		owner.init();
 		awaitPostReady(owner);
 		owner.shutDown();
@@ -320,7 +320,7 @@ class ValueStoreCountAuthorityTest {
 			assertEquals(5000L, values.getLmdbStats().get("unused_ids").entries());
 		}
 		assertEquals(5000L, LmdbCompatibilityFixtures.nativeValueEntryCount(directory, "unused_ids"));
-		LmdbStore reopened = new LmdbStore(directory.toFile(), config);
+		LmdbStore reopened = new Format2LmdbStore(directory.toFile(), config);
 		reopened.init();
 		try {
 			awaitPostReady(reopened);
@@ -663,8 +663,8 @@ class ValueStoreCountAuthorityTest {
 		// This case asserts the durable-policy foreground/post-ready maintenance boundary.
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setAsyncValueCleanup(false)
 				.setLegacyReferenceCountRepairEnabled(true);
-		LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), config);
-		LmdbStore sail = new LmdbStore(directory.toFile(), config);
+		LmdbStore.reconstructReferenceCountsOffline(new Format2LmdbStore(directory.toFile(), config));
+		LmdbStore sail = new Format2LmdbStore(directory.toFile(), config);
 		SailRepository repository = new SailRepository(sail);
 		repository.init();
 		assertTrue(sail.awaitIndexRebuild(20, TimeUnit.SECONDS));
@@ -697,7 +697,7 @@ class ValueStoreCountAuthorityTest {
 		assertTrue(LmdbCompatibilityFixtures.nativeGet(directory, null,
 				LmdbCompatibilityFixtures.idKey(removedId)) != null,
 				"deferred maintenance retains the durable payload");
-		repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		repository.init();
 		try (var connection = repository.getConnection()) {
 			assertTrue(connection.hasStatement(subject, predicate, kept, false));
@@ -722,7 +722,7 @@ class ValueStoreCountAuthorityTest {
 		long objectBId;
 		long termA;
 		long termB;
-		LmdbStore owner = new LmdbStore(directory.toFile(), new LmdbStoreConfig());
+		LmdbStore owner = new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig());
 		SailRepository repository = new SailRepository(owner);
 		repository.init();
 		try (var connection = repository.getConnection()) {

@@ -193,22 +193,23 @@ class LmdbStoreFormatCompatibilityTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
-	void existingFormatTwoKeepsVersionAndAbsentCapabilities(boolean inlining) throws Exception {
+	void existingFormatTwoIsConvertedWithAllCapabilities(boolean inlining) throws Exception {
 		writeLegacyProperties();
 		openAndClose(inlining);
 		openAndClose(inlining);
 		Properties properties = readProperties();
-		assertThat(properties.getProperty("version")).isEqualTo("2");
-		assertThat(properties).doesNotContainKeys("inline-literals", "literal-reference-encoding",
-				"numeric-id-encoding", "date-time-id-encoding", "canonical-language-tags");
-		assertThat(directory.resolve("lmdbrdf.ver")).doesNotExist();
+		assertThat(properties.getProperty("version")).isEqualTo("11");
+		assertThat(properties).containsEntry("inline-literals", Boolean.toString(inlining))
+				.containsKeys("literal-reference-encoding", "numeric-id-encoding", "date-time-id-encoding",
+						"canonical-language-tags");
+		assertThat(directory.resolve("lmdbrdf.ver")).exists();
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void overflowDeltaPreservesOwningLegacyLiteralIdentity(boolean inlining) throws Exception {
 		writeLegacyProperties();
-		LmdbStore store = new LmdbStore(directory.toFile(), config(inlining));
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config(inlining));
 		store.init();
 		try {
 			LmdbSailStore overflow = store.createOverflowStore(
@@ -245,7 +246,7 @@ class LmdbStoreFormatCompatibilityTest {
 	@ValueSource(booleans = { true, false })
 	void standaloneBulkLoaderCannotReplaceExistingOrClearedLegacyStore(boolean clear) throws Exception {
 		writeLegacyProperties();
-		LmdbStore store = new LmdbStore(directory.toFile(), config(true));
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config(true));
 		store.init();
 		try {
 			try (NotifyingSailConnection connection = store.getConnection()) {

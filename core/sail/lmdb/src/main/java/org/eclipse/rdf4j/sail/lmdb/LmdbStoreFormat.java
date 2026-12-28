@@ -29,9 +29,10 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /**
  * Immutable persisted value identity and writer capabilities, resolved before either native environment is opened.
- * Version 2 retains the 6.1.0-compatible representation. Version 11 uses a single lexical IRI split, range-checked
- * inline integers and stores the values of neighbouring IDs in blocks, see {@link ValueBlocks}. The versions in between
- * were never part of an official release. Opening or clearing an existing generation never changes its format.
+ * Version 2 is the representation of releases up to 6.1.0; {@link LmdbStore} only reads it to convert the store.
+ * Version 11 uses a single lexical IRI split, range-checked inline integers and stores the values of neighbouring IDs
+ * in blocks, see {@link ValueBlocks}. The versions in between were never part of an official release. Clearing a store
+ * does not change its format.
  */
 @InternalUseOnly
 public final class LmdbStoreFormat {

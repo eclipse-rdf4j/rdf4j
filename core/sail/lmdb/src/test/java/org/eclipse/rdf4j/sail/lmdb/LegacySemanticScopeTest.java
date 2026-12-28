@@ -136,6 +136,39 @@ class LegacySemanticScopeTest {
 	}
 
 	@Test
+	void sortedRowsAreDeduplicatedWithoutRememberingAllOfThem() {
+		List<Statement> rows = new ArrayList<>();
+		for (int index = 0; index < 4096; index++) {
+			rows.add(statement(index, "en"));
+			rows.add(statement(index, "fr"));
+			rows.add(statement(index, "EN"));
+		}
+		TrackingSource source = new TrackingSource(rows);
+		TrackingFactory factory = new TrackingFactory();
+		LegacySemanticScope<Statement> scope = new LegacySemanticScope<>(source, value -> true,
+				LegacySemanticScope::containsLanguage, LegacySemanticScope::detached,
+				LegacySemanticScope::subjectAndPredicate, () -> factory);
+		int count = 0;
+		while (scope.hasNext()) {
+			scope.next();
+			count++;
+		}
+		assertThat(count).isEqualTo(2 * 4096);
+		assertThat(factory.initialized).as("no spill file is needed").isFalse();
+		assertThat(factory.closed).isTrue();
+	}
+
+	@Test
+	void onlyIndexesWithTheObjectAfterSubjectAndPredicateAreSortedForDeduplication() {
+		assertThat(LegacySemanticScope.groupsBySubjectAndPredicate("spoc")).isTrue();
+		assertThat(LegacySemanticScope.groupsBySubjectAndPredicate("cpso")).isTrue();
+		assertThat(LegacySemanticScope.groupsBySubjectAndPredicate("posc")).isFalse();
+		assertThat(LegacySemanticScope.groupsBySubjectAndPredicate("ospc")).isFalse();
+		assertThat(LegacySemanticScope.groupsBySubjectAndPredicate("sp")).isFalse();
+		assertThat(LegacySemanticScope.groupsBySubjectAndPredicate(null)).isFalse();
+	}
+
+	@Test
 	void nonLanguageRowsDoNotAllocateSemanticCollections() {
 		Statement row = VALUES.createStatement(VALUES.createIRI("urn:plain:s"), VALUES.createIRI("urn:plain:p"),
 				VALUES.createLiteral("plain"));

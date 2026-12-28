@@ -66,7 +66,10 @@ class LmdbBackupMetadataTest {
 					.save();
 		}
 
-		LmdbStore store = new LmdbStore(source.toFile(), config());
+		// A backup that was made before the conversion existed still holds a format 2 store.
+		LmdbStore store = version == LmdbStoreFormat.LEGACY_VERSION
+				? new Format2LmdbStore(source.toFile(), config())
+				: new LmdbStore(source.toFile(), config());
 		store.init();
 		try {
 			try (SailConnection connection = store.getConnection()) {
@@ -105,20 +108,24 @@ class LmdbBackupMetadataTest {
 			}
 			Path restored = service.restore(new PointInTimeRestoreRequest(backups,
 					directory.resolve("restored"), backup.getEndTransactionId(), true));
-			assertMetadata(restored, original, version);
-			assertReadable(restored, version);
-			assertMetadata(restored, original, version);
+			assertReadable(restored);
+			if (version == LmdbStoreFormat.CURRENT_VERSION) {
+				assertMetadata(restored, original, version);
+			} else {
+				assertFormat(restored, LmdbStoreFormat.CURRENT_VERSION);
+				assertMetadata(restored.resolve(Format2Conversion.BACKUP_DIRECTORY_NAME), original, version);
+			}
 			assertMetadata(source, original, version);
 		} finally {
 			store.shutDown();
 		}
 	}
 
-	private void assertReadable(Path path, int version) {
+	private void assertReadable(Path path) {
 		LmdbStore restored = new LmdbStore(path.toFile(), config());
 		restored.init();
 		try {
-			assertThat(restored.getFormat().getVersion()).isEqualTo(version);
+			assertThat(restored.getFormat().getVersion()).isEqualTo(LmdbStoreFormat.CURRENT_VERSION);
 			try (SailConnection connection = restored.getConnection()) {
 				assertThat(connection.size()).isEqualTo(literals().size());
 				for (Literal literal : literals()) {

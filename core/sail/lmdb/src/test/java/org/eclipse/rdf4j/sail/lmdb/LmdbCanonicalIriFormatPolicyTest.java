@@ -208,8 +208,9 @@ class LmdbCanonicalIriFormatPolicyTest {
 
 	@ParameterizedTest
 	@ValueSource(ints = { 2, 11 })
-	void writeClearReopenAndOverflowKeepTheOwningFormat(int version) throws Exception {
-		createGeneration(version);
+	void writeClearReopenAndOverflowUseTheCurrentFormat(int createdVersion) throws Exception {
+		createGeneration(createdVersion);
+		int version = LmdbStoreFormat.CURRENT_VERSION;
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		store.init();
 		try {
@@ -237,7 +238,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 		}
 		assertThat(readProperties().getVersion()).isEqualTo(Integer.toString(version));
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "gc_meta", new byte[] { 3 }))
-				.isEqualTo(version == 2 ? null : new byte[] { (byte) version });
+				.isEqualTo(new byte[] { (byte) version });
 		LmdbStore reopened = new LmdbStore(directory.toFile(), config());
 		reopened.init();
 		try {

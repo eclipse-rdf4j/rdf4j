@@ -182,7 +182,7 @@ class LmdbCoreDatatypeReferenceIdTest {
 	@Test
 	void existingLegacyStoreKeepsLegacyLiteralReferenceWriter(@TempDir File directory) throws Exception {
 		persistedProperties(directory, "2", null);
-		LmdbStore sail = new LmdbStore(directory, nonInliningConfig());
+		LmdbStore sail = new Format2LmdbStore(directory, nonInliningConfig());
 		SailRepository repository = new SailRepository(sail);
 		repository.init();
 		try (var connection = repository.getConnection()) {

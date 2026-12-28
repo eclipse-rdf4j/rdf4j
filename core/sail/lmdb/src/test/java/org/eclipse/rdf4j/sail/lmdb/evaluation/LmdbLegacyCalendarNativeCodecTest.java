@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.Format2LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -78,7 +79,7 @@ class LmdbLegacyCalendarNativeCodecTest {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleTermIndexes("spoc,cspo")
 				.setValueOverlayEnabled(overlay)
 				.setSketchEstimatorEnabled(false);
-		LmdbStore store = new LmdbStore(directory.toFile(), config);
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		long id;
@@ -90,7 +91,7 @@ class LmdbLegacyCalendarNativeCodecTest {
 		} finally {
 			repository.shutDown();
 		}
-		store = new LmdbStore(directory.toFile(), config);
+		store = new Format2LmdbStore(directory.toFile(), config);
 		store.init();
 		try {
 			if (overlay) {
@@ -133,7 +134,7 @@ class LmdbLegacyCalendarNativeCodecTest {
 		SimpleValueFactory vf = SimpleValueFactory.getInstance();
 		// The develop encoder admits this lexical even for xsd:date: its reader retains all calendar fields.
 		Literal literal = vf.createLiteral("2026-10-02T12:37:00.037Z", datatype);
-		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setTripleTermIndexes("spoc,cspo")
 				.setInlineLiterals(inline)
 				.setNativeEvaluationEnabled(true)

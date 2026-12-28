@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.Format2LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbCompatibilityFixtures;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -60,7 +61,7 @@ public class LmdbNativeLegacyLanguageTagStoreTest {
 	public void setUp() throws IOException {
 		LmdbCompatibilityFixtures.extract("v2-610-language-aliases.zip", dataDir.toPath());
 		writeLegacyProtocolProperties();
-		repository = new SailRepository(new LmdbStore(dataDir,
+		repository = new SailRepository(new Format2LmdbStore(dataDir,
 				new LmdbStoreConfig("spoc,posc,ospc").setTripleTermIndexes("spoc,cspo")
 						.setNativeEvaluationEnabled(true)));
 		try (SailRepositoryConnection conn = repository.getConnection()) {
@@ -163,7 +164,7 @@ public class LmdbNativeLegacyLanguageTagStoreTest {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setTripleTermIndexes("spoc,cspo")
 				.setNativeEvaluationEnabled(true);
 		config.setLangTagCase(LangTagCase.LOWERCASE);
-		repository = new SailRepository(new LmdbStore(dataDir, config));
+		repository = new SailRepository(new Format2LmdbStore(dataDir, config));
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?label (LANG(?label) AS ?tag) WHERE { ?s ex:label ?label }";
 		assertAll(() -> assertLangProjection(query, false), () -> assertLangProjection(query, true));

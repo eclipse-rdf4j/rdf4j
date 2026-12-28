@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.Format2LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -255,7 +256,7 @@ final class LmdbNativeStringMatcherTest {
 	}
 
 	private static void assertPreparedQueryCaseReuse(File directory) {
-		var sail = new LmdbStore(new File(directory, "prepared-locale"),
+		var sail = new Format2LmdbStore(new File(directory, "prepared-locale"),
 				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true).setInlineLiterals(false));
 		var repository = new SailRepository(sail);
 		try (var connection = repository.getConnection()) {
@@ -614,7 +615,7 @@ final class LmdbNativeStringMatcherTest {
 				Files.writeString(directory.toPath().resolve("store.properties"),
 						"version=2\ntriple-indexes=spoc,posc\ntriple-term-indexes=spoc,cspo\n");
 			}
-			LmdbStore sail = new LmdbStore(directory, config);
+			LmdbStore sail = new Format2LmdbStore(directory, config);
 			sail.init();
 			sail.shutDown();
 			return new File(directory, "values");

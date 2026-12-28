@@ -343,7 +343,8 @@ final class LmdbInitialRunImport implements Closeable {
 				String name = entry.getFileName().toString();
 				if (name.equals("lock") || name.equals("config.ttl") || name.equals(marker.getFileName().toString())
 						|| name.equals(StoreProperties.FILE_NAME)
-						|| name.equals(LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE)) {
+						|| name.equals(LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE)
+						|| name.equals(Format2Conversion.BACKUP_DIRECTORY_NAME)) {
 					continue;
 				}
 				deleteTree(entry);
@@ -392,7 +393,7 @@ final class LmdbInitialRunImport implements Closeable {
 		return right != 0 && left > Long.MAX_VALUE / right ? Long.MAX_VALUE : left * right;
 	}
 
-	private static void deleteTree(Path path) throws IOException {
+	static void deleteTree(Path path) throws IOException {
 		if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
 			return;
 		}

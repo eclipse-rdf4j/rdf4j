@@ -1048,20 +1048,19 @@ class LmdbAsyncValueCleanupIntegrationTest {
 	}
 
 	@Test
-	void existingFormatTwoStoreKeepsItsFormatAcrossModeChanges(@TempDir File directory) throws Exception {
+	void existingFormatTwoStoreIsConvertedAndKeepsItsContentAcrossModeChanges(@TempDir File directory)
+			throws Exception {
 		StoreProperties properties = new StoreProperties(directory).setVersion("2")
 				.setInlineLiterals(false)
 				.setTripleIndexes("spoc,posc,ospc")
 				.setTripleTermIndexes("spoc,cspo");
 		properties.save();
-		long originalId;
 		LmdbSailStore legacy = new LmdbSailStore(directory, properties, configuration(false), false);
 		try {
 			try (SailSink sink = legacy.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				sink.approve(SUBJECT, PREDICATE, OBJECT, null);
 				sink.flush();
 			}
-			originalId = legacy.valueStore().getId(SUBJECT);
 		} finally {
 			legacy.close();
 		}
@@ -1071,9 +1070,8 @@ class LmdbAsyncValueCleanupIntegrationTest {
 			reopened.init();
 			try {
 				LmdbGcTestMaintenance.awaitPostReady(reopened);
-				assertEquals(2, reopened.getFormat().getVersion());
+				assertEquals(LmdbStoreFormat.CURRENT_VERSION, reopened.getFormat().getVersion());
 				assertTrue(contains(reopened));
-				assertEquals(originalId, reopened.getBackingStore().valueStore().getId(SUBJECT));
 				try (SailConnection writer = reopened.getConnection()) {
 					writer.begin(IsolationLevels.SNAPSHOT);
 					writer.addStatement(VF.createIRI("urn:legacy-async:" + async), PREDICATE, OBJECT);
@@ -1084,7 +1082,7 @@ class LmdbAsyncValueCleanupIntegrationTest {
 			}
 			StoreProperties saved = new StoreProperties(directory);
 			assertTrue(saved.load());
-			assertEquals("2", saved.getVersion());
+			assertEquals(Integer.toString(LmdbStoreFormat.CURRENT_VERSION), saved.getVersion());
 		}
 	}
 

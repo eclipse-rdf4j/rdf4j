@@ -146,7 +146,7 @@ class LmdbNativeFormatFenceTest {
 		createStore(true);
 		assertThat(readFence()).containsExactly((byte) 11);
 		writeMetadata((byte) 127, new byte[] { 42 });
-		LmdbStore store = new LmdbStore(directory.toFile(), config());
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config());
 		store.init();
 		store.shutDown();
 		assertThat(readFence()).containsExactly((byte) 11);
@@ -182,7 +182,7 @@ class LmdbNativeFormatFenceTest {
 
 	@Test
 	void fencedNewStoreStillUsesFreshPreparedDictionaryWriter() throws Exception {
-		LmdbStore store = new LmdbStore(directory.toFile(), config());
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config());
 		store.init();
 		try {
 			ValueStore values = (ValueStore) store.getValueFactory();
@@ -244,13 +244,13 @@ class LmdbNativeFormatFenceTest {
 		createStore(true);
 		Files.delete(directory.resolve("values/data.mdb"));
 		byte[] properties = Files.readAllBytes(directory.resolve("store.properties"));
-		assertThatThrownBy(new LmdbStore(directory.toFile(), config())::init).isInstanceOf(SailException.class);
+		assertThatThrownBy(new Format2LmdbStore(directory.toFile(), config())::init).isInstanceOf(SailException.class);
 		assertThat(directory.resolve("values/data.mdb")).doesNotExist();
 		assertThat(Files.readAllBytes(directory.resolve("store.properties"))).isEqualTo(properties);
 	}
 
 	private void createStore(boolean clear) throws Exception {
-		LmdbStore store = new LmdbStore(directory.toFile(), config());
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config());
 		store.init();
 		try (NotifyingSailConnection connection = store.getConnection()) {
 			SimpleValueFactory vf = SimpleValueFactory.getInstance();
@@ -273,7 +273,7 @@ class LmdbNativeFormatFenceTest {
 		byte[] properties = Files.readAllBytes(directory.resolve("store.properties"));
 		byte[] values = Files.readAllBytes(directory.resolve("values/data.mdb"));
 		byte[] triples = Files.readAllBytes(directory.resolve("triples/data.mdb"));
-		assertThatThrownBy(new LmdbStore(directory.toFile(), config())::init).isInstanceOf(SailException.class);
+		assertThatThrownBy(new Format2LmdbStore(directory.toFile(), config())::init).isInstanceOf(SailException.class);
 		assertThat(Files.readAllBytes(directory.resolve("store.properties"))).isEqualTo(properties);
 		assertThat(Files.readAllBytes(directory.resolve("values/data.mdb"))).isEqualTo(values);
 		assertThat(Files.readAllBytes(directory.resolve("triples/data.mdb"))).isEqualTo(triples);

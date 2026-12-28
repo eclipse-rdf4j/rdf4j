@@ -91,7 +91,7 @@ class LmdbLegacySemanticStoreTest {
 	}
 
 	private void open(int bulkSize, boolean nativeEnabled, boolean adjacency) {
-		repository = new SailRepository(new LmdbStore(directory.toFile(),
+		repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig("spoc,posc,ospc").setTripleTermIndexes("spoc,cspo")
 						.setInlineLiterals(false)
 						.setBulkOperationSize(bulkSize)
@@ -168,7 +168,7 @@ class LmdbLegacySemanticStoreTest {
 		descriptors.setProperty("triple-indexes", "spoc,posc,ospc");
 		descriptors.setProperty("triple-term-indexes", "spoc,cspo");
 		LmdbCompatibilityFixtures.save(inferredDirectory, descriptors);
-		repository = new SailRepository(new LmdbStore(inferredDirectory.toFile(),
+		repository = new SailRepository(new Format2LmdbStore(inferredDirectory.toFile(),
 				new LmdbStoreConfig("spoc,posc,ospc").setTripleTermIndexes("spoc,cspo")
 						.setInlineLiterals(false)
 						.setBulkOperationSize(bulkSize)));
@@ -298,7 +298,7 @@ class LmdbLegacySemanticStoreTest {
 				.setDirectAdjacencyEnabled(adjacency)
 				.setBulkOperationSize(2);
 		config.setExperimentalQueryOptimizations(true);
-		repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		repository.init();
 		assertSemanticQueries();
 		try (var connection = repository.getConnection()) {
@@ -320,7 +320,7 @@ class LmdbLegacySemanticStoreTest {
 		repository.shutDown();
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setTripleTermIndexes("spoc,cspo");
 		config.setExperimentalQueryOptimizations(true);
-		repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		repository.init();
 		var backing = ((LmdbStore) repository.getSail()).getBackingStore();
 		try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
@@ -432,7 +432,7 @@ class LmdbLegacySemanticStoreTest {
 	@ValueSource(booleans = { false, true })
 	void pendingCachedLanguageRowsAreRemovedBeforeTheWriterCommits(boolean estimatorEnabled) throws Exception {
 		repository.shutDown();
-		repository = new SailRepository(new LmdbStore(directory.toFile(),
+		repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig("spoc,posc,ospc").setTripleTermIndexes("spoc,cspo")
 						.setInlineLiterals(false)
 						.setTripleDBSize(8192)

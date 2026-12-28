@@ -1510,12 +1510,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			throw new IOException("Prepared bulk value generation changed during startup");
 		}
 		if (!refCountRepairEnabled) {
-			logger.warn("LMDB format-2 dictionary reclamation is deferred. Historical counts require explicit "
-					+ "LmdbStore.reconstructReferenceCountsOffline verification before reclamation. Enable "
-					+ "LmdbStoreConfig.setLegacyReferenceCountRepairEnabled(true) or "
-					+ "<http://rdf4j.org/config/sail/lmdb#legacyReferenceCountRepairEnabled> true to allow "
-					+ "dictionary reclamation after explicit reconstruction. See "
-					+ "https://github.com/eclipse-rdf4j/rdf4j/issues/6095.");
+			// Format 2 is only opened to convert it, so there is nothing the user could do about this.
+			logger.debug("LMDB format-2 dictionary reclamation is deferred until the store has been converted");
 		}
 		refCountIntegrityEstablished = startupMarkerStatus != null
 				&& (startupMarkerStatus.valid() || startupMarkerStatus.emptyStore());

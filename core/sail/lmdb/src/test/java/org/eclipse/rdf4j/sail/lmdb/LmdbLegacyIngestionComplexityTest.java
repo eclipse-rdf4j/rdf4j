@@ -219,7 +219,7 @@ class LmdbLegacyIngestionComplexityTest {
 		if (tripleDbSize > 0) {
 			config.setTripleDBSize(tripleDbSize);
 		}
-		repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		repository.init();
 	}
 

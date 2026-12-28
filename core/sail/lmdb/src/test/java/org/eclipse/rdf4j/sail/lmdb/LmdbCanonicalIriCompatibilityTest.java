@@ -56,7 +56,7 @@ class LmdbCanonicalIriCompatibilityTest {
 		assertTrue(metadata.getProperty("producer.value-store.sha256").matches("[0-9a-f]{64}"));
 		byte[] originalProperties = Files.readAllBytes(directory.resolve("store.properties"));
 		writeWithCurrent(directory, metadata);
-		SailRepository repository = CanonicalIriCompatibilityProcess.repository(directory, false);
+		SailRepository repository = format2Repository(directory);
 		repository.init();
 		try {
 			CanonicalIriCompatibilityProcess.verify(repository, metadata);
@@ -71,41 +71,25 @@ class LmdbCanonicalIriCompatibilityTest {
 	}
 
 	@Test
-	void originalReleaseReopensCurrentWritesAndClearWithoutAnyUpgrade(@TempDir Path temporaryDirectory)
+	void originalReleaseRejectsAConvertedStoreAndReopensTheKeptFiles(@TempDir Path temporaryDirectory)
 			throws Exception {
 		String classpath = System.getProperty(CLASSPATH_PROPERTY);
 		assumeTrue(classpath != null && !classpath.isBlank(), "Run the pinned-binary compatibility script");
 		Path directory = extract(temporaryDirectory);
 		Path manifest = temporaryDirectory.resolve("manifest.properties");
-		Properties metadata = CanonicalIriCompatibilityProcess.load(manifest);
-		byte[] originalProperties = Files.readAllBytes(directory.resolve("store.properties"));
-		writeWithCurrent(directory, metadata);
-		runOriginal(classpath, "verify-current-and-write", directory, manifest);
 		SailRepository repository = CanonicalIriCompatibilityProcess.repository(directory, false);
 		repository.init();
-		try {
-			CanonicalIriCompatibilityProcess.verify(repository, metadata);
-			try (RepositoryConnection connection = repository.getConnection()) {
-				assertTrue(connection.hasStatement(OLD_SUBJECT, PREDICATE, OLD_IRI, false));
-				connection.begin();
-				connection.clear();
-				connection.add(CURRENT_SUBJECT, PREDICATE, CURRENT_IRI);
-				connection.commit();
-			}
-		} finally {
-			repository.shutDown();
-		}
-		runOriginal(classpath, "verify-cleared-current-and-write", directory, manifest);
-		repository = CanonicalIriCompatibilityProcess.repository(directory, false);
-		repository.init();
 		try (RepositoryConnection connection = repository.getConnection()) {
-			assertEquals(2, connection.size());
-			assertTrue(connection.hasStatement(CURRENT_SUBJECT, PREDICATE, CURRENT_IRI, false));
-			assertTrue(connection.hasStatement(OLD_SUBJECT, PREDICATE, OLD_IRI, false));
+			connection.add(CURRENT_SUBJECT, PREDICATE, CURRENT_IRI);
 		} finally {
 			repository.shutDown();
 		}
-		assertArrayEquals(originalProperties, Files.readAllBytes(directory.resolve("store.properties")));
+		var converted = LmdbCompatibilityFixtures.snapshot(directory);
+		runOriginal(classpath, "reject", directory, manifest);
+		assertEquals(converted, LmdbCompatibilityFixtures.snapshot(directory),
+				"The older release must not change a store it rejects");
+
+		runOriginal(classpath, "verify", directory.resolve(Format2Conversion.BACKUP_DIRECTORY_NAME), manifest);
 	}
 
 	@Test
@@ -135,13 +119,18 @@ class LmdbCanonicalIriCompatibilityTest {
 		}
 	}
 
+	private static SailRepository format2Repository(Path directory) {
+		return new SailRepository(
+				new Format2LmdbStore(directory.toFile(), CanonicalIriCompatibilityProcess.config(false)));
+	}
+
 	private static Path extract(Path directory) throws Exception {
 		LmdbCompatibilityFixtures.extract("canonical-iri-format-2.zip", directory);
 		return directory.resolve("store");
 	}
 
 	private static void writeWithCurrent(Path directory, Properties metadata) throws Exception {
-		SailRepository repository = CanonicalIriCompatibilityProcess.repository(directory, false);
+		SailRepository repository = format2Repository(directory);
 		repository.init();
 		try {
 			CanonicalIriCompatibilityProcess.verify(repository, metadata);

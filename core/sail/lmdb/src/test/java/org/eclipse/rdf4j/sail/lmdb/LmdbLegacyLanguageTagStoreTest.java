@@ -110,7 +110,7 @@ public class LmdbLegacyLanguageTagStoreTest {
 	}
 
 	@Test
-	public void legacyStoreKeepsLanguageTagBytes() throws IOException {
+	public void conversionNormalizesLanguageTags() throws IOException {
 		openLegacyStore();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			ValueFactory vf = conn.getValueFactory();
@@ -120,8 +120,8 @@ public class LmdbLegacyLanguageTagStoreTest {
 					.map(st -> ((Literal) st.getObject()).getLanguage().orElseThrow())
 					.sorted()
 					.toList();
-			// byte-preserving legacy encoding: the store must NOT have lowercased "EN" on write
-			assertThat(languages).containsExactly("EN", "en");
+			// new stores keep language tags in lower case, so both spellings share one value
+			assertThat(languages).containsExactly("en", "en");
 		}
 	}
 
