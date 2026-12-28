@@ -13,7 +13,6 @@
 package org.eclipse.rdf4j.query.parser.sparql;
 
 import java.net.URISyntaxException;
-import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.net.ParsedIRI;
@@ -32,7 +31,7 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.VisitorException;
 
 /**
  * Resolves relative URIs in a query model using either an external base URI or using the base URI specified in the
- * query model itself. The former takes precedence over the latter.
+ * query model itself. An explicit BASE declaration takes precedence.
  *
  * @author Arjohn Kampman
  * @apiNote This feature is for internal use only: its existence, signature or behavior may change without warning from
@@ -42,23 +41,21 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.VisitorException;
 public class BaseDeclProcessor {
 
 	/**
-	 * Resolves relative URIs in the supplied query model using either the specified <var>externalBaseURI</var> or, if
-	 * this parameter is <var>null</var>, the base URI specified in the query model itself.
+	 * Resolves relative IRIs in prologue order. In the absence of BASE, use the external base if supplied.
 	 *
-	 * @param qc              The query model to resolve relative URIs in.
-	 * @param externalBaseURI The external base URI to use for resolving relative URIs, or <var>null</var> if the base
-	 *                        URI that is specified in the query model should be used.
+	 * @param qc              The query model to resolve relative IRIs in.
+	 * @param externalBaseURI The fallback base URI, or <var>null</var>.
 	 * @throws IllegalArgumentException If an external base URI is specified that is not an absolute URI.
 	 * @throws MalformedQueryException  If the base URI specified in the query model is not an absolute URI.
 	 */
 	public static void process(ASTOperationContainer qc, String externalBaseURI) throws MalformedQueryException {
-		ParsedIRI parsedBaseURI = null;
+		ParsedIRI parsedBaseURI;
 
 		// Use the query model's own base URI, if available. The prologue may hold several BASE declarations; each
 		// one applies to everything that follows it (SPARQL 1.1 Query, section 4.1.1.2).
-		List<ASTBaseDecl> baseDecls = qc.jjtGetChildren(ASTBaseDecl.class);
-		if (!baseDecls.isEmpty()) {
-			parsedBaseURI = parseBaseDecl(baseDecls.getFirst());
+		ASTBaseDecl firstBase = qc.getBaseDecl();
+		if (firstBase != null) {
+			parsedBaseURI = parseBaseDecl(firstBase);
 		} else if (externalBaseURI != null) {
 			// Use external base URI if the query doesn't contain one itself
 			try {
@@ -71,42 +68,30 @@ public class BaseDeclProcessor {
 				throw new IllegalArgumentException("Supplied base URI is not an absolute IRI: " + externalBaseURI);
 			}
 		} else {
-			// FIXME: use the "Default Base URI"?
+			return;
 		}
 
-		if (parsedBaseURI != null) {
-			ASTUnparsedQuadDataBlock dataBlock = null;
-			if (qc.getOperation() instanceof ASTInsertData) {
-				ASTInsertData insertData = (ASTInsertData) qc.getOperation();
-				dataBlock = insertData.jjtGetChild(ASTUnparsedQuadDataBlock.class);
-
-			} else if (qc.getOperation() instanceof ASTDeleteData) {
-				ASTDeleteData deleteData = (ASTDeleteData) qc.getOperation();
-				dataBlock = deleteData.jjtGetChild(ASTUnparsedQuadDataBlock.class);
-			}
-
-			if (dataBlock != null) {
-				if (!baseDecls.isEmpty()) {
-					parsedBaseURI = parseBaseDecl(baseDecls.get(baseDecls.size() - 1));
-				}
-				final String baseURIDeclaration = "BASE " + BlankNodeReferences.toIRIRef(parsedBaseURI.toString())
-						+ " \n";
-				dataBlock.setDataBlock(baseURIDeclaration + dataBlock.getDataBlock());
-			} else {
-				// Children before the first BASE declaration keep using that first declaration, as before.
-				try {
-					for (int i = 0; i < qc.jjtGetNumChildren(); i++) {
-						Node child = qc.jjtGetChild(i);
-						if (child instanceof ASTBaseDecl) {
-							parsedBaseURI = parseBaseDecl((ASTBaseDecl) child);
-						} else {
-							child.jjtAccept(new RelativeIRIResolver(parsedBaseURI), null);
-						}
+		// Preserve the first BASE as the fallback for earlier children. Resolve PREFIX declarations before
+		// PrefixDeclProcessor copies them in front of the BASE directive in an unparsed data block.
+		RelativeIRIResolver resolver = new RelativeIRIResolver(parsedBaseURI);
+		try {
+			for (int i = 0; i < qc.jjtGetNumChildren(); i++) {
+				Node child = qc.jjtGetChild(i);
+				if (child instanceof ASTBaseDecl base) {
+					if (base != firstBase) {
+						parsedBaseURI = parseBaseDecl(base);
+						resolver = new RelativeIRIResolver(parsedBaseURI);
 					}
-				} catch (VisitorException e) {
-					throw new MalformedQueryException(e);
+				} else if (child instanceof ASTInsertData || child instanceof ASTDeleteData) {
+					ASTUnparsedQuadDataBlock block = qc.getOperation().jjtGetChild(ASTUnparsedQuadDataBlock.class);
+					String directive = "BASE " + BlankNodeReferences.toIRIRef(parsedBaseURI.toString()) + " \n";
+					block.setDataBlock(directive + block.getDataBlock());
+				} else {
+					child.jjtAccept(resolver, null);
 				}
 			}
+		} catch (VisitorException e) {
+			throw new MalformedQueryException(e);
 		}
 	}
 
