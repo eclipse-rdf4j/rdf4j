@@ -1,5 +1,8 @@
 # DBLP SPARQLoscope query execution experiment
 
+The [later scalar comparisons](scalar-pairs.md) measure changes to joins, grouping
+and IRI decoding with the Vector API disabled throughout.
+
 The candidate reduced the median suite time by 13.4% against an earlier scalar run.
 Switching the explicit Vector API on within the candidate gave no consistent suite improvement.
 The measured changes in the three pairs were −0.61%, +2.30% and +0.31%.
