@@ -257,8 +257,8 @@ public final class LmdbStoreFormat {
 	}
 
 	/**
-	 * Format 2 readers look up complete four-field keys and ignore the value. A full-width prefix keeps every
-	 * distinct tuple in its own entry, including when building a replacement index.
+	 * Format 2 readers look up complete four-field keys and ignore the value. A full-width prefix keeps every distinct
+	 * tuple in its own entry, including when building a replacement index.
 	 */
 	static int indexSplitPosition(boolean legacy) {
 		return legacy ? 4 : 0;
