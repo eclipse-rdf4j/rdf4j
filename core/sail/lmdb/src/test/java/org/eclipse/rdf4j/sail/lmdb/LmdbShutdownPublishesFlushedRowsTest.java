@@ -297,7 +297,7 @@ class LmdbShutdownPublishesFlushedRowsTest {
 			flushOneRowToEachRoot(store);
 			assertNotPublished(store);
 			shutdown = new Shutdown(store);
-			shutdown.awaitWaitIn(LmdbStore.class, "publishRetainedRows");
+			shutdown.awaitWaitOfTheLastPublication();
 			assertDoesNotThrow(() -> store.getBackingStore().beginPublication(owner).close());
 		}
 		assertNull(shutdown.outcome.get(30, TimeUnit.SECONDS).failure());
@@ -334,7 +334,7 @@ class LmdbShutdownPublishesFlushedRowsTest {
 			}
 			store.lastPublicationWaitNanos = 0;
 			Shutdown shutdown = new Shutdown(store);
-			shutdown.awaitWaitIn(LmdbStore.class, "publishRetainedRows");
+			shutdown.awaitWaitOfTheLastPublication();
 			store.lastPublicationWaitNanos = TimeUnit.SECONDS.toNanos(30);
 			release.countDown();
 			rootPublication.get(30, TimeUnit.SECONDS);
@@ -603,10 +603,29 @@ class LmdbShutdownPublishesFlushedRowsTest {
 			}
 		}
 
+		/** The last publication itself has to wait, on whatever thread it runs. */
+		private void awaitWaitOfTheLastPublication() {
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+			while (Thread.getAllStackTraces()
+					.entrySet()
+					.stream()
+					.noneMatch(entry -> waitsIn(entry.getKey(), entry.getValue(), LmdbSailStore.class,
+							"beginLastPublication"))) {
+				assertFalse(outcome.isDone(),
+						() -> "the shutdown ended before its last publication waited: " + outcome.join());
+				assertTrue(System.nanoTime() < deadline, "the last publication never waited");
+				Thread.onSpinWait();
+			}
+		}
+
 		private boolean waitsIn(Class<?> type, String method) {
+			return waitsIn(thread, thread.getStackTrace(), type, method);
+		}
+
+		private static boolean waitsIn(Thread thread, StackTraceElement[] frames, Class<?> type, String method) {
 			Thread.State state = thread.getState();
 			return (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING)
-					&& Arrays.stream(thread.getStackTrace())
+					&& Arrays.stream(frames)
 							.anyMatch(frame -> frame.getClassName().equals(type.getName())
 									&& frame.getMethodName().equals(method));
 		}

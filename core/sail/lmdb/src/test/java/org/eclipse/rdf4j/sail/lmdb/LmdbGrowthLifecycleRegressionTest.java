@@ -695,8 +695,8 @@ class LmdbGrowthLifecycleRegressionTest {
 		Future<?> mutation = null;
 		Future<?> shutdown = null;
 		try {
-			// Protect the native call that is already active. Once approve returns, shutdown may retire
-			// this idle direct transaction; a later flush is a separate admission and may correctly fail.
+			// Protect the native call that is already active. Once approve returns, shutdown rolls this idle direct
+			// transaction back. The later flush must report that, because its row is not stored.
 			mutation = executor.submit(() -> sink.approve(subject, predicate, object, null));
 			assertTrue(mutationEntered.await(3, TimeUnit.SECONDS), "the direct sink must enter its native value write");
 			CountDownLatch shutdownStarted = new CountDownLatch(1);
@@ -713,8 +713,9 @@ class LmdbGrowthLifecycleRegressionTest {
 			mutation.get(3, TimeUnit.SECONDS);
 			shutdown.get(3, TimeUnit.SECONDS);
 			int callsAfterClose = valueStoreCalls.get();
-			assertDoesNotThrow(sink::flush,
-					"a fully retired direct transaction has no remaining work to publish");
+			SailException lostRow = assertThrows(SailException.class, sink::flush,
+					"the shutdown rolled the row back, so its flush must not return as if it had stored it");
+			assertEquals("LMDB store is closed or shutting down", lostRow.getMessage());
 			assertEquals(callsAfterClose, valueStoreCalls.get(),
 					"flushing the retired direct sink must not reenter the closed native ValueStore");
 			assertThrows(SailException.class,

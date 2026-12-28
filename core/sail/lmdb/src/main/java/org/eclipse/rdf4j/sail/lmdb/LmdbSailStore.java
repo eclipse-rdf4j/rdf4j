@@ -4785,6 +4785,14 @@ class LmdbSailStore implements SailStore {
 	private volatile Object lastWriter;
 	/** Owners of direct sinks that lost the writer to {@link #lastWriter} together with their open transaction. */
 	private final Set<Object> retiredSinkOwners = ConcurrentHashMap.newKeySet();
+	/**
+	 * The store transaction generations and namespace attempts that the shutdown rolled back. The sinks of a source
+	 * share one owner, so only this tells a sink that lost its writes from one that has none. Guarded by
+	 * {@link #sinkStoreAccessLock}.
+	 */
+	private final Set<Object> attemptsLostInShutdown = new HashSet<>();
+	/** Identity of the namespace changes that {@link #namespaceTransactionOwner} has not committed yet. */
+	private Object namespaceAttempt;
 	/** Native writes that wait for map growth without the store access lock that guards this field. */
 	private int suspendedNativeWrites;
 	private boolean publicationChanged;
@@ -6094,8 +6102,12 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private void resumeNativeWrite(SailWriteContinuation.Suspension suspension) {
-		suspension.close();
-		suspendedNativeWrites--;
+		try {
+			suspension.close();
+		} finally {
+			// The store access lock is held again also when a continuation fails to resume. The write is over then.
+			suspendedNativeWrites--;
+		}
 	}
 
 	private void certifyNativeContinuation(Object owner, MapResizeKind kind) throws IOException {
@@ -11905,16 +11917,41 @@ class LmdbSailStore implements SailStore {
 	 * Runs the last publication, for the rows that the branches in front of this store still hold. The caller closes
 	 * the store next, whatever happens here. So the wait for a writer that does nothing is bounded, a direct sink that
 	 * nobody flushes is rolled back as the close would do, and an interrupt is put aside until the rows are written.
+	 * <p>
+	 * An interrupt would end the write at any of its waits and admission checks, and a branch drops its rows when their
+	 * write fails. The write therefore has a thread of its own, which the interrupt of the caller does not reach.
 	 */
 	void publishBeforeClose(Runnable rows) throws SailException {
-		if (publicationContext.get() != null) {
-			throw new SailException("An active LMDB native/publication owner cannot close its own store");
-		}
+		rejectShutdownByNativeOwner();
 		Object writer = new Object();
 		lastWriter = writer;
+		FutureTask<Void> publication = new FutureTask<>(() -> writeBeforeClose(writer, rows), null);
+		Thread.ofPlatform().daemon().name("LmdbStore-LastPublication").start(publication);
 		boolean interrupted = false;
+		try {
+			while (true) {
+				try {
+					publication.get();
+					return;
+				} catch (InterruptedException cancellation) {
+					interrupted = true;
+				} catch (ExecutionException failed) {
+					if (failed.getCause() instanceof Error error) {
+						throw error;
+					}
+					// The task is a Runnable, so it throws nothing checked.
+					throw (RuntimeException) failed.getCause();
+				}
+			}
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private void writeBeforeClose(Object writer, Runnable rows) throws SailException {
 		try (SailClosable publication = beginLastPublication(writer)) {
-			interrupted = Thread.interrupted();
 			try {
 				if (asyncValueCleanup && asyncValueCleanupCoordinator != null) {
 					asyncValueCleanupCoordinator.admitBeforeClose(writer);
@@ -11924,48 +11961,39 @@ class LmdbSailStore implements SailStore {
 				SailSource.failPublication(publication);
 				throw failure;
 			}
-		} finally {
-			if (interrupted) {
-				Thread.currentThread().interrupt();
-			}
 		}
 	}
 
 	private SailClosable beginLastPublication(Object writer) throws SailException {
 		long idleSince = System.nanoTime();
-		boolean interrupted = Thread.interrupted();
-		try {
-			while (true) {
-				SailClosable publication = tryBeginPublicationScope(writer);
-				if (publication != null) {
-					return publication;
-				}
-				if (rollbackIdleSink()) {
-					continue;
-				}
-				Throwable growthFailure = mapGrowthCoordinator.growthFailure;
-				if (growthFailure != null) {
-					throw new SailException("LMDB map growth failed", growthFailure);
-				}
-				if (publicationRuns() || mapGrowthCoordinator.growthRuns()) {
-					// It ends by itself, and the close would wait for the publication as well.
-					idleSince = System.nanoTime();
-				} else if (System.nanoTime() - idleSince > lastPublicationWaitNanos()) {
-					throw new SailException("Another LMDB writer did not finish before the store closed; "
-							+ "rows that were not published are lost");
-				}
-				synchronized (writerOwnerMonitor) {
-					try {
-						// A release notifies. Other obstacles, such as map growth, do not, hence the short wait.
-						writerOwnerMonitor.wait(10);
-					} catch (InterruptedException cancellation) {
-						interrupted = true;
-					}
-				}
+		while (true) {
+			SailClosable publication = tryBeginPublicationScope(writer);
+			if (publication != null) {
+				return publication;
 			}
-		} finally {
-			if (interrupted) {
-				Thread.currentThread().interrupt();
+			if (rollbackIdleSink()) {
+				continue;
+			}
+			Throwable growthFailure = mapGrowthCoordinator.growthFailure;
+			if (growthFailure != null) {
+				throw new SailException("LMDB map growth failed", growthFailure);
+			}
+			if (publicationRuns() || mapGrowthCoordinator.growthRuns()) {
+				// It ends by itself, and the close would wait for the publication as well.
+				idleSince = System.nanoTime();
+			} else if (System.nanoTime() - idleSince > lastPublicationWaitNanos()) {
+				throw new SailException("Another LMDB writer did not finish before the store closed; "
+						+ "rows that were not published are lost");
+			}
+			synchronized (writerOwnerMonitor) {
+				try {
+					// A release notifies. Other obstacles, such as map growth, do not, hence the short wait.
+					writerOwnerMonitor.wait(10);
+				} catch (InterruptedException cancellation) {
+					// Nobody else knows this thread.
+					Thread.currentThread().interrupt();
+					throw new InterruptedSailException(cancellation);
+				}
 			}
 		}
 	}
@@ -12009,13 +12037,31 @@ class LmdbSailStore implements SailStore {
 			}
 			if (storeTransactionOwner == idleOwner || namespaceTransactionOwner == idleOwner
 					|| storeReplayDecisionOwner == idleOwner) {
-				rollback();
+				rollbackForShutdown();
 			}
 			retireCheckpointWriterLeases(idleOwner);
 			return true;
 		} finally {
 			sinkStoreAccessLock.unlock();
 		}
+	}
+
+	/** Rolls the open attempt back and records it, so that a later flush does not return as if it had stored it. */
+	private void rollbackForShutdown() {
+		if (storeTxnStarted.get()) {
+			attemptsLostInShutdown.add(storeTxnGeneration);
+		}
+		if (namespaceTransactionOwner != null) {
+			attemptsLostInShutdown.add(namespaceAttempt);
+		}
+		rollback();
+	}
+
+	private void beginNamespaceAttempt(Object owner) {
+		if (namespaceTransactionOwner == null) {
+			namespaceAttempt = new Object();
+		}
+		namespaceTransactionOwner = owner;
 	}
 
 	/**
@@ -12064,14 +12110,18 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	@Override
-	public void close() throws SailException {
-		rejectRetirementOwnerShutdown();
+	private void rejectShutdownByNativeOwner() {
 		if (Thread.currentThread() == tripleStoreOwnerThread
 				|| Thread.currentThread() == mapGrowthCoordinator.growthThread
 				|| sinkStoreAccessLock.isHeldByCurrentThread() || publicationContext.get() != null) {
 			throw new SailException("An active LMDB native/publication owner cannot close its own store");
 		}
+	}
+
+	@Override
+	public void close() throws SailException {
+		rejectRetirementOwnerShutdown();
+		rejectShutdownByNativeOwner();
 		if (closeLock.isHeldByCurrentThread()) {
 			throw new SailException("An active LMDB shutdown owner cannot close its own store");
 		}
@@ -12290,7 +12340,7 @@ class LmdbSailStore implements SailStore {
 			try {
 				Object idleOwner = storeTransactionOwner;
 				if (storeTxnStarted.get()) {
-					rollback();
+					rollbackForShutdown();
 				}
 				if (idleOwner != null) {
 					retireCheckpointWriterLeases(idleOwner);
@@ -14933,6 +14983,8 @@ class LmdbSailStore implements SailStore {
 		private Object directWriterOwner;
 		private Object sinkTransactionOwner;
 		private long backingTransactionGeneration;
+		/** The {@link LmdbSailStore#namespaceAttempt} of this sink's last namespace change. */
+		private Object sinkNamespaceAttempt;
 		private WriterLease writerLease;
 		private volatile boolean flushRequested;
 		private volatile boolean closed;
@@ -15285,7 +15337,9 @@ class LmdbSailStore implements SailStore {
 			} catch (RuntimeException | Error rollbackFailure) {
 				retainRollbackFailure(failure, rollbackFailure);
 			} finally {
-				backingTransactionGeneration = 0L;
+				if (!lostItsWritesInShutdown()) {
+					backingTransactionGeneration = 0L;
+				}
 				try {
 					discardUncommittedMutationEvidence();
 				} catch (RuntimeException | Error cleanupFailure) {
@@ -15420,6 +15474,9 @@ class LmdbSailStore implements SailStore {
 							&& pendingApproveCount == 0 && namespaceTransactionOwner != owner) {
 						// An untouched or retired participant cannot publish another sink's native transaction.
 						releaseMutationLease();
+						if (lostItsWritesInShutdown()) {
+							throw new SailException("LMDB store is closed or shutting down");
+						}
 						return;
 					}
 				} finally {
@@ -15486,7 +15543,8 @@ class LmdbSailStore implements SailStore {
 			if (namespaceTransactionOwner != null && namespaceTransactionOwner != owner) {
 				throw new SailException("LMDB namespaces are being changed by another sink");
 			}
-			namespaceTransactionOwner = owner;
+			beginNamespaceAttempt(owner);
+			sinkNamespaceAttempt = namespaceAttempt;
 		}
 
 		/**
@@ -16845,7 +16903,7 @@ class LmdbSailStore implements SailStore {
 							}
 						});
 						namespaceStore.restore(namespaces);
-						namespaceTransactionOwner = state.owner;
+						beginNamespaceAttempt(state.owner);
 					}
 					try {
 						for (Operation operation : state.work) {
@@ -17012,6 +17070,16 @@ class LmdbSailStore implements SailStore {
 			return backingTransactionGeneration != 0L && storeTxnStarted.get()
 					&& storeTransactionOwner == sinkTransactionOwner
 					&& storeTxnGeneration == backingTransactionGeneration;
+		}
+
+		/**
+		 * Whether the shutdown rolled back what this sink wrote. A sibling that wrote nothing then has lost nothing.
+		 */
+		private boolean lostItsWritesInShutdown() {
+			assert sinkStoreAccessLock.isHeldByCurrentThread();
+			return !attemptsLostInShutdown.isEmpty()
+					&& (attemptsLostInShutdown.contains(backingTransactionGeneration)
+							|| sinkNamespaceAttempt != null && attemptsLostInShutdown.contains(sinkNamespaceAttempt));
 		}
 
 		private void rollbackBackingTransaction() {
