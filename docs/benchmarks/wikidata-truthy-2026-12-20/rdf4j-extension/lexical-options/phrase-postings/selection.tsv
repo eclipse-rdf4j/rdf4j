@@ -1,0 +1,13 @@
+variant	phase	query	rows	bag_sha256	ms	cursor	candidates	roots	verified	page_runs	mask_rejects
+baseline	build	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	124.613	Trigram	5355	5355	5355	2724	0
+baseline	build	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	73.795	Trigram	5355	5355	4816	2724	539
+baseline	restore	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	212.552	Trigram	5355	5355	5355	2724	0
+baseline	restore	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	70.375	Trigram	5355	5355	4816	2724	539
+driver-only	build	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	104.369	Trigram	5355	5355	5355	2730	0
+driver-only	build	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	63.908	Trigram	5355	5355	4816	2730	539
+driver-only	restore	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	344.513	Trigram	5355	5355	5355	2730	0
+driver-only	restore	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	528.143	Trigram	5355	5355	4816	2730	539
+with-peers	build	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	42.802	Segment	2	2	2	2	0
+with-peers	build	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	14.495	Segment	9	9	8	8	1
+with-peers	restore	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	44.440	Segment	2	2	2	2	0
+with-peers	restore	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	19.670	Segment	9	9	8	8	1

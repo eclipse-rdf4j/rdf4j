@@ -93,3 +93,42 @@ were removed and both original seeds passed revalidation. Java 27 ran with
 a 15% mapped page charge. Charges measure budget use, not resident memory.
 These are single observations with uncontrolled filesystem cache and concurrent
 test activity. The full-store spacing queries still need remeasurement.
+
+## Letting a phrase compete with folded trigrams
+
+The 1% sample exposed a selection threshold. With at least two bounded folded
+lists the old selector considered packed alternatives but skipped ordinary
+segmented phrases. It could also fill its four slots before reaching the
+space in the needle. On the same sample, pricing the phrase against just the
+driver's reads and sorting still gave 5,355 probes for each query.
+
+The revised selector looks for a complete phrase separately and prices it
+against the full folded intersection, including peer searches. Planning and
+cursor opening use the same decision. The bound counts actual entries,
+including collisions. Frequency estimates only rank alternatives. Large
+eligible directories can request a 524,544-byte table or a 33,024-byte
+fallback from the shared account. If neither fits, the previous route
+remains available. The tables are reconstructed in memory. No persisted
+layout or sampling change is required.
+
+[Per-execution evidence](selection.tsv) covers the original 1% observations,
+the driver-only trial and the final selection on separate verified clones.
+Each run used the same engine settings described above. Page runs count
+consecutive logical root-page visits in the executed explanation. They do
+not measure physical reads. The telemetry counter `UnpricedCursorsActual`
+identifies streams without the separate driver visitation interface. A
+segmented cursor can still have a bounded planning profile.
+
+| Folded label | Original roots | Revised roots | Revised verifications | Fresh (ms) | Reopen (ms) |
+|---|---:|---:|---:|---:|---:|
+| `universit of` | 5,355 | 2 | 2 | 42.802 | 44.440 |
+| `university  of` | 5,355 | 9 | 8 | 14.495 | 19.670 |
+
+The revised engine used e8d4a20010. Both opens returned the same result hashes
+as the control for both phrases and both helmet controls. The restored charge
+rose from 3,155,159,595 to 3,156,713,612 bytes across builds. The difference
+includes changes in worker placement. All restored arms reported zero primary
+scan visits and every close released its charges. Individual times varied
+substantially, especially on the driver-only trial. These observations support
+a reduction in query work on this sample. They do not establish a timing ratio
+or the full-store outcome.
