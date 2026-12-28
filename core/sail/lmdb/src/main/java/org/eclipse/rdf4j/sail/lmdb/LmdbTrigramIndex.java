@@ -1191,7 +1191,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (anchors < 2 || large[0].extended()) {
 			// Match profile() before considering an unpriced repair. The caller can
 			// reserve a hard ID ceiling from a complete region or digit posting.
-			var longer = this.anchors.select(needle, checkpoint, anchors == 0 ? visible : null);
+			var longer = selectLonger(needle, checkpoint, anchors == 0 ? visible : null);
 			if (longer != null && !longer.needsRepair()) {
 				var source = longer.open();
 				if (anchors > 0 && large[0].extended()) {
@@ -1308,6 +1308,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				peer.release();
 			}
 		};
+	}
+
+	// Keep pricing, advisory estimates and actual opening on the same necessary window.
+	// A complete punctuation or script transition can reject most of a common word.
+	private LmdbLexicalAnchors.Selection selectLonger(String needle, Runnable checkpoint, VisibleRange visible) {
+		var longer = anchors.select(needle, checkpoint, visible);
+		if (longer == null || longer.needsRepair() || mixedRegions == null || !mixedRegions.unicode()) {
+			return longer;
+		}
+		var mixed = mixedRegions.select(needle, checkpoint, null);
+		var price = mixed == null ? null : mixed.profile();
+		return price != null && longer.prefers(price) ? mixed : longer;
 	}
 
 	private LmdbLexicalAnchors.PricedWindow cheaperWindow(String needle, Posting driver, Runnable checkpoint) {
@@ -1451,7 +1463,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (count >= 2 && !lists[0].extended()) {
 			return null;
 		}
-		var longer = anchors.select(needle, null, null);
+		var longer = selectLonger(needle, null, null);
 		var estimate = longer == null ? null : longer.estimate();
 		if (estimate == null || count == 0 || !lists[0].extended()) {
 			return estimate;
@@ -1498,24 +1510,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// With fewer than two lists the longer-window index may take precedence at open.
 		var selected = sealedAnchors(needle, large);
 		int anchors = selected.count();
-		if (anchors == 0) {
-			// A sealed digit supplement can supply a stream when every text anchor declined.
-			// Preserve the priority of even unpriced longer windows, as at open.
-			var fallback = digits == null ? null : digits.large(needle);
-			var price = fallback == null ? null : fallback.profile();
-			if (mixedRegions != null) {
-				price = mixedRegions.packedProfile(needle, price);
-			}
-			// An unpriced Han pair still wins at open, even if the region is fully packed.
-			return price == null ? this.anchors.packedProfile(needle) : this.anchors.packedProfile(needle, price);
-		}
-		Posting driver = large[0];
-		if (anchors == 1 || driver.extended()) {
-			// Keep the same precedence as candidateBatches, including unpriced longer windows.
-			var longer = this.anchors.select(needle, null, null);
+		if (anchors < 2 || large[0].extended()) {
+			var longer = selectLonger(needle, null, null);
 			if (longer != null) {
 				return longer.profile();
 			}
+		}
+		if (anchors == 0) {
+			// A sealed digit supplement can supply a stream when every text anchor declined.
+			var fallback = digits == null ? null : digits.large(needle);
+			var price = fallback == null ? null : fallback.profile();
+			return mixedRegions == null ? price : mixedRegions.packedProfile(needle, price);
+		}
+		Posting driver = large[0];
+		if (anchors == 1 || driver.extended()) {
 			var window = cheaperWindow(needle, driver, null);
 			if (window != null) {
 				return window.profile();

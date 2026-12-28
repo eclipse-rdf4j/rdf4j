@@ -1503,6 +1503,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return LmdbLexicalAnchors.this.profile(keys);
 		}
 
+		// Price a segmented longer anchor only when an actual Unicode alternative exists.
+		// The bounded segment walk counts entries, including collisions and repeated IDs.
+		// It never turns an advisory frequency into a reservation or an absence proof.
+		boolean prefers(LexicalPostingProfile alternative) {
+			var current = runs == null ? regionProfile(keys) : profile();
+			return current != null && alternative.maximumIds() < current.maximumIds()
+					&& alternative.minimumReads() + alternative.searchSteps() <= current.minimumReads()
+							+ current.searchSteps();
+		}
+
 		boolean needsRepair() {
 			return keys.length == 1 && partialLast(keys);
 		}
@@ -1510,7 +1520,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		// A lone segmented window does not constrain both ends of a longer needle. The
 		// low bits identify a nonterminal sampled window even with successor storage off.
 		int oppositeEnd(String needle) {
-			if (keys.length != 1 || runs != null || successorBits != 0 || needle.length() < 6) {
+			if (unicode() || keys.length != 1 || runs != null || successorBits != 0 || needle.length() < 6) {
 				return -1;
 			}
 			return (keys[0] & MASK) == 0 ? 0 : needle.offsetByCodePoints(needle.length(), -3);
