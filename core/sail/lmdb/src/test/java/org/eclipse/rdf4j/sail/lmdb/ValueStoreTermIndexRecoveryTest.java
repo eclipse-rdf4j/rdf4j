@@ -107,7 +107,7 @@ class ValueStoreTermIndexRecoveryTest {
 		String sidecar = Files.readString(storeDir.resolve(StoreProperties.FILE_NAME));
 		assertFalse(sidecar.contains("opsc"), "the old sidecar must not mention the newly published term index");
 
-		LmdbStore reopened = new LmdbStore(storeDir.toFile(), legacyConfig());
+		LmdbStore reopened = new Format2LmdbStore(storeDir.toFile(), legacyConfig());
 		reopened.init();
 		try {
 			assertCommittedOptionalTermIndex(reopened, first, 8);
@@ -133,7 +133,7 @@ class ValueStoreTermIndexRecoveryTest {
 				"the child must reach the post-native-commit cut point: " + output);
 		Files.delete(storeDir.resolve(StoreProperties.FILE_NAME));
 
-		LmdbStore reopened = new LmdbStore(storeDir.toFile(), legacyConfig());
+		LmdbStore reopened = new Format2LmdbStore(storeDir.toFile(), legacyConfig());
 		reopened.init();
 		try {
 			assertCommittedOptionalTermIndex(reopened, first, 8);
@@ -149,7 +149,7 @@ class ValueStoreTermIndexRecoveryTest {
 		Seed first = seedStore(storeDir, seededConfig, 8);
 		removeTermIndexManifest(storeDir.resolve("values"));
 
-		LmdbStore imported = new LmdbStore(storeDir.toFile(), legacyConfig());
+		LmdbStore imported = new Format2LmdbStore(storeDir.toFile(), legacyConfig());
 		imported.init();
 		try {
 			assertCommittedOptionalTermIndex(imported, first, 8);
@@ -161,7 +161,7 @@ class ValueStoreTermIndexRecoveryTest {
 		assertTrue(staleProperties.load(), "the legacy sidecar must remain available during the native import");
 		staleProperties.setTripleTermIndexes("spoc,cspo").save();
 
-		LmdbStore reopened = new LmdbStore(storeDir.toFile(), legacyConfig());
+		LmdbStore reopened = new Format2LmdbStore(storeDir.toFile(), legacyConfig());
 		reopened.init();
 		try {
 			assertCommittedOptionalTermIndex(reopened, first, 8);
@@ -197,7 +197,7 @@ class ValueStoreTermIndexRecoveryTest {
 						+ rebuiltMap.occupiedBytes());
 
 		long[] exactOpscKey;
-		LmdbStore reopened = new LmdbStore(storeDir.toFile(), legacyConfig());
+		LmdbStore reopened = new Format2LmdbStore(storeDir.toFile(), legacyConfig());
 		reopened.init();
 		try {
 			Map<String, LmdbStore.LmdbDatabaseStats> valueDatabases = reopened.getLmdbStats().valueDatabases();
@@ -220,7 +220,7 @@ class ValueStoreTermIndexRecoveryTest {
 	@Timeout(value = 240, unit = TimeUnit.SECONDS)
 	void fixedValueMapCapacityFailurePreservesTermsBeforeGrowingReindex(@TempDir Path storeDir) throws Exception {
 		Seed first = seedStore(storeDir, smallMapConfig(), GROWTH_FIXTURE_SIZE, 20);
-		LmdbStore fixedStore = new LmdbStore(storeDir.toFile(), smallMapConfig().setAutoGrow(false));
+		LmdbStore fixedStore = new Format2LmdbStore(storeDir.toFile(), smallMapConfig().setAutoGrow(false));
 		fixedStore.init();
 		long fixedMapSize;
 		int pageSize;
@@ -314,7 +314,7 @@ class ValueStoreTermIndexRecoveryTest {
 						+ ", after=" + rebuiltMap.mapSizeBytes() + ", occupied=" + rebuiltMap.occupiedBytes());
 
 		long[] exactOpscKey;
-		LmdbStore reopened = new LmdbStore(storeDir.toFile(), legacyConfig());
+		LmdbStore reopened = new Format2LmdbStore(storeDir.toFile(), legacyConfig());
 		reopened.init();
 		try {
 			Map<String, LmdbStore.LmdbDatabaseStats> valueDatabases = reopened.getLmdbStats().valueDatabases();
@@ -344,7 +344,7 @@ class ValueStoreTermIndexRecoveryTest {
 		Seed first = seedStore(storeDir,
 				legacyConfig().setTripleTermIndexes(OLD_MAX_TERM_INDEXES), 8);
 
-		LmdbStore replacement = new LmdbStore(storeDir.toFile(),
+		LmdbStore replacement = new Format2LmdbStore(storeDir.toFile(),
 				legacyConfig().setTripleTermIndexes(NEW_MAX_TERM_INDEXES));
 		replacement.init();
 		try {
@@ -374,7 +374,7 @@ class ValueStoreTermIndexRecoveryTest {
 		Seed first = seedStore(storeDir, legacyConfig(), 8);
 		createOrphanTermIndexDatabases(storeDir.resolve("values"), "opsc", "ocps");
 
-		LmdbStore reopened = new LmdbStore(storeDir.toFile(), legacyConfig());
+		LmdbStore reopened = new Format2LmdbStore(storeDir.toFile(), legacyConfig());
 		reopened.init();
 		try {
 			Map<String, LmdbStore.LmdbDatabaseStats> valueDatabases = reopened.getLmdbStats().valueDatabases();
@@ -385,7 +385,7 @@ class ValueStoreTermIndexRecoveryTest {
 			reopened.shutDown();
 		}
 
-		LmdbStore reopenedAgain = new LmdbStore(storeDir.toFile(), legacyConfig());
+		LmdbStore reopenedAgain = new Format2LmdbStore(storeDir.toFile(), legacyConfig());
 		reopenedAgain.init();
 		try {
 			assertStatementAndSelectiveTermQuery(reopenedAgain, first);
@@ -463,7 +463,7 @@ class ValueStoreTermIndexRecoveryTest {
 		}
 		assertEquals(1, FinalManifestCommitMapFullValueStore.environmentCloseCount.get());
 
-		LmdbStore reopened = new LmdbStore(storeDir.toFile(),
+		LmdbStore reopened = new Format2LmdbStore(storeDir.toFile(),
 				legacyConfig().setTripleTermIndexes(DROP_RETRY_NEW_INDEXES));
 		reopened.init();
 		try {
@@ -506,7 +506,7 @@ class ValueStoreTermIndexRecoveryTest {
 
 	private static Seed seedStore(Path storeDir, LmdbStoreConfig config, int count, int batchSize) throws Exception {
 		Seed first = null;
-		LmdbStore store = new LmdbStore(storeDir.toFile(), config);
+		LmdbStore store = new Format2LmdbStore(storeDir.toFile(), config);
 		store.init();
 		try (SailConnection connection = store.getConnection()) {
 			for (int batchStart = 0; batchStart < count; batchStart += batchSize) {
@@ -823,7 +823,7 @@ class ValueStoreTermIndexRecoveryTest {
 			LmdbStoreConfig config = new LmdbStoreConfig("spoc").setTripleTermIndexes(indexSpecs)
 					.setValueDBSize(Long.parseLong(args[2]))
 					.setForceSync(true);
-			LmdbStore store = new LmdbStore(storeDir.toFile(), config) {
+			LmdbStore store = new Format2LmdbStore(storeDir.toFile(), config) {
 				@Override
 				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
 						boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
@@ -864,7 +864,7 @@ class ValueStoreTermIndexRecoveryTest {
 			LmdbStoreConfig config = new LmdbStoreConfig("spoc").setTripleTermIndexes(args[1])
 					.setValueDBSize(Long.parseLong(args[2]))
 					.setForceSync(true);
-			LmdbStore store = new LmdbStore(Path.of(args[0]).toFile(), config);
+			LmdbStore store = new Format2LmdbStore(Path.of(args[0]).toFile(), config);
 			store.init();
 			ValueStore valueStore = (ValueStore) store.getValueFactory();
 			assertTrue(store.awaitIndexRebuild(120, TimeUnit.SECONDS), store.getStartupStatus().toString());

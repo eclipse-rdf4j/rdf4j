@@ -88,7 +88,7 @@ class LmdbBoundedStartupTest {
 					throw new AssertionError(interrupted);
 				}
 			};
-			LmdbStore store = new LmdbStore(directory.toFile(), config) {
+			LmdbStore store = new Format2LmdbStore(directory.toFile(), config) {
 				@Override
 				LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig settings,
 						boolean sketches) throws IOException {
@@ -163,7 +163,7 @@ class LmdbBoundedStartupTest {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-610-default.zip", directory);
 		}
-		var repository = new SailRepository(new LmdbStore(directory.toFile(),
+		var repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig().setInlineLiterals(false)
 						.setValueDBSize(64L * 1024 * 1024)
 						.setTripleDBSize(64L * 1024 * 1024)));
@@ -262,7 +262,7 @@ class LmdbBoundedStartupTest {
 		try {
 			Map<String, Long> operations;
 			try (var counter = new LmdbStartupReadCounter()) {
-				store = new LmdbStore(storeDirectory.toFile(), config);
+				store = new Format2LmdbStore(storeDirectory.toFile(), config);
 				repository = new SailRepository(store);
 				repository.init();
 				operations = counter.operations();
@@ -347,7 +347,7 @@ class LmdbBoundedStartupTest {
 	}
 
 	private static void populate(Path directory, LmdbStoreConfig config) {
-		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		SailRepository repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		try (var connection = repository.getConnection()) {
 			var vf = SimpleValueFactory.getInstance();
 			connection.begin();
@@ -392,7 +392,7 @@ class LmdbBoundedStartupTest {
 					.setForceSync(true)
 					.setValueDBSize(64L * 1024 * 1024)
 					.setTripleDBSize(64L * 1024 * 1024);
-			SailRepository repository = new SailRepository(new LmdbStore(Path.of(args[0]).toFile(), config));
+			SailRepository repository = new SailRepository(new Format2LmdbStore(Path.of(args[0]).toFile(), config));
 			try (var connection = repository.getConnection()) {
 				var vf = SimpleValueFactory.getInstance();
 				connection.begin();
@@ -411,7 +411,7 @@ class LmdbBoundedStartupTest {
 	@ValueSource(booleans = { false, true })
 	void offlineVerificationUsesThePersistedCurrentValueCodec(boolean inline) throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(inline);
-		var repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		var repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		try (var connection = repository.getConnection()) {
 			var vf = SimpleValueFactory.getInstance();
 			var predicate = vf.createIRI("urn:verify:predicate");
@@ -441,7 +441,7 @@ class LmdbBoundedStartupTest {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-610-optimize-retirement-schema.zip", directory);
 		} else {
-			var fresh = new SailRepository(new LmdbStore(directory.toFile(), new LmdbStoreConfig()));
+			var fresh = new SailRepository(new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig()));
 			try {
 				fresh.init();
 			} finally {
@@ -450,7 +450,7 @@ class LmdbBoundedStartupTest {
 		}
 		LmdbCompatibilityFixtures.nativePut(directory, "gc_meta", new byte[] { 2 }, new byte[] { 127 });
 		long before = LmdbCompatibilityFixtures.nativeTransactionId(directory);
-		var repository = new SailRepository(new LmdbStore(directory.toFile(),
+		var repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig().setInlineLiterals(!legacy)));
 		try (var counter = new LmdbStartupReadCounter()) {
 			assertThrows(RuntimeException.class, repository::init);
@@ -473,7 +473,7 @@ class LmdbBoundedStartupTest {
 	void conservativeLegacyWritesGrowDefaultMapsWithoutLosingFrozenInput() throws Exception {
 		LmdbCompatibilityFixtures.extract("v2-610-default.zip", directory);
 		populate(directory, new LmdbStoreConfig().setInlineLiterals(false));
-		var repository = new SailRepository(new LmdbStore(directory.toFile(),
+		var repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig().setInlineLiterals(false)));
 		try (var connection = repository.getConnection()) {
 			var vf = SimpleValueFactory.getInstance();
@@ -500,7 +500,7 @@ class LmdbBoundedStartupTest {
 	void startupDoesNotReclaimOrDrainRetirementQueues() throws Exception {
 		LmdbCompatibilityFixtures.extract("v2-610-default.zip", directory);
 		List<LmdbStartupDiagnostics.Operation> operations = new ArrayList<>();
-		var repository = new SailRepository(new LmdbStore(directory.toFile(), new LmdbStoreConfig()));
+		var repository = new SailRepository(new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig()));
 		LmdbStartupDiagnostics.OBSERVER.set(operations::add);
 		try {
 			repository.init();
@@ -573,7 +573,7 @@ class LmdbBoundedStartupTest {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-610-optimize-retirement-schema.zip", directory);
 		} else {
-			SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+			SailRepository repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 			try {
 				repository.init();
 			} finally {
@@ -594,7 +594,7 @@ class LmdbBoundedStartupTest {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-610-optimize-retirement-schema.zip", directory);
 		} else {
-			SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+			SailRepository repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 			try {
 				repository.init();
 			} finally {
@@ -612,7 +612,7 @@ class LmdbBoundedStartupTest {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-610-default.zip", directory);
 		} else {
-			var repository = new SailRepository(new LmdbStore(directory.toFile(), new LmdbStoreConfig()));
+			var repository = new SailRepository(new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig()));
 			try {
 				repository.init();
 			} finally {
@@ -626,7 +626,7 @@ class LmdbBoundedStartupTest {
 						new LmdbStoreConfig().setInlineLiterals(!legacy)));
 	}
 
-	private static final class LifecycleStore extends LmdbStore {
+	private static final class LifecycleStore extends Format2LmdbStore {
 		private final AtomicInteger maintenanceStarts = new AtomicInteger();
 		private final AtomicBoolean initializedAtGate = new AtomicBoolean();
 		private final boolean failAfterNativeInitialization;

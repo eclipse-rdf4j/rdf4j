@@ -67,7 +67,7 @@ class LmdbZeroFractionDateTimeTest {
 	@ValueSource(booleans = { false, true })
 	void newStorePreservesZeroFractionsAcrossNativeQueriesAndReopen(boolean inlining) {
 		LmdbStoreConfig config = config().setInlineLiterals(inlining);
-		SailRepository repository = new SailRepository(new LmdbStore(directory, config));
+		SailRepository repository = new SailRepository(new Format2LmdbStore(directory, config));
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				connection.begin(IsolationLevels.READ_COMMITTED);
@@ -82,7 +82,7 @@ class LmdbZeroFractionDateTimeTest {
 		assertThat(properties.load()).isTrue();
 		assertThat(properties.getVersion()).isEqualTo("8");
 		assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
-		SailRepository reopened = new SailRepository(new LmdbStore(directory, config));
+		SailRepository reopened = new SailRepository(new Format2LmdbStore(directory, config));
 		try {
 			assertQueries(reopened, inlining, null);
 		} finally {
@@ -119,7 +119,7 @@ class LmdbZeroFractionDateTimeTest {
 		}
 		legacyProperties.save();
 		for (int reopen = 0; reopen < 2; reopen++) {
-			SailRepository repository = new SailRepository(new LmdbStore(directory, config()));
+			SailRepository repository = new SailRepository(new Format2LmdbStore(directory, config()));
 			try {
 				assertQueries(repository, false, oldIds);
 				try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -201,7 +201,7 @@ class LmdbZeroFractionDateTimeTest {
 		var config = config().setNativeEvaluationEnabled(false)
 				.setDirectAdjacencyEnabled(false)
 				.setInlineLiterals(true);
-		var store = new LmdbStore(directory, config);
+		var store = new Format2LmdbStore(directory, config);
 		var repository = new SailRepository(store);
 		try {
 			try (var connection = repository.getConnection()) {
@@ -262,13 +262,13 @@ class LmdbZeroFractionDateTimeTest {
 
 	@Test
 	void unknownDateEncodingCapabilityIsRejected() {
-		LmdbStore initial = new LmdbStore(directory, config());
+		LmdbStore initial = new Format2LmdbStore(directory, config());
 		initial.init();
 		initial.shutDown();
 		StoreProperties properties = new StoreProperties(directory);
 		assertThat(properties.load()).isTrue();
 		properties.setDateTimeIdEncoding("unknown-future-encoding").save();
-		LmdbStore reopened = new LmdbStore(directory, config());
+		LmdbStore reopened = new Format2LmdbStore(directory, config());
 		try (var cleanup = LmdbTestUtil.onClose(reopened::shutDown)) {
 			assertThatThrownBy(reopened::init).isInstanceOf(SailException.class)
 					.hasStackTraceContaining("Unsupported date-time-id-encoding: unknown-future-encoding");
@@ -278,7 +278,7 @@ class LmdbZeroFractionDateTimeTest {
 	@Test
 	void futureStoreVersionIsRejectedBeforeReadingValues() {
 		new StoreProperties(directory).setVersion("9").save();
-		LmdbStore store = new LmdbStore(directory, config());
+		LmdbStore store = new Format2LmdbStore(directory, config());
 		try (var cleanup = LmdbTestUtil.onClose(store::shutDown)) {
 			assertThatThrownBy(store::init).isInstanceOf(SailException.class)
 					.hasStackTraceContaining("supported persisted formats are 2 and 8");
@@ -322,7 +322,7 @@ class LmdbZeroFractionDateTimeTest {
 		List<String> expectedLabels = literals.stream().map(Literal::getLabel).sorted().toList();
 		List<Long> initialIds = null;
 		for (int reopen = 0; reopen < 2; reopen++) {
-			SailRepository repository = new SailRepository(new LmdbStore(target.toFile(), config()));
+			SailRepository repository = new SailRepository(new Format2LmdbStore(target.toFile(), config()));
 			try {
 				List<Long> ids = new ArrayList<>();
 				try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -362,7 +362,7 @@ class LmdbZeroFractionDateTimeTest {
 				VF.createLiteral(DATE_TIME + ".0-00:00", XSD.DATETIME),
 				VF.createLiteral(DATE_TIME + ".00-00:00", XSD.DATETIME),
 				VF.createLiteral(DATE_TIME + ".000-00:00", XSD.DATETIME));
-		LmdbStore store = new LmdbStore(directory, config());
+		LmdbStore store = new Format2LmdbStore(directory, config());
 		store.init();
 		long[] ids = new long[literals.size()];
 		try {
@@ -380,7 +380,7 @@ class LmdbZeroFractionDateTimeTest {
 		StoreProperties properties = new StoreProperties(directory);
 		assertThat(properties.load()).isTrue();
 		assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
-		LmdbStore reopened = new LmdbStore(directory, config());
+		LmdbStore reopened = new Format2LmdbStore(directory, config());
 		reopened.init();
 		try {
 			ValueStore valueStore = (ValueStore) reopened.getValueFactory();

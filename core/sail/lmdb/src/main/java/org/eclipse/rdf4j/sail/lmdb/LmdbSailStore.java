@@ -7824,6 +7824,7 @@ class LmdbSailStore implements SailStore {
 				if (TRIPLES_DIR_NAME.equals(name) || VALUES_DIR_NAME.equals(name)
 						|| PostCommitBackupPublisher.DIRECTORY.equals(name)
 						|| PostCommitBackupPublisher.ARCHIVE_DIRECTORY.equals(name)
+						|| Format2Conversion.BACKUP_DIRECTORY_NAME.equals(name)
 						|| "backup".equals(name) || name.startsWith("backup-records-")
 						|| name.startsWith(".tmp-backup-journal-")) {
 					continue;
@@ -10274,10 +10275,9 @@ class LmdbSailStore implements SailStore {
 			CursorCancellation cancellation) {
 		try {
 			return valueStore.getFormat().isLegacy()
-					? source.semanticScopes.own(new LegacySemanticScope<Statement>(statements,
+					? source.semanticScopes.own(LegacySemanticScope.ofIndexScan(statements,
 							candidate -> LegacySemanticScope.matches(candidate, subj, pred, obj)
-									&& !hasExplicitLegacyAlias(source, candidate, cancellation),
-							LegacySemanticScope::containsLanguage, LegacySemanticScope::detached))
+									&& !hasExplicitLegacyAlias(source, candidate, cancellation)))
 					: statements;
 		} catch (RuntimeException | Error failure) {
 			closeStatementIteration(statements, failure);

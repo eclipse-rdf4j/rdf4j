@@ -48,7 +48,8 @@ class LmdbLegacyReferenceCountRepairTest {
 		LmdbCompatibilityFixtures.nativePut(directory, "ref_counts", new byte[] { 0 }, expected);
 
 		for (int reopen = 0; reopen < 2; reopen++) {
-			SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(), new LmdbStoreConfig()));
+			SailRepository repository = new SailRepository(
+					new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig()));
 			repository.init();
 			try (var connection = repository.getConnection()) {
 				assertThat(connection.size()).isPositive();
@@ -119,8 +120,8 @@ class LmdbLegacyReferenceCountRepairTest {
 		} finally {
 			repository.shutDown();
 		}
-		LmdbStore.reconstructReferenceCountsOffline(directory.toFile(),
-				new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(true));
+		LmdbStore.reconstructReferenceCountsOffline(new Format2LmdbStore(directory.toFile(),
+				new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(true)));
 		store = storeWithPostReadyGateHeld(true);
 		repository = new SailRepository(store);
 		repository.init();
@@ -220,7 +221,8 @@ class LmdbLegacyReferenceCountRepairTest {
 	void ongoingCountsRemainCorrectAndOptedInRecoveryRepairsHistoricalCounts(boolean legacy) throws Exception {
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-610-default.zip", directory);
-			LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), new LmdbStoreConfig());
+			LmdbStore
+					.reconstructReferenceCountsOffline(new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig()));
 		}
 		var vf = SimpleValueFactory.getInstance();
 		var datatype = vf.createIRI("urn:legacy-repair:datatype");
@@ -254,8 +256,8 @@ class LmdbLegacyReferenceCountRepairTest {
 		repository.shutDown();
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts",
 				LmdbCompatibilityFixtures.idKey(datatypeId))).containsExactly(99);
-		LmdbStore.reconstructReferenceCountsOffline(directory.toFile(),
-				new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(legacy));
+		LmdbStore.reconstructReferenceCountsOffline(new Format2LmdbStore(directory.toFile(),
+				new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(legacy)));
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts",
 				LmdbCompatibilityFixtures.idKey(datatypeId)))
 						.as("reconstruction counts both live literal owners")
@@ -269,42 +271,45 @@ class LmdbLegacyReferenceCountRepairTest {
 	}
 
 	@Test
-	void warnsHowToEnableLegacyRepairAndWhyReclamationIsDeferred() throws Exception {
+	void explainsThatReclamationIsDeferredUntilTheConversion() throws Exception {
 		LmdbCompatibilityFixtures.extract("v2-610-default.zip", directory);
 		Logger logger = (Logger) LoggerFactory.getLogger(ValueStore.class);
 		ListAppender<ILoggingEvent> appender = new ListAppender<>();
 		appender.start();
+		Level originalLevel = logger.getLevel();
+		logger.setLevel(Level.DEBUG);
 		logger.addAppender(appender);
 		SailRepository repository = new SailRepository(store(false));
 		try {
 			repository.init();
 			assertThat(appender.list).anySatisfy(event -> {
-				assertThat(event.getLevel()).isEqualTo(Level.WARN);
+				assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
 				assertThat(event.getFormattedMessage()).contains("dictionary reclamation is deferred",
-						"setLegacyReferenceCountRepairEnabled(true)",
-						"http://rdf4j.org/config/sail/lmdb#legacyReferenceCountRepairEnabled",
-						"https://github.com/eclipse-rdf4j/rdf4j/issues/6095",
-						"reconstructReferenceCountsOffline");
+						"until the store has been converted");
 			});
 		} finally {
 			repository.shutDown();
 			logger.detachAppender(appender);
+			logger.setLevel(originalLevel);
 			appender.stop();
 		}
 	}
 
 	private LmdbStore store(boolean repair) {
-		return new LmdbStore(directory.toFile(), new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(repair));
+		return new Format2LmdbStore(directory.toFile(),
+				new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(repair));
 	}
 
 	private LmdbStore durableStore(boolean repair) {
-		return new LmdbStore(directory.toFile(), new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(repair)
-				.setAsyncValueCleanup(false));
+		return new Format2LmdbStore(directory.toFile(),
+				new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(repair)
+						.setAsyncValueCleanup(false));
 	}
 
 	private LmdbStore storeWithPostReadyGateHeld(boolean repair) {
-		return new LmdbStore(directory.toFile(), new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(repair)
-				.setAsyncValueCleanup(false)) {
+		return new Format2LmdbStore(directory.toFile(),
+				new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(repair)
+						.setAsyncValueCleanup(false)) {
 			@Override
 			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
 					boolean sketches) throws IOException {

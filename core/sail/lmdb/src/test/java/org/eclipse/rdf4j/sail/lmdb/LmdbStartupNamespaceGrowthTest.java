@@ -277,7 +277,7 @@ class LmdbStartupNamespaceGrowthTest {
 		}
 	}
 
-	private static final class InspectableLmdbStore extends LmdbStore {
+	private static final class InspectableLmdbStore extends Format2LmdbStore {
 		private TripleStore capturedTripleStore;
 		private ValueStore capturedValueStore;
 		private long valueMapBytesAtCreation;

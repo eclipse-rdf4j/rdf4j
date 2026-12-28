@@ -108,7 +108,7 @@ class LmdbLazyNamespaceTest {
 				throw observedFailure;
 			}
 		}, "a consumed first namespace commit must reconcile its unchanged committed authority and replay");
-		SailRepository reopened = new SailRepository(new LmdbStore(storeDirectory.toFile(), configuration()));
+		SailRepository reopened = new SailRepository(new Format2LmdbStore(storeDirectory.toFile(), configuration()));
 		try (var reader = reopened.getConnection()) {
 			assertEquals("urn:replayed:", reader.getNamespace("replayed"));
 			assertEquals(authority.equals("LEGACY") ? "urn:legacy:" : null, reader.getNamespace("legacy"));
@@ -147,7 +147,7 @@ class LmdbLazyNamespaceTest {
 			assertThrows(RepositoryException.class, repository::shutDown);
 		}
 		SailRepository reopened = new SailRepository(
-				new LmdbStore(directory.resolve("store").toFile(), configuration()));
+				new Format2LmdbStore(directory.resolve("store").toFile(), configuration()));
 		try (var reader = reopened.getConnection()) {
 			assertNull(reader.getNamespace("attempt"));
 			assertEquals(0L, reader.size());
@@ -161,7 +161,7 @@ class LmdbLazyNamespaceTest {
 	void firstMutationPreservesHeldSnapshotAndRollback(int mutation) throws Exception {
 		Path storeDirectory = directory.resolve("store");
 		LmdbCompatibilityFixtures.extract("v2-610-default.zip", storeDirectory);
-		LmdbStore store = new LmdbStore(storeDirectory.toFile(), configuration());
+		LmdbStore store = new Format2LmdbStore(storeDirectory.toFile(), configuration());
 		SailRepository repository = new SailRepository(store);
 		try {
 			repository.init();
@@ -197,7 +197,7 @@ class LmdbLazyNamespaceTest {
 		} finally {
 			repository.shutDown();
 		}
-		SailRepository reopened = new SailRepository(new LmdbStore(storeDirectory.toFile(), configuration()));
+		SailRepository reopened = new SailRepository(new Format2LmdbStore(storeDirectory.toFile(), configuration()));
 		try (var connection = reopened.getConnection()) {
 			assertEquals(mutation == 0 ? "urn:legacy:" : mutation == 1 ? "urn:changed:" : null,
 					connection.getNamespace("legacy"));
@@ -227,7 +227,7 @@ class LmdbLazyNamespaceTest {
 				child.destroyForcibly();
 			}
 		}
-		LmdbStore store = new LmdbStore(storeDirectory.toFile(), configuration());
+		LmdbStore store = new Format2LmdbStore(storeDirectory.toFile(), configuration());
 		SailRepository reopened = new SailRepository(store);
 		try (var connection = reopened.getConnection()) {
 			assertEquals(commit ? "urn:changed:" : "urn:legacy:", connection.getNamespace("legacy"));
@@ -256,7 +256,7 @@ class LmdbLazyNamespaceTest {
 				.setTripleDBSize(64L << 20);
 	}
 
-	private static final class ControlledNamespaceStore extends LmdbStore {
+	private static final class ControlledNamespaceStore extends Format2LmdbStore {
 		private final AtomicBoolean failNextCommit = new AtomicBoolean();
 		private final AtomicBoolean hideNative = new AtomicBoolean();
 		private final AtomicInteger consumedFailures = new AtomicInteger();
@@ -302,7 +302,7 @@ class LmdbLazyNamespaceTest {
 
 	public static final class NamespaceCrashWriter {
 		public static void main(String[] args) {
-			var repository = new SailRepository(new LmdbStore(Path.of(args[0]).toFile(), configuration()));
+			var repository = new SailRepository(new Format2LmdbStore(Path.of(args[0]).toFile(), configuration()));
 			var connection = repository.getConnection();
 			connection.begin();
 			connection.setNamespace("legacy", "urn:changed:");

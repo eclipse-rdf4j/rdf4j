@@ -130,6 +130,10 @@ public final class CanonicalIriCompatibilityProcess {
 	}
 
 	static SailRepository repository(Path directory, boolean create) {
+		return new SailRepository(new LmdbStore(directory.toFile(), config(create)));
+	}
+
+	static LmdbStoreConfig config(boolean create) {
 		// The release's term-index initialization also assigns the statement-index setting, so both original
 		// settings must be supplied when reopening a 6.1.0 store.
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleTermIndexes("spoc,cspo")
@@ -141,7 +145,7 @@ public final class CanonicalIriCompatibilityProcess {
 		if (create) {
 			config.setTripleIndexes("");
 		}
-		return new SailRepository(new LmdbStore(directory.toFile(), config));
+		return config;
 	}
 
 	static ValueStore dictionary(SailRepository repository) {

@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.Format2LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbCompatibilityFixtures;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection;
@@ -501,7 +502,7 @@ public class LmdbNativeZeroLengthNodeIdsTest {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(adjacency)
 				.setInlineLiterals(!legacy);
-		store = new LmdbStore(dataDir, config);
+		store = new Format2LmdbStore(dataDir, config);
 		repository = new SailRepository(store);
 		repository.init();
 	}

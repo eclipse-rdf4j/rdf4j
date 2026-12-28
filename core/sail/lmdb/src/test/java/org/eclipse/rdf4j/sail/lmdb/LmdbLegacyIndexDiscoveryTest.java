@@ -102,7 +102,7 @@ class LmdbLegacyIndexDiscoveryTest {
 			Set<String> terms) throws Exception {
 		LmdbCompatibilityFixtures.extract(fixture, directory);
 		for (int reopen = 0; reopen < 2; reopen++) {
-			SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(),
+			SailRepository repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 					new LmdbStoreConfig().setInlineLiterals(false)));
 			try (var connection = repository.getConnection()) {
 				assertThat(connection.size()).isEqualTo(4);
@@ -160,7 +160,7 @@ class LmdbLegacyIndexDiscoveryTest {
 	void pairIndexesReopenAndVerifyDistinctExplicitAndInferredProjections() throws Exception {
 		createPairStore();
 		for (int reopen = 0; reopen < 2; reopen++) {
-			LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig().setInlineLiterals(false));
+			LmdbStore store = new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig().setInlineLiterals(false));
 			try {
 				store.init();
 				try (var connection = store.getConnection()) {
@@ -259,7 +259,7 @@ class LmdbLegacyIndexDiscoveryTest {
 		var subject = values.createIRI("urn:pair:subject");
 		var predicate = values.createIRI("urn:pair:predicate");
 		var graph = values.createIRI("urn:pair:graph");
-		LmdbStore store = new LmdbStore(directory.toFile(),
+		LmdbStore store = new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig("cs,sp,op,cspo,spoc").setInlineLiterals(false));
 		try {
 			store.init();
@@ -357,7 +357,7 @@ class LmdbLegacyIndexDiscoveryTest {
 		if (legacy) {
 			extract("v2-610-explicit-terms.zip", directory);
 		} else {
-			SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(),
+			SailRepository repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 					new LmdbStoreConfig().setInlineLiterals(false)));
 			try {
 				repository.init();
@@ -383,7 +383,7 @@ class LmdbLegacyIndexDiscoveryTest {
 		if (legacy) {
 			extract("v2-empty-inline-false.zip", directory);
 		} else {
-			LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig().setInlineLiterals(false));
+			LmdbStore store = new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig().setInlineLiterals(false));
 			store.init();
 			store.shutDown();
 		}
@@ -408,7 +408,7 @@ class LmdbLegacyIndexDiscoveryTest {
 			extract("v2-610-default.zip", directory);
 		}
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setInlineLiterals(false);
-		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		SailRepository repository = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		try {
 			repository.init();
 			try (var connection = repository.getConnection()) {
@@ -443,7 +443,7 @@ class LmdbLegacyIndexDiscoveryTest {
 		if (legacy) {
 			extract("v2-610-default.zip", directory);
 		} else {
-			SailRepository current = new SailRepository(new LmdbStore(directory.toFile(),
+			SailRepository current = new SailRepository(new Format2LmdbStore(directory.toFile(),
 					new LmdbStoreConfig().setInlineLiterals(false)));
 			try {
 				current.init();
@@ -830,7 +830,7 @@ class LmdbLegacyIndexDiscoveryTest {
 				.setAsyncValueCleanup(false)
 				.setValueEvictionInterval(60_000)
 				.setLegacyReferenceCountRepairEnabled(true);
-		SailRepository initial = new SailRepository(new LmdbStore(directory.toFile(), config));
+		SailRepository initial = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		initial.init();
 		try (var connection = initial.getConnection()) {
 			connection.add(subject, predicate, quoted);
@@ -838,7 +838,7 @@ class LmdbLegacyIndexDiscoveryTest {
 			initial.shutDown();
 		}
 		LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), config);
-		SailRepository removing = new SailRepository(new LmdbStore(directory.toFile(), config));
+		SailRepository removing = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		try (var connection = removing.getConnection()) {
 			connection.remove(subject, predicate, quoted);
 			assertThat(connection.size()).isZero();
@@ -858,7 +858,7 @@ class LmdbLegacyIndexDiscoveryTest {
 				.as("GC removes the retired term's live forward mapping")
 				.isNull();
 
-		SailRepository reopened = new SailRepository(new LmdbStore(directory.toFile(), config));
+		SailRepository reopened = new SailRepository(new Format2LmdbStore(directory.toFile(), config));
 		reopened.init();
 		try (var connection = reopened.getConnection()) {
 			assertThat(connection.size()).isZero();
@@ -1132,7 +1132,7 @@ class LmdbLegacyIndexDiscoveryTest {
 		save(directory, properties);
 
 		var before = snapshot(directory);
-		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(),
+		SailRepository repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig("spoc,posc").setInlineLiterals(false)));
 		try {
 			assertThrows(RuntimeException.class, repository::init);
@@ -1166,7 +1166,7 @@ class LmdbLegacyIndexDiscoveryTest {
 	@Test
 	void reindexesOnlyAfterValidatingTheAuthoritativeLegacyIndexes() throws Exception {
 		extract("v2-610-default.zip", directory);
-		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(),
+		SailRepository repository = new SailRepository(new Format2LmdbStore(directory.toFile(),
 				new LmdbStoreConfig("spoc,ospc").setInlineLiterals(false)));
 		repository.init();
 		try (var connection = repository.getConnection()) {
@@ -1193,7 +1193,8 @@ class LmdbLegacyIndexDiscoveryTest {
 			// Legacy encoding tests require a genuine v2 generation. New stores use the canonical format.
 			extract("v2-empty-inline-false.zip", directory);
 		}
-		return new SailRepository(new LmdbStore(directory.toFile(), new LmdbStoreConfig().setInlineLiterals(false)));
+		return new SailRepository(
+				new Format2LmdbStore(directory.toFile(), new LmdbStoreConfig().setInlineLiterals(false)));
 	}
 
 	private void discover() throws Exception {

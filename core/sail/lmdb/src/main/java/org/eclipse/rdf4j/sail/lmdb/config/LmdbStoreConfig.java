@@ -222,8 +222,8 @@ import org.eclipse.rdf4j.sail.config.SailConfigException;
 				"\"3\"^^<http://www.w3.org/2001/XMLSchema#int>" }
 )
 @ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#legacyReferenceCountRepairEnabled", description = "Permit reclamation in existing format-2 value dictionaries once component reference-count exactness is established; "
-				+ "off by default for compatibility with earlier readers. Missing or mismatched proof requires explicit offline reconstruction; neither format scans counts during startup.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
+		predicate = "http://rdf4j.org/config/sail/lmdb#legacyReferenceCountRepairEnabled", description = "No longer needed: format-2 stores are converted when they are opened, which counts all references anew. "
+				+ "Has no effect on converted or new stores.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
 						"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
 )
 @ConfigProperty(
@@ -890,9 +890,8 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	}
 
 	/**
-	 * Whether existing format-2 dictionaries may reclaim unused values once component reference counts are proven
-	 * exact. Disabled by default to preserve compatibility with earlier reference-count marker readers. Both formats
-	 * use bounded startup checks; missing or mismatched proof requires explicit offline reconstruction.
+	 * Whether a format-2 dictionary may reclaim unused values. {@link org.eclipse.rdf4j.sail.lmdb.LmdbStore} converts
+	 * such stores when it opens them, which counts all references anew, so this has no effect on its stores.
 	 */
 	public boolean getLegacyReferenceCountRepairEnabled() {
 		return legacyReferenceCountRepairEnabled;
