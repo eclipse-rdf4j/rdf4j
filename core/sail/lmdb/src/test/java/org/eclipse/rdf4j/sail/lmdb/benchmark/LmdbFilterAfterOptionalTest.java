@@ -569,6 +569,108 @@ class LmdbFilterAfterOptionalTest {
 		checkTwice(decisions, query.query(), rows -> assertThat(rows).isEqualTo(number(query.count)));
 	}
 
+	/**
+	 * An EXISTS reads the column of its VALUES and overwrites the target of its BIND, although no variable in it says
+	 * so. The first group reads the copy ?k of the values 1 and 2 of ?y, which must be there before the condition runs.
+	 * The second one reads ?x before a later pattern binds it. ?x of ex:w2v is 4.
+	 */
+	private static List<Counted> readsThroughAnExists() {
+		String copy = "?s ex:pair ?y BIND(?y AS ?k) ";
+		String optional = "OPTIONAL { ?s ex:num ?x } ";
+		String one = "EXISTS { VALUES ?k { '1'^^xsd:int } }";
+		String seven = "EXISTS { VALUES ?k { '7'^^xsd:int } }";
+		String target = "EXISTS { BIND('7'^^xsd:int AS ?k) }";
+		String later = "?s ex:num ?x ";
+		String subjects = "FILTER(?s IN (ex:w2v, ex:w)) ";
+		String unbound = "EXISTS { VALUES ?x { 1 } }";
+		return List.of(
+				new Counted("*", copy + optional + eitherWay(one), 1),
+				new Counted("*", copy + optional + eitherWay(seven), 0),
+				new Counted("*", copy + optional + eitherWay("NOT " + one), 1),
+				new Counted("*", copy + optional + eitherWay("NOT " + seven), 2),
+				new Counted("?k", copy + optional + eitherWay(one), 1),
+				new Counted("DISTINCT ?k", copy + optional + eitherWay(one), 1),
+				new Counted("DISTINCT ?s", copy + optional + eitherWay(seven), 0),
+				new Counted("SUM(?k)", copy + optional + eitherWay(one), 1),
+				new Counted("*", copy + optional + "FILTER(?x + 0 > 0 && " + one + ")", 1),
+				new Counted("*", copy + optional + "FILTER(?x + 0 > 0 && NOT " + seven + ")", 2),
+				new Counted("*", copy + optional + "FILTER(?x > 0 && " + one + ")", 1),
+				new Counted("*", copy + optional + eitherWay(target), 2),
+				new Counted("*", copy + optional + eitherWay("NOT " + target), 0),
+				new Counted("*", "{ ?s ex:pair ?y FILTER " + unbound + " } " + later, 2),
+				new Counted("*", "{ ?s ex:pair ?y FILTER " + unbound + " } " + later + subjects, 2),
+				new Counted("*", "{ ?s ex:pair ?y FILTER NOT " + unbound + " } " + later + subjects, 0));
+	}
+
+	/** The condition rejects a row without ?x, and it is one condition that no optimizer splits. */
+	private static String eitherWay(String exists) {
+		return "FILTER((?x + 0 > 0 && " + exists + ") || ?x + 0 > 100)";
+	}
+
+	/**
+	 * Only an EXISTS reads ?k, so nothing else keeps the part that binds it when duplicates do not count. ?k is 1, or 1
+	 * and 3, and never 7.
+	 */
+	private static List<Counted> partsThatOnlyAnExistsReads() {
+		String optional = "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?k } ";
+		String seven = "EXISTS { VALUES ?k { '7'^^xsd:int } }";
+		return List.of(
+				new Counted("DISTINCT ?s", optional + "OPTIONAL { ?s ex:num ?x } " + eitherWay(seven), 0),
+				new Counted("DISTINCT ?s", optional + "OPTIONAL { ?s ex:num ?x } " + eitherWay("NOT " + seven), 1),
+				new Counted("DISTINCT ?s", "?s ex:pair ?y VALUES ?k { '1'^^xsd:int '3'^^xsd:int } "
+						+ "OPTIONAL { ?s ex:num ?x } " + eitherWay(seven), 0),
+				new Counted("DISTINCT ?s", "?s ex:pair ?y VALUES ?k { '1'^^xsd:int '3'^^xsd:int } ?s ex:num ?x "
+						+ "FILTER(" + seven + " || ?x + 0 > 100)", 0),
+				new Counted("DISTINCT IF(" + seven + ", 1, ?none)", optional, 0),
+				new Counted("DISTINCT IF(" + seven + ", ?none, 1)", optional, 1));
+	}
+
+	private static Stream<Counted> readsThatNoVariableNames() {
+		return Stream.of(readsThroughAnExists(), partsThatOnlyAnExistsReads()).flatMap(List::stream);
+	}
+
+	private static Stream<Arguments> countsOfReadsThatNoVariableNames() {
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> readsThatNoVariableNames().map(query -> Arguments.of(decisions, query)));
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("readsThatNoVariableNames")
+	void theMemoryStoreSeesWhatAnExistsReads(Counted query) {
+		assertThat(rows(memory, "PREFIX ex: <" + NS + "> " + query.query(), Map.of())).isEqualTo(number(query.count));
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("countsOfReadsThatNoVariableNames")
+	void anExistsReadsExactlyWhatIsBoundWhereItStands(Decisions decisions, Counted query) throws Exception {
+		checkTwice(decisions, query.query(), rows -> assertThat(rows).isEqualTo(number(query.count)));
+	}
+
+	/** The same with the rows themselves. */
+	private static Stream<Arguments> rowsOfReadsThatNoVariableNames() {
+		String xsd = "\"^^<http://www.w3.org/2001/XMLSchema#";
+		String copy = "?s ex:pair ?y BIND(?y AS ?k) ";
+		String one = "EXISTS { VALUES ?k { '1'^^xsd:int } }";
+		String optional = "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?k } "
+				+ "BIND(EXISTS { VALUES ?k { '7'^^xsd:int } } AS ?z) ";
+		String row = "k=\"1" + xsd + "int> s=" + NS + "w2v x=\"4" + xsd + "int> y=\"1" + xsd + "int> ";
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> Stream.of(
+						Arguments.of(decisions, "SELECT * { " + copy + "OPTIONAL { ?s ex:num ?x } " + eitherWay(one)
+								+ " }", List.of(row)),
+						Arguments.of(decisions, "SELECT DISTINCT ?z { " + optional + "}",
+								List.of("z=\"false" + xsd + "boolean> ")),
+						Arguments.of(decisions, "SELECT ?z (COUNT(DISTINCT ?s) AS ?n) { " + optional + "} GROUP BY ?z",
+								List.of("n=\"1" + xsd + "integer> z=\"false" + xsd + "boolean> "))));
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("rowsOfReadsThatNoVariableNames")
+	void theRowsShowWhatAnExistsReads(Decisions decisions, String pattern, List<String> expected) throws Exception {
+		assertThat(rows(memory, "PREFIX ex: <" + NS + "> " + pattern, Map.of())).isEqualTo(expected);
+		checkTwice(decisions, pattern, rows -> assertThat(rows).isEqualTo(expected));
+	}
+
 	private static List<String> number(int number) {
 		return List.of("n=\"" + number + "\"^^<http://www.w3.org/2001/XMLSchema#integer> ");
 	}

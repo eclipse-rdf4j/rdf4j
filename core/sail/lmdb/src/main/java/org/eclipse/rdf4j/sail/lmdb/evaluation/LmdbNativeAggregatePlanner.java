@@ -2219,7 +2219,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			Set<String> operands = withRequired(required,
 					observedAcrossNames(leftJoin.getLeftArg(), leftJoin.getRightArg()));
 			if (leftJoin.hasCondition()) {
-				operands = withRequired(operands, VarNameCollector.process(leftJoin.getCondition()));
+				operands = withRequired(operands, expressionInputNames(leftJoin.getCondition(), leftJoin));
 			}
 			collectUnobservedOperands(leftJoin.getLeftArg(), operands, unobserved);
 			collectUnobservedOperands(leftJoin.getRightArg(), operands, unobserved);
@@ -2242,7 +2242,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		} else if (expr instanceof Extension extension) {
 			Set<String> operands = required;
 			for (ExtensionElem element : extension.getElements()) {
-				operands = withRequired(operands, VarNameCollector.process(element.getExpr()));
+				operands = withRequired(operands, expressionInputNames(element.getExpr(), extension.getArg()));
 			}
 			collectUnobservedOperands(extension.getArg(), operands, unobserved);
 		} else if (expr instanceof BindingSetAssignment values && isUnobservedIdentity(values, required)
@@ -2757,7 +2757,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			boolean checkBeforeRight = false;
 			if (leftJoin.hasCondition()) {
 				Set<String> conditionNames = VarNameCollector.process(leftJoin.getCondition());
-				observed = withRequired(observed, conditionNames);
+				observed = withRequired(observed, expressionInputNames(leftJoin.getCondition(), leftJoin));
 				// LeftJoinQueryEvaluationStep can test an assured left-only condition before opening the
 				// right operand. A FILTER inside that operand instead requires a matching row. Keep this
 				// shortcut to simple inputs without independent, graph-scoped or replay semantics.
@@ -3107,7 +3107,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			HashSet<String> extensionRequired = new HashSet<>(previousRequired);
 			// BIND inputs must keep duplicate-insensitive OPTIONAL pruning sound when the expression observes them.
 			for (ExtensionElem elem : extension.getElements()) {
-				extensionRequired.addAll(VarNameCollector.process(elem.getExpr()));
+				extensionRequired.addAll(expressionInputNames(elem.getExpr(), extension.getArg()));
 			}
 			requiredAggregateNames = extensionRequired;
 			SlotPlan arg;

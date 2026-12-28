@@ -189,9 +189,9 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		try {
 			java.util.HashSet<String> required = new java.util.HashSet<>(previousRequired);
 			required.addAll(observedAcrossNames(leftArg, leftJoin.getRightArg()));
-			required.addAll(VarNameCollector.process(filter.getCondition()));
+			required.addAll(filterConditionInputNames(filter));
 			if (leftJoin.hasCondition()) {
-				required.addAll(VarNameCollector.process(leftJoin.getCondition()));
+				required.addAll(expressionInputNames(leftJoin.getCondition(), leftJoin));
 			}
 			for (Extension extension : hoisted) {
 				for (ExtensionElem elem : extension.getElements()) {
@@ -267,17 +267,18 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 
 	/**
 	 * Whether the extension's copies commute with the enclosing left join and filter: nothing in the optional side or
-	 * either condition may read a copy target, and every element must be the plain variable/constant copy shape that
-	 * {@link #compileExtensionCopies(Extension)} supports. A copy whose source the optional side can still bind stays
-	 * below: there the source is unbound, and above the join it would have a value.
+	 * either condition may read a copy target, also not as a column of a VALUES in an EXISTS, and every element must be
+	 * the plain variable/constant copy shape that {@link #compileExtensionCopies(Extension)} supports. A copy whose
+	 * source the optional side can still bind stays below: there the source is unbound, and above the join it would
+	 * have a value.
 	 */
 	boolean extensionHoistableAbove(Extension extension, LeftJoin leftJoin, ValueExpr filterCondition) {
 		java.util.HashSet<String> referenced = new java.util.HashSet<>(leftJoin.getRightArg().getBindingNames());
 		java.util.HashSet<String> boundLater = new java.util.HashSet<>(referenced);
 		boundLater.removeAll(extension.getArg().getAssuredBindingNames());
-		referenced.addAll(VarNameCollector.process(filterCondition));
-		if (leftJoin.hasCondition()) {
-			referenced.addAll(VarNameCollector.process(leftJoin.getCondition()));
+		if (!collectExpressionReads(filterCondition, referenced)
+				|| leftJoin.hasCondition() && !collectExpressionReads(leftJoin.getCondition(), referenced)) {
+			return false;
 		}
 		for (ExtensionElem elem : extension.getElements()) {
 			if (referenced.contains(elem.getName()) || !(elem.getExpr() instanceof Var source)
@@ -751,13 +752,18 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	 */
 	@Override
 	Set<String> filterConditionInputNames(Filter filter) {
-		var reads = FilterBindingScope.conditionBindingReads(filter.getCondition());
+		return expressionInputNames(filter.getCondition(), filter.getArg());
+	}
+
+	@Override
+	Set<String> expressionInputNames(ValueExpr expression, TupleExpr input) {
+		var reads = FilterBindingScope.conditionBindingReads(expression);
 		if (reads.complete()) {
 			return reads.bindingNames();
 		}
 		HashSet<String> names = new HashSet<>(reads.bindingNames());
 		// Opaque expressions can inspect the complete row, including undeclared VALUES cells.
-		filter.getArg().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+		input.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			protected void meetNode(QueryModelNode node) {
 				if (node instanceof TupleExpr tuple) {

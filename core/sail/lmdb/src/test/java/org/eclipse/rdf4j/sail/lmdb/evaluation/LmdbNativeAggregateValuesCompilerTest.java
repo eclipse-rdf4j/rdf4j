@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -819,6 +820,40 @@ class LmdbNativeAggregateValuesCompilerTest {
 		assertThat(rows.get(0).getValue("k")).as("?x is unbound where the copy reads it").isNull();
 	}
 
+	/** An EXISTS that names the copy only as a column of a VALUES needs its value, in either of the two conditions. */
+	@Test
+	void aCopyBelowAnOptionalIsThereForAnExistsThatNamesItAsAColumnOfValues() {
+		List<Executable> checks = new ArrayList<>();
+		for (Value column : List.of(NAME_1, NAME_2)) {
+			for (boolean negated : List.of(false, true)) {
+				Exists exists = new Exists(values("k", column));
+				ValueExpr condition = negated ? new Not(exists) : exists;
+				int size = column.equals(NAME_1) != negated ? 1 : 0;
+				checks.add(() -> assertThat(rowsOfRewrittenOptional(
+						new LeftJoin(new Extension(linked("y"), new ExtensionElem(Var.of("y"), "k")), linked("x")),
+						new And(new Bound(Var.of("x")), condition.clone())))
+								.as("outer filter, negated=%s, %s", negated, column)
+								.hasSize(size));
+				checks.add(() -> assertThat(rowsOfRewrittenOptional(
+						new LeftJoin(new Extension(linked("y"), new ExtensionElem(Var.of("y"), "k")), linked("x"),
+								condition.clone()),
+						new Bound(Var.of("x"))))
+								.as("condition of the OPTIONAL, negated=%s, %s", negated, column)
+								.hasSize(size));
+			}
+		}
+		assertAll(checks);
+	}
+
+	private static List<BindingSet> rowsOfRewrittenOptional(LeftJoin optional, ValueExpr condition) {
+		long rewrites = LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get();
+		List<BindingSet> rows = nativeRows(new Filter(optional, condition));
+		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get())
+				.as("the filter turned the OPTIONAL into a join")
+				.isGreaterThan(rewrites);
+		return rows;
+	}
+
 	@Test
 	void aCopyOfABoundVariableStillMovesAboveTheOptional() {
 		TupleExpr copied = new Extension(linked("y"), new ExtensionElem(Var.of("y"), "k"));
@@ -843,6 +878,30 @@ class LmdbNativeAggregateValuesCompilerTest {
 			}
 		}
 		assertAll(checks);
+	}
+
+	/** The condition also reads a variable without a value, so it stays at its operand, wherever that one runs. */
+	@Test
+	void anExistsThatStaysAtItsOperandDoesNotSeeTheValueOfALaterOperand() {
+		for (boolean negated : List.of(false, true)) {
+			Exists exists = new Exists(values("x", NAME_2));
+			Filter first = new Filter(other(),
+					new And(negated ? new Not(exists) : exists, new Not(new Bound(Var.of("nowhere")))));
+			first.setConditionBindingScope(ConditionBindingScope.ALL);
+			assertThat(nativeRows(new Join(new Join(exactSubject(), first), linked("x"))))
+					.as("negated=%s", negated)
+					.hasSize(negated ? 0 : 1);
+		}
+	}
+
+	@Test
+	void aCopyOfAnExistsDoesNotSeeTheValueOfALaterOperandThroughAColumnOfValues() {
+		TupleExpr first = new Extension(other(), new ExtensionElem(new Exists(values("x", NAME_2)), "k"));
+		List<BindingSet> rows = nativeRows(new Join(new Join(exactSubject(), first), linked("x")));
+		assertThat(rows).hasSize(1);
+		assertThat(rows.get(0).getValue("x")).isEqualTo(NAME_1);
+		assertThat(rows.get(0).getValue("k")).as("?x is unbound where the EXISTS runs")
+				.isEqualTo(VF.createLiteral(true));
 	}
 
 	/**

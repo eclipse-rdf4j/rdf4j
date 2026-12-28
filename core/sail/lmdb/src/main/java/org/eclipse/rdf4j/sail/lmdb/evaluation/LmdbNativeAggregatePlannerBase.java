@@ -69,6 +69,7 @@ import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
@@ -368,6 +369,9 @@ abstract class LmdbNativeAggregatePlannerBase {
 	abstract long placeableFilterMask(ValueExpr condition);
 
 	abstract Set<String> filterConditionInputNames(Filter filter);
+
+	/** The names that the expression can read from a row of {@code input}, also those that only an EXISTS mentions. */
+	abstract Set<String> expressionInputNames(ValueExpr expression, TupleExpr input);
 
 	/**
 	 * Applies RDF4J's assignment-error contract to every copy in one Extension node. SPARQL Extend returns the input
@@ -947,7 +951,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 					names.add(var.getName());
 				} else if (arg != null) {
 					// aggregate over an expression: every variable the expression reads is required
-					names.addAll(VarNameCollector.process(arg));
+					names.addAll(expressionInputNames(arg, group.getArg()));
 				}
 				if (arg == null && op.isDistinct()) {
 					// COUNT(DISTINCT *) hashes the full visible solution mapping: every visible name is required
@@ -955,7 +959,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 				}
 			} else if (op instanceof AggregateFunctionCall aggregate) {
 				for (ValueExpr arg : aggregate.getArguments()) {
-					names.addAll(VarNameCollector.process(arg));
+					names.addAll(expressionInputNames(arg, group.getArg()));
 				}
 			}
 		}
@@ -975,7 +979,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 			@Override
 			public void meet(ExtensionElem elem) {
 				dependencies.computeIfAbsent(elem.getName(), ignored -> new HashSet<>())
-						.addAll(VarNameCollector.process(elem.getExpr()));
+						.addAll(expressionInputNames(elem.getExpr(), tupleExpr));
 				super.meet(elem);
 			}
 		});
@@ -1309,10 +1313,10 @@ abstract class LmdbNativeAggregatePlannerBase {
 	/** Whether {@code operand} can read a value that only {@code other} binds, so that it must not run first. */
 	static boolean dependsOn(TupleExpr operand, TupleExpr other) {
 		HashSet<String> reads = new HashSet<>();
-		collectOuterReads(operand, reads);
+		boolean complete = collectOuterReads(operand, reads);
 		reads.removeAll(operand.getAssuredBindingNames());
 		reads.retainAll(other.getBindingNames());
-		return !reads.isEmpty();
+		return !complete || !reads.isEmpty();
 	}
 
 	/**
@@ -1322,18 +1326,21 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 */
 	static boolean mustRunBefore(TupleExpr first, TupleExpr second) {
 		HashSet<String> reads = new HashSet<>();
-		collectUnboundReads(first, reads);
+		boolean complete = collectUnboundReads(first, reads);
 		reads.retainAll(second.getBindingNames());
-		return !reads.isEmpty();
+		return !complete || !reads.isEmpty();
 	}
 
-	/** The names that a part of {@code node} mentions where the patterns below that part may not have bound them. */
-	private static void collectUnboundReads(TupleExpr node, Set<String> reads) {
+	/**
+	 * Collects the names that a part of {@code node} mentions where the patterns below that part may not have bound
+	 * them. Returns false if an EXISTS can read names that are not known here.
+	 */
+	private static boolean collectUnboundReads(TupleExpr node, Set<String> reads) {
 		if (node instanceof Join || node instanceof Union) {
-			collectUnboundReads(((BinaryTupleOperator) node).getLeftArg(), reads);
-			collectUnboundReads(((BinaryTupleOperator) node).getRightArg(), reads);
-			return;
+			return collectUnboundReads(((BinaryTupleOperator) node).getLeftArg(), reads)
+					& collectUnboundReads(((BinaryTupleOperator) node).getRightArg(), reads);
 		}
+		boolean complete = true;
 		HashSet<String> names = new HashSet<>();
 		TupleExpr input = null;
 		if (node instanceof LeftJoin || node instanceof Difference) {
@@ -1342,56 +1349,98 @@ abstract class LmdbNativeAggregatePlannerBase {
 			names.addAll(VarNameCollector.process(right));
 			names.addAll(right.getBindingNames());
 			if (node instanceof LeftJoin leftJoin && leftJoin.hasCondition()) {
-				names.addAll(VarNameCollector.process(leftJoin.getCondition()));
+				complete = collectExpressionReads(leftJoin.getCondition(), names);
 			}
 		} else if (node instanceof Filter filter) {
 			input = filter.getArg();
-			names.addAll(VarNameCollector.process(filter.getCondition()));
+			complete = collectConditionReads(filter, names);
 		} else if (node instanceof Extension extension) {
 			input = extension.getArg();
-			names.addAll(extensionInputNames(extension));
+			complete = collectExtensionReads(extension, names);
 		} else {
 			names.addAll(VarNameCollector.process(node));
 		}
 		names.removeAll((input == null ? node : input).getAssuredBindingNames());
 		reads.addAll(names);
-		if (input != null) {
-			collectUnboundReads(input, reads);
+		return input == null ? complete : complete & collectUnboundReads(input, reads);
+	}
+
+	/**
+	 * Collects the names an expression reads. An EXISTS also reads the columns of a VALUES and the target of a BIND in
+	 * its body, which no {@link Var} mentions. Returns false if it can read more than the collected names.
+	 */
+	static boolean collectExpressionReads(ValueExpr expression, Set<String> names) {
+		names.addAll(VarNameCollector.process(expression));
+		if (!TupleExprs.containsSubQueryValueOperator(expression)) {
+			return true;
 		}
+		var reads = FilterBindingScope.conditionBindingReads(expression);
+		names.addAll(reads.bindingNames());
+		return reads.complete();
+	}
+
+	/** A name that the scope of the condition hides is unbound for an EXISTS in every order of the operands. */
+	private static boolean collectConditionReads(Filter filter, Set<String> names) {
+		HashSet<String> reads = new HashSet<>();
+		boolean complete = collectExpressionReads(filter.getCondition(), reads);
+		if (TupleExprs.containsSubQueryValueOperator(filter.getCondition())) {
+			var scope = FilterBindingScope.resolve(filter);
+			if (!scope.retainsAllBindings()) {
+				Set<String> visible = scope.bindingNames();
+				if (complete) {
+					reads.retainAll(visible);
+				} else {
+					reads.addAll(visible);
+				}
+				reads.addAll(VarNameCollector.process(filter.getCondition()));
+				complete = true;
+			}
+		}
+		names.addAll(reads);
+		return complete;
+	}
+
+	private static boolean collectExtensionReads(Extension extension, Set<String> names) {
+		boolean complete = true;
+		for (ExtensionElem elem : extension.getElements()) {
+			complete &= collectExpressionReads(elem.getExpr(), names);
+		}
+		return complete;
 	}
 
 	/**
 	 * Collects the names that {@code node} reads and that its own patterns can leave unbound. A nested group, the right
 	 * side of an OPTIONAL and the right side of a MINUS cannot see the values of another operand. Running such a group
-	 * after the operand that binds the name could show it the value.
+	 * after the operand that binds the name could show it the value. Returns false if an EXISTS can read names that are
+	 * not known here.
 	 */
-	private static void collectOuterReads(TupleExpr node, Set<String> reads) {
+	private static boolean collectOuterReads(TupleExpr node, Set<String> reads) {
 		if (TupleExprs.isVariableScopeChange(node)) {
-			return;
+			return true;
 		}
 		if (node instanceof Join || node instanceof Union) {
-			collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
-			collectOuterReads(((BinaryTupleOperator) node).getRightArg(), reads);
-			return;
+			return collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads)
+					& collectOuterReads(((BinaryTupleOperator) node).getRightArg(), reads);
 		}
 		if (node instanceof LeftJoin || node instanceof Difference) {
-			collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
-			return;
+			return collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
 		}
+		boolean complete = true;
 		HashSet<String> names = new HashSet<>();
 		if (node instanceof Filter filter) {
-			names.addAll(VarNameCollector.process(filter.getCondition()));
+			complete = collectConditionReads(filter, names);
 			names.removeAll(filter.getArg().getAssuredBindingNames());
-			collectOuterReads(filter.getArg(), reads);
+			complete &= collectOuterReads(filter.getArg(), reads);
 		} else if (node instanceof Extension extension) {
-			names.addAll(extensionInputNames(extension));
+			complete = collectExtensionReads(extension, names);
 			names.removeAll(extension.getArg().getAssuredBindingNames());
-			collectOuterReads(extension.getArg(), reads);
+			complete &= collectOuterReads(extension.getArg(), reads);
 		} else {
 			names.addAll(VarNameCollector.process(node));
 			names.removeAll(node.getAssuredBindingNames());
 		}
 		reads.addAll(names);
+		return complete;
 	}
 
 	static Set<String> extensionInputNames(Extension extension) {
@@ -1416,17 +1465,23 @@ abstract class LmdbNativeAggregatePlannerBase {
 		Set<String> rightBound = right.getBindingNames();
 		HashSet<String> observed = new HashSet<>(leftBound);
 		observed.retainAll(rightBound);
-		for (String name : VarNameCollector.process(right)) {
-			if (leftBound.contains(name)) {
-				observed.add(name);
-			}
-		}
-		for (String name : VarNameCollector.process(left)) {
-			if (rightBound.contains(name)) {
-				observed.add(name);
-			}
-		}
+		collectObserved(right, leftBound, observed);
+		collectObserved(left, rightBound, observed);
 		return observed;
+	}
+
+	/** Collects the names of {@code bound} that the operand mentions, also through a VALUES or a BIND in an EXISTS. */
+	private static void collectObserved(TupleExpr operand, Set<String> bound, Set<String> observed) {
+		HashSet<String> names = new HashSet<>(VarNameCollector.process(operand));
+		operand.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetSubQueryValueOperator(SubQueryValueOperator expression) {
+				var reads = FilterBindingScope.conditionBindingReads(expression);
+				names.addAll(reads.complete() ? reads.bindingNames() : bound);
+			}
+		});
+		names.retainAll(bound);
+		observed.addAll(names);
 	}
 
 	ContextConstraint compileContextConstraint(StatementPattern sp, Dataset dataset) {
