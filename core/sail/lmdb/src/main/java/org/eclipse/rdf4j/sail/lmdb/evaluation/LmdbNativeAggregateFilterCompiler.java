@@ -816,7 +816,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	}
 
 	private SlotPlan compileExistsTuple(Exists exists) {
-		if (containsUnsafeNestedVariableScopeChange(exists.getSubQuery())) {
+		if (containsUnsafeWitnessScopeChange(exists.getSubQuery())) {
 			// The operands of this witness share one row, so a nested group would see what its sibling has bound.
 			return null;
 		}

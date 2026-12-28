@@ -325,7 +325,7 @@ final class LmdbNativeAggregateCompiler {
 		}
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 		planner.substitutedEntry = true;
-		if (planner.containsUnsafeNestedVariableScopeChange(expr)) {
+		if (planner.containsUnsafeWitnessScopeChange(expr)) {
 			return null;
 		}
 		QueryEvaluationStep rows = planner.compileBareExists(expr);

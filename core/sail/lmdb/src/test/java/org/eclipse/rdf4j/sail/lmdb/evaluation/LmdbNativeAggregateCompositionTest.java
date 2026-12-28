@@ -108,21 +108,11 @@ class LmdbNativeAggregateCompositionTest {
 				  } }
 				}
 				""".formatted(INPUT);
-		// No exclusive transfer: the UNDEF VALUES arm has no witness variable the projection keeps (NO_BRANCH_WITNESS),
-		// so the boundary stays ordinary and the DISTINCT sub-select is replayed once.
-		assertBoundaryReplay(query, GROUPS + 2, null, "NO_BRANCH_WITNESS", 1);
-	}
-
-	private void distinctProjectionDeduplicatesUnboundAndRepeatedTermsBeforeTransferExclusiveTransfer() {
-		String query = """
-				SELECT (COUNT(*) AS ?total) {
-				  { SELECT DISTINCT (?s AS ?person) {
-				    { %s }
-				    UNION { VALUES ?s { UNDEF UNDEF <urn:transfer-probe:source1> <urn:new> <urn:new> } }
-				  } }
-				}
-				""".formatted(INPUT);
-		assertSinglePassQuery(query, GROUPS + 2);
+		// No exclusive transfer: the alias copies ?s, which the UNDEF rows leave unbound (EXTENSION_SHAPE), so the
+		// boundary
+		// stays ordinary and the DISTINCT sub-select is replayed once. ?s itself is a local name of the union on every
+		// row, bound in the first arm and a column of the second, and needs no variable that tells the arms apart.
+		assertReplay(query, GROUPS + 2, null, "EXTENSION_SHAPE", 1);
 	}
 
 	@Test
@@ -234,9 +224,9 @@ class LmdbNativeAggregateCompositionTest {
 				  { SELECT (?cat AS ?text) { %s UNION { VALUES ?s { <urn:absent:group> } } } }
 				}
 				""".formatted(concat("|"));
-		// No exclusive transfer: the VALUES arm's column is a local name on every row of that arm, and nothing the
-		// projection keeps tells its rows from the aggregate arm's (NO_BRANCH_WITNESS), so the boundary stays ordinary.
-		assertBoundaryPrimitiveTransfer(query, 3070L, 1024L, 1025L, "NO_BRANCH_WITNESS");
+		// No exclusive transfer, for the reason of the test above: the alias reads a GROUP_CONCAT output. The VALUES
+		// column is bound on every row and needs no rule.
+		assertBoundaryPrimitiveTransfer(query, 3070L, 1024L, 1025L, "EXTENSION_SHAPE");
 	}
 
 	private void aProjectedUnionLeavesAnAbsentLengthUnboundExclusiveTransfer() {
@@ -370,17 +360,12 @@ class LmdbNativeAggregateCompositionTest {
 	@MethodSource("wrappedInputs")
 	void wrappersPreserveExclusiveTransfer(String shape, String input, int total) {
 		if (shape.equals("projected UNION")) {
-			// The VALUES arm of the projected UNION has no witness variable the projection keeps (NO_BRANCH_WITNESS):
-			// the boundary stays ordinary and replays the sub-select once, so there is no exclusive transfer.
-			assertBoundaryReplay(sum(input), total, null, "NO_BRANCH_WITNESS", 1);
+			// The boundary of the UNION's group and the sealed projection around it each offer their rows through a
+			// replay: a sealed unit has no physical recipe that its reader could open once.
+			assertReplay(sum(input), total, null, null, 2);
 			return;
 		}
 		assertSinglePass(input, total);
-	}
-
-	private void wrappersPreserveExclusiveTransferProjectedUnionExclusiveTransfer() {
-		String union = "{ " + GROUPED + " } UNION { VALUES ?count { 3 } }";
-		assertSinglePass(project(union), 2050);
 	}
 
 	private static Stream<Arguments> wrappedInputs() {
@@ -419,22 +404,32 @@ class LmdbNativeAggregateCompositionTest {
 				.isEqualTo(publications);
 	}
 
-	/** The boundary route of a refused sub-select: the same rows as the ordinary evaluator and `replays` replays. */
-	private void assertBoundaryReplay(String query, int total, String forced, String refusal, int replays) {
+	/**
+	 * A sub-select that its reader does not open once: the same rows as the ordinary evaluator and `replays` replays.
+	 * The sealed proof takes it, or refuses it for `refusal`.
+	 */
+	private void assertReplay(String query, int total, String forced, String refusal, int replays) {
 		List<BindingSet> expected = evaluate(query, false, null);
 		assertThat(expected).hasSize(1);
 		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(total);
 		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 		assertThat(evaluate(query, true, forced)).containsExactlyElementsOf(expected);
 		assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
-				.as("the boundary's sub-select is replayed %s times for %s", replays, query)
+				.as("the sub-select is replayed %s times for %s", replays, query)
 				.isEqualTo(publications + replays);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
 			if (forced != null) {
 				prepared.setForcedLmdbExecutionStrategy(forced);
 			}
-			assertBoundaryRefusals(prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode(), refusal);
+			GenericPlanNode plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			if (refusal == null) {
+				List<String> refusals = new ArrayList<>();
+				collectRefusals(plan, refusals);
+				assertThat(refusals).as("the sealed proof takes the sub-select of %s", query).isEmpty();
+			} else {
+				assertBoundaryRefusals(plan, refusal);
+			}
 		}
 	}
 

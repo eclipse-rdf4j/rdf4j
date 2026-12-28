@@ -776,7 +776,16 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * hidden incoming name that their local operand does not assure.
 	 */
 	boolean containsUnsafeNestedVariableScopeChange(TupleExpr root) {
-		return containsUnsafeScopeChange(root, Set.of(), Set.of(), false);
+		return containsUnsafeScopeChange(root, Set.of(), Set.of(), false, null);
+	}
+
+	/**
+	 * As {@link #containsUnsafeNestedVariableScopeChange}, for the body of an EXISTS. Only whether the body has a row
+	 * counts there, and an OPTIONAL never removes a row: what its right side sees is of no consequence as long as
+	 * nothing in the body reads a name that only the right side binds.
+	 */
+	boolean containsUnsafeWitnessScopeChange(TupleExpr body) {
+		return containsUnsafeScopeChange(body, Set.of(), Set.of(), false, Set.of());
 	}
 
 	/**
@@ -846,8 +855,12 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return true;
 	}
 
+	/**
+	 * {@code read} holds the names that decide, outside this node, whether a row of the node leads to a row of an
+	 * EXISTS body; it is {@code null} where the rows themselves count.
+	 */
 	private boolean containsUnsafeScopeChange(TupleExpr node, Set<String> available, Set<String> hidden,
-			boolean nested) {
+			boolean nested, Set<String> read) {
 		Set<String> effectiveHidden = hidden;
 		if (node instanceof org.eclipse.rdf4j.query.algebra.Lateral && nativeLateralEnabled()) {
 			// LATERAL's scope change is deliberate visibility: the declared inputs are legitimately visible to the
@@ -857,11 +870,11 @@ abstract class LmdbNativeAggregatePlannerBase {
 			if (!lateralVisibilityExact(lateral, available)) {
 				return true;
 			}
-			if (containsUnsafeScopeChange(lateral.getLeftArg(), available, effectiveHidden, true)) {
+			if (containsUnsafeScopeChange(lateral.getLeftArg(), available, effectiveHidden, true, null)) {
 				return true;
 			}
 			return containsUnsafeScopeChange(lateral.getRightArg(),
-					unionNames(available, lateral.getRightInputBindingNames()), effectiveHidden, true);
+					unionNames(available, lateral.getRightInputBindingNames()), effectiveHidden, true, null);
 		}
 		if (nested && TupleExprs.isVariableScopeChange(node) && !available.isEmpty()) {
 			effectiveHidden = unionNames(hidden, available);
@@ -876,7 +889,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 					effectiveHidden)) {
 				return true;
 			}
-			return containsUnsafeScopeChange(filter.getArg(), available, effectiveHidden, true);
+			return containsUnsafeScopeChange(filter.getArg(), available, effectiveHidden, true,
+					read == null ? null : unionNames(read, VarNameCollector.process(filter.getCondition())));
 		}
 		if (node instanceof Extension extension) {
 			Set<String> assured = extension.getArg().getAssuredBindingNames();
@@ -886,34 +900,55 @@ abstract class LmdbNativeAggregatePlannerBase {
 					return true;
 				}
 			}
-			return containsUnsafeScopeChange(extension.getArg(), available, effectiveHidden, true);
+			return containsUnsafeScopeChange(extension.getArg(), available, effectiveHidden, true,
+					read == null ? null : unionNames(read, VarNameCollector.process(extension.getElements())));
 		}
 		if (node instanceof Join join) {
-			return containsUnsafeScopeChange(join.getLeftArg(), available, effectiveHidden, true)
+			return containsUnsafeScopeChange(join.getLeftArg(), available, effectiveHidden, true,
+					read == null ? null : unionNames(read, join.getRightArg().getBindingNames()))
 					|| containsUnsafeScopeChange(join.getRightArg(),
-							unionNames(available, join.getLeftArg().getBindingNames()), effectiveHidden, true);
+							unionNames(available, join.getLeftArg().getBindingNames()), effectiveHidden, true,
+							read == null ? null : unionNames(read, join.getLeftArg().getBindingNames()));
 		}
 		if (node instanceof LeftJoin leftJoin) {
+			if (read != null && !bindsForReader(leftJoin, read)) {
+				return containsUnsafeScopeChange(leftJoin.getLeftArg(), available, effectiveHidden, true, read);
+			}
 			if (leftJoin.hasCondition()
 					&& expressionObservesHidden(leftJoin.getCondition(), leftJoin.getAssuredBindingNames(),
 							effectiveHidden)) {
 				return true;
 			}
-			return containsUnsafeScopeChange(leftJoin.getLeftArg(), available, effectiveHidden, true)
+			return containsUnsafeScopeChange(leftJoin.getLeftArg(), available, effectiveHidden, true, null)
 					|| containsUnsafeScopeChange(leftJoin.getRightArg(),
-							unionNames(available, leftJoin.getLeftArg().getBindingNames()), effectiveHidden, true);
+							unionNames(available, leftJoin.getLeftArg().getBindingNames()), effectiveHidden, true,
+							null);
 		}
 		if (node instanceof Difference difference) {
-			return containsUnsafeScopeChange(difference.getLeftArg(), available, effectiveHidden, true)
+			// A row of the right side counts for the names it shares with the left side, and it counts once.
+			Set<String> leftNames = difference.getLeftArg().getBindingNames();
+			return containsUnsafeScopeChange(difference.getLeftArg(), available, effectiveHidden, true,
+					read == null ? null : unionNames(read, difference.getRightArg().getBindingNames()))
 					|| containsUnsafeScopeChange(difference.getRightArg(),
-							unionNames(available, difference.getLeftArg().getBindingNames()), effectiveHidden, true);
+							unionNames(available, leftNames), effectiveHidden, true, read == null ? null : leftNames);
 		}
 		if (node instanceof Union union) {
-			return containsUnsafeScopeChange(union.getLeftArg(), available, effectiveHidden, true)
-					|| containsUnsafeScopeChange(union.getRightArg(), available, effectiveHidden, true);
+			return containsUnsafeScopeChange(union.getLeftArg(), available, effectiveHidden, true, read)
+					|| containsUnsafeScopeChange(union.getRightArg(), available, effectiveHidden, true, read);
 		}
 		for (TupleExpr child : TupleExprs.getChildren(node)) {
-			if (containsUnsafeScopeChange(child, available, effectiveHidden, true)) {
+			if (containsUnsafeScopeChange(child, available, effectiveHidden, true, null)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Whether the right side of an OPTIONAL can bind one of these names on a row where the left side does not. */
+	private static boolean bindsForReader(LeftJoin optional, Set<String> read) {
+		Set<String> assured = optional.getLeftArg().getAssuredBindingNames();
+		for (String name : optional.getRightArg().getBindingNames()) {
+			if (read.contains(name) && !assured.contains(name)) {
 				return true;
 			}
 		}

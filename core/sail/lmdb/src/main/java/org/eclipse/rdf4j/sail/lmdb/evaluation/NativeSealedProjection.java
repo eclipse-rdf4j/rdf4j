@@ -1119,6 +1119,11 @@ final class NativeSealedProjection {
 		return result;
 	}
 
+	/** Whether a slot is bound on every row of a node, or a local name without a value on the rows where it is not. */
+	private static boolean localOnEveryRow(int slot, Map<Integer, List<Long>> rules, Domain domain) {
+		return (domain.assured & 1L << slot) != 0L || rules.getOrDefault(slot, List.of()).contains(0L);
+	}
+
 	private static void mergeRules(Map<Integer, List<Long>> into, Map<Integer, List<Long>> added) {
 		for (Map.Entry<Integer, List<Long>> rule : added.entrySet()) {
 			List<Long> masks = into.computeIfAbsent(rule.getKey(), key -> new ArrayList<>());
@@ -1404,8 +1409,9 @@ final class NativeSealedProjection {
 			if (type == BindingSetAssignment.class) {
 				// Plain repeatable VALUES rows. Every column is possible and is a local name on every row, bound or
 				// UNDEF (the ordinary step marks all its possible names as produced); a column is assured when no row
-				// leaves it UNDEF. A column is a value of the query, compared with stored values by term, which the
-				// native engine does through the same dictionary lookup.
+				// leaves it UNDEF. An assured column is a local name exactly where it is bound, so like a constant
+				// BIND it needs no rule (and no branch witness). A column is a value of the query, compared with
+				// stored values by term, which the native engine does through the same dictionary lookup.
 				BindingSetAssignment values = (BindingSetAssignment) node;
 				if (!NativeProjectionAuthorityProof.plainRows(values))
 					return why.no(Refusal.NODE_CLASS, node);
@@ -1424,7 +1430,6 @@ final class NativeSealedProjection {
 						slots.put(name, slot);
 					}
 					possible |= 1L << slot;
-					valueRules.put(slot, List.of(0L));
 				}
 				assured = possible;
 				int rowTick = 0;
@@ -1440,6 +1445,8 @@ final class NativeSealedProjection {
 					}
 					emptyRow |= !bound;
 				}
+				for (long undef = possible & ~assured; undef != 0L; undef &= undef - 1)
+					valueRules.put(Long.numberOfTrailingZeros(undef), List.of(0L));
 				emptyRows.put(node, emptyRow);
 				localRules.put(node, valueRules);
 				domains.put(node, new Domain(possible, assured, 0L));
@@ -1804,8 +1811,9 @@ final class NativeSealedProjection {
 				return why.no(Refusal.EMPTY_ROW_RULE);
 			if (!leftRules.isEmpty() || !rightRules.isEmpty()) {
 				// A rule of an OPTIONAL right arm or of one UNION arm holds only on the rows of that arm. Such a row
-				// is told apart by a variable the arm always binds and the other operand never does. A target that
-				// both UNION arms compute on every row needs no witness.
+				// is told apart by a variable the arm always binds and the other operand never does. A name that is
+				// local on every row of both UNION arms needs no witness: an arm computes it on every row, has it as a
+				// column with UNDEF, or binds it on every row.
 				Map<Integer, List<Long>> merged = new HashMap<>();
 				if (type == Join.class) {
 					mergeRules(merged, leftRules);
@@ -1820,12 +1828,13 @@ final class NativeSealedProjection {
 					}
 				} else {
 					Map<Integer, List<Long>> onlyLeft = new HashMap<>(leftRules), onlyRight = new HashMap<>(rightRules);
-					for (Map.Entry<Integer, List<Long>> rule : leftRules.entrySet()) {
-						List<Long> other = rightRules.get(rule.getKey());
-						if (other != null && rule.getValue().contains(0L) && other.contains(0L)) {
-							merged.put(rule.getKey(), new ArrayList<>(List.of(0L)));
-							onlyLeft.remove(rule.getKey());
-							onlyRight.remove(rule.getKey());
+					Set<Integer> ruled = new HashSet<>(leftRules.keySet());
+					ruled.addAll(rightRules.keySet());
+					for (Integer slot : ruled) {
+						if (localOnEveryRow(slot, leftRules, a) && localOnEveryRow(slot, rightRules, b)) {
+							merged.put(slot, new ArrayList<>(List.of(0L)));
+							onlyLeft.remove(slot);
+							onlyRight.remove(slot);
 						}
 					}
 					if (!onlyLeft.isEmpty()) {

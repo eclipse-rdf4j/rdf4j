@@ -490,16 +490,14 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			Map.entry("Builtins EVALUATION_SCOPED", 5),
 			Map.entry("Builtins null", 12),
 			Map.entry("DatasetGraphService null", 2),
-			Map.entry("DeepNest50 EMPTY_ROW_RULE", 35),
-			Map.entry("DeepNest50 NOT_ROOT", 36),
-			Map.entry("DeepNest50 NO_BRANCH_WITNESS", 169),
-			Map.entry("DeepNest50 PLAN_NODE_CLASS:GenericEvalPlan", 12),
-			Map.entry("DeepNest50 PLAN_NODE_CLASS:NativeSubqueryPlan", 449),
-			Map.entry("DeepNest50 PLAN_OPTIONAL", 102),
-			Map.entry("DeepNest50 PLAN_RECIPE", 29),
+			Map.entry("DeepNest50 NOT_ROOT", 48),
+			Map.entry("DeepNest50 PLAN_NODE_CLASS:GenericEvalPlan", 13),
+			Map.entry("DeepNest50 PLAN_NODE_CLASS:NativeSubqueryPlan", 459),
+			Map.entry("DeepNest50 PLAN_OPTIONAL", 154),
+			Map.entry("DeepNest50 PLAN_RECIPE", 37),
 			Map.entry("DeepNest50 SCOPE_CHANGE:EmptySet", 7),
-			Map.entry("DeepNest50 SCOPE_CHANGE:Graph", 3341),
-			Map.entry("DeepNest50 null", 1207),
+			Map.entry("DeepNest50 SCOPE_CHANGE:Graph", 3357),
+			Map.entry("DeepNest50 null", 1312),
 			Map.entry("FilterBindValues null", 4),
 			Map.entry("GraphScoping null", 2),
 			Map.entry("GroupAlgebra null", 3),
@@ -790,7 +788,9 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				+ "querySha256=" + sha256(query) + " genericRows=" + expected.size()
 				+ " genericBagSha256=" + rowBagSha256(expected) + "\n"
 				+ String.join("\n", observations) + "\n";
-		Files.writeString(Path.of("target", "deepnest50-index-4380-route-diagnostics.txt"), diagnostic);
+		Path target = Path.of("target", "deepnest50-index-4380-route-diagnostics.txt");
+		Files.createDirectories(target.getParent());
+		Files.writeString(target, diagnostic);
 		System.out.println(diagnostic);
 		assertThat(observations).as("every selected execution route must produce a diagnostic outcome")
 				.hasSize(routes.size());
@@ -891,16 +891,18 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				+ "frameObservations:\n" + String.join("\n", frameObservations) + "\n"
 				+ "telemetryPaths=" + executionPaths(telemetry) + "\n"
 				+ "telemetry:\n" + telemetry + "\n";
-		Files.writeString(Path.of("target", "deepnest50-index-4380-lexical-frames.txt"), diagnostic);
+		Path target = Path.of("target", "deepnest50-index-4380-lexical-frames.txt");
+		Files.createDirectories(target.getParent());
+		Files.writeString(target, diagnostic);
 		System.out.println("DeepNest50 index 4380 lexical frames: " + optimizedFrameLines
 				+ "; observed NativeResultSteps.open calls=" + frameObservations.size()
 				+ "; nestedLoop planned/opened/declined=" + planned + "/" + opened + "/" + declined
 				+ "; generic/native rows=" + expected.size() + "/" + actualRows.size());
 		assertThat(evaluationFailure).as("the forced nestedLoop evaluation completes").isNull();
-		// The root projection is refused by the sealed proof (NO_BRANCH_WITNESS), so the projection boundary runs the
+		// The root projection is refused by the sealed proof (PLAN_OPTIONAL), so the projection boundary runs the
 		// ordinary evaluator and the forced nestedLoop serves its native fragments through step.evaluate: no typed
 		// NativeResultSteps.open cursor, hence no lexical frame to observe. The rows below are the same bag.
-		assertThat(sealedRefusal(query)).as("first sealed-proof refusal of index 4380").isEqualTo("NO_BRANCH_WITNESS");
+		assertThat(sealedRefusal(query)).as("first sealed-proof refusal of index 4380").isEqualTo("PLAN_OPTIONAL");
 		assertThat(executionPaths(telemetry)).contains("nativeProjectionBoundary",
 				LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 		assertThat(frameObservations).as("no typed native cursor is opened under the boundary").isEmpty();
@@ -1453,10 +1455,9 @@ class LmdbNativeGeneratedQueryCoverageTest {
 									LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED,
 									LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 		}
-		// The root projection is refused by the sealed proof (a VALUES row of only UNDEF: EMPTY_ROW_RULE), so the
-		// projection boundary runs the ordinary evaluator and a forced kernel serves only its native fragments: the
-		// bag must still be the generic one on every forced route, with no generic host and no island.
-		assertThat(sealedRefusal(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY)).isEqualTo("EMPTY_ROW_RULE");
+		// The VALUES column is bound on every row, so the sealed proof takes the root projection and a forced kernel
+		// runs all of it: the bag must be the generic one on every forced route, with no generic host and no island.
+		assertThat(sealedRefusal(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY)).isNull();
 		String previousSynchronous = System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
 		try {
 			assertThat(rows(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY, true,
@@ -1466,7 +1467,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 						.prepareTupleQuery(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY);
 				forced.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
 				assertThat(forced.explain(Explanation.Level.Telemetry).toString())
-						.contains("nativeExecutionPath=nativeProjectionBoundary");
+						.contains("nativeExecutionPath=irKernel");
 			}
 		} finally {
 			if (previousSynchronous == null) {

@@ -52,6 +52,13 @@ class NativeSealedProjectionRefusalReasonTest {
 		return Stream.of(
 				Arguments.of("a computed BIND in a UNION arm that binds no variable of its own",
 						"SELECT ?s ?w ?x { { ?s :p ?w BIND(?w + 1 AS ?x) } UNION { ?s :q ?w } }", "NO_BRANCH_WITNESS"),
+				Arguments.of("a VALUES column with UNDEF in an OPTIONAL that binds no variable of its own, in a UNION",
+						"SELECT ?s ?v ?x { { ?s :p ?v OPTIONAL { VALUES (?s ?x) { (:a0 1) (:a2 UNDEF) } } } "
+								+ "UNION { ?s :q ?v } }",
+						"NO_BRANCH_WITNESS"),
+				Arguments.of("a VALUES column with UNDEF in one UNION arm that the other arm never has",
+						"SELECT ?s ?x { { VALUES (?s ?x) { (:a0 1) (:a2 UNDEF) } } UNION { ?s :q ?w } }",
+						"NO_BRANCH_WITNESS"),
 				Arguments.of("an expression computed over an aggregate in a sub-select",
 						"SELECT ?c ?n ?s { ?s :l ?o . ?s :t ?c "
 								+ "{ SELECT ?c (SUM(?v) + 1 AS ?n) { ?x :t ?c . ?x :p ?v } GROUP BY ?c } }",
@@ -74,6 +81,34 @@ class NativeSealedProjectionRefusalReasonTest {
 	void aSealedProjectionNamesNoRefusal() {
 		String explain = fixture.explain("SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { ?s :q ?w } }", null);
 		assertNotNull(SealedDifferentialFixture.sealedLine(explain), explain);
+		assertNull(SealedDifferentialFixture.refusal(explain), explain);
+	}
+
+	static Stream<Arguments> sealedWithoutAWitness() {
+		return Stream.of(
+				Arguments.of("a VALUES column bound on every row, in an OPTIONAL in a UNION",
+						"SELECT ?s ?v ?o { { ?s :p ?v OPTIONAL { VALUES ?s { :a0 :a2 :zz } ?s :p ?v } } "
+								+ "UNION { ?o :q ?v } }"),
+				Arguments.of("two VALUES columns bound on every row, in an OPTIONAL in a UNION",
+						"SELECT ?s ?v ?x { { ?s :p ?v OPTIONAL { VALUES (?s ?x) { (:a0 1) (:a2 2) } } } "
+								+ "UNION { ?s :q ?v } }"),
+				Arguments.of("VALUES columns bound on every row in one UNION arm",
+						"SELECT ?s ?x { { VALUES (?s ?x) { (:a0 1) (:a2 2) } } UNION { ?s :q ?w } }"),
+				Arguments.of("a VALUES column with UNDEF in one UNION arm that the other arm binds on every row",
+						"SELECT ?s ?x { { VALUES (?s ?x) { (:a0 1) (:a2 UNDEF) } } UNION { ?s :q ?x } }"),
+				Arguments.of("a VALUES column with UNDEF in one UNION arm and without in the other",
+						"SELECT ?s ?x { { VALUES (?s ?x) { (:a0 1) (:a2 UNDEF) } } "
+								+ "UNION { VALUES (?s ?x) { (:a4 3) } } }"),
+				Arguments.of("a computed BIND in one UNION arm and a constant one in the other",
+						"SELECT ?s ?w ?x { { ?s :p ?w BIND(?w + 1 AS ?x) } UNION { ?s :q ?w BIND(1 AS ?x) } }"));
+	}
+
+	/** A name that is bound on every row where an arm produces it needs no variable that tells the arm apart. */
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("sealedWithoutAWitness")
+	void aNameBoundOnEveryRowOfItsArmNeedsNoWitness(String label, String query) {
+		String explain = fixture.explain(query, null);
+		assertNotNull(SealedDifferentialFixture.sealedLine(explain), "sealed: " + label + "\n" + explain);
 		assertNull(SealedDifferentialFixture.refusal(explain), explain);
 	}
 }

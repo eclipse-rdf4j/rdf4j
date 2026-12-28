@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -465,10 +466,9 @@ class LmdbNativePackedAlgebraTest {
 		} finally {
 			memory.shutDown();
 		}
-		// The OPTIONAL branch has no witness the sealed proof can use (NO_BRANCH_WITNESS), so the projection
-		// boundary runs the ordinary evaluator; the rows above are the same bag on every route.
-		assertPath(query, "packedFtree", "nativeProjectionBoundary");
-		assertEquals("NO_BRANCH_WITNESS", sealedRefusal(query, "packedFtree"));
+		// The stored value the planner lists for FILTER(?x = 1) is bound on every row, so ?x needs no branch witness.
+		assertNull(sealedRefusal(query, "packedFtree"));
+		assertPath(query, "packedFtree", "packedFtree(serial)");
 	}
 
 	@Test

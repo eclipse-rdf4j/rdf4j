@@ -46,6 +46,7 @@ bind: inside a nested optional	sealed
 bind: inside both union arms	sealed	
 bind: inside both union arms, can fail	sealed	
 bind: inside a union arm with its own variable, can fail	sealed	
+bind: inside a union arm, can fail, a constant in the other	sealed	
 bind: filter on a computed string	sealed	
 bind: filter comparing a computed number with a stored one	sealed	
 bind: constant	native	
@@ -65,7 +66,11 @@ values: with UNDEF beside optional	sealed
 values: a language tag in another case	refused	PLAN_NODE_CLASS:GenericEvalPlan
 values: a term no statement has, before optionals	sealed	
 values: UNDEF column before an optional	sealed	
-values: inside a union arm	refused	NO_BRANCH_WITNESS
+values: inside a union arm	sealed	
+values: bound columns inside a union arm	sealed	
+values: UNDEF inside a union arm, not in the other arm	refused	NO_BRANCH_WITNESS
+values: bound columns inside an optional inside a union arm	sealed	
+values: UNDEF inside an optional inside a union arm	refused	NO_BRANCH_WITNESS
 values: a row of only UNDEF before a pattern	refused	EMPTY_ROW_RULE
 values: a row of only UNDEF before two patterns	refused	EMPTY_ROW_RULE
 values: a row of only UNDEF after a pattern	refused	EMPTY_ROW_RULE
