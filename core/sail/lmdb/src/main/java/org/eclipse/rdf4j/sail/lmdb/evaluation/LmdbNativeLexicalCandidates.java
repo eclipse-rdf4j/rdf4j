@@ -1441,6 +1441,7 @@ final class LmdbNativeLexicalCandidates {
 	private long weight;
 	private int remainingProbes = UNPRODUCTIVE_PROBES;
 	private boolean shorterInterval;
+	private Boolean unitRuns;
 
 	private LmdbNativeLexicalCandidates(long[] ids, long[] handles, ToIntFunction<long[]> batches) {
 		this.batches = batches;
@@ -5038,36 +5039,50 @@ final class LmdbNativeLexicalCandidates {
 			if (handles[index] == NativeAdjacency.NOT_FOUND) {
 				continue;
 			}
-			weight = view.size(handles[index]);
 			if (probes != null) {
 				probes.visit(view.rootPageToken(handles[index]));
-			}
-			if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
-				continue;
 			}
 			long position = languageKey != 0 || foldedProbe != null || literalProbe != null
 					? view.lexicalPositionOfRun(handles[index])
 					: -1L;
-			if (excludesPosition(view, position)) {
-				filter.recordPageOutcome(false, feedbackRows(copies));
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingMaskRejectsActual", 1);
-				continue;
+			boolean deferSize = subjectCheck == null && position >= 0 && view.keysImplyNonEmptyRuns();
+			if (!deferSize) {
+				weight = view.size(handles[index]);
+				if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
+					continue;
+				}
 			}
-			if (languageKey != 0) {
+			boolean excluded = excludesPosition(view, position);
+			boolean languageMiss = false;
+			if (!excluded && languageKey != 0) {
 				if (position < 0) {
 					position = view.trigramPosition(ids[index]);
 				} else {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguageRunPositionsActual", 1);
 				}
-				if (position >= 0 && view.trigramDecisionAt(languageKey, position) < 0) {
-					filter.recordPageOutcome(false, feedbackRows(copies));
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguageMembershipRejectsActual",
-							1);
-					continue;
-				}
+				languageMiss = position >= 0 && view.trigramDecisionAt(languageKey, position) < 0;
+			}
+			if (deferSize) {
+				// Only a rejected run can skip the degree lookup. Survivors still prime the neighbor decoder.
+				weight = (excluded || languageMiss) && hasUnitRuns(view) ? 1L : view.size(handles[index]);
+			}
+			if (excluded || languageMiss) {
+				filter.recordPageOutcome(false, feedbackRows(copies));
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+						excluded ? "lexicalPostingMaskRejectsActual" : "lexicalLanguageMembershipRejectsActual", 1);
+				continue;
 			}
 			return true;
 		}
+	}
+
+	// Like the resolved handles, this proof belongs to one bound plane. Only called for nonempty runs.
+	private boolean hasUnitRuns(NativeAdjacency view) {
+		if (unitRuns == null) {
+			long keys = view.keyCount();
+			unitRuns = keys > 0 && keys == view.quadCount();
+		}
+		return unitRuns;
 	}
 
 	// A second lookup rarely pays for itself when almost every subject qualifies. Sample

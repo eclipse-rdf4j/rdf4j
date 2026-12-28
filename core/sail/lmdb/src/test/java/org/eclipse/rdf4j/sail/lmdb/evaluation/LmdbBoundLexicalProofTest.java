@@ -31,6 +31,7 @@ import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
@@ -66,6 +67,48 @@ public final class LmdbBoundLexicalProofTest {
 				assertThat(pages.advance()).isTrue();
 			}
 			assertThat(program.candidateRows(pages, pages.rowCount())).isNull();
+		}
+	}
+
+	@Test
+	void languageMissNeedsACertifiedUnitWeightToSkipSize() {
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.queryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var labels = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 8192D, null,
+				new PatternPlan.Population(8192, -1, -1));
+		var recipe = LmdbNativeStringMatcher.compile("helmet", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		long key = LmdbNativePagePredicate.Language.membershipKey("fr", row);
+		when(source.hasTrigramMembership(11, key)).thenReturn(true);
+		for (int weight : new int[] { 1, 3, 0 }) {
+			var view = mock(NativeAdjacency.class);
+			when(view.lexicalCandidates("helmet", false)).thenReturn(new long[] { 42 });
+			when(view.find(42)).thenReturn(7L);
+			when(view.lexicalPositionOfRun(7)).thenReturn(0L);
+			when(view.trigramDecisionAt(key, 0)).thenReturn(-1);
+			// Equal totals do not prove a unit weight if a logical key may have an empty run.
+			when(view.keysImplyNonEmptyRuns()).thenReturn(weight != 0);
+			when(view.keyCount()).thenReturn(2L);
+			when(view.quadCount()).thenReturn(weight == 3 ? 4L : 2L);
+			when(view.size(7)).thenReturn((long) weight);
+			var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
+			candidates.useLanguageMembership(labels, new LmdbNativeLexicalCandidates.LanguageGuard(false, "fr"), row);
+			var filter = mock(NativeBooleanFilter.class);
+			assertThat(candidates.advance(view, row, 1, filter)).isFalse();
+			if (weight == 1) {
+				verify(view, never()).size(anyLong());
+			} else {
+				verify(view).size(7);
+			}
+			if (weight > 0) {
+				verify(filter).recordPageOutcome(false, weight);
+			}
+			verifyNoMoreInteractions(filter);
+			verify(view, never()).trigramPosition(anyLong());
 		}
 	}
 
@@ -199,6 +242,12 @@ public final class LmdbBoundLexicalProofTest {
 		if (skipped) {
 			verify(filter, never()).acceptRun(eq(row), anyLong());
 			verify(filter).recordPageOutcome(false, weight);
+			// The absent plane has one statement per incoming key. The positive plane has a two-owner hit.
+			if (plane.keysImplyNonEmptyRuns() && plane.keyCount() == plane.quadCount()) {
+				verify(view, never()).size(anyLong());
+			} else {
+				verify(view).size(plane.find(id));
+			}
 		} else {
 			verify(filter).acceptRun(row, weight);
 		}
