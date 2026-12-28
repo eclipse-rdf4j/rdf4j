@@ -45,6 +45,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private long[] ids;
 	private final LmdbUnicodeWindows windows = new LmdbUnicodeWindows();
 	private int[] entries;
+	// Occupied (fingerprint, start) pairs followed by the rank bit stream.
+	private long[] packed;
+	private int features;
+	private int rankBits;
 	// Only private, growing fragments can spill. Published arrays remain sorted and heap-backed.
 	private LmdbAdjacencyMemoryAccount buildAccount;
 	private Slab slab;
@@ -533,8 +537,129 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			}
 		}
 		used = out;
+		packRanks(null);
 		sealed = true;
 		return true;
+	}
+
+	// Optional before publication. A refusal leaves the complete sorted posting intact.
+	private void packRanks(LmdbAdjacencyMemoryAccount restoring) {
+		int width = Integer.SIZE - Integer.numberOfLeadingZeros(roots - 1);
+		long words = ((long) used * width + 63) >>> 6;
+		int groups = 0;
+		int previous = -1;
+		for (int i = 0; i < used; i++) {
+			if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+				return;
+			}
+			int feature = entries[i] & ~ordinalMask;
+			if (feature != previous) {
+				previous = feature;
+				groups++;
+				if (32 + (words + groups) * Long.BYTES >= (long) used * Integer.BYTES) {
+					return;
+				}
+			}
+		}
+		long growth = 32 + (words + groups) * Long.BYTES;
+		try (var scratch = restoring == null ? null : restoring.tryReserveLexicalScratch(growth)) {
+			long before = charge.bytes();
+			if ((restoring != null && scratch == null) || !charge.tryGrowSearchHeap(growth)) {
+				return;
+			}
+			try {
+				long[] target = new long[Math.toIntExact(words + groups)];
+				int group = 0;
+				previous = -1;
+				for (int i = 0; i < used; i++) {
+					if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+						return;
+					}
+					int entry = entries[i];
+					int feature = entry & ~ordinalMask;
+					if (feature != previous) {
+						target[group++] = ((long) feature << 32) | i;
+						previous = feature;
+					}
+					long rank = entry & ordinalMask;
+					long bit = (long) i * width;
+					int word = groups + (int) (bit >>> 6);
+					int shift = (int) bit & 63;
+					target[word] |= rank << shift;
+					if (shift + width > Long.SIZE) {
+						target[word + 1] |= rank >>> (Long.SIZE - shift);
+					}
+				}
+				long oldBytes = (long) entries.length * Integer.BYTES;
+				rankBits = width;
+				features = groups;
+				packed = target;
+				entries = null;
+				charge.adjustTo(before + growth - oldBytes);
+			} finally {
+				if (packed == null) {
+					charge.adjustTo(before);
+				}
+			}
+		}
+	}
+
+	private int rankAt(int index) {
+		if (packed == null) {
+			return entries[index] & ordinalMask;
+		}
+		long bit = (long) index * rankBits;
+		int word = features + (int) (bit >>> 6);
+		int shift = (int) bit & 63;
+		long rank = packed[word] >>> shift;
+		if (shift + rankBits > Long.SIZE) {
+			rank |= packed[word + 1] << (Long.SIZE - shift);
+		}
+		return (int) rank & ((1 << rankBits) - 1);
+	}
+
+	private void copyIds(int start, long[] target, int out, int count) {
+		int end = out + count;
+		if (packed == null) {
+			while (out < end) {
+				target[out++] = ids[entries[start++] & ordinalMask];
+			}
+			return;
+		}
+		if (rankBits == 16) {
+			while ((start & 3) != 0 && out < end) {
+				target[out++] = ids[rankAt(start++)];
+			}
+			while (out + 4 <= end) {
+				long word = packed[features + (start >>> 2)];
+				target[out++] = ids[(char) word];
+				target[out++] = ids[(char) (word >>> 16)];
+				target[out++] = ids[(char) (word >>> 32)];
+				target[out++] = ids[(int) (word >>> 48)];
+				start += 4;
+			}
+		} else {
+			// Three adjacent ranks need at most 54 bits. Read a second word only on a crossing.
+			int width = rankBits;
+			int mask = (1 << width) - 1;
+			long bit = (long) start * width;
+			while (out + 3 <= end) {
+				int word = features + (int) (bit >>> 6);
+				int shift = (int) bit & 63;
+				long ranks = packed[word] >>> shift;
+				if (shift + 3 * width > Long.SIZE) {
+					ranks |= packed[word + 1] << (Long.SIZE - shift);
+				}
+				target[out++] = ids[(int) ranks & mask];
+				target[out++] = ids[(int) (ranks >>> width) & mask];
+				target[out++] = ids[(int) (ranks >>> (2 * width)) & mask];
+				start += 3;
+				bit += 3 * width;
+			}
+		}
+		while (out < end) {
+			target[out++] = ids[rankAt(start++)];
+		}
 	}
 
 	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
@@ -548,11 +673,19 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			}
 			out.writeLong(ids[i]);
 		}
+		int group = 0;
 		for (int i = 0; i < used; i++) {
 			if ((i & 4095) == 0) {
 				LmdbSnapshotCodec.checkCancelled();
 			}
-			out.writeInt(entries[i]);
+			if (packed == null) {
+				out.writeInt(entries[i]);
+			} else {
+				if (group + 1 < features && (int) packed[group + 1] == i) {
+					group++;
+				}
+				out.writeInt((int) (packed[group] >>> 32) | rankAt(i));
+			}
 		}
 	}
 
@@ -600,6 +733,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				previous = entry;
 			}
 			restored.used = events;
+			restored.packRanks(account);
+			LmdbSnapshotCodec.checkCancelled();
 			restored.sealed = true;
 			return restored;
 		} finally {
@@ -610,6 +745,19 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private int lowerBound(long value) {
+		if (packed != null) {
+			int left = 0;
+			int right = features;
+			while (left < right) {
+				int mid = (left + right) >>> 1;
+				if ((packed[mid] >>> 32) < value) {
+					left = mid + 1;
+				} else {
+					right = mid;
+				}
+			}
+			return left == features ? used : (int) packed[left];
+		}
 		int lo = 0;
 		int hi = used;
 		while (lo < hi) {
@@ -704,7 +852,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 
 		int rank(int lane) {
-			return entries[batchStart + lane] & ordinalMask;
+			return rankAt(batchStart + lane);
 		}
 
 		@Override
@@ -718,15 +866,13 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			if (count > 0 && checkpoint instanceof LexicalPostingProbe demand) {
 				count = Math.min(count, Math.max(1, demand.preferredBatchSize()));
 			}
-			for (int i = 0; i < count; i++) {
-				if ((i & 255) == 0) {
-					if (checkpoint != null) {
-						checkpoint.run();
-					} else if (Thread.currentThread().isInterrupted()) {
-						throw new CancellationException("Interrupted while reading compact postings");
-					}
+			for (int i = 0; i < count; i += 256) {
+				if (checkpoint != null) {
+					checkpoint.run();
+				} else if (Thread.currentThread().isInterrupted()) {
+					throw new CancellationException("Interrupted while reading compact postings");
 				}
-				output[i] = ids[entries[probe.start + position + i] & ordinalMask];
+				copyIds(probe.start + position + i, output, i, Math.min(256, count - i));
 			}
 			// A failed checkpoint must leave the entire unreturned prefix available.
 			batchStart = probe.start + position;
@@ -741,9 +887,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return null;
 		}
 		long[] result = new long[probe.size];
-		for (int i = 0; i < result.length; i++) {
-			result[i] = ids[entries[probe.start + i] & ordinalMask];
-		}
+		copyIds(probe.start, result, 0, result.length);
 		return result;
 	}
 

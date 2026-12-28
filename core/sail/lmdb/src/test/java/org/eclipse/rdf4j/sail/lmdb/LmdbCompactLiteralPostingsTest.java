@@ -32,6 +32,32 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
 class LmdbCompactLiteralPostingsTest {
 	@Test
+	void sealedListsPayOnlyForRankBitsAndOccupiedFeatures() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		for (int roots : new int[] { 256, 257, 4097, 65536, 65537, 131073, 262143 }) {
+			try (var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+				char[] ordinary = "abc".toCharArray();
+				char[] rare = "xyz".toCharArray();
+				long last = ValueIds.createId(ValueIds.T_LITERAL, roots);
+				for (int rank = 0; rank < roots; rank++) {
+					long id = ValueIds.createId(ValueIds.T_LITERAL, rank + 1);
+					assertThat(owner.add(id, id == last ? rare : ordinary, 3)).isTrue();
+				}
+				assertThat(owner.seal()).isTrue();
+				assertThat(owner.candidates("xyz", false)).containsExactly(last);
+				assertThat(owner.candidates("zzz", false)).isEmpty();
+				assertThat(owner.eventCount()).isEqualTo(roots);
+				int bits = Integer.SIZE - Integer.numberOfLeadingZeros(roots - 1);
+				long payload = ((long) bits * roots + 7) / 8;
+				assertThat(owner.bytes()).as("roots=%s", roots)
+						.isLessThanOrEqualTo(roots * Long.BYTES + payload + 384);
+				assertThat(account.totalChargedBytes()).isEqualTo(owner.bytes());
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void publishesCandidatesForSmallLiteralOwners(@TempDir File directory) throws Exception {
 		checkCandidates(directory, false);
 	}

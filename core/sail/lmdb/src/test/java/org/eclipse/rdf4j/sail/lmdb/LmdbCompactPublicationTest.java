@@ -66,7 +66,10 @@ class LmdbCompactPublicationTest {
 			assertThat(fragment.seal()).isTrue();
 			assertThat(fragment.candidates("abc", false)).containsExactly(id(0), id(roots / 2));
 			assertThat(fragment.candidates("xyz", false)).containsExactly(id(roots - 1));
-			assertThat(fragment.bytes()).isEqualTo(256L + 8L * roots + 4L * (32 * roots + 1));
+			// aaa occurs on every root, abc/bca/caa on two roots and aax/axy/xyz on the last.
+			assertThat(fragment.eventCount()).isEqualTo(roots + 9);
+			long rankWords = (12L * (roots + 9) + 63) / 64;
+			assertThat(fragment.bytes()).isEqualTo(256L + 8L * roots + 32L + 8L * (7 + rankWords));
 			assertThat(parent.totalChargedBytes()).isEqualTo(fragment.bytes());
 		}
 		assertThat(account.totalChargedBytes()).isZero();
