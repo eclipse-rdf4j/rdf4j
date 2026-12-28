@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -27,21 +29,217 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralFilter.MaskTree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ResolvedLexicalBatches;
 import org.junit.jupiter.api.Test;
 
 public final class LmdbBoundLexicalProofTest {
+	private static final class PositionedStream implements ResolvedLexicalBatches {
+		private int emitted;
+		private int resolvedReads;
+		private int ordinaryReads;
+		private int mergedReads;
+		private long firstHandle = 7001;
+
+		@Override
+		public long mergedHandles() {
+			mergedReads++;
+			return resolvedReads == 1 ? 3000 : 1;
+		}
+
+		@Override
+		public int applyAsInt(long[] ids) {
+			ordinaryReads++;
+			return fill(ids, null);
+		}
+
+		@Override
+		public int readResolved(long[] ids, long[] handles) {
+			resolvedReads++;
+			return fill(ids, handles);
+		}
+
+		private int fill(long[] ids, long[] handles) {
+			int count = Math.min(ids.length, 4097 - emitted);
+			for (int i = 0; i < count; i++) {
+				ids[i] = ++emitted;
+				if (handles != null) {
+					handles[i] = emitted == 1 ? firstHandle : 7000L + emitted;
+				}
+			}
+			return count;
+		}
+	}
+
+	@Test
+	void resolvedPageStreamKeepsHandlesAcrossRefills() {
+		checkRefill(true);
+	}
+
+	@Test
+	void idOnlyWrapperStillResolvesItsOwnHandles() {
+		checkRefill(false);
+	}
+
+	private static void checkRefill(boolean direct) {
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		var row = postingRow(target);
+		var view = mock(NativeAdjacency.class);
+		var stream = new PositionedStream();
+		ToIntFunction<long[]> batches = direct ? stream : stream::applyAsInt;
+		var probes = new AtomicInteger();
+		when(view.find(anyLong())).thenAnswer(call -> {
+			probes.incrementAndGet();
+			return 7000L + (long) call.getArgument(0);
+		});
+		var candidates = pageStream(view, row, batches);
+		var filter = mock(NativeBooleanFilter.class);
+		var verified = new AtomicInteger();
+		when(filter.acceptRun(eq(row), anyLong())).thenAnswer(call -> {
+			long id = row.slots[0];
+			assertEquals(verified.incrementAndGet(), id);
+			assertEquals(id, (long) call.getArgument(1));
+			return id == 1 || id >= 4096;
+		});
+		for (int id : new int[] { 1, 4096, 4097 }) {
+			assertThat(candidates.advance(view, row, 0, filter)).isTrue();
+			assertThat(candidates.id()).isEqualTo(id);
+			assertThat(candidates.handle()).isEqualTo(7000L + id);
+			assertThat(candidates.weight()).isEqualTo(id);
+		}
+		assertThat(candidates.advance(view, row, 0, filter)).isFalse();
+		assertThat(verified.get()).isEqualTo(4097);
+		assertThat(probes.get()).isEqualTo(direct ? 0 : 4097);
+		assertThat(stream.resolvedReads).isEqualTo(direct ? 3 : 0);
+		assertThat(stream.ordinaryReads).isEqualTo(direct ? 0 : 3);
+		assertThat(stream.mergedReads).isEqualTo(direct ? 2 : 0);
+		assertThat(target.getLongMetricActual("lexicalResolvedHandlesActual")).isEqualTo(direct ? 4097 : -1);
+		assertThat(target.getLongMetricActual("lexicalMergedHandlesActual")).isEqualTo(direct ? 3001 : -1);
+	}
+
+	@Test
+	void alternatingResolutionDoesNotReuseAStaleHandle() {
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		var row = postingRow(target);
+		var view = mock(NativeAdjacency.class);
+		when(view.find(2)).thenReturn(7002L);
+		var stream = new ResolvedLexicalBatches() {
+			private int next;
+
+			@Override
+			public int applyAsInt(long[] ids) {
+				throw new AssertionError("Cannot reopen a partially consumed stream");
+			}
+
+			@Override
+			public int readResolved(long[] ids, long[] handles) {
+				if (next == 3) {
+					return 0;
+				}
+				ids[0] = ++next;
+				if (hasResolvedHandles()) {
+					handles[0] = 7000L + next;
+				}
+				return 1;
+			}
+
+			@Override
+			public boolean hasResolvedHandles() {
+				return next != 2;
+			}
+		};
+		var candidates = pageStream(view, row, stream);
+		var filter = mock(NativeBooleanFilter.class);
+		when(filter.acceptRun(eq(row), anyLong())).thenReturn(true);
+		for (int id = 1; id <= 3; id++) {
+			assertThat(candidates.advance(view, row, 0, filter)).isTrue();
+			assertThat(candidates.id()).isEqualTo(id);
+			assertThat(candidates.handle()).isEqualTo(7000L + id);
+			assertThat(candidates.weight()).isEqualTo(id);
+		}
+		assertThat(candidates.advance(view, row, 0, filter)).isFalse();
+		verify(view).find(2);
+		verify(view, never()).find(1);
+		verify(view, never()).find(3);
+		assertThat(target.getLongMetricActual("lexicalResolvedHandlesActual")).isEqualTo(2);
+		assertThat(target.getLongMetricActual("lexicalMergedHandlesActual")).isNegative();
+	}
+
+	@Test
+	void boundedDemandKeepsTheLazyIdLookup() {
+		var row = postingRow(null);
+		row.demand = NativeRowDemand.FIRST;
+		var view = mock(NativeAdjacency.class);
+		var stream = new PositionedStream();
+		when(view.find(1L)).thenReturn(7001L);
+		var candidates = pageStream(view, row, stream);
+		var filter = mock(NativeBooleanFilter.class);
+		when(filter.acceptRun(row, 1)).thenReturn(true);
+		assertThat(candidates.advance(view, row, 0, filter)).isTrue();
+		assertThat(candidates.handle()).isEqualTo(7001);
+		assertThat(stream.resolvedReads).isZero();
+		assertThat(stream.ordinaryReads).isOne();
+		verify(view).find(1L);
+	}
+
+	@Test
+	void absentHandleSkipsTheResidualButIncompleteHandleFailsWithoutReplay() {
+		for (long handle : new long[] { NativeAdjacency.NOT_FOUND, NativeAdjacency.NOT_COVERED, 0 }) {
+			var row = postingRow(null);
+			var view = mock(NativeAdjacency.class);
+			var stream = new PositionedStream();
+			stream.firstHandle = handle;
+			var candidates = pageStream(view, row, stream);
+			var filter = mock(NativeBooleanFilter.class);
+			when(filter.acceptRun(row, 2)).thenReturn(true);
+			if (handle == NativeAdjacency.NOT_FOUND) {
+				assertThat(candidates.advance(view, row, 0, filter)).isTrue();
+				assertThat(candidates.id()).isEqualTo(2);
+				verify(filter).acceptRun(row, 2);
+			} else {
+				assertThrows(IllegalStateException.class, () -> candidates.advance(view, row, 0, filter));
+			}
+			verifyNoMoreInteractions(filter);
+			verify(view, never()).find(anyLong());
+			verify(view, never()).size(handle);
+			assertThat(stream.mergedReads).isZero();
+			assertThat(stream.ordinaryReads).isZero();
+		}
+	}
+
+	private static RowState postingRow(SingletonSet target) {
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance(), target);
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		return row;
+	}
+
+	private static LmdbNativeLexicalCandidates pageStream(NativeAdjacency view, RowState row,
+			ToIntFunction<long[]> batches) {
+		when(view.lexicalCandidateBatches(eq("helmet"), eq(false), any())).thenReturn(batches);
+		when(view.lexicalPositionOfRun(anyLong())).thenReturn(-1L);
+		when(view.size(anyLong())).thenAnswer(call -> (long) call.getArgument(0) - 7000L);
+		var recipe = LmdbNativeStringMatcher.compile("helmet", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		return LmdbNativeLexicalCandidates.resolvePage(view, recipe, row, null, null);
+	}
+
 	public static void assertWildcardWindow(NativeLmdbQuerySource.WildcardAdjacency planes, long predicate) {
 		int ordinal = planes.predicateOrdinal(predicate);
 		assertThat(ordinal).isNotNegative();

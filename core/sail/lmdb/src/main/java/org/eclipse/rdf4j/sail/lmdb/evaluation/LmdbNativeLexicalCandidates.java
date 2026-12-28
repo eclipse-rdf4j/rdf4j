@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetada
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ResolvedLexicalBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -1431,6 +1432,7 @@ final class LmdbNativeLexicalCandidates {
 	private final long[] ids;
 	private final long[] handles;
 	private final ToIntFunction<long[]> batches;
+	private ResolvedLexicalBatches resolved;
 	private ProbeWork probes;
 	private boolean checkedBatch;
 	private long languageKey;
@@ -4465,7 +4467,13 @@ final class LmdbNativeLexicalCandidates {
 
 	static LmdbNativeLexicalCandidates resolvePage(NativeAdjacency view, Recipe recipe, RowState row,
 			Start start, Reservation memory) {
-		return resolve(view, recipe, row, null, 0, start, null, null, memory);
+		var result = resolve(view, recipe, row, null, 0, start, null, null, memory);
+		// Only the final stream can certify matching handles. Do not resolve a full batch ahead of LIMIT.
+		if (result != null && result.batches instanceof ResolvedLexicalBatches stream
+				&& !row.remainingDemand().bounded()) {
+			result.resolved = stream;
+		}
+		return result;
 	}
 
 	private static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
@@ -5022,22 +5030,36 @@ final class LmdbNativeLexicalCandidates {
 			NativeBooleanFilter filter, int copies) {
 		while (true) {
 			if (++index >= size) {
-				if (batches == null || (size = batches.applyAsInt(ids)) == 0) {
+				if (batches == null) {
 					return false;
 				}
+				size = resolved != null ? resolved.readResolved(ids, handles) : batches.applyAsInt(ids);
+				if (size == 0) {
+					return false;
+				}
+				if (size < 0 || size > ids.length) {
+					throw new IllegalStateException("Invalid lexical batch size: " + size);
+				}
 				index = 0;
-				checkedBatch = false;
+				checkedBatch = resolved != null && resolved.hasResolvedHandles();
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", size);
+				if (checkedBatch && row.telemetryTarget != null && row.telemetryTarget.isRuntimeTelemetryEnabled()) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalResolvedHandlesActual", size);
+					long merged = resolved.mergedHandles();
+					if (merged > 0) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMergedHandlesActual", merged);
+					}
+				}
 			}
 			row.cancellation.poll(index);
 			if (batches != null && !checkedBatch) {
 				handles[index] = view.find(ids[index]);
-				if (handles[index] != NativeAdjacency.NOT_FOUND && handles[index] <= 0) {
-					throw new IllegalStateException("Incomplete lookup on a guaranteed lexical candidate stream");
-				}
 			}
 			if (handles[index] == NativeAdjacency.NOT_FOUND) {
 				continue;
+			}
+			if (handles[index] <= 0) {
+				throw new IllegalStateException("Incomplete lookup on a guaranteed lexical candidate stream");
 			}
 			if (probes != null) {
 				probes.visit(view.rootPageToken(handles[index]));

@@ -4800,8 +4800,33 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					new BatchEstimate(strategy, pointWork, mergeWork, Math.max(0L, span), 1), from, end);
 		}
 
+		/**
+		 * Resolve one sorted posting frame when merging costs less than independent probes. Returns the number of hits,
+		 * or -1 without writing references for a lazy fallback. Unlike findBatch, a decline cannot heat the point-probe
+		 * promotion policy.
+		 */
+		@InternalUseOnly
+		public int tryMergeOrdered(long[] keys, int count, long[] references, Runnable poll) {
+			ensureOpen();
+			Objects.checkFromIndexSize(0, count, keys.length);
+			Objects.checkFromIndexSize(0, count, references.length);
+			if (keys == references || exactReady || affine || count == 0 || count > MAX_ORDERED_MORSEL_KEYS
+					|| !unsignedNondecreasing(keys, 0, count)) {
+				return -1;
+			}
+			OrderedMorselPlan plan = planOrderedMorsel(keys, 0, count);
+			return plan.estimate().strategy() == BatchStrategy.ORDERED_MERGE
+					? findSortedMorsel(keys, 0, count, references, 0, plan.fromOrdinal(), plan.endOrdinal(), poll)
+					: -1;
+		}
+
 		private int findSortedMorsel(long[] keys, int keyOffset, int count, long[] references, int referenceOffset,
 				long from, long end) {
+			return findSortedMorsel(keys, keyOffset, count, references, referenceOffset, from, end, null);
+		}
+
+		private int findSortedMorsel(long[] keys, int keyOffset, int count, long[] references, int referenceOffset,
+				long from, long end, Runnable poll) {
 			Arrays.fill(references, referenceOffset, referenceOffset + count, 0L);
 			if (count == 0 || rowCount == 0) {
 				return 0;
@@ -4811,6 +4836,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return 0;
 			}
 			KeyCursor cursor = new KeyCursor(owner, partition, false, from, end);
+			cursor.setOrdinalWindowPoll(poll);
 			boolean ready = cursor.advance();
 			int query = 0;
 			int found = 0;

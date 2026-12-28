@@ -665,6 +665,35 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void postingMergeDeclinesWithoutConsumingAndPreservesExactCoordinates() {
+		var rows = irregularRows(12000);
+		try (var index = build(1, 0, 0, rows); var lookup = index.partitionLookup(0, 0)) {
+			var ids = new long[4096];
+			var refs = new long[ids.length];
+			Arrays.fill(refs, -7);
+			for (int i = 0; i < 64; i++) {
+				ids[i] = rows.get(i * 180).row;
+			}
+			assertThat(lookup.tryMergeOrdered(ids, 64, refs, null)).isEqualTo(-1);
+			ids[63] = ids[0];
+			assertThat(lookup.tryMergeOrdered(ids, 64, refs, null)).isEqualTo(-1);
+			assertThat(refs).containsOnly(-7L);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = rows.get(999 + i).row;
+			}
+			ids[1] = ids[0];
+			ids[2] = ids[0] + 1;
+			assertThatThrownBy(() -> lookup.tryMergeOrdered(ids, ids.length, refs, () -> {
+				throw new IllegalStateException("cancel");
+			})).isInstanceOf(IllegalStateException.class).hasMessage("cancel");
+			assertThat(lookup.tryMergeOrdered(ids, ids.length, refs, null)).isEqualTo(ids.length - 1);
+			for (int i = 0; i < ids.length; i++) {
+				assertThat(refs[i]).isEqualTo(index.findLocalReference(0, 0, ids[i]));
+			}
+		}
+	}
+
+	@Test
 	void orderedBatchPlannerMergesCompactMorselsAndPointProbesSparseOnes() {
 		List<Row> rows = irregularRows(12_000);
 		try (ImmutablePagedQuadCsfIndex index = build(1, 0, 0, rows);

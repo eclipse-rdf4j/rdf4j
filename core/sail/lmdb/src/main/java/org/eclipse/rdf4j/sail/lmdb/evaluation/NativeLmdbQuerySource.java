@@ -1646,6 +1646,29 @@ public interface NativeLmdbQuerySource {
 		}
 
 		/**
+		 * Optional same-view handles for a lexical candidate stream. Both reads advance one shared cursor. Wrappers may
+		 * preserve this capability only if they preserve the ID/handle correspondence and binding.
+		 */
+		@InternalUseOnly
+		interface ResolvedLexicalBatches extends ToIntFunction<long[]> {
+			/**
+			 * Fill the ID buffer and optionally the corresponding handles in two 4096-entry buffers. Return zero at
+			 * exhaustion. A resolved handle must be the positive result of find on this binding or NOT_FOUND.
+			 */
+			int readResolved(long[] ids, long[] handles);
+
+			/** False leaves the entire last batch of IDs for lazy lookup. Ignore all handle lanes in that case. */
+			default boolean hasResolvedHandles() {
+				return true;
+			}
+
+			/** Number of handles obtained by ordered merge in the last resolved batch, for telemetry only. */
+			default long mergedHandles() {
+				return 0;
+			}
+		}
+
+		/**
 		 * Optional continuation for a search too large for one array. Each call fills the start of a 4096-ID buffer and
 		 * returns its size, or zero at exhaustion. The complete stream contains each candidate once. Only views
 		 * guaranteeing covered lookups until close may supply this cursor. The caller checks visibility and evaluates

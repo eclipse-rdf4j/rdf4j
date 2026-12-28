@@ -243,11 +243,86 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		ensureOpen();
 		if (basePostingKeysVisible()) {
-			return super.lexicalCandidateBatches(needle, lower, checkpoint);
+			var batches = super.lexicalCandidateBatches(needle, lower, checkpoint);
+			return baseOnly && baseKeys != null && baseCsf != null
+					&& plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					&& batches instanceof LexicalPostingBatches postings
+							? new OrderedPostingRuns(postings, checkpoint)
+							: batches;
 		}
 		return applicableGenerationCount == overlays.generationCount()
 				? correctedBatches(overlays, needle, lower, checkpoint)
 				: null;
+	}
+
+	// The ordinary posting stream remains available to joins, composites and bounded consumers.
+	// Bind outside the telemetry wrapper so its pricing and physical read counters stay intact.
+	private final class OrderedPostingRuns implements LexicalPostingBatches, ResolvedLexicalBatches {
+		private final LexicalPostingBatches postings;
+		private final Runnable checkpoint;
+		private final ImmutablePagedQuadCsfIndex.KeyDomain keys = baseKeys;
+		private final long boundPredicate = predicate;
+		private int merged = -1;
+
+		OrderedPostingRuns(LexicalPostingBatches postings, Runnable checkpoint) {
+			this.postings = postings;
+			this.checkpoint = checkpoint;
+		}
+
+		private void checkBinding() {
+			ensureOpen();
+			if (!baseOnly || keys != baseKeys || predicate != boundPredicate) {
+				throw new IllegalStateException("Posting stream used after predicate rebind");
+			}
+		}
+
+		@Override
+		public long minimumPostingReads() {
+			return postings.minimumPostingReads();
+		}
+
+		@Override
+		public boolean visitDriver(LongConsumer visitor) {
+			checkBinding();
+			return postings.visitDriver(visitor);
+		}
+
+		@Override
+		public int applyAsInt(long[] ids) {
+			checkBinding();
+			return postings.applyAsInt(ids);
+		}
+
+		@Override
+		public boolean hasResolvedHandles() {
+			return merged >= 0;
+		}
+
+		@Override
+		public long mergedHandles() {
+			return merged;
+		}
+
+		@Override
+		public int readResolved(long[] ids, long[] handles) {
+			merged = -1;
+			int count = applyAsInt(ids);
+			if (count < 64) {
+				return count;
+			}
+			checkBinding();
+			// Frames may overlap. Price each independently and preserve lazy lookups
+			// when this frame is sparse, unordered or already has a cheaper lookup.
+			int hits = partitionLookup().tryMergeOrdered(ids, count, handles, checkpoint);
+			if (hits >= 0) {
+				for (int i = 0; i < count; i++) {
+					long reference = handles[i];
+					handles[i] = reference == 0 ? NOT_FOUND : packHandle(0, sources[0].packCsfHandle(reference));
+				}
+				merged = hits;
+			}
+			return count;
+		}
 	}
 
 	@Override

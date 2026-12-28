@@ -77,6 +77,19 @@ class LmdbMappedStreamIntersectionTest {
 			assertThat(postings.profile("rst", false).maximumIds()).isOne();
 			direct.eagerFoldingForTest(false);
 			reader.begin(IsolationLevels.SNAPSHOT);
+			var dense = (SailTupleQuery) reader.prepareTupleQuery(
+					"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'qzx')) }");
+			dense.setIncludeInferred(false);
+			dense.setLmdbResultCacheRequested(false);
+			try (var result = dense.evaluate()) {
+				assertThat(result.stream().map(row -> row.getValue("o")).toList())
+						.containsExactlyInAnyOrderElementsOf(
+								labels.stream().filter(l -> l.getLabel().contains("qzx")).toList());
+			}
+			var plan = dense.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(4500);
+			assertThat(work(plan, "lexicalResolvedHandlesActual")).isEqualTo(4500);
+			assertThat(work(plan, "lexicalMergedHandlesActual")).isGreaterThan(4096);
 			check(reader, false);
 			try (var writer = repo.getConnection()) {
 				var label = VF.createIRI("urn:label");
