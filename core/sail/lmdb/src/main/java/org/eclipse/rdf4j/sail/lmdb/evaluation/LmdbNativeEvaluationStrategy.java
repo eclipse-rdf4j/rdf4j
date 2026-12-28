@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,6 +45,9 @@ import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Count;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
@@ -53,9 +58,11 @@ import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
@@ -65,6 +72,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -183,8 +191,12 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		private final Dataset dataset;
 		private boolean hasOrder;
 		private boolean nullableDefaultContext;
-		/** The context variable of the query's only pattern, when its projection drops it and no operator reads it. */
-		private String hiddenDefaultContext;
+		/** Default-graph patterns with a context variable of their own, judged once the whole tree has been visited. */
+		private List<StatementPattern> contextPatterns = List.of();
+		/** Context variables that no operator reads and that a projection drops, when that holds for all of them. */
+		private Set<String> hiddenDefaultContexts = Set.of();
+		/** Whether an operator between a hidden context and the query result does more than drop or skip rows. */
+		private boolean hiddenBelowOperators;
 		private LmdbPreparedFunctions.TupleCalls tupleCalls = LmdbPreparedFunctions.TupleCalls.NONE;
 		private boolean insideService;
 		private boolean mayHaveLabeledEffects;
@@ -196,6 +208,9 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 			this.expression = expression;
 			this.dataset = dataset;
 			expression.visit(this);
+			if (!contextPatterns.isEmpty()) {
+				admitDefaultContexts();
+			}
 		}
 
 		@Override
@@ -206,42 +221,94 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 
 		@Override
 		public void meet(StatementPattern pattern) {
-			if (!nullableDefaultContext && pattern.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS) {
-				String name = TupleExprs.contextOnlyBindingName(pattern);
-				if (name != null && TupleExprs.canScanDefaultContext(pattern, dataset)) {
-					if (hidesContextAtOutput(pattern, name)) {
-						hiddenDefaultContext = name;
-					} else {
-						nullableDefaultContext = true;
-					}
+			if (pattern.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS
+					&& TupleExprs.contextOnlyBindingName(pattern) != null
+					&& TupleExprs.canScanDefaultContext(pattern, dataset)) {
+				if (contextPatterns.isEmpty()) {
+					contextPatterns = new ArrayList<>(1);
 				}
+				contextPatterns.add(pattern);
 			}
 			super.meet(pattern);
 		}
 
-		/** A direct projection can drop the nullable slot before any operator can read or fill it. */
-		private boolean hidesContextAtOutput(StatementPattern pattern, String name) {
-			if (!(pattern.getParentNode() instanceof Projection projection) || projection.getArg() != pattern
-					|| projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
+		/**
+		 * The context variable of a default-graph pattern stays unbound for a statement of the default graph. The
+		 * variable is hidden, and the pattern can be scanned without it, if nothing in the query can tell: no other
+		 * node names the variable, a projection above the pattern drops it, and no operator below that projection looks
+		 * at whole rows. One context that is not hidden keeps the query on the generic route.
+		 */
+		private void admitDefaultContexts() {
+			var occurrences = new ContextNameOccurrences(contextPatterns);
+			expression.visit(occurrences);
+			Set<String> hidden = new HashSet<>();
+			for (StatementPattern pattern : contextPatterns) {
+				String name = TupleExprs.contextOnlyBindingName(pattern);
+				if (!occurrences.onlyInItsPattern(name) || !projectionDropsContext(pattern)) {
+					nullableDefaultContext = true;
+					return;
+				}
+				hidden.add(name);
+			}
+			hiddenDefaultContexts = hidden;
+		}
+
+		/** The caller has checked that the projection does not name the context of the pattern. */
+		private boolean projectionDropsContext(StatementPattern pattern) {
+			QueryModelNode child = pattern;
+			while (child != expression && !(child.getParentNode() instanceof Projection)) {
+				QueryModelNode parent = child.getParentNode();
+				if (!readsOnlyNamedBindings(parent)) {
+					return false;
+				}
+				hiddenBelowOperators = true;
+				child = parent;
+			}
+			if (child == expression) {
+				return false;
+			}
+			Projection projection = (Projection) child.getParentNode();
+			if (projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
 				return false;
 			}
 			for (var element : projection.getProjectionElemList().getElements()) {
-				if (name.equals(element.getName()) || name.equals(element.getProjectionAlias().orElse(null))
-						|| element.getSourceExpression() != null) {
+				if (element.getSourceExpression() != null) {
 					return false;
 				}
 			}
-			// Keep the generic route across joins, subqueries and callbacks, including hidden inputs.
-			QueryModelNode child = projection;
+			// Keep the generic route when the projection is a subquery, whose result other operators join.
+			child = projection;
 			while (child != expression) {
 				if (!(child.getParentNode() instanceof UnaryTupleOperator parent) || parent.getArg() != child
 						|| !(parent instanceof QueryRoot || parent instanceof Distinct || parent instanceof Reduced
-								|| parent instanceof Slice)) {
+								|| parent instanceof Slice || parent instanceof Order)) {
 					return false;
 				}
+				hiddenBelowOperators |= parent instanceof Order;
 				child = parent;
 			}
 			return true;
+		}
+
+		/**
+		 * Operators whose result, apart from the bindings they pass on, depends only on variables their algebra names.
+		 * DISTINCT, REDUCED, COUNT(DISTINCT *) and custom aggregates see whole rows. A nested pattern of EXISTS, a path
+		 * or a SERVICE is not reached through these operators either.
+		 */
+		private static boolean readsOnlyNamedBindings(QueryModelNode operator) {
+			Class<?> type = operator.getClass();
+			if (type == Group.class) {
+				for (GroupElem element : ((Group) operator).getGroupElements()) {
+					AggregateOperator aggregate = element.getOperator();
+					if (aggregate instanceof AggregateFunctionCall
+							|| aggregate instanceof Count count && count.isDistinct() && count.getArg() == null) {
+						return false;
+					}
+				}
+				return true;
+			}
+			return type == Join.class || type == LeftJoin.class || type == Union.class || type == Difference.class
+					|| type == Filter.class || type == Extension.class || type == Order.class || type == Slice.class;
 		}
 
 		@Override
@@ -285,6 +352,74 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 
 		private boolean hasLabeledEffects() {
 			return labeledScope() != LabeledScope.NONE;
+		}
+	}
+
+	/** Counts the nodes of a query that name one of the given patterns' context variables. */
+	private static final class ContextNameOccurrences extends AbstractQueryModelVisitor<RuntimeException> {
+		private final Map<String, Integer> counts = new HashMap<>();
+		/** An operator this visitor does not know may read any variable. */
+		private boolean unknownReads;
+
+		private ContextNameOccurrences(List<StatementPattern> patterns) {
+			for (StatementPattern pattern : patterns) {
+				counts.put(TupleExprs.contextOnlyBindingName(pattern), 0);
+			}
+		}
+
+		private boolean onlyInItsPattern(String name) {
+			return !unknownReads && counts.get(name) == 1;
+		}
+
+		private void named(String name) {
+			counts.computeIfPresent(name, (ignored, count) -> count + 1);
+		}
+
+		@Override
+		public void meet(Var variable) {
+			named(variable.getName());
+			super.meet(variable);
+		}
+
+		@Override
+		public void meet(ProjectionElem element) {
+			named(element.getName());
+			element.getProjectionAlias().ifPresent(this::named);
+			super.meet(element);
+		}
+
+		@Override
+		public void meet(ExtensionElem element) {
+			named(element.getName());
+			super.meet(element);
+		}
+
+		@Override
+		public void meet(Group group) {
+			group.getGroupBindingNames().forEach(this::named);
+			super.meet(group);
+		}
+
+		@Override
+		public void meet(GroupElem element) {
+			named(element.getName());
+			super.meet(element);
+		}
+
+		@Override
+		public void meet(BindingSetAssignment values) {
+			// A row can bind a name that the header does not declare, and a row source that can be read only once
+			// does not tell its names.
+			unknownReads |= !values.hasRepeatableBindingSets();
+			Set<String> names = new HashSet<>(values.getDeclaredBindingNames());
+			names.addAll(values.getPossibleBindingNames());
+			names.forEach(this::named);
+			super.meet(values);
+		}
+
+		@Override
+		public void meetOther(QueryModelNode node) {
+			unknownReads = true;
 		}
 	}
 
@@ -1136,17 +1271,22 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		} else if (!nativeSource.hasStatementsInSource()) {
 			outcome = LmdbNativeAggregateCompiler.CompileOutcome.unsupported("known-empty-source");
 		} else {
-			if (admission.hiddenDefaultContext != null) {
-				QueryEvaluationStep scan = compileWithoutHiddenContext(expr, context, admission.hiddenDefaultContext,
-						finalTupleResult);
+			if (!admission.hiddenDefaultContexts.isEmpty()) {
+				QueryEvaluationStep scan = compileWithoutHiddenContexts(expr, context, admission, finalTupleResult);
 				if (scan != null) {
 					return scan;
 				}
 			}
-			outcome = ScopedValue.where(rootAdmission, admission)
-					.call(() -> finalTupleResult
-							? LmdbNativeAggregateCompiler.compileFinalTupleResult(expr, context, this, nativeSource)
-							: LmdbNativeAggregateCompiler.compileRoot(expr, context, this, nativeSource));
+			if (admission.hiddenBelowOperators) {
+				// Only the copy without the variable has a native form: the variable itself can still be unbound.
+				outcome = LmdbNativeAggregateCompiler.CompileOutcome.unsupported("native-binding-assignment-scope");
+			} else {
+				outcome = ScopedValue.where(rootAdmission, admission)
+						.call(() -> finalTupleResult
+								? LmdbNativeAggregateCompiler.compileFinalTupleResult(expr, context, this,
+										nativeSource)
+								: LmdbNativeAggregateCompiler.compileRoot(expr, context, this, nativeSource));
+			}
 		}
 		if (outcome.isSupported()) {
 			return fullRowOriginBoundary(expr, outcome.step(), context, originAdmission);
@@ -1154,6 +1294,7 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		// A declined root with labels needs one label table across all its generic operators and callbacks.
 		// Suppress interior native claims, which would create a second table for the same solution occurrence.
 		LmdbNativeEvaluationStrategy hostCompiler = forceRootGeneric || labeledOrderScope || nullableContextScope
+				|| admission.hiddenBelowOperators
 				|| "bind-target-occupied".equals(outcome.reason())
 				|| "bind-target-physical-result".equals(outcome.reason())
 				|| admission.hasLabeledEffects() ? genericOnlyView() : this;
@@ -1161,22 +1302,25 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	}
 
 	/**
-	 * Compiles a query over one pattern whose context variable no operator reads on a copy without the variable. The
-	 * default graph leaves the variable unbound, which the native physical grammar cannot represent for a runtime
-	 * selector; without the variable the same scan returns the same rows, one per matching graph.
+	 * Compiles a query with context variables that no operator reads on a copy without these variables. The default
+	 * graph leaves such a variable unbound, which the native physical grammar cannot represent for a runtime selector;
+	 * without the variable the same scan returns the same rows, one per matching graph.
 	 *
 	 * @return null when the copy has no native plan
 	 */
-	private QueryEvaluationStep compileWithoutHiddenContext(TupleExpr expr, QueryEvaluationContext context,
-			String contextName, boolean finalTupleResult) {
+	private QueryEvaluationStep compileWithoutHiddenContexts(TupleExpr expr, QueryEvaluationContext context,
+			RootAdmission admission, boolean finalTupleResult) {
 		TupleExpr copy = expr.clone();
-		// Both correspondences are positional, so they are recorded before the variable is removed.
+		// Both correspondences are positional, so they are recorded before the variables are removed.
 		NativeGraphFusion.linkLogicalOrigins(expr, copy);
 		NativeValuePositionAnalysis positions = copyValuePositions(expr, copy);
 		copy.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(StatementPattern pattern) {
-				pattern.replaceChildNode(pattern.getContextVar(), null);
+				String name = TupleExprs.contextOnlyBindingName(pattern);
+				if (name != null && admission.hiddenDefaultContexts.contains(name)) {
+					pattern.replaceChildNode(pattern.getContextVar(), null);
+				}
 			}
 		});
 		var outcome = ScopedValue.where(rootAdmission, new RootAdmission(copy, context.getDataset()))
@@ -1187,8 +1331,10 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		if (!outcome.isSupported()) {
 			return null;
 		}
-		var step = new NativeHiddenContextStep(outcome.step(), contextName,
-				() -> hostGenericRoot(expr, context, this, "supplied-default-context"));
+		// Below other operators a supplied context keeps the generic route of a context that is not hidden.
+		var step = new NativeHiddenContextStep(outcome.step(), admission.hiddenDefaultContexts,
+				() -> hostGenericRoot(expr, context, admission.hiddenBelowOperators ? genericOnlyView() : this,
+						"supplied-default-context"));
 		if (LmdbNativeExplain.recordsExecutionPaths(expr)) {
 			LmdbNativeExplain.mark(expr, outcome.kind(), step.nativePhysicalPlan());
 		}
