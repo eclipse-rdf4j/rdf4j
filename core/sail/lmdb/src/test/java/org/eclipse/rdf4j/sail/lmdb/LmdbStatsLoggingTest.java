@@ -128,8 +128,8 @@ class LmdbStatsLoggingTest {
 				assertThat(snapshots(Level.TRACE)).containsExactly(before, after);
 				assertThat(events(Level.TRACE).getFirst().getFormattedMessage())
 						.contains("before writes", dataDir.toString());
-				assertThat(after.valueDatabases().get("main").entries())
-						.isGreaterThan(before.valueDatabases().get("main").entries());
+				assertThat(after.valueDatabases().get(ValueRecords.LOOKUP_DATABASE).entries())
+						.isGreaterThan(before.valueDatabases().get(ValueRecords.LOOKUP_DATABASE).entries());
 				assertThat(after.tripleDatabases().get("contexts").entries()).isEqualTo(1);
 				assertThat(events(Level.TRACE).getLast().getFormattedMessage()).contains("after commit");
 

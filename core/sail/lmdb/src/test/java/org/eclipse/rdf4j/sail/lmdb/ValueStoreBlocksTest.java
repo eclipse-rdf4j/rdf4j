@@ -19,7 +19,6 @@ import static org.lwjgl.system.MemoryUtil.NULL;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
 import static org.lwjgl.util.lmdb.LMDB.MDB_RDONLY;
-import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_get;
@@ -29,9 +28,11 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_env_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_create;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_open;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_set_maxdbs;
+import static org.lwjgl.util.lmdb.LMDB.mdb_stat;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -40,8 +41,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.function.ToLongBiFunction;
 import java.util.zip.CRC32;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -56,21 +59,23 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.util.lmdb.MDBStat;
 import org.lwjgl.util.lmdb.MDBVal;
 
-/** Storage of the ID to value records of new stores in blocks. */
+/** Storage of the ID to value records of new stores in blocks, and of their lookup entries. */
 class ValueStoreBlocksTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
+	private static final String LOOKUPS = ValueRecords.LOOKUP_DATABASE;
 
 	@TempDir
 	Path directory;
 
 	@Test
-	void newStoreKeepsNoIdRecordsInTheMainDatabase() throws Exception {
+	void newStoreKeepsNoValuesInTheMainDatabase() throws Exception {
 		Map<Long, Value> stored = storeInOneTransaction(values(2_000));
 
-		assertThat(idRecordsInMainDatabase(directory)).isZero();
+		assertThat(valueEntriesInMainDatabase(directory)).isZero();
 		assertReadable(stored);
 	}
 
@@ -98,7 +103,7 @@ class ValueStoreBlocksTest {
 		} finally {
 			store.close();
 		}
-		assertThat(idRecordsInMainDatabase(directory)).isZero();
+		assertThat(valueEntriesInMainDatabase(directory)).isZero();
 		assertReadable(stored);
 	}
 
@@ -132,6 +137,30 @@ class ValueStoreBlocksTest {
 		assertReadable(stored);
 	}
 
+	/** LMDB only fills its pages if every new key is the last one of its database. */
+	@Test
+	void firstImportFillsTheLookupPages() throws Exception {
+		LmdbStore sail = new LmdbStore(directory.toFile(), new LmdbStoreConfig());
+		SailRepository repository = new SailRepository(sail);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.begin(IsolationLevels.NONE);
+			IRI predicate = VF.createIRI("urn:test:predicate");
+			for (int i = 0; i < 20_000; i++) {
+				connection.add(VF.createIRI("urn:test:", "s" + i), predicate,
+						VF.createLiteral("a text that needs a hash " + i));
+			}
+			connection.commit();
+			assertThat(sail.getBackingStore().initialRunImportsCompleted()).isEqualTo(1);
+		} finally {
+			repository.shutDown();
+		}
+
+		assertThat(valueEntriesInMainDatabase(directory)).isZero();
+		assertThat(LmdbCompatibilityFixtures.nativeValueEntryCount(directory, LOOKUPS)).isGreaterThan(40_000);
+		assertThat(fill(directory, LOOKUPS)).isGreaterThan(0.9);
+		LmdbStore.verifyStoreOffline(directory.toFile(), new LmdbStoreConfig());
+	}
+
 	@Test
 	void bulkLoaderWritesBlocks() throws Exception {
 		Path target = directory.resolve("bulk");
@@ -152,8 +181,9 @@ class ValueStoreBlocksTest {
 				.load(new ByteArrayInputStream(input.toString().getBytes(StandardCharsets.UTF_8)), "urn:test:",
 						RDFFormat.NTRIPLES);
 
-		assertThat(idRecordsInMainDatabase(target)).isZero();
+		assertThat(valueEntriesInMainDatabase(target)).isZero();
 		assertThat(LmdbCompatibilityFixtures.nativeValueEntryCount(target, "values-iri")).isLessThan(120);
+		assertThat(fill(target, LOOKUPS)).isGreaterThan(0.85);
 		LmdbStore.verifyStoreOffline(target.toFile(), new LmdbStoreConfig());
 		SailRepository repository = new SailRepository(new LmdbStore(target.toFile(), new LmdbStoreConfig()));
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -185,6 +215,10 @@ class ValueStoreBlocksTest {
 		assertThatThrownBy(() -> LmdbStore.verifyStoreOffline(directory.toFile(), config))
 				.hasStackTraceContaining("Record of a legacy ValueStore in the main database");
 		LmdbCompatibilityFixtures.nativePut(directory, null, legacyKey, null);
+		LmdbCompatibilityFixtures.nativePut(directory, null, record, legacyKey);
+		assertThatThrownBy(() -> LmdbStore.verifyStoreOffline(directory.toFile(), config))
+				.hasStackTraceContaining("Record of a legacy ValueStore in the main database");
+		LmdbCompatibilityFixtures.nativePut(directory, null, record, null);
 		assertThatCode(() -> LmdbStore.verifyStoreOffline(directory.toFile(), config)).doesNotThrowAnyException();
 
 		LmdbCompatibilityFixtures.putNativeValueRecord(directory, id, null);
@@ -257,7 +291,23 @@ class ValueStoreBlocksTest {
 		return new ValueStore(directory.resolve("values").toFile(), new LmdbStoreConfig());
 	}
 
-	private static long idRecordsInMainDatabase(Path store) throws IOException {
+	/** Entries with values, IDs or hashes as key. The main database also has the names of all others. */
+	private static long valueEntriesInMainDatabase(Path store) throws IOException {
+		return scan(store, null, (key, value) -> key.get(0) <= ValueStoreRecordCodec.HASHID_KEY ? 1 : 0).sum();
+	}
+
+	/** The share of the leaf pages of a database that is in use. */
+	private static double fill(Path store, String database) throws IOException {
+		// Each entry has a header of eight bytes, a pointer of two bytes and an even length.
+		Scan scan = scan(store, database, (key, value) -> (8 + key.remaining() + value.remaining() + 1 & ~1) + 2);
+		return scan.sum() / (double) (scan.leafPages() * (scan.pageSize() - 16));
+	}
+
+	private record Scan(long sum, long leafPages, long pageSize) {
+	}
+
+	private static Scan scan(Path store, String name, ToLongBiFunction<ByteBuffer, ByteBuffer> entry)
+			throws IOException {
 		long env = NULL;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			PointerBuffer handle = stack.mallocPointer(1);
@@ -267,21 +317,20 @@ class ValueStoreBlocksTest {
 			E(mdb_env_open(env, store.resolve("values").toString(), MDB_NOTLS | MDB_RDONLY, 0664));
 			return LmdbUtil.readTransaction(env, (inner, txn) -> {
 				var database = inner.mallocInt(1);
-				E(mdb_dbi_open(txn, (String) null, 0, database));
+				assertThat(mdb_dbi_open(txn, name, 0, database)).as("database %s", name).isEqualTo(MDB_SUCCESS);
+				MDBStat stat = MDBStat.malloc(inner);
+				E(mdb_stat(txn, database.get(0), stat));
 				PointerBuffer pointer = inner.mallocPointer(1);
 				E(mdb_cursor_open(txn, database.get(0), pointer));
 				long cursor = pointer.get(0);
 				try {
-					MDBVal key = MDBVal.calloc(inner)
-							.mv_data(inner.bytes(new byte[] { ValueStoreRecordCodec.ID_KEY }));
+					MDBVal key = MDBVal.calloc(inner);
 					MDBVal value = MDBVal.calloc(inner);
-					long records = 0;
-					int rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
-					while (rc == MDB_SUCCESS && key.mv_data().get(0) == ValueStoreRecordCodec.ID_KEY) {
-						records++;
-						rc = mdb_cursor_get(cursor, key, value, MDB_NEXT);
+					long sum = 0;
+					while (mdb_cursor_get(cursor, key, value, MDB_NEXT) == MDB_SUCCESS) {
+						sum += entry.applyAsLong(key.mv_data(), value.mv_data());
 					}
-					return records;
+					return new Scan(sum, stat.ms_leaf_pages(), stat.ms_psize());
 				} finally {
 					mdb_cursor_close(cursor);
 				}

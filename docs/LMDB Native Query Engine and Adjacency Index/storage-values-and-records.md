@@ -2,7 +2,7 @@
 
 This document covers the persistent value identity contract for the pinned `LMDB Native Query Engine and Adjacency Index` branch. The key files are [`ValueIds`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueIds.java), [`ValueStore`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueStore.java), [`ValueStoreRecordCodec`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueStoreRecordCodec.java), [`Varint`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/Varint.java), and [`StoreProperties`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/StoreProperties.java).
 
-**Branch delta and prerequisites:** changed storage code introduces writer-marked ordered numeric IDs, tagged core-datatype literal references, lowercase language-tag writing for new stores, and the durable retired-ID/recovery path. Existing format-2 stores retain their prior format and encodings, and the base LMDB dictionary/statement-key model remains the persistence contract; the following format details are needed before changing either writer or reader.
+**Branch delta and prerequisites:** changed storage code introduces writer-marked ordered numeric IDs, tagged core-datatype literal references, lowercase language-tag writing for new stores, and the durable retired-ID/recovery path. Existing format-2 stores are converted when they are opened, and the base LMDB dictionary/statement-key model remains the persistence contract; the following format details are needed before changing either writer or reader.
 
 ## Value IDs: bit fields and ordering
 
@@ -18,15 +18,15 @@ Examples: URI type `1`, ordinal `42` is `(42 << 7) | 2 = 5378`; extracting type 
 
 New stores record `numeric-id-encoding=ordered-v1` when the ordered numeric writer is enabled (the config default is enabled). For the nine signed integer families, the ordered type codes are `36..44`, and the payload is `value + 2^55`, supporting the signed range `[-2^55, 2^55)`. Comparing payloads as unsigned-position values therefore has the same order as comparing the represented integers, and order-preserving varint encoding keeps threshold ranges contiguous within each encoded type. Legacy stores without this property continue using their prior ZigZag numeric IDs: the property selects new ID minting, not a rewrite of existing dictionary keys. IDs remain self-describing, so both forms may be read from one store.
 
-Eligible stored literals in a new format-11 store can use a tagged reference ID: the ordinary dictionary ordinal is shifted left six bits, and the low six value-field bits carry a stable datatype tag. Tags currently cover 53 core XSD/RDF/GEO datatypes. A tag is used only when the datatype is eligible and the ordinal fits; zero means use the ordinary literal reference. Existing format-2 stores keep minting old untagged references and are not upgraded in place. This preserves already-persisted ID identity. Consult `coreDatatypeTag`, `createCoreLiteralReferenceId`, and `referenceOrdinal` in [`ValueIds.java`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueIds.java#L218) before adding or renumbering a tag.
+Eligible stored literals in a new format-11 store can use a tagged reference ID: the ordinary dictionary ordinal is shifted left six bits, and the low six value-field bits carry a stable datatype tag. Tags currently cover 53 core XSD/RDF/GEO datatypes. A tag is used only when the datatype is eligible and the ordinal fits; zero means use the ordinary literal reference. Format-2 stores have old untagged references. Their values get new IDs when the store is converted. Consult `coreDatatypeTag`, `createCoreLiteralReferenceId`, and `referenceOrdinal` in [`ValueIds.java`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueIds.java#L218) before adding or renumbering a tag.
 
 ## `store.properties` and compatibility
 
-The repository root contains `store.properties`. Every new, empty repository uses format 11, including when optional query optimizations and accelerators are disabled. Existing format-2 repositories retain their format and writer capabilities. The following properties record index lists and writer capabilities.
+The repository root contains `store.properties`. Every new, empty repository uses format 11, including when optional query optimizations and accelerators are disabled. Existing format-2 repositories are converted to format 11 when they are opened, see [`Format2Conversion`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/Format2Conversion.java). The following properties record index lists and writer capabilities.
 
 | Property | Current meaning | Compatibility behavior |
 | --- | --- | --- |
-| `version` | Top-level LMDB store version. | Startup accepts persisted formats 2 and 11 without upgrading format 2. It rejects unsupported versions and inconsistent metadata before opening writers. It is not the CSF or bulk-manifest version. |
+| `version` | Top-level LMDB store version. | Startup accepts persisted format 11 and converts format 2. It rejects unsupported versions and inconsistent metadata before opening writers. It is not the CSF or bulk-manifest version. |
 | `triple-indexes` | Statement-index field orders in the triple environment. | An explicit requested set can trigger index reindexing; an omitted set reuses existing indexes or the new-store default. |
 | `triple-term-indexes` | RDF-star term index field orders in the value environment. | Defaults are applied to new stores; existing configured indexes are retained unless a differing nonempty request triggers reindex. |
 | `numeric-id-encoding=ordered-v1` | New inline numeric IDs use biased order encoding. | Absent means legacy ZigZag for new writes; existing IDs are self-describing and are not rewritten. |
@@ -45,7 +45,7 @@ Formats 3 to 10 were only written by development and milestone builds such as 6.
 
 ## Dictionary records
 
-The value environment's unnamed main database contains the direction from a value to its ID: a record-data key, or its hash, maps to an ID. The opposite direction, from an ID to the record bytes, is described in [Records by ID](#records-by-id). `ValueStoreRecordCodec` defines the stable record marker bytes:
+The database `values-lookup` of the value environment contains the direction from a value to its ID: a record-data key, or its hash, maps to an ID. Format 2 keeps these entries in the unnamed main database. The names of all other databases are stored behind them there, so LMDB splits its pages in half even if an import writes the entries in order. With a database of their own, an import fills the pages completely. The opposite direction, from an ID to the record bytes, is described in [Records by ID](#records-by-id). `ValueStoreRecordCodec` defines the stable record marker bytes:
 
 | Marker | Record payload |
 | ---: | --- |
@@ -80,11 +80,11 @@ An IRI is split into namespace and local name. This saves repeated namespace byt
 
 A slot with an empty range has no value. A value that does not fit into the block has an entry of its own, whose key is the key of the block followed by one byte with the slot. This keeps blocks small enough for several of them to share a page. In `values-core-literal` the datatype tag of the ID precedes the record bytes, because the ordinal alone does not identify the ID. An ID with another tag is not found.
 
-The main database of a format-11 store has no entries with an `ID_KEY`. The offline verification rejects them. Inline IDs and triple terms have no record.
+The main database of a format-11 store only has the names of the other databases and the allocation high-water mark. The offline verification rejects entries of values in it. Inline IDs and triple terms have no record.
 
 ### Database names and authoritative rows
 
-The value environment reserves capacity for the basic databases, the five databases with the records by ID (format 11 only), the term-index manifest, and the active and staged generations of the RDF-star term indexes. The named auxiliary databases are `unused_ids`, `free_ids`, `ref_counts`, `retired_ids`, `retired_ids_seq`, and `gc_meta`; the main DB also carries allocator and dictionary records. The triple environment reserves `contexts` plus up to 48 statement indexes (24 explicit and 24 inferred). Default statement field orders for a newly created store are `spoc,posc`; actual persisted properties determine the set used when reopening. Explicit and inferred statement records use distinct named DBs.
+The value environment reserves capacity for the basic databases, `values-lookup` and the five databases with the records by ID (format 11 only), the term-index manifest, and the active and staged generations of the RDF-star term indexes. The named auxiliary databases are `unused_ids`, `free_ids`, `ref_counts`, `retired_ids`, `retired_ids_seq`, and `gc_meta`; the main DB also carries the allocator record. The triple environment reserves `contexts` plus up to 48 statement indexes (24 explicit and 24 inferred). Default statement field orders for a newly created store are `spoc,posc`; actual persisted properties determine the set used when reopening. Explicit and inferred statement records use distinct named DBs.
 
 The 4-field statement-index key is made from the four IDs in the configured field order using the storage order-preserving unsigned varint encoder; `c` is the context ID and a missing default context is encoded according to the store's context mapping. For RDF-star terms, configured `term-*` indexes use subject/predicate/object plus the triple-term ID in a four-varint key. These are physical B-tree keys; never change field order or varint ordering without migration/reindex support. See [`TripleIndex`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/TripleIndex.java), [`IndexKeyWriters`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/util/IndexKeyWriters.java), and index selection/reindex code in [`TripleStore.java`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/TripleStore.java#L320).
 

@@ -4338,7 +4338,7 @@ public class ValueStoreTest {
 					? datatypeRecord
 					: ValueStoreRecordCodec.hashKey(ValueStoreRecordCodec.hash(datatypeRecord));
 			MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(forwardKey));
-			E(mdb_del(txn, openDatabaseWithTxn(txn, null, 0), key, null));
+			E(mdb_del(txn, openDatabaseWithTxn(txn, ValueRecords.LOOKUP_DATABASE, 0), key, null));
 			putUnusedHint(stack, txn, datatypeId);
 			replaceRefCount(stack, txn, datatypeId, 0);
 			return null;
@@ -4681,7 +4681,7 @@ public class ValueStoreTest {
 			key.mv_data(stack.bytes(reverse.length <= ValueStoreRecordCodec.MAX_INLINE_KEY_BYTES ? reverse
 					: ValueStoreRecordCodec.hashKey(ValueStoreRecordCodec.hash(reverse))));
 			assertEquals("The active forward record must remain", MDB_SUCCESS,
-					mdb_get(txn, openDatabaseWithTxn(txn, null, 0), key, data));
+					mdb_get(txn, openDatabaseWithTxn(txn, ValueRecords.LOOKUP_DATABASE, 0), key, data));
 			assertEquals(id, Varint.readUnsigned(data.mv_data(), 1));
 		} else {
 			for (String order : List.of("spoc", "cspo")) {

@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.List;
+import java.util.stream.Stream;
 
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBVal;
@@ -35,9 +36,17 @@ import org.lwjgl.util.lmdb.MDBVal;
  */
 abstract class ValueRecords {
 
+	/**
+	 * Leads from a value or its hash to the ID. Format 2 keeps these entries in the main database. The names of all
+	 * other databases are stored behind them there, so LMDB splits its pages in half even if the entries arrive in
+	 * order.
+	 */
+	static final String LOOKUP_DATABASE = "values-lookup";
+
 	/** Names of the databases that the layout needs in addition to the main database. */
 	static List<String> databaseNames(LmdbStoreFormat format) {
-		return format.isLegacy() ? List.of() : ValueBlocks.DATABASES;
+		return format.isLegacy() ? List.of()
+				: Stream.concat(Stream.of(LOOKUP_DATABASE), ValueBlocks.DATABASES.stream()).toList();
 	}
 
 	/** Creates the databases of a new store within its first write transaction. */
@@ -54,18 +63,27 @@ abstract class ValueRecords {
 		}
 		List<String> names = ValueBlocks.DATABASES;
 		int[] databases = new int[names.size()];
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			IntBuffer handle = stack.mallocInt(1);
-			for (int i = 0; i < databases.length; i++) {
-				int rc = mdb_dbi_open(txn, names.get(i), 0, handle);
-				if (rc == MDB_NOTFOUND) {
-					throw new IOException("Missing named database in values environment: " + names.get(i));
-				}
-				E(rc);
-				databases[i] = handle.get(0);
-			}
+		for (int i = 0; i < databases.length; i++) {
+			databases[i] = openDatabase(txn, names.get(i));
 		}
 		return new ValueBlocks(databases);
+	}
+
+	/** Opens the database that leads from a value to its ID. */
+	static int openLookups(long txn, int mainDbi, LmdbStoreFormat format) throws IOException {
+		return format.isLegacy() ? mainDbi : openDatabase(txn, LOOKUP_DATABASE);
+	}
+
+	private static int openDatabase(long txn, String name) throws IOException {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			IntBuffer handle = stack.mallocInt(1);
+			int rc = mdb_dbi_open(txn, name, 0, handle);
+			if (rc == MDB_NOTFOUND) {
+				throw new IOException("Missing named database in values environment: " + name);
+			}
+			E(rc);
+			return handle.get(0);
+		}
 	}
 
 	/** The databases that contain the records. */

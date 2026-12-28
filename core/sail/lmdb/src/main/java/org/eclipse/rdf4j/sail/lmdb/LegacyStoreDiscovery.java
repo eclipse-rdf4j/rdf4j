@@ -90,7 +90,7 @@ final class LegacyStoreDiscovery {
 	private static final Set<String> VALUE_METADATA_DBS = Set.of("free_ids", "gc_meta", "ref_counts", "unused_ids");
 	private static final Set<String> MODERN_VALUE_METADATA_DBS = Stream
 			.concat(Stream.of("free_ids", "gc_meta", "ref_counts", "unused_ids", "retired_ids", "retired_ids_seq"),
-					ValueBlocks.DATABASES.stream())
+					Stream.concat(Stream.of(ValueRecords.LOOKUP_DATABASE), ValueBlocks.DATABASES.stream()))
 			.collect(Collectors.toUnmodifiableSet());
 	private static final List<String> INDEX_SPECS = indexSpecs();
 	private static final int MAX_STATEMENT_DESCRIPTOR_LENGTH = INDEX_SPECS.size() * 5
@@ -170,13 +170,12 @@ final class LegacyStoreDiscovery {
 							: -1;
 					verifier.validateDictionary(stack, valuesTxn, valuesMain, valuesDatabases);
 					verifier.validateContexts(stack, triplesTxn, triplesDatabases.get("contexts"), valuesTxn,
-							valuesMain,
 							termCspoDatabase);
 					verifier.validateStatementIndexes(stack, triplesTxn, triplesDatabases, statementIndexes, valuesTxn,
-							valuesMain, triplesDatabases.get("contexts"), termCspoDatabase, termSpocDatabase, true);
+							triplesDatabases.get("contexts"), termCspoDatabase, termSpocDatabase, true);
 					verifier.validateStatementIndexes(stack, triplesTxn, triplesDatabases, statementIndexes, valuesTxn,
-							valuesMain, triplesDatabases.get("contexts"), termCspoDatabase, termSpocDatabase, false);
-					verifier.validateTermIndexes(stack, valuesTxn, valuesDatabases, termIndexes, valuesMain,
+							triplesDatabases.get("contexts"), termCspoDatabase, termSpocDatabase, false);
+					verifier.validateTermIndexes(stack, valuesTxn, valuesDatabases, termIndexes,
 							valuesDatabases.get("unused_ids"), termCspoDatabase, termSpocDatabase);
 					if (termCspoDatabase >= 0 && termSpocDatabase >= 0) {
 						verifier.validateTermOwnerGraph(valuesTxn, termSpocDatabase, termCspoDatabase);
@@ -1161,6 +1160,8 @@ final class LegacyStoreDiscovery {
 	private static final class RecordVerifier {
 		private final LmdbStoreFormat format;
 		private final ValueRecords records;
+		/** The database that leads from a value to its ID. */
+		private final int lookups;
 
 		private RecordVerifier(File directory, StoreProperties properties, long valuesTransaction, int valuesMain)
 				throws IOException {
@@ -1168,6 +1169,7 @@ final class LegacyStoreDiscovery {
 					.setInlineLiterals(!"false".equals(properties.inlineLiterals));
 			format = LmdbStoreFormat.resolve(directory, properties, codecConfig);
 			records = ValueRecords.open(valuesTransaction, valuesMain, format);
+			lookups = ValueRecords.openLookups(valuesTransaction, valuesMain, format);
 		}
 
 		private void validateDictionary(MemoryStack stack, long transaction, int mainDatabase,
@@ -1188,7 +1190,7 @@ final class LegacyStoreDiscovery {
 							throw new IOException("Unrecognized named database in values environment: " + name);
 						}
 					} else {
-						validateDictionaryEntry(stack, transaction, mainDatabase, encodedKey, copy(value.mv_data()));
+						validateDictionaryEntry(stack, transaction, encodedKey, copy(value.mv_data()), true);
 					}
 					rc = mdb_cursor_get(cursor, key, value, MDB_NEXT);
 				}
@@ -1199,32 +1201,55 @@ final class LegacyStoreDiscovery {
 				mdb_cursor_close(cursor);
 			}
 			if (!format.isLegacy()) {
+				validateLookups(stack, transaction);
 				try (ValueRecords.Scan scan = records.scan(stack, transaction, 0L)) {
 					while (scan.next()) {
-						validateOwnerPayload(stack, transaction, mainDatabase, scan.id(), copy(scan.value().mv_data()),
-								false);
+						validateOwnerPayload(stack, transaction, scan.id(), copy(scan.value().mv_data()), false);
 					}
 				}
 			}
 		}
 
-		private void validateDictionaryEntry(MemoryStack stack, long transaction, int mainDatabase, byte[] key,
-				byte[] value) throws IOException {
+		private void validateLookups(MemoryStack stack, long transaction) throws IOException {
+			PointerBuffer cursorHandle = stack.mallocPointer(1);
+			E(mdb_cursor_open(transaction, lookups, cursorHandle));
+			long cursor = cursorHandle.get(0);
+			try {
+				MDBVal key = MDBVal.calloc(stack);
+				MDBVal value = MDBVal.calloc(stack);
+				int rc = mdb_cursor_get(cursor, key, value, MDB_FIRST);
+				while (rc == MDB_SUCCESS) {
+					validateDictionaryEntry(stack, transaction, copy(key.mv_data()), copy(value.mv_data()), false);
+					rc = mdb_cursor_get(cursor, key, value, MDB_NEXT);
+				}
+				if (rc != MDB_NOTFOUND) {
+					E(rc);
+				}
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+		}
+
+		private void validateDictionaryEntry(MemoryStack stack, long transaction, byte[] key, byte[] value,
+				boolean inMainDatabase) throws IOException {
 			if (key.length == 0) {
 				throw new IOException("Empty key in ValueStore main database");
 			}
 			int type = Byte.toUnsignedInt(key[0]);
+			if (!format.isLegacy()) {
+				// Only the allocation metadata is part of the main database, and only the lookup entries are not.
+				if (inMainDatabase && type <= HASH_ID_KEY) {
+					throw new IOException("Record of a legacy ValueStore in the main database");
+				} else if (!inMainDatabase && (type == ID_KEY || type > HASH_ID_KEY)) {
+					throw new IOException("Unrecognized record in the lookup database of the ValueStore");
+				}
+			}
 			switch (type) {
 			case URI_VALUE, LITERAL_VALUE, BNODE_VALUE, NAMESPACE_VALUE -> validateReverseEntry(stack, transaction,
-					mainDatabase, key, value);
-			case ID_KEY -> {
-				if (!format.isLegacy()) {
-					throw new IOException("Record of a legacy ValueStore in the main database");
-				}
-				validateOwnerPayload(stack, transaction, mainDatabase, decodeIdKey(key), value, false);
-			}
-			case HASH_KEY -> validateHashEntry(stack, transaction, mainDatabase, key, value);
-			case HASH_ID_KEY -> validateHashIdEntry(stack, transaction, mainDatabase, key, value);
+					key, value);
+			case ID_KEY -> validateOwnerPayload(stack, transaction, decodeIdKey(key), value, false);
+			case HASH_KEY -> validateHashEntry(stack, transaction, key, value);
+			case HASH_ID_KEY -> validateHashIdEntry(stack, transaction, key, value);
 			case NEXT_ID_KEY -> {
 				if (format.isLegacy()) {
 					throw new IOException("Format-6 allocation metadata is present in a legacy ValueStore");
@@ -1238,7 +1263,7 @@ final class LegacyStoreDiscovery {
 			}
 		}
 
-		private void validateReverseEntry(MemoryStack stack, long transaction, int mainDatabase, byte[] key,
+		private void validateReverseEntry(MemoryStack stack, long transaction, byte[] key,
 				byte[] value) throws IOException {
 			if (key.length > MAX_SHORT_VALUE_KEY) {
 				throw new IOException("Long ValueStore values must use hashed reverse keys");
@@ -1248,10 +1273,10 @@ final class LegacyStoreDiscovery {
 			if (owner == null || !Arrays.equals(owner, key)) {
 				throw new IOException("ValueStore reverse mapping has no matching owner record");
 			}
-			validateOwnerPayload(stack, transaction, mainDatabase, id, owner, true);
+			validateOwnerPayload(stack, transaction, id, owner, true);
 		}
 
-		private void validateHashEntry(MemoryStack stack, long transaction, int mainDatabase, byte[] key,
+		private void validateHashEntry(MemoryStack stack, long transaction, byte[] key,
 				byte[] value) throws IOException {
 			ByteBuffer encoded = ByteBuffer.wrap(key);
 			encoded.get();
@@ -1264,10 +1289,10 @@ final class LegacyStoreDiscovery {
 			if (owner == null || owner.length <= MAX_SHORT_VALUE_KEY || hash(owner) != expectedHash) {
 				throw new IOException("ValueStore hash mapping has no matching owner record");
 			}
-			validateOwnerPayload(stack, transaction, mainDatabase, id, owner, true);
+			validateOwnerPayload(stack, transaction, id, owner, true);
 		}
 
-		private void validateHashIdEntry(MemoryStack stack, long transaction, int mainDatabase, byte[] key,
+		private void validateHashIdEntry(MemoryStack stack, long transaction, byte[] key,
 				byte[] value) throws IOException {
 			ByteBuffer encoded = ByteBuffer.wrap(key);
 			encoded.get();
@@ -1283,10 +1308,10 @@ final class LegacyStoreDiscovery {
 			if (owner == null || owner.length <= MAX_SHORT_VALUE_KEY || hash(owner) != expectedHash) {
 				throw new IOException("ValueStore collision key has no matching owner record");
 			}
-			validateOwnerPayload(stack, transaction, mainDatabase, id, owner, true);
+			validateOwnerPayload(stack, transaction, id, owner, true);
 		}
 
-		private long validateOwnerPayload(MemoryStack stack, long transaction, int mainDatabase, long id,
+		private long validateOwnerPayload(MemoryStack stack, long transaction, long id,
 				byte[] data, boolean requireLive) throws IOException {
 			int idType = ValueIds.getIdType(id);
 			if (id <= 0 || ValueIds.referenceOrdinal(id) <= 0
@@ -1318,7 +1343,7 @@ final class LegacyStoreDiscovery {
 				dependency = readCanonicalUnsigned(payload);
 				dependencyType = ValueIds.T_URI;
 				if (idType == ValueIds.T_CORE_LITERAL) {
-					validateCoreDatatype(stack, transaction, mainDatabase, id, dependency);
+					validateCoreDatatype(stack, transaction, id, dependency);
 				}
 				if (!payload.hasRemaining()) {
 					throw new IOException("Truncated ValueStore literal record");
@@ -1346,7 +1371,7 @@ final class LegacyStoreDiscovery {
 					expectedType == BNODE_VALUE ? "blank node identifier" : "namespace");
 			default -> throw new IOException("Unexpected ValueStore owner record type");
 			}
-			if (requireLive && !isLiveOwner(stack, transaction, mainDatabase, id, data)) {
+			if (requireLive && !isLiveOwner(stack, transaction, id, data)) {
 				throw new IOException("ValueStore forward dependency has no live reverse mapping");
 			}
 			if (dependency != 0) {
@@ -1358,7 +1383,7 @@ final class LegacyStoreDiscovery {
 				if (requireLive) {
 					byte[] dependencyData = records.copy(transaction, dependencyId);
 					if (dependencyData == null
-							|| !isLiveOwner(stack, transaction, mainDatabase, dependencyId, dependencyData)) {
+							|| !isLiveOwner(stack, transaction, dependencyId, dependencyData)) {
 						throw new IOException("ValueStore owner references a missing or retired dependency");
 					}
 				}
@@ -1366,19 +1391,19 @@ final class LegacyStoreDiscovery {
 			return dependency;
 		}
 
-		private boolean isLiveOwner(MemoryStack stack, long transaction, int mainDatabase, long id, byte[] data)
+		private boolean isLiveOwner(MemoryStack stack, long transaction, long id, byte[] data)
 				throws IOException {
 			stack.push();
 			try {
 				byte[] ownerKey = encodeId(id);
 				if (data.length <= MAX_SHORT_VALUE_KEY) {
-					byte[] reverse = getValue(transaction, mainDatabase, data);
+					byte[] reverse = getValue(transaction, lookups, data);
 					return Arrays.equals(ownerKey, reverse);
 				}
 				ByteBuffer hashKey = stack.malloc(10);
 				hashKey.put(HASH_KEY);
 				Varint.writeUnsigned(hashKey, hash(data));
-				byte[] reverse = getValue(transaction, mainDatabase, copy(hashKey.flip()));
+				byte[] reverse = getValue(transaction, lookups, copy(hashKey.flip()));
 				if (Arrays.equals(ownerKey, reverse)) {
 					return true;
 				}
@@ -1386,14 +1411,14 @@ final class LegacyStoreDiscovery {
 				collisionKey.put(HASH_ID_KEY);
 				Varint.writeUnsigned(collisionKey, hash(data));
 				collisionKey.put(ownerKey);
-				return getValue(transaction, mainDatabase, copy(collisionKey.flip())) != null;
+				return getValue(transaction, lookups, copy(collisionKey.flip())) != null;
 			} finally {
 				stack.pop();
 			}
 		}
 
 		private void validateContexts(MemoryStack stack, long transaction, int contextDatabase, long valuesTxn,
-				int valuesMain, int termCspoDatabase) throws IOException {
+				int termCspoDatabase) throws IOException {
 			if (contextDatabase < 0) {
 				throw new IOException("Missing contexts database in legacy LmdbStore");
 			}
@@ -1413,7 +1438,7 @@ final class LegacyStoreDiscovery {
 						throw new IOException("Malformed context reference record");
 					}
 					if (context != 0) {
-						validateResourceId(stack, valuesTxn, valuesMain, context, termCspoDatabase);
+						validateResourceId(stack, valuesTxn, context, termCspoDatabase);
 					}
 					rc = mdb_cursor_get(cursor, key, value, MDB_NEXT);
 				}
@@ -1426,8 +1451,7 @@ final class LegacyStoreDiscovery {
 		}
 
 		private void validateStatementIndexes(MemoryStack stack, long transaction,
-				Map<String, Integer> databases, Set<String> indexes, long valuesTxn, int valuesMain,
-				int contextsDatabase,
+				Map<String, Integer> databases, Set<String> indexes, long valuesTxn, int contextsDatabase,
 				int termCspoDatabase, int termSpocDatabase, boolean explicit) throws IOException {
 			String base = indexes.stream()
 					.filter(spec -> spec.length() == 4)
@@ -1455,7 +1479,7 @@ final class LegacyStoreDiscovery {
 			try (IndexRows rows = new IndexRows(transaction, baseDatabase, base, false)) {
 				long[] quad;
 				while ((quad = rows.next()) != null) {
-					validateStatementQuad(stack, transaction, valuesTxn, valuesMain, contextsDatabase, termCspoDatabase,
+					validateStatementQuad(stack, transaction, valuesTxn, contextsDatabase, termCspoDatabase,
 							termSpocDatabase, quad);
 					for (String spec : counts.keySet()) {
 						ByteBuffer encoded = scratchKeys.get(spec);
@@ -1507,15 +1531,15 @@ final class LegacyStoreDiscovery {
 		private record StatementPair(long first, long second) implements Serializable {
 		}
 
-		private void validateStatementQuad(MemoryStack stack, long triplesTxn, long valuesTxn, int valuesMain,
-				int contextsDatabase, int termCspoDatabase, int termSpocDatabase, long[] quad) throws IOException {
-			validateResourceId(stack, valuesTxn, valuesMain, quad[TripleIndex.SUBJ_IDX], termCspoDatabase);
-			validateUriId(stack, valuesTxn, valuesMain, quad[TripleIndex.PRED_IDX]);
-			validateObjectId(stack, valuesTxn, valuesMain, quad[TripleIndex.OBJ_IDX], termCspoDatabase,
+		private void validateStatementQuad(MemoryStack stack, long triplesTxn, long valuesTxn, int contextsDatabase,
+				int termCspoDatabase, int termSpocDatabase, long[] quad) throws IOException {
+			validateResourceId(stack, valuesTxn, quad[TripleIndex.SUBJ_IDX], termCspoDatabase);
+			validateUriId(stack, valuesTxn, quad[TripleIndex.PRED_IDX]);
+			validateObjectId(stack, valuesTxn, quad[TripleIndex.OBJ_IDX], termCspoDatabase,
 					termSpocDatabase);
 			long context = quad[TripleIndex.CONTEXT_IDX];
 			if (context != 0) {
-				validateResourceId(stack, valuesTxn, valuesMain, context, termCspoDatabase);
+				validateResourceId(stack, valuesTxn, context, termCspoDatabase);
 				stack.push();
 				try {
 					MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(encodeUnsigned(context)));
@@ -1536,7 +1560,7 @@ final class LegacyStoreDiscovery {
 		}
 
 		private void validateTermIndexes(MemoryStack stack, long transaction, Map<String, Integer> databases,
-				Set<String> indexes, int valuesMain, Integer unusedDatabase, int termCspoDatabase, int termSpocDatabase)
+				Set<String> indexes, Integer unusedDatabase, int termCspoDatabase, int termSpocDatabase)
 				throws IOException {
 			String base = "cspo";
 			Map<String, ByteBuffer> scratchKeys = new HashMap<>();
@@ -1580,14 +1604,14 @@ final class LegacyStoreDiscovery {
 						}
 						if (presentIndexes == indexes.size()) {
 							// A live forward mapping dominates any obsolete unused_ids hint.
-							validateActiveTripleTerm(stack, transaction, valuesMain, quad, termCspoDatabase,
+							validateActiveTripleTerm(stack, transaction, quad, termCspoDatabase,
 									termSpocDatabase);
 						} else if (presentIndexes == 1) {
 							if (!retirementHints.contains(owner)) {
 								throw new IOException(
 										"Retained triple-term row has no authoritative retirement marker");
 							}
-							validateRetainedTripleTerm(stack, transaction, valuesMain, quad, termCspoDatabase,
+							validateRetainedTripleTerm(stack, transaction, quad, termCspoDatabase,
 									retirementHints);
 						} else {
 							throw new IOException("Triple-term forward indexes contain a partial owner mapping");
@@ -1640,40 +1664,40 @@ final class LegacyStoreDiscovery {
 			}
 		}
 
-		private void validateActiveTripleTerm(MemoryStack stack, long transaction, int valuesMain, long[] quad,
+		private void validateActiveTripleTerm(MemoryStack stack, long transaction, long[] quad,
 				int termCspoDatabase, int termSpocDatabase) throws IOException {
-			validateResourceId(stack, transaction, valuesMain, quad[TripleIndex.SUBJ_IDX], termCspoDatabase);
-			validateUriId(stack, transaction, valuesMain, quad[TripleIndex.PRED_IDX]);
-			validateObjectId(stack, transaction, valuesMain, quad[TripleIndex.OBJ_IDX], termCspoDatabase,
+			validateResourceId(stack, transaction, quad[TripleIndex.SUBJ_IDX], termCspoDatabase);
+			validateUriId(stack, transaction, quad[TripleIndex.PRED_IDX]);
+			validateObjectId(stack, transaction, quad[TripleIndex.OBJ_IDX], termCspoDatabase,
 					termSpocDatabase);
 		}
 
-		private void validateRetainedTripleTerm(MemoryStack stack, long transaction, int valuesMain, long[] quad,
+		private void validateRetainedTripleTerm(MemoryStack stack, long transaction, long[] quad,
 				int termCspoDatabase, Set<Long> retirementHints) throws IOException {
-			validateRetainedResourceId(stack, transaction, valuesMain, quad[TripleIndex.SUBJ_IDX], retirementHints);
-			validateRetainedUriId(stack, transaction, valuesMain, quad[TripleIndex.PRED_IDX], retirementHints);
-			validateRetainedObjectId(stack, transaction, valuesMain, quad[TripleIndex.OBJ_IDX], termCspoDatabase,
+			validateRetainedResourceId(stack, transaction, quad[TripleIndex.SUBJ_IDX], retirementHints);
+			validateRetainedUriId(stack, transaction, quad[TripleIndex.PRED_IDX], retirementHints);
+			validateRetainedObjectId(stack, transaction, quad[TripleIndex.OBJ_IDX], termCspoDatabase,
 					retirementHints);
 		}
 
-		private void validateRetainedResourceId(MemoryStack stack, long transaction, int valuesMain, long id,
+		private void validateRetainedResourceId(MemoryStack stack, long transaction, long id,
 				Set<Long> retirementHints) throws IOException {
 			int type = ValueIds.getIdType(id);
 			if (id <= 0 || type != ValueIds.T_URI && type != ValueIds.T_BNODE) {
 				throw new IOException("Invalid RDF resource ID in retained triple-term row");
 			}
-			validateRetainedDictionaryId(stack, transaction, valuesMain, id, retirementHints);
+			validateRetainedDictionaryId(stack, transaction, id, retirementHints);
 		}
 
-		private void validateRetainedUriId(MemoryStack stack, long transaction, int valuesMain, long id,
+		private void validateRetainedUriId(MemoryStack stack, long transaction, long id,
 				Set<Long> retirementHints) throws IOException {
 			if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI) {
 				throw new IOException("Invalid predicate ID in retained triple-term row");
 			}
-			validateRetainedDictionaryId(stack, transaction, valuesMain, id, retirementHints);
+			validateRetainedDictionaryId(stack, transaction, id, retirementHints);
 		}
 
-		private void validateRetainedObjectId(MemoryStack stack, long transaction, int valuesMain, long id,
+		private void validateRetainedObjectId(MemoryStack stack, long transaction, long id,
 				int termCspoDatabase, Set<Long> retirementHints) throws IOException {
 			int type = ValueIds.getIdType(id);
 			if (validateInlineLiteral(id)) {
@@ -1684,21 +1708,21 @@ final class LegacyStoreDiscovery {
 					throw new IOException("Retained triple-term references a missing child term row");
 				}
 			} else if (type == ValueIds.T_URI || type == ValueIds.T_BNODE || ValueIds.isLiteralReference(id)) {
-				validateRetainedDictionaryId(stack, transaction, valuesMain, id, retirementHints);
+				validateRetainedDictionaryId(stack, transaction, id, retirementHints);
 			} else {
 				throw new IOException("Invalid object ID in retained triple-term row");
 			}
 		}
 
-		private void validateRetainedDictionaryId(MemoryStack stack, long transaction, int valuesMain, long id,
+		private void validateRetainedDictionaryId(MemoryStack stack, long transaction, long id,
 				Set<Long> retirementHints) throws IOException {
 			byte[] data = records.copy(transaction, id);
 			if (data == null) {
 				throw new IOException("Retained triple-term references a missing value payload");
 			}
-			long dependency = validateOwnerPayload(stack, transaction, valuesMain, id, data, false);
-			if (isLiveOwner(stack, transaction, valuesMain, id, data)) {
-				validateOwnerPayload(stack, transaction, valuesMain, id, data, true);
+			long dependency = validateOwnerPayload(stack, transaction, id, data, false);
+			if (isLiveOwner(stack, transaction, id, data)) {
+				validateOwnerPayload(stack, transaction, id, data, true);
 				return;
 			}
 			if (!retirementHints.contains(id)) {
@@ -1713,28 +1737,28 @@ final class LegacyStoreDiscovery {
 				if (ValueIds.getIdType(dependency) != dependencyType) {
 					throw new IOException("Retained ValueStore owner has an invalid dependency type");
 				}
-				validateRetainedDictionaryId(stack, transaction, valuesMain, dependency, retirementHints);
+				validateRetainedDictionaryId(stack, transaction, dependency, retirementHints);
 			}
 		}
 
-		private void validateResourceId(MemoryStack stack, long transaction, int mainDatabase, long id,
+		private void validateResourceId(MemoryStack stack, long transaction, long id,
 				int termCspoDatabase) throws IOException {
 			int type = ValueIds.getIdType(id);
 			if (id <= 0 || type != ValueIds.T_URI && type != ValueIds.T_BNODE) {
 				throw new IOException("Invalid RDF resource ID in legacy index");
 			}
-			validateLiveDictionaryId(stack, transaction, mainDatabase, id);
+			validateLiveDictionaryId(stack, transaction, id);
 		}
 
-		private void validateUriId(MemoryStack stack, long transaction, int mainDatabase, long id)
+		private void validateUriId(MemoryStack stack, long transaction, long id)
 				throws IOException {
 			if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI) {
 				throw new IOException("Invalid predicate ID in legacy index");
 			}
-			validateLiveDictionaryId(stack, transaction, mainDatabase, id);
+			validateLiveDictionaryId(stack, transaction, id);
 		}
 
-		private void validateObjectId(MemoryStack stack, long transaction, int mainDatabase, long id,
+		private void validateObjectId(MemoryStack stack, long transaction, long id,
 				int termCspoDatabase, int termSpocDatabase) throws IOException {
 			int type = ValueIds.getIdType(id);
 			if (validateInlineLiteral(id)) {
@@ -1745,16 +1769,16 @@ final class LegacyStoreDiscovery {
 					throw new IOException("Live index references a missing or retired triple-term owner");
 				}
 			} else if (type == ValueIds.T_URI || type == ValueIds.T_BNODE || ValueIds.isLiteralReference(id)) {
-				validateLiveDictionaryId(stack, transaction, mainDatabase, id);
+				validateLiveDictionaryId(stack, transaction, id);
 			} else {
 				throw new IOException("Invalid object ID in legacy index");
 			}
 		}
 
-		private void validateLiveDictionaryId(MemoryStack stack, long transaction, int mainDatabase, long id)
+		private void validateLiveDictionaryId(MemoryStack stack, long transaction, long id)
 				throws IOException {
 			byte[] data = records.copy(transaction, id);
-			if (data == null || !isLiveOwner(stack, transaction, mainDatabase, id, data)) {
+			if (data == null || !isLiveOwner(stack, transaction, id, data)) {
 				throw new IOException("Legacy index references a missing or retired ValueStore owner");
 			}
 		}
@@ -1773,7 +1797,7 @@ final class LegacyStoreDiscovery {
 			return true;
 		}
 
-		private void validateCoreDatatype(MemoryStack stack, long transaction, int mainDatabase, long owner,
+		private void validateCoreDatatype(MemoryStack stack, long transaction, long owner,
 				long dependency) throws IOException {
 			CoreDatatype datatype = ValueIds.coreDatatypeOfCoreLiteral(owner);
 			if (dependency == 0L) {
