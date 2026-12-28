@@ -1213,7 +1213,12 @@ class LmdbDirectAdjacencyQueryTest {
 		try {
 			openPreferStore();
 
-			List<String> messages = appender.list.stream()
+			// The applier thread can still log while this thread reads; an append holds the appender's monitor.
+			List<ILoggingEvent> events;
+			synchronized (appender) {
+				events = List.copyOf(appender.list);
+			}
+			List<String> messages = events.stream()
 					.map(ILoggingEvent::getFormattedMessage)
 					.toList();
 			assertThat(messages).anyMatch(message -> message.contains("Creating in-memory adjacency structures"));
@@ -1856,6 +1861,8 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void admittedWorkerBindsCommittedAdjacencyDuringUncommittedWrite() throws Exception {
 		openPreferStore();
+		long checkpoints = backing.noneIngestionMetrics().checkpoints();
+		var removed = new CountDownLatch(1);
 		var releaseWriter = new CountDownLatch(1);
 		try (var executor = Executors.newSingleThreadExecutor()) {
 			Future<?> writer = null;
@@ -1864,29 +1871,39 @@ class LmdbDirectAdjacencyQueryTest {
 				writer = executor.submit(() -> {
 					try (var connection = (SailRepositoryConnection) repo.getConnection()) {
 						connection.begin(IsolationLevels.NONE);
-						connection.remove(S1, P1, O1);
-						connection.getSailConnection().flush();
+						try {
+							// NONE writes this into the open native transaction at once. A flush would commit it.
+							connection.remove(S1, P1, O1);
+						} finally {
+							removed.countDown();
+						}
 						assertThat(releaseWriter.await(10, TimeUnit.SECONDS)).isTrue();
 						connection.rollback();
 					}
 					return null;
 				});
-				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-				while (!direct.writeTransactionBlocksAdjacency()) {
-					assertThat(System.nanoTime()).as("the writer must dirty the store before the worker binds")
-							.isLessThan(deadline);
-					Thread.onSpinWait();
-				}
+				assertThat(removed.await(30, TimeUnit.SECONDS)).as("the writer finished its removal").isTrue();
+				assertThat(direct.writeTransactionBlocksAdjacency())
+						.as("the writer must dirty the store before the worker binds")
+						.isTrue();
 				try (var worker = source.newProbe();
 						var adjacency = worker.adjacency(p1, true)) {
 					assertThat(adjacency).as("the worker still owns the original committed snapshot").isNotNull();
 					assertThat(adjacency.size(adjacency.find(s1))).isEqualTo(2);
 				}
+				assertThat(direct.writeTransactionBlocksAdjacency()).as("the writer stayed dirty").isTrue();
+				assertThat(backing.noneIngestionMetrics().checkpoints()).as("the writer committed nothing")
+						.isEqualTo(checkpoints);
 			} finally {
 				releaseWriter.countDown();
 				if (writer != null) {
 					writer.get(10, TimeUnit.SECONDS);
 				}
+			}
+			try (var dataset = dataset()) {
+				assertSameRows(dataset.rows(s1, p1, -1, -1), List.of(
+						new long[] { s1, p1, o1, 0 },
+						new long[] { s1, p1, o2, g1 }));
 			}
 		}
 		assertThat(direct.snapshotMetrics().activeViews).isZero();

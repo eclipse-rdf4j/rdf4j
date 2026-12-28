@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -166,37 +167,54 @@ class LmdbDirectAdjacencyOrderedFallbackTest {
 
 	@Test
 	void anUncommittedRemovalKeepsTheRowsAndOrderOfTheSnapshot() throws Exception {
+		CountDownLatch removed = new CountDownLatch(1);
 		CountDownLatch releaseWriter = new CountDownLatch(1);
 		try (var executor = Executors.newSingleThreadExecutor()) {
 			Future<?> writer = null;
+			List<long[]> expected;
 			try (SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
 				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
 				assertThat(source.indexName(StatementOrder.O, ANY, ANY, ANY, ANY)).isEqualTo("direct-o");
-				List<long[]> expected = rows(source.statements(StatementOrder.O, ANY, ANY, ANY, ANY));
+				expected = rows(source.statements(StatementOrder.O, ANY, ANY, ANY, ANY));
+				long checkpoints = backing.noneIngestionMetrics().checkpoints();
 
 				writer = executor.submit(() -> {
 					try (SailRepositoryConnection connection = repository.getConnection()) {
 						connection.begin(IsolationLevels.NONE);
-						connection.remove(F.createIRI(EX, "s1"), null, null);
-						connection.getSailConnection().flush();
+						try {
+							// NONE writes this into the open native transaction at once. A flush would commit it.
+							connection.remove(F.createIRI(EX, "s1"), null, null);
+						} finally {
+							removed.countDown();
+						}
 						assertThat(releaseWriter.await(30, TimeUnit.SECONDS)).isTrue();
 						connection.rollback();
 					}
 					return null;
 				});
-				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-				while (!direct.writeTransactionBlocksAdjacency()) {
-					assertThat(System.nanoTime()).as("the writer must dirty the store").isLessThan(deadline);
-					Thread.onSpinWait();
-				}
+				assertThat(removed.await(30, TimeUnit.SECONDS)).as("the writer finished its removal").isTrue();
+				assertThat(direct.writeTransactionBlocksAdjacency()).as("the writer must dirty the store").isTrue();
+				LmdbAdjacencyMetrics.Snapshot before = direct.snapshotMetrics();
 
 				List<long[]> actual = rows(source.statements(StatementOrder.O, ANY, ANY, ANY, ANY));
+				assertThat(direct.writeTransactionBlocksAdjacency()).as("the writer stayed dirty").isTrue();
+				assertThat(backing.noneIngestionMetrics().checkpoints()).as("the writer committed nothing")
+						.isEqualTo(checkpoints);
+				LmdbAdjacencyMetrics.Snapshot after = direct.snapshotMetrics();
+				assertThat(after.fallbacks(FallbackReason.READ_YOUR_WRITES)).as("the adjacency declined the scan")
+						.isGreaterThan(before.fallbacks(FallbackReason.READ_YOUR_WRITES));
+				assertThat(after.lookupHits).as("the adjacency served nothing").isEqualTo(before.lookupHits);
 				assertSameRowsInOrder(actual, expected, StatementOrder.O);
 			} finally {
 				releaseWriter.countDown();
 				if (writer != null) {
 					writer.get(30, TimeUnit.SECONDS);
 				}
+			}
+			try (SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				List<long[]> afterRollback = rows(
+						((NativeLmdbQuerySource) dataset).statements(StatementOrder.O, ANY, ANY, ANY, ANY));
+				assertSameRowsInOrder(afterRollback, expected, StatementOrder.O);
 			}
 		}
 	}
