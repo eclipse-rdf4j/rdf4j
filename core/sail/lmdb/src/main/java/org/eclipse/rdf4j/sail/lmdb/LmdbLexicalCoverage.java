@@ -139,6 +139,7 @@ final class LmdbLexicalCoverage {
 		boolean unicode;
 		long digits;
 		long compact;
+		long literalRanks;
 		long total;
 
 		long nativeBytes() {
@@ -147,7 +148,8 @@ final class LmdbLexicalCoverage {
 		}
 
 		long sharedBytes() {
-			return total - folded.bytes - wildcard.bytes - mixed.bytes - anchor.bytes - region.bytes - digits - compact;
+			return total - folded.bytes - wildcard.bytes - mixed.bytes - anchor.bytes - region.bytes - digits - compact
+					- literalRanks;
 		}
 
 		void report(String phase, long revision, int slot, int missing, LmdbLexicalAnchors.Layout holes) {
@@ -161,13 +163,13 @@ final class LmdbLexicalCoverage {
 					+ "postingBytes={} heapBytes={} nativeBytes={} sharedBytes={} "
 					+ "foldedBytes={} foldedNativeBytes={} wildcardBytes={} wildcardNativeBytes={} "
 					+ "mixedBytes={} mixedNativeBytes={} anchorBytes={} anchorNativeBytes={} "
-					+ "regionFamily={} regionBytes={} regionNativeBytes={} digitBytes={} compactBytes={} "
+					+ "regionFamily={} regionBytes={} regionNativeBytes={} digitBytes={} compactBytes={} literalRankBytes={} "
 					+ "missingBlocks={} incompleteBuckets={} refusedBuckets={} saturatedBuckets={} discardedBuckets={}",
 					phase, revision, slot / 4, slot % 4, total, total - capacity, capacity, sharedBytes(),
 					folded.bytes, folded.nativeBytes, wildcard.bytes, wildcard.nativeBytes, mixed.bytes,
 					mixed.nativeBytes, anchor.bytes, anchor.nativeBytes,
 					region.bytes == 0 ? "none" : unicode ? "unicode" : "mixed",
-					region.bytes, region.nativeBytes, digits, compact, missing, holes.incompleteBuckets(),
+					region.bytes, region.nativeBytes, digits, compact, literalRanks, missing, holes.incompleteBuckets(),
 					holes.refusedBuckets, holes.saturatedBuckets, holes.discardedBuckets);
 		}
 	}

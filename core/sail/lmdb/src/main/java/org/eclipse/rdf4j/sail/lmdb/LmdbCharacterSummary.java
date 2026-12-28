@@ -310,6 +310,10 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	void recordRetained(LmdbLexicalCoverage.Retained retained) {
 		if (trigrams != null) {
 			trigrams.recordRetained(retained);
+			if (literalRanks != null) {
+				retained.literalRanks = literalRanks.bytes();
+				retained.total += retained.literalRanks;
+			}
 		} else if (compact != null) {
 			// Compact sealing moves any worker spill back to heap before publication.
 			retained.total = retained.compact = compact.bytes();

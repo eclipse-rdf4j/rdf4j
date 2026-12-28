@@ -189,6 +189,11 @@ class LmdbLargePostingPositionTest {
 				assertNotEquals(x.pageCount(), y.pageCount());
 				if (gapInterval > 0) {
 					checkMap(summary.characters.literalRanks(), sorted, x);
+					var retained = new LmdbLexicalCoverage.Retained();
+					summary.characters.recordRetained(retained);
+					try (var empty = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+						assertEquals(summary.characters.bytes() - empty.bytes(), retained.total);
+					}
 				}
 				verifyRanks(x, sorted, hits);
 				verifyRanks(y, sorted, hits);
