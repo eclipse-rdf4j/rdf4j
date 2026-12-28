@@ -25,8 +25,11 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -58,13 +61,63 @@ class LmdbFoldedMultiMergeTest {
 			checkIds(result, roots);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(frameHeaders(account)).isEqualTo((roots - 1) / 4096);
+	}
+
+	private static long frameHeaders(LmdbAdjacencyMemoryAccount account) {
 		// Each packed native frame reserves a 256-byte header. Count only publication work.
-		long headers = mockingDetails(account).getInvocations()
+		return mockingDetails(account).getInvocations()
 				.stream()
 				.filter(call -> call.getMethod().getName().equals("tryChargeSearch")
 						&& call.getArguments().length == 1 && call.getArgument(0).equals(256L))
 				.count();
-		assertThat(headers).isEqualTo((roots - 1) / 4096);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "201", "210", "021", "120", "012", "102" })
+	void shortLanePositionDoesNotChangeMergeWork(String order) {
+		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+		LmdbLanguageHistogram.Worker next = null;
+		// Build in reverse so order is the actual traversal order at publication.
+		for (int i = order.length() - 1; i >= 0; i--) {
+			int lane = order.charAt(i) - '0';
+			next = new LmdbLanguageHistogram.Worker(account, 4, next, slot -> 1L << 23,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL), slot -> false, 0, Long.MAX_VALUE);
+			var part = next.characters(1);
+			int count = lane == 2 ? 5 : REPEATED;
+			for (int j = 0; j < count; j++) {
+				int ordinal = lane == 2 ? j + 1 : 2 * j + lane + 1;
+				part.add(mixedId(ordinal), TEXT, 3, 3, lane + 1);
+			}
+			part.sealPostings();
+		}
+		long weight = 3L * REPEATED + 15;
+		clearInvocations(account);
+		try (var workers = next; var result = workers.combineCharacters(1, weight)) {
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(weight);
+			var stream = result.candidateBatches("abc", true, null);
+			assertThat(stream).isNotNull();
+			var ids = new long[4096];
+			int remaining = 2 * REPEATED;
+			for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+				assertThat(n).isPositive();
+				// Newest frame first, increasing physical IDs inside each frame.
+				remaining -= n;
+				for (int j = 0; j < n; j++) {
+					if (ids[j] != mixedId(remaining + j + 1)) {
+						assertThat(ids[j]).isEqualTo(mixedId(remaining + j + 1));
+					}
+				}
+			}
+			assertThat(remaining).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(frameHeaders(account)).isEqualTo((2 * REPEATED - 1) / 4096);
+	}
+
+	private static long mixedId(int ordinal) {
+		return ordinal <= REPEATED ? ValueIds.createId(ValueIds.T_LITERAL, ordinal)
+				: ValueIds.createCoreLiteralReferenceId(ordinal, CoreDatatype.XSD.STRING);
 	}
 
 	@Test

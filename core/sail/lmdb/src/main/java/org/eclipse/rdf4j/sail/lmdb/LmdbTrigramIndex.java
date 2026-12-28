@@ -2220,7 +2220,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int page = i >>> SHIFT;
 			int slot = i & (WIDTH - 1);
 			var block = first.blocks[page];
-			if (block != null && block.postings[slot] != null && block.postings[slot].multiBatch()) {
+			if (block != null && block.postings[slot] != null) {
 				LmdbLexicalIdSort.checkpoint();
 				long merged = block.mergeInterleaved(inputs, page, slot);
 				if (merged > 0) {
@@ -3248,6 +3248,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private long mergeInterleaved(LmdbTrigramIndex[] inputs, int page, int slot) {
 			long scratchBytes = 32L + inputs.length * 64L;
 			long entries = 0;
+			boolean multiBatch = false;
 			long lower = 0;
 			long upper = -1L;
 			for (var input : inputs) {
@@ -3265,10 +3266,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				lower = Long.compareUnsigned(lower, start) < 0 ? start : lower;
 				upper = Long.compareUnsigned(upper, end) > 0 ? end : upper;
 				entries += list.entries();
+				multiBatch |= list.multiBatch();
 				scratchBytes += WorkerRun.scratchBytes(list, list.entries(), true);
 			}
 			// Leave disjoint histories to zero-copy splicing and small lists to bounded replay.
-			if (Long.compareUnsigned(lower, upper) >= 0 || entries <= (long) MAX_BATCHES * POSTING_LIMIT
+			// The first worker may have only a short tail overlapping much longer peers.
+			if (!multiBatch || Long.compareUnsigned(lower, upper) >= 0 || entries <= (long) MAX_BATCHES * POSTING_LIMIT
 					|| entries > (long) (Integer.MAX_VALUE - 1) * POSTING_LIMIT) {
 				return 0;
 			}
