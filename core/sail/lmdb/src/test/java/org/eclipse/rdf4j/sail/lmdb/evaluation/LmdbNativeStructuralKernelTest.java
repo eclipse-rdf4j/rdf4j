@@ -1550,4 +1550,48 @@ class LmdbNativeStructuralKernelTest {
 		when(pages.rowQuadCount(anyInt())).thenAnswer(call -> weights[(int) keys[call.<Integer>getArgument(0)] - 1]);
 		return StructuralCountCursor.open(adjacency, 0, -1, false, null);
 	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void alignedUnionWidensBeforeAddingOverlappingBranches() {
+		var expression = new Binary(Op.JOIN, new Binary(Op.UNION, A, B), C);
+		var plan = new LmdbNativeStructuralKernel(expression, 3, 2, false);
+		var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+		assertThat(compiled).isNotSameAs(plan);
+		for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+			try {
+				for (int rows : new int[] { (1 << 30) - 1, 1 << 30, Integer.MAX_VALUE }) {
+					var left = mock(NativeAdjacency.RootWordCursor.Ranked.class);
+					var right = mock(NativeAdjacency.RootWordCursor.Ranked.class);
+					var root = mock(NativeAdjacency.RootWordCursor.Ranked.class);
+					when(root.contiguousStart(left)).thenReturn(-1L);
+					when(root.countAligned(left, right, true))
+							.thenReturn(new NativeAdjacency.RootWordCursor.Ranked.SpanCount(rows, rows));
+					try (var a = fullUnitSpan(left, rows);
+							var b = fullUnitSpan(right, rows);
+							var c = fullUnitSpan(root, rows)) {
+						a.countEntries = new StructuralCountCursor.CountEntries();
+						var inputs = new StructuralCountCursor[] { a, b, c };
+						assertThat(kernel.count(inputs, plan::wide)).isEqualTo(BigInteger.valueOf(rows).shiftLeft(1));
+						assertThat(a.countEntries.rootWordRows).isEqualTo(rows);
+					}
+				}
+			} finally {
+				kernel.close();
+			}
+		}
+	}
+
+	private static StructuralCountCursor fullUnitSpan(NativeAdjacency.RootWordCursor.Ranked words, int rows) {
+		var view = mock(NativeAdjacency.class);
+		var pages = mock(AdjacencyPageCursor.class);
+		when(view.openPageCursor()).thenReturn(pages);
+		when(view.openRootWordCursor(0L, -1L, null)).thenReturn(words);
+		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(view.keyCount()).thenReturn((long) rows);
+		when(view.quadCount()).thenReturn((long) rows);
+		when(words.exactKeyCount()).thenReturn(rows);
+		return StructuralCountCursor.open(view, 0L, -1L, false, null);
+	}
 }

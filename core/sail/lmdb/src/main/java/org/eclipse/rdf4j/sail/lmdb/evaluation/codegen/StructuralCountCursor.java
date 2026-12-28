@@ -651,7 +651,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 			if (entries != null) {
 				entries.rootWordRows += span.matches();
 			}
-			return BigInteger.valueOf(span.matches() + span.duplicates());
+			return BigInteger.valueOf((long) span.matches() + span.duplicates());
 		}
 		driver.checkCancelled();
 		long end = start + root.exactKeyCount();
