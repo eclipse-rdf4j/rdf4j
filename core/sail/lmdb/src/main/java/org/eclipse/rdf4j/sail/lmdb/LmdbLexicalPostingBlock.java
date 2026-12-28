@@ -57,14 +57,14 @@ final class LmdbLexicalPostingBlock {
 
 	static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids,
 			LmdbLexicalPostingBlock previous, boolean earlyNative) {
-		return seal(account, ids, null, 0, previous, earlyNative, false);
+		return seal(account, ids, null, 0, previous, earlyNative, false, null);
 	}
 
 	// Borrow the writer's single full ordinal tail only during encoding. Never retain the
 	// array or expand it to a temporary 32 KiB buffer under the last-block budget.
 	static LmdbLexicalPostingBlock sealOrdinals(LmdbAdjacencyMemoryAccount account, int[] ordinals, long common,
 			LmdbLexicalPostingBlock previous, boolean earlyNative) {
-		return seal(account, null, ordinals, common, previous, earlyNative, false);
+		return seal(account, null, ordinals, common, previous, earlyNative, false, null);
 	}
 
 	// A preceding slab may already own the slice. The new tail and block header are
@@ -75,7 +75,7 @@ final class LmdbLexicalPostingBlock {
 
 	static LmdbLexicalPostingBlock sealNativeExtension(LmdbAdjacencyMemoryAccount account, long[] ids, int[] ordinals,
 			long common, LmdbLexicalPostingBlock previous) {
-		return seal(account, ids, ordinals, common, previous, true, true);
+		return seal(account, ids, ordinals, common, previous, true, true, null);
 	}
 
 	// A shared prefix can have a zero ordinal, so inspect its physical type bits.
@@ -92,7 +92,8 @@ final class LmdbLexicalPostingBlock {
 	}
 
 	private static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids, int[] ordinals,
-			long common, LmdbLexicalPostingBlock previous, boolean earlyNative, boolean nativeOnly) {
+			long common, LmdbLexicalPostingBlock previous, boolean earlyNative, boolean nativeOnly,
+			LmdbSnapshotInput restore) {
 		int size = ids == null ? ordinals.length : ids.length;
 		long min = value(ids, ordinals, common, 0), max = min, varying = 0;
 		boolean ascending = previous == null || previous.ordered && Long.compareUnsigned(previous.last, min) < 0;
@@ -118,7 +119,8 @@ final class LmdbLexicalPostingBlock {
 				: Long.compareUnsigned(span, 0xffffffffL) <= 0 ? 4 : 8;
 		if (size == BATCH_SIZE && (earlyNative || previous != null && previous.count >= HEAP_BATCHES)
 				&& LmdbLexicalAnchors.nativePostingsEnabled()) {
-			var block = tryNative(account, ids, ordinals, common, min, shift, width, previous, ascending, earlyNative);
+			var block = tryNative(account, ids, ordinals, common, min, shift, width, previous, ascending, earlyNative,
+					restore);
 			if (block != null) {
 				return block;
 			}
@@ -142,7 +144,8 @@ final class LmdbLexicalPostingBlock {
 
 	private static LmdbLexicalPostingBlock tryNative(LmdbAdjacencyMemoryAccount account, long[] ids, int[] ordinals,
 			long common, long min,
-			int shift, int width, LmdbLexicalPostingBlock previous, boolean ascending, boolean earlyNative) {
+			int shift, int width, LmdbLexicalPostingBlock previous, boolean ascending, boolean earlyNative,
+			LmdbSnapshotInput restore) {
 		var reservation = LmdbTrigramIndex.reserve(account, HEADER_BYTES);
 		if (reservation == null) {
 			return null;
@@ -166,7 +169,7 @@ final class LmdbLexicalPostingBlock {
 				if (!account.fitsSearchGrowth(512L + capacity, 512)) {
 					return null;
 				}
-				fresh = Slab.allocate(account, capacity);
+				fresh = restore == null ? Slab.allocate(account, capacity) : Slab.restore(account, capacity, restore);
 				if (fresh == null) {
 					return null;
 				}
@@ -404,7 +407,8 @@ final class LmdbLexicalPostingBlock {
 						scratch[j] = base + (offset << shift);
 					}
 				}
-				var next = seal(account, scratch, current, earlyNative);
+				var next = seal(account, scratch, null, 0, current, earlyNative, false,
+						in instanceof LmdbSnapshotInput restore ? restore : null);
 				LmdbSnapshotCodec.admit(next != null);
 				if (current != null) {
 					current.release();

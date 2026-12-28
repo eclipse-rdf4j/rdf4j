@@ -2397,6 +2397,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			result.compatible = compatible;
 			result.batchLimit = in.readInt();
 			LmdbSnapshotCodec.check(result.batchLimit > 0 && result.batchLimit <= MAX_BATCHES);
+			// An optional index can be discarded independently of earlier restored indexes.
+			in.postingGroup = null;
 			result.readBlocks(in);
 			result.anchors.readSnapshot(in);
 			int regions = in.readUnsignedByte();

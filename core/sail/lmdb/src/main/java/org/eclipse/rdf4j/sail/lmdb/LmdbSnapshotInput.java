@@ -31,6 +31,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	LmdbSnapshotSection.Reader postings;
 	boolean allowPostingRefusal;
 	boolean requireExistingPostings;
+	LmdbLexicalAnchors.Slab.RestoreGroup postingGroup;
 
 	boolean declinePostings() {
 		return postings != null && !postings.supported();
@@ -41,6 +42,8 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	static final class RestoreWork {
 		long csfMappedBytes;
 		long lexicalMappedBytes;
+		long postingArenas;
+		long postingSlabs;
 		long csfVerifyNanos;
 		long lexicalVerifyNanos;
 		long primaryDescriptorVerifiedBytes;
@@ -69,6 +72,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		@Override
 		public String toString() {
 			return "csfMappedBytes=" + csfMappedBytes + ", lexicalMappedBytes=" + lexicalMappedBytes
+					+ ", postingArenas=" + postingArenas + ", postingSlabs=" + postingSlabs
 					+ ", mappedVerifyNanos=" + (csfVerifyNanos + lexicalVerifyNanos)
 					+ ", csfVerifyNanos=" + csfVerifyNanos + ", lexicalVerifyNanos=" + lexicalVerifyNanos
 					+ ", primaryDescriptorVerifiedBytes=" + primaryDescriptorVerifiedBytes

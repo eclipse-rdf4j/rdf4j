@@ -2682,8 +2682,86 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private int ownerOffset;
 
 		private final ProtectedReservation protection;
+		private final RestoreGroup group;
+		private final Slab previous;
+
+		// Descriptor batches are reconstructed into many small native allocations. Each shared arena
+		// close can require a VM-wide scope check. Group only these allocations, never mappings with
+		// independent protection tickets. Keep every charge until the last slab releases the arena.
+		static final class RestoreGroup {
+			private final LmdbAdjacencyMemoryAccount account;
+			private final Arena arena = Arena.ofShared();
+			private Slab head;
+			private int bytes;
+			private int count;
+			private int live;
+
+			private RestoreGroup(LmdbAdjacencyMemoryAccount account) {
+				this.account = account;
+			}
+
+			private boolean accepts(LmdbAdjacencyMemoryAccount owner, int size) {
+				return account == owner && live != 0 && count < 64 && size <= 4 * SIZE - bytes;
+			}
+
+			private synchronized void release() {
+				if (--live == 0) {
+					arena.close();
+					while (head != null) {
+						head.charge.close();
+						head = head.previous;
+					}
+				}
+			}
+		}
+
+		private Slab(SlabCharge charge, RestoreGroup group, int size) {
+			this.group = group;
+			this.previous = group.head;
+			this.charge = charge;
+			this.protection = null;
+			this.arena = null;
+			this.data = group.arena.allocate(size, 64);
+		}
+
+		static Slab restore(LmdbAdjacencyMemoryAccount account, int size, LmdbSnapshotInput in) {
+			var charge = account.tryChargeSearch(512, size);
+			if (charge == null) {
+				return null;
+			}
+			// One restore thread owns the index until publication. The input itself holds no pin.
+			var group = in.postingGroup;
+			boolean allocated = false;
+			try {
+				if (group == null || !group.accepts(account, size)) {
+					group = new RestoreGroup(account);
+					in.postingGroup = group;
+					in.restore.postingArenas++;
+				}
+				var slab = new Slab(charge, group, size);
+				group.head = slab;
+				group.live++;
+				group.count++;
+				group.bytes += size;
+				in.restore.postingSlabs++;
+				allocated = true;
+				return slab;
+			} catch (OutOfMemoryError refused) {
+				return null;
+			} finally {
+				if (!allocated) {
+					if (group != null && group.count == 0) {
+						group.arena.close();
+						in.postingGroup = null;
+					}
+					charge.close();
+				}
+			}
+		}
 
 		private Slab(SlabCharge charge, Arena arena, MemorySegment data, ProtectedReservation protection) {
+			this.group = null;
+			this.previous = null;
 			this.protection = protection;
 			this.charge = charge;
 			this.arena = arena;
@@ -2748,7 +2826,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		void release() {
 			if (references.decrementAndGet() == 0) {
-				release(arena, protection, charge);
+				if (group != null) {
+					group.release();
+				} else {
+					release(arena, protection, charge);
+				}
 			}
 		}
 
