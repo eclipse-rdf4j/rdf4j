@@ -543,6 +543,128 @@ public final class StructuralCountCursor implements AutoCloseable {
 		}
 	}
 
+	/** Three independent leaves split into a mandatory product and a witness product at the same root. */
+	public static BigInteger countWitnessWords(StructuralCountCursor[] inputs, int driver, int mandatory,
+			boolean optional, boolean exclude) {
+		int peers = mandatory & ~(1 << driver);
+		boolean pair = peers != 0;
+		int first = pair ? Integer.numberOfTrailingZeros(peers) : (driver + 1) % 3;
+		var source = inputs[driver];
+		var peer = inputs[first];
+		var witness = inputs[3 - driver - first];
+		try (var root = source.rootWords();
+				var a = root == null ? null : peer.rootWords();
+				var b = a == null ? null : witness.rootWords()) {
+			if (b == null) {
+				return null;
+			}
+			boolean unit = source.hasUnitDegrees();
+			// Every driver key can be decided together if both witnesses cover it, or either is disjoint.
+			// For a mandatory pair only a proof of rejection avoids computing the second weight.
+			if (!optional && (!pair || exclude) && root instanceof RootWordCursor.Ranked r
+					&& a instanceof RootWordCursor.Ranked x && b instanceof RootWordCursor.Ranked y) {
+				source.checkCancelled();
+				int present = r.uniformOverlap(y);
+				if (!pair && present == 1) {
+					present = r.uniformOverlap(x);
+				}
+				if (present >= 0) {
+					if ((present == 1) == exclude) {
+						return BigInteger.ZERO;
+					}
+					if (!pair) {
+						long count = unit ? r.exactKeyCount() : root.exactQuadCount();
+						if (count >= 0) {
+							if (inputs[0].countEntries != null) {
+								inputs[0].countEntries.rootWordRows += unit ? count : r.exactKeyCount();
+							}
+							return BigInteger.valueOf(count);
+						}
+					}
+				}
+			}
+			boolean unitA = !pair && !optional || peer.hasUnitDegrees();
+			boolean unitB = !optional || witness.hasUnitDegrees();
+			// A zero-or-one witness never changes an independent OPTIONAL's left multiplicity.
+			boolean skip = optional && unitB && (pair || unitA);
+			boolean left = (pair || !skip) && a.advance();
+			boolean right = !skip && b.advance();
+			var sum = new WordProduct();
+			while (root.advance()) {
+				source.checkCancelled();
+				long index = root.wordIndex();
+				while (left && a.wordIndex() < index) {
+					source.checkCancelled();
+					left = a.advance();
+				}
+				while (right && b.wordIndex() < index) {
+					source.checkCancelled();
+					right = b.advance();
+				}
+				if (pair && !left || !optional && !exclude && (!left || !right)) {
+					break;
+				}
+				long z = root.membership();
+				long x = left && a.wordIndex() == index ? a.membership() : 0;
+				long y = right && b.wordIndex() == index ? b.membership() : 0;
+				long required = pair ? z & x : z;
+				long present = pair ? y : x & y;
+				if (!exclude) {
+					sum.add(required & present, unit ? null : root, z, unitA ? null : a, x, unitB ? null : b, y);
+				}
+				if (optional || exclude) {
+					sum.add(required & ~present, unit ? null : root, z, pair && !unitA ? a : null, x, null, 0);
+				}
+			}
+			if (inputs[0].countEntries != null) {
+				inputs[0].countEntries.rootWordRows += sum.matched;
+			}
+			return sum.high.add(BigInteger.valueOf(sum.total));
+		}
+	}
+
+	// Null operands contribute one. Preserve the entire word for rank calculations on either subset.
+	private static final class WordProduct {
+		private long matched;
+		private long total;
+		private BigInteger high = BigInteger.ZERO;
+
+		void add(long mask, RootWordCursor root, long z, RootWordCursor a, long x, RootWordCursor b, long y) {
+			if (mask == 0) {
+				return;
+			}
+			int hits = Long.bitCount(mask);
+			matched += hits;
+			int w = root == null ? 1 : root.uniformDegree();
+			int u = a == null ? 1 : a.uniformDegree();
+			int v = b == null ? 1 : b.uniformDegree();
+			if (w > 0 && u > 0 && v > 0) {
+				try {
+					total = Math.addExact(total, Math.multiplyExact((long) w * hits, (long) u * v));
+					return;
+				} catch (ArithmeticException overflow) {
+					// The subtotal is unchanged. Recompute the selected lanes with wide arithmetic.
+				}
+			}
+			while (mask != 0) {
+				long bit = Long.lowestOneBit(mask);
+				mask ^= bit;
+				long driver = w > 0 ? w : degree(root, z, bit);
+				long first = u > 0 ? u : degree(a, x, bit);
+				long second = v > 0 ? v : degree(b, y, bit);
+				try {
+					total = Math.addExact(total, Math.multiplyExact(driver, Math.multiplyExact(first, second)));
+				} catch (ArithmeticException overflow) {
+					high = high.add(BigInteger.valueOf(total))
+							.add(BigInteger.valueOf(driver)
+									.multiply(BigInteger.valueOf(first))
+									.multiply(BigInteger.valueOf(second)));
+					total = 0;
+				}
+			}
+		}
+	}
+
 	/** Shared entry for the interpreter and Janino. Only independent, unrestricted three-leaf stars qualify. */
 	public static BigInteger countRootWords(StructuralCountCursor[] inputs, int common, boolean union) {
 		var driver = inputs[common];

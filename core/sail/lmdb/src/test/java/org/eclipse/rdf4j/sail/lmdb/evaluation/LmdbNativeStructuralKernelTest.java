@@ -1635,4 +1635,150 @@ class LmdbNativeStructuralKernelTest {
 		when(words.exactKeyCount()).thenReturn(rows);
 		return StructuralCountCursor.open(view, 0L, -1L, false, null);
 	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void threeArmWitnessesPreserveWideProductsAndClippedTails() {
+		for (var op : new Op[] { Op.OPTIONAL, Op.EXISTS, Op.NOT_EXISTS }) {
+			for (boolean pair : new boolean[] { false, true }) {
+				var expr = pair ? new Binary(op, new Binary(Op.JOIN, A, B), C)
+						: new Binary(op, A, new Binary(Op.JOIN, B, C));
+				var plan = new LmdbNativeStructuralKernel(expr, 3, pair ? 1 : 0, false);
+				var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+				assertThat(compiled).isNotSameAs(plan);
+				for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+					try {
+						for (int cut : new int[] { 0, 1, 63, 64, 65, 66, 128, 192 }) {
+							checkWitnessTail(kernel, plan, pair, op, cut, 192);
+							checkWitnessTail(kernel, plan, pair, op, 0, cut);
+						}
+					} finally {
+						kernel.close();
+					}
+				}
+			}
+		}
+	}
+
+	private static void checkWitnessTail(StructuralCountKernel kernel, LmdbNativeStructuralKernel plan,
+			boolean pair, Op op, int from, int to) {
+		BigInteger expected = BigInteger.ZERO;
+		long matched = 0;
+		for (int lane = from; lane < to; lane++) {
+			var x = BigInteger.valueOf(weight(lane, 0));
+			var y = BigInteger.valueOf(weight(lane, 1));
+			var z = BigInteger.valueOf(weight(lane, 2));
+			var left = pair ? x.multiply(y) : x;
+			var right = pair ? z : y.multiply(z);
+			var weight = op == Op.OPTIONAL ? left.multiply(right.max(BigInteger.ONE))
+					: (right.signum() != 0) == (op == Op.EXISTS) ? left : BigInteger.ZERO;
+			expected = expected.add(weight);
+			matched += weight.signum();
+		}
+		try (var a = words(0, from, to, true);
+				var b = words(1, from, to, pair || op == Op.OPTIONAL);
+				var c = words(2, from, to, op == Op.OPTIONAL)) {
+			a.countEntries = new StructuralCountCursor.CountEntries();
+			assertThat(kernel.count(new StructuralCountCursor[] { a, b, c }, plan::wide)).isEqualTo(expected);
+			assertThat(a.countEntries.rootWordRows).isEqualTo(matched);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void independentStarsAvoidCopiesAndIgnoreUnitOptionalWitnesses() {
+		try (var index = spanIndex()) {
+			for (var op : new Op[] { Op.OPTIONAL, Op.EXISTS, Op.NOT_EXISTS }) {
+				for (boolean pair : new boolean[] { true, false }) {
+					var expr = pair ? new Binary(op, new Binary(Op.JOIN, A, B), C)
+							: new Binary(op, A, new Binary(Op.JOIN, B, C));
+					var plan = new LmdbNativeStructuralKernel(expr, 3, 0, false);
+					var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+					assertThat(compiled).isNotSameAs(plan);
+					for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+						try {
+							var visits = new AtomicInteger();
+							var witness = new AtomicInteger();
+							try (var a = spanInput(index, 7, 29, 8449, visits);
+									var b = spanInput(index, 10, 29, 8449, visits);
+									var c = spanInput(index, 11, 29, 8449, witness)) {
+								long total = 0;
+								long roots = 0;
+								for (int i = 29; i < 8449; i++) {
+									if (i % 16 == 5) {
+										continue;
+									}
+									boolean present = i % 16 != 6;
+									if (op == Op.OPTIONAL || present == (op == Op.EXISTS)) {
+										roots++;
+										total += pair || op == Op.OPTIONAL && present ? 2 + i % 2 : 1;
+									}
+								}
+								a.countEntries = new StructuralCountCursor.CountEntries();
+								var inputs = new StructuralCountCursor[] { a, b, c };
+								assertThat(kernel.count(inputs, plan::wide)).isEqualTo(BigInteger.valueOf(total));
+								assertThat(a.countEntries.rootWordRows).isEqualTo(roots);
+								if (pair && op == Op.OPTIONAL) {
+									assertThat(witness.get()).isZero();
+								}
+							}
+						} finally {
+							kernel.close();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void completeWitnessProductsNeedNoWordAdvances() {
+		try (var index = spanIndex()) {
+			for (var op : new Op[] { Op.EXISTS, Op.NOT_EXISTS }) {
+				for (boolean pair : new boolean[] { false, true }) {
+					if (pair && op == Op.EXISTS) {
+						continue; // A surviving mandatory pair still needs its weights.
+					}
+					var expr = pair ? new Binary(op, new Binary(Op.JOIN, A, B), C)
+							: new Binary(op, A, new Binary(Op.JOIN, B, C));
+					var plan = new LmdbNativeStructuralKernel(expr, 3, 0, false);
+					var visits = new AtomicInteger();
+					try (var a = spanInput(index, 10, 29, 8449, visits);
+							var b = spanInput(index, 3, 29, 8449, visits);
+							var c = spanInput(index, 7, 29, 8449, visits)) {
+						var inputs = new StructuralCountCursor[] { a, b, c };
+						a.countEntries = new StructuralCountCursor.CountEntries();
+						var expected = op == Op.EXISTS ? 19472 : 0;
+						assertThat(plan.count(inputs, plan::wide)).isEqualTo(BigInteger.valueOf(expected));
+						assertThat(visits.get()).isZero();
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void witnessProductsNeedMatchingKeysAndIndependentLeaves() {
+		var expr = new Binary(Op.NOT_EXISTS, A, new Binary(Op.JOIN, B, C));
+		var plan = new LmdbNativeStructuralKernel(expr, 3, 0, false);
+		try (var index = spanIndex()) {
+			// The weighted driver has only IRI 102. The peer has only IRI 101, a blank node or a disjoint clip.
+			for (int peer : new int[] { 11, 5, 7 }) {
+				var visits = new AtomicInteger();
+				try (var a = spanInput(index, 10, 101, 103, visits);
+						var b = spanInput(index, 3, 101, 103, visits);
+						var c = spanInput(index, peer, 101, peer == 7 ? 102 : 103, visits)) {
+					var inputs = new StructuralCountCursor[] { a, b, c };
+					assertThat(plan.count(inputs, plan::wide)).isEqualTo(BigInteger.TWO);
+				}
+			}
+		}
+		var repeated = new Binary(Op.NOT_EXISTS, new Binary(Op.JOIN, A, B), new Binary(Op.JOIN, B, C));
+		assertThat(new LmdbNativeStructuralKernel(repeated, 3, 0, false).source("Repeated"))
+				.doesNotContain("countWitnessWords");
+		assertThat(new LmdbNativeStructuralKernel(expr, 3, 0, true).source("Distinct"))
+				.doesNotContain("countWitnessWords");
+	}
 }
