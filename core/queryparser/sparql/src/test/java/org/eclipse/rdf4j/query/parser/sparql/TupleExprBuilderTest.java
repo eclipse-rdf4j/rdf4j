@@ -681,6 +681,16 @@ public class TupleExprBuilderTest {
 	}
 
 	@Test
+	void minusPreservesNamedGraphScopeForFollowingPattern() throws Exception {
+		Slice ask = assertAskSlice("ASK { GRAPH ?g { ?a ?b ?c MINUS { ?a ?p 1 } ?d ?e ?f } }", 0, 1);
+		StatementPattern pattern = StatementPatternCollector.process(ask).getLast();
+
+		assertThat(pattern.getSubjectVar().getName()).isEqualTo("d");
+		assertThat(pattern.getScope()).isEqualTo(StatementPattern.Scope.NAMED_CONTEXTS);
+		assertThat(pattern.getContextVar().getName()).isEqualTo("g");
+	}
+
+	@Test
 	public void optionalUsesTheNodesChildVisitor() {
 		var expected = new VisitorException("custom OPTIONAL traversal");
 		var node = new ASTOptionalGraphPattern(SyntaxTreeBuilderTreeConstants.JJTOPTIONALGRAPHPATTERN) {
