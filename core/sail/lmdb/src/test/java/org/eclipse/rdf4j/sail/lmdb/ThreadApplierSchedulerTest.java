@@ -134,8 +134,21 @@ class ThreadApplierSchedulerTest {
 		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, refund, start + 30 * second))
 				.isEqualTo(25 * second);
 		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, refund, start + 55 * second)).isZero();
-		long limit = start + 90 * second;
+		long limit = start + 240 * second;
 		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, limit - second, limit)).isZero();
+	}
+
+	@Test
+	void ongoingRefundsCanFinishLargeRetirementsBeforeTheServerDeadline() {
+		long second = TimeUnit.SECONDS.toNanos(1);
+		long start = Long.MAX_VALUE - second;
+		long refund = start + 121 * second;
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, refund, refund + second))
+				.isEqualTo(29 * second);
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, start, refund, refund + 30 * second)).isZero();
+		long join = start + 100 * second;
+		long limit = start + 270 * second;
+		assertThat(ApplierScheduler.remainingShutdownNanos(start, join, limit - second, limit)).isZero();
 	}
 
 	@Test
@@ -143,7 +156,7 @@ class ThreadApplierSchedulerTest {
 		long second = TimeUnit.SECONDS.toNanos(1);
 		long start = Long.MAX_VALUE - second;
 		long join = start + 80 * second;
-		long limit = start + 120 * second;
+		long limit = start + 270 * second;
 		assertThat(ApplierScheduler.remainingShutdownNanos(start, join, join, join)).isEqualTo(30 * second);
 		assertThat(ApplierScheduler.remainingShutdownNanos(start, join, limit - second, limit - second))
 				.isEqualTo(second);

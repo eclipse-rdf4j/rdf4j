@@ -23,8 +23,15 @@ class SignalShutdownHandlerTest {
 		assertEquals(0L, remaining(start, 0, 10));
 		assertEquals(SECONDS.toNanos(9), remaining(start, 9, 10));
 		assertEquals(0L, remaining(start, 9, 19));
-		assertEquals(SECONDS.toNanos(1), remaining(start, 118, 119));
-		assertEquals(0L, remaining(start, 120, 120));
+		assertEquals(SECONDS.toNanos(1), remaining(start, 298, 299));
+		assertEquals(0L, remaining(start, 300, 300));
+	}
+
+	@Test
+	void progressingRetirementCanCompleteAfterTwoMinutes() {
+		long start = Long.MAX_VALUE - SECONDS.toNanos(4);
+		assertEquals(SECONDS.toNanos(9), remaining(start, 121, 122));
+		assertEquals(0L, remaining(start, 121, 131));
 	}
 
 	private static long remaining(long start, long progress, long now) {

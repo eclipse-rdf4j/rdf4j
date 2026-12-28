@@ -43,14 +43,14 @@ interface ApplierScheduler {
 		shutdown();
 	}
 
-	// Each phase keeps its original 30 s stall timeout. A scoped refund permits at most 90 s
-	// in either phase, never more than the previous 30 + 90 s across both. Use elapsed intervals
-	// rather than absolute deadlines so nanoTime wraparound preserves the bounds.
+	// A large base can retire on either side of CLOSED. Keep the 30 s stall timeout, and
+	// bound both phases together below the server's five-minute shutdown limit. Elapsed
+	// intervals preserve the deadlines across nanoTime wraparound.
 	static long remainingShutdownNanos(long closeStarted, long phaseStarted, long lastProgress, long now) {
 		long elapsed = now - phaseStarted;
 		long idle = elapsed - Math.max(0, lastProgress - phaseStarted);
-		long phase = Math.min(TimeUnit.SECONDS.toNanos(30) - idle, TimeUnit.SECONDS.toNanos(90) - elapsed);
-		return Math.min(phase, TimeUnit.SECONDS.toNanos(120) - (now - closeStarted));
+		long phase = Math.min(TimeUnit.SECONDS.toNanos(30) - idle, TimeUnit.MINUTES.toNanos(4) - elapsed);
+		return Math.min(phase, TimeUnit.SECONDS.toNanos(270) - (now - closeStarted));
 	}
 
 	/**

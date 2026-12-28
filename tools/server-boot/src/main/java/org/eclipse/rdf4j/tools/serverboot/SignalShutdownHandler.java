@@ -33,7 +33,9 @@ final class SignalShutdownHandler implements AutoCloseable {
 	private static final Logger logger = LoggerFactory.getLogger(SignalShutdownHandler.class);
 
 	private static final long IDLE_NANOS = TimeUnit.SECONDS.toNanos(10);
-	private static final long MAX_NANOS = TimeUnit.SECONDS.toNanos(120);
+	// Large mapped stores can spend over two minutes releasing posting arenas. Only completed
+	// work refreshes the idle deadline. Bound the whole shutdown even under continuous progress.
+	private static final long MAX_NANOS = TimeUnit.MINUTES.toNanos(5);
 
 	private final AtomicBoolean triggered = new AtomicBoolean(false);
 	private final AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
