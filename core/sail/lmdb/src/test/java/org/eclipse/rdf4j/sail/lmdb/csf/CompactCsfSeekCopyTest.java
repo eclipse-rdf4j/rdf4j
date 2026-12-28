@@ -12,6 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +30,56 @@ class CompactCsfSeekCopyTest {
 			builder.beginRow(0, 0, id(r));
 			for (int j = 0; j < (r < 2 ? COUNT : 12); j++) {
 				builder.pair(id(j + r * COUNT), id(3 + r));
+			}
+			builder.endRow();
+		}
+	}
+
+	@Test
+	void lateMixedCopyPollsWhileSkippingPriorFibersAndContexts() {
+		ImmutablePagedQuadCsfIndex.BuildPlan plan;
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {
+			fillMixed(sizing);
+			plan = sizing.finishPlan();
+		}
+		try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
+			fillMixed(builder);
+			try (var index = builder.finishIndex()) {
+				var polls = new AtomicInteger();
+				var stop = new IllegalStateException("cancel late mixed copy");
+				var row = new ImmutablePagedQuadCsfIndex.RowCursor(() -> {
+					if (polls.incrementAndGet() == 4) {
+						throw stop;
+					}
+				});
+				long[] values = new long[3];
+				long[] contexts = new long[3];
+				for (int r = 0; r < 2; r++) {
+					index.resolve(index.findLocalReference(0, 0, id(r)), row);
+					polls.set(0);
+					assertThatThrownBy(() -> row.copy(4093, 3, values, 0, contexts, 0)).isSameAs(stop);
+					polls.set(4);
+					assertThat(row.copy(4093, 3, values, 0, contexts, 0)).isEqualTo(3);
+					for (int lane = 0; lane < 3; lane++) {
+						assertThat(values[lane]).isEqualTo(id(r == 0 ? (4093 + lane) / 2 : 0));
+						assertThat(contexts[lane]).isEqualTo(id(r == 0 ? (4093 + lane) % 2 : 4093 + lane));
+					}
+					if (r == 1) {
+						polls.set(0);
+						assertThat(row.copy(4093, 3, values, 0, null, 0)).isEqualTo(3);
+						assertThat(values).containsExactly(id(0), id(0), id(0));
+						assertThat(polls.get()).isLessThan(4);
+					}
+				}
+			}
+		}
+	}
+
+	private static void fillMixed(ImmutablePagedQuadCsfIndex.Builder builder) {
+		for (int r = 0; r < 2; r++) {
+			builder.beginRow(0, 0, id(r));
+			for (int i = 0; i < 4096; i++) {
+				builder.pair(id(r == 0 ? i / 2 : 0), id(r == 0 ? i % 2 : i));
 			}
 			builder.endRow();
 		}

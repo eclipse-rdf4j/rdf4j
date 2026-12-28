@@ -301,6 +301,12 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				LmdbNativeParallelPipelines.configuredMaxTasks()));
 	}
 
+	LmdbNativeWork scanWork() {
+		return program instanceof LmdbNativeWeightedTree weighted && weighted.inverseClasses() >= 0
+				? LmdbNativeWork.UNKNOWN
+				: LmdbNativeWork.exact(work);
+	}
+
 	LmdbNativeCostQuote quote(int workers) {
 		return quote(workers, workers);
 	}
@@ -313,14 +319,28 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		double probes = program instanceof LmdbNativeStructuralKernel scalar && scalar.driver() >= 0
 				? (double) partitionKeys * (leaves.size() - 1)
 				: work;
+		double probeLimit = probes;
+		double decoded = 2D * work;
+		double scanLimit = work;
+		double decodedLimit = decoded;
+		double starts = workers == 1 ? 0D : workers;
+		var startup = LmdbNativeCostVector.point(Feature.OPEN, leaves.size())
+				.plus(LmdbNativeCostVector.point(Feature.WORKER_START, starts));
+		if (program instanceof LmdbNativeWeightedTree weighted && weighted.inverseClasses() >= 0) {
+			probes = LmdbInverseChain.seeks(partitionKeys, weighted.inverseClasses(), workers);
+			// Each tile may decode beyond its end. A late decline can reopen and rescan the full tree.
+			scanLimit = decodedLimit = probeLimit = LmdbNativeCostQuote.UNBOUNDED_COUNT;
+			startup = LmdbNativeCostVector.bounds(Feature.OPEN, 0D, leaves.size(), LmdbNativeCostQuote.UNBOUNDED_COUNT)
+					.plus(LmdbNativeCostVector.bounds(Feature.WORKER_START, 0D, starts, 2D * starts));
+			decoded = work + partitionKeys;
+		}
 		double rows = work / lanes;
 		// Pages decode two primitive lanes per key. No row binding or row-batch materialization is performed.
-		var cost = LmdbNativeCostVector.point(Feature.OPEN, leaves.size())
-				.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers == 1 ? 0 : workers))
-				.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, rows, work))
-				.plus(LmdbNativeCostVector.bounds(Feature.DECODED_ROW, 0D, 2 * rows, 2 * work))
+		var cost = startup
+				.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, rows, scanLimit))
+				.plus(LmdbNativeCostVector.bounds(Feature.DECODED_ROW, 0D, decoded / lanes, decodedLimit))
 				.plus(LmdbNativeCostVector.bounds(tree ? Feature.ADJACENCY_PROBE : Feature.MEMBERSHIP_TEST,
-						0D, probes / lanes, probes));
+						0D, probes / lanes, probeLimit));
 		// Dictionary readers contend, so even wide partitions get at most two-way lexical speedup.
 		if (!lexicalWork.isZero()) {
 			cost = cost.plus(lexicalWork.scale(1D / Math.min(lanes, 2)));
@@ -370,10 +390,29 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 
 	private BigInteger execute(RowState row, int workers, String route, StructuralCountKernel.GroupConsumer groups)
 			throws IOException {
+		if (groups == null && program instanceof LmdbNativeWeightedTree tree && leaves.size() == 3
+				&& partitionKeys >= LmdbInverseChain.MIN_ROOTS
+				&& LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+			var inverse = tree.inverse(partition);
+			if (inverse != null && inverse.classes(leaves, row.source) >= 0) {
+				BigInteger result = execute(row, workers, route, null, inverse);
+				if (result != null) {
+					return result;
+				}
+			}
+		}
+		return execute(row, workers, route, groups, null);
+	}
+
+	private BigInteger execute(RowState row, int workers, String route, StructuralCountKernel.GroupConsumer groups,
+			LmdbInverseChain inverse) throws IOException {
 		row.cancellation.check();
 		boolean observe = LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget);
 		// Include sibling transactions, probes, retained views, range boundaries and primitive batches.
 		long bytes = 65536L + leaves.size() * (4096L + StructuralCountCursor.WORKSPACE_BYTES);
+		if (inverse != null) {
+			bytes += LmdbInverseChain.WORKSPACE_BYTES;
+		}
 		if (observe) {
 			// At most sixteen ranges per worker. Include per-input copy summaries and rendered worker vectors.
 			bytes += 4096L + 16L * (96L + 96L * leaves.size());
@@ -392,8 +431,9 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				return null;
 			}
 			// Both implementations are stateless. Only the expression and driver survive asynchronous compilation.
-			JaninoKernel kernel = program instanceof LmdbNativeWeightedTree tree ? tree.select((long) work, route)
-					: ((LmdbNativeStructuralKernel) program).select((long) work, route);
+			JaninoKernel kernel = inverse != null ? program
+					: program instanceof LmdbNativeWeightedTree tree ? tree.select((long) work, route)
+							: ((LmdbNativeStructuralKernel) program).select((long) work, route);
 			try {
 				BigInteger result;
 				RangeWork[] ranges;
@@ -402,7 +442,8 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					ranges = observe ? new RangeWork[1] : null;
 					result = scan(row, row.source, row.source.newProbe(row.cursorCancellation()), kernel,
 							row.cancellation,
-							new long[] { 0L, -1L }, new AtomicInteger(), row.telemetryTarget, groups, ranges, 0);
+							new long[] { 0L, -1L }, new AtomicInteger(), row.telemetryTarget, groups, ranges, 0,
+							inverse);
 				} else {
 					try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(true, workers)) {
 						if (tasks == null) {
@@ -414,7 +455,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							return null;
 						}
 						ranges = observe ? new RangeWork[cuts.length - 1] : null;
-						result = parallel(row, kernel, cuts, granted, groups, ranges);
+						result = parallel(row, kernel, cuts, granted, groups, ranges, inverse);
 					}
 				}
 				if (result != null && ranges != null) {
@@ -426,8 +467,10 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					} else {
 						row.runtimePlan.janinoDeclined("INTERPRETED[structural count]");
 					}
-					for (var leaf : leaves) {
-						row.runtimePlan.structuralAccess(route, leaf.predicate(), leaf.bySubject());
+					for (int i = 0; i < leaves.size(); i++) {
+						var leaf = leaves.get(i);
+						row.runtimePlan.structuralAccess(route, leaf.predicate(),
+								leaf.bySubject() ^ (inverse != null && i == inverse.middle()));
 					}
 				}
 				return result;
@@ -525,7 +568,8 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	}
 
 	// Each claim has exactly one writer. Read in cut order only after all workers have completed successfully.
-	private record RangeWork(int worker, StructuralCountCursor.PageCopies[] inputs) {
+	private record RangeWork(int worker, StructuralCountCursor.PageCopies[] inputs, long inverseRoots,
+			long inverseNeighbors, long inverseSeeks) {
 		private static void publish(TupleExpr target, RangeWork[] ranges, int requested, int completed, int inputs) {
 			long[] claims = new long[completed];
 			long[] seeks = new long[completed];
@@ -535,8 +579,17 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 			long[] batches = new long[completed];
 			long[] previous = new long[inputs];
 			long repeated = 0;
+			long roots = 0;
+			long decoded = 0;
+			long probes = 0;
 			for (var range : ranges) {
 				claims[range.worker]++;
+				if (range.inputs == null) {
+					roots += range.inverseRoots;
+					decoded += range.inverseNeighbors;
+					probes += range.inverseSeeks;
+					continue;
+				}
 				for (int input = 0; input < inputs; input++) {
 					var pages = range.inputs[input];
 					if (pages == null) {
@@ -568,6 +621,12 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 			LmdbNativeExplain.setRuntimeMetric(target, "structuralCountIdleWorkersActual", idle);
 			LmdbNativeExplain.setRuntimeMetric(target, "structuralCountRepeatedBoundaryPagesActual", repeated);
 			publishWorkers(target, "structuralCountRanges", claims);
+			if (ranges.length != 0 && ranges[0].inputs == null) {
+				LmdbNativeExplain.addObservedMetric(target, "structuralCountInverseRootsActual", roots);
+				LmdbNativeExplain.addObservedMetric(target, "structuralCountInverseNeighborsActual", decoded);
+				LmdbNativeExplain.addObservedMetric(target, "structuralCountInverseSeeksActual", probes);
+				return;
+			}
 			publishWorkers(target, "structuralCountSeekHeaders", seeks);
 			publishWorkers(target, "structuralCountScanHeaders", scans);
 			publishWorkers(target, "structuralCountPageNeighbors", neighbors);
@@ -591,7 +650,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	}
 
 	private BigInteger parallel(RowState row, JaninoKernel kernel, long[] cuts, int workers,
-			StructuralCountKernel.GroupConsumer groups, RangeWork[] ranges)
+			StructuralCountKernel.GroupConsumer groups, RangeWork[] ranges, LmdbInverseChain inverse)
 			throws IOException {
 		var stop = new NativeCancellationToken(row.cancellation);
 		var owner = NativeLmdbQuerySource.captureCursorCancellation(stop);
@@ -622,7 +681,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					try (var scope = context.activate();
 							var inherited = LmdbNativeProbeDeadline.inherit(deadline)) {
 						var result = scan(row, source, source.newProbe(owner.forWorker()), kernel, stop, cuts, next,
-								row.telemetryTarget, page, ranges, worker);
+								row.telemetryTarget, page, ranges, worker, inverse);
 						if (page != null) {
 							page.flush();
 							ready.add(page);
@@ -820,10 +879,17 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		return total;
 	}
 
+	// A clean decline replays the ordinary count. Stop issuing new ranges without cancelling the query
+	// or interrupting an already claimed range. Drain still propagates sibling failures.
+	private static BigInteger declineInverse(AtomicInteger next, long[] cuts) {
+		next.set(cuts.length);
+		return null;
+	}
+
 	private BigInteger scan(RowState owner, NativeLmdbQuerySource source, NativeProbe probe, JaninoKernel kernel,
 			NativeCancellationToken cancellation,
 			long[] cuts, AtomicInteger next, TupleExpr target, StructuralCountKernel.GroupConsumer groups,
-			RangeWork[] ranges, int worker)
+			RangeWork[] ranges, int worker, LmdbInverseChain inverse)
 			throws IOException {
 		var views = new NativeAdjacency[leaves.size()];
 		var cursors = new StructuralCountCursor[views.length];
@@ -836,6 +902,31 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		Throwable failure = null;
 		try (var reader = lexicalWork.isZero() ? null : source.openWorkerDictionaryReader()) {
 			var signal = LmdbNativeProbeDeadline.currentKernelCancellation(cancellation);
+			if (inverse != null) {
+				for (int i = 0; i < views.length; i++) {
+					var leaf = leaves.get(i);
+					views[i] = probe.adjacency(leaf.predicate(), leaf.bySubject() ^ (i == inverse.middle()));
+					if (!LmdbNativeDistinctRootCount.eligible(views[i])) {
+						return declineInverse(next, cuts);
+					}
+				}
+				var scan = inverse.open(views, partition, signal);
+				if (scan == null) {
+					return declineInverse(next, cuts);
+				}
+				BigInteger total = BigInteger.ZERO;
+				for (int range; (range = next.getAndIncrement()) < cuts.length - 1;) {
+					var result = scan.count(cuts[range], cuts[range + 1]);
+					if (result == null) {
+						return declineInverse(next, cuts);
+					}
+					if (ranges != null) {
+						ranges[range] = new RangeWork(worker, null, scan.roots, scan.decoded, scan.seeks);
+					}
+					total = total.add(result);
+				}
+				return total;
+			}
 			BigInteger partial = BigInteger.ZERO;
 			for (int range; (range = next.getAndIncrement()) < cuts.length - 1;) {
 				cancellation.check();
@@ -890,7 +981,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				}
 				if (ranges != null) {
 					var inputs = new StructuralCountCursor.PageCopies[cursors.length];
-					ranges[range] = new RangeWork(worker, inputs);
+					ranges[range] = new RangeWork(worker, inputs, 0, 0, 0);
 					for (int i = 0; i < cursors.length; i++) {
 						if (cursors[i] != null) {
 							inputs[i] = cursors[i].observePageCopies();

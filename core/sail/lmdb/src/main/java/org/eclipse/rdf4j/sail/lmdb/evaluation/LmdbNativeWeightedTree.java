@@ -27,7 +27,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.WeightedTreeKernel;
  * weights. Independent children multiply. An optional or witness tests the complete inner sum at its attachment, so an
  * absent grandchild cannot accidentally produce a null extension for every intermediate row.
  */
-record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinct) implements WeightedTreeKernel {
+record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinct, long inverseClasses)
+		implements WeightedTreeKernel {
+	LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinct) {
+		this(factors, ordered, distinct, -1);
+	}
+
 	int mandatoryRoots() {
 		int mask = 0;
 		for (var factor : factors) {
@@ -65,6 +70,50 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 		}
 	}
 
+	// A degree driver times one two-edge tail. Only the location of EXISTS decides which
+	// multiplicities can be discarded. Missing terminal and missing outer witnesses have different weights.
+	LmdbInverseChain inverse(int driver) {
+		if (distinct || factors.size() != 2) {
+			return null;
+		}
+		int index = factors.getFirst().edge == driver ? 0 : 1;
+		var root = factors.get(index);
+		if (!root.degreeOnly() || root.edge != driver) {
+			return null;
+		}
+		var branch = factors.get(1 - index);
+		boolean witness = branch.mode == Mode.EXISTS || branch.mode == Mode.NOT_EXISTS;
+		boolean wrapped = branch.mode != Mode.EDGE;
+		if (wrapped && branch.children.size() != 1) {
+			return null;
+		}
+		var middle = wrapped ? branch.children.getFirst() : branch;
+		if (middle.mode != Mode.EDGE || middle.pair >= 0 || middle.children.size() != 1) {
+			return null;
+		}
+		var tail = middle.children.getFirst();
+		boolean terminalPresence = tail.mode == Mode.EXISTS;
+		var correction = LmdbInverseChain.Correction.NONE;
+		if (wrapped && tail.mode != Mode.EDGE) {
+			return null;
+		}
+		if (branch.mode == Mode.OPTIONAL) {
+			correction = LmdbInverseChain.Correction.OUTER_OPTIONAL;
+		} else if (tail.mode == Mode.OPTIONAL) {
+			correction = LmdbInverseChain.Correction.TERMINAL_OPTIONAL;
+		} else if (tail.mode == Mode.NOT_EXISTS) {
+			correction = LmdbInverseChain.Correction.TERMINAL_ABSENT;
+		}
+		if (tail.mode != Mode.EDGE && tail.children.size() == 1) {
+			tail = tail.children.getFirst();
+		}
+		if (!tail.degreeOnly()) {
+			return null;
+		}
+		return new LmdbInverseChain(middle.edge, tail.edge, terminalPresence, witness, branch.mode == Mode.NOT_EXISTS,
+				correction);
+	}
+
 	static LmdbNativeStructuralCount tryCreate(SlotPlan input, int[] groups, AggregateSpec[] aggregates, RowState row) {
 		if (groups.length != 0 || aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT
 				|| input instanceof PatternPlan || !LmdbNativeStructuralPlan.cleanInput(row)) {
@@ -94,6 +143,13 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 					builder.rootFilter, true));
 		}
 		var tree = new LmdbNativeWeightedTree(root, builder.ordered, distinct);
+		if (required == 0 && builder.driverKeys >= LmdbInverseChain.MIN_ROOTS && builder.leaves.size() == 3) {
+			var inverse = tree.inverse(builder.driver);
+			if (inverse != null) {
+				tree = new LmdbNativeWeightedTree(root, builder.ordered, distinct,
+						inverse.classes(builder.leaves, row.source));
+			}
+		}
 		return new LmdbNativeStructuralCount(List.copyOf(builder.leaves), tree, builder.driver,
 				builder.driverKeys, builder.work, builder.rootFilter != null && builder.rootFilter.lexical()
 						? LmdbNativeStructuralCount.lexicalWork(builder.rootFilter, builder.driverKeys)

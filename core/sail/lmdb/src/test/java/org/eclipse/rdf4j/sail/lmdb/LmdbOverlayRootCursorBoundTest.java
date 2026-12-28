@@ -24,14 +24,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.InverseChainTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbOverlayRootCursorBoundTest {
@@ -39,6 +44,42 @@ class LmdbOverlayRootCursorBoundTest {
 	private static final long NEIGHBOR = uri(200);
 	private static final long GRAPH = uri(75);
 	private static final int PLANE = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+	void inverseClipOnlyDecodesRequestedBatch(boolean cancel, boolean mixed) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		long[] roots = new long[8192];
+		Arrays.setAll(roots, i -> uri(1000 + i));
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots, mixed), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 17)) {
+			var state = new LmdbAdjacencyPublishedState(1L, base, null, null, 1L, Long.MAX_VALUE,
+					AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+			long ordinal = base.bindPredicate(PREDICATE);
+			int out = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+			var lookup = base.csfBase().sharedPartitionLookup(ordinal, out);
+			var sources = new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog() };
+			try (var view = LmdbAdjacencyReadView.exact(1L, state, null);
+					var driver = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, PLANE, sources,
+							base.contextCatalog(), Runnable::run);
+					var inverse = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, out, sources,
+							base.contextCatalog(), Runnable::run)) {
+				if (cancel) {
+					var polls = new AtomicInteger();
+					var signal = KernelCancellation.forOrdinaryExecution(null, () -> polls.incrementAndGet() == 16,
+							null);
+					assertThatThrownBy(() -> InverseChainTestAccess.count(driver, inverse, roots[7900], roots[7901],
+							signal)).isInstanceOf(KernelQueryCancelledException.class);
+				} else {
+					// The driver and inverse each see three incidences on the mixed root.
+					assertThat(InverseChainTestAccess.count(driver, inverse, roots[4000], roots[4001], null))
+							.isEqualTo(mixed ? 9 : 1);
+				}
+			}
+			// One probe and one batch per class. Interrupted seeks never reach the observation threshold.
+			assertThat(lookup.observedProbes()).isEqualTo(cancel ? 0L : mixed ? 514L : 257L);
+		}
+	}
 
 	@Test
 	void learnedRejectionResistsPeriodicCoverage() throws Exception {
@@ -1084,8 +1125,14 @@ class LmdbOverlayRootCursorBoundTest {
 
 	private static final class Scanner implements AdjacencySourceScanner {
 		private final long[] roots;
+		private final boolean mixed;
 
 		Scanner(long[] roots) {
+			this(roots, false);
+		}
+
+		Scanner(long[] roots, boolean mixed) {
+			this.mixed = mixed;
 			this.roots = Arrays.stream(roots)
 					.boxed()
 					.sorted(Long::compareUnsigned)
@@ -1111,8 +1158,18 @@ class LmdbOverlayRootCursorBoundTest {
 				consumer.begin(NEIGHBOR, PREDICATE, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
 				for (long root : roots) {
 					consumer.pair(root, 0L);
+					if (mixed) {
+						consumer.pair(root, GRAPH);
+					}
 				}
 				consumer.end();
+				if (mixed) {
+					consumer.begin(uri(201), PREDICATE, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
+					for (long root : roots) {
+						consumer.pair(root, 0L);
+					}
+					consumer.end();
+				}
 			}
 		}
 
@@ -1122,6 +1179,10 @@ class LmdbOverlayRootCursorBoundTest {
 				for (long root : roots) {
 					consumer.begin(root, PREDICATE, PLANE);
 					consumer.pair(NEIGHBOR, 0L);
+					if (mixed) {
+						consumer.pair(NEIGHBOR, GRAPH);
+						consumer.pair(uri(201), 0L);
+					}
 					consumer.end();
 				}
 			}

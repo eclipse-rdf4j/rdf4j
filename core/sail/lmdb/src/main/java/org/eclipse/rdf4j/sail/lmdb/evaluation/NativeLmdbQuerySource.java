@@ -1553,6 +1553,30 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/** Worker-local reads valid only while this adjacency remains open and bound to the same predicate. */
+		@InternalUseOnly
+		interface NeighborScan {
+			long lowerBound(long handle, long offset, long neighbor);
+
+			int copy(long handle, long offset, int length, long[] target, int start);
+		}
+
+		/** Scan ordered runs without filling a random-access cache or collapsing repeated contexts. */
+		@InternalUseOnly
+		default NeighborScan openNeighborScan(Runnable cancellationPoll) {
+			return new NeighborScan() {
+				@Override
+				public long lowerBound(long handle, long offset, long neighbor) {
+					return NativeAdjacency.this.lowerBound(handle, offset, neighbor, 0L);
+				}
+
+				@Override
+				public int copy(long handle, long offset, int length, long[] target, int start) {
+					return copyContextSpan(handle, offset, length, target, start, null, 0);
+				}
+			};
+		}
+
 		/** The key has provably no run in this view. */
 		long NOT_FOUND = -1L;
 

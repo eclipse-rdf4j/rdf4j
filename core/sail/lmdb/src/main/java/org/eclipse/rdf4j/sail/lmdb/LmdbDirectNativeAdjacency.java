@@ -2291,6 +2291,41 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public NeighborScan openNeighborScan(Runnable cancellationPoll) {
+		ensureOpen();
+		// Retain the seek's page-local delta checkpoint for the following copy. A query switching between
+		// classes must not decode either complete column into this view's one-entry random-access cache.
+		return new NeighborScan() {
+			private final LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor(
+					cancellationPoll);
+			private final long boundPredicate = predicate;
+
+			private void bind(long handle) {
+				ensureOpen();
+				if (predicate != boundPredicate) {
+					throw new IllegalStateException("native adjacency rebound during neighbor scan");
+				}
+				resolve(handle, cursor);
+			}
+
+			@Override
+			public long lowerBound(long handle, long offset, long neighbor) {
+				bind(handle);
+				return LmdbAdjacencyRunCodec.lowerBound(contexts, cursor, offset, neighbor, 0L);
+			}
+
+			@Override
+			public int copy(long handle, long offset, int length, long[] target, int start) {
+				Objects.checkFromIndexSize(start, length, target.length);
+				bind(handle);
+				int copied = LmdbAdjacencyRunCodec.copy(contexts, cursor, offset, length, target, start, null, 0);
+				recordBaseProbes(copied);
+				return copied;
+			}
+		};
+	}
+
+	@Override
 	public long lowerBound(long runHandle, long fromOffset, long neighbor, long context) {
 		long rawContext = Math.max(0, context);
 		if (materializeNeighbors(runHandle) && materializeContexts(runHandle)) {

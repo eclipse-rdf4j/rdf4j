@@ -741,6 +741,12 @@ class CompactCsfPageReader {
 
 	int copyRow(int rowIndex, int fromOrdinal, int length, long[] neighborTarget, int neighborOffset,
 			long[] contextTarget, int contextOffset) {
+		return copyRow(rowIndex, fromOrdinal, length, neighborTarget, neighborOffset, contextTarget, contextOffset,
+				null);
+	}
+
+	int copyRow(int rowIndex, int fromOrdinal, int length, long[] neighborTarget, int neighborOffset,
+			long[] contextTarget, int contextOffset, Runnable poll) {
 		checkRow(rowIndex);
 		int rowFiberStart = rowFiberOffset(rowIndex);
 		int rowFiberEnd = rowFiberOffset(rowIndex + 1);
@@ -772,6 +778,9 @@ class CompactCsfPageReader {
 		int ordinal = 0;
 		int out = 0;
 		for (int localFiber = 0; localFiber < rowFibers && out < copied; localFiber++) {
+			if (poll != null && (localFiber & 255) == 0) {
+				poll.run();
+			}
 			if (localFiber > 0) {
 				currentNeighbor += PackedLongVector.nativeGet(neighborTailsAddress(),
 						neighborTailStart + localFiber - 1);
@@ -793,7 +802,11 @@ class CompactCsfPageReader {
 						? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 						: PackedLongVector.nativeGet(firstContextsAddress(), fiber);
 			}
-			for (int c = 0; c < contexts && out < copied; c++) {
+			// Only a requested context column needs the delta prefix before the first output.
+			for (int c = contextTarget == null ? contextFrom : 0; c < contexts && out < copied; c++) {
+				if (poll != null && c != 0 && (c & 255) == 0) {
+					poll.run();
+				}
 				if (contextTarget != null && c > 0) {
 					currentContext += PackedLongVector.nativeGet(contextTailsAddress(), contextTailStart + c - 1);
 				}
@@ -849,14 +862,18 @@ class CompactCsfPageReader {
 	}
 
 	int lowerBound(int rowIndex, int fromOrdinal, long neighbor, long context) {
+		return lowerBound(rowIndex, fromOrdinal, neighbor, context, null);
+	}
+
+	int lowerBound(int rowIndex, int fromOrdinal, long neighbor, long context, Runnable poll) {
 		return flag(CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE)
 				&& flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)
-						? singleContextLowerBound(rowIndex, fromOrdinal, neighbor, context)
-						: generalLowerBound(rowIndex, fromOrdinal, neighbor, context);
+						? singleContextLowerBound(rowIndex, fromOrdinal, neighbor, context, poll)
+						: generalLowerBound(rowIndex, fromOrdinal, neighbor, context, poll);
 	}
 
 	// Each neighbor occupies one quad. Only an equal neighbor can require reading a context.
-	private int singleContextLowerBound(int rowIndex, int fromOrdinal, long neighbor, long context) {
+	private int singleContextLowerBound(int rowIndex, int fromOrdinal, long neighbor, long context, Runnable poll) {
 		checkRow(rowIndex);
 		int start = rowFiberOffset(rowIndex);
 		int size = rowFiberOffset(rowIndex + 1) - start;
@@ -873,6 +890,9 @@ class CompactCsfPageReader {
 		long value = resume ? decodedNeighbor : PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
 		int tail = start - rowIndex;
 		for (int i = first; i < size; i++) {
+			if (poll != null && (i & 255) == 0) {
+				poll.run();
+			}
 			if (i != first) {
 				value += PackedLongVector.nativeGet(neighborTailsAddress(), tail + i - 1);
 			}
@@ -898,7 +918,7 @@ class CompactCsfPageReader {
 		return size;
 	}
 
-	private int generalLowerBound(int rowIndex, int fromOrdinal, long neighbor, long context) {
+	private int generalLowerBound(int rowIndex, int fromOrdinal, long neighbor, long context, Runnable poll) {
 		checkRow(rowIndex);
 		int rowFiberStart = rowFiberOffset(rowIndex);
 		int rowFiberEnd = rowFiberOffset(rowIndex + 1);
@@ -913,6 +933,9 @@ class CompactCsfPageReader {
 		long currentNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
 		int ordinal = 0;
 		for (int localFiber = 0; localFiber < rowFibers; localFiber++) {
+			if (poll != null && (localFiber & 255) == 0) {
+				poll.run();
+			}
 			if (localFiber > 0) {
 				currentNeighbor += PackedLongVector.nativeGet(neighborTailsAddress(),
 						neighborTailStart + localFiber - 1);
@@ -938,6 +961,9 @@ class CompactCsfPageReader {
 					: PackedLongVector.nativeGet(firstContextsAddress(), fiber);
 			int contextTailStart = fiberContextStart - fiber;
 			for (int c = 0; c < contexts; c++) {
+				if (poll != null && (c & 255) == 0) {
+					poll.run();
+				}
 				if (c > 0) {
 					currentContext += PackedLongVector.nativeGet(contextTailsAddress(), contextTailStart + c - 1);
 				}
