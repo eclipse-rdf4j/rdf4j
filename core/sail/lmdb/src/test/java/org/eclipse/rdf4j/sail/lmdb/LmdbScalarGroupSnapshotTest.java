@@ -118,8 +118,10 @@ class LmdbScalarGroupSnapshotTest {
 				out.writeByte(i < 128 ? 255 : 0x77);
 			}
 			out.writeByte(1);
-			mask(out, 21, LEFT);
-			mask(out, 21, RIGHT);
+			for (int point : new int[] { LEFT, RIGHT }) {
+				mask(out, 21, point);
+				mask(out, 21, Character.toLowerCase(point));
+			}
 			out.writeByte(0); // No pair masks.
 			out.writeInt(0);
 			out.writeBoolean(false);
