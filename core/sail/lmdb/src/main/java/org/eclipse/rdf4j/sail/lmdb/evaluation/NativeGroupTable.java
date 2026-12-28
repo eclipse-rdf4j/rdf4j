@@ -214,7 +214,16 @@ final class NativeGroupTable implements AutoCloseable {
 
 	static NativeGroupTable createParallel(int[] groups, AggregateSpec[] aggregates, AggContext context,
 			AggregateDistinctChannels channels, boolean rowMetrics, Runnable beforeGroupInsert) {
-		NativeGroupTable table = create(groups, aggregates, context, channels, true, rowMetrics);
+		return createParallel(groups, aggregates, context, channels, true, rowMetrics, beforeGroupInsert);
+	}
+
+	/**
+	 * Dense count columns ({@code countColumns}) hold plain counts over several keys, but only for rows added one by
+	 * one: {@link #aggregateFactorized} folds a tail into an {@link AggState}.
+	 */
+	static NativeGroupTable createParallel(int[] groups, AggregateSpec[] aggregates, AggContext context,
+			AggregateDistinctChannels channels, boolean countColumns, boolean rowMetrics, Runnable beforeGroupInsert) {
+		NativeGroupTable table = create(groups, aggregates, context, channels, countColumns, rowMetrics);
 		table.beforeGroupInsert = beforeGroupInsert;
 		table.boundedAllowed = false;
 		table.initializeUnbounded();
