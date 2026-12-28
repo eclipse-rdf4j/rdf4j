@@ -354,7 +354,7 @@ function* clearTrunks(graph: Graph, points: Point[], outlines: Bounds[][], fixed
       if (!offsets.size) continue;
       // Computing all detours is expensive in a dense fan. Most trunks have no movable sibling
       // obstructing their direct segment, so test that geometric prerequisite before routing.
-      routes ??= routeEdges(placed, edges).routes;
+      routes ??= routeEdges(placed, edges, undefined, {usualBends: true}).routes;
       if ((routes.get(edge.id)?.points.length ?? 0) < 3) continue;
       for (const [members, {above, below}] of offsets) {
         if (members.some(i => fixed[i])) continue;

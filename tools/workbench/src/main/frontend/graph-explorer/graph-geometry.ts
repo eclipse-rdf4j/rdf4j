@@ -800,7 +800,7 @@ function routeAtPorts(edge: GraphEdge, source: GraphNode, target: GraphNode, rou
 
 /** Whether a route was made for these two cards where they stand, and ends at the ports it is to meet. */
 function routeMeetsPorts(edge: GraphEdge, source: GraphNode, target: GraphNode, route: EdgeRoute, fromPort: boolean, toPort: boolean) {
-  if (route.points.length < 2 || source.id === target.id) return false;
+  if (route.points.length < 2 || route.curved || source.id === target.id) return false;
   if (!sameCentre(route.source, { x: source.x ?? 0, y: source.y ?? 0 }) || !sameCentre(route.target, { x: target.x ?? 0, y: target.y ?? 0 })) return false;
   const at = (point: PointerPosition, node: GraphNode, row?: CollectionRowPort) =>
     [-1, 1].some(side => { const port = rowPort(node, side, row); return Math.abs(port.x - point.x) <= 1.5 && Math.abs(port.y - point.y) <= 1.5; });
@@ -1020,6 +1020,10 @@ export function edgeGeometry(
   const targetCenter = { x: target.x ?? 0, y: target.y ?? 0 };
   if (route && route.points.length >= 2 && source.id !== target.id && sameCentre(route.source, sourceCenter) && sameCentre(route.target, targetCenter)) {
     const points = route.points.map((point) => ({ ...point }));
+    if (route.curved) {
+      const [start, control, end] = points;
+      return { path: `M ${start.x} ${start.y} Q ${control.x} ${control.y} ${end.x} ${end.y}`, start, control, end };
+    }
     return { path: steppedPath(points), start: points[0], control: polylineAt(points, 0.5).point, end: points[points.length - 1], points, ...(route.label && { label: { ...route.label } }) };
   }
   if (source.id === target.id) {
@@ -1159,9 +1163,16 @@ export function centeredEdgeLanes(count: number) {
 
 /** Bend between neighbouring lanes of parallel arrows beyond the first. */
 const EDGE_LANE_SPACING = 30;
+/** Bend between neighbouring arrows of the `count` between two cards: half of it, and their ends, set them apart. */
+const PARALLEL_SPACING = 64;
 
-export function edgeBendForLane(lane: number, distance: number) {
+/**
+ * The bend of an arrow in its lane. The `count` arrows between the same two cards are evenly apart, by what a name on
+ * each takes: a wider bow only brings them closer to everything else.
+ */
+export function edgeBendForLane(lane: number, distance: number, count = 0) {
   if (lane === 0) return 0;
+  if (count > 1) return Math.sign(lane) * (Math.abs(lane) - (count % 2 ? 0 : 0.5)) * Math.min(PARALLEL_SPACING, Math.max(24, distance * 0.25));
   const baseBend = Math.min(90, Math.max(42, distance * 0.18));
   return Math.sign(lane) * (baseBend + (Math.abs(lane) - 1) * EDGE_LANE_SPACING);
 }
@@ -1204,6 +1215,16 @@ export function computeEdgeLanes(edges: GraphEdge[]) {
     });
   });
   return lanes;
+}
+
+/** How many arrows each arrow's two cards share, itself included; none for a loop, which has its card to itself. */
+export function parallelArrowCounts(edges: readonly GraphEdge[]) {
+  const pairs = new Map<string, number>();
+  for (const edge of edges) {
+    const pair = unorderedPairKey(edge.source, edge.target);
+    pairs.set(pair, (pairs.get(pair) ?? 0) + 1);
+  }
+  return new Map(edges.map((edge) => [edge.id, edge.source === edge.target ? 0 : pairs.get(unorderedPairKey(edge.source, edge.target))!]));
 }
 
 /** How far from its ideal, at most, a port is moved to make room; sampled every PORT_WINDOW_STEP. */
@@ -1413,6 +1434,7 @@ export function optimizeEdgeBends(
       edgeBendForLane(
         lanes.get(edge.id) ?? 0,
         Math.hypot((target.x ?? 0) - (source.x ?? 0), (target.y ?? 0) - (source.y ?? 0)),
+        edge.source === edge.target ? 0 : pairCounts.get(unorderedPairKey(edge.source, edge.target)),
       ),
     );
   });
@@ -1484,7 +1506,7 @@ export function optimizeEdgeBends(
         (target.y ?? 0) - (source.y ?? 0),
       );
       const lane = lanes.get(edge.id) ?? 0;
-      const preferred = edgeBendForLane(lane, distance);
+      const preferred = edgeBendForLane(lane, distance, edge.source === edge.target ? 0 : pairCounts.get(unorderedPairKey(edge.source, edge.target)));
       const sign = Math.sign(lane);
       const candidates =
         lane === 0
@@ -1630,6 +1652,18 @@ export function optimizeEdgeBends(
 }
 
 
+/** How much closer to its own arrow than to any other the middle of a label is, at least. */
+const LABEL_OWNERSHIP_MARGIN = 4;
+/** Straight pieces a curve is measured in when a label's distance to it matters. */
+const LABEL_CURVE_STEPS = 12;
+/** How much further from its place, as a score, a label goes to cover one arrow less. */
+const LABEL_CLEAR_REACH = 160;
+/** Half the space between two labels. */
+const LABEL_GAP = 3;
+/** Making way for a label: how many labels may move one after the other, and how many places are tried in all. */
+const LABEL_ROOM_DEPTH = 3;
+const LABEL_ROOM_TRIES = 600;
+
 type LabelShaft = Pick<EdgeCurve, "start" | "end"> & Partial<Pick<EdgeCurve, "control" | "points">>;
 
 export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>, activeNodeId: string | null = null,
@@ -1658,7 +1692,6 @@ export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>
       if (node.x === undefined || node.y === undefined) return [];
       return [{ x: node.x, y: node.y, ...graphNodeSize(node) }];
     });
-    const acceptedBoxes: GraphBox[] = [];
     const boxBounds = (box: GraphBox): Bounds => ({
       minX: box.x - box.width / 2, maxX: box.x + box.width / 2,
       minY: box.y - box.height / 2, maxY: box.y + box.height / 2,
@@ -1669,7 +1702,7 @@ export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>
     const candidates: number[] = [];
     // A dimmed edge is still visible. Check the same lines and rounded corners that the SVG renders.
     const shaftIndex = new SpatialGrid();
-    const parts: Array<{ shaft: LabelShaft; start: PointerPosition; end: PointerPosition; control?: PointerPosition }> = [];
+    const parts: Array<{ shaft: LabelShaft; start: PointerPosition; end: PointerPosition; control?: PointerPosition; line?: PointerPosition[] }> = [];
     for (const shaft of [...edgeCurves.values(), ...otherShafts]) {
       const line = (start: PointerPosition, end: PointerPosition) => {
         shaftIndex.insert({ minX: Math.min(start.x, end.x), minY: Math.min(start.y, end.y),
@@ -1697,45 +1730,131 @@ export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>
       }
       return covered.size;
     };
-    const placements = new Map<string, EdgeLabelPlacement>();
+    /**
+     * Whether a label beside its arrow, `reach` away from `anchor` on it, has another one as close to its middle: it
+     * would name that one. A label on its arrow names it, whatever crosses there, and arrows drawn on top of each other
+     * are equally far from every label. The names of the focused resource's arrows are told apart from each other only:
+     * the rest of the drawing is dimmed.
+     */
+    const focusedShafts = new Set<LabelShaft>(visibleEdges.filter((edge) => edgeTouchesResource(edge, activeNodeId))
+      .map((edge) => edgeCurves.get(edge.id)!));
+    const namesAnother = (point: PointerPosition, anchor: PointerPosition, reach: number, own: EdgeCurve) => {
+      if (!reach) return false;
+      const focused = focusedShafts.has(own);
+      const limit = reach + LABEL_OWNERSHIP_MARGIN;
+      for (const index of shaftIndex.search(point.x - limit, point.y - limit, point.x + limit, point.y + limit, candidates)) {
+        const part = parts[index], { start, end, control } = part;
+        if (part.shaft === own || (focused && !focusedShafts.has(part.shaft))) continue;
+        const line = part.line ??= control
+          ? Array.from({ length: LABEL_CURVE_STEPS + 1 }, (_, step) => quadraticPoint(start, control, end, step / LABEL_CURVE_STEPS)) : [start, end];
+        const distanceTo = (from: PointerPosition) => {
+          let nearest = Number.POSITIVE_INFINITY;
+          for (let step = 1; step < line.length; step += 1) nearest = Math.min(nearest, pointToSegmentDistance(from, line[step - 1], line[step]));
+          return nearest;
+        };
+        const distance = distanceTo(point);
+        if (distance < limit && (distance < reach - 1 || distanceTo(anchor) > 1)) return true;
+      }
+      return false;
+    };
 
-    visibleEdges.forEach((edge) => {
-      const curve = edgeCurves.get(edge.id);
-      if (!curve) return;
-      const labelSize = edgeLabelSize(edge);
+    /** A place for a label, clear of the cards and closest to its own arrow, and how many other arrows it covers. */
+    type Slot = { score: number; covered: number; box: GraphBox; placement: EdgeLabelPlacement };
+    type Place = { score: number; progress: number; offset: number };
+    /**
+     * `tried` holds what became of its places so far, `slots` all those that are left, the clearest first. A `lenient`
+     * label may also be as near to another arrow, and only its leader line tells which one it names.
+     */
+    type Label = { focused: boolean; lenient?: boolean; size: { width: number; height: number }; curve: EdgeCurve; places: readonly Place[];
+      tried: Array<Slot | null | undefined>; slots?: Slot[]; slot?: Slot; id?: number };
+    const slotAt = (label: Label, index: number, free?: (box: GraphBox) => boolean) => {
+      const known = label.tried[index];
+      if (known !== undefined) return known && (!free || free(known.box)) ? known : null;
+      const { progress, offset, score } = label.places[index], { curve } = label;
+      const point = curveLabelPoint(curve, progress, offset);
+      const box = { ...point, ...label.size }, bounds = boxBounds(box);
+      if (free && !free(box)) return null;
+      label.tried[index] = null;
+      for (const at of nodeIndex.search(bounds.minX - 14, bounds.minY - 14, bounds.maxX + 14, bounds.maxY + 14, candidates)) {
+        if (boxIntersectionArea(box, nodeBoxes[at], 7) > 0) return null;
+      }
+      const anchor = curvePointAt(curve, progress);
+      if (!label.lenient && namesAnother(point, anchor, Math.abs(offset), curve)) return null;
+      return label.tried[index] = { score, covered: occlusions(bounds, curve), box, placement: { point, anchor, progress } };
+    };
+    /** Where the labels of a kind go, the best place first: few kinds, and hundreds of labels. */
+    const kinds = new Map<string, Place[]>();
+    const placesFor = (preferredProgress: number, preferredOffset: number, direction: number) => {
+      const kind = `${preferredProgress} ${preferredOffset} ${direction}`;
+      let places = kinds.get(kind);
+      if (!places) {
+        const alongArrow =
+          preferredProgress > 0.5
+            ? [preferredProgress, 0.58, 0.74, 0.5, 0.82, 0.42, 0.62, 0.7, 0.78, 0.86]
+            : preferredProgress < 0.5
+              ? [preferredProgress, 0.42, 0.26, 0.5, 0.18, 0.58, 0.38, 0.3, 0.22, 0.14]
+              : [0.5, 0.4, 0.6, 0.3, 0.7, 0.22, 0.78, 0.45, 0.55, 0.35, 0.65, 0.26, 0.74, 0.18, 0.82, 0.16, 0.84, 0.14, 0.86];
+        const beside = new Set([preferredOffset, ...[13, 22, 36, 52, 72].flatMap((offset) => [offset * direction, -offset * direction]), 0]);
+        places = alongArrow.flatMap((progress) => [...beside].map((offset) => ({ progress, offset,
+          score: Math.abs(progress - preferredProgress) * 440 + Math.abs(offset - preferredOffset) * 1.8 })))
+          .sort((left, right) => left.score - right.score);
+        kinds.set(kind, places);
+      }
+      return places;
+    };
+    const placed: Label[] = [];
+    const overlapping = (box: GraphBox, padding = LABEL_GAP) => {
+      const bounds = boxBounds(box);
+      return labelIndex.search(bounds.minX - 12, bounds.minY - 12, bounds.maxX + 12, bounds.maxY + 12)
+        .filter((index) => boxIntersectionArea(box, placed[index].slot!.box, padding) > 0);
+    };
+    /**
+     * The clearest place `free` allows: over the fewest other arrows, then nearest to where the label belongs. A label
+     * that covers one arrow is not taken more than LABEL_CLEAR_REACH further for it.
+     */
+    const clearest = (label: Label, free: (box: GraphBox) => boolean, best?: Slot) => {
+      for (let index = 0; index < label.places.length && best?.covered !== 0; index += 1) {
+        if (best && label.places[index].score > best.score + best.covered * LABEL_CLEAR_REACH) break;
+        const slot = slotAt(label, index, free);
+        if (slot && (!best || slot.covered < best.covered)) best = slot;
+      }
+      return best;
+    };
+    const put = (label: Label, slot: Slot) => {
+      label.slot = slot;
+      if (label.id !== undefined) labelIndex.update(label.id, boxBounds(slot.box));
+      else {
+        label.id = labelIndex.insert(boxBounds(slot.box));
+        placed[label.id] = label;
+      }
+    };
+
+    const labels = new Map<string, Label>();
+    const place = (edge: GraphEdge) => {
+      const curve = edgeCurves.get(edge.id)!;
+      const { width, height } = edgeLabelSize(edge);
       const preferredProgress =
         activeNodeId && (edge.sourceRow?.memberId ?? edge.source) === activeNodeId
           ? 0.66
           : activeNodeId && (edge.targetRow?.memberId ?? edge.target) === activeNodeId
             ? 0.34
             : 0.5;
-      const progressCandidates =
-        preferredProgress > 0.5
-          ? [preferredProgress, 0.58, 0.74, 0.5, 0.82, 0.42]
-          : preferredProgress < 0.5
-            ? [preferredProgress, 0.42, 0.26, 0.5, 0.18, 0.58]
-            : [0.5, 0.4, 0.6, 0.3, 0.7, 0.22, 0.78];
       const direction =
         [...edge.id].reduce((hash, character) => hash + character.charCodeAt(0), 0) % 2
           ? 1
           : -1;
       const besideList = edge.sourceRow || edge.targetRow || listHeads?.has(edge.source) || listHeads?.has(edge.target);
       const preferredOffset = besideList ? (curve.start.x <= curve.end.x ? -15 : 15) : 0;
-      const offsetCandidates = [preferredOffset, ...[13, 22, 36, 52, 72].flatMap(offset => [offset * direction, -offset * direction]), 0];
-      let best:
-        | {
-            score: number;
-            covered: number;
-            box: GraphBox;
-            placement: EdgeLabelPlacement;
-          }
-        | undefined;
+      const label: Label = { focused: edgeTouchesResource(edge, activeNodeId), size: { width, height }, curve,
+        places: placesFor(preferredProgress, preferredOffset, direction), tried: [] };
+      labels.set(edge.id, label);
 
       // Keep the layout's label anchor when it still fits the drawing, and prefer it among equally clear positions.
+      let best: Slot | undefined;
       if (curve.label) {
-        const box = { ...curve.label, width: labelSize.width, height: labelSize.height }, bounds = boxBounds(box);
+        const box = { ...curve.label, width, height }, bounds = boxBounds(box);
         const taken = nodeIndex.search(bounds.minX - 14, bounds.minY - 14, bounds.maxX + 14, bounds.maxY + 14, candidates).some(index => boxIntersectionArea(box, nodeBoxes[index], 2) > 0) ||
-          labelIndex.search(bounds.minX - 12, bounds.minY - 12, bounds.maxX + 12, bounds.maxY + 12, candidates).some(index => boxIntersectionArea(box, acceptedBoxes[index], 2) > 0);
+          overlapping(box, 2).length > 0;
         if (!taken) {
           let anchorProgress = 0.5, nearest = Number.POSITIVE_INFINITY;
           for (let progress = 0.05; progress < 1; progress += 0.05) {
@@ -1745,42 +1864,48 @@ export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>
           best = { score: 0, covered: occlusions(bounds, curve), box, placement: { point: { ...curve.label }, anchor: curvePointAt(curve, anchorProgress), progress: anchorProgress } };
         }
       }
+      best = clearest(label, (box) => !overlapping(box).length, best);
+      if (best) put(label, best);
+      return label;
+    };
 
-      if (!best || best.covered) progressCandidates.forEach((progress) => {
-        offsetCandidates.forEach((offset) => {
-          const anchor = curvePointAt(curve, progress);
-          const point = curveLabelPoint(curve, progress, offset);
-          const box = { ...point, width: labelSize.width, height: labelSize.height };
-          const score =
-            Math.abs(progress - preferredProgress) * 440 +
-            Math.abs(offset - preferredOffset) * 1.8;
-          if (best?.covered === 0 && score >= best.score) return;
+    // The widest labels were placed first and may stand where a later one has its only place: they make way for it when
+    // they have another place, and so may the labels in the way there.
+    const slotsOf = (label: Label) => label.slots ??= label.places.flatMap((_, index) => slotAt(label, index) ?? [])
+      .sort((left, right) => left.covered - right.covered || left.score - right.score);
+    let tries = 0;
+    const makeWay = (label: Label, moved: ReadonlyMap<Label, Slot>, depth: number): ReadonlyMap<Label, Slot> | null => {
+      for (const slot of slotsOf(label)) {
+        if (--tries < 0) return null;
+        if ([...moved.values()].some((taken) => boxIntersectionArea(slot.box, taken.box, LABEL_GAP) > 0)) continue;
+        const inTheWay = overlapping(slot.box).map((index) => placed[index]).filter((other) => other !== label && !moved.has(other));
+        if (inTheWay.length > (depth ? 2 : 0) || inTheWay.some((other) => other.focused && !label.focused)) continue;
+        let next: ReadonlyMap<Label, Slot> | null = new Map(moved).set(label, slot);
+        for (const other of inTheWay) {
+          if (next && !next.has(other)) next = makeWay(other, next, depth - 1);
+        }
+        if (next) return next;
+      }
+      return null;
+    };
+    const findRoom = (label: Label) => {
+      tries = LABEL_ROOM_TRIES;
+      makeWay(label, new Map(), LABEL_ROOM_DEPTH)?.forEach((slot, moved) => put(moved, slot));
+    };
+    for (const focused of [true, false]) {
+      const group = visibleEdges.filter((edge) => edgeTouchesResource(edge, activeNodeId) === focused).map(place);
+      for (const label of group) if (!label.slot) findRoom(label);
+      // Whoever points at a card asks for the names of its arrows: one near another arrow is better than none.
+      if (focused) for (const label of group) {
+        if (label.slot) continue;
+        Object.assign(label, { lenient: true, tried: [], slots: undefined });
+        findRoom(label);
+      }
+    }
 
-          const bounds = boxBounds(box);
-          for (const index of nodeIndex.search(bounds.minX - 14, bounds.minY - 14, bounds.maxX + 14, bounds.maxY + 14, candidates)) {
-            if (boxIntersectionArea(box, nodeBoxes[index], 7) > 0) return;
-          }
-          for (const index of labelIndex.search(bounds.minX - 12, bounds.minY - 12, bounds.maxX + 12, bounds.maxY + 12, candidates)) {
-            if (boxIntersectionArea(box, acceptedBoxes[index], 6) > 0) return;
-          }
-          const covered = occlusions(bounds, curve);
-          if (!best || covered < best.covered || (covered === best.covered && score < best.score)) {
-            best = {
-              score,
-              covered,
-              box,
-              placement: { point, anchor, progress },
-            };
-          }
-        });
-      });
-
-      // Declutter when no readable slot exists. The edge title and inspector
-      // retain the full label; focusing a node prioritizes its relations.
-      if (!best) return;
-      acceptedBoxes.push(best.box);
-      labelIndex.insert(boxBounds(best.box));
-      placements.set(edge.id, best.placement);
-    });
+    // Declutter when no readable slot exists. The edge title and inspector
+    // retain the full label; focusing a node prioritizes its relations.
+    const placements = new Map<string, EdgeLabelPlacement>();
+    for (const [id, { slot }] of labels) if (slot) placements.set(id, slot.placement);
     return placements;
 }
