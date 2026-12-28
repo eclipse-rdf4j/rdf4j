@@ -198,6 +198,76 @@ class LmdbUnicodeBoundsFallbackTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 30000, 5355 })
+	void largePhrasePriceSurvivesRestore(int commonCount, @TempDir Path directory) throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		Path file = directory.resolve("phrases");
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL, LmdbLexicalAnchors.ALL);
+		try (var index = LmdbTrigramIndex.create(account, sampling, 1L << 22,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			// More than 256 separate groups cannot be priced by walking segments on demand.
+			char[] common = "university of technology".toCharArray();
+			char[] unrelated = "institute for technology".toCharArray();
+			for (int i = 0; i < 30000; i++) {
+				char[] value = i == 0 ? "university  of technology".toCharArray()
+						: i < commonCount ? common : unrelated;
+				index.add(id(i / 100, i % 100), value, value.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			try (var data = Files.newOutputStream(file); var out = new LmdbSnapshotOutput(descriptor, data)) {
+				index.writeSnapshot(out);
+			}
+			checkPhrase(index, commonCount);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var data = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			// A fold borrowing a published directory cannot change its price or retained size.
+			long originalBytes = restored.anchorBytes();
+			try (var borrower = LmdbTrigramIndex.create(account, sampling, 1L << 22,
+					LmdbTrigramIndex.Alphabet.of(""), false)) {
+				borrower.merge(restored);
+				borrower.finishPublication();
+				assertThat(restored.anchorBytes()).isEqualTo(originalBytes);
+			}
+			long before = account.totalChargedBytes();
+			try (var pressure = account.tryChargeSearch(account.maxBytes() - before - 4096)) {
+				assertThat(pressure).isNotNull();
+				assertThat(restored.priceRestoredRegions()).isZero();
+				assertThat(restored.profile("university  of", true).maximumIds()).isEqualTo(commonCount);
+				var fallback = restored.candidateBatches("university  of", true, null);
+				long[] batch = new long[4096];
+				boolean found = false;
+				for (int n; (n = fallback.applyAsInt(batch)) > 0;) {
+					for (int i = 0; i < n; i++) {
+						found |= batch[i] == id(0, 0);
+					}
+				}
+				assertThat(found).isTrue();
+			}
+			long growth = restored.priceRestoredRegions();
+			assertThat(growth).isPositive().isEqualTo(account.totalChargedBytes() - before);
+			assertThat(restored.priceRestoredRegions()).isZero();
+			checkPhrase(restored, commonCount);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkPhrase(LmdbTrigramIndex index, int commonCount) {
+		String needle = "university  of";
+		assertThat(index.profile("uni", true).maximumIds()).isEqualTo(commonCount);
+		assertThat(index.profile(needle, true).maximumIds()).isOne();
+		long[] batch = new long[4096];
+		var stream = index.candidateBatches(needle, true, null);
+		assertThat(stream.applyAsInt(batch)).isOne();
+		assertThat(batch[0]).isEqualTo(id(0, 0));
+		assertThat(stream.applyAsInt(batch)).isZero();
+	}
+
 	private static Set<Long> drain(LmdbLexicalAnchors owner, String needle) {
 		var stream = owner.candidates(needle, null);
 		assertThat(stream).isNotNull();

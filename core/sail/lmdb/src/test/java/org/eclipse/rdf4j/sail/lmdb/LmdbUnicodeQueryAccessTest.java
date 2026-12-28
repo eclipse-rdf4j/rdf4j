@@ -390,6 +390,84 @@ class LmdbUnicodeQueryAccessTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({ "'universit of', 0", "'university  of', 4" })
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void completePhrasesCompeteWithMultipleFoldedPostings(String needle, int matches, @TempDir File directory)
+			throws Exception {
+		String predicate = "http://www.w3.org/2000/01/rdf-schema#label";
+		String query = """
+				SELECT ?item ?label WHERE {
+				  ?item <http://www.w3.org/2000/01/rdf-schema#label> ?label .
+				  FILTER(CONTAINS(LCASE(STR(?label)), "%s"))
+				} LIMIT 25
+				""".formatted(needle);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			// Unlike the sparse writer, every five-letter window and every folded batch is funded.
+			// Four common windows precede the phrase, even before frequency tracking starts.
+			var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL, LmdbLexicalAnchors.ALL);
+			seedFolded(directory, generic, LOWER_KEYS, predicate, 1, sampling, i -> {
+				String text = switch (i) {
+				case 0 -> "UnIveRsItY  oF";
+				case 1 -> "University of / sit of / y  of";
+				case 2 -> "University   of";
+				case LOWER_KEYS - 1 -> "unIVERSITY  Of";
+				default -> "University of T-O";
+				};
+				return VF.createLiteral(text + " " + i, "en");
+			});
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection(); var reference = generic.prepareTupleQuery(query).evaluate()) {
+				var expected = reference.stream().toList();
+				assertThat(expected).hasSize(matches);
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var base = direct.publishedStateForTest().base();
+				var plane = base.eager(base.bindPredicate(backing.valueStore().getId(VF.createIRI(predicate))),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				for (String common : List.of("uni", "niv")) {
+					var peer = plane.characters.profile(common, true);
+					assertThat(peer).as(common).isNotNull();
+					assertThat(peer.maximumIds()).as(common).isGreaterThan(4096);
+					assertThat(peer.minimumReads()).as(common).isPositive();
+				}
+				var actual = (SailTupleQuery) db.prepareTupleQuery(query);
+				actual.setLmdbResultCacheRequested(false);
+				var report = actual.explain(Explanation.Level.Telemetry);
+				var root = report.toGenericPlanNode();
+				try (var answers = actual.evaluate()) {
+					assertThat(answers.stream().toList()).containsExactlyInAnyOrderElementsOf(expected);
+				}
+				long ids = work(root, "lexicalCandidateIdsActual");
+				assertThat(ids).as("%s", report).isBetween(matches == 0 ? 0L : 2L, 64L);
+				assertThat(work(root, "lexicalSegmentPostingCursorsActual")).isOne();
+				assertThat(work(root, "lexicalTrigramPostingCursorsActual")).isZero();
+				assertThat(work(root, "lexicalProbeRootsActual")).isEqualTo(ids);
+				assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isLessThanOrEqualTo(ids);
+				assertThat(work(root, "dictionaryBatchRootsActual")).isZero();
+				var profile = plane.characters.profile(needle, true);
+				assertThat(profile).isNotNull();
+				assertThat(profile.maximumIds()).isBetween(ids, 64L);
+				assertThat(profile.independentDriver()).isFalse();
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "\"The", "1A2B3C", "AC-DC", "i\u0307stanbuł" })
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")

@@ -1165,7 +1165,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	void finishPublication(boolean terminalOwner) {
-		if (regionBounds != null) {
+		if (owners.get() != 1 || regionBounds != null) {
 			return;
 		}
 		transposeGroups();
@@ -1689,6 +1689,47 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	record PricedWindow(Selection selection, LexicalPostingProfile profile) {
 	}
 
+	// A phrase can follow four common five-letter windows. Keep it independent of the
+	// usual shortlist, including before frequency tracking starts. Only a complete
+	// bucket can drive this stream. Collisions still require the original filter.
+	PricedWindow cheaperPhrase(String needle, Runnable checkpoint, LexicalPostingProfile folded) {
+		if (regionOwner != null || runs != null || missing || coverage == 0 || groups.isEmpty()
+				|| needle.length() < BEFORE_SPACE + 1 + AFTER_SPACE || needle.indexOf(' ', BEFORE_SPACE) < 0) {
+			return null;
+		}
+		var reader = new Windows(false, false);
+		int best = -1;
+		int rank = SATURATED;
+		int scanned = 0;
+		for (int i = 0; i < needle.length();) {
+			if ((++scanned & 1023) == 0 && checkpoint != null) {
+				checkpoint.run();
+			}
+			int cp = needle.codePointAt(i);
+			i += Character.charCount(cp);
+			boolean completing = reader.run == -1;
+			int key = reader.advance(cp, coverage);
+			if (completing && key != -1 && frequency(key) < rank) {
+				best = key;
+				rank = frequency(key);
+				if (rank == 0) {
+					break;
+				}
+			}
+		}
+		if (best == -1) {
+			return null;
+		}
+		int[] keys = { best };
+		var price = regionProfile(keys);
+		// Include peer probes and repeated driver passes in both planning and execution.
+		long work = folded.minimumReads() + folded.sortUnits() + folded.searchSteps();
+		return price != null && price.maximumIds() < folded.maximumIds()
+				&& price.minimumReads() + price.searchSteps() <= work
+						? new PricedWindow(new Selection(keys, checkpoint, null), price)
+						: null;
+	}
+
 	// An overflowing common window can price a whole intersection as a scan of every event.
 	// Price the same bounded shortlist individually. Each complete window is necessary and
 	// the original expression still verifies every candidate. Never use a gap as a driver here.
@@ -1714,7 +1755,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return best;
 	}
 
-	// Per published Unicode directory, not per worker. Count the actual physical entries,
+	// Per published directory, not per worker. Count the actual physical entries,
 	// including collisions, repeats and overlapping workers. These upper bounds remain
 	// independent of admission counters that started late or clipped during a merge.
 	private static final class RegionBounds {
@@ -1841,10 +1882,25 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	void priceRestoredRegions() {
 		if (regionBounds == null && canPriceRegions() && largeRegions()) {
-			priceRegions(BUCKETS);
-			if (regionBounds == null) {
-				priceRegions(RegionBounds.SMALL_BUCKETS);
-			}
+			priceWithFallback();
+		}
+	}
+
+	boolean needsPhraseBounds() {
+		// Keep ordinary admission counters for saturation and successor handling.
+		return regionOwner == null && owners.get() == 1 && regionBounds == null && frequencies != null && runs == null
+				&& coverage > 0 && !missing && largeRegions();
+	}
+
+	void priceWithFallback() {
+		// A fold can retain the published directory. Never attach a partially populated
+		// table to those readers or change the footprint of their snapshot.
+		if (owners.get() != 1 || regionBounds != null) {
+			return;
+		}
+		priceRegions(BUCKETS);
+		if (regionBounds == null) {
+			priceRegions(RegionBounds.SMALL_BUCKETS);
 		}
 	}
 

@@ -1243,6 +1243,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (packed != null) {
 				return LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
 			}
+			var phrase = !large[0].extended() && needle.indexOf(' ') >= 0
+					? this.anchors.cheaperPhrase(needle, checkpoint, foldedProfile(large, selected))
+					: null;
+			if (phrase != null) {
+				return phrase.selection().open();
+			}
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
@@ -1542,12 +1548,25 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				return window.profile();
 			}
 		}
-		long blocks = driver.batches() - 1;
-		long ids = driver.entries();
-		var packed = anchors > 1 ? this.anchors.cheaperPacked(needle, ids, null) : null;
+		var packed = anchors > 1 ? this.anchors.cheaperPacked(needle, driver.entries(), null) : null;
 		if (packed != null) {
 			return packed.profile;
 		}
+		var folded = foldedProfile(large, selected);
+		if (anchors > 1 && !driver.extended()) {
+			var phrase = this.anchors.cheaperPhrase(needle, null, folded);
+			if (phrase != null) {
+				return phrase.profile();
+			}
+		}
+		return folded;
+	}
+
+	private static LexicalPostingProfile foldedProfile(Posting[] large, Selected selected) {
+		int anchors = selected.count();
+		Posting driver = large[0];
+		long blocks = driver.batches() - 1;
+		long ids = driver.entries();
 		long probes = 0;
 		for (int i = 1; i < anchors; i++) {
 			probes += large[i].entries();
@@ -2069,12 +2088,26 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long priceRestoredRegions() {
-		if (mixedRegions == null) {
-			return 0;
+		long before = anchorBytes();
+		if (mixedRegions != null) {
+			mixedRegions.priceRestoredRegions();
 		}
-		long before = mixedRegions.bytes();
-		mixedRegions.priceRestoredRegions();
-		return mixedRegions.bytes() - before;
+		pricePhrases();
+		return anchorBytes() - before;
+	}
+
+	private void pricePhrases() {
+		if (!compatible || !hasText() || !anchors.needsPhraseBounds()) {
+			return;
+		}
+		// Only a pair of bounded folded lists can displace the segmented phrase route.
+		int bounded = 0;
+		for (int i = foldedBase; i < wildcardBase; i++) {
+			if (foldedState(i) == STREAM && ++bounded == 2) {
+				anchors.priceWithFallback();
+				return;
+			}
+		}
 	}
 
 	void finishPublication() {
@@ -2085,6 +2118,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (compatible && digits != null) {
 			digits = digits.finishPublication(POSTING_LIMIT);
 		}
+		pricePhrases();
 	}
 
 	// A peer may have crossed the merged limit since our last credit. Drop only our own lists,
