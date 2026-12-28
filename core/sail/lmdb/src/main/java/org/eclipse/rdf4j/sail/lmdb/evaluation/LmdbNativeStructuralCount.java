@@ -1003,6 +1003,8 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							partial = partial.add(BigInteger.valueOf(prefix.count()));
 							LmdbNativeExplain.addObservedMetric(target, "structuralCountPairedProofRowsActual",
 									prefix.count());
+							LmdbNativeExplain.addObservedMetric(target, "structuralCountPairedSingletonsActual",
+									prefix.singletons());
 							if (prefix.resume() == upper) {
 								continue;
 							}

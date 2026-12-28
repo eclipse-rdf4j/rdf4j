@@ -36,6 +36,50 @@ class LmdbPairedRelationCountTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void resumesSingletonsAfterWideRow(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				var vf = connection.getValueFactory();
+				connection.begin();
+				for (int i = 0; i < ROOTS; i++) {
+					var s = vf.createIRI("urn:pair:s" + i);
+					var o = vf.createIRI("urn:pair:o" + i);
+					for (String name : List.of("left", "right")) {
+						var predicate = vf.createIRI("urn:pair:" + name);
+						connection.add(s, predicate, o);
+						if (i > 0 && i <= 300) {
+							connection.add(s, predicate, vf.createIRI("urn:pair:o0"));
+							connection.add(vf.createIRI("urn:pair:s0"), predicate, o);
+						}
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				for (String route : List.of(LmdbNativeStructuralCount.SERIAL, LmdbNativeStructuralCount.PARALLEL)) {
+					var query = check(connection, "?s :left ?o . ?s :right ?o", ROOTS + 600, route);
+					String plan = query.explain(Explanation.Level.Telemetry)
+							.toJson()
+							.replaceAll("[\\s\\x22]", "")
+							.replace(':', '=');
+					assertThat(plan).contains("structuralCountPairedProofRowsActual=8794")
+							.contains("structuralCountPairedSingletonsActual=7893");
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.rangePartition.factor", value = "1")
 	void pairedProofRequiresTheActualOrderedRelation(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)

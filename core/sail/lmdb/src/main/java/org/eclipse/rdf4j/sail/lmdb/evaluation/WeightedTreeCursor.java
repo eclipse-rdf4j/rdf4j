@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -62,11 +63,11 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		return roots != null;
 	}
 
-	record PairedPrefix(long count, long resume) {
+	record PairedPrefix(long count, long resume, long singletons) {
 	}
 
-	// Only unrestricted two-key bag intersections. Independent page cursors leave the ordered runs
-	// untouched on refusal. The two relations may have different page boundaries.
+	// Unrestricted two-key bag intersection. Keep both ordered runs untouched until a page
+	// cannot prove unit multiplicities. Page boundaries and continuation cuts may differ.
 	PairedPrefix pairedPrefix(WeightedTreeCursor peer, long lower, long upper) {
 		if (view.keyCount() != peer.view.keyCount() || view.quadCount() != peer.view.quadCount()) {
 			return null;
@@ -75,67 +76,159 @@ public final class WeightedTreeCursor implements AutoCloseable {
 			if (a == null || b == null) {
 				return null;
 			}
-			if (lower != 0) {
-				a.skipBeforeNextRoot(first -> lower);
-				b.skipBeforeNextRoot(first -> lower);
-			}
-			int i = 0, j = 0, left = 0, right = 0;
+			var left = new PairRows(a, lower);
+			var right = peer.new PairRows(b, lower);
 			long count = 0;
+			long singletons = 0;
 			long resume = lower;
 			while (true) {
 				poll();
-				if (i == left) {
-					if (!a.advance()) {
-						return new PairedPrefix(count, upper);
-					}
-					if (!a.orderedRowIds() || !a.lastRowComplete() || !a.hasUnitFiberWeights()) {
-						break;
-					}
-					left = a.rowCount();
-					i = 0;
-					while (i < left && Long.compareUnsigned(a.rowAt(i), lower) < 0) {
-						i++;
-					}
-					if (i == left) {
-						continue;
-					}
-				}
-				if (j == right) {
-					if (!b.advance()) {
-						return new PairedPrefix(count, upper);
-					}
-					if (!b.orderedRowIds() || !b.lastRowComplete() || !b.hasUnitFiberWeights()) {
-						break;
-					}
-					right = b.rowCount();
-					j = 0;
-					while (j < right && Long.compareUnsigned(b.rowAt(j), lower) < 0) {
-						j++;
-					}
-					if (j == right) {
-						continue;
-					}
-				}
-				long key = a.rowAt(i);
-				if (Long.compareUnsigned(key, upper) >= 0) {
-					return new PairedPrefix(count, upper);
-				}
-				int fibers = a.rowFiberCount(i);
-				// Limit random tail decoding. Longer delta-coded lists prefer the streaming kernel.
-				if (key != b.rowAt(j) || fibers > 8 || fibers != b.rowFiberCount(j)) {
+				if (!left.ready(lower) || !right.ready(lower)) {
 					break;
 				}
-				for (int k = 0; k < fibers; k++) {
-					if (a.neighborAt(i, k) != b.neighborAt(j, k)) {
-						return count == 0 ? null : new PairedPrefix(count, resume);
-					}
+				if (left.end || right.end) {
+					return new PairedPrefix(count, upper, singletons);
 				}
-				count += fibers;
+				long key = a.rowAt(left.row);
+				if (Long.compareUnsigned(key, upper) >= 0) {
+					return new PairedPrefix(count, upper, singletons);
+				}
+				if (key != b.rowAt(right.row)) {
+					break;
+				}
+				int n = a.rowFiberCount(left.row);
+				int m = b.rowFiberCount(right.row);
+				if (n == 1 && m == 1 && left.complete() && right.complete()) {
+					count += a.neighborAt(left.row, 0) == b.neighborAt(right.row, 0) ? 1 : 0;
+					singletons++;
+				} else {
+					long matched = left.intersect(right, key, n, m);
+					if (matched < 0) {
+						break;
+					}
+					count += matched;
+				}
 				resume = key + 1;
-				i++;
-				j++;
+				left.row++;
+				right.row++;
 			}
-			return count == 0 ? null : new PairedPrefix(count, resume);
+			return resume == lower ? null : new PairedPrefix(count, resume, singletons);
+		}
+	}
+
+	// Borrow the degree buffers of this ordered edge. A paired edge never uses advanceDegree.
+	private final class PairRows {
+		private final AdjacencyPageCursor page;
+		private final long[] ids = keys;
+		private int row;
+		private int rows;
+		private boolean lastComplete;
+		private boolean end;
+		private int fibers;
+		private int copied;
+		private int index;
+		private int limit;
+
+		PairRows(AdjacencyPageCursor page, long lower) {
+			this.page = page;
+			if (lower != 0) {
+				page.skipBeforeNextRoot(first -> lower);
+			}
+		}
+
+		boolean ready(long lower) {
+			while (row == rows) {
+				poll();
+				if (!page.advance()) {
+					end = true;
+					return true;
+				}
+				if (!page.orderedRowIds() || !page.hasUnitFiberWeights()) {
+					return false;
+				}
+				rows = page.rowCount();
+				lastComplete = page.lastRowComplete();
+				row = 0;
+				while (row < rows && Long.compareUnsigned(page.rowAt(row), lower) < 0) {
+					row++;
+				}
+			}
+			return true;
+		}
+
+		boolean complete() {
+			return row + 1 < rows || lastComplete;
+		}
+
+		private void start(int size) {
+			fibers = size;
+			copied = index = limit = 0;
+		}
+
+		// Drain both sides, even after one side runs out. Only commit a root after every
+		// fragment has been certified. A short copy or an ambiguous continuation declines.
+		private boolean refill(long key) {
+			poll();
+			boolean continuation = copied == fibers;
+			long previous = 0;
+			if (continuation) {
+				if (complete()) {
+					return true;
+				}
+				if (limit == 0) {
+					return false;
+				}
+				previous = ids[limit - 1];
+				row++;
+				if (!ready(key) || end || page.rowAt(row) != key) {
+					return false;
+				}
+				start(page.rowFiberCount(row));
+			}
+			int size = Math.min(ids.length, fibers - copied);
+			if (size <= 0 || page.copyRowFibers(row, copied, size, ids, 0, counts, 0) != size) {
+				return false;
+			}
+			// Page-local unit weights alone cannot rule out a split context run.
+			if (continuation && Long.compareUnsigned(previous, ids[0]) >= 0) {
+				return false;
+			}
+			copied += size;
+			index = 0;
+			limit = size;
+			return true;
+		}
+
+		long intersect(PairRows other, long key, int n, int m) {
+			start(n);
+			other.start(m);
+			long matched = 0;
+			while (true) {
+				if (index == limit && !refill(key) || other.index == other.limit && !other.refill(key)) {
+					return -1;
+				}
+				if (index == limit && other.index == other.limit) {
+					return matched;
+				}
+				if (index == limit) {
+					other.index = other.limit;
+				} else if (other.index == other.limit) {
+					index = limit;
+				} else {
+					do {
+						int order = Long.compareUnsigned(ids[index], other.ids[other.index]);
+						if (order <= 0) {
+							index++;
+						}
+						if (order >= 0) {
+							other.index++;
+						}
+						if (order == 0) {
+							matched++;
+						}
+					} while (index < limit && other.index < other.limit);
+				}
+			}
 		}
 	}
 
