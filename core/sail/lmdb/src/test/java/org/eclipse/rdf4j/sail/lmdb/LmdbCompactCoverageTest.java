@@ -134,6 +134,15 @@ class LmdbCompactCoverageTest {
 
 	@Test
 	void restoresDirectCompactRanksWithWeightedBindings(@TempDir File dir) throws Exception {
+		checkCompactRanks(dir, false);
+	}
+
+	@Test
+	void restoresSharedCompactRanksWithDistinctSubjects(@TempDir File dir) throws Exception {
+		checkCompactRanks(dir, true);
+	}
+
+	private static void checkCompactRanks(File dir, boolean shared) throws Exception {
 		var seed = new SailRepository(
 				new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(false)));
 		var expected = new ArrayList<List<Value>>();
@@ -141,16 +150,24 @@ class LmdbCompactCoverageTest {
 			var vf = c.getValueFactory();
 			var label = vf.createIRI("urn:label");
 			var item = vf.createIRI("urn:item");
+			var alias = vf.createIRI("urn:alias");
+			var sibling = vf.createIRI("urn:sibling");
 			c.begin();
 			for (int i = 0; i < 65536; i++) {
 				var value = vf.createLiteral((i >= 61036 ? "Tromsø-" : "other-") + i, "no");
 				c.add(item, label, value);
+				if (shared) {
+					c.add(sibling, alias, value);
+				}
 				if (value.getLabel().contains("msø")) {
-					expected.add(List.of(item, value));
+					expected.add(List.of(shared ? sibling : item, value));
 				}
 				if (i == 65535) {
 					var other = vf.createIRI("urn:second");
 					c.add(other, label, value);
+					if (shared) {
+						c.add(other, alias, value);
+					}
 					expected.add(List.of(other, value));
 				}
 			}
@@ -176,8 +193,17 @@ class LmdbCompactCoverageTest {
 					assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
 							.doesNotContain("postingRepairReads=");
 				}
+				if (shared) {
+					var values = store.getBackingStore().valueStore();
+					var vf = c.getValueFactory();
+					long left = base.bindPredicate(values.getId(vf.createIRI("urn:label")));
+					long right = base.bindPredicate(values.getId(vf.createIRI("urn:alias")));
+					int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+					assertThat(base.eager(left, plane).characters).isSameAs(base.eager(right, plane).characters);
+				}
+				String predicate = shared ? "urn:alias" : "urn:label";
 				var query = (SailTupleQuery) c.prepareTupleQuery(
-						"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'msø')) }");
+						"SELECT ?s ?o WHERE { ?s <" + predicate + "> ?o FILTER(CONTAINS(STR(?o), 'msø')) }");
 				query.setIncludeInferred(false);
 				query.setLmdbResultCacheRequested(false);
 				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();

@@ -696,7 +696,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 
 		boolean covers(LmdbPageSummaries.Plane plane, long keyCount) {
-			return plane != null && plane.changes == null && plane.postingOrigin() < 0
+			// A shared index preserves the ordered literal keys, not the physical page cuts.
+			// The caller translates ranks through the requesting plane's pinned key domain.
+			return plane != null && plane.changes == null
 					&& plane.characters != null && plane.characters.compactPostings() == LmdbCompactLiteralPostings.this
 					&& roots == keyCount;
 		}

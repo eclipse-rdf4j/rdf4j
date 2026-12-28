@@ -43,12 +43,11 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
 class LmdbLargePostingPositionTest {
-	private static final int ROOTS = 262_145;
 	private static final int WIDE = 12_288;
 	private static final int HITS = 4097;
 
-	private static String text(int i) {
-		return (i % 64 == 0 ? "qzx-" : "-") + i;
+	private static String text(int i, int stride) {
+		return (i % stride == 0 ? "qzx-" : "-") + i;
 	}
 
 	@Test
@@ -87,6 +86,16 @@ class LmdbLargePostingPositionTest {
 
 	@Test
 	void sharedRanksRequireTheRequestingLayoutAndRevision(TestInfo test, @TempDir File directory) throws Exception {
+		checkSharedRanks(test, directory, 64);
+	}
+
+	@Test
+	void compactRanksFollowBorrowerPageCuts(TestInfo test, @TempDir File directory) throws Exception {
+		checkSharedRanks(test, directory, 16);
+	}
+
+	private static void checkSharedRanks(TestInfo test, File directory, int stride) throws Exception {
+		int roots = (HITS - 1) * stride + 1;
 		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
 			Files.readAllLines(directory.toPath().resolve("lexical.log"))
 					.stream()
@@ -112,8 +121,8 @@ class LmdbLargePostingPositionTest {
 				extras[i] = vf.createIRI("urn:extra:" + i);
 			}
 			c.begin();
-			for (int i = 0; i < ROOTS; i++) {
-				var label = vf.createLiteral(text(i), "en");
+			for (int i = 0; i < roots; i++) {
+				var label = vf.createLiteral(text(i, stride), "en");
 				c.add(first, p, label);
 				c.add(second, q, label);
 				// Equal weights with different context and neighbor cardinalities change page boundaries.
@@ -137,15 +146,15 @@ class LmdbLargePostingPositionTest {
 			long b = base.bindPredicate(right);
 			var summary = base.eager(a, PLANE_INCOMING_EXPLICIT);
 			assertSame(summary.characters, base.eager(b, PLANE_INCOMING_EXPLICIT).characters);
-			assertTrue(summary.characters.hasTrigrams());
-			assertFalse(summary.characters.hasCompactPostings());
+			assertEquals(roots >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS, summary.characters.hasTrigrams());
+			assertEquals(roots < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS, summary.characters.hasCompactPostings());
 			// Derive the entire ordering from dictionary IDs independently of either CSF.
-			long[] sorted = new long[ROOTS];
+			long[] sorted = new long[roots];
 			var hits = new HashMap<Long, Integer>();
-			for (int i = 0; i < ROOTS; i++) {
-				long id = values.getId(vf.createLiteral(text(i), "en"));
+			for (int i = 0; i < roots; i++) {
+				long id = values.getId(vf.createLiteral(text(i, stride), "en"));
 				sorted[i] = id;
-				if (i % 64 == 0) {
+				if (i % stride == 0) {
 					hits.put(id, i < WIDE ? 9 : 1);
 				}
 			}
@@ -173,7 +182,7 @@ class LmdbLargePostingPositionTest {
 				direct.eagerFoldingForTest(false);
 				direct.pauseApplierForTest(true);
 				try {
-					var removed = vf.createLiteral(text(ROOTS - 1), "en");
+					var removed = vf.createLiteral(text(roots - 1, stride), "en");
 					long oldId = values.getId(removed);
 					var added = vf.createLiteral("qzx-new", "en");
 					c.begin();
@@ -187,7 +196,7 @@ class LmdbLargePostingPositionTest {
 					assertEquals(revision, current.baseRevision());
 					try (var fresh = direct.acquire(current.appliedRevision());
 							var updated = direct.adjacency(fresh, right, false, true)) {
-						assertEquals(ROOTS, updated.keyCount());
+						assertEquals(roots, updated.keyCount());
 						assertEquals(NativeAdjacency.NOT_FOUND, updated.find(oldId));
 						assertEquals(1, updated.size(updated.find(addedId)));
 						var corrected = new HashMap<>(hits);
@@ -210,7 +219,7 @@ class LmdbLargePostingPositionTest {
 		var cursor = domain.cursor();
 		var references = domain.ordinalReferences();
 		assertNotNull(references);
-		for (int i = 0; i < ROOTS; i++) {
+		for (int i = 0; i < sorted.length; i++) {
 			assertTrue(cursor.advance());
 			assertEquals(sorted[i], cursor.key());
 			var weight = hits.get(sorted[i]);
@@ -258,7 +267,7 @@ class LmdbLargePostingPositionTest {
 			}
 		}
 		assertTrue(remaining.isEmpty());
-		assertEquals(HITS + WIDE / 64 * 8, weight);
+		assertEquals(expected.values().stream().mapToLong(Integer::longValue).sum(), weight);
 		if (direct) {
 			assertEquals(0, finds);
 			assertEquals(HITS, checked);
