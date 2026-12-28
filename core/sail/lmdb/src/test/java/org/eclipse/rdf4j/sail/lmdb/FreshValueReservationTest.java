@@ -219,9 +219,10 @@ class FreshValueReservationTest {
 			}
 			assertTrue(requiredBytes > baselineRequiredBytes, "the longer namespace must contribute native bytes");
 			// The shared dependency contributes one UTF-8 payload, plus leaf/overflow page rounding. Structural
-			// pages per literal and the fullness policy are identical in these matched fresh stores.
+			// pages per literal and the fullness policy are identical in these matched fresh stores. The long namespace
+			// has a record of its own next to a possibly new block, which takes two structural pages for one more put.
 			long namespaceDeltaBound = ValueStore.utf8LengthUpperBound(namespace)
-					- ValueStore.utf8LengthUpperBound(shortNamespace) + 2L * pageSize(store);
+					- ValueStore.utf8LengthUpperBound(shortNamespace) + 4L * pageSize(store);
 			assertTrue(requiredBytes - baselineRequiredBytes <= namespaceDeltaBound,
 					"one shared namespace contribution must be independent of the literal count");
 			long reservedGrowth = store.getBulkMapGrowthCount();

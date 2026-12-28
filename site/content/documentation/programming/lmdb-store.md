@@ -387,7 +387,7 @@ Format-2 metadata cannot guarantee one stored ID per RDF term. ID-keyed native e
 fallback for these repositories, even when native evaluation is enabled.
 
 Batched RDF additions to existing format-2 repositories continue to use their original encodings and native batch
-writes. The standalone bulk loader requires an empty target and publishes a new format-8 repository. It cannot
+writes. The standalone bulk loader requires an empty target and publishes a new format-11 repository. It cannot
 replace or upgrade an existing repository in place. These write paths do not depend on the experimental query profile.
 
 A successful standalone bulk load also publishes `config.ttl`, using the final target directory name as its repository
@@ -455,12 +455,13 @@ native database files must not be modified by the callback. Resuming a current l
 publishes configuration with the completed native generation. Older interrupted workspaces without required integrity
 metadata must be restarted from their inputs using a new workspace.
 
-A new, empty repository uses format 8 and checks integer ranges before assigning inline IDs.
+A new, empty repository uses format 11. It checks integer ranges before assigning inline IDs and stores the values of
+neighbouring IDs together in one record, which makes the value store smaller.
 Earlier format-2 implementations such as RDF4J 6.1.0 cannot open it, even when optional query optimizations and
-accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-8 writer and import it
+accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-11 writer and import it
 into a fresh repository created with 6.1.0. A native backup preserves the store format and cannot be used to downgrade.
 
-Formats 3 through 7 are unsupported, including format 7 from RDF4J 6.2.0-M2. Export RDF with the version that
+Formats 3 through 10 are unsupported, including the formats of the RDF4J 6.2.0 milestone builds. Export RDF with the version that
 created the repository and import it into a new repository. Restart interrupted imports from their original input
 in a fresh directory. Startup rejects unsupported formats and conflicting import markers before recovering data.
 Changing the version number cannot validate existing inline IDs.

@@ -62,8 +62,7 @@ class LmdbLegacyRetirementQueueBootstrapTest {
 		createDatabasePrefix(store.resolve("values"), "ref_counts");
 		long subjectId = LmdbCompatibilityFixtures.findReferenceId(store, ValueIds.T_URI,
 				"subject".getBytes(StandardCharsets.UTF_8));
-		byte[] subjectPayload = LmdbCompatibilityFixtures.nativeGet(store, null,
-				LmdbCompatibilityFixtures.idKey(subjectId));
+		byte[] subjectPayload = LmdbCompatibilityFixtures.nativeValueRecord(store, subjectId);
 		long namespaceId = Varint.readUnsigned(ByteBuffer.wrap(subjectPayload), 1);
 		LmdbCompatibilityFixtures.nativePut(store, "ref_counts", new byte[] { 0 }, new byte[] { 1 });
 		LmdbCompatibilityFixtures.nativePut(store, "ref_counts", LmdbCompatibilityFixtures.idKey(subjectId),
@@ -237,8 +236,7 @@ class LmdbLegacyRetirementQueueBootstrapTest {
 	private static void assertUntrustedMarkerPreservesLiveOwners(Path storeDirectory) throws Exception {
 		long originalId = LmdbCompatibilityFixtures.findReferenceId(storeDirectory, ValueIds.T_URI,
 				"subject".getBytes(StandardCharsets.UTF_8));
-		byte[] originalPayload = LmdbCompatibilityFixtures.nativeGet(storeDirectory, null,
-				LmdbCompatibilityFixtures.idKey(originalId));
+		byte[] originalPayload = LmdbCompatibilityFixtures.nativeValueRecord(storeDirectory, originalId);
 		byte[] originalCount = LmdbCompatibilityFixtures.nativeGet(storeDirectory, "ref_counts",
 				LmdbCompatibilityFixtures.idKey(originalId));
 		LmdbStore store = newStore(storeDirectory);
@@ -253,8 +251,8 @@ class LmdbLegacyRetirementQueueBootstrapTest {
 		} finally {
 			repository.shutDown();
 		}
-		assertThat(LmdbCompatibilityFixtures.nativeGet(storeDirectory, null,
-				LmdbCompatibilityFixtures.idKey(originalId))).containsExactly(originalPayload);
+		assertThat(LmdbCompatibilityFixtures.nativeValueRecord(storeDirectory, originalId))
+				.containsExactly(originalPayload);
 		assertThat(LmdbCompatibilityFixtures.nativeGet(storeDirectory, "ref_counts",
 				LmdbCompatibilityFixtures.idKey(originalId))).isEqualTo(originalCount);
 	}
@@ -298,8 +296,7 @@ class LmdbLegacyRetirementQueueBootstrapTest {
 		assertThat(LmdbCompatibilityFixtures.snapshot(storeDirectory)).as("preflight is read-only").isEqualTo(before);
 		long originalId = LmdbCompatibilityFixtures.findReferenceId(storeDirectory, ValueIds.T_URI,
 				"subject".getBytes(StandardCharsets.UTF_8));
-		byte[] originalPayload = LmdbCompatibilityFixtures.nativeGet(storeDirectory, null,
-				LmdbCompatibilityFixtures.idKey(originalId));
+		byte[] originalPayload = LmdbCompatibilityFixtures.nativeValueRecord(storeDirectory, originalId);
 		var values = SimpleValueFactory.getInstance();
 		var predicate = values.createIRI(BOOTSTRAP_PREDICATE);
 		var existingSubject = values.createIRI(BOOTSTRAP_SUBJECT);
@@ -336,8 +333,8 @@ class LmdbLegacyRetirementQueueBootstrapTest {
 		} finally {
 			repository.shutDown();
 		}
-		assertThat(LmdbCompatibilityFixtures.nativeGet(storeDirectory, null,
-				LmdbCompatibilityFixtures.idKey(originalId))).containsExactly(originalPayload);
+		assertThat(LmdbCompatibilityFixtures.nativeValueRecord(storeDirectory, originalId))
+				.containsExactly(originalPayload);
 		StoreProperties properties = new StoreProperties(storeDirectory.toFile());
 		assertThat(properties.load()).isTrue();
 		assertThat(properties.getVersion()).as("existing format is retained").isEqualTo("2");

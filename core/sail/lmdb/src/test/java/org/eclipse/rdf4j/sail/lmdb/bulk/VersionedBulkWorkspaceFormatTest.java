@@ -58,7 +58,7 @@ class VersionedBulkWorkspaceFormatTest {
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {
 			Properties persisted = BulkLoadWorkspace.inspect(BulkLoadWorkspace.controlDirectory(target));
 			assertThat(persisted.getProperty("version")).isEqualTo("3");
-			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("8");
+			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("11");
 		}
 	}
 
@@ -111,7 +111,7 @@ class VersionedBulkWorkspaceFormatTest {
 						RDFFormat.NTRIPLES);
 
 		assertThat(result.storedStatements()).isEqualTo(1);
-		assertThat(storeProperties(target).getProperty("version")).isEqualTo("8");
+		assertThat(storeProperties(target).getProperty("version")).isEqualTo("11");
 		assertThat(Files.exists(BulkLoadWorkspace.controlDirectory(target))).isFalse();
 		SailRepository repository = new SailRepository(new LmdbStore(target.toFile(), config()));
 		repository.init();
@@ -122,7 +122,7 @@ class VersionedBulkWorkspaceFormatTest {
 		} finally {
 			repository.shutDown();
 		}
-		assertThat(storeProperties(target).getProperty("version")).isEqualTo("8");
+		assertThat(storeProperties(target).getProperty("version")).isEqualTo("11");
 	}
 
 	@ParameterizedTest

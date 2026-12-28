@@ -4656,7 +4656,7 @@ public class ValueStoreTest {
 			env = pp.get(0);
 		}
 		try {
-			E(mdb_env_set_maxdbs(env, 18));
+			E(mdb_env_set_maxdbs(env, 32));
 			E(mdb_env_open(env, directory.getAbsolutePath(), MDB_NOTLS, 0664));
 			return write ? LmdbUtil.writeTransaction(env, operation) : LmdbUtil.readTransaction(env, operation);
 		} finally {
@@ -4665,9 +4665,8 @@ public class ValueStoreTest {
 	}
 
 	private void assertNativeRecordExists(MemoryStack stack, long txn, long id) throws IOException {
-		MDBVal key = MDBVal.calloc(stack);
-		key.mv_data(valueStore.id2data(valueStore.idBuffer(stack), id).flip());
-		assertEquals(MDB_SUCCESS, mdb_get(txn, openDatabaseWithTxn(txn, null, 0), key, MDBVal.calloc(stack)));
+		assertEquals(MDB_SUCCESS,
+				LmdbCompatibilityFixtures.openValueRecords(stack, txn).get(txn, id, MDBVal.calloc(stack)));
 	}
 
 	private void assertActiveNativeOwner(MemoryStack stack, long txn, long id, byte[] reverse, long[] termQuad)
@@ -4675,8 +4674,7 @@ public class ValueStoreTest {
 		MDBVal key = MDBVal.calloc(stack);
 		MDBVal data = MDBVal.calloc(stack);
 		if (reverse != null) {
-			key.mv_data(stack.bytes(ValueStoreRecordCodec.idKey(id)));
-			assertEquals(MDB_SUCCESS, mdb_get(txn, openDatabaseWithTxn(txn, null, 0), key, data));
+			assertEquals(MDB_SUCCESS, LmdbCompatibilityFixtures.openValueRecords(stack, txn).get(txn, id, data));
 			byte[] actual = new byte[data.mv_size() == 0 ? 0 : Math.toIntExact(data.mv_size())];
 			data.mv_data().get(actual);
 			assertArrayEquals("The reverse record must remain exact", reverse, actual);

@@ -845,7 +845,9 @@ class LmdbSnapshotValueLifetimeTest {
 			long beforeTripleMap = triples.mapSizeBytes();
 			long beforeValueMap = values.mapSizeBytes();
 			MapGrowthMetrics.Snapshot before = backing.growthMetricsSnapshot();
-			int pressureRows = kind == LmdbSailStore.MapResizeKind.TRIPLE_STORE ? 60_000 : 10_000;
+			// Blocks of values need less space than single records, so more new IRIs are necessary to reach the
+			// watermark.
+			int pressureRows = kind == LmdbSailStore.MapResizeKind.TRIPLE_STORE ? 60_000 : 18_000;
 			store.frozenStarts.set(0);
 			try (SailConnection reader = store.getConnection()) {
 				reader.begin(IsolationLevels.SNAPSHOT);
