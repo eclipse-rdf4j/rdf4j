@@ -26,7 +26,9 @@ import java.util.HashMap;
 import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ResolvedLexicalBatches;
@@ -47,6 +49,40 @@ class LmdbLargePostingPositionTest {
 
 	private static String text(int i) {
 		return (i % 64 == 0 ? "qzx-" : "-") + i;
+	}
+
+	@Test
+	void mergedProofRequiresEveryTagAndOrdinal() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var text = "abc".toCharArray();
+		long first = ValueIds.createCoreLiteralReferenceId(31, CoreDatatype.XSD.STRING);
+		try (var later = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
+				var merged = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			later.add(ValueIds.createCoreLiteralReferenceId(33, CoreDatatype.XSD.STRING), text, 3, 3, 4);
+			merged.add(first, text, 3, 3, 2);
+			merged.merge(later);
+			assertEquals(0, merged.contiguousLiteralBase(2, 6));
+			merged.add(ValueIds.createCoreLiteralReferenceId(32, CoreDatatype.XSD.STRING), text, 3, 3, 1);
+			assertEquals(0, merged.contiguousLiteralBase(3, 6));
+			assertEquals(first, merged.contiguousLiteralBase(3, 7));
+			merged.add(ValueIds.createCoreLiteralReferenceId(34, CoreDatatype.XSD.INT), text, 3, 3, 1);
+			assertEquals(0, merged.contiguousLiteralBase(4, 8));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mixedWorkerCannotCertifyAnOrdinalInterval() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var part = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
+				var merged = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			part.enableTrigrams(account);
+			assertTrue(part.admitMixedPage(2));
+			part.add(ValueIds.createId(ValueIds.T_LITERAL, 31), new char[] { 'x' }, 1, 1, 1);
+			merged.merge(part);
+			assertEquals(0, merged.contiguousLiteralBase(1, 1));
+		}
+		assertEquals(0, account.totalChargedBytes());
 	}
 
 	@Test
@@ -132,8 +168,8 @@ class LmdbLargePostingPositionTest {
 				}
 				assertTrue(different > 0);
 				System.out.printf("CP884 pages=%d/%d differentPages=%d%n", x.pageCount(), y.pageCount(), different);
-				drain(owner, hits);
-				drain(borrower, hits);
+				drain(owner, hits, true);
+				drain(borrower, hits, true);
 				direct.eagerFoldingForTest(false);
 				direct.pauseApplierForTest(true);
 				try {
@@ -157,9 +193,9 @@ class LmdbLargePostingPositionTest {
 						var corrected = new HashMap<>(hits);
 						assertEquals(1, corrected.remove(oldId));
 						corrected.put(addedId, 1);
-						drain(updated, corrected);
+						drain(updated, corrected, false);
 					}
-					drain(borrower, hits);
+					drain(borrower, hits, true);
 				} finally {
 					direct.pauseApplierForTest(false);
 				}
@@ -186,7 +222,7 @@ class LmdbLargePostingPositionTest {
 		assertFalse(cursor.advance());
 	}
 
-	private static void drain(NativeAdjacency view, Map<Long, Integer> expected) {
+	private static void drain(NativeAdjacency view, Map<Long, Integer> expected, boolean direct) {
 		var remaining = new HashMap<>(expected);
 		var batches = view.lexicalCandidateBatches("qzx", false, null);
 		assertNotNull(batches);
@@ -223,6 +259,11 @@ class LmdbLargePostingPositionTest {
 		}
 		assertTrue(remaining.isEmpty());
 		assertEquals(HITS + WIDE / 64 * 8, weight);
+		if (direct) {
+			assertEquals(0, finds);
+			assertEquals(HITS, checked);
+			assertEquals(0, merged);
+		}
 		System.out.printf("CP884 finds=%d resolved=%d merged=%d weight=%d%n", finds, checked, merged, weight);
 	}
 }

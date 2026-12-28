@@ -32,7 +32,7 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	private static final int LEARNED = 8;
 	private static final int DIGIT_BANDS = 32;
 	private static final int WORDS = ADDITIVE + LEARNED * 2;
-	private static final long BYTES = 232L + WORDS * Long.BYTES;
+	private static final long BYTES = 248L + WORDS * Long.BYTES;
 	private final long[] sums = new long[WORDS];
 	private int next;
 	private int mixedRoots;
@@ -51,6 +51,34 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	String postingFailure;
 	private long weight;
 	private long length;
+	// Only complete fresh contributions certify a single physical tag. Zero denotes no observations.
+	private long firstLiteral;
+	private long lastLiteral;
+
+	private void includeLiteralRange(long first, long last) {
+		if (firstLiteral < 0) {
+			return;
+		}
+		if (first <= 0 || !ValueIds.isLiteralReference(first)) {
+			firstLiteral = -1;
+		} else if (firstLiteral == 0) {
+			firstLiteral = first;
+			lastLiteral = last;
+		} else if (((firstLiteral ^ first) & ((1L << LmdbLexicalPostingBlock.ordinalShift(firstLiteral)) - 1)) != 0) {
+			firstLiteral = -1;
+		} else {
+			firstLiteral = Math.min(firstLiteral, first);
+			lastLiteral = Math.max(lastLiteral, last);
+		}
+	}
+
+	// Distinct sorted keys of one tag fill this interval exactly only when there are no missing ordinals.
+	long contiguousLiteralBase(long keys, long quads) {
+		return firstLiteral > 0 && mixedRoots == 0 && covers(quads)
+				&& ((lastLiteral - firstLiteral) >>> LmdbLexicalPostingBlock.ordinalShift(firstLiteral)) + 1 == keys
+						? firstLiteral
+						: 0;
+	}
 
 	private LmdbCharacterSummary(LmdbAdjacencySharedCharge charge) {
 		this.charge = charge;
@@ -99,6 +127,7 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		LmdbSnapshotCodec.admit(result != null);
 		try {
 			result.weight = in.readLong();
+			result.firstLiteral = -1;
 			result.length = in.readLong();
 			result.mixedRoots = in.readInt();
 			for (int i = 0; i < ADDITIVE; i++) {
@@ -164,6 +193,7 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		try {
 			var result = new LmdbCharacterSummary(new LmdbAdjacencySharedCharge(charge));
 			result.weight = weight;
+			result.firstLiteral = -1;
 			result.length = subtotal;
 			result.offerMissingPostings();
 			return result;
@@ -593,6 +623,11 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		}
 		weight += delta;
 		length += points * delta;
+		if (recordId) {
+			includeLiteralRange(id, id);
+		} else if (id != 0 || delta < 0) {
+			firstLiteral = -1;
+		}
 		if (compact != null && (!recordId || !compact.add(id, text, units))) {
 			postingFailure = recordId ? compact.failure() : "compact-unrecorded-root";
 			discardCompact();
@@ -704,6 +739,11 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		}
 		weight += part.weight;
 		length += part.length;
+		if (part.mixedRoots != 0) {
+			firstLiteral = -1;
+		} else if (part.weight != 0) {
+			includeLiteralRange(part.firstLiteral, part.lastLiteral);
+		}
 		if (trigrams != null) {
 			if (part.trigrams == null) {
 				trigrams.close();

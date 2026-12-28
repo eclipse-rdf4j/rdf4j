@@ -265,6 +265,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		private int merged = -1;
 		private boolean checkedLayout;
 		private LongUnaryOperator references;
+		private long firstLiteral;
 		private final LmdbCompactLiteralPostings.RankedBatches ranks;
 
 		OrderedPostingRuns(LexicalPostingBatches postings, Runnable checkpoint) {
@@ -315,22 +316,33 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 				return count;
 			}
 			checkBinding();
-			if (ranks != null) {
-				// Do not price or inspect any pages on an ID-only or bounded traversal.
-				if (!checkedLayout) {
-					if (ranks.covers(base.eager(basePredicateOrdinal, plane), keys.keyCount())) {
+			if (!checkedLayout) {
+				var summary = base.eager(basePredicateOrdinal, plane);
+				if (ranks != null && ranks.covers(summary, keys.keyCount())) {
+					references = keys.ordinalReferences();
+				} else if (ranks == null && summary != null && summary.changes == null && summary.characters != null) {
+					firstLiteral = summary.characters.contiguousLiteralBase(keys.keyCount(),
+							baseCsf.quadCount(basePredicateOrdinal, plane));
+					if (firstLiteral != 0) {
 						references = keys.ordinalReferences();
 					}
-					checkedLayout = true;
 				}
-				if (references != null) {
-					for (int i = 0; i < count; i++) {
-						long reference = references.applyAsLong(ranks.rank(i));
-						handles[i] = packHandle(0, sources[0].packCsfHandle(reference));
+				checkedLayout = true;
+			}
+			if (references != null) {
+				int shift = LmdbLexicalPostingBlock.ordinalShift(firstLiteral);
+				for (int i = 0; i < count; i++) {
+					long delta = ids[i] - firstLiteral;
+					long rank = ranks == null ? delta >>> shift : ranks.rank(i);
+					if (ranks == null && ((delta & ((1L << shift) - 1)) != 0 || rank >= keys.keyCount())) {
+						handles[i] = NOT_FOUND;
+						continue;
 					}
-					merged = 0;
-					return count;
+					long reference = references.applyAsLong(rank);
+					handles[i] = packHandle(0, sources[0].packCsfHandle(reference));
 				}
+				merged = 0;
+				return count;
 			}
 			if (count < 64) {
 				return count;
