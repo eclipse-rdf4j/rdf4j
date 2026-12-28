@@ -206,8 +206,11 @@ class LmdbNativeStringExtremaTest {
 		var bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
 		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
 		try (ObservedStore store = openStore("allocation-" + overlay)) {
-			long[] ids = store.insert(List.of(VF.createLiteral("a stored winner"), VF.createLiteral("z".repeat(32)),
-					VF.createLiteral("z".repeat(16 << 10))));
+			// Both candidates are too long for a block of values, so reading them takes the same native calls. These
+			// allocate too if another test has mocked the static methods of LMDB before.
+			long[] ids = store
+					.insert(List.of(VF.createLiteral("a stored winner"), VF.createLiteral("z".repeat(2 << 10)),
+							VF.createLiteral("z".repeat(16 << 10))));
 			store.useOverlay(overlay);
 			try (Extrema evaluation = new Extrema(store)) {
 				measureLosingStrings(bean, evaluation, ids[0], ids[1]);
