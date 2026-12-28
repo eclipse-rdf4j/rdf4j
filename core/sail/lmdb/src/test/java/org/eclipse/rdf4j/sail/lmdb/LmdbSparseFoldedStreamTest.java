@@ -39,6 +39,49 @@ class LmdbSparseFoldedStreamTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "false")
+	void adaptivePartialOfferPreservesBothFundedBatchesAndGuardedCeiling() {
+		// A two-batch floor can grow for the regular owner only if the leader funded it.
+		long keys = 1L << 23;
+		var sampling = new LmdbTrigramIndex.Sampling(36_864, 8192, 36_864, 36_864, true);
+		for (boolean pressured : new boolean[] { true, false }) {
+			var account = new LmdbAdjacencyMemoryAccount(160L << 20);
+			var budget = account.guardedBudget(48L << 20, 32L << 20);
+			var owners = new BitSet();
+			owners.set(0);
+			var mixed = new LmdbLexicalBuildCoordinator.MixedOffer(owners, budget, 48L << 20, 32L << 20, -1);
+			LmdbLanguageHistogram.Worker worker;
+			try (var hold = pressured ? account.tryCharge(MemoryKind.BUILD_COUNTERS, 40L << 20) : null) {
+				assertEquals(!pressured, account.fitsSearchGrowth(keys * 16, keys));
+				worker = new LmdbLanguageHistogram.Worker(account, 68, null, slot -> keys, sampling,
+						slot -> false, 0, Long.MAX_VALUE, mixed);
+			}
+			try (worker) {
+				assertTrue(account.fitsSearchGrowth(keys * 16, keys));
+				for (int slot : new int[] { 1, 65 }) {
+					var writer = worker.characters(slot);
+					var bounded = "LmE".toCharArray();
+					var overflow = "CoM".toCharArray();
+					for (int i = 1; i <= 16_385; i++) {
+						writer.add(ValueIds.createId(ValueIds.T_LITERAL, i), i <= 8192 ? bounded : overflow, 3, 3, 1);
+					}
+					writer.sealPostings();
+					writer.finishPublication();
+					assertNotNull(writer.candidateBatches("lme", true, null));
+					assertEquals(8192, writer.profile("lme", true).maximumIds());
+					assertEquals(slot == 65 && !pressured, writer.candidateBatches("com", true, null) != null);
+				}
+				assertTrue(budget.totalChargedBytes() > 0);
+				assertEquals(0, account.refusedCount());
+			}
+			assertEquals(0, budget.totalChargedBytes());
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	void laterRefundCannotWidenNarrowOwnerOrGuardedMixedOffer() {
 		long keys = 1L << 23;
 		var account = new LmdbAdjacencyMemoryAccount(160L << 20);

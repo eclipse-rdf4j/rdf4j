@@ -13,8 +13,13 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.BitSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -210,6 +215,74 @@ class LmdbFoldedOfferRepairTest {
 			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(account.maxBytes());
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void publishedUnicodeBoundsReplaceCompleteWorkerCounters(@TempDir Path dir) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		Path file = dir.resolve("postings");
+		var sample = new Sampling(LmdbLexicalAnchors.ALL);
+		var alphabet = Alphabet.of("");
+		try (var result = LmdbTrigramIndex.createWorker(account, sample, 1L << 22, alphabet, false)) {
+			try (var peer = LmdbTrigramIndex.createWorker(account, sample, 1L << 22, alphabet, false)) {
+				char[] ordinary = "CoM!00112233445566778899".toCharArray();
+				char[] rare = "CoM!00112233445566778899東1京".toCharArray();
+				for (int i = 1; i <= 140_000; i++) {
+					var text = i <= 2 ? rare : ordinary;
+					var writer = i % 2 == 0 ? result : peer;
+					writer.add(ValueIds.createId(ValueIds.T_LITERAL, i), text, text.length, 2);
+				}
+				result.sealWorker();
+				peer.sealWorker();
+				result.absorbWorker(peer);
+			}
+			long before = account.totalChargedBytes();
+			result.finishPublication();
+			assertThat(account.totalChargedBytes()).isLessThan(before);
+			verifyPublished(result);
+			try (var data = Files.newOutputStream(file); var out = new LmdbSnapshotOutput(descriptor, data)) {
+				result.writeSnapshot(out);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var data = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			verifyPublished(restored);
+			assertThat(in.read()).isEqualTo(-1);
+			assertThat(data.position()).isEqualTo(data.size());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void verifyPublished(LmdbTrigramIndex index) {
+		assertThat(index.profile("東1京", false).maximumIds()).isEqualTo(2);
+		assertThat(index.profile("com", true).maximumIds()).isEqualTo(140_000);
+		assertThat(index.count(0x5000_0000_0063_6f6dL)).isEqualTo(280_000);
+		var batch = new long[4096];
+		var rare = index.candidateBatches("東1京", false, null);
+		assertThat(rare.applyAsInt(batch)).isEqualTo(2);
+		// The lower group sorts first because the low ordinal bit belongs to the base.
+		assertThat(batch[0]).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, 2));
+		assertThat(batch[1]).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, 1));
+		assertThat(rare.applyAsInt(batch)).isZero();
+		for (var needle : List.of("com", "001")) {
+			var seen = new BitSet();
+			var stream = index.candidateBatches(needle, true, null);
+			int total = 0;
+			for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+				for (int i = 0; i < n; i++) {
+					seen.set((int) ValueIds.referenceOrdinal(batch[i]));
+				}
+				total += n;
+			}
+			assertThat(total).isEqualTo(140_000);
+			assertThat(seen.nextClearBit(1)).isEqualTo(140_001);
+		}
 	}
 
 	private static char[] wideText(int rank) {

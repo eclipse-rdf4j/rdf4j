@@ -409,10 +409,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (target < 2 || sealed == null) {
 			return target;
 		}
-		// A positive partial offer fixes the list below MAX_BATCHES. Such writers
-		// keep full IDs and cannot move sealed batches to native storage.
+		// A fixed partial offer cannot move sealed batches to native storage.
+		// Keep partial widths at the full heap price until owner admission is known.
 		boolean compact = LmdbTrigramIndex.Alphabet.configuration().isEmpty()
-				&& (sampling.folded() == LmdbLexicalAnchors.ALL || sampling.considersFoldedOffer());
+				&& (sampling.folded() == LmdbLexicalAnchors.ALL
+						|| sampling.folded() == 0 && sampling.considersFoldedOffer());
 		// Small Unicode domains can allocate private fragments even without a regular posting offer.
 		long[] fragmentBytes = new long[target + 1];
 		long fragmentOwners = 0;
@@ -1504,7 +1505,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				&& fullNativeOffer(keys, available, remaining - publication)
 				&& LmdbTrigramIndex.Saturation.eligible(smallestOwner,
 						LmdbTrigramIndex.Alphabet.of(LmdbTrigramIndex.Alphabet.configuration()))) {
-			selected = new Sampling(LmdbLexicalAnchors.ALL, selected.folded());
+			selected = selected.withAnchors(LmdbLexicalAnchors.ALL);
 		}
 		if (deferred && minimumPostingKeys > MIN_POSTING_KEYS && priorityKeys > 0
 				&& priorityKeys < available / 64 && LmdbTrigramIndex.unicodeEnabled()
@@ -1636,7 +1637,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long available = searchHeadroom(remaining, account.searchForecastHeap(), publication);
 		var ordinary = fundedSampling(keys, available / 2);
 		if (ordinary.anchors() < LmdbLexicalAnchors.ALL && fullNativeOffer(keys, available, remaining - publication)) {
-			return new Sampling(ordinary.anchors(), ordinary.folded(), LmdbLexicalAnchors.ALL);
+			return ordinary.withNativeAnchors(LmdbLexicalAnchors.ALL);
 		}
 		// Only sparse repairs of large native owners can use this offer. Still forecast the full
 		// 64 bytes in half of shared capacity, but allow half the sampled bytes on heap for
@@ -1648,7 +1649,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		long sampleBytes = Math.min(available, (remaining - publication) / 2);
 		int offer = Math.min(sparse, fundedSampling(keys, sampleBytes).anchors());
-		return new Sampling(ordinary.anchors(), ordinary.folded(), offer);
+		return ordinary.withNativeAnchors(offer);
 	}
 
 	private static Sampling fundedSampling(long keys, long sampleBytes) {
@@ -1658,7 +1659,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		// Anchors use half the available bytes. Grow common folded lists only from the
 		// surplus above one full forecast, just like the partial case above. Short lists
 		// remain eligible throughout. This avoids opening eight batches at the threshold.
-		return new Sampling(coverage, Math.max(0, 2 * coverage - LmdbLexicalAnchors.ALL));
+		// A positive surplus must not suppress a separately funded owner extension.
+		int folded = Math.max(0, 2 * coverage - LmdbLexicalAnchors.ALL);
+		return new Sampling(coverage, folded);
 	}
 
 	// A single failed growth can invalidate a fingerprint for the entire build. Forecast

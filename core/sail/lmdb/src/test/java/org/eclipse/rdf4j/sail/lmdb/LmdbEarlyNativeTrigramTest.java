@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 
 import java.io.ByteArrayInputStream;
@@ -41,6 +42,30 @@ class LmdbEarlyNativeTrigramTest {
 	private static final char[] TEXT = "CoM".toCharArray();
 	private static final long FOLDED_AAA = 0x5000_0000_0061_6161L;
 	private static final long FOLDED_COM = 0x5000_0000_0063_6f6dL;
+
+	@Test
+	void extraSamplingRoomPreservesFundedFoldedStream() {
+		long keys = 1L << 22;
+		for (int step = 0; step <= 1; step++) {
+			// Only the heap forecast is fixed. Keep the real shared cap, live admission and native seals.
+			var account = spy(new LmdbAdjacencyMemoryAccount((256L << 20) + step * 8192L));
+			doReturn(1L << 30).when(account).searchForecastHeap();
+			var sampling = LmdbLexicalBuildCoordinator.repairSampling(account, keys);
+			assertThat(sampling.anchors()).isEqualTo(32_768 + step);
+			try (var index = LmdbTrigramIndex.createWorker(account, sampling, keys, LmdbTrigramIndex.Alphabet.of(""),
+					false)) {
+				assertThat(index).isNotNull();
+				fill(index, 1, BATCH + 1, 1);
+				index.sealWorker();
+				index.finishPublication();
+				assertThat(account.searchHeapRefusals()).isZero();
+				assertThat(account.searchBudgetRefusals()).isZero();
+				assertThat(index.count(FOLDED_COM)).isEqualTo(BATCH + 1L);
+				checkStream(index, BATCH + 1);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(ints = { 40 * BATCH, 40 * BATCH + 1 })

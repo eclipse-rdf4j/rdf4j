@@ -170,27 +170,41 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
-	record Sampling(int anchors, int folded, int nativeAnchors, int unicodeAnchors) {
+	record Sampling(int anchors, int folded, int nativeAnchors, int unicodeAnchors, boolean adaptiveFolded) {
+		Sampling(int anchors, int folded, int nativeAnchors, int unicodeAnchors) {
+			this(anchors, folded, nativeAnchors, unicodeAnchors, folded == 0);
+		}
+
+		Sampling withNativeAnchors(int width) {
+			return new Sampling(anchors, folded, width, unicodeAnchors, adaptiveFolded);
+		}
+
+		Sampling withAnchors(int width) {
+			return new Sampling(width, folded, width, width, adaptiveFolded);
+		}
+
 		Sampling(int anchors, int folded, int nativeAnchors) {
 			this(anchors, folded, nativeAnchors, anchors);
 		}
 
+		// Independently priced folded capacity is a floor. An owner can still qualify
+		// for a full stream even when the shared forecast only covers a few batches.
 		Sampling(int anchors, int folded) {
-			this(anchors, folded, anchors);
+			this(anchors, folded, anchors, anchors, folded < LmdbLexicalAnchors.ALL);
 		}
 
 		Sampling(int anchors) {
-			this(anchors, anchors);
+			this(anchors, anchors, anchors);
 		}
 
 		Sampling widerUnicode() {
 			// The widest partial sample keeps excluding ASCII letter triples that already
 			// have a folded index. Preserve ordinary anchor and folded run limits.
-			return new Sampling(anchors, folded, nativeAnchors, LmdbLexicalAnchors.ALL - 1);
+			return new Sampling(anchors, folded, nativeAnchors, LmdbLexicalAnchors.ALL - 1, adaptiveFolded);
 		}
 
 		boolean considersFoldedOffer() {
-			return folded == 0 && (anchors > 0 || nativeAnchors > 0);
+			return adaptiveFolded && folded < LmdbLexicalAnchors.ALL && (anchors > 0 || nativeAnchors > 0);
 		}
 
 		boolean extendFolded(LmdbAdjacencyMemoryAccount account, long keys, Alphabet alphabet) {
@@ -203,10 +217,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		Sampling fixedFolded(boolean extend) {
-			// Zero requests a live forecast. Express a fixed single batch explicitly so
-			// even a later refund cannot change a peer's decision.
-			int width = extend ? LmdbLexicalAnchors.ALL : LmdbLexicalAnchors.ALL / MAX_BATCHES;
-			return new Sampling(anchors, width, nativeAnchors, unicodeAnchors);
+			// Freeze the owner decision for all peers, preserving the funded minimum width.
+			int width = extend ? LmdbLexicalAnchors.ALL : Math.max(folded, LmdbLexicalAnchors.ALL / MAX_BATCHES);
+			return new Sampling(anchors, width, nativeAnchors, unicodeAnchors, false);
 		}
 
 		private int foldedBatches() {
@@ -283,7 +296,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// coverage even when their peers can pack immutable segments into native slabs.
 		if (sampling.nativeAnchors() > sampling.anchors() && Saturation.eligible(keys, alphabet)
 				&& LmdbLexicalAnchors.nativePostingsEnabled()) {
-			sampling = new Sampling(sampling.nativeAnchors(), sampling.folded());
+			sampling = sampling.withAnchors(sampling.nativeAnchors());
 		}
 		int n = ASCII_LETTERS + extra.length;
 		int f = 26 + extra.length;
@@ -2058,7 +2071,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	void finishPublication() {
 		anchors.finishPublication();
 		if (mixedRegions != null) {
-			mixedRegions.finishPublication();
+			mixedRegions.finishPublication(true);
 		}
 		if (compatible && digits != null) {
 			digits = digits.finishPublication(POSTING_LIMIT);

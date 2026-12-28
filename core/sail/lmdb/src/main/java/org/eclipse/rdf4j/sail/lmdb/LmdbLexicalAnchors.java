@@ -1153,13 +1153,38 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// Terminal worker union only. Keep the original representation for small populations,
 	// and every group that cannot pay for its own directory.
 	void finishPublication() {
+		finishPublication(false);
+	}
+
+	void finishPublication(boolean terminalOwner) {
 		if (regionBounds != null) {
 			return;
 		}
 		transposeGroups();
 		if (canPriceRegions() && largeRegions()) {
+			if (terminalOwner) {
+				retireCompleteCounters();
+			}
 			priceRegions();
 		}
+	}
+
+	// A published Unicode owner can rank windows using the same physical entry counts
+	// it needs for pricing. Free the larger admission array before requesting that space.
+	// A missing or clipped price is never evidence of absence. Preserve all gap metadata.
+	private void retireCompleteCounters() {
+		if (frequencies == null || allocationRefused || unknownTiles != 0 || owners.get() != 1) {
+			return;
+		}
+		for (int value : frequencies) {
+			if (value >= SATURATED) {
+				return;
+			}
+		}
+		bytes -= tracking.bytes();
+		frequencies = null;
+		tracking.close();
+		tracking = null;
 	}
 
 	private void transposeGroups() {
@@ -2083,7 +2108,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	private int frequency(int key) {
 		int bucket = key >>> SHIFT;
-		return frequencies != null ? frequencies[bucket] : refused(bucket) ? REFUSED : 0;
+		if (frequencies != null) {
+			return frequencies[bucket];
+		}
+		if (refused(bucket)) {
+			return REFUSED;
+		}
+		return regionBounds == null ? 0 : regionBounds.entries[bucket];
 	}
 
 	private void discard() {
@@ -2171,6 +2202,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					if (frequencies == null) {
 						savings += part.slabReservation() - Segment.PACKED_BYTES;
 					}
+				} else if (frequencies == null && unicode() && part.ids != null) {
+					// Sparse Unicode heads keep small amounts of slack at seal. The snapshot
+					// stores only used slots, so retain this promotion credit after counters
+					// retire. Restored heads are exact-sized and contribute no further slack.
+					savings += part.slack();
 				}
 			}
 		}
