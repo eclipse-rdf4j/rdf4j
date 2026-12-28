@@ -809,6 +809,17 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		/** Whether a growth runs by itself. While it drains the writers, it only waits for them. */
+		private boolean growthRuns() {
+			lock.lock();
+			try {
+				expireAdmissionWarning();
+				return episode != null && (!episode.managed || episode.phase != GrowthPhase.DRAIN_WRITERS);
+			} finally {
+				lock.unlock();
+			}
+		}
+
 		private void expireAdmissionWarning() {
 			GrowthEpisode current = episode;
 			if (current != null && !current.managed && !current.growthStarted
@@ -1396,8 +1407,11 @@ class LmdbSailStore implements SailStore {
 		private WriterRegistration tryRegisterWriter(Object owner) {
 			lock.lock();
 			try {
+				// A growth that drains the writers also waits for the rows that only the last writer can publish.
+				boolean drainedByOwner = owner == lastWriter && episode != null && episode.managed
+						&& episode.phase == GrowthPhase.DRAIN_WRITERS;
 				if (shuttingDown || growthFailure != null || nativeWriterAdmissionFrozen(owner)
-						|| episode != null && !transactions.containsKey(owner)
+						|| episode != null && !drainedByOwner && !transactions.containsKey(owner)
 								&& !directWriters.containsKey(owner) && !queuedWriters.containsKey(owner)
 								&& !bufferedWriters.containsKey(owner)) {
 					return null;
@@ -4767,6 +4781,12 @@ class LmdbSailStore implements SailStore {
 	private final Condition publicationCompleted = publicationGate.newCondition();
 	private int activePublications;
 	private volatile boolean publicationFinalizing;
+	/** Owner of the last publication before the close. */
+	private volatile Object lastWriter;
+	/** Owners of direct sinks that lost the writer to {@link #lastWriter} together with their open transaction. */
+	private final Set<Object> retiredSinkOwners = ConcurrentHashMap.newKeySet();
+	/** Native writes that wait for map growth without the store access lock that guards this field. */
+	private int suspendedNativeWrites;
 	private boolean publicationChanged;
 	private boolean publicationCommitRequested;
 	private boolean publicationFailed;
@@ -4937,6 +4957,8 @@ class LmdbSailStore implements SailStore {
 		private final Object owner;
 		private final WriterRegistration registration;
 		private volatile boolean closed;
+		/** Held by a sink between its mutations. The sink checks the lease again before each of them. */
+		private volatile boolean heldBySink;
 
 		private WriterLease(Object owner, WriterRegistration registration) {
 			this.owner = owner;
@@ -6049,15 +6071,31 @@ class LmdbSailStore implements SailStore {
 			drainAsyncOperations();
 		}
 		long nativeGeneration = storeTxnGeneration;
-		SailWriteContinuation.Suspension suspension = SailWriteContinuation.suspend(sinkStoreAccessLock);
+		SailWriteContinuation.Suspension suspension = suspendNativeWrite();
 		try {
 			MapGrowthAttempt attempt = mapGrowthCoordinator.begin(owner, nativeGeneration);
-			attempt.completion = suspension::close;
+			attempt.completion = () -> resumeNativeWrite(suspension);
 			return attempt;
 		} catch (IOException | RuntimeException | Error failure) {
-			suspension.close();
+			resumeNativeWrite(suspension);
 			throw failure;
 		}
+	}
+
+	/** Releases the store access lock in the middle of a native write, which still uses its transaction. */
+	private SailWriteContinuation.Suspension suspendNativeWrite() {
+		suspendedNativeWrites++;
+		try {
+			return SailWriteContinuation.suspend(sinkStoreAccessLock);
+		} catch (RuntimeException | Error failure) {
+			suspendedNativeWrites--;
+			throw failure;
+		}
+	}
+
+	private void resumeNativeWrite(SailWriteContinuation.Suspension suspension) {
+		suspension.close();
+		suspendedNativeWrites--;
 	}
 
 	private void certifyNativeContinuation(Object owner, MapResizeKind kind) throws IOException {
@@ -6238,7 +6276,7 @@ class LmdbSailStore implements SailStore {
 						null);
 			}
 			certifyNativeContinuation(request.owner, request.kind);
-			suspension = SailWriteContinuation.suspend(sinkStoreAccessLock);
+			suspension = suspendNativeWrite();
 			MapGrowthAttempt grant = mapGrowthCoordinator.begin(request.owner, request.generation);
 			grant.completion = () -> {
 				synchronized (asyncProgress) {
@@ -6271,7 +6309,7 @@ class LmdbSailStore implements SailStore {
 		} finally {
 			try {
 				if (suspension != null) {
-					suspension.close();
+					resumeNativeWrite(suspension);
 				}
 			} finally {
 				synchronized (asyncProgress) {
@@ -7456,6 +7494,10 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private void checkPublicationAdmission(Object admittedWriterOwner) {
+		if (admittedWriterOwner != null && retiredSinkOwners.contains(admittedWriterOwner)) {
+			// The rows of its open transaction are gone, so the sink must not publish the rest of them alone.
+			throw new SailException("LMDB store is closed or shutting down");
+		}
 		if (mapGrowthCoordinator.shuttingDown && replayRetirementOwner.get() == null
 				&& (admittedWriterOwner == null || admittedWriterOwner != storeTransactionOwner
 						|| !storeTxnStarted.get())) {
@@ -11583,7 +11625,7 @@ class LmdbSailStore implements SailStore {
 		return valueStore.hasRetiredIds();
 	}
 
-	private void acquireAdjacencyAdmission() {
+	private void acquireAdjacencyAdmission(Object owner) {
 		while (!storeTxnStarted.get() && directAdjacency != null && !adjacencyAdmissionHeld) {
 			if (directAdjacency.tryBeginBackingWrite()) {
 				adjacencyAdmissionHeld = true;
@@ -11603,7 +11645,8 @@ class LmdbSailStore implements SailStore {
 					sinkStoreAccessLock.lock();
 				}
 			}
-			checkPublicationAdmission();
+			// The shutdown may have retired the owner while the lock was free.
+			checkPublicationAdmission(owner);
 		}
 	}
 
@@ -11852,6 +11895,140 @@ class LmdbSailStore implements SailStore {
 	void stopAsyncValueCleanupForShutdown() {
 		if (asyncValueCleanupCoordinator != null) {
 			asyncValueCleanupCoordinator.stopAndAwait();
+		}
+	}
+
+	/**
+	 * Runs the last publication, for the rows that the branches in front of this store still hold. The caller closes
+	 * the store next, whatever happens here. So the wait for a writer that does nothing is bounded, a direct sink that
+	 * nobody flushes is rolled back as the close would do, and an interrupt is put aside until the rows are written.
+	 */
+	void publishBeforeClose(Runnable rows) throws SailException {
+		if (publicationContext.get() != null) {
+			throw new SailException("An active LMDB native/publication owner cannot close its own store");
+		}
+		Object writer = new Object();
+		lastWriter = writer;
+		boolean interrupted = false;
+		try (SailClosable publication = beginLastPublication(writer)) {
+			interrupted = Thread.interrupted();
+			try {
+				if (asyncValueCleanup && asyncValueCleanupCoordinator != null) {
+					asyncValueCleanupCoordinator.admitBeforeClose(writer);
+				}
+				rows.run();
+			} catch (RuntimeException | Error failure) {
+				SailSource.failPublication(publication);
+				throw failure;
+			}
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private SailClosable beginLastPublication(Object writer) throws SailException {
+		long idleSince = System.nanoTime();
+		boolean interrupted = Thread.interrupted();
+		try {
+			while (true) {
+				SailClosable publication = tryBeginPublicationScope(writer);
+				if (publication != null) {
+					return publication;
+				}
+				if (rollbackIdleSink()) {
+					continue;
+				}
+				Throwable growthFailure = mapGrowthCoordinator.growthFailure;
+				if (growthFailure != null) {
+					throw new SailException("LMDB map growth failed", growthFailure);
+				}
+				if (publicationRuns() || mapGrowthCoordinator.growthRuns()) {
+					// It ends by itself, and the close would wait for the publication as well.
+					idleSince = System.nanoTime();
+				} else if (System.nanoTime() - idleSince > lastPublicationWaitNanos()) {
+					throw new SailException("Another LMDB writer did not finish before the store closed; "
+							+ "rows that were not published are lost");
+				}
+				synchronized (writerOwnerMonitor) {
+					try {
+						// A release notifies. Other obstacles, such as map growth, do not, hence the short wait.
+						writerOwnerMonitor.wait(10);
+					} catch (InterruptedException cancellation) {
+						interrupted = true;
+					}
+				}
+			}
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	/** How long the last publication waits for a writer that does nothing and is no idle sink. Tests shorten it. */
+	long lastPublicationWaitNanos() {
+		return TimeUnit.SECONDS.toNanos(30);
+	}
+
+	private boolean publicationRuns() {
+		publicationGate.lock();
+		try {
+			return activePublications != 0 || publicationFinalizing;
+		} finally {
+			publicationGate.unlock();
+		}
+	}
+
+	/**
+	 * Takes the writer from a direct sink that is neither mutating nor publishing, and rolls its transaction back. A
+	 * sink that has only buffered rows so far holds the writer without a transaction.
+	 */
+	private boolean rollbackIdleSink() {
+		if (!sinkStoreAccessLock.tryLock()) {
+			return false;
+		}
+		try {
+			if (suspendedNativeWrites != 0 || !publicationGate.tryLock()) {
+				return false;
+			}
+			boolean publishing;
+			try {
+				publishing = activePublications != 0 || publicationFinalizing;
+			} finally {
+				publicationGate.unlock();
+			}
+			// A publication that starts from here on holds the writer by its own lease.
+			Object idleOwner = publishing ? null : retireIdleSinkOwner();
+			if (idleOwner == null) {
+				return false;
+			}
+			if (storeTransactionOwner == idleOwner || namespaceTransactionOwner == idleOwner
+					|| storeReplayDecisionOwner == idleOwner) {
+				rollback();
+			}
+			retireCheckpointWriterLeases(idleOwner);
+			return true;
+		} finally {
+			sinkStoreAccessLock.unlock();
+		}
+	}
+
+	/**
+	 * Refuses the current writer from now on, unless something else than its sinks holds the writer for it, such as a
+	 * publication. The refusal starts under the monitor that grants the writer, so the owner cannot begin one later.
+	 */
+	private Object retireIdleSinkOwner() {
+		synchronized (writerOwnerMonitor) {
+			Object owner = writerOwner;
+			if (owner == null || activeWriterLeases.keySet()
+					.stream()
+					.anyMatch(lease -> lease.owner == owner && !lease.heldBySink)) {
+				return null;
+			}
+			retiredSinkOwners.add(owner);
+			return owner;
 		}
 	}
 
@@ -14829,6 +15006,7 @@ class LmdbSailStore implements SailStore {
 				}
 				if (writerLease == null || writerLease.closed) {
 					writerLease = acquireWriterLease(owner);
+					writerLease.heldBySink = true;
 				} else if (writerLease.owner != owner) {
 					throw new SailException("LMDB sink cannot change writer ownership while a mutation is pending");
 				}
@@ -15852,7 +16030,7 @@ class LmdbSailStore implements SailStore {
 						throw new SailException(failure);
 					}
 				}
-				acquireAdjacencyAdmission();
+				acquireAdjacencyAdmission(owner);
 				// Admission may release the store lock; re-establish this owner's replay decision.
 				prepareReplayDecision();
 				synchronized (storeTxnStarted) {

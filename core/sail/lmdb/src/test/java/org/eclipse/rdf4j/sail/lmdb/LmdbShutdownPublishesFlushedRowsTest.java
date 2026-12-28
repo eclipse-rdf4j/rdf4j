@@ -12,19 +12,29 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -32,23 +42,29 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailConnection;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A row that was flushed to the store's root source is visible to readers at once, but reaches LMDB only when nothing
  * else is being published. When the publication is put off and no later one follows, the shutdown has to write the row.
  */
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 @Timeout(60)
 class LmdbShutdownPublishesFlushedRowsTest {
 
@@ -90,10 +106,10 @@ class LmdbShutdownPublishesFlushedRowsTest {
 		assertStored(true, true);
 	}
 
-	/** The shutdown waits for a running publication before it writes the rows. An interrupt ends that wait. */
+	/** The shutdown waits for a running publication before it writes the rows. An interrupt must not lose them. */
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void interruptedWaitForAPublicationIsStillVisibleAfterTheShutdown(boolean asyncValueCleanup) throws Exception {
+	void interruptedWaitForAPublicationIsStillVisibleAndLosesNoRow(boolean asyncValueCleanup) throws Exception {
 		LmdbStore store = open(asyncValueCleanup);
 		flushDuringAnotherPublication(store);
 		CountDownLatch publishing = new CountDownLatch(1);
@@ -111,44 +127,326 @@ class LmdbShutdownPublishesFlushedRowsTest {
 			Shutdown shutdown = new Shutdown(store);
 			shutdown.awaitWaitIn(LmdbStore.class, "publishRetainedRows");
 			shutdown.thread.interrupt();
-			shutdown.awaitWaitIn(LmdbSailStore.class, "awaitNativePublicationForShutdown");
 			release.countDown();
 			otherPublication.get(30, TimeUnit.SECONDS);
 			Outcome outcome = shutdown.outcome.get(30, TimeUnit.SECONDS);
 			assertAll(
 					() -> assertInstanceOf(InterruptedSailException.class, outcome.failure()),
 					() -> assertTrue(outcome.interrupted(), "the interrupt of the shutdown"),
-					() -> assertFalse(store.getBackingStore().getTripleStore().isNativeEnvironmentOpen()),
-					() -> assertFalse(store.getBackingStore().valueStore().isNativeEnvironmentOpen()));
+					() -> assertClosed(store));
 		} finally {
 			release.countDown();
 			executor.shutdownNow();
 		}
+		assertStored(true, true);
 	}
 
-	/** The shutdown waits for a free place among the writers. When that wait is interrupted, it can be repeated. */
-	@Test
-	void interruptedWaitForAdmissionIsStillVisibleAndLosesNoRow() throws Exception {
-		LmdbStore store = open(new LmdbStoreConfig("spoc,posc").setAsyncValueCleanup(true)
-				.setAsyncValueCleanupMaxPendingProducers(1)
-				.setAsyncValueCleanupAdmissionTimeoutMillis(60_000));
-		try {
+	/**
+	 * A shutdown that cannot stop the cleanup worker fails before it closes anything, and can be repeated. From then on
+	 * the store admits no writer, also not for the rows that the repeated shutdown has to write.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void shutdownRepeatedAfterAnInterruptStoresTheRows(boolean flushedBeforeTheFirst) throws Exception {
+		LmdbStore store = open(true);
+		if (flushedBeforeTheFirst) {
 			flushDuringAnotherPublication(store);
-			Object otherWriter = new Object();
-			store.getBackingStore().admitValueCleanupProducer(otherWriter, true);
-			Shutdown shutdown = new Shutdown(store);
-			shutdown.awaitWaitIn(AsyncValueRetirementCoordinator.class, "admit");
-			shutdown.thread.interrupt();
-			Outcome outcome = shutdown.outcome.get(30, TimeUnit.SECONDS);
-			assertAll(
-					() -> assertInstanceOf(InterruptedSailException.class, outcome.failure()),
-					() -> assertTrue(outcome.interrupted(), "the interrupt of the shutdown"),
-					() -> assertTrue(store.getBackingStore().getTripleStore().isNativeEnvironmentOpen()));
-			store.getBackingStore().completeValueCleanupProducer(otherWriter, null);
+		}
+		Thread.currentThread().interrupt();
+		try {
+			assertThrows(InterruptedSailException.class, store::shutDown);
 		} finally {
-			store.shutDown();
+			assertTrue(Thread.interrupted(), "the interrupt of the shutdown");
+		}
+		assertTrue(store.getBackingStore().getTripleStore().isNativeEnvironmentOpen());
+		if (!flushedBeforeTheFirst) {
+			flushOneRowToEachRoot(store);
+		}
+		assertNotPublished(store);
+		store.shutDown();
+		assertClosed(store);
+		assertStored(true, true);
+	}
+
+	/**
+	 * The queued cleanup of a delete keeps its place among the writers while a reader is open. Only the shutdown closes
+	 * that reader, so it must not wait for the place first.
+	 */
+	@Test
+	void shutdownNeedsNoFreePlaceAmongTheWriters() throws Exception {
+		LmdbStore store = open(new LmdbStoreConfig("spoc,posc").setAsyncValueCleanup(true)
+				.setAsyncValueCleanupMaxPendingProducers(1));
+		IRI deleted = VF.createIRI("urn:shutdown:deleted");
+		try (SailConnection writer = store.getConnection()) {
+			writer.begin();
+			writer.addStatement(deleted, PREDICATE, OBJECT);
+			writer.commit();
+			SailConnection reader = store.getConnection();
+			reader.begin(IsolationLevels.SNAPSHOT);
+			assertTrue(reader.hasStatement(deleted, PREDICATE, OBJECT, true));
+			writer.begin();
+			writer.removeStatements(deleted, PREDICATE, OBJECT);
+			writer.commit();
+		}
+		flushOneRowToEachRoot(store);
+		assertNotPublished(store);
+		SailException noPlace = assertThrows(SailException.class,
+				() -> store.getBackingStore().admitValueCleanupProducer(new Object(), true));
+		assertTrue(noPlace.getMessage().contains("cleanup admission capacity is exhausted"), noPlace::getMessage);
+		store.shutDown();
+		assertClosed(store);
+		assertStored(true, true);
+	}
+
+	/**
+	 * A sink of the backing store that was neither flushed nor closed keeps the writer. Nobody but the shutdown can end
+	 * its transaction, and its rows must not be stored in part. A sink that buffers its rows has no transaction yet.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void shutdownRollsBackAnIdleSinkAndStoresTheRows(boolean asyncValueCleanup, boolean buffered) throws Exception {
+		IRI firstUnflushed = VF.createIRI("urn:shutdown:unflushed:1");
+		IRI secondUnflushed = VF.createIRI("urn:shutdown:unflushed:2");
+		List<Throwable> refusals = new ArrayList<>();
+		LmdbStoreConfig idleSinkConfig = new LmdbStoreConfig("spoc,posc").setAsyncValueCleanup(asyncValueCleanup);
+		if (!buffered) {
+			idleSinkConfig.setBulkOperationSize(0);
+		}
+		HookedStore store = new HookedStore(directory, idleSinkConfig);
+		open(store);
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		SailSink idle = root(store.getBackingStore(), false).sink(IsolationLevels.NONE);
+		idle.approve(firstUnflushed, PREDICATE, OBJECT, null);
+		flushOneRowToEachRoot(store);
+		assertNotPublished(store);
+		store.nextMutation.set(() -> {
+			Future<?> lateRow = executor.submit(() -> idle.approve(secondUnflushed, PREDICATE, OBJECT, null));
+			refusals.add(assertThrows(ExecutionException.class, () -> lateRow.get(10, TimeUnit.SECONDS)).getCause());
+		});
+		Shutdown shutdown = new Shutdown(store);
+		try {
+			Outcome outcome = shutdown.outcome.get(20, TimeUnit.SECONDS);
+			assertNull(outcome.failure());
+			assertEquals(1, refusals.size(), "the shutdown wrote the rows");
+			assertInstanceOf(SailException.class, refusals.get(0));
+			assertClosed(store);
+		} finally {
+			// Ends the shutdown also when it waits for the writer.
+			shutdown.thread.interrupt();
+			executor.shutdownNow();
 		}
 		assertStored(true, true);
+		LmdbStore reopened = open(true);
+		try (SailConnection connection = reopened.getConnection()) {
+			assertFalse(connection.hasStatement(firstUnflushed, PREDICATE, OBJECT, true));
+			assertFalse(connection.hasStatement(secondUnflushed, PREDICATE, OBJECT, true));
+		} finally {
+			reopened.shutDown();
+		}
+	}
+
+	/**
+	 * While a growth of the maps drains the writers, it also waits for the rows of the roots. They must not wait for
+	 * the growth in turn. The growth thread takes the writer with an owner of its own, so the shutdown must not refuse
+	 * it.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void rowsThatAGrowthWaitsForSurviveTheShutdown(boolean heldBackByAReader) throws Exception {
+		HookedStore store = new HookedStore(directory, new LmdbStoreConfig("spoc,posc").setAsyncValueCleanup(true));
+		open(store);
+		if (heldBackByAReader) {
+			SailConnection reader = store.getConnection();
+			reader.begin(IsolationLevels.SNAPSHOT);
+			assertFalse(reader.hasStatement(SUBJECT, PREDICATE, OBJECT, true));
+			flushOneRowToEachRoot(store);
+		} else {
+			flushDuringAnotherPublication(store);
+		}
+		assertNotPublished(store);
+		store.growthNeeded = true;
+		startGrowthThatDrainsTheWriters(store);
+		assertShutdownStoresTheRows(store);
+	}
+
+	/** The growth waits for the idle sink too, and nobody but the shutdown can end that sink. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void shutdownRollsBackAnIdleSinkThatAGrowthWaitsFor(boolean buffered) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc");
+		if (!buffered) {
+			config.setBulkOperationSize(0);
+		}
+		HookedStore store = new HookedStore(directory, config);
+		open(store);
+		SailSink idle = root(store.getBackingStore(), false).sink(IsolationLevels.NONE);
+		idle.approve(VF.createIRI("urn:shutdown:unflushed"), PREDICATE, OBJECT, null);
+		flushOneRowToEachRoot(store);
+		assertNotPublished(store);
+		startGrowthThatDrainsTheWriters(store);
+		assertShutdownStoresTheRows(store);
+	}
+
+	/** Only a sink that lost its transaction is refused. Another writer, such as an index rebuild, may finish. */
+	@Test
+	void anotherWriterMayPublishWhileTheShutdownWaitsForIt() throws Exception {
+		LmdbStore store = open(true);
+		Object owner = new Object();
+		Shutdown shutdown;
+		try (SailClosable prepared = store.getBackingStore().getExplicitSailSource().beginPreparedWrite(owner)) {
+			flushOneRowToEachRoot(store);
+			assertNotPublished(store);
+			shutdown = new Shutdown(store);
+			shutdown.awaitWaitIn(LmdbStore.class, "publishRetainedRows");
+			assertDoesNotThrow(() -> store.getBackingStore().beginPublication(owner).close());
+		}
+		assertNull(shutdown.outcome.get(30, TimeUnit.SECONDS).failure());
+		assertClosed(store);
+		assertStored(true, true);
+	}
+
+	/**
+	 * Another thread publishes a root, and holds the lock of both roots for it. The close waits for that publication
+	 * without a limit, so the time does not count against the last one.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void runningPublicationDoesNotUseUpTheTimeOfTheShutdown(boolean repeated) throws Exception {
+		HookedStore store = new HookedStore(directory, new LmdbStoreConfig("spoc,posc").setAsyncValueCleanup(true));
+		open(store);
+		CountDownLatch publishing = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		store.nextMutation.set(() -> {
+			publishing.countDown();
+			await(release);
+		});
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		try {
+			Future<?> rootPublication = executor.submit(() -> flushOneRow(store, false));
+			assertTrue(publishing.await(30, TimeUnit.SECONDS));
+			if (repeated) {
+				Thread.currentThread().interrupt();
+				try {
+					assertThrows(InterruptedSailException.class, store::shutDown);
+				} finally {
+					assertTrue(Thread.interrupted(), "the interrupt of the shutdown");
+				}
+			}
+			store.lastPublicationWaitNanos = 0;
+			Shutdown shutdown = new Shutdown(store);
+			shutdown.awaitWaitIn(LmdbStore.class, "publishRetainedRows");
+			store.lastPublicationWaitNanos = TimeUnit.SECONDS.toNanos(30);
+			release.countDown();
+			rootPublication.get(30, TimeUnit.SECONDS);
+			assertNull(shutdown.outcome.get(30, TimeUnit.SECONDS).failure());
+			assertClosed(store);
+		} finally {
+			release.countDown();
+			executor.shutdownNow();
+		}
+		assertStored(true, false);
+	}
+
+	/** A prepared write that nobody ends holds no publication. The shutdown gives its rows up, but still closes. */
+	@Test
+	void abandonedPreparedWriteDoesNotKeepTheStoreOpen() throws Exception {
+		HookedStore store = new HookedStore(directory, new LmdbStoreConfig("spoc,posc"));
+		open(store);
+		store.lastPublicationWaitNanos = 0;
+		SailClosable abandoned = store.getBackingStore().getExplicitSailSource().beginPreparedWrite(new Object());
+		flushOneRowToEachRoot(store);
+		assertNotPublished(store);
+		Outcome outcome = new Shutdown(store).outcome.get(30, TimeUnit.SECONDS);
+		SailException failure = assertInstanceOf(SailException.class, outcome.failure());
+		assertTrue(failure.getMessage().contains("did not finish before the store closed"), failure::getMessage);
+		assertClosed(store);
+		assertNotNull(abandoned);
+		assertStored(false, false);
+	}
+
+	/** After a growth that left the maps unusable no writer is admitted again, so there is nothing to wait for. */
+	@Test
+	void lastPublicationReportsAnEarlierFailedGrowthWithItsCause() throws Exception {
+		HookedStore store = new HookedStore(directory, new LmdbStoreConfig("spoc,posc"));
+		open(store);
+		store.lastPublicationWaitNanos = 0;
+		store.growthNeeded = true;
+		store.growthFails = true;
+		LmdbSailStore backing = store.getBackingStore();
+		backing.beginMapGrowthWarning(new Object()).close();
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+		while (backing.growthMetricsSnapshot().currentPhase() != LmdbSailStore.GrowthPhase.OPEN) {
+			assertTrue(System.nanoTime() < deadline, "the growth ended");
+			Thread.onSpinWait();
+		}
+		SailException failure = assertThrows(SailException.class,
+				() -> backing.publishBeforeClose(() -> fail("no writer is admitted")));
+		assertAll(
+				() -> assertEquals("LMDB map growth failed", failure.getMessage()),
+				() -> assertNotNull(failure.getCause()),
+				() -> assertEquals("injected growth failure", failure.getCause().getMessage()));
+		store.shutDown();
+		assertClosed(store);
+	}
+
+	/**
+	 * A sink that waits for the adjacency backlog has given the store lock back, so the shutdown takes the writer from
+	 * it. After the wait it must not go on with its row, which would begin or end the transaction of another writer.
+	 */
+	@Test
+	void sinkThatWaitedForTheAdjacencyBacklogIsRefusedAfterItsRollback() throws Exception {
+		String property = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY;
+		String previous = System.getProperty(property);
+		// Commit deltas go through the apply queue, so a paused applier leaves a backlog above the 1-byte limit.
+		System.setProperty(property, "false");
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		try {
+			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(true)
+					.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+					.setDirectAdjacencyMaxBytes(1L << 30)
+					.setDirectAdjacencyBacklogMaxBytes(1L);
+			config.setBulkOperationSize(0);
+			HookedStore store = new HookedStore(directory, config);
+			open(store);
+			commit(store, VF.createIRI("urn:shutdown:first"));
+			assertTrue(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS));
+			LmdbDirectAdjacencyStore adjacency = store.getBackingStore().directAdjacencyStore();
+			adjacency.pauseApplierForTest(true);
+			commit(store, VF.createIRI("urn:shutdown:queued"));
+			IRI late = VF.createIRI("urn:shutdown:late");
+			SailSink waiting = root(store.getBackingStore(), false).sink(IsolationLevels.NONE);
+			Future<?> lateRow = executor.submit(() -> waiting.approve(late, PREDICATE, OBJECT, null));
+			assertTrue(ApplierStepping.awaitCondition(() -> adjacency.admissionWaitersForTest() == 1, 30,
+					TimeUnit.SECONDS), "the sink waits for the backlog");
+			flushOneRowToEachRoot(store);
+			assertNotPublished(store);
+			List<Throwable> refusals = new ArrayList<>();
+			store.nextMutation.set(() -> {
+				// The shutdown owns the writer now, and has not begun its transaction.
+				adjacency.pauseApplierForTest(false);
+				refusals.add(assertThrows(ExecutionException.class, () -> lateRow.get(10, TimeUnit.SECONDS))
+						.getCause());
+			});
+			Outcome outcome = new Shutdown(store).outcome.get(40, TimeUnit.SECONDS);
+			assertNull(outcome.failure());
+			assertEquals(1, refusals.size(), "the shutdown wrote the rows");
+			assertInstanceOf(SailException.class, refusals.get(0));
+			assertClosed(store);
+			assertStored(true, true);
+			LmdbStore reopened = open(true);
+			try (SailConnection connection = reopened.getConnection()) {
+				assertFalse(connection.hasStatement(late, PREDICATE, OBJECT, true));
+			} finally {
+				reopened.shutDown();
+			}
+		} finally {
+			executor.shutdownNow();
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
 	}
 
 	/** The control: a commit does not leave its rows for later, even when a reader rules out the automatic flush. */
@@ -173,6 +471,108 @@ class LmdbShutdownPublishesFlushedRowsTest {
 		assertStored(!inferred, inferred);
 	}
 
+	private static void commit(LmdbStore store, IRI subject) {
+		try (SailConnection connection = store.getConnection()) {
+			connection.begin();
+			connection.addStatement(subject, PREDICATE, OBJECT);
+			connection.commit();
+		}
+	}
+
+	private static void await(CountDownLatch latch) {
+		try {
+			assertTrue(latch.await(30, TimeUnit.SECONDS));
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(interrupted);
+		}
+	}
+
+	private static void startGrowthThatDrainsTheWriters(LmdbStore store) throws IOException {
+		store.getBackingStore().beginMapGrowthWarning(new Object()).close();
+		assertEquals(LmdbSailStore.GrowthPhase.DRAIN_WRITERS,
+				store.getBackingStore().growthMetricsSnapshot().currentPhase());
+	}
+
+	/** The shutdown has to end well before the 30 s for which it waits for a writer that does nothing. */
+	private void assertShutdownStoresTheRows(LmdbStore store) throws Exception {
+		Outcome outcome = new Shutdown(store).outcome.get(20, TimeUnit.SECONDS);
+		assertNull(outcome.failure());
+		assertClosed(store);
+		assertStored(true, true);
+	}
+
+	/** Runs an action inside the next mutation of a backing sink, and controls the growth of the maps. */
+	private static final class HookedStore extends LmdbStore {
+		private final AtomicReference<Runnable> nextMutation = new AtomicReference<>();
+		private volatile long lastPublicationWaitNanos = TimeUnit.SECONDS.toNanos(30);
+		private volatile boolean growthNeeded;
+		private volatile boolean growthFails;
+		private volatile boolean mapsUnusable;
+
+		private HookedStore(File directory, LmdbStoreConfig config) {
+			super(directory, config);
+		}
+
+		@Override
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(dataDir, properties, config, GrowingValueStore::new, GrowingTripleStore::new) {
+				@Override
+				void afterAsyncValueCleanupAdmissionForTest(Object owner) {
+					Runnable action = nextMutation.getAndSet(null);
+					if (action != null) {
+						action.run();
+					}
+				}
+
+				@Override
+				long lastPublicationWaitNanos() {
+					return lastPublicationWaitNanos;
+				}
+			};
+		}
+
+		private final class GrowingTripleStore extends TripleStore {
+			private GrowingTripleStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
+					ValueStore valueStore) throws IOException {
+				super(dataDir, properties, config, valueStore);
+			}
+
+			/** Only the growth thread sees the need, so that no publication asks for a second growth. */
+			@Override
+			boolean requiresResizeForEstimatedWrite(long estimatedWriteBytes) throws IOException {
+				return growthNeeded && Thread.currentThread().getName().startsWith("LmdbMapGrowth")
+						|| super.requiresResizeForEstimatedWrite(estimatedWriteBytes);
+			}
+
+			@Override
+			boolean growMapForEstimatedWrite(long estimatedWriteBytes, LmdbSailStore.MapGrowthAttempt attempt)
+					throws IOException {
+				if (growthFails) {
+					mapsUnusable = true;
+					throw new IOException("injected growth failure");
+				}
+				return super.growMapForEstimatedWrite(estimatedWriteBytes, attempt);
+			}
+		}
+
+		private final class GrowingValueStore extends ValueStore {
+			private GrowingValueStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				super(dataDir, properties, config);
+			}
+
+			@Override
+			ReadSnapshotReservation reserveReadSnapshot() throws IOException {
+				if (mapsUnusable) {
+					throw new IOException("the maps are not usable");
+				}
+				return super.reserveReadSnapshot();
+			}
+		}
+	}
+
 	private record Outcome(Throwable failure, boolean interrupted) {
 	}
 
@@ -182,7 +582,7 @@ class LmdbShutdownPublishesFlushedRowsTest {
 		private final Thread thread;
 
 		private Shutdown(LmdbStore store) {
-			thread = Thread.ofPlatform().name("interrupted-shutdown").start(() -> {
+			thread = Thread.ofPlatform().name("shutdown").start(() -> {
 				Throwable failure = null;
 				try {
 					store.shutDown();
@@ -236,11 +636,14 @@ class LmdbShutdownPublishesFlushedRowsTest {
 	}
 
 	private static void flushOneRowToEachRoot(LmdbStore store) {
-		for (boolean inferred : new boolean[] { false, true }) {
-			try (SailSink sink = root(store.getSailStore(), inferred).sink(IsolationLevels.NONE)) {
-				sink.approve(SUBJECT, PREDICATE, OBJECT, null);
-				sink.flush();
-			}
+		flushOneRow(store, false);
+		flushOneRow(store, true);
+	}
+
+	private static void flushOneRow(LmdbStore store, boolean inferred) {
+		try (SailSink sink = root(store.getSailStore(), inferred).sink(IsolationLevels.NONE)) {
+			sink.approve(SUBJECT, PREDICATE, OBJECT, null);
+			sink.flush();
 		}
 	}
 
@@ -250,12 +653,20 @@ class LmdbShutdownPublishesFlushedRowsTest {
 		assertFalse(contains(store.getBackingStore(), true), "the publication of the inferred row was put off");
 	}
 
+	private static void assertClosed(LmdbStore store) {
+		assertFalse(store.getBackingStore().getTripleStore().isNativeEnvironmentOpen(), "the triple store is open");
+		assertFalse(store.getBackingStore().valueStore().isNativeEnvironmentOpen(), "the value store is open");
+	}
+
 	private LmdbStore open(boolean asyncValueCleanup) throws Exception {
 		return open(new LmdbStoreConfig("spoc,posc").setAsyncValueCleanup(asyncValueCleanup));
 	}
 
 	private LmdbStore open(LmdbStoreConfig config) throws Exception {
-		LmdbStore store = new LmdbStore(directory, config);
+		return open(new LmdbStore(directory, config));
+	}
+
+	private static LmdbStore open(LmdbStore store) throws Exception {
 		store.init();
 		// The start-up work publishes too. Afterwards the publication of the test is the only other one.
 		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);

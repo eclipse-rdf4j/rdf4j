@@ -147,9 +147,6 @@ public class LmdbStore extends AbstractNotifyingSail
 	/** The branches in front of {@link #backingStore}, also while disabled isolation makes sinks bypass them. */
 	private SailSource explicitRoot;
 	private SailSource inferredRoot;
-
-	/** Owner of the write that {@link #shutDownInternal()} makes, admitted before the shutdown refuses new writers. */
-	private Object shutdownWriter;
 	private boolean offlineMaintenance;
 	private PreparedBulkStore.Snapshot preparedBulkSnapshot;
 	private LmdbBackupServiceImpl backupService;
@@ -654,11 +651,10 @@ public class LmdbStore extends AbstractNotifyingSail
 				if (format != null && !format.isLegacy()) {
 					backingStore.ensureNamespacePersistenceCertain();
 				}
-				try {
+				// Stop admission and settle native/publication owners before draining external publication. The store
+				// closes also when the retained rows cannot be written; that failure is then the one reported.
+				try (SailClosable closing = backingStore::close) {
 					publishRetainedRows();
-				} finally {
-					// Stop admission and settle native/publication owners before draining external publication.
-					backingStore.close();
 				}
 			} finally {
 				try {
@@ -728,43 +724,23 @@ public class LmdbStore extends AbstractNotifyingSail
 		// Failure must precede the AbstractSail lifecycle transition: the worker retains both native
 		// environments and the directory lock until a later shutdown can safely finish.
 		if (backingStore != null) {
-			if (shutdownWriter == null && retainsRows()) {
-				Object writer = new Object();
-				backingStore.admitValueCleanupProducer(writer, true);
-				shutdownWriter = writer;
-			}
 			backingStore.stopAsyncValueCleanupForShutdown();
 		}
-	}
-
-	private boolean retainsRows() {
-		return !explicitRoot.hasNothingToPublish() || !inferredRoot.hasNothingToPublish();
 	}
 
 	/**
 	 * Writes the rows that were flushed to a root branch but not to LMDB. A branch publishes them by itself when a sink
 	 * or a reader closes, but puts that off while another publication runs. Readers have seen these rows, so they must
-	 * not be lost when no later publication came. Both branches share one publication, because the admission of the
-	 * writer ends with its publication.
+	 * not be lost when no later publication came. The connections are closed by now, so none of them can hold it up.
 	 */
 	private void publishRetainedRows() throws SailException {
-		Object writer = shutdownWriter;
-		shutdownWriter = null;
-		if (writer == null) {
-			if (!retainsRows()) {
-				return;
-			}
-			writer = new Object();
+		if (explicitRoot.hasNothingToPublish() && inferredRoot.hasNothingToPublish()) {
+			return;
 		}
-		try (SailClosable publication = backingStore.beginPublication(writer)) {
-			try {
-				explicitRoot.flush();
-				inferredRoot.flush();
-			} catch (RuntimeException | Error failure) {
-				SailSource.failPublication(publication);
-				throw failure;
-			}
-		}
+		backingStore.publishBeforeClose(() -> {
+			explicitRoot.flush();
+			inferredRoot.flush();
+		});
 	}
 
 	@Override

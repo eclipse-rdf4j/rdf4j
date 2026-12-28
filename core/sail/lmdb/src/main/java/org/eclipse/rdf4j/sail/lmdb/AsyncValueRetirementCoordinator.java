@@ -473,6 +473,25 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		shutdownSpillWaitStarted = hook;
 	}
 
+	/**
+	 * Admits the writer of the last publication before the store closes. It takes a place of its own instead of waiting
+	 * for a free one, because the worker that frees the places has stopped. {@link #prepareSpool()} takes its stream.
+	 */
+	void admitBeforeClose(Object owner) {
+		lock.lock();
+		try {
+			reservations++;
+			producerContainerCapacity = Math.max(producerContainerCapacity, producers.size() + 1);
+			// The dictionary identity follows with the first native write, as for any writer that does not wait.
+			Candidates stream = new Candidates(null, true);
+			stream.ready = true;
+			producers.put(owner, stream);
+			updateHighWater();
+		} finally {
+			lock.unlock();
+		}
+	}
+
 	boolean hasProducer(Object owner) {
 		lock.lock();
 		try {
