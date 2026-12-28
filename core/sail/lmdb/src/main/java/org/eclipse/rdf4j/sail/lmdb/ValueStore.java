@@ -7124,7 +7124,44 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private final long[] namespaceIds = new long[NAMESPACES];
 		private final byte[][] namespaces = new byte[NAMESPACES][];
 		private int nextNamespace;
+		private int namespaceMisses;
+		private NamespaceTable namespaceTable;
 		private int remaining;
+
+		// Retain only short, independently copied prefixes on long scans. Limit lexical bytes to
+		// 256 KiB and avoid probing a long list when many different namespaces are interleaved.
+		private static final class NamespaceTable {
+			private static final int WAYS = 8;
+			private static final int SETS = 1024;
+			private final long[] ids = new long[SETS * WAYS];
+			private final byte[][] prefixes = new byte[SETS * WAYS][];
+			private final byte[] next = new byte[SETS];
+			private int remainingBytes = 256 << 10;
+
+			private byte[] get(long id) {
+				int base = (spreadValueId(id) & (SETS - 1)) * WAYS;
+				for (int i = base; i < base + WAYS; i++) {
+					if (ids[i] == id) {
+						return prefixes[i];
+					}
+				}
+				return null;
+			}
+
+			private void put(long id, byte[] prefix) {
+				int set = spreadValueId(id) & (SETS - 1);
+				int way = next[set];
+				int slot = set * WAYS + way;
+				int growth = prefix.length - (prefixes[slot] == null ? 0 : prefixes[slot].length);
+				if (growth > remainingBytes) {
+					return;
+				}
+				remainingBytes -= growth;
+				ids[slot] = id;
+				prefixes[slot] = prefix;
+				next[set] = (byte) ((way + 1) % WAYS);
+			}
+		}
 
 		/** One pull and all rows it takes ahead share the budget, independently of the bounded ID cache. */
 		void beginPull() {
@@ -7158,6 +7195,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				Arrays.fill(terms, null);
 				Arrays.fill(namespaces, null);
 				nextNamespace = 0;
+				namespaceMisses = 0;
+				namespaceTable = null;
 				sharedCredits = SLOTS;
 				owner = snapshot;
 				ValueStore store = snapshot.valueStore();
@@ -7307,6 +7346,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						return namespaces[i];
 					}
 				}
+				if (namespaceTable != null) {
+					byte[] cached = namespaceTable.get(id);
+					if (cached != null) {
+						return rememberNamespace(id, cached);
+					}
+				}
 				// Reading the namespace replaces the MDBVal, but the transaction still owns the local name.
 				int length = record(id);
 				if (length < 0 || length - 1 > MAX_CACHED_BYTES) {
@@ -7317,6 +7362,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					return null;
 				}
 				byte[] bytes = copy(prefix + 1, length - 1);
+				if (bytes.length <= 48) {
+					if (namespaceTable == null && ++namespaceMisses == 256) {
+						namespaceTable = new NamespaceTable();
+					}
+					if (namespaceTable != null) {
+						namespaceTable.put(id, bytes);
+					}
+				}
+				return rememberNamespace(id, bytes);
+			}
+
+			private byte[] rememberNamespace(long id, byte[] bytes) {
 				int slot = nextNamespace;
 				nextNamespace = (slot + 1) % NAMESPACES;
 				namespaceIds[slot] = id;
