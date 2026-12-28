@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Window;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
@@ -62,9 +63,6 @@ final class PackedInputFrameContracts {
 	private final Map<TupleExpr, Set<String>> externalReads = new IdentityHashMap<>();
 	private final Map<TupleExpr, Set<String>> ordinaryWrites = new IdentityHashMap<>();
 	private final Map<TupleExpr, Set<String>> regionNames = new IdentityHashMap<>();
-	/** Unlike {@link TupleExpr#getBindingNames()}, without the names that only an EXISTS of a FILTER has. */
-	private final TupleExprs.DeclaredOutputBindings declaredOutputs = new TupleExprs.DeclaredOutputBindings(
-			TupleExpr::getBindingNames);
 	private final Map<TupleExpr, Contract> contracts = new IdentityHashMap<>();
 
 	PackedInputFrameContracts(TupleExpr root) {
@@ -260,8 +258,9 @@ final class PackedInputFrameContracts {
 	}
 
 	/**
-	 * Tells if a relation outside the expression has a value for the name. Every occurrence of the same expression gets
-	 * the same answer, so equal relations keep equal contracts. The bodies of other EXISTS do not count.
+	 * Tells if a relation outside the expression can bind the name. The bodies of other EXISTS do not count. Equal
+	 * expressions get the same answer, except when they stand in the bodies of different EXISTS: there each one also
+	 * sees the relations of its own body. If their contracts differ for that reason, the codec declines the query.
 	 */
 	private boolean isBoundAround(ValueExpr scalar, String name) {
 		for (QueryModelNode node = scalar.getParentNode(); node != null && node != root; node = node.getParentNode()) {
@@ -281,7 +280,7 @@ final class PackedInputFrameContracts {
 		return !scope.retainsAllBindings() && !scope.bindingNames().contains(name);
 	}
 
-	/** The names of all relations below the region, without those in the subqueries of its value expressions. */
+	/** The names that a relation of the region can bind, without those in the subqueries of its value expressions. */
 	private Set<String> regionNames(TupleExpr region) {
 		Set<String> cached = regionNames.get(region);
 		if (cached != null) {
@@ -295,15 +294,50 @@ final class PackedInputFrameContracts {
 					return;
 				}
 				if (node instanceof TupleExpr tuple) {
-					names.addAll(declaredOutputs.apply(tuple));
-				}
-				if (node instanceof Graph graph && graph.getGraphName() != null) {
-					names.add(graph.getGraphName().getName());
+					addProducedNames(names, tuple);
 				}
 				super.meetNode(node);
 			}
 		});
 		regionNames.put(region, names);
 		return names;
+	}
+
+	/**
+	 * Adds the names that this operator binds itself. An operator that only lists the names of its operand or passes
+	 * them on (a projection, a group key, FILTER, DISTINCT, ORDER BY, LIMIT, a join) adds none: the operand is asked on
+	 * its own, and a listed name that no operand binds never has a value.
+	 */
+	private static void addProducedNames(Set<String> names, TupleExpr operator) {
+		if (!operator.getClass().getPackageName().equals(TupleExpr.class.getPackageName())) {
+			// What an operator from elsewhere does with its operand is not known.
+			names.addAll(operator.getBindingNames());
+		} else if (operator instanceof Extension extension) {
+			extension.getElements().forEach(element -> names.add(element.getName()));
+		} else if (operator instanceof Group group) {
+			names.addAll(group.getAggregateBindingNames());
+		} else if (operator instanceof Window window) {
+			names.addAll(window.getWindowBindingNames());
+		} else if (operator instanceof Projection projection) {
+			addRenamedNames(names, projection.getProjectionElemList());
+		} else if (operator instanceof MultiProjection projection) {
+			projection.getProjections().forEach(elements -> addRenamedNames(names, elements));
+		} else if (operator instanceof Graph graph) {
+			if (graph.getGraphName() != null) {
+				names.add(graph.getGraphName().getName());
+			}
+		} else if (operator instanceof BindingSetAssignment assignment) {
+			// The rows can carry names that the header does not list.
+			names.addAll(assignment.getBindingNames());
+			names.addAll(assignment.getPossibleBindingNames());
+		} else if (!(operator instanceof UnaryTupleOperator) && !(operator instanceof BinaryTupleOperator)) {
+			names.addAll(operator.getBindingNames());
+		}
+	}
+
+	private static void addRenamedNames(Set<String> names, ProjectionElemList elements) {
+		for (ProjectionElem element : elements.getElements()) {
+			element.getProjectionAlias().filter(alias -> !alias.equals(element.getName())).ifPresent(names::add);
+		}
 	}
 }

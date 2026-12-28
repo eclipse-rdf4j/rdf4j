@@ -953,6 +953,75 @@ class PackedInputFrameContractTest {
 		assertFalse(observed.contains("own"), observed::toString);
 	}
 
+	/** ?own is only in the body of the EXISTS. The rest of the query lists it or passes it on, and nothing binds it. */
+	@Test
+	void aNameThatIsOnlyListedOutsideTheExistsIsNoInputOfTheExists() {
+		String group = "{ ?s :p ?x . ?s :q ?v FILTER NOT EXISTS { ?x :tag ?own } }";
+		List<String> filtersWithInputs = new ArrayList<>();
+		for (String query : List.of(
+				"SELECT ?s ?x ?own " + group,
+				"SELECT ?s ?x ?own " + group + " LIMIT 3",
+				"SELECT DISTINCT ?x ?own " + group,
+				"SELECT REDUCED ?x ?own " + group,
+				"SELECT ?x ?own " + group + " ORDER BY ?own",
+				"SELECT ?x (?own AS ?other) " + group,
+				"SELECT ?own (COUNT(*) AS ?n) " + group + " GROUP BY ?own",
+				"SELECT * { { SELECT ?x ?own " + group + " } ?x :r ?w }",
+				"CONSTRUCT { ?x :r ?own . ?s :r ?x } " + group)) {
+			TupleExpr source = PackedPlanDifferentialSupport.parse(query);
+			PackedInputFrameContracts contracts = new PackedInputFrameContracts(source);
+			int[] filters = { 0 };
+			source.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(Filter node) {
+					filters[0]++;
+					PackedInputFrameContracts.Contract contract = contracts.at(node);
+					if (!contract.isEmpty()) {
+						filtersWithInputs.add(query + ": " + contract);
+					}
+					super.meet(node);
+				}
+			});
+			assertEquals(1, filters[0], query);
+		}
+		// The join search moves the condition among the patterns only if the filter has no input of its own.
+		assertEquals(List.of(), filtersWithInputs);
+	}
+
+	/** The mirror of the test above: each part after the BIND can give ?y a value. */
+	@Test
+	void aNameThatARelationOutsideTheExistsCanBindIsAnInputOfTheExists() {
+		for (String later : List.of(
+				"?x :p ?y",
+				"?x :p+ ?y",
+				"VALUES ?y { \"v\" }",
+				"{ BIND(\"v\" AS ?y) }",
+				"{ SELECT ?y { ?x :p ?y } }",
+				"{ SELECT (?w AS ?y) { ?x :p ?w } }",
+				"{ SELECT (COUNT(*) AS ?y) { ?x :p ?w } }",
+				"{ SELECT ?y { ?x :p ?y } GROUP BY ?y }",
+				"{ SELECT ?y { ?x :p ?w } GROUP BY (STR(?w) AS ?y) }",
+				"GRAPH ?y { ?x :p ?w }",
+				"SERVICE :endpoint { ?x :p ?y }",
+				"OPTIONAL { ?x :p ?y }",
+				"{ ?x :p ?w } UNION { ?x :p ?y }")) {
+			TupleExpr source = PackedPlanDifferentialSupport.parse(
+					"SELECT * { VALUES ?x { :a } BIND(EXISTS { VALUES ?y { \"w\" } } AS ?z) " + later + " }");
+			PackedInputFrameContracts contracts = new PackedInputFrameContracts(source);
+			List<Set<String>> protectedInputs = new ArrayList<>();
+			source.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(Extension node) {
+					if (node.getElements().stream().anyMatch(element -> "z".equals(element.getName()))) {
+						protectedInputs.add(contracts.at(node).protectedInputs());
+					}
+					super.meet(node);
+				}
+			});
+			assertEquals(List.of(Set.of("y", "z")), protectedInputs, later);
+		}
+	}
+
 	@Test
 	void variableServiceEndpointsAreSuppliedBeforeEveryExecutableSeedAndWinner() {
 		for (boolean extension : List.of(false, true)) {

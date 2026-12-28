@@ -42,6 +42,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A condition that depends on one leg of a star, but reads a variable that a BIND or an OPTIONAL above the star makes
@@ -162,6 +163,24 @@ class LmdbDerivedConditionPlacementWorkTest {
 				if (condition.pattern.contains("?x")) {
 					assertThat(row.getValue("x")).isEqualTo(VF.createLiteral(row.getValue("v1").stringValue()));
 				}
+			});
+			Explanation plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
+
+			assertThat(rowsRead(plan)).as("rows read by\n%s", plan).isBetween((long) limit, MOST_ROWS);
+		}
+	}
+
+	/** ?l is in the SELECT list, but only the body of the NOT EXISTS has it, so no row can bind it. */
+	@ParameterizedTest(name = "LIMIT {0}")
+	@ValueSource(ints = { 3, 100 })
+	void aNameThatIsOnlySelectedDoesNotKeepTheConditionBehindTheOtherLegs(int limit) {
+		String query = prefixed("SELECT ?s ?a ?v1 ?v2 ?v3 ?v4 ?l WHERE { " + STAR + Condition.NOT_EXISTS.pattern
+				+ " } LIMIT " + limit);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			List<BindingSet> rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			assertThat(rows).hasSize(limit).doesNotHaveDuplicates().allSatisfy(row -> {
+				assertThat(row.getValue("v1").stringValue()).matches(".*[13579]");
+				assertThat(row.hasBinding("l")).isFalse();
 			});
 			Explanation plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
 
