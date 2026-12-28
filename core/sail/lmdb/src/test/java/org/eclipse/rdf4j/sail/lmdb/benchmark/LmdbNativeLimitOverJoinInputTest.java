@@ -63,16 +63,36 @@ class LmdbNativeLimitOverJoinInputTest {
 	private static final Pattern ROWS_SCANNED = Pattern.compile("(?m)^\\h+rowsScannedActual: (\\d+)\\h*$");
 	private static final String STAR = "?s ex:a ?a . ?s ex:b ?b . ?s ex:c ?c";
 
-	/** Queries whose every join row gives at least one result. */
+	/**
+	 * Queries whose every join row gives at least one result.
+	 * <p>
+	 * The compiled kernel reads fewer rows for a complete OPTIONAL or UNION than the composed factor operators, and is
+	 * faster. The times are medians of 41 runs (2,000 subjects) and 21 runs (20,000 subjects) of every strategy,
+	 * forced, in turns in one JVM on 2026-12-28; no two middle halves of the runs overlap. The batch cursor can run
+	 * only the first of these queries.
+	 */
 	enum Extending {
-		OPTIONAL_OF_ONE_PATTERN("SELECT * WHERE { ?s ex:b ?b OPTIONAL { ?s ex:label ?l } }", 16_667L,
-				"packedFtree(serial)"),
-		OPTIONAL("SELECT * WHERE { " + STAR + " OPTIONAL { ?s ex:label ?l } }", 31_333L, "packedFtree(serial)"),
-		OPTIONAL_JOIN("SELECT * WHERE { " + STAR + " OPTIONAL { ?s ex:label ?l . ?s ex:rank ?r } }", 40_661L,
-				"packedFtree(serial)"),
+		/**
+		 * 16,667 rows and 13.9 ms by the factor operators, 5.9 ms by the kernel; of ten times the data 118 and 33 ms.
+		 * The batch cursor needs 4.3 and 20 ms and is priced above both, so that the kernel is the better of the two
+		 * cheapest quotes here and not the fastest strategy.
+		 */
+		OPTIONAL_OF_ONE_PATTERN("SELECT * WHERE { ?s ex:b ?b OPTIONAL { ?s ex:label ?l } }", 7_334L, "irKernel"),
+		/**
+		 * 31,333 rows and 24.2 ms by the factor operators, 8.4 ms by the kernel; of ten times the data 230 and 61 ms.
+		 */
+		OPTIONAL("SELECT * WHERE { " + STAR + " OPTIONAL { ?s ex:label ?l } }", 23_334L, "irKernel"),
+		/**
+		 * 40,661 rows and 42.6 ms by the factor operators, 8.9 ms by the kernel; of ten times the data 442 and 65 ms.
+		 */
+		OPTIONAL_JOIN("SELECT * WHERE { " + STAR + " OPTIONAL { ?s ex:label ?l . ?s ex:rank ?r } }", 26_000L,
+				"irKernel"),
 		BIND("SELECT * WHERE { " + STAR + " BIND(?a AS ?copy) }", 20_001L, "irKernel"),
-		UNION("SELECT * WHERE { { " + STAR + " } UNION { ?s ex:c ?c . ?s ex:b ?b . ?s ex:rank ?r } }", 37_501L,
-				"packedFtree(serial)");
+		/**
+		 * 37,501 rows and 12.7 ms by the factor operators, 9.9 ms by the kernel; of ten times the data 104 and 76 ms.
+		 */
+		UNION("SELECT * WHERE { { " + STAR + " } UNION { ?s ex:c ?c . ?s ex:b ?b . ?s ex:rank ?r } }", 35_001L,
+				"irKernel");
 
 		private final String query;
 		/** What the complete result reads, and the strategy that reads it. */
@@ -83,6 +103,28 @@ class LmdbNativeLimitOverJoinInputTest {
 			this.query = query;
 			this.completeRows = completeRows;
 			this.completeStrategy = completeStrategy;
+		}
+	}
+
+	/** Other inputs that the factor operators compose, of which the kernel reads no more rows and is faster too. */
+	enum Composed {
+		/**
+		 * 20,002 rows and 5.3 ms by the flat reader of the factor operators, 2.8 ms by the kernel. The flat reader
+		 * keeps the price of a compiled row, so that the kernel's quote is lower by one opened cursor only.
+		 */
+		UNION_OF_TWO_PATTERNS("SELECT * WHERE { { ?s ex:b ?x } UNION { ?s ex:c ?x } }", 8_002L),
+		/** 11,666 rows by the factor operators. */
+		OPTIONAL_IN_AN_OPTIONAL("SELECT * WHERE { ?s ex:a ?a OPTIONAL { ?s ex:label ?l OPTIONAL { ?s ex:rank ?r } } }",
+				7_666L),
+		/** 561 rows by the factor operators. */
+		OPTIONAL_STAR_OF_A_FEW_ROWS("SELECT * WHERE { ?m ex:marks ?s OPTIONAL { " + STAR + " } }", 481L);
+
+		private final String query;
+		private final long completeRows;
+
+		Composed(String query, long completeRows) {
+			this.query = query;
+			this.completeRows = completeRows;
 		}
 	}
 
@@ -206,6 +248,20 @@ class LmdbNativeLimitOverJoinInputTest {
 		Explanation plan = explain(input.query);
 		assertThat(paths(plan)).contains(input.completeStrategy);
 		assertThat(rowsRead(plan)).isEqualTo(input.completeRows);
+	}
+
+	@ParameterizedTest
+	@EnumSource(Composed.class)
+	void theKernelReadsAComposedInput(Composed input) {
+		Explanation plan = explain(input.query);
+		assertThat(paths(plan)).contains("irKernel");
+		assertThat(rowsRead(plan)).isEqualTo(input.completeRows);
+		// No query here has a duplicate row in its complete result, so that sets compare the rows exactly.
+		List<BindingSet> expected = rows(reference, input.query);
+		List<BindingSet> actual = rows(repository, input.query);
+		assertThat(actual).hasSameSizeAs(expected);
+		assertThat(new HashSet<>(expected)).hasSameSizeAs(expected);
+		assertThat(new HashSet<>(expected).equals(new HashSet<>(actual))).as("the complete result").isTrue();
 	}
 
 	@ParameterizedTest

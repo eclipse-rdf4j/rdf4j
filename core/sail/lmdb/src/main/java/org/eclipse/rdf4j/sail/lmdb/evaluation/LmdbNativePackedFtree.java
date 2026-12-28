@@ -164,12 +164,18 @@ final class LmdbNativePackedFtree {
 	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(SlotPlan input, RowState row,
 			int[] retainedSlots, boolean distinct, TupleExpr explainTarget) {
 		return proposeRows(input, row, retainedSlots, distinct, explainTarget, ROWS_SERIAL,
-				LmdbNativeFactorAlgebra::open);
+				LmdbNativeFactorAlgebra::open, LmdbNativeCostVector.Feature.BATCH_ROW);
 	}
 
+	/**
+	 * {@code rowFeature} is what the producer does for one row: the composed operators of the factor algebra take a row
+	 * through factor blocks ({@code BATCH_ROW}, as in their aggregate quotes), the flat UNION reader through a program.
+	 * Measured 2026-12-28 on OPTIONAL and UNION inputs of 200 to 20,000 subjects: the composed operators were never
+	 * measurably faster than the compiled kernel, which pays {@code GENERATED_ROW}, and up to 6.8 times slower.
+	 */
 	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(SlotPlan input, RowState row,
 			int[] retainedSlots, boolean distinct, TupleExpr explainTarget, String variant,
-			LmdbNativeFactorAlgebra.OpenBranch producer) {
+			LmdbNativeFactorAlgebra.OpenBranch producer, LmdbNativeCostVector.Feature rowFeature) {
 		if (input instanceof PatternPlan pattern) {
 			if (!enabled() || row.encounterOrderRequired) {
 				return null;
@@ -213,7 +219,7 @@ final class LmdbNativePackedFtree {
 			return NativeUnorderedInput.rows(row, rows);
 		}, input.estimateWork(row, row.boundMask()), variant, () -> {
 		}).withCostQuote(LmdbNativeCostQuote.streaming(
-				LmdbNativeCostVectors.plan(input, row, row.boundMask(), LmdbNativeCostVector.Feature.GENERATED_ROW),
+				LmdbNativeCostVectors.plan(input, row, row.boundMask(), rowFeature),
 				LmdbNativeWork.rowsOut(input, row, row.boundMask())));
 	}
 

@@ -3132,12 +3132,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 					: () -> program != null && program.union != null
 							? LmdbNativePackedFtree.proposeRows(arg, row, retainedSlots, distinct, originalExpr,
 									arm.id(),
-									LmdbNativeFactorAlgebra::flatUnion)
+									LmdbNativeFactorAlgebra::flatUnion, LmdbNativeCostVector.Feature.GENERATED_ROW)
 							: groupedInput(LmdbNativePackedFtree.proposeRows(arg, row, retainedSlots, distinct,
 									originalExpr), row);
 			case PACKED_ROOT_RUNS -> program != null && program.union != null && LmdbNativeFactorAlgebra.enabled()
 					? () -> groupedInput(LmdbNativePackedFtree.proposeRows(arg, row, retainedSlots, distinct,
-							originalExpr, arm.id(), LmdbNativeFactorAlgebra::open), row)
+							originalExpr, arm.id(), LmdbNativeFactorAlgebra::open,
+							LmdbNativeCostVector.Feature.BATCH_ROW), row)
 					: null;
 			case PACKED_PARALLEL -> factors
 					? () -> LmdbNativePackedFtree.proposeParallelRows(arg, row, retainedSlots, distinct, originalExpr,
