@@ -21,20 +21,34 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
 class LmdbDirectAddressSailTest {
+	private static final String ENABLED = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final String BATCH = "batch,nestedLoop";
 	private static final String QUERY = "SELECT ?left ?key ?right WHERE { "
 			+ "?left <urn:left> ?key . ?right <urn:right> ?key } ORDER BY ?key ?left ?right";
 
 	@Test
 	void payloadBindingsSurviveAutomaticAndBatchDispatch(@TempDir File directory, TestReporter reporter) {
+		checkPayloads(directory, reporter, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "true")
+	void orderedSlicesMatchGenericUnderDirectAndHashBudgets(@TempDir File directory, TestReporter reporter) {
+		checkPayloads(directory, reporter, true);
+	}
+
+	private static void checkPayloads(File directory, TestReporter reporter, boolean compareBudgets) {
 		var repository = new SailRepository(new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)));
@@ -63,15 +77,89 @@ class LmdbDirectAddressSailTest {
 			long auto = LmdbNativeHashJoin.DIRECT_BUILDS.get();
 			reporter.publishEntry("automaticDirectBuilds", Long.toString(auto - before));
 			// Automatic routing can select IR. Only the explicitly requested batch must exercise this cursor.
-			assertThat(rows(connection, "batch,nestedLoop")).isEqualTo(expected);
-			assertThat(LmdbNativeHashJoin.DIRECT_BUILDS.get()).isGreaterThan(auto);
+			if (!compareBudgets) {
+				assertThat(rows(connection, BATCH)).isEqualTo(expected);
+				assertThat(LmdbNativeHashJoin.DIRECT_BUILDS.get()).isGreaterThan(auto);
+				return;
+			}
+			var previous = LmdbNativeHashJoin.queryMemoryOverride;
+			try {
+				// A refused preflight must leave the normal query route and every row available.
+				var tiny = LmdbQueryMemoryManager.createForTesting(507904, 507904);
+				LmdbNativeHashJoin.queryMemoryOverride = tiny;
+				long refusals = LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get();
+				long builds = LmdbNativeHashJoin.BUILDS.get();
+				assertThat(rows(connection, BATCH)).isEqualTo(expected);
+				assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).isGreaterThan(refusals);
+				assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(builds);
+				assertThat(tiny.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
+			// Leave room for ordering and the regular hash build, but not staging and conversion together.
+			for (String slice : List.of("", " OFFSET 2047 LIMIT 1027")) {
+				List<String> oracle = slice.isEmpty() ? expected : expected.subList(2047, 3074);
+				assertThat(generic(connection, slice)).isEqualTo(oracle);
+				assertThat(forced(connection, slice, 768L << 10, false, reporter)).isEqualTo(oracle);
+				assertThat(forced(connection, slice, 4L << 20, true, reporter)).isEqualTo(oracle);
+			}
 		} finally {
 			repository.shutDown();
 		}
 	}
 
 	private static List<String> rows(SailRepositoryConnection connection, String strategy) {
-		var query = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
+		return rows(connection, strategy, "");
+	}
+
+	private static List<String> generic(SailRepositoryConnection connection, String slice) {
+		String previous = System.getProperty(ENABLED);
+		long builds = LmdbNativeHashJoin.BUILDS.get();
+		try {
+			System.setProperty(ENABLED, "false");
+			var results = rows(connection, null, slice);
+			assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(builds);
+			return results;
+		} finally {
+			if (previous == null) {
+				System.clearProperty(ENABLED);
+			} else {
+				System.setProperty(ENABLED, previous);
+			}
+		}
+	}
+
+	private static List<String> forced(SailRepositoryConnection connection, String slice, long budget, boolean direct,
+			TestReporter reporter) {
+		var memory = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		long builds = LmdbNativeHashJoin.BUILDS.get();
+		long indexed = LmdbNativeHashJoin.DIRECT_BUILDS.get();
+		long batches = LmdbNativeHashJoin.PROBE_BATCHES.get();
+		long preflight = LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get();
+		long late = LmdbNativeHashJoin.LATE_REFUSALS.get();
+		try {
+			LmdbNativeHashJoin.queryMemoryOverride = memory;
+			var results = rows(connection, BATCH, slice);
+			reporter.publishEntry((direct ? "direct" : "hash") + (slice.isEmpty() ? "Full" : "Slice") + "PeakBytes",
+					Long.toString(memory.peakUsedBytes()));
+			assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).isEqualTo(preflight);
+			assertThat(LmdbNativeHashJoin.LATE_REFUSALS.get()).isEqualTo(late);
+			assertThat(memory.peakUsedBytes()).isPositive().isLessThanOrEqualTo(budget);
+			assertThat(LmdbNativeHashJoin.BUILDS.get() - builds).as("hash builds %s", slice).isOne();
+			assertThat(LmdbNativeHashJoin.DIRECT_BUILDS.get() - indexed).as("direct builds %s", slice)
+					.isEqualTo(direct ? 1 : 0);
+			assertThat(LmdbNativeHashJoin.PROBE_BATCHES.get() - batches).isPositive();
+			assertThat(memory.usedBytes()).isZero();
+			return results;
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	private static List<String> rows(SailRepositoryConnection connection, String strategy, String slice) {
+		var query = (SailTupleQuery) connection.prepareTupleQuery(QUERY + slice);
+		query.setLmdbResultCacheRequested(false);
 		if (strategy != null) {
 			query.setForcedLmdbExecutionStrategy(strategy);
 		}
