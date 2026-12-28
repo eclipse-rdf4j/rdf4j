@@ -12,7 +12,7 @@
 import { COLLECTION_STYLES, type CollectionStyle } from "./graph-collections.ts";
 import { Icon } from "./icons.tsx";
 
-/** How RDF lists are drawn: a setting of the query drawer, beside the label and graph preferences. */
+/** How RDF lists are drawn: a setting of the Config panel, beside the label and graph preferences. */
 export function ListPreferences({ style, onStyle }: { style: CollectionStyle; onStyle: (style: CollectionStyle) => void }) {
   const current = COLLECTION_STYLES.find((item) => item.id === style) ?? COLLECTION_STYLES[0];
   return (

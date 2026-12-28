@@ -830,11 +830,11 @@ test('dragging one card of a list flow leaves the arrows of the other cards as t
 });
 
 async function drawListsAs(page, style) {
-    await page.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await page.getByRole('button', { name: 'Config', exact: true }).click();
     const panel = page.locator('.list-preferences');
     if (!(await panel.getByLabel('Draw lists as').isVisible())) await panel.locator('summary').click();
     await panel.getByLabel('Draw lists as').selectOption(style);
-    await page.getByRole('button', { name: 'Close query editor' }).click();
+    await page.getByRole('button', { name: 'Close config' }).click();
 }
 
 test('choosing another way to draw lists places the cards it adds, and Undo brings the first way back', async ({ page }) => {
@@ -855,7 +855,7 @@ test('choosing another way to draw lists places the cards it adds, and Undo brin
     // The way lists are drawn is part of the view: undoing the change draws them as before.
     await page.getByRole('button', { name: 'Undo the last graph change' }).click();
     await expect(page.locator('.graph-node')).toHaveCount(5);
-    await page.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await page.getByRole('button', { name: 'Config', exact: true }).click();
     await expect(page.locator('.list-preferences').getByLabel('Draw lists as')).toHaveValue('card');
     expect(pageErrors).toEqual([]);
 });

@@ -4090,6 +4090,12 @@ body.workbench-body .workbench-dialog__field {
 	margin-top: var(--workbench-form-gap);
 }
 
+body.workbench-body .workbench-dialog__prompt {
+	color: var(--workbench-ink);
+	font-size: var(--workbench-label-font-size);
+	overflow-wrap: anywhere;
+}
+
 body.workbench-body .workbench-dialog__field > input[type="text"] {
 	box-sizing: border-box;
 	width: 100%;

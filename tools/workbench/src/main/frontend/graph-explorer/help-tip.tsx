@@ -19,7 +19,7 @@ import type { GuideSection } from "./explorer-help.ts";
  * before the explorer's own Escape (details card, selection) gets a turn.
  *
  * `align` picks the button edge a floating panel lines up with: "end" for a button near the right edge of the explorer.
- * The side panels, the query drawer and the details cards clip what overflows them, so there `inline` opens the panel
+ * The side panels, the Config panel and the details cards clip what overflows them, so there `inline` opens the panel
  * in the flow instead: the help's box takes no space of its own (display: contents) and the panel wraps onto a line of
  * its own under the heading the button follows, pushing the rest down.
  */

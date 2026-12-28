@@ -45,8 +45,8 @@ export type ToolbarMenuRefs = {
 export type ExplorerToolbarProps = {
   /** Opens "Add to graph" (add-dialog.tsx). */
   onAdd: () => void;
-  queryPanelOpen: boolean;
-  onToggleQueryPanel: () => void;
+  configOpen: boolean;
+  onToggleConfig: () => void;
   viewMode: ViewMode;
   onViewMode: (mode: ViewMode) => void;
   canUndo: boolean;
@@ -91,7 +91,7 @@ function closeOnChoice(event: MouseEvent<HTMLDivElement>) {
 }
 
 /**
- * The explorer's one-row toolbar: add to graph, query editor, the View menu, history, what the graph shows, layout, tools, full
+ * The explorer's one-row toolbar: add to graph, config, the View menu, history, what the graph shows, layout, tools, full
  * screen. In its compact form (a phone) history, the Values and Labels switches and full screen are rows of the Tools
  * menu.
  */
@@ -154,14 +154,14 @@ export function ExplorerToolbar(props: ExplorerToolbarProps) {
       <button
         className="workbench-action workbench-action--secondary"
         type="button"
-        aria-label="Query editor"
-        aria-expanded={props.queryPanelOpen}
-        aria-controls="query-workspace"
-        title={props.queryPanelOpen ? "Close the query editor" : "Open the query editor"}
-        onClick={props.onToggleQueryPanel}
+        aria-label="Config"
+        aria-expanded={props.configOpen}
+        aria-controls="graph-config"
+        title="Labels, languages, graphs and lists"
+        onClick={props.onToggleConfig}
       >
-        <Icon name="query" />
-        <span className="toolbar-label">Query editor</span>
+        <Icon name="config" />
+        <span className="toolbar-label">Config</span>
       </button>
       <details ref={menuRefs.view} className="view-menu" onToggle={opened("view")}>
         <summary aria-label={`View: ${currentView}`} title="Choose a view">
