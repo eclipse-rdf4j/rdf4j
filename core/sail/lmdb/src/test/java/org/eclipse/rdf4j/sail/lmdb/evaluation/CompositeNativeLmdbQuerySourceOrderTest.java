@@ -15,8 +15,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -1152,6 +1154,50 @@ class CompositeNativeLmdbQuerySourceOrderTest {
 		assertThat(opened)
 				.as("a composite must refuse parallel siblings captured from different committed snapshots")
 				.isNull();
+	}
+
+	/** Each member opens its own sibling family, and nothing keeps a writer from committing between the two. */
+	@Test
+	void commitBetweenTheSiblingFamiliesOfARealStoreIsRefused(@TempDir Path directory) throws Exception {
+		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc"));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		var writer = Executors.newSingleThreadExecutor();
+		try {
+			var vf = repository.getValueFactory();
+			try (var connection = (InferencerConnection) store.getConnection()) {
+				connection.begin();
+				connection.addStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"), vf.createIRI("urn:explicit"));
+				connection.addInferredStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+						vf.createIRI("urn:inferred"));
+				connection.commit();
+			}
+			try (var explicit = NativeQuerySourceAccess.openExplicitDataset(store);
+					var inferred = NativeQuerySourceAccess.openInferredDataset(store)) {
+				var second = spy((NativeLmdbQuerySource) inferred);
+				doAnswer(open -> {
+					writer.submit(() -> {
+						try (var connection = repository.getConnection()) {
+							connection.add(vf.createIRI("urn:s"), vf.createIRI("urn:p"), vf.createIRI("urn:later"));
+						}
+					}).get(10, TimeUnit.SECONDS);
+					return open.callRealMethod();
+				}).when(second).openParallelSources(2);
+				NativeLmdbQuerySource source = CompositeNativeLmdbQuerySource
+						.combine(List.of((NativeLmdbQuerySource) explicit, second));
+				int readers = NativeQuerySourceAccess.activeStatementReaders(store);
+
+				assertThat(source.openParallelSources(2)).as("siblings from before and after the commit").isNull();
+
+				verify(second).openParallelSources(2);
+				assertThat(NativeQuerySourceAccess.activeStatementReaders(store))
+						.as("the refused siblings must release their read transactions")
+						.isEqualTo(readers);
+			}
+		} finally {
+			writer.shutdownNow();
+			repository.shutDown();
+		}
 	}
 
 	@Test
