@@ -33,6 +33,14 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 		this(factors, ordered, distinct, -1);
 	}
 
+	boolean pairedCount() {
+		if (distinct || factors.size() != 1) {
+			return false;
+		}
+		var only = factors.getFirst();
+		return only.mode == Mode.EDGE && only.pair >= 0 && only.children.isEmpty();
+	}
+
 	int mandatoryRoots() {
 		int mask = 0;
 		for (var factor : factors) {

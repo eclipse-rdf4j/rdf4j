@@ -62,6 +62,83 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		return roots != null;
 	}
 
+	record PairedPrefix(long count, long resume) {
+	}
+
+	// Only unrestricted two-key bag intersections. Independent page cursors leave the ordered runs
+	// untouched on refusal. The two relations may have different page boundaries.
+	PairedPrefix pairedPrefix(WeightedTreeCursor peer, long lower, long upper) {
+		if (view.keyCount() != peer.view.keyCount() || view.quadCount() != peer.view.quadCount()) {
+			return null;
+		}
+		try (var a = view.openPageCursor(); var b = peer.view.openPageCursor()) {
+			if (a == null || b == null) {
+				return null;
+			}
+			if (lower != 0) {
+				a.skipBeforeNextRoot(first -> lower);
+				b.skipBeforeNextRoot(first -> lower);
+			}
+			int i = 0, j = 0, left = 0, right = 0;
+			long count = 0;
+			long resume = lower;
+			while (true) {
+				poll();
+				if (i == left) {
+					if (!a.advance()) {
+						return new PairedPrefix(count, upper);
+					}
+					if (!a.orderedRowIds() || !a.lastRowComplete() || !a.hasUnitFiberWeights()) {
+						break;
+					}
+					left = a.rowCount();
+					i = 0;
+					while (i < left && Long.compareUnsigned(a.rowAt(i), lower) < 0) {
+						i++;
+					}
+					if (i == left) {
+						continue;
+					}
+				}
+				if (j == right) {
+					if (!b.advance()) {
+						return new PairedPrefix(count, upper);
+					}
+					if (!b.orderedRowIds() || !b.lastRowComplete() || !b.hasUnitFiberWeights()) {
+						break;
+					}
+					right = b.rowCount();
+					j = 0;
+					while (j < right && Long.compareUnsigned(b.rowAt(j), lower) < 0) {
+						j++;
+					}
+					if (j == right) {
+						continue;
+					}
+				}
+				long key = a.rowAt(i);
+				if (Long.compareUnsigned(key, upper) >= 0) {
+					return new PairedPrefix(count, upper);
+				}
+				int fibers = a.rowFiberCount(i);
+				// Limit random tail decoding. Longer delta-coded lists prefer the streaming kernel.
+				if (key != b.rowAt(j) || fibers > 8 || fibers != b.rowFiberCount(j)) {
+					break;
+				}
+				for (int k = 0; k < fibers; k++) {
+					if (a.neighborAt(i, k) != b.neighborAt(j, k)) {
+						return count == 0 ? null : new PairedPrefix(count, resume);
+					}
+				}
+				count += fibers;
+				resume = key + 1;
+				i++;
+				j++;
+			}
+			return count == 0 ? null : new PairedPrefix(count, resume);
+		}
+	}
+
 	private void poll() {
 		if ((polls++ & 255) == 0) {
 			KernelRuntime.checkCancelled(signal);

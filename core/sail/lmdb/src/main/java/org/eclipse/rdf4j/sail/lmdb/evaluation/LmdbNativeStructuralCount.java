@@ -996,6 +996,21 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					}
 					partial = partial.add(subtotal);
 				} else if (program instanceof LmdbNativeWeightedTree tree) {
+					if (groups == null && edges.length == 2 && filters[0] == null && filters[1] == null
+							&& tree.pairedCount()) {
+						var prefix = edges[0].pairedPrefix(edges[1], lower, upper);
+						if (prefix != null) {
+							partial = partial.add(BigInteger.valueOf(prefix.count()));
+							LmdbNativeExplain.addObservedMetric(target, "structuralCountPairedProofRowsActual",
+									prefix.count());
+							if (prefix.resume() == upper) {
+								continue;
+							}
+							if (!edges[0].range(prefix.resume(), upper) || !edges[1].range(prefix.resume(), upper)) {
+								return null;
+							}
+						}
+					}
 					try {
 						partial = partial.add(
 								tree.count(edges, partition, (WeightedTreeKernel) kernel, filters[partition], groups));
