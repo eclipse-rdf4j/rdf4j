@@ -1,9 +1,11 @@
 # DBLP scalar query comparisons
 
-Three comparisons measured the 105 SPARQLoscope queries on the same DBLP seed.
+Four comparisons measured the 105 SPARQLoscope queries on the same DBLP seed.
 The first reduced the average suite total by 13.1%. The second targeted Q51
 and reduced its average median from 309.6 to 189.6 ms. The remaining 104
 queries together took 46.5 ms longer on average in that second comparison.
+The fourth cut the suite total by 11.2%, with the largest gains on chains
+of three patterns.
 
 ## Paired results
 
@@ -16,6 +18,7 @@ candidate. The change compares the means of the two totals for each build.
 | 825, joins, grouping and exports | 4017.205 | 3557.733 | 3500.795 | 4101.487 | −13.06% |
 | 826, extrema namespace cache | 3502.224 | 3383.916 | 3426.732 | 3455.531 | −2.11% |
 | 827, witness page bounds | 3442.031 | 3305.884 | 3294.682 | 3331.153 | −2.55% |
+| 828, inverse chain counts | 3317.991 | 2927.460 | 2959.967 | 3310.583 | −11.18% |
 
 [All query medians](scalar-pairs.tsv) include regressions. Two pairs show
 direction and run-to-run variation. They do not establish statistical significance.
@@ -68,6 +71,38 @@ explanations. With 15 workers in both runs, labels examined fell from
 Some of these could also have been skipped by later checks. The net reduction
 was 1,107,285 labels. These counters measure logical work, not physical reads.
 
+### 828 — Counting chains from the smaller end
+
+For eligible three-pattern counts, the candidate enumerates a small set of
+terminal keys and merges ordered runs from the reverse index with batches
+of driver keys. It preserves repeated contexts for counts and can stop
+looking for witnesses once every key in a batch has a match.
+
+The seven largest savings were all chain queries. Their combined time fell
+from 647.928 to 226.183 ms. Each improved in both orders. The table compares
+the mean of the two query medians for each build.
+
+| Query | Operation | Control ms | Candidate ms | Speedup |
+|---|---|---:|---:|---:|
+| Q8 | JOIN | 103.73 | 40.68 | 2.55× |
+| Q19 | OPTIONAL | 114.41 | 48.74 | 2.35× |
+| Q20 | OPTIONAL | 72.20 | 28.06 | 2.57× |
+| Q29 | MINUS | 73.57 | 31.27 | 2.35× |
+| Q30 | MINUS | 92.28 | 26.73 | 3.45× |
+| Q39 | EXISTS | 97.67 | 26.23 | 3.72× |
+| Q40 | EXISTS | 94.06 | 24.47 | 3.84× |
+
+Across the whole suite, 36 queries improved in both orders and 25 slowed
+in both. The remaining 98 queries outside the table took 51.2 ms longer
+in aggregate on average (+1.9%). Q51 and Q83 both slowed in both orders.
+
+Only the seven queries in the table reported the new inverse scan counters
+in the candidate's 105 executed explanations. Each processed 8,837,569
+driver roots across 15 workers, with 1,026–2,529 seeks and 40,014,747–93,745,406
+neighbor entries copied. The control predates those counters. Q51 examined
+2,668,648 labels in each build. These observations leave the slower timings
+on Q51 and Q83 unexplained.
+
 ## Method and limitations
 
 Each run used a fresh JVM on Java 27 with release-25 classes, 16 visible CPUs,
@@ -86,4 +121,5 @@ comparison and SAMPLE policy. Explanations ran separately from query timing.
 | 825 A | `da224434c1` | `21a13a612488de318c0a495782fe749cf4c1a9a0051d73f86a506a099db32c81` |
 | 825 B and 826 A | `dd619d2b9c` | `1af374cb4df8f41042fc91888061afcbee9e3127124a89c8dc82d85f3501a3b1` |
 | 826 B and 827 A | `b44e394cf5` | `1c9c655ffa006dcb11b7ef335a139219420a469d72ee87d375ef35f1826e6620` |
-| 827 B | `11cdde7166` | `1313617c3377e3cbb2ce365c9e35dcb07587fd5c88c9a1b8e9b57668f747927b` |
+| 827 B and 828 A | `11cdde7166` | `1313617c3377e3cbb2ce365c9e35dcb07587fd5c88c9a1b8e9b57668f747927b` |
+| 828 B | `812b85d9f0` | `0f8834d0179442c7585a100de5d193be1aed6ea88e443360c5c59a516eb1c491` |
