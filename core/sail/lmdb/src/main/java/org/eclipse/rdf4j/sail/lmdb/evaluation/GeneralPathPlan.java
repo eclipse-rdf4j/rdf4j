@@ -16,12 +16,13 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
-import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * M-F4: the general BFS path plan — serves every {@code ArbitraryLengthPath} shape the optimized {@link PathPlan}
@@ -36,9 +37,12 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
  * identity pair at length ≥ 1); {@code minLength = m} seeds the reachable set with the endpoints of exact-{@code m}
  * walks (level-set composition) and then expands by plain reachability, which covers every walk of length ≥ m; with
  * {@code minLength = 0} the identity pair is emitted without consulting the store (bound endpoints) or from the scoped
- * statement-node enumeration (both free — never the whole dictionary). Evaluation is eager per open: the full pair set
- * materializes before the first row is emitted (recorded: no early-LIMIT laziness in v1). Graph-variable scoping is
- * declined at compile time — constant or absent graph scope only.
+ * statement-node enumeration (both free — never the whole dictionary). An unbound graph variable is searched one graph
+ * at a time.
+ *
+ * <p>
+ * Evaluation follows the consumer: a row is handed out when the search finds it, and a consumer that stops ends the
+ * search. The visited nodes and the frontier are charged to the query's memory ledger ({@link PathTraversalMemory}).
  */
 @Experimental
 final class GeneralPathPlan implements SlotPlan {
@@ -155,13 +159,8 @@ final class GeneralPathPlan implements SlotPlan {
 		long obj = objConst != UNKNOWN ? objConst : rowObj;
 		boolean subjWasBound = subjSlot < 0 || rowSubj != UNKNOWN;
 		boolean objWasBound = objSlot < 0 || rowObj != UNKNOWN;
-		if (ctxSlot >= 0 && rowCtx == UNKNOWN) {
-			long[] triples = new GraphVariablePathEvaluation(row, this).evaluate(subj, obj);
-			return new GeneralPathTupleCursor(row, this, triples, subjWasBound, objWasBound);
-		}
-		GeneralPathEvaluation evaluation = new GeneralPathEvaluation(row, this);
-		long[] pairs = evaluation.evaluate(subj, obj);
-		return new GeneralPathPairCursor(row, this, pairs, subjWasBound, objWasBound);
+		return new GeneralPathCursor(row, this, subj, obj, subjWasBound, objWasBound,
+				ctxSlot >= 0 && rowCtx == UNKNOWN);
 	}
 
 	private static boolean fixedValueCompatible(RowState row, long bound, long fixed, int slot) {
@@ -178,16 +177,38 @@ final class GeneralPathPlan implements SlotPlan {
 		}
 		try {
 			double statements = row.source.estimate(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN);
-			if (!Double.isFinite(statements)) {
-				return Double.POSITIVE_INFINITY;
+			// Without statistics of the step only the store limits the ends of a path.
+			double largest = subjBound || objBound ? statements : statements * statements;
+			double pairs = estimatePairs(row, boundMask, subjBound, objBound);
+			if (minLength == 0L) {
+				// One identity for a bound end, one for every node when both ends are free.
+				pairs += subjBound || objBound ? 1D : statements;
 			}
-			if (subjBound || objBound) {
-				return Math.max(1D, statements);
-			}
-			return Math.max(1D, statements * statements);
+			double rows = Double.isNaN(pairs) ? largest : Double.isNaN(largest) ? pairs : Math.min(pairs, largest);
+			return Double.isFinite(rows) ? Math.max(1D, rows) : Double.POSITIVE_INFINITY;
 		} catch (RuntimeException e) {
 			return Double.POSITIVE_INFINITY;
 		}
+	}
+
+	/**
+	 * Pairs connected by at least one step: the mean fan-out of the step from the bound end, followed over as many
+	 * levels as {@link PathPlan} follows its own. No node reaches more ends than the step has rows. NaN when the step
+	 * has no estimate.
+	 */
+	private double estimatePairs(RowState row, long boundMask, boolean subjBound, boolean objBound) {
+		long outer = boundMask & ~(1L << stepSubjSlot | 1L << stepObjSlot);
+		double stepRows = LmdbNativeWork.rowsOut(step, row, outer);
+		double fanOut = LmdbNativeWork.rowsOut(step, row,
+				outer | 1L << (!subjBound && objBound ? stepObjSlot : stepSubjSlot));
+		double level = Math.pow(fanOut, Math.max(1L, minLength));
+		double reached = 0D;
+		for (int depth = 0; depth < PathPlan.ESTIMATE_DEPTH_CAP; depth++) {
+			reached += level;
+			level *= fanOut;
+		}
+		reached = Math.min(reached, stepRows);
+		return subjBound || objBound ? reached : stepRows / Math.max(1D, fanOut) * reached;
 	}
 
 	@Override
@@ -202,164 +223,333 @@ final class GeneralPathPlan implements SlotPlan {
 	}
 }
 
-/** Evaluates an unbound GRAPH variable as independent BFS traversals, one per named graph. */
+/**
+ * The rows of one open general path. The search runs only as far as the consumer pulls rows, on a row state of its own,
+ * so that a step can stay open while a row is handed out.
+ */
 @Experimental
-final class GraphVariablePathEvaluation {
+final class GeneralPathCursor implements RowCursor {
 	private final RowState row;
 	private final GeneralPathPlan plan;
-	private long[] triples = new long[24];
-	private int tripleCount;
+	private final long subj;
+	private final long obj;
+	private final boolean subjWasBound;
+	private final boolean objWasBound;
+	private final RowState searchRow;
+	/** The graphs of an unbound graph variable, each searched on its own, or {@code null}. */
+	private final PathGraphs graphs;
+	private long graph = UNKNOWN;
+	private int graphMark = -1;
+	private GeneralPathEvaluation evaluation;
+	private boolean closed;
+	private int mark = -1;
 
-	GraphVariablePathEvaluation(RowState row, GeneralPathPlan plan) {
+	GeneralPathCursor(RowState row, GeneralPathPlan plan, long subj, long obj, boolean subjWasBound,
+			boolean objWasBound, boolean graphUnbound) {
 		this.row = row;
 		this.plan = plan;
+		this.subj = subj;
+		this.obj = obj;
+		this.subjWasBound = subjWasBound;
+		this.objWasBound = objWasBound;
+		this.searchRow = fork(row);
+		this.graphs = graphUnbound ? new PathGraphs(searchRow, plan.ctxIds) : null;
+		if (!graphUnbound) {
+			this.evaluation = new GeneralPathEvaluation(searchRow, plan, subj, obj);
+		}
 	}
 
-	long[] evaluate(long subj, long obj) throws IOException {
-		for (long context : contexts()) {
-			int mark = row.mark();
-			try {
-				if (!row.bind(plan.ctxSlot, context)) {
-					continue;
-				}
-				long[] pairs = new GeneralPathEvaluation(row, plan).evaluate(subj, obj);
-				for (int i = 0; i < pairs.length; i += 2) {
-					add(context, pairs[i], pairs[i + 1]);
-				}
-			} finally {
-				row.rollback(mark);
+	/** A row state with the bindings of {@code row}. What is known about the leaves of the plan stays shared. */
+	static RowState fork(RowState row) {
+		if (row.functionalLeaves == null) {
+			row.functionalLeaves = new IdentityHashMap<>();
+		}
+		if (row.finiteAccessChoices == null) {
+			row.finiteAccessChoices = new IdentityHashMap<>();
+		}
+		RowState fork = row.fork();
+		fork.functionalLeaves = row.functionalLeaves;
+		fork.finiteAccessChoices = row.finiteAccessChoices;
+		return fork;
+	}
+
+	@Override
+	public boolean next() throws IOException {
+		release();
+		while (!closed) {
+			if (evaluation == null && !openNextGraph()) {
+				break;
 			}
-		}
-		return Arrays.copyOf(triples, tripleCount * 3);
-	}
-
-	private long[] contexts() throws IOException {
-		if (plan.ctxIds != null) {
-			return Arrays.stream(plan.ctxIds).filter(id -> id != NULL_CONTEXT_ID && id != UNKNOWN).distinct().toArray();
-		}
-		LongHashSet contexts = new LongHashSet(8);
-		try (RecordIterator statements = row.source.statements(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, null,
-				row.cursorCancellation())) {
-			long[] quad;
-			while ((quad = statements.next()) != null) {
-				long context = quad[TripleIndex.CONTEXT_IDX];
-				if (context != NULL_CONTEXT_ID && context != UNKNOWN) {
-					contexts.add(context);
+			if (!evaluation.next()) {
+				if (graphs == null) {
+					break;
 				}
+				closeGraph();
+				continue;
 			}
+			int m = row.mark();
+			boolean ok = (graphs == null || row.bind(plan.ctxSlot, graph))
+					&& (subjWasBound || plan.subjSlot < 0 || row.bind(plan.subjSlot, evaluation.subject()))
+					&& (objWasBound || plan.objSlot < 0 || row.bind(plan.objSlot, evaluation.object()));
+			if (ok) {
+				mark = m;
+				return true;
+			}
+			row.rollback(m);
 		}
-		return contexts.values();
+		close();
+		return false;
 	}
 
-	private void add(long context, long subj, long obj) {
-		if (tripleCount * 3 == triples.length) {
-			triples = Arrays.copyOf(triples, triples.length * 2);
+	private boolean openNextGraph() throws IOException {
+		graph = graphs.next();
+		if (graph == UNKNOWN) {
+			return false;
 		}
-		int offset = tripleCount * 3;
-		triples[offset] = context;
-		triples[offset + 1] = subj;
-		triples[offset + 2] = obj;
-		tripleCount++;
+		graphMark = searchRow.mark();
+		searchRow.bind(plan.ctxSlot, graph);
+		evaluation = new GeneralPathEvaluation(searchRow, plan, subj, obj);
+		return true;
+	}
+
+	private void closeGraph() {
+		GeneralPathEvaluation finished = evaluation;
+		evaluation = null;
+		try {
+			finished.close();
+		} finally {
+			searchRow.rollback(graphMark);
+		}
+	}
+
+	private void release() {
+		if (mark >= 0) {
+			row.rollback(mark);
+			mark = -1;
+		}
+	}
+
+	@Override
+	public void close() {
+		release();
+		if (closed) {
+			return;
+		}
+		closed = true;
+		Throwable failure = KernelRuntime.closeResource(evaluation, null);
+		failure = KernelRuntime.closeResource(graphs, failure);
+		searchRow.closeDecodedInputs();
+		if (failure != null) {
+			NativeContextClosingIteration.throwFailure(failure);
+		}
 	}
 }
 
-/** Runs the whole BFS against the live row at open time and returns the deduplicated (subj, obj) pair list. */
+/** The distinct named graphs an unbound graph variable can stand for, found one at a time. */
 @Experimental
-final class GeneralPathEvaluation {
+final class PathGraphs implements AutoCloseable {
+	private final RowState row;
+	private final long[] ids;
+	private final PathTraversalMemory memory;
+	private final PathNodeSet seen;
+	private int index;
+	private RecordIterator statements;
+
+	/** @param ids the graphs the query selects, or {@code null} for every graph of the store */
+	PathGraphs(RowState row, long[] ids) {
+		this.row = row;
+		this.ids = ids;
+		this.memory = new PathTraversalMemory(row);
+		this.seen = new PathNodeSet(memory);
+	}
+
+	/** The next graph, or {@link LmdbNativeAggregateCompiler#UNKNOWN} after the last one. */
+	long next() throws IOException {
+		if (ids != null) {
+			while (index < ids.length) {
+				long graph = ids[index++];
+				if (isNew(graph)) {
+					return graph;
+				}
+			}
+			return UNKNOWN;
+		}
+		if (statements == null) {
+			statements = row.source.statements(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, null, row.cursorCancellation());
+		}
+		long[] quad;
+		while ((quad = statements.next()) != null) {
+			long graph = quad[TripleIndex.CONTEXT_IDX];
+			if (isNew(graph)) {
+				return graph;
+			}
+		}
+		return UNKNOWN;
+	}
+
+	private boolean isNew(long graph) {
+		return graph != NULL_CONTEXT_ID && graph != UNKNOWN && seen.add(graph);
+	}
+
+	@Override
+	public void close() {
+		Throwable failure = KernelRuntime.closeResource(statements, null);
+		failure = KernelRuntime.closeResource(memory, failure);
+		if (failure != null) {
+			NativeContextClosingIteration.throwFailure(failure);
+		}
+	}
+}
+
+/**
+ * Finds the distinct (subject, object) pairs of a general path in one graph scope, each when it is asked for. The row
+ * state belongs to the search: a step that is still open keeps its bindings there.
+ */
+@Experimental
+final class GeneralPathEvaluation implements AutoCloseable {
 	private final RowState row;
 	private final GeneralPathPlan plan;
-	private long[] pairs = new long[16];
-	private int pairCount;
+	private final long subj;
+	private final long obj;
+	private final PathTraversalMemory memory;
+	private final PathSearch search;
+	private boolean started;
+	private long subject = UNKNOWN;
+	private long object = UNKNOWN;
+	// Only for a path with two free ends.
+	private PathNodes identities;
+	private RowState startRow;
+	private RowCursor starts;
+	private PathNodeSet seenStarts;
+	private long start = UNKNOWN;
 
-	GeneralPathEvaluation(RowState row, GeneralPathPlan plan) {
+	GeneralPathEvaluation(RowState row, GeneralPathPlan plan, long subj, long obj) {
 		this.row = row;
 		this.plan = plan;
+		this.subj = subj;
+		this.obj = obj;
+		this.memory = new PathTraversalMemory(row);
+		this.search = new PathSearch(row, plan, memory);
 	}
 
-	long[] evaluate(long subj, long obj) throws IOException {
-		if (subj != UNKNOWN) {
-			LongHashSet reached = reachableFrom(subj, true);
-			if (obj != UNKNOWN) {
-				boolean identity = plan.minLength == 0L && ZeroLengthPathPlan.sameTerm(row, subj,
-						row.positionMask(plan.subjSlot), obj, row.positionMask(plan.objSlot));
-				if (identity || reached.contains(obj)) {
-					addPair(subj, obj);
-				}
-			} else {
-				if (plan.minLength == 0L) {
-					addPair(subj, subj);
-				}
-				emitReached(subj, reached, true);
+	long subject() {
+		return subject;
+	}
+
+	long object() {
+		return object;
+	}
+
+	/** Moves to the next pair; no pair comes twice. */
+	boolean next() throws IOException {
+		if (subj == UNKNOWN && obj == UNKNOWN) {
+			return nextOfFreeEnds();
+		}
+		if (subj != UNKNOWN && obj != UNKNOWN) {
+			if (started) {
+				return false;
 			}
-		} else if (obj != UNKNOWN) {
+			started = true;
+			return endsMeet() && pair(subj, obj);
+		}
+		boolean forward = subj != UNKNOWN;
+		long origin = forward ? subj : obj;
+		if (!started) {
+			started = true;
+			search.start(origin, forward);
 			if (plan.minLength == 0L) {
-				addPair(obj, obj);
-			}
-			emitReached(obj, reachableFrom(obj, false), false);
-		} else {
-			evaluateBothFree();
-		}
-		return Arrays.copyOf(pairs, pairCount * 2);
-	}
-
-	private void emitReached(long origin, LongHashSet reached, boolean forward) {
-		long[] nodes = reached.values();
-		for (long node : nodes) {
-			if (plan.minLength == 0L && node == origin) {
-				continue; // the identity pair was already emitted store-free
-			}
-			if (forward) {
-				addPair(origin, node);
-			} else {
-				addPair(node, origin);
+				return pair(origin, origin);
 			}
 		}
+		long node = nextReached(origin);
+		return node != UNKNOWN && (forward ? pair(origin, node) : pair(node, origin));
 	}
 
-	private void evaluateBothFree() throws IOException {
+	private boolean pair(long subject, long object) {
+		this.subject = subject;
+		this.object = object;
+		return true;
+	}
+
+	private boolean endsMeet() throws IOException {
+		if (plan.minLength == 0L && ZeroLengthPathPlan.sameTerm(row, subj, row.positionMask(plan.subjSlot), obj,
+				row.positionMask(plan.objSlot))) {
+			return true;
+		}
+		search.start(subj, true);
+		for (long node = search.next(); node != UNKNOWN; node = search.next()) {
+			if (node == obj) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** The next node the search finds. A {@code *} path has already paired its origin with itself. */
+	private long nextReached(long origin) throws IOException {
+		long node = search.next();
+		while (plan.minLength == 0L && node == origin) {
+			node = search.next();
+		}
+		return node;
+	}
+
+	private boolean nextOfFreeEnds() throws IOException {
+		if (!started) {
+			started = true;
+			if (plan.minLength == 0L) {
+				identities = new PathNodes(row, identityContexts(), memory);
+			}
+		}
+		if (identities != null) {
+			long node = identities.next();
+			if (node != UNKNOWN) {
+				return pair(node, node);
+			}
+			identities.close();
+			identities = null;
+		}
 		boolean sameEndpoint = plan.subjSlot == plan.objSlot;
-		LongHashSet identitySeen = new LongHashSet(64);
-		long[] identityContexts = identityContexts();
-		if (plan.minLength == 0L && (identityContexts == null || identityContexts.length > 0)) {
-			// zero-length identities: every distinct node occurring as subject or object of a scoped statement
-			try (NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation())) {
-				int scopes = identityContexts == null ? 1 : identityContexts.length;
-				for (int scope = 0; scope < scopes; scope++) {
-					long ctx = identityContexts == null ? UNKNOWN : identityContexts[scope];
-					RecordIterator statements = probe.open(UNKNOWN, UNKNOWN, UNKNOWN, ctx);
-					try {
-						long[] quad;
-						while ((quad = statements.next()) != null) {
-							if (identitySeen.add(quad[TripleIndex.SUBJ_IDX])) {
-								addPair(quad[TripleIndex.SUBJ_IDX], quad[TripleIndex.SUBJ_IDX]);
-							}
-							if (identitySeen.add(quad[TripleIndex.OBJ_IDX])) {
-								addPair(quad[TripleIndex.OBJ_IDX], quad[TripleIndex.OBJ_IDX]);
-							}
-						}
-					} finally {
-						statements.close();
-					}
+		if (sameEndpoint && plan.minLength == 0L) {
+			// Every node has matched itself already.
+			return false;
+		}
+		while (true) {
+			while (start != UNKNOWN) {
+				long origin = start;
+				long node = nextReached(origin);
+				if (node == UNKNOWN) {
+					start = UNKNOWN;
+				} else if (!sameEndpoint) {
+					return pair(origin, node);
+				} else if (node == origin) {
+					// One variable at both ends: the search has answered its only question.
+					start = UNKNOWN;
+					return pair(origin, origin);
 				}
+			}
+			start = nextStart();
+			if (start == UNKNOWN) {
+				return false;
+			}
+			search.start(start, true);
+		}
+	}
+
+	/** The next distinct node a step leaves from. The step stays open on a row state of its own between two calls. */
+	private long nextStart() throws IOException {
+		if (starts == null) {
+			startRow = GeneralPathCursor.fork(row);
+			seenStarts = new PathNodeSet(memory);
+			starts = plan.step.open(startRow);
+		}
+		while (starts.next()) {
+			long node = startRow.slots[plan.stepSubjSlot];
+			if (node != UNKNOWN && seenStarts.add(node)) {
+				return node;
 			}
 		}
-		LongHashSet starts = new LongHashSet(64);
-		collectStarts(starts);
-		for (long start : starts.values()) {
-			LongHashSet reached = reachableFrom(start, true);
-			if (sameEndpoint) {
-				if (plan.minLength >= 1L && reached.contains(start)) {
-					addPair(start, start);
-				}
-				continue;
-			}
-			for (long node : reached.values()) {
-				if (plan.minLength == 0L && node == start) {
-					continue; // identity pairs came from the enumeration phase
-				}
-				addPair(start, node);
-			}
-		}
+		return UNKNOWN;
 	}
 
 	private long[] identityContexts() {
@@ -372,200 +562,243 @@ final class GeneralPathEvaluation {
 		return plan.ctxIds;
 	}
 
-	private void collectStarts(LongHashSet starts) throws IOException {
-		int mark = row.mark();
-		try (RowCursor cursor = plan.step.open(row)) {
-			while (cursor.next()) {
-				long start = row.slots[plan.stepSubjSlot];
-				if (start != UNKNOWN) {
-					starts.add(start);
+	@Override
+	public void close() {
+		Throwable failure = KernelRuntime.closeResource(search, null);
+		failure = KernelRuntime.closeResource(starts, failure);
+		if (startRow != null) {
+			startRow.closeDecodedInputs();
+		}
+		failure = KernelRuntime.closeResource(identities, failure);
+		failure = KernelRuntime.closeResource(memory, failure);
+		if (failure != null) {
+			NativeContextClosingIteration.throwFailure(failure);
+		}
+	}
+}
+
+/** The distinct nodes that occur as subject or object of a statement in the given graphs. */
+@Experimental
+final class PathNodes implements AutoCloseable {
+	private final RowState row;
+	private final long[] contexts;
+	private final PathNodeSet seen;
+	private NativeLmdbQuerySource.NativeProbe probe;
+	private RecordIterator statements;
+	private int scope;
+	private long pendingObject = UNKNOWN;
+
+	/** @param contexts the graphs to read, or {@code null} for all statements */
+	PathNodes(RowState row, long[] contexts, PathTraversalMemory memory) {
+		this.row = row;
+		this.contexts = contexts;
+		this.seen = new PathNodeSet(memory);
+	}
+
+	/** The next node, or {@link LmdbNativeAggregateCompiler#UNKNOWN} after the last one. */
+	long next() throws IOException {
+		while (true) {
+			if (pendingObject != UNKNOWN) {
+				long node = pendingObject;
+				pendingObject = UNKNOWN;
+				if (seen.add(node)) {
+					return node;
 				}
 			}
-		} finally {
-			row.rollback(mark);
+			if (statements == null) {
+				if (scope == (contexts == null ? 1 : contexts.length)) {
+					return UNKNOWN;
+				}
+				if (probe == null) {
+					probe = row.source.newProbe(row.cursorCancellation());
+				}
+				statements = probe.open(UNKNOWN, UNKNOWN, UNKNOWN, contexts == null ? UNKNOWN : contexts[scope]);
+				scope++;
+			}
+			long[] quad = statements.next();
+			if (quad == null) {
+				statements.close();
+				statements = null;
+				continue;
+			}
+			pendingObject = quad[TripleIndex.OBJ_IDX];
+			if (seen.add(quad[TripleIndex.SUBJ_IDX])) {
+				return quad[TripleIndex.SUBJ_IDX];
+			}
 		}
 	}
 
-	/**
-	 * The endpoints reachable by a walk of length ≥ minLength (≥ 1 when minLength is 0 — the identity is handled by the
-	 * caller): level-set composition for the exact-minimum prefix, then plain reachability expansion.
-	 */
-	private LongHashSet reachableFrom(long origin, boolean forward) throws IOException {
-		long seedSteps = Math.max(1L, plan.minLength);
-		LongHashSet current = new LongHashSet(16);
-		current.add(origin);
-		for (long k = 0; k < seedSteps; k++) {
-			LongHashSet next = new LongHashSet(Math.max(16, current.size));
-			for (long node : current.values()) {
-				expand(node, forward, next);
-			}
-			current = next;
-			if (current.size == 0) {
-				return current;
-			}
+	@Override
+	public void close() {
+		seen.clear();
+		Throwable failure = KernelRuntime.closeResource(statements, null);
+		failure = KernelRuntime.closeResource(probe, failure);
+		if (failure != null) {
+			NativeContextClosingIteration.throwFailure(failure);
 		}
-		LongHashSet reached = new LongHashSet(Math.max(16, current.size));
-		long[] queue = new long[Math.max(16, current.size)];
-		int queueSize = 0;
-		for (long node : current.values()) {
-			if (reached.add(node)) {
-				queue = push(queue, queueSize++, node);
-			}
+	}
+}
+
+/**
+ * Breadth-first search from one node, in one direction. It gives the ends of all walks of at least
+ * {@code max(1, minLength)} steps, each once and as soon as the open step reaches it.
+ */
+@Experimental
+final class PathSearch implements AutoCloseable {
+	private final RowState row;
+	private final GeneralPathPlan plan;
+	private final PathTraversalMemory memory;
+	private final PathNodeSet reached;
+	/** Nodes still to expand, from {@link #head} to {@link #tail}. */
+	private long[] queue = new long[16];
+	private int head;
+	private int tail;
+	private int nearSlot;
+	private int farSlot;
+	/** A node whose expansion came first and need not be repeated when a cycle leads back to it. */
+	private long expandedOrigin = UNKNOWN;
+	/** The ends of the walks of exactly {@code minLength} steps, when that is more than one step. */
+	private long[] seeds;
+	private int seedIndex;
+	private RowCursor step;
+	private int stepMark;
+	private int polls;
+
+	PathSearch(RowState row, GeneralPathPlan plan, PathTraversalMemory memory) {
+		this.row = row;
+		this.plan = plan;
+		this.memory = memory;
+		this.reached = new PathNodeSet(memory);
+	}
+
+	void start(long origin, boolean forward) throws IOException {
+		closeStep();
+		releaseSeeds();
+		reached.clear();
+		head = 0;
+		tail = 0;
+		nearSlot = forward ? plan.stepSubjSlot : plan.stepObjSlot;
+		farSlot = forward ? plan.stepObjSlot : plan.stepSubjSlot;
+		if (plan.minLength > 1L) {
+			expandedOrigin = UNKNOWN;
+			seeds = walk(origin);
+			seedIndex = 0;
+		} else {
+			expandedOrigin = origin;
+			enqueue(origin);
 		}
-		LongHashSet neighbors = new LongHashSet(16);
-		for (int head = 0; head < queueSize; head++) {
-			neighbors.clear();
-			expand(queue[head], forward, neighbors);
-			for (long node : neighbors.values()) {
+	}
+
+	/** The next node found, or {@link LmdbNativeAggregateCompiler#UNKNOWN} when the search is complete. */
+	long next() throws IOException {
+		if (seeds != null) {
+			while (seedIndex < seeds.length) {
+				long node = seeds[seedIndex++];
 				if (reached.add(node)) {
-					queue = push(queue, queueSize++, node);
+					enqueue(node);
+					return node;
 				}
 			}
+			releaseSeeds();
 		}
-		return reached;
+		while (true) {
+			if (step != null) {
+				while (step.next()) {
+					long node = row.slots[farSlot];
+					if (node != UNKNOWN && reached.add(node)) {
+						if (node != expandedOrigin) {
+							enqueue(node);
+						}
+						return node;
+					}
+				}
+				closeStep();
+			}
+			if (head == tail) {
+				return UNKNOWN;
+			}
+			openStep(queue[head++]);
+		}
 	}
 
-	/** One step evaluation against the live row; step-internal bindings roll back before returning. */
-	private void expand(long node, boolean forward, LongHashSet into) throws IOException {
-		int nearSlot = forward ? plan.stepSubjSlot : plan.stepObjSlot;
-		int farSlot = forward ? plan.stepObjSlot : plan.stepSubjSlot;
+	/** The ends of all walks of exactly {@code minLength} steps from {@code origin}. */
+	private long[] walk(long origin) throws IOException {
+		PathNodeSet current = new PathNodeSet(memory);
+		current.add(origin);
+		for (long steps = 0L; steps < plan.minLength && current.size() > 0; steps++) {
+			PathNodeSet ends = new PathNodeSet(memory);
+			long[] nodes = current.admittedValues();
+			current.clear();
+			for (long node : nodes) {
+				openStep(node);
+				while (step != null && step.next()) {
+					long end = row.slots[farSlot];
+					if (end != UNKNOWN) {
+						ends.add(end);
+					}
+				}
+				closeStep();
+			}
+			memory.release(nodes.length);
+			current = ends;
+		}
+		long[] ends = current.admittedValues();
+		current.clear();
+		return ends;
+	}
+
+	private void openStep(long node) throws IOException {
+		row.cancellation.poll(polls);
+		LmdbNativeProbeDeadline.poll(polls++);
 		int mark = row.mark();
 		if (!row.bind(nearSlot, node)) {
-			row.rollback(mark);
 			return;
 		}
-		try (RowCursor cursor = plan.step.open(row)) {
-			while (cursor.next()) {
-				long far = row.slots[farSlot];
-				if (far != UNKNOWN) {
-					into.add(far);
-				}
-			}
+		try {
+			step = plan.step.open(row);
+			stepMark = mark;
 		} finally {
-			row.rollback(mark);
-		}
-	}
-
-	private static long[] push(long[] queue, int size, long value) {
-		if (size == queue.length) {
-			queue = Arrays.copyOf(queue, queue.length * 2);
-		}
-		queue[size] = value;
-		return queue;
-	}
-
-	private void addPair(long subj, long obj) {
-		if (pairCount * 2 == pairs.length) {
-			pairs = Arrays.copyOf(pairs, pairs.length * 2);
-		}
-		pairs[pairCount * 2] = subj;
-		pairs[pairCount * 2 + 1] = obj;
-		pairCount++;
-	}
-}
-
-/** Emits the materialized pairs, binding whichever endpoint slots were free at open. */
-@Experimental
-final class GeneralPathPairCursor implements RowCursor {
-	private final RowState row;
-	private final GeneralPathPlan plan;
-	private final long[] pairs;
-	private final boolean subjWasBound;
-	private final boolean objWasBound;
-	private int position;
-	private int mark = -1;
-
-	GeneralPathPairCursor(RowState row, GeneralPathPlan plan, long[] pairs, boolean subjWasBound,
-			boolean objWasBound) {
-		this.row = row;
-		this.plan = plan;
-		this.pairs = pairs;
-		this.subjWasBound = subjWasBound;
-		this.objWasBound = objWasBound;
-	}
-
-	@Override
-	public boolean next() {
-		release();
-		while (position < pairs.length) {
-			long subj = pairs[position];
-			long obj = pairs[position + 1];
-			position += 2;
-			int m = row.mark();
-			boolean ok = (subjWasBound || plan.subjSlot < 0 || row.bind(plan.subjSlot, subj))
-					&& (objWasBound || plan.objSlot < 0 || row.bind(plan.objSlot, obj));
-			if (ok) {
-				mark = m;
-				return true;
+			if (step == null) {
+				row.rollback(mark);
 			}
-			row.rollback(m);
 		}
-		return false;
 	}
 
-	private void release() {
-		if (mark >= 0) {
-			row.rollback(mark);
-			mark = -1;
+	private void closeStep() {
+		RowCursor open = step;
+		if (open != null) {
+			step = null;
+			try {
+				open.close();
+			} finally {
+				row.rollback(stepMark);
+			}
+		}
+	}
+
+	private void enqueue(long node) {
+		if (tail == queue.length) {
+			if (head > tail / 2) {
+				// More than half of the queue is done with: move the rest to the front instead of growing.
+				System.arraycopy(queue, head, queue, 0, tail - head);
+				tail -= head;
+				head = 0;
+			} else {
+				queue = memory.doubled(queue);
+			}
+		}
+		queue[tail++] = node;
+	}
+
+	private void releaseSeeds() {
+		if (seeds != null) {
+			memory.release(seeds.length);
+			seeds = null;
 		}
 	}
 
 	@Override
 	public void close() {
-		release();
-	}
-}
-
-/** Emits materialized (graph, subject, object) tuples for an initially unbound GRAPH variable. */
-@Experimental
-final class GeneralPathTupleCursor implements RowCursor {
-	private final RowState row;
-	private final GeneralPathPlan plan;
-	private final long[] triples;
-	private final boolean subjWasBound;
-	private final boolean objWasBound;
-	private int position;
-	private int mark = -1;
-
-	GeneralPathTupleCursor(RowState row, GeneralPathPlan plan, long[] triples, boolean subjWasBound,
-			boolean objWasBound) {
-		this.row = row;
-		this.plan = plan;
-		this.triples = triples;
-		this.subjWasBound = subjWasBound;
-		this.objWasBound = objWasBound;
-	}
-
-	@Override
-	public boolean next() {
-		release();
-		while (position < triples.length) {
-			long context = triples[position];
-			long subj = triples[position + 1];
-			long obj = triples[position + 2];
-			position += 3;
-			int m = row.mark();
-			boolean ok = row.bind(plan.ctxSlot, context)
-					&& (subjWasBound || plan.subjSlot < 0 || row.bind(plan.subjSlot, subj))
-					&& (objWasBound || plan.objSlot < 0 || row.bind(plan.objSlot, obj));
-			if (ok) {
-				mark = m;
-				return true;
-			}
-			row.rollback(m);
-		}
-		return false;
-	}
-
-	private void release() {
-		if (mark >= 0) {
-			row.rollback(mark);
-			mark = -1;
-		}
-	}
-
-	@Override
-	public void close() {
-		release();
+		closeStep();
 	}
 }

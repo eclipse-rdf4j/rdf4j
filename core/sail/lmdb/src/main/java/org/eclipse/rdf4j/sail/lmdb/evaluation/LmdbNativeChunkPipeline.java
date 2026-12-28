@@ -661,15 +661,20 @@ final class LmdbNativeChunkPipeline {
 
 	/** Sorts ids into unsigned ascending order (signed sort, then the negative block moves to the tail). */
 	static void sortUnsigned(long[] keys) {
-		Arrays.sort(keys);
+		sortUnsigned(keys, keys.length);
+	}
+
+	/** Sorts the first {@code length} ids and leaves the others where they are. */
+	static void sortUnsigned(long[] keys, int length) {
+		Arrays.sort(keys, 0, length);
 		int negatives = 0;
-		while (negatives < keys.length && keys[negatives] < 0L) {
+		while (negatives < length && keys[negatives] < 0L) {
 			negatives++;
 		}
-		if (negatives > 0 && negatives < keys.length) {
+		if (negatives > 0 && negatives < length) {
 			reverse(keys, 0, negatives);
-			reverse(keys, negatives, keys.length);
-			reverse(keys, 0, keys.length);
+			reverse(keys, negatives, length);
+			reverse(keys, 0, length);
 		}
 	}
 

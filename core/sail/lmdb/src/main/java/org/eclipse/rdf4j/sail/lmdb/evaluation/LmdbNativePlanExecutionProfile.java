@@ -277,8 +277,8 @@ final class LmdbNativePlanExecutionProfile {
 			return quotedChild(scaleInterpreted(first, GENERIC_ROW_PREMIUM));
 		}
 		if (plan instanceof GeneralPathPlan path) {
-			// Traversal materializes the pairs in open(); their result adapter remains streaming.
-			return quotedChild(LmdbNativePathCosts.generalBody(path, row, mask, assuredMask));
+			// Opening the path reads nothing.
+			return openOnly ? LmdbNativeCostVector.zero() : quotedChild(firstPathRow(path, mask, assuredMask));
 		}
 		if (plan instanceof FilterPlan filter) {
 			if (mode == Mode.BATCH && filter.groupedReadMask() < 0L) {
@@ -429,6 +429,35 @@ final class LmdbNativePlanExecutionProfile {
 			return mode == Mode.BATCH ? left.plus(beforeFirstOutput(union.right, mask, assuredMask, true)) : left;
 		}
 		return LmdbNativeCostVector.zero();
+	}
+
+	/** What a general path does before its first row. Its search hands out every node as it finds it. */
+	private LmdbNativeCostVector firstPathRow(GeneralPathPlan path, long mask, long assuredMask) {
+		boolean subjectBound = LmdbNativePathCosts.endpointBound(path.subjSlot, path.subjConst, mask);
+		boolean objectBound = LmdbNativePathCosts.endpointBound(path.objSlot, path.objConst, mask);
+		if (subjectBound && objectBound || path.minLength > 1L) {
+			// The only row can come last. A longer minimum walks its first levels completely.
+			return LmdbNativePathCosts.generalBody(path, row, mask, assuredMask);
+		}
+		if (path.minLength == 0L) {
+			// A node paired with itself comes first, without a step.
+			return LmdbNativeCostVector.zero();
+		}
+		long nearSlot = 1L << (objectBound ? path.stepObjSlot : path.stepSubjSlot);
+		long stepMask = mask & ~(1L << path.stepSubjSlot | 1L << path.stepObjSlot);
+		long stepAssured = assuredMask & stepMask;
+		if (path.ctxSlot >= 0) {
+			stepMask |= 1L << path.ctxSlot;
+			stepAssured |= 1L << path.ctxSlot;
+		}
+		var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+		LmdbNativeCostVector first = nativeProfile.beforeFirstOutput(path.step, stepMask | nearSlot,
+				stepAssured | nearSlot, false);
+		if (!subjectBound && !objectBound) {
+			// The step is open a second time, for the start nodes.
+			first = first.plus(nativeProfile.beforeFirstOutput(path.step, stepMask, stepAssured, false));
+		}
+		return scaleInterpreted(first, GENERIC_ROW_PREMIUM);
 	}
 
 	private LmdbNativeCostVector nativeWrapperStartup(SlotPlan plan, long mask, long assuredMask,

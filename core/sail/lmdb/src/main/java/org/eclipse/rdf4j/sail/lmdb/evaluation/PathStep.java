@@ -29,6 +29,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
+import java.util.stream.LongStream;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -813,8 +815,7 @@ final class PathResultMemo {
 			return true;
 		}
 		if (storedValues + length > maxStoredValues) {
-			PathPlan.MEMO_BYPASSES.incrementAndGet();
-			bypasses++;
+			bypass();
 			return false;
 		}
 		if (!budget.tryReserve(1, length)) {
@@ -833,6 +834,12 @@ final class PathResultMemo {
 			budget.release(1, length);
 			throw problem;
 		}
+	}
+
+	/** The rows of one traversal are not kept. */
+	void bypass() {
+		PathPlan.MEMO_BYPASSES.incrementAndGet();
+		bypasses++;
 	}
 
 	private void checkIdentity(PathPlan candidate, int direction) {
@@ -931,13 +938,21 @@ final class PathResultMemo {
 /**
  * Sparse discovered-id set for path traversal. Every breadth level arrives as one sorted distinct run. Runs sharing the
  * same logarithmic size tier are merged like an LSM binary carry, so membership needs at most one binary search per
- * occupied tier and a deep single-child hierarchy does not repeatedly copy the full discovered prefix.
+ * occupied tier and a deep single-child hierarchy does not repeatedly copy the full discovered prefix. Runs stay apart
+ * when no memory is free to merge them, and so does the latest one: it is also the frontier of the next level.
  */
 @Experimental
 final class PathDiscoveredRuns {
+	/** Twice the number of size tiers: as many runs again can stay apart before a merge has to get its memory. */
+	private static final int MAX_RUNS = 2 * Integer.SIZE;
+
 	private long[][] tiers = new long[8][];
+	private long[] latest;
 
 	boolean contains(long id) {
+		if (latest != null && LmdbNativeChunkPipeline.unsignedContains(latest, id)) {
+			return true;
+		}
 		for (long[] run : tiers) {
 			if (run != null && LmdbNativeChunkPipeline.unsignedContains(run, id)) {
 				return true;
@@ -946,10 +961,22 @@ final class PathDiscoveredRuns {
 		return false;
 	}
 
-	void addSortedDistinct(long[] run) {
+	/**
+	 * Takes over ids that are not yet discovered; the caller has admitted their array and can read it until the next
+	 * call.
+	 */
+	void addSortedDistinct(long[] run, PathTraversalMemory memory) {
 		if (run.length == 0) {
 			return;
 		}
+		if (latest != null) {
+			addToTiers(latest, memory);
+		}
+		latest = run;
+	}
+
+	/** A merge holds both runs and their union until it is done. */
+	private void addToTiers(long[] run, PathTraversalMemory memory) {
 		int tier = sizeTier(run.length);
 		while (true) {
 			ensureTier(tier);
@@ -958,9 +985,43 @@ final class PathDiscoveredRuns {
 				tiers[tier] = run;
 				return;
 			}
+			int union = Math.addExact(existing.length, run.length);
+			if (!memory.reserveIfAvailable(union)) {
+				int free = freeTierAbove(tier);
+				if (free >= 0) {
+					tiers[free] = run;
+					return;
+				}
+				memory.reserve(union);
+			}
+			long[] merged = mergeDistinct(existing, run);
 			tiers[tier] = null;
-			run = mergeDistinct(existing, run);
+			memory.release(existing.length);
+			memory.release(run.length);
+			run = merged;
 			tier = sizeTier(run.length);
+		}
+	}
+
+	private int freeTierAbove(int tier) {
+		for (int free = tier + 1; free < MAX_RUNS; free++) {
+			ensureTier(free);
+			if (tiers[free] == null) {
+				return free;
+			}
+		}
+		return -1;
+	}
+
+	/** Gives back all runs; the set is not used afterwards. */
+	void release(PathTraversalMemory memory) {
+		if (latest != null) {
+			memory.release(latest.length);
+		}
+		for (long[] run : tiers) {
+			if (run != null) {
+				memory.release(run.length);
+			}
 		}
 	}
 
@@ -1040,18 +1101,23 @@ final class PathFrontierSweep implements AutoCloseable {
 
 	/** Returns {@code null} only when the ordered iterator cannot seek before consuming a row. */
 	long[] expand(long[] frontier, int from, int to, PathDiscoveredRuns discovered) throws IOException {
-		long[] delta = new long[Math.max(16, (to - from) * 2)];
-		int size = 0;
+		LongStream.Builder found = LongStream.builder();
+		return expand(frontier, from, to, discovered, found) ? found.build().toArray() : null;
+	}
+
+	/** As above, but hands over each id when it is read; {@code false} instead of {@code null}. */
+	boolean expand(long[] frontier, int from, int to, PathDiscoveredRuns discovered, LongConsumer found)
+			throws IOException {
 		for (int frontierIndex = from; frontierIndex < to; frontierIndex++) {
 			long near = frontier[frontierIndex];
 			if (pending == null) {
 				if (!seek(near)) {
-					return sought ? Arrays.copyOf(delta, size) : null;
+					return sought;
 				}
 				pending = cursor.next();
 			} else if (Long.compareUnsigned(pending[nearPos], near) < 0) {
 				if (!seek(near)) {
-					return Arrays.copyOf(delta, size);
+					return true;
 				}
 				pending = cursor.next();
 			}
@@ -1061,10 +1127,7 @@ final class PathFrontierSweep implements AutoCloseable {
 			while (pending != null && pending[nearPos] == near) {
 				if (plan.acceptsContext(pending[TripleIndex.CONTEXT_IDX])
 						&& !discovered.contains(pending[farPos])) {
-					if (size == delta.length) {
-						delta = Arrays.copyOf(delta, delta.length * 2);
-					}
-					delta[size++] = pending[farPos];
+					found.accept(pending[farPos]);
 				}
 				pending = cursor.next();
 			}
@@ -1072,7 +1135,7 @@ final class PathFrontierSweep implements AutoCloseable {
 				break;
 			}
 		}
-		return Arrays.copyOf(delta, size);
+		return true;
 	}
 
 	private boolean seek(long near) {
@@ -1739,11 +1802,13 @@ final class PathCursor implements RowCursor {
 	PathParallelExpansion parallelExpansion;
 	static final long[] EMPTY_FRONTIER = new long[0];
 
+	private final PathTraversalMemory memory;
 	PathDiscoveredRuns discovered;
+	/** The start node, or the latest of the discovered runs, which is charged there. */
 	long[] frontier = EMPTY_FRONTIER;
-	long[] nextLevel = new long[64];
+	long[] nextLevel = new long[PathTraversalMemory.UNCHARGED_IDS];
 	int nextLevelSize;
-	long[] pending = new long[64];
+	long[] pending = new long[PathTraversalMemory.UNCHARGED_IDS];
 	int pendingHead;
 	int pendingSize;
 	boolean existenceEmitted;
@@ -1755,8 +1820,8 @@ final class PathCursor implements RowCursor {
 	LmdbNativeIdDomain adjacencySeedDomain;
 	boolean adjacencySeedAttempted;
 	boolean adjacencySeedSelected;
-	LongHashSet enumeratedStarts;
-	LongHashSet enumeratedVertices;
+	PathNodeSet enumeratedStarts;
+	PathNodeSet enumeratedVertices;
 	boolean identitiesDone;
 	boolean secondVertexPending;
 	long secondVertex;
@@ -1804,6 +1869,7 @@ final class PathCursor implements RowCursor {
 			NativeLmdbQuerySource.NativeProbe probe, PathResultMemo memo, PathTargetSet targets) {
 		this.plan = plan;
 		this.row = row;
+		this.memory = new PathTraversalMemory(row, this::giveUpHandedOutRows);
 		this.startId = start;
 		this.targetId = target;
 		this.probe = probe;
@@ -2005,8 +2071,8 @@ final class PathCursor implements RowCursor {
 			}
 
 			bidirectionalSearches++;
-			LongHashSet forwardSeen = new LongHashSet(64);
-			LongHashSet backwardSeen = new LongHashSet(64);
+			PathNodeSet forwardSeen = new PathNodeSet(memory);
+			PathNodeSet backwardSeen = new PathNodeSet(memory);
 			forwardSeen.add(startId);
 			backwardSeen.add(targetId);
 			long[] forwardFrontier = { startId };
@@ -2068,7 +2134,8 @@ final class PathCursor implements RowCursor {
 		return -1;
 	}
 
-	private long[] expandBidirectionalLevel(long[] current, LongHashSet ownSeen, LongHashSet oppositeSeen,
+	/** The next level, in place of {@code current}, whose memory is given back. */
+	private long[] expandBidirectionalLevel(long[] current, PathNodeSet ownSeen, PathNodeSet oppositeSeen,
 			NativeLmdbQuerySource.NativeAdjacency[] views, boolean searchBackward) {
 		frontierLevels++;
 		csrFrontierLevels++;
@@ -2079,7 +2146,9 @@ final class PathCursor implements RowCursor {
 		} else {
 			bidirectionalForwardExpansions += current.length;
 		}
-		long[] next = new long[Math.max(16, current.length)];
+		int capacity = Math.max(16, current.length);
+		memory.reserve(capacity);
+		long[] next = new long[capacity];
 		int nextSize = 0;
 		int handleOffset = 3 * PathPlan.BATCH_ROWS;
 		for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
@@ -2116,7 +2185,7 @@ final class PathCursor implements RowCursor {
 								return EMPTY_FRONTIER;
 							}
 							if (nextSize == next.length) {
-								next = Arrays.copyOf(next, nextSize * 2);
+								next = memory.doubled(next);
 							}
 							next[nextSize++] = far;
 						}
@@ -2126,7 +2195,11 @@ final class PathCursor implements RowCursor {
 				keyBase += keys;
 			}
 		}
-		return nextSize == 0 ? EMPTY_FRONTIER : Arrays.copyOf(next, nextSize);
+		memory.reserve(nextSize);
+		long[] level = nextSize == 0 ? EMPTY_FRONTIER : Arrays.copyOf(next, nextSize);
+		memory.release(next.length);
+		memory.release(current.length);
+		return level;
 	}
 
 	private String bidirectionalUnavailableReason(String side, int stepIndex,
@@ -2213,7 +2286,7 @@ final class PathCursor implements RowCursor {
 	}
 
 	void storeMemoizedResult() {
-		if (memo == null || memoStored) {
+		if (!keepsRowsForMemo()) {
 			return;
 		}
 		memoStored = true;
@@ -2235,6 +2308,9 @@ final class PathCursor implements RowCursor {
 					continue;
 				}
 				identitiesDone = true;
+				if (enumeratedVertices != null) {
+					enumeratedVertices.clear();
+				}
 				closeEnumeration();
 			}
 			while (pendingHead >= pendingSize) {
@@ -2270,7 +2346,7 @@ final class PathCursor implements RowCursor {
 			return UNKNOWN;
 		}
 		if (enumeratedVertices == null) {
-			enumeratedVertices = new LongHashSet(256);
+			enumeratedVertices = new PathNodeSet(memory);
 			openEnumeration(plan.steps[0], UNKNOWN);
 		}
 		while (true) {
@@ -2324,7 +2400,7 @@ final class PathCursor implements RowCursor {
 			return adjacencySeedDomain.current();
 		}
 		if (enumeratedStarts == null) {
-			enumeratedStarts = new LongHashSet(256);
+			enumeratedStarts = new PathNodeSet(memory);
 			enumerationStep = 0;
 			openEnumeration(plan.steps[enumerationStep], plan.steps[enumerationStep].predicate);
 		}
@@ -2459,6 +2535,9 @@ final class PathCursor implements RowCursor {
 	}
 
 	void startBfs(long source, boolean emitSourceUpFront) {
+		if (discovered != null) {
+			discovered.release(memory);
+		}
 		discovered = new PathDiscoveredRuns();
 		frontier = new long[] { source };
 		nextLevelSize = 0;
@@ -2469,13 +2548,13 @@ final class PathCursor implements RowCursor {
 		if (mode == MODE_ALL_PAIRS && plan.zeroLength) {
 			// The lazy identity phase already emitted this pair; avoid cycle re-emission and count it as a found
 			// target.
-			discovered.addSortedDistinct(new long[] { source });
+			discovered.addSortedDistinct(new long[] { source }, memory);
 			if (targets != null && targets.contains(source)) {
 				foundTarget();
 			}
 		} else if (emitSourceUpFront) {
 			// zero-length: the source relates to itself; marking it discovered keeps a cycle from re-emitting it
-			discovered.addSortedDistinct(new long[] { source });
+			discovered.addSortedDistinct(new long[] { source }, memory);
 			if (targets == null || targets.contains(source)) {
 				pushPending(source);
 				foundTarget();
@@ -2490,6 +2569,11 @@ final class PathCursor implements RowCursor {
 	boolean expandNext() throws IOException {
 		if (targetCutoffReached || frontier.length == 0) {
 			return false;
+		}
+		if (!keepsRowsForMemo()) {
+			// All rows of the levels before are out.
+			pendingHead = 0;
+			pendingSize = 0;
 		}
 		long[] currentLevel = frontier;
 		frontier = EMPTY_FRONTIER;
@@ -2508,6 +2592,8 @@ final class PathCursor implements RowCursor {
 				csrFrontierLevels++;
 			}
 			next = level.ids;
+			// The workers made this level in memory of their own; only its result is charged, when it is there.
+			memory.reserve(next.length);
 		} else {
 			expansions += currentLevel.length;
 			if (expandSerialLevel(currentLevel)) {
@@ -2515,14 +2601,16 @@ final class PathCursor implements RowCursor {
 			}
 			next = finishNextLevel();
 		}
-		discovered.addSortedDistinct(next);
+		discovered.addSortedDistinct(next, memory);
 		for (long found : next) {
 			if (targets == null || targets.contains(found)) {
 				pushPending(found);
 				foundTarget();
 			}
 		}
-		frontier = targetCutoffReached ? EMPTY_FRONTIER : next;
+		if (!targetCutoffReached) {
+			frontier = next;
+		}
 		return true;
 	}
 
@@ -2546,15 +2634,10 @@ final class PathCursor implements RowCursor {
 		int farPos = step.farPos(backward);
 		try (PathFrontierSweep sweep = PathFrontierSweep.tryOpen(plan, row.source, step, backward,
 				row.cursorCancellation())) {
-			if (sweep != null) {
-				long[] swept = sweep.expand(currentLevel, 0, currentLevel.length, discovered);
-				if (swept != null) {
-					PathPlan.SWEEP_EXPANSIONS.addAndGet(currentLevel.length);
-					for (long far : swept) {
-						pushNextLevel(far);
-					}
-					return;
-				}
+			if (sweep != null
+					&& sweep.expand(currentLevel, 0, currentLevel.length, discovered, this::pushNextLevel)) {
+				PathPlan.SWEEP_EXPANSIONS.addAndGet(currentLevel.length);
+				return;
 			}
 		}
 		PathPlan.CURSOR_EXPANSIONS.addAndGet(currentLevel.length);
@@ -2616,20 +2699,34 @@ final class PathCursor implements RowCursor {
 		}
 	}
 
+	/** The collected ids that are new, sorted, in an admitted array of their own. */
 	long[] finishNextLevel() {
 		if (nextLevelSize == 0) {
 			return EMPTY_FRONTIER;
 		}
-		long[] sorted = Arrays.copyOf(nextLevel, nextLevelSize);
-		LmdbNativeChunkPipeline.sortUnsigned(sorted);
+		sortNextLevel();
+		memory.reserve(nextLevelSize);
+		long[] level = Arrays.copyOf(nextLevel, nextLevelSize);
+		if (nextLevel.length > PathTraversalMemory.UNCHARGED_IDS) {
+			// The rows of this level can take long to be read; what they do not need is free meanwhile.
+			memory.release(nextLevel.length);
+			nextLevel = new long[PathTraversalMemory.UNCHARGED_IDS];
+		}
+		nextLevelSize = 0;
+		return level;
+	}
+
+	/** Sorts the collected ids in their array and drops the repetitions and those of earlier levels. */
+	private void sortNextLevel() {
+		LmdbNativeChunkPipeline.sortUnsigned(nextLevel, nextLevelSize);
 		int distinct = 0;
 		for (int i = 0; i < nextLevelSize; i++) {
-			long value = sorted[i];
-			if ((distinct == 0 || sorted[distinct - 1] != value) && !discovered.contains(value)) {
-				sorted[distinct++] = value;
+			long value = nextLevel[i];
+			if ((distinct == 0 || nextLevel[distinct - 1] != value) && !discovered.contains(value)) {
+				nextLevel[distinct++] = value;
 			}
 		}
-		return distinct == 0 ? EMPTY_FRONTIER : Arrays.copyOf(sorted, distinct);
+		nextLevelSize = distinct;
 	}
 
 	void foundTarget() {
@@ -2810,16 +2907,74 @@ final class PathCursor implements RowCursor {
 
 	void pushNextLevel(long id) {
 		if (nextLevelSize == nextLevel.length) {
-			nextLevel = Arrays.copyOf(nextLevel, nextLevelSize * 2);
+			makeRoomInNextLevel();
 		}
 		nextLevel[nextLevelSize++] = id;
 	}
 
+	/** One node can be found over many edges. When no memory is free for the repetitions, they are dropped here. */
+	private void makeRoomInNextLevel() {
+		long[] grown = memory.doubledIfAvailable(nextLevel);
+		if (grown == null) {
+			sortNextLevel();
+			if (hasRoom(nextLevel, nextLevelSize)) {
+				return;
+			}
+			grown = memory.doubled(nextLevel);
+		}
+		nextLevel = grown;
+	}
+
+	/** At least a quarter is free, so that each id pays for a bounded number of the passes that made the room. */
+	private static boolean hasRoom(long[] ids, int size) {
+		return size <= ids.length - ids.length / 4;
+	}
+
 	void pushPending(long id) {
 		if (pendingSize == pending.length) {
-			pending = Arrays.copyOf(pending, pendingSize * 2);
+			makeRoomInPending();
 		}
 		pending[pendingSize++] = id;
+	}
+
+	/** Rows that are out already are kept for the memo only. When no memory is free for them, they are dropped here. */
+	private void makeRoomInPending() {
+		long[] grown = memory.doubledIfAvailable(pending);
+		if (grown == null) {
+			if (pendingHead > 0) {
+				bypassMemo();
+				pendingSize -= pendingHead;
+				System.arraycopy(pending, pendingHead, pending, 0, pendingSize);
+				pendingHead = 0;
+				if (hasRoom(pending, pendingSize)) {
+					return;
+				}
+			}
+			grown = memory.doubled(pending);
+		}
+		pending = grown;
+	}
+
+	/** Gives back the array of the pending rows when all of them are out. */
+	private void giveUpHandedOutRows() {
+		if (pendingHead == pendingSize && pending.length > PathTraversalMemory.UNCHARGED_IDS) {
+			bypassMemo();
+			memory.release(pending.length);
+			pending = new long[PathTraversalMemory.UNCHARGED_IDS];
+			pendingHead = 0;
+			pendingSize = 0;
+		}
+	}
+
+	private boolean keepsRowsForMemo() {
+		return memo != null && !memoStored && (mode == MODE_FORWARD || mode == MODE_BACKWARD);
+	}
+
+	private void bypassMemo() {
+		if (keepsRowsForMemo()) {
+			memoStored = true;
+			memo.bypass();
+		}
 	}
 
 	void release() {
@@ -2866,6 +3021,11 @@ final class PathCursor implements RowCursor {
 			} catch (RuntimeException | Error problem) {
 				failure = addCloseFailure(failure, problem);
 			}
+		}
+		try {
+			memory.close();
+		} catch (RuntimeException | Error problem) {
+			failure = addCloseFailure(failure, problem);
 		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathExpansionsActual", expansions);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathFrontierLevelsActual", frontierLevels);

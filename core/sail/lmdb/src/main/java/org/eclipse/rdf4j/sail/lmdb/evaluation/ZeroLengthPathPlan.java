@@ -339,7 +339,8 @@ final class ZeroLengthIdentityCursor implements RowCursor {
 final class ZeroLengthNodeCursor implements RowCursor {
 	private final RowState row;
 	private final ZeroLengthPathPlan plan;
-	private final LongHashSet seenIds = new LongHashSet(256);
+	private final PathTraversalMemory memory;
+	private final PathNodeSet seenIds;
 	private final HashSet<Value> seenTerms;
 	private NativeLmdbQuerySource.NativeProbe probe;
 	private RecordIterator statements;
@@ -352,6 +353,8 @@ final class ZeroLengthNodeCursor implements RowCursor {
 	ZeroLengthNodeCursor(RowState row, ZeroLengthPathPlan plan, boolean canonicalNodes) {
 		this.row = row;
 		this.plan = plan;
+		this.memory = new PathTraversalMemory(row);
+		this.seenIds = new PathNodeSet(memory);
 		this.seenTerms = canonicalNodes ? null : new HashSet<>();
 	}
 
@@ -436,6 +439,7 @@ final class ZeroLengthNodeCursor implements RowCursor {
 	@Override
 	public void close() {
 		release();
+		memory.close();
 		if (statements != null) {
 			statements.close();
 			statements = null;
