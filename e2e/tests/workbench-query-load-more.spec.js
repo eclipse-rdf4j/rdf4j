@@ -894,7 +894,7 @@ test('nowrap values in later non-final columns stay inside their cells', async (
 	expect(monitor.errors).toEqual([]);
 });
 
-test('main query Load more appends batches, freezes the query, and keeps the virtual window bounded', async ({ page }, testInfo) => {
+test('main query Load more appends batches, freezes the query, and draws the 205 rows as an ordinary table', async ({ page }, testInfo) => {
 	test.setTimeout(90000);
 	const monitor = monitorExecutions(page);
 	await openQueryPage(page);
@@ -944,7 +944,9 @@ test('main query Load more appends batches, freezes the query, and keeps the vir
 	await options.click();
 	await result.locator('select[name="result-layout"]').selectOption('table');
 	const tableWrap = result.locator('.query-result-table-wrap');
-	await expect.poll(() => tableWrap.locator('tbody tr[data-query-row-index]').count()).toBeLessThanOrEqual(80);
+	// A result of up to 1,000 rows is drawn whole, so that the browser selects, copies and finds in it; a longer one
+	// draws a window of its rows (workbench-result-table-copy.spec.js, workbench-result-compressed-scrolling.spec.js).
+	await expect(tableWrap.locator('tbody tr[data-query-row-index]')).toHaveCount(205);
 	await expect(result.locator('.query-result-row-position')).toHaveCount(0);
 	await scrollToResultEnd(tableWrap, page);
 	await expect.poll(async () => tableWrap.locator('tbody tr[data-query-row-index]').evaluateAll(rows =>
@@ -956,8 +958,8 @@ test('main query Load more appends batches, freezes the query, and keeps the vir
 		resultDomNodes: element.closest('.query-result-layout').querySelectorAll('*').length
 	}));
 	await expect(result.locator('.query-result-row-position')).toHaveCount(0);
-	expect(tableMetrics.dataRows).toBeLessThanOrEqual(80);
-	expect(tableMetrics.rowsIncludingSpacers).toBeLessThanOrEqual(82);
+	expect(tableMetrics.dataRows).toBe(205);
+	expect(tableMetrics.rowsIncludingSpacers, 'no spacer stands for rows that are not drawn').toBe(205);
 	await testInfo.attach('query-load-more-window.json', {
 		body: Buffer.from(JSON.stringify({ offsets, tableMetrics }, null, 2)),
 		contentType: 'application/json'
@@ -1360,7 +1362,8 @@ test('saved query Load more keeps 120 rows scrollable in Table and Records', asy
 		const geometry = await waitForStableVisibleRow(scrollport, targetSelector, rowSelector,
 			presentation, 120, 'saved-query-scroll-to-end', testInfo);
 		expect(geometry.targetVisible, `${presentation} saved results should scroll to row 120`).toBe(true);
-		expect(geometry.renderedIndexes.length).toBeLessThan(120);
+		// Few enough rows to be drawn whole.
+		expect(geometry.renderedIndexes.length).toBe(120);
 		savedScrollEvidence.push({ presentation, geometry });
 		if (testInfo.project.name === 'chromium') {
 			await saveBrowserScreenshot(page, testInfo, `saved-results-${presentation}-120.png`);

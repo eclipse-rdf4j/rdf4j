@@ -30,16 +30,21 @@ function random(seed) {
   };
 }
 
-/** Cards scattered over an area, every one linked a few times: `spread` pixels per card decides how crowded it is. */
+/**
+ * Cards scattered over an area, every one linked a few times: `spread` pixels per card decides how crowded it is. No two
+ * cards are linked twice: arrows side by side are placed among the others since (parallel-arrow-labels.test.mjs).
+ */
 function scattered(count, links, spread, seed) {
   const next = random(seed), side = Math.sqrt(count) * spread;
   const nodes = Array.from({ length: count }, (_, i) => ({
     id: `n${i}`, label: i % 4 ? `Resource ${i}` : `A resource with a rather longer label ${i}`, kind: i % 9 ? 'iri' : 'literal',
     x: next() * side * 1.6, y: next() * side,
   }));
-  const edges = [];
+  const edges = [], linked = new Set();
   for (let i = 0; i < links; i++) {
-    const a = Math.floor(next() * count), b = Math.floor(next() * count);
+    const a = Math.floor(next() * count), b = Math.floor(next() * count), pair = `${Math.min(a, b)}-${Math.max(a, b)}`;
+    if (linked.has(pair)) continue;
+    linked.add(pair);
     edges.push({ id: `e${i}`, source: `n${a}`, target: `n${b}`, label: 'linked', predicate: `urn:p${i % 3}` });
   }
   return { nodes, edges };
@@ -101,11 +106,10 @@ test('awkward drawings get the frozen router\'s routes', () => {
     'fractional places': base.nodes.map((node) => ({ ...node, x: node.x / 3, y: node.y * Math.SQRT2 })),
   };
   for (const [name, nodes] of Object.entries(variants)) sameRouting(nodes, base.edges, name);
-  // Loops, parallel arrows and arrows to cards that are not there.
+  // Loops and arrows to cards that are not there.
   const edges = [...base.edges, { id: 'loop', source: 'n1', target: 'n1', label: 'self', predicate: 'urn:self' },
-    { id: 'twin-a', source: 'n2', target: 'n3', label: 'a', predicate: 'urn:a' }, { id: 'twin-b', source: 'n3', target: 'n2', label: 'b', predicate: 'urn:b' },
     { id: 'gone', source: 'n4', target: 'missing', label: 'gone', predicate: 'urn:gone' }];
-  sameRouting(base.nodes, edges, 'loops, parallel and dangling arrows');
+  sameRouting(base.nodes, edges, 'loops and dangling arrows');
   sameRouting([], [], 'nothing');
 });
 

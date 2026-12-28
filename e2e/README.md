@@ -73,3 +73,14 @@ To verify both the Spring Boot runner and the regular WAR deployment in Docker:
 ```bash
 ./run-http-compression.sh
 ```
+
+## OpenTelemetry agent in the Docker image
+
+The Docker images bundle an OpenTelemetry Java agent, which their entrypoint attaches when `OTEL_EXPORTER_OTLP_ENDPOINT`
+is set. The specs run without it, so `./run.sh docker-tomcat` first starts the image with the agent attached and checks
+that RDF4J Server and Workbench answer. To run that check alone against an image you have built (`docker/build.sh`):
+
+```bash
+./run-docker-opentelemetry-agent.sh
+APP_SERVER=jetty ./run-docker-opentelemetry-agent.sh
+```

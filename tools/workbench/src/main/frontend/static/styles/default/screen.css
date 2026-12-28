@@ -100,7 +100,7 @@ a.resourceURL {
   visibility: hidden;
 }
 
-div.resource:hover > a.resourceURL {
+.resource:hover > a.resourceURL {
   visibility: visible;
 }
 

@@ -129,3 +129,33 @@ test('creating or deleting a repository changes the data revision of that reposi
     graphAdditions.repositoryChanged('my repo', document, storage);
     assert.ok(storage.getItem('rdf4j-workbench-data-revision:["repository-v3","/wb","server","my repo"]'));
 });
+
+// Every page that adds to the graph says so in a notice that offers the way to the Graph page.
+test('an addition is announced with what was added and a link to the Graph page', () => {
+    const storage = memoryStorage();
+    const shown = [];
+    const toast = { show(options) { shown.push(options); return () => {}; } };
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'resource', term: '<urn:a>' },
+        'this resource and its neighbours', storage, toast), 1);
+    assert.deepEqual(shown, [{
+        message: 'Added this resource and its neighbours to the graph.',
+        actionLabel: 'Go to graph',
+        actionHref: '/wb/repositories/my%20repo/graph'
+    }]);
+    // What is waiting for the Graph page is counted, so a run of additions is seen to add up.
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'node', term: '<urn:b>' }, 'ex:b', storage, toast), 2);
+    assert.equal(shown[1].message, 'Added ex:b to the graph. 2 additions are waiting there.');
+    assert.equal(graphAdditions.notice('the results of this query', 12),
+        'Added the results of this query to the graph. 12 additions are waiting there.');
+});
+
+test('nothing is announced when nothing was queued, and a page without notices still queues', () => {
+    const shown = [];
+    const toast = { show(options) { shown.push(options); return () => {}; } };
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'resource', term: 'not a term' }, 'x', memoryStorage(), toast), 0);
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'resource', term: '<urn:a>' }, 'x', null, toast), 0);
+    assert.deepEqual(shown, []);
+    const storage = memoryStorage();
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'resource', term: '<urn:a>' }, 'x', storage, null), 1);
+    assert.equal(graphAdditions.pending(context, storage).length, 1);
+});
