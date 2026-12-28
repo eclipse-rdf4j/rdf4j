@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -71,6 +72,50 @@ class LmdbCanonicalIriCompatibilityTest {
 	}
 
 	@Test
+	void standaloneStatementIndexHonorsExplicitLegacyFormat(@TempDir Path directory) throws Exception {
+		StoreProperties properties = new StoreProperties(directory.toFile()).setVersion("2");
+		try (TripleStore store = new TripleStore(directory.resolve("triples").toFile(), properties,
+				new LmdbStoreConfig("spoc"), null)) {
+			store.startTransaction();
+			for (int i = 1; i <= 40; i++) {
+				assertTrue(store.storeTriple(i, 2, 3, 4, true));
+			}
+			store.commit();
+		}
+		assertEquals(40, LmdbCompatibilityFixtures.physicalEntryCount(directory.resolve("triples"), "spocspoc"));
+	}
+
+	@Test
+	void legacyWritesKeepOnePhysicalKeyPerStatementAndTripleTerm(@TempDir Path temporaryDirectory) throws Exception {
+		Path directory = extract(temporaryDirectory);
+		var vf = SimpleValueFactory.getInstance();
+		SailRepository repository = CanonicalIriCompatibilityProcess.repository(directory, false);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 40; i++) {
+				IRI subject = vf.createIRI("urn:legacy:" + i);
+				connection.add(subject, PREDICATE, vf.createTripleTerm(subject, PREDICATE, CURRENT_IRI));
+			}
+			connection.commit();
+		} finally {
+			repository.shutDown();
+		}
+
+		// 6.1.0 looks up the full key. A logical scan alone would still find rows folded into another key.
+		for (String db : List.of("spocspoc", "poscposc")) {
+			long rows = LmdbCompatibilityFixtures.nativeTripleEntryCount(directory, db);
+			assertEquals(CanonicalIriCompatibilityProcess.values().size() + 40, rows, db);
+			assertEquals(rows, LmdbCompatibilityFixtures.physicalEntryCount(directory.resolve("triples"), db), db);
+		}
+		for (String db : List.of("term-spocterm-spoc", "term-cspoterm-cspo")) {
+			long rows = LmdbCompatibilityFixtures.nativeValueEntryCount(directory, db);
+			assertTrue(rows >= 40, db);
+			assertEquals(rows, LmdbCompatibilityFixtures.physicalEntryCount(directory.resolve("values"), db), db);
+		}
+	}
+
+	@Test
 	void originalReleaseReopensCurrentWritesAndClearWithoutAnyUpgrade(@TempDir Path temporaryDirectory)
 			throws Exception {
 		String classpath = System.getProperty(CLASSPATH_PROPERTY);
@@ -87,6 +132,8 @@ class LmdbCanonicalIriCompatibilityTest {
 			CanonicalIriCompatibilityProcess.verify(repository, metadata);
 			try (RepositoryConnection connection = repository.getConnection()) {
 				assertTrue(connection.hasStatement(OLD_SUBJECT, PREDICATE, OLD_IRI, false));
+				assertEquals(CanonicalIriCompatibilityProcess.values().size() + 2, connection.size(),
+						"The 6.1.0 writer cannot update the newer statement counters");
 				connection.begin();
 				connection.clear();
 				connection.add(CURRENT_SUBJECT, PREDICATE, CURRENT_IRI);

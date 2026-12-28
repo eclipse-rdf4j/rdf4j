@@ -256,6 +256,14 @@ public final class LmdbStoreFormat {
 		return version == LEGACY_VERSION;
 	}
 
+	/**
+	 * Format 2 readers look up complete four-field keys and ignore the value. A full-width prefix keeps every distinct
+	 * tuple in its own entry, including when building a replacement index.
+	 */
+	static int indexSplitPosition(boolean legacy) {
+		return legacy ? 4 : 0;
+	}
+
 	/** IRI identity is determined by the persisted format, never by the runtime configuration. */
 	public boolean usesCanonicalIriEncoding() {
 		return version == CANONICAL_IRI_VERSION;

@@ -254,6 +254,15 @@ public final class LmdbCompatibilityFixtures {
 	}
 
 	private static long nativeEntryCount(Path environment, String database) throws IOException {
+		return entryCount(environment, database, statementIndexSpec(database));
+	}
+
+	/** Count physical keys as a pre-chunk reader would, without decoding the value as a chunk. */
+	static long physicalEntryCount(Path environment, String database) throws IOException {
+		return entryCount(environment, database, null);
+	}
+
+	private static long entryCount(Path environment, String database, String indexSpec) throws IOException {
 		long env = NULL;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			PointerBuffer handle = stack.mallocPointer(1);
@@ -261,7 +270,6 @@ public final class LmdbCompatibilityFixtures {
 			env = handle.get(0);
 			E(mdb_env_set_maxdbs(env, 49));
 			E(mdb_env_open(env, environment.toString(), MDB_NOTLS | MDB_RDONLY, 0664));
-			String indexSpec = statementIndexSpec(database);
 			return LmdbUtil.readTransaction(env, (inner, txn) -> {
 				var databaseHandle = inner.mallocInt(1);
 				E(mdb_dbi_open(txn, database, 0, databaseHandle));
