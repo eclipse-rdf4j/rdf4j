@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -33,6 +34,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -140,6 +142,19 @@ class LmdbFixedGraphScanOrderTest {
 		assertThat(reference(query)).containsExactly("count=2 p=p");
 
 		assertThat(rows(query, "orderedDistinctGroups")).isEqualTo(reference(query));
+	}
+
+	@Test
+	void aMergeJoinInOneGraphNeedsBothKeysTogetherInTheIndex() throws Exception {
+		open("spoc,posc,cpso", false, predicateObjectPairs());
+		String query = "SELECT ?a ?b FROM ex:g1 WHERE { ?a ?p ?o . ?b ?p ?o }";
+		assertThat(reference(query)).containsExactly("a=s1 b=s1", "a=s1 b=s3", "a=s2 b=s2", "a=s3 b=s1",
+				"a=s3 b=s3");
+
+		// cpso, the index with the graph bound, has the subject between the two keys.
+		assertThatThrownBy(() -> rows(query, "batch(mergeJoin)")).isInstanceOf(QueryEvaluationException.class)
+				.hasMessageContaining("offered and declined");
+		assertThat(rows(query, null)).isEqualTo(reference(query));
 	}
 
 	/** The root scan of every graph has the keys in ascending order, and the probe reads one graph. */
@@ -263,6 +278,51 @@ class LmdbFixedGraphScanOrderTest {
 		}
 		assertThat(streaming).as("plans that rely on an order").isPositive();
 		assertThat(broken).isEmpty();
+	}
+
+	/** The same queries by every operator that relies on an order, against a store without native operators. */
+	@ParameterizedTest
+	@ValueSource(strings = { "spoc,posc,cspo", "spoc,posc,cpso", "spoc,posc,cosp", "spoc,posc,cpos,cspo,cosp" })
+	void queriesOfFixedGraphsAgreeWithTheMemoryStore(String indexes) throws Exception {
+		open(indexes, false, randomStatements());
+		List<String> broken = new ArrayList<>();
+		Set<String> forced = new HashSet<>();
+		for (String graphs : List.of("FROM ex:g1", "FROM ex:g1 FROM ex:g2", "FROM ex:g1 FROM ex:g2 FROM ex:g3")) {
+			for (String query : List.of(
+					"SELECT DISTINCT ?s %s WHERE { ?s ?p ?o }",
+					"SELECT DISTINCT ?p ?o %s WHERE { ?s ?p ?o }",
+					"SELECT DISTINCT ?o ?s %s WHERE { ?s ?p ?o }",
+					"SELECT DISTINCT ?s ?o %s WHERE { ?s ex:p1 ?o }",
+					"SELECT ?p (COUNT(DISTINCT ?o) AS ?count) %s WHERE { ?s ?p ?o } GROUP BY ?p",
+					"SELECT ?s (COUNT(DISTINCT ?o) AS ?count) %s WHERE { ?s ?p ?o } GROUP BY ?s",
+					"SELECT ?p ?o (COUNT(DISTINCT ?s) AS ?count) %s WHERE { ?s ?p ?o } GROUP BY ?p ?o",
+					"SELECT DISTINCT ?a ?b %s WHERE { ?a ?p ?o . ?b ?p ?o }",
+					"SELECT DISTINCT ?s ?a ?b %s WHERE { ?s ex:p1 ?a . ?s ex:p2 ?b }")) {
+				String text = String.format(query, graphs);
+				List<String> expected = reference(text);
+				assertThat(expected).as(text).isNotEmpty();
+				for (String strategy : Arrays.asList(null, "orderedDistinct", "orderedDistinctGroups",
+						"batch(mergeJoin)")) {
+					List<String> actual;
+					try {
+						actual = rows(text, strategy);
+					} catch (QueryEvaluationException e) {
+						// A strategy that does not fit the query refuses to be forced.
+						assertThat(e).hasMessageContaining("could not be forced");
+						continue;
+					}
+					if (strategy != null) {
+						forced.add(strategy);
+					}
+					if (!actual.equals(expected)) {
+						broken.add(strategy + ": " + text + " returned " + actual.size() + " rows, not "
+								+ expected.size());
+					}
+				}
+			}
+		}
+		assertThat(broken).isEmpty();
+		assertThat(forced).contains("orderedDistinct", "orderedDistinctGroups");
 	}
 
 	private static String describe(String graphs, int mask, int[] keys) {
