@@ -127,7 +127,10 @@ interface BatchCursor extends AutoCloseable {
 	void close();
 }
 
-/** A batch row may represent several identical logical solution rows. */
+/**
+ * A batch row may represent several identical logical solution rows. The openers of weighted batches do that. The rows
+ * of {@link SlotPlan#openBatch} have weight 1.
+ */
 @Experimental
 interface WeightedBatchCursor extends BatchCursor {
 	long weight(int physicalRow);

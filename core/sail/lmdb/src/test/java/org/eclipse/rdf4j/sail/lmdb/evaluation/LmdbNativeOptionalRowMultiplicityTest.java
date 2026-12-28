@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.io.IOException;
@@ -35,6 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilteredRowMultiplicityT
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilteredRowMultiplicityTest.WeightedRows;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -176,6 +178,83 @@ class LmdbNativeOptionalRowMultiplicityTest {
 		assertThat(consumer.drain(rows)).isEqualTo(6L);
 		metrics.publish();
 		assertThat(target.getLongMetricActual("nativeExactValuesMatchedRowsActual")).isEqualTo(6L);
+	}
+
+	/** This cursor has no row. Its reader polls the cancellation of the query. */
+	@Test
+	void theTelemetryOfAnAggregateEndsWithTheTimeOfAProbe() throws IOException {
+		SingletonSet target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		ExactValuesRuntimeMetrics metrics = ExactValuesRuntimeMetrics.create(target, row.layout);
+		try (RowCursor rows = new ExactValuesAggregateCursor(new WeightedRows(A, 1L << 40, 1L).open(row), metrics)) {
+			assertThat(rows.next()).isTrue();
+			try (var expired = LmdbNativeProbeDeadline.enter(System.nanoTime() - 1L)) {
+				assertThatThrownBy(() -> {
+					for (int read = 0; read < 4 * NativeCancellationToken.POLL_INTERVAL; read++) {
+						assertThat(rows.next()).isTrue();
+					}
+				}).isInstanceOf(LmdbNativeProbeDeadlineExceeded.class);
+			}
+		}
+	}
+
+	/**
+	 * The right side is a UNION with one statement in two graphs, which it gives as one row for two solutions. It reads
+	 * nothing of the left side, so one read of it is enough for all left rows.
+	 */
+	@ParameterizedTest
+	@EnumSource(Consumer.class)
+	void anOptionalReadsAWeightedRightSideOnce(Consumer consumer, @TempDir File directory) throws Exception {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		IRI value = values.createIRI(NS, "v0");
+		IRI tag = values.createIRI(NS, "tag");
+		IRI name = values.createIRI(NS, "name");
+		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.begin();
+				connection.add(value, tag, values.createLiteral("t"), values.createIRI(NS, "g1"),
+						values.createIRI(NS, "g2"));
+				connection.add(values.createIRI(NS, "other"), name, values.createLiteral("n"));
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+				RowState stored = new RowState(source, layout("s", "a", "d"), EmptyBindingSet.getInstance());
+				try {
+					assertThat(LmdbNativeAggregateCompiler.initializeRow(stored, stored.base, source, stored.layout))
+							.isTrue();
+					SlotPlan right = new UnionPlan(objects(source, value, tag), objects(source, value, name));
+					try (RowCursor rows = right.open(stored)) {
+						assertThat(rows.next()).isTrue();
+						assertThat(((FactorizedRowCursor) rows).multiplicity()).isEqualTo(2L);
+						assertThat(rows.next()).isFalse();
+					}
+					LeftJoinCursor optional = new LeftJoinCursor(new WeightedRows(A, 3L, 1L, 2L, 3L, 4L).open(stored),
+							right, stored, 1L << A, Double.NaN, Double.NaN, Double.NaN);
+					assertThat(consumer.drain(optional)).isEqualTo(4L * 3L * 2L);
+					assertThat(optional.rightMaterialized).as("the right side is read for the first left row only")
+							.isTrue();
+					assertThat(stored.slots).containsOnly(LmdbNativeAggregateCompiler.UNKNOWN);
+				} finally {
+					stored.memoryScope.close();
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static PatternPlan objects(NativeLmdbQuerySource source, IRI subject, IRI predicate) {
+		return new PatternPlan(Term.constant(source.idOf(subject)), Term.constant(source.idOf(predicate)),
+				Term.slot(D), Term.unbound(), ContextConstraint.UNRESTRICTED, false, null, "", null, 1D,
+				source.indexAccessProfile());
 	}
 
 	/** The MINUS reads its left side in batches when the predicate of the right side is a variable. */

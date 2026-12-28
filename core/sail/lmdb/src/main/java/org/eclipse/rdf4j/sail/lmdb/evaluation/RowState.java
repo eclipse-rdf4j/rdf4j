@@ -1075,7 +1075,8 @@ final class ExactValuesAggregateCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
-		if (weights.repeat()) {
+		// The query's own cancellation is polled by the aggregate that reads this cursor.
+		if (weights.repeat(null)) {
 			return true;
 		}
 		if (!delegate.next()) {

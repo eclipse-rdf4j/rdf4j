@@ -30,12 +30,14 @@ import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilteredRowMultiplicityTest.Consumer;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NodePredicates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.WildcardAdjacency;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbWildcardPredicateBoundScheduleTest {
@@ -166,6 +168,46 @@ class LmdbWildcardPredicateBoundScheduleTest {
 				weights.merge(row.slots[1], weighted.multiplicity(), Math::addExact);
 			}
 			assertThat(weights).containsExactlyInAnyOrderEntriesOf(Map.of(FIRST_PREDICATE, 6L, SECOND_PREDICATE, 6L));
+		}
+	}
+
+	/** ?object is not projected. A row stands for all of its values, and gives each of them to every consumer. */
+	@ParameterizedTest
+	@EnumSource(Consumer.class)
+	void aWeightedProjectionGivesEverySolution(Consumer consumer) throws IOException {
+		SlotPlan roots = SlotPlan.values(new ValuesRow[] { input(1L, FIRST_PREDICATE), input(3L, FIRST_PREDICATE),
+				input(3L, SECOND_PREDICATE) });
+		SlotPlan join = new MultiJoinPlan(new SlotPlan[] { roots, pattern(Term.slot(0)) }, new MaskedFilter[0]);
+		int[] projected = { 0, 1 };
+		assertThat(consumer.drain(LmdbWildcardPredicateBatch.openWeightedProjection(join, new Fixture().row(),
+				projected, 8))).isEqualTo(3L * 2L);
+		assertThat(consumer.drain(LmdbWildcardPredicateBatch.openWeightedProjection(new UnionPlan(join, join),
+				new Fixture().row(), projected, 8))).isEqualTo(2L * 3L * 2L);
+	}
+
+	/**
+	 * The right side cannot see ?object of the left side, which the result keeps. The two statements of a predicate
+	 * then give the same row, and a reader of the batches, such as a UNION, counts rows.
+	 */
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 3, 8 })
+	void theBatchesOfALateralHoldEverySolution(int capacity) throws IOException {
+		SlotPlan left = SlotPlan.values(new ValuesRow[] { new ValuesRow(new int[] { 0, 2 }, new long[] { 1L, 77L }),
+				new ValuesRow(new int[] { 0, 2 }, new long[] { 3L, 78L }) });
+		LateralPlan lateral = new LateralPlan(left, pattern(Term.slot(0)), 1L);
+		List<List<Long>> expected = new ArrayList<>();
+		for (long predicate : new long[] { FIRST_PREDICATE, SECOND_PREDICATE }) {
+			for (int statement = 0; statement < 2; statement++) {
+				expected.add(output(1L, predicate, 77L));
+				expected.add(output(3L, predicate, 78L));
+			}
+		}
+		try (BatchCursor batches = lateral.openBatch(new Fixture().row(), capacity)) {
+			assertThat(collect(batches)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		expected.addAll(List.copyOf(expected));
+		try (BatchCursor batches = new UnionPlan(lateral, lateral).openBatch(new Fixture().row(), capacity)) {
+			assertThat(collect(batches)).containsExactlyInAnyOrderElementsOf(expected);
 		}
 	}
 

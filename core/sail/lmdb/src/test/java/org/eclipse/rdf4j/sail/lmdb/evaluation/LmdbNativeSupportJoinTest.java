@@ -41,11 +41,14 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilteredRowMultiplicityTest.Consumer;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /** Production native OPTIONAL must reuse a costly RHS for a repeated support key without collapsing outer bags. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -456,6 +459,36 @@ class LmdbNativeSupportJoinTest {
 		assertThat(LmdbNativeSupportJoin.MEMO_WINDOWS.get()).isEqualTo(windowsBefore);
 		assertThat(LmdbNativeSupportJoin.COST_DECLINES.get()).isGreaterThan(declinesBefore);
 		assertThat(manager.usedBytes()).isZero();
+	}
+
+	/** A consumer that does not ask for the number of solutions gets the row as often. */
+	@ParameterizedTest
+	@EnumSource(Consumer.class)
+	void aWindowGivesEverySolution(Consumer consumer) throws IOException {
+		SlotPlan matches = weightedRows(new int[] { 2 }, new long[][] { { 11L }, { 12L } }, new long[] { 3L, 5L },
+				new int[1]);
+		assertThat(solutionsOfAWindow(consumer, matches, false)).isEqualTo((2L + 3L) * (3L + 5L));
+		assertThat(solutionsOfAWindow(consumer, matches, true)).isEqualTo((2L + 3L) * (3L + 5L));
+		assertThat(solutionsOfAWindow(consumer, EmptyPlan.INSTANCE, true)).isEqualTo(2L + 3L);
+	}
+
+	private static long solutionsOfAWindow(Consumer consumer, SlotPlan right, boolean optional) throws IOException {
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		RowState row = row(new CountingSource());
+		try {
+			LmdbQueryMemoryManager.QueryLedger ledger = row.memoryScope.ledger(manager);
+			LmdbQueryMemoryManager.Reservation metadata = ledger.reserve(128L << 10, null);
+			LmdbAdaptiveLongArray window = LmdbAdaptiveLongArray.tryCreate(ledger,
+					LmdbNativeSupportJoin.WINDOW_ROWS * (row.slots.length + 1));
+			assertThat(metadata).isNotNull();
+			assertThat(window).isNotNull();
+			SlotPlan left = weightedRows(new int[] { 0, 1 }, new long[][] { { 1L, 100L }, { 1L, 101L } },
+					new long[] { 2L, 3L }, new int[1]);
+			return consumer.drain(new LmdbNativeSupportJoin.WindowCursor(left, right, row, optional, new int[] { 0 },
+					metadata, window));
+		} finally {
+			row.memoryScope.close();
+		}
 	}
 
 	@Test

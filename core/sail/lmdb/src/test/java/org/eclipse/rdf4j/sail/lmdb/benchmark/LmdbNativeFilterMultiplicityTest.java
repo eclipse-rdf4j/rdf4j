@@ -48,6 +48,7 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Queries without a LIMIT whose input gives the same solution several times, because a statement is in two named graphs
@@ -213,6 +214,44 @@ class LmdbNativeFilterMultiplicityTest {
 				}
 			}
 		});
+	}
+
+	/** The OPTIONAL reads nothing of the left side, so each of the 60 rows gets the same row of it twice. */
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 3, 7, 60, 119, 120, 500 })
+	void anOptionalOfItsOwnGivesEveryCopyUpToTheLimit(int limit) {
+		String pattern = JOIN + "OPTIONAL { { ex:v0 ex:tag ?l } UNION { ex:v0 ex:name ?l } }";
+		Map<BindingSet, Long> complete = bag(rows(reference, select("*", pattern, ""), null));
+		assertThat(complete).hasSize(SUBJECTS).allSatisfy((row, copies) -> assertThat(copies).isEqualTo(2L));
+		for (String strategy : new String[] { null, "nestedLoop" }) {
+			assertThat(bag(rows(store, select("*", pattern, ""), strategy))).isEqualTo(complete);
+			List<BindingSet> limited = rows(store, select("*", pattern, "LIMIT " + limit), strategy);
+			assertThat(limited).as("strategy %s", strategy).hasSize(Math.min(limit, 2 * SUBJECTS));
+			assertThat(bag(limited)).allSatisfy(
+					(row, copies) -> assertThat(copies).isLessThanOrEqualTo(complete.getOrDefault(row, 0L)));
+		}
+	}
+
+	/**
+	 * The right side of the LATERAL cannot see ?o of the left side. ex:v0 has two statements of ex:tag, one of ex:label
+	 * and one of ex:title.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "?s ex:q ?o LATERAL { SELECT ?s ?x { ?s ?x ?o } }",
+			"?v ex:tag ?o LATERAL { SELECT ?v ?x { ?v ?x ?o } }",
+			"{ ?v ex:tag ?o LATERAL { SELECT ?v ?x { ?v ?x ?o } } } UNION "
+					+ "{ ?v ex:label ?o LATERAL { SELECT ?v ?x { ?v ?x ?o } } }",
+			"?v ex:tag ?o OPTIONAL { SELECT ?v ?x { ?v ?x ?o } }" })
+	void aHiddenNameOfTheLeftSideKeepsEveryCopy(String pattern) {
+		for (String projection : List.of("*", "(COUNT(*) AS ?n)", "?x (COUNT(*) AS ?n)")) {
+			String query = select(projection, pattern, projection.startsWith("?x") ? "GROUP BY ?x" : "");
+			Map<BindingSet, Long> expected = bag(rows(reference, query, null));
+			assertThat(expected).isNotEmpty();
+			for (String strategy : new String[] { null, "nestedLoop" }) {
+				assertThat(bag(rows(store, query, strategy))).as("%s, strategy %s", query, strategy)
+						.isEqualTo(expected);
+			}
+		}
 	}
 
 	/** REDUCED can leave out copies, but it can neither add one nor leave out a solution. */

@@ -394,7 +394,7 @@ final class LmdbNativeSupportJoin {
 		private boolean matched;
 		private boolean closed;
 		private long leftWeight;
-		private long weight;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 
 		WindowCursor(SlotPlan leftPlan, SlotPlan rightPlan, RowState row, boolean optional, int[] keySlots,
 				LmdbQueryMemoryManager.Reservation metadata, LmdbAdaptiveLongArray window) throws IOException {
@@ -427,6 +427,9 @@ final class LmdbNativeSupportJoin {
 						close();
 						return false;
 					}
+					if (solutions.repeat()) {
+						return true;
+					}
 					if (right != null) {
 						if (right.next()) {
 							if (row.cancellation.isCancellationRequested()) {
@@ -434,13 +437,12 @@ final class LmdbNativeSupportJoin {
 								return false;
 							}
 							matched = true;
-							weight = Math.multiplyExact(leftWeight,
-									right instanceof FactorizedRowCursor weighted ? weighted.multiplicity() : 1L);
+							solutions.emit(Math.multiplyExact(leftWeight, JoinWeightDelivery.claim(right)));
 							return true;
 						}
 						closeRight();
 						if (optional && !matched) {
-							weight = leftWeight;
+							solutions.emit(leftWeight);
 							return true;
 						}
 					}
@@ -602,7 +604,7 @@ final class LmdbNativeSupportJoin {
 
 		@Override
 		public long multiplicity() {
-			return weight;
+			return solutions.multiplicity();
 		}
 
 		@Override

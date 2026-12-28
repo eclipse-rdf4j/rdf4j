@@ -1043,7 +1043,9 @@ final class LmdbNativeFactorizedRows {
 		final RowCursor prefix;
 		RowCursor ordinarySuffix;
 		AdaptiveFilterSession adaptiveSuffixSession;
+		/** The solutions of one prefix row for each combination of its enumerated values. */
 		long multiplicity = 1L;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		int enumCount;
 		boolean enumActive;
 		boolean sawRefusal;
@@ -1061,11 +1063,15 @@ final class LmdbNativeFactorizedRows {
 
 		@Override
 		public boolean next() throws IOException {
+			if (!closed && solutions.repeat(row)) {
+				return true;
+			}
 			nextLoop: while (!closed) {
 				if (ordinarySuffix != null) {
 					try {
 						if (ordinarySuffix.next()) {
-							multiplicity = 1L;
+							// The suffix gives a row again for each further solution.
+							solutions.emit(1L);
 							return true;
 						}
 					} catch (IOException | RuntimeException | Error failure) {
@@ -1079,6 +1085,7 @@ final class LmdbNativeFactorizedRows {
 					if (advanceOdometer()) {
 						writeEnumSlots();
 						owner.recordEngagement();
+						solutions.emit(multiplicity);
 						return true;
 					}
 					clearEnumSlots();
@@ -1140,6 +1147,7 @@ final class LmdbNativeFactorizedRows {
 				if (enumCount == 0) {
 					sawOptimizedPrefix = true;
 					owner.recordEngagement();
+					solutions.emit(multiplicity);
 					return true;
 				}
 				Arrays.fill(owner.odometer, 0, enumCount, 0);
@@ -1147,6 +1155,7 @@ final class LmdbNativeFactorizedRows {
 				enumActive = true;
 				sawOptimizedPrefix = true;
 				owner.recordEngagement();
+				solutions.emit(multiplicity);
 				return true;
 			}
 			return false;
@@ -1208,7 +1217,7 @@ final class LmdbNativeFactorizedRows {
 
 		@Override
 		public long multiplicity() {
-			return multiplicity;
+			return solutions.multiplicity();
 		}
 
 		@Override

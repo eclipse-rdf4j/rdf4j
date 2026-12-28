@@ -48,9 +48,12 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilteredRowMultiplicityTest.Consumer;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
@@ -163,6 +166,52 @@ class NativeTermDomainExecutionTest {
 			assertThat(row.boundMask()).isZero();
 			assertThat(closes.get()).as("cancellation and repeated close release the source exactly once").isEqualTo(1);
 		}
+	}
+
+	/** A consumer that does not ask for the number of solutions gets the row as often. */
+	@ParameterizedTest
+	@EnumSource(Consumer.class)
+	void aDomainGivesEverySolution(Consumer consumer) throws Exception {
+		AggregateSpec[] aggregates = { AggregateSpec.slot("sum", 2, false, AggKind.SUM) };
+		try (Fixture fixture = new Fixture("subject", "text", "result")) {
+			List<ValuesRow> rows = new ArrayList<>();
+			for (int index = 0; index < 12; index++) {
+				rows.add(fixture.values(index, index % 4 == 0 ? "a" : "bb"));
+			}
+			NativeTermDomainPlan domain = fixture.domain(rows, length(Var.of("text")), 2, new int[0], aggregates);
+			assertThat(domain.collapseWeights).isTrue();
+			assertThat(drain(domain, fixture, consumer)).isEqualTo(12L);
+			assertThat(fixture.evaluations).as("one row for each text").hasValue(2);
+		}
+		try (Fixture fixture = new Fixture("subject", "text", "result")) {
+			long[] texts = { fixture.values(0, "a").values[1], fixture.values(1, "bb").values[1] };
+			LmdbPrefixRunPlan plan = mock(LmdbPrefixRunPlan.class);
+			when(fixture.delegate.prefixRunPlan(any(int[].class), anyLong(), anyLong(), anyLong(), anyLong()))
+					.thenReturn(plan);
+			when(fixture.delegate.prefixRuns(any(LmdbPrefixRunPlan.class), anyLong(), anyLong(), anyLong(), anyLong(),
+					anyBoolean())).thenAnswer(call -> {
+						LmdbPrefixRunCursor cursor = mock(LmdbPrefixRunCursor.class);
+						AtomicInteger position = new AtomicInteger(-1);
+						when(cursor.next()).thenAnswer(ignored -> position.incrementAndGet() < texts.length);
+						when(cursor.quad()).thenAnswer(ignored -> new long[] { 100_000L + position.get(), 9L,
+								texts[position.get()], 0L });
+						when(cursor.runRowCount()).thenReturn(64L);
+						return cursor;
+					});
+			PatternPlan input = new PatternPlan(Term.slot(0), Term.constant(9L), Term.slot(1), Term.constant(0L),
+					ContextConstraint.UNRESTRICTED, false, 128D);
+			NativeTermDomainPlan domain = fixture.domain(input, length(Var.of("text")), 2, new int[0], aggregates);
+			assertThat(drain(domain, fixture, consumer)).isEqualTo(2L * 64L);
+			assertThat(fixture.evaluations).as("one row for each run").hasValue(2);
+		}
+	}
+
+	private static long drain(NativeTermDomainPlan domain, Fixture fixture, Consumer consumer) throws Exception {
+		RowState row = new RowState(fixture.source, fixture.layout, EmptyBindingSet.getInstance());
+		assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout));
+		long solutions = consumer.drain(domain.open(row));
+		assertThat(row.boundMask()).isZero();
+		return solutions;
 	}
 
 	@Test

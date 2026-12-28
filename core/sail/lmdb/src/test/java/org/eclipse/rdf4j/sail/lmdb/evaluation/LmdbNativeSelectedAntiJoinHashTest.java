@@ -97,6 +97,16 @@ class LmdbNativeSelectedAntiJoinHashTest {
 			}
 			connection.add(values.createIRI("urn:anti-join:other"), values.createIRI("urn:anti-join:name"),
 					values.createLiteral("n"));
+			for (int index = 0; index < 60; index++) {
+				var subject = values.createIRI("urn:anti-join:a" + index);
+				var value = values.createIRI("urn:anti-join:v" + index);
+				connection.add(subject, values.createIRI("urn:anti-join:from"), values.createLiteral(index));
+				connection.add(subject, values.createIRI("urn:anti-join:to"), value);
+				connection.add(value, values.createIRI("urn:anti-join:label"), values.createLiteral("t"),
+						values.createIRI("urn:anti-join:g1"), values.createIRI("urn:anti-join:g2"));
+			}
+			connection.add(values.createIRI("urn:anti-join:a7"), values.createIRI("urn:anti-join:blocked"),
+					values.createLiteral("b"));
 			connection.add(values.createIRI("urn:anti-join:s3"), q, values.createLiteral(5));
 			connection.add(values.createIRI("urn:anti-join:s4"), q, values.createLiteral(1));
 			connection.commit();
@@ -171,6 +181,29 @@ class LmdbNativeSelectedAntiJoinHashTest {
 						rows(prepare(root, dataset, true, new RecordingStatistics()), EmptyBindingSet.getInstance()));
 				assertThat(LmdbNativeExplain.hasExecutionPath(antiJoin(root), HASH)).as("%s", plans(root)).isTrue();
 			}
+		}
+	}
+
+	/** Each of the 60 joined rows has two copies, and the body of the NOT EXISTS removes one of the rows. */
+	@Test
+	void theSelectedHashOfANotExistsGivesEveryCopyOfAJoinedRow() {
+		String pattern = " { ?s ex:from ?a . ?s ex:to ?v OPTIONAL { { ?v ex:label ?l } UNION { ?v ex:name ?l } } "
+				+ "FILTER NOT EXISTS { ?s ex:blocked ?b } }";
+		assertThat(rowsOfTheSelectedHash("SELECT ?s ?a ?v ?l" + pattern)).hasSize(118);
+		List<BindingSet> count = rowsOfTheSelectedHash("SELECT (COUNT(*) AS ?n)" + pattern);
+		assertThat(count).hasSize(1);
+		assertThat(count.getFirst().getValue("n").stringValue()).isEqualTo("118");
+	}
+
+	/** Runs the query with the hash that the planner selected, which has to give the rows of the ordinary evaluator. */
+	private static List<BindingSet> rowsOfTheSelectedHash(String query) {
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			TupleExpr root = marked(query, "materialized-hash");
+			List<BindingSet> actual = rows(prepare(root, dataset, true, new RecordingStatistics()),
+					EmptyBindingSet.getInstance());
+			assertThat(LmdbNativeExplain.hasExecutionPath(antiJoin(root), HASH)).as("%s", plans(root)).isTrue();
+			SealedBoundaryTestSupport.assertRows(generic(query, dataset, EmptyBindingSet.getInstance()), actual);
+			return actual;
 		}
 	}
 

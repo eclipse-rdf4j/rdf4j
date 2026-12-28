@@ -1161,7 +1161,7 @@ final class SuffixFilterCursor implements RowCursor {
 
 	@Override
 	public boolean next() throws IOException {
-		if (weights.repeat()) {
+		if (weights.repeat(row)) {
 			return true;
 		}
 		while (arg.next()) {
@@ -1243,7 +1243,7 @@ final class LateralPlan implements SlotPlan {
 			BatchCursor wildcard = LmdbWildcardPredicateBatch.tryOpenLateral(left, pattern, rightInputMask, row,
 					capacity);
 			if (wildcard != null) {
-				return wildcard;
+				return LmdbWildcardPredicateBatch.expanded(wildcard);
 			}
 		}
 		BatchCursor batch = left.openBatch(row, capacity);
@@ -1337,6 +1337,7 @@ final class JoinWeightDelivery {
 	private long remaining;
 	private boolean current;
 	private boolean claimed;
+	private int pollTick;
 
 	static long claim(RowCursor cursor) {
 		long weight = cursor instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
@@ -1365,6 +1366,21 @@ final class JoinWeightDelivery {
 		remaining = 0L;
 		claimed = false;
 		return false;
+	}
+
+	/**
+	 * As {@link #repeat()}, for a cursor that polls nothing else before it gives a row again. A row can stand for more
+	 * solutions than a query is allowed to wait for. {@code row} is null when the cursor has none.
+	 */
+	boolean repeat(RowState row) {
+		if (!repeat()) {
+			return false;
+		}
+		LmdbNativeProbeDeadline.poll(++pollTick);
+		if (row != null) {
+			row.cancellation.poll(pollTick);
+		}
+		return true;
 	}
 
 	long multiplicity() {

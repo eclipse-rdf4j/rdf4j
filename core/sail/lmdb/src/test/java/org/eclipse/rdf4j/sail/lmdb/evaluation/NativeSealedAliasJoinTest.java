@@ -49,6 +49,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -245,17 +246,22 @@ class NativeSealedAliasJoinTest {
 
 	/**
 	 * The DISTINCT above the join observes the statement only. A statement about the hub joins every rating of the hub
-	 * and nothing tells those rows apart, so one of them is enough in either join order.
+	 * and nothing tells those rows apart, so one of them is enough in either join order. A UNION can give one row for
+	 * the statements of several graphs.
 	 */
-	@ParameterizedTest(name = "right operand first: {0}")
-	@ValueSource(booleans = { false, true })
-	void aStatementOfTheHubIsHandedToTheDistinctOnce(boolean inverted) throws IOException {
+	@ParameterizedTest(name = "right operand first: {0}, UNION: {1}")
+	@CsvSource({ "false, false", "true, false", "false, true", "true, true" })
+	void aStatementOfTheHubIsHandedToTheDistinctOnce(boolean inverted, boolean union) throws IOException {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(fixture.store())) {
 			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
 			SlotPlan statements = new ExtensionPlan(pattern(Term.slot(0), Term.slot(1), Term.slot(2)),
 					new CopyBinding[] { CopyBinding.slot(3, 0) });
 			SlotPlan ratings = pattern(Term.slot(3), Term.constant(source.idOf(iri("rating"))), Term.slot(4));
-			NativeAliasJoinPlan join = (NativeAliasJoinPlan) NativeAliasJoinPlan.create(statements, ratings);
+			SlotPlan facet = union
+					? new UnionPlan(ratings,
+							pattern(Term.slot(3), Term.constant(source.idOf(iri("label"))), Term.slot(4)))
+					: ratings;
+			NativeAliasJoinPlan join = (NativeAliasJoinPlan) NativeAliasJoinPlan.create(statements, facet);
 			NativeAliasJoinPlan observed = (NativeAliasJoinPlan) LmdbNativeDistinctOptionalWitnesses.rewrite(join,
 					0b111L);
 			Set<List<Long>> ordinary = new HashSet<>(rows(join.original, source));

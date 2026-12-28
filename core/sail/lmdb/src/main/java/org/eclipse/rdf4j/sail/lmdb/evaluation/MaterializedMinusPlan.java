@@ -209,7 +209,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 		@Override
 		public boolean next() throws IOException {
 			try {
-				if (!closed && weights.repeat()) {
+				if (!closed && weights.repeat(row)) {
 					return true;
 				}
 				while (!closed && leftRows.next()) {

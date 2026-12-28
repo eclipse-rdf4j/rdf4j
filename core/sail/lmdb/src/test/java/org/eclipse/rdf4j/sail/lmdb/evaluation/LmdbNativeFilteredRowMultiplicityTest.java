@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -140,6 +142,161 @@ class LmdbNativeFilteredRowMultiplicityTest {
 		}
 	}
 
+	/** A removed row is read and judged once, however many solutions it stands for. */
+	@ParameterizedTest
+	@EnumSource(Rejecting.class)
+	void aRemovedRowIsReadOnce(Rejecting operator) throws IOException {
+		for (Consumer consumer : Consumer.values()) {
+			CountedRows rows = new CountedRows(input());
+			assertThat(consumer.drain(operator.open(rows, row))).as("solutions, %s", consumer).isEqualTo(3L);
+			assertThat(rows.delivered).as("rows of the input, %s", consumer).isEqualTo(3L);
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(Consumer.class)
+	void aMinusOpensItsRightSideOncePerRow(Consumer consumer) throws IOException {
+		CountedRows right = new CountedRows(numbers(2L));
+		assertThat(consumer.drain(new MinusCursor(input().open(row), right, 1L << A, row))).isEqualTo(6L);
+		assertThat(right.opens).isEqualTo(3L);
+	}
+
+	@Test
+	void aDistinctReadsARowOnce() throws IOException {
+		CountedRows rows = new CountedRows(new WeightedRows(A, 3L, 1L, 2L, 1L));
+		RowCursor distinct = new RowDistinctPlan(rows, new int[] { A }).open(row);
+		assertThat(Consumer.COUNTS_THE_ROWS.drain(distinct)).isEqualTo(2L);
+		assertThat(rows.delivered).isEqualTo(3L);
+	}
+
+	/** The row that is given again still has the value that the operator added to it. */
+	@ParameterizedTest
+	@EnumSource(value = Repeating.class, names = { "BIND", "ENTRY_BINDING" })
+	void aRepeatedRowKeepsTheValueOfItsOperator(Repeating operator) throws IOException {
+		try (RowCursor cursor = operator.open(input(), row)) {
+			for (long value = 1L; value <= 3L; value++) {
+				for (int copy = 0; copy < 3; copy++) {
+					assertThat(cursor.next()).isTrue();
+					assertThat(row.slots).containsExactly(7L, value);
+				}
+			}
+			assertThat(cursor.next()).isFalse();
+		}
+	}
+
+	/** A row can stand for more solutions than the query is allowed to wait for. */
+	@ParameterizedTest
+	@EnumSource(Repeating.class)
+	void aRepeatedRowEndsWithTheQuery(Repeating operator) throws IOException {
+		SlotPlan rows = new WeightedRows(A, 1L << 40, 1L);
+		try (RowCursor cursor = operator.open(rows, row)) {
+			assertThat(cursor.next()).isTrue();
+			row.cancellation.requestCancellation();
+			assertThatThrownBy(() -> readAhead(cursor)).isInstanceOf(KernelQueryCancelledException.class);
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(Repeating.class)
+	void aRepeatedRowEndsWithTheTimeOfAProbe(Repeating operator) throws IOException {
+		SlotPlan rows = new WeightedRows(A, 1L << 40, 1L);
+		try (RowCursor cursor = operator.open(rows, row)) {
+			assertThat(cursor.next()).isTrue();
+			try (var expired = LmdbNativeProbeDeadline.enter(System.nanoTime() - 1L)) {
+				assertThatThrownBy(() -> readAhead(cursor)).isInstanceOf(LmdbNativeProbeDeadlineExceeded.class);
+			}
+		}
+	}
+
+	/** Far fewer reads than there are copies, and enough for several polls. */
+	private static void readAhead(RowCursor cursor) throws IOException {
+		for (int read = 0; read < 4 * NativeCancellationToken.POLL_INTERVAL; read++) {
+			assertThat(cursor.next()).isTrue();
+		}
+	}
+
+	/** The operators that give a row again without a read of their input. */
+	enum Repeating {
+		FILTER {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new FilterCursor(rows.open(row), current -> true, row);
+			}
+		},
+		FILTER_OF_A_JOIN {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new SuffixFilterCursor(rows.open(row), current -> true, row);
+			}
+		},
+		ANTI_JOIN {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				Filter filter = new Filter(new SingletonSet(), new Bound(new Var("a")));
+				return MaterializedMinusPlan
+						.antiJoin(rows, numbers(2L), rows, filter, current -> true, 1L << A)
+						.open(row);
+			}
+		},
+		OPTIONAL {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new LeftJoinCursor(rows.open(row), EmptyPlan.INSTANCE, row, 1L << A, Double.NaN, Double.NaN,
+						Double.NaN);
+			}
+		},
+		MINUS {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new MinusCursor(rows.open(row), numbers(2L), 1L << A, row);
+			}
+		},
+		BIND {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new ExtensionCursor(rows.open(row), new CopyBinding[] { CopyBinding.constant(S, 7L) }, row);
+			}
+		},
+		ENTRY_BINDING {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new EntryBindingCompatibilityCursor(rows.open(row), row, new int[] { S }, new long[] { 7L });
+			}
+		};
+
+		abstract RowCursor open(SlotPlan rows, RowState row) throws IOException;
+	}
+
+	/** The operators that remove a row without a look at the number of its solutions. Each keeps only 2 for ?a. */
+	enum Rejecting {
+		MINUS {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new MinusCursor(rows.open(row), numbers(1L, 3L), 1L << A, row);
+			}
+		},
+		BIND {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new ExtensionCursor(rows.open(row), new CopyBinding[] { CopyBinding.constant(A, 2L) }, row);
+			}
+		},
+		ENTRY_BINDING {
+			@Override
+			RowCursor open(SlotPlan rows, RowState row) throws IOException {
+				return new EntryBindingCompatibilityCursor(rows.open(row), row, new int[] { A }, new long[] { 2L });
+			}
+		};
+
+		abstract RowCursor open(SlotPlan rows, RowState row) throws IOException;
+	}
+
+	private static SlotPlan numbers(long... values) {
+		return SlotPlan.values(Arrays.stream(values)
+				.mapToObj(value -> new ValuesRow(new int[] { A }, new long[] { value }))
+				.toArray(ValuesRow[]::new));
+	}
+
 	/** Gives 1, 2 and 3 for ?a, each of them for three solutions. */
 	private static SlotPlan input() {
 		return new WeightedRows(A, 3L, 1L, 2L, 3L);
@@ -157,6 +314,48 @@ class LmdbNativeFilteredRowMultiplicityTest {
 				incomplete.incrementAndGet();
 			}
 		};
+	}
+
+	/** Counts how often its rows are opened, and how often a row is read, a repeated one included. */
+	private static final class CountedRows implements SlotPlan {
+		private final SlotPlan rows;
+		private long opens;
+		private long delivered;
+
+		private CountedRows(SlotPlan rows) {
+			this.rows = rows;
+		}
+
+		@Override
+		public RowCursor open(RowState row) throws IOException {
+			opens++;
+			RowCursor cursor = rows.open(row);
+			return new FactorizedRowCursor() {
+				@Override
+				public boolean next() throws IOException {
+					boolean available = cursor.next();
+					if (available) {
+						delivered++;
+					}
+					return available;
+				}
+
+				@Override
+				public long multiplicity() {
+					return Consumer.ASKS_FOR_THE_NUMBER.solutions(cursor);
+				}
+
+				@Override
+				public void close() {
+					cursor.close();
+				}
+			};
+		}
+
+		@Override
+		public long producedMask() {
+			return rows.producedMask();
+		}
 	}
 
 	/** Gives one value of a slot per row. A row stands for {@code weight} solutions, as the rows of a join do. */

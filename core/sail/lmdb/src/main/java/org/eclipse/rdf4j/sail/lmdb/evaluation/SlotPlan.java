@@ -156,7 +156,10 @@ interface SlotPlan {
 		return false;
 	}
 
-	/** Returns a direct batch implementation, or {@code null} when this plan must use its row cursor. */
+	/**
+	 * Returns a direct batch implementation, or {@code null} when this plan must use its row cursor. Each row of its
+	 * batches is one solution, so a reader that knows no {@link WeightedBatchCursor#weight weights} gets the whole bag.
+	 */
 	default BatchCursor openBatch(RowState row, int capacity) throws IOException {
 		return null;
 	}

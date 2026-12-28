@@ -120,8 +120,10 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 					}
 					if (right != null) {
 						if (right.next()) {
+							// Also for a first match: a row whose number nobody takes comes again.
+							long rightWeight = weight(right);
 							// The consumer of a first match removes duplicates and observes no copies of a left row.
-							remainingCopies = memo.firstMatchOnly ? 1L : Math.multiplyExact(leftWeight, weight(right));
+							remainingCopies = memo.firstMatchOnly ? 1L : Math.multiplyExact(leftWeight, rightWeight);
 							current = true;
 							return true;
 						}
@@ -714,8 +716,8 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 		private final RowCursor source;
 		private final Memo memo;
 		private final ProbeMeasurement measurement;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private Entry pending;
-		private long currentWeight;
 		private boolean matched;
 		private boolean closed;
 
@@ -731,16 +733,20 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 			if (closed) {
 				return false;
 			}
+			if (solutions.repeat(memo.row)) {
+				return true;
+			}
 			NativeLmdbQuerySource.AdjacencyAccessObserver previous = memo.row.probeWorkObserver;
 			memo.row.probeWorkObserver = PatternPlan.combineAccessObservers(previous, measurement);
 			try {
 				if (advance()) {
 					matched = true;
-					currentWeight = weight(source);
+					long currentWeight = weight(source);
 					if (pending != null && !memo.append(pending, memo.row, currentWeight)) {
 						memo.discard(pending);
 						pending = null;
 					}
+					solutions.emit(currentWeight);
 					return true;
 				}
 				// Cancellation or a probe deadline is not a complete empty/partial result.
@@ -780,7 +786,7 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 
 		@Override
 		public long multiplicity() {
-			return currentWeight;
+			return solutions.multiplicity();
 		}
 
 		@Override
@@ -820,7 +826,7 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 		private int next;
 		private int mark = -1;
 		private int tick;
-		private long weight;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 
 		private Replay(RowState row, int[] slots, Entry entry) {
 			this.row = row;
@@ -830,6 +836,9 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 
 		@Override
 		public boolean next() {
+			if (solutions.repeat(row)) {
+				return true;
+			}
 			release();
 			while (next < entry.rows) {
 				LmdbNativeProbeDeadline.poll(++tick);
@@ -847,7 +856,7 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 				}
 				if (compatible) {
 					mark = candidate;
-					weight = data[offset + slots.length];
+					solutions.emit(data[offset + slots.length]);
 					return true;
 				}
 				row.rollback(candidate);
@@ -857,7 +866,7 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 
 		@Override
 		public long multiplicity() {
-			return weight;
+			return solutions.multiplicity();
 		}
 
 		@Override

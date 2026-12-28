@@ -214,7 +214,7 @@ final class LeftJoinPlan implements SlotPlan {
 		if (right instanceof PatternPlan pattern) {
 			BatchCursor wildcard = LmdbWildcardPredicateBatch.tryOpenOptional(left, pattern, row, capacity);
 			if (wildcard != null) {
-				return wildcard;
+				return LmdbWildcardPredicateBatch.expanded(wildcard);
 			}
 		}
 		// Capture the entry mask before opening the batch producer. A batch cursor may materialize or restore rows
@@ -777,7 +777,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
-		if (weights.repeat()) {
+		if (weights.repeat(row)) {
 			return true;
 		}
 		if (rightMaterialized) {
@@ -792,7 +792,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 						payloadProbe.recordDirectMatch();
 					}
 					if (capturingReplay) {
-						recordReplay();
+						recordReplay(1L);
 					}
 					return true;
 				}
@@ -812,12 +812,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 						payloadProbe.recordDirectMatch();
 					}
 					if (capturingReplay) {
-						if (rightWeight == 1L) {
-							recordReplay();
-						} else {
-							// The replay keeps bindings and no weights, so later left rows have to open the right side.
-							disableReplay();
-						}
+						recordReplay(rightWeight);
 					}
 					return true;
 				}
@@ -1006,7 +1001,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 					if (bindReplay(rowIndex)) {
 						replayMatchedCurrentLeft = true;
 						replayMark = mark;
-						weights.emit(1L);
+						weights.emit(replayWeight(rowIndex));
 						return true;
 					}
 					row.rollback(mark);
@@ -1032,11 +1027,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 	}
 
 	boolean bindReplay(int rowIndex) {
-		int width = replaySlots.length;
-		if (width == 0) {
-			return true;
-		}
-		int offset = rowIndex * width;
+		int offset = rowIndex * replayWidth();
 		long[] replayValues = replayMemory.values();
 		for (int i = 0; i < replaySlots.length; i++) {
 			long value = replayValues[offset + i];
@@ -1047,23 +1038,31 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 		return true;
 	}
 
-	void recordReplay() {
+	/** A kept row is the bindings of the right side, followed by the number of solutions that it stands for. */
+	private int replayWidth() {
+		return replaySlots.length + 1;
+	}
+
+	private long replayWeight(int rowIndex) {
+		return replayMemory.values()[rowIndex * replayWidth() + replaySlots.length];
+	}
+
+	void recordReplay(long rightWeight) {
 		if (replayRows >= JoinCursor.MAX_MATERIALIZED_ROWS) {
 			disableReplay();
 			return;
 		}
-		int width = replaySlots.length;
-		if (width != 0) {
-			if (!ensureReplayCapacity(replayRows + 1, width)) {
-				disableReplay();
-				return;
-			}
-			long[] replayValues = replayMemory.values();
-			int offset = replayRows * width;
-			for (int i = 0; i < width; i++) {
-				replayValues[offset + i] = row.slots[replaySlots[i]];
-			}
+		int width = replayWidth();
+		if (!ensureReplayCapacity(replayRows + 1, width)) {
+			disableReplay();
+			return;
 		}
+		long[] replayValues = replayMemory.values();
+		int offset = replayRows * width;
+		for (int i = 0; i < replaySlots.length; i++) {
+			replayValues[offset + i] = row.slots[replaySlots[i]];
+		}
+		replayValues[offset + replaySlots.length] = rightWeight;
 		replayRows++;
 	}
 

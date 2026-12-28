@@ -257,7 +257,7 @@ final class NativeTermDomainPlan implements SlotPlan {
 		private NativeExecutionPhaseEvent.Span projectedPhase;
 		private final long[] record, previousKey, evaluated, result;
 		private int outputMark = -1;
-		private long weight;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private boolean closed, expressionsActivated;
 		private long inputRows, inputEvents, prefixRuns, prefixSourceRows, tuples, evaluations;
 
@@ -337,14 +337,17 @@ final class NativeTermDomainPlan implements SlotPlan {
 				return null;
 			}
 			return new FactorizedRowCursor() {
+				private final JoinWeightDelivery runs = new JoinWeightDelivery();
 				private int mark = -1;
-				private long multiplicity;
 				private boolean closed;
 
 				@Override
 				public boolean next() throws IOException {
-					release();
 					poll();
+					if (runs.repeat()) {
+						return true;
+					}
+					release();
 					if (!cursor.next()) {
 						return false;
 					}
@@ -352,17 +355,18 @@ final class NativeTermDomainPlan implements SlotPlan {
 					if (!pattern.bind(cursor.quad(), row)) {
 						throw new IllegalStateException("Projected domain run violated its complete pattern proof");
 					}
-					multiplicity = cursor.runRowCount();
+					long multiplicity = cursor.runRowCount();
 					if (multiplicity <= 0L) {
 						throw new IllegalStateException("Projected domain run has no exact visible multiplicity");
 					}
+					runs.emit(multiplicity);
 					prefixRuns++;
 					return true;
 				}
 
 				@Override
 				public long multiplicity() {
-					return multiplicity;
+					return runs.multiplicity();
 				}
 
 				private void release() {
@@ -514,11 +518,14 @@ final class NativeTermDomainPlan implements SlotPlan {
 			}
 			try {
 				poll();
+				if (solutions.repeat()) {
+					return true;
+				}
 				if (projected != null) {
 					while (projected.next()) {
 						poll();
 						inputEvents++;
-						weight = projected.multiplicity();
+						long weight = projected.multiplicity();
 						inputRows = Math.addExact(inputRows, weight);
 						tuples++;
 						activateExpressions();
@@ -526,6 +533,7 @@ final class NativeTermDomainPlan implements SlotPlan {
 						evaluations = Math.addExact(evaluations, recipes.length);
 						poll();
 						if (survives) {
+							solutions.emit(weight);
 							return true;
 						}
 					}
@@ -545,7 +553,7 @@ final class NativeTermDomainPlan implements SlotPlan {
 				}
 				outputMark = row.mark();
 				install(result, 2);
-				weight = result[1];
+				solutions.emit(result[1]);
 				return true;
 			} catch (IOException | RuntimeException | Error failure) {
 				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));
@@ -555,7 +563,7 @@ final class NativeTermDomainPlan implements SlotPlan {
 
 		@Override
 		public long multiplicity() {
-			return weight;
+			return solutions.multiplicity();
 		}
 
 		private void activateExpressions() {

@@ -819,6 +819,35 @@ class NativeAliasJoinMemoMultiplicityTest {
 		}
 	}
 
+	/**
+	 * The consumer of a first match removes duplicates, so one row for each left row is enough. The right side gives
+	 * one row for three solutions, first from its source and for the second left row from the memo.
+	 */
+	@ParameterizedTest
+	@ValueSource(longs = { 65_536L, 511L })
+	void aFirstMatchIsHandedOutOncePerLeftRow(long queryMemoryLimit) throws IOException {
+		LmdbQueryMemoryManager previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(queryMemoryLimit, queryMemoryLimit);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		RowState row = row(new NativeCancellationToken());
+		FlattenedWeightedPlan left = new FlattenedWeightedPlan(KEY_SLOT, new long[] { KEY_ID, KEY_ID },
+				new long[] { 2L, 3L });
+		FlattenedWeightedPlan right = new FlattenedWeightedPlan(VALUE_SLOT, new long[] { VALUE_ID, VALUE_ID + 1 },
+				new long[] { 3L, 2L });
+		try (RowCursor cursor = new NativeAliasJoinMemoPlan(new JoinPlan(left, right), true).open(row)) {
+			List<OutputRow> rows = new ArrayList<>();
+			while (cursor.next()) {
+				rows.add(new OutputRow(row.slots[KEY_SLOT], row.slots[VALUE_SLOT]));
+			}
+			OutputRow first = new OutputRow(KEY_ID, VALUE_ID);
+			assertEquals(List.of(first, first), rows);
+			assertEquals(queryMemoryLimit >= 512L ? 1 : 2, right.opens, "an admitted memo reads the source once");
+		} finally {
+			row.memoryScope.close();
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
 	@Test
 	void nextOnlyConsumersExpandCapturedLeftAndRightWeights() throws IOException {
 		LmdbQueryMemoryManager previous = LmdbNativeHashJoin.queryMemoryOverride;
