@@ -4412,6 +4412,9 @@ final class LmdbNativeLexicalCandidates {
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, Start start) {
+		if (joinMemory == null && checkRows == 0) {
+			return resolvePage(view, recipe, row, start, null);
+		}
 		return resolve(view, recipe, row, joinMemory, checkRows, start, null, null, null);
 	}
 

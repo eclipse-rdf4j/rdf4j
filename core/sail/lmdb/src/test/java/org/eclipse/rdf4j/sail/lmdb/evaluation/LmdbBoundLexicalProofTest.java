@@ -86,15 +86,20 @@ public final class LmdbBoundLexicalProofTest {
 
 	@Test
 	void resolvedPageStreamKeepsHandlesAcrossRefills() {
-		checkRefill(true);
+		checkRefill(true, false);
 	}
 
 	@Test
 	void idOnlyWrapperStillResolvesItsOwnHandles() {
-		checkRefill(false);
+		checkRefill(false, false);
 	}
 
-	private static void checkRefill(boolean direct) {
+	@Test
+	void aggregateStreamKeepsHandlesAcrossRefills() {
+		checkRefill(true, true);
+	}
+
+	private static void checkRefill(boolean direct, boolean aggregate) {
 		var target = new SingletonSet();
 		target.setRuntimeTelemetryEnabled(true);
 		var row = postingRow(target);
@@ -106,7 +111,7 @@ public final class LmdbBoundLexicalProofTest {
 			probes.incrementAndGet();
 			return 7000L + (long) call.getArgument(0);
 		});
-		var candidates = pageStream(view, row, batches);
+		var candidates = pageStream(view, row, batches, aggregate);
 		var filter = mock(NativeBooleanFilter.class);
 		var verified = new AtomicInteger();
 		when(filter.acceptRun(eq(row), anyLong())).thenAnswer(call -> {
@@ -232,12 +237,18 @@ public final class LmdbBoundLexicalProofTest {
 
 	private static LmdbNativeLexicalCandidates pageStream(NativeAdjacency view, RowState row,
 			ToIntFunction<long[]> batches) {
+		return pageStream(view, row, batches, false);
+	}
+
+	private static LmdbNativeLexicalCandidates pageStream(NativeAdjacency view, RowState row,
+			ToIntFunction<long[]> batches, boolean aggregate) {
 		when(view.lexicalCandidateBatches(eq("helmet"), eq(false), any())).thenReturn(batches);
 		when(view.lexicalPositionOfRun(anyLong())).thenReturn(-1L);
 		when(view.size(anyLong())).thenAnswer(call -> (long) call.getArgument(0) - 7000L);
 		var recipe = LmdbNativeStringMatcher.compile("helmet", LmdbNativeStringMatcher.Kind.CONTAINS,
 				LmdbNativeStringMatcher.CaseMode.NONE);
-		return LmdbNativeLexicalCandidates.resolvePage(view, recipe, row, null, null);
+		return aggregate ? LmdbNativeLexicalCandidates.resolve(view, recipe, row)
+				: LmdbNativeLexicalCandidates.resolvePage(view, recipe, row, null, null);
 	}
 
 	public static void assertWildcardWindow(NativeLmdbQuerySource.WildcardAdjacency planes, long predicate) {
