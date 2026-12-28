@@ -23,7 +23,9 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.ASTDeleteData;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTIRI;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTIRIFunc;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTInsertData;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTOperation;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTOperationContainer;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTPrefixDecl;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTServiceGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUnparsedQuadDataBlock;
 import org.eclipse.rdf4j.query.parser.sparql.ast.Node;
@@ -49,6 +51,11 @@ public class BaseDeclProcessor {
 	 * @throws MalformedQueryException  If the base URI specified in the query model is not an absolute URI.
 	 */
 	public static void process(ASTOperationContainer qc, String externalBaseURI) throws MalformedQueryException {
+		process(qc, externalBaseURI, null);
+	}
+
+	static void process(ASTOperationContainer qc, String externalBaseURI, SPARQLUpdateDataBlockParser dataParser)
+			throws MalformedQueryException {
 		ParsedIRI parsedBaseURI;
 
 		// Use the query model's own base URI, if available. The prologue may hold several BASE declarations; each
@@ -73,6 +80,8 @@ public class BaseDeclProcessor {
 
 		// Preserve the first BASE as the fallback for earlier children. Resolve PREFIX declarations before
 		// PrefixDeclProcessor copies them in front of the BASE directive in an unparsed data block.
+		ASTOperation operation = qc.getOperation();
+		boolean data = operation instanceof ASTInsertData || operation instanceof ASTDeleteData;
 		RelativeIRIResolver resolver = new RelativeIRIResolver(parsedBaseURI);
 		try {
 			for (int i = 0; i < qc.jjtGetNumChildren(); i++) {
@@ -82,8 +91,14 @@ public class BaseDeclProcessor {
 						parsedBaseURI = parseBaseDecl(base);
 						resolver = new RelativeIRIResolver(parsedBaseURI);
 					}
-				} else if (child instanceof ASTInsertData || child instanceof ASTDeleteData) {
-					ASTUnparsedQuadDataBlock block = qc.getOperation().jjtGetChild(ASTUnparsedQuadDataBlock.class);
+				} else if (data && child instanceof ASTPrefixDecl prefix) {
+					if (dataParser == null) {
+						dataParser = new SPARQLUpdateDataBlockParser();
+					}
+					ASTIRI namespace = prefix.getIRI();
+					namespace.setValue(dataParser.resolveDataNamespace(namespace.getValue(), parsedBaseURI));
+				} else if (data && child == operation) {
+					ASTUnparsedQuadDataBlock block = operation.jjtGetChild(ASTUnparsedQuadDataBlock.class);
 					String directive = "BASE " + BlankNodeReferences.toIRIRef(parsedBaseURI.toString()) + " \n";
 					block.setDataBlock(directive + block.getDataBlock());
 				} else {

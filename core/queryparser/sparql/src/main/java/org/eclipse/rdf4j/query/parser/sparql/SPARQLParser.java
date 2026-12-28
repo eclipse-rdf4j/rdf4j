@@ -141,7 +141,7 @@ public class SPARQLParser implements QueryParser {
 				reservedIDs.addAll(BNodeReferenceProcessor.process(uc, options));
 				DataBlockRestrictions.validate(uc, false, false);
 				StringEscapesProcessor.process(uc);
-				BaseDeclProcessor.process(uc, baseURI);
+				BaseDeclProcessor.process(uc, baseURI, parser);
 				WildcardProjectionProcessor.process(uc);
 
 				List<ASTBaseDecl> baseDecls = uc.jjtGetChildren(ASTBaseDecl.class);
