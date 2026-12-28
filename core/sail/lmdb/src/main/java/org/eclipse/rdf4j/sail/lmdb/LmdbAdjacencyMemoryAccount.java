@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.StringJoiner;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.slf4j.Logger;
@@ -74,6 +75,7 @@ final class LmdbAdjacencyMemoryAccount {
 
 	private final int mappedPageChargePercent;
 	private final long maxBytes;
+	private final LmdbBuildHeap buildHeap;
 	private final LmdbAdjacencyMemoryAccount parent;
 	private long temporaryHeadroom;
 	private long headroomThreshold;
@@ -201,6 +203,44 @@ final class LmdbAdjacencyMemoryAccount {
 	// The accumulator is never published. Run arrays and postings have their own charges.
 	LexicalScratchCharge tryReserveLexicalScratch(long bytes) {
 		return reserveLexicalHeap(bytes, false);
+	}
+
+	// Call only before giving up build work, after trying narrower worker configurations.
+	LexicalScratchCharge buildScratch(long bytes, BooleanSupplier current) {
+		var charge = tryReserveLexicalScratch(bytes);
+		if (charge != null || !recoverable(bytes)) {
+			return charge;
+		}
+		return buildHeap.retry("lexical-scratch", bytes, () -> tryReserveLexicalScratch(bytes), current);
+	}
+
+	private synchronized boolean recoverable(long bytes) {
+		if (refusedKindForTest == MemoryKind.BUILD_COUNTERS) {
+			return false;
+		}
+		if (parent != null) {
+			return parent.recoverable(bytes);
+		}
+		synchronized (LEXICAL_HEAP) {
+			long counters = chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
+			return counters <= Long.MAX_VALUE - fragmentPublicationBytes
+					&& fitsLexicalHeap(Runtime.getRuntime().maxMemory(), 0, pendingLexicalHeapBytes,
+							fragmentPublicationBytes + counters, bytes,
+							System.getProperty("rdf4j.query.breaker.warn.free.mb"));
+		}
+	}
+
+	boolean buildLexicalHeadroom(long bytes, BooleanSupplier current) {
+		return fitsLexicalHeap(bytes) || (recoverable(bytes)
+				&& buildHeap.retry("lexical", bytes, () -> fitsLexicalHeap(bytes) ? Boolean.TRUE : null,
+						current) != null);
+	}
+
+	boolean buildHeadroom(long bytes) {
+		return fitsHeap(bytes) || (bytes >= 0 && bytes <= Runtime.getRuntime().maxMemory() / 2
+				&& bytes <= availableBytes()
+				&& buildHeap.retry("structural", bytes, () -> fitsHeap(bytes) ? Boolean.TRUE : null,
+						() -> true) != null);
 	}
 
 	// Hold the space between admitting a run and materializing its array, including
@@ -366,6 +406,10 @@ final class LmdbAdjacencyMemoryAccount {
 			return adjustTo(targetBytes, 0);
 		}
 
+		boolean statisticsHeadroom(long bytes) {
+			return account.buildHeadroom(bytes);
+		}
+
 		// During restore, the wrapper owns admitted columns until attachBase splits them out. Apply
 		// the same admission policy as a rebuild without transferring ownership on a partial read.
 		synchronized boolean tryGrowStatistics(MemoryKind column, long growth) {
@@ -502,6 +546,7 @@ final class LmdbAdjacencyMemoryAccount {
 			throw new IllegalArgumentException("maxBytes must not be negative: " + maxBytes);
 		}
 		this.mappedPageChargePercent = parent == null ? mappedPageChargePercent() : parent.mappedPageChargePercent;
+		this.buildHeap = parent == null ? new LmdbBuildHeap() : parent.buildHeap;
 		this.maxBytes = maxBytes;
 		this.parent = parent;
 		this.repositoryId = repositoryId;

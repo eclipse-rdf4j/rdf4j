@@ -78,7 +78,8 @@ final class LmdbPostingRepair {
 		int limit = Math.min(demand.lanes(),
 				Math.min(LmdbLexicalBuildCoordinator.repairWorkerLimit(), snapshot.availableWorkers()));
 		for (int width = limit; width > 0; width--) {
-			try (var scratch = account.tryReserveLexicalScratch(width * LANE_BYTES)) {
+			try (var scratch = width == 1 ? account.buildScratch(LANE_BYTES, current)
+					: account.tryReserveLexicalScratch(width * LANE_BYTES)) {
 				if (scratch != null) {
 					var sampling = LmdbLexicalBuildCoordinator.repairSampling(account, demand.keys());
 					var repair = new LmdbPostingRepair(snapshot, account, current, width, sampling, scratch);
@@ -134,7 +135,8 @@ final class LmdbPostingRepair {
 			LmdbLexicalChanges changes) throws IOException {
 		int limit = Math.min(snapshot.availableWorkers(), LmdbLexicalBuildCoordinator.repairWorkerLimit());
 		for (int width = (int) Math.min(limit, Math.max(1, count / MIN_SLICE_KEYS)); width > 0; width--) {
-			try (var reservation = account.tryReserveLexicalScratch(width * LANE_BYTES)) {
+			try (var reservation = width == 1 ? account.buildScratch(LANE_BYTES, current)
+					: account.tryReserveLexicalScratch(width * LANE_BYTES)) {
 				if (reservation == null) {
 					continue;
 				}
@@ -523,6 +525,7 @@ final class LmdbPostingRepair {
 
 		@Override
 		public Void call() throws IOException {
+			account.buildLexicalHeadroom(0, LmdbPostingRepair.this::current);
 			boolean continuing = resume >= 0;
 			boolean complete = false;
 			try (var reader = snapshot.openWorker(() -> cancelled || coordinator.isInterrupted())) {
@@ -608,7 +611,9 @@ final class LmdbPostingRepair {
 			long[] batch = new long[2 * BATCH];
 			long pending = 0;
 			while (position < to) {
+				// Outside dictionary callbacks. Protect the next stripe before a failed growth can lose coverage.
 				if (position == end) {
+					account.buildLexicalHeadroom(0, LmdbPostingRepair.this::current);
 					postings.nextUnicodeStripe();
 					end = stripeEnd(++stripe, stripes);
 				}

@@ -70,8 +70,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	static LmdbPageSummaries create(long predicates, LmdbAdjacencyMemoryAccount account) {
+		return create(predicates, account, false);
+	}
+
+	static LmdbPageSummaries createForBuild(long predicates, LmdbAdjacencyMemoryAccount account) {
+		return create(predicates, account, true);
+	}
+
+	private static LmdbPageSummaries create(long predicates, LmdbAdjacencyMemoryAccount account, boolean build) {
 		if (predicates <= 0 || predicates > (Integer.MAX_VALUE - 8) / 4
-				|| !LmdbAdjacencyMemoryAccount.fitsHeap(directoryBytes(predicates))) {
+				|| !(build ? account.buildHeadroom(directoryBytes(predicates))
+						: LmdbAdjacencyMemoryAccount.fitsHeap(directoryBytes(predicates)))) {
 			return null;
 		}
 		var charge = account.tryCharge(MemoryKind.JAVA_METADATA, directoryBytes(predicates));
@@ -400,7 +409,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// Repair against the exact restored geometry. Keep the published planes intact while old readers or a fold
 	// may still be borrowing them. Only incoming objects of the selected physical owners are read.
 	boolean recoverPostings(LmdbInMemoryAdjacencyIndex base, LmdbPostingRepair repair) throws IOException {
-		var table = create(base.predicateCatalog().size(), account);
+		var table = createForBuild(base.predicateCatalog().size(), account);
 		if (table == null) {
 			return false;
 		}
@@ -544,6 +553,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 			LmdbLexicalCoverage.restoreDecision(slot, "retained-capacity");
 			return;
 		}
+		// No reader lease is held. Relieve transient pressure before copying this optional owner.
+		account.buildLexicalHeadroom(0, repair::current);
 		var target = allocate(slot, source.pages, true);
 		if (target == null) {
 			LmdbLexicalCoverage.restoreDecision(slot, "plane-allocation-refused");
@@ -567,7 +578,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			byte[] compactStamp) throws IOException {
 		boolean typed = compactStamp != null;
 		long staging = typed ? 128L + 17L * planes.length : 32L + 8L * planes.length;
-		try (var charge = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, staging);
+		try (var charge = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS, staging);
 				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging)) {
 			var pending = new LmdbTrigramIndex[planes.length];
 			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
@@ -680,7 +691,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			LmdbAdjacencyMemoryAccount account) throws IOException {
 		long predicates = base.predicateCatalog().size();
 		LmdbSnapshotCodec.check(predicates > 0 && predicates <= (Integer.MAX_VALUE - 8) / 4);
-		var result = create(predicates, account);
+		var result = createForBuild(predicates, account);
 		LmdbSnapshotCodec.admit(result != null);
 		try {
 			result.missingPages = in.readLong();
@@ -765,7 +776,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			Charge charge;
 			Block block;
 			try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, size)) {
-				charge = LmdbSnapshotCodec.charge(account, MemoryKind.JAVA_METADATA, size);
+				charge = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.JAVA_METADATA, size);
 				try {
 					block = new Block(width, length, charge);
 				} catch (RuntimeException | Error failure) {

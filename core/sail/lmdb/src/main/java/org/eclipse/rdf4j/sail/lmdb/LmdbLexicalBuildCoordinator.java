@@ -153,11 +153,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		writerScratch = new LexicalScratchCharge[requestedWorkers];
 		scratch = 1024L + LmdbLexicalRuns.Budget.DIRECTORY_BYTES + ranges * 128L + predicates * 32L
 				+ requestedWorkers * Long.BYTES;
-		Charge counters = snapshot == null || initial == 0 || !LmdbAdjacencyMemoryAccount.fitsLexicalHeap(scratch)
+		Charge counters = snapshot == null || initial == 0 || !account.buildLexicalHeadroom(scratch, () -> !stop)
 				? null
 				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, scratch, scratch);
 		try {
-			limit = counters == null ? 0 : reserveWriters(initial);
+			limit = counters == null ? 0 : reserveWriters(initial, true);
 			discarded = limit == 0;
 			fragments = new Fragment[discarded ? 0 : ranges];
 			winners = new long[discarded ? 0 : predicates * 4];
@@ -176,9 +176,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	// Accumulators, like sparse window lanes, need room on the Java heap even before
 	// their lazy buffers grow. They never become part of the published index.
-	private int reserveWriters(int target) {
+	private int reserveWriters(int target, boolean initial) {
 		while (reservedWriters < target) {
-			var charge = account.tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
+			var charge = initial && reservedWriters == 0
+					? account.buildScratch(LmdbLexicalAccumulator.WORKER_BYTES, () -> !stop)
+					: account.tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
 			if (charge == null) {
 				break;
 			}
@@ -505,7 +507,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (target == 0) {
 			refusals++;
 		}
-		limit = reserveWriters(target);
+		limit = reserveWriters(target, false);
 		// Only now do we know whether separate writers can compete for the same domain.
 		// Freeze the decision before launch. Retiring a worker cannot restore missed IDs.
 		deferParallelDigits &= limit > 1;
@@ -731,7 +733,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		int count = winners.length / 4;
 		long bytes = 1024L + 12L * count;
-		if (count < 2 || !LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
+		if (count < 2 || !account.buildHeadroom(bytes)
 				|| !headCharge.adjustTo(headCharge.bytes() + bytes, bytes)) {
 			return;
 		}
@@ -743,7 +745,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		// One temporary pair of key and weight columns per side. Refund before posting admission.
 		int entries = 4 * 256;
 		long comparisonBytes = 64L + entries * Long.BYTES;
-		try (var charge = LmdbAdjacencyMemoryAccount.fitsHeap(comparisonBytes)
+		try (var charge = account.buildHeadroom(comparisonBytes)
 				? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, comparisonBytes, comparisonBytes)
 				: null) {
 			long[] batch = charge == null ? null : new long[entries];
@@ -937,7 +939,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		long bytes = 320L + count * 520L;
-		headCharge = LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
+		headCharge = account.buildHeadroom(bytes)
 				? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, bytes)
 				: null;
 		if (headCharge == null) {
@@ -1524,7 +1526,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long perKey = 64 + Math.ceilDiv(64L * selected.anchors(), LmdbLexicalAnchors.ALL);
 		long metadata = 1024L + Math.ceilDiv(index.predicateCount(), 64L) * Long.BYTES;
 		if (spare < metadata + MIN_POSTING_KEYS * perKey || headCharge == null
-				|| !LmdbAdjacencyMemoryAccount.fitsHeap(metadata)
+				|| !account.buildHeadroom(metadata)
 				|| !headCharge.adjustTo(headCharge.bytes() + metadata, metadata)) {
 			return;
 		}
@@ -1778,6 +1780,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			acc.collectRuns(runs);
 			Chunk chunk;
 			while ((chunk = claim(window, languages, runs)) != null) {
+				account.buildLexicalHeadroom(0, () -> !stop);
 				long begin = System.nanoTime();
 				if (window.size > 1) {
 					boolean available = window.reducePages(acc, languages);
@@ -2166,6 +2169,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (!enabled()) {
 			return;
 		}
+		account.buildLexicalHeadroom(0, () -> !stop);
 		if (!deferred) {
 			sampling = postingSampling(index, base);
 		}
@@ -2204,7 +2208,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		boolean publish = !discarded && !mapIncomplete && processed > 0;
-		LmdbPageSummaries table = publish ? LmdbPageSummaries.create(predicateCount, account) : null;
+		LmdbPageSummaries table = publish ? LmdbPageSummaries.createForBuild(predicateCount, account) : null;
 		if (publish && table == null) {
 			refusals++;
 		}

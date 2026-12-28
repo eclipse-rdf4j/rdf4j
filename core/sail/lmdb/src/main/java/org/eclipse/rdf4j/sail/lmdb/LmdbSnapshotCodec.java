@@ -84,7 +84,7 @@ final class LmdbSnapshotCodec {
 	// Protect the interval between the heap check and materialization across concurrent lexical builders.
 	// Retained structures have separate charges in the shared adjacency account.
 	static LexicalScratchCharge reserveLexicalHeap(LmdbAdjacencyMemoryAccount account, long bytes) throws IOException {
-		var reservation = account.tryReserveLexicalScratch(bytes);
+		var reservation = account.buildScratch(bytes, () -> true);
 		if (reservation == null) {
 			throw new LexicalHeapRefusedException();
 		}
@@ -98,9 +98,20 @@ final class LmdbSnapshotCodec {
 		}
 	}
 
+	static Charge restoreCharge(LmdbAdjacencyMemoryAccount account, MemoryKind kind, long size) throws IOException {
+		check(size >= 0);
+		admit(account.buildHeadroom(size));
+		return admittedCharge(account, kind, size);
+	}
+
 	static Charge charge(LmdbAdjacencyMemoryAccount account, MemoryKind kind, long size) throws IOException {
 		check(size >= 0);
 		admit(kind == MemoryKind.BASE || LmdbAdjacencyMemoryAccount.fitsHeap(size));
+		return admittedCharge(account, kind, size);
+	}
+
+	private static Charge admittedCharge(LmdbAdjacencyMemoryAccount account, MemoryKind kind, long size)
+			throws IOException {
 		var result = account.tryCharge(kind, size);
 		admit(result != null);
 		return result;
@@ -169,7 +180,7 @@ final class LmdbSnapshotCodec {
 		int np = direct ? ~encoded : encoded;
 		int nc = in.readInt();
 		check(coverage.isFull() && np >= 0 && nc >= 0);
-		try (var scratch = charge(account, MemoryKind.BUILD_COUNTERS, 64L + 8L * (np + (long) nc))) {
+		try (var scratch = restoreCharge(account, MemoryKind.BUILD_COUNTERS, 64L + 8L * (np + (long) nc))) {
 			long[] rawPredicates = new long[np];
 			long[] rawContexts = new long[nc];
 			read(in, rawPredicates);
@@ -177,7 +188,7 @@ final class LmdbSnapshotCodec {
 			var plan = LmdbPagedCsfBaseBuilder.dictionaryPlan(regionBytes, rawPredicates, rawContexts);
 			var budget = routing == null ? LmdbAdjacencyCsfMemoryBudget.incremental(account) : routing.primary;
 			try (var dictionary = charge(account, MemoryKind.BASE, plan.capacityBytes());
-					var wrapper = charge(account, MemoryKind.JAVA_METADATA,
+					var wrapper = restoreCharge(account, MemoryKind.JAVA_METADATA,
 							LmdbPagedCsfBaseBuilder.wrapperMetadataBytes(np));
 					var csf = direct ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, budget)
 							: ImmutablePagedQuadCsfIndex.readSnapshot(in, budget)) {
@@ -236,7 +247,7 @@ final class LmdbSnapshotCodec {
 							try (var reservation = reserveLexicalHeap(account, LmdbPageSummaries.directoryBytes(np))) {
 								result.attachSummaries(LmdbPageSummaries.readSnapshot(in, result, account));
 							}
-							if (!LmdbAdjacencyMemoryAccount.fitsLexicalHeap(0)) {
+							if (!account.buildLexicalHeadroom(0, () -> true)) {
 								throw new LexicalHeapRefusedException();
 							}
 						}

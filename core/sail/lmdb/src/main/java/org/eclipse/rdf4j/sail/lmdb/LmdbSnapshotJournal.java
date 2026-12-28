@@ -39,16 +39,17 @@ final class LmdbSnapshotJournal implements AutoCloseable {
 
 	ByteBuffer allocate(long length) throws IOException {
 		LmdbSnapshotCodec.check(bytes.position() == 0 && length > 0 && length <= limit && length % EVENT == 0);
-		grow((int) length);
+		grow((int) length, true);
 		// The reserve is geometric. Read exactly the sealed length and leave any spare capacity available
 		// for this open's commits. The caller discards the entire journal on a short read or a bad digest.
 		bytes.position(Math.toIntExact(length));
 		return bytes.duplicate().flip();
 	}
 
-	private void grow(int length) throws IOException {
+	private void grow(int length, boolean restore) throws IOException {
 		int size = Math.min(limit, Math.max(length, Math.max(4096, bytes.capacity() * 2)));
-		var reservation = LmdbSnapshotCodec.charge(account, MemoryKind.JAVA_METADATA, size + 128L);
+		var reservation = restore ? LmdbSnapshotCodec.restoreCharge(account, MemoryKind.JAVA_METADATA, size + 128L)
+				: LmdbSnapshotCodec.charge(account, MemoryKind.JAVA_METADATA, size + 128L);
 		try {
 			var buffer = ByteBuffer.allocate(size);
 			buffer.put(bytes.duplicate().flip());
@@ -70,7 +71,7 @@ final class LmdbSnapshotJournal implements AutoCloseable {
 		LmdbSnapshotCodec.check(!delta.overflowed() && first == through + 1 && first <= delta.revision()
 				&& delta.bytes() <= limit - bytes.position());
 		if (delta.bytes() > bytes.remaining()) {
-			grow((int) delta.bytes() + bytes.position());
+			grow((int) delta.bytes() + bytes.position(), false);
 		}
 		for (int i = 0; i < delta.eventCount; i++) {
 			bytes.putLong(delta.subjects[i])

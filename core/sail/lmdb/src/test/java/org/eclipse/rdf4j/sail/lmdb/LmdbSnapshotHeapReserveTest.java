@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -35,6 +37,17 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbSnapshotHeapReserveTest {
 	private static final String WARN = "rdf4j.query.breaker.warn.free.mb";
+
+	@Test
+	void transientHeapPressureDoesNotDiscardCheckpoint() throws IOException {
+		var account = spy(new LmdbAdjacencyMemoryAccount(1L << 20));
+		// Pressure persists through the first recheck. After recovery reserve against the real guard.
+		doReturn(null).doReturn(null).doCallRealMethod().when(account).tryReserveLexicalScratch(1024);
+		try (var scratch = LmdbSnapshotCodec.reserveLexicalHeap(account, 1024)) {
+			assertThat(scratch).isNotNull();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	@SetSystemProperty(key = WARN, value = "1")

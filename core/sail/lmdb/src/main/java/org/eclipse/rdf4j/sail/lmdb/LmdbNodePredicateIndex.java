@@ -234,7 +234,7 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 
 	private static Charge scratch(LmdbAdjacencyMemoryAccount account, LongConsumer beforeReservation, long bytes) {
 		beforeReservation.accept(bytes);
-		Charge charge = LmdbAdjacencyMemoryAccount.fitsHeap(bytes) ? account.tryCharge(MemoryKind.BUILD_COUNTERS, bytes)
+		Charge charge = account.buildHeadroom(bytes) ? account.tryCharge(MemoryKind.BUILD_COUNTERS, bytes)
 				: null;
 		if (charge == null) {
 			throw new LmdbAdjacencyMemoryRefusedException("node-predicate workspace of " + bytes + " bytes refused");

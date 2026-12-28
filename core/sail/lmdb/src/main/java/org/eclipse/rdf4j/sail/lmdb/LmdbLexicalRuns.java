@@ -36,7 +36,7 @@ final class LmdbLexicalRuns {
 		LmdbSnapshotCodec.check(length > 0);
 		long bytes = PAGE_OVERHEAD + (long) length;
 		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, bytes)) {
-			var charge = LmdbSnapshotCodec.charge(account, MemoryKind.JAVA_METADATA, bytes);
+			var charge = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.JAVA_METADATA, bytes);
 			try {
 				byte[] data = new byte[length];
 				in.readFully(data);

@@ -506,7 +506,7 @@ final class LmdbSnapshotFiles {
 		boolean success = false;
 		work.phase = "open";
 		try {
-			try (var scratch = LmdbSnapshotCodec.charge(budget, MemoryKind.BUILD_COUNTERS,
+			try (var scratch = LmdbSnapshotCodec.restoreCharge(budget, MemoryKind.BUILD_COUNTERS,
 					mappingScratchBytes());
 					var meta = open(descriptor);
 					var data = open(payload)) {
@@ -778,7 +778,8 @@ final class LmdbSnapshotFiles {
 
 	boolean loadRecovered(byte[] parent, byte[] reference, LmdbInMemoryAdjacencyIndex base,
 			Work work, LmdbAdjacencyMemoryAccount budget) throws IOException {
-		try (var scratch = LmdbSnapshotCodec.charge(budget, MemoryKind.BUILD_COUNTERS, MAX_HASH_BYTES + 2L * FRAME);
+		try (var scratch = LmdbSnapshotCodec.restoreCharge(budget, MemoryKind.BUILD_COUNTERS,
+				MAX_HASH_BYTES + 2L * FRAME);
 				var meta = open(descriptor.resolveSibling(Role.POSTING_META.name));
 				var data = open(payload.resolveSibling(Role.POSTINGS.name))) {
 			var frames = new FrameReader(meta, reference, work.restore, true);

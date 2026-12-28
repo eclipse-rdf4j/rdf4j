@@ -136,14 +136,14 @@ final class LmdbAdjacencyPlaneStatistics {
 		// Refusal can drop either proof, never the corresponding validation or descriptor bytes.
 		long remaining = in.readLong();
 		long initialCharge = metadata.bytes();
-		boolean bothFit = LmdbAdjacencyMemoryAccount.fitsHeap(remaining);
+		boolean bothFit = metadata.statisticsHeadroom(remaining);
 		long[] squares = null;
 		if (in.readBoolean()) {
 			int length = Math.multiplyExact(predicates.length, PLANE_COUNT);
 			long bytes = 16L + Long.BYTES * (long) length;
 			LmdbSnapshotCodec.check(remaining >= bytes);
 			remaining -= bytes;
-			boolean admitted = LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
+			boolean admitted = metadata.statisticsHeadroom(bytes)
 					&& metadata.tryGrowStatistics(MemoryKind.EDGE_FANOUT, bytes);
 			squares = readColumn(in, length, admitted);
 		}
@@ -153,7 +153,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			long rowBytes = Long.BYTES * (long) predicates.length;
 			LmdbSnapshotCodec.check(remaining >= headers + rowBytes
 					&& remaining <= headers + rowBytes * LmdbIntegerSums.WORDS);
-			if ((squares == null || bothFit) && LmdbAdjacencyMemoryAccount.fitsHeap(remaining)
+			if ((squares == null || bothFit) && metadata.statisticsHeadroom(remaining)
 					&& metadata.tryGrowStatistics(MemoryKind.INTEGER_SUMS, remaining)) {
 				integers = new long[predicates.length][];
 			}
@@ -614,16 +614,15 @@ final class LmdbAdjacencyPlaneStatistics {
 		long subtotal = 128L + Long.BYTES * LmdbIntegerSums.WORDS;
 		long bytes = 16L + Long.BYTES * (long) baseQuadCounts.length;
 		long maximumRows = 16L + (24L + Long.BYTES * LmdbIntegerSums.WORDS) * basePredicates.length;
-		if (!LmdbAdjacencyMemoryAccount.fitsHeap(scratch)) {
+		if (!account.buildHeadroom(scratch)) {
 			return;
 		}
 		try (var workspace = account.tryCharge(MemoryKind.BUILD_COUNTERS, scratch);
-				var column = moments && LmdbAdjacencyMemoryAccount.fitsHeap(scratch + bytes)
+				var column = moments && account.buildHeadroom(scratch + bytes)
 						? account.tryCharge(MemoryKind.EDGE_FANOUT, bytes)
 						: null;
 				var numeric = workspace != null && !tracksIntegers()
-						&& LmdbAdjacencyMemoryAccount
-								.fitsHeap(scratch + subtotal + (column == null ? 0 : bytes) + maximumRows)
+						&& account.buildHeadroom(scratch + subtotal + (column == null ? 0 : bytes) + maximumRows)
 						&& workspace.adjustTo(scratch + subtotal) ? account.tryCharge(MemoryKind.INTEGER_SUMS, 0)
 								: null) {
 			if (workspace == null || column == null && numeric == null) {

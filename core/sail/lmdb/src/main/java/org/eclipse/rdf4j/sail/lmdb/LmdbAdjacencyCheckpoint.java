@@ -238,7 +238,8 @@ final class LmdbAdjacencyCheckpoint {
 			if (replayBytes > 0) {
 				work.phase = "replay";
 				long replayStart = System.nanoTime();
-				try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, suffix.size() + 512L);
+				try (var scratch = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS,
+						suffix.size() + 512L);
 						var delta = SealedDirectDelta.fromCheckpoint(suffix.contents(), 0)) {
 					var replacement = replay.apply(index, delta);
 					if (replacement != null) {

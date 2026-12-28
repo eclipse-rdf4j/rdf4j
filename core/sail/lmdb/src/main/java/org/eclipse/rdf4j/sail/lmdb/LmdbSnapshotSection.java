@@ -54,8 +54,9 @@ final class LmdbSnapshotSection {
 		private boolean ready = true;
 		boolean active;
 
-		Transfer(LmdbAdjacencyMemoryAccount account, long bytes) throws IOException {
-			charge = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, bytes + OVERHEAD);
+		Transfer(LmdbAdjacencyMemoryAccount account, long bytes, boolean restore) throws IOException {
+			charge = restore ? LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS, bytes + OVERHEAD)
+					: LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, bytes + OVERHEAD);
 		}
 
 		final void begin() throws IOException {
@@ -85,7 +86,7 @@ final class LmdbSnapshotSection {
 
 		Writer(LmdbSnapshotOutput outer, LmdbAdjacencyMemoryAccount account, int version) throws IOException {
 			// One descriptor chunk and one LmdbSnapshotOutput native extent scratch buffer.
-			super(account, 2L * CHUNK);
+			super(account, 2L * CHUNK, false);
 			try {
 				this.outer = outer;
 				chunks = new Chunks();
@@ -189,7 +190,7 @@ final class LmdbSnapshotSection {
 
 		Reader(LmdbSnapshotInput outer, LmdbAdjacencyMemoryAccount account, Compatibility compatibility)
 				throws IOException {
-			super(account, CHUNK);
+			super(account, CHUNK, true);
 			try {
 				this.outer = outer;
 				chunks = new Chunks();

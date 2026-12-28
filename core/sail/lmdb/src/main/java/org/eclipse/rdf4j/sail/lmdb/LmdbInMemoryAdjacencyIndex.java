@@ -1168,7 +1168,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			LmdbAdjacencyMemoryAccount budget) throws IOException {
 		LmdbSnapshotCodec.check(!lexicalPending() && !contextCatalog.hasExtensions() && ownedNativeCharges.length == 0);
 		long bytes = Math.addExact(metadataCharge.bytes(), planeStatistics.summaryBytes());
-		try (var charge = LmdbSnapshotCodec.charge(budget, LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA,
+		try (var charge = LmdbSnapshotCodec.restoreCharge(budget, LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA,
 				bytes)) {
 			if (physicalOwners == null) {
 				physicalOwners = new AtomicLong(1);

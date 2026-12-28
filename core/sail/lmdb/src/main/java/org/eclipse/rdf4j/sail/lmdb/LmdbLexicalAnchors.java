@@ -2557,7 +2557,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		int slots = in.readInt();
 		LmdbSnapshotCodec.check(slots >= 0);
 		int count = Math.ceilDiv(slots, SLOTS);
-		try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS,
+		try (var scratch = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS,
 				16L + count * 8L)) {
 			Slab[] slabs = new Slab[count];
 			int loaded = 0;
