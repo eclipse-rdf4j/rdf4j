@@ -1,0 +1,9 @@
+variant	phase	query	rows	bag_sha256	ms	cursor	candidates	roots	verified	page_runs	mask_rejects
+baseline	build	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	137.067	Segment	1	1	1	1	0
+baseline	build	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	76.831	Segment	2	2	2	2	0
+baseline	restore	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	161.369	Segment	1	1	1	1	0
+baseline	restore	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	63.914	Segment	2	2	2	2	0
+with-peers	build	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	110.254	Segment	1	1	1	1	0
+with-peers	build	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	62.484	Segment	2	2	2	2	0
+with-peers	restore	universit of	0	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	142.972	Segment	1	1	1	1	0
+with-peers	restore	university  of	2	70f7d105bea85582491d1c581324488558615ef9dd4d49da948eb67b4ba6f48d	58.675	Segment	2	2	2	2	0

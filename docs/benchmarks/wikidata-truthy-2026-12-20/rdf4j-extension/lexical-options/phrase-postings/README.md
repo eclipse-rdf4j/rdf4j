@@ -132,3 +132,20 @@ scan visits and every close released its charges. Individual times varied
 substantially, especially on the driver-only trial. These observations support
 a reduction in query work on this sample. They do not establish a timing ratio
 or the full-store outcome.
+
+### 10% control
+
+On the [10% whole-subject sample](selection-ten.tsv), both revisions already
+used segmented postings. The same e8d4a20010 JAR used at 1% preserved one
+probe for the truncated search and two for the double space, with the same
+four result hashes on fresh build and mapped restore. The two searches took
+110 and 62 ms after building, then 143 and 59 ms after reopening. The restored
+charge increased by 8,607,873 bytes to 17,674,420,592 bytes. Neither run
+scanned primary statements on reopen. Both returned the full charge on close.
+
+Structural readiness varied from 45 to 126 seconds. Lexical readiness varied
+from 368 to 371 seconds and the image was observable at 423 versus 650
+seconds from opening. A thread dump during the second save caught the
+node-predicate writer in a filesystem write. This single observation does
+not explain the elapsed difference. The controlled finding here is preserved
+query work and result parity. Save throughput needs separate investigation.
