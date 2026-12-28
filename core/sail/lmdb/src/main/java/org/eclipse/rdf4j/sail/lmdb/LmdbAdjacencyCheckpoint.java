@@ -102,7 +102,7 @@ final class LmdbAdjacencyCheckpoint {
 	private WeakReference<LmdbInMemoryAdjacencyIndex> recoverable;
 
 	private record PostingReference(byte[] parent, byte[] digest, boolean fresh, boolean replayable,
-			boolean preserveCompact) {
+			boolean preserveCompact, boolean refusedRanks) {
 	}
 
 	static boolean enabled() {
@@ -192,6 +192,7 @@ final class LmdbAdjacencyCheckpoint {
 			// before folding the authenticated edits. A later open must verify the same pair again.
 			boolean replayable = work.hasReplay;
 			boolean verifiedRegularOnly = false;
+			boolean verifiedRepair = false;
 			boolean compact = LmdbTrigramIndex.unicodeEnabled();
 			if ((requireExistingPostings || work.stalePostings || supplement || compact)
 					&& reference != null && index.summaries() != null) {
@@ -200,6 +201,8 @@ final class LmdbAdjacencyCheckpoint {
 						// A fresh mixed-only companion uses the typed envelope too. Only a complete read
 						// rules out compact sections, including stale or refused ones.
 						verifiedRegularOnly = !work.compactSection;
+						verifiedRepair = work.typedCompanion && !work.staleRegularStamp && !work.refusedCompact
+								&& !work.repairCompact;
 						supplement &= !work.refusedCompact;
 						logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
 					} else {
@@ -227,6 +230,15 @@ final class LmdbAdjacencyCheckpoint {
 				// decoding. A reader declining those postings can still carry their original digest.
 				// Reopen verifies the whole companion again before attaching any owner.
 				replayable |= work.typedCompanion;
+			}
+			// A joint journal can bind a complete repair even when the primary gram codec is stale.
+			// Decide on the authenticated parent geometry, before replay can change its positions.
+			if (work.stalePostings && work.hasReplay && index.summaries() != null
+					&& (!verifiedRepair || index.summaries().needsPostings())) {
+				var obsolete = index.summaries();
+				index.attachSummaries(null);
+				obsolete.close();
+				index.lexicalFinished("unavailable");
 			}
 			if (requireExistingPostings) {
 				LmdbSnapshotCodec.check(!work.staleRegularStamp && !work.refusedCompact && !work.repairCompact);
@@ -334,7 +346,7 @@ final class LmdbAdjacencyCheckpoint {
 				descriptorDigest = digest;
 				if (reference != null) {
 					recovered = new PostingReference(digest, reference, false, replayable,
-							replayable && !verifiedRegularOnly);
+							replayable && !verifiedRegularOnly, work.refusedRanks);
 				}
 				if (replayBytes == 0 && !requireExistingPostings) {
 					// Restoring one compact owner says nothing about the stale regular owners.
@@ -435,7 +447,8 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	synchronized void recoveredPostings(LmdbInMemoryAdjacencyIndex base) {
-		if (needsPostings(base)) {
+		// Repair can serve this reader, but must not replace ranks it could not afford to load.
+		if (needsPostings(base) && (recovered == null || !recovered.refusedRanks)) {
 			schedule(base, journal, descriptorDigest);
 		}
 	}
@@ -495,6 +508,7 @@ final class LmdbAdjacencyCheckpoint {
 		// Recreate derived mixed correction sets against the newly mapped page geometry
 		// before reading the authenticated companion, just as on a strict restart.
 		restored.requireExistingPostings = base.summaries() != null && base.summaries().needsFreshCompanion();
+		boolean mappedRanks = base.summaries() != null && base.summaries().hasRankTable();
 		try (var mapped = files.load(written, configuration, cut, base.coverage(), target.regionBytes(),
 				projection, restored, budget)) {
 			LmdbSnapshotCodec.check(mapped.statementCount() == base.statementCount()
@@ -504,12 +518,14 @@ final class LmdbAdjacencyCheckpoint {
 									&& mapped.summaries().knownPages() == base.summaries().knownPages()));
 			// A whole-base exchange must retain the complete serving coverage. If its just-written
 			// companion is absent, stale or declined, keep the existing scanned index instead.
-			if (restored.requireExistingPostings) {
+			if (restored.requireExistingPostings || mappedRanks && compact != null) {
 				LmdbSnapshotCodec.check(compact != null && !restored.stalePostings
 						&& files.loadRecovered(written, compact, mapped, restored, budget)
 						&& restored.typedCompanion && !restored.staleRegularStamp
 						&& !restored.refusedCompact && !restored.repairCompact);
-				mapped.summaries().requireExistingPostings();
+				if (restored.requireExistingPostings) {
+					mapped.summaries().requireExistingPostings();
+				}
 			}
 			LmdbPagedCsfBaseBuilder.buildDegreeSynopses(mapped, budget);
 			LmdbSnapshotCodec.checkCancelled();
@@ -614,6 +630,7 @@ final class LmdbAdjacencyCheckpoint {
 		byte[] written = null;
 		byte[] compact = null;
 		boolean repairedCompact = false;
+		boolean repairedTyped = false;
 		// A posting-only refresh keeps the authenticated primary and cannot offer a structural replacement.
 		var target = parent == null ? mapping : null;
 		var work = new LmdbSnapshotFiles.Work();
@@ -625,6 +642,8 @@ final class LmdbAdjacencyCheckpoint {
 				if (preserveCompact && !repairedCompact) {
 					return;
 				}
+				// The journal binds a typed companion even when it contains ranks without compact postings.
+				repairedTyped = repairedCompact || base.summaries().hasRankTable();
 				written = files.saveRecovered(base, parent);
 				logger.info("Saved LMDB adjacency posting repair for {} at revision {} in {} ms{}, {}",
 						account.repositoryId(), base.baseRevision(), elapsed(start), base.lexicalDiagnostics(),
@@ -632,7 +651,8 @@ final class LmdbAdjacencyCheckpoint {
 				return;
 			}
 			written = files.saveCurrent(base, configuration, work);
-			if (base.baseRevision() == 0 && base.summaries() != null && base.summaries().needsFreshCompanion()) {
+			if (base.baseRevision() == 0 && base.summaries() != null
+					&& (base.summaries().needsFreshCompanion() || base.summaries().hasRankTable())) {
 				try {
 					compact = files.saveRecovered(base, written);
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
@@ -659,17 +679,17 @@ final class LmdbAdjacencyCheckpoint {
 			synchronized (this) {
 				if (pending == journal) {
 					if (parent != null) {
-						if (written != null && parent == descriptorDigest && (repairedCompact && pending.size() != 0
+						if (written != null && parent == descriptorDigest && (repairedTyped && pending.size() != 0
 								|| pending.current(0) && pending.size() == 0 && startupSeal == StartupSeal.ATTEMPTED)) {
-							recovered = new PostingReference(parent, written, false, repairedCompact,
-									repairedCompact);
+							recovered = new PostingReference(parent, written, false, repairedTyped,
+									repairedCompact, false);
 							recoverable = null;
 						}
 					} else if (written != null) {
 						descriptorDigest = written;
 						// A fresh primary superseded the opening seal before its writer started.
 						if (compact != null && startupSeal == StartupSeal.SUPERSEDED) {
-							recovered = new PostingReference(written, compact, true, true, true);
+							recovered = new PostingReference(written, compact, true, true, true, false);
 						}
 					} else {
 						discard();

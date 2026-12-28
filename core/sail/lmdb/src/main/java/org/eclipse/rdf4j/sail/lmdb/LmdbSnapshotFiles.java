@@ -337,6 +337,7 @@ final class LmdbSnapshotFiles {
 		boolean staleRegularStamp;
 		boolean repairCompact;
 		boolean refusedCompact;
+		boolean refusedRanks;
 		LmdbRoutingResidency lexical;
 		long descriptorBytes;
 		long payloadBytes;
@@ -382,7 +383,8 @@ final class LmdbSnapshotFiles {
 				if (metadata == Role.DESCRIPTOR) {
 					output.writeBoolean(split);
 				}
-				boolean typed = metadata == Role.POSTING_META && base.summaries().needsFreshCompanion();
+				boolean typed = metadata == Role.POSTING_META
+						&& (base.summaries().needsFreshCompanion() || base.summaries().hasRankTable());
 				int version = typed ? COMPACT_COMPANION_VERSION : postingVersion();
 				try (var postings = new LmdbSnapshotSection.Writer(output, account, version)) {
 					output.write(PostingSemantics.stamp(version));
@@ -547,14 +549,7 @@ final class LmdbSnapshotFiles {
 					result = LmdbSnapshotCodec.read(input, revision, coverage, budget, regionBytes, projection, routing,
 							split);
 					work.restore.descriptorDecodeNanos += work.restore.decodeClock() - started;
-					if (work.stalePostings && work.hasReplay && result.summaries() != null) {
-						// The codec has authenticated even the skipped posting bytes. Never carry
-						// parent lexical positions through replay. The final geometry gets fresh facts.
-						var obsolete = result.summaries();
-						result.attachSummaries(null);
-						obsolete.close();
-						result.lexicalFinished("unavailable");
-					}
+
 				}
 				if (routing != null) {
 					routing.decoded(result);

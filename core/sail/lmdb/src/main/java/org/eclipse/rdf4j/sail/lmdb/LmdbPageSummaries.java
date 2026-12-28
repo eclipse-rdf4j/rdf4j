@@ -39,6 +39,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.ShardResult;
  * entry is unknown. A rewrite can also retain root facts when every weight and page boundary is preserved.
  */
 final class LmdbPageSummaries implements AutoCloseable {
+	// Negative tags cannot alias owner slots. A rank table follows all mandatory posting allocations.
+	private static final int RANK_TABLE_V1 = 0xD24B0001;
 	private static final int GROUP = LEXICAL_GROUP_PAGES;
 	private static final int BASIC_WORDS = 6;
 	static final int LITERAL_WORDS = 12;
@@ -231,6 +233,24 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return false;
 	}
 
+	private boolean rankOwner(int slot) {
+		var plane = planes[slot];
+		return slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && postingOwner(slot)
+				&& plane.changes == null && plane.known == plane.pages && plane.literals == plane.pages
+				&& plane.characters != null && plane.characters.literalRanks() != null;
+	}
+
+	boolean hasRankTable() {
+		if (LmdbTrigramIndex.unicodeEnabled()) {
+			for (int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT; slot < planes.length; slot += 4) {
+				if (rankOwner(slot)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	// Both kinds are omitted from a fresh primary. Derived mixed owners have no additive
 	// character proof, so only their posting payload belongs in the typed companion.
 	boolean needsFreshCompanion() {
@@ -283,6 +303,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			owner.writeRecovered(out);
 			any = true;
+		}
+		// The same owner may have both a repaired trigram section and a rank map. Keep
+		// independent slot order and authenticate both against the same immutable parent.
+		if (compactStamp != null && hasRankTable()) {
+			out.writeInt(RANK_TABLE_V1);
+			for (int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT; slot < planes.length; slot += 4) {
+				if (rankOwner(slot)) {
+					out.writeInt(slot);
+					out.postings.write(planes[slot].characters.literalRanks()::writeSnapshot);
+					any = true;
+				}
+			}
 		}
 		LmdbSnapshotCodec.check(any);
 		out.writeInt(-1);
@@ -596,6 +628,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 					if (repaired == null || !repaired.hasTrigrams() && !repaired.hasCompactPostings()) {
 						return false;
 					}
+					// Repair preserves the exact key domain. Ordinary folds cannot assume this.
+					if (source.changes == null && source.characters.literalRanks() != null) {
+						repaired.adoptLiteralRanks(source.characters.literalRanks().retain());
+					}
 					retained = target.changes == null ? repaired.bytes() : target.changes.bytes();
 				}
 				target.firstSlot = source.firstSlot;
@@ -687,11 +723,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging)) {
 			var pending = new LmdbTrigramIndex[planes.length];
 			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
+			LmdbLiteralRanks[] ranks = null;
+			Charge rankDirectory = null;
 			var stale = typed ? new byte[planes.length] : null;
 			try {
 				int last = -1;
 				long total = bytes;
-				for (int slot = in.readInt(); slot != -1; slot = in.readInt()) {
+				int next = in.readInt();
+				for (; next >= 0; next = in.readInt()) {
+					int slot = next;
 					LmdbSnapshotCodec.checkCancelled();
 					LmdbSnapshotCodec.check(slot > last && slot < planes.length);
 					var plane = planes[slot];
@@ -745,7 +785,49 @@ final class LmdbPageSummaries implements AutoCloseable {
 					total += size;
 					last = slot;
 				}
-				LmdbSnapshotCodec.check(last >= 0 && in.read() == -1 && in.payload().position() == in.payload().size());
+				if (typed && next == RANK_TABLE_V1) {
+					// Only incoming explicit slots have rank data. A reader without room for the
+					// optional directory still verifies every frame and installs the posting owners.
+					rankDirectory = account.tryChargeSearchDirectory(32L + 8L * (planes.length / 4));
+					if (rankDirectory != null) {
+						ranks = new LmdbLiteralRanks[planes.length / 4];
+						rankDirectory.searchArrayAllocated();
+					}
+					var staged = ranks;
+					last = -1;
+					for (next = in.readInt(); next >= 0; next = in.readInt()) {
+						LmdbSnapshotCodec.checkCancelled();
+						LmdbSnapshotCodec.check(next > last && next < planes.length
+								&& next % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && postingOwner(next));
+						int slot = next;
+						last = slot;
+						var plane = planes[slot];
+						var owner = plane.characters;
+						LmdbSnapshotCodec.check(plane.changes == null && plane.known == plane.pages
+								&& plane.literals == plane.pages && owner != null && owner.literalRanks() == null
+								&& owner.covers(base.csfBase().quadCount(slot / 4, slot % 4)));
+						// Rank coordinates depend on the authenticated parent, not the gram codec.
+						if (staged == null) {
+							work.refusedRanks = true;
+							in.postings.skip();
+							continue;
+						}
+						var keys = base.keyDomain(slot / 4, slot % 4);
+						in.postings.readOptional(section -> {
+							staged[slot / 4] = LmdbLiteralRanks.readSnapshot(section, account, keys);
+							return true;
+						});
+						if (staged[slot / 4] == null) {
+							work.refusedRanks = true;
+						} else {
+							long size = staged[slot / 4].bytes();
+							LmdbSnapshotCodec.check(total <= Long.MAX_VALUE - size);
+							total += size;
+						}
+					}
+				}
+				LmdbSnapshotCodec.check(next == -1 && last >= 0 && in.read() == -1
+						&& in.payload().position() == in.payload().size());
 				LmdbSnapshotCodec.checkCancelled();
 				// Borrowers follow their owner in the descriptor. Visit them before transferring
 				// ownership so each distinct plane includes the index in its local size exactly once.
@@ -753,11 +835,20 @@ final class LmdbPageSummaries implements AutoCloseable {
 					var plane = planes[i];
 					if (plane != null && plane.sharesCharacters() && (plane.firstSlot < 0 || plane.firstSlot == i)) {
 						int source = plane.characterSource;
+						if (ranks != null && source % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+								&& ranks[source / 4] != null) {
+							plane.bytes += ranks[source / 4].bytes();
+						}
 						if (pending[source] != null) {
 							plane.bytes += pending[source].bytes();
 						} else if (typed && compact[source] != null) {
 							plane.bytes += compact[source].bytes();
 						}
+					}
+					if (ranks != null && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && ranks[i / 4] != null) {
+						plane.bytes += ranks[i / 4].bytes();
+						plane.characters.adoptLiteralRanks(ranks[i / 4]);
+						ranks[i / 4] = null;
 					}
 					if (typed && compact[i] != null) {
 						plane.bytes += compact[i].bytes();
@@ -777,6 +868,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				bytes = total;
 			} finally {
+				if (rankDirectory != null) {
+					rankDirectory.close();
+				}
+				if (ranks != null) {
+					for (var rank : ranks) {
+						if (rank != null) {
+							rank.close();
+						}
+					}
+				}
 				if (typed) {
 					for (var recovered : compact) {
 						if (recovered != null) {

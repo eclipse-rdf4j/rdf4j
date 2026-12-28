@@ -185,6 +185,10 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	// Called only before the restored table is published, after every extent and both EOFs are verified.
+	void adoptLiteralRanks(LmdbLiteralRanks owned) {
+		literalRanks = owned;
+	}
+
 	void adoptRecovered(LmdbTrigramIndex owned) {
 		trigrams = owned;
 		postingRepair = RECOVERED;
