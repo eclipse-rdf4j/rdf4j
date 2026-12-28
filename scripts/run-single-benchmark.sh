@@ -467,6 +467,7 @@ mvn_cmd_single_threaded=(mvn "${mvn_common_args[@]}" "${mvn_goals[@]}")
 
 benchmark_pattern=""
 jmh_args=()
+launcher_args=()
 if [[ -z "${main_class}" ]]; then
         benchmark_pattern="${benchmark_class}.${benchmark_method}"
         jmh_args=(-wi "${warmup_iterations}" -i "${measurement_iterations}" -f "${forks}")
@@ -476,11 +477,13 @@ if [[ -z "${main_class}" ]]; then
         for param in ${benchmark_params[@]+"${benchmark_params[@]}"}; do
                 jmh_args+=(-p "${param}")
         done
-        for arg in ${jvm_args[@]+"${jvm_args[@]}"}; do
-                jmh_args+=("-jvmArgsAppend" "${arg}")
-        done
-        for arg in ${profiling_jvm_args[@]+"${profiling_jvm_args[@]}"}; do
-                jmh_args+=("-jvmArgsAppend" "${arg}")
+        # Without a fork, JMH cannot apply -jvmArgsAppend to its already running VM.
+        for arg in ${jvm_args[@]+"${jvm_args[@]}"} ${profiling_jvm_args[@]+"${profiling_jvm_args[@]}"}; do
+                if [[ "$forks" == 0 ]]; then
+                        launcher_args+=("$arg")
+                else
+                        jmh_args+=("-jvmArgsAppend" "$arg")
+                fi
         done
         for arg in ${jmh_extra_args[@]+"${jmh_extra_args[@]}"}; do
                 jmh_args+=("${arg}")
@@ -750,6 +753,32 @@ run_maven_packaging_command() {
         return "${status}"
 }
 
+# Adding a root module can expand a graph that the caller explicitly limited.
+module_graph_limited() {
+        local arg next_options=false
+        case "${JAVA_TOOL_OPTIONS:-} ${_JAVA_OPTIONS:-} ${JDK_JAVA_OPTIONS:-}" in
+                *--limit-modules*) return 0 ;;
+        esac
+        for arg in ${jvm_args[@]+"${jvm_args[@]}"}; do
+                case "$arg" in
+                        --limit-modules|--limit-modules=*) return 0 ;;
+                esac
+        done
+        for arg in ${jmh_extra_args[@]+"${jmh_extra_args[@]}"}; do
+                if $next_options; then
+                        [[ "$arg" == *--limit-modules* ]] && return 0
+                        next_options=false
+                        continue
+                fi
+                case "$arg" in
+                        -jvmArgs*=*--limit-modules*|--jvmArgs*=*--limit-modules*) return 0 ;;
+                        -jvmArgs*=*|--jvmArgs*=*) ;;
+                        -jvmArgs*|--jvmArgs*) next_options=true ;;
+                esac
+        done
+        return 1
+}
+
 configure_jmh_vector() {
         local vector_option=$1 fork_java="" arg
         # A raw JMH -jvm can select a different image for the fork.
@@ -785,18 +814,18 @@ configure_jmh_vector() {
 
 build_java_command() {
         local benchmark_jar="$1" vector_option=""
-        if ! ${dry_run}; then
+        if ! ${dry_run} && ! module_graph_limited; then
                 vector_option=$("${SCRIPT_DIR}/java-vector-option.sh" java)
+                if [[ -z "${main_class}" ]]; then
+                        configure_jmh_vector "$vector_option"
+                fi
         fi
         if [[ -n "${main_class}" ]]; then
                 java_cmd=(java ${vector_option:+"$vector_option"} ${jvm_args[@]+"${jvm_args[@]}"}
                         ${profiling_jvm_args[@]+"${profiling_jvm_args[@]}"}
                         -cp "${benchmark_jar}" "${main_class}" ${main_args[@]+"${main_args[@]}"})
         else
-                if ! ${dry_run}; then
-                        configure_jmh_vector "$vector_option"
-                fi
-                java_cmd=(java -jar "${benchmark_jar}" "${jmh_args[@]}" "${benchmark_pattern}")
+                java_cmd=(java ${launcher_args[@]+"${launcher_args[@]}"} -jar "${benchmark_jar}" "${jmh_args[@]}" "${benchmark_pattern}")
         fi
 }
 

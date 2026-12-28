@@ -84,6 +84,12 @@ printf '%s\\n' "$0" "$JDK_JAVA_OPTIONS" "$@"
             self.assertEqual(OPTION in result, available)
             self.assertIn("-Dexisting=yes", result)
 
+        self.install(self.bin, True)
+        result = self.invoke("run-single-benchmark.sh", "--module", "module", "--main-class", "example.Main",
+                             "--no-build", "--jvm-arg", "--limit-modules", "--jvm-arg", "java.se")
+        self.assertNotIn(OPTION, result)
+        self.assertIn("--limit-modules", result)
+
     def test_dry_run_does_not_execute_the_requested_fork(self):
         fork = self.root / "alternate"
         marker = self.root / "started"
@@ -93,19 +99,51 @@ printf '%s\\n' "$0" "$JDK_JAVA_OPTIONS" "$@"
                     "--class", "Probe", "--method", "check", "--", "-jvm", str(fork))
         self.assertFalse(marker.exists())
 
-    def test_jmh_uses_selected_fork_runtime(self):
+    def prepare_jmh(self):
         target = self.root / "module/target"
         target.mkdir()
         with zipfile.ZipFile(target / "jmh.jar", "w") as jar:
             jar.writestr("META-INF/MANIFEST.MF", "Main-Class: org.openjdk.jmh.Main\n")
         self.env.update(TMPDIR=str(self.root), RDF4J_BENCHMARK_PLAN_GUARD="false",
                         RDF4J_BENCHMARK_SKIP_FORK_SOCKET_PREFLIGHT="true")
+        self.install(self.bin, True)
+        return ("run-single-benchmark.sh", "--module", "module", "--no-build",
+                "--class", "Probe", "--method", "check")
+
+    def test_jmh_zero_forks_applies_options_to_launcher(self):
+        args = self.prepare_jmh()
+        options = ["-Drdf4j.lmdb.vector.enabled=true", "-Dvalue=two words"]
+        for forks in ("0", "1"):
+            with self.subTest(forks=forks):
+                result = self.invoke(*args, "--forks", forks, "--jvm-arg", options[0], "--jvm-arg", options[1])
+                jar = result.index("-jar")
+                self.assertEqual(result.count("-jvmArgsAppend"), 0 if forks == "0" else 2)
+                for option in options:
+                    self.assertEqual(result.count(option), 1)
+                    self.assertEqual(result.index(option) < jar, forks == "0")
+                self.assertIn(OPTION, " ".join(result))
+
+    def test_benchmark_respects_module_limits(self):
+        args = self.prepare_jmh()
+        limit = "--limit-modules=java.se,jdk.unsupported"
+        for extra in (("--jvm-arg", limit), ("--forks", "0", "--jvm-arg", limit),
+                      ("--", "-jvmArgs", "-Xmx256m " + limit),
+                      ("--", "-jvmArgsAppend=--limit-modules java.se"),
+                      ("--", "-jvm", str(self.home / "java"), "-jvmArgsPrepend", limit)):
+            with self.subTest(extra=extra):
+                result = " ".join(self.invoke(*args, *extra))
+                self.assertIn("--limit-modules", result)
+                self.assertNotIn(OPTION, result)
+        self.env["JDK_JAVA_OPTIONS"] += " " + limit
+        self.assertNotIn(OPTION, " ".join(self.invoke(*args)))
+
+    def test_jmh_uses_selected_fork_runtime(self):
+        args = self.prepare_jmh()
         for launcher, fork in ((False, True), (True, False), (True, True), (False, False)):
             with self.subTest(launcher=launcher, fork=fork):
                 self.install(self.bin, launcher)
                 self.install(self.home, fork)
-                result = self.invoke("run-single-benchmark.sh", "--module", "module", "--no-build",
-                                     "--class", "Probe", "--method", "check", "--jvm-arg", "-Xmx128m",
+                result = self.invoke(*args, "--jvm-arg", "-Xmx128m",
                                      "--", "-jvm", str(self.home / "java"))
                 self.assertEqual(OPTION in " ".join(result), fork)
                 self.assertIn("-Dexisting=yes", " ".join(result))
