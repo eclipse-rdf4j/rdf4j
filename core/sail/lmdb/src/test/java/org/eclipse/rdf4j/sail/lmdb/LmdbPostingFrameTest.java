@@ -217,6 +217,30 @@ class LmdbPostingFrameTest {
 				costs.assertThat(roots).as(expression + " root probes").isBetween(1L, 8193L);
 				costs.assertThat(skipped * 4096 + ids).as(expression + " full stream").isEqualTo(65537L);
 				costs.assertThat(skipped).as(expression + " skipped frames").isBetween(14L, 16L);
+				for (boolean grouped : new boolean[] { true, false }) {
+					String sparql = "SELECT " + (grouped ? "?lang " : "") + "(COUNT(*) AS ?n) WHERE {"
+							+ " ?s <urn:label> ?o FILTER(CONTAINS(" + expression + ",'" + NEEDLE + "')) }"
+							+ (grouped ? " GROUP BY (LANG(?o) AS ?lang)" : "");
+					var aggregate = (SailTupleQuery) connection.prepareTupleQuery(sparql);
+					aggregate.setLmdbResultCacheRequested(false);
+					aggregate.setIncludeInferred(false);
+					var execution = aggregate.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					long skippedFrames = work(execution, "lexicalPostingFramesSkippedActual");
+					long candidates = work(execution, "lexicalTrigramPostingIdsActual");
+					String metric = grouped ? "predicateLanguageGroupsActual" : "predicatePostingCountsActual";
+					reporter.publishEntry(sparql, "frames skipped=" + skippedFrames + ", posting IDs=" + candidates);
+					costs.assertThat(work(execution, metric)).as(sparql).isOne();
+					costs.assertThat(skippedFrames).as(sparql).isBetween(14L, 16L);
+					costs.assertThat(candidates + 4096 * skippedFrames).as(sparql).isEqualTo(65537L);
+					try (var rows = aggregate.evaluate()) {
+						var row = rows.next();
+						assertThat(row.getValue("n").stringValue()).isEqualTo("2");
+						if (grouped) {
+							assertThat(row.getValue("lang").stringValue()).isEqualTo("en");
+						}
+						assertThat(rows.hasNext()).isFalse();
+					}
+				}
 			}
 			costs.assertAll();
 			var either = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s WHERE { ?s <urn:label> ?o "

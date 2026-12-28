@@ -308,7 +308,8 @@ final class LmdbNativeLexicalPageBounds {
 						return null;
 					}
 				} else if (!language.absent()) {
-					var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
+					var candidates = LmdbNativeLexicalCandidates.resolvePage(view, recipe, row,
+							LmdbNativeLexicalCandidates.Start.match(filter), memory);
 					if (candidates == null) {
 						return null;
 					}
@@ -775,7 +776,8 @@ final class LmdbNativeLexicalPageBounds {
 					long hits = union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
 					if (hits < 0 && (recipe != null || union != null)) {
 						var candidates = union != null ? union.resolve(view, row)
-								: LmdbNativeLexicalCandidates.resolve(view, recipe, row, null, 0, start);
+								: LmdbNativeLexicalCandidates.resolvePage(view, recipe, row,
+										start == null ? LmdbNativeLexicalCandidates.Start.match(input) : start, memory);
 						if (candidates != null) {
 							candidates.useLanguageMembership(pattern, guard, row);
 							long total = 0;
