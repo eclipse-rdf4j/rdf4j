@@ -41,6 +41,12 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @Isolated
 @DefaultLocale("en")
@@ -104,6 +110,69 @@ class LmdbUnicodeQueryAccessTest {
 	}
 
 	private static final int LOWER_KEYS = 8192;
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void restoreReportsDeferredPricing(@TempDir File directory) throws Exception {
+		// One Unicode owner with more than 256 different windows per label. No letters means
+		// no ordinary phrase directory. The repeated prefix keeps the probe common in every group.
+		var prefix = new StringBuilder("!@#");
+		for (int i = 100; i < 250; i++) {
+			prefix.append(i);
+		}
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			seedFolded(directory, generic, LOWER_KEYS, PREDICATE, 1,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL),
+					i -> VF.createLiteral(prefix.toString() + i, "en"));
+		} finally {
+			oracle.shutDown();
+		}
+
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+				.setInlineLiterals(false)
+				.setValueOverlayEnabled(false));
+		var repository = new SailRepository(store);
+		var logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		LmdbDirectAdjacencyStore direct;
+		try {
+			events.start();
+			logger.addAppender(events);
+			logger.setLevel(Level.INFO);
+			repository.init();
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			var base = direct.publishedStateForTest().base();
+			var plane = base.eager(base.bindPredicate(backing.valueStore().getId(VF.createIRI(PREDICATE))),
+					LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			// The on-demand profiler declines after 1,024 segments. A price here requires the directory.
+			var price = plane.characters.profile("!@#", false);
+			assertThat(price).isNotNull();
+			assertThat(price.minimumReads()).isGreaterThan(1024);
+			long directoryBytes = 256L + (1 << 18) * Character.BYTES;
+			assertThat(events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(line -> line.startsWith("Restored LMDB adjacency checkpoint for " + directory)))
+							.singleElement()
+							.satisfies(line -> assertThat(line)
+									.contains("lexical=restored,", "lexicalBytes=" + base.summaries().bytes + ",")
+									.contains("pricingBytes=" + directoryBytes + ",")
+									.containsPattern("\\bpricingNanos=[1-9][0-9]*\\b"));
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			repository.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
 
 	@ParameterizedTest
 	@ValueSource(ints = { 128, LOWER_KEYS })

@@ -299,9 +299,19 @@ final class LmdbAdjacencyCheckpoint {
 				LmdbSnapshotCodec.check(values.allowsAdjacencyCheckpoint());
 			}
 			boolean extend = supplement && index.summaries().admitMissingOwners(index, reference != null);
+			long pricingBytes = 0;
+			long pricingNanos = 0;
 			if (replayBytes == 0 && !extend && !work.repairCompact && !work.stalePostings
 					&& index.summaries() != null) {
-				index.summaries().priceRestoredRegions();
+				work.phase = "pricing";
+				var summaries = index.summaries();
+				long before = summaries.bytes;
+				long pricingStart = System.nanoTime();
+				summaries.priceRestoredRegions();
+				pricingNanos = System.nanoTime() - pricingStart;
+				// Count the private image's growth once, excluding scratch and unrelated readers.
+				pricingBytes = summaries.bytes - before;
+				restoredLexical = index.lexicalDiagnostics();
 			}
 			synchronized (this) {
 				if (stopping || requireExistingPostings && startupSeal != StartupSeal.DEFERRED) {
@@ -337,13 +347,13 @@ final class LmdbAdjacencyCheckpoint {
 			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, projection={}{}, replayBytes={}, journalNanos={}, "
 					+ "imageNanos={}, replayNanos={}, synopsisNanos={}, projectionRepair={}, projectionNanos={}, "
-					+ "momentRepair={}, numericRepair={}, statisticsNanos={}, {}",
+					+ "momentRepair={}, numericRepair={}, statisticsNanos={}, {}, pricingBytes={}, pricingNanos={}",
 					account.repositoryId(), replayBytes, elapsed(start), work.descriptorBytes, work.payloadBytes,
 					restoredProjection, restoredLexical, replayBytes, imageStart - start, imageNanos, replayNanos,
 					synopsisNanos, projectionRepair, projectionNanos,
 					!moments ? "skipped" : stats.tracksFanout() ? "rebuilt" : "refused",
 					!numeric ? "skipped" : stats.tracksIntegers() ? "rebuilt" : "refused", statisticsNanos,
-					work.restore);
+					work.restore, pricingBytes, pricingNanos);
 			return index;
 		} catch (LmdbAdjacencyBuildInvalidatedException invalidated) {
 			throw invalidated;
