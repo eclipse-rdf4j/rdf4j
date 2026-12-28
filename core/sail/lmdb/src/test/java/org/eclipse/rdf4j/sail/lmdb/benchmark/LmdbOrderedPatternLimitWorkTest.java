@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -23,8 +24,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -383,17 +386,323 @@ class LmdbOrderedPatternLimitWorkTest {
 	private void assertScannedAtMost(String query, long mostRows, long mostRowsWithoutAdjacency) {
 		assertAll(stores.keySet().stream().<Executable>map(name -> () -> {
 			try (RepositoryConnection connection = stores.get(name).getConnection()) {
-				TupleQuery prepared = connection.prepareTupleQuery(query);
-				Explanation plan = prepared.explain(Explanation.Level.Telemetry);
-				long scanned = SCANNED.matcher(plan.toString())
-						.results()
-						.mapToLong(match -> Long.parseLong(match.group(1)))
-						.sum();
-				assertThat(scanned).as("%s: rows read from the index by %s\n%s", name, query, plan)
-						.isPositive()
-						.isLessThanOrEqualTo(
-								name.startsWith("adjacency=false") ? mostRowsWithoutAdjacency : mostRows);
+				assertScannedAtMost(name, connection, query,
+						name.startsWith("adjacency=false") ? mostRowsWithoutAdjacency : mostRows);
 			}
 		}));
+	}
+
+	private static void assertScannedAtMost(String name, RepositoryConnection connection, String query,
+			long mostRows) {
+		TupleQuery prepared = connection.prepareTupleQuery(query);
+		Explanation plan = prepared.explain(Explanation.Level.Telemetry);
+		long scanned = SCANNED.matcher(plan.toString())
+				.results()
+				.mapToLong(match -> Long.parseLong(match.group(1)))
+				.sum();
+		assertThat(scanned).as("%s: rows read from the index by %s\n%s", name, query, plan)
+				.isPositive()
+				.isLessThanOrEqualTo(mostRows);
+	}
+
+	/** A store of its own for one test, and the oracle with the same statements. */
+	private static final class Pair implements AutoCloseable {
+		private final String name;
+		private final boolean adjacency;
+		private final LmdbStore store;
+		private final SailRepository actual;
+		private final SailRepository oracle = new SailRepository(new MemoryStore());
+
+		private Pair(File directory, String indexes, boolean adjacency) {
+			this.name = indexes + ", adjacency=" + adjacency;
+			this.adjacency = adjacency;
+			store = new LmdbStore(directory, new LmdbStoreConfig(indexes)
+					.setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(adjacency)
+					.setForceSync(false));
+			actual = new SailRepository(store);
+			actual.init();
+			oracle.init();
+		}
+
+		private void update(Consumer<RepositoryConnection> change) {
+			for (SailRepository repository : List.of(actual, oracle)) {
+				try (RepositoryConnection connection = repository.getConnection()) {
+					connection.begin();
+					change.accept(connection);
+					connection.commit();
+				}
+			}
+			assertThat(LmdbFrontierTestAccess.settle(store, 120, TimeUnit.SECONDS)).as(name).isTrue();
+			if (adjacency) {
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).as(name).isTrue();
+			}
+		}
+
+		private void sameRows(String query) {
+			try (RepositoryConnection connection = actual.getConnection();
+					RepositoryConnection expected = oracle.getConnection()) {
+				assertSameRows(name, connection, expected, query);
+			}
+		}
+
+		private void scannedAtMost(String query, long mostRows) {
+			try (RepositoryConnection connection = actual.getConnection()) {
+				assertScannedAtMost(name, connection, query, mostRows);
+			}
+		}
+
+		@Override
+		public void close() {
+			actual.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	private static void addUnique(RepositoryConnection connection, int subjects) {
+		List<Integer> shuffled = new ArrayList<>();
+		for (int i = 0; i < subjects; i++) {
+			shuffled.add(i);
+		}
+		Collections.shuffle(shuffled, new Random(20261227L));
+		for (int i : shuffled) {
+			connection.add(VF.createIRI("urn:s:" + i), predicate("unique"), VF.createLiteral(i - subjects / 2));
+		}
+	}
+
+	private static String unique(String modifier) {
+		return "SELECT ?s ?o WHERE { ?s <urn:unique> ?o } " + modifier;
+	}
+
+	/** The bounds of {@link #orderedObjectsStopAtTheLimit} hold unchanged for ten times the rows. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void theRowsReadDoNotGrowWithTheStore(boolean adjacency, @TempDir File directory) {
+		try (Pair pair = new Pair(directory, "spoc,posc,ospc", adjacency)) {
+			pair.update(connection -> addUnique(connection, 10 * SUBJECTS));
+			assertAll(
+					() -> pair.sameRows(unique("ORDER BY ?o LIMIT 10")),
+					() -> pair.scannedAtMost(unique("ORDER BY ?o LIMIT 10"), adjacency ? 10 : 70),
+					() -> pair.sameRows(unique("ORDER BY ?o OFFSET 25 LIMIT 10")),
+					() -> pair.scannedAtMost(unique("ORDER BY ?o OFFSET 25 LIMIT 10"), adjacency ? 35 : 70),
+					() -> pair.sameRows(unique("ORDER BY DESC(?o) LIMIT 10")),
+					() -> pair.scannedAtMost(unique("ORDER BY DESC(?o) LIMIT 10"), 14),
+					() -> pair.sameRows(unique("ORDER BY DESC(?o) OFFSET 25 LIMIT 10")),
+					() -> pair.scannedAtMost(unique("ORDER BY DESC(?o) OFFSET 25 LIMIT 10"), 41));
+		}
+	}
+
+	/**
+	 * What the store records about the objects of a predicate only widens while the store is open. An object that is
+	 * gone must not cost the early stop when the adjacency of the snapshot proves that only integers are left.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "string,false", "string,true", "double,false", "double,true" })
+	void anOddObjectThatWasDeletedDoesNotCostTheEarlyStop(String kind, boolean adjacency, @TempDir File directory) {
+		Literal odd = kind.equals("string") ? VF.createLiteral("0") : VF.createLiteral(0.5D);
+		IRI subject = VF.createIRI("urn:odd");
+		try (Pair pair = new Pair(directory, "spoc,posc,ospc", adjacency)) {
+			pair.update(connection -> addUnique(connection, SUBJECTS));
+			pair.update(connection -> connection.add(subject, predicate("unique"), odd));
+			for (String modifier : List.of("ORDER BY ?o LIMIT 10", "ORDER BY DESC(?o) LIMIT 10")) {
+				pair.sameRows(unique(modifier));
+			}
+			pair.update(connection -> connection.remove(subject, predicate("unique"), odd));
+			pair.sameRows(unique("ORDER BY ?o LIMIT 10"));
+			pair.sameRows(unique("ORDER BY DESC(?o) LIMIT 10"));
+			if (adjacency) {
+				assertAll(() -> pair.scannedAtMost(unique("ORDER BY ?o LIMIT 10"), 10),
+						() -> pair.scannedAtMost(unique("ORDER BY DESC(?o) LIMIT 10"), 14));
+			}
+		}
+	}
+
+	/** The record gives no proof from -2^54 down, although integers are inlined in value order until -2^55. */
+	@Test
+	void anObjectBelowTheRecordedRangeDoesNotCostTheEarlyStop(@TempDir File directory) {
+		try (Pair pair = new Pair(directory, "spoc,posc,ospc", true)) {
+			pair.update(connection -> {
+				addUnique(connection, SUBJECTS);
+				connection.add(VF.createIRI("urn:low"), predicate("unique"), VF.createLiteral(-(1L << 54) - 5L));
+			});
+			pair.sameRows(unique("ORDER BY ?o LIMIT 10"));
+			pair.sameRows(unique("ORDER BY DESC(?o) LIMIT 10"));
+			pair.scannedAtMost(unique("ORDER BY ?o LIMIT 10"), 10);
+		}
+	}
+
+	/** Each set crosses one border: of the recorded proof, of the inlined integers, and of the 64-bit integers. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void integersAtTheBordersOfTheirIdsKeepTheirOrder(boolean adjacency, @TempDir File directory) {
+		Map<String, List<BigInteger>> borders = new LinkedHashMap<>();
+		borders.put("inside", List.of(power(54).negate(), power(55).subtract(BigInteger.ONE), power(54)));
+		borders.put("proof", List.of(power(54).negate(), power(54).negate().subtract(BigInteger.ONE), power(54)));
+		borders.put("inlined", List.of(power(55).negate(), power(55).negate().subtract(BigInteger.ONE), power(55),
+				power(55).subtract(BigInteger.ONE)));
+		borders.put("long", List.of(power(63).negate(), power(63).negate().subtract(BigInteger.ONE), power(63),
+				power(63).subtract(BigInteger.ONE)));
+		try (Pair pair = new Pair(directory, "spoc,posc,ospc", adjacency)) {
+			pair.update(connection -> borders.forEach((name, values) -> {
+				for (int i = -20; i <= 20; i++) {
+					connection.add(VF.createIRI("urn:s:" + i), predicate(name), VF.createLiteral(i));
+				}
+				for (BigInteger value : values) {
+					connection.add(VF.createIRI("urn:border:" + value), predicate(name), VF.createLiteral(value));
+				}
+			}));
+			for (String name : borders.keySet()) {
+				for (String key : List.of("?o ?s", "DESC(?o) ?s")) {
+					for (int limit : new int[] { 1, 3, 10, 44 }) {
+						pair.sameRows("SELECT ?s ?o WHERE { ?s <urn:" + name + "> ?o } ORDER BY " + key + " LIMIT "
+								+ limit);
+					}
+				}
+			}
+		}
+	}
+
+	private static BigInteger power(int exponent) {
+		return BigInteger.ONE.shiftLeft(exponent);
+	}
+
+	/** Equal numbers of different integer datatypes tie, so a later key decides between them. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void equalIntegersOfDifferentDatatypesTieUnderALimit(boolean adjacency, @TempDir File directory) {
+		List<CoreDatatype.XSD> datatypes = List.of(CoreDatatype.XSD.INTEGER, CoreDatatype.XSD.LONG,
+				CoreDatatype.XSD.INT, CoreDatatype.XSD.SHORT, CoreDatatype.XSD.BYTE);
+		try (Pair pair = new Pair(directory, "spoc,posc,ospc", adjacency)) {
+			pair.update(connection -> {
+				for (int i = 0; i < 40; i++) {
+					for (int type = 0; type < datatypes.size(); type++) {
+						connection.add(VF.createIRI("urn:s:" + (i * 7 + type * 3) % 11 + ":" + i + ":" + type),
+								predicate("ties"), VF.createLiteral("" + (i - 20), datatypes.get(type)));
+					}
+				}
+			});
+			for (String key : List.of("?o", "DESC(?o)", "?o ?s", "DESC(?o) ?s", "?o DESC(?s)", "DESC(?o) DESC(?s)")) {
+				for (String window : List.of("LIMIT 3", "LIMIT 7", "OFFSET 4 LIMIT 9", "OFFSET 98 LIMIT 13")) {
+					pair.sameRows("SELECT ?s ?o WHERE { ?s <urn:ties> ?o } ORDER BY " + key + " " + window);
+				}
+			}
+		}
+	}
+
+	/** A reader keeps the order of its own snapshot, and only a later one sees the objects that need a sort. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aConcurrentWriterDoesNotChangeTheOrderOfAnOpenSnapshot(boolean adjacency, @TempDir File directory) {
+		try (Pair pair = new Pair(directory, "spoc,posc,ospc", adjacency)) {
+			pair.update(connection -> addUnique(connection, SUBJECTS));
+			List<String> queries = List.of(unique("ORDER BY ?o LIMIT 10"), unique("ORDER BY DESC(?o) LIMIT 10"));
+			try (RepositoryConnection reader = pair.actual.getConnection();
+					RepositoryConnection snapshot = pair.oracle.getConnection()) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				List<List<String>> before = new ArrayList<>();
+				for (String query : queries) {
+					before.add(rows(snapshot, query, true));
+				}
+				// Pins the snapshot without asking about the order yet.
+				assertThat(reader.hasStatement(VF.createIRI("urn:s:0"), predicate("unique"), null, true)).isTrue();
+				for (SailRepository repository : List.of(pair.actual, pair.oracle)) {
+					try (RepositoryConnection writer = repository.getConnection()) {
+						writer.begin();
+						IRI subject = VF.createIRI("urn:late");
+						writer.add(subject, predicate("unique"), VF.createLiteral(-SUBJECTS / 2 + 0.5D));
+						writer.add(subject, predicate("unique"), VF.createLiteral(SUBJECTS / 2 - 1.5D));
+						writer.add(subject, predicate("unique"), VF.createLiteral(new BigDecimal("-90000.5")));
+						writer.remove(VF.createIRI("urn:s:1"), predicate("unique"), null);
+						writer.commit();
+					}
+				}
+				for (int i = 0; i < queries.size(); i++) {
+					assertThat(rows(reader, queries.get(i), true)).as(pair.name + ": the open snapshot")
+							.isEqualTo(before.get(i));
+				}
+				queries.forEach(pair::sameRows);
+				for (int i = 0; i < queries.size(); i++) {
+					assertThat(rows(reader, queries.get(i), true)).as(pair.name + ": the open snapshot, again")
+							.isEqualTo(before.get(i));
+				}
+				reader.commit();
+			}
+			queries.forEach(pair::sameRows);
+		}
+	}
+
+	/**
+	 * Where no index has the predicate ahead of the object, only the adjacency has the order, and only forwards. With
+	 * one, a descending key finds it although the subject comes first in the index of an unordered scan.
+	 */
+	@ParameterizedTest
+	@CsvSource(delimiter = '|', value = { "spoc|10|", "ospc|10|", "spoc,ospc|10|", "spoc,opsc|10|",
+			"spoc,psoc,posc|10|14", "spoc,posc,psoc|10|14" })
+	void theAvailableIndexesDecideWhichDirectionStopsEarly(String indexes, long ascending, Long descending,
+			@TempDir File directory) {
+		// The adjacency is built from an index in the order of the subjects and one in the order of the objects.
+		boolean buildable = indexes.contains("opsc") || indexes.contains("posc");
+		for (boolean adjacency : buildable ? new boolean[] { false, true } : new boolean[] { false }) {
+			try (Pair pair = new Pair(new File(directory, "" + adjacency), indexes, adjacency)) {
+				pair.update(connection -> addUnique(connection, SUBJECTS));
+				pair.sameRows(unique("ORDER BY ?o LIMIT 10"));
+				pair.sameRows(unique("ORDER BY DESC(?o) LIMIT 10"));
+				pair.sameRows(unique("ORDER BY DESC(?o) ?s OFFSET 25 LIMIT 10"));
+				if (adjacency) {
+					pair.scannedAtMost(unique("ORDER BY ?o LIMIT 10"), ascending);
+				}
+				if (descending != null) {
+					pair.scannedAtMost(unique("ORDER BY DESC(?o) LIMIT 10"), descending);
+				}
+			}
+		}
+	}
+
+	/** The best index of an unordered scan has the subject ahead of the object in all of these stores but the first. */
+	@ParameterizedTest
+	@ValueSource(strings = { "spoc,posc", "spoc,psoc,posc", "spoc,posc,psoc", "spoc,opsc" })
+	void theOrderOfTheKeyReachesEveryConsumer(String indexes, @TempDir File directory) {
+		try (Pair pair = new Pair(directory, indexes, true)) {
+			pair.update(connection -> {
+				addUnique(connection, SUBJECTS);
+				for (int i = 0; i < SUBJECTS; i++) {
+					IRI subject = VF.createIRI("urn:s:" + i);
+					connection.add(subject, predicate("label"), VF.createLiteral("label " + i % 7));
+					connection.add(subject, predicate("weight"), VF.createLiteral(i * 0.5D));
+				}
+			});
+			assertAll(List.of(
+					"SELECT ?s ?o WHERE { ?s <urn:unique> ?o } ORDER BY ?o LIMIT 3",
+					"SELECT DISTINCT ?s ?o WHERE { ?s <urn:unique> ?o } ORDER BY ?o LIMIT 3",
+					"SELECT ?s ?o WHERE { ?s <urn:unique> ?o FILTER(STRENDS(STR(?s), \"7\")) } ORDER BY ?o LIMIT 3",
+					"SELECT ?s ?o ?l WHERE { ?s <urn:unique> ?o . ?s <urn:label> ?l } ORDER BY ?o LIMIT 3",
+					"SELECT ?s ?o ?l WHERE { ?s <urn:unique> ?o . ?s <urn:label> ?l FILTER(STRENDS(STR(?s), \"7\")) } "
+							+ "ORDER BY ?o LIMIT 3",
+					"SELECT ?s ?o ?l WHERE { ?s <urn:unique> ?o OPTIONAL { ?s <urn:label> ?l } } ORDER BY ?o LIMIT 3",
+					// A sum of doubles requires the encounter order of a join that may merge on ?s.
+					"SELECT ?s (SUM(?w) AS ?o) WHERE { ?s <urn:unique> ?v . ?s <urn:weight> ?w } GROUP BY ?s "
+							+ "ORDER BY ?s LIMIT 50")
+					.stream()
+					.<Executable>map(query -> () -> pair.sameRows(query)));
+		}
+	}
+
+	/** A descending key of one graph is read in the index that also has the graph ahead of the object. */
+	@Test
+	void aDescendingKeyOfOneGraphPassesNoRowsOfTheOthers(@TempDir File directory) {
+		try (Pair pair = new Pair(directory, "spoc,posc,cpos", false)) {
+			pair.update(connection -> {
+				for (int i = 0; i < SUBJECTS; i++) {
+					connection.add(VF.createIRI("urn:s:" + i), predicate("unique"), VF.createLiteral(i),
+							VF.createIRI("urn:graph:" + i / (SUBJECTS / 4)));
+				}
+			});
+			for (String key : List.of("?o", "DESC(?o)")) {
+				String query = "SELECT ?s ?o WHERE { GRAPH <urn:graph:1> { ?s <urn:unique> ?o } } ORDER BY " + key
+						+ " LIMIT 10";
+				pair.sameRows(query);
+				pair.scannedAtMost(query, SUBJECTS / 4);
+			}
+		}
 	}
 }

@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeSortPlanning;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -363,9 +364,11 @@ class LmdbBoundedOrderPlanningTest {
 							() -> "bounded heap and full sort must both be priced for this slice\n" + explanation),
 					// Every price is an integer, so the index on the object already has them in value order.
 					() -> assertEquals("orderedValuePrefix",
-							slice.getStringMetricPlanned(TelemetryMetricNames.SELECTED_PHYSICAL_RECIPE)),
+							slice.getStringMetricPlanned(TelemetryMetricNames.SELECTED_PHYSICAL_RECIPE),
+							() -> "planned" + orderState(slice, explanation)),
 					() -> assertEquals("orderedValuePrefix",
-							slice.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE)),
+							slice.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE),
+							() -> "executed" + orderState(slice, explanation)),
 					() -> {
 						String priced = slice.getStringMetricPlanned("optimizer.nativePricedOrderArms");
 						assertTrue(priced.contains("orderedTopK") && priced.contains("orderedFullSort")
@@ -380,6 +383,94 @@ class LmdbBoundedOrderPlanningTest {
 							assertTrue(forced.explain(Explanation.Level.Telemetry).toString().contains(strategy));
 						}
 					});
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/** What the choice between the ordered scan and the heap was made from, for a failure that nobody can repeat. */
+	private static String orderState(Slice slice, Explanation explanation) {
+		return ", modeled nanos=" + slice.getDoubleMetricPlanned("optimizer.nativeModeledNanos") + ", objective="
+				+ slice.getDoubleMetricPlanned("optimizer.costEventObjective") + ", priced="
+				+ slice.getStringMetricPlanned("optimizer.nativePricedOrderArms") + ", deferred="
+				+ slice.getStringMetricPlanned("optimizer.nativeDeferredOrderArms") + ", fallback="
+				+ slice.getStringMetricActual(TelemetryMetricNames.PHYSICAL_FALLBACK_REASON) + "\n" + explanation;
+	}
+
+	/**
+	 * The planner prices the ordered scan for exactly the stores and directions that can open it. A descending key
+	 * needs an index with the predicate ahead of the object, and an ascending one that or the adjacency.
+	 */
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void theOrderedScanIsPlannedWhereItCanBeOpened(@TempDir Path root) {
+		List<Executable> checks = new ArrayList<>();
+		for (String indexes : List.of("spoc", "spoc,ospc", "spoc,opsc", "spoc,posc", "spoc,psoc,posc",
+				"spoc,posc,psoc")) {
+			// The adjacency is built from an index in the order of the subjects and one in the order of the objects.
+			boolean buildable = indexes.contains("opsc") || indexes.contains("posc");
+			for (boolean adjacency : buildable ? new boolean[] { false, true } : new boolean[] { false }) {
+				checks.add(() -> assertOrderedScanIsPlannedWhereItCanBeOpened(
+						root.resolve(indexes.replace(',', '-') + adjacency), indexes, adjacency));
+			}
+		}
+		assertAll(checks);
+	}
+
+	private static void assertOrderedScanIsPlannedWhereItCanBeOpened(Path directory, String indexes,
+			boolean adjacency) {
+		var config = new LmdbStoreConfig(indexes).setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(adjacency)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(directory.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var vf = repository.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 2048; i++) {
+				connection.add(vf.createIRI("urn:catalog:offer-" + i), vf.createIRI("urn:catalog:price"),
+						vf.createLiteral(i));
+			}
+			connection.commit();
+			if (adjacency) {
+				assertTrue(AdjacencyEngagementTestAccess.buildNow(store),
+						() -> "adjacency is not served with the indexes " + indexes);
+			}
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			List<Executable> checks = new ArrayList<>();
+			for (boolean ascending : new boolean[] { true, false }) {
+				var query = connection.prepareTupleQuery("SELECT ?offer ?price WHERE { ?offer <urn:catalog:price> "
+						+ "?price } ORDER BY " + (ascending ? "?price" : "DESC(?price)") + " LIMIT 3");
+				query.setIncludeInferred(false);
+				List<String> rows = offers(query);
+				Explanation explanation = query.explain(Explanation.Level.Telemetry);
+				List<Slice> slices = new ArrayList<>();
+				((TupleExpr) explanation.tupleExpr()).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+					@Override
+					public void meet(Slice slice) {
+						slices.add(slice);
+						super.meet(slice);
+					}
+				});
+				assertEquals(1, slices.size(), explanation.toString());
+				var slice = slices.getFirst();
+				boolean opens = indexes.contains("posc") || ascending && adjacency;
+				String plan = indexes + ", adjacency=" + adjacency + ", ascending=" + ascending + "\n" + explanation;
+				checks.add(() -> assertEquals(
+						ascending ? List.of("urn:catalog:offer-0", "urn:catalog:offer-1", "urn:catalog:offer-2")
+								: List.of("urn:catalog:offer-2047", "urn:catalog:offer-2046",
+										"urn:catalog:offer-2045"),
+						rows, () -> "rows: " + plan));
+				checks.add(() -> assertEquals(opens, "orderedValuePrefix".equals(
+						slice.getStringMetricPlanned(TelemetryMetricNames.SELECTED_PHYSICAL_RECIPE)),
+						() -> "planned: " + plan));
+				checks.add(() -> assertEquals(opens, "orderedValuePrefix".equals(
+						slice.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE)),
+						() -> "executed: " + plan));
+			}
+			assertAll(checks);
 		} finally {
 			repository.shutDown();
 		}

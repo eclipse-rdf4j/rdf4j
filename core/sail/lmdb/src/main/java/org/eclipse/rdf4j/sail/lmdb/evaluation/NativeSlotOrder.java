@@ -24,6 +24,7 @@ import java.util.List;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -357,14 +358,17 @@ final class LmdbNativeOrderPlanner {
 	 */
 	static IntegerKeyOrder integerKeyOrder(SlotPlan input, int key, boolean ascending, boolean stored, RowState row) {
 		if (!ascending) {
+			if (!(input instanceof PatternPlan pattern) || pattern.quadPositionOfSlot(key) != TripleIndex.OBJ_IDX) {
+				return null;
+			}
+			var domain = orderedIntegerObjects(pattern, stored, row);
 			LmdbRootScanPartition[] scans;
 			try {
-				scans = objectRangeScans(input, key, row);
+				scans = domain == null ? null : objectRangeScans(pattern, domain.indexFieldSeq(), row);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
-			var domain = scans == null ? null : orderedIntegerObjects((PatternPlan) input, stored, row);
-			return domain == null ? null
+			return scans == null ? null
 					: new IntegerKeyOrder(null, scans, domain.minValue(), domain.maxValue());
 		}
 		if (!SlotPlan.encounterOrderReplaySafe(input)) {
@@ -425,13 +429,12 @@ final class LmdbNativeOrderPlanner {
 	}
 
 	/**
-	 * The physical scans of a pattern when each can be cut to a range of its integer objects, one for every member of
-	 * the source, or {@code null}.
+	 * The scans of a pattern over the index that a proof of its value order names, one for every member of the source,
+	 * or {@code null} when that index cannot be cut to a range of the objects. The index selected for an unordered scan
+	 * of the pattern is no criterion: it may have the subject ahead of the object.
 	 */
-	private static LmdbRootScanPartition[] objectRangeScans(SlotPlan plan, int key, RowState row) throws IOException {
-		if (!(plan instanceof PatternPlan pattern) || pattern.quadPositionOfSlot(key) != TripleIndex.OBJ_IDX) {
-			return null;
-		}
+	private static LmdbRootScanPartition[] objectRangeScans(PatternPlan pattern, String index, RowState row)
+			throws IOException {
 		long[] quad = pattern.partitionableScanQuad(row);
 		LmdbRootScanPartition[] scans = quad == null ? null
 				: row.source.planRootScanPartitions(quad[TripleIndex.SUBJ_IDX], quad[TripleIndex.PRED_IDX],
@@ -439,13 +442,16 @@ final class LmdbNativeOrderPlanner {
 		if (scans == null) {
 			return null;
 		}
-		for (LmdbRootScanPartition scan : scans) {
-			if (scan.range().lowKey() != null || scan.range().highKeyExclusive() != null
-					|| objectRange(scan, pattern, 0L, 0L) == null) {
+		var ordered = new LmdbRootScanPartition[scans.length];
+		for (int i = 0; i < scans.length; i++) {
+			var range = scans[i].range();
+			ordered[i] = new LmdbRootScanPartition(scans[i].member(), new LmdbKeyRange(null, null, index));
+			if (range.lowKey() != null || range.highKeyExclusive() != null
+					|| objectRange(ordered[i], pattern, 0L, 0L) == null) {
 				return null;
 			}
 		}
-		return scans;
+		return ordered;
 	}
 
 	/** Cuts a scan to the objects between two integers, both included. */

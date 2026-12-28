@@ -179,6 +179,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeFact;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescriptor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
@@ -18402,6 +18403,36 @@ class LmdbSailStore implements SailStore {
 		return directAdjacency.planningDegreeSynopsis(view, request.predicate(), request.bySubject(), explicit, scope);
 	}
 
+	/**
+	 * The integers that a snapshot records as the objects of a predicate, and those between which all its objects are
+	 * proven to be inlined in value order. Either is {@code null} when there is no such answer; the second one was only
+	 * looked for if {@code allSubjects}.
+	 */
+	private record ObjectIntegers(RdfTermDomain.IntegerRange recorded, boolean allSubjects,
+			RdfTermDomain.IntegerRange ordered) {
+	}
+
+	/** Bounds for a predicate without objects. The bounds of a proof may be wider than the objects. */
+	private static final RdfTermDomain.IntegerRange NO_OBJECTS = new RdfTermDomain.IntegerRange(0L, 0L);
+
+	/**
+	 * The index of the reader's snapshot in which the objects of the predicate, and of the subject if one is given,
+	 * follow each other without the rows of other terms, or {@code null}. It has the context there too if it can.
+	 */
+	private String objectRangeIndex(Txn txn, long subj, long pred, long context) {
+		String index = tripleStore.getIndexName(txn, StatementOrder.O, subj, pred, -1L, context);
+		return index.length() == 4 && index.indexOf('p') < index.indexOf('o')
+				&& (subj <= 0L || index.indexOf('s') < index.indexOf('o')) ? index : null;
+	}
+
+	/** Names an index of the reader's snapshot, one that can be cut to a range of the objects if there is one. */
+	private OrderedIntegerDomain objectOrder(Txn txn, long subj, long pred, long obj, long context, long minValue,
+			long maxValue) {
+		String index = objectRangeIndex(txn, subj, pred, context);
+		return new OrderedIntegerDomain(
+				index != null ? index : tripleStore.getIndexName(txn, subj, pred, obj, context), minValue, maxValue);
+	}
+
 	private boolean rangeApplies(LmdbKeyRange range, long subj, long pred, long obj, long context) {
 		if (!isPhysicalIndexFieldSequence(range.indexFieldSeq())) {
 			return false;
@@ -19386,6 +19417,8 @@ class LmdbSailStore implements SailStore {
 				AdjacencyAccessObserver observer, CursorCancellation cancellation, boolean encounterOrderRequired,
 				StatementPattern pattern, boolean priceCompleteScan) throws IOException {
 			checkOpen();
+			// The encounter order is that of an unordered scan, so it only stands in for an order nobody asked for.
+			encounterOrderRequired &= order == null;
 			if (!hasStatementsInSource()) {
 				return emptyNativeStatements(cancellation);
 			}
@@ -20391,6 +20424,13 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public OrderedIntegerDomain orderedObjectIntegers(long subj, long pred, long obj, long context) {
+			OrderedIntegerDomain domain = orderedIntegerDomain(subj, pred, obj, context, TripleIndex.OBJ_IDX);
+			return domain == null ? null
+					: objectOrder(txn, subj, pred, obj, context, domain.minValue(), domain.maxValue());
+		}
+
+		@Override
 		public boolean hasStatementsInSource() {
 			return explicit || mayHaveInferred;
 		}
@@ -20474,6 +20514,8 @@ class LmdbSailStore implements SailStore {
 		/** Snapshot-local memoization: exact fan-out is immutable for this dataset's pinned adjacency view. */
 		private LongObjectHashMap<OptionalDouble> plannerFanOutBySubject;
 		private LongObjectHashMap<OptionalDouble> plannerFanOutByObject;
+		/** Proven once per predicate and snapshot. Replaced as a whole, so a race can only lose an entry. */
+		private volatile Map<Long, ObjectIntegers> objectIntegers = Map.of();
 
 		private LmdbSailDataset(boolean explicit, ReadView readView, IsolationLevel level) {
 			this.explicit = explicit;
@@ -21542,6 +21584,8 @@ class LmdbSailStore implements SailStore {
 				boolean encounterOrderRequired,
 				StatementPattern pattern, boolean priceCompleteScan)
 				throws IOException {
+			// The encounter order is that of an unordered scan, so it only stands in for an order nobody asked for.
+			encounterOrderRequired &= order == null;
 			long readStamp = acquireNativeSourceReadLock();
 			boolean releaseReadLock = true;
 			RecordIterator opened = null;
@@ -22892,22 +22936,84 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public OrderedIntegerDomain orderedObjectIntegers(long subj, long pred, long obj, long context) {
-			if (pred <= 0L || obj > 0L) {
+			if (pred <= 0L || obj > 0L || !hasStatementsInSource()) {
 				return null;
 			}
-			String index = withNativeSourceRead(
-					() -> tripleStore.getIndexName(txn, StatementOrder.O, subj, pred, -1, -1));
-			// Another access path may have the order, but only this one finds the first object with a single seek.
-			boolean seeks = index != null && index.length() == 4 && index.indexOf('p') < index.indexOf('o')
-					&& (subj <= 0L || index.indexOf('s') < index.indexOf('o'));
-			Optional<RdfTermDomain> stored = !seeks ? Optional.empty()
-					: withNativeSourceRead(() -> hasStatementsInSource() ? storedObjectDomain(pred) : Optional.empty());
-			if (stored.isEmpty()) {
-				return orderedIntegerDomain(subj, pred, obj, context, TripleIndex.OBJ_IDX);
+			// With such an index one seek answers for every subject. Without it the objects of one subject may still be
+			// a seek away, while those of all subjects take a walk over the adjacency.
+			boolean allSubjects = subj <= 0L
+					|| withNativeSourceRead(() -> objectRangeIndex(txn, -1L, pred, -1L) != null);
+			ObjectIntegers objects = objectIntegers(pred, allSubjects);
+			RdfTermDomain.IntegerRange range = objects.ordered();
+			if (range == null && subj > 0L && objects.recorded() != null
+					&& withNativeSourceRead(() -> objectRangeIndex(txn, subj, pred, -1L) != null
+							&& isOrderedIntegerOrAbsent(firstObject(subj, pred)))) {
+				range = objects.recorded();
 			}
-			RdfTermDomain.IntegerRange range = stored.get().orderedIdRange();
-			return range == null || !withNativeSourceRead(() -> firstObjectIsOrderedInteger(subj, pred)) ? null
-					: new OrderedIntegerDomain(index, range.minInclusive(), range.maxInclusive());
+			if (range == null && !allSubjects) {
+				range = objectIntegers(pred, true).ordered();
+			}
+			if (range == null) {
+				return null;
+			}
+			RdfTermDomain.IntegerRange bounds = range;
+			return withNativeSourceRead(() -> objectOrder(txn, subj, pred, obj, context, bounds.minInclusive(),
+					bounds.maxInclusive()));
+		}
+
+		/**
+		 * What this snapshot knows about the objects of a predicate, with the proof for all its subjects only if that
+		 * is wanted. The answer cannot change while the snapshot is pinned. So a sub-select that runs once for every
+		 * outer row does not prove it again, and a plan that was priced from the proof finds it when it runs on this
+		 * dataset. Another dataset of the same snapshot proves it again.
+		 */
+		private ObjectIntegers objectIntegers(long pred, boolean allSubjects) {
+			ObjectIntegers known = withNativeSourceRead(this::readsPinnedRevision) ? objectIntegers.get(pred) : null;
+			if (known != null && (known.allSubjects() || !allSubjects)) {
+				return known;
+			}
+			RdfTermDomain.IntegerRange recorded = known == null ? null : known.recorded();
+			boolean conclusive = known != null;
+			if (known == null) {
+				Optional<RdfTermDomain> stored = withNativeSourceRead(() -> storedObjectDomain(pred));
+				recorded = stored.map(RdfTermDomain::orderedIdRange).orElse(null);
+				// A record that is withheld for the moment says nothing about the objects. The next read can have it.
+				conclusive = stored.isPresent() || withNativeSourceRead(this::directEligible);
+			}
+			ObjectIntegers found = new ObjectIntegers(recorded, allSubjects,
+					allSubjects ? orderedObjects(pred, recorded) : null);
+			if ((conclusive || found.ordered() != null) && withNativeSourceRead(this::readsPinnedRevision)) {
+				Map<Long, ObjectIntegers> extended = new HashMap<>(objectIntegers);
+				extended.put(pred, found);
+				objectIntegers = extended;
+			}
+			return found;
+		}
+
+		private RdfTermDomain.IntegerRange orderedObjects(long pred, RdfTermDomain.IntegerRange recorded) {
+			if (withNativeSourceRead(() -> objectRangeIndex(txn, -1L, pred, -1L) != null)) {
+				OptionalLong first = withNativeSourceRead(() -> firstObject(-1L, pred));
+				if (!isOrderedIntegerOrAbsent(first)) {
+					return null;
+				}
+				if (recorded != null || first.isEmpty()) {
+					// Without objects nothing is out of order, as in the inferred part of an asserted predicate.
+					return recorded != null ? recorded : NO_OBJECTS;
+				}
+			}
+			// The record only widens until it is rebuilt, so it can still describe objects that were deleted. The
+			// adjacency of this snapshot flags each run whose objects are all inlined signed integers.
+			OrderedIntegerDomain adjacent = orderedIntegerDomain(-1L, pred, -1L, -1L, TripleIndex.OBJ_IDX);
+			return adjacent == null ? null
+					: new RdfTermDomain.IntegerRange(adjacent.minValue(), adjacent.maxValue());
+		}
+
+		private static boolean isOrderedIntegerOrAbsent(OptionalLong object) {
+			return object.isEmpty() || ValueIds.isOrderedInteger(object.getAsLong());
+		}
+
+		private boolean readsPinnedRevision() {
+			return snapshotRevision >= 0L && txn.version() == pinnedTxnVersion;
 		}
 
 		/** The objects of the predicate as this snapshot records them; empty when the snapshot is not served them. */
@@ -22928,19 +23034,15 @@ class LmdbSailStore implements SailStore {
 		}
 
 		/**
-		 * Whether every object is inlined, given that all are integers in {@link RdfTermDomain#orderedIdRange() range}.
-		 * One that an older writer stored as a term has an ID that counts up from zero, below every inlined integer of
-		 * the range, so it would be the first in object order. Without a matching row nothing is out of order, as in
-		 * the inferred statements of a predicate that only has explicit ones.
+		 * The first object in index order. It tells whether every object is inlined, given that all are integers in
+		 * {@link RdfTermDomain#orderedIdRange() range}: one that an older writer stored as a term has an ID that counts
+		 * up from zero, below every inlined integer of the range, so it would be the first.
 		 */
-		private boolean firstObjectIsOrderedInteger(long subj, long pred) {
+		private OptionalLong firstObject(long subj, long pred) {
 			try (RecordIterator first = tripleStore.getTriples(txn, StatementOrder.O, subj, pred, -1, -1,
 					explicit)) {
-				if (first == null) {
-					return false;
-				}
-				long[] quad = first.next();
-				return quad == null || ValueIds.isOrderedInteger(quad[TripleIndex.OBJ_IDX]);
+				long[] quad = first == null ? null : first.next();
+				return quad == null ? OptionalLong.empty() : OptionalLong.of(quad[TripleIndex.OBJ_IDX]);
 			} catch (IOException e) {
 				throw new SailException(e);
 			}

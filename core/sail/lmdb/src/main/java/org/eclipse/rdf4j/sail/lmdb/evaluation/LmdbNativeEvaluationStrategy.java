@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -130,6 +131,9 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	static boolean scopeRestrictionEnabled() {
 		return Boolean.parseBoolean(System.getProperty(SCOPE_RESTRICTION_PROPERTY, "false"));
 	}
+
+	/** The recorded domain of the predicate and the seek for its first object. */
+	private static final long KEY_ORDER_PROOF_READS = 2L;
 
 	static final String SCOPE_RESTRICTION_PROPERTY = "rdf4j.lmdb.nativeScopeRestriction.enabled";
 
@@ -1595,9 +1599,12 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 				candidates++;
 			}
 		}
-		if (!admits.test(candidates)) {
+		// One more offer can be more than the budget has left. The sorts are then compared without it.
+		boolean keyOrderCandidate = mayReadInKeyOrder(region, rows) && admits.test(candidates + 1);
+		if (!keyOrderCandidate && !admits.test(candidates)) {
 			return null;
 		}
+		var keyOrder = keyOrderCandidate && work.test(KEY_ORDER_PROOF_READS) ? keyOrderQuote(region, rows) : null;
 		var factor = multiple && unresolvedFactors
 				? LmdbNativeOrderedFactorPlanning.prepare(region, leaves, this, nativeSource, rows)
 				: null;
@@ -1611,23 +1618,42 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 			kernels = null;
 		}
 		return LmdbNativeSortPlanning.catalog(region, rows, lower, upper, boundaryObjective, factor, kernels,
-				compiled, interpreted, wildcard, unresolvedFactors, keyOrderQuote(region, rows));
+				compiled, interpreted, wildcard, unresolvedFactors, keyOrder);
 	}
 
-	/** The quote for reading a single pattern in the order of its object, or null unless that is value order. */
+	/** A window over a single pattern whose first key is the object of a constant predicate. */
+	private static boolean mayReadInKeyOrder(LmdbNativeSortPlanning.Region region, double rows) {
+		return region.limit() >= 0L && rows > region.capacity() && region.input() instanceof StatementPattern pattern
+				&& region.order().getElements().getFirst().getExpr() instanceof Var key
+				&& pattern.getContextVar() == null && !pattern.getSubjectVar().hasValue()
+				&& !pattern.getObjectVar().hasValue() && pattern.getObjectVar().getName().equals(key.getName())
+				&& !pattern.getSubjectVar().getName().equals(key.getName())
+				&& pattern.getPredicateVar().getValue() instanceof IRI;
+	}
+
+	/**
+	 * The quote for reading a single pattern in the order of its object, or null when the reader cannot do that. The
+	 * executing plan asks {@link LmdbNativeOrderPlanner#integerKeyOrder} the same question.
+	 */
 	private LmdbNativeCostQuote keyOrderQuote(LmdbNativeSortPlanning.Region region, double rows) {
-		if (region.limit() < 0L || rows <= region.capacity() || !(region.input() instanceof StatementPattern pattern)
-				|| !(region.order().getElements().getFirst().getExpr() instanceof Var key)
-				|| pattern.getContextVar() != null || pattern.getSubjectVar().hasValue()
-				|| pattern.getObjectVar().hasValue() || !pattern.getObjectVar().getName().equals(key.getName())
-				|| pattern.getSubjectVar().getName().equals(key.getName())
-				|| !(pattern.getPredicateVar().getValue() instanceof IRI predicate)) {
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal(datasetArg), this,
+				nativeSource);
+		var statement = (StatementPattern) region.input();
+		SlotPlan scan = planner.compileStatementPattern(statement, rows);
+		if (scan == null) {
+			scan = planner.compileStoredRows(statement);
+		}
+		var key = region.order().getElements().getFirst();
+		Integer slot = planner.slots.get(((Var) key.getExpr()).getName());
+		if (slot == null || planner.slotBudgetExceeded) {
 			return null;
 		}
-		long id = nativeSource.idOf(predicate);
-		var domain = id <= 0L ? null : nativeSource.orderedObjectIntegers(-1L, id, -1L, -1L);
-		return domain == null ? null
-				: LmdbNativeSortPlanning.keyOrderQuote(region, rows, domain.minValue(), domain.maxValue());
+		planner.layout.freeze(planner.slotNames);
+		var row = new RowState(nativeSource, planner.layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
+		var order = LmdbNativeOrderPlanner.integerKeyOrder(scan, slot, key.isAscending(), true, row);
+		return order == null ? null
+				: LmdbNativeSortPlanning.keyOrderQuote(region, rows, order.minValue(), order.maxValue());
 	}
 
 	public LmdbProjectedJoinWitness projectedJoinWitness(Projection projection,
