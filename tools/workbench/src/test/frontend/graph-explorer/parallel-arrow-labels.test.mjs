@@ -76,10 +76,10 @@ test('four parallel arrows share their room evenly', () => {
 test('the arrows of a record have their names, each nearest to the arrow it names', () => {
   const graph = recordNeighborhood(), { curves, points } = draw(graph);
   const labels = placeEdgeLabels(graph, curves, null, true);
-  // That name is wider than the space between its two cards, with cards above and below.
-  assert.deepEqual(graph.edges.filter((edge) => !labels.has(edge.id)).map((edge) => edge.label), ['primary document page'], 'arrows without a name');
+  assert.deepEqual(graph.edges.filter((edge) => !labels.has(edge.id)).map((edge) => edge.label), [], 'arrows without a name');
   for (const edge of graph.edges) {
-    if (!labels.has(edge.id)) continue;
+    // That name is wider than the space between its two cards, with cards above and below: its leader line tells it apart.
+    if (edge.label === 'primary document page') continue;
     const { point } = labels.get(edge.id), own = distance(point, points.get(edge.id));
     for (const other of graph.edges) {
       if (other === edge) continue;
@@ -116,4 +116,21 @@ test('a hovered card names all its arrows when there is room, also where a name 
   const graph = { revision: 1, nodes, edges: nodes.slice(1).map(({ id }, i) => ({ id: `e${i}`, source: 'a', target: id, label: 'knows', predicate: 'urn:knows' })) };
   const { curves } = draw(graph);
   for (const all of [false, true]) assert.equal(placeEdgeLabels(graph, curves, 'a', all).size, 4);
+});
+
+test('a short arrow has its name also where every place for it is nearer to an arrow that passes by', () => {
+  // An arrow from the left passes over "venues", right beside the short arrow from there to "text".
+  const label = 'Publication venues indexed by the international research infrastructure';
+  const nodes = [card('publisher', 403, 303, 'Publisher'), card('venues', 403, 355, label), { ...card('text', 656, 281.6, label), kind: 'literal' }];
+  const edge = (source, target, name) => ({ id: name, source, target, label: name, predicate: `urn:${name}` });
+  const graph = { revision: 1, nodes, edges: [edge('venues', 'text', 'label'), edge('venues', 'list', 'union of'), edge('publishes', 'list', 'domain')] };
+  const line = (...points) => ({ start: points[0], control: points[1] ?? points[0], end: points.at(-1), points });
+  const at = (x, y) => ({ x, y });
+  const curves = new Map([['label', line(at(543, 349), at(550, 315), at(557, 282))], ['union of', line(at(543, 361), at(610, 358), at(677, 356))],
+    ['domain', line(at(112, 256), at(279, 313), at(353, 329), at(539, 329), at(614, 360), at(677, 402))]]);
+  const labels = placeEdgeLabels(graph, curves, null, true);
+  assert.deepEqual(graph.edges.filter(({ id }) => !labels.has(id)).map(({ id }) => id), [], 'arrows without a name');
+  // It is told apart by its leader line, and covers no card.
+  const box = { ...labels.get('label').point, ...edgeLabelSize(graph.edges[0]) };
+  for (const node of nodes) assert.equal(boxIntersectionArea(box, { x: node.x, y: node.y, ...graphNodeSize(node) }), 0, `the name covers ${node.id}`);
 });

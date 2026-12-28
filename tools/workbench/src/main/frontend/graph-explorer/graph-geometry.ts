@@ -1660,9 +1660,13 @@ const LABEL_CURVE_STEPS = 12;
 const LABEL_CLEAR_REACH = 160;
 /** Half the space between two labels. */
 const LABEL_GAP = 3;
-/** Making way for a label: how many labels may move one after the other, and how many places are tried in all. */
+/**
+ * Making way for a label: how many labels may move one after the other, how many places are tried for one, and how many
+ * in all: a crowded drawing has hundreds of labels without room, and they are placed again for every card pointed at.
+ */
 const LABEL_ROOM_DEPTH = 3;
 const LABEL_ROOM_TRIES = 600;
+const LABEL_ROOM_TRIES_IN_ALL = 6000;
 
 type LabelShaft = Pick<EdgeCurve, "start" | "end"> & Partial<Pick<EdgeCurve, "control" | "points">>;
 
@@ -1871,12 +1875,16 @@ export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>
 
     // The widest labels were placed first and may stand where a later one has its only place: they make way for it when
     // they have another place, and so may the labels in the way there.
-    const slotsOf = (label: Label) => label.slots ??= label.places.flatMap((_, index) => slotAt(label, index) ?? [])
-      .sort((left, right) => left.covered - right.covered || left.score - right.score);
-    let tries = 0;
+    const slotsOf = (label: Label) => {
+      if (label.slots) return label.slots;
+      triesInAll -= label.places.length;
+      return label.slots = label.places.flatMap((_, index) => slotAt(label, index) ?? [])
+        .sort((left, right) => left.covered - right.covered || left.score - right.score);
+    };
+    let tries = 0, triesInAll = LABEL_ROOM_TRIES_IN_ALL;
     const makeWay = (label: Label, moved: ReadonlyMap<Label, Slot>, depth: number): ReadonlyMap<Label, Slot> | null => {
       for (const slot of slotsOf(label)) {
-        if (--tries < 0) return null;
+        if (--tries < 0 || --triesInAll < 0) return null;
         if ([...moved.values()].some((taken) => boxIntersectionArea(slot.box, taken.box, LABEL_GAP) > 0)) continue;
         const inTheWay = overlapping(slot.box).map((index) => placed[index]).filter((other) => other !== label && !moved.has(other));
         if (inTheWay.length > (depth ? 2 : 0) || inTheWay.some((other) => other.focused && !label.focused)) continue;
@@ -1889,17 +1897,21 @@ export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>
       return null;
     };
     const findRoom = (label: Label) => {
+      if (triesInAll <= 0) return;
       tries = LABEL_ROOM_TRIES;
       makeWay(label, new Map(), LABEL_ROOM_DEPTH)?.forEach((slot, moved) => put(moved, slot));
     };
     for (const focused of [true, false]) {
       const group = visibleEdges.filter((edge) => edgeTouchesResource(edge, activeNodeId) === focused).map(place);
       for (const label of group) if (!label.slot) findRoom(label);
-      // Whoever points at a card asks for the names of its arrows: one near another arrow is better than none.
-      if (focused) for (const label of group) {
+      // Whoever points at a card, or shows all names, asks for them: one near another arrow, which its leader line tells
+      // apart, is better than none.
+      for (const label of group) {
         if (label.slot) continue;
         Object.assign(label, { lenient: true, tried: [], slots: undefined });
-        findRoom(label);
+        const slot = clearest(label, (box) => !overlapping(box).length);
+        if (slot) put(label, slot);
+        else findRoom(label);
       }
     }
 
