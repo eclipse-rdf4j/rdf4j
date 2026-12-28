@@ -31,6 +31,8 @@ final class WriterTransaction {
 	private Thread skippingThread;
 	/** Set by that thread when its commit found nothing to publish and aborted the native writer instead. */
 	private boolean skipped;
+	/** Set before this writer is aborted only to repeat the same input after the map has grown. */
+	private volatile boolean repeatedAfterAbort;
 
 	@FunctionalInterface
 	interface Operation {
@@ -55,6 +57,15 @@ final class WriterTransaction {
 		} finally {
 			invocation.set(previous);
 		}
+	}
+
+	/** The coming abort retires one physical attempt: its complete input is written again after the map has grown. */
+	void repeatAfterAbort() {
+		repeatedAfterAbort = true;
+	}
+
+	boolean isRepeatedAfterAbort() {
+		return repeatedAfterAbort;
 	}
 
 	/** Until {@link #endSkipRequest()}, a commit of this writer on this thread may abort it when it changed nothing. */

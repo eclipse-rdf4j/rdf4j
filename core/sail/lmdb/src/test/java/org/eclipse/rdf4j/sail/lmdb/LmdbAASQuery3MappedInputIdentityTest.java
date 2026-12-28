@@ -98,6 +98,9 @@ class LmdbAASQuery3MappedInputIdentityTest {
 		Files.createDirectory(evidence);
 		String previousMode = System.setProperty(LmdbCascadesOptimizer.MODE_PROPERTY, "budgeted");
 		String previousBudget = System.setProperty(LmdbCascadesOptimizer.BUDGET_PROPERTY, "256");
+		// Only the work budget may bound this search. On a cold or slow JVM the default 500 ms deadline stops it
+		// before a plan is priced, and the unpriced fallback plan is installed with NaN as its planned work.
+		String previousTimeout = System.setProperty(LmdbCascadesOptimizer.TIMEOUT_MILLIS_PROPERTY, "600000");
 		ProbeStore store = configuredBulkOperationSize == null ? new ProbeStore(dataDirectory.toFile())
 				: new ProbeStore(dataDirectory.toFile(), configuredBulkOperationSize);
 		SailRepository repository = new SailRepository(store);
@@ -289,6 +292,7 @@ class LmdbAASQuery3MappedInputIdentityTest {
 			repository.shutDown();
 			restore(LmdbCascadesOptimizer.MODE_PROPERTY, previousMode);
 			restore(LmdbCascadesOptimizer.BUDGET_PROPERTY, previousBudget);
+			restore(LmdbCascadesOptimizer.TIMEOUT_MILLIS_PROPERTY, previousTimeout);
 		}
 	}
 

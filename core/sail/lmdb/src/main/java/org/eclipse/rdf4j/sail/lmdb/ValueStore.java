@@ -276,6 +276,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private long nextPredicateIdValue = 1;
 		private long writerFirstPredicateId;
 		private boolean predicateIdWindowEnabled;
+		private boolean writerFoundPredicateIdWindow;
 
 		private FreshValueSession() {
 			Arrays.fill(nextIdValueByType, 1L);
@@ -286,6 +287,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private void startWriter() {
 			System.arraycopy(nextIdValueByType, 0, writerFirstIdByType, 0, nextIdValueByType.length);
 			writerFirstPredicateId = nextPredicateIdValue;
+			writerFoundPredicateIdWindow = predicateIdWindowEnabled;
+		}
+
+		// Only for an aborted writer whose provisional values leave the session too. The counters and the window flag
+		// return together: opening the window moves the IRI counter past it, so an open window with the IRI counter
+		// back at its start would number a predicate and another IRI alike.
+		private void returnToWriterStart() {
+			System.arraycopy(writerFirstIdByType, 0, nextIdValueByType, 0, nextIdValueByType.length);
+			nextPredicateIdValue = writerFirstPredicateId;
+			predicateIdWindowEnabled = writerFoundPredicateIdWindow;
 		}
 
 		private boolean isWriterAssigned(int family, long ordinal) {
@@ -622,6 +633,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		FreshValueSession session = new FreshValueSession();
 		freshValueSessionSpoiled = false;
+		writerFoundSessionSpoiled = false;
 		activeFreshValueSession = session;
 		return session;
 	}
@@ -1057,6 +1069,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 */
 	private volatile LmdbDeferredValueLookups deferredLookups;
 	private volatile boolean freshValueSessionSpoiled;
+	/** {@link #freshValueSessionSpoiled} as the open writer found it. */
+	private boolean writerFoundSessionSpoiled;
 	private final int transactionValueCacheLimit = calculateTransactionValueCacheLimit(
 			Runtime.getRuntime().maxMemory());
 	private final Long2LongOpenHashMap refCountsTxCache = newRefCountsTxCache();
@@ -1347,6 +1361,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Keeps the high-sorting counter key out of the database until an MDB_APPEND stream has finished. */
 	private boolean deferNextIdPersistence;
 	private boolean freeIdsAvailable;
+	/** {@link #freeIdsAvailable} as the open writer found it: an abort brings back the free-ID records it consumed. */
+	private boolean writerFoundFreeIds;
 
 	private ValueStoreHashFile hashFile;
 	private final Map<Long, Integer> pendingHashUpdates = new HashMap<>();
@@ -18639,6 +18655,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				writerPublication = new WriterPublication(Thread.currentThread(), transaction, purpose);
 				replayDecision = transaction.replayDecision;
 				writerFirstAppendedId = nextId;
+				writerFoundFreeIds = freeIdsAvailable;
+				writerFoundSessionSpoiled = freshValueSessionSpoiled;
 				writerReusedIds.clear();
 				FreshValueSession session = activeFreshValueSession;
 				if (session != null) {
@@ -18828,7 +18846,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						try {
 							int rc = commitAndReleaseWriteTransaction(publication);
 							if (rc != MDB_SUCCESS) {
-								cleanupAfterFailedCommit(rc);
+								cleanupAfterFailedCommit(publication, rc);
 							}
 							if (!publication.retirementQueueSettled) {
 								retiredIdStore.transactionCommitted();
@@ -18845,7 +18863,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					} else {
 						int rc = commitAndReleaseWriteTransaction(publication);
 						if (rc != MDB_SUCCESS) {
-							cleanupAfterFailedCommit(rc);
+							cleanupAfterFailedCommit(publication, rc);
 						}
 						if (!publication.retirementQueueSettled) {
 							retiredIdStore.transactionCommitted();
@@ -18944,6 +18962,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						rollbackFailure = appendFailure(rollbackFailure, failure);
 					}
 				}
+				if (nativeRollbackConfirmed) {
+					freeIdsAvailable = writerFoundFreeIds;
+				}
+				if (nativeRollbackConfirmed && rollbackFailure == null
+						&& publication.transaction.isRepeatedAfterAbort()) {
+					returnAppendedIds();
+				}
 				rethrowFailure(rollbackFailure);
 			}
 			releaseWriteTransactionState();
@@ -18967,6 +18992,24 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		synchronized (pendingHashUpdates) {
 			return pendingHashUpdates.isEmpty();
 		}
+	}
+
+	/**
+	 * Gives back the ordinals the aborted writer appended, so that writing the same input again assigns the same IDs.
+	 * Whether a map growth aborts a writer depends on timing, such as another open read view, and the statistics sample
+	 * statements by a hash of their IDs: without this, equal data loaded twice got different IDs and with them
+	 * different estimates. Only for an attempt that is repeated, after its revision and caches were invalidated.
+	 * <p>
+	 * The repeated attempt still numbers its values differently when the aborted one ended the use of the fresh
+	 * session, or when another writer is admitted before the input is written again. A plain rollback leaves its gap.
+	 */
+	private void returnAppendedIds() {
+		FreshValueSession session = activeFreshValueSession;
+		if (session != null) {
+			session.returnToWriterStart();
+			freshValueSessionSpoiled = writerFoundSessionSpoiled;
+		}
+		nextId = writerFirstAppendedId;
 	}
 
 	/** Releases an unchanged writer as if it had committed: the callers' dictionary state is already durable. */
@@ -19229,7 +19272,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
-	private void cleanupAfterFailedCommit(int result) throws IOException {
+	private void cleanupAfterFailedCommit(WriterPublication publication, int result) throws IOException {
 		IOException nativeFailure;
 		try {
 			E(result);
@@ -19238,6 +19281,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			nativeFailure = failure;
 		}
 		refCountsTxCache.clear();
+		freeIdsAvailable = writerFoundFreeIds;
 		try {
 			rollbackRetiredIds();
 		} catch (RuntimeException cleanupFailure) {
@@ -19257,6 +19301,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			clearCaches();
 		} catch (RuntimeException cleanupFailure) {
 			nativeFailure.addSuppressed(cleanupFailure);
+		}
+		TxnReplayPolicy.Decision decision = publication.transaction.replayDecision;
+		if (autoGrow && result == MDB_MAP_FULL && nativeFailure.getSuppressed().length == 0 && decision != null
+				&& (decision.frozenReplay || decision.checkpoint)) {
+			// The owner of such a writer repeats its retained input once the map has grown.
+			returnAppendedIds();
 		}
 		throw nativeFailure;
 	}

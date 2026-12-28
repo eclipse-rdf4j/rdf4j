@@ -9926,6 +9926,9 @@ class LmdbSailStore implements SailStore {
 				// without a replay decision.
 				return;
 			}
+			if (!failPublication && storeNativeTransaction != null) {
+				storeNativeTransaction.repeatAfterAbort();
+			}
 			rollback();
 		} finally {
 			sinkStoreAccessLock.unlock();
