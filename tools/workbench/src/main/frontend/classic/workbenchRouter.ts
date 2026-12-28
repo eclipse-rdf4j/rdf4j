@@ -489,24 +489,293 @@ namespace workbench {
         }
 
         /**
-         * A deleted repository leaves nothing behind in this browser: once a deletion started here reaches the
-         * Repositories list, or a page says the repository is not found, its tabs, saved results and pages go.
+         * What this browser keeps for a deleted repository is set aside, to be copied to the repository that replaces
+         * it (workbench.workspace.retireRepository): once a deletion started here reaches the Repositories list, or a
+         * page says the repository is not found.
          */
         function forgetDeletedRepository(model: PageModel, context: any): void {
             const shared: any = (workbench as any).workspace;
-            if (!shared || typeof shared.forgetRepository !== 'function') {
+            if (!shared || typeof shared.retireRepository !== 'function') {
                 return;
             }
             try {
-                shared.deletionDone(model).catch(() => { /* Browser storage is best effort. */ });
+                shared.deletionDone(model).then(() => shared.repositoriesListed(model))
+                    .catch(() => { /* Browser storage is best effort. */ });
                 if (context && context.missingRepositoryId && context.serverIdentity) {
                     // For the user the server told so: another user of this browser may still see the repository.
-                    shared.forgetRepository(shared.serverDigest(context.serverIdentity), context.missingRepositoryId,
+                    shared.retireRepository(shared.serverDigest(context.serverIdentity), context.missingRepositoryId,
                         String(context.serverUser || ''));
                 }
             } catch (error) {
                 // What the browser keeps for it stays.
             }
+        }
+
+        /** Dispatched on the window before a repository's state is replaced: its open pages stop saving theirs. */
+        const STATE_REPLACING_EVENT = 'rdf4j-workbench-state-replacing';
+
+        /** The bar above the page that offers to copy another repository's state into the one shown. */
+        let stateBar: { element: any; scope: workbench.workspace.Scope } = null;
+
+        /** The repositories whose first opening already asked for the repository list (offerState). */
+        const listChecked: { [scope: string]: boolean } = {};
+
+        function closeStateBar(): void {
+            if (stateBar && stateBar.element.parentNode) {
+                stateBar.element.parentNode.removeChild(stateBar.element);
+            }
+            stateBar = null;
+        }
+
+        /** The repository shown, when its page is one that keeps state. */
+        function stateScope(): workbench.workspace.Scope {
+            return currentRoute && currentRoute.repositoryId && currentRoute.model && !currentRoute.model.error
+                && typeof views().isRepositoryScoped === 'function' && views().isRepositoryScoped(currentRoute.viewId)
+                ? scopeOfRoute(currentRoute) : null;
+        }
+
+        function showStateBar(scope: workbench.workspace.Scope, sources: any[], focus: boolean): void {
+            closeStateBar();
+            const doc: any = (window as any).document;
+            const host = outlet();
+            if (!host || !host.parentNode) {
+                return;
+            }
+            const bar = doc.createElement('div');
+            bar.className = 'workbench-statebar';
+            bar.setAttribute('role', 'region');
+            bar.setAttribute('aria-label', 'Copy Workbench state');
+            const label = doc.createElement('label');
+            label.setAttribute('for', 'workbench-statebar-source');
+            label.textContent = 'Copy query tabs, graph and pages from';
+            const select = doc.createElement('select');
+            select.id = 'workbench-statebar-source';
+            [{ label: 'Deleted repositories', deleted: true }, { label: 'Repositories', deleted: false }].forEach((group) => {
+                const members = sources.filter((source) => (source.deletedAt !== null) === group.deleted);
+                if (!members.length) {
+                    return;
+                }
+                const options = doc.createElement('optgroup');
+                options.setAttribute('label', group.label);
+                members.forEach((source) => {
+                    const option = doc.createElement('option');
+                    option.value = source.id;
+                    option.textContent = source.repositoryId + (group.deleted ? ' (deleted)' : '');
+                    options.appendChild(option);
+                });
+                select.appendChild(options);
+            });
+            const copy = doc.createElement('button');
+            copy.type = 'button';
+            copy.className = 'workbench-action workbench-action--primary workbench-statebar__copy';
+            copy.textContent = 'Copy';
+            copy.addEventListener('click', () => {
+                const source = sources.filter((candidate) => candidate.id === select.value)[0];
+                if (source) {
+                    copy.disabled = true;
+                    copyState(scope, source).then(() => { copy.disabled = false; });
+                }
+            });
+            const dismiss = doc.createElement('button');
+            dismiss.type = 'button';
+            dismiss.className = 'workbench-action workbench-action--ghost workbench-action--icon workbench-statebar__dismiss';
+            dismiss.setAttribute('aria-label', 'Dismiss');
+            dismiss.textContent = '×';
+            dismiss.addEventListener('click', () => {
+                workspace().answerOffer(scope);
+                closeStateBar();
+            });
+            bar.appendChild(label);
+            bar.appendChild(select);
+            bar.appendChild(copy);
+            bar.appendChild(dismiss);
+            host.parentNode.insertBefore(bar, host);
+            const decorate: any = (workbench as any).wrapSelects;
+            if (typeof decorate === 'function') {
+                decorate(bar);
+            }
+            stateBar = { element: bar, scope };
+            if (focus) {
+                select.focus();
+            }
+        }
+
+        /**
+         * A page is shown: a repository opened for the first time while this browser keeps the state of a deleted one
+         * is offered that state, until the offer is answered (workbench.workspace.copyOffer).
+         */
+        function offerState(): void {
+            const shared = workspace();
+            const scope = stateScope();
+            if (stateBar && shared && shared.sameScope(stateBar.scope, scope)) {
+                // The page shown may have another outlet: the bar stays above it.
+                const host = outlet();
+                if (host && host.parentNode && stateBar.element.nextSibling !== host) {
+                    host.parentNode.insertBefore(stateBar.element, host);
+                }
+                return;
+            }
+            closeStateBar();
+            if (!scope || !shared || typeof shared.copyOffer !== 'function') {
+                return;
+            }
+            let sources: any[] = [];
+            let ask = false;
+            try {
+                sources = shared.copyOffer(scope);
+                ask = !sources.length && shared.listMayOffer(scope);
+            } catch (error) {
+                // Without browser storage there is nothing to offer.
+            }
+            if (sources.length) {
+                showStateBar(scope, sources, false);
+                return;
+            }
+            // A repository this browser keeps nothing for may replace one that was deleted elsewhere: the repository
+            // list says so, asked once per repository and page load, and only when this browser keeps the state of
+            // a repository that could be the deleted one.
+            const key = shared.scopeKey('', scope);
+            const check = views().checkRepositories;
+            if (ask && !listChecked[key] && typeof check === 'function') {
+                listChecked[key] = true;
+                const route = currentRoute;
+                Promise.resolve(check((window as any).document)).then(() => {
+                    if (currentRoute === route) {
+                        offerState();
+                    }
+                }, () => { /* The list could not be loaded: nothing is offered. */ });
+            }
+        }
+
+        /** "Copy state from…" in the repository switcher: the bar, with every repository to copy from. */
+        function chooseStateSource(): void {
+            const shared = workspace();
+            const scope = stateScope();
+            if (!shared || !scope || typeof shared.stateSources !== 'function') {
+                return;
+            }
+            const sources = shared.stateSources(scope.digest, scope.user, scope.repositoryId);
+            if (sources.length) {
+                showStateBar(scope, sources, true);
+                return;
+            }
+            closeStateBar();
+            const toast: any = (workbench as any).toast;
+            if (toast && typeof toast.show === 'function') {
+                toast.show({ message: 'This browser keeps no state of another repository.' });
+            }
+        }
+
+        /** A click on "Copy state from…" in the repository switcher (onClick). */
+        function onStateAction(event: any): void {
+            event.preventDefault();
+            const popover: any = (workbench as any).popover;
+            if (popover && typeof popover.closeAll === 'function') {
+                popover.closeAll();
+            }
+            chooseStateSource();
+        }
+
+        /**
+         * Copy the state of a repository (or of a deleted one) into the repository shown, in place of its own: asked
+         * first when that would replace queries or a graph. The pages of the repository stop saving their state,
+         * the stored graph is copied, and the page is opened again, the rest being copied once the page left is gone.
+         * Where the page is not opened again in place, the rest is copied all the same: a copy is not left half done.
+         */
+        function copyState(scope: workbench.workspace.Scope, source: any): Promise<void> {
+            const shared = workspace();
+            const dialog: any = (workbench as any).confirmDialog;
+            const from = { digest: scope.digest, user: scope.user, repositoryId: source.id };
+            const shown = () => sameWorkspaceOwner(scopeOfRoute(currentRoute), scope)
+                && currentRoute.repositoryId === scope.repositoryId;
+            const tabs = shared.queryTabsState(scope);
+            const queries = tabs ? tabs.tabs.filter((tab: any) => tab && String(tab.query || '').trim()).length : 0;
+            /** Whether the pages of the repository were told to stop saving their state. */
+            let replacing = false;
+            const copyRest = () => {
+                const parked = kept && scopeOfRoute(kept.route);
+                if (sameWorkspaceOwner(parked, scope) && parked.repositoryId === scope.repositoryId) {
+                    disposeKept('navigate');
+                }
+                const query: any = (workbench as any).query;
+                if (query && typeof query.forgetQueryTabResults === 'function') {
+                    query.forgetQueryTabResults(scope);
+                }
+                shared.copyRepositoryState(from, scope);
+                const page: any = (workbench as any).queryPage;
+                if (page && typeof page.forgetShelved === 'function') {
+                    const context = currentRoute && currentRoute.context || {};
+                    page.forgetShelved(scope.repositoryId, context.serverIdentity, context.basePath, context.serverUser);
+                }
+                closeStateBar();
+                const toast: any = (workbench as any).toast;
+                if (toast && typeof toast.show === 'function') {
+                    toast.show({ message: 'Copied the state of ' + source.repositoryId + ' to ' + scope.repositoryId + '.' });
+                }
+            };
+            return Promise.resolve(shared.hasStoredGraph(scope)).then((graph: boolean) => {
+                if (!graph && !queries) {
+                    return true;
+                }
+                const replaced = [queries ? (queries === 1 ? 'query tab' : queries + ' query tabs') : '',
+                    graph ? 'graph' : ''].filter((part) => part).join(' and ');
+                return dialog && typeof dialog.open === 'function' ? dialog.open({
+                    title: 'Replace the state of ' + scope.repositoryId + '?',
+                    body: 'Its ' + replaced + ' in this browser ' + (queries > 1 || (queries && graph) ? 'are' : 'is')
+                        + ' replaced by what ' + source.repositoryId + ' had.',
+                    confirmLabel: 'Replace'
+                }) : false;
+            }).then((confirmed: boolean) => {
+                if (!confirmed) {
+                    return undefined;
+                }
+                const target: any = window;
+                target.dispatchEvent(new target.CustomEvent(STATE_REPLACING_EVENT, { detail: {
+                    digest: scope.digest, user: scope.user, repositoryId: scope.repositoryId } }));
+                replacing = true;
+                return shared.copyStoredGraphs(from, scope).then(() => {
+                    if (!shown()) {
+                        // Another repository is shown by now: no page of this one is open.
+                        copyRest();
+                        return undefined;
+                    }
+                    let copied = false;
+                    // The page was not opened again in place: the browser loads it instead, the answer was not this
+                    // repository's, or another page is on its way. A page of the repository that is still there is
+                    // left first, as opening it again would have left it (it saves its state as it goes), and loaded
+                    // by the browser once the rest is copied, unless it is being loaded already.
+                    const whole = (outcome?: Outcome): void => {
+                        if (copied) {
+                            return;
+                        }
+                        const stays = shown() && !uploading;
+                        if (stays) {
+                            rememberWorkspace();
+                            currentRoute.instance.dispose('navigate');
+                            currentRoute.instance = { dispose() {} };
+                        }
+                        copyRest();
+                        if (stays && outcome !== 'fallback' && !pendingRoute) {
+                            target.location.reload();
+                        }
+                    };
+                    return navigate(currentRoute.url, { history: 'replace', prepare: (model, url) => {
+                        if (matchesWorkspaceResponse(model, url, scope)) {
+                            copied = true;
+                            copyRest();
+                        }
+                    } }).then(whole, (error: any) => {
+                        whole();
+                        throw error;
+                    });
+                });
+            }).then(null, (error: any) => {
+                console.error('The Workbench could not copy the state of ' + source.repositoryId + '.', error);
+                // A page that was told to stop saving its state is loaded again, and saves what there is now.
+                if (replacing && shown() && !uploading && !pendingRoute) {
+                    (window as any).location.reload();
+                }
+            });
         }
 
         function markRoute(viewId: string, ready: boolean): void {
@@ -687,6 +956,10 @@ namespace workbench {
                 return;
             }
             const target = event.target;
+            if (target && typeof target.closest === 'function' && target.closest('[data-workbench-copy-state]')) {
+                onStateAction(event);
+                return;
+            }
             const anchor = target && typeof target.closest === 'function' ? target.closest('a[href]') : null;
             if (!anchor || anchor.hasAttribute('download')) {
                 return;
@@ -1103,6 +1376,7 @@ namespace workbench {
             rebindContextBar(restored.route.context);
             currentRoute = Object.assign({}, restored.route, { url: url.href, key: entry.key });
             markRoute(currentRoute.viewId, true);
+            offerState();
             restored.route.instance.resume();
             const scrollTo = options.history === 'none' ? entry.restoreTo : restored.scrollY;
             afterTwoFrames(() => restoreScroll(scrollTo));
@@ -1183,6 +1457,7 @@ namespace workbench {
                 context: app().viewContext(started.mount, started.model, url.href, started.runtime) };
             rememberExplored(url, currentRoute.context.serverIdentity);
             markRoute(currentRoute.viewId, true);
+            offerState();
             windowObject.document.addEventListener('click', onClick, false);
             windowObject.document.addEventListener('submit', onSubmit, false);
             windowObject.document.addEventListener('pointerover', onPrefetch, false);
@@ -1559,6 +1834,7 @@ namespace workbench {
                         restoreDraft(outlet(), drafts[key]);
                     }
                     markRoute(viewId, true);
+                    offerState();
                     if (options.history === 'none') {
                         afterTwoFrames(() => restoreScroll(restoreTo));
                     } else {

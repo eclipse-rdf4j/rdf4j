@@ -344,7 +344,7 @@ test('Control+A and Command+A select every drawn node without taking over native
 
     // A selected graph node is left alone when another data view owns the keyboard.
     await chooseGraphView(explorer, 'graph');
-    await explorer.locator('.selection-summary').getByRole('button', { name: /^Clear the selection/ }).click();
+    await explorer.locator('.selection-summary').getByRole('button', { name: /^Clear selection of/ }).click();
     await node(page, 'Alice').click({ modifiers: ['Shift'] });
     await expect(summary(page)).toHaveText('1 node selected');
     await chooseGraphView(explorer, 'table');

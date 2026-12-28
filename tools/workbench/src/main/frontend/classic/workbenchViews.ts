@@ -929,8 +929,9 @@ namespace workbench {
         }
 
         /**
-         * An "Add to graph" button that queues `entry` for the repository's Graph page and then turns into a link to
-         * that page; nothing when the Graph page is unavailable.
+         * An "Add to graph" button that queues `entry` for the repository's Graph page, says so in a notice with the
+         * way to that page (graphAdditions.addAndTell) and then turns into a link to it; nothing when the Graph page is
+         * unavailable. `label` says what it adds: "Add … to the graph".
          */
         function addToGraphControl(runtime: LitRuntime, context: ViewContext, entry: any, label: string,
                                    compact: boolean): any {
@@ -942,7 +943,8 @@ namespace workbench {
             const additions: any = (workbench as any).graphAdditions;
             const add = (event: any) => {
                 const button = event && event.currentTarget;
-                if (!additions.add(graph, entry) || !button || !button.ownerDocument) {
+                const what = label.replace(/^Add /, '').replace(/ to the graph$/, '');
+                if (!additions.addAndTell(graph, entry, what) || !button || !button.ownerDocument) {
                     return;
                 }
                 const link = button.ownerDocument.createElement('a');
@@ -1203,6 +1205,8 @@ namespace workbench {
                                 icon(runtime, 'repository')}All repositories</a>` : ''}
                             ${pageEnabled(context, 'create') ? h`<a href=${urlFor(context, 'create')}>${
                                 icon(runtime, 'create')}Create repository</a>` : ''}
+                            ${state.repositoryId ? h`<button type="button" data-workbench-copy-state>${
+                                icon(runtime, 'copy')}Copy state from…</button>` : ''}
                         </div>
                     </div>
                 </div>
@@ -1635,11 +1639,10 @@ namespace workbench {
                 const graph = graphContext(context);
                 const table = new stream.ResultTable(host, source, {
                     addToGraph: graph && typeof stream.addResourceToGraph === 'function'
-                        ? (term: any) => stream.addResourceToGraph(graph, term) : undefined,
+                        ? (term: any, title?: string) => stream.addResourceToGraph(graph, term, title) : undefined,
                     layout: presentation.layout,
                     wrap: presentation.wrap,
                     label: spec.label,
-                    renderAllRows: true,
                     columnLabel: statementColumnLabel,
                     cellLabel: statementColumnLabel,
                     unboundLabel: (name: string) => name === 'context' ? 'Default graph' : '',
@@ -2579,6 +2582,14 @@ namespace workbench {
             return holder.browseCounts;
         }
 
+        /** How a browse list names a term: a type by its prefixed name where a prefix matches, anything else in full. */
+        function browseName(model: PageModel, list: any, term: any): { full: string; prefixed: string; label: string } {
+            const stream = workbench.queryStream as any;
+            const full = termText(term);
+            const prefixed = list.column === 'type' && term.kind === 'iri' ? stream.abbreviateIri(term.value, exploreNamespaces(model)) : '';
+            return { full, prefixed, label: prefixed && prefixed.charAt(0) !== '<' ? prefixed : full };
+        }
+
         function browseNameCell(runtime: LitRuntime, model: PageModel, list: any, term: any, context?: ViewContext): any {
             const h = runtime.html;
             if (!term) {
@@ -2587,10 +2598,7 @@ namespace workbench {
             if (typeof term !== 'object' || !term.kind) {
                 return h`<td data-label=${list.label}>${text(term)}</td>`;
             }
-            const stream = workbench.queryStream as any;
-            const full = termText(term);
-            const prefixed = list.column === 'type' && term.kind === 'iri' ? stream.abbreviateIri(term.value, exploreNamespaces(model)) : '';
-            const label = prefixed && prefixed.charAt(0) !== '<' ? prefixed : full;
+            const { full, prefixed, label } = browseName(model, list, term);
             // A type adds only its own card (no instances, no statements); a graph adds 200 of its statements.
             // Only an IRI a SPARQL IRIREF can hold as is: anything else would break (or extend) the queued query.
             const iri = term.kind === 'iri' && /^[A-Za-z][A-Za-z0-9+.-]*:[^<>"{}|^`\\\s]+$/.test(term.value)
@@ -2641,6 +2649,144 @@ namespace workbench {
                     aria-label="${'Clear graph ' + name + '…'}" title="Clear graph…">${icon(runtime, 'clear')}</a>` : ''}</td>`;
         }
 
+        /**
+         * The most rows of a list that are copied at once. A longer list is downloaded as a file instead: a clipboard
+         * of that size is slow to fill and slower to paste.
+         */
+        export const LIST_COPY_ROW_LIMIT = 100000;
+
+        /**
+         * The most rows a list table draws whole: as an ordinary table, which the browser selects, copies and searches
+         * as any other. A longer one draws only the rows near the scroll position, between two spacers.
+         */
+        export const LIST_PLAIN_ROWS = 10000;
+
+        /** How many rows are read from the page's rows at a time for a copy or a download. */
+        const LIST_TEXT_CHUNK = 5000;
+
+        /**
+         * What a browse list (Types, Named Graphs) says, cell by cell: the heading of its two columns, the cells of a
+         * row, and the row it ends with that is not among its rows (Graphs' default graph). As the table shows them,
+         * or `full`, for a file: every term in full, a count in digits, and nothing for a count nobody has. Null for a
+         * page that is no browse list.
+         */
+        function listText(model: PageModel, context: ViewContext, full: boolean): any {
+            const list = browseLists[model.viewId];
+            if (!list) {
+                return null;
+            }
+            const counts = browseCounts(model);
+            const nameColumn = model.vars && model.vars.length ? model.vars[0] : list.column;
+            const count = (value: any): string => value !== null && typeof value !== 'undefined'
+                ? (full ? text(value) : formatCount(value, context))
+                : full ? '' : counts.state === 'pending' ? '…' : '—';
+            return {
+                header: [list.label, list.countLabel],
+                cells: (record: any): string[] => {
+                    const term = record[nameColumn];
+                    const value = list.resort ? record[list.count] : counts.values[resultIdentity(term, context)];
+                    const name = !term ? 'Default graph' : typeof term !== 'object' || !term.kind ? text(term)
+                        : full ? termText(term) : browseName(model, list, term).label;
+                    return [name, count(value)];
+                },
+                trailing: (): string[][] => list.actions && !text(pageValue(model, 'filter'))
+                    ? [['Default graph', count(counts.values[''])]] : []
+            };
+        }
+
+        /** Cells as one line of text: a tab between them, as a browser copies a table row. */
+        function listLine(cells: string[]): string {
+            // A tab or a line break inside a cell would start another cell or another row.
+            return cells.map((cell: string) => String(cell).replace(/[\t\r\n]+/g, ' ')).join('\t') + '\n';
+        }
+
+        /** Saves text as a tab-separated file that the browser downloads under `name`. */
+        function saveTsvFile(document: any, view: any, name: string, rowsText: string): void {
+            const urls: any = view && view.URL;
+            if (!document || !document.body || typeof Blob !== 'function' || !urls
+                    || typeof urls.createObjectURL !== 'function') {
+                return;
+            }
+            const link = document.createElement('a');
+            link.download = name;
+            link.href = urls.createObjectURL(new Blob([rowsText], { type: 'text/tab-separated-values;charset=utf-8' }));
+            document.body.appendChild(link);
+            link.click();
+            urls.revokeObjectURL(link.href);
+            document.body.removeChild(link);
+        }
+
+        /** Rows of a browse list (as its row store holds them) as text: a line for each, see listText. */
+        export function listRowsText(model: PageModel, context: ViewContext, rows: any[][], options?: { full?: boolean }): string {
+            const said = listText(model, context, !!(options && options.full));
+            return said ? recordsFromRows(model, rows).map((record: any) => listLine(said.cells(record))).join('') : '';
+        }
+
+        /**
+         * The rows of a browse list from `start` up to `end`, as text, read from the page's rows a few thousand at a
+         * time: the rows of a windowed list that are not drawn are copied from here. With `header` the columns'
+         * heading comes first, with `trailing` the row the list ends with, and `full` writes a file's text.
+         */
+        export function readListText(model: PageModel, context: ViewContext, start: number, end: number,
+                                     options?: { header?: boolean; trailing?: boolean; full?: boolean }): Promise<string> {
+            const said = listText(model, context, !!(options && options.full));
+            if (!said) {
+                return Promise.resolve('');
+            }
+            const store = model.rowStore;
+            const last = Math.min(end, rowCount(model));
+            const parts: string[] = options && options.header ? [listLine(said.header)] : [];
+            const read = (from: number): Promise<string> => {
+                if (from >= last) {
+                    if (options && options.trailing) {
+                        said.trailing().forEach((cells: string[]) => parts.push(listLine(cells)));
+                    }
+                    return Promise.resolve(parts.join(''));
+                }
+                const count = Math.min(LIST_TEXT_CHUNK, last - from);
+                return store.read(from, count).then((rows: any[][]) => {
+                    parts.push(listRowsText(model, context, rows, options));
+                    return read(from + count);
+                });
+            };
+            return read(Math.max(0, start));
+        }
+
+        /**
+         * Which rows a selection stands for in a list that draws only the rows from `rowStart` up to `rowEnd`, between
+         * two spacers that stand for the others. `top` and `bottom` say whether the selection touches the spacer above
+         * and the one below, `first` and `last` which drawn rows it reaches (null where it reaches none). Null when it
+         * touches no spacer: every row it has is on the page, and the browser copies them.
+         */
+        export function listCopySpan(drawn: { rowCount: number; rowStart: number; rowEnd: number; top: boolean;
+            bottom: boolean; first: number | null; last: number | null }): { start: number; end: number } | null {
+            if (!drawn.top && !drawn.bottom) {
+                return null;
+            }
+            const none = typeof drawn.first !== 'number' || typeof drawn.last !== 'number';
+            // A selection that ends in a spacer has the rows that spacer stands for.
+            return { start: drawn.top ? 0 : none ? drawn.rowEnd : drawn.first,
+                end: drawn.bottom ? drawn.rowCount : none ? drawn.rowStart : drawn.last + 1 };
+        }
+
+        /**
+         * The card's way to take a whole list along: "Copy" puts every row on the clipboard, under the heading of the
+         * columns; a list of more rows than are copied at once has "Download" in its place. bindRowWindows binds it.
+         */
+        function listCopyControl(runtime: LitRuntime, model: PageModel, list: any, context: ViewContext): any {
+            const h = runtime.html;
+            const total = rowCount(model);
+            if (!total) {
+                return '';
+            }
+            const all = 'all ' + formatCount(String(total), context) + ' ' + list.noun;
+            return total > LIST_COPY_ROW_LIMIT
+                ? h`<button type="button" class="workbench-action workbench-action--secondary" data-workbench-list-download="true"
+                    title=${'Download ' + all + ' as a tab-separated file'}>${icon(runtime, 'download')}<span>Download</span></button>`
+                : h`<button type="button" class="workbench-action workbench-action--secondary" data-workbench-list-copy="true"
+                    title=${'Copy ' + all} aria-label=${'Copy ' + all}>${icon(runtime, 'copy')}<span>Copy</span></button>`;
+        }
+
         function browseListPage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {
             const h = runtime.html;
             const route = model.viewId;
@@ -2678,7 +2824,9 @@ namespace workbench {
                     class="workbench-island workbench-responsive-records workbench-browse-card" data-table-wrap=${listTableWrap(model)}>
                 <div class="workbench-browse-card__header">
                     <h2>${list.title}</h2><span class="workbench-browse-card__count">${formatCount(String(counts.listed), context)}</span>
+                    <span class="workbench-browse-card__note" data-workbench-list-note="true"></span>
                     ${listTableDisplay(runtime, model)}
+                    ${listCopyControl(runtime, model, list, context)}
                     <form class="workbench-browse-card__filter" action=${route} method="get" role="search">
                         <label class="workbench-visually-hidden" for="${inputId}">${'Filter ' + list.noun}</label>
                         <div class="workbench-search-field">${icon(runtime, 'search', 'workbench-search-field__icon')}<input
@@ -2828,6 +2976,139 @@ namespace workbench {
             { key: 'domain', title: 'Domain' }, { key: 'range', title: 'Range' }
         ];
 
+        /** The columns of an Explore section of statements: the terms it shows, and the graph where it is not one graph's. */
+        function exploreRoleColumns(definition: any): string[] {
+            return definition.columns.concat(definition.key === 'graph' ? [] : ['context']);
+        }
+
+        /**
+         * Every row an Explore section of statements holds (the rows of all its pages), as text: a line for each, a tab
+         * between its cells, as the section's table shows them (the datatypes when `showDatatypes` is not false). With
+         * `header` the columns' heading comes first; `full` writes a file's text, every term in full. Read from the
+         * section's rows a few thousand at a time.
+         */
+        export function exploreSectionText(model: PageModel, key: string,
+                options?: { header?: boolean; full?: boolean; showDatatypes?: boolean }): Promise<string> {
+            const definition = exploreRoles.filter((role: any) => role.key === key)[0];
+            const section = ((model as any).exploreSections || {})[key];
+            const stream: any = (workbench as any).queryStream;
+            if (!definition || !section || !section.store || !stream || typeof stream.resultRowsText !== 'function') {
+                return Promise.resolve('');
+            }
+            const columns = exploreRoleColumns(definition);
+            const source = { vars: section.vars } as PageModel;
+            const said = { namespaces: exploreNamespaces(model), full: !!(options && options.full),
+                showDatatypes: !options || options.showDatatypes !== false,
+                unbound: (column: number) => columns[column] === 'context' ? 'Default graph' : '' };
+            const store = section.store;
+            const last = section.totalRows;
+            const parts: string[] = options && options.header ? [listLine(columns.map(statementColumnLabel))] : [];
+            const read = (from: number): Promise<string> => {
+                if (from >= last) {
+                    return Promise.resolve(parts.join(''));
+                }
+                return store.read(from, Math.min(LIST_TEXT_CHUNK, last - from)).then((rows: any[][]) => {
+                    parts.push(stream.resultRowsText(projectRows(source, rows, columns), said));
+                    return rows.length ? read(from + rows.length) : parts.join('');
+                });
+            };
+            return Promise.resolve().then(() => read(0));
+        }
+
+        /** The text of all rows of an Explore section that was asked for last: read once for the same rows. */
+        const exploreSectionTexts = new WeakMap<any, any>();
+
+        /**
+         * A section's way to take all of its rows along, beside Previous and Next: a button that says how many rows it
+         * takes ("Copy 250 rows") puts every row the section has loaded on the clipboard, under the heading of its
+         * columns; a section of more rows than are copied at once has "Download … rows" in its place. Selecting the page
+         * copies the hundred rows that are shown.
+         */
+        function exploreCopyControl(runtime: LitRuntime, model: PageModel, context: ViewContext, definition: any,
+                                    section: any): any {
+            const h = runtime.html;
+            const stream: any = (workbench as any).queryStream;
+            const limit = stream && typeof stream.RESULT_COPY_ROW_LIMIT === 'number'
+                ? stream.RESULT_COPY_ROW_LIMIT : LIST_COPY_ROW_LIMIT;
+            const key = definition.key;
+            const say = (message: string) => {
+                const toast: any = (workbench as any).toast;
+                if (toast && typeof toast.show === 'function') {
+                    toast.show({ message, timeout: 6000 });
+                }
+            };
+            const rowsOf = (count: number): string => formatCount(String(count), context) + (count === 1 ? ' row' : ' rows');
+            const loaded = rowsOf(section.totalRows);
+            // The section has loaded its first rows: where the statements are counted and are more, "all" is not said.
+            const more = section.countStatus === 'ready' && /^\d+$/.test(String(section.count))
+                && Number(section.count) > section.totalRows;
+            const all = more ? 'the ' + loaded + ' that are loaded, of ' + formatCount(String(section.count), context)
+                : 'all ' + loaded;
+            /** Whether the section's table shows datatype tags now (Explore's Display pane). */
+            const showsDatatypes = (): boolean => {
+                const tables = context.rowRegions && context.rowRegions.tableEntries;
+                const entry = tables && tables['explore-' + key];
+                return !entry || entry.table.showDatatypes !== false;
+            };
+            if (section.totalRows > limit) {
+                const download = (event: any) => {
+                    if (event && event.preventDefault) { event.preventDefault(); }
+                    const button = event && event.currentTarget;
+                    const document = button && button.ownerDocument;
+                    const count = section.totalRows;
+                    say('Reading ' + rowsOf(count) + '…');
+                    exploreSectionText(model, key, { header: true, full: true }).then((rowsText: string) => {
+                        saveTsvFile(document, document && document.defaultView,
+                            (context.repositoryId ? context.repositoryId + '-' : '') + 'explore-' + key + '.tsv', rowsText);
+                        say('Downloaded ' + rowsOf(count) + '.');
+                    }, () => say('Could not read the rows.'));
+                };
+                return h`<button type="button" class="workbench-action workbench-action--secondary"
+                    title=${'Download ' + all + ' as a tab-separated file'}
+                    @click=${download}>${icon(runtime, 'download')}<span>${'Download ' + loaded}</span></button>`;
+            }
+            // A browser without a clipboard copies only while it handles the click: the rows are read when the button
+            // is pointed at, to be at hand by then (as the lists' Copy).
+            const everyRow = (): any => {
+                const datatypes = showsDatatypes();
+                const current = exploreSectionTexts.get(section);
+                if (current && current.store === section.store && current.count === section.totalRows
+                        && current.datatypes === datatypes) {
+                    return current;
+                }
+                const entry: any = { store: section.store, count: section.totalRows, datatypes, text: null };
+                entry.reading = exploreSectionText(model, key, { header: true, showDatatypes: datatypes })
+                    .then((rowsText: string) => {
+                        entry.text = rowsText;
+                        return rowsText;
+                    });
+                entry.reading.then(null, (): void => undefined);
+                exploreSectionTexts.set(section, entry);
+                return entry;
+            };
+            const copy = (event: any) => {
+                if (event && event.preventDefault) { event.preventDefault(); }
+                const button = event && event.currentTarget;
+                const entry = everyRow();
+                const put = (rowsText: string, late: boolean) => {
+                    const copying = workbench.icons.copying(button, rowsText);
+                    workbench.icons.confirmCopy(button, copying);
+                    copying.then(() => say('Copied ' + rowsOf(entry.count) + '.'),
+                        // Too late for a browser that copies only while it handles the click: the next one is in time.
+                        () => { if (late) { say('The rows are ready. Press Copy again.'); } });
+                };
+                if (entry.text !== null) {
+                    put(entry.text, false);
+                    return;
+                }
+                entry.reading.then((rowsText: string) => put(rowsText, true), () => say('Could not read the rows.'));
+            };
+            const makeReady = () => { everyRow(); };
+            return h`<button type="button" class="workbench-action workbench-action--secondary"
+                title=${'Copy ' + all} @click=${copy} @pointerenter=${makeReady}
+                @focus=${makeReady}>${icon(runtime, 'copy')}<span>${'Copy ' + loaded}</span></button>`;
+        }
+
         /** A section renders only its current bounded page; rows and counts arrive independently. */
         function exploreSection(runtime: LitRuntime, model: PageModel, context: ViewContext,
                                 definition: any, section: any, role: boolean): any {
@@ -2853,7 +3134,7 @@ namespace workbench {
             } else if (section.status === 'ready' && !section.totalRows) {
                 content = h`<p class="workbench-empty">No results.</p>`;
             } else if (section.status === 'ready' && role) {
-                const columns = definition.columns.concat(definition.key === 'graph' ? [] : ['context']);
+                const columns = exploreRoleColumns(definition);
                 const source = { vars: section.vars } as PageModel;
                 const rows = section.rows || [];
                 content = resultTable(runtime, model, context, {
@@ -2882,7 +3163,8 @@ namespace workbench {
                     ?disabled=${section.start === 0} @click=${() => controller.page(definition.key, 'previous')}>Previous</button>
                 <button type="button" class="workbench-action workbench-action--secondary"
                     ?disabled=${section.start + section.rows.length >= section.totalRows}
-                    @click=${() => controller.page(definition.key, 'next')}>Next</button></div>` : '';
+                    @click=${() => controller.page(definition.key, 'next')}>Next</button>${
+                    role && section.status === 'ready' ? exploreCopyControl(runtime, model, context, definition, section) : ''}</div>` : '';
             const explore: any = (workbench as any).explore;
             const more = explore && explore.canExpandSection(section) ? h`<button type="button"
                 class="workbench-action workbench-action--secondary" ?disabled=${section.loadingMore}
@@ -2944,10 +3226,19 @@ namespace workbench {
          */
         function graphPage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {
             // The servlet's limits: results stop at max-result-rows without a marker, so the explorer batches below it.
+            // can-add: whether pasted RDF may be uploaded (a writable repository, and the Add RDF page is allowed).
+            // writeable: whether the repository can be written to at all, so that the explorer can say why it cannot.
+            // show-missing-statements, upload-missing-statements: the deployment's switches (graph.feature.* in
+            // workbench.properties) for statements of pasted RDF that the repository does not have. The upload is off
+            // unless the deployment switches it on.
             return runtime.html`<div id="graph-explorer-mount" class="graph-explorer-mount" data-graph-explorer-mount
                 data-repository-id="${context.repositoryId || ''}"
                 data-max-query-length="${text(pageValue(model, 'max-query-length'))}"
-                data-max-result-rows="${text(pageValue(model, 'max-result-rows'))}"></div>`;
+                data-max-result-rows="${text(pageValue(model, 'max-result-rows'))}"
+                data-can-add="${text(pageValue(model, 'can-add'))}"
+                data-writeable="${text(pageValue(model, 'writeable'))}"
+                data-show-missing-statements="${text(pageValue(model, 'show-missing-statements'))}"
+                data-upload-missing-statements="${text(pageValue(model, 'upload-missing-statements'))}"></div>`;
         }
 
         function explorePage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {
@@ -3579,6 +3870,13 @@ namespace workbench {
             const serverFiles = rows.filter((row: any) => field(row, 'server-file-option'));
             const selectedIsolation = text(pageValue(model, 'transaction-setting__org.eclipse.rdf4j.common.transaction.IsolationLevel'));
             const error = pageErrorMessage(model);
+            // AddServlet turns each of these into Rio parser settings, for the server that parses the data.
+            const parserOptions = [
+                ['accept-invalid-iris', 'Accept invalid IRIs'],
+                ['accept-invalid-rdfxml', 'Accept invalid RDF/XML names and attributes'],
+                ['skip-invalid-lines', 'Skip invalid N-Triples and N-Quads lines'],
+                ['keep-blank-node-ids', 'Keep blank node IDs']
+            ];
             return h`${error ? callout(runtime, 'error', error) : ''}
                 ${systemRepositoryCallout(runtime, context)}
                 <form id="add-form" method="post" action="add" enctype="multipart/form-data" class="workbench-form-card"
@@ -3674,6 +3972,12 @@ namespace workbench {
                                         ${text(row['isolation-level-option-label']) || text(row['isolation-level-option'])}</option>`)}
                                 </select>
                                 <div class="hint">Choose the transaction isolation level used for this import.</div>
+                            </div>
+                            <div class="workbench-check-group" role="group" aria-label="Parser options">
+                                ${parserOptions.map(([name, label]: string[]) => h`<label class="workbench-check" for=${name}>
+                                    <input id=${name} name=${name} type="checkbox" value="true"
+                                        ?checked=${rows.some((row: any) => text(field(row, name)) === 'true')} />
+                                    <span>${label}</span></label>`)}
                             </div>
                         </div>`)}${submissionStatus(runtime, model, false)}</div>
                 </form>`;
@@ -5097,19 +5401,19 @@ namespace workbench {
             return (basePath || '').replace(/\/+$/, '') + '/repositories/' + encodeURIComponent(repositoryId) + '/' + view;
         }
 
-        /** What this browser keeps for repositories this user no longer sees on the server goes (workbench.workspace). */
+        /** What this browser keeps for repositories this user no longer sees on the server is set aside (workbench.workspace). */
         function forgetMissingRepositories(document: any, model: PageModel, repositories: any[]): void {
             const shared: any = (workbench as any).workspace;
             const app = document && document.getElementById ? document.getElementById('workbench-app') : null;
             const identity = app ? app.getAttribute('data-workbench-server-identity') : '';
-            if (!shared || typeof shared.forgetMissingRepositories !== 'function' || !identity) {
+            if (!shared || typeof shared.retireMissingRepositories !== 'function' || !identity) {
                 return;
             }
             try {
                 const digest = shared.serverDigest(identity);
                 const user = app.getAttribute('data-workbench-server-user') || '';
                 if (workspace.matchesRepositoryListScope(model, digest, user)) {
-                    shared.forgetMissingRepositories(digest, user, repositories.map((repository: any) => repository.id));
+                    shared.retireMissingRepositories(digest, user, repositories.map((repository: any) => repository.id));
                 }
             } catch (error) {
                 // What the browser keeps for them stays.
@@ -5317,6 +5621,18 @@ namespace workbench {
                 const panel = document.getElementById(button.getAttribute('aria-controls'));
                 if (panel) { popover.bind(button, panel, { onOpen: (opened: any) => placeHelpPanel(button, opened) }); }
             }, true);
+        }
+
+        /**
+         * Ask the server for the repository list now, as opening the repository switcher does: what this browser
+         * keeps for repositories that are gone is set aside. Resolves once the list was read.
+         */
+        export function checkRepositories(document: any): Promise<void> {
+            const panel = document && document.getElementById
+                ? document.getElementById('workbench-repository-popover') : null;
+            const app = panel ? document.getElementById('workbench-app') : null;
+            return panel ? loadRepositoryOptions(panel, app ? app.getAttribute('data-workbench-repository-id') || '' : '')
+                : Promise.resolve();
         }
 
         export function bindContextBar(appMount: any, context: ViewContext): () => void {
@@ -5637,6 +5953,7 @@ namespace workbench {
                 bindExecutionForms();
                 bindPickerControls();
                 bindRowMenus();
+                bindListCopy();
             };
 
             const renderCurrentRows = () => {
@@ -5868,8 +6185,36 @@ namespace workbench {
                 targetWindow.scrollTo(Number(targetWindow.scrollX) || 0, documentElement.scrollHeight);
             };
 
+            /** The rows a list drawn whole was drawn from: it is drawn again only when it has other rows. */
+            let plainDrawn: { store: any; sorted: any; count: number } | null = null;
+            /** Whether the list is a table of few enough rows to be drawn whole (see LIST_PLAIN_ROWS). */
+            const plainList = (target: any): boolean => model.rowCount <= LIST_PLAIN_ROWS
+                && String(target.tagName || '').toUpperCase() === 'TABLE';
+
             const refreshRows = (paint: boolean = true): Promise<void> => {
                 if (!hasRows || disposed) { return Promise.resolve(); }
+                const plainTarget = rowTarget();
+                if (plainTarget && plainList(plainTarget)) {
+                    if (plainDrawn && plainDrawn.store === model.rowStore && plainDrawn.sorted === repositorySortedRows
+                            && plainDrawn.count === model.rowCount) {
+                        // Every row is on the page: scrolling and resizing draw nothing anew.
+                        return Promise.resolve();
+                    }
+                    const drawing = { store: model.rowStore, sorted: repositorySortedRows, count: model.rowCount };
+                    const plainGeneration = ++generation;
+                    const everyRow: Promise<any[][]> = repositorySortedRows ? Promise.resolve(repositorySortedRows.slice())
+                        : model.rowStore.read(0, model.rowCount);
+                    return everyRow.then((rows: any[][]) => {
+                        if (disposed || plainGeneration !== generation) { return; }
+                        plainDrawn = drawing;
+                        model.rows = rows;
+                        model.rowStart = 0;
+                        model.rowTopSpacer = 0;
+                        model.rowBottomSpacer = 0;
+                        if (paint) { renderCurrentRows(); }
+                    });
+                }
+                plainDrawn = null;
                 const activeGeneration = ++generation;
                 heights.resize(model.rowCount);
                 const target = rowTarget();
@@ -6083,6 +6428,243 @@ namespace workbench {
                 return refreshRows();
             };
 
+            /**
+             * Copying a browse list. Its card's button copies every row; a copy of a selection that holds a spacer
+             * copies the rows the spacer stands for, which the page does not draw (see listCopySpan). A browser fills
+             * the clipboard only while it handles the click or the copy, and without a clipboard to write to later (a
+             * page on plain HTTP has none) that is the only time: so the rows are read as text when the button is
+             * pointed at and when the selection changes, to be at hand by then.
+             */
+            const copyList = browseLists[model.viewId];
+            let listNoteTimer: any = null;
+            /** Says what became of a copy: in the card for the eye, on the page's status line for a screen reader. */
+            const sayOfList = (message: string) => {
+                const document = pageDocument();
+                const status = document && typeof document.getElementById === 'function'
+                    ? document.getElementById('workbench-route-status') : null;
+                if (status) { status.textContent = message; }
+                const notes = elements('[data-workbench-list-note]');
+                notes.forEach((note: any) => { note.textContent = message; });
+                if (listNoteTimer !== null && typeof targetWindow.clearTimeout === 'function') {
+                    targetWindow.clearTimeout(listNoteTimer);
+                }
+                listNoteTimer = notes.length && typeof targetWindow.setTimeout === 'function'
+                    ? targetWindow.setTimeout(() => {
+                        listNoteTimer = null;
+                        notes.forEach((note: any) => { if (note.textContent === message) { note.textContent = ''; } });
+                    }, 6000) : null;
+            };
+            const rowsOf = (count: number): string => formatCount(String(count), context) + (count === 1 ? ' row' : ' rows');
+            /** How many rows a text has, without the heading it starts with. */
+            const linesOf = (rowsText: string, header: boolean): number => {
+                let lines = 0;
+                for (let at = rowsText.indexOf('\n'); at >= 0; at = rowsText.indexOf('\n', at + 1)) { lines++; }
+                return Math.max(0, lines - (header ? 1 : 0));
+            };
+
+            /** The text of rows that was asked for last, by what asked: it is read once for the same rows. */
+            const listTexts: { [asked: string]: any } = Object.create(null);
+            const listTextOf = (asked: string, start: number, end: number, options?: any): any => {
+                const state = browseCounts(model).state;
+                const current = listTexts[asked];
+                if (current && current.store === model.rowStore && current.state === state && current.start === start
+                        && current.end === end) {
+                    return current;
+                }
+                const entry: any = { store: model.rowStore, state, start, end, text: null };
+                entry.reading = readListText(model, context, start, end, options).then((rowsText: string) => {
+                    entry.text = rowsText;
+                    return rowsText;
+                });
+                // Whoever copies hears of a failed read; nobody may ask for rows that were only made ready.
+                entry.reading.then(null, (): void => undefined);
+                listTexts[asked] = entry;
+                return entry;
+            };
+
+            const bindListCopy = () => {
+                if (!copyList) { return; }
+                elements('[data-workbench-list-copy]').forEach((button: any) => {
+                    if (button.__rdf4jWorkbenchListCopyBound || !button.addEventListener) { return; }
+                    const everyRow = () => listTextOf('button', 0, model.rowCount, { header: true, trailing: true });
+                    const makeReady = () => { if (!disposed) { everyRow(); } };
+                    const copy = (rowsText: string, late: boolean) => {
+                        const copying = workbench.icons.copying(button, rowsText);
+                        workbench.icons.confirmCopy(button, copying);
+                        copying.then(() => sayOfList('Copied ' + rowsOf(linesOf(rowsText, true)) + '.'),
+                            // Too late for a browser that copies only while it handles the click: the next one is in time.
+                            () => { if (late) { sayOfList('The rows are ready. Press Copy again.'); } });
+                    };
+                    const click = (event: any) => {
+                        if (event && event.preventDefault) { event.preventDefault(); }
+                        if (disposed) { return; }
+                        const entry = everyRow();
+                        if (entry.text !== null) {
+                            copy(entry.text, false);
+                            return;
+                        }
+                        entry.reading.then((rowsText: string) => { if (!disposed) { copy(rowsText, true); } },
+                            () => { if (!disposed) { sayOfList('Could not read the rows.'); } });
+                    };
+                    listenOnce(button, '__rdf4jWorkbenchListCopyBound', click);
+                    ['pointerenter', 'focus'].forEach((name: string) => {
+                        button.addEventListener(name, makeReady);
+                        controlDisposers.push(() => button.removeEventListener(name, makeReady));
+                    });
+                });
+                elements('[data-workbench-list-download]').forEach((button: any) => {
+                    if (button.__rdf4jWorkbenchListDownloadBound || !button.addEventListener) { return; }
+                    let reading = false;
+                    const click = (event: any) => {
+                        if (event && event.preventDefault) { event.preventDefault(); }
+                        if (disposed || reading) { return; }
+                        reading = true;
+                        sayOfList('Reading ' + rowsOf(model.rowCount) + '…');
+                        readListText(model, context, 0, model.rowCount, { header: true, trailing: true, full: true })
+                            .then((rowsText: string) => {
+                                reading = false;
+                                if (disposed) { return; }
+                                saveListFile(rowsText);
+                                sayOfList('Downloaded ' + rowsOf(linesOf(rowsText, true)) + '.');
+                            }, () => {
+                                reading = false;
+                                if (!disposed) { sayOfList('Could not read the rows.'); }
+                            });
+                    };
+                    listenOnce(button, '__rdf4jWorkbenchListDownloadBound', click);
+                });
+            };
+
+            /** Saves text as the list's tab-separated file, named after the list and the repository. */
+            const saveListFile = (rowsText: string) => saveTsvFile(pageDocument(), targetWindow,
+                (context.repositoryId ? context.repositoryId + '-' : '') + copyList.noun.replace(/ /g, '-') + '.tsv', rowsText);
+
+            /**
+             * The rows a selection stands for when it holds a spacer whole, or null: a selection among the drawn rows,
+             * or one that only ends at a spacer (as selecting the last drawn row can), is the browser's to copy.
+             */
+            const selectedSpan = (selection: any): { start: number; end: number } | null => {
+                if (!copyList || !hasRows || !selection || selection.isCollapsed || !selection.rangeCount
+                        || typeof selection.containsNode !== 'function') {
+                    return null;
+                }
+                const spacers = elements('tr.workbench-virtual-spacer');
+                if (!spacers.length) {
+                    return null;
+                }
+                const drawn = (model.rows || []).length;
+                const drawnStart = rowStart(model);
+                // One spacer is the one above when rows above are not drawn, else the one below.
+                const above = drawnStart > 0 ? spacers[0] : null;
+                const below = drawnStart + drawn < model.rowCount ? spacers[spacers.length - 1] : null;
+                const top = !!above && selection.containsNode(above, false);
+                const bottom = !!below && selection.containsNode(below, false);
+                if (!top && !bottom) {
+                    return null;
+                }
+                let first: number | null = null;
+                let last: number | null = null;
+                elements('tr[data-workbench-row-index]').forEach((row: any) => {
+                    const index = Number(row.getAttribute('data-workbench-row-index'));
+                    if (isFinite(index) && selection.containsNode(row, true)) {
+                        first = first === null ? index : Math.min(first, index);
+                        last = last === null ? index : Math.max(last, index);
+                    }
+                });
+                return listCopySpan({ rowCount: model.rowCount, rowStart: drawnStart, rowEnd: drawnStart + drawn, top, bottom,
+                    first, last });
+            };
+
+            const pageSelection = (): any => typeof targetWindow.getSelection === 'function' ? targetWindow.getSelection() : null;
+
+            /**
+             * What the browser would copy of the selection before the rows of the list and after them (the page above
+             * the table and its heading, the default graph and the page below): the selection is put on each part in
+             * turn and read, since only a selection says its text as it is copied, and then put back as it was.
+             */
+            const aroundRows = (selection: any): { before: string; after: string } => {
+                const around = { before: '', after: '' };
+                const document = pageDocument();
+                const edges = elements('tr.workbench-virtual-spacer, tr[data-workbench-row-index]');
+                if (!document || typeof document.createRange !== 'function' || !edges.length
+                        || typeof selection.getRangeAt !== 'function' || typeof selection.setBaseAndExtent !== 'function') {
+                    return around;
+                }
+                const selected = selection.getRangeAt(0);
+                const held = { anchor: selection.anchorNode, anchorOffset: selection.anchorOffset,
+                    focus: selection.focusNode, focusOffset: selection.focusOffset };
+                const textOf = (range: any): string => {
+                    if (range.collapsed) { return ''; }
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    return String(selection.toString());
+                };
+                try {
+                    const before = document.createRange();
+                    before.setStart(selected.startContainer, selected.startOffset);
+                    // An end before the start leaves nothing: the selection starts among the rows.
+                    before.setEndBefore(edges[0]);
+                    const after = document.createRange();
+                    after.setEnd(selected.endContainer, selected.endOffset);
+                    after.setStartAfter(edges[edges.length - 1]);
+                    // The rows start on a line of their own, wherever the browser ends the text before them.
+                    around.before = textOf(before).replace(/[^\n]$/, '$&\n');
+                    around.after = textOf(after);
+                } finally {
+                    selection.setBaseAndExtent(held.anchor, held.anchorOffset, held.focus, held.focusOffset);
+                }
+                return around;
+            };
+
+            const onSelectionChange = () => {
+                if (disposed) { return; }
+                const span = selectedSpan(pageSelection());
+                if (span && span.end - span.start <= LIST_COPY_ROW_LIMIT) {
+                    listTextOf('selection', span.start, span.end);
+                }
+            };
+
+            const onCopy = (event: any) => {
+                const target = event && event.target;
+                // Text selected in a field is the field's to copy, whatever is selected on the page.
+                if (disposed || !event || event.defaultPrevented
+                        || /^(?:INPUT|TEXTAREA|SELECT)$/.test(String(target && target.tagName || '').toUpperCase())
+                        || (target && target.isContentEditable)) {
+                    return;
+                }
+                const selection = pageSelection();
+                const span = selectedSpan(selection);
+                if (!span) {
+                    return;
+                }
+                // From here the browser would copy the drawn rows as though they were all of them.
+                event.preventDefault();
+                const count = span.end - span.start;
+                if (count > LIST_COPY_ROW_LIMIT) {
+                    sayOfList('Too many rows to copy at once. Download has them all.');
+                    return;
+                }
+                const entry = listTextOf('selection', span.start, span.end);
+                const around = aroundRows(selection);
+                const whole = (rowsText: string): string => around.before + rowsText + around.after;
+                if (entry.text !== null && event.clipboardData && typeof event.clipboardData.setData === 'function') {
+                    event.clipboardData.setData('text/plain', whole(entry.text));
+                    sayOfList('Copied ' + rowsOf(count) + '.');
+                    return;
+                }
+                sayOfList('Reading ' + rowsOf(count) + '…');
+                entry.reading.then((rowsText: string) => {
+                    if (disposed) { return undefined; }
+                    const host = targetWindow.navigator || (typeof navigator !== 'undefined' ? navigator : null);
+                    const clipboard = host && host.clipboard;
+                    const written = clipboard && typeof clipboard.writeText === 'function'
+                        ? clipboard.writeText(whole(rowsText)) : Promise.reject();
+                    return written.then(() => { if (!disposed) { sayOfList('Copied ' + rowsOf(count) + '.'); } },
+                        // No clipboard to write to after the copy, or it refused: the next copy has the rows at hand.
+                        () => { if (!disposed) { sayOfList('The rows are ready. Copy again.'); } });
+                }, () => { if (!disposed) { sayOfList('Could not read the rows.'); } });
+            };
+
             /** Types and Graphs: request the counts once the list is on screen (M5.2). */
             const loadBrowseCounts = (): void => {
                 const list = browseLists[model.viewId];
@@ -6158,6 +6740,12 @@ namespace workbench {
                 return refreshRows();
             }).then(() => {
                 bindPickerControls();
+                bindListCopy();
+                const copyDocument = copyList && hasRows ? pageDocument() : null;
+                if (copyDocument && typeof copyDocument.addEventListener === 'function') {
+                    copyDocument.addEventListener('selectionchange', onSelectionChange);
+                    copyDocument.addEventListener('copy', onCopy);
+                }
                 loadBrowseCounts();
                 if (repositoryRows && repositoryRows.addEventListener) {
                     repositoryRows.addEventListener('click', onRepositoryRowClick);
@@ -6184,6 +6772,14 @@ namespace workbench {
                     generation++;
                     controlDisposers.forEach((dispose) => dispose());
                     controlDisposers = [];
+                    if (copyDocument && typeof copyDocument.removeEventListener === 'function') {
+                        copyDocument.removeEventListener('selectionchange', onSelectionChange);
+                        copyDocument.removeEventListener('copy', onCopy);
+                    }
+                    if (listNoteTimer !== null && typeof targetWindow.clearTimeout === 'function') {
+                        targetWindow.clearTimeout(listNoteTimer);
+                    }
+                    Object.keys(listTexts).forEach((asked: string) => { delete listTexts[asked]; });
                     disposeExecutionForms();
                     rowMenuDisposers.forEach((dispose) => dispose());
                     rowMenuDisposers = [];

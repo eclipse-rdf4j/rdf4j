@@ -336,6 +336,107 @@ the whole policy invalid. Every Workbench page then answers `503 Service Unavail
 load the fallback list once per page from `<workbench>/fallback-namespaces`. Browsers check it again on every page
 load, so a changed list reaches the editors as soon as the Workbench has restarted.
 
+#### Label profiles for the Graph page
+
+The Graph page names a resource by one label, such as its `rdfs:label`. A *label profile* is a named set of rules for
+resources that have no such label. A rule is for one class, or for every resource when it names no class, and is one
+of two kinds:
+
+- a `format` composes the label from several predicates. `{predicate}` stands for the resource's value for the
+  predicate, in the user's preferred language. A predicate without a value is left out. A part in square brackets is
+  shown only when every predicate in it has a value, so `{foaf:givenName} {foaf:familyName}[ ({ex:born})]` gives
+  `Ada Lovelace (1815)`, `Ada Lovelace` or `Lovelace`. A backslash writes a brace, a bracket or a backslash.
+- a `query` is a SPARQL graph pattern that binds `?label` for `?resource`. The page asks it only about the resources
+  it shows, by putting `VALUES ?resource { … }` in front of the pattern.
+
+```properties
+graph.label-profiles=people
+graph.label-profile.people.title=People by name
+graph.label-profile.people.description=Names people by their given and family names.
+# The repositories the profile is on for: repository IDs or patterns such as REPO000*; * alone is every repository.
+graph.label-profile.people.repositories=*
+graph.label-profile.people.prefix.foaf=http://xmlns.com/foaf/0.1/
+graph.label-profile.people.rule.1.type=foaf:Person
+graph.label-profile.people.rule.1.format={foaf:givenName} {foaf:familyName}
+graph.label-profile.people.rule.2.type=foaf:OnlineAccount
+graph.label-profile.people.rule.2.query=?resource foaf:accountName ?name . BIND(CONCAT("@", STR(?name)) AS ?label)
+```
+
+- `graph.label-profiles`: the IDs of the profiles, in the order they are offered and tried.
+- `graph.label-profile.<id>.repositories`: where the profile is on until a user switches it: repository IDs or
+  patterns, separated by commas or spaces. In a pattern `*` stands for any characters, so `REPO000*` is every
+  repository whose ID starts with `REPO000`, and `*` alone is every repository. IDs are matched with their case.
+  Without this key the profile is offered and off. Users switch a profile on or off for the repository they are looking at, under
+  **Labels, languages and graphs** on the Graph page; the choice is kept in their browser.
+- `graph.label-profile.<id>.prefix.<prefix>`: a prefix the profile's rules use. A class (`type`) may also use the
+  prefixes of `namespaces` and of the fallback list, `rdf`, `rdfs`, `xsd` and `owl`, and the ones the Graph page
+  shortens IRIs with by itself (`schema`, `wd`, `wdt`, `p`); formats and queries may use the repository's prefixes too.
+- `graph.label-profile.<id>.rule.<number>.type`, `.format`, `.query`: the rules, tried in the order of their numbers.
+  A rule has a `format` or a `query`, not both. The first rule that gives a label wins, a user's own rules come before
+  every profile, and a resource that no rule names keeps its usual label.
+
+A profile without rules, a rule with both or neither of `format` and `query`, a format whose braces or brackets do not
+pair up, a query that does not use `?resource` and `?label`, an undefined prefix in a `type`, or a key of a profile
+that `graph.label-profiles` does not name makes the whole policy invalid. A query is SPARQL the administrator writes:
+if the repository refuses it, the Graph page says so beside the profile and names those resources as usual. The page
+loads the profiles from `<workbench>/label-profiles`, and browsers check them again on every page load.
+
+#### Statements the repository does not have, on the Graph page
+
+“Add to graph” on the Graph page reads pasted or dropped RDF and adds the statements the repository has. Two switches
+decide what may become of the statements it does not have. In the packaged defaults they may be shown, and they are
+not uploaded:
+
+```properties
+# Show them on the graph, drawn dashed. On unless set to false.
+graph.feature.show-missing-statements.enabled=true
+# Offer to upload them to the repository from the Graph page. Off unless set to true.
+graph.feature.upload-missing-statements.enabled=false
+```
+
+- `graph.feature.show-missing-statements.enabled`: with `false` the dialog no longer offers to show such statements
+  (they would be drawn dashed). Where they can be uploaded, that is the one way onto the graph; otherwise they are
+  left out, and the page says how many. A graph that a user saved earlier keeps the dashed statements it has.
+- `graph.feature.upload-missing-statements.enabled`: with `true` the dialog offers to upload such statements to the
+  repository, and asks a second time before it writes. An upload also needs a writable repository and the “Add RDF”
+  page, whose servlet does the writing. A deployment that does not set the key has no upload on the Graph page. That
+  concerns the Graph page only: to stop uploads through the Workbench altogether, hide the “Add RDF” page as well
+  (`menu.item.add.visible=false`).
+
+With showing off and uploading left off, pasted or dropped RDF adds exactly the statements the repository has,
+without a question.
+
+##### Before you switch the upload on
+
+The upload is off by default because it writes to the repository from a page that otherwise only reads, and because
+it decides what to write by comparing the text with the repository. That comparison has limits which the “Add RDF”
+page, which writes a file as it is, does not have:
+
+- **Blank nodes are written as new nodes, every time.** A blank node in the text names nothing in the repository, so
+  a statement with one always counts as missing, also when the same text was uploaded before. Uploading a text twice
+  writes its blank-node statements twice, each time about new blank nodes.
+- **A text with statements about a matched blank node is not uploaded.** Where the dialog asked which blank nodes
+  of the text are the repository's, some were ticked, and the repository lacks statements about those nodes, the
+  statements can be shown but the upload is not offered for that text: it would write them about new nodes, not about
+  the ones they are shown on. The switch says so.
+- **After an upload the graph still shows the text's blank nodes.** They are drawn as the text names them, not as the
+  nodes the repository made of them. Such a node cannot be expanded, and loading the same data from the repository
+  later draws it a second time, next to the first.
+- **A statement the repository has in one graph is not written to another.** Where the page explores every graph,
+  a statement counts as present if any graph has it. A text that puts it in a second graph does not get it written
+  there. Where the page explores one named graph, each statement is looked up in the graph it would be written to.
+- **The graph the page explores decides where statements without a graph go.** With one named graph chosen under
+  **Labels, languages and graphs**, they are written to that graph; otherwise to the default graph. Check the choice
+  before uploading.
+- **Language tags are compared in three spellings only.** A value is looked up with its tag as the text writes it,
+  in lower case, and in BCP 47 case (`en-US`). A repository that holds the tag in yet another spelling is not seen to
+  have the statement, which is then offered for upload.
+- **An upload cannot be taken back from the Graph page.** “Remove them” takes dashed statements off the graph; it
+  does not remove anything from the repository. Uploaded statements stay until they are removed with the “Remove”
+  page or a SPARQL update. They also stay when drawing them fails or the dialog is closed while it uploads.
+- **Long texts are not uploaded here.** A text that the Workbench read only in part (`graph-max-document-length`) can
+  be shown but not uploaded; the dialog links to the “Add RDF” page, which takes it whole.
+
 ### OpenTelemetry Tracing
 
 RDF4J Server can optionally be instrumented with [OpenTelemetry](https://opentelemetry.io/) tracing, recording one span per SPARQL query/update evaluated against a repository. This is entirely opt-in: with no configuration, RDF4J Server behaves exactly as before, with zero overhead. For general background on RDF4J's OpenTelemetry support (the underlying module, its configuration options, and programmatic use outside of Server/Workbench), see [Observability using OpenTelemetry](/documentation/programming/observability/).
@@ -367,23 +468,13 @@ services:
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
       - OTEL_SERVICE_NAME=rdf4j
       - RDF4J_OPTS=-Dorg.eclipse.rdf4j.opentelemetry.enabled=true -Dorg.eclipse.rdf4j.opentelemetry.captureQueryText=true
-      - OTEL_INSTRUMENTATION_SERVLET_ENABLED=false
-      - OTEL_INSTRUMENTATION_LOGBACK_APPENDER_ENABLED=false
-      - OTEL_INSTRUMENTATION_LOGBACK_MDC_ENABLED=false
-      - OTEL_LOGS_EXPORTER=none
 ```
 
-**Required for RDF4J Server/Workbench.** Any other OpenTelemetry Java agent behaviour (individual instrumentation modules, sampling, ...) is configured the standard OpenTelemetry way, via further `OTEL_*` environment variables that the agent reads directly - but the four settings below are not optional tuning, they work around two agent/instrumentation bugs that otherwise break RDF4J Server when the agent is attached. Set all four:
+Any other OpenTelemetry Java agent behaviour (individual instrumentation modules, sampling, exporters, ...) is configured the standard OpenTelemetry way, via further `OTEL_*` environment variables that the agent reads directly. None of them is required: RDF4J Server and Workbench work with the agent's defaults.
 
-```
-OTEL_INSTRUMENTATION_SERVLET_ENABLED=false
-OTEL_INSTRUMENTATION_LOGBACK_APPENDER_ENABLED=false
-OTEL_INSTRUMENTATION_LOGBACK_MDC_ENABLED=false
-OTEL_LOGS_EXPORTER=none
-```
+The agent has to support the Java version it runs on. The images run Java 25 and bundle an agent that supports it (the OpenTelemetry Java agent does from version 2.21.0). An agent that is older than the Java it runs on attaches without complaint and then breaks RDF4J Server and Workbench: requests fail with a `NoSuchFieldError` that names an `__opentelemetryVirtualField...` field, first seen while logging, and RDF4J Server returns binary query results with an empty body (e.g. on `GET /repositories`). Keep this in mind when you attach an agent of your own or change the Java version of the image.
 
-- `OTEL_INSTRUMENTATION_SERVLET_ENABLED=false` - **without this, RDF4J Server responses can come back empty/corrupted.** The generic Servlet auto-instrumentation interferes with RDF4J Server's manually-streamed, chunked binary query result responses - observed as an HTTP 200 response with the correct headers but a zero-byte body (e.g. on `GET /repositories`). Repository/query spans (the actual purpose of this module) are unaffected by disabling this, since those come from RDF4J's own instrumentation, not the generic Servlet instrumentation.
-- `OTEL_LOGS_EXPORTER=none`, `OTEL_INSTRUMENTATION_LOGBACK_APPENDER_ENABLED=false`, `OTEL_INSTRUMENTATION_LOGBACK_MDC_ENABLED=false` - **without these, RDF4J Server/Workbench can crash with a `NoSuchFieldError` while logging.** RDF4J Server and Workbench are deployed as two separate WARs, each bundling their own copy of `logback-classic`; the agent's logback instrumentation injects a virtual field onto the shared `LoggingEvent` class, which is not consistent across the two WARs' isolated classloaders and throws at runtime. RDF4J does not emit any OpenTelemetry log records, so disabling all three has no downside.
+Earlier versions of this page listed `OTEL_INSTRUMENTATION_SERVLET_ENABLED=false`, `OTEL_INSTRUMENTATION_LOGBACK_APPENDER_ENABLED=false`, `OTEL_INSTRUMENTATION_LOGBACK_MDC_ENABLED=false` and `OTEL_LOGS_EXPORTER=none` as required. They worked around these failures with the agent the images bundled then (2.14.0, which predates Java 25) and are no longer needed. They remain valid tuning: RDF4J emits no OpenTelemetry log records, and repository/query spans come from RDF4J's own instrumentation, not from the agent's Servlet instrumentation.
 
 ### Repository Configuration
 
@@ -684,6 +775,18 @@ You will be presented with a table listing of all the repositories available on 
 
 “Location” is the URL of the repository, useful for accessing it via the RDF4J REST API. “Id” is presented as a clickable hyperlink that will open that repository in the Workbench, bringing the user to a summary page for the repository.
 
+### Bringing your Workbench state to another repository
+
+The Workbench keeps, in your browser, what you had open for each repository: the query tabs, the graph on the Graph page and its saved graphs, the page each repository was left on, the label profiles switched on or off, and the SPARQL Update draft. A repository opens as you left it.
+
+When a repository is replaced by a new one (under the same name or another), that state can be copied to the new repository:
+
+- The state of a repository that is deleted, or that is no longer in the repository list, is kept for 30 days. Saved query results are not kept.
+- When you open a repository for the first time and such state is kept, a bar above the page offers “Copy query tabs, graph and pages from”, with the deleted repositories first in the list and then the other repositories your browser has state for. “Copy” copies the state and opens the page again; “×” dismisses the offer for that repository.
+- “Copy state from…” in the repository switcher (the repository name at the top) shows the same bar for the repository you are looking at, at any time. If that repository has query tabs or a graph of its own, the Workbench asks before it replaces them.
+
+The copy holds the text of the queries, not their results, and the source keeps its own state. Saved queries are stored on the server for each repository and are not copied.
+
 ###  Creating a Repository
 
 Click on “New repository” in the sidebar menu. This brings up the “New Repository” page. You are presented with a simple form that provides a “Type:” selector with several repository types:
@@ -750,6 +853,10 @@ Click on “Types” on the sidebar menu. A list of types is displayed. These ty
 
    SELECT DISTINCT ?type WHERE { ?subj a ?type }
 
+#### Copying the Types and Contexts lists
+
+A list of up to 10,000 rows is an ordinary table: select the rows you want and copy them, and the browser's own search finds any of them. A longer list draws only the rows in view. To copy it, press “Copy” on its card, or select all and copy: either way every row is copied, as the table shows it, with a tab between the columns. A list of more than 100,000 rows has “Download” in place of “Copy”, which saves the list as a tab-separated file.
+
 #### Explore Page
 
 Click on “Explore” in the sidebar menu. You are presented with an “Explore” page. Type a resource value into the empty “Resource” field, and hit Enter. You will be presented with a table listing all triples where your given resource is a part of the statement, or is the context (graph) name. Currently allowable resource values are:
@@ -762,15 +869,19 @@ Data types expressed with qnames also need to have their namespace defined in th
 
 By using the “Results per page” setting and the “Previous …” and “Next …” buttons, you may page through a long set of results, or display all of the results at once. There is also a “Show data types & language tags” checkbox which, when un-checked, allows a less verbose table view. Explore remembers what you explored in each repository, with its page and “Results per page”, until you close the browser tab: open it again from the sidebar menu (or from another repository and back) and it shows that resource again. Explore an empty “Resource” field to start afresh.
 
+Each section shows 100 statements at a time. Where a section has more, a button beside “Previous” and “Next” says how many statements the section has loaded (“Copy 250 rows”) and copies them all, under the names of its columns; past 100,000 statements it is “Download … rows”, which saves them as a tab-separated file with every term in full. See [Copying results](#copying-results) for what a copy holds.
+
 #### Graph Page
 
-Click on “Graph” in the sidebar menu to explore the repository as an interactive graph. The graph starts empty: load the first 100 statements, find a resource with the search field in the top-left corner of the canvas (it lists the loaded nodes as you type, and its last choice searches the repository's labels and adds the matching resources), or run a query in the query editor. Queries may be `CONSTRUCT` or `DESCRIBE` queries, or `SELECT` queries whose result columns name a `?source`, a `?predicate` and a `?target` (or `?s`, `?p`, `?o`). The other Workbench pages offer “Add to graph” as well: on a resource in Explore (the resource and its neighbours), on any IRI in a result table, on the results of a query on the Query page, and on the rows of the Types (instances of the type) and Graphs (statements of the named graph) pages; what is added appears on the Graph page of the same repository the next time it opens, or straight away in a Graph page open in another tab. The graph, its layout, groups and selection are kept in the browser (per repository) and come back when the page is opened again; “Clear graph” empties it, and Undo brings it back.
+Click on “Graph” in the sidebar menu to explore the repository as an interactive graph. The graph starts empty: load the first 100 statements, find a resource with the search field in the top-left corner of the canvas (it lists the loaded nodes as you type, and its last choice adds the repository's resources that have exactly that text as a label; capitals count), or run a query in the query editor. “Add” in the toolbar (or the `A` key, or simply pasting on the page, or dropping a file on it) adds anything you type or paste to the graph: an IRI, a prefixed name such as `foaf:Person`, a list of them, statements in Turtle, N-Triples, N-Quads, TriG, JSON-LD, RDF/XML or any other RDF syntax (a snippet may use the repository's prefixes without declaring them), a SPARQL query, or a label (the resources that have exactly that label are added; capitals count, and the label is looked for as plain text and in your label languages); a line under the text says what will be added before you add it. The field starts as a single line, which is all one resource needs: type it and click “Add”, or press Ctrl+Enter (⌘+Enter on a Mac). Enter starts a new line, as in any text field; the field grows when you write, paste or drop more than one line and keeps that size until the dialog is closed. While you type one name or label, suggestions complete it from the defined prefixes and what you added before (pick with the arrow keys and Enter; ↑ in an empty field brings back earlier additions), and a line says what the repository has for it before you add it: the label, types and number of statements of a resource, or the resources that have the label. Statements that you paste or drop are first looked up in the repository, and the ones it has are added. A blank node in such a text (`_:b1`) is the text's own node, unless the repository has a blank node with the same ID, as it does when the text was exported from it. The dialog then asks first, in a table with a pair to a row: “In this text” the text's node, “In” the repository its node with that ID, and “In both” how many of the text's statements about the node the repository has. Point at a row to see both nodes statement by statement, with the statements both have ticked; click it to keep it there. Every pair starts ticked as the “Same node”: untick the ones that only share an ID by chance, then “Apply” reads the ticked nodes as the repository's nodes (as if the text had written `<_:b1>`) and goes on, and “Skip” goes on with every blank node as the text's own. The table shows fifty pairs at a time, and “Show the other …” brings the blank nodes without a namesake into it. Where no blank node of the text has a namesake, nothing is asked. If some are missing, the dialog says what it added and shows the rest (up to ten statements, more are counted by property). A switch says what happens to them: “Show them on the graph too”; left unticked, they are left out. Statements that are shown are drawn dashed, and so are the nodes that only they hold; the line under the graph offers “Remove them”, as does their entry in the load history, and a saved graph keeps the dashes. This writes nothing to the repository. A deployment can let the dialog upload such statements as well. That is off unless the deployment switches it on; “Statements the repository does not have, on the Graph page” has the switch and what to know before using it. With it there is a second switch under the first, “and upload them to” the repository, which is only possible together with showing them. Uploading changes the repository, so the dialog asks once more before it does; it is offered when the repository is writable and the Workbench shows its “Add RDF” page. Only the statements the repository does not have are uploaded, each to the graph the text puts it in; where **Labels, languages and graphs** has the page explore one named graph, statements the text puts in no graph are uploaded to that graph. A deployment can also switch off showing such statements; the dialog then offers what is left, and with neither it adds what the repository has and says how many statements it left out. A label nothing has offers the same words in other capitals to try. The pin in the corner keeps the dialog open after adding, for adding several things one by one. Resources are added with their links, statements are drawn as they are stated. Queries may be `CONSTRUCT` or `DESCRIBE` queries, or `SELECT` queries whose result columns name a `?source`, a `?predicate` and a `?target` (or `?s`, `?p`, `?o`). The other Workbench pages offer “Add to graph” as well: on a resource in Explore (the resource and its neighbours), on any IRI in a result table, on the results of a query on the Query page, and on the rows of the Types (instances of the type) and Graphs (statements of the named graph) pages; each confirms the addition in a notice with a “Go to graph” link, and what is added appears on the Graph page of the same repository the next time it opens, or straight away in a Graph page open in another tab. The graph, its layout, groups and selection are kept in the browser (per repository) and come back when the page is opened again; “Clear graph” empties it, and Undo brings it back.
 
-Resources are drawn as nodes, coloured by RDF type, and the links between them as edges. Click a node to see its details (types, literal values and links, each link leading to the linked node); double-click it, or use “Expand” in the details, to load its neighbours. A number such as “+12” on a node says how many of its links are not loaded yet; click it, or expand the node again, to load the next ones. Literal values and `rdf:type` links are shown in the details rather than as nodes; “Values” draws them as nodes too. Click a link (or next to it) to see its statement: what the predicate means (its description, domain and range, how many statements use it), and a card for every resource that says something about the statement: RDF 1.2 reifiers (`<< s p o >>` and `{| … |}` annotations), classic `rdf:Statement` reifications, and statements that refer to the triple term `<<( s p o )>>`; each card can be added to the graph. The details of a node offer the same statement card for each of its values and links (“Statement: …”), which also works from the keyboard. A reifier, or a resource that refers to a triple term, is connected to the statement it is about by a dashed line to the middle of the statement's edge. Right-click or long-press a node for more actions, such as expanding a single relation or selecting neighbours; the type names under the graph select the nodes of a type. “Filters” narrows the selection by type and by the values of the nodes' properties, including values the repository has that are not loaded (they load in the background, are kept in the browser for an hour and load again after any change made through the Workbench): the counts always say how many nodes a choice would select, choices that would select nothing are left out, numbers and dates are filtered by a from–to range, and the active filters are listed as chips at the top of the panel. Open the query editor (“Query editor”) to change the query, or to hand it over to the Query page (“Open on the Query page”). The view menu beside “Query editor” (it shows the name of the current view, “Graph” at first) shows the same data as a triple table, cards, an adjacency matrix, a timeline, a map (of WKT points, and of `geo:lat`/`geo:long` or `schema:latitude`/`schema:longitude` values, also on a `schema:geo` node) or value charts (one numeric property at a time); while nodes are selected, these views show only the statements of the selection, and the triple table shows 500 rows at a time. “Tools” downloads the loaded statements as Turtle and the drawn graph as an SVG or PNG image; on a narrow screen it also holds undo, redo, “Values”, “Labels” and full screen, so that the toolbar stays one row. The “?” button near the end of the toolbar lists every mouse, touch and keyboard control.
+Nodes are named by their labels. **Labels, languages and graphs** (in the query editor's panel) orders the languages and label predicates to prefer. Its **Label rules** name resources that have no single label: give a class (or leave it empty for every resource) and either a format that joins several predicates, such as `{foaf:givenName} {foaf:familyName}[ ({ex:born})]` (a predicate without a value is left out; a part in square brackets shows only when all of its predicates have values), or a SPARQL pattern that binds `?label` for `?resource`. The pattern is asked for one resource at a time, with `?resource` bound to it, so it can hold a subquery that aggregates, such as `{ SELECT ?resource (GROUP_CONCAT(?alias; separator=", ") AS ?label) WHERE { ?resource ex:alias ?alias } GROUP BY ?resource }`. While a rule is typed, the class field suggests classes (found by prefixed name, IRI or label): the ones among the first 100,000 `rdf:type` statements of the repository, and the ones of the resources on the graph; any other class can be typed. The format suggests the predicates the instances of that class have: at once in an empty format, and inside a `{` as its name is typed. The pencil next to a rule opens it in the same form to change it; **Save rule** puts the changed rule in its place. The rules are kept in the browser for the server and the user they were written for, and apply to every repository of that server; another user of the same browser has their own. A deployment can provide sets of such rules as label profiles (see “Label profiles for the Graph page”), which the same panel switches on or off for the repository.
+
+Resources are drawn as nodes, coloured by RDF type, and the links between them as edges. Click a node to see its details (types, literal values and links, each link leading to the linked node); double-click it, or use “Expand” in the details, to load its neighbours. A number such as “+12” on a node says how many of its links are not loaded yet; click it, or expand the node again, to load the next ones. Literal values and `rdf:type` links are shown in the details rather than as nodes; “Values” draws them as nodes too. Click a link (or next to it) to see its statement: what the predicate means (its description, domain and range, how many statements use it), and a card for every resource that says something about the statement: RDF 1.2 reifiers (`<< s p o >>` and `{| … |}` annotations), classic `rdf:Statement` reifications, and statements that refer to the triple term `<<( s p o )>>`; each card can be added to the graph. “Add property to graph as a node” in the statement's card adds the predicate itself, as the resource it is, with what the repository says about it. The details of a node offer the same statement card for each of its values and links (“Statement: …”), which also works from the keyboard. A reifier, or a resource that refers to a triple term, is connected to the statement it is about by a dashed line to the middle of the statement's edge. Right-click or long-press a node for more actions, such as expanding a single relation or selecting neighbours; the type names under the graph select the nodes of a type. “Filters” narrows the selection by type and by the values of the nodes' properties, including values the repository has that are not loaded (they load in the background, are kept in the browser for an hour and load again after any change made through the Workbench): the counts always say how many nodes a choice would select, choices that would select nothing are left out, numbers and dates are filtered by a from–to range, and the active filters are listed as chips at the top of the panel. Open the query editor (“Query editor”) to change the query, or to hand it over to the Query page (“Open on the Query page”). The view menu beside “Query editor” (it shows the name of the current view, “Graph” at first) shows the same data as a triple table, cards, an adjacency matrix, a timeline, a map (of WKT points, and of `geo:lat`/`geo:long` or `schema:latitude`/`schema:longitude` values, also on a `schema:geo` node) or value charts (one numeric property at a time); while nodes are selected, these views show only the statements of the selection, and the triple table shows 500 rows at a time. “Tools” downloads the loaded statements as Turtle and the drawn graph as an SVG or PNG image; on a narrow screen it also holds undo, redo, “Values”, “Labels” and full screen, so that the toolbar stays one row. The “?” button near the end of the toolbar lists every mouse, touch and keyboard control.
 
 The page is built for large graphs: 50,000 nodes and 200,000 links load in a few seconds and move smoothly. The zoom chooses how nodes are drawn: as cards when you are close enough to read them, and below 5% zoom as dots with labels, drawn by a WebGL renderer (cards return from 6.5%); a graph of more than 900 drawn nodes becomes dots below 20% already (cards return from 25%), so that not all of its cards are in view at once. A graph of 500 to 2,000 drawn nodes shows cards for the part in view, with straight links, list cards without rows and no “+N” counts; above 2,000 drawn nodes it stays dots at every zoom. Layout → Show communities, off to begin with, tints a region for each community (nodes with many links among themselves, found by the Leiden algorithm) that the drawing sets apart and names it after its node with the most links, behind cards and among dots alike in a graph of up to 5,000 nodes. Among the dots, links between communities are drawn fainter, and pointing at a region shows its links to the others. In a graph of up to 2,000 links, a link between two communities that has a short way round over other links is drawn along that way, so the long links gather on a few routes and none suggests a connection that is not there. The layout is computed in the background (“Arranging…” is shown meanwhile), and the stored copy takes about 12 MB of browser storage.
 
-All queries are sent through the Workbench to the repository (`/repositories/<id>/graph`), so the credentials of the Workbench session apply and the browser never contacts the RDF4J Server directly. The page honours the `query-execution` feature of the Workbench policy (it answers HTTP 403 when disabled) and the `graph-max-query-length` init parameter of the Workbench servlet (default 150000 characters, HTTP 413 beyond it). It is hidden like any other built-in page with `menu.item.graph.visible=false` or by leaving `graph` out of `menu.items`.
+All queries are sent through the Workbench to the repository (`/repositories/<id>/graph`), so the credentials of the Workbench session apply and the browser never contacts the RDF4J Server directly. The page honours the `query-execution` feature of the Workbench policy (it answers HTTP 403 when disabled) and the `graph-max-query-length` init parameter of the Workbench servlet (default 150000 characters, HTTP 413 beyond it). Text added as RDF is read by the Workbench, not stored: `graph-max-document-length` caps it (default 1000000 characters). It is hidden like any other built-in page with `menu.item.graph.visible=false` or by leaving `graph` out of `menu.items`.
 
 ### Querying a Repository
 
@@ -782,6 +893,12 @@ The two other action buttons are “Save Query” and “Execute”:
 
 - “Save Query” is only enabled when a name has been entered into the adjacent text field. Once clicked, your query is saved under the given name. An option to back out or overwrite is given if the name already exists. Saved queries are associated with the current repository and with the user you signed in as on the Connection page (the user name of the server credentials entered there). If the “Private” option is checked, then the saved query is visible only to that user. Private saving requires signing in: a query saved without a user is visible to, and can be changed by, everyone.
 - “Execute” runs the query and streams its results into the result area below the editor, on the same page. Large results arrive in batches: the first batch is shown while the query is still counting, and “Load more” fetches the next batch. Values are clickable, and clicking on a value brings you to its “Explore” page. Similar display options are presented as the “Explore” page, as well.
+
+#### Copying results
+
+Query results, the sections of the Explore page and the previews of Export and Remove are the same table, and copy alike. Select rows and copy them: each row is a line with a tab between its values, written as the table shows them (`ex:Thing`, `Hello@en`, `2026-12-16^^xsd:date`; a datatype is copied where the table shows its tag). The Records layout copies a record as its title and a line for each name and each value, and the N-Quads layout copies the statements as N-Quads.
+
+A result of up to 1,000 rows (fewer when it has more than four columns, and half as many in the Records layout) is an ordinary table, which the browser's own search finds in as well. A longer result draws only the rows in view. Select all and copy, and every row is copied all the same, up to 100,000 rows at once; for more than that, use “Download”. A notice at the bottom of the page says how many rows were copied. On a Workbench served over plain HTTP the browser can ask for the copy keys a second time, when the rows of a long result were not read yet; the notice says so.
 
 #### Cancelling long-running queries
 

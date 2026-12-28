@@ -249,7 +249,7 @@ test('layout switches carry the visible routes with their cards', async ({ page 
     const explorer = page.locator('.graph-explorer');
     await explorer.getByRole('button', { name: 'Show values and types as nodes' }).click();
     await explorer.getByRole('button', { name: 'Show all relation labels' }).click();
-    await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
+    await expect(explorer.locator('.edge.show-label')).toHaveCount(12);
     const arrange = async (name) => {
         await explorer.getByLabel('Choose graph layout').click();
         await explorer.getByRole('button', { name, exact: true }).click();
@@ -282,7 +282,7 @@ test('layout switches carry the visible routes with their cards', async ({ page 
         const positions = new Set(frames.map(frame => frame.cards));
         const description = previous + ' to ' + name;
         expect.soft(positions.size, description + ' moves through intermediate card positions').toBeGreaterThan(2);
-        expect.soft(frames.filter(frame => frame.paths.length !== 11 || frame.paths.includes(null)).length,
+        expect.soft(frames.filter(frame => frame.paths.length !== 12 || frame.paths.includes(null)).length,
             description + ' keeps every arrow visible').toBe(0);
         const stationaryChanges = frames.filter((frame, i) => i && frames[i - 1].cards === frame.cards &&
             frame.paths.some((path, j) => path !== frames[i - 1].paths[j]));
@@ -377,7 +377,7 @@ for (const motion of ['no-preference', 'reduce']) {
         const [ownerId, predicate, head] = entryLinks[0];
         const ownerCard = node(page, ownerId);
         const union = relation(page, ownerId, predicate, head);
-        await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
+        await expect(explorer.locator('.edge.show-label')).toHaveCount(12);
         const initial = await ownerCard.getAttribute('transform');
         const box = await ownerCard.boundingBox();
         const x = box.x + box.width / 2, y = box.y + box.height / 2;
@@ -432,7 +432,7 @@ for (const motion of ['no-preference', 'reduce']) {
             await page.clock.runFor(16);
             return canvas.getAttribute('data-layout-motion');
         }, { intervals: [0] }).toBeNull();
-        await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
+        await expect(explorer.locator('.edge.show-label')).toHaveCount(12);
         await expect(union.locator('path')).toBeVisible();
         await expect(ownerCard).not.toHaveAttribute('transform', displaced);
         await expect(explorer.locator('.canvas-wrap')).not.toHaveAttribute('data-layout-motion', '');
@@ -454,13 +454,14 @@ test('Organize network keeps the union and both row links clear with Values on',
     await values.click();
     await expect(values).toHaveAttribute('aria-pressed', 'true');
     await explorer.getByRole('button', { name: 'Show all relation labels' }).click();
-    await expect(explorer.locator('.edge')).toHaveCount(11);
+    await expect(explorer.locator('.edge')).toHaveCount(12);
     await explorer.getByLabel('Choose graph layout').click();
     await explorer.getByRole('button', { name: 'Organize network' }).click();
     await expect(explorer.getByText('Organized the network.')).toBeVisible();
-    await expect(explorer.locator('.graph-node')).toHaveCount(9);
+    // The owner's label is a value like any other: with Values on it is a node of its own.
+    await expect(explorer.locator('.graph-node')).toHaveCount(10);
     await expect(explorer.locator('.graph-node.pinned, .graph-node.is-pinned')).toHaveCount(0);
-    await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
+    await expect(explorer.locator('.edge.show-label')).toHaveCount(12);
     await expect(relation(page, '<_:union-owner>', RDF + 'type', publishes.value)).toBeVisible();
     const [source, predicate, target] = entryLinks[0];
     await expect(relation(page, source, predicate, target)).toHaveClass(/\bshow-label\b/);
@@ -735,8 +736,11 @@ test('long lists bound the card and the optional overlay, and keep off-card RDF 
 
 test('paths use RDF endpoints for both a row relationship and a path through the hidden spine', async ({ page }) => {
     await openGraph(page);
+    // The details card a click opens lies over Project and takes clicks once it has arrived, so a Shift-click reaches
+    // Project only while the card arrives. Project joins the selection from the keyboard, whatever lies over it.
+    const addProject = () => node(page, EX + 'project').press('Shift+Enter');
     await row(card(page), 3).click();
-    await node(page, EX + 'project').click({ modifiers: ['Shift'] });
+    await addProject();
     await page.locator('summary[aria-label="Open workspace tools"]').click();
     await page.getByRole('button', { name: /Paths and groups/ }).click();
     await page.getByRole('button', { name: 'Find shortest path' }).click();
@@ -744,9 +748,11 @@ test('paths use RDF endpoints for both a row relationship and a path through the
     await expect(page.locator('.edge.is-on-path')).toHaveCount(1);
     await expect(card(page)).toHaveClass(/\bcollection\b/);
 
-    await page.getByRole('button', { name: /Clear the selection of 2 nodes/ }).click();
+    const clear = page.getByRole('button', { name: 'Clear selection of 2 nodes', exact: true });
+    await expect(clear).toHaveText('Clear selection');
+    await clear.click();
     await node(page, EX + 'owner').click();
-    await node(page, EX + 'project').click({ modifiers: ['Shift'] });
+    await addProject();
     await page.getByRole('button', { name: 'Find shortest path' }).click();
     await expect(card(page)).not.toHaveClass(/\bcollection\b/);
     await expect(relation(page, '<_:members-1>', RDF + 'first', EX + 'alice')).toHaveClass(/is-on-path/);

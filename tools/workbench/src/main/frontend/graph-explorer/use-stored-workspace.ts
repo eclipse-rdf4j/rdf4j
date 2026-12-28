@@ -19,6 +19,7 @@ import {
   removeEarlierScopes,
   saveWorkspaceText,
 } from "./workspace-storage.ts";
+import { scopeIsOf, STATE_REPLACING_EVENT } from "./repository-identity.ts";
 
 /** How soon a change is written to the browser's database (at most once in this time). */
 export const AUTOSAVE_MS = 800;
@@ -83,6 +84,20 @@ export function useStoredWorkspace({ scope, legacyScope, snapshot, changes, busy
    */
   const adopting = useRef(false);
 
+  /**
+   * The Workbench is replacing what this browser keeps for the repository with another repository's state (Copy state
+   * from…): this page's graph is no longer saved, or it would be written over the copy when the page closes.
+   */
+  const replaced = useRef(false);
+  useEffect(() => {
+    replaced.current = false;
+    const onReplacing = (event: Event) => {
+      if (scopeIsOf(scope, (event as CustomEvent).detail)) replaced.current = true;
+    };
+    window.addEventListener(STATE_REPLACING_EVENT, onReplacing);
+    return () => window.removeEventListener(STATE_REPLACING_EVENT, onReplacing);
+  }, [scope]);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -104,7 +119,7 @@ export function useStoredWorkspace({ scope, legacyScope, snapshot, changes, busy
   /** Writes the graph if it changed since it was last written. */
   const save = useRef(() => {});
   save.current = () => {
-    if (!dirty.current) return;
+    if (!dirty.current || replaced.current) return;
     dirty.current = false;
     let prepared: PreparedWorkspaceSave;
     const savedAt = new Date().toISOString();
