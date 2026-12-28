@@ -2172,6 +2172,7 @@ final class LmdbNativeKernelLowering {
 		 * treats it as always-bound.
 		 */
 		private boolean lowerOptionalGroup(SlotPlan arm) {
+			long[][] nodesBefore = graphsOfNode.clone();
 			openDepth();
 			int homeDepth = nodesPerDepth.size() - 1;
 			// An entry binding normally lives outside the mutable kernel columns. If this OPTIONAL arm can write the
@@ -2236,6 +2237,8 @@ final class LmdbNativeKernelLowering {
 					inheritedColumns.set(column);
 				}
 			}
+			// A row that the arm does not match proves nothing about its values.
+			graphsOfNode = nodesBefore;
 			LeftGroup group = leftGroupWithFrame(armNodes, inheritedColumns);
 			nodesPerDepth.get(homeDepth).add(traceOptional(arm, -1, group));
 			return true;
@@ -2299,6 +2302,7 @@ final class LmdbNativeKernelLowering {
 			int[] columnsBefore = slotColumn.clone();
 			int[] depthsBefore = slotColumnDepth.clone();
 			long assuredBefore = assuredMask;
+			long[][] nodesBefore = graphsOfNode.clone();
 			long previousHidden = hiddenSlotMask;
 			java.util.Map<Integer, Integer> previousPins = new java.util.HashMap<>(pinnedColumns);
 			boolean completed = false;
@@ -2309,6 +2313,7 @@ final class LmdbNativeKernelLowering {
 					int slot = activeSlots[i];
 					hiddenSlotMask |= 1L << slot;
 					pinnedColumns.put(slot, problemCols[i]);
+					graphsOfNode[slot] = null;
 					slotColumn[slot] = -1;
 					slotColumnDepth[slot] = -1;
 				}
@@ -2348,10 +2353,12 @@ final class LmdbNativeKernelLowering {
 					return false;
 				}
 				long assuredAfterLeft = assuredMask;
+				long[][] nodesAfterLeft = graphsOfNode.clone();
 				int[] columnsAfterLeft = slotColumn.clone();
 
 				// The problem columns remain runtime storage, but are lexically absent while the right arm lowers.
 				for (int slot : activeSlots) {
+					graphsOfNode[slot] = null;
 					slotColumn[slot] = -1;
 					slotColumnDepth[slot] = -1;
 				}
@@ -2404,7 +2411,9 @@ final class LmdbNativeKernelLowering {
 					int slot = activeSlots[i];
 					slotColumn[slot] = problemCols[i];
 					slotColumnDepth[slot] = (maybeUnbound >>> slot & 1L) == 0L ? depthsBefore[slot] : homeDepth;
+					nodesAfterLeft[slot] = nodesBefore[slot];
 				}
+				graphsOfNode = nodesAfterLeft;
 				assuredMask = assuredAfterLeft | (assuredBefore & mask(activeSlots));
 				nodesPerDepth.get(homeDepth)
 						.add(new LmdbNativeKernelIr.LexicalFrameLeftJoin(leftNodes, rightNodes, problemCols));
@@ -2419,6 +2428,7 @@ final class LmdbNativeKernelLowering {
 					System.arraycopy(columnsBefore, 0, slotColumn, 0, slotColumn.length);
 					System.arraycopy(depthsBefore, 0, slotColumnDepth, 0, slotColumnDepth.length);
 					assuredMask = assuredBefore;
+					graphsOfNode = nodesBefore;
 				}
 			}
 		}
@@ -2465,6 +2475,12 @@ final class LmdbNativeKernelLowering {
 			}
 		}
 
+		/**
+		 * For each slot, the graphs of a statement that holds the slot's value as subject or object, or null while no
+		 * lowered producer proves that there is one. An empty array stands for some graph of the store.
+		 */
+		private long[][] graphsOfNode;
+
 		Builder(RowState row, String reasonPrefix) {
 			this.row = row;
 			this.reasonPrefix = reasonPrefix;
@@ -2472,6 +2488,7 @@ final class LmdbNativeKernelLowering {
 			this.entryMask = row.boundMask();
 			this.slotColumn = new int[row.slots.length];
 			this.slotColumnDepth = new int[row.slots.length];
+			this.graphsOfNode = new long[row.slots.length][];
 			java.util.Arrays.fill(slotColumn, -1);
 		}
 
@@ -2523,6 +2540,7 @@ final class LmdbNativeKernelLowering {
 		}
 
 		private int newColumn(int engineSlot) {
+			graphsOfNode[engineSlot] = null;
 			// While lowering union branches a shared variable must reuse the column the first branch allocated.
 			Integer pinned = pinnedColumns.get(engineSlot);
 			if (pinned != null) {
@@ -2913,6 +2931,9 @@ final class LmdbNativeKernelLowering {
 				filterContext.addAll(multiFilters);
 				boolean exclusive = NativeLogicalResultTransferPlan.hasSelectedExclusiveInput(multiJoin);
 				if (!exclusive && (tryLowerHashJoin(multiJoin, row) || tryLowerCyclicCore(multiJoin, row))) {
+					for (SlotPlan child : multiJoin.children) {
+						recordNodes((PatternPlan) child);
+					}
 					return lowerRegisteredFilters(multiFilters);
 				}
 				// A selected one-shot subquery must remain on the driving edge when lowering this chain.
@@ -2972,9 +2993,22 @@ final class LmdbNativeKernelLowering {
 			if (plan instanceof UnionPlan) {
 				return lowerUnionOperand((UnionPlan) plan, row);
 			}
-			if (plan instanceof PathPlan) {
+			if (plan instanceof PathPlan path) {
 				joinOperands++;
-				return !preferScans && lowerPath((PathPlan) plan) || lowerNativeOperator(plan);
+				boolean bindsNodes = pathBindsNodes(path);
+				if ((preferScans || !lowerPath(path)) && !lowerNativeOperator(path)) {
+					return false;
+				}
+				if (bindsNodes) {
+					// A slot with a fixed value can keep another value that it had before.
+					if (path.subjConst == LmdbNativeAggregateCompiler.UNKNOWN) {
+						recordNode(path.subjSlot, path.contexts);
+					}
+					if (path.objConst == LmdbNativeAggregateCompiler.UNKNOWN) {
+						recordNode(path.objSlot, path.contexts);
+					}
+				}
+				return true;
 			}
 			if (plan instanceof MinusPlan) {
 				// MINUS below the root of the join tree. The anti-join witness is placed at the depth its correlating
@@ -3012,11 +3046,19 @@ final class LmdbNativeKernelLowering {
 				return lowerNativeOperator(plan);
 			}
 			joinOperands++;
-			if (plan instanceof PatternPlan) {
-				return lowerPattern((PatternPlan) plan);
+			if (plan instanceof PatternPlan pattern) {
+				if (!lowerPattern(pattern)) {
+					return false;
+				}
+				recordNodes(pattern);
+				return true;
 			}
-			if (plan instanceof MultiValuePatternPlan) {
-				return lowerMultiValuePattern((MultiValuePatternPlan) plan);
+			if (plan instanceof MultiValuePatternPlan multiValue) {
+				if (!lowerMultiValuePattern(multiValue)) {
+					return false;
+				}
+				recordNodes(multiValue.fallback);
+				return true;
 			}
 			if (plan instanceof ValuesPlan) {
 				return lowerValues((ValuesPlan) plan);
@@ -3176,6 +3218,8 @@ final class LmdbNativeKernelLowering {
 			int[] columnsBefore = slotColumn.clone();
 			int[] depthsBefore = slotColumnDepth.clone();
 			long assuredBefore = assuredMask;
+			long[][] nodesBefore = graphsOfNode;
+			long[][] nodesInEveryBranch = null;
 			long assuredInEveryBranch = -1L;
 			long producedByAny = 0L;
 			long producedByEvery = -1L;
@@ -3185,6 +3229,7 @@ final class LmdbNativeKernelLowering {
 				System.arraycopy(columnsBefore, 0, slotColumn, 0, slotColumn.length);
 				System.arraycopy(depthsBefore, 0, slotColumnDepth, 0, slotColumnDepth.length);
 				assuredMask = assuredBefore;
+				graphsOfNode = nodesBefore.clone();
 				// A real branch depth is needed before lowering starts: a VALUES membership or FILTER over only outer
 				// columns is still branch-local even though none of its operands was produced in this branch.
 				openDepth();
@@ -3223,6 +3268,8 @@ final class LmdbNativeKernelLowering {
 				producedByAny |= branchProduced;
 				producedByEvery &= branchProduced;
 				assuredInEveryBranch &= assuredMask;
+				nodesInEveryBranch = nodesInEveryBranch == null ? graphsOfNode
+						: nodesOfBothBranches(nodesInEveryBranch, graphsOfNode);
 				if (!publishSlotsWrittenAgain(columnsBefore, depthsBefore, assuredBefore, homeDepth)) {
 					reason = reasonPrefix + "union-branch-rebinds-nullable";
 					return false;
@@ -3259,6 +3306,7 @@ final class LmdbNativeKernelLowering {
 				}
 			}
 			assuredMask = assuredInEveryBranch;
+			graphsOfNode = nodesInEveryBranch;
 			pinnedColumns.clear();
 			pinnedColumns.putAll(enclosingPins);
 			nodesPerDepth.get(homeDepth).add(new LmdbNativeKernelIr.Union(branches));
@@ -3866,6 +3914,11 @@ final class LmdbNativeKernelLowering {
 		 * the view's direction is unambiguous. And one endpoint must already be known: with both ends free the answer
 		 * includes every node the path can start from — for {@code *} that is every term in the graph, including ones
 		 * appearing only as objects — which is a different enumeration than this node performs.
+		 *
+		 * The node emits the start of a {@code *} path without asking whether it is a node of the active graph. That is
+		 * right for a term the query writes into the path and for a value that an earlier producer read from a
+		 * statement of that graph. Any other value, for example one of a VALUES, needs the question of
+		 * {@link ZeroLengthPathPlan#allowsIdentity}, so {@link PathPlan} itself keeps such a path.
 		 */
 		private boolean lowerPath(PathPlan path) {
 			if (path.steps.length != 1 || path.namedContextScope || path.ctx.hasSlot() || path.ctx.isConstant()) {
@@ -3893,6 +3946,11 @@ final class LmdbNativeKernelLowering {
 			// rows (gap-analysis B16).
 			if ((subject != null && operandMaybeNull(subject)) || (object != null && operandMaybeNull(object))) {
 				reason = reasonPrefix + "path-endpoint-maybe-null";
+				return false;
+			}
+			if (minHops == 0 && (subject != null || object != null) && !pathWritesATerm(path)
+					&& !oneEndHoldsNode(path)) {
+				reason = reasonPrefix + "path-node-membership";
 				return false;
 			}
 			if (subject != null && object == null && path.objSlot >= 0 && slotFresh(path.objSlot)) {
@@ -3946,6 +4004,60 @@ final class LmdbNativeKernelLowering {
 			}
 			reason = reasonPrefix + "path-shape";
 			return false;
+		}
+
+		/** A term written at either end matches itself wherever it occurs. The fixed value of a variable does not. */
+		private static boolean pathWritesATerm(PathPlan path) {
+			return path.explainTarget == null
+					? path.subjConst != LmdbNativeAggregateCompiler.UNKNOWN
+							|| path.objConst != LmdbNativeAggregateCompiler.UNKNOWN
+					: path.explainTarget.getSubjectVar().isConstant() || path.explainTarget.getObjectVar().isConstant();
+		}
+
+		private boolean oneEndHoldsNode(PathPlan path) {
+			return holdsNode(path, path.subjSlot, path.subjConst) || holdsNode(path, path.objSlot, path.objConst);
+		}
+
+		/** Whether an earlier producer proves that this end is bound to a node of the graphs the path searches. */
+		private boolean holdsNode(PathPlan path, int slot, long constant) {
+			if (constant != LmdbNativeAggregateCompiler.UNKNOWN || slot < 0 || graphsOfNode[slot] == null
+					|| path.namedContextScope || path.ctx.hasSlot() || path.ctx.isConstant()) {
+				return false;
+			}
+			return !path.contexts.isFixed() || graphsOfNode[slot].length > 0
+					&& Arrays.stream(graphsOfNode[slot]).allMatch(path.contexts::contains);
+		}
+
+		/** Whether both ends of every solution are nodes. Asked before the path binds its free ends. */
+		private boolean pathBindsNodes(PathPlan path) {
+			boolean bothFree = path.subjConst == LmdbNativeAggregateCompiler.UNKNOWN
+					&& path.objConst == LmdbNativeAggregateCompiler.UNKNOWN
+					&& slotOperand(path.subjSlot) == null && slotOperand(path.objSlot) == null;
+			return !path.zeroLength || bothFree || oneEndHoldsNode(path);
+		}
+
+		private void recordNodes(PatternPlan pattern) {
+			for (Term term : new Term[] { pattern.s, pattern.o }) {
+				if (term.hasSlot() && !term.isConstant() && !term.readOnly) {
+					recordNode(term.slot, pattern.contexts);
+				}
+			}
+		}
+
+		private void recordNode(int slot, ContextConstraint contexts) {
+			if (slot >= 0 && (graphsOfNode[slot] == null || graphsOfNode[slot].length == 0)) {
+				graphsOfNode[slot] = contexts.isFixed() ? contexts.ids : new long[0];
+			}
+		}
+
+		private static long[][] nodesOfBothBranches(long[][] left, long[][] right) {
+			long[][] both = new long[left.length][];
+			for (int slot = 0; slot < both.length; slot++) {
+				if (left[slot] != null && right[slot] != null) {
+					both[slot] = Arrays.equals(left[slot], right[slot]) ? left[slot] : new long[0];
+				}
+			}
+			return both;
 		}
 
 		/**
