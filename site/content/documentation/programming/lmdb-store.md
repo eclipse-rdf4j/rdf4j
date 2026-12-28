@@ -375,7 +375,7 @@ format and does not promise recovery from corruption of the native databases the
 ## Store formats and returning to an older release
 
 RDF4J 6.1.0 and earlier releases write format 2. When such a repository is opened for the first time, it is converted to
-format 8. The conversion is automatic and cannot be undone. Afterwards, earlier releases such as RDF4J 6.1.0 refuse to
+format 11. The conversion is automatic and cannot be undone. Afterwards, earlier releases such as RDF4J 6.1.0 refuse to
 open the repository.
 
 The conversion copies all explicit and inferred statements and all namespaces into a new store and compares the number
@@ -399,7 +399,7 @@ directory. Changes made after the conversion are not part of it; export them as 
 
 Use the repository's original `inlineLiterals` setting; a recorded setting cannot be changed by a new configuration.
 
-The standalone bulk loader requires an empty target and publishes a new format-8 repository. It cannot replace or
+The standalone bulk loader requires an empty target and publishes a new format-11 repository. It cannot replace or
 upgrade an existing repository in place.
 
 A successful standalone bulk load also publishes `config.ttl`, using the final target directory name as its repository
@@ -467,12 +467,13 @@ native database files must not be modified by the callback. Resuming a current l
 publishes configuration with the completed native generation. Older interrupted workspaces without required integrity
 metadata must be restarted from their inputs using a new workspace.
 
-A new, empty repository uses format 8 and checks integer ranges before assigning inline IDs.
+A new, empty repository uses format 11. It checks integer ranges before assigning inline IDs and stores the values of
+neighbouring IDs together in one record, which makes the value store smaller.
 Earlier format-2 implementations such as RDF4J 6.1.0 cannot open it, even when optional query optimizations and
-accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-8 writer and import it
-into a fresh repository created with 6.1.0. A native backup of a format-8 repository cannot be used to downgrade.
+accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-11 writer and import it
+into a fresh repository created with 6.1.0. A native backup of a format-11 repository cannot be used to downgrade.
 
-Formats 3 through 7 are unsupported, including format 7 from RDF4J 6.2.0-M2. Export RDF with the version that
+Formats 3 through 10 are unsupported, including the formats of the RDF4J 6.2.0 milestone builds. Export RDF with the version that
 created the repository and import it into a new repository. Restart interrupted imports from their original input
 in a fresh directory. Startup rejects unsupported formats and conflicting import markers before recovering data.
 Changing the version number cannot validate existing inline IDs.

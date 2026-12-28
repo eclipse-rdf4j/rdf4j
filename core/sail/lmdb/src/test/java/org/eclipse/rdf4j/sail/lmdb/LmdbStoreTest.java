@@ -83,7 +83,7 @@ public class LmdbStoreTest extends RDFNotifyingStoreTest {
 		Map<?, ?> tripleDatabases = (Map<?, ?>) method.getReturnType()
 				.getMethod("tripleDatabases")
 				.invoke(stats);
-		assertEquals(6, valueDatabases.size());
+		assertEquals(12, valueDatabases.size());
 		assertEquals(7, tripleDatabases.size());
 
 		Object mainValueDatabase = valueDatabases.get("main");

@@ -300,6 +300,22 @@ class LmdbLexicalCheckpointTest {
 	}
 
 	private static void verify(SailRepository repository, Set<Statement> expected) throws Exception {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+		while (true) {
+			try {
+				verifyOnce(repository, expected);
+				return;
+			} catch (LmdbSailStore.MapResizeConflictException growth) {
+				// A commit above the soft watermark lets the map grow in the background. A snapshot from just before
+				// that cannot list triple terms and has to be taken again.
+				if (System.nanoTime() > deadline) {
+					throw growth;
+				}
+			}
+		}
+	}
+
+	private static void verifyOnce(SailRepository repository, Set<Statement> expected) throws Exception {
 		Set<Statement> missing = new HashSet<>(expected);
 		LmdbStore store = (LmdbStore) repository.getSail();
 		try (SailDataset fresh = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);

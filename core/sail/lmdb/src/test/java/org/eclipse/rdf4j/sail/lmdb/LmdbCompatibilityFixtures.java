@@ -50,6 +50,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipInputStream;
 
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.util.ChunkInput;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -133,51 +134,22 @@ public final class LmdbCompatibilityFixtures {
 		return key;
 	}
 
-	/** Read an authentic legacy reverse record by family and lexical suffix, without starting the patched Sail. */
+	/** Read an authentic reverse record by family and lexical suffix, without starting the patched Sail. */
 	static long findReferenceId(Path directory, int type, byte[] suffix) throws IOException {
-		long env = NULL;
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			PointerBuffer handle = stack.mallocPointer(1);
-			E(mdb_env_create(handle));
-			env = handle.get(0);
-			E(mdb_env_set_maxdbs(env, 21));
-			E(mdb_env_open(env, directory.resolve("values").toString(), MDB_NOTLS | MDB_RDONLY, 0664));
-			return LmdbUtil.readTransaction(env, (inner, txn) -> {
-				var databaseHandle = inner.mallocInt(1);
-				E(mdb_dbi_open(txn, (String) null, 0, databaseHandle));
-				PointerBuffer cursorHandle = inner.mallocPointer(1);
-				E(mdb_cursor_open(txn, databaseHandle.get(0), cursorHandle));
-				long cursor = cursorHandle.get(0);
-				try {
-					MDBVal key = MDBVal.calloc(inner).mv_data(inner.bytes(new byte[] { 5 }));
-					MDBVal value = MDBVal.calloc(inner);
-					int rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
-					while (rc == MDB_SUCCESS && key.mv_data().get(0) == 5) {
-						ByteBuffer encoded = key.mv_data().duplicate();
-						encoded.get();
-						long id = Varint.readUnsigned(encoded);
-						byte[] data = new byte[(int) value.mv_size()];
-						value.mv_data().get(data);
-						if (ValueIds.getIdType(id) == type && data.length >= suffix.length
-								&& Arrays.equals(data, data.length - suffix.length, data.length,
-										suffix, 0, suffix.length)) {
-							return id;
-						}
-						rc = mdb_cursor_get(cursor, key, value, MDB_NEXT);
+		return nativeEnvironment(directory, false, (stack, txn) -> {
+			try (ValueRecords.Scan records = openValueRecords(stack, txn).scan(stack, txn, 0L)) {
+				while (records.next()) {
+					byte[] data = new byte[(int) records.value().mv_size()];
+					records.value().mv_data().get(data);
+					if (ValueIds.getIdType(records.id()) == type && data.length >= suffix.length
+							&& Arrays.equals(data, data.length - suffix.length, data.length,
+									suffix, 0, suffix.length)) {
+						return records.id();
 					}
-					if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) {
-						E(rc);
-					}
-					throw new IOException("Missing authentic reference record");
-				} finally {
-					mdb_cursor_close(cursor);
 				}
-			});
-		} finally {
-			if (env != NULL) {
-				mdb_env_close(env);
 			}
-		}
+			throw new IOException("Missing authentic reference record");
+		});
 	}
 
 	static long nativeTransactionId(Path directory) throws IOException {
@@ -186,7 +158,7 @@ public final class LmdbCompatibilityFixtures {
 			PointerBuffer handle = stack.mallocPointer(1);
 			E(mdb_env_create(handle));
 			env = handle.get(0);
-			E(mdb_env_set_maxdbs(env, 21));
+			E(mdb_env_set_maxdbs(env, 32));
 			E(mdb_env_open(env, directory.resolve("values").toString(), MDB_NOTLS | MDB_RDONLY, 0664));
 			return LmdbUtil.readTransaction(env, (inner, txn) -> mdb_txn_id(txn));
 		} finally {
@@ -259,7 +231,7 @@ public final class LmdbCompatibilityFixtures {
 			PointerBuffer handle = stack.mallocPointer(1);
 			E(mdb_env_create(handle));
 			env = handle.get(0);
-			E(mdb_env_set_maxdbs(env, 49));
+			E(mdb_env_set_maxdbs(env, 64));
 			E(mdb_env_open(env, environment.toString(), MDB_NOTLS | MDB_RDONLY, 0664));
 			String indexSpec = statementIndexSpec(database);
 			return LmdbUtil.readTransaction(env, (inner, txn) -> {
@@ -287,40 +259,70 @@ public final class LmdbCompatibilityFixtures {
 		nativeAccess(directory, database, key, value, true);
 	}
 
+	/** Reads the record that leads from an ID to its value in a closed store of either format. */
+	static byte[] nativeValueRecord(Path directory, long id) throws IOException {
+		return nativeEnvironment(directory, false, (stack, txn) -> openValueRecords(stack, txn).copy(txn, id));
+	}
+
+	/** Replaces the record that leads from an ID to its value in a closed store of either format. */
+	static void putNativeValueRecord(Path directory, long id, byte[] value) throws IOException {
+		nativeEnvironment(directory, true, (stack, txn) -> {
+			ValueRecords records = openValueRecords(stack, txn);
+			E(value == null ? records.delete(txn, id) : records.put(txn, id, value));
+			return null;
+		});
+	}
+
+	static ValueRecords openValueRecords(MemoryStack stack, long txn) throws IOException {
+		var handle = stack.mallocInt(1);
+		int blocks = mdb_dbi_open(txn, ValueBlocks.DATABASES.get(0), 0, handle);
+		if (blocks != MDB_NOTFOUND) {
+			E(blocks);
+		}
+		int version = blocks == MDB_SUCCESS ? LmdbStoreFormat.CURRENT_VERSION : LmdbStoreFormat.LEGACY_VERSION;
+		E(mdb_dbi_open(txn, (String) null, 0, handle));
+		return ValueRecords.open(txn, handle.get(0), LmdbStoreFormat
+				.fromProperties(new StoreProperties().setVersion(Integer.toString(version)), new LmdbStoreConfig()));
+	}
+
 	/** A sequential, closed-store edit to a copied fixture, never a replacement codec or format oracle. */
 	private static byte[] nativeAccess(Path directory, String database, byte[] keyBytes, byte[] replacement,
 			boolean mutate) throws IOException {
+		return nativeEnvironment(directory, mutate, (inner, txn) -> {
+			var databaseHandle = inner.mallocInt(1);
+			E(mdb_dbi_open(txn, database, 0, databaseHandle));
+			MDBVal key = MDBVal.calloc(inner).mv_data(inner.bytes(keyBytes));
+			MDBVal value = MDBVal.calloc(inner);
+			int rc = mdb_get(txn, databaseHandle.get(0), key, value);
+			byte[] old = null;
+			if (rc != MDB_NOTFOUND) {
+				E(rc);
+				old = new byte[(int) value.mv_size()];
+				value.mv_data().get(old);
+			}
+			if (mutate) {
+				if (replacement == null) {
+					if (rc != MDB_NOTFOUND) {
+						E(mdb_del(txn, databaseHandle.get(0), key, null));
+					}
+				} else {
+					value.mv_data(inner.bytes(replacement));
+					E(mdb_put(txn, databaseHandle.get(0), key, value, 0));
+				}
+			}
+			return old;
+		});
+	}
+
+	private static <T> T nativeEnvironment(Path directory, boolean mutate, LmdbUtil.Transaction<T> operation)
+			throws IOException {
 		long env = NULL;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			PointerBuffer handle = stack.mallocPointer(1);
 			E(mdb_env_create(handle));
 			env = handle.get(0);
-			E(mdb_env_set_maxdbs(env, 21));
+			E(mdb_env_set_maxdbs(env, 32));
 			E(mdb_env_open(env, directory.resolve("values").toString(), MDB_NOTLS | (mutate ? 0 : MDB_RDONLY), 0664));
-			LmdbUtil.Transaction<byte[]> operation = (inner, txn) -> {
-				var databaseHandle = inner.mallocInt(1);
-				E(mdb_dbi_open(txn, database, 0, databaseHandle));
-				MDBVal key = MDBVal.calloc(inner).mv_data(inner.bytes(keyBytes));
-				MDBVal value = MDBVal.calloc(inner);
-				int rc = mdb_get(txn, databaseHandle.get(0), key, value);
-				byte[] old = null;
-				if (rc != MDB_NOTFOUND) {
-					E(rc);
-					old = new byte[(int) value.mv_size()];
-					value.mv_data().get(old);
-				}
-				if (mutate) {
-					if (replacement == null) {
-						if (rc != MDB_NOTFOUND) {
-							E(mdb_del(txn, databaseHandle.get(0), key, null));
-						}
-					} else {
-						value.mv_data(inner.bytes(replacement));
-						E(mdb_put(txn, databaseHandle.get(0), key, value, 0));
-					}
-				}
-				return old;
-			};
 			return mutate ? LmdbUtil.writeTransaction(env, operation) : LmdbUtil.readTransaction(env, operation);
 		} finally {
 			if (env != NULL) {

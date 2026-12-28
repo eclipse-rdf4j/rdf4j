@@ -52,13 +52,13 @@ class ValueStoreCanonicalIriTest {
 	private static final SimpleValueFactory VALUES = SimpleValueFactory.getInstance();
 
 	@Test
-	void newStorePersistsVersionEight(@TempDir File directory) {
+	void newStorePersistsVersionEleven(@TempDir File directory) {
 		LmdbStore store = new LmdbStore(directory, config());
 		store.init();
 		store.shutDown();
 		StoreProperties properties = new StoreProperties(directory);
 		properties.load();
-		assertEquals("8", properties.getVersion());
+		assertEquals("11", properties.getVersion());
 	}
 
 	@Test
@@ -67,7 +67,7 @@ class ValueStoreCanonicalIriTest {
 			store.startTransaction(true);
 			long id = store.storeValue(store.createIRI("urn:canonical:", "people/person"));
 			store.commit();
-			assertEquals(8, store.getFormat().getVersion());
+			assertEquals(11, store.getFormat().getVersion());
 			String lexical = "urn:canonical:people/person";
 			for (int split = 0; split <= lexical.length(); split++) {
 				store.clearCaches();
@@ -116,7 +116,7 @@ class ValueStoreCanonicalIriTest {
 		try (ObservedValueStore reopened = new ObservedValueStore(directory)) {
 			assertEquals(id, reopened.getId(VALUES.createIRI(lexical)));
 			assertEquals(lexical, reopened.getValue(id).stringValue());
-			assertEquals(8, reopened.getFormat().getVersion());
+			assertEquals(11, reopened.getFormat().getVersion());
 			assertNoAlternativeSearch(reopened);
 		}
 	}

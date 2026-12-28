@@ -79,10 +79,12 @@ final class Format2Conversion {
 		if (Files.exists(build, LinkOption.NOFOLLOW_LINKS)) {
 			StoreProperties properties = new StoreProperties(directory.toFile());
 			properties.load();
-			if (Integer.toString(LmdbStoreFormat.CURRENT_VERSION).equals(properties.getVersion())) {
-				retireOldFiles();
-			} else {
+			String version = properties.getVersion();
+			if (version == null || version.equals(Integer.toString(LmdbStoreFormat.LEGACY_VERSION))) {
 				LmdbInitialRunImport.deleteTree(build);
+			} else {
+				// The new store is the valid one, even if it was written in another format than the current one.
+				retireOldFiles();
 			}
 		}
 		if (Files.exists(install, LinkOption.NOFOLLOW_LINKS)) {

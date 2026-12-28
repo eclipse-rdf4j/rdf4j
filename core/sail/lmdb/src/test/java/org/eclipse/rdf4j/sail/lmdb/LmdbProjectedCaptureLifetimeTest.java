@@ -18,7 +18,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
@@ -49,6 +48,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.lwjgl.util.lmdb.MDBVal;
 
 /** The live connection wrapper owns source handles through capture, even when its public result is closed. */
 @Timeout(30)
@@ -309,11 +309,11 @@ class LmdbProjectedCaptureLifetimeTest {
 		private int recordReads;
 
 		@Override
-		protected ByteBuffer id2data(ByteBuffer buffer, long id) {
+		int getValueRecord(long txn, long id, MDBVal data) throws IOException {
 			if (watchedId != 0 && watchedId == id) {
 				recordReads++;
 			}
-			return super.id2data(buffer, id);
+			return super.getValueRecord(txn, id, data);
 		}
 
 		private CapturingValueStore(File directory, StoreProperties properties, LmdbStoreConfig config)

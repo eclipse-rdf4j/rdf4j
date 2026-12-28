@@ -131,7 +131,7 @@ class LmdbFormat2ConversionTest {
 			Files.move(directory.resolve(Format2Conversion.INSTALL_DIRECTORY_NAME).resolve("values"),
 					directory.resolve("values"));
 		}
-		assertThat(version(directory)).isEqualTo(completedSteps >= 2 ? "8" : "2");
+		assertThat(version(directory)).isEqualTo(completedSteps >= 2 ? "11" : "2");
 
 		assertConverted(directory);
 	}
@@ -144,6 +144,27 @@ class LmdbFormat2ConversionTest {
 		conversion.commit();
 		Files.move(directory.resolve("values"), directory.resolve(BACKUP).resolve("values"));
 
+		assertConverted(directory);
+	}
+
+	/** The conversion can have been interrupted under a version that wrote another format than this one. */
+	@Test
+	void interruptedConversionToAnotherFormatIsNotDiscarded() throws Exception {
+		Path directory = aliasStore("v2-610-language-aliases.zip");
+		Format2Conversion conversion = new Format2Conversion(directory);
+		build(conversion, directory);
+		conversion.commit();
+		Path properties = directory.resolve(StoreProperties.FILE_NAME);
+		Path built = directory.resolve(Format2Conversion.BUILD_DIRECTORY_NAME).resolve(StoreProperties.FILE_NAME);
+		String current = Files.readString(properties);
+		String other = current.replace("version=11", "version=8");
+		assertThat(other).isNotEqualTo(current);
+		Files.writeString(properties, other);
+		Files.writeString(built, other);
+
+		assertThatThrownBy(() -> open(directory)).hasStackTraceContaining("Unsupported LmdbStore version: 8");
+
+		Files.writeString(properties, current);
 		assertConverted(directory);
 	}
 
@@ -273,7 +294,7 @@ class LmdbFormat2ConversionTest {
 		} finally {
 			store.shutDown();
 		}
-		assertThat(version(directory)).isEqualTo("8");
+		assertThat(version(directory)).isEqualTo("11");
 		assertThat(directory.resolve(Format2Conversion.BUILD_DIRECTORY_NAME)).doesNotExist();
 		assertThat(directory.resolve(Format2Conversion.INSTALL_DIRECTORY_NAME)).doesNotExist();
 		Path backup = directory.resolve(BACKUP);

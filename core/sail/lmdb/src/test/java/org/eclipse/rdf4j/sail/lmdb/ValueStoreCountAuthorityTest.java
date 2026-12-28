@@ -370,20 +370,22 @@ class ValueStoreCountAuthorityTest {
 	@Test
 	void failedPersistedUnusedBatchRollsBackEveryPayloadAndQueueDeletion() throws Exception {
 		List<Long> owners = seedUnusedDictionaryOwners(80);
-		AtomicInteger mainDbi = new AtomicInteger(-1);
+		AtomicInteger recordsDbi = new AtomicInteger(-1);
 		AtomicInteger deleted = new AtomicInteger();
 		AtomicBoolean inject = new AtomicBoolean();
 		try (MockedStatic<LMDB> ignored = mockStatic(LMDB.class, invocation -> {
 			String method = invocation.getMethod().getName();
-			if (method.equals("mdb_dbi_open") && invocation.getArgument(1) == null) {
+			if (method.equals("mdb_dbi_open") && "values-literal".equals(invocation.getArgument(1))) {
 				Object result = invocation.callRealMethod();
 				if (((Integer) result) == LMDB.MDB_SUCCESS) {
 					IntBuffer handle = invocation.getArgument(3);
-					mainDbi.set(handle.get(handle.position()));
+					recordsDbi.set(handle.get(handle.position()));
 				}
 				return result;
 			}
-			if (inject.get() && method.equals("mdb_del") && ((Integer) invocation.getArgument(1)) == mainDbi.get()
+			// The payloads of neighbouring IDs share a record, so all but the last deletion rewrite it.
+			if (inject.get() && (method.equals("mdb_del") || method.equals("mdb_put"))
+					&& ((Integer) invocation.getArgument(1)) == recordsDbi.get()
 					&& deleted.incrementAndGet() == 4) {
 				return LMDB.MDB_CORRUPTED;
 			}
@@ -661,7 +663,7 @@ class ValueStoreCountAuthorityTest {
 		// This case asserts the durable-policy foreground/post-ready maintenance boundary.
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setAsyncValueCleanup(false)
 				.setLegacyReferenceCountRepairEnabled(true);
-		LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), config);
+		LmdbStore.reconstructReferenceCountsOffline(new Format2LmdbStore(directory.toFile(), config));
 		LmdbStore sail = new Format2LmdbStore(directory.toFile(), config);
 		SailRepository repository = new SailRepository(sail);
 		repository.init();
@@ -853,8 +855,7 @@ class ValueStoreCountAuthorityTest {
 			long changedSubject = corruption.equals("literal-subject") ? literal : subject;
 			long changedPredicate = corruption.equals("literal-predicate") ? literal
 					: corruption.equals("triple-predicate") ? otherTerm : predicate;
-			byte[] subjectRecord = LmdbCompatibilityFixtures.nativeGet(directory, null,
-					ValueStoreRecordCodec.idKey(subject));
+			byte[] subjectRecord = LmdbCompatibilityFixtures.nativeValueRecord(directory, subject);
 			long namespace = Varint.readUnsigned(ByteBuffer.wrap(subjectRecord, 1, subjectRecord.length - 1));
 			long changedObject = corruption.equals("namespace-object") ? namespace : literal;
 			for (String spec : Set.of("spoc", "cspo")) {

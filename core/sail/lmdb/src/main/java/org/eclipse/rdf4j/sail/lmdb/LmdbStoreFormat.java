@@ -30,14 +30,15 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 /**
  * Immutable persisted value identity and writer capabilities, resolved before either native environment is opened.
  * Version 2 is the representation of releases up to 6.1.0; {@link LmdbStore} only reads it to convert the store.
- * Version 8 uses a single lexical IRI split and range-checked inline integers. Clearing a store does not change its
- * format.
+ * Version 11 uses a single lexical IRI split, range-checked inline integers and stores the values of neighbouring IDs
+ * in blocks, see {@link ValueBlocks}. The versions in between were never part of an official release. Clearing a store
+ * does not change its format.
  */
 @InternalUseOnly
 public final class LmdbStoreFormat {
 
 	public static final int LEGACY_VERSION = 2;
-	public static final int CANONICAL_IRI_VERSION = 8;
+	public static final int CANONICAL_IRI_VERSION = 11;
 	public static final int CURRENT_VERSION = CANONICAL_IRI_VERSION;
 
 	// LocalRepositoryManager commits this Turtle configuration before assigning the same directory to a Sail.
