@@ -16,14 +16,18 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -138,6 +142,15 @@ class LmdbOrderedObjectProofTest {
 		STATISTICS_UNPUBLISHED,
 		/** The recorded domain is withheld from the planner, as from a snapshot that its owner cannot vouch for. */
 		REFUSED_TO_THE_PLANNER,
+		/** The same, once the plan exists. The plan is in the cache, so it was priced for another reader. */
+		REFUSED_TO_THE_EXECUTION,
+		/** The same, for the reader that the plan was priced for. */
+		REFUSED_TO_THE_FIRST_EXECUTION,
+		/**
+		 * The store itself refuses, once the plan exists. It finds a commit that it does not know to be its own: one of
+		 * another process, or its own in the moment before it is recorded. Neither changes the snapshot of the reader.
+		 */
+		COMMIT_NOT_RECOGNIZED,
 		/** The runs before this one have left what they observed. */
 		REPEATED,
 		/** Another connection has written and not committed. */
@@ -155,14 +168,13 @@ class LmdbOrderedObjectProofTest {
 	}
 
 	/** The sort of the plan, the scan below it, and a line that describes both. */
-	private record Execution(Slice slice, StatementPattern scan, String report) {
+	private record Execution(Slice slice, StatementPattern scan, boolean cachedPlan, String report) {
 	}
 
 	/**
-	 * A plan that reads the index in the order of the key was priced from the proof, and its execution reads the same
-	 * snapshot. Where planning and execution use the same dataset, the execution finds the proof of the plan. The case
-	 * in which the recorded domain is withheld from the execution alone is not among the states: there the rows are
-	 * right, but the plan is executed as a sort of all rows.
+	 * A plan that reads the index in the order of the key was priced from the proof. The reader that executes it has
+	 * proven the order for its own snapshot by the end of the planning, also when the plan comes from a cache. So the
+	 * proof cannot be missing any more when the plan runs.
 	 */
 	@Test
 	@ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -181,10 +193,16 @@ class LmdbOrderedObjectProofTest {
 				if ("orderedValuePrefix".equals(planned)) {
 					checks.add(() -> assertThat(executed).as(report).isEqualTo(planned));
 				}
-				if (state == State.PUBLISHED || state == State.REPEATED
+				if (state == State.PUBLISHED || state == State.REPEATED || state == State.REFUSED_TO_THE_EXECUTION
+						|| state == State.REFUSED_TO_THE_FIRST_EXECUTION || state == State.COMMIT_NOT_RECOGNIZED
 						|| state == State.OPEN_WRITER || state == State.PLANNED_ELSEWHERE
 						|| state == State.SUBJECT_INDEX_IS_CHEAPER) {
 					checks.add(() -> assertThat(planned).as(report).isEqualTo("orderedValuePrefix"));
+				}
+				if (state == State.REFUSED_TO_THE_EXECUTION || state == State.REFUSED_TO_THE_FIRST_EXECUTION
+						|| state == State.COMMIT_NOT_RECOGNIZED) {
+					checks.add(() -> assertThat(execution.cachedPlan()).as("plan from the cache: %s", report)
+							.isEqualTo(state != State.REFUSED_TO_THE_FIRST_EXECUTION));
 				}
 				if (state == State.SUBJECT_INDEX_IS_CHEAPER) {
 					checks.add(() -> assertThat(execution.scan().getSelectedStatementIndex()).as(report)
@@ -228,8 +246,51 @@ class LmdbOrderedObjectProofTest {
 		}
 	}
 
+	/**
+	 * A plan in the cache was priced from the proof for an older snapshot. The reader of a newer one must not take that
+	 * proof for its own: here it has a price that is no integer, ahead of all others.
+	 */
+	@Test
+	void aCachedPlanDoesNotBringTheProofOfAnOlderSnapshot(@TempDir File directory) {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection(); var writer = repository.getConnection()) {
+			var vf = repository.getValueFactory();
+			var price = vf.createIRI("urn:price");
+			connection.begin();
+			for (int i = 511; i >= 0; i--) {
+				connection.add(vf.createIRI("urn:offer:" + i), price, vf.createLiteral(i / 4));
+			}
+			connection.commit();
+			assertThat(store.rebuildFrontierStatistics().availability())
+					.isEqualTo(FrontierStatisticsAvailability.READY);
+			var query = connection.prepareTupleQuery("SELECT ?offer ?price WHERE { ?offer <urn:price> ?price } "
+					+ "ORDER BY DESC(?price) ?offer OFFSET 2 LIMIT 3");
+			query.setIncludeInferred(false);
+			assertOffers(query, "before the commit", 510, 511, 504);
+			writer.add(vf.createIRI("urn:offer:late"), price, vf.createLiteral(new BigDecimal("1000.5")));
+			assertOffers(query, "after the commit", 509, 510, 511);
+			assertOffers(query, "again after the commit", 509, 510, 511);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void assertOffers(TupleQuery query, String description, int... offers) {
+		assertThat(QueryResults.asList(query.evaluate()))
+				.extracting(row -> row.getValue("offer").stringValue())
+				.as(description)
+				.containsExactly(IntStream.of(offers).mapToObj(offer -> "urn:offer:" + offer).toArray(String[]::new));
+	}
+
 	private static Execution plannedAndExecuted(File directory, State state, int offers) {
 		var refusing = new AtomicBoolean();
+		var plannings = new AtomicInteger();
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(false)
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
@@ -243,9 +304,28 @@ class LmdbOrderedObjectProofTest {
 								tripleProperties, tripleSettings, values) {
 							@Override
 							Optional<RdfTermDomain> getPersistedRdfTermDomain(long predicateId) throws IOException {
-								return refusing.get() && !executesTheOrder()
-										? Optional.empty()
-										: super.getPersistedRdfTermDomain(predicateId);
+								return refusing.get() && state != State.COMMIT_NOT_RECOGNIZED
+										&& executesTheOrder() == (state != State.REFUSED_TO_THE_PLANNER)
+												? Optional.empty()
+												: super.getPersistedRdfTermDomain(predicateId);
+							}
+
+							@Override
+							PlanningReadPin pinQueryPlanningTxn(Txn txn) {
+								PlanningReadPin pin = super.pinQueryPlanningTxn(txn);
+								plannings.incrementAndGet();
+								return () -> {
+									plannings.decrementAndGet();
+									pin.close();
+								};
+							}
+
+							@Override
+							long currentOwnedDomainTransaction() throws IOException {
+								if (refusing.get() && state == State.COMMIT_NOT_RECOGNIZED && plannings.get() == 0) {
+									throw new IOException("a commit that is not known to be one of this store");
+								}
+								return super.currentOwnedDomainTransaction();
 							}
 
 							@Override
@@ -287,7 +367,8 @@ class LmdbOrderedObjectProofTest {
 				writer.begin();
 				writer.add(vf.createIRI("urn:offer:late"), price, vf.createLiteral("late"));
 			}
-			refusing.set(state == State.REFUSED_TO_THE_PLANNER);
+			refusing.set(state == State.REFUSED_TO_THE_PLANNER || state == State.REFUSED_TO_THE_EXECUTION
+					|| state == State.REFUSED_TO_THE_FIRST_EXECUTION || state == State.COMMIT_NOT_RECOGNIZED);
 			String sparql = "SELECT ?offer ?price WHERE { ?offer <urn:price> ?price } "
 					+ "ORDER BY DESC(?price) ?offer OFFSET 2 LIMIT 3";
 			if (state == State.PLANNED_ELSEWHERE) {
@@ -297,17 +378,24 @@ class LmdbOrderedObjectProofTest {
 			}
 			var query = (state == State.PLANNED_ELSEWHERE ? writer : connection).prepareTupleQuery(sparql);
 			query.setIncludeInferred(false);
-			for (int run = 0; run < (state == State.REPEATED ? 20 : 1); run++) {
-				assertThat(QueryResults.asList(query.evaluate()))
-						.extracting(row -> row.getValue("offer").stringValue())
-						.as("%s, run %s", state, run)
-						.containsExactly("urn:offer:" + (offers - 2), "urn:offer:" + (offers - 1),
-								"urn:offer:" + (offers - 8));
+			int runs = state == State.REPEATED ? 20 : state == State.REFUSED_TO_THE_FIRST_EXECUTION ? 0 : 1;
+			for (int run = 0; run < runs; run++) {
+				assertOffers(query, state + ", run " + run, offers - 2, offers - 1, offers - 8);
 			}
 			List<Slice> slices = new ArrayList<>();
 			List<StatementPattern> scans = new ArrayList<>();
+			var cachedPlan = new AtomicBoolean();
 			((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr())
 					.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+						@Override
+						protected void meetNode(QueryModelNode node) {
+							if ("true".equals(
+									node.getStringMetricPlanned(LmdbCascadesOptimizer.PLAN_CACHE_HIT_METRIC))) {
+								cachedPlan.set(true);
+							}
+							super.meetNode(node);
+						}
+
 						@Override
 						public void meet(Slice slice) {
 							slices.add(slice);
@@ -320,6 +408,8 @@ class LmdbOrderedObjectProofTest {
 							super.meet(scan);
 						}
 					});
+			// The plan is in the cache by now, whatever state it was made in.
+			assertOffers(query, state + ", after the explanation", offers - 2, offers - 1, offers - 8);
 			if (writer.isActive()) {
 				writer.rollback();
 			}
@@ -332,7 +422,7 @@ class LmdbOrderedObjectProofTest {
 					+ slice.getStringMetricActual(TelemetryMetricNames.PHYSICAL_FALLBACK_REASON) + ", priced="
 					+ slice.getStringMetricPlanned("optimizer.nativePricedOrderArms") + ", nanos="
 					+ slice.getDoubleMetricPlanned("optimizer.nativeModeledNanos") + ", index of the unordered scan="
-					+ scans.getFirst().getSelectedStatementIndex());
+					+ scans.getFirst().getSelectedStatementIndex() + ", plan from the cache=" + cachedPlan.get());
 			store.getLmdbStats()
 					.tripleDatabases()
 					.forEach((name, stats) -> report.append(", ")
@@ -342,7 +432,7 @@ class LmdbOrderedObjectProofTest {
 							.append(" leaf pages of ")
 							.append(stats.pageSize()));
 			System.out.println(report);
-			return new Execution(slice, scans.getFirst(), report.toString());
+			return new Execution(slice, scans.getFirst(), cachedPlan.get(), report.toString());
 		} finally {
 			repository.shutDown();
 		}

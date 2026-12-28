@@ -19201,11 +19201,14 @@ class LmdbSailStore implements SailStore {
 		private final ParallelSnapshotLease lease;
 		private final long pinnedTxnVersion;
 		private final SnapshotScope snapshotScope;
+		/** What the parent had proven when it opened this sibling, which reads the same statements. */
+		private final Map<Long, ObjectIntegers> objectIntegers;
 		private final boolean directRowPathEnabled;
 		private final AtomicBoolean closed = new AtomicBoolean();
 
 		ParallelSnapshotSource(Txn txn, boolean explicit, long snapshotId, ParallelSnapshotLease lease,
-				SnapshotScope snapshotScope) {
+				SnapshotScope snapshotScope, Map<Long, ObjectIntegers> objectIntegers) {
+			this.objectIntegers = objectIntegers;
 			this.txn = txn;
 			this.explicit = explicit;
 			this.snapshotId = snapshotId;
@@ -20615,6 +20618,13 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public OrderedIntegerDomain orderedObjectIntegers(long subj, long pred, long obj, long context) {
+			checkOpen();
+			ObjectIntegers proven = pred > 0L && obj <= 0L && hasStatementsInSource()
+					&& txn.version() == pinnedTxnVersion ? objectIntegers.get(pred) : null;
+			if (proven != null && proven.ordered() != null) {
+				return objectOrder(txn, subj, pred, obj, context, proven.ordered().minInclusive(),
+						proven.ordered().maxInclusive());
+			}
 			OrderedIntegerDomain domain = orderedIntegerDomain(subj, pred, obj, context, TripleIndex.OBJ_IDX);
 			return domain == null ? null
 					: objectOrder(txn, subj, pred, obj, context, domain.minValue(), domain.maxValue());
@@ -23314,7 +23324,7 @@ class LmdbSailStore implements SailStore {
 								SnapshotScope siblingScope = snapshotScope != null
 										&& tripleStore.sharesIndexGeneration(txn, siblingTxn) ? snapshotScope : null;
 								pending[i] = new ParallelSnapshotSource(siblingTxn, explicit, siblingSnapshotId,
-										lease, siblingScope);
+										lease, siblingScope, objectIntegers);
 								transferred = true;
 								admitted[i] = null;
 							} finally {

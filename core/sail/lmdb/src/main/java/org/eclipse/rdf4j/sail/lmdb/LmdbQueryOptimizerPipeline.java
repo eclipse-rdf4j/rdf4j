@@ -248,8 +248,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 				LmdbEstimatorRuntime.PlanningReadScope population = runtime == null ? NO_PLANNING_READ_SCOPE
 						: runtime.beginFrontierReadScope(tripleSource, dataset)) {
 			if (tupleExpr == null || planCache == null) {
-				return annotateUncached(optimizeUncached(tupleExpr, dataset, bindings),
-						planCache == null ? "NO_PLAN_CACHE: " + noPlanCacheReason : "NOT_APPLICABLE");
+				return withProvenKeyOrders(annotateUncached(optimizeUncached(tupleExpr, dataset, bindings),
+						planCache == null ? "NO_PLAN_CACHE: " + noPlanCacheReason : "NOT_APPLICABLE"));
 			}
 			// Observed once, where this request pinned its planning reads: the cache gate, the cache key and the
 			// detached refresh work all use this value and never re-read the planes.
@@ -257,8 +257,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			LmdbPipelinePlanCache.Context context = context(tupleExpr, dataset, bindings, readPlanes);
 			if (context == null) {
 				planCache.countAdmission(LmdbPlanDecisionCache.AdmissionDecline.NO_CONTEXT);
-				return annotateUncached(optimizeUncached(tupleExpr, dataset, bindings),
-						"NO_CONTEXT: " + noContextReason);
+				return withProvenKeyOrders(annotateUncached(optimizeUncached(tupleExpr, dataset, bindings),
+						"NO_CONTEXT: " + noContextReason));
 			}
 			// The request replays a cached variant's read log inside its own planning read scope; the audit re-plans
 			// an untouched copy of the request's source. With the switch off, neither is allocated (F8).
@@ -271,14 +271,22 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 					() -> computePlan(tupleExpr, dataset, bindings, context, readPlanes), liveDataRevisionHorizon,
 					validator, runtime);
 			if (!result.cacheHit()) {
-				return result.plan();
+				return withProvenKeyOrders(result.plan());
 			}
 			LmdbCascadesOptimizer.clearInvocationMetrics(tupleExpr);
 			TupleExpr installed = install(tupleExpr, result.plan());
 			annotatePipelineCacheHit(installed, true);
 			annotateFeedbackPublication(installed);
-			return installed;
+			return withProvenKeyOrders(installed);
 		}
+	}
+
+	/** This plan cache, or that of the packed planner, may have priced the plan for the snapshot of another reader. */
+	private TupleExpr withProvenKeyOrders(TupleExpr plan) {
+		if (plan != null && strategy instanceof LmdbNativeEvaluationStrategy nativeStrategy) {
+			nativeStrategy.proveSelectedKeyOrders(plan);
+		}
+		return plan;
 	}
 
 	/**

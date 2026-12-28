@@ -1807,6 +1807,25 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 				: LmdbNativeSortPlanning.keyOrderQuote(region, rows, order.minValue(), order.maxValue());
 	}
 
+	/**
+	 * Lets the reader of this strategy prove every value order that a selected sort of the plan relies on. The reader
+	 * keeps what it proves for its snapshot, so the plan finds it when it runs. A plan from a cache was priced from the
+	 * proof of another reader. The planner calls this while its reads are pinned: whether a snapshot is served the
+	 * recorded domains is decided once for that pin, and the plan was looked up under that decision. Asked later, the
+	 * store can refuse the same snapshot, for instance after a commit that it does not know to be its own.
+	 */
+	public void proveSelectedKeyOrders(TupleExpr plan) {
+		if (!mayCompileNativeStatements()) {
+			return;
+		}
+		for (IRI predicate : LmdbNativeSortPlanning.keyOrderPredicates(plan)) {
+			long id = nativeSource.idOf(predicate);
+			if (id > 0L) {
+				nativeSource.orderedObjectIntegers(-1L, id, -1L, -1L);
+			}
+		}
+	}
+
 	public LmdbProjectedJoinWitness projectedJoinWitness(Projection projection,
 			List<LmdbNativeRowCatalog.Leaf> leaves,
 			PackedPhysicalInput input,

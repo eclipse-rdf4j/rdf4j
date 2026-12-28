@@ -22,6 +22,7 @@ import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -251,6 +253,30 @@ public final class LmdbNativeSortPlanning {
 				join.setStringMetricPlanned(REPLACED_JOIN_LAYOUT, choice.strategy());
 			}
 		}
+	}
+
+	/** The predicates whose objects a selected {@link #KEY_ORDER} sort of the plan reads in value order. */
+	static Set<IRI> keyOrderPredicates(TupleExpr root) {
+		var predicates = new HashSet<IRI>();
+		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				var choice = PackedPhysicalStrategy.selected(node);
+				if (choice != null && KEY_ORDER.equals(choice.strategy()) && VARIANT.equals(choice.variant())) {
+					// The sort is only priced over a single pattern, below its slice, order and projection.
+					QueryModelNode input = node;
+					while (input instanceof UnaryTupleOperator unary) {
+						input = unary.getArg();
+					}
+					if (input instanceof StatementPattern pattern
+							&& pattern.getPredicateVar().getValue() instanceof IRI predicate) {
+						predicates.add(predicate);
+					}
+				}
+				super.meetNode(node);
+			}
+		});
+		return predicates;
 	}
 
 	private static final String JOIN_ALGORITHM_HINT = "optimizer.joinAlgorithmHint";
