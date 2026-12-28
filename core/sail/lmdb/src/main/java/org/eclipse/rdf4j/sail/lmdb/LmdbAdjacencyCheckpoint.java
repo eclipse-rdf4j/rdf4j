@@ -299,6 +299,10 @@ final class LmdbAdjacencyCheckpoint {
 				LmdbSnapshotCodec.check(values.allowsAdjacencyCheckpoint());
 			}
 			boolean extend = supplement && index.summaries().admitMissingOwners(index, reference != null);
+			if (replayBytes == 0 && !extend && !work.repairCompact && !work.stalePostings
+					&& index.summaries() != null) {
+				index.summaries().priceRestoredRegions();
+			}
 			synchronized (this) {
 				if (stopping || requireExistingPostings && startupSeal != StartupSeal.DEFERRED) {
 					return null;

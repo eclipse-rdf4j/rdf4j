@@ -1165,7 +1165,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (terminalOwner) {
 				retireCompleteCounters();
 			}
-			priceRegions();
+			priceRegions(BUCKETS);
+			priceRestoredRegions();
 		}
 	}
 
@@ -1710,18 +1711,26 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// including collisions, repeats and overlapping workers. These upper bounds remain
 	// independent of admission counters that started late or clipped during a merge.
 	private static final class RegionBounds {
-		static final long BYTES = 256L + Character.BYTES * BUCKETS;
+		private static final int SMALL_BUCKETS = BUCKETS >>> 4;
 		private final Charge charge;
-		private final char[] entries = new char[BUCKETS];
+		private final char[] entries;
 		private long segments;
 		private long lookups;
 		private long events;
 
-		RegionBounds(Charge charge) {
+		RegionBounds(Charge charge, int buckets) {
 			this.charge = charge;
+			entries = new char[buckets];
+		}
+
+		// Fold only the price directory. Each cell counts every colliding posting, so
+		// it still bounds any one full fingerprint. Clipped cells never prove a bound.
+		int entries(int bucket) {
+			return entries[bucket & (entries.length - 1)];
 		}
 
 		private void count(int bucket) {
+			bucket &= entries.length - 1;
 			if (entries[bucket] < Character.MAX_VALUE) {
 				entries[bucket]++;
 			}
@@ -1758,7 +1767,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			int maximum = Character.MAX_VALUE;
 			long steps = keys.length * lookups + (2L * keys.length - 1) * groups * ((MASK + 1) / Long.SIZE);
 			for (int i = 0; i < complete; ++i) {
-				int count = entries[keys[i] >>> SHIFT];
+				int count = entries(keys[i] >>> SHIFT);
 				maximum = Math.min(maximum, count);
 				steps += count == Character.MAX_VALUE ? events : count;
 			}
@@ -1796,19 +1805,22 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				&& (frequencies != null || populationBytes() >= TRACKING_BYTES);
 	}
 
-	private void reserveRegionBounds() {
-		if (!account.fitsSearchGrowth(RegionBounds.BYTES)) {
-			return;
+	private boolean reserveRegionBounds(int buckets) {
+		long size = 256L + Character.BYTES * buckets;
+		if (!account.fitsSearchGrowth(size)) {
+			return false;
 		}
-		var charge = LmdbTrigramIndex.reserve(account, RegionBounds.BYTES);
-		if (charge != null) {
-			try {
-				regionBounds = new RegionBounds(charge);
-				bytes += charge.bytes();
-			} catch (RuntimeException | Error failure) {
-				charge.close();
-				throw failure;
-			}
+		var charge = LmdbTrigramIndex.reserve(account, size);
+		if (charge == null) {
+			return false;
+		}
+		try {
+			regionBounds = new RegionBounds(charge, buckets);
+			bytes += charge.bytes();
+			return true;
+		} catch (RuntimeException | Error failure) {
+			charge.close();
+			throw failure;
 		}
 	}
 
@@ -1820,9 +1832,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private void priceRegions() {
-		reserveRegionBounds();
-		if (regionBounds == null) {
+	void priceRestoredRegions() {
+		if (regionBounds == null && canPriceRegions() && largeRegions()) {
+			priceRegions(RegionBounds.SMALL_BUCKETS);
+		}
+	}
+
+	private void priceRegions(int buckets) {
+		if (!reserveRegionBounds(buckets)) {
 			return;
 		}
 		try {
@@ -2114,7 +2131,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (refused(bucket)) {
 			return REFUSED;
 		}
-		return regionBounds == null ? 0 : regionBounds.entries[bucket];
+		return regionBounds == null ? 0 : regionBounds.entries(bucket);
 	}
 
 	private void discard() {
@@ -2328,6 +2345,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	void readSnapshot(LmdbSnapshotInput in) throws IOException {
+		readNestedSnapshot(in);
+		// During a live handover preserve the room needed to finish the mapping.
+		if (!account.protectingMappingHeadroom()) {
+			priceRestoredRegions();
+		}
+	}
+
+	// A nested restore must leave space for subsequent owners before adding the fallback directory.
+	void readNestedSnapshot(LmdbSnapshotInput in) throws IOException {
 		coverage = in.readInt();
 		missing = in.readBoolean();
 		allocationRefused = in.readBoolean();
@@ -2394,7 +2420,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		readGroups(in);
 		// Without a frequency directory the population is known only after loading all groups.
 		if (frequencies == null && canPriceRegions() && largeRegions()) {
-			priceRegions();
+			priceRegions(BUCKETS);
 		}
 	}
 
@@ -2484,7 +2510,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				int remaining = 4 * MAX_RESIDUAL_CHECKS;
 				boolean watch = frequencies != null && canPriceRegions();
 				if (watch && (size > MAX_RESIDUAL_CHECKS || slots > remaining)) {
-					reserveRegionBounds();
+					reserveRegionBounds(BUCKETS);
 					watch = false;
 				}
 				for (int i = 0; i < size; i++) {
@@ -2520,7 +2546,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 							}
 						} else if (watch && --remaining < 0) {
 							watch = false;
-							priceRegions();
+							priceRegions(BUCKETS);
 						}
 					} while (more);
 				}

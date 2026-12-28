@@ -581,6 +581,10 @@ final class LmdbAdjacencyMemoryAccount {
 		temporaryHeadroom = 0;
 	}
 
+	synchronized boolean protectingMappingHeadroom() {
+		return temporaryHeadroom > 0 && headroomThreshold == 0;
+	}
+
 	String repositoryId() {
 		return repositoryId;
 	}

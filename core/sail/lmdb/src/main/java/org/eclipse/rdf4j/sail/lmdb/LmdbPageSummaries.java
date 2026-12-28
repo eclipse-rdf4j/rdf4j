@@ -189,6 +189,28 @@ final class LmdbPageSummaries implements AutoCloseable {
 				&& (plane.postingOrigin() < 0 || plane.postingOrigin() == slot);
 	}
 
+	// Only on a private, fully restored base. Each physical directory is charged once,
+	// while distinct borrower planes include its size in their local footprint.
+	void priceRestoredRegions() {
+		try (var scratch = account.tryChargeSearch(32L + Long.BYTES * (long) planes.length)) {
+			if (scratch == null) {
+				return;
+			}
+			long[] growth = new long[planes.length];
+			for (int i = 0; i < planes.length; i++) {
+				var plane = planes[i];
+				if (postingOwner(i)) {
+					growth[i] = LmdbLexicalChanges.postings(plane).priceRestoredRegions();
+					plane.bytes += growth[i];
+					bytes += growth[i];
+				} else if (plane != null && plane.sharesCharacters()
+						&& (plane.firstSlot < 0 || plane.firstSlot == i)) {
+					plane.bytes += growth[plane.characterSource];
+				}
+			}
+		}
+	}
+
 	boolean hasCompactPostings() {
 		for (int slot = 0; slot < planes.length; slot++) {
 			if (postingOwner(slot) && LmdbLexicalChanges.postings(planes[slot]).hasCompactPostings()) {

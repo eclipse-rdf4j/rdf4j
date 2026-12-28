@@ -2068,6 +2068,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return blocks[b];
 	}
 
+	long priceRestoredRegions() {
+		if (mixedRegions == null) {
+			return 0;
+		}
+		long before = mixedRegions.bytes();
+		mixedRegions.priceRestoredRegions();
+		return mixedRegions.bytes() - before;
+	}
+
 	void finishPublication() {
 		anchors.finishPublication();
 		if (mixedRegions != null) {
@@ -2361,7 +2370,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				LmdbSnapshotCodec.check(regions == 1 || regions == 2);
 				result.mixedRegions = LmdbLexicalAnchors.regions(account, regions == 2);
 				LmdbSnapshotCodec.admit(result.mixedRegions != null);
-				result.mixedRegions.readSnapshot(in);
+				result.mixedRegions.readNestedSnapshot(in);
 			}
 			result.digitWidth = in.readInt();
 			if (result.digitWidth != 0) {

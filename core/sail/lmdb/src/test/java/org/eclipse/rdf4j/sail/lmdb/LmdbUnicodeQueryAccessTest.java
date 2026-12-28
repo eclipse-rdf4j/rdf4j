@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -71,6 +72,8 @@ class LmdbUnicodeQueryAccessTest {
 		var oracle = new SailRepository(new MemoryStore());
 		LmdbDirectAdjacencyStore direct;
 		try (var db = repository.getConnection(); var generic = oracle.getConnection()) {
+			assertThat(NativeLexicalProbe.trigramHash('b', '凡', 'p'))
+					.isEqualTo(NativeLexicalProbe.trigramHash(0x1f916, '!', '→'));
 			seed(db, generic, subjects);
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			var backing = store.getBackingStore();
@@ -719,9 +722,9 @@ class LmdbUnicodeQueryAccessTest {
 			case 7 -> VF.createLiteral("A😀!→Z");
 			case 8 -> VF.createLiteral("loǥ");
 			case 9 -> VF.createLiteral("LOǤ");
-			// The absent robot triple must reach the posting even after shard scalar and pair checks.
-			// Offer both adjacent pairs in one literal without making the original condition true.
-			case 10 -> VF.createLiteral("A🤖! and !→Z");
+			// Both pairs occur separately. Also force a shard trigram collision so the
+			// absent robot triple must still reach the posting after every mask check.
+			case 10 -> VF.createLiteral("A🤖! and !→Z b凡p");
 			default -> VF.createLiteral("n-" + Integer.toOctalString(i));
 			};
 			for (var writer : stores) {

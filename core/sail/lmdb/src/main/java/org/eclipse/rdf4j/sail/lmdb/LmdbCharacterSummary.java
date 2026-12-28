@@ -241,6 +241,10 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		return weight == rebuiltWeight && length == rebuiltLength;
 	}
 
+	long priceRestoredRegions() {
+		return trigrams == null ? 0 : trigrams.priceRestoredRegions();
+	}
+
 	long anchorBytes() {
 		return trigrams == null ? 0 : trigrams.anchorBytes();
 	}
