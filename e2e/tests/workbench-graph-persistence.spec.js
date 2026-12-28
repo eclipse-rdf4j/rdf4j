@@ -237,7 +237,8 @@ test('named snapshots support rename, 256-character names and independent deleti
     await expect(libraryRow(maxLibrary, 'Renamed graph')).toHaveCount(0);
 });
 
-test('opening a saved graph restores graph, view controls, filters, query draft, and focused node', async ({ page }) => {
+test('opening a saved graph restores graph, view controls, filters, query draft, and focused node',
+    { tag: '@tomcat-webkit-isolated' }, async ({ page }) => {
     const explorer = await loadGraph(page);
     const values = explorer.getByRole('button', { name: 'Show values and types as nodes' });
     await values.click();

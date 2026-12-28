@@ -72,7 +72,7 @@ async function showAllRelationLabels(explorer) {
     if (await control.getAttribute('aria-pressed') !== 'true') await control.click();
 }
 
-test('ordered predicates and languages update node, relationship and type labels and survive reload', async ({ page }) => {
+async function loadLabelPreferences(page) {
     await page.setViewportSize({ width: 1440, height: 900 });
     const explorer = await load(page);
     await showAllRelationLabels(explorer);
@@ -80,6 +80,12 @@ test('ordered predicates and languages update node, relationship and type labels
     const panel = explorer.locator('.label-preferences');
     await panel.locator('summary').click();
     await expect(panel.getByRole('list', { name: 'Preferred label predicates' })).toBeVisible();
+    return { explorer, panel };
+}
+
+test('ordered predicates and languages update node, relationship and type labels and survive reload',
+    { tag: '@tomcat-webkit-isolated' }, async ({ page }) => {
+    const { explorer, panel } = await loadLabelPreferences(page);
     const rdfsEarlier = panel.getByRole('button', { name: `Move ${RDFS} earlier`, exact: true });
     while (await rdfsEarlier.isEnabled()) await rdfsEarlier.click();
     await expect(explorer.locator('.graph-node[aria-label^="Alice RDFS."]')).toHaveCount(1);
@@ -101,11 +107,26 @@ test('ordered predicates and languages update node, relationship and type labels
     await panel.getByRole('button', { name: `Remove ${RDFS}`, exact: true }).click();
     await expect(panel.getByRole('button', { name: `Move ${SKOS} earlier`, exact: true })).toBeDisabled();
     await panel.getByRole('button', { name: 'Use browser languages', exact: true }).click();
+    await expect(explorer.locator('.graph-node[aria-label^="Alice SKOS."]')).toHaveCount(1);
+});
+
+test('a custom label predicate wins only after it moves ahead of an existing preference', async ({ page }) => {
+    // Start with a single competing predicate: one real move tests priority without clicking through every default.
+    await page.addInitScript(skos => localStorage.setItem('graph-field-label-policy-v1', JSON.stringify({
+        languages: ['en'], properties: [skos], languagesConfigured: true, propertiesConfigured: true
+    })), SKOS);
+    const { explorer, panel } = await loadLabelPreferences(page);
+    const skosLabel = explorer.locator('.graph-node[aria-label^="Alice SKOS."]');
+    await expect(skosLabel).toHaveCount(1);
+    await expect(panel.getByRole('list', { name: 'Preferred label predicates' }).locator('li')).toHaveCount(1);
     const custom = 'https://example.org/labels/captionCode';
     await panel.getByLabel('Additional label property IRI', { exact: true }).fill(custom);
     await panel.getByRole('button', { name: 'Add predicate', exact: true }).click();
     const customEarlier = panel.getByRole('button', { name: `Move ${custom} earlier`, exact: true });
-    while (await customEarlier.isEnabled()) await customEarlier.click();
+    await expect(customEarlier).toBeEnabled();
+    await expect(skosLabel).toHaveCount(1);
+    await customEarlier.click();
+    await expect(customEarlier).toBeDisabled();
     await expect(explorer.locator('.graph-node[aria-label^="Alice custom."]')).toHaveCount(1);
 });
 
