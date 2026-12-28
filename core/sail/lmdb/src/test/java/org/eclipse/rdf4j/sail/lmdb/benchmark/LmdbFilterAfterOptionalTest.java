@@ -625,8 +625,32 @@ class LmdbFilterAfterOptionalTest {
 				new Counted("DISTINCT IF(" + seven + ", ?none, 1)", optional, 1));
 	}
 
+	/**
+	 * The condition of the OPTIONAL reads a name of the left side through an EXISTS. ?k is a copy of the values 1 and 2
+	 * of ?y, or the 1 of ex:wrank.
+	 */
+	private static List<Counted> readsInTheConditionOfAnOptional() {
+		String copy = "?s ex:pair ?y BIND(?y AS ?k) ";
+		String optional = "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?k } ";
+		String one = "EXISTS { VALUES ?k { '1'^^xsd:int } }";
+		String seven = "EXISTS { VALUES ?k { '7'^^xsd:int } }";
+		String target = "EXISTS { BIND('7'^^xsd:int AS ?k) }";
+		return List.of(
+				new Counted("*", copy + "OPTIONAL { ?s ex:num ?x FILTER " + one + " } FILTER(?x + 0 > 0)", 1),
+				new Counted("*", copy + "OPTIONAL { ?s ex:num ?x FILTER " + seven + " } FILTER(?x + 0 > 0)", 0),
+				new Counted("*", copy + "OPTIONAL { ?s ex:num ?x FILTER NOT " + one + " } FILTER(?x + 0 > 0)", 1),
+				new Counted("*", copy + "OPTIONAL { ?s ex:num ?x FILTER NOT " + seven + " } FILTER(?x + 0 > 0)", 2),
+				new Counted("SUM(?k)", copy + "OPTIONAL { ?s ex:num ?x FILTER " + one + " } FILTER(?x + 0 > 0)", 1),
+				new Counted("*", copy + "OPTIONAL { ?s ex:num ?x FILTER " + target + " } FILTER(?x + 0 > 0)", 2),
+				new Counted("DISTINCT ?x", optional + "OPTIONAL { ?s ex:num ?x FILTER " + seven + " }", 0),
+				new Counted("DISTINCT ?x", optional + "OPTIONAL { ?s ex:num ?x FILTER NOT " + seven + " }", 1),
+				new Counted("DISTINCT ?x", optional + "OPTIONAL { ?s ex:num ?x FILTER " + seven
+						+ " } FILTER(?x + 0 > 0)", 0));
+	}
+
 	private static Stream<Counted> readsThatNoVariableNames() {
-		return Stream.of(readsThroughAnExists(), partsThatOnlyAnExistsReads()).flatMap(List::stream);
+		return Stream.of(readsThroughAnExists(), partsThatOnlyAnExistsReads(), readsInTheConditionOfAnOptional())
+				.flatMap(List::stream);
 	}
 
 	private static Stream<Arguments> countsOfReadsThatNoVariableNames() {
@@ -661,7 +685,9 @@ class LmdbFilterAfterOptionalTest {
 						Arguments.of(decisions, "SELECT DISTINCT ?z { " + optional + "}",
 								List.of("z=\"false" + xsd + "boolean> ")),
 						Arguments.of(decisions, "SELECT ?z (COUNT(DISTINCT ?s) AS ?n) { " + optional + "} GROUP BY ?z",
-								List.of("n=\"1" + xsd + "integer> z=\"false" + xsd + "boolean> "))));
+								List.of("n=\"1" + xsd + "integer> z=\"false" + xsd + "boolean> ")),
+						Arguments.of(decisions, "SELECT * { " + copy + "OPTIONAL { ?s ex:num ?x FILTER " + one
+								+ " } FILTER(?x + 0 > 0) }", List.of(row))));
 	}
 
 	@ParameterizedTest(name = "{0} {1}")
@@ -669,6 +695,35 @@ class LmdbFilterAfterOptionalTest {
 	void theRowsShowWhatAnExistsReads(Decisions decisions, String pattern, List<String> expected) throws Exception {
 		assertThat(rows(memory, "PREFIX ex: <" + NS + "> " + pattern, Map.of())).isEqualTo(expected);
 		checkTwice(decisions, pattern, rows -> assertThat(rows).isEqualTo(expected));
+	}
+
+	/** More places that ask which names a condition reads: a folded VALUES, a constant for a variable, a HAVING. */
+	private static Stream<Arguments> conditionsElsewhere() {
+		String values = "SELECT (COUNT(*) AS ?n) { ?s ex:pair ?y VALUES ?t { '1'^^xsd:int '2'^^xsd:int } "
+				+ "FILTER(?y = ?t) ";
+		String number = "SELECT (COUNT(*) AS ?n) { ?s ex:num ?x FILTER(?x = '4'^^xsd:int) FILTER ";
+		String term = "SELECT (COUNT(*) AS ?n) { ?s ex:w1 ?y FILTER(?y = ex:w1v) FILTER ";
+		String groups = "SELECT (COUNT(*) AS ?n) { ?s ex:pair ?y } GROUP BY ?y HAVING(";
+		return Stream.of(Decisions.values())
+				.flatMap(decisions -> Stream.of(
+						Arguments.of(decisions, values + "FILTER EXISTS { VALUES ?t { '1'^^xsd:int } } }", number(1)),
+						Arguments.of(decisions, values + "FILTER EXISTS { VALUES ?t { '7'^^xsd:int } } }", number(0)),
+						Arguments.of(decisions, values + "FILTER NOT EXISTS { VALUES ?t { '7'^^xsd:int } } }",
+								number(2)),
+						Arguments.of(decisions, number + "EXISTS { VALUES ?x { '7'^^xsd:int } } }", number(0)),
+						Arguments.of(decisions, number + "NOT EXISTS { VALUES ?x { '7'^^xsd:int } } }", number(1)),
+						Arguments.of(decisions, term + "EXISTS { VALUES ?y { ex:w2v } } }", number(0)),
+						Arguments.of(decisions, term + "NOT EXISTS { VALUES ?y { ex:w2v } } }", number(1)),
+						Arguments.of(decisions, groups + "EXISTS { VALUES ?y { '1'^^xsd:int } })", number(1)),
+						Arguments.of(decisions, groups + "EXISTS { VALUES ?y { '7'^^xsd:int } })", List.of())));
+	}
+
+	@ParameterizedTest(name = "{0} {1}")
+	@MethodSource("conditionsElsewhere")
+	void aConditionElsewhereReadsTheColumnOfAValuesInAnExists(Decisions decisions, String query,
+			List<String> expected) throws Exception {
+		assertThat(rows(memory, "PREFIX ex: <" + NS + "> " + query, Map.of())).isEqualTo(expected);
+		checkTwice(decisions, query, rows -> assertThat(rows).isEqualTo(expected));
 	}
 
 	private static List<String> number(int number) {

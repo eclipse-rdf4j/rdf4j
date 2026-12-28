@@ -1204,9 +1204,10 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 			// pre-filtering skips right-hand evaluation for rejected left solutions, which is only permitted
 			// when the skipped operand cannot raise an observable query-fatal error. An independently scoped operand
 			// must first supply a compatible row: its condition may fail the query, but not for an unmatched left row
+			// The proof covers a copy that BIND made of a bound value, which getAssuredBindingNames() does not name.
 			return new PreFilterQueryEvaluationStep(
 					prepareRightArg,
-					new ScopedQueryValueEvaluationStep(join.getAssuredBindingNames(), joinCondition),
+					new ScopedQueryValueEvaluationStep(conditionScopeBindingNames(join), joinCondition),
 					join);
 		} else {
 			return new PostFilterQueryEvaluationStep(
