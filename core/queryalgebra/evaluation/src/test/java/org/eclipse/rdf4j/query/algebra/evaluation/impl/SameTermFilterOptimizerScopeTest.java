@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Exists;
@@ -306,6 +308,379 @@ public class SameTermFilterOptimizerScopeTest {
 		assertEquals(0, sameTermCount(optimized), "uncorrelated sameTerm between two assured vars is renamed\n"
 				+ optimized);
 		assertTrue(containsExtension(optimized), "renaming introduces the Extension for the old name\n" + optimized);
+	}
+
+	private static Model sharedVariableData() {
+		Model data = new LinkedHashModel();
+		add(data, "a1", "p", VF.createIRI("urn:t:x"));
+		add(data, "a2", "p", VF.createIRI("urn:t:y"));
+		add(data, "b1", "q", VF.createIRI("urn:t:x"));
+		add(data, "b2", "q", VF.createIRI("urn:t:y"));
+		add(data, "c", "r", VF.createIRI("urn:t:y"));
+		add(data, "c", "s", VF.createIRI("urn:t:x"));
+		add(data, "d", "u", VF.createIRI("urn:t:c"));
+		add(data, "e", "u", VF.createIRI("urn:t:y"));
+		add(data, "m", "k", VF.createIRI("urn:t:n"));
+		add(data, "n", "k", VF.createIRI("urn:t:m"));
+		return data;
+	}
+
+	/**
+	 * The expected rows follow from the SPARQL algebra: a MINUS removes a row only if a compatible row of its right
+	 * side shares a bound variable with it, a sub-select hides every variable it does not project, and each element of
+	 * a group is combined with the elements before it.
+	 */
+	private static Stream<Arguments> sharedVariableCases() {
+		return Stream.of(
+				// The sub-select of a MINUS exports ?w = :y. The MINUS shares ?w, so it removes the rows with ?w = :y.
+				// (a1 b1) is the only pair of equal terms that is left.
+				Arguments.of("minusSubSelect",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w WHERE { ?c :r ?w } "
+								+ "} FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusSubSelectMirrored",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w WHERE { ?c :r ?w } "
+								+ "} FILTER(sameTerm(?w, ?v)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusSubSelectWrittenLast",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w FILTER(sameTerm(?v, ?w)) MINUS { "
+								+ "SELECT ?w WHERE { ?c :r ?w } } }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusSubSelectValueComparison",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w WHERE { ?c :r ?w } "
+								+ "} FILTER(?v = ?w) }",
+						List.of("a=a1 b=b1")),
+				// The row is substituted into a sub-select of an EXISTS where it projects the name, so the body asks
+				// for ?c :r :x or ?c :r :y. (If a sub-select never saw the row, EXISTS would be true for both rows.)
+				Arguments.of("notExistsSubSelect",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w FILTER NOT EXISTS { SELECT ?w WHERE "
+								+ "{ ?c :r ?w } } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("existsSubSelect",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w FILTER EXISTS { SELECT ?w WHERE { ?c "
+								+ ":r ?w } } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a2 b=b2")),
+				Arguments.of("notExistsNestedSubSelects",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w FILTER NOT EXISTS { { SELECT ?w "
+								+ "WHERE { { SELECT ?w WHERE { ?c :r ?w } } } } } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				// The body itself binds ?w.
+				Arguments.of("minusOnePattern",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { ?c :r ?w } "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusTwoPatterns",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { ?c :r ?w . ?c :r ?z } "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("notExistsTwoPatterns",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w FILTER NOT EXISTS { ?c :r ?w . ?c :r "
+								+ "?z } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusUnion",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { { ?c :r ?w } UNION { ?c "
+								+ ":none ?w } } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusBind",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { ?c :r ?z BIND(?z AS ?w) } "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusValues",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { VALUES ?w { :y } } "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusAggregate",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w (COUNT(?c) AS ?n) "
+								+ "WHERE { ?c :r ?w } GROUP BY ?w } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				Arguments.of("minusNestedSubSelects",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w WHERE { { SELECT "
+								+ "?w WHERE { ?c :r ?w } } } } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				// The inner MINUS removes ?w = :y from the right side of the outer one, which then removes nothing.
+				Arguments.of("minusInsideMinus",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { ?c :r ?w MINUS { SELECT ?w "
+								+ "WHERE { ?d :p ?w } } } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1", "a=a2 b=b2")),
+				// The body has the row (?w = :y, ?v = :x). It is compatible with (a1 b2) only, which the filter
+				// removes. One variable could not have both values.
+				Arguments.of("minusBothVariables",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { ?c :r ?w . ?c :s ?v } "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1", "a=a2 b=b2")),
+				// The sub-select does not project ?w: the MINUS shares no variable and removes nothing, and an EXISTS
+				// does not substitute the row, so its body has a row for every ?w.
+				Arguments.of("minusHiddenVariable",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?c WHERE { ?c :r ?w } "
+								+ "} FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1", "a=a2 b=b2")),
+				Arguments.of("notExistsHiddenVariable",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w FILTER NOT EXISTS { SELECT ?c WHERE "
+								+ "{ ?c :r ?w } } FILTER(sameTerm(?v, ?w)) }",
+						List.of()),
+				// Other places that export ?w to the group.
+				Arguments.of("optionalSubSelect",
+						"SELECT ?a ?b ?c WHERE { ?a :p ?v . ?b :q ?w OPTIONAL { SELECT ?w ?c WHERE { "
+								+ "?c :r ?w } } FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1", "a=a2 b=b2 c=c")),
+				Arguments.of("unionArm",
+						"SELECT ?a ?b WHERE { ?a :p ?v . { ?b :q ?w } UNION { ?b :r ?w } "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1", "a=a2 b=b2", "a=a2 b=c")),
+				Arguments.of("bind",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?z . BIND(?z AS ?w) FILTER(sameTerm(?v, "
+								+ "?w)) }",
+						List.of("a=a1 b=b1", "a=a2 b=b2")),
+				Arguments.of("values",
+						"SELECT ?a ?b WHERE { VALUES ?w { :x :z } ?a :p ?v . ?b :q ?w "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1")),
+				// Both names are read above the filter.
+				Arguments.of("projectedAndOrdered",
+						"SELECT ?v ?w WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w WHERE { ?c :r ?w } "
+								+ "} FILTER(sameTerm(?v, ?w)) } ORDER BY ?w ?v",
+						List.of("v=x w=x")),
+				Arguments.of("groupedWithHaving",
+						"SELECT ?w (COUNT(?v) AS ?n) WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w "
+								+ "WHERE { ?c :r ?w } } FILTER(sameTerm(?v, ?w)) } GROUP BY ?w HAVING(?w = :x)",
+						List.of("n=1 w=x")),
+				Arguments.of("laterBind",
+						"SELECT ?t ?u WHERE { { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w WHERE { ?c :r ?w "
+								+ "} } FILTER(sameTerm(?v, ?w)) } BIND(?v AS ?t) BIND(?w AS ?u) }",
+						List.of("t=x u=x")),
+				// A constant is compared.
+				Arguments.of("constantMinusSubSelect",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w WHERE { ?c :r ?w } "
+								+ "} FILTER(sameTerm(?w, :x)) }",
+						List.of("a=a1 b=b1", "a=a2 b=b1")),
+				Arguments.of("constantMinusSubSelectRemoved",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w MINUS { SELECT ?w WHERE { ?c :r ?w } "
+								+ "} FILTER(?w = :y) }",
+						List.of()),
+				Arguments.of("constantNotExistsSubSelect",
+						"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w FILTER NOT EXISTS { SELECT ?w WHERE "
+								+ "{ ?c :r ?w } } FILTER(?w = :x) }",
+						List.of("a=a1 b=b1", "a=a2 b=b1")),
+				// The OPTIONAL is joined before ?b :q ?w, so its rows have ?w = :y. The pattern after it does not turn
+				// a row with another ?w into a row without a match.
+				Arguments.of("optionalBeforeTheOtherVariable",
+						"SELECT ?a ?b WHERE { ?a :p ?v OPTIONAL { ?c :r ?w } ?b :q ?w "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a2 b=b2")),
+				Arguments.of("constantOptionalBeforeTheVariable",
+						"SELECT ?a ?b WHERE { ?a :p ?v OPTIONAL { ?c :r ?w } ?b :q ?w "
+								+ "FILTER(sameTerm(?w, :x)) }",
+						List.of()),
+				// The MINUS stands before ?b :q ?w: its left side has no ?w. It shares nothing here, and only ?c
+				// below.
+				Arguments.of("minusBeforeTheOtherVariable",
+						"SELECT ?a ?b WHERE { ?a :p ?v MINUS { ?c :r ?w } ?b :q ?w FILTER(sameTerm(?v, "
+								+ "?w)) }",
+						List.of("a=a1 b=b1", "a=a2 b=b2")),
+				Arguments.of("constantMinusBeforeTheVariable",
+						"SELECT ?c ?b WHERE { ?c :r ?z MINUS { ?c :r ?w } ?b :q ?w FILTER(sameTerm(?w, "
+								+ ":x)) }",
+						List.of()),
+				// The BIND is evaluated before ?b :q ?w, where ?w is not bound.
+				Arguments.of("bindBeforeTheOtherVariable",
+						"SELECT ?a ?b ?t WHERE { ?a :p ?v BIND(BOUND(?w) AS ?t) ?b :q ?w "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("a=a1 b=b1 t=false", "a=a2 b=b2 t=false")),
+				Arguments.of("constantBindBeforeTheVariable",
+						"SELECT ?a ?b ?t WHERE { ?a :p ?v BIND(BOUND(?w) AS ?t) ?b :q ?w "
+								+ "FILTER(sameTerm(?w, :x)) }",
+						List.of("a=a1 b=b1 t=false", "a=a2 b=b1 t=false")),
+				// ?v is always :c here, and :d :u :c is the only pattern row with ?w = :c. No BIND may overwrite the
+				// value of ?b :u ?w.
+				Arguments.of("bindOfTheOtherVariable",
+						"SELECT ?b ?o WHERE { ?b :u ?w . ?c :r ?o BIND(?c AS ?v) ?v :r ?o "
+								+ "FILTER(sameTerm(?v, ?w)) }",
+						List.of("b=d o=y")),
+				// Both nodes of the cycle :m :k :n . :n :k :m reach themselves in two steps.
+				Arguments.of("pathCycle",
+						"SELECT ?v WHERE { ?v :k+ ?w . ?v :k ?z FILTER(sameTerm(?v, ?w)) }",
+						List.of("v=m", "v=n")),
+				Arguments.of("pathCycleWithPatternsAtBothEnds",
+						"SELECT ?v ?w WHERE { ?v :k+ ?w . ?v :k ?z . ?w :k ?y FILTER(sameTerm(?v, ?w)) "
+								+ "}",
+						List.of("v=m w=m", "v=n w=n")),
+				Arguments.of("pathCycleWrittenLast",
+						"SELECT ?v ?w WHERE { ?v :k ?z . ?w :k ?y . ?v :k+ ?w FILTER(sameTerm(?v, ?w)) "
+								+ "}",
+						List.of("v=m w=m", "v=n w=n")),
+				// The OPTIONAL has one row, with ?w = :y. A body of two patterns is no different from a body of one.
+				Arguments.of("constantOptionalGroupBeforeTheVariable",
+						"SELECT ?a ?b "
+								+ "WHERE { ?a :p ?v OPTIONAL { ?c :r ?w . ?c :r ?z } ?b :q ?w "
+								+ "FILTER(sameTerm(?w, :x)) }",
+						List.of()),
+				// The OPTIONAL gives (:d, ?w = :y), and (:e) without ?w. Only the second row gets ?w from ?b :q ?w.
+				Arguments.of("constantOptionalWithoutAMatch",
+						"SELECT ?a ?b "
+								+ "WHERE { ?a :u ?o OPTIONAL { ?o :r ?w } ?b :q ?w FILTER(sameTerm(?w, :x)) }",
+						List.of("a=e b=b1")),
+				Arguments.of("constantOptionalValueComparison",
+						"SELECT ?a ?b "
+								+ "WHERE { ?a :u ?o OPTIONAL { ?o :r ?w } ?b :q ?w FILTER(?w = :x) }",
+						List.of("a=e b=b1")),
+				Arguments.of("constantOptionalWithAMatch",
+						"SELECT ?a ?b "
+								+ "WHERE { ?a :u ?o OPTIONAL { ?o :r ?w } ?b :q ?w FILTER(sameTerm(?w, :y)) }",
+						List.of("a=d b=b2", "a=e b=b2")),
+				Arguments.of("constantOptionalDistinct",
+						"SELECT DISTINCT ?a ?b "
+								+ "WHERE { ?a :u ?o OPTIONAL { ?o :r ?w } ?b :q ?w FILTER(sameTerm(?w, :x)) }",
+						List.of("a=e b=b1")),
+				Arguments.of("constantOptionalCounted",
+						"SELECT (COUNT(*) AS ?n) "
+								+ "WHERE { ?a :u ?o OPTIONAL { ?o :r ?w } ?b :q ?w FILTER(sameTerm(?w, :x)) }",
+						List.of("n=1")),
+				Arguments.of("constantOptionalBind",
+						"SELECT ?a ?b "
+								+ "WHERE { ?a :u ?o OPTIONAL { ?o :r ?z BIND(?z AS ?w) } ?b :q ?w "
+								+ "FILTER(sameTerm(?w, :x)) }",
+						List.of("a=e b=b1")),
+				Arguments.of("constantOptionalBeforeAPath",
+						"SELECT ?a ?b "
+								+ "WHERE { ?a :u ?o OPTIONAL { ?o :r ?w } ?b :q+ ?w FILTER(sameTerm(?w, :x)) }",
+						List.of("a=e b=b1")),
+				Arguments.of("constantOptionalInExists",
+						"SELECT ?a "
+								+ "WHERE { ?a :p ?v FILTER EXISTS { ?d :p ?z OPTIONAL { ?c :r ?w } "
+								+ "?b :q ?w FILTER(sameTerm(?w, :x)) } }",
+						List.of()),
+				// The second filter is applied to the rows in which ?w is already a copy of ?v. Only :y has all three
+				// patterns.
+				Arguments.of("chainOfTwoFilters",
+						"SELECT ?a ?b ?c "
+								+ "WHERE { ?a :p ?v . ?b :q ?w . ?c :r ?u "
+								+ "FILTER(sameTerm(?v, ?w)) FILTER(sameTerm(?w, ?u)) }",
+						List.of("a=a2 b=b2 c=c")),
+				Arguments.of("chainOfTwoFiltersOnTheKeptName",
+						"SELECT ?a ?b ?c "
+								+ "WHERE { ?a :p ?v . ?b :q ?w . ?c :r ?u "
+								+ "FILTER(sameTerm(?v, ?w)) FILTER(sameTerm(?v, ?u)) }",
+						List.of("a=a2 b=b2 c=c")),
+				Arguments.of("chainOfTwoFiltersProjected",
+						"SELECT ?v ?w ?u "
+								+ "WHERE { ?a :p ?v . ?b :q ?w . ?c :r ?u "
+								+ "FILTER(sameTerm(?v, ?w)) FILTER(sameTerm(?w, ?u)) }",
+						List.of("u=y v=y w=y")));
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("sharedVariableCases")
+	public void theRewriteKeepsWhatTheGroupShares(String name, String query, List<String> expected) {
+		optimize(query, sharedVariableData(),
+				expected.stream().map(SameTermFilterOptimizerScopeTest::fullRow).toList());
+	}
+
+	/** {@code a=a1 n=1} in the form that {@link #evaluate} gives a row. */
+	private static String fullRow(String row) {
+		return Stream.of(row.split(" ")).map(binding -> {
+			String name = binding.substring(0, 2);
+			String value = binding.substring(2);
+			return name + switch (value) {
+			case "false" -> VF.createLiteral(false).toString();
+			case "1" -> VF.createLiteral("1", XSD.INTEGER).toString();
+			default -> "urn:t:" + value;
+			};
+		}).collect(Collectors.joining("|"));
+	}
+
+	/** The MINUS keeps ?w, so ?v is the name that is given up. The two patterns are still joined on one variable. */
+	@Test
+	public void theNameThatASubSelectOfAMinusSharesIsKept() {
+		for (String condition : List.of("sameTerm(?v, ?w)", "sameTerm(?w, ?v)")) {
+			QueryRoot optimized = optimize("SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w . "
+					+ "MINUS { SELECT ?w WHERE { ?c :r ?w } } FILTER(" + condition + ") }", sharedVariableData(),
+					List.of("a=urn:t:a1|b=urn:t:b1"));
+			assertEquals(0, sameTermCount(optimized), "the filter must stay a join key\n" + optimized);
+			assertTrue(extensionAssigns(optimized, "v"), "?v must be the copy\n" + optimized);
+			assertEquals("w", objectName(optimized, "p"));
+			assertEquals("w", objectName(optimized, "q"));
+			assertEquals("w", objectName(optimized, "r"));
+		}
+	}
+
+	@Test
+	public void theNameThatASubSelectOfANotExistsSharesIsKept() {
+		QueryRoot optimized = optimize("SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w . "
+				+ "FILTER NOT EXISTS { SELECT ?w WHERE { ?c :r ?w } } FILTER(sameTerm(?v, ?w)) }", sharedVariableData(),
+				List.of("a=urn:t:a1|b=urn:t:b1"));
+		assertEquals(0, sameTermCount(optimized), "the filter must stay a join key\n" + optimized);
+		assertEquals("w", objectName(optimized, "p"));
+		assertEquals("w", objectName(optimized, "q"));
+	}
+
+	/** One pattern as the body of a MINUS is renamed with the group, as before. */
+	@Test
+	public void theVariableOfAMinusPatternIsRenamedWithTheGroup() {
+		QueryRoot optimized = optimize(
+				"SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w . MINUS { ?c :r ?w } FILTER(sameTerm(?v, ?w)) }",
+				sharedVariableData(), List.of("a=urn:t:a1|b=urn:t:b1"));
+		assertEquals(0, sameTermCount(optimized), "the filter must stay a join key\n" + optimized);
+		assertTrue(extensionAssigns(optimized, "w"), "?w must be the copy\n" + optimized);
+		assertEquals("v", objectName(optimized, "q"));
+		assertEquals("v", objectName(optimized, "r"));
+	}
+
+	/** The body is a scope of its own with both names: a name renamed outside is no longer shared with it. */
+	@Test
+	public void theFilterIsKeptWhenAMinusUsesBothVariables() {
+		QueryRoot optimized = optimize("SELECT ?a ?b WHERE { ?a :p ?v . ?b :q ?w . "
+				+ "MINUS { ?c :r ?w . ?c :s ?v } FILTER(sameTerm(?v, ?w)) }", sharedVariableData(),
+				List.of("a=urn:t:a1|b=urn:t:b1", "a=urn:t:a2|b=urn:t:b2"));
+		assertEquals(1, sameTermCount(optimized), "the filter must stay\n" + optimized);
+		assertFalse(containsExtension(optimized), "no variable may be renamed\n" + optimized);
+	}
+
+	/** A BIND that is evaluated before ?w is bound does not read the other variable instead. */
+	@Test
+	public void theFilterIsKeptWhenABindReadsTheVariableTooEarly() {
+		QueryRoot optimized = optimize("SELECT ?a ?b ?t WHERE { ?a :p ?v BIND(BOUND(?w) AS ?t) ?b :q ?w "
+				+ "FILTER(sameTerm(?v, ?w)) }", sharedVariableData(),
+				List.of("a=urn:t:a1|b=urn:t:b1|t=" + VF.createLiteral(false),
+						"a=urn:t:a2|b=urn:t:b2|t=" + VF.createLiteral(false)));
+		assertEquals(1, sameTermCount(optimized), "the filter must stay\n" + optimized);
+		assertFalse(extensionAssigns(optimized, "w"), "?w must not be a copy\n" + optimized);
+	}
+
+	/** A path from a variable to itself does not find the cycles (SES-1685). */
+	@Test
+	public void theFilterIsKeptWhenAPathJoinsBothVariables() {
+		QueryRoot optimized = optimize(
+				"SELECT ?v ?w WHERE { ?v :k+ ?w . ?v :k ?z . ?w :k ?y FILTER(sameTerm(?v, ?w)) }",
+				sharedVariableData(), List.of("v=urn:t:m|w=urn:t:m", "v=urn:t:n|w=urn:t:n"));
+		assertEquals(1, sameTermCount(optimized), "the filter must stay\n" + optimized);
+		assertFalse(containsExtension(optimized), "no variable may be renamed\n" + optimized);
+	}
+
+	/** The endpoint of a SERVICE receives the text of the body and answers with the names in it. */
+	@Test
+	public void theNamesInTheBodyOfAServiceAreKept() {
+		String oneBody = "SELECT * WHERE { ?a :p ?v . SERVICE :e { ?b :q ?w } FILTER(sameTerm(?v, ?w)) }";
+		assertEquals(new QueryRoot(parse(oneBody)), optimizeOnly(oneBody));
+
+		String readInBody = "SELECT * WHERE { ?a :p ?v . ?b :q ?w . SERVICE :e { ?c :r ?z FILTER(?z = ?w) } "
+				+ "FILTER(sameTerm(?v, ?w)) }";
+		QueryRoot optimized = optimizeOnly(readInBody);
+		assertEquals("w", objectName(optimized, "p"));
+		assertEquals("w", objectName(optimized, "q"));
+
+		String twoBodies = "SELECT * WHERE { SERVICE :e { ?a :p ?v } SERVICE :e { ?b :q ?w } "
+				+ "FILTER(sameTerm(?v, ?w)) }";
+		assertEquals(new QueryRoot(parse(twoBodies)), optimizeOnly(twoBodies));
+	}
+
+	private static QueryRoot optimizeOnly(String query) {
+		QueryRoot optimized = new QueryRoot(parse(query));
+		new SameTermFilterOptimizer().optimize(optimized, null, EmptyBindingSet.getInstance());
+		return optimized;
+	}
+
+	private static String objectName(QueryRoot root, String predicate) {
+		return statementPatternWithPredicate(root, VF.createIRI("urn:t:" + predicate)).getObjectVar().getName();
 	}
 
 	private static QueryRoot optimize(String query, Model data, List<String> expected) {

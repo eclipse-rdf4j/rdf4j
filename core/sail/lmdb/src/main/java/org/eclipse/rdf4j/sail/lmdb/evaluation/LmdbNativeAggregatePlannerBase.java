@@ -627,7 +627,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 			@Override
 			public void meet(StatementPattern node) {
 				for (Var var : node.getVarList()) {
-					if (!var.hasValue()) {
+					// A variable that an optimizer gave a value is still bound by the pattern.
+					if (!var.hasValue() || !var.isConstant()) {
 						names.add(var.getName());
 					}
 				}
