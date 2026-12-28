@@ -583,6 +583,7 @@ class LmdbFilterAfterOptionalTest {
 		String later = "?s ex:num ?x ";
 		String subjects = "FILTER(?s IN (ex:w2v, ex:w)) ";
 		String unbound = "EXISTS { VALUES ?x { 1 } }";
+		String marked = "?s ex:pair ?y BIND(IF(" + unbound + ", 1, ?none) AS ?k) ";
 		return List.of(
 				new Counted("*", copy + optional + eitherWay(one), 1),
 				new Counted("*", copy + optional + eitherWay(seven), 0),
@@ -597,9 +598,47 @@ class LmdbFilterAfterOptionalTest {
 				new Counted("*", copy + optional + "FILTER(?x > 0 && " + one + ")", 1),
 				new Counted("*", copy + optional + eitherWay(target), 2),
 				new Counted("*", copy + optional + eitherWay("NOT " + target), 0),
+				// the pattern of ?x may run first, because it shares ?s with the part before it
+				new Counted("?k", marked + later, 2),
+				new Counted("?k", marked + later + subjects, 2),
+				new Counted("?k", marked + later + "FILTER(?x > 0)", 2),
+				new Counted("*", "?s ex:pair ?y BIND(" + unbound + " AS ?k) " + later + subjects + "FILTER(?k)", 2),
 				new Counted("*", "{ ?s ex:pair ?y FILTER " + unbound + " } " + later, 2),
 				new Counted("*", "{ ?s ex:pair ?y FILTER " + unbound + " } " + later + subjects, 2),
-				new Counted("*", "{ ?s ex:pair ?y FILTER NOT " + unbound + " } " + later + subjects, 0));
+				new Counted("*", "{ ?s ex:pair ?y FILTER NOT " + unbound + " } " + later + subjects, 0),
+				new Counted("DISTINCT ?k", "?s ex:w1 ?y BIND(IF(" + unbound + ", 1, ?none) AS ?k) ?s ex:w2 ?x "
+						+ "VALUES ?t { ex:w2v ex:w1v } FILTER(?x = ?t)", 1));
+	}
+
+	/**
+	 * More ways to read ?x in a BIND or in a group of its own, before a later pattern binds it to 4. The last four read
+	 * it at the end of the group, where it is 4.
+	 */
+	private static List<Counted> readsBeforeALaterPattern() {
+		String before = "?s ex:pair ?y BIND(";
+		String after = " AS ?k) ?s ex:num ?x ";
+		String column = "EXISTS { VALUES ?x { 1 } }";
+		String variable = "EXISTS { ?z ex:wrank ?v FILTER(!BOUND(?x)) }";
+		String pattern = "EXISTS { ?z ex:pair ?x }";
+		String target = "EXISTS { BIND(1 AS ?x) }";
+		String later = "?s ex:num ?x ";
+		return List.of(
+				new Counted("*", before + column + after + "FILTER(?k)", 2),
+				new Counted("*", before + "NOT " + column + after + "FILTER(?k)", 0),
+				new Counted("*", before + "NOT " + column + after + "FILTER(!?k)", 2),
+				new Counted("*", before + variable + after + "FILTER(?k)", 2),
+				new Counted("*", before + "NOT " + variable + after + "FILTER(?k)", 0),
+				new Counted("*", before + pattern + after + "FILTER(?k)", 2),
+				new Counted("*", before + "NOT " + pattern + after + "FILTER(?k)", 0),
+				new Counted("*", before + target + after + "FILTER(?k)", 2),
+				new Counted("*", before + "NOT " + target + after + "FILTER(?k)", 0),
+				new Counted("*", "{ ?s ex:pair ?y FILTER " + variable + " } " + later, 2),
+				new Counted("*", "{ ?s ex:pair ?y FILTER " + pattern + " } " + later, 2),
+				new Counted("*", "{ ?s ex:pair ?y FILTER NOT " + pattern + " } " + later, 0),
+				new Counted("*", "?s ex:pair ?y FILTER(" + column + ") " + later, 0),
+				new Counted("*", "?s ex:pair ?y FILTER(NOT " + column + ") " + later, 2),
+				new Counted("*", "?s ex:pair ?y FILTER(" + pattern + ") " + later, 0),
+				new Counted("*", "?s ex:pair ?y FILTER(NOT " + pattern + ") " + later, 2));
 	}
 
 	/** The condition rejects a row without ?x, and it is one condition that no optimizer splits. */
@@ -649,8 +688,8 @@ class LmdbFilterAfterOptionalTest {
 	}
 
 	private static Stream<Counted> readsThatNoVariableNames() {
-		return Stream.of(readsThroughAnExists(), partsThatOnlyAnExistsReads(), readsInTheConditionOfAnOptional())
-				.flatMap(List::stream);
+		return Stream.of(readsThroughAnExists(), partsThatOnlyAnExistsReads(), readsInTheConditionOfAnOptional(),
+				readsBeforeALaterPattern()).flatMap(List::stream);
 	}
 
 	private static Stream<Arguments> countsOfReadsThatNoVariableNames() {
@@ -675,13 +714,29 @@ class LmdbFilterAfterOptionalTest {
 		String xsd = "\"^^<http://www.w3.org/2001/XMLSchema#";
 		String copy = "?s ex:pair ?y BIND(?y AS ?k) ";
 		String one = "EXISTS { VALUES ?k { '1'^^xsd:int } }";
+		String unbound = "EXISTS { VALUES ?x { 1 } }";
 		String optional = "?s ex:pair ?y OPTIONAL { ?s ex:wrank ?k } "
 				+ "BIND(EXISTS { VALUES ?k { '7'^^xsd:int } } AS ?z) ";
 		String row = "k=\"1" + xsd + "int> s=" + NS + "w2v x=\"4" + xsd + "int> y=\"1" + xsd + "int> ";
+		String marked = "k=\"true" + xsd + "boolean> s=" + NS + "w2v x=\"4" + xsd + "int> y=\"";
+		String copied = "?s ex:pair ?y BIND(" + unbound + " AS ?k) ?s ex:num ?x ";
+		String subjects = "FILTER(?s IN (ex:w2v, ex:w)) ";
+		List<String> both = List.of(marked + "1" + xsd + "int> ", marked + "2" + xsd + "int> ");
+		List<String> grouped = List.of("k=\"true" + xsd + "boolean> n=\"2" + xsd + "integer> ");
 		return Stream.of(Decisions.values())
 				.flatMap(decisions -> Stream.of(
 						Arguments.of(decisions, "SELECT * { " + copy + "OPTIONAL { ?s ex:num ?x } " + eitherWay(one)
 								+ " }", List.of(row)),
+						Arguments.of(decisions, "SELECT * { " + copied + "}", both),
+						Arguments.of(decisions, "SELECT * { " + copied + subjects + "}", both),
+						Arguments.of(decisions, "SELECT * { " + copied + "FILTER(?x > 0) }", both),
+						Arguments.of(decisions, "SELECT * { ?s ex:pair ?y BIND(EXISTS { ?z ex:pair ?x } AS ?k) "
+								+ "?s ex:num ?x }", both),
+						Arguments.of(decisions, "SELECT * { ?s ex:pair ?y BIND(EXISTS { BIND(1 AS ?x) } AS ?k) "
+								+ "?s ex:num ?x }", both),
+						Arguments.of(decisions, "SELECT ?k (COUNT(*) AS ?n) { " + copied + "} GROUP BY ?k", grouped),
+						Arguments.of(decisions, "SELECT ?k (COUNT(*) AS ?n) { " + copied + subjects + "} GROUP BY ?k",
+								grouped),
 						Arguments.of(decisions, "SELECT DISTINCT ?z { " + optional + "}",
 								List.of("z=\"false" + xsd + "boolean> ")),
 						Arguments.of(decisions, "SELECT ?z (COUNT(DISTINCT ?s) AS ?n) { " + optional + "} GROUP BY ?z",

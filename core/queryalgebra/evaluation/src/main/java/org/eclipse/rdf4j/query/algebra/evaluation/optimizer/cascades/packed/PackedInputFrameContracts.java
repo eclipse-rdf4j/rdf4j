@@ -21,6 +21,8 @@ import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lateral;
@@ -31,11 +33,13 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -53,12 +57,18 @@ final class PackedInputFrameContracts {
 		}
 	}
 
+	private final TupleExpr root;
 	private final QueryAlgebraBindingAnalysis analysis;
 	private final Map<TupleExpr, Set<String>> externalReads = new IdentityHashMap<>();
 	private final Map<TupleExpr, Set<String>> ordinaryWrites = new IdentityHashMap<>();
+	private final Map<TupleExpr, Set<String>> regionNames = new IdentityHashMap<>();
+	/** Unlike {@link TupleExpr#getBindingNames()}, without the names that only an EXISTS of a FILTER has. */
+	private final TupleExprs.DeclaredOutputBindings declaredOutputs = new TupleExprs.DeclaredOutputBindings(
+			TupleExpr::getBindingNames);
 	private final Map<TupleExpr, Contract> contracts = new IdentityHashMap<>();
 
 	PackedInputFrameContracts(TupleExpr root) {
+		this.root = root;
 		analysis = QueryAlgebraBindingAnalysis.withBindingValues(root, EmptyBindingSet.getInstance());
 	}
 
@@ -233,11 +243,67 @@ final class PackedInputFrameContracts {
 	}
 
 	private void addScalarReads(Set<String> result, ValueExpr scalar, Set<String> local) {
-		QueryAlgebraBindingAnalysis.Dependencies dependencies = analysis.dependencies(scalar,
-				analysis.contextAt(scalar));
+		QueryAlgebraBindingAnalysis.ReadOnlyContext input = analysis.contextAt(scalar);
+		QueryAlgebraBindingAnalysis.Dependencies dependencies = analysis.dependencies(scalar, input);
 		Set<String> reads = new HashSet<>(dependencies.directReferences());
 		reads.addAll(dependencies.correlatedInputs());
+		// A name that only the body of an EXISTS has is local to the body as long as the row has no value for it. The
+		// EXISTS reads the value of a factor that binds the name as soon as that factor runs first.
+		for (String name : dependencies.existsLocals()) {
+			if (!input.maybeBoundNames().contains(name) && isBoundAround(scalar, name)
+					&& !isHiddenByFilter(scalar, name)) {
+				reads.add(name);
+			}
+		}
 		reads.removeAll(local);
 		result.addAll(reads);
+	}
+
+	/**
+	 * Tells if a relation outside the expression has a value for the name. Every occurrence of the same expression gets
+	 * the same answer, so equal relations keep equal contracts. The bodies of other EXISTS do not count.
+	 */
+	private boolean isBoundAround(ValueExpr scalar, String name) {
+		for (QueryModelNode node = scalar.getParentNode(); node != null && node != root; node = node.getParentNode()) {
+			if (node instanceof SubQueryValueOperator subQuery && regionNames(subQuery.getSubQuery()).contains(name)) {
+				return true;
+			}
+		}
+		return regionNames(root).contains(name);
+	}
+
+	/** A FILTER passes only some names on to its condition, whatever runs before it. */
+	private static boolean isHiddenByFilter(ValueExpr scalar, String name) {
+		if (!(scalar.getParentNode() instanceof Filter filter)) {
+			return false;
+		}
+		ConditionBindingScope scope = FilterBindingScope.resolve(filter);
+		return !scope.retainsAllBindings() && !scope.bindingNames().contains(name);
+	}
+
+	/** The names of all relations below the region, without those in the subqueries of its value expressions. */
+	private Set<String> regionNames(TupleExpr region) {
+		Set<String> cached = regionNames.get(region);
+		if (cached != null) {
+			return cached;
+		}
+		Set<String> names = new HashSet<>();
+		region.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof SubQueryValueOperator) {
+					return;
+				}
+				if (node instanceof TupleExpr tuple) {
+					names.addAll(declaredOutputs.apply(tuple));
+				}
+				if (node instanceof Graph graph && graph.getGraphName() != null) {
+					names.add(graph.getGraphName().getName());
+				}
+				super.meetNode(node);
+			}
+		});
+		regionNames.put(region, names);
+		return names;
 	}
 }

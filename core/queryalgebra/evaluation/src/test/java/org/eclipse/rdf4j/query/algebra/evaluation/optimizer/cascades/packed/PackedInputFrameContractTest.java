@@ -29,6 +29,7 @@ import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -893,6 +894,63 @@ class PackedInputFrameContractTest {
 			assertEquals(expected, evaluate(source, null));
 			assertPackedRoutes(source, expected);
 		}
+	}
+
+	/** The EXISTS finds a row as long as ?y has no value, and none when ?y is "v". */
+	@Test
+	void anExistsCannotAcquireValuesFromLaterJoinFactors() {
+		String column = "EXISTS { VALUES ?y { \"w\" } }";
+		String variable = "EXISTS { VALUES ?w { \"w\" } FILTER(!BOUND(?y)) }";
+		for (String exists : List.of(column, variable)) {
+			TupleExpr source = PackedPlanDifferentialSupport.parse("SELECT * WHERE { VALUES ?x { \"1\" \"2\" \"3\" } "
+					+ "BIND(IF(" + exists + ", \"yes\", \"no\") AS ?z) VALUES ?y { \"v\" } }");
+			List<String> expected = List.of("x=\"1\"|y=\"v\"|z=\"yes\"", "x=\"2\"|y=\"v\"|z=\"yes\"",
+					"x=\"3\"|y=\"v\"|z=\"yes\"");
+			assertEquals(expected, evaluate(source, null), exists);
+			assertPackedRoutes(source, expected);
+		}
+	}
+
+	@Test
+	void anExistsInAGroupCannotAcquireValuesFromLaterJoinFactors() {
+		String column = "EXISTS { VALUES ?y { \"w\" } }";
+		String variable = "EXISTS { VALUES ?w { \"w\" } FILTER(!BOUND(?y)) }";
+		for (String exists : List.of(column, variable)) {
+			TupleExpr source = PackedPlanDifferentialSupport.parse("SELECT * WHERE { { VALUES ?x { \"1\" \"2\" \"3\" } "
+					+ "FILTER " + exists + " } VALUES ?y { \"v\" } }");
+			List<String> expected = List.of("x=\"1\"|y=\"v\"", "x=\"2\"|y=\"v\"", "x=\"3\"|y=\"v\"");
+			assertEquals(expected, evaluate(source, null), exists);
+			assertPackedRoutes(source, expected);
+		}
+	}
+
+	/** ?own is in the bodies of two EXISTS and nowhere else, ?y is also in a later pattern. */
+	@Test
+	void onlyANameThatSomethingOutsideTheExistsBindsIsAnInputOfTheExists() {
+		TupleExpr source = PackedPlanDifferentialSupport.parse("SELECT * WHERE { VALUES ?x { \"1\" } "
+				+ "BIND(EXISTS { VALUES (?own ?y) { (\"a\" \"w\") } } AS ?z) VALUES ?y { \"v\" } "
+				+ "FILTER EXISTS { VALUES (?x ?own) { (\"1\" \"a\") } } }");
+		PackedInputFrameContracts contracts = new PackedInputFrameContracts(source);
+		Set<String> protectedInputs = new HashSet<>();
+		Set<String> observed = new HashSet<>();
+		source.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Extension node) {
+				protectedInputs.addAll(contracts.at(node).protectedInputs());
+				super.meet(node);
+			}
+
+			@Override
+			public void meet(Filter node) {
+				observed.addAll(contracts.at(node).required());
+				observed.addAll(contracts.at(node).protectedInputs());
+				observed.addAll(contracts.at(node).nullableInputs());
+				super.meet(node);
+			}
+		});
+		assertTrue(protectedInputs.contains("y"), protectedInputs::toString);
+		assertFalse(protectedInputs.contains("own"), protectedInputs::toString);
+		assertFalse(observed.contains("own"), observed::toString);
 	}
 
 	@Test
