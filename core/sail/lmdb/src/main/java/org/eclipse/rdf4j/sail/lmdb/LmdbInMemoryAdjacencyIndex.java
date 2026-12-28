@@ -71,6 +71,17 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final long statementCount;
 	private final long incidenceCount;
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
+	private LmdbRelationshipProofs relationships;
+
+	LmdbRelationshipProofs relationships() {
+		return relationships;
+	}
+
+	void buildRelationships(LmdbAdjacencyMemoryAccount account, LmdbInMemoryAdjacencyIndex previous,
+			LmdbAdjacencyOverlaySet folded) {
+		relationships.build(csfBase, account, previous == null ? null : previous.relationships, predicateCatalog,
+				folded, baseRevision);
+	}
 
 	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();
 	private Charge retainedDegreeDirectory;
@@ -262,6 +273,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		this.statementCount = statementCount;
 		this.incidenceCount = incidenceCount;
 		this.planeStatistics = planeStatistics;
+		relationships = new LmdbRelationshipProofs(csfBase.predicateCount());
 		planeStatistics.attachBase(metadataCharge);
 	}
 
@@ -1193,6 +1205,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				physicalOwners.incrementAndGet();
 				next.physicalOwners = physicalOwners;
 				next.domainDirectory = domains;
+				next.relationships = relationships;
 				next.summaries = summaries;
 				next.degreeSynopses = degreeSynopses;
 				next.retainedDegreeDirectory = retainedDegreeDirectory;

@@ -366,6 +366,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public boolean equivalentUnitRelation(NativeLmdbQuerySource.NativeAdjacency other) {
+		return other instanceof LmdbDirectNativeAdjacency peer && plane == peer.plane
+				&& explicitRelationSpace() != null && peer.explicitRelationSpace() == baseCsf
+				&& base.relationships().equivalent(basePredicateOrdinal, peer.basePredicateOrdinal);
+	}
+
+	@Override
 	public Object runHandleSpace() {
 		ensureOpen();
 		// Source zero is the immutable base catalog. Other slots depend on the overlay generation list.

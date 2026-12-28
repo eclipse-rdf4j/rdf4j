@@ -23,7 +23,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -47,6 +49,49 @@ class LmdbAdjacencySnapshotDefaultTest {
 	private static final String REQUIRE_RESTORE = "rdf4j.lmdb.directAdjacency.snapshot.requireRestore";
 	private static final String OTHER_LAYOUT = "rdf4j.lmdb.adjacency.futureSetting";
 	private static final String WARN_FREE = "rdf4j.query.breaker.warn.free.mb";
+
+	@Test
+	@ClearSystemProperty(key = ENABLED)
+	void firstJoinUsesBuiltAndRestoredRelationshipProof(@TempDir File directory) throws Exception {
+		LmdbSnapshotTestHeap.requireHeadroom();
+		var seed = new SailRepository(new LmdbStore(directory, config(false)));
+		try (var connection = seed.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				var subject = vf.createIRI("urn:subject:" + i);
+				var label = vf.createLiteral("label " + i, "en");
+				connection.add(subject, RDF.FIRST, label);
+				connection.add(subject, RDF.REST, label);
+			}
+			connection.commit();
+		} finally {
+			seed.shutDown();
+		}
+		for (long visits : new long[] { 32768, 0 }) {
+			var store = new LmdbStore(directory, config(true));
+			var repository = new SailRepository(store);
+			try (var connection = repository.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				var direct = store.getBackingStore().directAdjacencyStore();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(visits);
+				var query = (SailTupleQuery) connection.prepareTupleQuery(
+						"SELECT (COUNT(*) AS ?n) WHERE { ?s <" + RDF.FIRST + "> ?o . ?s <" + RDF.REST + "> ?o }");
+				query.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.contains("structuralCountStoredRelationshipProofActual=1")
+						.doesNotContain("structuralCountRangesActual=");
+				try (var rows = query.evaluate()) {
+					assertThat(rows.next().getValue("n").stringValue()).isEqualTo("8192");
+				}
+				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(
+						directory.toPath().resolve("adjacency.snapshot.meta"))
+						&& direct.snapshotMetrics().buildCounterBytes == 0, 30, TimeUnit.SECONDS)).isTrue();
+			} finally {
+				repository.shutDown();
+			}
+		}
+	}
 
 	@Test
 	@ClearSystemProperty(key = ENABLED)

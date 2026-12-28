@@ -164,6 +164,7 @@ final class LmdbSnapshotCodec {
 			out.writeByte(2);
 			out.postings.write(section -> projection.writeSnapshot(section, section.projectionPayload(), direct));
 		}
+		base.relationships().write(out);
 		var summaries = base.summaries();
 		out.writeBoolean(summaries != null);
 		if (summaries != null) {
@@ -241,6 +242,7 @@ final class LmdbSnapshotCodec {
 					owner = null;
 					boolean success = false;
 					try {
+						result.relationships().read(in, csf);
 						if (in.readBoolean()) {
 							// Keep the plane directory's heap promise live while nested posting allocations
 							// consult the shared lexical reserve. The table owns its own adjacency charges.

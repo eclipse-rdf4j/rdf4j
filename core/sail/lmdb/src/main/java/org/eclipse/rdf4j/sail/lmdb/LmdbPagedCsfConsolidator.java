@@ -214,6 +214,7 @@ final class LmdbPagedCsfConsolidator {
 				newCsf.close(); // replacement arena catalog owns its retained root reference
 				transferred = true;
 				try {
+					replacement.buildRelationships(account, oldBase, overlays);
 					replacement.retainDegreeSynopses(oldBase, overlays, account);
 					return new Result(replacement, rewrite, nodePredicateRewrite, overlays.generationCount(),
 							latest.size);
@@ -269,6 +270,7 @@ final class LmdbPagedCsfConsolidator {
 	private static long modeledBaseMetadataBytes(LmdbAdjacencyPredicateCatalog predicates,
 			LmdbAdjacencyContextCatalog contexts, LmdbAdjacencyCoverage coverage, int partitions) {
 		long bytes = BASE_OBJECT_BYTES;
+		bytes = Math.addExact(bytes, LmdbRelationshipProofs.bytes(predicates.size()));
 		bytes = Math.addExact(bytes, predicates.modeledJavaBytes());
 		bytes = Math.addExact(bytes, contexts.modeledJavaBytes());
 		bytes = Math.addExact(bytes, arrayBytes(partitions, 8));

@@ -66,9 +66,11 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		private final long second;
 		private final boolean outgoing;
 		private final long quads;
+		private final boolean stored;
 		private long matched;
 
-		PairProof(Object space, Leaf left, Leaf right, long quads) {
+		PairProof(Object space, Leaf left, Leaf right, long quads, boolean stored) {
+			this.stored = stored;
 			this.space = space;
 			first = Math.min(left.predicate(), right.predicate());
 			second = Math.max(left.predicate(), right.predicate());
@@ -123,7 +125,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					|| left.quadCount() <= 0 || left.quadCount() != right.quadCount()) {
 				return null;
 			}
-			return new PairProof(space, a, b, left.quadCount());
+			return new PairProof(space, a, b, left.quadCount(), left.equivalentUnitRelation(right));
 		}
 	}
 
@@ -482,7 +484,11 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 			LmdbInverseChain inverse) throws IOException {
 		row.cancellation.check();
 		var proof = groups == null && inverse == null ? pairProof(row) : null;
-		if (proof != null && proof.known()) {
+		if (proof != null && (proof.stored || proof.known())) {
+			if (proof.stored) {
+				LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountStoredRelationshipProofActual",
+						1);
+			}
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountEquivalentRelationsActual", 1);
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountPairedProofRowsActual",
 					proof.quads);

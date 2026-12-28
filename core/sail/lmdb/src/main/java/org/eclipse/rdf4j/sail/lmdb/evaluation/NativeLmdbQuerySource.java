@@ -1552,6 +1552,12 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/** Exact equality of the two unrestricted explicit relations with unit pair weights. */
+		@InternalUseOnly
+		default boolean equivalentUnitRelation(NativeAdjacency other) {
+			return false;
+		}
+
 		/**
 		 * Opaque identity for sharing lookup results between independently pinned sibling views of the same predicate,
 		 * direction and inference plane at the same snapshot. Only identical non-null tokens permit reuse. Workers must

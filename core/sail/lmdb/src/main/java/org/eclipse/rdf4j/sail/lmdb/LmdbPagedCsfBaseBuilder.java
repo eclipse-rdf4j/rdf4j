@@ -304,6 +304,7 @@ final class LmdbPagedCsfBaseBuilder {
 				csf.close();
 				csf = null;
 				try {
+					index.buildRelationships(account, null, null);
 					if (deferLexical) {
 						lexical.transferTo(index);
 					} else {
@@ -608,7 +609,7 @@ final class LmdbPagedCsfBaseBuilder {
 
 	static long wrapperMetadataBytes(int predicates) {
 		long partitions = Math.multiplyExact((long) predicates, ImmutablePagedQuadCsfIndex.PLANE_COUNT);
-		return Math.addExact(arrayBytes(predicates, Long.BYTES),
+		return Math.addExact(LmdbRelationshipProofs.bytes(predicates) + arrayBytes(predicates, Long.BYTES),
 				Math.addExact(arrayBytes(partitions, REFERENCE_BYTES),
 						Math.addExact(Math.multiplyExact(partitions, 64L), 2_048L)));
 	}

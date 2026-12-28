@@ -71,9 +71,27 @@ class LmdbPairedRelationCountTest {
 				}
 				connection.commit();
 				check(connection, pair, ROOTS - 2, null);
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				AdjacencyEngagementTestAccess.foldHead(store);
+				var folded = check(connection, pair, ROOTS - 2, LmdbNativeStructuralCount.SERIAL);
+				assertThat(folded.explain(Explanation.Level.Telemetry).toString()).doesNotContain(hit);
 				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 				var updated = check(connection, pair, ROOTS - 2, LmdbNativeStructuralCount.SERIAL);
 				assertThat(updated.explain(Explanation.Level.Telemetry).toString()).doesNotContain(hit);
+				connection.begin();
+				for (int i = 0; i < 2; i++) {
+					var s = vf.createIRI("urn:pair:subject" + i);
+					connection.remove(s, copy, vf.createLiteral("paired relation label " + (i ^ 1), "en"));
+					connection.add(s, copy, vf.createLiteral("paired relation label " + i, "en"));
+				}
+				connection.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				AdjacencyEngagementTestAccess.foldHead(store);
+				var restored = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + pair + " }");
+				restored.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+				assertThat(restored.explain(Explanation.Level.Telemetry).toString())
+						.contains("structuralCountStoredRelationshipProofActual=1");
+				check(connection, pair, ROOTS, null);
 			}
 		} finally {
 			repository.shutDown();
@@ -96,9 +114,11 @@ class LmdbPairedRelationCountTest {
 				for (int i = 0; i < ROOTS; i++) {
 					var s = vf.createIRI("urn:pair:s" + i);
 					var o = vf.createIRI("urn:pair:o" + i);
-					for (String name : List.of("left", "right", "parallel")) {
+					for (String name : List.of("left", "right", "parallel", "different")) {
 						var predicate = vf.createIRI("urn:pair:" + name);
-						connection.add(s, predicate, o);
+						connection.add(s, predicate, name.equals("different") && i >= ROOTS - 2
+								? vf.createIRI("urn:pair:o" + (i ^ 1))
+								: o);
 						if (i > 0 && i <= 300) {
 							connection.add(s, predicate, vf.createIRI("urn:pair:o0"));
 							connection.add(vf.createIRI("urn:pair:s0"), predicate, o);
@@ -116,6 +136,12 @@ class LmdbPairedRelationCountTest {
 					query.setForcedLmdbExecutionStrategy(route);
 					String plan = query.explain(Explanation.Level.Telemetry).toJson();
 					assertThat(plan).containsPattern("\"structuralCountPairedProofRowsActual\"\\s*:\\s*8794\\b")
+							.contains("structuralCountStoredRelationshipProofActual")
+							.doesNotContain("structuralCountRangesActual", "structuralCountPairedSingletonsActual");
+					// A last-pair permutation still requires the resumable intersection after the wide row.
+					var different = check(connection, "?s :left ?o . ?s :different ?o", ROOTS + 598, route);
+					assertThat(different.explain(Explanation.Level.Telemetry).toJson())
+							.containsPattern("\"structuralCountPairedProofRowsActual\"\\s*:\\s*8792\\b")
 							.containsPattern("\"structuralCountPairedSingletonsActual\"\\s*:\\s*7893\\b")
 							.doesNotContain("structuralCountEquivalentRelationsActual");
 					var repeated = check(connection, body, ROOTS + 600, route);
