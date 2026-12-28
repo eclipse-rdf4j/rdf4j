@@ -50,6 +50,8 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private int output;
 	private Refinement refinement;
 	private Object edgeSpace;
+	private Object witnessSpace;
+	private long witnessPruned;
 
 	private LmdbNativeWeightedTopK(NativeGroupIteration owner, KernelRuntime.LongIntMap groups, int capacity,
 			AggContext values, boolean countOnly) {
@@ -166,6 +168,8 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 							LmdbNativeExplain.addObservedMetric(row.telemetryTarget,
 									"adjacencyExtremaWorkerLabelsActual",
 									reduction.workerLabels);
+							LmdbNativeExplain.addObservedMetric(row.telemetryTarget,
+									"adjacencyExtremaWitnessPrunedActual", reduction.witnessPruned);
 						}
 					}
 					var result = new Result(reduction.rank(), route);
@@ -261,13 +265,20 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 									var reader = countOnly ? null : source.openWorkerDictionaryReader();
 									var probe = source.newProbe(cancellation.forWorker());
 									var edges = probe.adjacency(predicate, true);
-									var witnesses = refine ? null : probe.adjacency(witness, true)) {
+									var witnesses = refine
+											&& (parts[index].witnessSpace == null || predicate == witness)
+													? null
+													: probe.adjacency(witness, true)) {
 								if (edges == null || edges.pageCount() != edgePages) {
 									return false;
 								}
 								if (refine) {
+									var proof = witnesses != null
+											&& parts[index].witnessSpace == witnesses.runHandleSpace()
+													? witnesses
+													: null;
 									return parts[index].edgeSpace == edges.runHandleSpace()
-											&& parts[index].refinement.finish(edges, start, end, stop);
+											&& parts[index].refinement.finish(edges, start, end, stop, proof);
 								}
 								if (witnesses == null || witnesses.pageCount() != witnessPages) {
 									return false;
@@ -380,6 +391,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private void merge(LmdbNativeWeightedTopK part) {
 		pruned += part.pruned;
 		workerLabels += part.workerLabels;
+		witnessPruned += part.witnessPruned;
 		visitedRows += part.visitedRows;
 		for (int i = 0; i < part.groups.size(); i++) {
 			owner.cancellation.poll(i);
@@ -431,7 +443,8 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 				// Only a pinned immutable base can reopen the same physical rows. A view without
 				// that proof must finish now, while its original page coordinates are still valid.
 				edgeSpace = bounded ? edges.runHandleSpace() : null;
-				return !bounded || edgeSpace != null || refinement.finish(edges, from, to, cancellation);
+				witnessSpace = bounded ? witnesses.runHandleSpace() : null;
+				return !bounded || edgeSpace != null || refinement.finish(edges, from, to, cancellation, null);
 			}
 		}
 	}
@@ -622,8 +635,61 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 					|| upper.compareTo(maximum(group)) <= 0);
 		}
 
-		boolean finish(NativeAdjacency edges, long from, long to, NativeCancellationToken cancellation) {
-			try (var pages = edges.openPageCursor(from, to)) {
+		// Every selected subject also occurs on the witness side. Its ordered page can
+		// rule out improvements when unwitnessed outliers widen the grouping page.
+		private final class WitnessBounds {
+			private final long[] ids = new long[2];
+			private long ordinal = -1;
+			private long first;
+			private long last;
+			private long covered;
+			private int hits;
+			private boolean done;
+
+			boolean excludes(NativeAdjacency view, AdjacencyPageCursor pages, long id, int group,
+					NativeCancellationToken cancellation) {
+				if (done) {
+					return false;
+				}
+				while (ordinal < 0 || Long.compareUnsigned(id, last) > 0) {
+					cancellation.check();
+					ordinal += pages.skipBeforeNextRoot(ignored -> id);
+					if (!pages.advance() || !pages.orderedRowIds()) {
+						done = true;
+						return false;
+					}
+					ordinal++;
+					first = pages.firstRow();
+					last = pages.lastRow();
+					covered = 0;
+					hits = 0;
+				}
+				if (Long.compareUnsigned(id, first) < 0) {
+					return false;
+				}
+				// Counted subjects are known to exist on both sides of this snapshot.
+				// Only fetch the two bounds when several candidates share this page.
+				if (++hits == 8 && LmdbNativeValueRunExtrema.iriBounds(view, pages, ordinal, ids)
+						&& (ids[0] != bounds[0] || ids[1] != bounds[1])) {
+					long all = groups.size() == Long.SIZE ? -1L : (1L << groups.size()) - 1;
+					String lower = boundLabel(ids[0], all);
+					String upper = ids[0] == ids[1] ? lower : boundLabel(ids[1], all);
+					for (int g = 0; g < groups.size(); g++) {
+						// Optional proof work must not reread unbounded winner labels.
+						if (low[g] != null && high[g] != null && coveredByWinners(g, lower, upper)) {
+							covered |= 1L << g;
+						}
+					}
+				}
+				return (covered & (1L << group)) != 0;
+			}
+		}
+
+		boolean finish(NativeAdjacency edges, long from, long to, NativeCancellationToken cancellation,
+				NativeAdjacency witnesses) {
+			try (var pages = edges.openPageCursor(from, to);
+					var peer = witnesses == null ? null : witnesses.openPageCursor()) {
+				var proof = peer == null ? null : new WitnessBounds();
 				if (pages == null) {
 					return false;
 				}
@@ -658,7 +724,16 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 							}
 							int group = groups.get(pages.neighborAt(i, j));
 							if ((candidates & (1L << group)) != 0) {
-								consider(group, pages.rowAt(i));
+								long subject = pages.rowAt(i);
+									// An existing winner needs no comparison regardless of the witness bounds.
+									if (subject == minima[group] || subject == maxima[group]) {
+										continue;
+									}
+								if (proof != null && proof.excludes(witnesses, peer, subject, group, cancellation)) {
+									witnessPruned++;
+								} else {
+									consider(group, subject);
+								}
 							}
 						}
 					}

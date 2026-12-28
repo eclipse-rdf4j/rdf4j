@@ -126,6 +126,63 @@ class LmdbNativeAdjacencyTopKTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void weightedExtremaPruneUnwitnessedOutliers() {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:p");
+			var q = vf.createIRI("urn:q");
+			var a = vf.createIRI("urn:A");
+			var b = vf.createIRI("urn:B");
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				// Unwitnessed outliers widen the grouping pages. Interior winners must
+				// still be discovered on the witness pages which actually contain them.
+				boolean outlier = i % 128 < 2;
+				String prefix = switch (i) {
+				case 1177 -> "2";
+				case 6377 -> "7";
+				case 1183 -> "3";
+				case 6383 -> "6";
+				default -> outlier ? (i % 2 == 0 ? "0" : "9") : "5";
+				};
+				var subject = vf.createIRI("urn:" + prefix + (10000 + i));
+				connection.add(subject, p, (i & 7) == 7 ? b : a);
+				if (!outlier) {
+					connection.add(subject, q, p);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = """
+					SELECT ?g (COUNT(?s) AS ?n) (MIN(?s) AS ?min) (MAX(?s) AS ?max) (SAMPLE(?s) AS ?sample)
+					{ ?s <urn:p> ?g ; <urn:q> ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
+					""";
+			var rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			assertThat(rows).extracting(row -> row.getValue("g")).containsExactly(a, b);
+			assertThat(rows).extracting(row -> ((Literal) row.getValue("n")).longValue()).containsExactly(7040L, 1024L);
+			assertThat(rows).extracting(row -> row.getValue("min").stringValue())
+					.containsExactly("urn:211177", "urn:311183");
+			assertThat(rows).extracting(row -> row.getValue("max").stringValue())
+					.containsExactly("urn:716377", "urn:616383");
+			var plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(metric(plan, "adjacencyExtremaWorkersActual")).isEqualTo(2L);
+			assertThat(metric(plan, "adjacencyExtremaWorkerLabelsActual")).isLessThan(4096L);
+			assertThat(metric(plan, "adjacencyExtremaWitnessPrunedActual")).isGreaterThan(4000L);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeWork.PARALLEL_STARTUP_COST_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 	void weightedWinnerCanLoseBothWorkerRanges() {
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
