@@ -21,10 +21,47 @@ import java.util.List;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPostingSlotReader.Scope;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.csf.LmdbPostingHeadReferences;
 import org.junit.jupiter.api.Test;
 
 class LmdbPostingSlotReaderTest {
 	private static final int INCOMING = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+
+	@Test
+	void headReferenceUsesThePositionedPageWithoutAnotherLookup() {
+		try (var base = fixture(1025, false); var reader = LmdbPostingSlotReader.open(scope(base, 1))) {
+			var expected = base.keyDomain(1, INCOMING).cursor(1024, 1025);
+			assertTrue(expected.advance());
+			assertTrue(reader.resolve(scope(base, 1), 0));
+			assertEquals(expected.localReference(), reader.localReference());
+			assertEquals(0, reader.referenceLookups());
+			assertEquals(1, reader.pageBinds());
+			assertEquals(expected.localReference(), reader.lookupReference());
+			assertEquals(1, reader.referenceLookups());
+		}
+	}
+
+	@Test
+	void onlyPositionedHeadsInThePinnedPartitionHaveReferences() {
+		try (var base = fixture(2051, true); var other = fixture(2051, true)) {
+			var domain = base.keyDomain(1, INCOMING);
+			var refs = new LmdbPostingHeadReferences(base, domain);
+			var pages = domain.pageCursor();
+			assertThrows(IllegalArgumentException.class, () -> refs.localReference(pages, 0));
+			var wrong = base.keyDomain(0, INCOMING).pageCursor();
+			assertTrue(wrong.advance());
+			assertThrows(IllegalArgumentException.class, () -> refs.localReference(wrong, 0));
+			var stale = other.keyDomain(1, INCOMING).pageCursor();
+			assertTrue(stale.advance());
+			assertThrows(IllegalArgumentException.class, () -> refs.localReference(stale, 0));
+			while (pages.advance()) {
+				int heads = domain.pageUniqueRows(domain.pageOfCursor(pages));
+				assertThrows(IllegalArgumentException.class, () -> refs.localReference(pages, -1));
+				assertThrows(IllegalArgumentException.class, () -> refs.localReference(pages, heads));
+			}
+			assertThrows(IllegalArgumentException.class, () -> refs.localReference(pages, 0));
+		}
+	}
 
 	@Test
 	void finalUnsignedSlotAndClippedTailUseOnlyTheirOwnPages() {
@@ -33,6 +70,7 @@ class LmdbPostingSlotReaderTest {
 				var last = LmdbPostingSlotReader.open(scope(base, 64))) {
 			assertTrue(first.resolve(scope(base, 0), 0xffff));
 			assertEquals(object(65535), first.id());
+			assertEquals(first.lookupReference(), first.localReference());
 			assertEquals(1, first.weight());
 			assertTrue(first.resolve(scope(base, 0), 0xfffe));
 			assertEquals(object(65534), first.id());
@@ -40,6 +78,7 @@ class LmdbPostingSlotReaderTest {
 			assertTrue(last.resolve(scope(base, 64), 0));
 			assertEquals(object(65536), last.id());
 			assertFalse(last.resolve(scope(base, 64), 1));
+			assertThrows(IllegalStateException.class, last::localReference);
 			assertThrows(IllegalStateException.class, last::id);
 			assertFalse(last.resolve(scope(base, 64), 1024));
 			assertFalse(first.resolve(scope(base, 0), -1));
@@ -54,6 +93,7 @@ class LmdbPostingSlotReaderTest {
 			var current = scope(base, 0);
 			var domain = base.keyDomain(1, INCOMING);
 			var expected = domain.cursor();
+			var resolved = new ImmutablePagedQuadCsfIndex.RowCursor();
 			int holes = 0;
 			int count = 0;
 			for (int page = 0; page < domain.pageCount(); page++) {
@@ -65,6 +105,9 @@ class LmdbPostingSlotReaderTest {
 					assertTrue(reader.resolve(current, (page << 10) | row));
 					assertTrue(expected.advance());
 					assertEquals(expected.key(), reader.id());
+					assertEquals(expected.localReference(), reader.localReference());
+					base.resolve(reader.localReference(), resolved);
+					assertEquals(expected.edgeCount(), resolved.edgeCount());
 					assertEquals(expected.edgeCount(), reader.weight());
 					assertEquals(count == 99 ? 80001 : 1 + count % 3, reader.weight());
 					count++;
@@ -78,6 +121,7 @@ class LmdbPostingSlotReaderTest {
 			assertEquals(2051, count);
 			assertFalse(expected.advance());
 			assertEquals(domain.pageCount(), reader.pageBinds());
+			assertEquals(0, reader.referenceLookups());
 		}
 	}
 
@@ -110,10 +154,12 @@ class LmdbPostingSlotReaderTest {
 		try (reader) {
 			assertTrue(reader.resolve(pinned, 4));
 			assertEquals(object(4), reader.id());
+			assertEquals(reader.lookupReference(), reader.localReference());
 		}
 		reader.close();
 		assertThrows(IllegalStateException.class, () -> reader.resolve(pinned, 0));
 		assertThrows(IllegalStateException.class, reader::id);
+		assertThrows(IllegalStateException.class, reader::localReference);
 		assertThrows(IllegalStateException.class, pinned.base()::retain);
 	}
 

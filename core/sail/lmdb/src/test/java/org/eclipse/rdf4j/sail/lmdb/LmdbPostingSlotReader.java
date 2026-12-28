@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
+import org.eclipse.rdf4j.sail.lmdb.csf.LmdbPostingHeadReferences;
 
 /** Test-only, single-consumer access to a complete, all-context incoming explicit base. */
 final class LmdbPostingSlotReader implements AutoCloseable {
@@ -32,6 +33,9 @@ final class LmdbPostingSlotReader implements AutoCloseable {
 	private boolean ready;
 	private long id;
 	private long weight;
+	private long referenceLookups;
+	private LmdbPostingHeadReferences references;
+	private int headRow;
 
 	static LmdbPostingSlotReader open(Scope scope) {
 		if (scope.plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || scope.firstPage < 0) {
@@ -96,6 +100,7 @@ final class LmdbPostingSlotReader implements AutoCloseable {
 				weight = Math.addExact(weight, tail.quads());
 			} while (!tail.lastRootComplete());
 		}
+		headRow = row;
 		ready = true;
 		return true;
 	}
@@ -108,6 +113,25 @@ final class LmdbPostingSlotReader implements AutoCloseable {
 	long weight() {
 		requireReady();
 		return weight;
+	}
+
+	long localReference() {
+		requireReady();
+		if (references == null) {
+			references = new LmdbPostingHeadReferences(scope.base, domain);
+		}
+		return references.localReference(cursor, headRow);
+	}
+
+	// Physical-ID control for comparing the cost and result of resolving the same row twice.
+	long lookupReference() {
+		requireReady();
+		referenceLookups++;
+		return scope.base.findLocalReference(scope.predicateOrdinal, scope.plane, id);
+	}
+
+	long referenceLookups() {
+		return referenceLookups;
 	}
 
 	private void requireReady() {
