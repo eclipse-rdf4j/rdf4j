@@ -832,19 +832,20 @@ final class LmdbSnapshotFiles {
 	// by recording only deviations from identity and transitions in letter membership.
 	private static final class PostingSemantics {
 		private static final byte[] CASE_TABLE = fingerprint();
-		private static final byte[] UNICODE_STAMP = unicodeFingerprint();
+		private static final byte[] ASCII_STAMP = windowFingerprint("RDF4J ASCII window admission v2");
+		private static final byte[] UNICODE_STAMP = windowFingerprint("RDF4J Unicode window admission v3");
 		private static final byte[] COMPACT_STAMP = compactFingerprint();
 
 		private static byte[] stamp(int version) {
 			// Typed companions also carry ordinary Unicode owners under this outer stamp.
-			return version == POSTING_VERSION ? CASE_TABLE : UNICODE_STAMP;
+			return version == POSTING_VERSION ? ASCII_STAMP : UNICODE_STAMP;
 		}
 
-		private static byte[] unicodeFingerprint() {
+		private static byte[] windowFingerprint(String admission) {
 			// A newly mandatory window can be absent from a previously complete sampled bucket.
 			var hash = LmdbSnapshotCodec.sha256();
 			hash.update(CASE_TABLE);
-			return hash.digest("RDF4J Unicode window admission v2".getBytes(StandardCharsets.US_ASCII));
+			return hash.digest(admission.getBytes(StandardCharsets.US_ASCII));
 		}
 
 		private static byte[] compactFingerprint() {

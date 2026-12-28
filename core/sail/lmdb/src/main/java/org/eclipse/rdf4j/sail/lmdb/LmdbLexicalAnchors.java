@@ -304,12 +304,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return (int) mix(window) << SHIFT;
 	}
 
-	// Ten letters before a space and two after fit in sixty bits. The asymmetric
-	// split limits postings for ordinary short words. A longer left word has the
-	// same suffix. Keep this feature independent of the five-letter sample.
+	// Nine letters, a separator and two more letters fit in sixty bits. Always
+	// use the same suffix for longer words so a substring has the same key.
+	// Codes 26 and 27 distinguish one space from a run of two or more. The
+	// residual checks the exact spacing and any preceding letters.
 	// A negative run counts down the remaining letters after the space.
 	// At zero emit the phrase and resume normal sampling in the new word.
-	private static final int BEFORE_SPACE = 10;
+	private static final int BEFORE_SPACE = 9;
 	private static final int AFTER_SPACE = 2;
 
 	private static int phrase(long letters) {
@@ -501,7 +502,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				return ++run >= 3 && (window & (window - 1)) == 0 ? feature(letters) : -1;
 			}
 			if (c < 'a' || c > 'z') {
-				run = c == ' ' && run >= BEFORE_SPACE ? -AFTER_SPACE : 0;
+				if (c == ' ' && run >= BEFORE_SPACE) {
+					letters = (letters << 5) | 26;
+					run = -AFTER_SPACE;
+				} else if (c == ' ' && run == -AFTER_SPACE) {
+					letters |= 1;
+				} else {
+					run = 0;
+				}
 				int first = han;
 				han = c >= 0x3400 && c <= 0x9fff ? c : 0;
 				return first != 0 && han != 0 ? feature(1L << 61 | (long) first << 16 | han) : -1;

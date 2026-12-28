@@ -404,9 +404,17 @@ class LmdbPostingSectionTest {
 		}
 		assertTrue(data.getInt(offset) > 0 && data.getInt(offset) < Integer.MAX_VALUE);
 		if (legacyAdmission) {
-			// Old Unicode postings used only the case table for admission, even in typed companions.
+			// Exercise the prior phrase rule on the primary and the original case-only companion.
 			assertTrue(semantics);
-			data.position(offset + Integer.BYTES).put(caseTable(false));
+			byte[] old = caseTable(false);
+			if (file.getFileName().toString().equals("adjacency.snapshot.meta")) {
+				var previous = LmdbSnapshotCodec.sha256();
+				previous.update(old);
+				old = previous.digest("RDF4J Unicode window admission v2".getBytes(StandardCharsets.US_ASCII));
+			}
+			assertFalse(Arrays.equals(old, Arrays.copyOfRange(bytes, offset + Integer.BYTES,
+					offset + Integer.BYTES + hash)));
+			data.position(offset + Integer.BYTES).put(old);
 		} else if (semantics) {
 			assertTrue(data.getInt(offset) > 1);
 			int stamp = offset + Integer.BYTES;
@@ -425,12 +433,11 @@ class LmdbPostingSectionTest {
 
 	private static byte[] ordinaryStamp(boolean earlier) throws IOException {
 		var table = caseTable(earlier);
-		if (!LmdbTrigramIndex.unicodeEnabled()) {
-			return table;
-		}
 		var hash = LmdbSnapshotCodec.sha256();
 		hash.update(table);
-		return hash.digest("RDF4J Unicode window admission v2".getBytes(StandardCharsets.US_ASCII));
+		String rule = LmdbTrigramIndex.unicodeEnabled() ? "RDF4J Unicode window admission v3"
+				: "RDF4J ASCII window admission v2";
+		return hash.digest(rule.getBytes(StandardCharsets.US_ASCII));
 	}
 
 	private static byte[] caseTable(boolean earlier) throws IOException {

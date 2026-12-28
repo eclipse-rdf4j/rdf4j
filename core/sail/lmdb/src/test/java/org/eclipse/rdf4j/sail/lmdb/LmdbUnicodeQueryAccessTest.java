@@ -323,6 +323,73 @@ class LmdbUnicodeQueryAccessTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "universit of", "university  of" })
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void sparseSpacingWindowsDriveBoundedFoldedSearchAfterRestore(String needle, @TempDir File directory)
+			throws Exception {
+		String predicate = "http://www.w3.org/2000/01/rdf-schema#label";
+		String query = """
+				SELECT ?item ?label WHERE {
+				  ?item <http://www.w3.org/2000/01/rdf-schema#label> ?label .
+				  FILTER(CONTAINS(LCASE(STR(?label)), "%s"))
+				} LIMIT 25
+				""".formatted(needle);
+		// The full writer split 7,871,155,004 available bytes over 1,448,057,206 priority keys.
+		// Reproduce the funded sample without letting a small fixture widen its folded streams.
+		int coverage = (int) ((7_871_155_004L / 2) / 1_448_057_206.0 / 64 * LmdbLexicalAnchors.ALL);
+		assertThat(coverage).isEqualTo(2783);
+		var sampling = new LmdbTrigramIndex.Sampling(coverage, 0, coverage, coverage, false);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			// Every ordinary letter triple and wildcard pair (including t.o) exceeds one batch.
+			// The near miss has all required trigrams, but neither complete phrase.
+			seedFolded(directory, generic, LOWER_KEYS, predicate, 1, sampling, i -> {
+				String text = switch (i) {
+				case 0 -> needle.toUpperCase(Locale.ROOT);
+				case 1 -> "University of / sit of / y  of";
+				// A third space shares the repeated-space key, but cannot match two.
+				case 2 -> "University   of";
+				// A match inside a longer word has to emit the same suffix key.
+				case LOWER_KEYS - 1 -> "pre" + needle + "ficial";
+				default -> "University of T-O";
+				};
+				return VF.createLiteral(text + " " + i, "en");
+			});
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection(); var reference = generic.prepareTupleQuery(query).evaluate()) {
+				var expected = reference.stream().toList();
+				assertThat(expected).hasSize(4);
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				direct = store.getBackingStore().directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var actual = (SailTupleQuery) db.prepareTupleQuery(query);
+				actual.setLmdbResultCacheRequested(false);
+				var report = actual.explain(Explanation.Level.Telemetry);
+				var root = report.toGenericPlanNode();
+				try (var answers = actual.evaluate()) {
+					assertThat(answers.stream().toList()).containsExactlyInAnyOrderElementsOf(expected);
+				}
+				assertThat(work(root, "lexicalCandidateScansActual")).as("%s", report).isOne();
+				assertThat(work(root, "lexicalCandidateIdsActual")).isBetween(2L, 64L);
+				assertThat(work(root, "lexicalProbeRootsActual")).isBetween(2L, 64L);
+				assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isLessThanOrEqualTo(64L);
+				assertThat(work(root, "dictionaryBatchRootsActual")).isZero();
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "\"The", "1A2B3C", "AC-DC", "i\u0307stanbuł" })
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
