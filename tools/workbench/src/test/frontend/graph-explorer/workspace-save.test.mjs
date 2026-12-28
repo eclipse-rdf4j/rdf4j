@@ -52,7 +52,6 @@ function workspace(rows, extra = {}) {
   return {
     graph: mergeTriples({ nodes: [], edges: [], revision: 0 }, bindingsToTriples(rows), false, "batch-0"),
     transform: { x: 0, y: 0, k: 1 },
-    query: "CONSTRUCT WHERE { ?s ?p ?o } LIMIT 100",
     provenanceBatches: [load(0)],
     namedGroups: [],
     selectedNodeIds: [],
@@ -110,17 +109,15 @@ test("merging again counts the loads an earlier merge already holds", () => {
 test("a value too long to store is left out with its links, the rest is saved, and the page says so", () => {
   const huge = "x".repeat(WORKSPACE_LIMITS.characters + 1);
   const rows = [...friends, { source: uri("urn:alice"), predicate: uri("urn:wkt"), target: { type: "literal", value: huge } }];
-  const prepared = prepareWorkspaceSave(workspace(rows, { query: huge }));
+  const prepared = prepareWorkspaceSave(workspace(rows));
   const restored = reopen(prepared.raw);
   assert.deepEqual(restored.graph.nodes.map((node) => node.id).sort(), ["urn:alice", "urn:bob", "urn:carol"]);
   assert.equal(restored.graph.edges.length, 2);
-  assert.equal(restored.query, "", "the query in the editor was too long as well");
-  assert.equal(prepared.leftOut.length, 3, prepared.leftOut.join(" | "));
+  assert.equal(prepared.leftOut.length, 2, prepared.leftOut.join(" | "));
   const notice = saveNotice(prepared);
   assert.match(notice, /saved without/);
   assert.ok(notice.includes(`1 node with a value over ${WORKSPACE_LIMITS.characters.toLocaleString()} characters`), notice);
   assert.match(notice, /1 link\b/);
-  assert.match(notice, /the query in the editor/);
 });
 
 test("a node keeps the first types a saved graph can hold", () => {

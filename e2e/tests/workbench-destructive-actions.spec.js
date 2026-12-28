@@ -103,11 +103,18 @@ test('Delete repository waits for a chosen repository and its typed id', async (
 		const dialog = page.getByRole('dialog', { name: `Delete repository ${doomed}?` });
 		const confirm = dialog.getByRole('button', { name: 'Delete repository' });
 		await expect(confirm).toBeDisabled();
+		// The name over the field can be selected, to copy it. (Firefox has no text for a selection in a dialog; its range has.)
+		const box = await dialog.locator('strong', { hasText: doomed }).boundingBox();
+		await page.mouse.move(box.x + 1, box.y + box.height / 2);
+		await page.mouse.down();
+		await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 5 });
+		await page.mouse.up();
+		expect(await page.evaluate(() => window.getSelection().getRangeAt(0).toString())).toBe(doomed);
 		await dialog.getByRole('button', { name: 'Cancel' }).click();
 		expect((await request.get(`${serverBaseUrl()}/repositories/${doomed}/size`)).ok()).toBe(true);
 
 		await action.click();
-		await dialog.getByRole('textbox').fill(doomed);
+		await dialog.getByRole('textbox', { name: `Type ${doomed} to confirm` }).fill(doomed);
 		await expect(confirm).toBeEnabled();
 		await confirm.click();
 		await expect(page).toHaveURL(/\/repositories\/NONE\/repositories(?:[?#]|$)/);

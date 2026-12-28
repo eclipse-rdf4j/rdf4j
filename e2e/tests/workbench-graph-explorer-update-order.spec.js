@@ -45,13 +45,13 @@ test('Find receives its shortcut in the same task and leaves editable shortcuts 
     await page.keyboard.press('/');
     await expect(find).toHaveValue('Alice/');
 
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    const query = explorer.locator('#sparql');
+    await explorer.locator('.graph-toolbar').getByRole('button', { name: 'Add to graph' }).click();
+    const query = page.getByRole('dialog', { name: 'Add to graph' }).getByRole('textbox', { name: 'What to add' });
     await query.fill('editable');
     await page.keyboard.press('/');
     await expect(query).toBeFocused();
     await expect(query).toHaveValue('editable/');
-    await explorer.getByRole('button', { name: 'Close query editor' }).click();
+    await page.getByRole('button', { name: 'Close add to graph' }).click();
     await chooseGraphView(explorer, 'table');
     await page.keyboard.press('/');
     await expect(find).toBeFocused();
@@ -60,7 +60,7 @@ test('Find receives its shortcut in the same task and leaves editable shortcuts 
 });
 
 for (const complete of [false, true]) {
-  test(`a queued ${complete ? 'final' : 'intermediate'} layout frame preserves a replacing query`, async ({ page }, testInfo) => {
+  test(`a queued ${complete ? 'final' : 'intermediate'} layout frame preserves an added query`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(repositoryPageUrl(REPOSITORY_ID, 'graph'));
     await waitForRoute(page, 'graph');
@@ -110,13 +110,15 @@ for (const complete of [false, true]) {
         await explorer.getByRole('button', { name: 'Load 100 statements' }).evaluate(button => button.click());
         await expect(explorer.locator('.graph-node')).toHaveCount(4);
         await expect.poll(() => page.evaluate(() => window.graphFrameOrder.pending())).toBeGreaterThan(0);
-        await explorer.getByRole('button', { name: 'Query editor', exact: true }).evaluate(button => button.click());
-        await explorer.locator('#sparql').fill(`CONSTRUCT { <${EX}alice> <${EX}knows> <${EX}bob> } WHERE {}`);
+        await explorer.locator('.graph-toolbar').getByRole('button', { name: 'Add to graph' }).evaluate(button => button.click());
+        const dialog = page.getByRole('dialog', { name: 'Add to graph' });
+        await dialog.getByRole('textbox', { name: 'What to add' })
+            .fill(`CONSTRUCT { <${EX}alice> <${EX}knows> <${EX}newcomer> } WHERE {}`);
         await page.evaluate(() => { window.graphFrameOrder.armed = true; });
-        await explorer.getByRole('button', { name: 'Run query' }).evaluate(button => button.click());
+        await dialog.getByRole('button', { name: 'Add', exact: true }).evaluate(button => button.click());
         await expect.poll(() => page.evaluate(() => window.graphFrameOrder.trace.length)).toBe(1);
-        await expect(explorer.locator('.graph-node')).toHaveCount(2);
-        await expect(explorer.locator('.graph-stats')).toHaveText('2 nodes · 1 link');
+        await expect(explorer.locator('.graph-node')).toHaveCount(5);
+        await expect(explorer.locator('.graph-stats')).toHaveText(/^5 nodes/);
     } finally {
         const trace = await page.evaluate(() => {
             const control = window.graphFrameOrder;

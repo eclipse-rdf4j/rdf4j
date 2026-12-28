@@ -892,7 +892,10 @@ test('a query that only names statements does not make them the repository\'s', 
 	await page.keyboard.press('a');
 	await fieldOf(page).fill(replay ?? '');
 	await expect(readingOf(page)).toHaveText('Runs this SELECT query and adds the statements it returns.');
+	const asked = page.waitForRequest((request) => request.postData() === replay);
 	await fieldOf(page).press('ControlOrMeta+Enter');
+	// How many rows it may answer is for the server to say (graph-max-result-rows).
+	expect((await asked).url()).not.toContain('row-limit');
 	await expect(dialogOf(page)).toBeHidden();
 	await expect(graph.locator('.status-text')).toContainText('Loaded 1 statement');
 	await expect(dashedLinks(graph)).toHaveCount(1);

@@ -74,7 +74,7 @@ async function openGraphWithAda(page) {
 	const graph = page.locator('.graph-explorer');
 	await expect(graph.getByRole('heading', { name: 'The graph is empty' })).toBeVisible();
 	await addAda(page, graph);
-	await graph.getByRole('button', { name: 'Query editor', exact: true }).click();
+	await graph.getByRole('button', { name: 'Config', exact: true }).click();
 	const panel = graph.locator('.label-preferences');
 	await panel.locator('summary').click();
 	await expect(panel.getByRole('heading', { name: 'Label rules' })).toBeVisible();
@@ -125,7 +125,7 @@ test('a format names the resources of a class from several predicates, and parts
 	await expect(nodeNamed(graph, 'Ada Lovelace (1815)')).toHaveCount(1);
 
 	// Without the rule the people are named as before.
-	if (!await panel.locator('summary').isVisible()) await graph.getByRole('button', { name: 'Query editor', exact: true }).click();
+	if (!await panel.locator('summary').isVisible()) await graph.getByRole('button', { name: 'Config', exact: true }).click();
 	if (!await panel.getByRole('heading', { name: 'Label rules' }).isVisible()) await panel.locator('summary').click();
 	await panel.getByRole('button', { name: /^Remove the rule foaf:Person/ }).click();
 	await expect(nodeNamed(graph, 'Ada Lovelace (1815)')).toHaveCount(0);

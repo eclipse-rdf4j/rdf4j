@@ -182,7 +182,7 @@ html[data-theme="dark"] .graph-explorer {
 }
 
 /* ---------------------------------------------------------------------------
- * Shell: one Workbench card that holds the query drawer and the graph panel.
+ * Shell: one Workbench card that holds the Config panel and the graph panel.
  * ------------------------------------------------------------------------- */
 .graph-explorer #graph-explorer-app.app-shell {
   display: flex;
@@ -208,14 +208,14 @@ html[data-theme="dark"] .graph-explorer {
   overflow: hidden;
 }
 
-.graph-explorer #graph-explorer-app .workspace.query-is-open {
+.graph-explorer #graph-explorer-app .workspace.config-is-open {
   grid-template-columns: 340px minmax(0, 1fr);
 }
 
 /* ---------------------------------------------------------------------------
- * Query drawer
+ * Config panel
  * ------------------------------------------------------------------------- */
-.graph-explorer #graph-explorer-app .query-panel {
+.graph-explorer #graph-explorer-app .config-panel {
   display: none;
   min-width: 0;
   min-height: 0;
@@ -228,12 +228,12 @@ html[data-theme="dark"] .graph-explorer {
   background: var(--panel);
 }
 
-.graph-explorer #graph-explorer-app .query-panel.is-open {
+.graph-explorer #graph-explorer-app .config-panel.is-open {
   display: flex;
   animation: panel-enter var(--motion-slow) var(--ease-out) both;
 }
 
-.graph-explorer #graph-explorer-app .query-panel > * {
+.graph-explorer #graph-explorer-app .config-panel > * {
   flex-shrink: 0;
 }
 
@@ -249,72 +249,14 @@ html[data-theme="dark"] .graph-explorer {
   font-size: 15px;
 }
 
-.graph-explorer #graph-explorer-app .endpoint-caption {
-  color: var(--muted);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.graph-explorer #graph-explorer-app .endpoint-caption strong {
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.graph-explorer #graph-explorer-app .search-control {
-  display: flex;
-  gap: 8px;
-}
-
-.graph-explorer #graph-explorer-app .search-control input {
-  min-width: 0;
-  flex: 1;
-}
-
-.graph-explorer #graph-explorer-app .query-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.graph-explorer #graph-explorer-app .query-head {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.graph-explorer #graph-explorer-app .query-head label {
-  color: var(--ink);
-  font-size: var(--workbench-label-font-size);
-  font-weight: 600;
-}
-
-.graph-explorer #graph-explorer-app .query-panel textarea {
-  width: 100%;
-  min-height: 180px;
-  padding: 8px 10px;
-  resize: vertical;
-  border: 1px solid var(--line);
-  border-radius: var(--control-radius);
-  color: var(--ink);
-  background: var(--panel);
-  font: 400 13px/1.55 var(--mono);
-  tab-size: 2;
-}
-
-.graph-explorer #graph-explorer-app .query-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-/* Disclosures in the drawer (Visual query, Language and data preferences) follow the Workbench's bordered disclosure. */
-.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences, .list-preferences) {
+/* Disclosures in the panel (preferences, filter query) follow the Workbench's bordered disclosure. */
+.graph-explorer #graph-explorer-app :is(.filter-query, .label-preferences, .list-preferences) {
   border: 1px solid var(--line-soft);
   border-radius: var(--control-radius);
   background: var(--panel);
 }
 
-.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences, .list-preferences) > summary {
+.graph-explorer #graph-explorer-app :is(.filter-query, .label-preferences, .list-preferences) > summary {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -326,11 +268,11 @@ html[data-theme="dark"] .graph-explorer {
   font-weight: 600;
 }
 
-.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences, .list-preferences) > summary:hover {
+.graph-explorer #graph-explorer-app :is(.filter-query, .label-preferences, .list-preferences) > summary:hover {
   background: var(--panel-strong);
 }
 
-.graph-explorer #graph-explorer-app .visual-query > summary small {
+.graph-explorer #graph-explorer-app .filter-query > summary small {
   margin-left: auto;
   color: var(--muted);
   font-size: 12px;
@@ -341,7 +283,7 @@ html[data-theme="dark"] .graph-explorer {
   margin-right: auto;
 }
 
-.graph-explorer #graph-explorer-app .visual-query pre {
+.graph-explorer #graph-explorer-app .filter-query pre {
   max-height: 160px;
   overflow: auto;
   padding: 8px 10px;
@@ -353,12 +295,12 @@ html[data-theme="dark"] .graph-explorer {
   overflow-wrap: anywhere;
 }
 
-.graph-explorer #graph-explorer-app .visual-query > button {
+.graph-explorer #graph-explorer-app .filter-query > a {
   margin: 8px 10px 10px;
 }
 
 /* The body, not the <details>, is the grid: a grid <details> only lays out its summary and ::details-content box.
-   The minmax(0, 1fr) track keeps wide controls from pushing the panel past the drawer. */
+   The minmax(0, 1fr) track keeps wide controls from pushing the panel past its width. */
 .graph-explorer #graph-explorer-app :is(.label-preferences-body, .list-preferences-body) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -849,7 +791,7 @@ html[data-theme="dark"] .graph-explorer {
   width: 400px;
 }
 
-/* In the side panels, the query drawer and the details cards, which clip what overflows them, the panel opens in the
+/* In the side panels, the Config panel and the details cards, which clip what overflows them, the panel opens in the
  * flow (help-tip.tsx, inline): the help box steps aside and the panel wraps onto its own line under the heading. */
 .graph-explorer #graph-explorer-app .help-tip.is-inline {
   display: contents;
@@ -865,7 +807,7 @@ html[data-theme="dark"] .graph-explorer {
   box-shadow: none;
 }
 
-.graph-explorer #graph-explorer-app :is(.query-head, .preference-heading, .panel-title) {
+.graph-explorer #graph-explorer-app :is(.preference-heading, .panel-title) {
   flex-wrap: wrap;
 }
 
@@ -3479,7 +3421,7 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
 
 /* ---------------------------------------------------------------------------
  * Responsive layout. The island and the graph panel are size containers, so the explorer adapts to its own width
- * beside the Workbench sidebar and beside an open query drawer, not to the window.
+ * beside the Workbench sidebar and beside an open Config panel, not to the window.
  * ------------------------------------------------------------------------- */
 @media (pointer: coarse), (max-width: 900px) {
   .graph-explorer #graph-explorer-app :is(.view-menu > summary, .toolbar-menu > summary) {
@@ -3502,13 +3444,13 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   }
 }
 
-/* The query drawer overlays the graph instead of narrowing it. */
+/* The Config panel overlays the graph instead of narrowing it. */
 @container graph-explorer (max-width: 900px) {
-  .graph-explorer #graph-explorer-app .workspace.query-is-open {
+  .graph-explorer #graph-explorer-app .workspace.config-is-open {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .graph-explorer #graph-explorer-app .query-panel {
+  .graph-explorer #graph-explorer-app .config-panel {
     position: absolute;
     z-index: 45;
     inset: 0 auto 0 0;
@@ -3607,7 +3549,7 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
 
 /*
  * There the side panel covers the right of the canvas. Opening a node or a panel closes the other, but the graph panel
- * can also narrow while both are open (the query editor opens, the window shrinks): the details card then moves beside
+ * can also narrow while both are open (Config opens, the window shrinks): the details card then moves beside
  * the panel, so that neither covers the other's controls. Below 641px the card is a sheet along the bottom.
  */
 @container graph-panel (width > 640px) and (width <= 820px) {

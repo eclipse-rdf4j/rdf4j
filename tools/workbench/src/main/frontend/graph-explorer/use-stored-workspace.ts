@@ -38,7 +38,7 @@ type Options = {
   /** True while the graph moves (layout animation, dragging): it is saved once it rests. */
   busy: boolean;
   /**
-   * Puts a stored graph back, with its graph scope and query, an empty graph's too; called once, when the page opens
+   * Puts a stored graph back, with its graph scope, an empty graph's too; called once, when the page opens
    * and a graph is stored. Returns whether it showed it.
    */
   restore: (saved: WorkspacePayload) => boolean;

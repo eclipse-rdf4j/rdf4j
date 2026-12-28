@@ -61,7 +61,7 @@ function indexedDatabase() {
       req.result=connect();req.onupgradeneeded?.();}else req.result=connect();req.onsuccess?.();});return req;}}};
 }
 const source=workspaceSnapshotSource("/workbench","repo",`sha256:${"b".repeat(64)}:session`);
-const payload={graph:{nodes:[{id:"urn:a",label:"A",kind:"iri"}],edges:[],revision:1},transform:{x:0,y:0,k:1},query:"q",
+const payload={graph:{nodes:[{id:"urn:a",label:"A",kind:"iri"}],edges:[],revision:1},transform:{x:0,y:0,k:1},
   provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null,savedAt:null};
 
 test("named snapshot CRUD stays atomic, scoped, immutable, and independent of autosave cleanup",async()=>{
@@ -74,7 +74,7 @@ test("named snapshot CRUD stays atomic, scoped, immutable, and independent of au
   assert.equal((await readWorkspaceSnapshot(source,first.id)).name,"First");
   const renamed=await renameWorkspaceSnapshot(source,first.id,first.revision,"Renamed");
   assert.notEqual(renamed.revision,first.revision);
-  const changed=prepareWorkspaceSnapshot({...payload,query:"changed"});
+  const changed=prepareWorkspaceSnapshot({...payload,transform:{x:1,y:0,k:1}});
   const updated=await updateWorkspaceSnapshot(source,first.id,renamed.revision,changed,"Updated");
   assert.equal(updated.raw,changed);assert.equal(updated.name,"Updated");assert.equal(updated.createdAt,renamed.createdAt);
   await assert.rejects(updateWorkspaceSnapshot(source,first.id,renamed.revision,raw),/changed|conflict|stale/i);

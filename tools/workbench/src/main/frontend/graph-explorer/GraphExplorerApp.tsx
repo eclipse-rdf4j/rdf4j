@@ -56,7 +56,7 @@ import { LoadHistoryPanel, NavigatorPanel } from "./side-panels.tsx";
 import { StatusBar, type StatusAction } from "./status-bar.tsx";
 import { adoptedEdges, drawnLocal, localStatements, settledBatches, withoutBatches, withoutLocalStatements } from "./local-statements.ts";
 import { ExplorerToolbar } from "./explorer-toolbar.tsx";
-import { QueryDrawer } from "./query-drawer.tsx";
+import { ConfigPanel } from "./config-panel.tsx";
 import { exactSearchResource } from "./repository-search.ts";
 import { FindField } from "./find-field.tsx";
 import { EdgeView, NodeView, stableCurves, type NodeHandlers } from "./graph-canvas-view.tsx";
@@ -193,9 +193,9 @@ function readListStyle(storage: Pick<Storage, "getItem"> | undefined): Collectio
 }
 /** Appended to a status when a list was too long, or nested too deep, to load whole with what was asked for. */
 
-/** Undo puts back the graph with the query, scope and view (filters included) it was shown with, and its saved graph. */
+/** Undo puts back the graph with the scope and view (filters included) it was shown with, and its saved graph. */
 type WorkspaceHistorySnapshot = GraphHistorySnapshot & {
-  workspace: Pick<WorkspacePayload, "query" | "scope"> & { view: WorkspaceViewState };
+  workspace: Pick<WorkspacePayload, "scope"> & { view: WorkspaceViewState };
   namedSnapshot: WorkspaceSnapshotMetadata | null;
 };
 
@@ -298,7 +298,6 @@ export function GraphExplorerApp({
     foreground.track(executeRepositoryQuery(endpoint, query, signal, serverIdentity, bindings)), [foreground, serverIdentity]);
   const backgroundQuery = useCallback((endpoint: string, query: string, signal?: AbortSignal) =>
     executeRepositoryQuery(endpoint, query, signal, serverIdentity), [serverIdentity]);
-  const [query, setQuery] = useState(DEFAULT_QUERY);
   const [graph, setGraph] = useState<Graph>(() => ({ nodes: [], edges: [], revision: 0 }));
   const [showValues, setShowValues] = useState(() => readDisplayPreferences(browserStorage()).showValues);
   const [showCommunities, setShowCommunities] = useState(() => readDisplayPreferences(browserStorage()).showCommunities);
@@ -353,7 +352,7 @@ export function GraphExplorerApp({
   }, [graph.edges, graphScope]);
   const [isDiscoveringEdges, setIsDiscoveringEdges] = useState(false);
   const [expandingNodeIds, setExpandingNodeIds] = useState<Set<string>>(() => new Set());
-  const [queryPanelOpen, setQueryPanelOpen] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu | null>(null);
   const [menuClosing, setMenuClosing] = useState(false);
   const [transform, setTransform] = useState({ x: 0, y: 0, k: 1 });
@@ -443,7 +442,7 @@ export function GraphExplorerApp({
   /** The filters' range texts and how to put them back, from `useFacetFilters` (set once it is called). */
   const rangeDraftsRef = useRef<ReadonlyMap<string, RangeDraft>>(new Map());
   const restoreRangeDraftsRef = useRef<(drafts: ReadonlyMap<string, RangeDraft>) => void>(() => {});
-  /** The query, scope and view as of the last render, read when Undo records a change (see makeHistorySnapshot). */
+  /** The scope and view as of the last render, read when Undo records a change (see makeHistorySnapshot). */
   const workspaceSettingsRef = useRef<() => WorkspaceHistorySnapshot["workspace"]>(() => {
     throw new Error("The workspace settings are read before the page rendered.");
   });
@@ -1108,7 +1107,7 @@ export function GraphExplorerApp({
     rangeDrafts: [...rangeDraftsRef.current].map(([id, range]) => [id, { ...range }]),
     labelPolicy: { ...labelPolicy, languages: [...labelPolicy.languages], properties: [...labelPolicy.properties] },
     labelPolicyFollowsPreferences,
-    panels: { query: queryPanelOpen, filters: filterSidebarOpen, navigator: navigatorOpen, history: provenanceOpen, inspector: inspectorOpen },
+    panels: { query: configOpen, filters: filterSidebarOpen, navigator: navigatorOpen, history: provenanceOpen, inspector: inspectorOpen },
     focusedEdgeId,
   });
 
@@ -1134,7 +1133,7 @@ export function GraphExplorerApp({
       clearFacetFilters();
       restoreRangeDraftsRef.current(new Map());
       setViewMode("graph");
-      setQueryPanelOpen(false);
+      setConfigOpen(false);
       setFilterSidebarOpen(false);
       setNavigatorOpen(false);
       setProvenanceOpen(false);
@@ -1151,7 +1150,7 @@ export function GraphExplorerApp({
     // that a reload interrupted), and the page shows them, not the ones it saved.
     if (view.labelPolicyFollowsPreferences) revertPolicy();
     else restorePolicy({ ...view.labelPolicy, languages: [...view.labelPolicy.languages], properties: [...view.labelPolicy.properties] });
-    setQueryPanelOpen(view.panels.query);
+    setConfigOpen(view.panels.query);
     setFilterSidebarOpen(view.panels.filters);
     setNavigatorOpen(view.panels.navigator);
     setProvenanceOpen(view.panels.history);
@@ -1160,7 +1159,7 @@ export function GraphExplorerApp({
   }, [clearFacetFilters, restorePolicy, revertPolicy]);
 
   // History callbacks stay stable; the settings are captured only when a change is recorded.
-  workspaceSettingsRef.current = () => ({ query, scope: graphScope, view: captureView() });
+  workspaceSettingsRef.current = () => ({ scope: graphScope, view: captureView() });
 
   const makeHistorySnapshot = useCallback(
     (): WorkspaceHistorySnapshot => ({
@@ -1213,7 +1212,6 @@ export function GraphExplorerApp({
     setHoveredNodeId(null);
     setPathHighlight(null);
     dismissContextMenu(true);
-    setQuery(snapshot.workspace.query);
     setGraphScope(snapshot.workspace.scope ?? "default");
     // The view brings back the filters (like the selection), the panels and the card that was open.
     restoreNamedSnapshotRef.current(snapshot.namedSnapshot);
@@ -1247,7 +1245,6 @@ export function GraphExplorerApp({
     // A stored graph comes with its own positions: changes are measured from what it showed.
     setLaidOut(laidOutGraph(drawCollections(restoredGraph, showValuesRef.current)));
     animateProgrammaticGraph(restoredGraph, saved.transform, { skipLayout: true, duration: 0 });
-    setQuery(saved.query);
     setProvenanceBatches(saved.provenanceBatches);
     setNamedGroups(saved.namedGroups);
     setManualSelectedNodeIds(new Set(saved.selectedNodeIds));
@@ -1264,7 +1261,6 @@ export function GraphExplorerApp({
   const captureWorkspace = (): WorkspacePayload => ({
     graph: graphRef.current,
     transform: { ...transformRef.current },
-    query,
     provenanceBatches: provenanceBatchesRef.current,
     namedGroups: namedGroupsRef.current,
     selectedNodeIds: [...manualSelectedNodeIdsRef.current],
@@ -1280,8 +1276,8 @@ export function GraphExplorerApp({
     legacyScope: sessionWorkspaceScope,
     snapshot: captureWorkspace,
     // Label preferences followed from other tabs or the browser are not this page's change (labelPolicyChanges).
-    changes: [graph, transform, query, provenanceBatches, namedGroups, manualSelectedNodeIds, focusedNodeId, graphScope,
-      showValues, showAllEdgeLabels, viewMode, selectedFacetValues, facetModes, labelPolicyChanges, queryPanelOpen,
+    changes: [graph, transform, provenanceBatches, namedGroups, manualSelectedNodeIds, focusedNodeId, graphScope,
+      showValues, showAllEdgeLabels, viewMode, selectedFacetValues, facetModes, labelPolicyChanges, configOpen,
       filterSidebarOpen, navigatorOpen, provenanceOpen, inspectorOpen, focusedEdgeId, expandedCollections, connectedCollections],
     busy: isLayoutAnimating || isLayoutComputing || draggingNodeId !== null || isLargeGraphDragging,
     restore: (saved) => {
@@ -1307,7 +1303,7 @@ export function GraphExplorerApp({
   const workspaceLibrary = useWorkspaceLibrary({
     source: librarySource,
     capture: captureWorkspace,
-    hasContent: () => graphRef.current.nodes.length > 0 || query.trim() !== DEFAULT_QUERY.trim() ||
+    hasContent: () => graphRef.current.nodes.length > 0 ||
       namedGroupsRef.current.length > 0 || graphScope !== INITIAL_GRAPH_SCOPE,
     returnFocusTarget: () => toolbarMenuRef.current?.querySelector<HTMLElement>("summary") ?? null,
     ready: workspaceRestored,
@@ -2833,7 +2829,7 @@ export function GraphExplorerApp({
 
   const execute = useCallback(
     /** Resolves to false when something the user started meanwhile superseded the query. */
-    async (queryToRun = query, replace = true, endpointToRun = endpoint, rowLimit?: number,
+    async (queryToRun: string, replace = true, endpointToRun = endpoint, rowLimit?: number,
       onResult?: (before: Graph, after: Graph) => void,
       /**
        * The query is one the explorer wrote to read statements of the repository (a label search, the rest of a
@@ -2945,7 +2941,7 @@ export function GraphExplorerApp({
         if (queryRunRef.current === runId) setIsQuerying(false);
       }
     },
-    [dismissContextMenu, endpoint, explorer, invalidateAsyncRequests, limits, makeHistorySnapshot, placeOnlyNewNodes, pushHistory, query, withLabels],
+    [dismissContextMenu, endpoint, explorer, invalidateAsyncRequests, limits, makeHistorySnapshot, placeOnlyNewNodes, pushHistory, withLabels],
   );
 
   const searchForSeed = useCallback(
@@ -2959,7 +2955,6 @@ export function GraphExplorerApp({
     const resource = exactSearchResource(term);
     const looksLikeResource = resource !== undefined;
     const nextQuery = looksLikeResource ? seedQuery([resource!],graphScope) : entitySearchQuery(term,[...explorer.properties],explorer.languages,graphScope);
-    setQuery(nextQuery);
     return await execute(nextQuery, !graphRef.current.nodes.length, undefined, undefined, onResult, true);
   }, [execute, explorer, graphScope]);
 
@@ -3804,7 +3799,7 @@ export function GraphExplorerApp({
           changed = after !== before;
         };
         const finished = input.kind === "query"
-          ? await execute(input.query, false, endpoint, QUEUED_QUERY_ROW_LIMIT, onResult)
+          ? await execute(input.query, false, endpoint, undefined, onResult)
           : await searchForSeed(input.term, onResult);
         if (!finished) return outcomeOf(false);
         if (changed) return { ok: true, message: statusRef.current };
@@ -5238,7 +5233,6 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
   /** The empty graph's first step: the repository's first statements. */
   const loadFirstStatements = () => {
     setViewMode("graph");
-    setQuery(DEFAULT_QUERY);
     void execute(DEFAULT_QUERY, true);
   };
 
@@ -5256,6 +5250,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     };
   }
 
+  const filterQueryHref = queryPageUrl(basePath, repositoryId, filters.generatedQuery);
   return (
     <main
       ref={appRef}
@@ -5273,24 +5268,15 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       onDrop={dropOnExplorer}
     >
       <section
-        className={`workspace${queryPanelOpen ? " query-is-open" : ""}`}
+        className={`workspace${configOpen ? " config-is-open" : ""}`}
         aria-label="SPARQL graph explorer"
       >
-        <QueryDrawer
-          open={queryPanelOpen}
-          queryPageHref={queryPageUrl(basePath, repositoryId, query)}
-          busy={isQuerying}
-          query={query}
+        <ConfigPanel
+          open={configOpen}
           filterCount={filters.activeCount}
-          generatedQuery={filters.generatedQuery}
-          onClose={() => setQueryPanelOpen(false)}
-          onQuery={setQuery}
-          onRun={() => void execute()}
-          onReset={() => setQuery(DEFAULT_QUERY)}
-          onUseGeneratedQuery={() => {
-            setQuery(filters.generatedQuery);
-            setStatus("The query for the current filters is now in the editor.");
-          }}
+          filterQuery={filters.generatedQuery}
+          queryPageHref={filterQueryHref}
+          onClose={() => setConfigOpen(false)}
         >
           <LabelPreferences languages={languages} onLanguages={updateLanguages} properties={labelProperties}
             onProperties={updateProperties} onResetLanguages={resetLanguages} onResetProperties={resetProperties}
@@ -5301,19 +5287,19 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               onProfile={labelRules.setProfile} problems={labelRuleProblems} resolvePrefix={resolvePrefix}
               prefixes={addPrefixes} compact={compactTerm} vocabulary={ruleVocabulary} />} />
           <ListPreferences style={listStyle} onStyle={changeListStyle} />
-        </QueryDrawer>
+        </ConfigPanel>
 
         <section ref={graphPanelRef} className={`graph-panel${isFullscreen ? " is-fullscreen" : ""}`} data-view={viewMode} aria-label="Interactive graph">
           <UnreadableWorkspaceNotice state={unreadableWorkspace} onRecover={recoverUnreadable} onDiscard={discardUnreadable} />
           <LabelGuidanceNotice reasons={labelGuidanceReasons}
-            onConfigure={()=>{finishTransientAction();setQueryPanelOpen(true);setLabelPreferencesRequest(value=>value+1);}}
+            onConfigure={()=>{finishTransientAction();setConfigOpen(true);setLabelPreferencesRequest(value=>value+1);}}
             onDismiss={()=>dismissLabelGuidance(labelGuidanceReasons.map(reason=>reason.id))} />
           <ExplorerToolbar
             onAdd={() => openAdd()}
-            queryPanelOpen={queryPanelOpen}
-            onToggleQueryPanel={() => {
+            configOpen={configOpen}
+            onToggleConfig={() => {
               finishTransientAction();
-              setQueryPanelOpen((current) => !current);
+              setConfigOpen((current) => !current);
             }}
             viewMode={viewMode}
             onViewMode={(mode) => {
@@ -5578,10 +5564,6 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                   <button className="workbench-action workbench-action--secondary" type="button" aria-haspopup="dialog" onClick={() => openAdd()}>
                     <Icon name="add" />
                     Add to graph
-                  </button>
-                  <button className="workbench-action workbench-action--secondary" type="button" onClick={() => setQueryPanelOpen(true)}>
-                    <Icon name="query" />
-                    Open query editor
                   </button>
                 </div>
               </div>
@@ -6237,11 +6219,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               selectedCount={selectedNodeIds.size}
               nodeById={metadataNodeById}
               batchById={batchById}
-              onUseVisualQuery={() => {
-                setQuery(filters.generatedQuery);
-                setQueryPanelOpen(true);
-                setStatus("The query for the current filters is now in the editor.");
-              }}
+              queryPageHref={filterQueryHref}
               onShowInGraph={(nodeId) => {
                 setViewMode("graph");
                 // The canvas is drawn again first; then the node is shown like any followed link.

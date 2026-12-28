@@ -163,19 +163,50 @@ test('Summary names the store of the repository', async ({ page }) => {
 	await expect(store.locator('dd')).toHaveText('Memory Store');
 });
 
-test('the empty query editor shows an example until something is typed', async ({ page }) => {
+test('the empty query editor says how to get an example until something is typed', async ({ page }) => {
 	await page.setViewportSize({ width: 1280, height: 900 });
 	await page.goto(repositoryPageUrl(REPOSITORY_ID, 'query'), { waitUntil: 'domcontentloaded' });
 	await waitForRoute(page, 'query');
 	await page.locator('#query-page .CodeMirror').first().evaluate((element) => element.CodeMirror.setValue(''));
 	const hint = page.locator('#query-page .CodeMirror > .workbench-editor-hint');
 	await expect(hint).toBeVisible();
-	await expect(hint).toHaveText('Write a SPARQL query, for example: SELECT * WHERE { ?s ?p ?o } LIMIT 10');
+	await expect(hint).toHaveText('Write a SPARQL query, or press Space twice for an example');
 	const [hintBox, line] = [await hint.boundingBox(), await page.locator('#query-page .CodeMirror-line').first().boundingBox()];
 	expect(Math.abs(hintBox.x - line.x - 4), 'the hint starts where the first line\'s text starts').toBeLessThan(2);
 	await page.locator('#query-page .CodeMirror').first().click();
 	await page.keyboard.type('S');
 	await expect(hint).toBeHidden();
+});
+
+test('two spaces in the empty query editor insert an example query that runs', async ({ page }) => {
+	await page.setViewportSize({ width: 1280, height: 900 });
+	await page.goto(repositoryPageUrl(REPOSITORY_ID, 'query'), { waitUntil: 'domcontentloaded' });
+	await waitForRoute(page, 'query');
+	const editor = page.locator('#query-page .CodeMirror').first();
+	const text = () => editor.evaluate((element) => element.CodeMirror.getValue());
+	const example = 'SELECT * WHERE {\n  ?a a ?type\n} LIMIT 10';
+	await editor.evaluate((element) => element.CodeMirror.setValue(''));
+	await editor.click();
+	await page.keyboard.press('Space');
+	expect(await text()).toBe(' ');
+	await page.keyboard.press('Space');
+	expect(await text()).toBe(example);
+	// Typing goes on after it, Undo takes it out again, and an editor with a query in it keeps its spaces.
+	await page.keyboard.type('  #');
+	expect(await text()).toBe(example + '  #');
+	await page.keyboard.press('Backspace');
+	await expect(page.locator('.CodeMirror-hints')).toHaveCount(0);
+	await page.keyboard.press('ControlOrMeta+Enter');
+	await expect(page.locator('#query-page').getByText(/bsbm-inst:|bsbm:/).first()).toBeVisible({ timeout: 30000 });
+	expect(await text()).toBe(example + '  ');
+
+	await editor.evaluate((element) => element.CodeMirror.setValue(''));
+	await editor.click();
+	await page.keyboard.press('Space');
+	await page.keyboard.press('Space');
+	expect(await text()).toBe(example);
+	await page.keyboard.press('ControlOrMeta+z');
+	expect((await text()).trim()).toBe('');
 });
 
 test('New Repository says what the chosen type is', async ({ page }) => {

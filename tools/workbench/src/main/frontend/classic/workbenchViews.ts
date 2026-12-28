@@ -4504,8 +4504,7 @@ namespace workbench {
                 const removes = size ? 'This permanently removes ' + statementsLabel(size, context) : 'This permanently removes every statement';
                 dialog.open(everything
                     ? { title: 'Clear entire repository?', body: removes + ' from ' + repositoryId + '.',
-                        confirmLabel: 'Clear repository', danger: true, requireText: repositoryId,
-                        requireLabel: 'Type ' + repositoryId + ' to confirm' }
+                        confirmLabel: 'Clear repository', danger: true, requireText: repositoryId }
                     : { title: 'Clear graph?', body: removes + ' from ' + (selected.value === 'null' ? 'the default graph' : selected.label) + '.',
                         confirmLabel: 'Clear graph', danger: true }).then((confirmed: boolean) => {
                     if (confirmed) {
