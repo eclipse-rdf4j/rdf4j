@@ -3347,6 +3347,11 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   pointer-events: none;
 }
 
+.graph-explorer .graph-node .collection-gap circle {
+  stroke: none;
+}
+
+.graph-explorer .graph-node .collection-gap text,
 .graph-explorer .graph-node .collection-footer {
   font-size: 10.5px;
   font-weight: 400;
@@ -3457,6 +3462,12 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
     width: min(380px, 100%);
     box-shadow: var(--popover-shadow);
   }
+}
+
+/* Balances the plus sign's own white space, so that the icon and the text sit centred in the button. */
+.graph-explorer #graph-explorer-app .add-to-graph .toolbar-label {
+  margin-left: -1px;
+  margin-right: 3px;
 }
 
 /*

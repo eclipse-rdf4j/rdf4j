@@ -121,7 +121,10 @@ export type LayoutIntent =
       previousNodeIds: Set<string>;
       newNodeIds: Set<string>;
       changedEdgeIds: Set<string>;
+      /** Cards that take more room than before: the cards around them make way. */
       resizedNodeIds?: Set<string>;
+      /** Makes room after labels or badges of an expansion already placed have grown. */
+      repair?: boolean;
       startTransform: GraphTransform;
     }
   | {

@@ -672,12 +672,13 @@ test("where cards touch, the port router gives way to the usual one instead of d
 
 test("a link that has no row to start from starts on its card, not in the room kept beside it", async () => {
   const { raw, link, list } = builder();
-  // A card shows four rows. With its connections to the further items shown, the link to the sixth has no port.
+  // A card shows four rows, and one for an item with statements of its own. With its connections to the further items
+  // shown, the link to the fifth, which has none, has no port.
   list("P", "unionOf", ["a", "b", "c", "d", "e", "Far"], "u");
   link("Far", "subClassOf", "P");
   const drawn = projectCollections(raw, undefined, { connectedHeads: new Set(["u0"]) }).graph;
-  const join = drawn.edges.find(item => item.collection && item.source === "u0" && item.target === "Far");
-  assert.ok(join && !join.sourceRow, "the link to the sixth item starts at the card as a whole");
+  const join = drawn.edges.find(item => item.collection && item.source === "u0" && item.target === "e");
+  assert.ok(join && !join.sourceRow, "the link to the fifth item starts at the card as a whole");
   const onCard = (graph, routes) => {
     const card = graph.nodes.find(item => item.id === "u0"), { width, height } = graphNodeSize(card), start = routes.get(join.id).points[0];
     assert.ok(Math.abs(start.x - card.x) <= width / 2 + 0.5 && Math.abs(start.y - card.y) <= height / 2 + 0.5,
@@ -685,7 +686,7 @@ test("a link that has no row to start from starts on its card, not in the room k
   };
   // Straight above and straight below the list is where dot attaches a link to the table's top or bottom.
   for (const y of [-400, 400]) {
-    const at = new Map([["u0", { x: 0, y: 0 }], ["P", { x: -500, y: 0 }], ["Far", { x: 0, y }], ["e", { x: 500, y }]]);
+    const at = new Map([["u0", { x: 0, y: 0 }], ["P", { x: -500, y: 0 }], ["e", { x: 0, y }], ["Far", { x: 500, y }]]);
     const graph = { ...drawn, nodes: drawn.nodes.map(item => ({ ...item, ...at.get(item.id) })) };
     onCard(graph, (await routeListFlow(graph)).routes);
   }

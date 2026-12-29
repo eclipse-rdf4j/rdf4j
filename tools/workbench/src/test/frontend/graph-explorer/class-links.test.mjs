@@ -12,6 +12,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { RDF_TYPE } from '../../../main/frontend/graph-explorer/graph-canvas-scope.ts';
+import { analyzeCollections, projectCollections } from '../../../main/frontend/graph-explorer/graph-collections.ts';
 import { withCollapsedClassLinks } from '../../../main/frontend/graph-explorer/graph-class-links.ts';
 import { routeDrawnGraph } from '../../../main/frontend/graph-explorer/graph-edge-routing.ts';
 import { computeGraphLayout } from '../../../main/frontend/graph-explorer/graph-layout-engine.ts';
@@ -53,4 +54,32 @@ test('collapsed class links are neither routed in the app nor by the layout', as
   const result = await computeGraphLayout(graph, { mode: 'network' });
   assert.ok(![...result.bends.keys()].some((id) => id.startsWith('p') && id.endsWith('-type')), [...result.bends.keys()].join(', '));
   assert.equal(result.positions.size, graph.nodes.length);
+});
+
+const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
+/** `urn:owner urn:members ( members )` with further statements, as the canvas draws it with Values on. */
+function drawnList(members, statements) {
+  const edge = (source, predicate, target) => ({ id: `${source}|${predicate}|${target}`, source, predicate, target, label: predicate });
+  const edges = [edge('urn:owner', 'urn:members', 'cell0'), ...statements.map((statement) => edge(...statement))];
+  members.forEach((member, i) => edges.push(edge(`cell${i}`, `${RDF}first`, member),
+    edge(`cell${i}`, `${RDF}rest`, i + 1 < members.length ? `cell${i + 1}` : `${RDF}nil`)));
+  const nodes = [...new Set(edges.flatMap(({ source, target }) => [source, target]))]
+    .map((id) => ({ id, label: id, kind: id.startsWith('cell') ? 'blank' : 'iri' }));
+  const raw = { nodes, edges, revision: 1 };
+  return projectCollections(raw, analyzeCollections(raw), { showValues: true }).graph;
+}
+const members = Array.from({ length: 12 }, (_, i) => `urn:m${i + 1}`);
+
+test('the class links of the rows a list has beyond its first ones are collapsed, those of its first rows are not', () => {
+  const { graph, collapsed } = withCollapsedClassLinks(drawnList(members, members.map((id) => [id, RDF_TYPE, 'urn:Person'])));
+  const positions = (edges) => edges.filter((edge) => edge.predicate === RDF_TYPE).map((edge) => edge.sourceRow.position);
+  assert.deepEqual(positions(graph.edges), [1, 2, 3, 4]);
+  assert.deepEqual(positions(collapsed), [5, 6, 7, 8, 9, 10, 11, 12]);
+});
+
+test('the links to a class that is a further row of a list are collapsed when that class has many instances', () => {
+  const instances = (row, count) => Array.from({ length: count }, (_, i) => [`urn:i${row}-${i}`, RDF_TYPE, `urn:m${row}`]);
+  const { collapsed } = withCollapsedClassLinks(drawnList(members, [...instances(2, 7), ...instances(6, 7), ...instances(8, 3)]));
+  assert.deepEqual([...new Set(collapsed.map((edge) => edge.targetRow.position))], [6], 'the classes of one list are counted apart');
+  assert.equal(collapsed.length, 7);
 });
