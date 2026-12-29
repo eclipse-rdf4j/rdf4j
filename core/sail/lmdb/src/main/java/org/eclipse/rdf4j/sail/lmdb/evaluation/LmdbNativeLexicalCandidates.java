@@ -1508,7 +1508,42 @@ final class LmdbNativeLexicalCandidates {
 		private final NativeBooleanFilter filter;
 		private final int slot;
 		private final long[] terms = new long[MAX_TERMS];
-		// One bit per input row, except for a plain COUNT(*) where only the run weight matters.
+		// A mask for small inputs, otherwise the number of occurrences per term.
+		private final ValueLinks linked;
+
+		// Larger VALUES tables already own the immutable payloads. Keep a one-based chain
+		// per term in input order, using zero as the end marker.
+		private static final class ValueLinks {
+			final ValuesRow[] entries;
+			final int[] first = new int[MAX_TERMS];
+			final int[] last = new int[MAX_TERMS];
+			final int[] next;
+
+			ValueLinks(ValuesRow[] entries) {
+				this.entries = entries;
+				next = new int[entries.length];
+			}
+
+			void add(int term, int index) {
+				if (last[term] == 0) {
+					first[term] = index + 1;
+				} else {
+					next[last[term] - 1] = index + 1;
+				}
+				last[term] = index + 1;
+			}
+
+			long value(int index, int key) {
+				var entry = entries[index];
+				for (int column = 0; column < entry.slots.length; column++) {
+					if (entry.slots[column] == key) {
+						return entry.values[column];
+					}
+				}
+				throw new IllegalStateException("Missing VALUES payload slot");
+			}
+		}
+
 		private final boolean weightedRequests;
 		private final long[] occurrences = new long[MAX_TERMS];
 		private final int requestSlot;
@@ -1531,18 +1566,20 @@ final class LmdbNativeLexicalCandidates {
 		private boolean closed;
 
 		private NeedleValues(RowState row, PatternPlan pattern, NativeBooleanFilter filter, int slot,
-				int requestSlot, int payloadSlot, int tailSlot, Reservation memory, boolean weightedRequests) {
+				int requestSlot, int payloadSlot, int tailSlot, Reservation memory, boolean weightedRequests,
+				ValuesRow[] large) {
 			this.row = row;
 			this.pattern = pattern;
 			this.filter = filter;
 			this.slot = slot;
 			this.requestSlot = requestSlot;
 			this.weightedRequests = weightedRequests;
-			requests = requestSlot < 0 || weightedRequests ? null : new long[Long.SIZE];
+			linked = large == null ? null : new ValueLinks(large);
+			requests = requestSlot < 0 || linked != null ? null : new long[Long.SIZE];
 			this.payloadSlot = payloadSlot;
-			payloads = payloadSlot < 0 ? null : new long[Long.SIZE];
+			payloads = payloadSlot < 0 || linked != null ? null : new long[Long.SIZE];
 			this.tailSlot = tailSlot;
-			tails = tailSlot < 0 ? null : new long[Long.SIZE];
+			tails = tailSlot < 0 || linked != null ? null : new long[Long.SIZE];
 			this.memory = memory;
 		}
 
@@ -1688,7 +1725,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			if (source instanceof ValuesPlan values) {
 				if (values.exactFilterRewrite || !values.bindsAllSlotsEveryRow
-						|| values.rows.length == 0 || (!weightedRequests && values.rows.length > Long.SIZE)
+						|| values.rows.length == 0
 						|| Long.bitCount(produced) > 4) {
 					return null;
 				}
@@ -1745,10 +1782,17 @@ final class LmdbNativeLexicalCandidates {
 				}
 			}
 			// One probe and transient posting workspace, bounded recipes, plus retained ID/handle pairs.
-			long bytes = 65536L + WORKSPACE_BYTES + 4096L * MAX_TERMS + 2L * LIMIT * Long.BYTES
-					+ (requestSlot < 0 || weightedRequests ? 0 : 64L + Long.SIZE * Long.BYTES)
-					+ (payloadSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES)
-					+ (tailSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES);
+			ValuesRow[] large = !weightedRequests && source instanceof ValuesPlan values
+					&& values.rows.length > Long.SIZE
+							? values.rows
+							: null;
+			long bytes = 65536L + WORKSPACE_BYTES + 4096L * MAX_TERMS + 2L * LIMIT * Long.BYTES;
+			if (large != null) {
+				bytes += 256L + (long) large.length * Integer.BYTES;
+			} else {
+				int columns = (requestSlot < 0 ? 0 : 1) + (payloadSlot < 0 ? 0 : 1) + (tailSlot < 0 ? 0 : 1);
+				bytes += columns * (64L + Long.SIZE * Long.BYTES);
+			}
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 			if (memory == null) {
 				return null;
@@ -1758,7 +1802,7 @@ final class LmdbNativeLexicalCandidates {
 			Throwable primary = null;
 			try {
 				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, tailSlot, memory,
-						weightedRequests);
+						weightedRequests, large);
 				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst(), lowerNeedle)) {
 					row.cursorCancellation().checkpointNow();
 					return null;
@@ -1796,7 +1840,7 @@ final class LmdbNativeLexicalCandidates {
 						if (!addTerm(value, i)) {
 							return false;
 						}
-					} else if (weightedRequests) {
+					} else if (weightedRequests || linked != null) {
 						// The complete table and disjoint slot checks above prove independence.
 						continue;
 					} else if (key == requestSlot) {
@@ -1824,7 +1868,10 @@ final class LmdbNativeLexicalCandidates {
 				}
 				terms[size++] = id;
 			}
-			if (weightedRequests) {
+			if (linked != null) {
+				linked.add(term, occurrence);
+			}
+			if (weightedRequests || linked != null) {
 				occurrences[term]++;
 			} else {
 				occurrences[term] |= 1L << occurrence;
@@ -2165,7 +2212,19 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private long copies() {
-			return weightedRequests ? occurrences[current] : Long.bitCount(occurrences[current]);
+			return weightedRequests || linked != null ? occurrences[current] : Long.bitCount(occurrences[current]);
+		}
+
+		private long firstOccurrence(int term) {
+			return linked == null ? occurrences[term] : linked.first[term];
+		}
+
+		private int occurrenceIndex(long token) {
+			return linked == null ? Long.numberOfTrailingZeros(token) : (int) token - 1;
+		}
+
+		private long nextOccurrence(long token) {
+			return linked == null ? token & (token - 1) : linked.next[(int) token - 1];
 		}
 
 		private boolean advance() {
@@ -2199,21 +2258,21 @@ final class LmdbNativeLexicalCandidates {
 				}
 				keys |= 1L << slot;
 			}
-			boolean covered = false;
+			int capacity = 0;
 			for (var child : join.children) {
 				if (child instanceof ValuesPlan values && values.bindsAllSlotsEveryRow
 						&& (values.producedMask & keys) == keys) {
-					covered = true;
+					capacity = Math.max(Long.SIZE, values.rows.length);
 					break;
 				}
 			}
-			if (!covered) {
+			if (capacity == 0 || capacity > (Integer.MAX_VALUE - 8) / (groups.length + 1)) {
 				return false;
 			}
-			// Stage at most 64 weighted occurrences. Release the posting reservation before
+			// Stage at most one weight per VALUES row or 64 joined occurrences. Release the posting reservation before
 			// the normal group table claims its own arena and canonicalizes the RDF terms.
 			int width = groups.length + 1;
-			long bytes = 128L + (MAX_TERMS + Long.SIZE * width) * Long.BYTES;
+			long bytes = 128L + (MAX_TERMS + (long) capacity * width) * Long.BYTES;
 			try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 				if (memory == null) {
 					return false;
@@ -2226,10 +2285,10 @@ final class LmdbNativeLexicalCandidates {
 					}
 					// A label statement contributes at most once per request occurrence.
 					long quads = cursor.view.quadCount();
-					if (quads < 0 || quads > Long.MAX_VALUE / Long.SIZE) {
+					if (quads < 0 || quads > Long.MAX_VALUE / capacity) {
 						return false;
 					}
-					rows = new long[Long.SIZE * width];
+					rows = new long[capacity * width];
 					end = cursor.weightedOccurrences(groups, rows);
 				}
 				for (int offset = 0; offset < end; offset += width) {
@@ -2260,11 +2319,14 @@ final class LmdbNativeLexicalCandidates {
 				if (weights[term] == 0) {
 					continue;
 				}
-				for (long bits = occurrences[term]; bits != 0; bits &= bits - 1) {
-					int index = Long.numberOfTrailingZeros(bits);
+				for (long token = firstOccurrence(term); token != 0; token = nextOccurrence(token)) {
+					row.cancellation.poll(tick++);
+					int index = occurrenceIndex(token);
 					for (int key : groups) {
 						if (key == slot) {
 							rows[end++] = terms[term];
+						} else if (linked != null) {
+							rows[end++] = linked.value(index, key);
 						} else if (key == requestSlot) {
 							rows[end++] = requests[index];
 						} else if (key == payloadSlot) {
@@ -2308,15 +2370,16 @@ final class LmdbNativeLexicalCandidates {
 			var list = lists[current];
 			if (pending == 0) {
 				subject = view.neighborAt(list.handle(), list.weight() - remaining);
-				if (requests != null) {
-					pending = occurrences[current];
+				if (requestSlot >= 0) {
+					pending = firstOccurrence(current);
 				}
 			}
 			mark = row.mark();
 			try {
-				int occurrence = Long.numberOfTrailingZeros(pending);
+				int occurrence = occurrenceIndex(pending);
 				if (!row.bind(slot, terms[current]) || !row.bind(pattern.o.slot, list.id())
 						|| !row.bind(pattern.s.slot, subject)
+						|| linked != null && requestSlot >= 0 && !bindLinked(occurrence)
 						|| requests != null && !row.bind(requestSlot, requests[occurrence])
 						|| payloads != null && !row.bind(payloadSlot, payloads[occurrence])
 						|| tails != null && !row.bind(tailSlot, tails[occurrence])) {
@@ -2326,16 +2389,26 @@ final class LmdbNativeLexicalCandidates {
 				restore();
 				throw failure;
 			}
-			pending &= pending - 1;
+			pending = pending == 0 ? 0 : nextOccurrence(pending);
 			if (pending == 0) {
 				remaining--;
 			}
 			return true;
 		}
 
+		private boolean bindLinked(int occurrence) {
+			var entry = linked.entries[occurrence];
+			for (int i = 0; i < entry.slots.length; i++) {
+				if (entry.slots[i] != slot && !row.bind(entry.slots[i], entry.values[i])) {
+					return false;
+				}
+			}
+			return true;
+		}
+
 		@Override
 		public long multiplicity() {
-			return requests == null ? Long.bitCount(occurrences[current]) : 1;
+			return requestSlot < 0 ? copies() : 1;
 		}
 
 		private void restore() {

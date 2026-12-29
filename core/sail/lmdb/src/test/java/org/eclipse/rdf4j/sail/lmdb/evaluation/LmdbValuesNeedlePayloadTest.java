@@ -310,14 +310,43 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	void preservesLargeRepeatedValuesAndGroups(@TempDir File directory) {
+		withData(directory, data -> {
+			String block = "('helm' <urn:r1> 'blue'@en 1) ('mint' <urn:r2> 7 <urn:a>) ";
+			String table = "VALUES (?needle ?request ?tag ?team) { " + block.repeat(64)
+					+ "('helm' <urn:r3> 'last'@en 3) } ";
+			String body = table + LABEL + FILTER;
+			check(data, body, 452);
+			checkGrouped(data, "SELECT ?tag (COUNT(*) AS ?n) WHERE { " + body + " } GROUP BY ?tag", null, true);
+			String narrow = "VALUES ?needle { " + "'helm' 'mint' ".repeat(64) + "'helm' } ";
+			check(data, narrow + LABEL + FILTER, 452);
+			checkGrouped(data, "SELECT ?needle (COUNT(*) AS ?n) WHERE { " + narrow + LABEL + FILTER
+					+ " } GROUP BY ?needle", null, true);
+			var previous = LmdbNativeHashJoin.queryMemoryOverride;
+			try {
+				var budget = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				earlyClose(data, table, "tag", budget);
+				assertThat(budget.usedBytes()).isZero();
+				var tiny = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+				LmdbNativeHashJoin.queryMemoryOverride = tiny;
+				decline(data, body, 452);
+				assertThat(tiny.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
+		});
+	}
+
+	@Test
 	void respectsOccurrenceAndColumnBounds(@TempDir File directory) {
 		withData(directory, data -> {
 			String row = "('helm' <urn:r1> 'blue'@en 1) ";
 			String last = "('mint' <urn:r2> 7 <urn:a>) ";
 			String full = "VALUES (?needle ?request ?tag ?team) { " + row.repeat(63) + last;
 			check(data, full + "} " + LABEL + FILTER, 255);
-			// Row output needs a bit per occurrence, while COUNT only needs term weights.
-			check(data, full + row + "} " + LABEL + FILTER, 259, PostingUse.COUNT_ONLY);
+			// The 65th row must survive the transition from a mask to row links.
+			check(data, full + row + "} " + LABEL + FILTER, 259);
 			String wide = "VALUES (?request ?tag ?needle ?a ?b) { "
 					+ "(<urn:r1> 'blue'@en 'helm' 1 2) (<urn:r2> 7 'mint' 3 4) } ";
 			decline(data, wide + LABEL + FILTER, 7);
@@ -449,11 +478,11 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	private static void decline(Data data, String body, int expected) {
-		check(data, body, expected, PostingUse.NONE);
+		check(data, body, expected, false);
 	}
 
 	private static void check(Data data, String body, int expected) {
-		check(data, body, expected, PostingUse.BOTH);
+		check(data, body, expected, true);
 	}
 
 	private enum PostingUse {
@@ -462,7 +491,7 @@ class LmdbValuesNeedlePayloadTest {
 		BOTH
 	}
 
-	private static void check(Data data, String body, int expected, PostingUse postings) {
+	private static void check(Data data, String body, int expected, boolean postings) {
 		String where = " WHERE { " + body + " }";
 		var rows = (SailTupleQuery) data.actual.prepareTupleQuery("SELECT *" + where);
 		var count = (SailTupleQuery) data.actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
@@ -485,23 +514,20 @@ class LmdbValuesNeedlePayloadTest {
 		long end = NativeExpressionDomain.EVALUATIONS.get();
 		String rowPlan = rows.explain(Explanation.Level.Telemetry).toString();
 		String countPlan = count.explain(Explanation.Level.Telemetry).toString();
-		if (postings == PostingUse.BOTH) {
+		if (postings) {
 			assertThat(middle - start).as("SELECT residual checks").isEqualTo(4);
 			assertThat(rowPlan).containsPattern("lexicalCandidateScansActual=2\\b")
 					.containsPattern("lexicalCandidateIdsActual=4\\b")
 					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
-		} else {
-			assertThat(rowPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
-					"predicatePostingCountsActual=");
-		}
-		if (postings == PostingUse.NONE) {
-			assertThat(countPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
-					"predicatePostingCountsActual=");
-		} else {
 			assertThat(end - middle).as("COUNT residual checks").isEqualTo(4);
 			assertThat(countPlan).containsPattern("lexicalCandidateScansActual=2\\b")
 					.containsPattern("lexicalCandidateIdsActual=4\\b")
 					.containsPattern("predicatePostingCountsActual=1\\b");
+		} else {
+			assertThat(rowPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
+					"predicatePostingCountsActual=");
+			assertThat(countPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
+					"predicatePostingCountsActual=");
 		}
 	}
 

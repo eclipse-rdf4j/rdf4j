@@ -315,7 +315,7 @@ class LmdbCorrelatedNeedleTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "reuse", "closeEarly", "missingLast", "cancelLast", "ordered", "limited",
-			"nineTerms", "tooManyRows", "weightedValues", "weightedPayload", "feedbackCount", "feedbackOverflow" })
+			"nineTerms", "linkedRows", "weightedValues", "weightedPayload", "feedbackCount", "feedbackOverflow" })
 	void opensOnlyCompleteNeedleTablesAndRefunds(String path) throws Exception {
 		var backing = mock(NativeLmdbQuerySource.class);
 		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
@@ -329,11 +329,12 @@ class LmdbCorrelatedNeedleTest {
 		when(lookup.adjacency(11, false)).thenReturn(view);
 		var catalog = new PlanValueCatalog.Builder();
 		boolean overflow = path.equals("feedbackOverflow");
+		boolean linked = path.equals("linkedRows");
 		boolean payload = path.equals("weightedPayload");
 		boolean weighted = payload || path.equals("weightedValues");
 		boolean count = weighted || overflow || path.equals("feedbackCount");
 		var entries = new ValuesRow[path.equals("nineTerms") ? 9
-				: (weighted || path.equals("tooManyRows")) ? 65 : count ? 5 : 3];
+				: (weighted || linked) ? 65 : count ? 5 : 3];
 		for (int i = 0; i < entries.length; i++) {
 			String name = "needle" + (path.equals("nineTerms") ? i : i % 2);
 			long term = catalog.internConstant(Values.literal(name));
@@ -368,7 +369,8 @@ class LmdbCorrelatedNeedleTest {
 		var target = mock(Filter.class);
 		var recording = new RecordingNativeBooleanFilter(filter, target, statistics);
 		var join = new MultiJoinPlan(new SlotPlan[] { pattern, new ValuesPlan(entries) },
-				new MaskedFilter[] { new MaskedFilter(count || path.equals("reuse") ? recording : filter, 6L) });
+				new MaskedFilter[] {
+						new MaskedFilter(count || linked || path.equals("reuse") ? recording : filter, 6L) });
 		long[] shared = { 101 };
 		when(view.lexicalCandidates("needle0", false)).thenReturn(shared);
 		when(view.lexicalCandidates("needle1", false)).thenAnswer(call -> {
@@ -389,7 +391,7 @@ class LmdbCorrelatedNeedleTest {
 		when(view.neighborAt(7, 0)).thenReturn(41L);
 		when(view.neighborAt(8, 0)).thenReturn(42L);
 		long[] before = row.slots.clone();
-		boolean bypass = List.of("ordered", "limited", "nineTerms", "tooManyRows").contains(path);
+		boolean bypass = List.of("ordered", "limited", "nineTerms").contains(path);
 		if (weighted) {
 			assertThat(LmdbNativeLexicalCandidates.NeedleValues.count(join, row)).isEqualTo(BigInteger.valueOf(66));
 		} else if (path.equals("cancelLast")) {
@@ -409,11 +411,11 @@ class LmdbCorrelatedNeedleTest {
 					assertThat(ledger.usedBytes()).isPositive();
 					assertThat(cursor.next()).isTrue();
 					assertThat(row.slots).containsExactly(41, 101, entries[0].values[0]);
-					assertThat(cursor.multiplicity()).isEqualTo(2);
+					assertThat(cursor.multiplicity()).isEqualTo(linked ? 33 : 2);
 					if (!path.equals("closeEarly")) {
 						assertThat(cursor.next()).isTrue();
 						assertThat(row.slots).containsExactly(42, 102, entries[1].values[0]);
-						assertThat(cursor.multiplicity()).isOne();
+						assertThat(cursor.multiplicity()).isEqualTo(linked ? 32 : 1);
 						assertThat(cursor.next()).isFalse();
 					}
 				}
@@ -430,13 +432,13 @@ class LmdbCorrelatedNeedleTest {
 			verify(view).close();
 			verify(lookup).close();
 		}
-		if (count || path.equals("reuse")) {
+		if (count || linked || path.equals("reuse")) {
 			verify(view).lexicalCandidates("needle0", false);
 			verify(view).lexicalCandidates("needle1", false);
 			verify(view).find(101);
 			assertThat(calls).as("one residual evaluation per distinct needle and object").containsExactly(1, 1);
 			// Logical feedback includes both the graph weight and the VALUES multiplicity.
-			long passed = overflow ? Long.MAX_VALUE : weighted ? 66L : count ? 6L : 3L;
+			long passed = overflow ? Long.MAX_VALUE : weighted ? 66L : count ? 6L : entries.length;
 			long filtered = overflow ? Long.MAX_VALUE : weighted ? 160L : count ? 10L : 0L;
 			verify(statistics).recordFilterOutcome(target, passed, filtered);
 		}
