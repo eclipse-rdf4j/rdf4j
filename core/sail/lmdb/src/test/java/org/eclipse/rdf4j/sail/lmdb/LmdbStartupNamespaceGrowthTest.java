@@ -34,12 +34,22 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Namespace;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.base.SailSink;
+import org.eclipse.rdf4j.sail.base.SailSource;
+import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestReporter;
@@ -54,6 +64,7 @@ class LmdbStartupNamespaceGrowthTest {
 	private static final long SMALL_MAP_BYTES = 256L * 1024L;
 	private static final int LEGACY_NAMESPACE_COUNT = 256;
 	private static final int LEGACY_NAMESPACE_VALUE_LENGTH = 4096;
+	private static final long WAIT_SECONDS = 30;
 
 	@Test
 	@Timeout(value = 45, unit = TimeUnit.SECONDS)
@@ -173,6 +184,164 @@ class LmdbStartupNamespaceGrowthTest {
 		}
 	}
 
+	/**
+	 * The start-up domain scan holds a read view while the first namespace is committed, so the commit is not the only
+	 * participant and cannot grow the map ahead of its write. It grows the map during the write instead, sized for the
+	 * pages in use before the commit. The reserve must also hold for the pages that the commit adds.
+	 */
+	@Test
+	@Timeout(value = 90, unit = TimeUnit.SECONDS)
+	void namespaceWriteDuringTheStartupDomainScanKeepsTheReserve(@TempDir Path dataDir, TestReporter reporter)
+			throws Exception {
+		LmdbStoreConfig config = smallMapConfig();
+		CountDownLatch scanEntered = new CountDownLatch(1);
+		CountDownLatch scanReleased = new CountDownLatch(1);
+		InspectableLmdbStore store = new InspectableLmdbStore(dataDir.toFile(), config, () -> {
+			scanEntered.countDown();
+			awaitRelease(scanReleased);
+		});
+		ExecutorService writer = Executors.newSingleThreadExecutor();
+		store.init();
+		try {
+			assertTrue(scanEntered.await(WAIT_SECONDS, TimeUnit.SECONDS),
+					"the start-up domain scan of an empty store must open its read view");
+			assertEquals(SMALL_MAP_BYTES, store.capturedTripleStore().mapSizeBytes(),
+					"the first namespace write must find the small map");
+			Future<?> commit = writer.submit(() -> commitReserveNamespace(store));
+			awaitCommitOrWaitingWriter(commit, store.getBackingStore());
+			scanReleased.countDown();
+			commit.get(WAIT_SECONDS, TimeUnit.SECONDS);
+
+			assertEquals(Map.of("reserve", "urn:reserve:"), readNamespaces(store));
+			assertTripleMapRetainsReserve(store, config, "namespace write during the domain scan", reporter);
+			assertTrue(store.getBackingStore().growthMetricsSnapshot().tripleStoreResizes() >= 1,
+					"the reserve must be restored by a coordinated growth");
+		} finally {
+			scanReleased.countDown();
+			try {
+				shutdownWriter(writer);
+			} finally {
+				store.shutDown();
+			}
+		}
+	}
+
+	/**
+	 * The same as {@link #namespaceWriteDuringTheStartupDomainScanKeepsTheReserve}, but the other participant is a
+	 * writer without a read view. It is registered before the namespace commit begins: once the growth of that commit
+	 * is announced, no new writer is admitted.
+	 */
+	@Test
+	@Timeout(value = 90, unit = TimeUnit.SECONDS)
+	void namespaceWriteBesideAnotherBufferedWriterKeepsTheReserve(@TempDir Path dataDir, TestReporter reporter)
+			throws Exception {
+		LmdbStoreConfig config = smallMapConfig();
+		InspectableLmdbStore store = new InspectableLmdbStore(dataDir.toFile(), config);
+		ExecutorService writer = Executors.newSingleThreadExecutor();
+		store.init();
+		try {
+			// Leaves the buffered writer below as the only other participant: the domain scan has closed its view.
+			LmdbTestUtil.awaitPostReadyInitialization(store, WAIT_SECONDS, TimeUnit.SECONDS);
+			LmdbSailStore backing = store.getBackingStore();
+			try (SailSource branch = store.getSailStore().getExplicitSailSource().fork();
+					SailSink buffered = branch.sink(IsolationLevels.SNAPSHOT_READ)) {
+				buffered.approve(RDF.TYPE, RDF.TYPE, RDF.PROPERTY, null);
+				awaitBufferedWriter(backing);
+				assertEquals(SMALL_MAP_BYTES, store.capturedTripleStore().mapSizeBytes(),
+						"the first namespace write must find the small map");
+
+				writer.submit(() -> commitReserveNamespace(store)).get(WAIT_SECONDS, TimeUnit.SECONDS);
+
+				awaitBufferedWriter(backing);
+				assertTrue(store.capturedTripleStore().mapSizeBytes() > SMALL_MAP_BYTES,
+						"the namespace commit must have grown the map while the other writer was registered");
+			}
+
+			assertEquals(Map.of("reserve", "urn:reserve:"), readNamespaces(store));
+			assertTripleMapRetainsReserve(store, config, "namespace write beside another writer", reporter);
+			assertTrue(backing.growthMetricsSnapshot().tripleStoreResizes() >= 1,
+					"the reserve must be restored by a coordinated growth");
+		} finally {
+			try {
+				shutdownWriter(writer);
+			} finally {
+				store.shutDown();
+			}
+		}
+	}
+
+	/** A direct sink announces no growth before it commits, so no growth episode is open when its commit needs one. */
+	@Test
+	@Timeout(value = 90, unit = TimeUnit.SECONDS)
+	void directNamespaceSinkKeepsTheReserve(@TempDir Path dataDir, TestReporter reporter) throws Exception {
+		LmdbStoreConfig config = smallMapConfig();
+		InspectableLmdbStore store = new InspectableLmdbStore(dataDir.toFile(), config);
+		store.init();
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, WAIT_SECONDS, TimeUnit.SECONDS);
+			LmdbSailStore backing = store.getBackingStore();
+			assertEquals(SMALL_MAP_BYTES, store.capturedTripleStore().mapSizeBytes(),
+					"the first namespace write must find the small map");
+			try (SailSink sink = backing.getExplicitSailSource().sink(IsolationLevels.SNAPSHOT_READ)) {
+				sink.setNamespace("reserve", "urn:reserve:");
+				sink.flush();
+			}
+
+			assertEquals(Map.of("reserve", "urn:reserve:"), readNamespaces(store));
+			assertTripleMapRetainsReserve(store, config, "direct namespace write", reporter);
+			assertTrue(backing.growthMetricsSnapshot().tripleStoreResizes() >= 1,
+					"the reserve must be restored by a coordinated growth");
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	private static void commitReserveNamespace(LmdbStore store) {
+		try (SailConnection connection = store.getConnection()) {
+			connection.begin();
+			connection.setNamespace("reserve", "urn:reserve:");
+			connection.commit();
+		}
+	}
+
+	private static void awaitRelease(CountDownLatch released) {
+		try {
+			assertTrue(released.await(2 * WAIT_SECONDS, TimeUnit.SECONDS), "the test must release the domain scan");
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException("the domain scan was interrupted", interrupted);
+		}
+	}
+
+	/** Returns when the commit has finished, or when it waits for the open view in an emergency growth. */
+	private static void awaitCommitOrWaitingWriter(Future<?> commit, LmdbSailStore backing) throws Exception {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+		while (backing.growthMetricsSnapshot().currentPhase() != LmdbSailStore.GrowthPhase.EMERGENCY) {
+			try {
+				commit.get(1, TimeUnit.MILLISECONDS);
+				return;
+			} catch (TimeoutException running) {
+				assertTrue(System.nanoTime() < deadline,
+						"the namespace commit must finish or wait for the open view");
+			}
+		}
+	}
+
+	/** The diagnostic does not wait for the coordinator lock, so another thread can hide the state for a moment. */
+	private static void awaitBufferedWriter(LmdbSailStore backing) {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+		String state = backing.growthDiagnosticForTest();
+		while (!state.contains(" bufferedWriters=1")) {
+			assertTrue(System.nanoTime() < deadline, "the other writer must be registered: " + state);
+			Thread.onSpinWait();
+			state = backing.growthDiagnosticForTest();
+		}
+	}
+
+	private static void shutdownWriter(ExecutorService writer) throws Exception {
+		LmdbTestUtil.shutdownExecutor(writer, WAIT_SECONDS, WAIT_SECONDS, true, "the namespace writer must finish");
+	}
+
 	private static LmdbStoreConfig smallMapConfig() {
 		return new LmdbStoreConfig("spoc,posc")
 				.setTripleDBSize(SMALL_MAP_BYTES)
@@ -281,9 +450,17 @@ class LmdbStartupNamespaceGrowthTest {
 		private TripleStore capturedTripleStore;
 		private ValueStore capturedValueStore;
 		private long valueMapBytesAtCreation;
+		private final Runnable beforeDomainScan;
 
 		private InspectableLmdbStore(File dataDir, LmdbStoreConfig config) {
+			this(dataDir, config, () -> {
+			});
+		}
+
+		/** Runs the given work while the start-up domain maintenance holds its read view, before it scans. */
+		private InspectableLmdbStore(File dataDir, LmdbStoreConfig config, Runnable beforeDomainScan) {
 			super(dataDir, config);
+			this.beforeDomainScan = beforeDomainScan;
 		}
 
 		@Override
@@ -296,7 +473,14 @@ class LmdbStartupNamespaceGrowthTest {
 						return capturedValueStore;
 					},
 					(tripleDir, tripleProperties, tripleConfig, valueStore) -> {
-						capturedTripleStore = new TripleStore(tripleDir, tripleProperties, tripleConfig, valueStore);
+						capturedTripleStore = new TripleStore(tripleDir, tripleProperties, tripleConfig, valueStore) {
+							@Override
+							DeferredRdfTermDomainPlan scanDeferredRdfTermDomains(Txn triples,
+									ValueStore.ReadSnapshot values) throws IOException {
+								beforeDomainScan.run();
+								return super.scanDeferredRdfTermDomains(triples, values);
+							}
+						};
 						return capturedTripleStore;
 					});
 		}

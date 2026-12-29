@@ -727,6 +727,12 @@ class LmdbSailStore implements SailStore {
 		private long valueProjectedDemand;
 		private boolean tripleResized;
 		private boolean valueResized;
+		/**
+		 * Set when a namespace-only commit has to resize the triples map without a growth attempt, which leaves
+		 * {@link #tripleResized} unset. Written under the coordinator lock by the committing thread while it holds the
+		 * writer lease; the driver reads it after it has waited under that lock for the lease to be released.
+		 */
+		private boolean certifyTripleReserve;
 		private Throwable failure;
 		// Accepted replays stay parked until the episode ends; false means their replacement is still pending.
 		private final IdentityHashMap<ReadAttemptLease, Boolean> parkedAttempts = new IdentityHashMap<>();
@@ -1932,6 +1938,27 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		/**
+		 * Makes the driver check the triples reserve against the pages that the current writer will have committed. The
+		 * writer must still hold its lease: the driver first drains the writers, and new readers and writers wait for
+		 * it. This neither waits nor refuses, because the calling commit can complete without the reserve.
+		 */
+		private void certifyTripleReserveAfterCommit() throws IOException {
+			lock.lock();
+			try {
+				expireAdmissionWarning();
+				if (episode == null && !shuttingDown && growthFailure == null) {
+					startManagedGrowth();
+				}
+				// Only a managed episode has a driver.
+				if (episode != null && episode.managed) {
+					episode.certifyTripleReserve = true;
+				}
+			} finally {
+				lock.unlock();
+			}
+		}
+
 		private MapPressure currentMapPressure() {
 			return new MapPressure(tripleStore.mapSizeBytes(), tripleStore.committedHighWaterBytes(),
 					valueStore.mapSizeBytes(), valueStore.committedHighWaterBytes());
@@ -2005,7 +2032,8 @@ class LmdbSailStore implements SailStore {
 					// An emergency resize precedes authoritative commit. Commit can allocate additional pages;
 					// certify its promised reserve against the published footprint before this episode reopens.
 					long tripleRequired = requestedEpisode.tripleRetryDemand;
-					if (requestedEpisode.tripleResized && !tripleStore.retainsGrowthReserve()) {
+					if ((requestedEpisode.tripleResized || requestedEpisode.certifyTripleReserve)
+							&& !tripleStore.retainsGrowthReserve()) {
 						tripleRequired = Math.max(tripleRequired,
 								LmdbUtil.saturatedAdd(tripleOccupied, LmdbUtil.MIN_FREE_SPACE));
 					}
@@ -6436,6 +6464,14 @@ class LmdbSailStore implements SailStore {
 		// captured logical publication still owns that request; a later native writer cannot supply authority.
 		if (transaction == null || transaction != storeNativeTransaction
 				|| requested == null && !ownsNativeWriter(kind, transaction)) {
+			// A namespace-only commit has a native writer of its own, which gets no growth attempt: it resizes the map
+			// by itself, for the pages in use before the commit. Other writers without an attempt, such as the
+			// publication of the predicate domains, never own the namespace changes.
+			Object namespaceOwner = namespaceTransactionOwner;
+			if (exhausted && kind == MapResizeKind.TRIPLE_STORE && transaction != null && namespaceOwner != null
+					&& namespaceOwner == currentWriterOwner()) {
+				mapGrowthCoordinator.certifyTripleReserveAfterCommit();
+			}
 			return;
 		}
 		Object owner = storeTransactionOwner;
