@@ -986,7 +986,8 @@ final class LmdbNativePageFilterCursorTest {
 
 	@ParameterizedTest
 	@DefaultLocale("en")
-	@ValueSource(strings = { "fit", "memory", "small", "first", "absent", "uncovered", "hub", "empty", "cancel" })
+	@ValueSource(strings = { "fit", "memory", "small", "first", "absent", "uncovered", "hub", "empty", "cancel",
+			"grown", "shrunk", "missing" })
 	void lexicalSubjectRestrictionPreservesBorrowedSlices(String path) throws Exception {
 		var view = mock(NativeAdjacency.class);
 		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
@@ -1004,6 +1005,12 @@ final class LmdbNativePageFilterCursorTest {
 		when(view.find(102)).thenReturn(path.equals("uncovered") ? NativeAdjacency.NOT_COVERED : 2L);
 		when(view.size(1)).thenReturn(path.equals("hub") ? 5000L : 2L);
 		when(view.size(2)).thenReturn(1L);
+		if (path.equals("missing")) {
+			when(view.find(102)).thenReturn(NativeAdjacency.NOT_FOUND);
+		} else if (path.equals("grown") || path.equals("shrunk")) {
+			// Simulate a broken pinned view. Never publish a prefix or a zero-padded domain.
+			when(view.size(1)).thenReturn(2L, path.equals("grown") ? 3L : 1L);
+		}
 		when(view.neighborAt(1, 0)).thenReturn(12L);
 		when(view.neighborAt(1, 1)).thenReturn(12L);
 		when(view.neighborAt(2, 0)).thenReturn(24L);
@@ -1032,15 +1039,26 @@ final class LmdbNativePageFilterCursorTest {
 			var result = new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe, 55, memory)
 					.afterBinding(original);
 			if (path.equals("fit")) {
+				// Once to bound the whole reverse expansion, then once to prime each neighbor decoder.
+				verify(view, times(2)).size(1L);
+				verify(view, times(2)).size(2L);
 				assertThat(result.length(0)).isEqualTo(3);
 				assertThat(result.valueAt(0, 0)).isEqualTo(24);
 				assertThat(result.valueAt(0, 1)).isEqualTo(12);
 				assertThat(result.valueAt(0, 2)).isEqualTo(12);
+			} else if (path.equals("missing")) {
+				assertThat(result.length(0)).isEqualTo(2);
+				assertThat(result.valueAt(0, 0)).isEqualTo(12);
+				assertThat(result.valueAt(0, 1)).isEqualTo(12);
+				verify(view, never()).size(NativeAdjacency.NOT_FOUND);
 			} else if (path.equals("empty")) {
 				assertThat(result.length(0)).isZero();
 			} else {
 				assertThat(result).isSameAs(original);
 			}
+		}
+		if (path.equals("grown") || path.equals("shrunk")) {
+			verify(memory, never()).tryReserve(anyLong());
 		}
 		assertThat(keys).containsExactly(before);
 		if (path.equals("small") || path.equals("first")) {

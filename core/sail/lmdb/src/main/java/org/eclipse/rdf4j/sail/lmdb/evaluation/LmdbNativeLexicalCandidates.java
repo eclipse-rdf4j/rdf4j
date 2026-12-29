@@ -1457,6 +1457,7 @@ final class LmdbNativeLexicalCandidates {
 	private int[] literalProbe;
 	private NativeFoldedProbe foldedProbe;
 	private int size;
+	private int joinedRows = -1;
 	private int index = -1;
 	private long weight;
 	private int remainingProbes = UNPRODUCTIVE_PROBES;
@@ -4677,9 +4678,13 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			// A few labels may still be hubs. Bound subject probes before evaluating any filters.
-			if (joined && handle > 0 && (remaining -= view.size(handle)) < 0) {
-				row.cursorCancellation().checkpointNow();
-				return null;
+			if (joined && handle > 0) {
+				long degree = view.size(handle);
+				if (degree < 0 || degree > remaining) {
+					row.cursorCancellation().checkpointNow();
+					return null;
+				}
+				remaining -= degree;
 			}
 			handles[i] = handle;
 		}
@@ -4687,6 +4692,10 @@ final class LmdbNativeLexicalCandidates {
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", count);
 		var result = new LmdbNativeLexicalCandidates(ids, handles, null);
+		if (joined) {
+			// Only a complete eager preflight certifies the reverse fanout on this pinned view.
+			result.joinedRows = Math.toIntExact(limit - remaining);
+		}
 		if (lazy) {
 			result.lazyRank = ranked;
 		} else if (ranked != null) {
@@ -4831,13 +4840,8 @@ final class LmdbNativeLexicalCandidates {
 					if (candidates == null) {
 						return domains;
 					}
-					int count = 0;
-					for (long handle : candidates.handles) {
-						if (handle > 0) {
-							count += Math.toIntExact(incoming.size(handle));
-						}
-					}
-					if (count >= length || !scratch.tryGrowIfAvailable(64L + count * Long.BYTES)) {
+					int count = candidates.joinedRows;
+					if (count < 0 || count >= length || !scratch.tryGrowIfAvailable(64L + count * Long.BYTES)) {
 						return domains;
 					}
 					long[] subjects = new long[count];
@@ -4845,11 +4849,17 @@ final class LmdbNativeLexicalCandidates {
 					for (long handle : candidates.handles) {
 						if (handle > 0) {
 							long weight = incoming.size(handle);
+							if (weight < 0 || weight > count - used) {
+								return domains;
+							}
 							for (int i = 0; i < weight; i++) {
 								row.cancellation.poll(used);
 								subjects[used++] = incoming.neighborAt(handle, i);
 							}
 						}
+					}
+					if (used != count) {
+						return domains;
 					}
 					if (source != null) {
 						if (borrowed == null && !scratch.tryGrowIfAvailable(64L + DOMAIN_BLOCK * Long.BYTES)) {
