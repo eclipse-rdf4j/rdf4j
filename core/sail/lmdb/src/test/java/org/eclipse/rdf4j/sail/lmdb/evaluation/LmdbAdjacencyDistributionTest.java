@@ -51,6 +51,9 @@ class LmdbAdjacencyDistributionTest {
 				}
 			}
 		}
+		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(7000, 1000, 49000)).isEqualTo(7);
+		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(7000, 1000, 49002)).isEqualTo(8);
+		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(7001, 1000, 49015)).isEqualTo(8);
 		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(327680, 262144, 458752)).isEqualTo(2);
 		assertThat(LmdbNativeAdjacencyOverlap.degreeCeiling(327680, 262144, -1)).isEqualTo(65537);
 		long hub = 3_000_000_000L;

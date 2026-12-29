@@ -43,7 +43,10 @@ final class LmdbNativeAdjacencyOverlap {
 		if (excess < 0) {
 			return ceiling;
 		}
-		return Math.min(ceiling, q + (long) (0.5D + Math.sqrt(excess + 0.25D)));
+		// With an integral mean, sum(d-q) is zero, so sum((d-q)(d-q+1)) is the same
+		// excess. Its individual terms are also nonnegative and bound the maximum more tightly.
+		double adjustment = rows % keys == 0 ? -0.5D : 0.5D;
+		return Math.min(ceiling, q + (long) (adjustment + Math.sqrt(excess + 0.25D)));
 	}
 
 	static long subjectDegreeCeiling(RowState row, long predicate, long rows, long subjects) {

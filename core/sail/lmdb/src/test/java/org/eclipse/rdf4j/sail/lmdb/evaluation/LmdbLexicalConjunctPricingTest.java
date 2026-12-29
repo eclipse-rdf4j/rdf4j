@@ -43,7 +43,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 final class LmdbLexicalConjunctPricingTest {
 	@ParameterizedTest
-	@ValueSource(strings = { "oneExtra", "balanced", "repeated", "weighted", "different", "heavy", "missing" })
+	@ValueSource(strings = { "oneExtra", "balanced", "uniformBoundary", "skewBoundary", "repeated", "weighted",
+			"different", "heavy", "missing" })
 	void startupAvoidsOnlyRedundantSubjectLookups(String shape) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
@@ -51,7 +52,25 @@ final class LmdbLexicalConjunctPricingTest {
 		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
 		when(source.hasCanonicalIds()).thenReturn(true);
 		when(source.adjacencyKeyDomainCardinality(11, true)).thenReturn(OptionalLong.of(1000));
+		var scalar = NativeScalarPlan.create(contains("helmet"), name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+		// Two driver rows mean one lookup and two probes, charged at both pricing and execution.
+		// Choose a degree that crosses the break-even point only after both graph occurrences.
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		double threshold = (prior.coefficient(Feature.OPEN) - 6 * prior.coefficient(Feature.ADJACENCY_PROBE))
+				/ (prior.coefficient(Feature.INTERPRETED_ROW)
+						+ prior.expected(NativeScalarCosts.additionalFilter(filter)));
 		long statements = shape.equals("oneExtra") ? 1001L : 2000L;
+		long uniform = (long) Math.ceil(threshold / 2) - 1;
+		if (shape.equals("uniformBoundary") || shape.equals("skewBoundary")) {
+			// Moving one label between subjects leaves the mean unchanged but raises the maximum
+			// by one and the sum of squares by two. Only then can the selected subject tip the price.
+			assertThat(uniform).isGreaterThan(1L);
+			statements = 1000 * uniform;
+			long squares = statements * uniform + (shape.equals("skewBoundary") ? 2 : 0);
+			when(metadata.exactDegreeSquareSum(any())).thenReturn(OptionalLong.of(squares));
+		}
 		if (shape.equals("balanced")) {
 			when(metadata.exactDegreeSquareSum(any())).thenReturn(OptionalLong.of(4000L));
 		}
@@ -74,16 +93,9 @@ final class LmdbLexicalConjunctPricingTest {
 		var check = new PatternPlan(Term.slot(0), Term.constant(12), Term.constant(13), Term.unbound(),
 				ContextConstraint.UNRESTRICTED, false, null, "", null, 2D, null,
 				new PatternPlan.Population(2L, -1, 2L));
-		var scalar = NativeScalarPlan.create(contains("helmet"), name -> 1,
-				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
-		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
-		// Two driver rows mean one lookup and two probes, charged at both pricing and execution.
-		// Choose a degree that crosses the break-even point only after both graph occurrences.
-		var prior = LmdbNativeStaticPrior.DEFAULT;
-		double threshold = (prior.coefficient(Feature.OPEN) - 6 * prior.coefficient(Feature.ADJACENCY_PROBE))
-				/ (prior.coefficient(Feature.INTERPRETED_ROW)
-						+ prior.expected(NativeScalarCosts.additionalFilter(filter)));
 		when(source.exactDegree(11, 21, true)).thenReturn(switch (shape) {
+		case "uniformBoundary" -> OptionalLong.of(uniform);
+		case "skewBoundary" -> OptionalLong.of(uniform + 1);
 		case "heavy" -> OptionalLong.of(1000L);
 		case "weighted" -> OptionalLong.of((long) Math.ceil(threshold / 2));
 		case "missing" -> OptionalLong.empty();
@@ -97,14 +109,15 @@ final class LmdbLexicalConjunctPricingTest {
 		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
 		try (var cursor = LmdbNativePageFilterCursor.open(start, row)) {
-			if (List.of("heavy", "missing", "weighted", "different").contains(shape)) {
+			if (List.of("heavy", "missing", "weighted", "different", "skewBoundary").contains(shape)) {
 				assertThat(cursor).isNotNull();
 				assertThat(cursor.next()).isFalse();
 				verify(incoming).lexicalCandidates("helmet", false);
 			} else {
 				assertThat(cursor).isNull();
 			}
-			if (shape.equals("oneExtra") || shape.equals("balanced")) {
+			if (shape.equals("oneExtra") || shape.equals("balanced") || shape.equals("uniformBoundary")) {
+				verify(selected, never()).find(13);
 				verify(source, never()).newProbe(any());
 				verify(source, never()).exactDegree(11, 21, true);
 			} else {
