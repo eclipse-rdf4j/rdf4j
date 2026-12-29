@@ -109,22 +109,22 @@ final class LmdbRangeStream implements AutoCloseable {
 
 	private void roll() {
 		try {
-			append();
+			append(false);
 			open();
 		} catch (IOException failure) {
 			throw new UncheckedIOException(failure);
 		}
 	}
 
-	private ImmutablePagedQuadCsfIndex seal() throws IOException {
+	private ImmutablePagedQuadCsfIndex seal(boolean endOfRange) throws IOException {
 		builder.finishPlane(plane);
-		var fragment = builder.finishIndex();
+		var fragment = endOfRange ? builder.finishIndex() : builder.finishInteriorWindow();
 		// A filtered range may have no payload to map. Its empty directory is already charged.
 		return window == null || fragment.shardCount() == 0 ? fragment
 				: LmdbRangeBacking.consume(fragment, placement, budget, plane, output);
 	}
 
-	private void append() throws IOException {
+	private void append(boolean endOfRange) throws IOException {
 		// Includes the list, growth copies and the temporary reference array during the final directory merge.
 		if (sealed == null) {
 			references = placement.child.tryCharge(MemoryKind.JAVA_METADATA, 256);
@@ -136,7 +136,7 @@ final class LmdbRangeStream implements AutoCloseable {
 		if (!references.adjustTo(256L + 32L * (sealed.size() + 1L))) {
 			throw new LmdbAdjacencyMemoryRefusedException("range directory growth refused");
 		}
-		var fragment = seal();
+		var fragment = seal(endOfRange);
 		try {
 			sealed.add(fragment);
 		} catch (RuntimeException | Error failure) {
@@ -147,9 +147,9 @@ final class LmdbRangeStream implements AutoCloseable {
 
 	ImmutablePagedQuadCsfIndex finishIndex() throws IOException {
 		if (sealed == null) {
-			return seal();
+			return seal(true);
 		}
-		append();
+		append(true);
 		return ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(sealed.toArray(ImmutablePagedQuadCsfIndex[]::new),
 				budget);
 	}

@@ -484,6 +484,35 @@ class ImmutablePagedQuadCsfStreamingTest {
 	}
 
 	@Test
+	void onlyTheFinalWindowCanUseTheSourceTailProof() {
+		int rows = 2048;
+		var complete = new ImmutablePagedQuadCsfIndex.StreamingRange(rows, true, -1, 0, true);
+		var continued = new ImmutablePagedQuadCsfIndex.StreamingRange(rows, true, 0, rowKey(rows - 1), true);
+		assertWindowShards(complete, true, 2);
+		assertWindowShards(complete, false, 1);
+		assertWindowShards(continued, false, 2);
+	}
+
+	private static void assertWindowShards(ImmutablePagedQuadCsfIndex.StreamingRange range, boolean interior,
+			int shards) {
+		var output = new TrackingBudget();
+		var staging = new TrackingBudget();
+		int rows = Math.toIntExact(range.estimatedPairs());
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, null, range)) {
+			feedInterleavedRows(builder, 1, rows);
+			builder.finishPlane(0);
+			try (var index = interior ? builder.finishInteriorWindow() : builder.finishIndex()) {
+				assertThat(index.pageCount()).isEqualTo(2);
+				assertThat(index.shardCount()).isEqualTo(shards);
+				assertInterleavedRows(index, 1, rows);
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+	}
+
+	@Test
 	void predicateFirstScanPreservesSealedRowsAcrossBufferTransfers() {
 		int predicates = 64;
 		int rows = 1025;

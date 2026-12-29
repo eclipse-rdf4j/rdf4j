@@ -382,13 +382,11 @@ final class LmdbPagedCsfBaseBuilder {
 						var windowStages = rowShards || placement != null && placement.hybrid()
 								? cappedStages(stages)
 								: stages;
-						// Interior cuts cannot use the continuation proof for the end of the whole source range.
 						try (var stream = placement == null ? null
 								: new LmdbRangeStream(placement, budget, range.plane, shape.predicateFirst(),
 										window -> ImmutablePagedQuadCsfIndex.streamingBuilder(predicateCount, window,
 												PRECHARGED_STAGING_BUDGET, MIN_STAGING_BYTES, literalDatatypeLookup,
-												windowStages, new StreamingRange(shape.estimatedPairs(), false, -1, 0,
-														shape.predicateFirst())));
+												windowStages, shape));
 								var builder = placement != null ? null
 										: ImmutablePagedQuadCsfIndex.streamingBuilder(
 												predicateCount, budget, PRECHARGED_STAGING_BUDGET, MIN_STAGING_BYTES,

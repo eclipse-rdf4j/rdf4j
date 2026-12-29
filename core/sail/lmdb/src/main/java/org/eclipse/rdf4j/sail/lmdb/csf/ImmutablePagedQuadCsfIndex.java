@@ -3295,6 +3295,17 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 		}
 
+		/** An interior window cannot use the continuation proof for the end of the whole source range. */
+		@InternalUseOnly
+		public ImmutablePagedQuadCsfIndex finishInteriorWindow() {
+			ensureActive();
+			if (!(sink instanceof StreamingSink streaming)) {
+				throw new IllegalStateException("expected a streaming builder");
+			}
+			streaming.interiorWindow = true;
+			return finishIndex();
+		}
+
 		public ImmutablePagedQuadCsfIndex finishIndex() {
 			if (materializationPlan == null && !(sink instanceof StreamingSink)) {
 				throw new IllegalStateException("this is a sizing builder");
@@ -8512,6 +8523,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final int targetShardPages = CsfShard.targetPages();
 		private final StreamingStagePolicy stagePolicy;
 		private final StreamingRange range;
+		private boolean interiorWindow;
 		private final List<CsfShard>[] partitions;
 		private final List<StagingChunk> chunks = new ArrayList<>();
 		private StagingChunk currentChunk;
@@ -8716,7 +8728,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					to++;
 				}
 				boolean isolateLastRow = partition != nextPartition || nextContinuation;
-				if (endOfRange && range.knownTail) {
+				if (endOfRange && !interiorWindow && range.knownTail) {
 					isolateLastRow = partition == range.continuationPartition
 							&& stagedRoot((int) pageOrder[to - 1],
 									CompactCsfPageStatistics.LAST_ROW_AT) == range.continuationRow;
