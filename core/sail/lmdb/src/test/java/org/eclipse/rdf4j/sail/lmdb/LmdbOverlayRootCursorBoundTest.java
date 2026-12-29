@@ -945,6 +945,22 @@ class LmdbOverlayRootCursorBoundTest {
 						AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
 				try (var historical = LmdbAdjacencyReadView.exact(2L, state, null);
 						var latest = LmdbAdjacencyReadView.exact(3L, state, null)) {
+					ContextCatalog observed = mock(ContextCatalog.class, delegatesTo(base.contextCatalog()));
+					try (var seeks = new LmdbDirectNativeAdjacency(historical, PREDICATE, ordinal, plane, sources,
+							observed, Runnable::run, format)) {
+						long run = seeks.find(NEIGHBOR);
+						long graphOrdinal = base.contextCatalog().ordinalForRaw(GRAPH);
+						clearInvocations(observed);
+						assertThat(seeks.lowerBound(run, 0, first, 0)).isZero();
+						assertThat(seeks.lowerBound(run, 1, first, 0)).isOne();
+						assertThat(seeks.lowerBound(run, 0, second, -1)).isEqualTo(2);
+						assertThat(seeks.lowerBound(run, 0, 0, GRAPH)).isZero();
+						assertThat(seeks.lowerBound(run, 3, first, GRAPH)).isEqualTo(3);
+						verify(observed, never()).rawForOrdinal(graphOrdinal);
+						assertThat(seeks.lowerBound(run, 0, first, GRAPH)).isOne();
+						assertThat(seeks.lowerBound(run, 0, second, GRAPH + 1)).isEqualTo(3);
+						assertThat(seeks.contextAt(run, 1)).isEqualTo(GRAPH);
+					}
 					account.refuseKindForTest(MemoryKind.JAVA_METADATA);
 					try (var refused = new LmdbDirectNativeAdjacency(historical, PREDICATE, ordinal, plane, sources,
 							base.contextCatalog(), Runnable::run)) {

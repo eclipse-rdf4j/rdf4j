@@ -1869,7 +1869,7 @@ final class LmdbAdjacencyRunCodec {
 			long mid = (low + high) >>> 1;
 			long midNeighbor = neighborAt(cursor, mid);
 			int cmp = Long.compareUnsigned(midNeighbor, neighbor);
-			if (cmp == 0) {
+			if (cmp == 0 && rawContext != 0) {
 				long midOrdinal = contextOrdinalAt(cursor, mid);
 				long midRaw = midOrdinal == 0 ? 0 : contexts.rawForOrdinal(midOrdinal);
 				cmp = Long.compareUnsigned(midRaw, rawContext);
@@ -2032,7 +2032,7 @@ final class LmdbAdjacencyRunCodec {
 			while (low < high) {
 				long mid = (low + high) >>> 1;
 				int cmp = Long.compareUnsigned(neighborAt(cursor, mid), neighbor);
-				if (cmp == 0) {
+				if (cmp == 0 && rawContext != 0) {
 					cmp = Long.compareUnsigned(contextAt(contexts, cursor, mid), rawContext);
 				}
 				if (cmp < 0) {
@@ -2391,7 +2391,7 @@ final class LmdbAdjacencyRunCodec {
 			long mid = (low + high) >>> 1;
 			long midNeighbor = inPersistent(contexts, node, mid, false);
 			int cmp = Long.compareUnsigned(midNeighbor, neighbor);
-			if (cmp == 0) {
+			if (cmp == 0 && rawContext != 0) {
 				cmp = Long.compareUnsigned(inPersistent(contexts, node, mid, true), rawContext);
 			}
 			if (cmp < 0) {

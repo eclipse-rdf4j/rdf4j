@@ -2469,15 +2469,16 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	@Override
 	public long lowerBound(long runHandle, long fromOffset, long neighbor, long context) {
 		long rawContext = Math.max(0, context);
-		if (materializeNeighbors(runHandle) && materializeContexts(runHandle)) {
+		if (materializeNeighbors(runHandle)) {
 			long low = Math.max(0, fromOffset);
 			long high = cachedCount;
 			while (low < high) {
 				long mid = (low + high) >>> 1;
 				int at = (int) mid;
 				int cmp = Long.compareUnsigned(neighborBuf[at], neighbor);
-				if (cmp == 0) {
-					cmp = Long.compareUnsigned(contextBuf[at], rawContext);
+				// Zero is the unsigned minimum. Only a named graph can move the bound past an equal neighbor.
+				if (cmp == 0 && rawContext != 0) {
+					cmp = Long.compareUnsigned(contextAt(runHandle, mid), rawContext);
 				}
 				if (cmp < 0) {
 					low = mid + 1;
