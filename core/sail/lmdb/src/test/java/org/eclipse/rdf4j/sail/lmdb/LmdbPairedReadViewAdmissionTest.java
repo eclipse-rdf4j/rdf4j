@@ -752,14 +752,14 @@ class LmdbPairedReadViewAdmissionTest {
 			}
 			Arrays.sort(expected);
 
-			// 262144 is the smallest eligible medium domain. Its run cache must fit before
-			// the competing builder arrives. Reserve only across the deferred anchor forecast.
-			// Closing this real reservation at worker entry leaves the actual digit build funded.
+			// The 262144-key domain fits the run cache. Leave less than its 64-byte-per-key
+			// text forecast in the shared account, even when the builder has a child account.
+			// Release the competing reservation at worker entry so digit-only promotion is funded.
 			var previous = direct.publishedStateForTest().base();
 			var values = backing.valueStore();
 			try {
 				ApplierStepping.holdBuildAfterScan(direct);
-				try (var pressure = account.tryCharge(MemoryKind.BUILD_COUNTERS, account.availableBytes() * 3 / 4)) {
+				try (var pressure = account.tryCharge(MemoryKind.BASE, account.availableBytes() - (8L << 20))) {
 					assertNotNull(pressure);
 					values.beforeLexicalWorkerForTest = pressure::close;
 					ApplierStepping.stepUntil(direct, () -> !direct.buildInFlightForTest(), "publish held scan");
