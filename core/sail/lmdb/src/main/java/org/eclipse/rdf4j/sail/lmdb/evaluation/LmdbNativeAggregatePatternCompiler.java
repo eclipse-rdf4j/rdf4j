@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 
 @Experimental
@@ -64,6 +65,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	private NativeLmdbQuerySource.IndexAccessProfile accessProfile;
 	private boolean accessProfileCaptured;
 	private PatternPlan.RunDegree lastPositiveRun;
+	private PatternPlan.RunDegree priorPositiveRun;
 
 	static boolean exactEmptyPruningEnabled() {
 		return LmdbRuntimeProperties.active().adjacencyExactEmptyPruningEnabled();
@@ -688,6 +690,12 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				&& !(contextTerm.isConstant() && contextTerm.constant == NULL_CONTEXT_ID);
 	}
 
+	private static boolean sameRun(PatternPlan.RunDegree run, SnapshotScope scope, long predicate, long key,
+			boolean bySubject) {
+		return run != null && run.scope() == scope && run.predicate() == predicate && run.key() == key
+				&& run.bySubject() == bySubject;
+	}
+
 	private PatternPlan.Population pruningPopulation(Term s, Term p, Term o) {
 		if (!p.isConstant() || p.constant <= 0L || !exactEmptyPruningEnabled()) {
 			return PatternPlan.Population.UNKNOWN;
@@ -695,14 +703,18 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		long rows = source.exactPredicateCount(p.constant).orElse(-1L);
 		boolean oneKey = rows != 0 && (s.isConstant() != o.isConstant());
 		var scope = oneKey ? PatternPlan.RunDegree.scopeOf(source) : null;
-		// Adjacent patterns can have independent variables on the same fixed run. Keep one pinned all-quad
-		// degree, never a miss or the graph-specific output cardinality of the previous pattern.
+		// Two fixed runs can alternate across join or UNION arms. Keep their pinned all-quad degrees,
+		// never misses or graph-specific result counts.
 		long key = s.isConstant() ? s.constant : o.constant;
-		var previous = lastPositiveRun;
-		if (scope != null && previous != null && previous.scope() == scope && previous.predicate() == p.constant
-				&& previous.bySubject() == s.isConstant() && previous.key() == key) {
-			return new PatternPlan.Population(rows, s.isConstant() ? previous.count() : -1L,
-					o.isConstant() ? previous.count() : -1L, previous);
+		if (scope != null) {
+			var previous = lastPositiveRun;
+			if (!sameRun(previous, scope, p.constant, key, s.isConstant())) {
+				previous = priorPositiveRun;
+			}
+			if (sameRun(previous, scope, p.constant, key, s.isConstant())) {
+				return new PatternPlan.Population(rows, s.isConstant() ? previous.count() : -1L,
+						o.isConstant() ? previous.count() : -1L, previous);
+			}
 		}
 		long outgoing = rows != 0 && s.isConstant() && s.constant > 0L
 				? source.exactDegree(p.constant, s.constant, true).orElse(-1L)
@@ -715,6 +727,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				? new PatternPlan.RunDegree(scope, p.constant, key, s.isConstant(), degree)
 				: null;
 		if (run != null && degree > 0) {
+			priorPositiveRun = lastPositiveRun;
 			lastPositiveRun = run;
 		}
 		return new PatternPlan.Population(rows, outgoing, incoming, run);

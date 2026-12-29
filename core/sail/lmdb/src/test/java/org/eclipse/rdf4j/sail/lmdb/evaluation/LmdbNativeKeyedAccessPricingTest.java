@@ -101,6 +101,27 @@ class LmdbNativeKeyedAccessPricingTest {
 	}
 
 	@Test
+	void interleavedPositiveRunsAreReadOncePerPinnedReader() {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
+				mock(LmdbNativeEvaluationStrategy.class), source);
+		for (int i = 0; i < 3; i++) {
+			assertThat(planner.compileStatementPattern(runPattern("a" + i, true)).staticEstimate).isEqualTo(3D);
+			assertThat(planner.compileStatementPattern(runPattern("b" + i, false)).staticEstimate).isEqualTo(17D);
+		}
+		verify(source).exactDegree(P, K, true);
+		verify(source).exactDegree(P, K, false);
+
+		when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+		when(source.exactDegree(P, K, true)).thenReturn(OptionalLong.of(9L));
+		assertThat(planner.compileStatementPattern(runPattern("c", true)).staticEstimate).isEqualTo(9D);
+		verify(source, times(2)).exactDegree(P, K, true);
+	}
+
+	@Test
 	void pinnedDegreeReuseRequiresTheSameDirectionAndReaderIdentity() {
 		var source = source();
 		var metadata = mock(AccessMetadata.class);
