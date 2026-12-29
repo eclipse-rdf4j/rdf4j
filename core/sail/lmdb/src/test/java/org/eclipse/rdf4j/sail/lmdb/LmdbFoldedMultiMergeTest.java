@@ -66,6 +66,122 @@ class LmdbFoldedMultiMergeTest {
 		assertThat(frameHeaders(account)).isEqualTo((roots - 1) / 4096);
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 4097, 3 * 4097, 16 * 4096 })
+	void boundedStripedWorkersSealEachOutputFrameOnlyOnce(int roots) {
+		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+		long weight = 0;
+		LmdbLanguageHistogram.Worker next = null;
+		for (int lane = 0; lane < 3; lane++) {
+			next = new LmdbLanguageHistogram.Worker(account, 4, next, slot -> 1L << 23,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL), slot -> false, 0, Long.MAX_VALUE);
+			var part = next.characters(1);
+			for (int ordinal = lane + 1; ordinal <= roots; ordinal += 3) {
+				part.add(ValueIds.createId(ValueIds.T_LITERAL, ordinal), TEXT, 3, 3, lane + 1);
+				weight += lane + 1;
+			}
+			part.sealPostings();
+		}
+		clearInvocations(account);
+		try (var workers = next; var result = workers.combineCharacters(1, weight)) {
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(weight);
+			checkIds(result, roots);
+			var ids = new long[4096];
+			int tail = result.candidateBatches("abc", true, null).applyAsInt(ids);
+			assertThat(tail).isEqualTo((roots - 1) % 4096 + 1);
+			assertThat(ids[tail - 1]).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, roots));
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(frameHeaders(account)).isEqualTo((roots - 1) / 4096);
+	}
+
+	@Test
+	void boundedUnequalPeersUseSinglePassAfterStripedPublication() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		char[] both = "abcd".toCharArray();
+		LmdbLanguageHistogram.Worker next = null;
+		for (int lane = 0; lane < 3; lane++) {
+			next = new LmdbLanguageHistogram.Worker(account, 4, next, slot -> 1L << 23,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL), slot -> false, 0, Long.MAX_VALUE);
+			var part = next.characters(1);
+			for (int i = lane + 1; i <= 12001; i += 3) {
+				char[] label = i == 12001 ? TEXT : both;
+				part.add(ValueIds.createId(ValueIds.T_LITERAL, i), label, label.length, label.length, 1);
+			}
+			part.sealPostings();
+		}
+		try (var workers = next; var result = workers.combineCharacters(1, 12001)) {
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(12001);
+			assertThat(result.trigram(0x5000_0000_0062_6364L)).isEqualTo(12000);
+			checkIds(result, 12001);
+			checkIds(result, "abcd", 12000);
+			var profile = result.profile("abcd", true);
+			assertThat(profile.minimumReads()).isEqualTo(12001);
+			assertThat(profile.sortUnits()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void disjointBoundedWorkersSpliceWithoutSealingNewFrames() {
+		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+		int rows = 4097;
+		LmdbLanguageHistogram.Worker next = null;
+		for (int lane : new int[] { 1, 0, 2 }) {
+			next = new LmdbLanguageHistogram.Worker(account, 4, next, slot -> 1L << 23,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL), slot -> false, 0, Long.MAX_VALUE);
+			var part = next.characters(1);
+			for (int i = 1; i <= rows; i++) {
+				part.add(ValueIds.createId(ValueIds.T_LITERAL, lane * rows + i), TEXT, 3, 3, lane + 1);
+			}
+			part.sealPostings();
+		}
+		clearInvocations(account);
+		try (var workers = next; var result = workers.combineCharacters(1, 6L * rows)) {
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(6L * rows);
+			checkIds(result, 3 * rows);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(frameHeaders(account)).isZero();
+	}
+
+	@Test
+	void repeatedShortWorkersCanCollapseToOneArrayWithoutLosingWeight() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int rows = 1366;
+		try (var workers = repeated(account, 3, rows); var result = workers.combineCharacters(1, 6L * rows)) {
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(6L * rows);
+			var ids = result.candidates("abc", true);
+			assertThat(ids).hasSize(rows);
+			for (int i = 0; i < rows; i++) {
+				assertThat(ids[i]).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, i + 1));
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void overlappingBoundedWorkersKeepDistinctMembershipAndAllWeights() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int rows = 4097;
+		LmdbLanguageHistogram.Worker next = null;
+		for (int lane = 0; lane < 3; lane++) {
+			next = new LmdbLanguageHistogram.Worker(account, 4, next, slot -> 1L << 23,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL), slot -> false, 0, Long.MAX_VALUE);
+			var part = next.characters(1);
+			for (int i = 1; i <= rows; i++) {
+				part.add(ValueIds.createId(ValueIds.T_LITERAL, lane * 1024 + i), TEXT, 3, 3, lane + 1);
+			}
+			part.sealPostings();
+		}
+		try (var workers = next; var result = workers.combineCharacters(1, 6L * rows)) {
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(6L * rows);
+			checkIds(result, rows + 2048);
+			assertThat(result.profile("abc", true).maximumIds()).isEqualTo(rows + 2048);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static long frameHeaders(LmdbAdjacencyMemoryAccount account) {
 		// Each packed native frame reserves a 256-byte header. Count only publication work.
 		return mockingDetails(account).getInvocations()
@@ -172,26 +288,28 @@ class LmdbFoldedMultiMergeTest {
 		return retained;
 	}
 
-	@Test
-	void duplicateWorkersKeepEachIdOnceAndAllWeights() {
+	@ParameterizedTest
+	@ValueSource(ints = { 4097, REPEATED })
+	void duplicateWorkersKeepEachIdOnceAndAllWeights(int rows) {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
-		try (var workers = repeated(account)) {
-			checkRepeated(workers);
+		try (var workers = repeated(account, 3, rows)) {
+			checkRepeated(workers, rows);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	@Test
-	void groupScratchRefusalFallsBackBeforeConsumingAnyInput() {
+	@ParameterizedTest
+	@ValueSource(ints = { 4097, REPEATED })
+	void groupScratchRefusalFallsBackBeforeConsumingAnyInput(int rows) {
 		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
-		try (var workers = repeated(account)) {
-			long perLane = 64L + 128L + 16L * Long.BYTES + 24L + Long.SIZE * Long.BYTES;
+		try (var workers = repeated(account, 3, rows)) {
+			long perLane = 64L + 128L + (long) (rows / 4096) * Long.BYTES + 24L + Long.SIZE * Long.BYTES;
 			var refused = new AtomicBoolean();
 			doAnswer(call -> {
 				refused.set(true);
 				return null;
 			}).when(account).tryChargeSearch(32L + 3 * perLane);
-			checkRepeated(workers);
+			checkRepeated(workers, rows);
 			assertThat(refused).isTrue();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
@@ -209,15 +327,16 @@ class LmdbFoldedMultiMergeTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	@Test
-	void refusedFirstTailLeavesInputsForOrdinaryMerge() {
+	@ParameterizedTest
+	@ValueSource(ints = { 4097, REPEATED })
+	void refusedFirstTailLeavesInputsForOrdinaryMerge(int rows) {
 		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
-		try (var workers = repeated(account)) {
+		try (var workers = repeated(account, 3, rows)) {
 			var attempts = new AtomicInteger();
 			doAnswer(call -> attempts.incrementAndGet() == 1 ? null : call.callRealMethod())
 					.when(account)
 					.tryChargeSearch(longThat(bytes -> bytes >= 4096 * Integer.BYTES));
-			checkRepeated(workers);
+			checkRepeated(workers, rows);
 			assertThat(attempts.get()).isGreaterThan(1);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
@@ -241,7 +360,7 @@ class LmdbFoldedMultiMergeTest {
 				}
 				return call.callRealMethod();
 			}).when(account).tryChargeSearch(anyLong());
-			checkRepeated(workers);
+			checkRepeated(workers, REPEATED);
 			assertThat(refused).hasValue(2);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
@@ -267,10 +386,11 @@ class LmdbFoldedMultiMergeTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	@Test
-	void interruptionWhileSealingReleasesScratchAndKeepsInputs() {
+	@ParameterizedTest
+	@ValueSource(ints = { 4097, REPEATED })
+	void interruptionWhileSealingReleasesScratchAndKeepsInputs(int rows) {
 		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
-		try (var workers = repeated(account)) {
+		try (var workers = repeated(account, 3, rows)) {
 			var interrupted = new AtomicBoolean();
 			doAnswer(call -> {
 				if (interrupted.compareAndSet(false, true)) {
@@ -279,11 +399,11 @@ class LmdbFoldedMultiMergeTest {
 				return call.callRealMethod();
 			}).when(account).tryChargeSearch(256L);
 			try {
-				assertThrows(CancellationException.class, () -> workers.combineCharacters(1, 6L * REPEATED));
+				assertThrows(CancellationException.class, () -> workers.combineCharacters(1, 6L * rows));
 			} finally {
 				Thread.interrupted();
 			}
-			checkRepeated(workers);
+			checkRepeated(workers, rows);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -306,15 +426,19 @@ class LmdbFoldedMultiMergeTest {
 		return next;
 	}
 
-	private static void checkRepeated(LmdbLanguageHistogram.Worker workers) {
-		try (var result = workers.combineCharacters(1, 6L * REPEATED)) {
-			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(6L * REPEATED);
-			checkIds(result, REPEATED);
+	private static void checkRepeated(LmdbLanguageHistogram.Worker workers, int rows) {
+		try (var result = workers.combineCharacters(1, 6L * rows)) {
+			assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(6L * rows);
+			checkIds(result, rows);
 		}
 	}
 
 	private static void checkIds(LmdbCharacterSummary result, int roots) {
-		var stream = result.candidateBatches("abc", true, null);
+		checkIds(result, "abc", roots);
+	}
+
+	private static void checkIds(LmdbCharacterSummary result, String needle, int roots) {
+		var stream = result.candidateBatches(needle, true, null);
 		assertThat(stream).isNotNull();
 		var seen = new BitSet();
 		var ids = new long[4096];

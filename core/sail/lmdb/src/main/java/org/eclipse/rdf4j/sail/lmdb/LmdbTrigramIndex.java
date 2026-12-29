@@ -3506,9 +3506,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					scratchBytes += 24L + Long.SIZE * Long.BYTES;
 				}
 			}
-			// Leave disjoint histories to zero-copy splicing and small lists to bounded replay.
-			// The first worker may have only a short tail overlapping much longer peers.
-			if (!multiBatch || Long.compareUnsigned(lower, upper) >= 0 || entries <= (long) MAX_BATCHES * POSTING_LIMIT
+			// Leave disjoint histories to splicing and a single batch to replay. Even short
+			// striped lanes can form several batches whose peers benefit from ordered seeks.
+			// Keep the existing sealed-input requirement beyond the bounded duplicate pass.
+			if (entries <= POSTING_LIMIT || Long.compareUnsigned(lower, upper) >= 0
+					|| !multiBatch && entries > (long) MAX_BATCHES * POSTING_LIMIT
 					|| entries > (long) (Integer.MAX_VALUE - 1) * POSTING_LIMIT) {
 				return 0;
 			}
