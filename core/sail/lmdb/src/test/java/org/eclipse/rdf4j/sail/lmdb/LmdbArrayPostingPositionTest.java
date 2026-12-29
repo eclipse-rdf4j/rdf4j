@@ -174,6 +174,29 @@ class LmdbArrayPostingPositionTest {
 				assertTrue(consumed == 16 || consumed == 17, "unexpected number of resolved IDs: " + consumed);
 			}
 
+			// Four IDs overlap the 255-entry array and the 4162-entry stream. One ID has two subjects.
+			for (String suffix : new String[] { "", " LIMIT 1" }) {
+				boolean all = suffix.isEmpty();
+				var query = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:q> ?o "
+						+ "FILTER(CONTAINS(STR(?o),'qzx') || CONTAINS(STR(?o),'vwx')) }" + suffix);
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				try (var result = query.evaluate()) {
+					var rows = result.stream().toList();
+					assertEquals(all ? 4414 : 1, rows.size());
+					assertEquals(rows.size(), rows.stream().distinct().count());
+					assertTrue(rows.stream().allMatch(row -> {
+						String text = row.getValue("o").stringValue();
+						return text.contains("qzx") || text.contains("vwx");
+					}));
+				}
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertEquals(1, work(plan, "lexicalCandidateScansActual"), plan::toString);
+				assertEquals(all ? 4417 : 255, work(plan, "lexicalUnionInputIdsActual"));
+				assertEquals(all ? 4 : 0, work(plan, "lexicalUnionDuplicatesActual"));
+				assertEquals(all ? 4413 : 1, work(plan, "lexicalResolvedHandlesActual"));
+			}
+
 			// A segmented unpriced anchor has no posting price. Resolve only the first visible object under LIMIT.
 			for (String suffix : new String[] { "", " LIMIT 1" }) {
 				var query = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:p> ?o "

@@ -4086,8 +4086,7 @@ final class LmdbNativeLexicalCandidates {
 				SmallUnion mask) {
 			var cancellation = row.cursorCancellation();
 			cancellation.checkpointNow();
-			// A small list has no guarantee of covered lookups. Copy before opening the peer,
-			// then preflight every handle before either input can affect a row or a filter.
+			// A small list can be borrowed. Copy before opening the peer.
 			int capacity = (int) left.profile.maximumIds();
 			long[] retained = new long[capacity];
 			int prefix = 0;
@@ -4119,7 +4118,11 @@ final class LmdbNativeLexicalCandidates {
 			// Keep the original prefix intact for duplicate suppression on the next batch.
 			System.arraycopy(retained, 0, candidates.ids, 0, prefix);
 			int visible = mask == null ? prefix : mask.restrict(candidates.ids, prefix, row);
-			for (int i = 0; i < visible; i++) {
+			// The pinned mapper covers both arms, including later refills. Resolve only consumed
+			// survivors. Otherwise preflight the small list before a filter or row can escape.
+			candidates.lazyRank = LmdbLiteralPostingLookup.borrow(view);
+			int preflight = candidates.lazyRank == null ? visible : 0;
+			for (int i = 0; i < preflight; i++) {
 				row.cancellation.poll(i);
 				long id = candidates.ids[i];
 				long handle = view.find(id);
@@ -4133,7 +4136,7 @@ final class LmdbNativeLexicalCandidates {
 				cancellation.checkpointNow();
 			}
 			candidates.size = visible;
-			candidates.checkedBatch = visible > 0;
+			candidates.checkedBatch = preflight > 0;
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 			if (prefix > 0) {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", visible);
