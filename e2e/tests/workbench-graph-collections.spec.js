@@ -763,6 +763,50 @@ test('expanding an item the card does not show gives it a row between the rows a
     expect(pageErrors).toEqual([]);
 });
 
+test('a list card that grows with an expansion moves the card below it out of the way', async ({ page }) => {
+    const books = Array.from({ length: 12 }, (_, i) => ['book' + i, 'Book ' + (i + 1), i === 8 ? 'Author 9' : '']);
+    const { pageErrors } = await openGraph(page, readingOrder(books),
+        { held: false, expansion: [binding(uri(EX + 'book6'), EX + 'writtenBy', uri(EX + 'late'))] });
+    const list = node(page, '<_:reading-1>'), below = node(page, EX + 'book8-author');
+    await settledPath(relation(page, EX + 'book8', EX + 'writtenBy', EX + 'book8-author'));
+    // The outline of a card: WebKit counts the shadow in the box of the whole group.
+    const outline = (item) => item.locator('rect').first().boundingBox();
+    const from = await outline(below), over = await outline(list);
+    const x = Math.round(from.x + from.width / 2), y = Math.round(from.y + from.height / 2);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(Math.round(over.x + over.width / 2), Math.round(over.y + over.height + from.height / 2 + 8), { steps: 8 });
+    await page.mouse.up();
+    const gap = async () => {
+        const [top, bottom] = [await outline(list), await outline(below)];
+        return Math.max(bottom.y - top.y - top.height, bottom.x - top.x - top.width, top.x - bottom.x - bottom.width, top.y - bottom.y - bottom.height);
+    };
+    await expect.poll(gap).toBeLessThan(20);
+    const details = await inspect(page, '<_:reading-1>');
+    await details.locator('[data-member-position="7"]').click();
+    await page.locator('.node-details').getByRole('button', { name: 'Expand' }).click();
+    await expect(row(list, 7)).toHaveCount(1);
+    await expect.poll(gap).toBeGreaterThan(0);
+    expect(pageErrors).toEqual([]);
+});
+
+test('the class link of a further row is drawn from that row while its item is pointed at', async ({ page }) => {
+    const books = Array.from({ length: 9 }, (_, i) => ['book' + i, 'Book ' + (i + 1), '']);
+    const { pageErrors } = await openGraph(page, [...readingOrder(books),
+        ...books.map(([id]) => binding(uri(EX + id), RDF + 'type', uri(EX + 'Book')))]);
+    await page.getByRole('button', { name: 'Show values and types as nodes' }).click();
+    const list = node(page, '<_:reading-1>');
+    await expect(list.locator('.collection-member')).toHaveCount(9);
+    const typeLinks = page.locator(`.edge[data-edge-id*="${RDF}type"]`);
+    await expect(typeLinks).toHaveCount(4);
+    await expect(page.locator('.class-link')).toHaveCount(0);
+    await row(list, 7).hover();
+    await expect(page.locator('.class-link')).toHaveCount(1);
+    await expect(page.locator('.class-link title')).toContainText('Book 7');
+    await assertAtRow(page.locator('.class-links'), row(list, 7), false);
+    expect(pageErrors).toEqual([]);
+});
+
 test('paths use RDF endpoints for both a row relationship and a path through the hidden spine', async ({ page }) => {
     await openGraph(page);
     // The details card a click opens lies over Project and takes clicks once it has arrived, so a Shift-click reaches

@@ -492,14 +492,19 @@ function projectionTopology(
     }
     return chosen;
   };
+  /** The items that "Show connections" links to the card: the next ones after its first rows. */
+  const askedFor = (entries: readonly CollectionEntry[]) => entries.slice(COLLECTION_PREVIEW_LIMIT, 2 * COLLECTION_PREVIEW_LIMIT);
   const rowEntries = new Map<string, CollectionEntry[]>();
   if (!linkEvery) for (const headId of entriesByHead.keys()) {
     rowEntries.set(headId, shownEntries(headId, COLLECTION_PREVIEW_LIMIT, COLLECTION_EXTRA_ROW_LIMIT));
   }
+  const drawn = new Set(base.nodes.map((node) => node.id));
   for (const [headId, entries] of entriesByHead) {
     const byMember = new Map<string, { positions: number[]; cellIds: string[] }>();
+    // An item that is drawn and has a row is joined to that row below, or to the summary card of a large graph.
+    const joinedBelow = new Set((rowEntries.get(headId) ?? []).map((entry) => entry.memberId).filter((id) => drawn.has(id)));
     const links = linkEvery ? shownEntries(headId, COLLECTION_LINK_LIMIT, COLLECTION_LINK_LIMIT)
-      : style === "card" && connected.has(headId) ? entries.slice(COLLECTION_PREVIEW_LIMIT, 2 * COLLECTION_PREVIEW_LIMIT) : [];
+      : style === "card" && connected.has(headId) ? askedFor(entries).filter((entry) => !joinedBelow.has(entry.memberId)) : [];
     for (const entry of links) {
       // The optional overlay reveals the next page of off-card occurrences. Rows already have real ports.
       // A list without rows links every item instead, up to a bound.
@@ -766,7 +771,6 @@ function projectionTopology(
   // mentioned in it is a plain link, drawn like any other.
   const joined = (memberId: string) => style === "linked" || overview || keptOut.has(memberId) && !memberRows.has(memberId);
   if (style === "linked" || style === "card") {
-    const drawn = new Set(base.nodes.map((node) => node.id));
     // The links a list already has (the further items a connected card reaches for) are not drawn twice.
     const linkedBefore = new Set(memberships.map((edge) => JSON.stringify([edge.source, edge.target])));
     for (const headId of collapsedHeads) {
@@ -788,10 +792,11 @@ function projectionTopology(
       }
       // The card says how many items are in the details only: those it has no link to.
       if (overview && style === "card" && linkedItems) linkedCounts.set(headId, linkedItems);
+      const asked = new Set(connected.has(headId) ? askedFor(entriesByHead.get(headId) ?? []).map((entry) => entry.memberId) : []);
       for (const [memberId, member] of byMember) {
         const position = rowOf.get(memberId);
         const join = membershipEdge(headId, memberId, member);
-        if (style === "card" && !overview && leadsBack(memberId, headId)) join.collection = { ...join.collection!, mention: true };
+        if (style === "card" && !overview && !asked.has(memberId) && leadsBack(memberId, headId)) join.collection = { ...join.collection!, mention: true };
         edges.push({ ...join, ...(position !== undefined && { sourceRow: { headId, memberId, position } }) });
       }
     }

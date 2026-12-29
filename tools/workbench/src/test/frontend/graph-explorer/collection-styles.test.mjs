@@ -211,6 +211,25 @@ test("card: an item further down that several lists hold keeps its node and is j
   assert.deepEqual(joins, [["cell0", "urn:m6", 6], ["other0", "urn:m6", 6]]);
 });
 
+test("card: showing the connections of a list leaves the links of the items that have a row at their rows", () => {
+  const raw = graphOf([...list(numbered(8)), ...list(["urn:s", "urn:m6"], "other", "urn:second"), ...about(6)]);
+  const analysis = analyzeCollections(raw);
+  const joins = (options) => projectCollections(raw, analysis, options).graph.edges.filter((e) => e.collection && e.source === "cell0")
+    .map((e) => [e.target, e.sourceRow?.position]).sort();
+  assert.deepEqual(joins({}), [["urn:m6", 6]]);
+  assert.deepEqual(joins({ connectedHeads: new Set(["cell0"]) }),
+    [["urn:m5", undefined], ["urn:m6", 6], ["urn:m7", undefined], ["urn:m8", undefined]]);
+});
+
+test("card: an item that leads back to its list is linked to its row for good while the connections are shown", () => {
+  const raw = graphOf([...list(numbered(8)), edge("urn:m6", "urn:partOf", "urn:owner", "part of")]);
+  const analysis = analyzeCollections(raw);
+  const join = (options) => projectCollections(raw, analysis, options).graph.edges.find((e) => e.collection && e.target === "urn:m6");
+  assert.equal(join({}).collection.mention, true, "a mention is drawn only when it is pointed at");
+  const asked = join({ connectedHeads: new Set(["cell0"]) });
+  assert.deepEqual([asked.sourceRow?.position, asked.collection.mention], [6, undefined]);
+});
+
 test("card: the extra rows are bounded, and the items beyond them are joined to the card", () => {
   const extra = COLLECTION_EXTRA_ROW_LIMIT, last = 4 + extra + 2;
   const raw = graphOf([...list(numbered(last)), ...about(...Array.from({ length: extra + 2 }, (_, i) => i + 5))]);
