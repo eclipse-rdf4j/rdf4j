@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.function.IntToLongFunction;
 import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
@@ -1693,6 +1694,16 @@ public interface NativeLmdbQuerySource {
 			/** False leaves the entire last batch of IDs for lazy lookup. Ignore all handle lanes in that case. */
 			default boolean hasResolvedHandles() {
 				return true;
+			}
+
+			/**
+			 * Optional lazy handle resolver for bounded scans. Each lane belongs only to the latest successful ID batch
+			 * on this binding. Null leaves lookup to the consumer. Never forward through a wrapper that changes lane
+			 * order or combines batches.
+			 */
+			@InternalUseOnly
+			default IntToLongFunction borrowLaneLookup() {
+				return null;
 			}
 
 			/** Number of handles obtained by ordered merge in the last resolved batch, for telemetry only. */

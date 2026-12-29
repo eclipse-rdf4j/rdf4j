@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.IntToLongFunction;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
@@ -1513,6 +1514,7 @@ final class LmdbNativeLexicalCandidates {
 	private final ToIntFunction<long[]> batches;
 	private ResolvedLexicalBatches resolved;
 	private LongUnaryOperator lazyRank;
+	private IntToLongFunction lazyLane;
 	private ProbeWork probes;
 	private boolean checkedBatch;
 	private long languageKey;
@@ -4722,6 +4724,10 @@ final class LmdbNativeLexicalCandidates {
 			if (row.remainingDemand().bounded()) {
 				// A LIMIT may stop inside the first batch. Resolve only consumed IDs on the pinned view.
 				result.lazyRank = LmdbLiteralPostingLookup.borrow(view);
+				if (result.lazyRank == null) {
+					// A compact posting retains its own ranks even without a general ID-to-rank map.
+					result.lazyLane = stream.borrowLaneLookup();
+				}
 			} else {
 				result.resolved = stream;
 			}
@@ -5220,6 +5226,7 @@ final class LmdbNativeLexicalCandidates {
 	private static final class ProbeWork {
 		long roots;
 		long unlocated;
+		long streamFinds;
 		long verified;
 		long pageRuns;
 		long transitions;
@@ -5247,6 +5254,7 @@ final class LmdbNativeLexicalCandidates {
 		if (probes != null) {
 			var target = row.telemetryTarget;
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbeRootsActual", probes.roots);
+			LmdbNativeExplain.addObservedMetric(target, "lexicalProbeStreamFindsActual", probes.streamFinds);
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbeUnlocatedRootsActual", probes.unlocated);
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbePageRunsActual", probes.pageRuns);
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbePageTransitionsActual", probes.transitions);
@@ -5336,10 +5344,13 @@ final class LmdbNativeLexicalCandidates {
 				}
 			}
 			row.cancellation.poll(index);
-			if (lazyRank != null) {
-				handles[index] = lazyRank.applyAsLong(ids[index]);
+			if (lazyRank != null || lazyLane != null) {
+				handles[index] = lazyLane == null ? lazyRank.applyAsLong(ids[index]) : lazyLane.applyAsLong(index);
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalResolvedHandlesActual", 1);
 			} else if (batches != null && !checkedBatch) {
+				if (probes != null) {
+					probes.streamFinds++;
+				}
 				handles[index] = view.find(ids[index]);
 			}
 			if (handles[index] == NativeAdjacency.NOT_FOUND) {

@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ResolvedLexicalBatches;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -136,9 +137,14 @@ class LmdbCompactStreamingTest {
 				assertThat(profile.maximumIds()).isGreaterThan(4096);
 				assertThat(old.lexicalCandidates("msø", false)).isNull();
 				assertThat(old.lexicalCandidateBatches("other", false, null)).isNull();
-				var cursor = old.lexicalCandidateBatches("msø", false, null);
+				var cursor = (ResolvedLexicalBatches) old.lexicalCandidateBatches("msø", false, null);
+				var lanes = cursor.borrowLaneLookup();
+				assertThat(lanes).isNotNull();
+				assertThatThrownBy(() -> lanes.applyAsLong(0)).isInstanceOf(IndexOutOfBoundsException.class);
 				var buffer = new long[LmdbLexicalChanges.BATCH_SIZE];
 				assertThat(cursor.applyAsInt(buffer)).isEqualTo(4096);
+				assertThat(lanes.applyAsLong(0)).isEqualTo(old.find(buffer[0]));
+				assertThat(lanes.applyAsLong(4095)).isEqualTo(old.find(buffer[4095]));
 				var seen = new HashSet<Long>();
 				for (long id : buffer) {
 					assertThat(seen.add(id)).isTrue();
@@ -182,6 +188,9 @@ class LmdbCompactStreamingTest {
 					addedId = values.getId(added);
 					assertThat(addedId).isNotEqualTo(removedId);
 					checkVisible(c, label, query, 4097);
+					var overlay = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(work(overlay, "lexicalResolvedHandlesActual")).isZero();
+					assertThat(work(overlay, "lexicalProbeStreamFindsActual")).isPositive();
 					assertThat(work(query.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
 							"lexicalCompactPostingCursorsActual")).isOne();
 				} finally {
@@ -191,11 +200,17 @@ class LmdbCompactStreamingTest {
 				assertThat(direct.publishedStateForTest().baseRevision()).isGreaterThan(start);
 				checkVisible(c, label, query, 4097);
 
+				// The pinned stream still refers to the original key domain and the last returned batch.
+				assertThat(lanes.applyAsLong(4095)).isEqualTo(old.find(buffer[4095]));
 				for (int n; (n = cursor.applyAsInt(buffer)) > 0;) {
+					int end = n;
+					assertThatThrownBy(() -> lanes.applyAsLong(end)).isInstanceOf(IndexOutOfBoundsException.class);
 					for (int i = 0; i < n; i++) {
+						assertThat(lanes.applyAsLong(i)).isEqualTo(old.find(buffer[i]));
 						assertThat(seen.add(buffer[i])).isTrue();
 					}
 				}
+				assertThatThrownBy(() -> lanes.applyAsLong(0)).isInstanceOf(IndexOutOfBoundsException.class);
 				assertThat(seen).hasSize((int) profile.maximumIds()).contains(removedId).doesNotContain(addedId);
 				assertThat(old.size(old.find(removedId))).isOne();
 			}

@@ -18,6 +18,7 @@ import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.function.IntToLongFunction;
 import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
@@ -334,6 +335,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		private final ImmutablePagedQuadCsfIndex.KeyDomain keys = baseKeys;
 		private final long boundPredicate = predicate;
 		private int merged = -1;
+		private int lanes;
 		private boolean checkedLayout;
 		private LongUnaryOperator references;
 		private long firstLiteral;
@@ -357,7 +359,21 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		@Override
 		public int applyAsInt(long[] ids) {
 			checkBinding();
-			return source.applyAsInt(ids);
+			lanes = source.applyAsInt(ids);
+			return lanes;
+		}
+
+		@Override
+		public IntToLongFunction borrowLaneLookup() {
+			checkBinding();
+			if (ranks == null || !ranks.covers(base.eager(basePredicateOrdinal, plane), keys.keyCount())) {
+				return null;
+			}
+			var pinned = keys.ordinalReferences();
+			return lane -> {
+				checkBinding();
+				return postingHandle(pinned, ranks.rank(Objects.checkIndex(lane, lanes)));
+			};
 		}
 
 		@Override

@@ -142,7 +142,16 @@ class LmdbCompactCoverageTest {
 		checkCompactRanks(dir, true);
 	}
 
+	@Test
+	void boundedCompactStreamUsesPinnedLanesAcrossDictionaryGaps(@TempDir File dir) throws Exception {
+		checkCompactRanks(dir, true, true);
+	}
+
 	private static void checkCompactRanks(File dir, boolean shared) throws Exception {
+		checkCompactRanks(dir, shared, false);
+	}
+
+	private static void checkCompactRanks(File dir, boolean shared, boolean gaps) throws Exception {
 		var seed = new SailRepository(
 				new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(false)));
 		var expected = new ArrayList<List<Value>>();
@@ -156,6 +165,9 @@ class LmdbCompactCoverageTest {
 			for (int i = 0; i < 65536; i++) {
 				var value = vf.createLiteral((i >= 61036 ? "Tromsø-" : "other-") + i, "no");
 				c.add(item, label, value);
+				if (gaps && i % 256 == 0) {
+					c.add(item, vf.createIRI("urn:other"), vf.createLiteral("hole-" + i, "no"));
+				}
 				if (shared) {
 					c.add(sibling, alias, value);
 				}
@@ -200,6 +212,29 @@ class LmdbCompactCoverageTest {
 					long right = base.bindPredicate(values.getId(vf.createIRI("urn:alias")));
 					int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 					assertThat(base.eager(left, plane).characters).isSameAs(base.eager(right, plane).characters);
+				}
+				if (gaps) {
+					long alias = store.getBackingStore().valueStore().getId(c.getValueFactory().createIRI("urn:alias"));
+					try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision());
+							var view = direct.adjacency(pin, alias, false, true)) {
+						assertThat(LmdbLiteralPostingLookup.borrow(view)).isNull();
+					}
+					var limited = (SailTupleQuery) c.prepareTupleQuery(
+							"SELECT ?s ?o WHERE { ?s <urn:alias> ?o FILTER(CONTAINS(STR(?o), 'msø')) } LIMIT 3");
+					limited.setIncludeInferred(false);
+					limited.setLmdbResultCacheRequested(false);
+					try (var result = limited.evaluate()) {
+						var rows = result.stream().map(row -> List.of(row.getValue("s"), row.getValue("o"))).toList();
+						assertThat(rows).hasSize(3).doesNotHaveDuplicates();
+						assertThat(expected).containsAll(rows);
+					}
+					var prefix = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(work(prefix, "lexicalCompactPostingIdsActual")).isEqualTo(3);
+					assertThat(work(prefix, "lexicalProbeStreamFindsActual")).isZero();
+					assertThat(work(prefix, "lexicalProbeRootsActual")).isEqualTo(3);
+					assertThat(work(prefix, "lexicalProbeValuesVerifiedActual")).isEqualTo(3);
+					assertThat(work(prefix, "lexicalResolvedHandlesActual")).as("pinned posting ranks, fresh=%s", fresh)
+							.isEqualTo(3);
 				}
 				String predicate = shared ? "urn:alias" : "urn:label";
 				var query = (SailTupleQuery) c.prepareTupleQuery(
