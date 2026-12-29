@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -116,6 +117,27 @@ class LmdbUnicodeQueryAccessTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 	void restoreReportsDeferredPricing(@TempDir File directory) throws Exception {
+		verifyRestoredPricing(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void pricesReplacementDuringOrdinaryRestore(@TempDir File directory) throws Exception {
+		verifyRestoredPricing(directory, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireExistingPostings", value = "true")
+	void pricesVerifiedCompanionOverStalePrimary(@TempDir File directory) throws Exception {
+		verifyRestoredPricing(directory, true);
+	}
+
+	private static void verifyRestoredPricing(File directory, boolean replaced) throws Exception {
 		// One Unicode owner with more than 256 different windows per label. No letters means
 		// no ordinary phrase directory. The repeated prefix keeps the probe common in every group.
 		var prefix = new StringBuilder("!@#");
@@ -126,7 +148,7 @@ class LmdbUnicodeQueryAccessTest {
 		try (var generic = oracle.getConnection()) {
 			seedFolded(directory, generic, LOWER_KEYS, PREDICATE, 1,
 					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL),
-					i -> VF.createLiteral(prefix.toString() + i, "en"));
+					i -> VF.createLiteral(prefix.toString() + i, "en"), replaced);
 		} finally {
 			oracle.shutDown();
 		}
@@ -541,6 +563,18 @@ class LmdbUnicodeQueryAccessTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 	void heldOutNeedlesUseSelectiveIncomingWindows(String needle, @TempDir File directory) throws Exception {
+		verifyHeldOutNeedle(needle, directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireExistingPostings", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void quotedTitleUsesReplacementPostings(@TempDir File directory) throws Exception {
+		verifyHeldOutNeedle("\"The", directory, true);
+	}
+
+	private static void verifyHeldOutNeedle(String needle, File directory, boolean replaced) throws Exception {
 		boolean title = needle.equals("\"The");
 		boolean lower = needle.startsWith("i");
 		String predicate = title ? "http://www.wikidata.org/prop/direct/P1476"
@@ -575,7 +609,7 @@ class LmdbUnicodeQueryAccessTest {
 				};
 				};
 				return VF.createLiteral("😀" + text + i, "en");
-			});
+			}, replaced);
 			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
 					.setInlineLiterals(false)
 					.setValueOverlayEnabled(false));
@@ -754,6 +788,12 @@ class LmdbUnicodeQueryAccessTest {
 
 	private static void seedFolded(File directory, RepositoryConnection generic, int subjects, String iri,
 			int copies, LmdbTrigramIndex.Sampling sampling, IntFunction<Literal> labels) throws Exception {
+		seedFolded(directory, generic, subjects, iri, copies, sampling, labels, false);
+	}
+
+	private static void seedFolded(File directory, RepositoryConnection generic, int subjects, String iri,
+			int copies, LmdbTrigramIndex.Sampling sampling, IntFunction<Literal> labels, boolean replaced)
+			throws Exception {
 		var config = MappedPostingFixture.config(false).setInlineLiterals(false).setValueOverlayEnabled(false);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
@@ -805,18 +845,30 @@ class LmdbUnicodeQueryAccessTest {
 				chars.finishPublication();
 				plane.bytes += chars.bytes();
 				base.summaries().bytes += chars.bytes();
-				var checkpoint = LmdbAdjacencyCheckpoint.open(directory.toPath(), ids, account, projection);
-				try {
-					checkpoint.published(base, base.baseRevision()).run();
-					var image = directory.toPath().resolve("adjacency.snapshot");
-					assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS))
-							.isTrue();
-				} finally {
-					checkpoint.stopWriter();
+				if (replaced) {
+					var root = directory.toPath();
+					var files = new LmdbSnapshotFiles(root, account);
+					var lineage = files
+							.bindFiles(LmdbSnapshotFiles.configuration(ids.cleanupStoreIdentity(), projection));
+					var parent = LmdbPostingSectionTest.otherVersion(root.resolve("adjacency.snapshot.meta"),
+							files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work()));
+					var reference = files.saveReference(files.saveRecovered(base, parent));
+					ids.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());
+				} else {
+					var checkpoint = LmdbAdjacencyCheckpoint.open(directory.toPath(), ids, account, projection);
+					try {
+						checkpoint.published(base, base.baseRevision()).run();
+						var image = directory.toPath().resolve("adjacency.snapshot");
+						assertThat(
+								ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS))
+										.isTrue();
+					} finally {
+						checkpoint.stopWriter();
+					}
+					var seal = checkpoint.finish(base.baseRevision());
+					assertThat(seal).isNotNull();
+					ids.prepareAdjacencyCheckpoint(seal);
 				}
-				var seal = checkpoint.finish(base.baseRevision());
-				assertThat(seal).isNotNull();
-				ids.prepareAdjacencyCheckpoint(seal);
 			}
 		} finally {
 			repository.shutDown();

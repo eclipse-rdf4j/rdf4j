@@ -319,8 +319,12 @@ final class LmdbAdjacencyCheckpoint {
 			boolean extend = supplement && index.summaries().admitMissingOwners(index);
 			long pricingBytes = 0;
 			long pricingNanos = 0;
-			if (replayBytes == 0 && !extend && !work.repairCompact && !work.stalePostings
-					&& index.summaries() != null) {
+			// The primary stamp can be stale even when an authenticated companion replaced every
+			// affected list. Price the attached lists without changing the primary's repair state.
+			boolean currentCompanion = verifiedRepair
+					|| verifiedRegularOnly && !work.staleRegularStamp && !work.refusedCompact;
+			if (replayBytes == 0 && !extend && !work.repairCompact && index.summaries() != null
+					&& (!work.stalePostings || currentCompanion && !index.summaries().needsPostings())) {
 				work.phase = "pricing";
 				var summaries = index.summaries();
 				long before = summaries.bytes;
