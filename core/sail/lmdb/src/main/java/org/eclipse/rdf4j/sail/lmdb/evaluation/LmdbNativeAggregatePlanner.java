@@ -1949,8 +1949,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/**
-	 * The adjacency count provider when the subquery is a single-pattern {@code COUNT(DISTINCT)} over an unrestricted
-	 * dataset with a known predicate, otherwise the generic index.
+	 * The adjacency count provider when the subquery is a single-pattern {@code COUNT} over an unrestricted dataset
+	 * with a known predicate, otherwise the generic index.
 	 */
 	private NativeKeyedSubqueryProvider keyedProvider(TupleExpr subArg, String key, NativeSubqueryPlan subPlan) {
 		NativeKeyedSubqueryIndex generic = new NativeKeyedSubqueryIndex(subPlan);
@@ -1966,7 +1966,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (predicate == UNKNOWN) {
 			return generic;
 		}
-		return new LmdbKeyedAdjacencyCountProvider(predicate, shape.keyIsSubject(), generic);
+		return new LmdbKeyedAdjacencyCountProvider(predicate, shape.keyIsSubject(), shape.distinct(), generic);
 	}
 
 	/**

@@ -231,6 +231,11 @@ public final class AdjacencyEngagementTestAccess {
 	/** Gates unbound-root scans that merge a committed delta over the built adjacency planes. */
 	public static final String ROOT_SCAN_PROPERTY = LmdbDirectAdjacencyStore.ROOT_SCAN_PROPERTY;
 
+	/** Physical root visits by adjacency prefix cursors, including misses that peek the next root. */
+	public static long prefixRootsVisited() {
+		return LmdbPrefixRunPlan.ROOTS_VISITED.get();
+	}
+
 	/** Gates aggregate prefix scans over the adjacency planes. */
 	public static final String SCAN_AGGREGATES_PROPERTY = LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY;
 

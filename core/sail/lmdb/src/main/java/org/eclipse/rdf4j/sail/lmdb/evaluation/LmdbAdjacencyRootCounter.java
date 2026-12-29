@@ -93,36 +93,47 @@ final class LmdbAdjacencyRootCounter implements AutoCloseable {
 
 	/** Distinct neighbours of {@code root}; zero when the root has no run. */
 	long distinctNeighbors(long root) throws IOException {
+		if (!seek(root)) {
+			return 0L;
+		}
+		if (peekedCount == NONE) {
+			peekedCount = metadataDistinctNeighbors(cursor);
+			if (peekedCount >= 0L) {
+				metadataCounts++;
+			}
+		}
+		return peekedCount >= 0L ? peekedCount : decode(root);
+	}
+
+	/** Visible row multiplicity, including repeated neighbours across contexts. Requires a row-counting opener. */
+	long rows(long root) throws IOException {
+		return seek(root) ? cursor.runRowCount() : 0L;
+	}
+
+	private boolean seek(long root) throws IOException {
 		cancellation.run();
 		if (cursor == null || root < lastSought) {
 			reopen();
 		}
 		lastSought = root;
 		if (exhausted) {
-			return 0L;
+			return false;
 		}
 		if (peekedRoot == NONE || root > peekedRoot) {
 			if (!cursor.seekTo(new long[] { root })) {
 				exhausted = true;
 				peekedRoot = NONE;
-				return 0L;
+				return false;
 			}
 			if (!cursor.next()) {
 				exhausted = true;
 				peekedRoot = NONE;
-				return 0L;
+				return false;
 			}
 			peekedRoot = cursor.prefixValue(rootField);
-			peekedCount = metadataDistinctNeighbors(cursor);
-			if (peekedCount >= 0L) {
-				metadataCounts++;
-			}
+			peekedCount = NONE;
 		}
-		if (root < peekedRoot) {
-			// the next existing root lies beyond the sought key: the key has no run
-			return 0L;
-		}
-		return peekedCount >= 0L ? peekedCount : decode(root);
+		return root == peekedRoot;
 	}
 
 	/** The metadata count is not provable here: count the root's (root, neighbour) runs at the finer grain. */

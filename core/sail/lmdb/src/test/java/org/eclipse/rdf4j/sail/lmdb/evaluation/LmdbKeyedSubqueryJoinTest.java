@@ -325,6 +325,93 @@ public class LmdbKeyedSubqueryJoinTest {
 					"SELECT ?item ?category ?members FROM <" + EX + "g1> WHERE {");
 
 	@Test
+	void keyedRowsCountOnlyDemandedRootsIncludingCachedMisses() {
+		for (SailRepository repository : List.of(nativeRepository, referenceRepository)) {
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				ValueFactory vf = connection.getValueFactory();
+				connection.begin();
+				IRI works = vf.createIRI(EX, "works");
+				IRI want = vf.createIRI(EX, "want");
+				for (int i = 0; i < 257; i++) {
+					connection.add(vf.createIRI(EX, "member" + i), works, vf.createIRI(EX, "company" + i));
+				}
+				connection.add(vf.createIRI(EX, "member0"), works, vf.createIRI(EX, "company0"),
+						vf.createIRI(EX, "g1"));
+				for (int i = 0; i < 6; i++) {
+					connection.add(vf.createIRI(EX, "ticket" + i), want,
+							vf.createIRI(EX, "company" + (i % 3 == 2 ? 300 : i % 3)));
+				}
+				connection.commit();
+			}
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) nativeRepository.getSail())).isTrue();
+		String query = PREFIXES + "SELECT ?ticket ?k ?n WHERE { ?ticket ex:want ?k . "
+				+ "{ SELECT ?k (COUNT(*) AS ?n) WHERE { ?member ex:works ?k } GROUP BY ?k } }";
+		String[] variables = { "ticket", "k", "n" };
+		List<String> expected = rows(referenceRepository, query, variables);
+		assertThat(expected).hasSize(4)
+				.contains(EX + "ticket0|" + EX + "company0|\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>|");
+		long visited = AdjacencyEngagementTestAccess.prefixRootsVisited();
+		long builds = NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get();
+		long probes = NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get();
+		assertThat(rows(nativeRepository, query, variables)).isEqualTo(expected);
+		assertThat(NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get() - builds).isZero();
+		assertThat(NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get() - probes).isEqualTo(3);
+		assertThat(AdjacencyEngagementTestAccess.prefixRootsVisited() - visited).isBetween(2L, 3L);
+		assertThat(telemetry(nativeRepository, query))
+				.contains("nativeExecutionPath=keyedSubqueryJoin(adjacencyRowCount)");
+
+		System.setProperty(ADJACENCY_KILL_SWITCH, "false");
+		builds = NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get();
+		assertThat(rows(nativeRepository, query, variables)).isEqualTo(expected);
+		assertThat(NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get() - builds).isEqualTo(1);
+	}
+
+	@Test
+	void rowCountsRespectContextRestrictionsAndAggregateOperands() {
+		String[] variables = { "item", "category", "members" };
+		for (String query : List.of(
+				MISSING_KEYS_FROM_GRAPH.replace("COUNT(DISTINCT ?member)", "COUNT(*)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(DISTINCT *)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(?unbound)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(?category)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(*)")
+						.replace("?member rdf:type ?category .", "GRAPH ?g { ?member rdf:type ?category . }"))) {
+			List<String> expected = rows(referenceRepository, query, variables);
+			assertThat(expected).as(query).isNotEmpty();
+			assertThat(rows(nativeRepository, query, variables)).as(query).isEqualTo(expected);
+			assertThat(telemetry(nativeRepository, query)).as(query).doesNotContain("adjacencyRowCount");
+		}
+	}
+
+	@Test
+	void rowCountsUseBothDirectionsAndEveryBackend() {
+		remember(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY);
+		remember(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY);
+		System.setProperty(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0");
+		System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
+		String[] variables = { "item", "category", "members" };
+		for (String query : List.of(MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(?member)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(*)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(?member)")
+						.replace("?member rdf:type ?category", "?category rdf:type ?member")
+						.replace("?item ex:category ?category", "?item ex:p0 ?category"))) {
+			List<String> expected = rows(referenceRepository, query, variables);
+			assertThat(expected).as(query).isNotEmpty();
+			for (String mode : List.of("disabled", "interpreted", "compiled")) {
+				System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(mode.equals("compiled")));
+				System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+						Boolean.toString(!mode.equals("disabled")));
+				long builds = NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get();
+				assertThat(rows(nativeRepository, query, variables)).as(mode).isEqualTo(expected);
+				assertThat(NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get() - builds).as(mode).isZero();
+				assertThat(telemetry(nativeRepository, query)).as(mode)
+						.contains("nativeExecutionPath=keyedSubqueryJoin(adjacencyRowCount)");
+			}
+		}
+	}
+
+	@Test
 	public void adjacencyProviderProbesOnlyTheKeysTheProbeProduces() {
 		String[] variables = { "sourceClass", "instanceCount", "targetClass", "edgeCount" };
 		List<String> expected = rows(referenceRepository, CENSUS, variables);
