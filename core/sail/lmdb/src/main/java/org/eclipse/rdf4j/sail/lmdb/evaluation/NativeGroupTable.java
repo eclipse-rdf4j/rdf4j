@@ -18,6 +18,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -56,6 +57,11 @@ final class NativeGroupTable implements AutoCloseable {
 	final Mode mode;
 	/** Mirrors the historical per-row observability counters on {@link NativeGroupIteration} in the TUPLE modes. */
 	final boolean rowMetrics;
+	/**
+	 * What decides whether two group keys are the same term, or null when their ids do. Two spellings of one language
+	 * tag that the query wrote are two ids of one term. The bounded stores bring their own keys.
+	 */
+	private final LongUnaryOperator termKeys;
 	/** Attempt-local metrics, published only when the complete table is rendered successfully. */
 	long primitiveCountRows;
 	long primitiveTupleRows;
@@ -87,11 +93,12 @@ final class NativeGroupTable implements AutoCloseable {
 
 	private NativeGroupTable(int[] groupSlots, AggregateSpec[] aggregates, AggContext ctx,
 			AggregateDistinctChannels channels, Mode mode, boolean rowMetrics) {
-		this(groupSlots, aggregates, ctx, channels, mode, rowMetrics, false);
+		this(groupSlots, aggregates, ctx, channels, mode, rowMetrics, false, null);
 	}
 
 	private NativeGroupTable(int[] groupSlots, AggregateSpec[] aggregates, AggContext ctx,
-			AggregateDistinctChannels channels, Mode mode, boolean rowMetrics, boolean boundedAllowed) {
+			AggregateDistinctChannels channels, Mode mode, boolean rowMetrics, boolean boundedAllowed,
+			LongUnaryOperator termKeys) {
 		this.groupSlots = groupSlots;
 		this.aggregates = aggregates;
 		this.ctx = ctx;
@@ -99,6 +106,7 @@ final class NativeGroupTable implements AutoCloseable {
 		this.mode = mode;
 		this.rowMetrics = rowMetrics;
 		this.boundedAllowed = boundedAllowed;
+		this.termKeys = termKeys;
 		if (!boundedAllowed)
 			initializeUnbounded();
 	}
@@ -119,27 +127,34 @@ final class NativeGroupTable implements AutoCloseable {
 			this.single = new AggState(aggregates, 65_536, ctx, channels);
 			break;
 		case SINGLE_SLOT:
-			this.longGroups = new LongAggStateMap();
+			this.longGroups = new LongAggStateMap(termKeys);
 			break;
 		case TUPLE_COUNTS:
 			this.tuples = new PrimitiveTupleTable(groupSlots.length, 256, rowMetrics,
-					java.util.function.IntUnaryOperator.identity(),
-					ctx.termAuthority instanceof NativeGeneratedKeyAuthority ? ctx.termAuthority::canonicalTermKey
-							: null);
+					java.util.function.IntUnaryOperator.identity(), termKeys);
 			this.tupleCounts = new long[Math.max(16, aggregates.length * 16)];
 			break;
 		case TUPLE_STATES:
 			this.tuples = new PrimitiveTupleTable(groupSlots.length, 256, rowMetrics,
-					java.util.function.IntUnaryOperator.identity(),
-					ctx.termAuthority instanceof NativeGeneratedKeyAuthority ? ctx.termAuthority::canonicalTermKey
-							: null);
+					java.util.function.IntUnaryOperator.identity(), termKeys);
 			this.tupleStates = new AggState[16];
 			break;
 		}
 	}
 
+	private static LongUnaryOperator termKeys(AggContext ctx) {
+		NativeTermAuthority authority = ctx == null ? null : ctx.termAuthority;
+		return authority != null && authority.supportsCanonicalTermKeys() ? authority::canonicalTermKey : null;
+	}
+
 	static NativeGroupTable create(int[] groupSlots, AggregateSpec[] aggregates, AggContext ctx,
 			AggregateDistinctChannels channels, boolean allowCountFastPath, boolean rowMetrics) {
+		return create(groupSlots, aggregates, ctx, channels, allowCountFastPath, rowMetrics, termKeys(ctx));
+	}
+
+	private static NativeGroupTable create(int[] groupSlots, AggregateSpec[] aggregates, AggContext ctx,
+			AggregateDistinctChannels channels, boolean allowCountFastPath, boolean rowMetrics,
+			LongUnaryOperator termKeys) {
 		Mode mode;
 		if (groupSlots.length == 0) {
 			mode = Mode.ZERO;
@@ -155,7 +170,7 @@ final class NativeGroupTable implements AutoCloseable {
 				&& (groupSlots.length > 0 || java.util.Arrays.stream(aggregates).anyMatch(a -> a.distinct));
 		boolean typed = usesTypedEvents(groupSlots, aggregates);
 		NativeGroupTable table = new NativeGroupTable(groupSlots, aggregates, ctx, channels, mode, rowMetrics,
-				bounded || typed);
+				bounded || typed, termKeys);
 		table.boundedAllowed = bounded;
 		table.typedAllowed = typed;
 		return table;
@@ -195,7 +210,7 @@ final class NativeGroupTable implements AutoCloseable {
 				&& AggregateSpec.allCounts(aggregates) && !AggregateSpec.anyFullRowDistinct(aggregates)
 				&& row.keyAuthority() != null && row.keyAuthority().supportsCanonicalTermKeys();
 		NativeGroupTable table = new NativeGroupTable(groups, aggregates, context,
-				AggregateDistinctChannels.allHash(aggregates), Mode.TUPLE_STATES, false, true);
+				AggregateDistinctChannels.allHash(aggregates), Mode.TUPLE_STATES, false, true, termKeys(context));
 		table.boundedAllowed = counts;
 		table.typedAllowed = !counts;
 		return table;
@@ -214,16 +229,25 @@ final class NativeGroupTable implements AutoCloseable {
 
 	static NativeGroupTable createParallel(int[] groups, AggregateSpec[] aggregates, AggContext context,
 			AggregateDistinctChannels channels, boolean rowMetrics, Runnable beforeGroupInsert) {
-		return createParallel(groups, aggregates, context, channels, true, rowMetrics, beforeGroupInsert);
+		return createParallel(groups, aggregates, context, channels, true, rowMetrics, beforeGroupInsert,
+				termKeys(context));
 	}
 
 	/**
-	 * Dense count columns ({@code countColumns}) hold plain counts over several keys, but only for rows added one by
-	 * one: {@link #aggregateFactorized} folds a tail into an {@link AggState}.
+	 * A worker table for an input of stored patterns only: a stored term has one id, so the groups are compared by id
+	 * unless the query generates the keys. Dense count columns ({@code countColumns}) hold plain counts over several
+	 * keys, but only for rows added one by one: {@link #aggregateFactorized} folds a tail into an {@link AggState}.
 	 */
 	static NativeGroupTable createParallel(int[] groups, AggregateSpec[] aggregates, AggContext context,
 			AggregateDistinctChannels channels, boolean countColumns, boolean rowMetrics, Runnable beforeGroupInsert) {
-		NativeGroupTable table = create(groups, aggregates, context, channels, countColumns, rowMetrics);
+		return createParallel(groups, aggregates, context, channels, countColumns, rowMetrics, beforeGroupInsert,
+				context.termAuthority instanceof NativeGeneratedKeyAuthority ? termKeys(context) : null);
+	}
+
+	private static NativeGroupTable createParallel(int[] groups, AggregateSpec[] aggregates, AggContext context,
+			AggregateDistinctChannels channels, boolean countColumns, boolean rowMetrics, Runnable beforeGroupInsert,
+			LongUnaryOperator termKeys) {
+		NativeGroupTable table = create(groups, aggregates, context, channels, countColumns, rowMetrics, termKeys);
 		table.beforeGroupInsert = beforeGroupInsert;
 		table.boundedAllowed = false;
 		table.initializeUnbounded();

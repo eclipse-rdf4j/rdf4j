@@ -22,6 +22,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -1148,15 +1149,27 @@ final class ExactValuesRuntimeMetrics {
  */
 @Experimental
 final class LongAggStateMap {
+	/** What decides whether two keys are the same term, or null when the keys themselves do. */
+	private final LongUnaryOperator termKeys;
+	/** The key of each group as its first row wrote it. */
 	long[] keys = new long[32];
 	AggState[] values = new AggState[32];
 	int size;
 
+	LongAggStateMap() {
+		this(null);
+	}
+
+	LongAggStateMap(LongUnaryOperator termKeys) {
+		this.termKeys = termKeys;
+	}
+
 	AggState get(long key) {
 		int mask = keys.length - 1;
-		int idx = mix(key) & mask;
+		long term = term(key);
+		int idx = mix(term) & mask;
 		while (values[idx] != null) {
-			if (keys[idx] == key) {
+			if (keys[idx] == key || termKeys != null && term(keys[idx]) == term) {
 				return values[idx];
 			}
 			idx = (idx + 1) & mask;
@@ -1172,9 +1185,13 @@ final class LongAggStateMap {
 		size++;
 	}
 
-	static void insert(long[] keys, AggState[] values, long key, AggState value) {
+	private long term(long key) {
+		return termKeys == null ? key : termKeys.applyAsLong(key);
+	}
+
+	private void insert(long[] keys, AggState[] values, long key, AggState value) {
 		int mask = keys.length - 1;
-		int idx = mix(key) & mask;
+		int idx = mix(term(key)) & mask;
 		while (values[idx] != null) {
 			idx = (idx + 1) & mask;
 		}

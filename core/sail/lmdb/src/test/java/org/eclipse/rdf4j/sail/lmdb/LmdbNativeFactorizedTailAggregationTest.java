@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -243,6 +244,62 @@ public class LmdbNativeFactorizedTailAggregationTest {
 				+ "  GRAPH ?g { ?s ex:p2 ?b . }\n"
 				+ "} GROUP BY ?b";
 		assertSameAsGeneric(query, "factorizedTail");
+	}
+
+	/** "x"@en and "x"@EN are one term, so the rows of both are one group, also when the store holds one of the two. */
+	@Test
+	public void spellingsOfOneLanguageTagAreOneGroup() {
+		SoftAssertions softly = new SoftAssertions();
+		assertSpellingsAreOneGroup(softly, "not stored");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI label = vf.createIRI(EX, "label");
+			conn.begin();
+			conn.add(vf.createIRI(EX, "hub3"), label, vf.createLiteral("x", "en"));
+			conn.add(vf.createIRI(EX, "hub3"), label, vf.createLiteral("k", "en"));
+			conn.commit();
+		}
+		assertSpellingsAreOneGroup(softly, "stored");
+		softly.assertAll();
+	}
+
+	private void assertSpellingsAreOneGroup(SoftAssertions softly, String state) {
+		String values = "VALUES (?s ?tag ?other) { (ex:hub1 \"x\"@en \"k\"@EN) (ex:hub2 \"x\"@EN \"k\"@en) "
+				+ "(ex:hub3 \"y\"@en \"k\"@en) } ";
+		String oneBranch = values + "?s ex:p1 ?a . ";
+		String twoBranches = oneBranch + "?s ex:p2 ?b . ";
+		Map<String, List<Integer>> counts = new LinkedHashMap<>();
+		counts.put("SELECT (COUNT(*) AS ?n) WHERE { " + oneBranch + "}", List.of(1, 5));
+		counts.put("SELECT (COUNT(?a) AS ?n) WHERE { " + oneBranch + "}", List.of(1, 5));
+		counts.put("SELECT (COUNT(DISTINCT ?a) AS ?n) WHERE { " + oneBranch + "}", List.of(1, 4));
+		counts.put("SELECT (COUNT(*) AS ?n) WHERE { " + twoBranches + "}", List.of(15));
+		counts.put("SELECT (COUNT(DISTINCT ?b) AS ?n) WHERE { " + twoBranches + "}", List.of(5));
+		counts.forEach((select, groups) -> {
+			List<String> expected = groups.stream()
+					.map(count -> "[n=\"" + count + "\"^^<http://www.w3.org/2001/XMLSchema#integer>]")
+					.collect(Collectors.toList());
+			for (String keys : List.of("?tag", "?tag ?other")) {
+				String query = "PREFIX ex: <" + EX + ">\n" + select + " GROUP BY " + keys;
+				softly.assertThat(genericRows(query)).as("generic, %s:\n%s", state, query).isEqualTo(expected);
+				softly.assertThat(rows(query, "factorizedTail"))
+						.as("native, %s:\n%s", state, query)
+						.isEqualTo(expected);
+				softly.assertThat(strategy(query, "factorizedTail"))
+						.as("strategy, %s:\n%s", state, query)
+						.startsWith("factorizedTail(");
+			}
+		});
+		// the group shows one of its spellings, and a DISTINCT over the keys counts terms
+		String shown = "PREFIX ex: <" + EX + ">\nSELECT ?tag (COUNT(*) AS ?n) WHERE { " + oneBranch + "} GROUP BY ?tag";
+		softly.assertThat(rows(shown, "factorizedTail"))
+				.as("native key, %s:\n%s", state, shown)
+				.extracting(row -> row.replace("@EN", "@en"))
+				.containsExactly("[n=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>;tag=\"y\"@en]",
+						"[n=\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>;tag=\"x\"@en]");
+		String terms = "PREFIX ex: <" + EX + ">\nSELECT (COUNT(DISTINCT ?tag) AS ?n) WHERE { " + oneBranch + "}";
+		softly.assertThat(rows(terms, "factorizedTail"))
+				.as("native terms, %s:\n%s", state, terms)
+				.containsExactly("[n=\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>]");
 	}
 
 	@Test

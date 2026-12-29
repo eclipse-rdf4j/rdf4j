@@ -351,10 +351,18 @@ public class LmdbNativeCustomAggregateTest {
 	}
 
 	private List<String> rows(String query, boolean nativeEnabled) {
+		return rows(query, nativeEnabled, null);
+	}
+
+	private List<String> rows(String query, boolean nativeEnabled, String forcedStrategy) {
 		String previous = System.getProperty(NATIVE_FLAG);
 		System.setProperty(NATIVE_FLAG, Boolean.toString(nativeEnabled));
 		try (SailRepositoryConnection conn = repository.getConnection()) {
-			List<BindingSet> result = QueryResults.asList(conn.prepareTupleQuery(query).evaluate());
+			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
+			if (forcedStrategy != null) {
+				prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+			}
+			List<BindingSet> result = QueryResults.asList(prepared.evaluate());
 			List<String> canonical = new ArrayList<>(result.size());
 			for (BindingSet bs : result) {
 				TreeMap<String, String> sorted = new TreeMap<>();
@@ -493,6 +501,47 @@ public class LmdbNativeCustomAggregateTest {
 		assertThat(LmdbNativeAggregateCompiler.COMPILED.get() - compiledBefore)
 				.as("the regression must exercise the native custom aggregate planner")
 				.isGreaterThanOrEqualTo(1);
+	}
+
+	/**
+	 * "x"@en and "x"@EN are one term, so the rows of both are one group. The forced strategy keeps the states of the
+	 * custom aggregate in the group table of the sequential evaluation.
+	 */
+	@Test
+	public void spellingsOfOneLanguageTagAreOneGroup() {
+		String values = "VALUES (?s ?tag) { (ex:s0 \"x\"@en) (ex:s1 \"x\"@EN) (ex:s2 \"y\"@en) (ex:s3 \"y\"@EN) } "
+				+ "?s ex:value ?v ; ex:weight ?w ";
+		String made = "?s ex:value ?v ; ex:weight ?w "
+				+ "BIND(STRLANG(IF(?w = 3, \"y\", \"x\"), IF(?v > 2, \"en\", \"EN\")) AS ?tag) "
+				+ "FILTER(LANG(?tag) != \"fr\") ";
+		SoftAssertions softly = new SoftAssertions();
+		for (String source : List.of(values, made)) {
+			for (String keys : List.of("?tag", "?tag ?one")) {
+				String query = PREFIX + "SELECT (<" + NARY_IRI + ">(?v, ?w) AS ?sum) WHERE { " + source
+						+ "BIND(1 AS ?one) } GROUP BY " + keys;
+				List<String> generic = rows(query, false);
+				softly.assertThat(generic).as("generic:\n%s", query).hasSize(2);
+				softly.assertThat(rows(query, true))
+						.as("native:\n%s", query)
+						.containsExactlyInAnyOrderElementsOf(generic);
+				softly.assertThat(rows(query, true, LmdbNativeAttemptMetrics.PATH_NESTED_LOOP))
+						.as("native, sequential:\n%s", query)
+						.containsExactlyInAnyOrderElementsOf(generic);
+				softly.assertThat(telemetry(query, LmdbNativeAttemptMetrics.PATH_NESTED_LOOP))
+						.as("strategy:\n%s", query)
+						.containsAnyOf(LmdbNativeAttemptMetrics.PATH_SINGLE_SLOT_GROUPS,
+								LmdbNativeAttemptMetrics.PATH_PRIMITIVE_TUPLE_GROUPS);
+			}
+		}
+		softly.assertAll();
+	}
+
+	private String telemetry(String query, String forcedStrategy) {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+			return prepared.explain(Explanation.Level.Telemetry).toString();
+		}
 	}
 
 	@Test
