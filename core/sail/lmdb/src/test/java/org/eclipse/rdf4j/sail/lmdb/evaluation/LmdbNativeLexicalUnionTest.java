@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -663,6 +664,26 @@ final class LmdbNativeLexicalUnionTest {
 	}
 
 	@Test
+	void retainsCompleteUnionForAnUnpricedRepair() throws Exception {
+		var driver = commonStream();
+		when(metadata.lexicalPostings(11, "quartz", false)).thenReturn(null);
+		when(view.lexicalCandidateBatches(eq("quartz"), eq(false), any())).thenReturn(null);
+		var subjects = new ArrayList<Long>();
+		try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+			assertThat(cursor).isNotNull();
+			while (cursor.next()) {
+				subjects.add(row.slots[0]);
+			}
+		}
+		assertThat(subjects).containsExactlyInAnyOrder(132L, 132L, 133L);
+		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
+		verify(metadata).lexicalPostings(11, "helmet", false);
+		verify(metadata).lexicalPostings(11, "widget", false);
+		verify(metadata).lexicalPostings(11, "quartz", false);
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@Test
 	void pricesAndOpensTheNecessaryUnionInsteadOfTheCommonStream() throws Exception {
 		var driver = commonStream();
 		assertThat(driver.offer(row).ids()).isEqualTo(6);
@@ -722,6 +743,11 @@ final class LmdbNativeLexicalUnionTest {
 					assertThat(cursor).isNotNull();
 					verify(view).lexicalCandidateBatches(eq("quartz"), eq(false), any());
 					verify(view, never()).lexicalCandidates("helmet", false);
+					if (!reason.equals("bounded")) {
+						// One quote for the optimizer and one at open. Array refusal must not reprice the union.
+						verify(metadata, times(2)).lexicalPostings(11, "helmet", false);
+						verify(metadata, times(2)).lexicalPostings(11, "widget", false);
+					}
 				}
 			} else {
 				var input = reason.equals("ordered") ? row.forCostingEncounterOrder() : row;

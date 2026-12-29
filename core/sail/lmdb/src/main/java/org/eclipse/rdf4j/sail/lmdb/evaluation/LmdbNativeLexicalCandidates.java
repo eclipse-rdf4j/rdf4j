@@ -2461,6 +2461,11 @@ final class LmdbNativeLexicalCandidates {
 	record PostingWork(Anchors search, long savedRoots, LmdbNativeCostVector setup, Union group) {
 	}
 
+	// Scoped to one cursor open. NONE also records a rejected or unavailable alternative.
+	record UnionChoice(Union preferred, Union repair) {
+		private static final UnionChoice NONE = new UnionChoice(null, null);
+	}
+
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
 	// The object filter runs once before the check. Neither the cached order nor its placement is mutated.
 	record Start(PatternPlan labels, NativeBooleanFilter filter, long mask, PatternPlan check, Probe probe) {
@@ -2506,15 +2511,22 @@ final class LmdbNativeLexicalCandidates {
 
 		// A complete, cheaper disjunction can drive the full residual instead of
 		// streaming a common mandatory term. Never open a posting just to price it.
-		Union preferredUnion(RowState row, Recipe driver) {
+		UnionChoice unionChoice(RowState row, Recipe driver) {
 			var either = smallAlternative(row);
 			if (either == null) {
-				return null;
+				return UnionChoice.NONE;
 			}
 			var metadata = row.source.accessMetadata();
-			return metadata == null || metadata.scope() == null ? null
-					: preferredUnion(filter, row, either, metadata.lexicalPostings(labels.p.constant, driver.needle(),
-							driver.mode() == CaseMode.LOWER));
+			if (metadata == null || metadata.scope() == null) {
+				return UnionChoice.NONE;
+			}
+			var profile = metadata.lexicalPostings(labels.p.constant, driver.needle(), driver.mode() == CaseMode.LOWER);
+			if (profile == null && !row.remainingDemand().bounded()) {
+				// A complete union can still drive an unpriced repair if the mandatory array is unavailable.
+				return new UnionChoice(null, either);
+			}
+			var preferred = preferredUnion(filter, row, either, profile);
+			return preferred == null ? UnionChoice.NONE : new UnionChoice(preferred, null);
 		}
 
 		private static Union preferredUnion(NativeBooleanFilter filter, RowState row, Union either,
@@ -2532,24 +2544,6 @@ final class LmdbNativeLexicalCandidates {
 						&& Union.boundedPrice(either, 0) + extra < prior.coefficient(Feature.OPEN) ? either : null;
 			}
 			return Anchors.price(either.profile(), extra, false) < Anchors.price(driver, extra, false) ? either : null;
-		}
-
-		// An unpriced conjunct may need a stream to repair missing coverage. A bounded,
-		// complete union is also sufficient. The original filter still verifies every survivor.
-		private Union repairAlternative(RowState row, Recipe driver) {
-			if (row.remainingDemand().bounded()) {
-				return null;
-			}
-			var either = smallAlternative(row);
-			if (either == null) {
-				return null;
-			}
-			var metadata = row.source.accessMetadata();
-			if (metadata == null || metadata.scope() == null || metadata.lexicalPostings(labels.p.constant,
-					driver.needle(), driver.mode() == CaseMode.LOWER) != null) {
-				return null;
-			}
-			return either;
 		}
 
 		// The winning driver is already paid for. Only an unbounded, independent drain can
@@ -4474,7 +4468,7 @@ final class LmdbNativeLexicalCandidates {
 		if (joinMemory == null && checkRows == 0) {
 			return resolvePage(view, recipe, row, start, null);
 		}
-		return resolve(view, recipe, row, joinMemory, checkRows, start, null, null, null);
+		return resolve(view, recipe, row, joinMemory, checkRows, start, null, null, null, null);
 	}
 
 	static boolean pairRecipe(Recipe recipe) {
@@ -4524,12 +4518,17 @@ final class LmdbNativeLexicalCandidates {
 	static LmdbNativeLexicalCandidates resolveJoined(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, long predicate, long pairKey) {
 		var pair = pairKey == 0 ? null : new LearnedPair(predicate, pairKey);
-		return resolve(view, recipe, row, joinMemory, checkRows, null, pair, null, null);
+		return resolve(view, recipe, row, joinMemory, checkRows, null, pair, null, null, null);
 	}
 
 	static LmdbNativeLexicalCandidates resolvePage(NativeAdjacency view, Recipe recipe, RowState row,
 			Start start, Reservation memory) {
-		var result = resolve(view, recipe, row, null, 0, start, null, null, memory);
+		return resolvePage(view, recipe, row, start, memory, null);
+	}
+
+	static LmdbNativeLexicalCandidates resolvePage(NativeAdjacency view, Recipe recipe, RowState row,
+			Start start, Reservation memory, UnionChoice choice) {
+		var result = resolve(view, recipe, row, null, 0, start, null, null, memory, choice);
 		// Only the final stream can certify matching handles. Do not resolve a full batch ahead of LIMIT.
 		if (result != null && result.batches instanceof ResolvedLexicalBatches stream) {
 			if (row.remainingDemand().bounded()) {
@@ -4544,7 +4543,7 @@ final class LmdbNativeLexicalCandidates {
 
 	private static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, Start start, LearnedPair pair, SubjectRestriction restriction,
-			Reservation pageMemory) {
+			Reservation pageMemory, UnionChoice choice) {
 		row.cursorCancellation().checkpointNow();
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 		int count;
@@ -4552,7 +4551,10 @@ final class LmdbNativeLexicalCandidates {
 		if (ids == null) {
 			// Without a repair cardinality, compare union setup and probes to a single stream open.
 			// Defer a costly union until the stream declines. Neither provider is restarted.
-			var either = start != null && joinMemory == null ? start.repairAlternative(row, recipe) : null;
+			if (choice == null && start != null && joinMemory == null && !row.remainingDemand().bounded()) {
+				choice = start.unionChoice(row, recipe);
+			}
+			var either = choice == null ? null : choice.repair();
 			if (either != null && Anchors.price(either.profile(), 0, false) < LmdbNativeStaticPrior.DEFAULT
 					.coefficient(Feature.OPEN)) {
 				var alternative = either.tryResolve(view, row);
@@ -4825,7 +4827,7 @@ final class LmdbNativeLexicalCandidates {
 						return domains;
 					}
 					var pair = pairKey == 0 ? null : new LearnedPair(predicate, pairKey);
-					var candidates = resolve(incoming, recipe, row, scratch, length, null, pair, this, null);
+					var candidates = resolve(incoming, recipe, row, scratch, length, null, pair, this, null, null);
 					if (candidates == null) {
 						return domains;
 					}

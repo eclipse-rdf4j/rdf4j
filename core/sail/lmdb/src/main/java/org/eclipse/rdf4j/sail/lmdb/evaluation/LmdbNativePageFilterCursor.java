@@ -178,10 +178,11 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				: folded != null ? folded
 						: LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot, row, pattern.p.constant,
 								postingsOnly);
+		var choice = start == null || recipe == null || prefix != null ? null : start.unionChoice(row, recipe);
 		var union = prefix != null ? prefix
 				: tryPostings && recipe == null
 						? LmdbNativeLexicalCandidates.union(filter, pattern.o.slot, row, pattern.p.constant)
-						: start != null && recipe != null ? start.preferredUnion(row, recipe) : null;
+						: choice == null ? null : choice.preferred();
 		if (learned != null && learned.tree() != null && folded == null
 				&& preferMasks(learned.tree(), row, pattern.p.constant, recipe, union)) {
 			recipe = null;
@@ -218,7 +219,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 			} else if (union != null && cursor.view != null) {
 				cursor.candidates = union.resolve(cursor.view, row);
 			} else if (lookup && cursor.view != null) {
-				cursor.candidates = LmdbNativeLexicalCandidates.resolvePage(cursor.view, recipe, row, start, memory);
+				cursor.candidates = LmdbNativeLexicalCandidates.resolvePage(cursor.view, recipe, row, start, memory,
+						choice);
 			}
 			if (cursor.candidates != null) {
 				cursor.candidates.useLanguageMembership(pattern, language, row);
