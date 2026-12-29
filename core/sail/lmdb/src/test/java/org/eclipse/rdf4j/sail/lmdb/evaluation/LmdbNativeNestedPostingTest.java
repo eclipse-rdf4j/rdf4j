@@ -259,6 +259,9 @@ class LmdbNativeNestedPostingTest {
 			assertThat(expected.stream().distinct().count()).isEqualTo(16);
 			assertThat(expected).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i128")).hasSize(8);
 
+			String filtered = text.replace("}", " FILTER(!sameTerm(?tag, <urn:tag128>)) }");
+			var filteredRows = reference(generic, filtered);
+			assertThat(filteredRows).hasSize(15);
 			String chain = text.replace("?item <urn:label>", "?tag <urn:label>");
 			var other = reference(generic, chain);
 			assertThat(other).singleElement()
@@ -280,6 +283,16 @@ class LmdbNativeNestedPostingTest {
 				assertThat(metric(plan, "lexicalCandidateScansActual")).isOne();
 				assertThat(metric(plan, "lexicalCandidateIdsActual")).isBetween(1L, 128L);
 				assertThat(budget.usedBytes()).isZero();
+				var extra = verifyLate(actual, filtered, filteredRows, route, reporter);
+				assertThat(extra.toString())
+						.contains("nativeExecutionPath=" + (interpreted ? route : "irKernel") + ",");
+				var screened = extra.toGenericPlanNode();
+				assertThat(metric(screened, interpreted ? "nativeIrInterpretedFillEntriesActual"
+						: "nativeIrGeneratedFillEntriesActual")).isPositive();
+				assertThat(metric(screened, "lexicalCandidateScansActual")).as(route).isOne();
+				assertThat(metric(screened, "lexicalCandidateIdsActual")).isBetween(1L, 128L);
+				assertThat(metric(screened, "nativeIrValueFilterEvaluationsActual")).isBetween(1L, 256L);
+				assertThat(budget.usedBytes()).isZero();
 				if (!route.equals("auto")) {
 					assertThat(verifyLate(actual, chain, other, route, reporter).toString())
 							.contains("nativeExecutionPath=" + route + ",")
@@ -292,6 +305,14 @@ class LmdbNativeNestedPostingTest {
 					assertThat(budget.usedBytes()).isZero();
 				}
 			}
+			// The second disjunct raises an error on the IRI tag. FILTER still excludes tag128.
+			String error = filtered.replace("<urn:tag128>))", "<urn:tag128>) || LANG(?tag) = 'en')");
+			verifyLate(actual, error, filteredRows, "auto", reporter);
+			// RAND cannot reject any row here, but its evaluation is observable.
+			String volatileFilter = text.replace("}", " FILTER(RAND() >= 0) }");
+			assertThat(verifyLate(actual, volatileFilter, expected, "auto", reporter).toString())
+					.doesNotContain("lexicalCandidateScansActual=");
+			assertThat(budget.usedBytes()).isZero();
 			verifyLate(actual, optional, nullable, "auto", reporter);
 			assertThat(budget.usedBytes()).isZero();
 			// Deny the posting workspace but leave room to execute the original interpreter pipeline.
@@ -302,6 +323,12 @@ class LmdbNativeNestedPostingTest {
 			assertThat(residual.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
 					.doesNotContain("lexicalCandidateScansActual=");
 			assertThat(metric(residual.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+					.isGreaterThan(8000L);
+			assertThat(limited.usedBytes()).isZero();
+			var filteredResidual = verifyLate(actual, filtered, filteredRows, "irKernelInterpreted", reporter);
+			assertThat(filteredResidual.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
+					.doesNotContain("lexicalCandidateScansActual=");
+			assertThat(metric(filteredResidual.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
 					.isGreaterThan(8000L);
 			assertThat(limited.usedBytes()).isZero();
 

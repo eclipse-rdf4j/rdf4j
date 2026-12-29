@@ -835,23 +835,35 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)) {
 			return null;
 		}
-		// Lowering can schedule a pure filter as soon as its label is available, before another
-		// mandatory probe. Validate the entire chain below without moving the filter.
-		int filterAt = kernel.pipeline.size() - 1;
-		while (filterAt > 1 && kernel.pipeline.get(filterAt) instanceof LmdbNativeKernelIr.Probe) {
-			filterAt--;
+		// A necessary conjunct may restrict the subject domain. Keep all filters in place for
+		// survivors and never suppress a residual or an observable callback for rejected rows.
+		int filterAt = -1;
+		for (int i = 1; i < kernel.pipeline.size(); i++) {
+			var node = kernel.pipeline.get(i);
+			if (node instanceof LmdbNativeKernelIr.Probe) {
+				continue;
+			}
+			if (!LmdbNativeKernelIr.isFilter(node) || node.reorderingBarrier()) {
+				return null;
+			}
+			if (node instanceof LmdbNativeKernelIr.FilterValue candidate && candidate.args.length == 1
+					&& candidate.args[0].kind == LmdbNativeKernelIr.Operand.COL) {
+				var hook = filters[candidate.filterId];
+				if (filterAt < 0 || LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]) != null) {
+					filterAt = i;
+				}
+			}
 		}
-		if (!(kernel.pipeline.get(filterAt) instanceof LmdbNativeKernelIr.FilterValue filter)
-				|| !filter.reusable || filter.args.length != 1
-				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL || !LmdbNativeStructuralPlan.cleanInput(row)) {
+		if (filterAt < 0 || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
+		var filter = (LmdbNativeKernelIr.FilterValue) kernel.pipeline.get(filterAt);
 		int value = filter.args[0].index;
 		int producer = value == join.valueCol ? join.probeAdjacency : -1;
 		// A slot number alone cannot prove provenance across an optional arm, union or correlated
 		// subplan. Admit only uninterrupted mandatory probes on the same unmodified domain key.
 		for (int i = 1; i < kernel.pipeline.size(); i++) {
-			if (i == filterAt) {
+			if (LmdbNativeKernelIr.isFilter(kernel.pipeline.get(i))) {
 				continue;
 			}
 			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.Probe step)
