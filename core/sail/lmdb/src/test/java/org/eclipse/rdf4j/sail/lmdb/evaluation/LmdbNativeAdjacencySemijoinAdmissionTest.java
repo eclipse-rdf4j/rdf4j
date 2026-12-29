@@ -16,6 +16,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.junit.jupiter.api.Test;
@@ -124,6 +125,53 @@ class LmdbNativeAdjacencySemijoinAdmissionTest {
 
 			row.slots[0] = keyCount + 1L;
 			assertThat(probe.test(row, -1L)).isZero();
+		}
+	}
+
+	@Test
+	void minusIgnoresAnUnrelatedPhysicalSlotButComparesTheSameVisibleSlot() throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeProbe.class);
+		when(source.newProbe(any(CursorCancellation.class))).thenReturn(probe);
+		when(probe.adjacency(1L, true)).thenReturn(new CountingAdjacency(100));
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		row.slots[0] = 2L;
+		row.slots[1] = 3L;
+		row.recomputeBoundMask();
+		var pattern = new PatternPlan(Term.slot(0), Term.constantSlot(1, 1L), Term.unbound(), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 100);
+		try (var hidden = new MinusCursor(EmptyCursor.INSTANCE, pattern, 1L, row);
+				var shared = new MinusCursor(EmptyCursor.INSTANCE, pattern, 3L, row)) {
+			assertThat(hidden.hasCompatibleRight()).isTrue();
+			assertThat(shared.hasCompatibleRight()).isFalse();
+			assertThat(row.slots[1]).isEqualTo(3L);
+		}
+	}
+
+	@Test
+	void minusAcceptsTheSameRdfTermWithAnEvaluationLocalId() throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeProbe.class);
+		when(source.newProbe(any(CursorCancellation.class))).thenReturn(probe);
+		when(probe.adjacency(1L, true)).thenReturn(new CountingAdjacency(100));
+		var value = SimpleValueFactory.getInstance().createIRI("urn:p");
+		when(source.lazyValue(1L)).thenReturn(value);
+		var catalog = new PlanValueCatalog.Builder();
+		long local = catalog.internConstant(value);
+		var evaluation = new SyntheticValueSource(source, catalog.build()).forEvaluation();
+		try {
+			var row = LmdbNativeFactorizedQuoteTest.row(evaluation);
+			row.slots[0] = 2L;
+			row.slots[1] = local;
+			row.recomputeBoundMask();
+			var pattern = new PatternPlan(Term.slot(0), Term.constantSlot(1, 1L), Term.unbound(), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, 100);
+			try (var cursor = new MinusCursor(EmptyCursor.INSTANCE, pattern, 3L, row)) {
+				assertThat(cursor.hasCompatibleRight()).isTrue();
+				assertThat(row.slots[1]).isEqualTo(local);
+			}
+		} finally {
+			evaluation.executionContext().close();
 		}
 	}
 

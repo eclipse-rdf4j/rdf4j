@@ -1126,6 +1126,12 @@ final class MinusCursor implements FactorizedRowCursor {
 		if (boundComparisonMask() == 0L) {
 			return false;
 		}
+		// Equality folding can fix a shared variable to a constant. Neither the adjacency lookup nor the
+		// membership key tests that slot, so check compatibility before accepting a probe or memo hit.
+		if (right instanceof PatternPlan pattern
+				&& !constantsAgree(pattern, sharedMask | row.lexicalInputMask, row, null, 0)) {
+			return false;
+		}
 		// A direct membership probe may correlate shared left values, but it must not see physical bindings from
 		// surrounding joins that the independently evaluated right operand does not own.
 		if (membershipProbe != null
@@ -1202,6 +1208,21 @@ final class MinusCursor implements FactorizedRowCursor {
 		return result;
 	}
 
+	static boolean constantsAgree(PatternPlan pattern, long visible, RowState row, NativeBatch batch, int physical) {
+		return compatible(pattern.s, visible, row, batch, physical)
+				&& compatible(pattern.p, visible, row, batch, physical)
+				&& compatible(pattern.o, visible, row, batch, physical)
+				&& compatible(pattern.c, visible, row, batch, physical);
+	}
+
+	private static boolean compatible(Term term, long visible, RowState row, NativeBatch batch, int physical) {
+		if (!term.bindConstant || (visible & 1L << term.slot) == 0L) {
+			return true;
+		}
+		long id = batch == null ? row.slots[term.slot] : batch.get(term.slot, physical);
+		return id == UNKNOWN || id == term.constant || sameTermByAuthority(row, id, term.constant);
+	}
+
 	boolean openAndCheckRight() throws IOException {
 		long leftBoundMask = boundComparisonMask();
 		if ((leftBoundMask & ~assuredRightMask) == 0L) {
@@ -1260,7 +1281,7 @@ final class MinusCursor implements FactorizedRowCursor {
 					for (int i = 0; i < sharedSlots.length; i++) {
 						int slot = sharedSlots[i];
 						if ((overlap >>> slot & 1L) != 0L && row.slots[slot] != leftSharedValues[i]
-								&& !sameTermByAuthority(row.slots[slot], leftSharedValues[i])) {
+								&& !sameTermByAuthority(row, row.slots[slot], leftSharedValues[i])) {
 							compatible = false;
 							break;
 						}
@@ -1291,7 +1312,7 @@ final class MinusCursor implements FactorizedRowCursor {
 	 * A raw id mismatch between an island-written id and a left value is not proof of a term mismatch: one side may
 	 * hold an evaluation-scoped id for the same RDF term (M-A1b). Store-only plans keep the exact raw comparison.
 	 */
-	private boolean sameTermByAuthority(long leftId, long rightId) {
+	private static boolean sameTermByAuthority(RowState row, long leftId, long rightId) {
 		if (row.source instanceof SyntheticValueSource) {
 			LmdbNativeTermAuthority authority = ((SyntheticValueSource) row.source).authority();
 			return authority != null && authority.sameRdfTerm(leftId, rightId);

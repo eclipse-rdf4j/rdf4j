@@ -1817,7 +1817,8 @@ final class LmdbWildcardPredicateBatch {
 			batch.finishRows(count);
 			int eligibleCount = 0;
 			for (int physical = 0; physical < count; physical++) {
-				if (!anyBound(batch, physical, sharedMask)) {
+				if (!anyBound(batch, physical, sharedMask)
+						|| !MinusCursor.constantsAgree(right, retainedMask, row, batch, physical)) {
 					survives[physical] = true;
 				} else {
 					eligible[eligibleCount++] = physical;
