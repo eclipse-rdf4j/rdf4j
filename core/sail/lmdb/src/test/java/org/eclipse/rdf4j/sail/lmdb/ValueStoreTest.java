@@ -3398,6 +3398,78 @@ public class ValueStoreTest {
 		}
 	}
 
+	@Test
+	public void testNewValuesDoNotReadAllFreeIdsOfOtherKinds() throws Exception {
+		valueStore.close();
+		AtomicInteger visited = new AtomicInteger();
+		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig().setAsyncValueCleanup(false)) {
+			@Override
+			void observeFreeIdForTest(long id) {
+				visited.incrementAndGet();
+			}
+		};
+		int count = 500;
+		Set<Long> freed = new HashSet<>();
+		for (long id : storeBNodes(labels("free", count))) {
+			freed.add(id);
+		}
+		retireValues(freed);
+		evictRetiredValues();
+
+		for (int transaction = 0; transaction < 4; transaction++) {
+			valueStore.startTransaction(true);
+			for (int i = 0; i < count; i++) {
+				valueStore.storeValue(Values.iri("urn:new:" + transaction + ":" + i));
+			}
+			valueStore.commit();
+		}
+		assertTrue("Without a free ID for IRIs, the free IDs of blank nodes must not be read for each IRI, but "
+				+ visited + " were read", visited.get() <= 4 * count);
+
+		visited.set(0);
+		for (long id : storeBNodes(labels("reused", count))) {
+			assertTrue("A blank node must still get a free ID", freed.remove(id));
+		}
+		assertTrue(visited + " free IDs were read for " + count + " blank nodes", visited.get() <= 2 * count);
+	}
+
+	@Test
+	public void testFreeIdsAreReusedAfterRollback() throws Exception {
+		useWriterDrivenReclamation();
+		String[] labels = labels("free", 3);
+		Set<Long> freed = Arrays.stream(storeBNodes(labels)).boxed().collect(Collectors.toSet());
+		retireValues(freed);
+		evictRetiredValues();
+
+		valueStore.startTransaction(true);
+		for (String label : labels("rolled-back", 5)) {
+			valueStore.storeValue(Values.bnode(label));
+		}
+		valueStore.rollback();
+
+		assertEquals("The free IDs that the aborted transaction used must be free again", freed,
+				Arrays.stream(storeBNodes(labels("committed", 3))).boxed().collect(Collectors.toSet()));
+	}
+
+	@Test
+	public void testIdsFreedAfterTheLastOneWasUsedAreReused() throws Exception {
+		useWriterDrivenReclamation();
+		long[] ids = storeBNodes(labels("first", 4));
+		for (long id : new long[] { ids[2], ids[0], ids[3], ids[1] }) {
+			retireValues(Set.of(id));
+			evictRetiredValues();
+			long[] added = storeBNodes("next-" + id, "further-" + id);
+			assertEquals("An ID must be reused regardless of the IDs that were free before", id, added[0]);
+			assertNotEquals("Each free ID must be used only once", id, added[1]);
+		}
+	}
+
+	private static String[] labels(String prefix, int count) {
+		String[] labels = new String[count];
+		Arrays.setAll(labels, i -> prefix + "-" + i);
+		return labels;
+	}
+
 	private void retireValues(Set<Long> ids) throws IOException {
 		valueStore.startTransaction(true);
 		Set<Long> pending = ids;

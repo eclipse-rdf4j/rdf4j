@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.lang.ref.Reference;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -41,11 +42,13 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -101,6 +104,111 @@ class ValueStoreAsyncCleanupTest {
 			assertNull(values.getValue(id));
 			assertEquals(id, store(values, VF.createBNode("recycled-after-ack")),
 					"closing cleanup identity preserves the existing guarded reuse path");
+		}
+	}
+
+	@Test
+	void valuesRetiredBeforeTheOldestProtectedEpochAreReclaimed(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true))) {
+			Value earlier = VF.createLiteral("retired earlier");
+			long earlierId = store(values, earlier);
+			long heldId = store(values, VF.createLiteral("still held"));
+			values.startTransaction(true);
+			values.gcIds(Set.of(earlierId), new HashSet<>());
+			values.commit();
+
+			LmdbValue held = read(values, heldId);
+			assertTrue(values.hasCleanupValueProtection());
+			values.startTransaction(true);
+			values.gcIds(Set.of(heldId), new HashSet<>());
+			values.commit();
+
+			assertEquals(1, values.reclaimPersistedUnusedIdsBatch(16));
+			assertTrue(values.lastBoundedUnusedReclamationMadeProgress());
+			assertNull(values.getValue(earlierId));
+			assertEquals(0, values.reclaimPersistedUnusedIdsBatch(16));
+			assertEquals("still held", held.stringValue(), "a protected value must keep its record");
+			Reference.reachabilityFence(held);
+		}
+	}
+
+	@Test
+	@Timeout(60)
+	void aValueHeldDuringTheCleanupRetainsALimitedNumberOfEpochs(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true).setForceSync(false))) {
+			long id = store(values, VF.createLiteral("text of the held value"));
+			long otherId = store(values, VF.createLiteral("text of the retired value"));
+			assertTrue(values.admitBackgroundCleanup());
+			values.clearCaches();
+			LmdbValue held = read(values, id);
+			int epochs = values.cleanupEpochCountForTest();
+			assertFalse(values.admitBackgroundCleanup());
+			assertEquals(epochs, values.cleanupEpochCountForTest(), "nothing is waiting for the cleanup");
+
+			values.startTransaction(true);
+			values.recordRetiredIds(Set.of(otherId), 0L);
+			values.commit();
+			for (int i = 0; i < 3; i++) {
+				assertFalse(values.admitBackgroundCleanup());
+			}
+			assertEquals(epochs + 1, values.cleanupEpochCountForTest(), "a single new epoch lets the held one end");
+
+			LmdbValue heldDuringCleanup = read(values, id);
+			assertEquals("text of the held value", held.stringValue());
+			held = null;
+			while (!values.admitBackgroundCleanup()) {
+				System.gc();
+				Thread.sleep(10);
+			}
+			assertTrue(values.hasCleanupValueProtection(), "the newer value does not block the cleanup");
+			int batches = 0;
+			while (values.admitBackgroundCleanup()) {
+				assertTrue(++batches < 2000, "one value must not retain an epoch for each batch");
+				long retired = store(values, VF.createLiteral("text of the batch " + batches));
+				values.startTransaction(true);
+				values.gcIds(Set.of(retired), new HashSet<>());
+				values.commit();
+			}
+			assertTrue(batches > 100, "only " + batches + " batches");
+			assertEquals("text of the held value", heldDuringCleanup.stringValue());
+			heldDuringCleanup = null;
+			while (!values.admitBackgroundCleanup()) {
+				System.gc();
+				Thread.sleep(10);
+			}
+		}
+	}
+
+	@Test
+	@Timeout(60)
+	void aRetiredValueThatIsLookedUpByItsIdKeepsItsRecord(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true).setForceSync(false))) {
+			long id = store(values, VF.createLiteral("text of the retired value"));
+			values.startTransaction(true);
+			values.gcIds(Set.of(id), new HashSet<>());
+			values.commit();
+			LmdbValue held = values.getLazyValue(id);
+			for (int i = 0; i < 3; i++) {
+				assertFalse(values.admitBackgroundCleanup());
+				assertEquals(0, values.reclaimPersistedUnusedIdsBatch(16));
+			}
+			LmdbValue heldLater = values.getLazyValue(id);
+			assertEquals("text of the retired value", held.stringValue());
+			held = null;
+			for (int i = 0; i < 10; i++) {
+				System.gc();
+				Thread.sleep(10);
+				assertFalse(values.admitBackgroundCleanup());
+				assertEquals(0, values.reclaimPersistedUnusedIdsBatch(16));
+			}
+			assertEquals("text of the retired value", heldLater.stringValue());
+			heldLater = null;
+			while (!values.admitBackgroundCleanup()) {
+				System.gc();
+				Thread.sleep(10);
+			}
+			assertEquals(1, values.reclaimPersistedUnusedIdsBatch(16));
+			assertNull(values.getValue(id));
 		}
 	}
 
@@ -490,6 +598,14 @@ class ValueStoreAsyncCleanupTest {
 			assertEquals(1, values.reclaimPersistedUnusedIdsBatch(1));
 			assertTrue(values.lastBoundedUnusedReclamationMadeProgress());
 			assertNull(values.getValue(id));
+		}
+	}
+
+	/** A lazy value like those of the statements that a query returns. */
+	private static LmdbValue read(ValueStore values, long id) throws IOException {
+		try (ValueResolutionScope scope = values.openValueResolutionScope();
+				SailClosable activation = scope.activate()) {
+			return values.protectExternalValue(values.getLazyValue(id));
 		}
 	}
 

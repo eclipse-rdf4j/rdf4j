@@ -14,11 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -27,7 +29,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -81,6 +85,83 @@ class LmdbGcTestMaintenanceTest {
 		} finally {
 			store.shutDown();
 		}
+	}
+
+	/** The estimate for a complete batch of the background worker exceeds the initial size of the map. */
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@Timeout(60)
+	void backgroundCleanupFreesTheValuesOfASmallStore(boolean autoGrow, @TempDir Path directory) throws Exception {
+		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc").setAutoGrow(autoGrow));
+		try {
+			store.init();
+			ValueStore values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			long mapSize = values.mapSizeBytes();
+			addAndRemoveStatements(store, 1000);
+			awaitFreedValues(values);
+			assertEquals(mapSize, values.mapSizeBytes(), "smaller batches must not need a larger map");
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	@Timeout(60)
+	void backgroundCleanupGrowsTheMapIfNotEvenOneValueFits(@TempDir Path directory) throws Exception {
+		long needed = 12L << 20;
+		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")) {
+			@Override
+			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig config,
+					boolean sketches) throws IOException {
+				return new LmdbSailStore(root, properties, config, sketches,
+						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
+								valueConfig) {
+							@Override
+							long estimatePersistedUnusedBatchWriteBytes(int maximum) throws IOException {
+								long estimate = super.estimatePersistedUnusedBatchWriteBytes(maximum);
+								return estimate == 0L ? 0L : Math.max(needed, estimate);
+							}
+						}, TripleStore::new);
+			}
+		};
+		try {
+			store.init();
+			ValueStore values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			assertTrue(values.mapSizeBytes() < needed);
+			addAndRemoveStatements(store, 10);
+			awaitFreedValues(values);
+			assertTrue(values.mapSizeBytes() > needed);
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	private static void addAndRemoveStatements(LmdbStore store, int count) {
+		var factory = SimpleValueFactory.getInstance();
+		for (boolean add : new boolean[] { true, false }) {
+			try (SailConnection connection = store.getConnection()) {
+				connection.begin(IsolationLevels.NONE);
+				for (int i = 0; i < count; i++) {
+					var subject = factory.createIRI("urn:gc:subject:" + i);
+					var predicate = factory.createIRI("urn:gc:predicate");
+					var object = factory.createLiteral("text of the statement " + i);
+					if (add) {
+						connection.addStatement(subject, predicate, object);
+					} else {
+						connection.removeStatements(subject, predicate, object);
+					}
+				}
+				connection.commit();
+			}
+		}
+	}
+
+	private static void awaitFreedValues(ValueStore values) {
+		assertTimeoutPreemptively(Duration.ofSeconds(20), () -> {
+			while (values.hasDeferredValueMaintenance() || values.getLmdbStats().get("free_ids").entries() == 0) {
+				Thread.sleep(10);
+			}
+		}, "the worker must delete the values themselves, too");
 	}
 
 	@Test
