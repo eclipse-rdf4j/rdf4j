@@ -220,6 +220,70 @@ class LmdbScalarFoldCoverageTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 63, 64, 127, 128, 191 })
+	void mixedShardCheckpointPreservesIndependentProofs(int gap, @TempDir Path root) throws IOException {
+		checkMixedShardCheckpoint(gap, 128, root);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 64, 192 })
+	void splitAndMergedShardsStillRetainGroupsWithoutDensePairGrowth(int width, @TempDir Path root)
+			throws IOException {
+		checkMixedShardCheckpoint(1, width, root);
+	}
+
+	private void checkMixedShardCheckpoint(int gap, int width, Path root) throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		var csf = mock(ImmutablePagedQuadCsfIndex.class);
+		var domain = mock(KeyDomain.class);
+		when(base.predicateCatalog()).thenReturn(catalog);
+		when(catalog.size()).thenReturn(1L);
+		when(base.csfBase()).thenReturn(csf);
+		when(base.keyDomain(0, 1)).thenReturn(domain);
+		when(domain.pageCount()).thenReturn(192L);
+		when(domain.shardStartPage(anyLong())).thenAnswer(call -> (long) call.getArgument(0) / width * width);
+		when(csf.quadCount(0, 1)).thenReturn(192L);
+		try (var source = original();
+				var folded = LmdbPageSummaries.create(1, account);
+				var output = new LmdbSnapshotOutput(descriptor, OutputStream.nullOutputStream())) {
+			int[] retained = gap == 191 ? new int[] { 0, 0, gap }
+					: new int[] { 0, 0, gap, gap + 1, gap + 1, 191 - gap };
+			fold(source, folded, 192, 192, false, retained);
+			assertThat(folded.plane(1).known).isEqualTo(191);
+			assertThat(folded.plane(1).pairGap(gap, RIGHT, LEFT, 1)).isZero();
+			assertThat(folded.plane(1).pairGap(gap < 128 ? 128 : 0, RIGHT, LEFT, 64)).isEqualTo(64);
+			folded.writeSnapshot(output, base);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		if (width != 128) {
+			assertThat(descriptor.size()).as("no dense pair array").isLessThan(ScalarPairs.WORDS * Long.BYTES);
+		}
+		try (var file = FileChannel.open(Files.createFile(root.resolve("payload")));
+				var input = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var restored = LmdbPageSummaries.readSnapshot(input, base, account)) {
+			assertThat(input.read()).isEqualTo(-1);
+			assertThat(restored.bytes).isEqualTo(account.totalChargedBytes());
+			var plane = restored.plane(1);
+			assertThat(plane.known).isEqualTo(191);
+			assertThat(plane.pairGap(gap, RIGHT, LEFT, 1)).isZero();
+			assertThat(plane.prefixGap(gap, '京', 1)).isZero();
+			assertThat(plane.pairGap(128, LEFT, RIGHT, 64)).isZero();
+			if (width == 128) {
+				assertThat(plane.pairGap(gap < 128 ? 128 : 0, RIGHT, LEFT, 64)).as("unchanged shard").isEqualTo(64);
+			} else {
+				assertThat(plane.pairGap(128, RIGHT, LEFT, 64)).isZero();
+			}
+			int sibling = gap < 64 ? 64 : 0;
+			assertThat(plane.prefixGap(sibling, sibling == 0 ? RIGHT : LEFT, 64))
+					.as("intact sibling group")
+					.isEqualTo(64);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	void shiftedMasksDoNotBecomeNativeGeometryOnReopen(@TempDir Path root) throws IOException {
 		var descriptor = new ByteArrayOutputStream();

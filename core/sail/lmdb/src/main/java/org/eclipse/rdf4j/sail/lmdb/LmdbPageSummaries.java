@@ -1769,92 +1769,136 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return true;
 		}
 
-		// Only promote whole ranges with the same shard and group cuts. A clipped shard or even
-		// one unproven page leaves this optional section absent, just as on an allocation refusal.
-		private int retainedShards(Plane plane, KeyDomain domain) throws IOException {
-			int page = 0;
-			int count = 0;
-			int group = 0;
-			for (int i = 0; i < used; i += STRIDE) {
-				if (ranges[i] != page || ranges[i + 3] != 0) {
-					return 0;
+		// Return an original position only if the entire span has the same translation and no holes.
+		private int translated(int page, int length) {
+			int i = range(page);
+			return i >= 0 && bound(i, page, length) == length ? page + ranges[i + 2] : -1;
+		}
+
+		private int sourceShard(int first, int end) {
+			int old = translated(first, end - first);
+			if (old < 0) {
+				return -1;
+			}
+			int shard = origin.shard(old);
+			return origin.data[shard * Prefixes.STRIDE] >= (long) old + (end - first) - 1 ? shard : -1;
+		}
+
+		private int sourceGroup(Plane plane, int group) {
+			int length = plane.groupSize(group);
+			int old = translated(plane.groupStart(group), length);
+			return old >= 0 && origin.groups.remaining(old) >= length ? origin.groups.base(old) : -1;
+		}
+
+		// Group cuts alone cannot distinguish two 64-page shards from one 128-page shard.
+		// Walk the resident directory without opening any page or allocating a second index.
+		private int nextShard(Plane plane, KeyDomain domain, int group) {
+			int start = plane.groupStart(group);
+			if (domain == null) {
+				// Standalone descriptors have no destination directory. Require an entire original shard.
+				int old = translated(start, 1);
+				if (old < 0) {
+					return -1;
 				}
-				int shift = ranges[i + 2];
-				int shard = origin.shard(page + shift);
-				if (page + shift != (shard == 0 ? 0 : origin.data[(shard - 1) * Prefixes.STRIDE] + 1)) {
-					return 0;
+				int shard = origin.shard(old);
+				if (old != (shard == 0 ? 0 : origin.data[(shard - 1) * Prefixes.STRIDE] + 1)) {
+					return -1;
 				}
-				while (page < ranges[i + 1]) {
-					LmdbSnapshotCodec.checkCancelled();
-					int end = (int) origin.data[shard++ * Prefixes.STRIDE] + 1 - shift;
-					if (end > ranges[i + 1] || domain != null && domain.shardStartPage(end - 1) != page) {
-						return 0;
+				int length = (int) origin.data[shard * Prefixes.STRIDE] - old + 1;
+				if (length > plane.pages - start || translated(start, length) < 0) {
+					return -1;
+				}
+				while (length > 0) {
+					int size = Math.min(GROUP, length);
+					if (plane.groupSize(group++) != size) {
+						return -1;
 					}
-					while (page < end) {
-						int size = Math.min(GROUP, end - page);
-						if (plane.groupSize(group++) != size || origin.groups != null
-								&& Math.min(origin.groups.remaining(page + shift),
-										origin.pages - (page + shift)) != size) {
-							return 0;
-						}
-						page += size;
-					}
-					count++;
+					length -= size;
+				}
+				return group;
+			}
+			while (true) {
+				int end = plane.groupStart(++group);
+				if (domain.shardStartPage(end - 1) != start) {
+					return -1;
+				}
+				if (end == plane.pages || domain.shardStartPage(end) == end) {
+					return group;
+				}
+				if (plane.groupSize(group - 1) != GROUP) {
+					return -1;
 				}
 			}
-			return page == plane.pages ? count : 0;
 		}
 
 		private void writeSnapshot(LmdbSnapshotOutput out, Plane plane, KeyDomain domain) throws IOException {
-			int count = retainedShards(plane, domain);
-			out.writeInt(count);
-			if (count == 0) {
+			int count = 0;
+			boolean provenShard = false;
+			boolean provenGroup = false;
+			var groups = plane.pages >= GROUP ? origin.groups : null;
+			if (domain == null || domain.pageCount() == plane.pages) {
+				for (int group = 0; group < plane.groupCount();) {
+					LmdbSnapshotCodec.checkCancelled();
+					int next = nextShard(plane, domain, group);
+					if (next < 0) {
+						out.writeInt(0);
+						return;
+					}
+					count++;
+					provenShard |= sourceShard(plane.groupStart(group), plane.groupStart(next)) >= 0;
+					if (groups != null && !provenGroup) {
+						for (int i = group; i < next && !provenGroup; i++) {
+							provenGroup = sourceGroup(plane, i) >= 0;
+						}
+					}
+					group = next;
+				}
+			}
+			if (!provenShard && !provenGroup || count > (Integer.MAX_VALUE - 8) / Prefixes.STRIDE) {
+				out.writeInt(0);
 				return;
 			}
-			writeShards(out, false);
+			out.writeInt(count);
+			writeShards(out, plane, domain, false);
 			// Redirected readers never use the old page slices. Their nibble positions and
 			// band layout belong to the original blocks. Zero means no exclusion proof.
 			for (long left = Prefixes.sliceBytes(plane.pages, plane.starts != null); left > 0; left--) {
 				out.writeByte(0);
 			}
-			var groups = plane.pages >= GROUP ? origin.groups : null;
-			out.writeBoolean(groups != null);
-			if (groups != null) {
-				int i = 0;
+			// Dense pair words are expensive. Avoid multiplying the original allocation on shard splits.
+			boolean paired = groups != null && groups.pairs != null && provenShard
+					&& count <= groups.pairs.bits.length / ScalarPairs.WORDS;
+			out.writeBoolean(provenGroup || paired);
+			if (provenGroup || paired) {
 				for (int group = 0; group < plane.groupCount(); group++) {
-					int page = plane.groupStart(group);
-					if (page >= ranges[i + 1]) {
-						i += STRIDE;
-					}
-					int base = groups.base(page + ranges[i + 2]);
+					int base = sourceGroup(plane, group);
 					for (int j = 0; j < ScalarGroups.WIDTH; j++) {
-						out.writeLong(groups.bits[base + j]);
+						out.writeLong(base < 0 ? -1L : groups.bits[base + j]);
 					}
 				}
 			}
-			boolean paired = groups != null && groups.pairs != null;
 			out.writeBoolean(paired);
 			if (paired) {
-				writeShards(out, true);
+				writeShards(out, plane, domain, true);
 			}
 		}
 
-		private void writeShards(LmdbSnapshotOutput out, boolean paired) throws IOException {
+		private void writeShards(LmdbSnapshotOutput out, Plane plane, KeyDomain domain, boolean paired)
+				throws IOException {
 			long[] words = paired ? origin.groups.pairs.bits : origin.data;
 			int width = paired ? ScalarPairs.WORDS : Prefixes.STRIDE;
-			for (int i = 0; i < used; i += STRIDE) {
-				int shift = ranges[i + 2];
-				int shard = origin.shard(ranges[i] + shift);
-				int last = origin.shard(ranges[i + 1] - 1 + shift);
-				for (; shard <= last; shard++) {
-					LmdbSnapshotCodec.checkCancelled();
-					int base = shard * width;
-					if (!paired) {
-						out.writeLong(words[base] - shift);
-					}
-					for (int j = paired ? 0 : 1; j < width; j++) {
-						out.writeLong(words[base + j]);
-					}
+			for (int group = 0; group < plane.groupCount();) {
+				LmdbSnapshotCodec.checkCancelled();
+				int first = plane.groupStart(group);
+				group = nextShard(plane, domain, group);
+				int end = plane.groupStart(group);
+				int shard = sourceShard(first, end);
+				if (!paired) {
+					out.writeLong(end - 1);
+				}
+				// Unknown is the universal set. Never borrow a neighbouring shard's negative proof.
+				for (int j = paired ? 0 : 1; j < width; j++) {
+					out.writeLong(shard < 0 ? -1L : words[shard * width + j]);
 				}
 			}
 		}
