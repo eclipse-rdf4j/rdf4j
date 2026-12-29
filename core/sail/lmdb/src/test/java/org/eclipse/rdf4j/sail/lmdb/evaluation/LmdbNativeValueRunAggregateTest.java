@@ -5195,8 +5195,13 @@ class LmdbNativeValueRunAggregateTest {
 						.contains("adjacencyLexicalExtremaHitsActual=");
 				check(connection, "MIN(?o)", ":label ?o", "Common-🌲0", "adjacencyLexicalExtremaHitsActual");
 				check(connection, "MAX(?o)", ":label ?o", "Zebra-999", "adjacencyLexicalExtremaHitsActual");
-				// A is outside the range of all pages, while N lies between the alternating C and Z labels.
-				check(connection, "COUNT(*)", ":label ?o FILTER REGEX(?o, '^Absent')", "0", "lexicalCountPagesActual");
+				// A is below every page minimum. Exercise predicate counts, page bounds and posting candidates.
+				check(connection, "COUNT(*)", ":label ?o FILTER REGEX(?o, '^A')", "0",
+						"predicateCharacterCountsActual");
+				check(connection, "COUNT(*)", ":label ?o FILTER REGEX(?o, '^Ab')", "0", "lexicalCountPagesActual");
+				check(connection, "COUNT(*)", ":label ?o FILTER REGEX(?o, '^Absent')", "0",
+						"lexicalCandidateScansActual");
+				// N lies between the alternating C and Z labels.
 				try (var result = connection.prepareTupleQuery("""
 						SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:ex:label> ?o FILTER REGEX(?o, '^Never') }
 						""").evaluate()) {
