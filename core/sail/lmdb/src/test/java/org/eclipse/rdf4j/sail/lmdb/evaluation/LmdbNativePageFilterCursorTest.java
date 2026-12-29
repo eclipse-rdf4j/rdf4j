@@ -73,6 +73,62 @@ import org.junitpioneer.jupiter.DefaultLocale;
 import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
+	@Test
+	void prefixSamplingStopsWhenTheChoiceIsCertain() throws Exception {
+		// Five unknown pages make 12 of 16 impossible even if every remaining page resolves.
+		checkPrefixSampling(32, 0, 5, false);
+	}
+
+	@Test
+	void prefixSamplingRetainsTheExactThreshold() throws Exception {
+		checkPrefixSampling(32, 0xffff, 12, true);
+		checkPrefixSampling(32, 0xfff0, 16, true);
+		checkPrefixSampling(32, 0x7ff0, 16, false);
+		checkPrefixSampling(7, 0x3f, 6, true);
+		checkPrefixSampling(7, 0x1f, 7, false);
+	}
+
+	private static void checkPrefixSampling(int pages, int resolved, int reads, boolean scan) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(metadata.lexicalPostings(11, "helmet", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1000, 0, 1000, 2000, 0));
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11L, false)).thenReturn(view);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(view.pageCount()).thenReturn((long) pages);
+		when(view.lexicalPageCount()).thenReturn((long) pages);
+		var ordinal = new AtomicInteger();
+		when(view.readLexicalBounds(anyLong(), any())).thenAnswer(call -> {
+			int sample = ordinal.getAndIncrement();
+			assertThat((long) call.getArgument(0)).isEqualTo((long) sample * pages / Math.min(pages, 16));
+			// Zero maximum length proves rejection of a non-empty prefix.
+			return (resolved & (1 << sample)) != 0;
+		});
+		when(view.keyCount()).thenReturn(2000L);
+		when(view.quadCount()).thenReturn(2000L);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 2000D);
+		var starts = new FunctionCall(FN.STARTS_WITH.stringValue(), Var.of("o"),
+				new ValueConstant(Values.literal("helmet")));
+		var scalar = NativeScalarPlan.create(starts, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+		assertThat(LmdbNativeLexicalPageBounds.count(new FilterPlan(pattern, filter, 2L),
+				new AggregateSpec[] { AggregateSpec.star("n") }, row)).isNull();
+		verify(view, times(reads)).readLexicalBounds(anyLong(), any());
+		verify(view, times(scan ? 1 : 0)).openPageCursor();
+	}
 
 	@ParameterizedTest
 	@DefaultLocale("en")

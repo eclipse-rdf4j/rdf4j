@@ -138,6 +138,68 @@ class LmdbCensusPlaneRollupTest {
 	}
 
 	@Test
+	void prefixFoldReusesUnchangedPlaneButTailEditMasksIt(@TempDir File directory) throws Exception {
+		seed(directory);
+		var vf = SimpleValueFactory.getInstance();
+		var p = vf.createIRI("urn:kind");
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.eagerFoldingForTest(false);
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long start = base.baseRevision();
+			long predicate = store.getBackingStore().valueStore().getId(p);
+			long literals = 3L * GROUPS;
+			try (var first = direct.acquire(start); var old = direct.adjacency(first, predicate, true, true)) {
+				var original = old.planeKindWeights(TermKindColumn.NEIGHBOR);
+				assertThat(original.literals()).isEqualTo(literals);
+				// Grow the predicate catalog without changing the existing multi-shard relation.
+				c.add(vf.createIRI("urn:new"), vf.createIRI("urn:extra"), vf.createIRI("urn:value"));
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				// Change only an object's kind. The row key, its degree, context and total stay fixed.
+				c.begin();
+				c.remove(vf.createBNode("a0"), p, vf.createLiteral("text-0", "en"));
+				c.add(vf.createBNode("a0"), p, vf.createIRI("urn:replacement"));
+				c.commit();
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+				direct.consolidatePrefixNowForTest(1);
+				var partial = direct.publishedStateForTest();
+				assertThat(partial.baseRevision()).isEqualTo(start + 1);
+				assertThat(partial.appliedRevision()).isEqualTo(start + 2);
+				assertThat(partial.overlays().generationCount()).isOne();
+				try (var prefix = direct.acquire(start + 1);
+						var unchanged = direct.adjacency(prefix, predicate, true, true);
+						var tail = direct.acquire(start + 2);
+						var changed = direct.adjacency(tail, predicate, true, true)) {
+					assertThat(unchanged.planeKindWeights(TermKindColumn.NEIGHBOR)).isEqualTo(original);
+					assertThat(changed.planeKindWeights(TermKindColumn.NEIGHBOR)).isNull();
+					assertThat(changed.planeKindWeights(TermKindColumn.ROW)).isNull();
+					check(c, "overlay", true, "?o", "isLiteral(?o)", 3 * GROUPS - 1, new ArrayList<>());
+					direct.consolidateNowForTest();
+					assertThat(direct.publishedStateForTest().overlays()).isNull();
+					try (var latest = direct.acquire(start + 2);
+							var folded = direct.adjacency(latest, predicate, true, true)) {
+						assertThat(folded.planeKindWeights(TermKindColumn.NEIGHBOR).literals()).isEqualTo(literals - 1);
+						assertThat(folded.planeKindWeights(TermKindColumn.ROW).blanks()).isEqualTo(4L * GROUPS);
+					}
+					assertThat(changed.planeKindWeights(TermKindColumn.NEIGHBOR)).isNull();
+					assertThat(unchanged.planeKindWeights(TermKindColumn.NEIGHBOR)).isEqualTo(original);
+					assertThat(old.planeKindWeights(TermKindColumn.NEIGHBOR)).isEqualTo(original);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void mappedPlaneSummariesNeedNoShardWalk(@TempDir File directory) throws Exception {
 		seed(directory);
 		var vf = SimpleValueFactory.getInstance();

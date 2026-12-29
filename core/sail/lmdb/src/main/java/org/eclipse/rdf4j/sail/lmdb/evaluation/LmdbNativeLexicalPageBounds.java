@@ -767,9 +767,10 @@ final class LmdbNativeLexicalPageBounds {
 				}
 				// A containment posting cannot prove a prefix. Compare its candidate lookups
 				// with one bounds check per page before opening a potentially broad stream.
-				boolean prefixPages = union == null && recipe != null && predicate != null && operation != null
+				boolean comparePrefix = union == null && recipe != null && predicate != null && operation != null
 						&& operation.startsNeedle() != null
-						&& preferPrefixPages(row, pattern.p.constant, operation.startsNeedle(), view, predicate);
+						&& broadPrefix(row, pattern.p.constant, operation.startsNeedle(), view);
+				boolean prefixPages = comparePrefix && worthReducing(view, predicate, row.source.nativeValueCodec());
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
 				if (!prefixPages && (recipe != null || union != null || postings || measure != null || trigram != 0)) {
@@ -850,7 +851,8 @@ final class LmdbNativeLexicalPageBounds {
 						return null;
 					}
 				}
-				if (!prefixPages && (!LmdbNativeDistinctRootCount.eligible(view)
+				// A declined posting does not change the sample on this pinned view.
+				if (!prefixPages && (comparePrefix || !LmdbNativeDistinctRootCount.eligible(view)
 						|| !worthReducing(view, predicate, row.source.nativeValueCodec()))) {
 					return null;
 				}
@@ -982,13 +984,11 @@ final class LmdbNativeLexicalPageBounds {
 		}
 	}
 
-	private static boolean preferPrefixPages(RowState row, long predicate, String prefix, NativeAdjacency view,
-			LmdbNativePagePredicate bounds) {
+	private static boolean broadPrefix(RowState row, long predicate, String prefix, NativeAdjacency view) {
 		var metadata = row.source.accessMetadata();
 		var profile = metadata == null ? null : metadata.lexicalPostings(predicate, prefix, false);
 		return profile != null && profile.maximumIds() > 0 && LmdbNativeDistinctRootCount.eligible(view)
-				&& profile.maximumIds() >= view.pageCount()
-				&& worthReducing(view, bounds, row.source.nativeValueCodec());
+				&& profile.maximumIds() >= view.pageCount();
 	}
 
 	// Only bypass parallel competition when a bounded sample indicates little residual work. The sample
@@ -999,22 +999,24 @@ final class LmdbNativeLexicalPageBounds {
 			return false;
 		}
 		long n = view.pageCount();
+		int samples = (int) Math.min(16, n);
+		int required = samples - samples / 4;
 		if (predicate.iriPrefix() != null && view.hasIriPrefix(predicate.iriPrefix())) {
-			int sample = (int) Math.min(16, n);
 			long[] ids = new long[2];
 			int hits = 0;
-			for (int i = 0; i < sample; i++) {
-				long page = n / sample * i + n % sample * i / sample;
+			for (int i = 0; i < samples; i++) {
+				long page = n / samples * i + n % samples * i / samples;
 				if (view.iriPrefixDecision(page, predicate.iriPrefix()) != 0
 						|| view.iriPrefixWeight(page, predicate.iriPrefix()) >= 0
 						|| codec != null && predicate.iriPrefix().length() > 18 && view.readIriBounds(page, ids)
 								&& LmdbNativePageProgram.endpointProof(codec, ids, predicate.iriPrefix()) != 0
 								&& onlyResources(view, page)) {
-					hits++;
+					if (++hits >= required) {
+						return true;
+					}
+				} else if (hits + samples - i - 1 < required) {
+					break;
 				}
-			}
-			if (hits > 0 && hits * 4 >= sample * 3) {
-				return true;
 			}
 		}
 		if (n <= 4) {
@@ -1024,7 +1026,6 @@ final class LmdbNativeLexicalPageBounds {
 		if (covered >= 0 && covered < n - n / 4) {
 			return false;
 		}
-		int samples = (int) Math.min(16, n);
 		int resolved = 0;
 		long[] bounds = new long[12];
 		for (int i = 0; i < samples; i++) {
@@ -1033,10 +1034,14 @@ final class LmdbNativeLexicalPageBounds {
 			if (predicate.test() instanceof LmdbNativePagePredicate.Language language
 					? view.readLexicalBounds(page, bounds) && language.weight(bounds) >= 0
 					: predicate.decide(view, page, null, bounds) != 0) {
-				resolved++;
+				if (++resolved >= required) {
+					return true;
+				}
+			} else if (resolved + samples - i - 1 < required) {
+				return false;
 			}
 		}
-		return resolved * 4 >= samples * 3;
+		return false;
 	}
 
 	private static boolean onlyResources(NativeAdjacency view, long page) {
