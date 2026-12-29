@@ -303,6 +303,10 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	private static void checkGrouped(Data data, String text, String forced, boolean postings) {
+		checkGrouped(data, text, forced, postings, 4);
+	}
+
+	private static void checkGrouped(Data data, String text, String forced, boolean postings, int candidates) {
 		var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
 		query.setLmdbResultCacheRequested(false);
 		if (forced != null) {
@@ -312,11 +316,13 @@ class LmdbValuesNeedlePayloadTest {
 			assertThat(QueryResults.asList(rows)).as(text)
 					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
 		}
-		String plan = query.explain(Explanation.Level.Telemetry).toString();
+		var explanation = query.explain(Explanation.Level.Telemetry);
+		String plan = explanation.toString();
 		if (postings) {
 			assertThat(plan).as(text)
-					.containsPattern("predicatePostingCountsActual=1\\b")
-					.containsPattern("lexicalCandidateIdsActual=4\\b");
+					.containsPattern("predicatePostingCountsActual=1\\b");
+			assertThat(explanation.toJson())
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*" + candidates + "\\b");
 		} else {
 			assertThat(plan).as(text).doesNotContain("predicatePostingCountsActual=");
 		}
@@ -506,17 +512,39 @@ class LmdbValuesNeedlePayloadTest {
 				String body = table + "} ?s <urn:medium> ?o . " + FILTER;
 				checkTermWork(data, body, terms, 450, terms < 10, false);
 				checkTermWork(data, body, terms, 450, terms < 10, true);
-				if (terms < 10) {
-					// Overlapping lists on 512 keys. A broad list must still lose even
-					// with duplicate payloads, regardless of the number of sibling lists.
-					checkTermWork(data, table + "} ?s <urn:width360> ?o . " + FILTER, terms, 360, true, false);
-					checkTermWork(data, table + "} ?s <urn:width450> ?o . " + FILTER, terms, 450, false, false);
+				// Projected payloads are expanded per hit. COUNT consumes the same postings as weights.
+				String narrow = table + "} ?s <urn:width256> ?o . " + FILTER;
+				String broad = table + "} ?s <urn:width360> ?o . " + FILTER;
+				checkTermWork(data, narrow, terms, 256, true, false);
+				checkTermWork(data, table + "} ?s <urn:width320> ?o . " + FILTER, terms, 320, true, false);
+				checkTermWork(data, broad, terms, 360, terms == 2, false);
+				checkTermWork(data, broad, terms, 360, true, true);
+				if (terms == 9) {
+					checkGrouped(data, "SELECT ?tag (COUNT(*) AS ?n) WHERE { " + broad + " } GROUP BY ?tag",
+							null, true, terms * 360);
+					for (int copies : List.of(4, 8)) {
+						var more = new StringBuilder("VALUES (?tag ?needle) { ");
+						for (int i = 0; i < terms; i++) {
+							for (int j = 0; j < copies; j++) {
+								more.append("('").append(j).append("' '").append(rareNeedle(i)).append("') ");
+							}
+						}
+						String many = more + "} ?s <urn:width360> ?o . " + FILTER;
+						checkTermWork(data, many, terms, 360, false, false, copies);
+						checkTermWork(data, many, terms, 360, true, true, copies);
+					}
 				}
+				checkTermWork(data, table + "} ?s <urn:width450> ?o . " + FILTER, terms, 450, false, false);
 			}
 		});
 	}
 
 	private static void checkTermWork(Data data, String body, int terms, int hits, boolean postings, boolean count) {
+		checkTermWork(data, body, terms, hits, postings, count, 2);
+	}
+
+	private static void checkTermWork(Data data, String body, int terms, int hits, boolean postings, boolean count,
+			int copies) {
 		String text = (count ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + " WHERE { " + body + " }";
 		var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
 		query.setLmdbResultCacheRequested(false);
@@ -524,7 +552,7 @@ class LmdbValuesNeedlePayloadTest {
 			var result = QueryResults.asList(rows);
 			assertThat(result).containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
 			if (!count) {
-				assertThat(result).hasSize(2 * hits * terms);
+				assertThat(result).hasSize(copies * hits * terms);
 			}
 		}
 		String plan = query.explain(Explanation.Level.Telemetry).toJson();
@@ -533,6 +561,10 @@ class LmdbValuesNeedlePayloadTest {
 					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*" + hits * terms + "\\b");
 		} else {
 			assertThat(plan).doesNotContain("lexicalCandidateScansActual");
+			if (hits == 360 && !count) {
+				assertThat(plan).containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*"
+						+ copies * terms * 512 + "\\b");
+			}
 		}
 	}
 
@@ -900,10 +932,10 @@ class LmdbValuesNeedlePayloadTest {
 						String prefix = i < 10 ? rareNeedle(i) : "other";
 						connection.add(a, tiny, vf.createLiteral(prefix + " " + i, "en"));
 					}
-					for (int hits : List.of(360, 450)) {
+					for (int hits : List.of(256, 320, 360, 450)) {
 						var edge = vf.createIRI("urn:width" + hits);
 						for (int i = 0; i < 512; i++) {
-							String prefix = i < hits ? "zaa zab zac zad zae zaf zag zah zai " : "ordinary ";
+							String prefix = i < hits ? "zaa zab zac zad zae zaf zag zah zai zaj " : "ordinary ";
 							connection.add(a, edge, vf.createLiteral(prefix + i, "en"));
 						}
 					}

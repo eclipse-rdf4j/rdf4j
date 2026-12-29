@@ -1674,17 +1674,23 @@ final class LmdbNativeLexicalCandidates {
 			this.memory = memory;
 		}
 
+		private enum Output {
+			ROWS,
+			COUNT,
+			GROUPS
+		}
+
 		static NeedleValues open(SlotPlan input, RowState row) throws IOException {
-			return open(input, row, false);
+			return open(input, row, Output.ROWS);
 		}
 
 		static BigInteger count(SlotPlan input, RowState row) throws IOException {
-			try (var cursor = open(input, row, true)) {
+			try (var cursor = open(input, row, Output.COUNT)) {
 				return cursor == null ? null : cursor.count();
 			}
 		}
 
-		private static NeedleValues open(SlotPlan input, RowState row, boolean countOnly) throws IOException {
+		private static NeedleValues open(SlotPlan input, RowState row, Output output) throws IOException {
 			// Only a plain request edge may supply the optional needle. Each supported outer
 			// predicate errors on an unbound RHS, so unmatched requests cannot survive.
 			// A condition inside OPTIONAL or a recovering outer expression must decline.
@@ -1699,7 +1705,7 @@ final class LmdbNativeLexicalCandidates {
 						&& (owner.producedMask() & filter.filterMask) == 0
 						&& (owner.producedMask() & requests.producedMask()) != 0
 						&& left.children[1 - link] instanceof PatternPlan labels) {
-					return open(requests, labels, owner, null, filter.filter, filter.filterMask, row, false);
+					return open(requests, labels, owner, null, filter.filter, filter.filterMask, row, Output.ROWS);
 				}
 				return null;
 			}
@@ -1707,7 +1713,7 @@ final class LmdbNativeLexicalCandidates {
 			// Never move a left-side filter across a join to supply a missing binding.
 			if (input instanceof JoinPlan pair && pair.left instanceof PatternPlan pattern
 					&& pair.right instanceof FilterPlan right && right.arg instanceof ValuesPlan values) {
-				return open(pattern, values, null, null, right.filter, right.filterMask, row, countOnly);
+				return open(pattern, values, null, null, right.filter, right.filterMask, row, output);
 			}
 			if (!(input instanceof MultiJoinPlan join) || join.filters.length != 1) {
 				return null;
@@ -1715,7 +1721,7 @@ final class LmdbNativeLexicalCandidates {
 			var condition = join.filters[0];
 			var children = join.children;
 			if (children.length == 2) {
-				return open(children[0], children[1], null, null, condition.filter, condition.mask, row, countOnly);
+				return open(children[0], children[1], null, null, condition.filter, condition.mask, row, output);
 			}
 			// Extra mandatory edges may bind payloads but neither filter operand.
 			if (children.length == 3 || children.length == 4) {
@@ -1745,14 +1751,15 @@ final class LmdbNativeLexicalCandidates {
 				}
 				if (right != null) {
 					return open(left, right, selected == null ? link : selected, tail, condition.filter, condition.mask,
-							row, countOnly && tail == null);
+							row, tail == null ? output : Output.ROWS);
 				}
 			}
 			return null;
 		}
 
 		private static NeedleValues open(SlotPlan left, SlotPlan right, SlotPlan prefix, PatternPlan tail,
-				NativeBooleanFilter filter, long mask, RowState row, boolean weightedRequests) throws IOException {
+				NativeBooleanFilter filter, long mask, RowState row, Output output) throws IOException {
+			boolean weightedRequests = output == Output.COUNT;
 			if (mask <= 0 || Long.bitCount(mask) != 2 || row.remainingDemand().bounded()) {
 				return null;
 			}
@@ -1911,7 +1918,8 @@ final class LmdbNativeLexicalCandidates {
 			try {
 				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, tailSlot, memory,
 						weightedRequests, large, capacity, selected);
-				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst(), lowerNeedle)) {
+				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst(), lowerNeedle,
+						output)) {
 					row.cursorCancellation().checkpointNow();
 					return null;
 				}
@@ -2246,7 +2254,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private boolean prepare(SlotPlan sourcePlan, PatternPlan link, PatternPlan tail, ValuesPlan selected,
-				NativeScalarPlan plan, ValueExpr input, boolean lowerNeedle) throws IOException {
+				NativeScalarPlan plan, ValueExpr input, boolean lowerNeedle, Output output) throws IOException {
 			var metadata = row.source.accessMetadata();
 			long predicate = pattern.p.constant;
 			if (metadata == null || metadata.scope() == null) {
@@ -2298,6 +2306,14 @@ final class LmdbNativeLexicalCandidates {
 					return false;
 				}
 			}
+			// A projected VALUES payload makes next() bind each occurrence separately. Charge the
+			// scalar cursor premium over generated output, allowing one shared label traversal
+			// on the scan side. Weighted and grouped consumers do not replay these rows.
+			double replay = output == Output.ROWS && sourcePlan instanceof ValuesPlan && requestSlot >= 0
+					? prior.coefficient(Feature.INTERPRETED_ROW) * LmdbNativePlanExecutionProfile.GENERIC_ROW_PREMIUM
+							- prior.coefficient(Feature.GENERATED_ROW)
+					: 0D;
+			double replayCost = 0D;
 			var offers = new Posting[size];
 			long capacity = LIMIT;
 			for (int i = 0; i < size; i++) {
@@ -2335,6 +2351,12 @@ final class LmdbNativeLexicalCandidates {
 					return false;
 				}
 				remaining -= cost;
+				if (replay > 0) {
+					replayCost += replay * profile.maximumIds() * copies(i);
+					if (replayCost >= remaining + traversal) {
+						return false;
+					}
+				}
 				capacity -= profile.maximumIds();
 				offers[i] = new Posting(recipe, profile);
 			}
@@ -2442,7 +2464,7 @@ final class LmdbNativeLexicalCandidates {
 				}
 				long[] rows;
 				int end;
-				try (var cursor = open(join, row)) {
+				try (var cursor = open(join, row, Output.GROUPS)) {
 					if (cursor == null) {
 						return false;
 					}
