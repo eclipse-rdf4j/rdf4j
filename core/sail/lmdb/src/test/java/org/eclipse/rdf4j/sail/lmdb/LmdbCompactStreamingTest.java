@@ -154,8 +154,12 @@ class LmdbCompactStreamingTest {
 				limited.setIncludeInferred(false);
 				limited.setLmdbResultCacheRequested(false);
 				var prefix = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(work(prefix, "lexicalCompactPostingCursorsActual")).isOne();
 				assertThat(work(prefix, "lexicalCompactPostingIdsActual")).isOne();
-				assertThat(work(prefix, "lexicalResolvedHandlesActual")).isZero();
+				// Resolve only the consumed ID through the consecutive literal domain.
+				assertThat(work(prefix, "lexicalCandidateIdsActual")).isOne();
+				assertThat(work(prefix, "lexicalResolvedHandlesActual")).isOne();
+				assertThat(work(prefix, "lexicalMergedHandlesActual")).isZero();
 				checkVisible(c, label, query, 4096);
 
 				var removed = vf.createLiteral("Tromsø-0", "no");

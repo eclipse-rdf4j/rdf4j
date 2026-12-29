@@ -40,6 +40,15 @@ class LmdbArrayPostingPositionTest {
 
 	@Test
 	void resolvesSmallArrayThroughSharedRanks(TestInfo test, @TempDir File directory) throws Exception {
+		checkLookup(test, directory, true);
+	}
+
+	@Test
+	void resolvesContiguousArraysAndBoundedStreams(TestInfo test, @TempDir File directory) throws Exception {
+		checkLookup(test, directory, false);
+	}
+
+	private static void checkLookup(TestInfo test, File directory, boolean gapped) throws Exception {
 		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
 			return;
 		}
@@ -68,7 +77,7 @@ class LmdbArrayPostingPositionTest {
 					c.add(b, p, label);
 					c.add(a, q, label);
 				}
-				if (i % 97 == 13) {
+				if (gapped && i % 97 == 13) {
 					c.add(a, gap, vf.createLiteral("gap-" + i, "fr"));
 				}
 			}
@@ -84,7 +93,12 @@ class LmdbArrayPostingPositionTest {
 			var chars = base.eager(base.bindPredicate(left), PLANE_INCOMING_EXPLICIT).characters;
 			assertSame(chars, base.eager(base.bindPredicate(right), PLANE_INCOMING_EXPLICIT).characters);
 
-			assertNotNull(chars.literalRanks());
+			if (gapped) {
+				assertNotNull(chars.literalRanks());
+			} else {
+				assertNull(chars.literalRanks());
+				assertTrue(chars.contiguousLiteralBase(ROWS, ROWS + 1) > 0);
+			}
 			LongUnaryOperator lookup;
 			try (var pin = direct.acquire(revision);
 					var view = direct.adjacency(pin, left, false, true);
@@ -98,9 +112,18 @@ class LmdbArrayPostingPositionTest {
 				for (long id : ids) {
 					assertEquals(view.find(id), lookup.applyAsLong(id));
 				}
-				long hole = values.getId(vf.createLiteral("gap-13", "fr"));
-				assertTrue(hole > 0);
-				assertEquals(view.find(hole), lookup.applyAsLong(hole));
+				if (gapped) {
+					long hole = values.getId(vf.createLiteral("gap-13", "fr"));
+					assertTrue(hole > 0);
+					assertEquals(view.find(hole), lookup.applyAsLong(hole));
+				} else {
+					long first = chars.contiguousLiteralBase(ROWS, ROWS + 1);
+					long stride = 1L << LmdbLexicalPostingBlock.ordinalShift(first);
+					for (long id : new long[] { first - stride, first, first + 2, first + (ROWS - 1) * stride,
+							first + ROWS * stride }) {
+						assertEquals(view.find(id), lookup.applyAsLong(id));
+					}
+				}
 				assertEquals(view.find(right), lookup.applyAsLong(right));
 			}
 			assertThrows(IllegalStateException.class, () -> lookup.applyAsLong(left));
@@ -150,6 +173,21 @@ class LmdbArrayPostingPositionTest {
 				long consumed = work(sliced, "lexicalResolvedHandlesActual");
 				assertTrue(consumed == 16 || consumed == 17, "unexpected number of resolved IDs: " + consumed);
 			}
+
+			// A segmented unpriced anchor has no posting price. Resolve only the first visible object under LIMIT.
+			for (String suffix : new String[] { "", " LIMIT 1" }) {
+				var query = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:p> ?o "
+						+ "FILTER(CONTAINS(LCASE(STR(?o)),'helmet')) }" + suffix);
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				try (var result = query.evaluate()) {
+					assertEquals(suffix.isEmpty() ? 4098 : 1, result.stream().count());
+				}
+				assertEquals(1, work(plan, "lexicalSegmentPostingUnpricedCursorsActual"));
+				assertEquals(suffix.isEmpty() ? 4097 : 1, work(plan, "lexicalResolvedHandlesActual"));
+				assertEquals(0, work(plan, "lexicalMergedHandlesActual"));
+			}
 		} finally {
 			repo.shutDown();
 		}
@@ -158,6 +196,7 @@ class LmdbArrayPostingPositionTest {
 
 	private static String text(int i) {
 		return (i % 63 == 1 ? "vwx-" : "")
-				+ (i > 0 && i < ROWS - 1 && i % 1024 == 0 ? "qzx-HELMET-" : "hel-elm-lme-met-") + i;
+				+ (i > 0 && i < ROWS - 1 && i % 1024 == 0 ? "qzx-" : "")
+				+ (i % 64 == 0 ? "HELMET-" : "hel-elm-lme-met-") + i;
 	}
 }

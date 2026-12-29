@@ -239,7 +239,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		return kernelHandle & LOCAL_MASK;
 	}
 
-	// The returned mapper borrows the current incoming view only for the bounded array loop.
+	// The mapper borrows the pinned incoming view for the lifetime of the posting cursor.
 	LongUnaryOperator literalPostingLookup() {
 		ensureOpen();
 		if (!baseOnly || baseKeys == null || baseCsf == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
@@ -250,10 +250,15 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			return null;
 		}
 		var corrections = summary.characters.literalRanks();
-		if (corrections == null) {
+		var keys = baseKeys;
+		long count = keys.keyCount();
+		long first = corrections == null
+				? summary.characters.contiguousLiteralBase(count, baseCsf.quadCount(basePredicateOrdinal, plane))
+				: 0;
+		if (corrections == null && first == 0) {
 			return null;
 		}
-		var keys = baseKeys;
+		int shift = LmdbLexicalPostingBlock.ordinalShift(first);
 		long boundPredicate = predicate;
 		var references = keys.ordinalReferences();
 		return id -> {
@@ -261,12 +266,18 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			if (!baseOnly || keys != baseKeys || predicate != boundPredicate) {
 				throw new IllegalStateException("Posting lookup used after predicate rebind");
 			}
-			return correctedHandle(corrections, references, id);
+			long rank = corrections == null ? contiguousRank(id, first, shift, count) : corrections.rank(id);
+			return postingHandle(references, rank);
 		};
 	}
 
-	private long correctedHandle(LmdbLiteralRanks corrections, LongUnaryOperator references, long id) {
-		long rank = corrections.rank(id);
+	private static long contiguousRank(long id, long first, int shift, long count) {
+		long delta = id - first;
+		long rank = delta >>> shift;
+		return (delta & ((1L << shift) - 1)) == 0 && rank < count ? rank : -1;
+	}
+
+	private long postingHandle(LongUnaryOperator references, long rank) {
 		return rank < 0 ? NOT_FOUND : packHandle(0, sources[0].packCsfHandle(references.applyAsLong(rank)));
 	}
 
@@ -386,21 +397,16 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			if (references != null) {
 				if (corrections != null) {
 					for (int i = 0; i < count; i++) {
-						handles[i] = correctedHandle(corrections, references, ids[i]);
+						handles[i] = postingHandle(references, corrections.rank(ids[i]));
 					}
 					merged = 0;
 					return count;
 				}
 				int shift = LmdbLexicalPostingBlock.ordinalShift(firstLiteral);
 				for (int i = 0; i < count; i++) {
-					long delta = ids[i] - firstLiteral;
-					long rank = ranks == null ? delta >>> shift : ranks.rank(i);
-					if (ranks == null && ((delta & ((1L << shift) - 1)) != 0 || rank >= keys.keyCount())) {
-						handles[i] = NOT_FOUND;
-						continue;
-					}
-					long reference = references.applyAsLong(rank);
-					handles[i] = packHandle(0, sources[0].packCsfHandle(reference));
+					long rank = ranks == null ? contiguousRank(ids[i], firstLiteral, shift, keys.keyCount())
+							: ranks.rank(i);
+					handles[i] = postingHandle(references, rank);
 				}
 				merged = 0;
 				return count;
