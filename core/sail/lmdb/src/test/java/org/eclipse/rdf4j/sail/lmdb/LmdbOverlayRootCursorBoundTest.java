@@ -13,7 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -31,6 +33,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.InverseChainTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregatePartialReductionCostTest;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -224,7 +228,17 @@ class LmdbOverlayRootCursorBoundTest {
 		verifyDomain(emptyBase, extraEdges, false);
 	}
 
+	@Test
+	void pricingDoesNotBuildVisiblePageWindows() throws Exception {
+		verifyDomain(false, true, true, true);
+	}
+
 	private void verifyDomain(boolean emptyBase, boolean extraEdges, boolean verifyPages) throws Exception {
+		verifyDomain(emptyBase, extraEdges, verifyPages, false);
+	}
+
+	private void verifyDomain(boolean emptyBase, boolean extraEdges, boolean verifyPages, boolean price)
+			throws Exception {
 		// Exercise the full unsigned coordinate contract, as the CSF row/neighbor cursor tests do. Numeric
 		// literal signs do not set the raw id's sign bit: double encodings store that sign in their low bits.
 		long negative = Long.MIN_VALUE + uri(50);
@@ -295,6 +309,17 @@ class LmdbOverlayRootCursorBoundTest {
 								base.bindPredicate(PREDICATE), PLANE,
 								new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog(), catalog },
 								base.contextCatalog(), Runnable::run)) {
+					if (price) {
+						var counted = mock(NativeAdjacency.class, delegatesTo(adjacency));
+						long before = account.totalChargedBytes();
+						LmdbNativeAggregatePartialReductionCostTest.assertOverlayQuote(counted, PREDICATE,
+								expected.size(), expected.size() + 5L);
+						verify(counted, never()).quadCount();
+						verify(counted, never()).pageCount();
+						verify(counted, never()).keyCount();
+						assertThat(adjacency.hasPageDirectory()).isFalse();
+						assertThat(account.totalChargedBytes()).isEqualTo(before);
+					}
 					assertThat(adjacency.openRootWordCursor(0, -1L, null)).isNull();
 					assertThat(adjacency.keyCount()).isEqualTo(expected.size());
 					List<Long> model = new ArrayList<>(expected.keySet());

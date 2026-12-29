@@ -139,6 +139,11 @@ final class LmdbDirectWildcardAdjacency implements NativeLmdbQuerySource.Wildcar
 	}
 
 	@Override
+	public boolean hasDeferredCounts() {
+		return bound().hasDeferredCounts();
+	}
+
+	@Override
 	public long pageCount() {
 		return bound().pageCount();
 	}

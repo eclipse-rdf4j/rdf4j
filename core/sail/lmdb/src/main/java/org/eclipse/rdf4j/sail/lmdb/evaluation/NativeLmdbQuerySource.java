@@ -1065,6 +1065,15 @@ public interface NativeLmdbQuerySource {
 	@Experimental
 	public interface RunView {
 
+		/**
+		 * Whether key, page or quad counts on the current plane can require preparing a merged directory or work
+		 * prefixes. Advisory pricing must use snapshot statistics instead. Execution still takes exact counts.
+		 */
+		@InternalUseOnly
+		default boolean hasDeferredCounts() {
+			return false;
+		}
+
 		/** Caller-owned proof for a contiguous span in the original, unfiltered run coordinate space. */
 		final class ContextSpan {
 			private long end;

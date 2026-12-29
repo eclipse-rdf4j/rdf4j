@@ -325,8 +325,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			boolean pages = windowed && LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, producer);
 			for (int ordinal = 0; ordinal < view.predicateCount(); ordinal++) {
 				row.cancellation.check();
-				OptionalLong rootCount = row.source.adjacencyKeyDomainCardinality(view.predicateAt(ordinal),
-						wildcard.bySubject);
+				long predicate = view.predicateAt(ordinal);
+				OptionalLong rootCount = row.source.adjacencyKeyDomainCardinality(predicate, wildcard.bySubject);
 				if (rootCount.isEmpty() || rootCount.getAsLong() < 0L) {
 					return null;
 				}
@@ -337,11 +337,12 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				nonempty++;
 				if (windowed) {
 					view.bind(ordinal);
-					long pageCount = pages ? view.pageCount() : -1L;
+					boolean deferred = pages && view.hasDeferredCounts();
+					long pageCount = pages && !deferred ? view.pageCount() : -1L;
 					long preferred = pageCount >= 2L ? pageCount : roots;
 					rootUnits = addUnits(rootUnits, roots);
 					preferredUnits = addUnits(preferredUnits, preferred);
-					maximumUnits = addUnits(maximumUnits, Math.max(roots, preferred));
+					maximumUnits = deferred ? Long.MAX_VALUE : addUnits(maximumUnits, Math.max(roots, preferred));
 				}
 				if (wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY) {
 					low = add(low, 1D);
@@ -351,7 +352,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 					high = add(high, roots);
 				} else {
 					view.bind(ordinal);
-					long quads = view.quadCount();
+					long quads = view.hasDeferredCounts() ? row.source.exactPredicateCount(predicate).orElse(-1L)
+							: view.quadCount();
 					if (quads < roots) {
 						// Missing quad/fiber metadata is unknown. A root count never becomes a payload-row count.
 						return null;
@@ -540,6 +542,10 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		}
 	}
 
+	private static long pricingQuads(RowState row, NativeLmdbQuerySource.NativeAdjacency view, long predicate) {
+		return view.hasDeferredCounts() ? row.source.exactPredicateCount(predicate).orElse(-1L) : view.quadCount();
+	}
+
 	private NativeAggregatePhysicalPlan.Work fixedWork(RowState row, EnumerateAdjKeys keys,
 			LmdbNativeProducerSchedule schedule, boolean rootProgram, boolean adjacencyCount,
 			NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.NativeAdjacency view, long roots)
@@ -556,8 +562,9 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			return work(row, new NativeAggregateCostQuotes.Input(roots, 0D, 1D, 0D, 0D, 0D, roots, operations),
 					1, roots, roots);
 		}
+		long predicate = lowered.bindings.adjacencies[keys.adjacency].predicate;
 		if (adjacencyCount) {
-			long quads = keys.valueCol < 0 ? roots : view.quadCount();
+			long quads = keys.valueCol < 0 ? roots : pricingQuads(row, view, predicate);
 			return roots < 0L || quads < roots ? null : adjacencyCount(row, probe, keys, roots, quads);
 		}
 		if (rootProgram) {
@@ -566,7 +573,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			}
 			// A continued page can revisit a root. An expanded producer can also fall back to its quad
 			// loop if the projection cannot open. Both are bounded by the visible plane's quad count.
-			long ceiling = keys.valueCol < 0 || roots == 0L ? roots : view.quadCount();
+			long ceiling = keys.valueCol < 0 || roots == 0L ? roots : pricingQuads(row, view, predicate);
 			return roots < 0L || ceiling < roots ? null
 					: scheduledRoots(row, roots, ceiling, schedule, view);
 		}
@@ -577,7 +584,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			return roots < 0L ? null
 					: work(row, new NativeAggregateCostQuotes.Input(roots, roots, 1D, 0D, 0D), 1, roots, roots);
 		}
-		long quads = view.quadCount();
+		long quads = pricingQuads(row, view, predicate);
 		if (roots >= 0L && quads >= roots) {
 			return work(row, new NativeAggregateCostQuotes.Input(quads, 0D, 1D, 0D, 0D, roots, quads,
 					LmdbNativeCostVector.bounds(SCANNED_ROW, roots, quads, quads)), 1, roots, quads);
@@ -593,19 +600,23 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 
 	private WindowWork adjacencyWindows(RowState row, EnumerateAdjKeys root,
 			NativeLmdbQuerySource.NativeAdjacency adjacency, long knownRoots, double rows) {
-		long roots = knownRoots >= 0L ? knownRoots : adjacency.keyCount();
+		boolean deferred = adjacency.hasDeferredCounts();
+		long roots = knownRoots >= 0L || deferred ? knownRoots : adjacency.keyCount();
 		boolean pages = LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, root);
-		long pageCount = pages ? adjacency.pageCount() : -1L;
+		// A continued root can occupy several pages. Price by roots until execution prepares the directory,
+		// but keep the maximum window count and possible group merges for either physical partitioning.
+		boolean unknownPages = pages && deferred;
+		long pageCount = pages && !deferred ? adjacency.pageCount() : -1L;
 		if (pages) {
 			long minimum = LmdbNativeParallelKernelAggregate.minimumPageUnits(lowered, root, pageCount, workers);
 			pages = pageCount >= 2L && !(pageCount < minimum && roots >= minimum);
 		}
 		long preferred = pages ? pageCount : roots >= 0L ? roots : (long) rows;
-		long maximum = roots < 0L ? Long.MAX_VALUE : Math.max(roots, pages ? pageCount : 0L);
+		long maximum = roots < 0L || unknownPages ? Long.MAX_VALUE : Math.max(roots, pages ? pageCount : 0L);
 		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
 		boolean dictionary = LmdbNativeParallelKernelAggregate.dictionaryReduction(lowered, aggregate);
 		long dictionaryKeys = dictionary ? roots < 0L ? Long.MAX_VALUE : roots : 0L;
-		boolean complete = !pages && LmdbNativeParallelKernelAggregate.ownsCompleteAdjacencyGroups(
+		boolean complete = !pages && !unknownPages && LmdbNativeParallelKernelAggregate.ownsCompleteAdjacencyGroups(
 				lowered.kernel.pipeline, aggregate, lowered.bindings.groupLayout, root, row);
 		return windows(preferred, maximum, 1, dictionaryKeys, complete);
 	}
@@ -876,7 +887,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			double hits = multiply(rows.expected, probability);
 			double misses = rows.expected - hits;
 			NativeLmdbQuerySource.NativeAdjacency view = scope.adjacency(request.predicate, request.bySubject);
-			long planeQuads = view == null ? -1L : view.quadCount();
+			long planeQuads = view == null ? -1L : pricingQuads(row, view, request.predicate);
 			if (planeQuads < keys.getAsLong()) {
 				return null;
 			}
@@ -909,8 +920,10 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			LmdbNativeProducerSchedule schedule, NativeLmdbQuerySource.NativeAdjacency view) {
 		List<Node> program = schedule.programs.get(ROOT);
 		var site = schedule.pageSite(lowered.kernel);
-		long pages = view.pageCount();
-		if (site != null && site.reduce() && site.bind() >= 0 && pages > 0 && pages <= roots
+		long pages = site != null && site.reduce() && site.bind() >= 0 && !view.hasDeferredCounts()
+				? view.pageCount()
+				: -1L;
+		if (pages > 0 && pages <= roots
 				&& (!parallel || LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, schedule.producer)
 						&& pages >= workers * 2L)) {
 			var binding = lowered.bindings.bindHooks[site.bind()];

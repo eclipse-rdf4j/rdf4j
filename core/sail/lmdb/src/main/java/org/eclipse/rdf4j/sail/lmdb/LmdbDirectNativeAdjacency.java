@@ -1266,6 +1266,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public boolean hasDeferredCounts() {
+		ensureOpen();
+		return !baseOnly;
+	}
+
+	@Override
 	public long pageCount() {
 		ensureOpen();
 		if (baseOnly) {
