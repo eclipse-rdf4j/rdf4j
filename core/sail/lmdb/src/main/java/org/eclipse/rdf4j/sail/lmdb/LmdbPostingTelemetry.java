@@ -49,6 +49,15 @@ final class LmdbPostingTelemetry {
 				: new Cursor(source, counts, witnesses);
 	}
 
+	// Mark only the alternative selected by a posting-profile comparison. A discarded
+	// cursor contributes nothing, and a plain cursor may still have won on price.
+	static ToIntFunction<long[]> profileChoice(ToIntFunction<long[]> source) {
+		if (source instanceof Cursor cursor) {
+			cursor.profileChoice = true;
+		}
+		return source;
+	}
+
 	// Inspect the optional rank capability only. Always pull through the observed cursor.
 	static LmdbCompactLiteralPostings.RankedBatches ranks(LexicalPostingBatches source) {
 		var delegate = source instanceof Priced measured ? measured.priced : source;
@@ -66,17 +75,21 @@ final class LmdbPostingTelemetry {
 	private static final class Counts {
 		private long cursors;
 		private long ids;
-		private long unpriced;
+		private long plain;
+		private long profileChoices;
 		private long visits;
 		private long packed;
 		private long nativePacked;
 		private long residual;
 
-		synchronized void pulled(int size, boolean first, boolean priced, Witnesses witnesses) {
+		synchronized void pulled(int size, boolean first, boolean driver, boolean profileChoice, Witnesses witnesses) {
 			if (first) {
 				cursors++;
-				if (!priced) {
-					unpriced++;
+				if (!driver) {
+					plain++;
+				}
+				if (profileChoice) {
+					profileChoices++;
 				}
 			}
 			ids += size;
@@ -97,8 +110,16 @@ final class LmdbPostingTelemetry {
 				target.setLongMetricActual(prefix + "CursorsActual", cursors);
 				target.setLongMetricActual(prefix + "IdsActual", ids);
 			}
-			if (unpriced > 0) {
-				target.setLongMetricActual(prefix + "UnpricedCursorsActual", unpriced);
+			if (plain > 0) {
+				// Historical name measured the absence of LexicalPostingBatches, not a missing price.
+				target.setLongMetricActual(prefix + "UnpricedCursorsActual", plain);
+				target.setLongMetricActual(prefix + "PlainCursorsActual", plain);
+			}
+			if (cursors > plain) {
+				target.setLongMetricActual(prefix + "DriverCursorsActual", cursors - plain);
+			}
+			if (profileChoices > 0) {
+				target.setLongMetricActual(prefix + "ProfileChoiceCursorsActual", profileChoices);
 			}
 			if (visits > 0) {
 				target.setLongMetricActual(prefix + "DriverVisitsActual", visits);
@@ -121,6 +142,7 @@ final class LmdbPostingTelemetry {
 		private final Witnesses witnesses;
 		final Counts counts;
 		private boolean first = true;
+		private boolean profileChoice;
 
 		Cursor(ToIntFunction<long[]> source, Counts counts, Witnesses witnesses) {
 			this.source = source;
@@ -132,7 +154,7 @@ final class LmdbPostingTelemetry {
 		public final int applyAsInt(long[] batch) {
 			int size = source.applyAsInt(batch);
 			if (batch.length > 0 && size >= 0 && (size > 0 || first || witnesses != null)) {
-				counts.pulled(size, first, source instanceof LexicalPostingBatches, witnesses);
+				counts.pulled(size, first, source instanceof LexicalPostingBatches, profileChoice, witnesses);
 				first = false;
 			}
 			return size;

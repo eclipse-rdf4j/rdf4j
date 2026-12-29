@@ -1687,6 +1687,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			this.visible = visible;
 		}
 
+		boolean belongsTo(LmdbLexicalAnchors owner) {
+			return LmdbLexicalAnchors.this == owner;
+		}
+
 		LexicalSegmentEstimate estimate() {
 			if (frequencies == null || runs != null || groups.isEmpty() || unicode() || partialLast(keys)) {
 				return null;

@@ -649,6 +649,9 @@ class LmdbUnicodeQueryAccessTest {
 				assertThat(work(root, "dictionaryBatchRootsActual")).isZero();
 				if (title) {
 					assertThat(work(root, "nativeTopKCandidatesActual")).isEqualTo(4);
+					assertThat(work(root, "lexicalSegmentPostingProfileChoiceCursorsActual")).isOne();
+					assertThat(work(root, "lexicalSegmentPostingPlainCursorsActual")).isOne();
+					assertThat(work(root, "lexicalSegmentPostingUnpricedCursorsActual")).isOne();
 					var missed = query.replace("The", "THE");
 					var other = (SailTupleQuery) db.prepareTupleQuery(missed);
 					other.setForcedLmdbExecutionStrategy("irKernelInterpreted");

@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -62,7 +63,17 @@ class LmdbMixedWindowCompetitionTest {
 			var price = index.profile(mixed, false);
 			assertThat(price).isNotNull();
 			assertThat(price.maximumIds()).isBetween(4L, 32L);
-			assertAll(() -> check(index, labels, needle, false), () -> check(index, labels, needle, true));
+			var telemetry = new LmdbPostingTelemetry();
+			var report = new SingletonSet();
+			report.setRuntimeTelemetryEnabled(true);
+			try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+				assertThat(index.candidateBatches(needle, false, null)).isNotNull();
+				telemetry.report(report);
+				assertThat(report.getLongMetricActual("lexicalSegmentPostingProfileChoiceCursorsActual")).isEqualTo(-1);
+				assertAll(() -> check(index, labels, needle, false), () -> check(index, labels, needle, true));
+			}
+			telemetry.report(report);
+			assertThat(report.getLongMetricActual("lexicalSegmentPostingProfileChoiceCursorsActual")).isEqualTo(2);
 		} finally {
 			assertThat(account.totalChargedBytes()).isZero();
 		}

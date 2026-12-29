@@ -114,7 +114,9 @@ class LmdbMappedPostingChoiceTest {
 			ordered.setIncludeInferred(false);
 			ordered.setLmdbResultCacheRequested(false);
 			assertThat(ordered.explain(Explanation.Level.Telemetry).toString())
-					.contains("lexicalSegmentPostingUnpricedCursorsActual=1", "nativeOrderInputEstimate=SCAN_FALLBACK");
+					.contains("lexicalSegmentPostingUnpricedCursorsActual=1", "nativeOrderInputEstimate=SCAN_FALLBACK")
+					.contains("lexicalSegmentPostingPlainCursorsActual=1")
+					.doesNotContain("lexicalSegmentPostingProfileChoiceCursorsActual");
 		}
 		for (var q : List.of(query, count)) {
 			String work = q.explain(Explanation.Level.Telemetry).toString();

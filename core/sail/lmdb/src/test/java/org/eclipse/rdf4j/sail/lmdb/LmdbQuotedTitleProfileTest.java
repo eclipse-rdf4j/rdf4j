@@ -254,6 +254,10 @@ class LmdbQuotedTitleProfileTest {
 				assertEquals(expected + 1, seen.nextClearBit(1));
 				assertEquals(selective ? 1L : -1L, report.getLongMetricActual("lexicalSegmentPostingCursorsActual"));
 				assertEquals(selective ? -1L : 1L, report.getLongMetricActual("lexicalTrigramPostingCursorsActual"));
+				assertEquals(selective ? -1L : 1L,
+						report.getLongMetricActual("lexicalTrigramPostingDriverCursorsActual"));
+				assertEquals(selective ? 1L : -1L,
+						report.getLongMetricActual("lexicalSegmentPostingProfileChoiceCursorsActual"));
 				assertEquals(selective ? quoted : -1L, report.getLongMetricActual("lexicalSegmentPostingIdsActual"));
 				assertEquals(selective ? -1L : roots, report.getLongMetricActual("lexicalTrigramPostingIdsActual"));
 			}

@@ -1280,6 +1280,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			var longer = selectLonger(needle, checkpoint, anchors == 0 ? visible : null);
 			if (longer != null && !longer.needsRepair()) {
 				var source = longer.open();
+				// selectLonger replaces the initial choice only when a mixed profile wins.
+				if (longer.belongsTo(mixedRegions)) {
+					LmdbPostingTelemetry.profileChoice(source);
+				}
 				if (anchors > 0 && large[0].extended()) {
 					int start = longer.oppositeEnd(needle);
 					var peer = complementaryPosting(needle, start);
@@ -1293,7 +1297,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (anchors > 0) {
 				var window = cheaperWindow(needle, large[0], checkpoint);
 				if (window != null) {
-					return window.selection().open();
+					return LmdbPostingTelemetry.profileChoice(window.selection().open());
 				}
 			}
 			var mixed = anchors == 0 && mixedRegions != null ? mixedRegions.select(needle, checkpoint, visible) : null;
@@ -1314,13 +1318,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (anchors >= 2) {
 			var packed = cheaperPacked(needle, large, selected, checkpoint);
 			if (packed != null) {
-				return LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
+				return LmdbPostingTelemetry.profileChoice(
+						LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint)));
 			}
 			var phrase = !large[0].extended() && needle.indexOf(' ') >= 0
 					? this.anchors.cheaperPhrase(needle, checkpoint, foldedProfile(large, selected))
 					: null;
 			if (phrase != null) {
-				return phrase.selection().open();
+				return LmdbPostingTelemetry.profileChoice(phrase.selection().open());
 			}
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
