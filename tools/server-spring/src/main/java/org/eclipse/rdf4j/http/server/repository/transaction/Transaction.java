@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -618,9 +619,16 @@ class Transaction implements AutoCloseable {
 	 * @return A {@link Future} that can be used to track whether the operation has succeeded and get the result.
 	 */
 	private <T> Future<T> submit(final Callable<T> callable) {
-		final Future<T> result = executor.submit(callable);
-		// the operation stays active until getFromFuture has collected its result
+		final FutureTask<T> result = new FutureTask<>(callable);
+		// Recorded before it can start, or the registry could take a transaction for idle while its operation runs. The
+		// operation stays active until getFromFuture has collected its result.
 		activeOperations.put(result, clock.read());
+		try {
+			executor.execute(result);
+		} catch (RuntimeException | Error failure) {
+			activeOperations.remove(result);
+			throw failure;
+		}
 		return result;
 	}
 
@@ -644,9 +652,7 @@ class Transaction implements AutoCloseable {
 	 * @return A {@link Future} that can be used to track whether the operation has succeeded and get the result.
 	 */
 	private <T> Future<T> submitAndShutdown(final Callable<T> callable) {
-		final Future<T> result = executor.submit(callable);
-		// the operation stays active until getFromFuture has collected its result
-		activeOperations.put(result, clock.read());
+		final Future<T> result = submit(callable);
 		executor.shutdown();
 		return result;
 	}
