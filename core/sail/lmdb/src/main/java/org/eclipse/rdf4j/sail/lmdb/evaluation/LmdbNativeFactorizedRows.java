@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -1400,6 +1401,9 @@ final class LmdbNativeFactorizedRows {
 		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
 		private MembershipFilter coldMembership;
 		private boolean boundedMembership;
+		private int sampledKeys;
+		private int distantSteps;
+		private long lastOrdinal;
 		private LmdbNativeStructuralFilter.MaskTree membership;
 		private NativeLmdbQuerySource.NativeAdjacency incoming;
 		private LmdbQueryMemoryManager.Reservation membershipMemory;
@@ -1900,9 +1904,7 @@ final class LmdbNativeFactorizedRows {
 				}
 				if (ok && coldMembership != null) {
 					int decision = coldMembership.decision(row);
-					// A bounded search can reach its opening threshold in the middle of one
-					// possible page. Give it the existing two-page rejection sample.
-					if (boundedMembership ? coldMembership.sparseRejections() : coldMembership.unproductive()) {
+					if (boundedMembership ? retireBounded(row, decision) : coldMembership.unproductive()) {
 						var retired = coldMembership;
 						coldMembership = null;
 						retired.close();
@@ -1922,6 +1924,29 @@ final class LmdbNativeFactorizedRows {
 			} finally {
 				row.rollback(mark);
 			}
+		}
+
+		private boolean retireBounded(RowState row, int decision) {
+			// A clustered prefix may lie entirely on one possible page. Keep the two-page window
+			// unless the first 64 keys repeatedly jump far apart and give no decisions. Dictionary
+			// ordinal gaps only price the optional probe, never prove physical location or truth.
+			if (sampledKeys < 64) {
+				if (decision != 0) {
+					sampledKeys = 64;
+				} else {
+					long ordinal = ValueIds.referenceOrdinal(row.slots[pattern.o.slot]);
+					if (ordinal != 0 && ordinal != lastOrdinal) {
+						if (lastOrdinal != 0 && Math.abs(ordinal - lastOrdinal) >= BATCH_ROWS) {
+							distantSteps++;
+						}
+						lastOrdinal = ordinal;
+						if (++sampledKeys == 64 && distantSteps >= 8) {
+							return true;
+						}
+					}
+				}
+			}
+			return coldMembership.sparseRejections();
 		}
 
 		// Tail results depend on the subject too. Only reuse the pure FILTER outcome, never the
