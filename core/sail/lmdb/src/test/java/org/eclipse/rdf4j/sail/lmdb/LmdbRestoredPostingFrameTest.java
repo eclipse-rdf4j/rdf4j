@@ -118,7 +118,7 @@ class LmdbRestoredPostingFrameTest {
 
 	@Test
 	void restoredFullTailSkipsOnlyCertifiedFrames(@TempDir File directory, TestReporter reporter) throws Exception {
-		seed(directory, false);
+		seed(directory, false, false);
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -167,7 +167,19 @@ class LmdbRestoredPostingFrameTest {
 
 	@Test
 	void restoredUnicodeLimitSkipsGroupsAndKeepsVisibleBindings(@TempDir File directory) throws Exception {
-		seed(directory, true);
+		checkUnicodeLimit(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void restoredPackedUnicodeLimitSkipsCertifiedMisses(@TempDir File directory) throws Exception {
+		checkUnicodeLimit(directory, true);
+	}
+
+	private static void checkUnicodeLimit(File directory, boolean packed) throws Exception {
+		String cursor = packed ? "lexicalFeaturePostingCursorsActual" : "lexicalSegmentPostingCursorsActual";
+		seed(directory, true, packed);
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -192,7 +204,7 @@ class LmdbRestoredPostingFrameTest {
 				long skipped = work(plan, "lexicalPostingFramesSkippedActual");
 				long ids = work(plan, "lexicalCandidateIdsActual");
 				System.out.printf("%s restored posting IDs=%d skipped groups=%d%n", needle, ids, skipped);
-				assertThat(work(plan, "lexicalSegmentPostingCursorsActual")).isOne();
+				assertThat(work(plan, cursor)).isOne();
 				assertThat(work(plan, "lexicalCandidateScansActual")).isOne();
 				assertThat(skipped).as(needle).isPositive();
 				assertThat(ids).isLessThan(8192);
@@ -206,15 +218,36 @@ class LmdbRestoredPostingFrameTest {
 						.satisfies(row -> assertThat(row.getValue("s")).isEqualTo(vf.createIRI("urn:hit")));
 			}
 			var plan = early.explain(Explanation.Level.Telemetry).toGenericPlanNode();
-			assertThat(work(plan, "lexicalSegmentPostingCursorsActual")).isOne();
+			assertThat(work(plan, cursor)).isOne();
 			assertThat(work(plan, "lexicalProbeRootsActual")).isOne();
+			if (packed) {
+				// The single-window cursor must seek over entire rejected groups to reach the late hit.
+				for (int limit : List.of(1, 25)) {
+					var late = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'Жив')) } LIMIT " + limit);
+					late.setLmdbResultCacheRequested(false);
+					try (var rows = late.evaluate()) {
+						assertThat(rows.stream().toList()).singleElement().satisfies(row -> {
+							assertThat(row.getValue("s")).isEqualTo(vf.createIRI("urn:i262144"));
+							assertThat(row.getValue("o")).isEqualTo(vf.createLiteral("Жив", "en"));
+						});
+					}
+					var actual = late.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					long skipped = work(actual, "lexicalPostingFramesSkippedActual");
+					long roots = work(actual, "lexicalProbeRootsActual");
+					System.out.printf("Жив LIMIT %d restored roots=%d skipped groups=%d%n", limit, roots, skipped);
+					assertThat(work(actual, cursor)).isOne();
+					assertThat(skipped).isPositive();
+					assertThat(roots).isBetween(1L, 8191L);
+				}
+			}
 		} finally {
 			repo.shutDown();
 		}
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
-	private static void seed(File directory, boolean unicode) throws Exception {
+	private static void seed(File directory, boolean unicode, boolean packed) throws Exception {
 		var repo = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
 		try (var connection = repo.getConnection()) {
 			var vf = connection.getValueFactory();
@@ -231,6 +264,12 @@ class LmdbRestoredPostingFrameTest {
 				String text = (i < FRAMES * WIDTH ? "ABC!!!!---" : "xyz-------") + i;
 				if (unicode && i % 16 == 0) {
 					text = "øж東م2026" + i;
+					if (packed) {
+						text = i == 262144 ? "Жив" : text + "жив";
+					}
+				} else if (packed) {
+					// Fund a transposed directory with a dense population of Unicode windows.
+					text = "абвгдезийклмнопрстуфхцчшщъыьэюя" + i;
 				}
 				connection.add(vf.createIRI("urn:i" + i), label, vf.createLiteral(text, "en"));
 			}

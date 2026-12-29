@@ -21,10 +21,16 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
@@ -44,6 +50,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -3918,6 +3925,61 @@ class LmdbLexicalAccumulatorTest {
 			assertEquals(9, ids[0]);
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void pricesLargePackedOwnerFromBoundedDirectoryReads(TestInfo test, @TempDir File directory) throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
+		int blocks = 135;
+		var account = new LmdbAdjacencyMemoryAccount(160L << 20);
+		try (var input = singleEntryBlocks(blocks); var reader = new LmdbLexicalAnchors(account)) {
+			reader.readSnapshot(input);
+			assertEquals(-1, input.read());
+			assertEquals(reader.bytes(), account.totalChargedBytes());
+			var price = reader.packedProfile("hello");
+			assertNotNull(price);
+			assertEquals(blocks, price.maximumIds());
+			assertEquals(blocks, price.minimumReads());
+			assertEquals(blocks + blocks - 64, price.searchSteps());
+			assertNull(reader.cheaperPacked("hellox", 1, null));
+			assertEquals(0, reader.packedProfile("abcde").maximumIds());
+			long[] ids = new long[blocks + 1];
+			var hits = reader.candidates("hello", null);
+			assertEquals(blocks, hits.applyAsInt(ids));
+			for (int i = 0; i < blocks; i++) {
+				assertEquals(((long) i << 22) | 9, ids[i]);
+			}
+			assertEquals(0, hits.applyAsInt(ids));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	// Stream one shared directory into real restored blocks. Each has one distinct
+	// base and a single position zero in the five-letter bucket for "hello".
+	private static LmdbSnapshotInput singleEntryBlocks(int blocks) {
+		var parts = new ArrayList<InputStream>();
+		var header = ByteBuffer.allocate(39);
+		header.putInt(LmdbLexicalAnchors.ALL).putInt(0).putInt(0).putLong(0).putInt(-1).putLong(0);
+		header.putShort((short) 0).put((byte) 1).putInt(blocks);
+		parts.add(new ByteArrayInputStream(header.array()));
+		int buckets = 1 << 18;
+		int bucket = (int) LmdbLexicalAnchors.mix(0x6f6c6c6568L) & (buckets - 1);
+		var directory = ByteBuffer.allocate(4 * buckets + 3);
+		for (int i = bucket; i < buckets; i++) {
+			directory.putInt(i * 4, 1);
+		}
+		for (int i = blocks - 1; i >= 0; i--) {
+			var block = ByteBuffer.allocate(18);
+			block.putInt(1).putInt(1).putShort((short) 0).putLong(((long) i << 22) | 9);
+			parts.add(new ByteArrayInputStream(block.array()));
+			parts.add(new ByteArrayInputStream(directory.array()));
+		}
+		// No further runs, native slots or residual groups.
+		parts.add(new ByteArrayInputStream(new byte[9]));
+		return new LmdbSnapshotInput(new SequenceInputStream(Collections.enumeration(parts)), null);
 	}
 
 	@Test

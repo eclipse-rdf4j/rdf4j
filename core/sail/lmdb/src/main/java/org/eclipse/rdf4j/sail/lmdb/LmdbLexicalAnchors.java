@@ -49,6 +49,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private static final int INITIAL_CAPACITY = 16;
 	private static final int CAPACITY = 2048;
 	private static final int MAX_RESIDUAL_CHECKS = 256;
+	private static final int MAX_PRICED_BLOCKS = 2048;
 	private final TreeMap<Long, Segment> groups = new TreeMap<>();
 	private final LmdbAdjacencyMemoryAccount account;
 	private final AtomicInteger owners = new AtomicInteger(1);
@@ -1563,7 +1564,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (!needsRepair()) {
 				var packed = packedChoice(keys, Long.MAX_VALUE);
 				return packed == null ? matches(keys, checkpoint, null, visible)
-						: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
+						: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint, unicodeRange(visible)));
 			}
 			// Finish before returning a cursor so a failed visit never restarts partial output.
 			var repair = new Repair();
@@ -2046,18 +2047,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return unknownTiles != 0 && frequency(keys[keys.length - 1]) == REFUSED;
 	}
 
+	private LmdbTrigramIndex.FrameRange unicodeRange(VisibleRange visible) {
+		return unicode() && visible instanceof LmdbTrigramIndex.FrameRange proof ? proof : null;
+	}
+
 	private ToIntFunction<long[]> matches(int[] keys, Runnable checkpoint, Repair repair,
 			VisibleRange visible) {
 		// The ordinal in a packed position is local to its block. With several runs or
 		// residual groups we must union their witnesses for each key before intersecting.
 		if (runs != null && runs.next == null && groups.isEmpty() && !partialLast(keys)) {
-			return LmdbPostingTelemetry.observe("Feature", new PackedMatches(runs.first, keys, checkpoint));
+			return LmdbPostingTelemetry.observe("Feature",
+					new PackedMatches(runs.first, keys, checkpoint, unicodeRange(visible)));
 		}
 		var witnesses = runs == null ? null : LmdbPostingTelemetry.mixedWitnesses();
-		var range = runs == null && unicode() && !partialLast(keys)
-				&& visible instanceof LmdbTrigramIndex.FrameRange proof
-						? proof
-						: null;
+		var range = runs == null && !partialLast(keys) ? unicodeRange(visible) : null;
 		return LmdbPostingTelemetry.observe(runs == null ? "Segment" : "Mixed",
 				new Matches(groups.entrySet().iterator(), keys, checkpoint, witnesses, repair, range), witnesses);
 	}
@@ -2128,25 +2131,36 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		int active = 0;
 		int blocks = 0;
 		for (var block = runs.first; block != null; block = block.next) {
-			// Cap planning work independently of predicate size.
-			if (++blocks > 64) {
+			// At most four adjacent directory pairs per block, never the offsets.
+			// A truncated walk cannot supply a cardinality bound or certify a miss.
+			if (++blocks > MAX_PRICED_BLOCKS) {
 				return null;
 			}
 			int shortest = Integer.MAX_VALUE;
 			int total = 0;
+			int probes = 0;
 			for (int key : keys) {
 				int bucket = key >>> SHIFT;
 				int length = block.ends[bucket] - block.start(bucket);
+				probes++;
 				shortest = Math.min(shortest, length);
+				if (shortest == 0) {
+					break;
+				}
 				total += length;
+			}
+			// Preserve the existing small-owner comparison. Beyond its directory
+			// allowance, also price probes into blocks with no surviving entries.
+			if (blocks > 64) {
+				entries += probes;
 			}
 			if (shortest != 0) {
 				active++;
 				candidates += shortest;
 				entries += total;
-				if (entries >= driverEntries) {
-					return null;
-				}
+			}
+			if (entries >= driverEntries) {
+				return null;
 			}
 		}
 		// Each nonempty intersection attempt must read at least one position. Seek
@@ -2164,7 +2178,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 
 		LexicalPostingBatches open(Runnable checkpoint) {
-			var cursor = new PackedMatches(runs.first, keys, checkpoint);
+			return open(checkpoint, null);
+		}
+
+		private LexicalPostingBatches open(Runnable checkpoint, LmdbTrigramIndex.FrameRange range) {
+			var cursor = new PackedMatches(runs.first, keys, checkpoint, range);
 			return new LexicalPostingBatches() {
 				@Override
 				public int applyAsInt(long[] batch) {
@@ -3194,12 +3212,41 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private boolean initialized;
 		private int work;
 
-		PackedMatches(Block first, int[] keys, Runnable checkpoint) {
+		private final LmdbTrigramIndex.FrameRange range;
+		private long checkedBase = Long.MAX_VALUE;
+		private boolean excluded;
+
+		PackedMatches(Block first, int[] keys, Runnable checkpoint, LmdbTrigramIndex.FrameRange range) {
 			super(checkpoint);
+			this.range = range;
 			this.block = first;
 			this.keys = keys;
 			at = new int[keys.length];
 			ends = new int[keys.length];
+		}
+
+		// Only check groups represented in the intersection. Positions are ordered within a
+		// block, so one proof covers a whole group even when a LIMIT splits the batch.
+		private boolean excludes(int position) {
+			if (range == null) {
+				return false;
+			}
+			long base = block.bases[position >>> SHIFT];
+			if (base != checkedBase) {
+				if (checkpoint != null) {
+					checkpoint.run();
+				}
+				excluded = range.excludes(base, restoreId(base, MASK));
+				checkedBase = base;
+			}
+			return excluded;
+		}
+
+		private int emit(long[] ids, int used, int position) {
+			if (!excludes(position)) {
+				ids[used++] = block.restoreId(position);
+			}
+			return used;
 		}
 
 		private boolean openBlock() {
@@ -3276,7 +3323,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					LmdbVectorSupport.recordPacked();
 					for (int hits = tile & 15; hits != 0; hits &= hits - 1) {
 						int index = at[0] + Integer.numberOfTrailingZeros(hits);
-						ids[used++] = block.restoreId(block.read(index));
+						used = emit(ids, used, block.read(index));
 					}
 					at[0] += (tile >>> 4) & 15;
 					at[1] += tile >>> 8;
@@ -3292,7 +3339,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				LmdbVectorSupport.declinePacked(VECTOR, limit - used < 4);
 				work += 2;
 				if (left == right) {
-					ids[used++] = block.restoreId(left);
+					used = emit(ids, used, left);
 					at[0]++;
 					at[1]++;
 					if (at[0] == ends[0] || at[1] == ends[1]) {
@@ -3362,7 +3409,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						if ((++work & 511) == 0 && !proceed()) {
 							return -1;
 						}
-						ids[used++] = block.restoreId(position);
+						if (excludes(position)) {
+							at[0] = seek(at[0], ends[0], (position | MASK) + 1);
+						} else {
+							ids[used++] = block.restoreId(position);
+						}
 					}
 					if (at[0] == ends[0]) {
 						block = block.next;
@@ -3405,7 +3456,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						return -1;
 					}
 				}
-				ids[used++] = block.restoreId(target);
+				used = emit(ids, used, target);
 				// One physical ID can carry several distinct successor tags (at most 32).
 				do {
 					at[0]++;
