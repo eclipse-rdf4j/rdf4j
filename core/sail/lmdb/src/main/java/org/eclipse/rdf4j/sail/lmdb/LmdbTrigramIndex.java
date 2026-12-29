@@ -1386,7 +1386,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						}
 						long id = ids[i];
 						if (i == count - 1 || Long.compareUnsigned(id, previous) > 0) {
-							probe.reset(peer);
+							probe.resume(peer, id);
 						}
 						previous = id;
 						int keep = probe.seek(id, checkpoint);
@@ -1811,6 +1811,38 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private int position;
 		private long current;
 
+		// A segmented anchor can start its next stretch anywhere in unsigned order.
+		// Continue descending when possible. For an upward break inside the current
+		// frame, restore its predecessor without walking newer frames again.
+		void resume(Posting list, long target) {
+			if (segment == null) {
+				reset(list);
+				return;
+			}
+			if (remaining > 0 && Long.compareUnsigned(target, current) <= 0) {
+				return;
+			}
+			boolean aligned = page != null && first == 0;
+			long last = aligned ? page.last : id(size - 1);
+			if (Long.compareUnsigned(target, last) > 0) {
+				reset(list);
+				return;
+			}
+			if (remaining == 0) {
+				if (Long.compareUnsigned(target, aligned ? page.base : id(0)) < 0) {
+					return;
+				}
+				remaining = 1;
+			}
+			int bound = aligned ? page.packedUpperBound(target, size) : -1;
+			position = bound < 0 ? size : bound;
+			if (position == 0) {
+				advance();
+			} else {
+				current = id(position - 1);
+			}
+		}
+
 		// A dedicated peer cursor receives nonincreasing unsigned targets. Retain the
 		// first value at or below each target, including across driver frame boundaries.
 		int seek(long target, Runnable checkpoint) {
@@ -1828,10 +1860,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 							&& Long.compareUnsigned(target, page.base) < 0) {
 						// Skip only headers and poll again after at most 256 of them.
 						do {
+							if (page.previous == null) {
+								// Retain the oldest fence for a later change of direction.
+								remaining = 0;
+								return 0;
+							}
 							page = page.previous;
-						} while (page != null && (page.count & 255) != 0
-								&& Long.compareUnsigned(target, page.base) < 0);
-						remaining = page == null ? 0 : page.count;
+						} while ((page.count & 255) != 0 && Long.compareUnsigned(target, page.base) < 0);
+						remaining = page.count;
 						continue;
 					}
 					position = size;

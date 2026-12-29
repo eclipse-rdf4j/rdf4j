@@ -31,6 +31,8 @@ import java.util.concurrent.CancellationException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
@@ -118,6 +120,87 @@ class LmdbComplementaryPostingTest {
 			check(restored);
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void reusesComplementaryFrameAcrossTinyBatches(boolean mapped, @TempDir Path root) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = root.resolve("payload");
+		try (var index = index(account)) {
+			char[] hit = "helmet".toCharArray();
+			char[] miss = "helmer".toCharArray();
+			char[] common = "hel elm lme met".toCharArray();
+			// Force all four folded postings past the extension threshold. Every helme
+			// candidate is in or before the oldest physical met block, with occasional gaps.
+			for (int i = 1; i <= FULL + 512; i++) {
+				char[] label = i > 512 ? common : i <= 64 || i % 5 == 0 ? miss : hit;
+				index.add(id(i), label, label.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			if (mapped) {
+				try (var out = new LmdbSnapshotOutput(descriptor, Files.newOutputStream(payload))) {
+					index.writeSnapshot(out);
+				}
+			} else {
+				checkTinyBatches(index);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+		if (mapped) {
+			try (var file = FileChannel.open(payload, StandardOpenOption.READ);
+					var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+					var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+				checkTinyBatches(restored);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	private static void checkTinyBatches(LmdbTrigramIndex index) {
+		for (int width : new int[] { 1, 7, 128 }) {
+			checkTinyBatches(index, width);
+		}
+	}
+
+	private static void checkTinyBatches(LmdbTrigramIndex index, int width) {
+		int[] anchorPolls = { 0 };
+		int[] refinedPolls = { 0 };
+		var source = index.candidateBatches("helme", true, () -> anchorPolls[0]++);
+		var refined = index.candidateBatches("helmet", true, () -> refinedPolls[0]++);
+		assertNotNull(source);
+		assertNotNull(refined);
+		var expected = new ArrayList<Long>();
+		long[] ids = new long[width];
+		int batches = 0;
+		int candidates = 0;
+		for (int n; (n = source.applyAsInt(ids)) != 0;) {
+			assertTrue(n > 0);
+			batches++;
+			candidates += n;
+			for (int j = 0; j < n; j++) {
+				long ordinal = ValueIds.referenceOrdinal(ids[j]);
+				if (ordinal > 64 && ordinal % 5 != 0) {
+					expected.add(ids[j]);
+				}
+			}
+		}
+		assertEquals(512, candidates);
+		assertEquals(358, expected.size());
+		var actual = new ArrayList<Long>();
+		for (int n; (n = refined.applyAsInt(ids)) != 0;) {
+			assertTrue(n > 0);
+			for (int j = 0; j < n; j++) {
+				actual.add(ids[j]);
+			}
+		}
+		assertEquals(expected, actual);
+		// Subtract the same source traversal and one cancellation poll per batch.
+		// Only the tail, disjoint block headers and first overlapping frame need opening.
+		int frames = refinedPolls[0] - anchorPolls[0] - batches;
+		assertTrue(frames >= 2 && frames <= 3, "complementary frame openings: " + frames);
 	}
 
 	@Test

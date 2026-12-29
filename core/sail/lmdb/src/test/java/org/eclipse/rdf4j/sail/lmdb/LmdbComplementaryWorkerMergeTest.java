@@ -20,9 +20,11 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -77,6 +79,102 @@ class LmdbComplementaryWorkerMergeTest {
 			check(mapped, missingSuffix);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	// One whole number of 7- and 127-ID batches below the first met root.
+	private static final int BEFORE = 7 * 127;
+	private static final int FRAME = 4096;
+
+	@Test
+	void exhaustedPeerReentersSplicedFramesInAnchorOrder(@TempDir Path dir) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = dir.resolve("payload");
+		try (var high = boundaryWorker(account, SECOND, TOTAL);
+				var low = boundaryWorker(account, 0, FIRST);
+				var middle = boundaryWorker(account, FIRST, SECOND)) {
+			high.absorbWorker(low);
+			high.absorbWorker(middle);
+			high.finishPublication();
+			// An ordered extended stream is not physically aligned until a snapshot flattens the chain.
+			assertThat(high.orderedFrames("met", true, TOTAL - BEFORE)).isNull();
+			checkBoundaries(high);
+			try (var out = new LmdbSnapshotOutput(descriptor, Files.newOutputStream(payload))) {
+				high.writeSnapshot(out);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var mapped = LmdbTrigramIndex.readSnapshot(in, account)) {
+			assertThat(mapped.orderedFrames("met", true, TOTAL - BEFORE)).isNotNull();
+			checkBoundaries(mapped);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static long boundaryId(int i) {
+		// Negative stored IDs are invalid. Cross the highest usable bit at the second
+		// worker cut, keeping a common low byte until the maximum legal ordinal.
+		long ordinal = i == TOTAL - 1 ? (1L << 56) - 1 : (1L << 55) + (i - SECOND) * 2L;
+		return ValueIds.createId(ValueIds.T_LITERAL, ordinal);
+	}
+
+	private static String boundaryLabel(int i) {
+		if (i < BEFORE) {
+			return "helmer";
+		}
+		return switch (i) {
+		case BEFORE, BEFORE + FRAME - 1, BEFORE + FRAME, FIRST - 1, FIRST, SECOND - 1, SECOND, TOTAL - 1 -> "helmet";
+		default -> i % 257 == 0 ? "helme and met" : "hel elm lme met";
+		};
+	}
+
+	private static LmdbTrigramIndex boundaryWorker(LmdbAdjacencyMemoryAccount account, int start, int end) {
+		var index = LmdbTrigramIndex.createWorker(account, new LmdbTrigramIndex.Sampling(3026, LmdbLexicalAnchors.ALL),
+				3_000_000, LmdbTrigramIndex.Alphabet.of(""), false);
+		for (int i = start; i < end; i++) {
+			long key = boundaryId(i);
+			assertThat(ValueIds.isLiteralReference(key)).isTrue();
+			char[] text = boundaryLabel(i).toCharArray();
+			index.add(key, text, text.length, 1);
+		}
+		index.sealWorker();
+		return index;
+	}
+
+	private static void checkBoundaries(LmdbTrigramIndex index) {
+		var peer = new HashSet<Long>();
+		for (int i = 0; i < TOTAL; i++) {
+			if (boundaryLabel(i).contains("met")) {
+				peer.add(boundaryId(i));
+			}
+		}
+		assertThat(index.profile("met", true).maximumIds()).isEqualTo(peer.size());
+		for (int width : new int[] { 1, 7, 127 }) {
+			var driver = drain(index, "helme", width);
+			assertThat(driver).containsSubsequence(boundaryId(BEFORE - 1), boundaryId(BEFORE),
+					boundaryId(BEFORE + FRAME - 1), boundaryId(BEFORE + FRAME), boundaryId(FIRST - 1),
+					boundaryId(FIRST), boundaryId(SECOND - 1), boundaryId(SECOND), boundaryId(TOTAL - 1));
+			assertThat(driver.get(BEFORE)).isEqualTo(boundaryId(BEFORE));
+			var expected = driver.stream().filter(peer::contains).toList();
+			assertThat(expected).hasSize(driver.size() - BEFORE).startsWith(boundaryId(BEFORE));
+			assertThat(drain(index, "helmet", width)).as("batch width %s", width).containsExactlyElementsOf(expected);
+		}
+	}
+
+	private static List<Long> drain(LmdbTrigramIndex index, String needle, int width) {
+		var cursor = index.candidateBatches(needle, true, null);
+		assertThat(cursor).isNotNull();
+		long[] ids = new long[width];
+		var result = new ArrayList<Long>();
+		for (int n; (n = cursor.applyAsInt(ids)) != 0;) {
+			assertThat(n).isBetween(1, width);
+			for (int i = 0; i < n; i++) {
+				result.add(ids[i]);
+			}
+		}
+		return result;
 	}
 
 	private static LmdbTrigramIndex worker(LmdbAdjacencyMemoryAccount account, int from, int to) {
