@@ -407,6 +407,39 @@ class LmdbNativePagePredicateTest {
 	}
 
 	@Test
+	void partitionResolvesShardRelativeGroupsWithoutCrossingItsTail() {
+		var layout = new NativeSlotLayout(Map.of("v", 0), null);
+		layout.freeze(List.of("v"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var plane = mock(NativeAdjacency.class);
+		when(plane.pageCount()).thenReturn(256L);
+		when(plane.lexicalGroupSpan(anyLong())).thenAnswer(call -> {
+			long page = call.getArgument(0);
+			return page < 17 ? (int) (17 - page) : 64 - (int) ((page - 17) % 64);
+		});
+		when(plane.readLexicalGroup(anyLong(), any())).thenAnswer(call -> {
+			long start = call.getArgument(0);
+			long[] group = call.getArgument(1);
+			group[2] = LmdbNativeLexicalPageBounds.prefix("Alice");
+			group[3] = LmdbNativeLexicalPageBounds.prefix("Bob");
+			group[4] = 3L << 32 | 5;
+			return start == 17 || start == 145;
+		});
+		var view = new LmdbNativeKernelPartitions.PageWindowView(plane, 9, 150);
+		var page = mock(AdjacencyPageCursor.class);
+		try (var program = LmdbNativePageProgram.create(view, row, LmdbNativePagePredicate.prefix("Car"))) {
+			for (int i = 0; i < view.pageCount(); i++) {
+				assertThat(program.decision(i, page)).as("page %d", i).isEqualTo(i >= 8 && i < 72 ? -1 : 0);
+				program.finishPage();
+			}
+		}
+		assertThat(view.lexicalGroupSpan(0)).isEqualTo(8);
+		assertThat(view.lexicalGroupSpan(136)).isEqualTo(5);
+		verify(plane, times(2)).readLexicalGroup(anyLong(), any());
+		verify(plane, times(77)).readLexicalBounds(anyLong(), any());
+	}
+
+	@Test
 	void aProvenGroupAvoidsAllIndividualBoundsLookups() {
 		var layout = new NativeSlotLayout(Map.of("v", 0), null);
 		layout.freeze(List.of("v"));

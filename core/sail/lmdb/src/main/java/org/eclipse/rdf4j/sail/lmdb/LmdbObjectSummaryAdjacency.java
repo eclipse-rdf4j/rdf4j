@@ -331,10 +331,77 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	@Override
+	public int lexicalGroupSpan(long page) {
+		long physical = physicalPage(page, 1);
+		var facts = physical < 0 ? null : lexicalPlane();
+		if (facts == null || physical >= facts.pages) {
+			return NativeLmdbQuerySource.NativeAdjacency.super.lexicalGroupSpan(page);
+		}
+		return facts.groupStart(facts.group((int) physical) + 1) - (int) physical;
+	}
+
+	@Override
 	public boolean readLexicalGroup(long page, long[] target) {
 		page = physicalPage(page, LEXICAL_GROUP_PAGES);
 		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
 				&& base.lexicalGroup(summaryOrdinal(), plane, basePages(), page, target, lexicalPlane());
+	}
+
+	@Override
+	public boolean readLexicalTail(long page, int length, long[] target) {
+		var block = tail(page, length);
+		if (block == null || block.literals != length || target.length < 5) {
+			return false;
+		}
+		target[0] = 0;
+		for (int i = 0; i < length; i++) {
+			LmdbInMemoryAdjacencyIndex.mergeLexicalGroup(target, 0, block.data, block.offset(i));
+		}
+		target[0] = 0;
+		return true;
+	}
+
+	private LmdbPageSummaries.Block tail(long page, int length) {
+		if (length <= 0 || length >= LEXICAL_GROUP_PAGES) {
+			return null;
+		}
+		long physical = physicalPage(page, length);
+		var facts = physical < 0 ? null : lexicalPlane();
+		if (facts == null || physical > facts.pages - length) {
+			return null;
+		}
+		int group = facts.group((int) physical);
+		return facts.groupStart(group) == physical && facts.groupSize(group) == length ? facts.block(physical) : null;
+	}
+
+	@Override
+	public boolean iriPrefixTail(long page, int length, String prefix, long[] counts) {
+		var block = tail(page, length);
+		if (block == null || block.resources != length) {
+			return false;
+		}
+		long matched = 0;
+		long total = 0;
+		for (int i = 0; i < length; i++) {
+			int offset = block.offset(i);
+			long weights = block.data[offset + LmdbInMemoryAdjacencyIndex.IRI_WORDS - 1];
+			if (weights <= 0) {
+				return false;
+			}
+			total += (int) weights;
+			if ((weights >>> 32) != 0) {
+				int decision = LmdbLexicalAccumulator.classifyIri(block.data, offset, prefix);
+				if (decision == 0) {
+					return false;
+				}
+				if (decision > 0) {
+					matched += weights >>> 32;
+				}
+			}
+		}
+		counts[0] = matched;
+		counts[1] = total;
+		return true;
 	}
 
 	@Override

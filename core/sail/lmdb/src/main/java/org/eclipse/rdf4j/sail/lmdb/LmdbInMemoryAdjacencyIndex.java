@@ -1284,22 +1284,27 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	// Each page contributes exactly once, even if two queries learn the same base concurrently.
 	static void mergeLexicalGroup(long[] data, int start, int offset) {
-		if (data[start]++ == 0) {
-			data[start + 1] = -1;
-			System.arraycopy(data, offset + 2, data, start + 2, 3);
+		mergeLexicalGroup(data, start, data, offset);
+	}
+
+	// Short groups have no stored header. Reduce only their resident words into caller scratch.
+	static void mergeLexicalGroup(long[] target, int start, long[] data, int offset) {
+		if (target[start]++ == 0) {
+			target[start + 1] = -1;
+			System.arraycopy(data, offset + 2, target, start + 2, 3);
 		} else {
-			if (Long.compareUnsigned(data[offset + 2], data[start + 2]) < 0) {
-				data[start + 2] = data[offset + 2];
+			if (Long.compareUnsigned(data[offset + 2], target[start + 2]) < 0) {
+				target[start + 2] = data[offset + 2];
 			}
-			if (Long.compareUnsigned(data[offset + 3], data[start + 3]) > 0) {
-				data[start + 3] = data[offset + 3];
+			if (Long.compareUnsigned(data[offset + 3], target[start + 3]) > 0) {
+				target[start + 3] = data[offset + 3];
 			}
-			long lengths = data[start + 4];
-			data[start + 4] = Math.min(data[offset + 4] >>> 32, lengths >>> 32) << 32
+			long lengths = target[start + 4];
+			target[start + 4] = Math.min(data[offset + 4] >>> 32, lengths >>> 32) << 32
 					| Math.max((int) data[offset + 4], (int) lengths);
 		}
 		if (data[offset] == 0 && data[offset + 1] == -2) {
-			data[start + 1] = -2;
+			target[start + 1] = -2;
 		}
 	}
 

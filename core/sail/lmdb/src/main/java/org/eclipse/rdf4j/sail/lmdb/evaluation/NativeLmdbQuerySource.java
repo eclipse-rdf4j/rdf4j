@@ -1737,6 +1737,12 @@ public interface NativeLmdbQuerySource {
 		@InternalUseOnly
 		int LEXICAL_GROUP_PAGES = 64;
 
+		/** Distance to the next group boundary in this view. Scheduling only, never a proof of coverage. */
+		@InternalUseOnly
+		default int lexicalGroupSpan(long page) {
+			return page < 0 ? 0 : LEXICAL_GROUP_PAGES - (int) (page % LEXICAL_GROUP_PAGES);
+		}
+
 		/** Leading pages proved to lack at least one required literal feature. Unknown evidence returns zero. */
 		@InternalUseOnly
 		default int lexicalMaskGap(long page, int[] probe, int limit) {
@@ -1752,6 +1758,18 @@ public interface NativeLmdbQuerySource {
 		/** Complete aligned group of consecutive pages. No individual winner IDs are implied. */
 		@InternalUseOnly
 		default boolean readLexicalGroup(long firstPage, long[] target) {
+			return false;
+		}
+
+		/** Complete short shard tail only. Clipped partitions and overlays cannot certify a larger range. */
+		@InternalUseOnly
+		default boolean readLexicalTail(long page, int length, long[] target) {
+			return false;
+		}
+
+		/** Exact counts for the specified short resource group. */
+		@InternalUseOnly
+		default boolean iriPrefixTail(long page, int length, String prefix, long[] counts) {
 			return false;
 		}
 

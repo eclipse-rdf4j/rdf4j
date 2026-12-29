@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -20,17 +21,23 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.PlaneKindWeights;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbLexicalOrderPreparationTest {
@@ -51,6 +58,110 @@ class LmdbLexicalOrderPreparationTest {
 	@ValueSource(longs = { -1, 75, 100 })
 	void objectOrderChecksCoverageOnceBeforeTheHeaderPass(long covered) throws Exception {
 		check("top", null, false, covered);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,true", "true,true", "false,false", "true,false" })
+	void rankSkipsOnlyCertifiedGroupsAfterShardCuts(boolean overlay, boolean duplicates) throws Exception {
+		// Short leading shard, two full groups separated by a two-page tail, short final shard.
+		int pages = 139;
+		var labels = IntStream.range(0, pages)
+				.mapToObj(i -> i == 0 ? "B" : i == 68 ? "A2" : i == 138 ? "A1" : overlay && i == 20 ? "A0" : "Z" + i)
+				.toList();
+		var weights = IntStream.range(0, pages).map(i -> duplicates || i == 0 ? 3 : 1).toArray();
+		var expected = IntStream.range(0, pages)
+				.boxed()
+				.flatMap(i -> Stream.generate(() -> labels.get(i)).limit(weights[i]))
+				.sorted()
+				.limit(3)
+				.toList();
+		var literals = labels.stream().map(SimpleValueFactory.getInstance()::createLiteral).toList();
+		var ids = IntStream.range(0, pages).mapToLong(i -> ValueIds.createId(ValueIds.T_LITERAL, i + 1)).toArray();
+		var source = mock(NativeLmdbQuerySource.class);
+		var codec = mock(LmdbNativeValueCodec.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.nativeValueCodec()).thenReturn(codec);
+		when(source.lazyValue(anyLong(), anyInt()))
+				.thenAnswer(a -> literals.get(Arrays.binarySearch(ids, (long) a.getArgument(0))));
+		when(source.lazyValue(anyLong()))
+				.thenAnswer(a -> literals.get(Arrays.binarySearch(ids, (long) a.getArgument(0))));
+		when(codec.decode(anyLong(), anyInt())).thenAnswer(a -> LmdbNativeValueCodec.DecodedValue
+				.suppliedLiteral(literals.get(Arrays.binarySearch(ids, (long) a.getArgument(0)))));
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11, false)).thenReturn(view);
+		when(view.lexicalPageCount()).thenReturn(overlay ? -1L : (long) pages);
+		when(view.pageCount()).thenReturn((long) pages);
+		when(view.keyAt(0)).thenReturn(ids[0]);
+		when(view.quadCount()).thenReturn((long) Arrays.stream(weights).sum());
+		when(view.keyCount()).thenReturn((long) pages);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(view.lexicalGroupSpan(anyLong())).thenAnswer(a -> {
+			int page = Math.toIntExact((long) a.getArgument(0));
+			int end = page < 3 ? 3 : page < 67 ? 67 : page < 69 ? 69 : page < 133 ? 133 : pages;
+			return end - page;
+		});
+		var offered = new ArrayList<Long>();
+		when(view.readLexicalGroup(anyLong(), any())).thenAnswer(a -> {
+			long start = a.getArgument(0);
+			offered.add(start);
+			// A shifted overlay has no proof for the first full span. Its hidden winner must survive.
+			if (start != 69 && (start != 3 || overlay)) {
+				return false;
+			}
+			long[] bounds = a.getArgument(1);
+			bounds[0] = 0;
+			bounds[1] = -1;
+			bounds[2] = LmdbNativeLexicalPageBounds.prefix("Z");
+			bounds[3] = LmdbNativeLexicalPageBounds.prefix("ZZ");
+			return true;
+		});
+		when(view.readLexicalBounds(anyLong(), any())).thenAnswer(a -> {
+			int page = Math.toIntExact((long) a.getArgument(0));
+			long[] bounds = a.getArgument(1);
+			bounds[0] = bounds[1] = ids[page];
+			bounds[2] = bounds[3] = LmdbNativeLexicalPageBounds.prefix(labels.get(page));
+			return !overlay || page != 20;
+		});
+		var visited = new ArrayList<Integer>();
+		when(view.openPageCursor(anyLong(), anyLong())).thenAnswer(a -> {
+			int[] page = { Math.toIntExact((long) a.getArgument(0)) - 1 };
+			long end = a.getArgument(1);
+			var cursor = mock(NativeAdjacency.AdjacencyPageCursor.class);
+			when(cursor.advance()).thenAnswer(call -> ++page[0] < end && visited.add(page[0]));
+			when(cursor.rowCount()).thenReturn(1);
+			when(cursor.rowAt(0)).thenAnswer(call -> ids[page[0]]);
+			when(cursor.rowQuadCount(0)).thenAnswer(call -> (long) weights[page[0]]);
+			when(cursor.quadCount()).thenAnswer(call -> (long) weights[page[0]]);
+			return cursor;
+		});
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, pages);
+		var values = AggContext.forOrdering(source, false);
+		try {
+			var step = new NativeRowsStep(source, pattern, layout, new int[] { 1 }, new String[] { "o" },
+					false, new int[] { 1 }, new boolean[] { true }, 0L, 3L, false,
+					mock(LmdbNativeEvaluationStrategy.class), null, null, Set.of(), null, null);
+			var ranked = LmdbNativeLexicalTopK.tryRank(step, row, values, step.orderComparator(values), 3);
+			assertThat(ranked).extracting(binding -> binding.getValue("o").stringValue())
+					.containsExactlyElementsOf(expected);
+			assertThat(visited).hasSize(2 * (pages - (overlay ? 64 : 128)));
+			var unpruned = IntStream.range(0, pages)
+					.filter(page -> page < 3 || (overlay && page < 67) || page >= 67 && page < 69 || page >= 133)
+					.boxed()
+					.toList();
+			assertThat(visited).containsExactlyElementsOf(Stream.concat(unpruned.stream(), unpruned.stream()).toList());
+			assertThat(offered).containsExactly(3L, 69L, 3L, 69L);
+		} finally {
+			values.close();
+			row.memoryScope.close();
+		}
 	}
 
 	private static void check(String operation, PlaneKindWeights weights) throws Exception {

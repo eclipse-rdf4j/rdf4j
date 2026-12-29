@@ -248,6 +248,14 @@ final class LmdbOverlayPages {
 		return pages;
 	}
 
+	int clipGroupSpan(long page, int span) {
+		if (page < 0 || page >= pages) {
+			return 0;
+		}
+		int at = range(page);
+		return extent[at] == 0 ? (int) Math.min(span, first[at + 1] - page) : 1;
+	}
+
 	private int range(long page) {
 		int at = Arrays.binarySearch(first, 0, ranges + 1, page);
 		return at < 0 ? -at - 2 : at;

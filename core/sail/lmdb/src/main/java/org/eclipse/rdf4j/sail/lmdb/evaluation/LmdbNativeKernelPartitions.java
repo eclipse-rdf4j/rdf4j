@@ -1491,9 +1491,27 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public int lexicalGroupSpan(long page) {
+			if (page < 0 || page >= pageCount()) {
+				return 0;
+			}
+			long absolute = fromPage + page;
+			int span = delegate.lexicalGroupSpan(absolute);
+			if (span <= 0 || span > LEXICAL_GROUP_PAGES) {
+				span = LEXICAL_GROUP_PAGES - (int) (absolute % LEXICAL_GROUP_PAGES);
+			}
+			return (int) Math.min(span, pageCount() - page);
+		}
+
+		@Override
+		public boolean readLexicalTail(long page, int length, long[] target) {
+			return page >= 0 && length > 0 && length < LEXICAL_GROUP_PAGES && page <= pageCount() - length
+					&& delegate.readLexicalTail(fromPage + page, length, target);
+		}
+
+		@Override
 		public boolean readLexicalGroup(long page, long[] target) {
 			return page >= 0 && page <= pageCount() - LEXICAL_GROUP_PAGES
-					&& (fromPage + page) % LEXICAL_GROUP_PAGES == 0
 					&& delegate.readLexicalGroup(fromPage + page, target);
 		}
 

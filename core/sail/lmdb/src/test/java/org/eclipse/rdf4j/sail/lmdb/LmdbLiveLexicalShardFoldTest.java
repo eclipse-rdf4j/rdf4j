@@ -73,6 +73,7 @@ class LmdbLiveLexicalShardFoldTest {
 				var before = old.base().keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
 				var original = old.base().eager(ordinal, PLANE_INCOMING_EXPLICIT);
 				assertThat(before.pageCount()).isEqualTo(PAGES);
+				assertGroupSpans(pinned, SHARD);
 				assertThat(before.shardStartPage(SHARD)).isEqualTo(SHARD);
 				assertThat(before.shardStartPage(2 * SHARD)).isEqualTo(2 * SHARD);
 				long removed = before.keyAt(ROOTS);
@@ -99,6 +100,7 @@ class LmdbLiveLexicalShardFoldTest {
 				try (var head = direct.acquire(revision + 1);
 						var overlay = direct.adjacency(head, predicate, false, true)) {
 					assertThat(head.base()).isSameAs(old.base());
+					assertGroupSpans(overlay, SHARD - 1);
 					assertShiftedSkips(overlay, SHARD - 1);
 					assertTailHit(overlay, SHARD - 1, tail, point);
 				}
@@ -128,6 +130,8 @@ class LmdbLiveLexicalShardFoldTest {
 					assertThat(head.base().estimatedTrigramWork(ordinal, feature).covered())
 							.isEqualTo(1.0 / (PAGES - 1));
 					assertThat(old.base().estimatedTrigramWork(ordinal, feature).covered()).isEqualTo(1.0 / PAGES);
+					assertGroupSpans(current, SHARD - 1);
+					assertGroupSpans(pinned, SHARD);
 					assertTailHit(current, SHARD - 1, tail, point);
 					assertThat(current.find(removed)).isEqualTo(NativeAdjacency.NOT_FOUND);
 					assertThat(current.size(current.find(retained))).isOne();
@@ -144,6 +148,8 @@ class LmdbLiveLexicalShardFoldTest {
 						assertThat(latest.base()).isSameAs(head.base());
 						assertThat(current.size(current.find(touched))).isOne();
 						assertThat(mixed.size(mixed.find(touched))).isEqualTo(2);
+						assertThat(mixed.lexicalGroupSpan(0)).isEqualTo(3);
+						assertGroupSpans(mixed, SHARD + 1);
 						assertShiftedSkips(mixed, SHARD + 1);
 						assertTailHit(mixed, SHARD + 1, tail, point);
 					}
@@ -154,6 +160,23 @@ class LmdbLiveLexicalShardFoldTest {
 			repo.shutDown();
 		}
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static void assertGroupSpans(NativeAdjacency view, int second) {
+		int tail = second + SHARD;
+		long[] bounds = new long[5];
+		assertThat(view.readLexicalTail(tail, 3, bounds)).isTrue();
+		assertThat(view.readLexicalTail(tail, 2, bounds)).isFalse();
+		assertThat(view.readLexicalTail(tail + 1, 2, bounds)).isFalse();
+		assertThat(view.readLexicalTail(tail - 1, 2, bounds)).isFalse();
+		assertThat(view.readLexicalTail(tail - 1, 1, bounds)).isTrue();
+		for (int page = second - 1; page < second + SHARD + 3; page++) {
+			int end = page < second ? second
+					: page < second + 64 ? second + 64
+							: page < second + SHARD ? second + SHARD : second + SHARD + 3;
+			int span = view.lexicalGroupSpan(page);
+			assertThat(span).as("remaining pages from %s", page).isEqualTo(end - page);
+		}
 	}
 
 	private static void assertShiftedSkips(NativeAdjacency view, int second) {

@@ -208,10 +208,13 @@ final class LmdbNativeLexicalTopK {
 		// Validation streams one key at a time. Charge each uncertain key against the
 		// maximum number of roots a bounded sort could avoid visiting on this input.
 		long remaining = overlay && sort == null ? Math.max(0L, view.keyCount() - capacity) : 0;
-		for (long start = 0; start < count; start += LEXICAL_GROUP_PAGES) {
+		for (long start = 0, end; start < count; start = end) {
 			row.cancellation.check();
-			long end = Math.min(count, start + LEXICAL_GROUP_PAGES);
-			if (!iri && end - start == LEXICAL_GROUP_PAGES && view.readLexicalGroup(start, bounds)
+			// Shard cuts can move every later group off the plane-wide grid. A span schedules work only.
+			int span = iri ? LEXICAL_GROUP_PAGES : view.lexicalGroupSpan(start);
+			end = start + Math.min(count - start, span > 0 && span <= LEXICAL_GROUP_PAGES ? span : LEXICAL_GROUP_PAGES);
+			if (!iri && (end - start == LEXICAL_GROUP_PAGES ? view.readLexicalGroup(start, bounds)
+					: view.readLexicalTail(start, (int) (end - start), bounds))
 					&& (outside() || decision(null) < 0)) {
 				if (sort != null) {
 					skippedGroups++;

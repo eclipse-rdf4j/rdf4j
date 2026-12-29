@@ -921,6 +921,7 @@ final class LmdbNativeLexicalPageBounds {
 					long languagePages = 0;
 					long[] tags = predicate.test() instanceof LmdbNativePagePredicate.Language ? new long[12] : null;
 					long[] group = new long[2];
+					long nextGroup = 0;
 					while (true) {
 						row.cancellation.check();
 						if (operation != null) {
@@ -934,21 +935,28 @@ final class LmdbNativeLexicalPageBounds {
 						if (!pages.advance()) {
 							break;
 						}
-						if (compound == null && predicate.iriPrefix() != null
-								&& ordinal % NativeAdjacency.LEXICAL_GROUP_PAGES == 0
-								&& view.iriPrefixGroup(ordinal, predicate.iriPrefix(), group)) {
+						boolean probeGroup = compound == null && predicate.iriPrefix() != null && ordinal >= nextGroup;
+						if (probeGroup) {
+							int span = view.lexicalGroupSpan(ordinal);
+							nextGroup = ordinal + (span > 0 && span <= NativeAdjacency.LEXICAL_GROUP_PAGES ? span : 1);
+						}
+						if (probeGroup && (nextGroup - ordinal == NativeAdjacency.LEXICAL_GROUP_PAGES
+								? view.iriPrefixGroup(ordinal, predicate.iriPrefix(), group)
+								: view.iriPrefixTail(ordinal, (int) (nextGroup - ordinal), predicate.iriPrefix(),
+										group))) {
 							input.filter.recordPageOutcome(true, group[0]);
 							input.filter.recordPageOutcome(false, group[1] - group[0]);
 							total = Math.addExact(total, group[0]);
-							for (int i = 1; i < NativeAdjacency.LEXICAL_GROUP_PAGES; i++) {
+							int resolved = (int) (nextGroup - ordinal);
+							for (int i = 1; i < resolved; i++) {
 								if (!pages.advance()) {
 									return null;
 								}
 							}
-							ordinal += NativeAdjacency.LEXICAL_GROUP_PAGES;
+							ordinal = nextGroup;
 							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixGroupsResolvedActual", 1);
 							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixPagesResolvedActual",
-									NativeAdjacency.LEXICAL_GROUP_PAGES);
+									resolved);
 							continue;
 						}
 						if (predicate.test() instanceof LmdbNativePagePredicate.Language language) {

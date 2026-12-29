@@ -50,6 +50,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long ordinal;
 	private int next;
 	private int rows;
+	private long groupStart;
 	private long groupEnd;
 	private int groupDecision;
 	private boolean allMatch;
@@ -822,15 +823,25 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		// Group and learned summaries may supply only the original five words.
 		bounds[6] = 0;
-		if (predicate != null && pageOrdinal % NativeAdjacency.LEXICAL_GROUP_PAGES == 0
-				&& view.readLexicalGroup(pageOrdinal, bounds)) {
-			groupDecision = predicate.test().evaluate(bounds, null);
-			if (groupDecision != 0) {
-				groups++;
-				groupEnd = pageOrdinal + NativeAdjacency.LEXICAL_GROUP_PAGES;
+		if (predicate != null && pageOrdinal >= groupEnd) {
+			// A partition may begin inside a group. The span schedules probes, never proves a result.
+			int span = view.lexicalGroupSpan(pageOrdinal);
+			if (span <= 0 || span > NativeAdjacency.LEXICAL_GROUP_PAGES) {
+				span = NativeAdjacency.LEXICAL_GROUP_PAGES - (int) (pageOrdinal % NativeAdjacency.LEXICAL_GROUP_PAGES);
+			}
+			groupStart = pageOrdinal;
+			groupEnd = pageOrdinal + span;
+			groupDecision = 0;
+			if (span == NativeAdjacency.LEXICAL_GROUP_PAGES ? view.readLexicalGroup(pageOrdinal, bounds)
+					: view.readLexicalTail(pageOrdinal, span, bounds)) {
+				groupDecision = predicate.test().evaluate(bounds, null);
+				if (groupDecision != 0) {
+					groups++;
+				}
 			}
 		}
-		if (pageOrdinal < groupEnd) {
+		if (groupDecision != 0 && pageOrdinal >= groupStart
+				&& pageOrdinal < groupEnd) {
 			return groupDecision;
 		}
 		// Only complete literal pages can certify an absent scalar. A positive band or a

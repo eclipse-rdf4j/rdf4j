@@ -1257,6 +1257,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public int lexicalGroupSpan(long page) {
+		int span = super.lexicalGroupSpan(page);
+		return baseOnly || overlayPages == null ? span : overlayPages.clipGroupSpan(page, span);
+	}
+
+	@Override
 	public PlaneKindWeights planeKindWeights(AdjacencyPageCursor.TermKindColumn column) {
 		ensureOpen();
 		return baseOnly && !baseAbsent && LmdbAdjacencyPlane.isOutgoing(plane)
