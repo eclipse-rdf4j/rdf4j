@@ -21,6 +21,7 @@ import java.util.List;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.NodePlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Leaf;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.GroupConsumer;
@@ -190,6 +191,9 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 		private long driverKeys;
 		private double work;
 		private long seen;
+		private SnapshotScope countedScope;
+		private long countedPredicate;
+		private long countedEdges;
 
 		private final long requiredRoot;
 		private LmdbNativeStructuralFilter rootFilter;
@@ -356,8 +360,8 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 					return null;
 				}
 				boolean paired = child.constraintEdges.length == 1;
-				int edge = add(child.primary.pattern, node.slot, atRoot, mandatory, paired || !descendants.isEmpty());
-				int pair = paired ? add(child.constraintEdges[0].pattern, node.slot, atRoot, mandatory, true) : -1;
+				int edge = add(child.primary.pattern, node, atRoot, mandatory, paired || !descendants.isEmpty());
+				int pair = paired ? add(child.constraintEdges[0].pattern, node, atRoot, mandatory, true) : -1;
 				if (edge < 0 || paired && pair < 0) {
 					return null;
 				}
@@ -373,7 +377,7 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 					if (--remaining < 0) {
 						return null;
 					}
-					int edge = add(p, node.slot, atRoot, false, false);
+					int edge = add(p, node, atRoot, false, false);
 					if (edge < 0) {
 						return null;
 					}
@@ -428,8 +432,9 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 				match *= row.source.matchProbability(pair.predicate(), pair.bySubject(), keys).orElse(1);
 				neighbors = Math.min(neighbors, fanOut(pair, from));
 			}
-			var child = visit(factor.children, presence, leaf,
-					row.source.adjacencyKeyDomainCardinality(leaf.predicate(), !leaf.bySubject()).orElse(0));
+			var child = factor.children.isEmpty() ? new Visit(0, 1)
+					: visit(factor.children, presence, leaf,
+							row.source.adjacencyKeyDomainCardinality(leaf.predicate(), !leaf.bySubject()).orElse(0));
 			// A witness stops at its first nonzero neighbor, but a dead end reads every run on every path. Assume that
 			// neighbors succeed or fail together: independent chances would hide the dead end behind a large fan-out.
 			double read = presence ? child.hit + (1 - child.hit) * neighbors : neighbors;
@@ -443,8 +448,12 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 			}
 			// Turning back over the same predicate reaches each key once per edge, so hubs dominate.
 			var metadata = row.source.accessMetadata();
-			long edges = row.source.exactPredicateCount(leaf.predicate()).orElse(0);
-			if (metadata == null || metadata.scope() == null || edges <= 0) {
+			var scope = metadata == null ? null : metadata.scope();
+			if (scope == null) {
+				return mean;
+			}
+			long edges = expansionCount(leaf.predicate(), scope, 0);
+			if (edges <= 0) {
 				return mean;
 			}
 			long squares = metadata.exactDegreeSquareSum(new StorageRequest(UNKNOWN_ID, leaf.predicate(), UNKNOWN_ID,
@@ -452,15 +461,40 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 			return Math.max(mean, (double) squares / edges);
 		}
 
-		private int add(PatternPlan p, int slot, boolean atRoot, boolean mandatory, boolean expand) {
-			var leaf = new Leaf(p.p.constant, p.s.slot == slot, false);
+		// A turn over the same predicate uses the same all-context edge count in both directions.
+		// Retain only the last exact total during preparation, never an estimate or an unavailable answer.
+		private long expansionCount(long predicate, SnapshotScope scope, long fallback) {
+			if (scope != null && scope == countedScope && predicate == countedPredicate) {
+				return countedEdges;
+			}
+			// Track the repeated predicate even on a miss so its parent can try again.
+			countedPredicate = predicate;
+			countedScope = null;
+			var count = row.source.exactPredicateCount(predicate);
+			if (count.isPresent() && scope != null && scope == PatternPlan.RunDegree.scopeOf(row.source)) {
+				countedScope = scope;
+				countedEdges = count.getAsLong();
+			}
+			return count.orElse(fallback);
+		}
+
+		private int add(PatternPlan p, NodePlan node, boolean atRoot, boolean mandatory, boolean expand) {
+			var leaf = new Leaf(p.p.constant, p.s.slot == node.slot, false);
 			long keys = row.source.adjacencyKeyDomainCardinality(leaf.predicate(), leaf.bySubject()).orElse(-1);
 			if (keys < 0) {
 				return -1;
 			}
 			int index = leaves.size();
 			leaves.add(leaf);
-			work += expand ? row.source.exactPredicateCount(leaf.predicate()).orElse(keys) : keys;
+			if (!expand) {
+				work += keys;
+			} else if (leaf.predicate() == countedPredicate
+					|| node.primary != null && node.primary.pattern.p.constant == leaf.predicate()) {
+				// Children are lowered before their parent. Only a repeated predicate needs a scope check.
+				work += expansionCount(leaf.predicate(), PatternPlan.RunDegree.scopeOf(row.source), keys);
+			} else {
+				work += row.source.exactPredicateCount(leaf.predicate()).orElse(keys);
+			}
 			if (atRoot) {
 				ordered |= 1 << index;
 				if (mandatory && (driver < 0 || keys < driverKeys)) {

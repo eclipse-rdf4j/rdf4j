@@ -29,13 +29,17 @@ import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -47,6 +51,87 @@ class LmdbWeightedChainDriverTest {
 	private static final int ROOTS = 1100;
 	private static final int FROM = 781;
 	private static final int TO = 1082;
+
+	@Test
+	void inverseTurnReusesItsExpansionCountForHubPricing() {
+		var source = pricingSource();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope());
+		when(metadata.exactDegreeSquareSum(any())).thenReturn(OptionalLong.of(32));
+		// ?a :p ?b . ?c :p ?b . ?c :q ?d . The inverse turn sees four neighbors, not two.
+		var plan = price(source, inverseTurn());
+		assertThat(plan.work()).isEqualTo(4D * 2 * (1 + 4));
+		assertThat(plan.quote(1).total().expected(Feature.SCANNED_ROW)).isEqualTo(plan.work());
+		verify(source).exactPredicateCount(1L);
+		verify(metadata).exactDegreeSquareSum(any());
+	}
+
+	private static SlotPlan inverseTurn() {
+		return new JoinPlan(Chain.edge(0), new JoinPlan(edge(2, 1, 1), edge(2, 2, 3)));
+	}
+
+	@Test
+	void unprovenTotalsAndChangingScopesDoNotSuppressLaterReads() {
+		var source = pricingSource();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope());
+		when(metadata.exactDegreeSquareSum(any())).thenReturn(OptionalLong.of(32));
+		when(source.exactPredicateCount(1L)).thenReturn(OptionalLong.empty(), OptionalLong.of(8));
+		assertThat(price(source, inverseTurn()).work()).isEqualTo(40D);
+		verify(source, times(2)).exactPredicateCount(1L);
+
+		var changing = pricingSource();
+		when(changing.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenAnswer(call -> new SnapshotScope());
+		assertThat(price(changing, inverseTurn()).work()).isEqualTo(40D);
+		verify(changing, times(3)).exactPredicateCount(1L);
+
+		var unavailable = pricingSource();
+		when(unavailable.accessMetadata()).thenReturn(AccessMetadata.UNAVAILABLE);
+		assertThat(price(unavailable, inverseTurn()).work()).isEqualTo(24D);
+		verify(unavailable, times(2)).exactPredicateCount(1L);
+	}
+
+	@Test
+	void pairedTerminalNeedsNoChildDomainForPricing() {
+		var source = pricingSource();
+		var plan = price(source, new JoinPlan(Chain.edge(0), edge(0, 2, 1)));
+		assertThat(((LmdbNativeWeightedTree) plan.program()).pairedCount()).isTrue();
+		assertThat(plan.work()).isEqualTo(16D);
+		verify(source, never()).adjacencyKeyDomainCardinality(anyLong(), eq(false));
+		verify(source, never()).accessMetadata();
+	}
+
+	private static PatternPlan edge(int from, long predicate, int to) {
+		return new PatternPlan(Term.slot(from), Term.constant(predicate), Term.slot(to), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 2D);
+	}
+
+	private static NativeLmdbQuerySource pricingSource() {
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(anyLong(), anyBoolean())).thenReturn(OptionalLong.of(4));
+		when(source.meanFanOut(anyLong(), anyBoolean())).thenReturn(OptionalDouble.of(2));
+		when(source.exactPredicateCount(anyLong())).thenReturn(OptionalLong.of(8));
+		return source;
+	}
+
+	private static LmdbNativeStructuralCount price(NativeLmdbQuerySource source, SlotPlan input) {
+		var layout = new NativeSlotLayout(Map.of("a", 0, "b", 1, "c", 2, "d", 3), null);
+		layout.freeze(List.of("a", "b", "c", "d"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		try {
+			Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+			var plan = LmdbNativeWeightedTree.rooted(input, row, 1L, false);
+			assertThat(plan).isNotNull();
+			assertThat(plan.leaves().get(plan.partition()).predicate()).isEqualTo(1L);
+			return plan;
+		} finally {
+			row.memoryScope.close();
+		}
+	}
 
 	@Test
 	void chainReadsEachPayloadPositionOnce() {
