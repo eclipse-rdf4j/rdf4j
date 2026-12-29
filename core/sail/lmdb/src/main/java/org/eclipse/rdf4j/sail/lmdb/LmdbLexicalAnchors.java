@@ -1716,11 +1716,39 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		// Price a segmented longer anchor only when an actual Unicode alternative exists.
 		// The bounded segment walk counts entries, including collisions and repeated IDs.
 		// It never turns an advisory frequency into a reservation or an absence proof.
-		boolean prefers(LexicalPostingProfile alternative) {
+		LexicalSegmentEstimate comparisonEstimate() {
 			var current = runs == null ? regionProfile(keys) : profile();
-			return current != null && alternative.maximumIds() < current.maximumIds()
-					&& alternative.minimumReads() + alternative.searchSteps() <= current.minimumReads()
-							+ current.searchSteps();
+			if (current != null) {
+				return new LexicalSegmentEstimate(current.maximumIds(), current.minimumReads() + current.searchSteps());
+			}
+			// A clipped cell is not an upper bound. Use its recorded work only for comparing
+			// a single complete incumbent, never for allocating or certifying candidates.
+			if (regionBounds == null || runs != null || keys.length != 1 || needsRepair()
+					|| regionBounds.entries(keys[0] >>> SHIFT) != Character.MAX_VALUE) {
+				return null;
+			}
+			// The wider promotion counter can start late or include aliases. Both counts
+			// describe work, and neither certifies the number of unique survivors.
+			int events = Math.max(Character.MAX_VALUE, frequency(keys[0]));
+			return new LexicalSegmentEstimate(events,
+					regionBounds.segments + regionBounds.singleSteps(groups.size()) + events);
+		}
+
+		// A clipped sibling can dominate the intersection price. A complete window with
+		// the same ceiling may stand alone, with the original expression checked on every hit.
+		Selection singleWindow(long maximum, long budget) {
+			if (regionBounds == null || runs != null || keys.length < 2) {
+				return null;
+			}
+			long work = regionBounds.segments + regionBounds.singleSteps(groups.size());
+			int complete = keys.length - (partialLast(keys) ? 1 : 0);
+			for (int i = 0; i < complete; i++) {
+				int count = regionBounds.entries(keys[i] >>> SHIFT);
+				if (count != Character.MAX_VALUE && count == maximum && work + count <= budget) {
+					return new Selection(new int[] { keys[i] }, checkpoint, null);
+				}
+			}
+			return null;
 		}
 
 		boolean needsRepair() {
@@ -1986,6 +2014,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 			}
 			return at == part.size;
+		}
+
+		long singleSteps(int groups) {
+			return lookups + (long) groups * ((MASK + 1) / Long.SIZE);
 		}
 
 		LexicalPostingProfile profile(int[] keys, int complete, int groups) {

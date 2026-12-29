@@ -1277,7 +1277,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (anchors < 2 || large[0].extended()) {
 			// Match profile() before considering an unpriced repair. The caller can
 			// reserve a hard ID ceiling from a complete region or digit posting.
-			var longer = selectLonger(needle, checkpoint, anchors == 0 ? visible : null);
+			var longer = selectLonger(needle, checkpoint, anchors == 0 ? visible : null,
+					anchors > 0 && large[0].extended());
 			if (longer != null && !longer.needsRepair()) {
 				var source = longer.open();
 				// selectLonger replaces the initial choice only when a mixed profile wins.
@@ -1431,14 +1432,40 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	// Keep pricing, advisory estimates and actual opening on the same necessary window.
 	// A complete punctuation or script transition can reject most of a common word.
-	private LmdbLexicalAnchors.Selection selectLonger(String needle, Runnable checkpoint, VisibleRange visible) {
+	private LmdbLexicalAnchors.Selection selectLonger(String needle, Runnable checkpoint, VisibleRange visible,
+			boolean extended) {
 		var longer = anchors.select(needle, checkpoint, visible);
 		if (longer == null || longer.needsRepair() || mixedRegions == null || !mixedRegions.unicode()) {
 			return longer;
 		}
 		var mixed = mixedRegions.select(needle, checkpoint, null);
 		var price = mixed == null ? null : mixed.profile();
-		return price != null && longer.prefers(price) ? mixed : longer;
+		if (price == null) {
+			return longer;
+		}
+		var current = longer.comparisonEstimate();
+		if (current != null && price.maximumIds() >= current.expectedIds()) {
+			return longer;
+		}
+		// A lone longer window also pays for the opposite folded posting at open.
+		// Charge its seeks for selection only. They cannot certify a smaller result.
+		var peer = extended ? complementaryPosting(needle, longer.oppositeEnd(needle)) : null;
+		if (current == null) {
+			// A segmented anchor without counters has no candidate estimate. Only challenge
+			// it with an inline-sized ceiling and a cheaper walk than its extended peer.
+			if (peer == null || price.maximumIds() > LIMIT) {
+				return longer;
+			}
+			var tiny = mixed.singleWindow(price.maximumIds(), peer.entries() * (long) searchDepth(POSTING_LIMIT));
+			return tiny != null ? tiny : longer;
+		}
+		long extra = peer == null ? 0 : complementarySteps(current.expectedIds(), peer);
+		long budget = current.expectedSegmentProbes() + extra;
+		if (price.minimumReads() + price.searchSteps() <= budget) {
+			return mixed;
+		}
+		var single = peer == null ? null : mixed.singleWindow(price.maximumIds(), budget);
+		return single != null ? single : longer;
 	}
 
 	private LmdbLexicalAnchors.PackedChoice cheaperPacked(String needle, Posting[] lists, Selected selected,
@@ -1654,7 +1681,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (count >= 2 && !lists[0].extended()) {
 			return null;
 		}
-		var longer = selectLonger(needle, null, null);
+		var longer = selectLonger(needle, null, null, count > 0 && lists[0].extended());
 		var estimate = longer == null ? null : longer.estimate();
 		if (estimate == null || count == 0 || !lists[0].extended()) {
 			return estimate;
@@ -1705,7 +1732,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		var selected = sealedAnchors(needle, large);
 		int anchors = selected.count();
 		if (anchors < 2 || large[0].extended()) {
-			var longer = selectLonger(needle, null, null);
+			var longer = selectLonger(needle, null, null, anchors > 0 && large[0].extended());
 			if (longer != null) {
 				var price = longer.profile();
 				if (price == null || anchors == 0 || !large[0].extended()) {

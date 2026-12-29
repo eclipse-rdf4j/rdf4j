@@ -49,6 +49,96 @@ class LmdbQuotedTitleProfileTest {
 	private static final int COMMON = 65_537;
 
 	@Test
+	void pricesClippedLongAnchorWithoutCertifyingACeiling() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var anchors = new LmdbLexicalAnchors(account)) {
+			char[] label = "ation".toCharArray();
+			for (int i = 1; i <= 400_000; i++) {
+				anchors.add(id(i * 32), label, label.length);
+			}
+			anchors.sealWorker();
+			anchors.finishPublication();
+			assertTrue(anchors.needsPhraseBounds());
+			anchors.priceWithFallback();
+			var choice = anchors.select("ation-the", null, null);
+			assertNotNull(choice);
+			assertNull(choice.profile());
+			assertTrue(choice.comparisonEstimate().expectedIds() > Character.MAX_VALUE);
+			assertNull(choice.profile());
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void prefersSelectiveSeparatorToCommonLongAnchorAndPeer() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sample = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL, 0).fixedFolded(true);
+		try (var index = LmdbTrigramIndex.create(account, sample, 262_144, LmdbTrigramIndex.Alphabet.of(""), false)) {
+			for (int i = 1; i <= COMMON; i++) {
+				add(index, i, "state.the");
+			}
+			add(index, COMMON + 1, "state-the");
+			add(index, COMMON + 2, "STATE-THE");
+			index.sealWorker();
+			index.finishPublication();
+			long prior = account.totalChargedBytes();
+			var batch = new long[128];
+			var stream = index.candidateBatches("state-the", true, null);
+			assertNotNull(stream);
+			int count = stream.applyAsInt(batch);
+			assertEquals(2, count, "only the two hyphenated labels should reach dictionary verification");
+			assertEquals(id(COMMON + 1), batch[0]);
+			assertEquals(id(COMMON + 2), batch[1]);
+			assertEquals(0, stream.applyAsInt(batch));
+			var price = index.profile("state-the", true);
+			assertNotNull(price);
+			assertEquals(2, price.maximumIds());
+			assertEquals(prior, account.totalChargedBytes());
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void pricesSingleSeparatorWhenLongAnchorAndMixedPeerOverflow() {
+		verifySeparator("ation.the");
+		verifySeparator("ation.the abcdefghijklmnop");
+	}
+
+	private static void verifySeparator(String decoy) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sample = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL, 0).fixedFolded(true);
+		try (var index = LmdbTrigramIndex.create(account, sample, 262_144, LmdbTrigramIndex.Alphabet.of(""), false)) {
+			for (int i = 1; i <= COMMON; i++) {
+				add(index, i * 128, decoy);
+			}
+			add(index, COMMON * 128 + 1, "ation-the");
+			add(index, COMMON * 128 + 2, "ATION-THE");
+			// Keep two bounded folded streams to enable the published phrase counters.
+			for (int i = 1; i <= 8192; i++) {
+				add(index, COMMON * 128 + 2 + i, "xyzq");
+			}
+			index.sealWorker();
+			index.finishPublication();
+			long prior = account.totalChargedBytes();
+			var batch = new long[128];
+			var stream = index.candidateBatches("ation-the", true, null);
+			assertNotNull(stream);
+			int count = stream.applyAsInt(batch);
+			assertEquals(2, count, "only the two hyphenated labels should reach dictionary verification");
+			assertEquals(id(COMMON * 128 + 1), batch[0]);
+			assertEquals(id(COMMON * 128 + 2), batch[1]);
+			assertEquals(0, stream.applyAsInt(batch));
+			var price = index.profile("ation-the", true);
+			assertNotNull(price);
+			assertEquals(2, price.maximumIds());
+			assertEquals(prior, account.totalChargedBytes());
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
 	void nativeMixedOwnersCanUseIndependentPhysicalHeadroom() {
 		checkMixedHeadroom(44_680, 256L << 20, true);
