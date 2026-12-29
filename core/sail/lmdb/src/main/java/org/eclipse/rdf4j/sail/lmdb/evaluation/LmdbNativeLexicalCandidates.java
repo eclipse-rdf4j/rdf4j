@@ -1838,9 +1838,12 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 
+		private record Search(NativeScalarPlan plan, ValueExpr input, int slot, boolean lowerNeedle) {
+		}
+
 		// Only a mandatory search can drive both inputs. Keep the entire original
 		// filter for verification while the needle and the candidate are bound.
-		private static NativeScalarPlan searchPlan(NativeBooleanFilter filter, long mask) {
+		private static Search searchPlan(NativeBooleanFilter filter, long mask) {
 			var inspected = LmdbNativeStructuralPlan.inspect(filter);
 			if (inspected instanceof FragmentTruthFilter fragment) {
 				inspected = fragment.exactFilter();
@@ -1853,20 +1856,15 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			var plan = scalar.scalarPlan();
-			return plan != null && plan.effect() == EffectClass.PURE && plan.dependencyMask() == mask
-					? plan
-					: null;
-		}
-
-		private static NeedleValues open(SlotPlan left, SlotPlan right, SlotPlan prefix, PatternPlan tail,
-				NativeBooleanFilter filter, long mask, RowState row, Output output) throws IOException {
-			boolean weightedRequests = output == Output.COUNT;
-			if (mask <= 0 || Long.bitCount(mask) != 2 || row.remainingDemand().bounded()) {
+			if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != mask
+					|| !(plan.expression() instanceof FunctionCall call)) {
 				return null;
 			}
-			var plan = searchPlan(filter, mask);
-			if (plan == null || !(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 2
-					|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			// A prefix or suffix implies containment. The original filter still checks the boundary
+			// on each candidate with the exact request term bound.
+			var operation = KernelScalar.operation(call);
+			if (operation != KernelScalar.Operation.CONTAINS && operation != KernelScalar.Operation.STARTS_WITH
+					&& operation != KernelScalar.Operation.ENDS_WITH) {
 				return null;
 			}
 			// prepare accepts only simple xsd:string needles, whose labels STR preserves.
@@ -1891,17 +1889,24 @@ final class LmdbNativeLexicalCandidates {
 			if (!(rhs instanceof Var needle) || needle.hasValue()) {
 				return null;
 			}
-			// A prefix or suffix implies containment. The original filter still checks the boundary
-			// on each candidate with the exact request term bound.
-			var operation = KernelScalar.operation(call);
-			if (operation != KernelScalar.Operation.CONTAINS && operation != KernelScalar.Operation.STARTS_WITH
-					&& operation != KernelScalar.Operation.ENDS_WITH) {
-				return null;
-			}
 			int slot = plan.frozenSlotResolver().slot(needle.getName());
 			if (slot < 0 || slot >= Long.SIZE - 1) {
 				return null;
 			}
+			return new Search(plan, call.getArgs().getFirst(), slot, lowerNeedle);
+		}
+
+		private static NeedleValues open(SlotPlan left, SlotPlan right, SlotPlan prefix, PatternPlan tail,
+				NativeBooleanFilter filter, long mask, RowState row, Output output) throws IOException {
+			boolean weightedRequests = output == Output.COUNT;
+			if (mask <= 0 || Long.bitCount(mask) != 2 || row.remainingDemand().bounded()) {
+				return null;
+			}
+			var search = searchPlan(filter, mask);
+			if (search == null) {
+				return null;
+			}
+			int slot = search.slot;
 			// Only the RHS variable identifies the request side. Its optional payload
 			// must be disjoint from the labels and independent of the complete filter.
 			long needleMask = 1L << slot;
@@ -2011,7 +2016,7 @@ final class LmdbNativeLexicalCandidates {
 			try {
 				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, tailSlot, memory,
 						weightedRequests, large, capacity, selected);
-				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst(), lowerNeedle,
+				if (!cursor.prepare(source, link, tail, selected, search.plan, search.input, search.lowerNeedle,
 						output)) {
 					row.cursorCancellation().checkpointNow();
 					return null;

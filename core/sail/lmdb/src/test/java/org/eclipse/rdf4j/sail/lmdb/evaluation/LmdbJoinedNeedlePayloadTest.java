@@ -470,6 +470,9 @@ class LmdbJoinedNeedlePayloadTest {
 			String ends = FILTER.replace("CONTAINS", "STRENDS");
 			// Five helm requests and one mint request. Each term occurs at both boundaries on different IDs.
 			check(actual, generic, joined, 23, true);
+			String longer = "FILTER(STRLEN(STR(?o)) > STRLEN(?needle)) ";
+			check(actual, generic, joined, longer + FILTER, 23, true, 8);
+			check(actual, generic, joined, FILTER + longer, 23, true, 8);
 			String english = "FILTER(LANG(?o) = 'en') ";
 			check(actual, generic, joined, english + FILTER, 23, true, 8);
 			check(actual, generic, joined, FILTER + english, 23, true, 8);
