@@ -23,7 +23,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -249,6 +251,54 @@ public class TestActiveTransactionRegistry {
 			second.finish();
 			txn.close();
 		}
+	}
+
+	@Test
+	public void operationIsActiveBeforeItStarts() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			AtomicBoolean activeWhileRunning = new AtomicBoolean();
+			CountDownLatch ran = new CountDownLatch(1);
+			Mockito.doAnswer(invocation -> {
+				activeWhileRunning.set(txn.hasActiveOperations());
+				ran.countDown();
+				return null;
+			}).when(connection).prepare();
+
+			// The submitting thread reads the time to record the operation. Hold it there for as long as an operation
+			// that is already submitted needs to run, so that one that starts before it is recorded always shows.
+			Thread submitter = Thread.currentThread();
+			registry.setTicker(new Ticker() {
+				@Override
+				public long read() {
+					if (Thread.currentThread() == submitter) {
+						try {
+							ran.await(1, TimeUnit.SECONDS);
+						} catch (InterruptedException e) {
+							throw new IllegalStateException(e);
+						}
+					}
+					return ticker.read();
+				}
+			});
+			txn.prepare();
+
+			assertTrue(activeWhileRunning.get(), "the operation ran while the transaction counted as idle");
+			assertFalse(txn.hasActiveOperations(), "the operation was still active after its result was collected");
+			registry.deregister(txn);
+		} finally {
+			txn.close();
+		}
+	}
+
+	@Test
+	public void operationRejectedAfterCloseIsNotActive() throws Exception {
+		Transaction txn = new Transaction(repository);
+		txn.close();
+
+		assertThrows(RejectedExecutionException.class, txn::prepare);
+		assertFalse(txn.hasActiveOperations(), "an operation that never started was left active");
 	}
 
 	@Test

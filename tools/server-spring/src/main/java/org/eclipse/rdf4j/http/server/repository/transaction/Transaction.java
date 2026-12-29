@@ -119,9 +119,10 @@ class Transaction implements AutoCloseable {
 
 	/**
 	 * The operations submitted to the executor whose result has not been collected, each with the time it was
-	 * submitted, in nanoseconds of {@link #clock}.
+	 * submitted, in nanoseconds of {@link #clock}. The key is the {@link Future} of the operation, or a placeholder
+	 * while the operation is being submitted.
 	 */
-	private final Map<Future<?>, Long> activeOperations = new ConcurrentHashMap<>();
+	private final Map<Object, Long> activeOperations = new ConcurrentHashMap<>();
 
 	/** Says when an operation was submitted. The registry that holds this transaction sets its own clock. */
 	private volatile Ticker clock = Ticker.systemTicker();
@@ -618,10 +619,18 @@ class Transaction implements AutoCloseable {
 	 * @return A {@link Future} that can be used to track whether the operation has succeeded and get the result.
 	 */
 	private <T> Future<T> submit(final Callable<T> callable) {
-		final Future<T> result = executor.submit(callable);
-		// the operation stays active until getFromFuture has collected its result
-		activeOperations.put(result, clock.read());
-		return result;
+		// Recorded before the operation can start, or the registry could take the transaction for idle while it runs.
+		final Object starting = new Object();
+		final long submitted = clock.read();
+		activeOperations.put(starting, submitted);
+		try {
+			final Future<T> result = executor.submit(callable);
+			// the operation stays active until getFromFuture has collected its result
+			activeOperations.put(result, submitted);
+			return result;
+		} finally {
+			activeOperations.remove(starting);
+		}
 	}
 
 	/** Capture request identifiers before dispatch; the worker may outlive the originating servlet request. */
@@ -644,9 +653,7 @@ class Transaction implements AutoCloseable {
 	 * @return A {@link Future} that can be used to track whether the operation has succeeded and get the result.
 	 */
 	private <T> Future<T> submitAndShutdown(final Callable<T> callable) {
-		final Future<T> result = executor.submit(callable);
-		// the operation stays active until getFromFuture has collected its result
-		activeOperations.put(result, clock.read());
+		final Future<T> result = submit(callable);
 		executor.shutdown();
 		return result;
 	}
