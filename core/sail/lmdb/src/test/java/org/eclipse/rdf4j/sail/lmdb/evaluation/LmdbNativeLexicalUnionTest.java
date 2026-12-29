@@ -532,6 +532,33 @@ final class LmdbNativeLexicalUnionTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "missing", "invalid", "duplicate", "lower" })
+	void pricesOnlyNecessaryUnionProfiles(String mode) throws Exception {
+		var input = start();
+		if (mode.equals("missing") || mode.equals("invalid")) {
+			when(metadata.lexicalPostings(11, "helmet", false)).thenReturn(mode.equals("missing") ? null
+					: new LexicalPostingProfile(4097, 0, 4097, 0, 0));
+			assertThat(LmdbNativeLexicalCandidates.union(input.filter(), 1, row, 11)).isNull();
+			verify(metadata, never()).lexicalPostings(11, "widget", false);
+		} else {
+			boolean lower = mode.equals("lower");
+			var right = lower ? new FunctionCall(FN.CONTAINS.stringValue(),
+					new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o"))),
+					new ValueConstant(Values.literal("helmet"))) : contains("helmet");
+			var scalar = NativeScalarPlan.create(new Or(contains("helmet"), right), name -> 1,
+					NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+			var filter = new LmdbNativeCompiledBoolean(2L, current -> LmdbNativeTruth.TRUE, scalar);
+			// Only the raw profile exists. It cannot substitute for a lowercase profile.
+			assertThat(LmdbNativeLexicalCandidates.union(filter, 1, row, 11) != null).isEqualTo(!lower);
+			if (lower) {
+				verify(metadata).lexicalPostings(11, "helmet", true);
+			}
+		}
+		verify(metadata).lexicalPostings(11, "helmet", false);
+		verify(source, never()).newProbe(any());
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "scope", "unknown", "oversized", "stream", "sum", "uncovered", "excess", "left" })
 	void declinesBeforeVerification(String condition) throws Exception {
 		var start = start();

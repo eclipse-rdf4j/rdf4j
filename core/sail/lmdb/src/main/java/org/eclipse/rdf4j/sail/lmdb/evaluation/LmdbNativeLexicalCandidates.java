@@ -3739,8 +3739,13 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 		var first = metadata.lexicalPostings(predicate, left.needle(), left.mode() == CaseMode.LOWER);
-		var second = metadata.lexicalPostings(predicate, right.needle(), right.mode() == CaseMode.LOWER);
-		if (!Union.valid(first) || !Union.valid(second) || first.maximumIds() > Long.MAX_VALUE - second.maximumIds()) {
+		if (!Union.valid(first)) {
+			return null;
+		}
+		// Both arms need coverage. Reuse only the price, leaving each arm's residual intact.
+		var second = left.mode() == right.mode() && left.needle().equals(right.needle()) ? first
+				: metadata.lexicalPostings(predicate, right.needle(), right.mode() == CaseMode.LOWER);
+		if (!Union.valid(second) || first.maximumIds() > Long.MAX_VALUE - second.maximumIds()) {
 			return null;
 		}
 		if (first.minimumReads() == 0 && second.minimumReads() == 0
