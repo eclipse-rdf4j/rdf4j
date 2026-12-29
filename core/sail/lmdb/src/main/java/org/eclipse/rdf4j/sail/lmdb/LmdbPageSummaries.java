@@ -1153,6 +1153,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 					index.cancelPostingRepair();
 				}
 				LmdbSnapshotCodec.check(index.covers(quads));
+				if (source == slot && slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && index.hasTrigrams()
+						&& p.known == p.pages && p.literals == p.pages && base.planeStatistics() != null) {
+					index.restoreLiteralRange(base.keyDomain(slot / 4, slot % 4),
+							base.planeStatistics().restoredLiteralTag(slot / 4));
+				}
 				// Offer only a complete, direct literal owner. A later corrected borrower can
 				// still revoke this offer for every alias, before any reader sees the table.
 				if (source == slot && in.postings != null && !index.hasTrigrams()

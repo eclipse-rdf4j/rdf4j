@@ -335,6 +335,16 @@ final class LmdbAdjacencyPlaneStatistics {
 				: null;
 	}
 
+	// The snapshot codec verified the flat predicate order against the CSF catalogue.
+	int restoredLiteralTag(int ordinal) {
+		if (baseIntegers == null || summaryLevels.length != 0) {
+			return -1;
+		}
+		int slot = ordinal * PLANE_COUNT + LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		return LmdbIntegerSums.literalReferenceTag(baseIntegers.values[ordinal], baseKeyCounts[slot],
+				baseQuadCounts[slot]);
+	}
+
 	long inlineLiteralRoots(long predicate) {
 		if (baseIntegers == null) {
 			return -1;

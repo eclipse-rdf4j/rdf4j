@@ -67,6 +67,24 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		return literalRanks;
 	}
 
+	// Private snapshot owner only. Endpoints cannot certify the physical tag of interior keys.
+	void restoreLiteralRange(ImmutablePagedQuadCsfIndex.KeyDomain keys, int tag) {
+		if (tag < 0 || mixedRoots != 0 || keys.keyCount() < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
+			return;
+		}
+		long first = keys.keyAt(0);
+		if (first <= 0 || !ValueIds.isLiteralReference(first) || ValueIds.encodedCoreDatatypeTag(first) != tag) {
+			return;
+		}
+		long last = keys.keyAt(keys.keyCount() - 1);
+		int shift = LmdbLexicalPostingBlock.ordinalShift(first);
+		if (last > first && ((first ^ last) & ((1L << shift) - 1)) == 0
+				&& ((last - first) >>> shift) + 1 == keys.keyCount()) {
+			firstLiteral = first;
+			lastLiteral = last;
+		}
+	}
+
 	private void includeLiteralRange(long first, long last) {
 		if (firstLiteral < 0) {
 			return;

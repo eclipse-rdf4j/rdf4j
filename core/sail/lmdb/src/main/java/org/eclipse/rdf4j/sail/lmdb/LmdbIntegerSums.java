@@ -636,6 +636,28 @@ final class LmdbIntegerSums {
 		}
 	}
 
+	// Flat snapshot row only. Tag zero is the dictionary-reference weight and XOR pair,
+	// not a datatype. Inline values can share the same datatype as a tagged reference.
+	static int literalReferenceTag(long[] row, long keys, long quads) {
+		if (row == null || row.length <= TAGS + 1 || keys <= 0 || quads < keys || row[INLINE] != 0
+				|| (row[TAGS] & 1L) == 0) {
+			return -1;
+		}
+		int literals = KINDS + 2 * (ValueIds.TERM_KIND_LITERAL - 1);
+		int start = firstTag(row);
+		if (row[literals] != quads || row[literals + 1] != keys || start < TAGS + 4 || start > row.length
+				|| row[start - 2] != quads) {
+			return -1;
+		}
+		long tags = row[TAGS] & ~1L;
+		if (tags == 0) {
+			return 0;
+		}
+		return Long.bitCount(tags) == 1 && start <= row.length - 2 && row[start] == quads && row[start + 1] == keys
+				? Long.numberOfTrailingZeros(tags)
+				: -1;
+	}
+
 	static long inlineLiteralRoots(long[] row) {
 		return row[INLINE];
 	}
