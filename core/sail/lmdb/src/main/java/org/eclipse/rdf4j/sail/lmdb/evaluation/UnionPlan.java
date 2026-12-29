@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
@@ -339,6 +340,7 @@ final class FilterCursor implements FactorizedRowCursor {
 	JoinedPosting joinedPosting;
 	PatternPlan membershipLabels;
 	private MembershipFilter membership;
+	private Wildcard wildcard;
 	boolean closed;
 	long scalarFilterCalls;
 	// The probe deadline is cooperative: a low-selectivity filter can reject rows for arbitrarily long without the
@@ -359,14 +361,26 @@ final class FilterCursor implements FactorizedRowCursor {
 			if (row != null) {
 				row.cancellation.poll(probePollTick);
 			}
-			if (membershipLabels != null && MembershipFilter.ready(row, probePollTick)) {
-				// Let short slices finish without opening a second cursor. Never advance the producer to sample.
-				membership = MembershipFilter.openJoined(membershipLabels, filter, row, probePollTick);
-				membershipLabels = null;
+			if (membershipLabels != null) {
+				if (membershipLabels.p.hasSlot()) {
+					if (wildcard == null) {
+						wildcard = new Wildcard(membershipLabels);
+					}
+					wildcard.observe(row);
+					if (probePollTick == JoinedPosting.SAMPLE) {
+						membership = wildcard.open(filter, row);
+						membershipLabels = null;
+					}
+				} else if (MembershipFilter.ready(row, probePollTick)) {
+					membership = MembershipFilter.openJoined(membershipLabels, filter, row, probePollTick);
+					membershipLabels = null;
+				}
 			}
-			if (membership != null) {
+			if (membership != null && (wildcard == null || row.slots[wildcard.predicateSlot] == wildcard.predicate)) {
 				int decision = membership.decision(row);
-				if (membership.unproductive()) {
+				if (wildcard == null ? membership.unproductive()
+						: wildcard.scatter.retire(row.slots[wildcard.objectSlot], decision < 0)
+								|| membership.sparseRejections()) {
 					// Leave the ordinary posting filter available for unknown IDs.
 					var retired = membership;
 					membership = null;
@@ -403,6 +417,37 @@ final class FilterCursor implements FactorizedRowCursor {
 			}
 		}
 		return false;
+	}
+
+	// Sample only rows already pulled. A recurring predicate can justify one pinned exclusion
+	// view, but the vote proves nothing about the current binding or any sibling predicate.
+	private static final class Wildcard {
+		private final int predicateSlot;
+		private final int objectSlot;
+		private final MembershipFilter.Scatter scatter = new MembershipFilter.Scatter();
+		private long predicate;
+		private int votes;
+
+		private Wildcard(PatternPlan labels) {
+			predicateSlot = labels.p.slot;
+			objectSlot = labels.o.slot;
+		}
+
+		private void observe(RowState row) {
+			long current = row.slots[predicateSlot];
+			long object = row.slots[objectSlot];
+			if (current > 0 && object > 0 && ValueIds.isLiteralReference(object)) {
+				if (votes == 0) {
+					predicate = current;
+				}
+				votes += current == predicate ? 1 : -1;
+			}
+		}
+
+		private MembershipFilter open(NativeBooleanFilter filter, RowState row) throws IOException {
+			return votes < JoinedPosting.SAMPLE / 4 ? null
+					: MembershipFilter.openJoinedExclusions(predicate, objectSlot, filter, row);
+		}
 	}
 
 	@Override

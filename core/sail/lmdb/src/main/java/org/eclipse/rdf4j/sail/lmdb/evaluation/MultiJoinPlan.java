@@ -153,6 +153,16 @@ final class MultiJoinPlan implements SlotPlan {
 				return null;
 			}
 			if ((producer.producedMask() & mask) != 0) {
+				if (producer.p.hasSlot() && !producer.p.isConstant()) {
+					// Only a fresh object and predicate from this mandatory, subject-bound occurrence.
+					return producer.o.hasSlot() && mask == (1L << producer.o.slot)
+							&& producer.s.hasSlot() && !producer.s.isConstant() && !producer.o.isConstant()
+							&& (prefix & (1L << producer.s.slot)) != 0 && (prefix & (1L << producer.p.slot)) == 0
+							&& !producer.hasRepeatedSlot() && producer.range == null && !producer.namedContextScope
+							&& !producer.contexts.isFixed() && !producer.c.hasSlot() && !producer.c.isConstant()
+									? producer
+									: null;
+				}
 				if (!LmdbNativeValueRunExtrema.unrestricted(producer) || mask != (1L << producer.o.slot)) {
 					return null;
 				}
