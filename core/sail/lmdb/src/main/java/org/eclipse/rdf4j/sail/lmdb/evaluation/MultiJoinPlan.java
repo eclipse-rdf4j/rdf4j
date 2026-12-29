@@ -132,13 +132,7 @@ final class MultiJoinPlan implements SlotPlan {
 		boolean screenable = filters.length != 0 && children.length > 1
 				&& !row.encounterOrderRequired && !row.directLmdbSweep && !row.hashedExpressionDomains
 				&& LmdbNativeStructuralPlan.cleanInput(row);
-		var screen = screenable && children.length == 2 && filters.length == 1 && plan.filterDepth[0] == 1
-				&& !row.remainingDemand().bounded() ? FilterCursor.JoinedPosting.prepare(this, plan) : null;
-		RowCursor result = openChain(plan, children.length, row, screenable);
-		if (screen != null && result instanceof FilterCursor cursor) {
-			cursor.joinedPosting = screen;
-		}
-		return result;
+		return openChain(plan, children.length, row, screenable);
 	}
 
 	// Find the pattern that originally bound this object, even if the filter was scheduled later.
@@ -393,11 +387,17 @@ final class MultiJoinPlan implements SlotPlan {
 			row.runtimePlan.actualOrder(plan.order);
 		}
 		SlotPlan[] ordered = plan.order;
+		var screen = screenable && filters.length == 1 && plan.filterDepth[0] == 1
+				&& !row.remainingDemand().bounded() ? FilterCursor.JoinedPosting.prepare(this, plan) : null;
 		RowCursor cursor = openFirst(ordered[0], plan.filterDepth, row);
 		long leftProduced = ordered[0].producedMask();
 		for (int i = 1; i < upToExclusive; i++) {
 			cursor = new JoinCursor(cursor, ordered[i], row, leftProduced);
 			cursor = applyFilters(cursor, plan.filterDepth, i, row, screenable ? ordered : null);
+			// The screen belongs to the filtered prefix, before later joins expand its rows.
+			if (i == 1 && screen != null && cursor instanceof FilterCursor filtered) {
+				filtered.joinedPosting = screen;
+			}
 			leftProduced |= ordered[i].producedMask();
 		}
 		return cursor;

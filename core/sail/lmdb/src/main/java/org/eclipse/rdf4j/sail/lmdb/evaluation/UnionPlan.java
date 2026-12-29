@@ -505,7 +505,7 @@ final class FilterCursor implements FactorizedRowCursor {
 		}
 
 		static JoinedPosting prepare(MultiJoinPlan join, MultiJoinPlan.OrderedPlan plan) {
-			var start = LmdbNativeLexicalCandidates.Start.match(join);
+			var start = LmdbNativeLexicalCandidates.Start.matchPair(plan.order, join.filters[0]);
 			if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.JOIN
 					|| start.check() != plan.order[0] || start.labels() != plan.order[1]
 					|| (start.mask() & start.check().producedMask()) != 0

@@ -3566,16 +3566,19 @@ final class LmdbNativeLexicalCandidates {
 					&& right.o.hasSlot() && right.o.slot != labels.o.slot) {
 				return new Start(labels, filter.filter, filter.filterMask, right, Probe.OPTIONAL);
 			}
-			if (!(input instanceof MultiJoinPlan join) || join.children.length != 2 || join.filters.length != 1
-					|| !(join.children[0] instanceof PatternPlan first)
-					|| !(join.children[1] instanceof PatternPlan second)
+			return input instanceof MultiJoinPlan join && join.children.length == 2 && join.filters.length == 1
+					? matchPair(join.children, join.filters[0])
+					: null;
+		}
+
+		static Start matchPair(SlotPlan[] order, MaskedFilter condition) {
+			if (!(order[0] instanceof PatternPlan first) || !(order[1] instanceof PatternPlan second)
 					|| !first.plainPredicate() || !second.plainPredicate()
 					|| !first.s.hasSlot() || first.s.slot != second.s.slot) {
 				return null;
 			}
 			var labels = first.o.isConstant() ? second : first;
 			var check = labels == first ? second : first;
-			var condition = join.filters[0];
 			return check.o.isConstant() && labels.o.hasSlot() && condition.mask == (1L << labels.o.slot)
 					? new Start(labels, condition.filter, condition.mask, check, Probe.JOIN)
 					: null;

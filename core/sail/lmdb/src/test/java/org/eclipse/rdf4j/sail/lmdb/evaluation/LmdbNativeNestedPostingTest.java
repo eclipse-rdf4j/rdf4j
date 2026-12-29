@@ -392,6 +392,18 @@ class LmdbNativeNestedPostingTest {
 			assertThat(metric(plan, "lexicalPostingRejectsActual")).isGreaterThan(7000L);
 			assertThat(metric(plan, "lexicalPostingProbesActual")).isBetween(7000L, 8500L);
 			assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 2999L);
+			// The second label expansion must preserve every graph copy of each surviving row.
+			String expanded = wide.replace("SELECT ?item", "SELECT ?other ?item")
+					.replace("FILTER", ". ?item <urn:label> ?other FILTER");
+			var expandedRows = reference(generic, expanded);
+			assertThat(expandedRows).hasSize(4100);
+			var expandedWork = verify(actual, expanded, expandedRows, true, reporter);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(expandedWork.toString()).contains("nativeExecutionPath=nestedLoop,");
+			var expandedPlan = expandedWork.toGenericPlanNode();
+			assertThat(metric(expandedPlan, "lexicalNestedPostingFiltersActual")).isEqualTo(1L);
+			assertThat(metric(expandedPlan, "lexicalPostingRejectsActual")).isGreaterThan(7000L);
+			assertThat(metric(expandedPlan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 2999L);
 			var early = (SailTupleQuery) actual.prepareTupleQuery(wide);
 			early.setForcedLmdbExecutionStrategy("nestedLoop");
 			try (var rows = early.evaluate()) {
