@@ -37,10 +37,12 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PageCandidates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -403,5 +405,51 @@ final class LmdbNativeHashMembershipTest {
 			assertThat(batch.selectedCount).isEqualTo(512);
 			assertThat(batch.selection).containsExactly(before);
 		}
+	}
+
+	@Test
+	void wildcardBatchCancellationReleasesPredicateView() throws IOException {
+		var source = mock(NativeLmdbQuerySource.class);
+		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1, "p", 2), null);
+		layout.freeze(List.of("s", "o", "p"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance(), new SingletonSet());
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		var pattern = new PatternPlan(Term.slot(0), Term.slot(2), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 8192D, null);
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(Values.literal("helmet")));
+		var scalar = NativeScalarPlan.create(expr, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> {
+			throw new AssertionError("cancel before residual");
+		}, scalar);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(lookup);
+		when(lookup.adjacency(11, false)).thenReturn(view);
+		when(view.pageCount()).thenReturn(128L);
+		when(view.trigramPosition(anyLong())).thenAnswer(call -> {
+			row.cancellation.requestCancellation();
+			return -1L;
+		});
+		var input = mock(BatchCursor.class);
+		var batch = new NativeBatch(3, 128);
+		when(input.fill(batch)).thenAnswer(call -> {
+			batch.finishRows(128);
+			for (int lane = 0; lane < 128; lane++) {
+				batch.set(2, lane, 11);
+				batch.set(1, lane, ValueIds.createId(ValueIds.T_LITERAL, 1024 + lane));
+			}
+			return 128;
+		});
+		try (var cursor = FilterBatchCursor.wildcard(input, filter, row, pattern)) {
+			assertThatThrownBy(() -> cursor.fill(batch)).isInstanceOfSatisfying(KernelQueryCancelledException.class,
+					signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+		}
+		verify(view).close();
+		verify(lookup).close();
+		verify(input).close();
+		assertThat(ledger.usedBytes()).isZero();
 	}
 }

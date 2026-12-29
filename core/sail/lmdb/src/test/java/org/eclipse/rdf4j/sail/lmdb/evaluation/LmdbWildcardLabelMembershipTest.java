@@ -136,7 +136,25 @@ class LmdbWildcardLabelMembershipTest {
 			try (var result = automatic.evaluate()) {
 				assertThat(QueryResults.asList(result)).containsExactlyInAnyOrderElementsOf(expected);
 			}
-			reporter.publishEntry("auto", automatic.explain(Explanation.Level.Telemetry).toJson());
+			var batch = automatic.explain(Explanation.Level.Telemetry);
+			reporter.publishEntry("auto", batch.toJson());
+			assertThat(batch.toString()).contains("strategy: wildcardPredicateBatch");
+			var selected = batch.toGenericPlanNode();
+			assertThat(metric(selected, "lexicalMembershipProbesActual")).as(batch.toString()).isBetween(1000L, 8210L);
+			assertThat(metric(selected, "lexicalMembershipRowsActual")).isGreaterThan(5000L);
+			assertThat(metric(selected, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 12000L);
+			assertThat(budget.usedBytes()).isZero();
+
+			var first = (SailTupleQuery) actual.prepareTupleQuery(text.replace("LIMIT 100", "LIMIT 1"));
+			first.setLmdbResultCacheRequested(false);
+			try (var result = first.evaluate()) {
+				assertThat(QueryResults.asList(result)).hasSize(1).isSubsetOf(expected);
+			}
+			assertThat(first.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalMembershipProbesActual=");
+			try (var result = automatic.evaluate()) {
+				assertThat(expected).contains(result.next());
+			}
 			assertThat(budget.usedBytes()).isZero();
 
 			var graphText = text.replace("?item ?p ?label .", "GRAPH ?g { ?item ?p ?label }")
@@ -160,14 +178,24 @@ class LmdbWildcardLabelMembershipTest {
 			assertThat(query.explain(Explanation.Level.Telemetry).toString())
 					.contains("strategy: " + route)
 					.doesNotContain("lexicalMembershipProbesActual=");
+			try (var result = automatic.evaluate()) {
+				assertThat(QueryResults.asList(result)).containsExactlyInAnyOrderElementsOf(expected);
+			}
+			var declined = automatic.explain(Explanation.Level.Telemetry);
+			assertThat(declined.toString()).contains("strategy: wildcardPredicateBatch")
+					.doesNotContain("lexicalMembershipProbesActual=");
+			assertThat(metric(declined.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+					.isGreaterThan(metric(selected, "nativeRowTermDomainEvaluationsActual"));
 			assertThat(tight.usedBytes()).isZero();
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
 			for (var connection : List.of(actual, generic)) {
 				connection.add(vf.createIRI("urn:i1"), label, vf.createLiteral("new helmet", "en"));
 			}
-			try (var result = query.evaluate(); var ref = generic.prepareTupleQuery(text).evaluate()) {
-				assertThat(QueryResults.asList(result)).hasSize(9)
-						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(ref));
+			for (var updated : List.of(query, automatic)) {
+				try (var result = updated.evaluate(); var ref = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(result)).hasSize(9)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(ref));
+				}
 			}
 			assertThat(budget.usedBytes()).isZero();
 		} finally {

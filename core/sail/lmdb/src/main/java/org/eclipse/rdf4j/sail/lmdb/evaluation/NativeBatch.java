@@ -439,6 +439,13 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	private LmdbNativeLexicalCandidates.PostingFilter posting;
 	private LmdbNativeLexicalCandidates.MembershipFilter membership;
 	private LmdbNativeLexicalCandidates.MembershipFilter exclusions;
+	private FilterCursor.Wildcard wildcard;
+
+	static FilterBatchCursor wildcard(BatchCursor arg, NativeBooleanFilter filter, RowState row, PatternPlan pattern) {
+		var cursor = new FilterBatchCursor(arg, filter, row, 1L << pattern.o.slot);
+		cursor.wildcard = new FilterCursor.Wildcard(pattern);
+		return cursor;
+	}
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row) {
 		this(arg, filter, row, LmdbNativeSpecialization.allSlotsMask(row.slots.length));
@@ -558,8 +565,16 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 				exclusions = LmdbNativeLexicalCandidates.MembershipFilter.openExclusions(labels.p.constant,
 						labels.o.slot, filter, row);
 			}
+			if (wildcard != null && exclusions == null) {
+				exclusions = wildcard.openBatch(batch, filter, row);
+				if (exclusions == null) {
+					wildcard = null;
+				}
+			}
 			if (exclusions != null) {
-				if (exclusions.exclude(batch, row, filter)) {
+				if (wildcard == null ? exclusions.exclude(batch, row, filter)
+						: wildcard.exclude(batch, exclusions, filter, row)) {
+					wildcard = null;
 					var retired = exclusions;
 					exclusions = null;
 					retired.close();

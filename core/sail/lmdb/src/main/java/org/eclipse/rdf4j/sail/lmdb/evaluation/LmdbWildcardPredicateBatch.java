@@ -2006,6 +2006,16 @@ final class LmdbWildcardPredicateBatch {
 			if (cursor == null) {
 				return null;
 			}
+			// Keep the original unary filter at the terminal payload consumer. Its input must
+			// contain both a fresh predicate and a fresh object from this exact occurrence.
+			if (physical.demand == Demand.PAYLOAD && physical.bySubject && !scanAll && suffix == null
+					&& prefix instanceof PatternPlan && filters.length == 1 && wildcard.o.hasSlot()
+					&& !wildcard.o.isConstant() && !wildcard.hasRepeatedSlot() && !wildcard.namedContextScope
+					&& !wildcard.contexts.isFixed() && !wildcard.c.hasSlot() && !wildcard.c.isConstant()
+					&& (prefix.producedMask() & ((1L << predicateSlot) | (1L << wildcard.o.slot))) == 0
+					&& filters[0].mask == 1L << wildcard.o.slot && LmdbNativeStructuralPlan.cleanInput(row)) {
+				return FilterBatchCursor.wildcard(cursor, filters[0].filter, row, wildcard);
+			}
 			BatchCursor filtered = FilterBatchCursor.wrapAll(cursor, filters, row);
 			return suffix == null ? filtered : openSuffix(filtered, row, capacity);
 		}

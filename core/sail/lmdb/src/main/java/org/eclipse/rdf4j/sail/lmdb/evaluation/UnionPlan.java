@@ -366,7 +366,7 @@ final class FilterCursor implements FactorizedRowCursor {
 					if (wildcard == null) {
 						wildcard = new Wildcard(membershipLabels);
 					}
-					wildcard.observe(row);
+					wildcard.observe(row.slots[wildcard.predicateSlot], row.slots[wildcard.objectSlot]);
 					if (probePollTick == JoinedPosting.SAMPLE) {
 						membership = wildcard.open(filter, row);
 						membershipLabels = null;
@@ -421,27 +421,62 @@ final class FilterCursor implements FactorizedRowCursor {
 
 	// Sample only rows already pulled. A recurring predicate can justify one pinned exclusion
 	// view, but the vote proves nothing about the current binding or any sibling predicate.
-	private static final class Wildcard {
+	static final class Wildcard {
 		private final int predicateSlot;
 		private final int objectSlot;
 		private final MembershipFilter.Scatter scatter = new MembershipFilter.Scatter();
 		private long predicate;
 		private int votes;
 
-		private Wildcard(PatternPlan labels) {
+		Wildcard(PatternPlan labels) {
 			predicateSlot = labels.p.slot;
 			objectSlot = labels.o.slot;
 		}
 
-		private void observe(RowState row) {
-			long current = row.slots[predicateSlot];
-			long object = row.slots[objectSlot];
+		private void observe(long current, long object) {
 			if (current > 0 && object > 0 && ValueIds.isLiteralReference(object)) {
 				if (votes == 0) {
 					predicate = current;
 				}
 				votes += current == predicate ? 1 : -1;
 			}
+		}
+
+		MembershipFilter openBatch(NativeBatch batch, NativeBooleanFilter filter, RowState row) throws IOException {
+			// Sample the delivered selection, including when predicates are clustered by physical plane.
+			if (batch.selectedCount < JoinedPosting.SAMPLE) {
+				return null;
+			}
+			for (int i = 0; i < JoinedPosting.SAMPLE; i++) {
+				int lane = batch.selection[(int) ((long) i * batch.selectedCount / JoinedPosting.SAMPLE)];
+				observe(batch.get(predicateSlot, lane), batch.get(objectSlot, lane));
+			}
+			return open(filter, row);
+		}
+
+		boolean exclude(NativeBatch batch, MembershipFilter membership, NativeBooleanFilter filter, RowState row) {
+			int kept = 0;
+			boolean retire = false;
+			for (int i = 0; i < batch.selectedCount; i++) {
+				row.cancellation.poll(i);
+				int lane = batch.selection[i];
+				if (!retire && batch.get(predicateSlot, lane) == predicate) {
+					long id = batch.get(objectSlot, lane);
+					boolean rejected = membership.rejects(row, id);
+					retire = scatter.retire(id, rejected) || membership.sparseRejections();
+					if (rejected) {
+						continue;
+					}
+				}
+				batch.selection[kept++] = lane;
+			}
+			int rejected = batch.selectedCount - kept;
+			if (rejected > 0) {
+				filter.recordPageOutcome(false, rejected);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", rejected);
+				batch.selectedCount = kept;
+			}
+			return retire;
 		}
 
 		private MembershipFilter open(NativeBooleanFilter filter, RowState row) throws IOException {
