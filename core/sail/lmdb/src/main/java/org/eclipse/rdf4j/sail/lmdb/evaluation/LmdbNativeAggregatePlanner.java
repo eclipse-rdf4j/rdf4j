@@ -868,7 +868,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				String hidden = "#orderKey" + i;
 				pendingAggregateExpressions.add(new PendingAggregateExpression(slot(hidden), orderExpr));
 				orderSourceNames[i] = hidden;
-				required.addAll(VarNameCollector.process(orderExpr));
+				required.addAll(expressionInputNames(orderExpr, node));
 			}
 		}
 		if (required.size() > MAX_NATIVE_SLOTS) {
@@ -3303,7 +3303,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		Set<String> parameters = new LinkedHashSet<>(context.getSubstitutionBindingNames());
 		parameters.addAll(Arrays.asList(lateralSubqueryFrameInputNames(graph, lateralFrameInputNames)));
 		parameters.addAll(Arrays.asList(lateralSubqueryFrameInputNames(graph, inheritedLateralFrameInputNames)));
-		parameters.retainAll(VarNameCollector.process(graph));
+		Set<String> mentioned = new HashSet<>();
+		if (collectMentionedNames(graph, mentioned)) {
+			parameters.retainAll(mentioned);
+		}
 		String[] frameNames = parameters.toArray(String[]::new);
 		int[] frameSlots = new int[frameNames.length];
 		for (int i = 0; i < frameNames.length; i++) {

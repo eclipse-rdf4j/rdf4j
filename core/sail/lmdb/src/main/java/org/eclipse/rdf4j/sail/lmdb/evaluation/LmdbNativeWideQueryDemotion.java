@@ -82,7 +82,10 @@ final class LmdbNativeWideQueryDemotion {
 		TupleExpr where = projection.getArg();
 		if (where instanceof Order) {
 			for (org.eclipse.rdf4j.query.algebra.OrderElem elem : ((Order) where).getElements()) {
-				requiredOutside.addAll(VarNameCollector.process(elem.getExpr()));
+				if (!LmdbNativeAggregatePlannerBase.collectExpressionReads(elem.getExpr(), requiredOutside)) {
+					// an EXISTS in the key can read any name, so no operand has a name that only it mentions
+					return null;
+				}
 			}
 			where = ((Order) where).getArg();
 		}

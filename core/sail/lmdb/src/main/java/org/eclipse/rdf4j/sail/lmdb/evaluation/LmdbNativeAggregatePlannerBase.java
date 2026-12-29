@@ -859,7 +859,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 
 	/**
 	 * {@code read} holds the names that decide, outside this node, whether a row of the node leads to a row of an
-	 * EXISTS body; it is {@code null} where the rows themselves count.
+	 * EXISTS body; it is {@code null} where the rows themselves count or where those names are not known.
 	 */
 	private boolean containsUnsafeScopeChange(TupleExpr node, Set<String> available, Set<String> hidden,
 			boolean nested, Set<String> read) {
@@ -891,8 +891,10 @@ abstract class LmdbNativeAggregatePlannerBase {
 					effectiveHidden)) {
 				return true;
 			}
+			HashSet<String> observed = new HashSet<>();
+			boolean complete = read != null && collectConditionReads(filter, observed);
 			return containsUnsafeScopeChange(filter.getArg(), available, effectiveHidden, true,
-					read == null ? null : unionNames(read, VarNameCollector.process(filter.getCondition())));
+					complete ? unionNames(read, observed) : null);
 		}
 		if (node instanceof Extension extension) {
 			Set<String> assured = extension.getArg().getAssuredBindingNames();
@@ -902,8 +904,10 @@ abstract class LmdbNativeAggregatePlannerBase {
 					return true;
 				}
 			}
+			HashSet<String> observed = new HashSet<>();
+			boolean complete = read != null && collectExtensionReads(extension, observed);
 			return containsUnsafeScopeChange(extension.getArg(), available, effectiveHidden, true,
-					read == null ? null : unionNames(read, VarNameCollector.process(extension.getElements())));
+					complete ? unionNames(read, observed) : null);
 		}
 		if (node instanceof Join join) {
 			return containsUnsafeScopeChange(join.getLeftArg(), available, effectiveHidden, true,
@@ -958,8 +962,11 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	private boolean expressionObservesHidden(ValueExpr expression, Set<String> assured, Set<String> hidden) {
-		for (String name : VarNameCollector.process(expression)) {
-			if (hidden.contains(name) && !assured.contains(name)) {
+		HashSet<String> names = new HashSet<>();
+		boolean complete = expression.getParentNode() instanceof Filter filter ? collectConditionReads(filter, names)
+				: collectExpressionReads(expression, names);
+		for (String name : hidden) {
+			if (!assured.contains(name) && (!complete || names.contains(name))) {
 				return true;
 			}
 		}
@@ -1385,10 +1392,10 @@ abstract class LmdbNativeAggregatePlannerBase {
 		if (node instanceof LeftJoin || node instanceof Difference) {
 			TupleExpr right = ((BinaryTupleOperator) node).getRightArg();
 			input = ((BinaryTupleOperator) node).getLeftArg();
-			names.addAll(VarNameCollector.process(right));
+			complete = collectMentionedNames(right, names);
 			names.addAll(right.getBindingNames());
 			if (node instanceof LeftJoin leftJoin && leftJoin.hasCondition()) {
-				complete = collectExpressionReads(leftJoin.getCondition(), names);
+				complete &= collectExpressionReads(leftJoin.getCondition(), names);
 			}
 		} else if (node instanceof Filter filter) {
 			input = filter.getArg();
@@ -1397,7 +1404,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 			input = extension.getArg();
 			complete = collectExtensionReads(extension, names);
 		} else {
-			names.addAll(VarNameCollector.process(node));
+			complete = collectMentionedNames(node, names);
 		}
 		names.removeAll((input == null ? node : input).getAssuredBindingNames());
 		reads.addAll(names);
@@ -1416,6 +1423,28 @@ abstract class LmdbNativeAggregatePlannerBase {
 		var reads = FilterBindingScope.conditionBindingReads(expression);
 		names.addAll(reads.bindingNames());
 		return reads.complete();
+	}
+
+	/**
+	 * Collects the names an operand mentions anywhere, also as a column of a VALUES or as the target of a BIND in an
+	 * EXISTS of one of its expressions. Returns false if such an EXISTS can read names that are not known here.
+	 */
+	static boolean collectMentionedNames(TupleExpr operand, Set<String> names) {
+		names.addAll(VarNameCollector.process(operand));
+		boolean[] complete = { true };
+		operand.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Filter filter) {
+				complete[0] &= collectConditionReads(filter, names);
+				filter.getArg().visit(this);
+			}
+
+			@Override
+			protected void meetSubQueryValueOperator(SubQueryValueOperator expression) {
+				complete[0] &= collectExpressionReads(expression, names);
+			}
+		});
+		return complete[0];
 	}
 
 	/** A name that the scope of the condition hides is unbound for an EXISTS in every order of the operands. */

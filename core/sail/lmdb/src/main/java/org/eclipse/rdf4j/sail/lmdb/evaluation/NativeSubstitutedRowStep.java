@@ -35,7 +35,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LateralQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
-import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
  * An operand inside an EXISTS body that the ordinary evaluator runs while the native plan hands the current row over as
@@ -144,7 +143,10 @@ final class NativeSubstitutedRowStep implements QueryEvaluationStep, LmdbNativeP
 			return onlySelects(join.getLeftArg(), names) && onlySelects(join.getRightArg(), names);
 		}
 		if (body instanceof Filter filter) {
-			Set<String> read = new HashSet<>(VarNameCollector.process(filter.getCondition()));
+			Set<String> read = new HashSet<>();
+			if (!LmdbNativeAggregatePlannerBase.collectExpressionReads(filter.getCondition(), read)) {
+				return false;
+			}
 			read.retainAll(names);
 			return filter.getArg().getAssuredBindingNames().containsAll(read) && onlySelects(filter.getArg(), names);
 		}

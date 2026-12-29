@@ -48,7 +48,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentKeyability;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
-import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.LmdbCacheValueCopies;
 
@@ -676,7 +675,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (!FilterBindingScope.allowsAllConditionBindings(filter)) {
 				return false;
 			}
-			if (!VarNameCollector.process(filter.getCondition()).contains(valuesVariable)) {
+			var reads = FilterBindingScope.conditionBindingReads(filter.getCondition());
+			if (reads.complete() && !reads.bindingNames().contains(valuesVariable)) {
 				return collectValuesObservers(filter.getArg(), leaf, values, valuesVariable, folds);
 			}
 			FoldedValueSet fold = extractFoldedValuesFilter(filter.getCondition(), values);
