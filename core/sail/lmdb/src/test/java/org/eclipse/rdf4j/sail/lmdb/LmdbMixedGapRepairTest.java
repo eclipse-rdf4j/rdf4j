@@ -29,8 +29,9 @@ class LmdbMixedGapRepairTest {
 	void separateGapsPreserveCertifiedInteriorPages(String mode, boolean accepted) {
 		var account = new LmdbAdjacencyMemoryAccount(switch (mode) {
 		case "pressure" -> 1024L;
-		case "exact" -> 6872L;
-		case "short" -> 6871L;
+		// Character summary (248 + 656 × 8), 136 corrections (192 + 32 + 136 × 8) and three gaps (32 + 6 × 8).
+		case "exact" -> 6888L;
+		case "short" -> 6887L;
 		default -> 1L << 20;
 		});
 		var metadata = new LmdbAdjacencyMemoryAccount(1L << 20);
