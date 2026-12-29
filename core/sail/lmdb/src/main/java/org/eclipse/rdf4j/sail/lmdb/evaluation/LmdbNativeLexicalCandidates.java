@@ -2519,9 +2519,13 @@ final class LmdbNativeLexicalCandidates {
 		static final String TAG = "nestedLoop(lexical)";
 
 		boolean useDirect(RowState row) throws IOException {
-			return preferDirect || degreeThreshold > 0
-					&& start.selectedLabelRows(row, start.check.population.objectDegree(),
-							degreeThreshold) >= degreeThreshold;
+			if (preferDirect || degreeThreshold <= 0) {
+				return preferDirect;
+			}
+			long checks = start.check.population.objectDegree();
+			var budget = row.cancellation.planningBudget(row.memoryScope);
+			return budget.inspectDegreeRun(checks)
+					&& start.selectedLabelRows(row, checks, degreeThreshold, budget) >= degreeThreshold;
 		}
 	}
 
@@ -2778,12 +2782,13 @@ final class LmdbNativeLexicalCandidates {
 			// A rare type can select a subject with thousands of labels. Only inspect the
 			// tiny driver admitted above when the population permits this much skew.
 			double threshold = estimate.threshold();
-			return threshold > 0 && selectedLabelRows(row, estimate.checks, threshold) < threshold;
+			return threshold > 0 && selectedLabelRows(row, estimate.checks, threshold, null) < threshold;
 		}
 
 		// Stop at the break-even point. Missing information must favor neither
 		// shortcut, so both comparisons with the unknown result are false.
-		private double selectedLabelRows(RowState row, long checks, double threshold) throws IOException {
+		private double selectedLabelRows(RowState row, long checks, double threshold, PlanningBudget budget)
+				throws IOException {
 			double rows = 0;
 			try (var lookup = row.source.newProbe(row.cursorCancellation());
 					var selected = lookup.adjacency(check.p.constant, false)) {
@@ -2798,6 +2803,9 @@ final class LmdbNativeLexicalCandidates {
 				long degree = 0;
 				for (int i = 0; i < checks && rows < threshold; i++) {
 					row.cancellation.poll(i);
+					if (budget != null && budget.expired()) {
+						return Double.NaN;
+					}
 					long subject = selected.neighborInContextSpan(handle, i);
 					if (i == 0 || subject != previous) {
 						degree = row.source.exactDegree(labels.p.constant, subject, true).orElse(-1L);

@@ -59,6 +59,17 @@ final class PlanningBudget {
 				DEFAULT_NANOS, System::nanoTime);
 	}
 
+	// Reserve the driver lookup and at most one degree lookup per occurrence before
+	// opening the run. The streaming check keeps no key map or degree cache.
+	synchronized boolean inspectDegreeRun(long rows) {
+		if (rows <= 0 || rows >= lookups || rows > entries || expired()) {
+			return false;
+		}
+		lookups -= (int) rows + 1;
+		entries -= (int) rows;
+		return true;
+	}
+
 	synchronized boolean inspectFrame(int rows, long transientBytes) {
 		if (rows > entries || transientBytes > bytes || expired()) {
 			return false;
