@@ -134,7 +134,17 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 				&& view.readIriBounds(ordinal, ids);
 	}
 
+	// A single non-IRI rules out ordering the entire subject domain by IRI bounds.
+	// Even a uniform plane still needs page winners before we can use that order.
+	static boolean excludesSubjectIriOrder(NativeAdjacency view) {
+		var kinds = view.planeKindWeights(TermKindColumn.ROW);
+		return kinds != null && (kinds.blanks() > 0 || kinds.literals() > 0);
+	}
+
 	static long[] iriHeaders(NativeAdjacency view, RowState row, boolean bySubject) throws IOException {
+		if (bySubject && excludesSubjectIriOrder(view)) {
+			return null;
+		}
 		var codec = row.source.nativeValueCodec();
 		if (codec == null || view.pageCount() <= 0) {
 			return null;

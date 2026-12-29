@@ -50,7 +50,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.WeightedTreeKernel;
 
 /** The proposal is metadata-only. A selected terminal opens the complete snapshot or declines before publication. */
 record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, JaninoKernel program, int partition,
-		long partitionKeys, double work, LmdbNativeCostVector lexicalWork) {
+		long partitionKeys, long pairPeerKeys, double work, LmdbNativeCostVector lexicalWork) {
 	static final String SERIAL = "structuralCount(serial)";
 	static final String PARALLEL = "structuralCount(parallel)";
 
@@ -240,7 +240,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 
 	// JOIN and EXISTS contribute zero outside the intersection. OPTIONAL and NOT EXISTS
 	// start with the left total and adjust only matching keys, whichever side drives the probes.
-	SparsePair sparsePair(NativeLmdbQuerySource source) {
+	SparsePair sparsePair() {
 		if (leaves.size() != 2 || !(program instanceof LmdbNativeStructuralKernel scalar)
 				|| scalar.distinct() || !(scalar.expression() instanceof Binary pair)
 				|| !(pair.left() instanceof Input left) || !(pair.right() instanceof Input right)
@@ -252,8 +252,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				return null;
 			}
 		}
-		var other = leaves.get(1 - partition);
-		long keys = source.adjacencyKeyDomainCardinality(other.predicate(), other.bySubject()).orElse(-1L);
+		long keys = pairPeerKeys;
 		// Prefer sequential degree streams unless the saving covers random probes and their page opens.
 		if (keys < 0 || Math.min(keys, partitionKeys) > Math.min(4096L, Math.max(keys, partitionKeys) / 64)) {
 			return null;
@@ -345,6 +344,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		int mandatory = LmdbNativeStructuralKernel.mandatory(plan.expression());
 		int partition = -1;
 		long size = 0;
+		long firstKeys = -1, secondKeys = -1;
 		double work = 0;
 		var lexical = LmdbNativeCostVector.zero();
 		for (int i = 0; i < plan.leaves().size(); i++) {
@@ -352,6 +352,11 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 			long keys = source.adjacencyKeyDomainCardinality(leaf.predicate(), leaf.bySubject()).orElse(-1L);
 			if (keys < 0) {
 				return null;
+			}
+			if (i == 0) {
+				firstKeys = keys;
+			} else if (i == 1) {
+				secondKeys = keys;
 			}
 			if (leaf.filter() != null && leaf.filter().lexical()) {
 				// A filter on the key runs once per key. A neighbor filter visits the run payload.
@@ -375,7 +380,10 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		}
 		var program = new LmdbNativeStructuralKernel(plan.expression(), plan.leaves().size(),
 				mandatory == 0 ? -1 : partition, plan.distinctRoot());
-		return new LmdbNativeStructuralCount(plan.leaves(), program, partition, size, work, lexical);
+		// Sparse-pair pricing needs both exact cardinalities even when the mandatory driver is larger.
+		// Keep the peer from this snapshot rather than inferring it from rounded aggregate work.
+		long peer = plan.leaves().size() == 2 ? (partition == 0 ? secondKeys : firstKeys) : -1;
+		return new LmdbNativeStructuralCount(plan.leaves(), program, partition, size, peer, work, lexical);
 	}
 
 	static LmdbNativeCostVector lexicalWork(LmdbNativeStructuralFilter filter, double visits) {

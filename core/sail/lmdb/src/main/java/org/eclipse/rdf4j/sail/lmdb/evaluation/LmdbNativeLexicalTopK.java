@@ -128,7 +128,8 @@ final class LmdbNativeLexicalTopK {
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
-				if (!LmdbNativeDistinctRootCount.eligible(view) || view.pageCount() < 2) {
+				if (!LmdbNativeDistinctRootCount.eligible(view) || view.pageCount() < 2
+						|| bySubject && LmdbNativeValueRunExtrema.excludesSubjectIriOrder(view)) {
 					return null;
 				}
 				// An overlay has no whole-plane proof. Pick a candidate order from its first term.

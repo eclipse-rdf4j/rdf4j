@@ -28,6 +28,7 @@ import java.util.OptionalLong;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralCount.SparsePair;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Leaf;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Op;
@@ -64,6 +65,32 @@ class LmdbNativeStructuralLifecycleTest {
 	void release() {
 		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
 		row.memoryScope.close();
+	}
+
+	@Test
+	void densePairDeclinesWithoutRepeatingCardinalityReads() {
+		assertThat(preparePair(Op.JOIN, 1024, 1024)).isNull();
+	}
+
+	@Test
+	void sparsePairRetainsExactPeerCardinalityAcrossDriverChanges() {
+		assertThat(preparePair(Op.JOIN, 128, 2).driveLeft()).isFalse();
+		assertThat(preparePair(Op.JOIN, 2, 128).driveLeft()).isTrue();
+		assertThat(preparePair(Op.OPTIONAL, Long.MAX_VALUE, 3).keys()).isEqualTo(3);
+		assertThat(preparePair(Op.EXISTS, 127, 2)).isNull();
+	}
+
+	private static SparsePair preparePair(Op op, long left, long right) {
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.adjacencyKeyDomainCardinality(1, true)).thenReturn(OptionalLong.of(left));
+		when(source.adjacencyKeyDomainCardinality(2, false)).thenReturn(OptionalLong.of(right));
+		var plan = new LmdbNativeStructuralPlan(0, List.of(new Leaf(1, true, false), new Leaf(2, false, false)),
+				new Binary(op, new Input(0), new Input(1)), false);
+		var prepared = LmdbNativeStructuralCount.prepare(plan, source);
+		var pair = prepared.sparsePair();
+		verify(source).adjacencyKeyDomainCardinality(1, true);
+		verify(source).adjacencyKeyDomainCardinality(2, false);
+		return pair;
 	}
 
 	@Test

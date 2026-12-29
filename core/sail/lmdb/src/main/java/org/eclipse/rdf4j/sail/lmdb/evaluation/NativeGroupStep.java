@@ -2297,7 +2297,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			return null;
 		}
 		var count = LmdbNativeStructuralCount.prepare(plan, row.source);
-		var sparse = count == null ? null : count.sparsePair(row.source);
+		var sparse = count == null ? null : count.sparsePair();
 		return sparse == null ? null : sparse.execute(row);
 	}
 
@@ -2616,7 +2616,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				return estimatedProposal(() -> structuralResult(totals.execute(row), row, metrics, tag),
 						tag, LmdbNativeWork.exact(totals.lookups())).withProducerWork(quote, quote);
 			}
-			var sparse = workers == 1 ? structural.sparsePair(row.source) : null;
+			var sparse = workers == 1 ? structural.sparsePair() : null;
 			if (sparse != null) {
 				var quote = sparse.quote();
 				return estimatedProposal(() -> structuralResult(sparse.execute(row), row, metrics, tag),

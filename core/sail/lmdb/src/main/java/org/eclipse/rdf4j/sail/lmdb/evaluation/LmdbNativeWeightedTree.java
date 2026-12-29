@@ -159,7 +159,7 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 			}
 		}
 		return new LmdbNativeStructuralCount(List.copyOf(builder.leaves), tree, builder.driver,
-				builder.driverKeys, builder.work, builder.rootFilter != null && builder.rootFilter.lexical()
+				builder.driverKeys, -1, builder.work, builder.rootFilter != null && builder.rootFilter.lexical()
 						? LmdbNativeStructuralCount.lexicalWork(builder.rootFilter, builder.driverKeys)
 						: LmdbNativeCostVector.zero());
 	}
