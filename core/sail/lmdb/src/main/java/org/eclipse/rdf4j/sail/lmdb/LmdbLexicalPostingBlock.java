@@ -365,6 +365,10 @@ final class LmdbLexicalPostingBlock {
 	private long unpack(int index) {
 		int group = Objects.checkIndex(index, BATCH_SIZE) / Long.SIZE;
 		int entry = offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
+		return unpack(index, offsets.getAtIndex(ValueLayout.JAVA_LONG, group), entry);
+	}
+
+	private long unpack(int index, long first, int entry) {
 		int bits = entry & 127;
 		int bit = (index % Long.SIZE) * bits;
 		int word = (entry >>> 7) + bit / Long.SIZE;
@@ -373,7 +377,7 @@ final class LmdbLexicalPostingBlock {
 		if (low + bits > Long.SIZE) {
 			value |= offsets.getAtIndex(ValueLayout.JAVA_LONG, word + 1) << (Long.SIZE - low);
 		}
-		return offsets.getAtIndex(ValueLayout.JAVA_LONG, group) + ((value & (-1L >>> (Long.SIZE - bits))) << shift);
+		return first + ((value & (-1L >>> (Long.SIZE - bits))) << shift);
 	}
 
 	void writeSnapshot(DataOutput out) throws IOException {
@@ -467,6 +471,43 @@ final class LmdbLexicalPostingBlock {
 			}
 			throw failure;
 		}
+	}
+
+	// Descending probe in an aligned prefix. Every packed group starts with
+	// its exact unsigned minimum. Decode offsets only in the surviving group.
+	int packedUpperBound(long target, int end) {
+		if (!packed) {
+			return -1;
+		}
+		int lo = 0;
+		int hi = (end + Long.SIZE - 1) / Long.SIZE;
+		long first = 0;
+		while (lo < hi) {
+			int mid = (lo + hi) >>> 1;
+			long candidate = offsets.getAtIndex(ValueLayout.JAVA_LONG, mid);
+			if (Long.compareUnsigned(candidate, target) <= 0) {
+				first = candidate;
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		if (lo == 0) {
+			return 0;
+		}
+		int group = lo - 1;
+		hi = Math.min(end, lo * Long.SIZE);
+		lo = group * Long.SIZE + 1;
+		int entry = offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
+		while (lo < hi) {
+			int mid = (lo + hi) >>> 1;
+			if (Long.compareUnsigned(unpack(mid, first, entry), target) <= 0) {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		return lo;
 	}
 
 	long id(int index) {

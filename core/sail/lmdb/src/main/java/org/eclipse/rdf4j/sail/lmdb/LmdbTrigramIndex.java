@@ -1838,13 +1838,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				// Near neighbors favor a merge. For a sparse probe, find the
 				// last ID at or below target inside this one ordered frame.
 				if (--position > 0 && ++steps == LINEAR_SEEK_STEPS) {
-					int lo = 0;
-					while (lo < position) {
-						int mid = (lo + position) >>> 1;
-						if (Long.compareUnsigned(id(mid), target) <= 0) {
-							lo = mid + 1;
-						} else {
-							position = mid;
+					int bound = page != null && first == 0 ? page.packedUpperBound(target, position) : -1;
+					if (bound >= 0) {
+						position = bound;
+					} else {
+						int lo = 0;
+						while (lo < position) {
+							int mid = (lo + position) >>> 1;
+							if (Long.compareUnsigned(id(mid), target) <= 0) {
+								lo = mid + 1;
+							} else {
+								position = mid;
+							}
 						}
 					}
 					steps = 0;

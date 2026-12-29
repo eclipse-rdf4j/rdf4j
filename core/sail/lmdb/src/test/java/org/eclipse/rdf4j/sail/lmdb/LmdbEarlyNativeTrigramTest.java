@@ -390,6 +390,8 @@ class LmdbEarlyNativeTrigramTest {
 				checkGroups(reader, block, ids);
 				for (int i = 0; i < BATCH; i++) {
 					assertThat(reader.id(block, i)).isEqualTo(ids[i]);
+					assertThat(block.packedUpperBound(ids[i], BATCH)).isEqualTo(i + 1);
+					assertThat(block.packedUpperBound(ids[i] - 1, BATCH)).isEqualTo(i);
 				}
 				for (int i : new int[] { 4090, 4089, 4095, 1, 63, 64, 66 }) {
 					assertThat(reader.id(block, i)).isEqualTo(block.id(i));
@@ -415,6 +417,7 @@ class LmdbEarlyNativeTrigramTest {
 				var block = LmdbLexicalPostingBlock.seal(account, ids, null, nativeBlock);
 				try {
 					assertThat(block.nativeBytes() > 0).isEqualTo(nativeBlock);
+					assertThat(block.packedUpperBound(ids[1], BATCH)).isEqualTo(-1);
 					checkGroups(reader, block, ids);
 				} finally {
 					block.release();
@@ -590,5 +593,27 @@ class LmdbEarlyNativeTrigramTest {
 	private static long nativeBytes(LmdbAdjacencyMemoryAccount account) {
 		var growth = account.searchGrowth(1, 1, 0);
 		return growth.bytes() - growth.heapBytes();
+	}
+
+	@Test
+	void packedUpperBoundPreservesClippedUnsignedOrder() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		long[] ids = new long[BATCH];
+		for (int i = 0; i < BATCH; i++) {
+			ids[i] = Long.MAX_VALUE - 12000 + i * 8L + (i / 64) * 16384L;
+		}
+		var block = LmdbLexicalPostingBlock.seal(account, ids, null, true);
+		try {
+			for (int i = 0; i < BATCH; i++) {
+				for (int end : new int[] { i, i + 1, BATCH }) {
+					assertThat(block.packedUpperBound(ids[i] - 1, end)).isEqualTo(i);
+					assertThat(block.packedUpperBound(ids[i], end)).isEqualTo(Math.min(i + 1, end));
+					assertThat(block.packedUpperBound(ids[i] + 1, end)).isEqualTo(Math.min(i + 1, end));
+				}
+			}
+		} finally {
+			block.release();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 }
