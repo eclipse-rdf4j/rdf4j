@@ -3464,6 +3464,12 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   }
 }
 
+/* Balances the plus sign's own white space, so that the icon and the text sit centred in the button. */
+.graph-explorer #graph-explorer-app .add-to-graph .toolbar-label {
+  margin-left: -1px;
+  margin-right: 3px;
+}
+
 /*
  * The toolbar takes the first step that fits on one row (toolbar-fit.ts sets data-fit): its labels, then only its icons
  * (the labels stay in aria-label and title), then its compact form, where history, the Values and Labels switches and
