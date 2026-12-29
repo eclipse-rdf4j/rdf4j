@@ -598,6 +598,9 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 			compact = source.compact.retain();
 		} else if (trigrams != null && source.trigrams != null) {
 			trigrams.retainReweightedPostings(source.trigrams);
+			if (source.literalRanks != null && literalRanks == null) {
+				literalRanks = source.literalRanks.retain();
+			}
 		}
 	}
 
