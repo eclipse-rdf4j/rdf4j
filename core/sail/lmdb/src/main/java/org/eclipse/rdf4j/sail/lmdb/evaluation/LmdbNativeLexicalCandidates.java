@@ -348,7 +348,8 @@ final class LmdbNativeLexicalCandidates {
 				int index = PostingFilter.find(memo, id);
 				if (memo[index] != 0) {
 					previous = id;
-					outcome = memo[index] > 0 ? 1 : -1;
+					// Positive entries in an exclusion-only view always need the residual.
+					outcome = memo[index] < 0 ? -1 : exclusionsOnly ? 0 : 1;
 					return outcome;
 				}
 				int result = mask.probe(view, id);
@@ -361,14 +362,16 @@ final class LmdbNativeLexicalCandidates {
 				if (result == 0) {
 					misses++;
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipMissesActual", 1);
-				} else {
-					// Keep only exact outcomes for this pinned view. Never fill the linear probe table.
+				}
+				if (result != 0 || exclusionsOnly) {
+					// Reuse possible matches as well as misses for the same pinned exclusion mask.
+					// Never fill the linear probe table.
 					if (memoSize == SAMPLE) {
 						Arrays.fill(memo, 0);
 						memoSize = 0;
 						index = PostingFilter.find(memo, id);
 					}
-					memo[index] = result > 0 ? id : -id;
+					memo[index] = result < 0 ? -id : id;
 					memoSize++;
 				}
 				previous = id;

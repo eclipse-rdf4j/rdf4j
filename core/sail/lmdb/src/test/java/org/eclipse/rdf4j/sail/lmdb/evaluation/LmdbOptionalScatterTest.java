@@ -48,6 +48,16 @@ class LmdbOptionalScatterTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "auto", "nestedLoop", "irKernel", "irKernelInterpreted" })
 	void scatteredMissesRetireBeforeLateOptionalMatches(String route, @TempDir File directory, TestReporter reporter) {
+		checkOptional(route, directory, reporter, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "auto", "nestedLoop", "irKernel", "irKernelInterpreted" })
+	void repeatedPossibleLabelsStillRequireResiduals(String route, @TempDir File directory, TestReporter reporter) {
+		checkOptional(route, directory, reporter, true);
+	}
+
+	private static void checkOptional(String route, File directory, TestReporter reporter, boolean repeated) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -72,10 +82,11 @@ class LmdbOptionalScatterTest {
 				}
 				// Register subjects first, then scatter their labels in physical ID order. The decoys
 				// contain all necessary trigrams, so the filter must still check every possible hit.
-				for (int i = 0; i < 65536; i++) {
-					int index = (i * 8193) & 65535;
+				for (int i = 0; i < (repeated ? 69632 : 65536); i++) {
+					int index = i >= 65536 ? i : (i * 8193) & 65535;
 					var item = vf.createIRI("urn:i" + index);
-					var text = index == 4095 ? "Blue HeLmEt" : "hel elm lme met " + i;
+					int suffix = repeated && index < 4095 ? index % 8 : i;
+					var text = index == 4095 ? "Blue HeLmEt" : "hel elm lme met " + suffix;
 					var value = vf.createLiteral(text, "en");
 					connection.add(item, label, value);
 					if (index == 80 || index == 4095) {
@@ -117,8 +128,8 @@ class LmdbOptionalScatterTest {
 			String selected = route.equals("auto") ? "irKernel" : route;
 			assertThat(work.toString()).contains("strategy: " + selected);
 			assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isGreaterThanOrEqualTo(4096L);
-			assertThat(metric(plan, "lexicalMembershipProbesActual")).as(route).isEqualTo(64L);
-			assertThat(metric(plan, "lexicalMembershipMissesActual")).isEqualTo(64L);
+			assertThat(metric(plan, "lexicalMembershipProbesActual")).as(route).isEqualTo(repeated ? 9L : 64L);
+			assertThat(metric(plan, "lexicalMembershipMissesActual")).isEqualTo(repeated ? 9L : 64L);
 
 			for (int limit : List.of(1, 128)) {
 				var shortQuery = (SailTupleQuery) actual
