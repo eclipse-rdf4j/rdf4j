@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -38,6 +39,48 @@ class LmdbFoldedIntersectionTest {
 	private static final long BASE = Long.MAX_VALUE - 53_000;
 	private static final List<String> LABELS = List.of("HelMet", "hel elm lme met", "elm lme met",
 			"hel lme met", "hel elm met", "hel elm lme");
+
+	@Test
+	void singleBoundedDriverRefinesAgainstComparableExtendedPeer() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(1024, LmdbLexicalAnchors.ALL);
+		try (var index = LmdbTrigramIndex.create(account, sampling, 160_000,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			var both = "ford".toCharArray();
+			var left = "for".toCharArray();
+			var right = "ord".toCharArray();
+			for (int i = 0; i < 160_000; i++) {
+				var label = i < 60_000 ? (i % 4 == 0 ? both : right) : left;
+				index.add(BASE + i, label, label.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			var profile = index.profile("ford", true);
+			assertEquals(60_000, profile.maximumIds());
+			var seen = drain(index, "ford", BASE);
+			assertEquals(15_000, seen.cardinality());
+			for (int i = 0; i < 60_000; i += 4) {
+				assertTrue(seen.get(i));
+			}
+			assertTrue(profile.searchSteps() >= 115_000);
+			var early = index.candidateBatches("ford", true, new LexicalPostingProbe() {
+				@Override
+				public void run() {
+				}
+
+				@Override
+				public void skippedWindow(boolean saturated, boolean refused) {
+				}
+
+				@Override
+				public boolean boundedDemand() {
+					return true;
+				}
+			});
+			assertEquals(60_000 % 4096, early.applyAsInt(new long[4096]));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
 
 	@Test
 	void singleOrderedDriverAvoidsRecheckingNewerBatches() {

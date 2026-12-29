@@ -1325,7 +1325,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
-		return LmdbPostingTelemetry.observe("Trigram", new Batches(large, selected, checkpoint, visible));
+		return LmdbPostingTelemetry.observe("Trigram",
+				new Batches(large, selected.refineDriver(large, checkpoint), checkpoint, visible));
 	}
 
 	// A complete folded edge trigram can eliminate a prefix-only or suffix-only
@@ -1469,6 +1470,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private record Selected(int count, Posting optional) {
+		// Only after longer and mixed windows have declined. With one bounded list there
+		// are no other bounded peer rescans to price against. Cap a sequential peer pass
+		// at the duplicate checks a bounded replay would require for this driver.
+		Selected refineDriver(Posting[] lists, Runnable checkpoint) {
+			if (count != 1 || lists[1] == null || !lists[1].extended() || lists[0].extended()
+					|| checkpoint instanceof LexicalPostingProbe probe && probe.boundedDemand()) {
+				return this;
+			}
+			Posting driver = lists[0];
+			return lists[1].entries() <= driver.minimumReads() - driver.entries() && driver.ordered()
+					? new Selected(2, null)
+					: this;
+		}
+
 		boolean singlePass(Posting[] lists) {
 			if (count == 0 || optional != null) {
 				return false;
@@ -1707,7 +1722,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (packed != null) {
 			return packed.profile;
 		}
-		var folded = foldedProfile(large, selected);
+		var folded = foldedProfile(large, selected.refineDriver(large, null));
 		if (anchors > 1 && !driver.extended()) {
 			var phrase = this.anchors.cheaperPhrase(needle, null, folded);
 			if (phrase != null) {
@@ -2007,7 +2022,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			// Bounded intersections previously emitted signed order within each batch.
 			// At most one strictly increasing unsigned frame can cross the sign bit.
-			if (size > 1 && batch[0] > batch[size - 1] && !lists[count - 1].extended()) {
+			if (size > 1 && batch[0] > batch[size - 1]
+					&& (!lists[count - 1].extended() || count == 2 && !lists[0].extended())) {
 				Arrays.sort(batch, 0, size);
 			}
 			return size;
