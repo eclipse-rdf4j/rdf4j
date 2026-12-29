@@ -1439,7 +1439,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			Runnable checkpoint) {
 		var driver = lists[0];
 		long entries = driver.entries();
-		// Ordered intersections read the driver once. Bounded batches also check newer IDs for duplicates.
+		// For bounded peers, cap the packed offer at the cost of duplicate-safe traversal.
+		// This is a comparison budget, not a lower bound when strict order permits a single pass.
 		// A bounded direct scan may stop in the first batch, before any duplicate pass is needed.
 		if (lists[selected.count() - 1].extended() || selected.optional() != null
 				|| checkpoint instanceof LexicalPostingProbe probe && probe.boundedDemand()) {
@@ -1468,6 +1469,33 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private record Selected(int count, Posting optional) {
+		boolean orderedPeers(Posting[] lists) {
+			if (count < 2 || optional != null) {
+				return false;
+			}
+			if (lists[count - 1].extended()) {
+				// sealedAnchors already certified every bounded list for the extended peer.
+				return true;
+			}
+			// A common tail favors bulk block comparisons. This only chooses
+			// the algorithm. Each earlier block still needs its own equality check.
+			int peer = 1;
+			while (peer < count && lists[0].alignedTail(lists[peer])) {
+				peer++;
+			}
+			if (peer == count) {
+				return false;
+			}
+			// A worker splice or recycled ID may break monotonicity. Check the sealed
+			// prefix proof and the remaining live tail before carrying any cursor forward.
+			for (int i = 0; i < count; i++) {
+				if (!lists[i].ordered()) {
+					return false;
+				}
+			}
+			return true;
+		}
+
 		// Divide the cost of one sequential pass among all driver frames. Each frame minimum
 		// is read at most once. A target needs at most one binary search inside one frame.
 		int maxTargets(Posting driver) {
@@ -1694,8 +1722,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		for (int i = 1; i < anchors; i++) {
 			probes += large[i].entries();
 		}
-		if (anchors > 1 && large[anchors - 1].extended()) {
-			for (int i = 0; !large[i].extended(); i++) {
+		if (selected.orderedPeers(large)) {
+			for (int i = 0; i < anchors && !large[i].extended(); i++) {
 				probes += large[i].size;
 			}
 			// Each comparison advances a peer or finishes one driver ID for that peer.
@@ -1886,7 +1914,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			maxTargets = selected.maxTargets(lists[0]);
 			this.checkpoint = checkpoint;
 			driver.reset(lists[0]);
-			if (count > 1 && lists[count - 1].extended()) {
+			if (selected.orderedPeers(lists)) {
 				hits = null;
 				peers = new Frames[count - 1];
 				for (int i = 0; i < peers.length; i++) {
@@ -1968,6 +1996,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			driver.advance();
 			if (end != 0 && size > 0) {
 				System.arraycopy(batch, end, batch, 0, size);
+			}
+			// Bounded intersections previously emitted signed order within each batch.
+			// At most one strictly increasing unsigned frame can cross the sign bit.
+			if (size > 1 && batch[0] > batch[size - 1] && !lists[count - 1].extended()) {
+				Arrays.sort(batch, 0, size);
 			}
 			return size;
 		}
@@ -2869,6 +2902,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		boolean extended() {
 			return older == null ? sealed != null && sealed.count >= MAX_BATCHES : batches() > MAX_BATCHES;
+		}
+
+		private boolean alignedTail(Posting other) {
+			if (size != other.size || common != other.common || entries() != other.entries()) {
+				return false;
+			}
+			return ids != null ? Arrays.equals(ids, 0, size, other.ids, 0, size)
+					: Arrays.equals(ordinals, 0, size, other.ordinals, 0, size);
 		}
 
 		boolean ordered() {

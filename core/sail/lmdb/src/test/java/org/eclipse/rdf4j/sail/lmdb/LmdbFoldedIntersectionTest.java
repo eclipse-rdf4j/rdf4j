@@ -40,6 +40,89 @@ class LmdbFoldedIntersectionTest {
 			"hel lme met", "hel elm met", "hel elm lme");
 
 	@Test
+	void matchingEndpointsDoNotHideDifferentPostingInteriors() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] both = "helm".toCharArray();
+			char[] left = "hel".toCharArray();
+			char[] right = "elm".toCharArray();
+			for (int i = 0; i < 12_000; i++) {
+				if (i % 4096 == 1500) {
+					index.add(1 + 2L * i, left, left.length, 1);
+					index.add(2 + 2L * i, right, right.length, 1);
+				} else {
+					index.add(1 + 2L * i, both, both.length, 1);
+				}
+			}
+			var seen = drain(index, "helm", 1);
+			assertEquals(11_997, seen.cardinality());
+			for (int i = 0; i < 12_000; i++) {
+				assertEquals(i % 4096 != 1500, seen.get(2 * i));
+			}
+			assertEquals(12_000, index.profile("helm", true).minimumReads());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void boundedSignCrossingRetainsSignedOrderWithinEachBatch() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		long base = Long.MAX_VALUE - 40;
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] label = "helmet".toCharArray();
+			for (int i = 0; i < 11_000; i++) {
+				index.add(base + i, label, label.length, 1);
+			}
+			index.add(base + 11_000, "hel".toCharArray(), 3, 1);
+			assertEquals(11_001, index.profile("helmet", true).minimumReads());
+			var seen = drain(index, "helmet", base);
+			assertEquals(11_000, seen.cardinality());
+			assertEquals(11_000, seen.nextClearBit(0));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void orderedBoundedPeersStreamOnceBeforeAndAfterRestore(@TempDir Path dir) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = dir.resolve("bounded-payload");
+		try (var index = mixed(account, 12_500, Mixed.ORDERED)) {
+			checkBounded(index);
+			try (var file = Files.newOutputStream(payload); var out = new LmdbSnapshotOutput(descriptor, file)) {
+				index.writeSnapshot(out);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			checkBounded(restored);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void checkBounded(LmdbTrigramIndex index) {
+		var price = index.profile("helmet", true);
+		assertEquals(8605, price.maximumIds());
+		assertEquals(8605, price.minimumReads());
+		assertEquals(0, price.sortUnits());
+		var seen = drain(index, "helmet", BASE);
+		assertEquals(77, seen.cardinality());
+		assertEquals(77, seen.nextClearBit(0));
+		int[] checks = { 0 };
+		var stream = index.candidateBatches("helmet", true, () -> checks[0]++);
+		long[] batch = new long[4096];
+		assertEquals(77, stream.applyAsInt(batch));
+		assertEquals(0, stream.applyAsInt(batch));
+		// Three driver frames. Each peer checks its tail and skips to the oldest frame.
+		assertEquals(3 + 3 * 3, checks[0]);
+		assertThrows(CancellationException.class, () -> index.candidateBatches("helmet", true, () -> {
+			throw new CancellationException();
+		}).applyAsInt(batch));
+	}
+
+	@Test
 	void orderedShortDriverIncludesAffordableExtendedPeer() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var index = mixed(account, 105_250, Mixed.ORDERED)) {
@@ -106,8 +189,17 @@ class LmdbFoldedIntersectionTest {
 		for (var variant : List.of(Mixed.ORDERED, Mixed.REPEAT_DRIVER, Mixed.REPEAT_PEER)) {
 			try (var index = mixed(account, 220_000, variant)) {
 				var profile = index.profile("helmet", true);
-				assertTrue(profile.sortUnits() > 0);
-				assertEquals(2_801_406, profile.searchSteps());
+				// The expensive fourth list stays out. The other three need sorting
+				// and duplicate checks only when a repeated ID breaks strict order.
+				if (variant == Mixed.ORDERED) {
+					assertEquals(0, profile.sortUnits());
+					assertEquals(8605, profile.minimumReads());
+					assertEquals(100_319, profile.searchSteps());
+				} else {
+					assertTrue(profile.sortUnits() > 0);
+					assertEquals(13_527, profile.minimumReads());
+					assertEquals(2_801_406, profile.searchSteps());
+				}
 				var seen = drain(index, "helmet", BASE);
 				assertEquals(291, seen.cardinality());
 				assertEquals(291, seen.nextClearBit(0));

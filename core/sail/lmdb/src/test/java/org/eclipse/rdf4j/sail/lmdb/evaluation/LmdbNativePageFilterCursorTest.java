@@ -1032,6 +1032,55 @@ final class LmdbNativePageFilterCursorTest {
 	}
 
 	@Test
+	void boundedPreviewDoesNotPromiseTheFullDrainCandidateCeiling() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(450000));
+		// The full drain picks the packed pair. Early demand can retain the folded driver
+		// and verify more IDs than the full-drain intersection would have produced.
+		when(metadata.lexicalPostings(11, "helmet", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 1, 0, 0, 5002));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 450000D, null,
+				new PatternPlan.Population(450000, -1, -1));
+		var filter = containsFilter("helmet");
+		var start = new LmdbNativeLexicalCandidates.Start(pattern, filter, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		assertThat(start.preview(row)).contains("at most 1 candidate ID");
+		row.demand = NativeRowDemand.FIRST;
+		assertThat(start.offer(row)).isNull();
+		var preview = start.preview(row);
+		verify(source, never()).newProbe(any());
+		var view = mock(NativeAdjacency.class);
+		when(view.lexicalCandidateBatches(eq("helmet"), eq(false), any())).thenAnswer(call -> {
+			NativeAdjacency.LexicalPostingProbe probe = call.getArgument(2);
+			assertThat(probe.boundedDemand()).isTrue();
+			var calls = new AtomicInteger();
+			return (ToIntFunction<long[]>) batch -> {
+				batch[0] = calls.incrementAndGet();
+				return calls.get() <= 2 ? 1 : 0;
+			};
+		});
+		when(view.find(anyLong())).thenReturn(1L);
+		when(view.size(1)).thenReturn(1L);
+		var candidates = LmdbNativeLexicalCandidates.resolvePage(view,
+				LmdbNativeLexicalCandidates.recipe(filter, 1), row, start, null);
+		var exact = mock(NativeBooleanFilter.class);
+		when(exact.acceptRun(row, 1L)).thenReturn(false, true);
+		assertThat(candidates.advance(view, row, 1, exact)).isTrue();
+		assertThat(candidates.id()).isEqualTo(2);
+		verify(exact, times(2)).acceptRun(row, 1L);
+		assertThat(preview).contains("LEXICAL_CANDIDATES", "full drain").doesNotContain("with at most 1 candidate");
+	}
+
+	@Test
 	void boundedValuesOpensTheSmallPostingItPriced() throws Exception {
 		long predicate = ValueIds.createId(ValueIds.T_URI, 41);
 		var source = mock(NativeLmdbQuerySource.class);

@@ -3013,6 +3013,14 @@ final class LmdbNativeLexicalCandidates {
 						"Prefer bound subject probes over " + profile.minimumReads() + " minimum posting reads", null);
 				return null;
 			}
+			// The full drain can pay for a packed intersection by avoiding duplicate checks in
+			// later batches. A bounded direct scan may keep the broader folded driver instead.
+			if (probe == Probe.NONE && choices != null && row.remainingDemand().bounded()
+					&& profile.searchSteps() > 0) {
+				return "LEXICAL_CANDIDATES under bounded demand. The full drain profile allows up to "
+						+ profile.maximumIds() + (profile.maximumIds() == 1 ? " candidate ID" : " candidate IDs")
+						+ ". Early termination may favor a different driver";
+			}
 			return "LEXICAL_CANDIDATES with at most " + profile.maximumIds()
 					+ (profile.maximumIds() == 1 ? " candidate ID" : " candidate IDs")
 					+ " before verification, subject to coverage and memory at execution";
