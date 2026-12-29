@@ -336,8 +336,11 @@ final class LmdbNativeKernelBindings {
 		final boolean bySubject; // true: key at subject, domain = objects; false: key at object, domain = subjects
 		final NativeAccessRequirement requirement;
 
+		final PatternPlan.RunDegree runDegree;
+
 		DomainRequest(long[] literal) {
 			this.literal = literal;
+			this.runDegree = null;
 			this.predicate = 0L;
 			this.key = 0L;
 			this.bySubject = true;
@@ -345,10 +348,12 @@ final class LmdbNativeKernelBindings {
 		}
 
 		DomainRequest(long predicate, long key, boolean bySubject) {
-			this(predicate, key, bySubject, null);
+			this(predicate, key, bySubject, null, null);
 		}
 
-		DomainRequest(long predicate, long key, boolean bySubject, NativeAccessRequirement requirement) {
+		DomainRequest(long predicate, long key, boolean bySubject, NativeAccessRequirement requirement,
+				PatternPlan.RunDegree runDegree) {
+			this.runDegree = runDegree;
 			this.literal = null;
 			this.predicate = predicate;
 			this.key = key;

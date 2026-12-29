@@ -198,7 +198,8 @@ final class LmdbNativeParallelKernelRows {
 		} else if (root.domain >= 0) {
 			var domain = bindings.keyDomains[root.domain];
 			OptionalLong keys = domain.literal != null ? OptionalLong.of(domain.literal.length)
-					: source.exactDegree(domain.predicate, domain.key, domain.bySubject);
+					: PatternPlan.RunDegree.lookup(source, domain.predicate, domain.key, domain.bySubject,
+							domain.runDegree);
 			if (keys.isPresent()) {
 				rootRows = keys.getAsLong();
 			}

@@ -3891,7 +3891,7 @@ final class LmdbNativeKernelLowering {
 			if (!ctxActive && physicalPattern.s.isConstant() && !physicalPattern.s.hasSlot()
 					&& !physicalPattern.o.isConstant() && physicalPattern.o.hasSlot()
 					&& slotFresh(physicalPattern.o.slot)) {
-				int domain = patternDomainIndex(physicalPattern.p.constant, physicalPattern.s.constant, true, selected);
+				int domain = patternDomainIndex(physicalPattern, true, selected);
 				int column = newColumn(physicalPattern.o.slot);
 				boolean sortedKeys = patternDomainHasSemanticOrder();
 				if (sortedKeys) {
@@ -3906,8 +3906,7 @@ final class LmdbNativeKernelLowering {
 			if (!ctxActive && physicalPattern.o.isConstant() && !physicalPattern.o.hasSlot()
 					&& !physicalPattern.s.isConstant() && physicalPattern.s.hasSlot()
 					&& slotFresh(physicalPattern.s.slot)) {
-				int domain = patternDomainIndex(physicalPattern.p.constant, physicalPattern.o.constant, false,
-						selected);
+				int domain = patternDomainIndex(physicalPattern, false, selected);
 				int column = newColumn(physicalPattern.s.slot);
 				boolean sortedKeys = patternDomainHasSemanticOrder();
 				if (sortedKeys) {
@@ -6274,10 +6273,12 @@ final class LmdbNativeKernelLowering {
 		 * what lets the distinct-root-exists rewrite prove two union branches enumerate the same key set: their
 		 * {@code EnumerateDomain} nodes become literally identical. Literal (VALUES) domains are never shared.
 		 */
-		private int patternDomainIndex(long predicate, long key, boolean bySubject, PhysicalAccessPlan selected) {
+		private int patternDomainIndex(PatternPlan pattern, boolean bySubject, PhysicalAccessPlan selected) {
+			long predicate = pattern.p.constant;
+			long key = bySubject ? pattern.s.constant : pattern.o.constant;
 			if (selected != null) {
 				keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(predicate, key, bySubject,
-						selected.requirement()));
+						selected.requirement(), pattern.runDegree()));
 				return keyDomains.size() - 1;
 			}
 			for (int i = 0; i < keyDomains.size(); i++) {
@@ -6287,7 +6288,8 @@ final class LmdbNativeKernelLowering {
 					return i;
 				}
 			}
-			keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(predicate, key, bySubject));
+			keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(predicate, key, bySubject, null,
+					pattern.runDegree()));
 			return keyDomains.size() - 1;
 		}
 

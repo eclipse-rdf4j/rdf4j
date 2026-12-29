@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 
 @Experimental
 final class PatternPlan implements SlotPlan {
@@ -43,9 +44,36 @@ final class PatternPlan implements SlotPlan {
 	final NativeLmdbQuerySource.IndexAccessProfile accessProfile;
 	final Population population;
 
+	/** Pricing only. The scope identifies a pinned reader and its verified forks without retaining their resources. */
+	record RunDegree(SnapshotScope scope, long predicate, long key, boolean bySubject, long count) {
+		static SnapshotScope scopeOf(NativeLmdbQuerySource source) {
+			var metadata = source.accessMetadata();
+			return metadata == null ? null : metadata.scope();
+		}
+
+		static OptionalLong lookup(NativeLmdbQuerySource source, long predicate, long key, boolean bySubject,
+				RunDegree run) {
+			if (run != null && run.predicate == predicate && run.key == key && run.bySubject == bySubject
+					&& run.scope != null && run.scope == scopeOf(source)) {
+				return OptionalLong.of(run.count);
+			}
+			return source.exactDegree(predicate, key, bySubject);
+		}
+	}
+
+	RunDegree runDegree() {
+		return range == null && !namedContextScope && !contexts.isFixed() && !c.isConstant() && !c.hasSlot()
+				? population.run()
+				: null;
+	}
+
 	/** Counts from the same snapshot as the access profile. A negative value means unavailable. */
-	record Population(long predicateRows, long subjectDegree, long objectDegree) {
+	record Population(long predicateRows, long subjectDegree, long objectDegree, RunDegree run) {
 		static final Population UNKNOWN = new Population(-1, -1, -1);
+
+		Population(long predicateRows, long subjectDegree, long objectDegree) {
+			this(predicateRows, subjectDegree, objectDegree, null);
+		}
 
 		boolean empty() {
 			return predicateRows == 0 || subjectDegree == 0 || objectDegree == 0;

@@ -51,6 +51,7 @@ import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
@@ -149,6 +150,55 @@ class LmdbNativeDomainRootHashQuoteTest {
 						System.setProperty(key, value);
 					}
 				});
+			}
+		}
+	}
+
+	@Test
+	void parallelPricingReusesOnlyTheCompiledSnapshotDegree() throws Exception {
+		TupleExpr parsed = NativeHashQuoteTestFixture.probeFirst(optimizeAndRun(QUERY).expression(), PROBE);
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var actual = (NativeLmdbQuerySource) dataset;
+			long predicate = actual.idOf(PROBE);
+			long key = actual.idOf(VALUE);
+			var source = mockScanSource(NativeLmdbQuerySource.class, delegatesTo(actual));
+			AtomicLong calls = new AtomicLong();
+			doAnswer(request -> {
+				calls.incrementAndGet();
+				return actual.exactDegree(predicate, key, false);
+			}).when(source).exactDegree(predicate, key, false);
+			assertThat(source.accessMetadata().scope()).isNotNull();
+			var triples = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
+			var strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
+					new EvaluationStatistics(), false));
+			doReturn(ROUTE).when(strategy).forcedExecutionStrategyName();
+			var step = (NativeRowsStep) LmdbNativeAggregateCompiler.tryCompile(parsed,
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
+			RowState row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
+			try {
+				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout)).isTrue();
+				var join = (MultiJoinPlan) step.arg;
+				var probe = (PatternPlan) join.children[0];
+				assertThat(probe.population.objectDegree()).isEqualTo(PROBE_ROWS);
+				assertThat(calls.get()).as("compiler exact degree").isOne();
+				var schedule = new LmdbNativeHashJoin.KernelSchedule(2, false);
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row, schedule)).isNotNull();
+				long hashCalls = calls.get();
+				var quote = LmdbNativeParallelKernelRows.composedRootQuote(probe, row, 1D, 2, true);
+				assertThat(quote.workerLimit()).isEqualTo(2);
+				assertThat(List.of(hashCalls, calls.get())).as("total through hash admission and parallel root pricing")
+						.containsExactly(1L, 1L);
+
+				var changed = mock(AccessMetadata.class);
+				doReturn(new NativeLmdbQuerySource.SnapshotScope()).when(changed).scope();
+				doReturn(changed).when(source).accessMetadata();
+				assertThat(schedule.rootKeys(probe, row)).hasValue(PROBE_ROWS);
+				assertThat(calls.get()).as("changed snapshot requires a fresh lookup").isEqualTo(2L);
+				doReturn(AccessMetadata.UNAVAILABLE).when(source).accessMetadata();
+				assertThat(schedule.rootKeys(probe, row)).hasValue(PROBE_ROWS);
+				assertThat(calls.get()).as("lost snapshot proof requires a fresh lookup").isEqualTo(3L);
+			} finally {
+				row.memoryScope.close();
 			}
 		}
 	}

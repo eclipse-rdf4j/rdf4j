@@ -769,10 +769,12 @@ final class LmdbNativeHashJoin {
 			// EnumerateDomain binds one complete run, including repeated neighbors in separate contexts.
 			// Its array length is the exact degree, never the predicate-wide number of distinct keys.
 			if (probe.s.isConstant() && !probe.s.hasSlot() && probe.o.hasSlot() && !probe.o.isConstant()) {
-				return row.source.exactDegree(probe.p.constant, probe.s.constant, true);
+				return PatternPlan.RunDegree.lookup(row.source, probe.p.constant, probe.s.constant, true,
+						probe.runDegree());
 			}
 			if (probe.o.isConstant() && !probe.o.hasSlot() && probe.s.hasSlot() && !probe.s.isConstant()) {
-				return row.source.exactDegree(probe.p.constant, probe.o.constant, false);
+				return PatternPlan.RunDegree.lookup(row.source, probe.p.constant, probe.o.constant, false,
+						probe.runDegree());
 			}
 			return probe.s.hasSlot() && !probe.s.isConstant() && probe.o.hasSlot() && !probe.o.isConstant()
 					? row.source.adjacencyKeyDomainCardinality(probe.p.constant, true)

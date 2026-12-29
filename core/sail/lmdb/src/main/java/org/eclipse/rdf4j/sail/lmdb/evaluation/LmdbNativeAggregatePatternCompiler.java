@@ -713,13 +713,20 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			return PatternPlan.Population.UNKNOWN;
 		}
 		long rows = source.exactPredicateCount(p.constant).orElse(-1L);
+		boolean oneKey = rows != 0 && (s.isConstant() != o.isConstant());
+		var scope = oneKey ? PatternPlan.RunDegree.scopeOf(source) : null;
 		long outgoing = rows != 0 && s.isConstant() && s.constant > 0L
 				? source.exactDegree(p.constant, s.constant, true).orElse(-1L)
 				: -1L;
 		long incoming = rows != 0 && outgoing != 0 && o.isConstant() && o.constant > 0L
 				? source.exactDegree(p.constant, o.constant, false).orElse(-1L)
 				: -1L;
-		return new PatternPlan.Population(rows, outgoing, incoming);
+		long degree = s.isConstant() ? outgoing : incoming;
+		var run = scope != null && degree >= 0 && scope == PatternPlan.RunDegree.scopeOf(source)
+				? new PatternPlan.RunDegree(scope, p.constant, s.isConstant() ? s.constant : o.constant,
+						s.isConstant(), degree)
+				: null;
+		return new PatternPlan.Population(rows, outgoing, incoming, run);
 	}
 
 	/** All-graph work ceilings remain available when the execution shortcut is disabled. */
@@ -746,7 +753,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 					null);
 			fromObject = metadata.degree(incoming, o.constant).exact().orElse(-1L);
 		}
-		return new PatternPlan.Population(rows, fromSubject, fromObject);
+		return new PatternPlan.Population(rows, fromSubject, fromObject, pruning.run());
 	}
 
 	private String indexName(Term s, Term p, Term o, Term c) {
