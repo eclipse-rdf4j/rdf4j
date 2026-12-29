@@ -1554,7 +1554,7 @@ final class LmdbNativeLexicalCandidates {
 		private final PatternPlan pattern;
 		private final NativeBooleanFilter filter;
 		private final int slot;
-		private final long[] terms;
+		private long[] terms;
 		// A mask for small inputs, otherwise the number of occurrences per term.
 		private final ValueLinks linked;
 
@@ -1601,7 +1601,7 @@ final class LmdbNativeLexicalCandidates {
 			final ValuesRow[] entries;
 			final long[] matches = new long[Long.SIZE];
 			final byte[] terms = new byte[Long.SIZE];
-			final long[] copies = new long[MAX_TERMS];
+			long[] copies = new long[MAX_TERMS];
 			int edges;
 			int total;
 			long pending;
@@ -1634,7 +1634,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private final SelectedRows selectedRows;
 		private final boolean weightedRequests;
-		private final long[] occurrences;
+		private long[] occurrences;
 		private final int requestSlot;
 		private final long[] requests;
 		private final int payloadSlot;
@@ -1643,7 +1643,7 @@ final class LmdbNativeLexicalCandidates {
 		private final long[] tails;
 		private long pending;
 		private long subject;
-		private final LmdbNativeLexicalCandidates[] lists;
+		private LmdbNativeLexicalCandidates[] lists;
 		private final Reservation memory;
 		private NativeProbe probe;
 		private NativeAdjacency view;
@@ -1976,18 +1976,39 @@ final class LmdbNativeLexicalCandidates {
 			return true;
 		}
 
-		private boolean addTerm(long id, int occurrence) {
-			return addTerm(id, occurrence, 1);
+		// Selected requests can have many tickets for just one term. Grow once, on
+		// reaching the ninth distinct term, up to the grouped scratch allowance.
+		private boolean growSelectedTerms() {
+			int capacity = termCapacity(Long.SIZE);
+			// Charge all replacement arrays before copying. The original reservation
+			// covers the old arrays throughout. No posting cursor has opened yet.
+			int arrays = selectedRows == null ? 3 : 4;
+			if (size >= capacity || !memory.tryGrowIfAvailable(arrays * (64L + capacity * Long.BYTES))) {
+				return false;
+			}
+			terms = Arrays.copyOf(terms, capacity);
+			occurrences = Arrays.copyOf(occurrences, capacity);
+			lists = new LmdbNativeLexicalCandidates[capacity];
+			if (selectedRows != null) {
+				selectedRows.copies = Arrays.copyOf(selectedRows.copies, capacity);
+			}
+			return true;
 		}
 
-		private boolean addTerm(long id, int occurrence, long copies) {
+		private boolean addTerm(long id, int occurrence) {
+			return addTerm(id, occurrence, 1, false);
+		}
+
+		private boolean addTerm(long id, int occurrence, long copies, boolean selected) {
 			int term = 0;
 			while (term < size && terms[term] != id) {
 				term++;
 			}
 			if (term == size) {
 				if (size == terms.length) {
-					return false;
+					if (!selected || !growSelectedTerms()) {
+						return false;
+					}
 				}
 				terms[size++] = id;
 			}
@@ -2049,7 +2070,7 @@ final class LmdbNativeLexicalCandidates {
 						return false;
 					}
 					if (weightedRequests) {
-						if (!addTerm(id, 0, width)) {
+						if (!addTerm(id, 0, width, false)) {
 							return false;
 						}
 						continue;
@@ -2147,7 +2168,7 @@ final class LmdbNativeLexicalCandidates {
 					}
 					for (int i = 0; i < count; i++) {
 						long term = outgoing.neighborAt(run, i);
-						if (ValueIds.getIdType(term) != ValueIds.T_SHORTSTRING || !addTerm(term, used, copies)) {
+						if (ValueIds.getIdType(term) != ValueIds.T_SHORTSTRING || !addTerm(term, used, copies, true)) {
 							return false;
 						}
 						if (selectedRows != null) {

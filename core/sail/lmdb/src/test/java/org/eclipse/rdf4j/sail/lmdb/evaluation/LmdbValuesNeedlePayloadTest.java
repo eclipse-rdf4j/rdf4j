@@ -569,6 +569,68 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	void selectedRequestsReuseRepeatedJoinedTerms(@TempDir File directory) {
+		withData(directory, "helm", "mint", 10, data -> {
+			for (int terms : List.of(9, 10)) {
+				var table = new StringBuilder("VALUES (?request ?tag) { ");
+				for (int i = 0; i < terms; i++) {
+					table.append("(<urn:pick").append(i).append("> 'a') (<urn:pick").append(i).append("> 'b') ");
+				}
+				String prefix = table + "} ?request <urn:searchTerms> ?needle . ";
+				String body = prefix + LABEL + FILTER;
+				checkTermWork(data, body, terms, 1, true, false, 4);
+				checkTermWork(data, body, terms, 1, true, true);
+				checkGrouped(data, "SELECT ?tag (COUNT(*) AS ?n) WHERE { " + body + " } GROUP BY ?tag",
+						null, true, terms);
+				for (boolean count : List.of(false, true)) {
+					// Nine 450-ID lists fit. Ten exceed the cumulative posting bound.
+					checkTermWork(data, prefix + "?s <urn:medium> ?o . " + FILTER, terms, 450, terms == 9, count);
+					checkTermWork(data, prefix + "?s <urn:width360> ?o . " + FILTER, terms, 360, true, count);
+					checkTermWork(data, prefix + "?s <urn:width450> ?o . " + FILTER, terms, 450, false, count);
+				}
+				// A singleton among repeated requests must leave the full join available.
+				decline(data, body.replace("(<urn:pick0> 'b') ", ""), 4 * terms - 2);
+				String unique = body.replaceAll("\\(<urn:pick[0-9]+> 'b'\\) ", "");
+				decline(data, unique, 2 * terms);
+				// With one VALUES row per request, repeated contexts provide the two copies.
+				String contexts = unique.replace("urn:searchTerms", "urn:requestsByGraph");
+				checkTermWork(data, contexts, terms, 1, true, false, 4);
+				checkTermWork(data, contexts, terms, 1, true, true);
+			}
+		});
+	}
+
+	@Test
+	void selectedRowsBoundPhysicalEdgesAndGroupWeights(@TempDir File directory) {
+		withData(directory, "helm", "mint", 65, data -> {
+			// Each request reaches two contexts. The last request uses both high bits
+			// in the selector, while each of the 64 edges occupies its own mask bit.
+			var table = new StringBuilder("VALUES (?request ?tag) { ");
+			for (int i = 0; i < 32; i++) {
+				table.append("(<urn:req").append(i).append("> 'a') (<urn:req").append(i).append("> 'b') ");
+			}
+			String body = table + "} ?request <urn:repeat64> ?needle . " + LABEL + FILTER;
+			checkTermWork(data, body, 32, 1, true, false, 8);
+			checkTermWork(data, body, 32, 1, true, true);
+			checkGrouped(data, "SELECT ?tag (COUNT(*) AS ?n) WHERE { " + body + " } GROUP BY ?tag", null, true, 32);
+			var previous = LmdbNativeHashJoin.queryMemoryOverride;
+			try {
+				var budget = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				long live = earlyClose(data, table + "} ?request <urn:repeat64> ?needle . ", "tag", budget);
+				var shortBudget = LmdbQueryMemoryManager.createForTesting(live - 1, live - 1);
+				LmdbNativeHashJoin.queryMemoryOverride = shortBudget;
+				checkTermWork(data, body, 32, 1, false, false, 8);
+				assertThat(shortBudget.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
+			// Selecting a 33rd request fits the table but reaches 66 physical edges.
+			decline(data, body.replace("(<urn:req0> 'b')", "(<urn:req32> 'b')"), 256);
+		});
+	}
+
+	@Test
 	void sharesPostingsForRepeatedUnselectedRequestEdges(@TempDir File directory) {
 		withData(directory, "helm", "mint", 65, data -> {
 			// Nine terms average two occurrences but one is a singleton. An average cannot certify reuse.
@@ -927,6 +989,14 @@ class LmdbValuesNeedlePayloadTest {
 				var b = vf.createIRI("urn:b");
 				connection.begin();
 				if (terms == 10) {
+					for (int i = 0; i < terms; i++) {
+						var request = vf.createIRI("urn:pick" + i);
+						var needle = vf.createLiteral(rareNeedle(i));
+						var contexts = vf.createIRI("urn:requestsByGraph");
+						connection.add(request, vf.createIRI("urn:searchTerms"), needle);
+						connection.add(request, contexts, needle);
+						connection.add(request, contexts, needle, graph);
+					}
 					var tiny = vf.createIRI("urn:tiny");
 					for (int i = 0; i < 80; i++) {
 						String prefix = i < 10 ? rareNeedle(i) : "other";
