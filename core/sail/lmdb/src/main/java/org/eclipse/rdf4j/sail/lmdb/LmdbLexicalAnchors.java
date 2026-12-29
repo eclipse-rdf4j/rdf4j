@@ -1298,28 +1298,24 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				sorted[group] = bases[n - 1 - group];
 				for (var part = heads[n - 1 - group]; part != null; part = part.next) {
 					checkBuild();
-					int prefix = 0;
-					for (int i = 0; i < part.size; i++) {
-						int entry;
-						if (part.ids == null) {
-							while (i >= part.end(prefix)) {
-								prefix++;
+					// Read each packed directory fence once per pass. Unpacked entries
+					// already include their high byte and form a single run.
+					var successors = part.bits() == bits ? part.successors : null;
+					int i = 0;
+					for (int prefix = 0; i < part.size; prefix++) {
+						int limit = part.ids == null ? part.end(prefix) : part.size;
+						int high = (prefix ^ 128) << 24;
+						for (; i < limit; i++) {
+							int entry = part.ids == null ? high | part.suffix(i) : part.ids[i];
+							int bucket = entry >>> SHIFT;
+							if (pass == 0) {
+								ends[bucket + 1]++;
+							} else {
+								// Preserve every successor alternative for the same ID.
+								int tag = successors == null ? Successors.UNKNOWN : successors.get(i);
+								int position = (group << SHIFT) | (entry & MASK);
+								values[ends[bucket]++] = (position << 5) | tag;
 							}
-							entry = ((prefix ^ 128) << 24) | part.suffix(i);
-						} else {
-							entry = part.ids[i];
-						}
-						int bucket = entry >>> SHIFT;
-						if (pass == 0) {
-							ends[bucket + 1]++;
-						} else {
-							// Sort and deduplicate pairs. A shared ID can have several
-							// successors and must remain a candidate for each of them.
-							int tag = part.successors != null && part.bits() == bits
-									? part.successors.get(i)
-									: Successors.UNKNOWN;
-							int position = (group << SHIFT) | (entry & MASK);
-							values[ends[bucket]++] = (position << 5) | tag;
 						}
 					}
 				}
