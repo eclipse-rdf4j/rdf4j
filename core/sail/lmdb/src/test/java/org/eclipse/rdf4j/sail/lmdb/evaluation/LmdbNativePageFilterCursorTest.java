@@ -172,6 +172,83 @@ final class LmdbNativePageFilterCursorTest {
 		verify(view, times(hit || literal ? 1 : 0)).openPageCursor();
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 4, 5, 16 })
+	void resourcePrefixDefersMappedEndpointsUntilNeeded(int unknown) throws Exception {
+		String prefix = "https://example.org/long-prefix/";
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		var codec = mock(LmdbNativeValueCodec.class);
+		when(source.nativeValueCodec()).thenReturn(codec);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11L, true)).thenReturn(view);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(view.keyCount()).thenReturn(2000L);
+		when(view.quadCount()).thenReturn(2000L);
+		when(view.pageCount()).thenReturn(32L);
+		when(view.hasIriPrefix(prefix)).thenReturn(true);
+		when(view.iriPrefixDecision(anyLong(), eq(prefix)))
+				.thenAnswer(call -> call.<Long>getArgument(0) < 2L * unknown ? 0 : -1);
+		when(view.iriPrefixWeight(anyLong(), eq(prefix))).thenReturn(-1L);
+		when(view.readIriBounds(anyLong(), any())).thenAnswer(call -> {
+			long[] ids = call.getArgument(1);
+			ids[0] = 101L;
+			ids[1] = 201L;
+			return true;
+		});
+		when(codec.decode(101L)).thenReturn(LmdbNativeValueCodec.DecodedValue.iri(prefix + "a"));
+		when(codec.decode(201L)).thenReturn(LmdbNativeValueCodec.DecodedValue.iri(prefix + "z"));
+		when(view.openPageCursor(anyLong(), anyLong())).thenAnswer(call -> {
+			var page = mock(AdjacencyPageCursor.class);
+			when(page.advance()).thenReturn(true);
+			when(page.headerTermKindMask(AdjacencyPageCursor.TermKindColumn.ROW))
+					.thenReturn(1 << ValueIds.TERM_KIND_IRI);
+			return page;
+		});
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 2000D);
+		var starts = new FunctionCall(FN.STARTS_WITH.stringValue(), new Str(Var.of("s")),
+				new ValueConstant(Values.literal(prefix)));
+		var scalar = NativeScalarPlan.create(starts, name -> 0, NativeScalarPlan.ResultKind.BOOLEAN, false,
+				0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(1L, input -> LmdbNativeTruth.FALSE, scalar);
+		assertThat(LmdbNativeLexicalPageBounds.count(new FilterPlan(pattern, filter, 1L),
+				new AggregateSpec[] { AggregateSpec.star("n") }, row)).isNull();
+		verify(view).openPageCursor();
+		int needed = unknown - 4;
+		verify(codec, times(2 * needed)).decode(anyLong());
+		verify(view, times(needed)).openPageCursor(anyLong(), anyLong());
+	}
+
+	@Test
+	void prefixProofDecodesOnlyNecessaryExtrema() {
+		var codec = mock(LmdbNativeValueCodec.class);
+		String prefix = "urn:city:😀";
+		when(codec.decode(101L)).thenReturn(LmdbNativeValueCodec.DecodedValue.iri(prefix + "a"));
+		when(codec.decode(102L)).thenReturn(LmdbNativeValueCodec.DecodedValue.iri(prefix + "b"));
+		when(codec.decode(103L)).thenReturn(LmdbNativeValueCodec.DecodedValue.iri("urn:city:😁"));
+		when(codec.decode(104L)).thenReturn(LmdbNativeValueCodec.DecodedValue.iri("urn:city:😂"));
+		when(codec.decode(105L)).thenReturn(LmdbNativeValueCodec.DecodedValue.iri("urn:city:"));
+		when(codec.decode(106L)).thenReturn(LmdbNativeValueCodec.DecodedValue.iri("urn:city:A"));
+		assertThat(LmdbNativePageProgram.endpointProof(codec, new long[] { 101, 101 }, prefix)).isOne();
+		assertThat(LmdbNativePageProgram.endpointProof(codec, new long[] { 103, 104 }, prefix)).isEqualTo(-1);
+		assertThat(LmdbNativePageProgram.endpointProof(codec, new long[] { 105, 105 }, prefix)).isEqualTo(-1);
+		verify(codec).decode(101L);
+		verify(codec).decode(105L);
+		verify(codec, never()).decode(104L);
+		assertThat(LmdbNativePageProgram.endpointProof(codec, new long[] { 101, 102 }, prefix)).isOne();
+		assertThat(LmdbNativePageProgram.endpointProof(codec, new long[] { 105, 106 }, prefix)).isEqualTo(-1);
+		assertThat(LmdbNativePageProgram.endpointProof(codec, new long[] { 105, 101 }, prefix)).isZero();
+		assertThat(LmdbNativePageProgram.endpointProof(codec, new long[] { 101, 103 }, prefix)).isZero();
+	}
+
 	@Test
 	void prefixSamplingStopsWhenTheChoiceIsCertain() throws Exception {
 		// Five unknown pages make 12 of 16 impossible even if every remaining page resolves.

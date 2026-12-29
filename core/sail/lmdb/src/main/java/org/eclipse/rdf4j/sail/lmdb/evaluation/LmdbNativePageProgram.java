@@ -871,14 +871,26 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	// The synopsis extrema use the same UTF-16 ordering as String.compareTo, including surrogate pairs.
 	static int endpointProof(LmdbNativeValueCodec codec, long[] bounds, String prefix) {
 		String low = codec.decode(bounds[0]).label();
-		String high = codec.decode(bounds[1]).label();
-		if (low == null || high == null) {
+		if (low == null) {
 			return 0;
 		}
-		if (low.startsWith(prefix) && high.startsWith(prefix)) {
-			return 1;
+		boolean matches = low.startsWith(prefix);
+		if (bounds[0] == bounds[1]) {
+			return matches ? 1 : -1;
 		}
-		return high.compareTo(prefix) < 0 || low.compareTo(prefix) > 0 && !low.startsWith(prefix) ? -1 : 0;
+		// Strings sharing a prefix form one interval. A nonmatching minimum after
+		// its start is already past the interval, regardless of the maximum.
+		if (!matches && low.compareTo(prefix) > 0) {
+			return -1;
+		}
+		String high = codec.decode(bounds[1]).label();
+		if (high == null) {
+			return 0;
+		}
+		if (matches) {
+			return high.startsWith(prefix) ? 1 : 0;
+		}
+		return high.compareTo(prefix) < 0 ? -1 : 0;
 	}
 
 	// Mixed matches are only reusable for unrestricted, non-distinct COUNT with exactly the same prefix.

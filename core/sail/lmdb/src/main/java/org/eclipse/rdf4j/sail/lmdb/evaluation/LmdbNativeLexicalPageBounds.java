@@ -1014,21 +1014,36 @@ final class LmdbNativeLexicalPageBounds {
 		long n = view.pageCount();
 		int samples = (int) Math.min(16, n);
 		int required = samples - samples / 4;
-		if (predicate.iriPrefix() != null && view.hasIriPrefix(predicate.iriPrefix())) {
-			long[] ids = new long[2];
+		String prefix = predicate.iriPrefix();
+		if (prefix != null && view.hasIriPrefix(prefix)) {
+			boolean endpoints = codec != null && prefix.length() > 18;
 			int hits = 0;
+			int pending = 0;
+			// Try the resident decisions first. Each bit refers to one of at most sixteen
+			// sample positions, so no cursor or dictionary record has to survive this pass.
 			for (int i = 0; i < samples; i++) {
-				long page = n / samples * i + n % samples * i / samples;
-				if (view.iriPrefixDecision(page, predicate.iriPrefix()) != 0
-						|| view.iriPrefixWeight(page, predicate.iriPrefix()) >= 0
-						|| codec != null && predicate.iriPrefix().length() > 18 && view.readIriBounds(page, ids)
-								&& LmdbNativePageProgram.endpointProof(codec, ids, predicate.iriPrefix()) != 0
-								&& onlyResources(view, page)) {
+				long page = samplePage(n, samples, i);
+				if (view.iriPrefixDecision(page, prefix) != 0 || view.iriPrefixWeight(page, prefix) >= 0) {
 					if (++hits >= required) {
 						return true;
 					}
+				} else if (endpoints) {
+					pending |= 1 << i;
 				} else if (hits + samples - i - 1 < required) {
 					break;
+				}
+			}
+			if (pending != 0) {
+				long[] ids = new long[2];
+				while (pending != 0 && hits + Integer.bitCount(pending) >= required) {
+					long page = samplePage(n, samples, Integer.numberOfTrailingZeros(pending));
+					pending &= pending - 1;
+					if (view.readIriBounds(page, ids) && LmdbNativePageProgram.endpointProof(codec, ids, prefix) != 0
+							&& onlyResources(view, page)) {
+						if (++hits >= required) {
+							return true;
+						}
+					}
 				}
 			}
 		}
@@ -1045,7 +1060,7 @@ final class LmdbNativeLexicalPageBounds {
 		int resolved = 0;
 		long[] bounds = new long[12];
 		for (int i = 0; i < samples; i++) {
-			long page = n / samples * i + n % samples * i / samples;
+			long page = samplePage(n, samples, i);
 			bounds[6] = 0;
 			if (predicate.test() instanceof LmdbNativePagePredicate.Language language
 					? view.readLexicalBounds(page, bounds) && language.weight(bounds) >= 0
@@ -1058,6 +1073,10 @@ final class LmdbNativeLexicalPageBounds {
 			}
 		}
 		return false;
+	}
+
+	private static long samplePage(long pages, int samples, int index) {
+		return pages / samples * index + pages % samples * index / samples;
 	}
 
 	private static boolean onlyResources(NativeAdjacency view, long page) {
