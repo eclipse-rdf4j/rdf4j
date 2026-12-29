@@ -7126,6 +7126,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private int nextNamespace;
 		private int namespaceMisses;
 		private NamespaceTable namespaceTable;
+		private String lastLanguage;
 		private int remaining;
 
 		// Retain only short, independently copied prefixes on long scans. Limit lexical bytes to
@@ -7251,8 +7252,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (term == null) {
 					return null;
 				}
-				remaining -= term.lexical().length;
-				if (term.lexical().length <= MAX_CACHED_BYTES) {
+				int bytes = term.lexical().length + (term.language() == null ? 0 : term.language().length());
+				remaining -= bytes;
+				if (bytes <= MAX_CACHED_BYTES) {
 					ids[slot] = id;
 					terms[slot] = term;
 				}
@@ -7293,7 +7295,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				case LITERAL_VALUE -> string(id, data + 1, length - 1);
 				default -> null;
 				};
-				if (slot >= 0 && term != null && term.lexical().length <= Utf8Entry.MAX_BYTES) {
+				// The shared cache has no qualifier field. Keep tagged terms local to this projection.
+				if (slot >= 0 && term != null && term.language() == null
+						&& term.lexical().length <= Utf8Entry.MAX_BYTES) {
 					shared[slot] = new Utf8Entry(id, term.type(), term.lexical().clone());
 				}
 				return term;
@@ -7388,12 +7392,30 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 				long datatype = Varint.readUnsigned(data);
 				CoreDatatype core = ValueIds.coreDatatypeOfCoreLiteral(id);
-				// Language and direction share the next byte. Let normal resolution handle all qualified literals.
-				if (LmdbUtil.getByte(data + width) != 0
-						|| !(core == CoreDatatype.XSD.STRING || core == CoreDatatype.NONE && datatype <= 0)) {
+				int tag = LmdbUtil.getByte(data + width) & 255;
+				int bytes = length - width - 1;
+				long start = data + width + 1;
+				if (tag == 0) {
+					return core == CoreDatatype.XSD.STRING || core == CoreDatatype.NONE && datatype <= 0
+							? new Term(Value.Type.Literal, copy(start, bytes))
+							: null;
+				}
+				// High bits encode direction or extended length. Leave those records to the model decoder.
+				if (tag > 63 || tag > bytes || core != CoreDatatype.RDF.LANGSTRING && core != CoreDatatype.NONE) {
 					return null;
 				}
-				return new Term(Value.Type.Literal, copy(data + width + 1, length - width - 1));
+				boolean same = lastLanguage != null && lastLanguage.length() == tag;
+				for (int i = 0; i < tag; i++) {
+					int c = LmdbUtil.getByte(start + i);
+					if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-')) {
+						return null;
+					}
+					same = same && lastLanguage.charAt(i) == c;
+				}
+				if (!same) {
+					lastLanguage = new String(copy(start, tag), StandardCharsets.US_ASCII);
+				}
+				return new Term(Value.Type.Literal, copy(start + tag, bytes - tag), lastLanguage);
 			}
 
 			private byte[] copy(long data, int length) {

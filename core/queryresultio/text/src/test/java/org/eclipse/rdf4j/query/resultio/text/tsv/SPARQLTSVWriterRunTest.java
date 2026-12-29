@@ -18,9 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -36,6 +38,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet.Term;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
@@ -44,6 +47,88 @@ import org.junit.jupiter.api.Test;
 class SPARQLTSVWriterRunTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void detachedLanguageTagsMatchModelRowsAcrossBatchesAndSingleSolutions() {
+		String label = "雪\t\n\r\"\\";
+		byte[] lexical = label.getBytes(StandardCharsets.UTF_8);
+		String[] names = { "en", "other", "plain" };
+		var tagged = spy(new Term(Value.Type.Literal, lexical, "en-GB"));
+		var terms = new Term[] { tagged, new Term(Value.Type.Literal, lexical, "zh-Hant"),
+				new Term(Value.Type.Literal, lexical) };
+		var raw = mock(Utf8BindingSet.class);
+		when(raw.utf8Terms()).thenReturn(terms);
+		for (int i = 0; i < names.length; i++) {
+			when(raw.columnName(i)).thenReturn(names[i]);
+		}
+		var model = new MapBindingSet();
+		model.addBinding("en", VF.createLiteral(label, "en-GB"));
+		model.addBinding("other", VF.createLiteral(label, "zh-Hant"));
+		model.addBinding("plain", VF.createLiteral(label));
+		var batch = new WriterBindingSet.Batch();
+		batch.add(names, terms, 3);
+		batch.add(names, terms, 3);
+		var expected = new ByteArrayOutputStream();
+		var actual = new ByteArrayOutputStream();
+		var ordinary = new SPARQLResultsTSVWriter(expected);
+		var direct = new SPARQLResultsTSVWriter(actual);
+		for (var writer : List.of(ordinary, direct)) {
+			writer.startQueryResult(List.of("plain", "missing", "other", "en"));
+		}
+		for (boolean plain : List.of(true, false)) {
+			for (var writer : List.of(ordinary, direct)) {
+				writer.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plain);
+			}
+			ordinary.handleSolution(model);
+			ordinary.handleSolution(model);
+			ordinary.handleSolution(model);
+			direct.handleBatch(batch);
+			direct.handleSolution(raw);
+		}
+		ordinary.endQueryResult();
+		direct.endQueryResult();
+		assertArrayEquals(expected.toByteArray(), actual.toByteArray());
+		verify(tagged, times(4)).lexical();
+	}
+
+	@Test
+	void repeatedLanguageSuffixCanCrossTheOutputBufferBoundary() {
+		var actual = new ByteArrayOutputStream();
+		var writer = new SPARQLResultsTSVWriter(actual);
+		writer.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, true);
+		writer.startQueryResult(List.of("s", "o"));
+		// Leave five bytes for the first quoted label and its suffix in the 64 KiB buffer.
+		String iri = "urn:" + "a".repeat(65518);
+		var first = new Term(Value.Type.IRI, iri.getBytes(StandardCharsets.UTF_8));
+		var text = new Term(Value.Type.Literal, "x".getBytes(StandardCharsets.UTF_8), "en-GB");
+		var batch = new WriterBindingSet.Batch();
+		String[] names = { "s", "o" };
+		batch.add(names, new Term[] { first, text }, 2);
+		batch.add(names, new Term[] { null, text }, 1);
+		writer.handleBatch(batch);
+		writer.endQueryResult();
+		assertEquals("?s\t?o\n<" + iri + ">\t\"x\"@en-GB\n\t\"x\"@en-GB\n", actual.toString(StandardCharsets.UTF_8));
+	}
+
+	@Test
+	void repeatedLiteralBudgetIncludesLanguageSuffix() {
+		for (int extra : List.of(0, 1)) {
+			// Two quotes and "@en-GB" consume the last eight bytes at the 16 KiB limit.
+			String label = "x".repeat(16 * 1024 - 8 + extra);
+			var tagged = spy(new Term(Value.Type.Literal, label.getBytes(StandardCharsets.UTF_8), "en-GB"));
+			var batch = new WriterBindingSet.Batch();
+			String[] names = { "o" };
+			batch.add(names, new Term[] { tagged }, 1);
+			batch.add(names, new Term[] { tagged }, 1);
+			var actual = new ByteArrayOutputStream();
+			var writer = new SPARQLResultsTSVWriter(actual);
+			writer.startQueryResult(List.of(names));
+			writer.handleBatch(batch);
+			writer.endQueryResult();
+			assertEquals("?o\n" + ("\"" + label + "\"@en-GB\n").repeat(2), actual.toString(StandardCharsets.UTF_8));
+			verify(tagged, times(1 + extra)).lexical();
+		}
+	}
 
 	@Test
 	void acceptsDetachedUtf8Batches() {

@@ -188,9 +188,9 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 						}
 						byte[] encoded = repeated == null ? null : repeated.get(term);
 						if (encoded == null) {
-							bytes.literal(term.lexical(), plain);
+							bytes.literal(term.lexical(), term.language(), plain);
 						} else if (encoded == REPEATED) {
-							byte[] saved = bytes.saveLiteral(term.lexical(), plain, remaining);
+							byte[] saved = bytes.saveLiteral(term.lexical(), term.language(), plain, remaining);
 							repeated.put(term, saved);
 							if (saved != null) {
 								remaining -= saved.length;
@@ -332,12 +332,13 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			}
 		}
 
-		byte[] saveLiteral(byte[] text, boolean plain, int remaining) throws IOException {
+		byte[] saveLiteral(byte[] text, String language, boolean plain, int remaining) throws IOException {
 			int start = count;
-			literal(text, plain);
+			literal(text, language, plain);
 			// Each byte may require an escape. Only copy when even that worst case cannot
 			// have crossed a buffer flush and the actual serialized bytes fit the batch budget.
-			long maximum = 2L * text.length + 2 + (plain ? 0 : STRING_TYPE.length);
+			long suffix = language == null ? (plain ? 0 : STRING_TYPE.length) : 1L + 3L * language.length();
+			long maximum = 2L * text.length + 2 + suffix;
 			return maximum <= buf.length - start && count - start <= remaining
 					? Arrays.copyOfRange(buf, start, count)
 					: null;
@@ -345,7 +346,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 
 		void term(Term term, boolean plain) throws IOException {
 			if (!writeIdentifier(term)) {
-				literal(term.lexical(), plain);
+				literal(term.lexical(), term.language(), plain);
 			}
 		}
 
@@ -371,7 +372,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			}
 		}
 
-		void literal(byte[] text, boolean plain) throws IOException {
+		void literal(byte[] text, String language, boolean plain) throws IOException {
 			put('"');
 			int start = 0;
 			for (int i = 0; i < text.length; i++) {
@@ -391,7 +392,19 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			}
 			append(text, start, text.length - start);
 			put('"');
-			if (!plain) {
+			if (language != null) {
+				put('@');
+				// Language tags are ASCII. Preserve nonstandard model strings without truncating UTF-16 units.
+				for (int i = 0; i < language.length(); i++) {
+					char c = language.charAt(i);
+					if (c > 127) {
+						byte[] tail = language.substring(i).getBytes(StandardCharsets.UTF_8);
+						append(tail, 0, tail.length);
+						break;
+					}
+					put(c);
+				}
+			} else if (!plain) {
 				append(STRING_TYPE, 0, STRING_TYPE.length);
 			}
 		}

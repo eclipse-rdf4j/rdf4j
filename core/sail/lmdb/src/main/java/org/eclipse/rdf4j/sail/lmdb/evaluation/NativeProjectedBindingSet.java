@@ -1026,10 +1026,17 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			int physicalRow = physicalRow(row);
 			for (int i = 0; i < columns.length; i++) {
 				long id = id(physicalRow, i);
-				if (isBound(id) && (!ValueIds.isReference(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE
-						|| ValueIds.isCoreLiteralReference(id)
-								&& ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.XSD.STRING)) {
+				if (!isBound(id)) {
+					continue;
+				}
+				if (!ValueIds.isReference(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
 					return false;
+				}
+				if (ValueIds.isCoreLiteralReference(id)) {
+					var datatype = ValueIds.coreDatatypeOfCoreLiteral(id);
+					if (datatype != CoreDatatype.XSD.STRING && datatype != CoreDatatype.RDF.LANGSTRING) {
+						return false;
+					}
 				}
 			}
 			return true;

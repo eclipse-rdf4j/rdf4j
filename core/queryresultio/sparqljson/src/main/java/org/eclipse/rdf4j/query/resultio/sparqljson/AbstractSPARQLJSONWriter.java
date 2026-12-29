@@ -498,7 +498,10 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			return;
 		}
 		generator.writeStartObject();
-		if (term.type() == Value.Type.Literal && !plainStrings) {
+		if (term.language() != null) {
+			generator.writeName(LANGUAGE);
+			generator.writeString(replaceUnpairedSurrogates(term.language()));
+		} else if (term.type() == Value.Type.Literal && !plainStrings) {
 			generator.writeName(DATATYPE);
 			generator.writeString(DatatypeNames.TOKENS.get(XSD.STRING));
 		}
