@@ -741,6 +741,17 @@ class LmdbLanguageGuardSnapshotTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void foldedTagsRequireCompleteWeightsAndNeverSupplyWinners(@TempDir File dir) throws IOException {
+		checkFoldedTags(dir, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "2")
+	void foldedTagsIncludeEveryShortShard(@TempDir File dir) throws IOException {
+		checkFoldedTags(dir, true);
+	}
+
+	private static void checkFoldedTags(File dir, boolean split) throws IOException {
 		var store = store(dir);
 		var repo = new SailRepository(store);
 		try (var writer = repo.getConnection()) {
@@ -793,6 +804,13 @@ class LmdbLanguageGuardSnapshotTest {
 					try (var incoming = direct.adjacency(view, backing.valueStore().getId(predicate), false, true)) {
 						assertThat(incoming.languageCount("fr")).as(predicate.stringValue()).isEqualTo(-1);
 					}
+				}
+				if (split) {
+					var base = view.base();
+					var plane = base.eager(base.bindPredicate(backing.valueStore().getId(LABEL)),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertThat(plane.groupCount()).isGreaterThan(1);
+					assertThat(plane.block(0).literals).isLessThan(plane.pages);
 				}
 				try (var incoming = direct.adjacency(view, backing.valueStore().getId(LABEL), false, true)) {
 					assertThat(incoming.readLanguageExtrema(new long[2])).isFalse();
