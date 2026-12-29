@@ -309,6 +309,62 @@ class LmdbValuesNeedlePayloadTest {
 		});
 	}
 
+	private static String rareNeedle(int id) {
+		return "z" + (char) ('a' + id / 26) + (char) ('a' + id % 26);
+	}
+
+	@Test
+	void repeatedLargerNeedleTablesUseOnePostingPerTerm(@TempDir File directory) {
+		withData(directory, "helm", "mint", 32, data -> {
+			decline(data, "VALUES ?needle { 'zaa' 'zab' 'zac' 'zad' 'zae' 'zaf' 'zag' 'zah' 'zai' } "
+					+ LABEL + FILTER, 18);
+			for (int terms : List.of(9, 16, 32)) {
+				int copies = terms == 32 ? 3 : terms == 16 ? 4 : 2;
+				var values = new StringBuilder("VALUES (?tag ?needle) { ");
+				for (int i = 0; i < terms * copies; i++) {
+					values.append("('tag").append(i % 5).append("' '").append(rareNeedle(i % terms)).append("') ");
+				}
+				String table = values + "} ";
+				String where = " WHERE { " + table + LABEL + FILTER + " }";
+				if (terms == 32) {
+					var previous = LmdbNativeHashJoin.queryMemoryOverride;
+					try {
+						var budget = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+						LmdbNativeHashJoin.queryMemoryOverride = budget;
+						long bytes = earlyClose(data, table, "tag", budget);
+						// The fixed arrays fit, but extending the recipe reservation must safely decline.
+						var limited = LmdbQueryMemoryManager.createForTesting(bytes - 8192, bytes - 8192);
+						LmdbNativeHashJoin.queryMemoryOverride = limited;
+						decline(data, table + LABEL + FILTER, 2 * terms * copies);
+						assertThat(limited.usedBytes()).isZero();
+					} finally {
+						LmdbNativeHashJoin.queryMemoryOverride = previous;
+					}
+				}
+				for (String text : List.of("SELECT *" + where, "SELECT (COUNT(*) AS ?n)" + where,
+						"SELECT ?tag (COUNT(*) AS ?n)" + where + " GROUP BY ?tag")) {
+					var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+					query.setLmdbResultCacheRequested(false);
+					try (var rows = query.evaluate(); var reference = data.generic.prepareTupleQuery(text).evaluate()) {
+						var result = QueryResults.asList(rows);
+						assertThat(result).containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+						if (text.startsWith("SELECT *")) {
+							assertThat(result).hasSize(2 * terms * copies);
+						}
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).containsPattern("lexicalCandidateScansActual=" + terms + "\\b")
+							.containsPattern("lexicalCandidateIdsActual=" + terms + "\\b");
+					if (text.startsWith("SELECT *")) {
+						assertThat(plan).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+					} else {
+						assertThat(plan).containsPattern("predicatePostingCountsActual=1\\b");
+					}
+				}
+			}
+		});
+	}
+
 	@Test
 	void preservesLargeRepeatedValuesAndGroups(@TempDir File directory) {
 		withData(directory, data -> {
@@ -539,6 +595,10 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	private static void withData(File directory, String helm, String mint, Consumer<Data> checks) {
+		withData(directory, helm, mint, 0, checks);
+	}
+
+	private static void withData(File directory, String helm, String mint, int terms, Consumer<Data> checks) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setInlineLiterals(true)
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -556,6 +616,11 @@ class LmdbValuesNeedlePayloadTest {
 				connection.begin();
 				for (int i = 0; i < 8192; i++) {
 					connection.add(vf.createIRI("urn:s" + (i % 32)), label, vf.createLiteral(i + "ordinary", "en"));
+				}
+				for (int i = 0; i < terms; i++) {
+					var value = vf.createLiteral(rareNeedle(i) + " example", "en");
+					connection.add(a, label, value);
+					connection.add(a, label, value, graph);
 				}
 				connection.add(a, label, vf.createLiteral("Helm touring", "en"));
 				connection.add(a, label, vf.createLiteral("Helm touring", "en"), graph);

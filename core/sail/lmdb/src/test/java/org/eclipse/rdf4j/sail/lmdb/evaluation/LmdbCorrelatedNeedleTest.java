@@ -315,7 +315,8 @@ class LmdbCorrelatedNeedleTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "reuse", "closeEarly", "missingLast", "cancelLast", "ordered", "limited",
-			"nineTerms", "linkedRows", "weightedValues", "weightedPayload", "feedbackCount", "feedbackOverflow" })
+			"nineTerms", "manyOneOff", "manyCost", "manyIds", "manyCancel", "manyClose", "linkedRows", "weightedValues",
+			"weightedPayload", "feedbackCount", "feedbackOverflow" })
 	void opensOnlyCompleteNeedleTablesAndRefunds(String path) throws Exception {
 		var backing = mock(NativeLmdbQuerySource.class);
 		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
@@ -333,15 +334,28 @@ class LmdbCorrelatedNeedleTest {
 		boolean payload = path.equals("weightedPayload");
 		boolean weighted = payload || path.equals("weightedValues");
 		boolean count = weighted || overflow || path.equals("feedbackCount");
-		var entries = new ValuesRow[path.equals("nineTerms") ? 9
-				: (weighted || linked) ? 65 : count ? 5 : 3];
+		boolean many = path.startsWith("many");
+		var entries = new ValuesRow[many ? 18
+				: path.equals("nineTerms") ? 9
+						: (weighted || linked) ? 65 : count ? 5 : 3];
 		for (int i = 0; i < entries.length; i++) {
-			String name = "needle" + (path.equals("nineTerms") ? i : i % 2);
+			int termIndex = path.equals("nineTerms") ? i : many ? i % 9 : i % 2;
+			if (path.equals("manyOneOff") && i == 17) {
+				termIndex = 0;
+			}
+			String name = "needle" + termIndex;
 			long term = catalog.internConstant(Values.literal(name));
 			entries[i] = payload ? new ValuesRow(new int[] { 3, 2 }, new long[] { 200 + i, term })
 					: new ValuesRow(new int[] { 2 }, new long[] { term });
+			// 8 * 455 + 456 fits exactly. The excess case crosses the aggregate cap by one.
+			int ids = path.equals("manyIds") || path.equals("manyClose")
+					? 455 + (termIndex == 8 || termIndex == 7 && path.equals("manyIds") ? 1 : 0)
+					: 1;
 			when(metadata.lexicalPostings(11, name, false))
-					.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 0, 1, 0, 0));
+					.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(ids, 0, ids, 0, 0));
+			if (many && termIndex > 1) {
+				when(view.lexicalCandidates(name, false)).thenReturn(new long[0]);
+			}
 		}
 		var slots = payload ? Map.of("s", 0, "o", 1, "needle", 2, "tag", 3) : Map.of("s", 0, "o", 1, "needle", 2);
 		var layout = new NativeSlotLayout(slots, null);
@@ -371,6 +385,16 @@ class LmdbCorrelatedNeedleTest {
 		var join = new MultiJoinPlan(new SlotPlan[] { pattern, new ValuesPlan(entries) },
 				new MaskedFilter[] {
 						new MaskedFilter(count || linked || path.equals("reuse") ? recording : filter, 6L) });
+		if (path.equals("manyCost")) {
+			// One singleton list fits, but nine opens alone exceed the alternative scan.
+			when(backing.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(80));
+		}
+		if (path.equals("manyCancel")) {
+			when(view.lexicalCandidates("needle8", false)).thenAnswer(call -> {
+				row.cancellation.requestCancellation();
+				return null;
+			});
+		}
 		long[] shared = { 101 };
 		when(view.lexicalCandidates("needle0", false)).thenReturn(shared);
 		when(view.lexicalCandidates("needle1", false)).thenAnswer(call -> {
@@ -391,10 +415,10 @@ class LmdbCorrelatedNeedleTest {
 		when(view.neighborAt(7, 0)).thenReturn(41L);
 		when(view.neighborAt(8, 0)).thenReturn(42L);
 		long[] before = row.slots.clone();
-		boolean bypass = List.of("ordered", "limited", "nineTerms").contains(path);
+		boolean bypass = List.of("ordered", "limited", "nineTerms", "manyOneOff", "manyCost", "manyIds").contains(path);
 		if (weighted) {
 			assertThat(LmdbNativeLexicalCandidates.NeedleValues.count(join, row)).isEqualTo(BigInteger.valueOf(66));
-		} else if (path.equals("cancelLast")) {
+		} else if (path.equals("cancelLast") || path.equals("manyCancel")) {
 			assertThatThrownBy(() -> LmdbNativeLexicalCandidates.NeedleValues.open(join, row))
 					.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 							signal -> assertThat(row.cancellation.owns(signal)).isTrue());
@@ -412,7 +436,7 @@ class LmdbCorrelatedNeedleTest {
 					assertThat(cursor.next()).isTrue();
 					assertThat(row.slots).containsExactly(41, 101, entries[0].values[0]);
 					assertThat(cursor.multiplicity()).isEqualTo(linked ? 33 : 2);
-					if (!path.equals("closeEarly")) {
+					if (!path.equals("closeEarly") && !path.equals("manyClose")) {
 						assertThat(cursor.next()).isTrue();
 						assertThat(row.slots).containsExactly(42, 102, entries[1].values[0]);
 						assertThat(cursor.multiplicity()).isEqualTo(linked ? 32 : 1);
