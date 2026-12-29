@@ -462,6 +462,9 @@ class LmdbNativeFilterFusionTest {
 
 		assertPrimitiveTruth(region(FN.SUBSTRING, text("😀"), integer(2), integer(1)), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
+		assertPrimitiveTruth(region(FN.SUBSTRING, text("😀"),
+				new ValueConstant(VF.createLiteral(" +02 ", XSD.UNSIGNED_BYTE)),
+				new ValueConstant(VF.createLiteral(" 1 ", XSD.INTEGER))), worker, LABEL_ID, LmdbNativeTruth.TRUE);
 		assertPrimitiveTruth(region(FN.SUBSTRING, text("b\u0301"), integer(3)), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
 		assertPrimitiveTruth(region(FN.SUBSTRING, text(""), integer(99)), worker, LABEL_ID, LmdbNativeTruth.TRUE);
@@ -507,6 +510,42 @@ class LmdbNativeFilterFusionTest {
 
 		assertPrimitiveTruth(predicate, worker, LABEL_ID, LmdbNativeTruth.TRUE);
 		assertThat(reads.get()).isPositive();
+	}
+
+	@Test
+	void substringBoundsHaveTheSameValueOrExpressionErrorAcrossEngines(@TempDir File directory) {
+		SailRepository repository = categoryRepository(directory);
+		try {
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				connection.add(VF.createIRI("urn:point"), VF.createIRI("urn:text"), VF.createLiteral("a😀bc"));
+			}
+			String prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+			String pattern = "?s <urn:text> ?text . ";
+			for (String invalid : List.of("\"4294967296\"^^xsd:int", "\"２\"^^xsd:integer", "\"128\"^^xsd:byte")) {
+				for (String bounds : List.of(invalid, invalid + ", 0", "1, " + invalid)) {
+					String expr = "SUBSTR(STR(?text), " + bounds + ")";
+					// Not any string, not even the empty string: expression errors leave a projection unbound
+					// and do not satisfy a negated equality in a FILTER.
+					assertThat(
+							parity(repository, prefix + "SELECT ?s (" + expr + " AS ?part) WHERE { " + pattern + "}"))
+									.singleElement()
+									.satisfies(row -> assertThat(row.hasBinding("part")).isFalse());
+					assertThat(parity(repository, prefix + "SELECT ?s WHERE { " + pattern + "FILTER(" + expr
+							+ " != \"never\") }")).isEmpty();
+				}
+			}
+			for (var example : List.of(List.of("2, 1", "😀"),
+					List.of("\" +02 \"^^xsd:unsignedByte, \" 2 \"^^xsd:integer", "😀b"),
+					List.of("2, 2147483647", "😀bc"),
+					List.of("-18446744073709551616, 18446744073709551619", "a😀"))) {
+				String expr = "SUBSTR(STR(?text), " + example.get(0) + ")";
+				assertThat(parity(repository, prefix + "SELECT ?s WHERE { " + pattern + "FILTER("
+						+ expr + " = \"" + example.get(1) + "\") }")).singleElement()
+								.satisfies(row -> assertThat(row.getValue("s")).isEqualTo(VF.createIRI("urn:point")));
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 
 	@Test

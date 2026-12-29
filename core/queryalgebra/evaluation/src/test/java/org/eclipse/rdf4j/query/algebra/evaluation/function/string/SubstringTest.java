@@ -17,10 +17,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.math.BigInteger;
+import java.util.List;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -232,10 +236,12 @@ public class SubstringTest {
 			// do nothing, expected
 		}
 	}
+
 	@Test
 	public void pastEndReturnsEmptyLiteralOfSameKind() {
 		assertEquals(f.createLiteral(""), substrFunc.evaluate(f, f.createLiteral("abc"), f.createLiteral(5)));
-		assertEquals(f.createLiteral(""), substrFunc.evaluate(f, f.createLiteral(""), f.createLiteral(2), f.createLiteral(2)));
+		assertEquals(f.createLiteral(""),
+				substrFunc.evaluate(f, f.createLiteral(""), f.createLiteral(2), f.createLiteral(2)));
 		Literal input = f.createLiteral("abc", "en", Literal.BaseDirection.RTL);
 		assertEquals(f.createLiteral("", "en", Literal.BaseDirection.RTL),
 				substrFunc.evaluate(f, input, f.createLiteral(5), f.createLiteral(2)));
@@ -246,20 +252,74 @@ public class SubstringTest {
 	@Test
 	public void countsCodePointsInBothBounds() {
 		Literal input = f.createLiteral("a😀b\u0301", "en");
-		assertEquals(f.createLiteral("😀", "en"), substrFunc.evaluate(f, input, f.createLiteral(2), f.createLiteral(1)));
+		assertEquals(f.createLiteral("😀", "en"),
+				substrFunc.evaluate(f, input, f.createLiteral(2), f.createLiteral(1)));
 		assertEquals(f.createLiteral("b\u0301", "en"), substrFunc.evaluate(f, input, f.createLiteral(3)));
 		assertEquals(f.createLiteral("b", "en"), substrFunc.evaluate(f, input, f.createLiteral(3), f.createLiteral(1)));
-		assertEquals(f.createLiteral("a😀", "en"), substrFunc.evaluate(f, input, f.createLiteral(0), f.createLiteral(3)));
+		assertEquals(f.createLiteral("a😀", "en"),
+				substrFunc.evaluate(f, input, f.createLiteral(0), f.createLiteral(3)));
 	}
 
 	@Test
 	public void computesEndBeforeClippingWithoutOverflow() {
 		Literal input = f.createLiteral("abc");
-		assertEquals("bc", substrFunc.evaluate(f, input, f.createLiteral(2), f.createLiteral(Integer.MAX_VALUE)).getLabel());
+		assertEquals("bc",
+				substrFunc.evaluate(f, input, f.createLiteral(2), f.createLiteral(Integer.MAX_VALUE)).getLabel());
 		assertEquals("abc", substrFunc.evaluate(f, input, f.createLiteral(Integer.MIN_VALUE)).getLabel());
 		BigInteger huge = BigInteger.ONE.shiftLeft(80);
 		assertEquals("", substrFunc.evaluate(f, input, f.createLiteral(huge)).getLabel());
 		assertEquals("ab", substrFunc.evaluate(f, input, f.createLiteral(huge.negate()),
 				f.createLiteral(huge.add(BigInteger.valueOf(3)))).getLabel());
+	}
+
+	@Test
+	public void rejectsIllTypedIntegerBoundsBeforeClipping() {
+		Literal text = f.createLiteral("abc");
+		for (Literal invalid : List.of(f.createLiteral("4294967296", XSD.INT),
+				f.createLiteral("２", XSD.INTEGER), f.createLiteral("128", XSD.BYTE),
+				f.createLiteral("-1", XSD.UNSIGNED_LONG), f.createLiteral("0", XSD.POSITIVE_INTEGER))) {
+			assertThrows(ValueExprEvaluationException.class, () -> substrFunc.evaluate(f, text, invalid));
+			assertThrows(ValueExprEvaluationException.class,
+					() -> substrFunc.evaluate(f, text, invalid, f.createLiteral(0)));
+			assertThrows(ValueExprEvaluationException.class,
+					() -> substrFunc.evaluate(f, text, f.createLiteral(1), invalid));
+		}
+	}
+
+	@Test
+	public void acceptsXmlWhitespaceAndPreservesAccessorForNarrowBounds() {
+		Literal text = f.createLiteral("a😀bc", "en");
+		Literal two = f.createLiteral("\t+02\r ", XSD.UNSIGNED_BYTE);
+		Literal huge = f.createLiteral("  18446744073709551615  ", XSD.UNSIGNED_LONG);
+		assertEquals(f.createLiteral("😀b", "en"), substrFunc.evaluate(f, text, two, two));
+		assertEquals(f.createLiteral("😀bc", "en"), substrFunc.evaluate(f, text, two, huge));
+		// For an int-sized valid bound keep the public literal's int accessor, not a reparsed value.
+		Literal one = new SimpleLiteral("000000000000000002", CoreDatatype.XSD.INTEGER) {
+			@Override
+			public int intValue() {
+				return 1;
+			}
+
+			@Override
+			public BigInteger integerValue() {
+				throw new AssertionError("an int-sized bound does not require BigInteger");
+			}
+		};
+		assertEquals(f.createLiteral("a", "en"), substrFunc.evaluate(f, text, one, one));
+		assertEquals(1, Substring.intFromLiteral(one));
+	}
+
+	@Test
+	public void offsetsNeverSplitPairsAndClipToTheEnd() {
+		for (String text : List.of("", "abcdef", "æøå", "東京駅", "a😀bc", "😀😀💡", "\uD800x\uDC00😀\uD800")) {
+			for (int offset = 0; offset <= text.length(); offset++) {
+				int remaining = text.codePointCount(offset, text.length());
+				for (int count = 0; count <= text.length() + 1; count++) {
+					int expected = text.offsetByCodePoints(offset, Math.min(count, remaining));
+					assertEquals(expected, Substring.codePointOffset(text, offset, count));
+				}
+				assertEquals(text.length(), Substring.codePointOffset(text, offset, Integer.MAX_VALUE));
+			}
+		}
 	}
 }

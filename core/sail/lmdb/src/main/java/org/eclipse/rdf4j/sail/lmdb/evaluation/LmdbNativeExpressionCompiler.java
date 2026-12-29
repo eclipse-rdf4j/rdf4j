@@ -927,7 +927,8 @@ public final class LmdbNativeExpressionCompiler {
 		int offset = start - 1;
 		int from = Math.max(0, offset);
 		if (args.size() == 2) {
-			return text -> compareRegion(text, Substring.codePointOffset(text, 0, from), text.length(), expected, equal);
+			return text -> compareRegion(text, Substring.codePointOffset(text, 0, from), text.length(), expected,
+					equal);
 		}
 		Integer width = LmdbNativeScalarExpressionCompiler.exactIntConstant(args.get(2));
 		if (width == null) {

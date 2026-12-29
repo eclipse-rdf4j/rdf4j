@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * The SPARQL built-in {@link Function} SUBSTR, as defined in
@@ -45,24 +46,27 @@ public class Substring implements Function {
 		if (!(args[0] instanceof Literal input) || !QueryEvaluationUtility.isStringLiteral(input)) {
 			throw new ValueExprEvaluationException("unexpected input value for function substring: " + args[0]);
 		}
-		Literal start = integerArgument(args[1]);
-		Literal length = args.length == 3 ? integerArgument(args[2]) : null;
+		Literal start = validatedIntegerArgument(args[1]);
+		Literal length = args.length == 3 ? validatedIntegerArgument(args[2]) : null;
 		String text = input.getLabel();
 		int from;
 		int to;
 		try {
 			// Compute the exclusive end before clipping a non-positive XPath start to the first character.
-			if (start.getLabel().length() < 10 && (length == null || length.getLabel().length() < 10)) {
-				long offset = (long) start.intValue() - 1;
+			boolean intStart = fitsInt(start);
+			boolean intLength = length == null || fitsInt(length);
+			if (intStart && intLength) {
+				long offset = (long) QueryOperands.intValue(start) - 1;
 				from = Math.clamp(offset, 0, text.length());
-				to = length == null ? text.length() : Math.clamp(offset + length.intValue(), 0, text.length());
+				to = length == null ? text.length()
+						: Math.clamp(offset + QueryOperands.intValue(length), 0, text.length());
 			} else {
 				// xsd:integer is unbounded. Even two very large operands can sum to a small end position.
-				BigInteger offset = start.integerValue().subtract(BigInteger.ONE);
+				BigInteger offset = integerValue(start, intStart).subtract(BigInteger.ONE);
 				BigInteger limit = BigInteger.valueOf(text.length());
 				from = offset.max(BigInteger.ZERO).min(limit).intValue();
 				to = length == null ? text.length()
-						: offset.add(length.integerValue()).max(BigInteger.ZERO).min(limit).intValue();
+						: offset.add(integerValue(length, intLength)).max(BigInteger.ZERO).min(limit).intValue();
 			}
 		} catch (NumberFormatException e) {
 			throw new ValueExprEvaluationException("Invalid integer argument for SUBSTR", e);
@@ -81,16 +85,42 @@ public class Substring implements Function {
 		if (count >= text.length() - offset) {
 			return text.length();
 		}
-		while (count-- > 0 && offset < text.length()) {
-			offset += Character.charCount(text.codePointAt(offset));
+		if (count == 0) {
+			return offset;
 		}
-		return offset;
+		// codePointCount is constant time for compact Latin-1 strings. On UTF-16, count the pairs
+		// in the tentative span once, then advance only the remaining distance (without splitting a pair).
+		int end = offset + count;
+		int missing = count - text.codePointCount(offset, end);
+		if (Character.isSurrogatePair(text.charAt(end - 1), text.charAt(end))) {
+			end++;
+		}
+		while (missing-- > 0 && end < text.length()) {
+			end += Character.charCount(text.codePointAt(end));
+		}
+		return end;
 	}
 
-	private static Literal integerArgument(Value value) {
+	private static boolean fitsInt(Literal literal) {
+		// These datatypes have already been validated against their (at most int-sized) facets.
+		return switch (literal.getCoreDatatype().asXSDDatatypeOrNull()) {
+		case INT, SHORT, BYTE, UNSIGNED_SHORT, UNSIGNED_BYTE -> true;
+		default -> {
+			String label = literal.getLabel();
+			yield label.length() < 10 || QueryOperands.isValidNumericLexical(label, CoreDatatype.XSD.INT);
+		}
+		};
+	}
+
+	private static BigInteger integerValue(Literal literal, boolean fitsInt) {
+		return fitsInt ? BigInteger.valueOf(QueryOperands.intValue(literal)) : QueryOperands.integerValue(literal);
+	}
+
+	private static Literal validatedIntegerArgument(Value value) {
 		if (value instanceof Literal literal) {
 			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-			if (datatype != null && datatype.isIntegerDatatype()) {
+			if (datatype != null && datatype.isIntegerDatatype()
+					&& QueryOperands.validatedNumericOperand(literal, datatype) != null) {
 				return literal;
 			}
 		}
@@ -102,6 +132,11 @@ public class Substring implements Function {
 	}
 
 	public static int intFromLiteral(Literal literal) throws ValueExprEvaluationException {
-		return integerArgument(literal).intValue();
+		// Preserve the legacy accessor contract for callers outside SUBSTR.
+		CoreDatatype.XSD datatype = literal == null ? null : literal.getCoreDatatype().asXSDDatatypeOrNull();
+		if (datatype != null && datatype.isIntegerDatatype()) {
+			return literal.intValue();
+		}
+		throw new ValueExprEvaluationException("Expected integer argument for SUBSTR: " + literal);
 	}
 }
