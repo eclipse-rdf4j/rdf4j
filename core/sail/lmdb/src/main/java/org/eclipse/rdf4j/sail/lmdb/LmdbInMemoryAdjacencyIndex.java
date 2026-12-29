@@ -978,7 +978,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		int groups = facts.groupCount();
 		int samples = Math.min(8, groups);
 		for (int i = 0; i < samples; i++) {
-			long page = groups <= samples ? facts.groupStart(i) : (2L * i + 1) * facts.pages / (2 * samples);
+			// A short read can train just the leading page. Keep its block in the bounded sample
+			// even if the first midpoint falls in a later shard.
+			long page = i == 0 || groups <= samples ? facts.groupStart(i) : (2L * i + 1) * facts.pages / (2 * samples);
 			if (current.hasTrigramMembership(slot, page, key)) {
 				return true;
 			}

@@ -2542,16 +2542,18 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String expression : List.of("CONTAINS(?o,'com')", "STRENDS(?o,'x')", "STRSTARTS(?o,'oth')",
-					"CONTAINS(?o,'3')", "CONTAINS(?o,'7')")) {
+			// Fill all four slots in every shard before testing replacement. A prefix can be
+			// resolved by bounds alone and would leave a free slot in those blocks.
+			for (String expression : List.of("CONTAINS(?o,'com')", "STRENDS(?o,'x')", "CONTAINS(?o,'5')",
+					"CONTAINS(?o,'3')", "CONTAINS(?o,'7')", "STRSTARTS(?o,'oth')")) {
 				String body = " WHERE { ?s <urn:acquire> ?o FILTER(" + expression + ") }";
 				var seed = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
 				seed.setForcedLmdbExecutionStrategy(strategy);
 				assertThat(seed.explain(Explanation.Level.Telemetry).toString()).as(expression)
 						.contains(spill ? "dictionaryBatchRootsActual=" : "lexicalScanPagesActual=")
 						.doesNotContain("lexicalMembershipPagesActual=");
-				if (expression.equals("CONTAINS(?o,'7')")) {
-					// The fifth condition must recur before displacing an idle one.
+				if (expression.equals("CONTAINS(?o,'7')") || expression.equals("STRSTARTS(?o,'oth')")) {
+					// Each new condition must recur before displacing an idle one.
 					assertThat(seed.explain(Explanation.Level.Telemetry).toString())
 							.contains(spill ? "dictionaryBatchRootsActual=" : "lexicalScanPagesActual=")
 							.doesNotContain("lexicalMembershipPagesActual=");
@@ -2575,6 +2577,7 @@ class LmdbNativeValueRunAggregateTest {
 					case "STRSTARTS(?o,'oth')" -> i % 2 == 1;
 					case "CONTAINS(?o,'3')" -> Integer.toString(i).contains("3");
 					case "CONTAINS(?o,'7')" -> Integer.toString(i).contains("7");
+					case "CONTAINS(?o,'5')" -> Integer.toString(i).contains("5");
 					default -> throw new AssertionError(expression);
 					};
 					int weight = !match ? 0 : i % 4 == 0 ? 2 : 1;
