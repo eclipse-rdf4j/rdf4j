@@ -87,6 +87,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private long[] pairAnswers;
 	private SharedRows sharedRows;
 	private long optionalPredicate;
+	private boolean mandatoryLabel;
 	private int optionalRows;
 	private MembershipFilter.Scatter optionalScatter;
 	private MembershipFilter sharedExclusions;
@@ -451,10 +452,14 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
 		}
+		bindOptionalFilter(filter, probe.adjacency);
+	}
+
+	private void bindOptionalFilter(LmdbNativeKernelIr.FilterValue filter, int adjacency) {
 		var hook = filters[filter.filterId];
 		if (hook.argSlots.length == 1 && hook.source.filter.capabilities().replaySafe()) {
 			sharedFilterId = filter.filterId;
-			optionalPredicate = adjacencyRequests[probe.adjacency].predicate;
+			optionalPredicate = adjacencyRequests[adjacency].predicate;
 		}
 	}
 
@@ -463,6 +468,24 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		optionalPredicate = 0;
 		var hook = filters[sharedFilterId];
 		try {
+			if (mandatoryLabel) {
+				long workspace = LmdbNativeLexicalCandidates.Union.BYTES;
+				if (!memory.tryGrowIfAvailable(workspace)) {
+					return;
+				}
+				long retained = 0;
+				try {
+					var ids = LmdbNativeLexicalCandidates.PostingFilter.mandatoryRows(predicate,
+							hook.source.filter, hook.argSlots[0], scratch, optionalRows);
+					if (ids != null) {
+						sharedRows = new SharedRows(sharedFilterId, ids, -1, null);
+						retained = 64L + arrayBytes(ids.length, Long.BYTES);
+					}
+				} finally {
+					memory.release(workspace - retained);
+				}
+				return;
+			}
 			sharedExclusions = MembershipFilter.openJoinedExclusions(predicate, hook.argSlots[0],
 					hook.source.filter, scratch);
 			if (sharedExclusions != null && scratch.remainingDemand().bounded()) {
@@ -662,11 +685,23 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (label < 0 || label == subject || kernel.pipeline.size() < at + 2
 				|| !(kernel.pipeline.get(at) instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
-				|| filter.args[0].index != label
-				|| !(kernel.pipeline.get(at + 1) instanceof LmdbNativeKernelIr.Probe peer) || peer.ctxActive()
+				|| filter.args[0].index != label || !adjacencyRequests[outgoing].bySubject) {
+			return;
+		}
+		// The label is mandatory before this optional subject lookup. Screen only the label
+		// filter, leaving all matches and null extensions to the original left probe.
+		if (domains == 1 && kernel.pipeline.size() == at + 2
+				&& kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.LeftProbe optional
+				&& optional.key.kind == LmdbNativeKernelIr.Operand.COL && optional.key.index == subject
+				&& optional.valueCol != label && optional.valueCol != subject) {
+			mandatoryLabel = true;
+			bindOptionalFilter(filter, outgoing);
+			return;
+		}
+		if (!(kernel.pipeline.get(at + 1) instanceof LmdbNativeKernelIr.Probe peer) || peer.ctxActive()
 				|| peer.key.kind != LmdbNativeKernelIr.Operand.COL || peer.key.index != label
 				|| peer.valueCol == subject || peer.valueCol == label
-				|| !adjacencyRequests[outgoing].bySubject || adjacencyRequests[peer.adjacency].bySubject
+				|| adjacencyRequests[peer.adjacency].bySubject
 				|| !mandatoryProbeSuffix(kernel, at + 2)) {
 			return;
 		}
@@ -1332,7 +1367,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return KernelTermKindProof.FALSE_BIT;
 		}
 		if (optionalPredicate > 0 && sharedFilterId == filterId && id > 0
-				&& MembershipFilter.ready(scratch, ++optionalRows)) {
+				&& (mandatoryLabel ? ++optionalRows >= MembershipFilter.EXCLUSION_SAMPLE
+						: MembershipFilter.ready(scratch, ++optionalRows))) {
 			openOptionalFilter();
 		}
 		if (sharedExclusions != null && sharedFilterId == filterId) {
@@ -2525,8 +2561,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var rows = sharedRows;
 			sharedRows = null;
 			try {
-				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalPostingProbesActual", rows.probes);
-				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalPostingRejectsActual",
+				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget,
+						rows.adjacency < 0 ? "lexicalMembershipProbesActual" : "lexicalPostingProbesActual",
+						rows.probes);
+				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget,
+						rows.adjacency < 0 ? "lexicalMembershipRowsActual" : "lexicalPostingRejectsActual",
 						rows.rejected);
 			} catch (RuntimeException | Error problem) {
 				failure = problem;

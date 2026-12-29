@@ -576,6 +576,27 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
+		// A sustained stream of mandatory label probes can pay for a small incoming list.
+		// Use observed demand only for pricing. Only complete posting membership may reject a row.
+		static long[] mandatoryRows(long predicate, NativeBooleanFilter filter, int slot, RowState row, int probes)
+				throws IOException {
+			var demand = row.remainingDemand();
+			if (demand.bounded() && demand.rows() <= MembershipFilter.SAMPLE || !Start.reorderable(row)
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+				return null;
+			}
+			var metadata = row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null) {
+				return null;
+			}
+			var posting = JoinedPosting.choose(anchors(filter, slot), metadata, predicate, filter, slot, row);
+			double residual = LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.INTERPRETED_ROW)
+					+ LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
+			return sharedCost(posting, probes, probes, residual, false) < probes * residual
+					? copyShared(posting, predicate, row)
+					: null;
+		}
+
 		// The entire first predicate is enumerated before the mandatory incoming probe.
 		// Pay for a lookup per statement, but credit at most one saved evaluation per distinct
 		// object. A match in the second predicate alone cannot certify the expression.
