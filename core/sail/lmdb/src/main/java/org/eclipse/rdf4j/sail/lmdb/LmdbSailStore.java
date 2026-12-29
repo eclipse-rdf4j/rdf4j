@@ -15020,6 +15020,10 @@ class LmdbSailStore implements SailStore {
 			return StatementAccess.ONLY_ORDER;
 		}
 		boolean point = pred > 0 && subj > 0 && obj > 0;
+		if (point && range == null && order == null && context < 0
+				&& directAdjacency.cheapPointProbe(view, pred, explicit)) {
+			return StatementAccess.DIRECT;
+		}
 		if (range == null && order != StatementOrder.C && pred > 0 && !point
 				&& (oneSided && context < 0 || residuals > 0)) {
 			// With a residual binding, LMDB costs at least 8 + 4R versus at most 1.125R for a fixed

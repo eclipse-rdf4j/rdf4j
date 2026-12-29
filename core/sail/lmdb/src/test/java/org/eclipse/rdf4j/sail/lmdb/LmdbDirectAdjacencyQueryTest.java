@@ -454,6 +454,46 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void lowDegreePointsDoNotResolveRowsJustForStatementPricing() throws Exception {
+		openPreferStore("spoc,posc,cspo");
+		for (int degree = 5; degree <= 6; degree++) {
+			try (RepositoryConnection connection = repo.getConnection()) {
+				connection.begin();
+				if (degree == 5) {
+					// Many two-edge rows defeat the simple quad-minus-key upper bound.
+					for (int i = 0; i < 16; i++) {
+						IRI subject = F.createIRI("urn:two:" + i);
+						connection.add(subject, P1, O1);
+						connection.add(subject, P1, O2);
+					}
+					connection.add(S1, P1, O1, G2);
+					connection.add(S1, P1, O2);
+				}
+				connection.add(S1, P1, F.createIRI("urn:extra:" + degree));
+				connection.commit();
+			}
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30L, TimeUnit.SECONDS);
+			awaitDirectAdjacencyReady();
+			try (CloseableDataset dataset = dataset();
+					var parallel = dataset.source.openParallelSources(1)[0]) {
+				for (NativeLmdbQuerySource source : List.of(dataset.source, parallel)) {
+					List<String> events = new ArrayList<>();
+					var observer = recordingObserver(events);
+					try (var probe = source.newProbe()) {
+						assertThat(CloseableDataset.collect(probe.open(s1, p1, o1, -1, observer))).hasSize(2);
+						assertThat(CloseableDataset.collect(probe.open(s2, p1, o2, -1, observer))).isEmpty();
+					}
+					assertThat(events).filteredOn(reason -> reason.startsWith("CANDIDATE_LMDB"))
+							.hasSize(degree == 5 ? 0 : 2);
+					if (degree == 5) {
+						assertThat(events).filteredOn(reason -> reason.startsWith("SELECTED_ADJACENCY")).hasSize(2);
+					}
+				}
+			}
+		}
+	}
+
+	@Test
 	void oneSidedLookupsBypassStatementArbitration() throws Exception {
 		openPreferStore();
 		try (CloseableDataset dataset = dataset();

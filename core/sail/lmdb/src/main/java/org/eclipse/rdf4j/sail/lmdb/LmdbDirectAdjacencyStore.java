@@ -3191,6 +3191,34 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return work;
 	}
 
+	/** Only for pricing unordered point probes. Never use a fanout bound as the actual result count. */
+	boolean cheapPointProbe(LmdbAdjacencyReadView view, long predicate, boolean explicit) {
+		if (!exactFullSnapshot(view) || view.snapshotRevision() != view.state().appliedRevision()) {
+			return false;
+		}
+		// Even at degree five the upper cost of adjacency is below the lower cost of one LMDB seek.
+		long limit = 5L;
+		if (LmdbStatementAccessArbiter.workHigh(limit) >= LmdbStatementAccessArbiter.workLow(9D)) {
+			return false;
+		}
+		var statistics = view.state().planeStatistics();
+		int outgoing = plane(true, explicit);
+		long rows = statistics.quadCount(predicate, outgoing);
+		long keys = statistics.keyCount(predicate, outgoing);
+		if (keys <= 0 || rows < keys) {
+			return false;
+		}
+		long extra = rows - keys;
+		if (extra < limit) {
+			return true;
+		}
+		// Every positive degree d contributes a nonnegative (d-1)(d-2). A single degree above
+		// the limit would spend at least limit*(limit-1) of that sum. Check before doubling.
+		long squares = statistics.exactDegreeSquareSum(predicate, outgoing).orElse(-1L);
+		return squares >= rows && extra <= (squares - rows) / 2
+				&& squares - rows - 2 * extra < limit * (limit - 1);
+	}
+
 	double estimateResultRows(LmdbAdjacencyReadView view, long subject, long predicate, long object,
 			long context, boolean explicit) {
 		return estimateResultRows(view, subject, predicate, object, context, explicit, null);
