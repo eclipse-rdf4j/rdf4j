@@ -533,11 +533,10 @@ final class PatternPlan implements SlotPlan {
 		// Static LMDB estimates are captured once at compile time. At runtime, use them only for
 		// completely uncorrelated patterns; once another pattern has bound one of our slots, a cheap
 		// structural estimate is a better proxy for a direct lookup.
-		double structural = structuralEstimate(row);
 		if (!hasRuntimeBoundSlot(row) && Double.isFinite(staticEstimate)) {
 			return Math.max(0D, staticEstimate);
 		}
-		return structural;
+		return structuralEstimate(row);
 	}
 
 	@Override
