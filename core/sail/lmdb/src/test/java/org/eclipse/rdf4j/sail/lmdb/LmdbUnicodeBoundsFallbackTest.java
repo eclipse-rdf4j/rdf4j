@@ -145,10 +145,19 @@ class LmdbUnicodeBoundsFallbackTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	@ParameterizedTest
-	@ValueSource(ints = { 150, 2200 })
-	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
-	void laterOwnerKeepsItsPostingsBeforeOptionalPricing(int laterGroups, @TempDir Path directory)
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void smallLaterOwnerKeepsItsPostingsBeforeOptionalPricing(@TempDir Path directory) throws IOException {
+		laterOwnerKeepsItsPostingsBeforeOptionalPricing(150, directory);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void largeLaterOwnerKeepsItsPostingsBeforeOptionalPricing(@TempDir Path directory) throws IOException {
+		laterOwnerKeepsItsPostingsBeforeOptionalPricing(2200, directory);
+	}
+
+	private static void laterOwnerKeepsItsPostingsBeforeOptionalPricing(int laterGroups, Path directory)
 			throws IOException {
 		var descriptor = new ByteArrayOutputStream();
 		Path file = directory.resolve("ordered");
