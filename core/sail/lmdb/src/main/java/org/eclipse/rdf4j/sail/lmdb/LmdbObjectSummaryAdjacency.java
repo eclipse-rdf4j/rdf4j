@@ -235,6 +235,28 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 
 	abstract long summaryOrdinal();
 
+	// The operator owns this view and pins its structural base. A completed or repaired
+	// table retains its predecessor until the same base is released. Cache only a
+	// successful binding so deferred publication can still serve an existing reader.
+	private LmdbPageSummaries.Plane boundLexicalPlane;
+
+	final LmdbPageSummaries.Plane lexicalPlane() {
+		var facts = boundLexicalPlane;
+		if (facts == null && base != null) {
+			facts = base.eager(summaryOrdinal(), plane);
+			if (facts != null && facts.pages == basePages()) {
+				boundLexicalPlane = facts;
+			} else {
+				return null;
+			}
+		}
+		return facts;
+	}
+
+	final void clearLexicalPlane() {
+		boundLexicalPlane = null;
+	}
+
 	abstract long basePages();
 
 	// A decoded partition has no applicable changes. The direct adapter checks the overlay at its read cut.
@@ -297,8 +319,8 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 			return 0;
 		}
 		long physical = physicalPage(page, limit);
-		var facts = physical < 0 ? null : base.eager(summaryOrdinal(), plane);
-		if (facts == null || facts.pages != basePages()) {
+		var facts = physical < 0 ? null : lexicalPlane();
+		if (facts == null) {
 			return 0;
 		}
 		var counters = shardCounters;
@@ -364,17 +386,14 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	@Override
 	public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
 		page = physicalPage(page, 1);
-		byte[] runs = page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalRuns(summaryOrdinal(), plane, basePages(), page)
-				: null;
+		var facts = page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane) ? lexicalPlane() : null;
+		byte[] runs = facts == null ? null : facts.lexicalRuns(page);
 		return runs == null ? -1 : reducer.applyAsLong(runs);
 	}
 
 	private LmdbLanguageHistogram languages() {
-		return basePages() >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& baseWeightsVisible()
-						? base.languages(summaryOrdinal(), plane)
-						: null;
+		var facts = weightedLexicalPlane();
+		return facts == null ? null : facts.languages;
 	}
 
 	@Override
@@ -400,8 +419,13 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	final LmdbCharacterSummary characters() {
+		var facts = weightedLexicalPlane();
+		return facts == null ? null : facts.characters;
+	}
+
+	private LmdbPageSummaries.Plane weightedLexicalPlane() {
 		return basePages() >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane) && baseWeightsVisible()
-				? base.characters(summaryOrdinal(), plane)
+				? lexicalPlane()
 				: null;
 	}
 
@@ -438,7 +462,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		if (basePages() < 0 || LmdbAdjacencyPlane.isOutgoing(plane) || !basePostingKeysVisible()) {
 			return null;
 		}
-		var domain = base.eager(summaryOrdinal(), plane);
+		var domain = lexicalPlane();
 		if (domain == null || domain.changes == null) {
 			return domain == null ? null : domain.characters;
 		}
@@ -539,7 +563,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || basePages() < 0) {
 			return null;
 		}
-		var domain = base.eager(summaryOrdinal(), plane);
+		var domain = lexicalPlane();
 		return domain == null ? null
 				: LmdbLexicalChanges.batches(domain, overlays, summaryPredicate(), needle, lower, checkpoint,
 						visibleRange(checkpoint));
@@ -556,7 +580,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		if (basePages() < 0 || LmdbAdjacencyPlane.isOutgoing(plane) || !baseWeightsVisible()) {
 			return -1;
 		}
-		var domain = base.eager(summaryOrdinal(), plane);
+		var domain = lexicalPlane();
 		if (domain == null) {
 			return -1;
 		}

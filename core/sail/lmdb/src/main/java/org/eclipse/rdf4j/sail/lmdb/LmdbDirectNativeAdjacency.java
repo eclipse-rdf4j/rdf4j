@@ -244,7 +244,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		if (!baseOnly || baseKeys == null || baseCsf == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 			return null;
 		}
-		var summary = base.eager(basePredicateOrdinal, plane);
+		var summary = lexicalPlane();
 		if (summary == null || summary.changes != null || summary.characters == null) {
 			return null;
 		}
@@ -293,7 +293,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 				return new OrderedPostingRuns(postings, checkpoint);
 			}
 			// A segmented anchor can resolve each ID independently even without an ordered driver or cost.
-			var summary = base.eager(basePredicateOrdinal, plane);
+			var summary = lexicalPlane();
 			if (summary != null && summary.changes == null && summary.characters != null
 					&& (summary.characters.literalRanks() != null || summary.characters.contiguousLiteralBase(
 							baseKeys.keyCount(), baseCsf.quadCount(basePredicateOrdinal, plane)) != 0)) {
@@ -366,7 +366,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		@Override
 		public IntToLongFunction borrowLaneLookup() {
 			checkBinding();
-			if (ranks == null || !ranks.covers(base.eager(basePredicateOrdinal, plane), keys.keyCount())) {
+			if (ranks == null || !ranks.covers(lexicalPlane(), keys.keyCount())) {
 				return null;
 			}
 			var pinned = keys.ordinalReferences();
@@ -395,7 +395,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			}
 			checkBinding();
 			if (!checkedLayout) {
-				var summary = base.eager(basePredicateOrdinal, plane);
+				var summary = lexicalPlane();
 				if (ranks != null && ranks.covers(summary, keys.keyCount())) {
 					references = keys.ordinalReferences();
 				} else if (ranks == null && summary != null && summary.changes == null && summary.characters != null) {
@@ -648,6 +648,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 
 	private void releasePredicateState() {
 		logShardMasks();
+		clearLexicalPlane();
 		long probes = observedBaseProbes;
 		observedBaseProbes = 0L;
 		decodedHandle = decodedToken = 0;

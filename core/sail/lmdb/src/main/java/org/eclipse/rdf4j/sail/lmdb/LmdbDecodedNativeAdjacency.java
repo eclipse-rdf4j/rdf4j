@@ -171,7 +171,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 		if (batches == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base == null) {
 			return batches;
 		}
-		var summary = base.eager(basePredicateOrdinal, plane);
+		var summary = lexicalPlane();
 		if (batches instanceof LexicalPostingBatches postings) {
 			var ranks = LmdbPostingTelemetry.ranks(postings);
 			if (ranks != null) {
@@ -387,6 +387,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	public void close() {
 		closed = true;
 		logShardMasks();
+		clearLexicalPlane();
 	}
 
 	@Override

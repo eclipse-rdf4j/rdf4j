@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -41,6 +42,60 @@ class LmdbScalarMaskGapTest {
 	private static final int B = '߆';
 	private static final int C = 0x1f9ea;
 	private final LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 20);
+
+	@Test
+	void bindsPublishedPlaneOncePerPredicateAndRetriesMissingAttachment() {
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var state = mock(LmdbAdjacencyPublishedState.class);
+		var view = mock(LmdbAdjacencyReadView.class);
+		when(view.state()).thenReturn(state);
+		when(state.base()).thenReturn(base);
+		var keys = mock(KeyDomain.class);
+		when(keys.pageCount()).thenReturn(192L);
+		when(base.keyDomain(0, 1)).thenReturn(keys);
+		when(base.keyDomain(1, 1)).thenReturn(keys);
+		var needle = probe(new int[] { A, B }, A, B);
+		try (var table = fixture();
+				var adjacency = new LmdbDirectNativeAdjacency(view, 130, 0, 1,
+						new LmdbAdjacencyArenaCatalog[1], mock(LmdbAdjacencyContextCatalog.class), Runnable::run)) {
+			when(base.eager(0, 1)).thenReturn(null, table.plane(1));
+			assertThat(adjacency.lexicalMaskGap(0, needle, 192)).isZero();
+			assertThat(adjacency.lexicalMaskGap(0, needle, 192)).isEqualTo(128);
+			assertThat(adjacency.lexicalMaskGap(127, needle, 65)).isOne();
+			assertThat(adjacency.lexicalCandidates("helmet", true)).isNull();
+			adjacency.rebind(258, 1);
+			assertThat(adjacency.lexicalMaskGap(0, needle, 192)).isZero();
+			verify(base).eager(1, 1);
+			verify(base, times(2)).eager(0, 1);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void decodedPlaneRejectsMismatchedLayoutAndBorrowsOnlyVisibleFacts() {
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var keys = mock(KeyDomain.class);
+		var lookup = mock(ImmutablePagedQuadCsfIndex.SharedPartitionLookup.class);
+		when(lookup.neighborsDecoded()).thenReturn(true);
+		when(keys.pageCount()).thenReturn(192L);
+		var needle = probe(new int[] { A, B }, A, B);
+		try (var table = fixture();
+				var other = LmdbPageSummaries.create(1, account);
+				var adjacency = new LmdbDecodedNativeAdjacency(mock(ImmutablePagedQuadCsfIndex.class),
+						lookup, keys, 192, null, 130, 1, null, base, 0)) {
+			var smaller = mock(KeyDomain.class);
+			when(smaller.pageCount()).thenReturn(128L);
+			assertThat(other.beginPrefixes(1, smaller)).isNotNull();
+			when(base.eager(0, 1)).thenReturn(other.plane(1), table.plane(1));
+			assertThat(adjacency.lexicalMaskGap(0, needle, 192)).isZero();
+			assertThat(adjacency.lexicalMaskGap(0, needle, 192)).isEqualTo(128);
+			assertThat(adjacency.languageCount("en")).isNegative();
+			assertThat(adjacency.lexicalCandidates("helmet", true)).isNull();
+			assertThat(adjacency.lexicalMaskGap(127, needle, 65)).isOne();
+			verify(base, times(2)).eager(0, 1);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void laterPairWinsOverEarlyPageAndGroupProofsThroughAlias() {
