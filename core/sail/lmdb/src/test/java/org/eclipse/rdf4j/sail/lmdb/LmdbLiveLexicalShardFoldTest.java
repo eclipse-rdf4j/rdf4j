@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -76,11 +77,31 @@ class LmdbLiveLexicalShardFoldTest {
 				assertThat(before.shardStartPage(2 * SHARD)).isEqualTo(2 * SHARD);
 				long removed = before.keyAt(ROOTS);
 				long retained = before.keyAt(SHARD * ROOTS);
+				long tail = before.keyAt((2 * SHARD - 1) * ROOTS);
+				// Only page 129 has learned membership. Plane-wide steps of 64 miss this group.
+				long feature = 17;
+				old.base()
+						.publishTrigramMatches(ordinal, PLANE_INCOMING_EXPLICIT,
+								2 * SHARD - 1, feature, new long[ROOTS / Long.SIZE], ROOTS);
+				assertThat(old.base()
+						.copyTrigramMatches(ordinal, PLANE_INCOMING_EXPLICIT, 2 * SHARD - 1,
+								feature, new long[ROOTS / Long.SIZE], ROOTS)).isTrue();
+				assertThat(old.base().hasTrigramMembership(ordinal, feature)).isTrue();
+				assertThat(old.base().estimatedTrigramWork(ordinal, feature).covered()).isEqualTo(1.0 / PAGES);
+				assertThat(old.base().estimatedTrigramRejection(ordinal, feature)).isEqualTo(1.0 / PAGES);
+				int point = ids.getValue(tail).stringValue().codePointAt(0);
+				assertThat(point).isBetween(0x400, 0x7ff);
 				writer.begin();
 				for (int i = ROOTS; i < 2 * ROOTS; i++) {
 					writer.remove(subject, label, ids.getValue(before.keyAt(i)));
 				}
 				writer.commit();
+				try (var head = direct.acquire(revision + 1);
+						var overlay = direct.adjacency(head, predicate, false, true)) {
+					assertThat(head.base()).isSameAs(old.base());
+					assertShiftedSkips(overlay, SHARD - 1);
+					assertTailHit(overlay, SHARD - 1, tail, point);
+				}
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision + 1);
 				try (var head = direct.acquire(revision + 1);
@@ -104,10 +125,28 @@ class LmdbLiveLexicalShardFoldTest {
 								.isSameAs(original.block(page));
 					}
 					assertThat(head.base().summaries().incomingFoldReads).isZero();
+					assertThat(head.base().estimatedTrigramWork(ordinal, feature).covered())
+							.isEqualTo(1.0 / (PAGES - 1));
+					assertThat(old.base().estimatedTrigramWork(ordinal, feature).covered()).isEqualTo(1.0 / PAGES);
+					assertTailHit(current, SHARD - 1, tail, point);
 					assertThat(current.find(removed)).isEqualTo(NativeAdjacency.NOT_FOUND);
 					assertThat(current.size(current.find(retained))).isOne();
 					assertThat(pinned.size(pinned.find(removed))).isOne();
 					assertThat(pinned.size(pinned.find(retained))).isOne();
+
+					// Split page three into two base slices around a replacement with two subjects.
+					long touched = after.keyAt(3 * ROOTS + 7);
+					writer.begin();
+					writer.add(vf.createIRI("urn:second"), label, ids.getValue(touched));
+					writer.commit();
+					try (var latest = direct.acquire(revision + 2);
+							var mixed = direct.adjacency(latest, predicate, false, true)) {
+						assertThat(latest.base()).isSameAs(head.base());
+						assertThat(current.size(current.find(touched))).isOne();
+						assertThat(mixed.size(mixed.find(touched))).isEqualTo(2);
+						assertShiftedSkips(mixed, SHARD + 1);
+						assertTailHit(mixed, SHARD + 1, tail, point);
+					}
 				}
 			}
 			direct.awaitCommitCleanupForTest();
@@ -115,6 +154,90 @@ class LmdbLiveLexicalShardFoldTest {
 			repo.shutDown();
 		}
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static void assertShiftedSkips(NativeAdjacency view, int second) {
+		assertThat(view.pageCount()).isEqualTo(second + SHARD + 3);
+		int pair = NativeLexicalProbe.pairHash('Q', 'Z');
+		int[] probe = { 2 << 16, pair };
+		var compiled = new NativeLexicalProbe.WordTest() {
+			int shards;
+
+			@Override
+			public boolean excludesShard(long[] words, int base, long[] pairs, int pairBase) {
+				shards++;
+				return pairs != null && (pairs[pairBase + (pair >>> 6)] & (1L << pair)) == 0;
+			}
+
+			@Override
+			public boolean excludesGroup(long[] words, int base) {
+				return false;
+			}
+		};
+		for (var test : new NativeLexicalProbe.WordTest[] { null, compiled }) {
+			if (second == SHARD + 1) {
+				try (var cursor = view.openPageCursor(1, 9)) {
+					assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(1, probe, n, test))).isEqualTo(2);
+					for (int weight : new int[] { 7, 2, ROOTS - 8 }) {
+						assertThat(cursor.trySkipShardPages(n -> n)).isZero();
+						assertThat(cursor.advance()).isTrue();
+						assertThat(cursor.quadCount()).isEqualTo(weight);
+					}
+					assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(6, probe, n, test))).isEqualTo(3);
+					assertThat(cursor.advance()).isFalse();
+				}
+			}
+			int start = second - 2;
+			int third = second + SHARD;
+			try (var cursor = view.openPageCursor(start, third + 2)) {
+				assertThat(cursor.advance()).isTrue();
+				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(start + 1, probe, n, test))).isOne();
+				// Stop early, read one page normally, then resume skipping into the clipped third shard.
+				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(second, probe, n - 2, test)))
+						.isEqualTo(SHARD - 2);
+				assertThat(cursor.advance()).isTrue();
+				assertThat(cursor.quadCount()).isEqualTo(ROOTS);
+				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(third - 1, probe, n, test))).isOne();
+				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(third, probe, n, test))).isEqualTo(2);
+				assertThat(cursor.advance()).isFalse();
+			}
+		}
+		assertThat(compiled.shards).isEqualTo(second == SHARD + 1 ? 6 : 4);
+	}
+
+	private static void assertTailHit(NativeAdjacency view, int second, long hit, int point) {
+		// Only the singleton group at the end of this shard has the target page prefix.
+		int hash = NativeLexicalProbe.scalarHash(point);
+		int[] probe = { 1, NativeLexicalProbe.scalarPrefix(point) | hash << 8
+				| NativeLexicalProbe.scalarBin(point, 10) << 23 };
+		var compiled = new NativeLexicalProbe.WordTest() {
+			int groups;
+
+			@Override
+			public boolean excludesShard(long[] words, int base, long[] pairs, int pairBase) {
+				return false;
+			}
+
+			@Override
+			public boolean excludesGroup(long[] words, int base) {
+				groups++;
+				int bit = hash >>> 1;
+				return (words[base + (bit >>> 6)] & (1L << bit)) == 0;
+			}
+		};
+		int start = second + 3;
+		int last = second + SHARD - 1;
+		for (var test : new NativeLexicalProbe.WordTest[] { null, compiled }) {
+			try (var cursor = view.openPageCursor(start, last + 1)) {
+				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(start, probe, n, test)))
+						.isEqualTo(last - start);
+				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(last, probe, n, test))).isZero();
+				assertThat(cursor.advance()).isTrue();
+				assertThat(cursor.firstRow()).isEqualTo(hit);
+				assertThat(cursor.advance()).isFalse();
+			}
+		}
+		assertThat(compiled.groups).isPositive();
 	}
 
 	private static LmdbStoreConfig config(boolean enabled) {

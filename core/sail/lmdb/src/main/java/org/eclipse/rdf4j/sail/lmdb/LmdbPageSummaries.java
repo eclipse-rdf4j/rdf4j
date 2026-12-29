@@ -2387,6 +2387,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return entry == null ? null : entry.data;
 		}
 
+		int groupCount() {
+			return blocks.length;
+		}
+
 		int group(int page) {
 			return LmdbLexicalShardGroups.groupForPage(starts, page);
 		}

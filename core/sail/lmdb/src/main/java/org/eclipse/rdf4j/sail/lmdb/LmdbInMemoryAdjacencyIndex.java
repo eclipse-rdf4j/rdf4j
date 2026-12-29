@@ -965,11 +965,14 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			return false;
 		}
 		int slot = iriPrefixSlot(ordinal, plane);
-		long pages = domain.pageCount();
-		long groups = (pages + LEXICAL_GROUP_PAGES - 1) / LEXICAL_GROUP_PAGES;
-		int samples = (int) Math.min(8, groups);
+		var facts = current.plane(slot);
+		if (facts == null || facts.pages != domain.pageCount()) {
+			return false;
+		}
+		int groups = facts.groupCount();
+		int samples = Math.min(8, groups);
 		for (int i = 0; i < samples; i++) {
-			long page = groups <= samples ? (long) i * LEXICAL_GROUP_PAGES : (2 * i + 1) * pages / (2 * samples);
+			long page = groups <= samples ? facts.groupStart(i) : (2L * i + 1) * facts.pages / (2 * samples);
 			if (current.hasTrigramMembership(slot, page, key)) {
 				return true;
 			}
@@ -995,13 +998,17 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 		int slot = iriPrefixSlot(ordinal, plane);
 		long pages = domain.pageCount();
+		var facts = current.plane(slot);
+		if (facts == null || facts.pages != pages) {
+			return TrigramWork.UNKNOWN;
+		}
 		final int limit = 8;
 		// A continuation contributes zero heads. Full density rules it out, as does one quad per key.
 		// Range cuts can leave several short pages. Count every covered block when it fits the lock budget,
 		// but keep the density requirement for extrapolating from sampled blocks.
 		if (pages > limit && (keys > (pages - 1) * LmdbLexicalMembership.MAX_ROWS
-				|| pages <= (long) limit * LEXICAL_GROUP_PAGES && domain.quadsBeforeKey(keys) == keys)) {
-			return denseTrigramWork(current, slot, key, pages, keys, limit);
+				|| facts.groupCount() <= limit && domain.quadsBeforeKey(keys) == keys)) {
+			return denseTrigramWork(current, slot, key, facts, keys, limit);
 		}
 		var sample = new LmdbLexicalMembership.Sample();
 		if (pages <= limit) {
@@ -1030,23 +1037,22 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				: new TrigramWork(sample.rejected / keys, (double) sample.covered / keys);
 	}
 
-	private static TrigramWork denseTrigramWork(LmdbPageSummaries summaries, int slot, long key, long pages,
-			long keys, int limit) {
-		long groups = (pages + LEXICAL_GROUP_PAGES - 1) / LEXICAL_GROUP_PAGES;
+	private static TrigramWork denseTrigramWork(LmdbPageSummaries summaries, int slot, long key,
+			LmdbPageSummaries.Plane facts, long keys, int limit) {
+		int groups = facts.groupCount();
 		var sample = new LmdbLexicalMembership.Sample();
 		if (groups <= limit) {
-			for (long page = 0; page < pages; page += LEXICAL_GROUP_PAGES) {
-				summaries.sampleTrigram(slot, page, key, 0, sample);
+			for (int group = 0; group < groups; group++) {
+				summaries.sampleTrigram(slot, facts.groupStart(group), key, 0, sample);
 			}
 			return estimate(sample, keys);
 		}
 		// Sample a whole block around each midpoint. Count unused slots as unknown.
 		long slots = 0;
 		for (int i = 0; i < limit; i++) {
-			long page = (2 * i + 1) * pages / (2 * limit);
-			long first = page - page % LEXICAL_GROUP_PAGES;
-			summaries.sampleTrigram(slot, first, key, 0, sample);
-			slots += Math.min(LEXICAL_GROUP_PAGES, pages - first) * LmdbLexicalMembership.MAX_ROWS;
+			int page = (int) ((2L * i + 1) * facts.pages / (2 * limit));
+			summaries.sampleTrigram(slot, page, key, 0, sample);
+			slots += facts.groupSize(facts.group(page)) * LmdbLexicalMembership.MAX_ROWS;
 		}
 		return estimate(sample, slots);
 	}
