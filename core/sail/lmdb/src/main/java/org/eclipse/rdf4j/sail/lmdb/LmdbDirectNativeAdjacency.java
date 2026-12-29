@@ -1549,7 +1549,14 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 
 		@Override
 		public int trySkipShardPages(IntUnaryOperator skipPrefix) {
-			return overlay == null ? delegate.trySkipShardPages(skipPrefix) : 0;
+			if (overlay == null) {
+				return delegate.trySkipShardPages(skipPrefix);
+			}
+			int skipped = overlay.trySkipShardPages(skipPrefix);
+			if (skipped > 0) {
+				bindOverlayPage();
+			}
+			return skipped;
 		}
 
 		@Override
@@ -1591,10 +1598,14 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			if (!overlay.advance()) {
 				return false;
 			}
+			bindOverlayPage();
+			return true;
+		}
+
+		private void bindOverlayPage() {
 			delegate = overlay.delegate;
 			replacement = overlay.replacement;
 			checkedIntegerBounds = false;
-			return true;
 		}
 
 		@Override

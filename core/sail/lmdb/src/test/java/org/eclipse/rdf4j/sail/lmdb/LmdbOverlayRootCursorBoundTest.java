@@ -767,6 +767,24 @@ class LmdbOverlayRootCursorBoundTest {
 					assertThat(adjacency.iriPrefixDecision(shift, "urn:base")).isOne();
 					adjacency.publishIriPrefixWeight(shift, "urn:base:some", 4);
 					assertThat(base.iriPrefixWeight(ordinal, PLANE, 0, "urn:base:some")).isEqualTo(4);
+					// The final replacement fragment borders a clean range. Cancellation or refusal
+					// leaves that fragment readable and a retry may skip only the one in-window page.
+					try (var cursor = adjacency.openPageCursor(shift - 1, shift + 1)) {
+						assertThat(cursor.advance()).isTrue();
+						long weight = cursor.quadCount();
+						var stop = new QueryInterruptedException();
+						assertThatThrownBy(() -> cursor.trySkipShardPages(n -> {
+							throw stop;
+						})).isSameAs(stop);
+						assertThat(cursor.trySkipShardPages(n -> 0)).isZero();
+						assertThat(cursor.firstRow()).isEqualTo(uri(1));
+						assertThat(cursor.quadCount()).isEqualTo(weight);
+						assertThat(cursor.trySkipShardPages(n -> n)).isOne();
+						var physicalPage = base.keyDomain(ordinal, PLANE).pageCursor(0, 1);
+						assertThat(physicalPage.advance()).isTrue();
+						assertThat(cursor.quadCount()).isEqualTo(physicalPage.quads());
+						assertThat(cursor.advance()).isFalse();
+					}
 					try (var cursor = adjacency.openPageCursor(0, shift + 1)) {
 						adjacency.rebind(uri(101), -1);
 						long count = 0;
@@ -871,6 +889,28 @@ class LmdbOverlayRootCursorBoundTest {
 					}
 					assertThat(seen).isEqualTo(roots.length - 1);
 					assertThat(shared).isGreaterThanOrEqualTo(pages - 1);
+
+					// Skip whole clean spans on both sides of the edit and decode every replacement.
+					try (var mixed = adjacency.openPageCursor()) {
+						long skipped = 0;
+						long total = 0;
+						for (long page = 0; page < adjacency.pageCount();) {
+							int count = mixed.trySkipShardPages(n -> n);
+							if (count == 0) {
+								assertThat(adjacency.physicalPage(page, 1)).isNegative();
+								assertThat(mixed.advance()).isTrue();
+								page++;
+							} else {
+								assertThat(adjacency.physicalPage(page, count)).isNotNegative();
+								skipped += count;
+								page += count;
+							}
+							total += mixed.quadCount();
+						}
+						assertThat(skipped).isEqualTo(pages - 1);
+						assertThat(total).isEqualTo(roots.length - 1);
+						assertThat(mixed.advance()).isFalse();
+					}
 
 					// Permit the temporary proof but refuse the expanded directory. The plan must still be exact.
 					long reserved = LmdbOverlayPages.reservationBytes(1);
@@ -1123,6 +1163,10 @@ class LmdbOverlayRootCursorBoundTest {
 		long quads = 0;
 		try (var all = adjacency.openPageCursor()) {
 			for (long page = 0; page < pages; page++) {
+				// This tiny fixture contains only replacements and clipped base slices.
+				assertThat(all.trySkipShardPages(n -> {
+					throw new AssertionError("dirty or partial page offered for pruning");
+				})).isZero();
 				assertThat(all.advance()).isTrue();
 				try (var range = adjacency.openPageCursor(page, page + 1)) {
 					assertThat(range.advance()).isTrue();

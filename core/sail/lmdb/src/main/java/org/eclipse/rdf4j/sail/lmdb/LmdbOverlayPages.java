@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
+import java.util.function.IntUnaryOperator;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyRunCodec.BaseSlices;
@@ -287,6 +288,34 @@ final class LmdbOverlayPages {
 			range = range(from);
 		}
 
+		// A shard proof applies only to whole base pages. Clip the offered span to
+		// this clean range and the caller's window. A declined or cancelled probe
+		// must leave the last visible page and the next range unchanged.
+		int trySkipShardPages(IntUnaryOperator skipPrefix) {
+			if (next == end) {
+				return 0;
+			}
+			int at = next == first[range + 1] ? range + 1 : range;
+			if (source[at] < 0 || extent[at] != 0) {
+				return 0;
+			}
+			var cursor = at == range && delegate != null ? delegate : openBase(at, next - first[at]);
+			int skipped = cursor.trySkipShardPages(skipPrefix);
+			if (skipped > 0) {
+				next += skipped;
+				range = at;
+				delegate = cursor;
+				partial = false;
+				replacement = null;
+			}
+			return skipped;
+		}
+
+		private PageCursor openBase(int at, long local) {
+			long stop = Math.min(first[at + 1], end) - first[at];
+			return base.pageCursor(source[at] + local, source[at] + stop);
+		}
+
 		boolean advance() {
 			if (next == end) {
 				return false;
@@ -315,8 +344,7 @@ final class LmdbOverlayPages {
 				return true;
 			}
 			if (delegate == null) {
-				long stop = Math.min(first[range + 1], end) - first[range];
-				delegate = base.pageCursor(page + local, page + stop);
+				delegate = openBase(range, local);
 			}
 			if (!delegate.advance()) {
 				throw new IllegalStateException("visible page directory outlived its physical range");
