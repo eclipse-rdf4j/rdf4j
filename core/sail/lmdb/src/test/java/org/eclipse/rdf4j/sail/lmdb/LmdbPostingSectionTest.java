@@ -2057,4 +2057,137 @@ class LmdbPostingSectionTest {
 			image = next;
 		}
 	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", value = "false")
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void staleRegularRepairKeepsMixedWeightsCompactAndRanksOnTwoStrictRestarts() throws Exception {
+		var root = dir.toPath();
+		var payload = root.resolve("adjacency.snapshot");
+		byte[] parent;
+		byte[] companion;
+		var metadata = root.resolve("adjacency.snapshot.meta");
+		var side = root.resolve("adjacency.snapshot.postings.meta");
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		var source = new LmdbStore(dir, config(false).setInlineLiterals(false));
+		var repo = new SailRepository(source);
+		try (var c = repo.getConnection()) {
+			var vf = c.getValueFactory();
+			var labels = vf.createIRI("urn:label");
+			var titles = vf.createIRI("urn:title");
+			var small = vf.createIRI("urn:small");
+			var subject = vf.createIRI("urn:s");
+			c.begin();
+			for (int i = 0; i <= N; i++) {
+				if (i == 10000) {
+					// Reserve a real interior hole in the label ID span for an independent compact owner.
+					c.add(subject, small, vf.createLiteral("Tromsø", "en"));
+				}
+				var label = vf.createLiteral(i == 0 ? "erer" : "ordinary-" + i, "en");
+				c.add(subject, labels, label);
+				c.add(subject, titles, label);
+			}
+			c.add(vf.createIRI("urn:second"), titles, vf.createLiteral("erer", "en"));
+			c.add(subject, titles, vf.createBNode("er"));
+			for (int i = 1; i < 16; i++) {
+				c.add(subject, small, vf.createLiteral("word " + i, "en"));
+			}
+			c.commit();
+
+			var backing = source.getBackingStore();
+			var values = backing.valueStore();
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			var files = new LmdbSnapshotFiles(root, account);
+			var lineage = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1);
+					var dictionary = values.tryLexicalBuildSnapshot();
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, 1, null, projection, values::literalDatatypeIds)) {
+				assertTrue(LmdbLexicalBuildCoordinator.rebuild(base, dictionary, account).startsWith("ready"));
+				assertTrue(base.summaries().hasRankTable());
+				assertTrue(base.summaries().hasCompactPostings());
+				parent = otherVersion(metadata, files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work()));
+				companion = files.saveRecovered(base, parent);
+			}
+			// Seed a replacement companion containing ordinary owners alongside compact and rank records.
+			// Alter only its ordinary stamp before sealing the pair for the first time.
+			var work = new LmdbSnapshotFiles.Work();
+			work.allowPostingRefusal = true;
+			try (var restored = files.load(parent, lineage, 0, LmdbAdjacencyCoverage.full(), 1L << 20, projection,
+					work);
+					var dictionary = values.tryLexicalBuildSnapshot()) {
+				assertTrue(files.loadRecovered(parent, companion, restored, work, account));
+				var status = LmdbPostingRepair.rebuild(restored, dictionary, account, () -> true);
+				assertTrue(status.startsWith("ready, postingRepairKeys=" + (2 * (N + 1)) + ","), status);
+				companion = files.saveRecovered(restored, parent);
+			}
+			byte[] reference = files.saveReference(differentPostings(side, companion, true));
+			assertFalse(Arrays.equals(reference, new byte[32]));
+			values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+		var bodyKey = LmdbSnapshotFileKey.read(payload);
+		var metaKey = LmdbSnapshotFileKey.read(metadata);
+		var sideKey = LmdbSnapshotFileKey.read(side);
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+		for (int pass = 0; pass < 3; pass++) {
+			System.setProperty(REQUIRE_EXISTING, Boolean.toString(pass > 0));
+			checkMixedRankRestore(pass == 0);
+			assertEquals(bodyKey, LmdbSnapshotFileKey.read(payload));
+			assertEquals(metaKey, LmdbSnapshotFileKey.read(metadata));
+			var next = LmdbSnapshotFileKey.read(side);
+			assertEquals(pass > 0, sideKey.equals(next));
+			sideKey = next;
+		}
+	}
+
+	private void checkMixedRankRestore(boolean repair) throws Exception {
+		var store = new LmdbStore(dir, config(true).setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			assertTrue(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
+			direct = store.getBackingStore().directAdjacencyStore();
+			assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+			var base = direct.applierStateForTest().base();
+			base.awaitLexicalForTest();
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			var diagnostics = base.lexicalDiagnostics();
+			if (repair) {
+				assertTrue(diagnostics.contains("postingRepairKeys=" + (2 * (N + 1)) + ","), diagnostics);
+			} else {
+				assertTrue(diagnostics.contains("lexical=restored"), diagnostics);
+				assertFalse(diagnostics.contains("postingRepairReads="), diagnostics);
+			}
+			var values = store.getBackingStore().valueStore();
+			var vf = c.getValueFactory();
+			int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long labels = base.bindPredicate(values.getId(vf.createIRI("urn:label")));
+			long small = base.bindPredicate(values.getId(vf.createIRI("urn:small")));
+			var characters = base.eager(labels, incoming).characters;
+			assertTrue(characters.hasTrigrams());
+			var ranks = characters.literalRanks();
+			assertNotNull(ranks);
+			var hole = values.getId(vf.createLiteral("Tromsø", "en"));
+			assertEquals(-1, ranks.rank(hole));
+			assertEquals(N, ranks.rank(values.getId(vf.createLiteral("ordinary-" + N, "en"))));
+			var compact = base.eager(small, incoming).characters;
+			assertTrue(compact.hasCompactPostings());
+			assertArrayEquals(new long[] { hole }, compact.candidates("msø", false));
+			long titles = values.getId(vf.createIRI("urn:title"));
+			try (var pin = direct.acquire(base.baseRevision());
+					var view = direct.adjacency(pin, titles, false, true)) {
+				long er = 0x6000_0000_0000_0000L | (5L << 6) | 18L;
+				assertEquals(2, view.trigramCount(er));
+				assertEquals(-1, view.trigramCount(er | (1L << 12)));
+			}
+			assertTrue(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS));
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.memoryAccount().totalChargedBytes());
+	}
 }
