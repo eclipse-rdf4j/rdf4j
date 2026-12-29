@@ -966,6 +966,7 @@ final class LmdbNativeFactorizedRows {
 		boolean adaptiveSuffixFailed;
 		boolean closed;
 
+		private static final int UNPRODUCTIVE_PREFIX_ROWS = 512;
 		private boolean checkSubjects;
 		private int subjectSlot;
 		private int subjectsChecked;
@@ -980,23 +981,26 @@ final class LmdbNativeFactorizedRows {
 			this.prefix = prefix;
 		}
 
+		private boolean mayScreenSubjects() {
+			// Price at most three branches, with at least two independent lexical filters.
+			return owner.flatCount == 1 && owner.branches.length >= 2 && owner.branches.length <= 3
+					&& owner.plan.filters.length >= 2 && owner.plan.filters.length <= owner.branches.length
+					&& owner.derived.order[0] instanceof PatternPlan driver
+					&& driver.s.hasSlot() && !driver.s.isConstant() && driver.p.isConstant() && driver.o.isConstant()
+					&& LmdbNativeLexicalCandidates.Start.reorderable(row) && !row.hashedExpressionDomains
+					&& LmdbAdjacencyAggregatePlan.enabled() && LmdbNativeStructuralPlan.cleanInput(row);
+		}
+
 		// A mandatory label must exist whether it is projected or only contributes to
 		// multiplicity. Surviving subjects still enumerate or count every matching label.
-		private void screenSubjects() throws IOException {
-			// Price at most three branches, with at least two independent lexical filters.
+		private void screenSubjects(int consumed) throws IOException {
 			int remainingFilters = owner.plan.filters.length;
-			if (owner.flatCount != 1 || owner.branches.length < 2 || owner.branches.length > 3
-					|| remainingFilters < 2 || remainingFilters > owner.branches.length
-					|| !(owner.derived.order[0] instanceof PatternPlan driver)
-					|| !driver.s.hasSlot() || driver.s.isConstant() || !driver.p.isConstant() || !driver.o.isConstant()
-					|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || row.hashedExpressionDomains
-					|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
-				return;
-			}
+			var driver = (PatternPlan) owner.derived.order[0];
 			long rows = driver.population.objectDegree();
-			if (rows <= 4096) {
+			if (rows <= 4096L + consumed) {
 				return;
 			}
+			rows -= consumed;
 			var metadata = row.source.accessMetadata();
 			if (metadata == null || metadata.scope() == null) {
 				return;
@@ -1093,9 +1097,18 @@ final class LmdbNativeFactorizedRows {
 
 		@Override
 		public boolean next() throws IOException {
+			int delay = 0;
 			if (!closed && checkSubjects) {
 				checkSubjects = false;
-				screenSubjects();
+				if (mayScreenSubjects()) {
+					// Keep the trial local to the first next() call. A productive prefix
+					// returns immediately and never pays to open an extra posting.
+					if (row.remainingDemand().bounded()) {
+						delay = UNPRODUCTIVE_PREFIX_ROWS + 1;
+					} else {
+						screenSubjects(0);
+					}
+				}
 			}
 			nextLoop: while (!closed) {
 				if (ordinarySuffix != null) {
@@ -1126,6 +1139,9 @@ final class LmdbNativeFactorizedRows {
 						owner.recordEngagement();
 					}
 					return false;
+				}
+				if (delay != 0 && --delay == 0 && !sawRefusal) {
+					screenSubjects(UNPRODUCTIVE_PREFIX_ROWS);
 				}
 				if (subjects != null) {
 					row.cancellation.poll(++subjectsChecked);

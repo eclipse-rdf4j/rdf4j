@@ -311,6 +311,9 @@ class LmdbNativeNestedPostingTest {
 					var item = vf.createIRI("urn:i" + i);
 					var value = vf.createIRI("urn:tag" + i);
 					connection.add(item, tag, value);
+					if (i == 4096) {
+						connection.add(item, label, vf.createLiteral("Jasper"));
+					}
 					if (i == 128) {
 						connection.add(item, tag, value, graph);
 						connection.add(item, label, vf.createLiteral("QuArtZ", "en"), graph);
@@ -478,6 +481,21 @@ class LmdbNativeNestedPostingTest {
 					reporter);
 			assertThat(clipped.toString()).doesNotContain("lexicalCandidateScansActual=");
 			assertThat(budget.usedBytes()).isZero();
+			String sparse = projected.replace("quartz", "jasper");
+			var late = reference(generic, sparse);
+			assertThat(late).hasSize(2);
+			assertThat(late.getFirst()).isEqualTo(late.getLast());
+			for (String route : List.of("auto", "factorizedRows")) {
+				var stop = verifyLate(actual, sparse + " LIMIT 1", late.subList(0, 1), route, reporter);
+				assertThat(metric(stop.toGenericPlanNode(), "lexicalSubjectTrialsActual")).isOne();
+				assertThat(budget.usedBytes()).isZero();
+				var delayed = verifyLate(actual, sparse + " LIMIT 25", late, route, reporter);
+				assertThat(delayed.toString()).contains("strategy: factorizedRows");
+				var proof = delayed.toGenericPlanNode();
+				assertThat(metric(proof, "lexicalSubjectTrialsActual")).isOne();
+				assertThat(metric(proof, "lexicalSubjectRejectsActual")).isGreaterThan(6000L);
+				assertThat(budget.usedBytes()).isZero();
+			}
 			String ordered = projected + " ORDER BY ?item ?label ?tag";
 			try (var rows = actual.prepareTupleQuery(ordered).evaluate()) {
 				assertThat(QueryResults.asList(rows)).containsExactlyElementsOf(reference(generic, ordered));
