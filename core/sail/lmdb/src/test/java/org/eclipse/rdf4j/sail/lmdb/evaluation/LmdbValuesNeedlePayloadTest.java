@@ -66,6 +66,17 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	void countsIndependentOwnersWithoutExpandingRequestContexts(@TempDir File directory) {
+		withData(directory, data -> {
+			// 32 owners times two request contexts, plus a second request for both needles.
+			String owners = "?request <urn:manyOwners> ?owner . ";
+			check(data, owners + SEARCH + LABEL + STR_FILTER, 32 * 2 * 4 + 7, PostingUse.COUNT_ONLY);
+			check(data, LABEL + SEARCH + owners + STR_FILTER.replace("CONTAINS", "STRSTARTS"),
+					32 * 2 * 3 + 4, PostingUse.COUNT_ONLY);
+		});
+	}
+
+	@Test
 	void joinedStrRetainsResidualBoundaryTests(@TempDir File directory) {
 		withData(directory, data -> {
 			check(data, SEARCH + OWNERS + LABEL + STR_FILTER.replace("CONTAINS", "STRSTARTS"), 17);
@@ -653,6 +664,11 @@ class LmdbValuesNeedlePayloadTest {
 				}
 				connection.add(vf.createIRI("urn:invalid"), search, vf.createLiteral(17));
 				var owner = vf.createIRI("urn:owner");
+				var many = vf.createIRI("urn:manyOwners");
+				for (int i = 0; i < 32; i++) {
+					connection.add(first, many, vf.createIRI("urn:owner" + i));
+				}
+				connection.add(second, many, b);
 				connection.add(first, owner, a);
 				connection.add(first, owner, a, graph);
 				connection.add(second, owner, b);

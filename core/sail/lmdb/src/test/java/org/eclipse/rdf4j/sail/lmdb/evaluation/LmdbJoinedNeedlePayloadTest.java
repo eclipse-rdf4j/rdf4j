@@ -22,6 +22,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +63,13 @@ class LmdbJoinedNeedlePayloadTest {
 	private static final String LABEL = "?s <urn:label> ?o . ";
 	private static final String OWNER = "?request <urn:owner> ?owner . ";
 	private static final String FILTER = "FILTER(CONTAINS(LCASE(STR(?o)), ?needle))";
+
+	@ParameterizedTest
+	@ValueSource(strings = { "degree", "degreeOverflow" })
+	void countUsesOwnerDegreesInEitherDirection(String mode) throws Exception {
+		checkExpansion(mode, false);
+		checkExpansion(mode, true);
+	}
 
 	@ParameterizedTest
 	@ValueSource(strings = { "full", "oversize", "gap", "cancel", "alias" })
@@ -147,6 +155,10 @@ class LmdbJoinedNeedlePayloadTest {
 		when(label.lexicalCandidates("helm", false)).thenReturn(new long[] { 201 });
 		when(label.find(201)).thenReturn(4L);
 		when(label.size(4)).thenReturn(1L);
+		if (mode.startsWith("degree")) {
+			when(owner.size(3)).thenReturn(mode.equals("degree") ? Long.MAX_VALUE - 63 : Long.MAX_VALUE - 62);
+			when(label.size(4)).thenReturn(2L);
+		}
 		when(label.neighborAt(4, 0)).thenReturn(301L);
 		var expr = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")), Var.of("needle"));
 		var plan = NativeScalarPlan.create(expr, slots::get, NativeScalarPlan.ResultKind.BOOLEAN, false, 6L,
@@ -184,7 +196,18 @@ class LmdbJoinedNeedlePayloadTest {
 		}
 		var join = new MultiJoinPlan(children, new MaskedFilter[] { new MaskedFilter(filter, 6L) });
 		var before = row.slots.clone();
-		if (mode.equals("cancel") || mode.equals("cancelSibling")) {
+		if (mode.startsWith("degree")) {
+			var total = LmdbNativeLexicalCandidates.NeedleValues.count(join, row);
+			if (mode.equals("degree")) {
+				assertThat(total).isEqualTo(BigInteger.valueOf(Long.MAX_VALUE).shiftLeft(1));
+				verify(label).close();
+				verify(postings).close();
+			} else {
+				assertThat(total).isNull();
+			}
+			verify(owner, never()).neighborAt(anyLong(), anyLong());
+			verify(label, never()).neighborAt(anyLong(), anyLong());
+		} else if (mode.equals("cancel") || mode.equals("cancelSibling")) {
 			assertThatThrownBy(() -> LmdbNativeLexicalCandidates.NeedleValues.open(join, row))
 					.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 							signal -> assertThat(row.cancellation.owns(signal)).isTrue());
@@ -209,7 +232,7 @@ class LmdbJoinedNeedlePayloadTest {
 			verify(label).lexicalCandidates("quar", false);
 			verify(label).close();
 			verify(postings).close();
-		} else if (!mode.equals("full")) {
+		} else if (!mode.equals("full") && !mode.equals("degree")) {
 			verify(postings, never()).adjacency(11, false);
 		}
 		if (mode.equals("alias")) {

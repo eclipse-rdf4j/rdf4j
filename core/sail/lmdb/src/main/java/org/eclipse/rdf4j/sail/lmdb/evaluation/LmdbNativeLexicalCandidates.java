@@ -1703,7 +1703,7 @@ final class LmdbNativeLexicalCandidates {
 				}
 				if (right != null) {
 					return open(left, right, selected == null ? link : selected, tail, condition.filter, condition.mask,
-							row, countOnly && selected != null);
+							row, countOnly && tail == null);
 				}
 			}
 			return null;
@@ -1789,8 +1789,8 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			// COUNT(*) never needs the independent payload columns. Keep only a weight per term.
-			// A selected table still needs the request key and width for admission and probing.
-			long payload = weightedRequests && !(prefix instanceof ValuesPlan) ? 0 : produced & ~needleMask;
+			// A mandatory prefix still needs the request key for admission and probing.
+			long payload = weightedRequests && prefix == null ? 0 : produced & ~needleMask;
 			int requestSlot = payload == 0 ? -1 : Long.numberOfTrailingZeros(payload);
 			PatternPlan link = prefix instanceof PatternPlan edge ? edge : null;
 			ValuesPlan selected = prefix instanceof ValuesPlan table ? table : null;
@@ -1914,7 +1914,7 @@ final class LmdbNativeLexicalCandidates {
 			return addTerm(id, occurrence, 1);
 		}
 
-		private boolean addTerm(long id, int occurrence, int copies) {
+		private boolean addTerm(long id, int occurrence, long copies) {
 			int term = 0;
 			while (term < size && terms[term] != id) {
 				term++;
@@ -1929,6 +1929,9 @@ final class LmdbNativeLexicalCandidates {
 				linked.add(term, occurrence);
 			}
 			if (weightedRequests || linked != null) {
+				if (copies > Long.MAX_VALUE - occurrences[term]) {
+					return false;
+				}
 				occurrences[term] += copies;
 			} else {
 				occurrences[term] |= 1L << occurrence;
@@ -1962,16 +1965,24 @@ final class LmdbNativeLexicalCandidates {
 				}
 				long width = links.size(owners);
 				long count = outgoing.size(values);
-				if (width <= 0 || count <= 0 || count > (Long.SIZE - inputs) / width) {
+				// Without projected owners or a further edge, only the needle rows are visited.
+				long visits = weightedRequests ? 1 : width;
+				if (width <= 0 || count <= 0 || count > (Long.SIZE - inputs) / visits) {
 					return false;
 				}
-				inputs += (int) (width * count);
+				inputs += (int) (visits * count);
 				// A sibling depends only on the request. Share its lookup, never its multiplicity.
 				long siblingRun = sibling ? next.find(request) : 0;
 				for (int i = 0; i < count; i++) {
 					long id = outgoing.neighborAt(values, i);
 					if (ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
 						return false;
+					}
+					if (weightedRequests) {
+						if (!addTerm(id, 0, width)) {
+							return false;
+						}
+						continue;
 					}
 					for (int j = 0; j < width; j++) {
 						long owner = links.neighborAt(owners, j);
@@ -2138,7 +2149,7 @@ final class LmdbNativeLexicalCandidates {
 					if (weight <= 0) {
 						return false;
 					}
-					if (weightedRequests) {
+					if (weightedRequests && links == null) {
 						// The request subject is independent of the labels and the residual. All its
 						// visible statements, including copies in different contexts, contribute.
 						terms[size] = id;
@@ -2166,6 +2177,13 @@ final class LmdbNativeLexicalCandidates {
 							return false;
 						}
 						long count = links.size(run);
+						if (weightedRequests) {
+							if (count < 0 || count > Long.MAX_VALUE - occurrences[size]) {
+								return false;
+							}
+							occurrences[size] += count;
+							continue;
+						}
 						if (count < 0 || count > Long.SIZE - used) {
 							return false;
 						}
