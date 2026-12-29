@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
@@ -197,13 +198,28 @@ class LmdbNativeFatalErrorPreservationTest {
 			ValueFactory factory = connection.getValueFactory();
 			addOptionalConditionInput(connection, factory.createLiteral("not-an-integer", XSD.INTEGER));
 			for (boolean inUnion : List.of(false, true)) {
-				var query = connection.prepareTupleQuery(optionalConditionQuery(aggregate, inUnion,
-						"SUBSTR('x', ?o) = 'x'"));
-				assertThatThrownBy(() -> QueryResults.asList(query.evaluate()))
-						.as("inUnion=%s", inUnion)
-						.isInstanceOf(NumberFormatException.class);
+				String sparql = optionalConditionQuery(aggregate, inUnion, "SUBSTR('x', ?o) = 'x'");
+				assertEmptyOptionalProjection(connection, aggregate, sparql);
+				try (var injected = new FatalSubstringFixture()) {
+					assertThatThrownBy(() -> QueryResults.asList(connection.prepareTupleQuery(injected.inject(sparql))
+							.evaluate())).as("inUnion=%s", inUnion).isSameAs(injected.failure);
+					assertThat(injected.failures).hasValue(1);
+				}
 			}
 		}
+	}
+
+	private static void assertEmptyOptionalProjection(RepositoryConnection connection, boolean aggregate,
+			String sparql) {
+		assertThat(QueryResults.asList(connection.prepareTupleQuery(sparql).evaluate())).singleElement()
+				.satisfies(row -> {
+					if (aggregate) {
+						assertThat(row.getValue("n"))
+								.isEqualTo(connection.getValueFactory().createLiteral("0", XSD.INTEGER));
+					} else {
+						assertThat(row.hasBinding("x")).isFalse();
+					}
+				});
 	}
 
 	private static void addOptionalConditionInput(RepositoryConnection connection, Value input) {
@@ -255,8 +271,17 @@ class LmdbNativeFatalErrorPreservationTest {
 					.containsExactlyInAnyOrder(valid, invalid, typeError);
 			assertThat(query.explain(Explanation.Level.Optimized).toString())
 					.contains("NativeRows(arg=OptionalConditionCheck(left=Pattern(", "right=Pattern(");
-			connection.add(invalid, right, factory.createLiteral(1));
-			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+			try (var injected = new FatalSubstringFixture()) {
+				var faulty = connection.prepareTupleQuery(injected.inject(sparql));
+				assertThat(QueryResults.asList(faulty.evaluate())).extracting(row -> row.getValue("s"))
+						.containsExactlyInAnyOrder(valid, invalid, typeError);
+				assertThat(injected.failures).hasValue(0);
+				connection.add(invalid, right, factory.createLiteral(1));
+				assertThat(QueryResults.asList(query.evaluate())).extracting(row -> row.getValue("s"))
+						.containsExactlyInAnyOrder(valid, invalid, typeError);
+				assertThatThrownBy(() -> QueryResults.asList(faulty.evaluate())).isSameAs(injected.failure);
+				assertThat(injected.failures).hasValue(1);
+			}
 		}
 	}
 
@@ -274,13 +299,14 @@ class LmdbNativeFatalErrorPreservationTest {
 			IRI excluded = factory.createIRI("urn:rdf4j:test:optional-excluded");
 			connection.add(subject, excluded, factory.createLiteral(1));
 			connection.add(subject, excluded, factory.createLiteral(2));
-			var query = connection.prepareTupleQuery("""
+			String sparql = """
 					PREFIX : <urn:rdf4j:test:>
 					SELECT (COUNT(DISTINCT ?s) AS ?count) WHERE {
 					  ?s :optional-p ?o
 					  OPTIONAL { %s FILTER(SUBSTR('x', ?o) = 'x') }
 					}
-					""".formatted(rightOperand));
+					""".formatted(rightOperand);
+			var query = connection.prepareTupleQuery(sparql);
 			assertThat(QueryResults.asList(query.evaluate())).extracting(row -> row.getValue("count"))
 					.containsExactly(factory.createLiteral("1", XSD.INTEGER));
 			String plan = query.explain(Explanation.Level.Optimized).toString();
@@ -289,8 +315,17 @@ class LmdbNativeFatalErrorPreservationTest {
 			} else {
 				assertThat(plan).doesNotContain("OptionalConditionCheck(");
 			}
-			connection.add(subject, left, factory.createLiteral("not-an-integer", XSD.INTEGER));
-			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+			try (var injected = new FatalSubstringFixture()) {
+				var faulty = connection.prepareTupleQuery(injected.inject(sparql));
+				assertThat(QueryResults.asList(faulty.evaluate())).extracting(row -> row.getValue("count"))
+						.containsExactly(factory.createLiteral("1", XSD.INTEGER));
+				assertThat(injected.failures).hasValue(0);
+				connection.add(subject, left, factory.createLiteral("not-an-integer", XSD.INTEGER));
+				assertThat(QueryResults.asList(query.evaluate())).extracting(row -> row.getValue("count"))
+						.containsExactly(factory.createLiteral("1", XSD.INTEGER));
+				assertThatThrownBy(() -> QueryResults.asList(faulty.evaluate())).isSameAs(injected.failure);
+				assertThat(injected.failures).hasValue(1);
+			}
 		}
 	}
 
@@ -298,7 +333,7 @@ class LmdbNativeFatalErrorPreservationTest {
 	void duplicateInsensitiveOptionalStillEvaluatesLaterRightConditionWithNullableInput() {
 		try (RepositoryConnection connection = open(false)) {
 			addOptionalDriver(connection);
-			var query = connection.prepareTupleQuery("""
+			String sparql = """
 					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 					PREFIX : <urn:rdf4j:test:>
 					SELECT DISTINCT ?s WHERE {
@@ -309,9 +344,16 @@ class LmdbNativeFatalErrorPreservationTest {
 					    FILTER(SUBSTR('x', ?o) = 'x')
 					  }
 					}
-					""");
+					""";
+			var query = connection.prepareTupleQuery(sparql);
 			assertThat(query.explain(Explanation.Level.Optimized).toString()).doesNotContain("OptionalConditionCheck(");
-			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+			assertThat(QueryResults.asList(query.evaluate())).extracting(row -> row.getValue("s"))
+					.containsExactly(connection.getValueFactory().createIRI("urn:rdf4j:test:optional-s"));
+			try (var injected = new FatalSubstringFixture()) {
+				assertThatThrownBy(() -> QueryResults.asList(connection.prepareTupleQuery(injected.inject(sparql))
+						.evaluate())).isSameAs(injected.failure);
+				assertThat(injected.failures).hasValue(1);
+			}
 		}
 	}
 
@@ -331,7 +373,7 @@ class LmdbNativeFatalErrorPreservationTest {
 			connection.add(invalid, left, factory.createLiteral("not-an-integer", XSD.INTEGER));
 			connection.add(valid, right, factory.createLiteral(1));
 			connection.add(valid, right, factory.createLiteral(2));
-			var query = connection.prepareTupleQuery("""
+			String sparql = """
 					PREFIX : <urn:rdf4j:test:>
 					SELECT ?s ?match WHERE {
 					  ?s :optional-p ?o
@@ -340,15 +382,23 @@ class LmdbNativeFatalErrorPreservationTest {
 					    FILTER(SUBSTR('x', ?o) = 'x')
 					  }
 					}
-					""".formatted(subqueryBody));
+					""".formatted(subqueryBody);
+			var query = connection.prepareTupleQuery(sparql);
 			var rows = QueryResults.asList(query.evaluate());
 			assertThat(rows.stream().filter(row -> valid.equals(row.getValue("s"))))
 					.extracting(row -> row.getValue("match"))
 					.containsExactlyInAnyOrder(factory.createLiteral(1), factory.createLiteral(2));
 			assertThat(rows.stream().filter(row -> invalid.equals(row.getValue("s")))).singleElement()
 					.satisfies(row -> assertThat(row.hasBinding("match")).isFalse());
-			connection.add(invalid, right, factory.createLiteral(1));
-			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+			try (var injected = new FatalSubstringFixture()) {
+				var faulty = connection.prepareTupleQuery(injected.inject(sparql));
+				assertThat(QueryResults.asList(faulty.evaluate())).containsExactlyInAnyOrderElementsOf(rows);
+				assertThat(injected.failures).hasValue(0);
+				connection.add(invalid, right, factory.createLiteral(1));
+				assertThat(QueryResults.asList(query.evaluate())).containsExactlyInAnyOrderElementsOf(rows);
+				assertThatThrownBy(() -> QueryResults.asList(faulty.evaluate())).isSameAs(injected.failure);
+				assertThat(injected.failures).hasValue(1);
+			}
 		}
 	}
 
@@ -362,7 +412,7 @@ class LmdbNativeFatalErrorPreservationTest {
 			connection.add(factory.createIRI("urn:rdf4j:test:optional-incompatible"), right,
 					factory.createLiteral("not-an-integer", XSD.INTEGER));
 			// Compile directly so the subquery and its separate OPTIONAL condition both reach lexical replay planning.
-			var parsed = new SPARQLParser().parseQuery("""
+			String sparql = """
 					PREFIX : <urn:rdf4j:test:>
 					SELECT ?match WHERE {
 					  ?s :optional-p ?o
@@ -371,16 +421,30 @@ class LmdbNativeFatalErrorPreservationTest {
 					    FILTER(SUBSTR('x', ?match) = 'x')
 					  }
 					}
-					""", null);
-			try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
-				var source = new SailDatasetTripleTermSource(factory, dataset);
-				var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L,
-						new EvaluationStatistics(), false);
-				var step = strategy.precompile(parsed.getTupleExpr());
-				assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
-						.extracting(row -> row.getValue("match"))
+					""";
+			try (var injected = new FatalSubstringFixture()) {
+				for (String query : List.of(sparql, injected.inject(sparql))) {
+					assertThat(directRows(factory, query)).extracting(row -> row.getValue("match"))
+							.containsExactly(factory.createLiteral(1));
+					assertThat(injected.failures).hasValue(0);
+				}
+				connection.add(factory.createIRI("urn:rdf4j:test:optional-s"), right,
+						factory.createLiteral("not-an-integer", XSD.INTEGER));
+				assertThat(directRows(factory, sparql)).extracting(row -> row.getValue("match"))
 						.containsExactly(factory.createLiteral(1));
+				assertThatThrownBy(() -> directRows(factory, injected.inject(sparql))).isSameAs(injected.failure);
+				assertThat(injected.failures).hasValue(1);
 			}
+		}
+	}
+
+	private List<BindingSet> directRows(ValueFactory factory, String sparql) {
+		var parsed = new SPARQLParser().parseQuery(sparql, null);
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = new SailDatasetTripleTermSource(factory, dataset);
+			var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false);
+			var step = strategy.precompile(parsed.getTupleExpr());
+			return QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()));
 		}
 	}
 
@@ -471,8 +535,12 @@ class LmdbNativeFatalErrorPreservationTest {
 					factory.createIRI("urn:rdf4j:test:optional-p"), factory.createLiteral(lexicalValue, XSD.INTEGER));
 			String sparql = "SELECT DISTINCT ?x WHERE { " + OPTIONAL_LEFT_PATTERN
 					+ " OPTIONAL { VALUES ?x { UNDEF } FILTER(SUBSTR(STR(?s), ?o) = STR(?s)) } }";
-			assertThatThrownBy(() -> QueryResults.asList(connection.prepareTupleQuery(sparql).evaluate()))
-					.isInstanceOf(NumberFormatException.class);
+			assertEmptyOptionalProjection(connection, false, sparql);
+			try (var injected = new FatalSubstringFixture()) {
+				assertThatThrownBy(() -> QueryResults.asList(connection.prepareTupleQuery(injected.inject(sparql))
+						.evaluate())).isSameAs(injected.failure);
+				assertThat(injected.failures).hasValue(1);
+			}
 		}
 	}
 

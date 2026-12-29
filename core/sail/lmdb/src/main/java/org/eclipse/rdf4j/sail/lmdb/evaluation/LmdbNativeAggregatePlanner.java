@@ -2341,7 +2341,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		List<ValueExpr> arguments = call.getArgs();
 		if (implementation.getClass() == Substring.class && (arguments.size() == 2 || arguments.size() == 3)) {
-			// SUBSTR wraps length conversion and substring bounds errors. Start conversion can throw unchecked.
+			// Keep the existing conservative discard proof for SUBSTR's start operand.
 			return hasSafeSubstringStart(knownOptionalValue(arguments.get(1)));
 		}
 		return false;

@@ -12,14 +12,25 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.DrainGuardPlan.Trigger;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePlanExecutionProfile.Mode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -188,6 +199,94 @@ class LmdbNativeOptionalConditionCostTest {
 			assertThat(LmdbNativeCostVectors.rows(plan, row, 0L)).isEqualTo(2D);
 		} finally {
 			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void fatalConditionIsReachedOnlyAfterACompatibleWitnessAndOnlyOnce() throws IOException {
+		RowState row = LmdbNativeCostVectorsTest.row(100_000L);
+		AtomicInteger calls = new AtomicInteger();
+		var failure = new IllegalStateException("unchecked condition failure");
+		NativeBooleanFilter condition = state -> {
+			calls.incrementAndGet();
+			throw failure;
+		};
+		try {
+			assertThat(drain(check(values(3), values(0), condition), row)).isEqualTo(3L);
+			assertThat(calls).hasValue(0);
+			assertThat(drain(check(values(3), values(10), state -> false, condition), row)).isEqualTo(3L);
+			assertThat(calls).hasValue(0);
+			// Reaching the second driver with a witness is still observable even if the projected row was
+			// already produced. Fanout must not cause extra checks of an invariant condition.
+			Counters witness = new Counters();
+			AtomicInteger checked = new AtomicInteger();
+			var plan = check(values(3), source(100, 1, witness, true), state -> {
+				if (checked.incrementAndGet() == 2) {
+					return condition.accept(state);
+				}
+				return true;
+			});
+			try (RowCursor cursor = plan.open(row)) {
+				assertThat(cursor.next()).isTrue();
+				assertThat(checked).hasValue(1);
+				assertThat(witness.rows).isEqualTo(1);
+				assertThatThrownBy(cursor::next).isSameAs(failure);
+				assertThat(checked).hasValue(2);
+				assertThat(calls).hasValue(1);
+				assertThat(witness.rows).isEqualTo(2);
+			}
+			assertThat(witness.closes).isEqualTo(2);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void patternWitnessSkipsUnmatchedDriverAndPreservesFatalCondition(@TempDir Path directory) throws IOException {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc,ospc"));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var missing = factory.createIRI("urn:missing");
+			var matched = factory.createIRI("urn:matched");
+			var predicate = factory.createIRI("urn:right");
+			connection.add(missing, factory.createIRI("urn:other"), factory.createLiteral(0));
+			connection.add(matched, predicate, factory.createLiteral(1));
+			connection.add(matched, predicate, factory.createLiteral(2));
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				var layout = new NativeSlotLayout(Map.of("s", 0, "m", 1), null);
+				layout.freeze(List.of("s", "m"));
+				var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+				Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
+				row.recomputeBoundMask();
+				assertThat(source.idOf(missing)).isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+				assertThat(source.idOf(matched)).isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+				SlotPlan left = new ValuesPlan(new ValuesRow[] {
+						new ValuesRow(new int[] { 0 }, new long[] { source.idOf(missing) }),
+						new ValuesRow(new int[] { 0 }, new long[] { source.idOf(matched) }) });
+				var right = new PatternPlan(Term.slot(0), Term.constant(source.idOf(predicate)), Term.slot(1),
+						Term.unbound(), ContextConstraint.UNRESTRICTED, false, 2D);
+				AtomicInteger calls = new AtomicInteger();
+				var failure = new IllegalStateException("unchecked pattern condition failure");
+				var plan = check(left, right, state -> {
+					calls.incrementAndGet();
+					assertThat(state.slots[0]).isEqualTo(source.idOf(matched));
+					assertThat(state.boundMask() & 2L).isEqualTo(2L);
+					throw failure;
+				});
+				try (var cursor = plan.open(row)) {
+					assertThat(cursor.next()).isTrue();
+					assertThat(calls).hasValue(0);
+					assertThatThrownBy(cursor::next).isSameAs(failure);
+					assertThat(calls).hasValue(1);
+					assertThat(row.boundMask() & 2L).isZero();
+				} finally {
+					row.memoryScope.close();
+				}
+			}
+		} finally {
+			repository.shutDown();
 		}
 	}
 

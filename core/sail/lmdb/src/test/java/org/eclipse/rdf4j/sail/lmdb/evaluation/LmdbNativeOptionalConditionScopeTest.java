@@ -21,6 +21,7 @@ import java.util.List;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
@@ -53,23 +54,25 @@ class LmdbNativeOptionalConditionScopeTest {
 			connection.add(factory.createIRI("urn:b"), factory.createIRI("urn:q"), factory.createLiteral(1));
 			// Direct precompilation leaves the condition on the join. A FILTER relocated to the right by
 			// optimization can only be evaluated after a match, which is covered by the repository tests.
-			var parsed = new SPARQLParser().parseQuery("""
+			String sparql = """
 					SELECT %s WHERE {
 					  ?s <urn:p> ?o
 					  OPTIONAL { ?s <urn:q> ?m FILTER(SUBSTR('x', ?o) = 'x') }
 					}
-					""".formatted(projection), null);
-			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+					""".formatted(projection);
+			try (var injected = new FatalSubstringFixture();
+					var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 				var source = new SailDatasetTripleTermSource(factory, dataset);
 				for (var strategy : List.of(new DefaultEvaluationStrategy(source, null),
 						new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false))) {
-					var step = strategy.precompile(parsed.getTupleExpr().clone());
-					assertThatThrownBy(() -> QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
+					assertLeftProjection(factory, projection, evaluate(strategy, sparql));
+					assertThatThrownBy(() -> evaluate(strategy, injected.inject(sparql)))
 							.as(strategy.getClass().getSimpleName())
-							.isInstanceOf(NumberFormatException.class);
+							.isSameAs(injected.failure);
+					assertThat(injected.failures.getAndSet(0)).isEqualTo(1);
 
 					// An independent union must first find a compatible right row.
-					var independent = new SPARQLParser().parseQuery("""
+					String independent = """
 							SELECT %s WHERE {
 							  ?s <urn:p> ?o
 							  OPTIONAL {
@@ -77,16 +80,10 @@ class LmdbNativeOptionalConditionScopeTest {
 							    FILTER(SUBSTR('x', ?o) = 'x')
 							  }
 							}
-							""".formatted(projection), null);
-					var replay = strategy.precompile(independent.getTupleExpr());
-					var rows = QueryResults.asList(replay.evaluate(EmptyBindingSet.getInstance()));
-					assertThat(rows).singleElement().satisfies(row -> {
-						if (projection.contains("?count")) {
-							assertThat(row.getValue("count")).isEqualTo(factory.createLiteral("1", XSD.INTEGER));
-						} else {
-							assertThat(row.getValue("s")).isEqualTo(factory.createIRI("urn:a"));
-						}
-					});
+							""".formatted(projection);
+					assertLeftProjection(factory, projection, evaluate(strategy, independent));
+					assertLeftProjection(factory, projection, evaluate(strategy, injected.inject(independent)));
+					assertThat(injected.failures).hasValue(0);
 				}
 			}
 		} finally {
@@ -105,26 +102,50 @@ class LmdbNativeOptionalConditionScopeTest {
 			connection.add(factory.createIRI("urn:a"), factory.createIRI("urn:p"),
 					factory.createLiteral("not-an-integer", XSD.INTEGER));
 			// Direct precompilation keeps the filter on the OPTIONAL condition, where it can fail before probing.
-			var parsed = new SPARQLParser().parseQuery("""
+			String sparql = """
 					SELECT %s WHERE {
 					  ?s <urn:p> ?o
 					  OPTIONAL { ?s <urn:absent> ?m FILTER(SUBSTR('x', ?o) = 'x') }
 					  FILTER(BOUND(?m))
 					}
-					""".formatted(projection), null);
-			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+					""".formatted(projection);
+			try (var injected = new FatalSubstringFixture();
+					var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 				var source = new SailDatasetTripleTermSource(factory, dataset);
 				for (var strategy : List.of(new DefaultEvaluationStrategy(source, null),
 						new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false))) {
-					var step = strategy.precompile(parsed.getTupleExpr().clone());
-					assertThatThrownBy(() -> QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
+					var rows = evaluate(strategy, sparql);
+					if (projection.contains("?count")) {
+						assertThat(rows).singleElement()
+								.satisfies(row -> assertThat(row.getValue("count"))
+										.isEqualTo(factory.createLiteral("0", XSD.INTEGER)));
+					} else {
+						assertThat(rows).isEmpty();
+					}
+					assertThatThrownBy(() -> evaluate(strategy, injected.inject(sparql)))
 							.as(strategy.getClass().getSimpleName())
-							.isInstanceOf(NumberFormatException.class);
+							.isSameAs(injected.failure);
+					assertThat(injected.failures.getAndSet(0)).isEqualTo(1);
 				}
 			}
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static List<BindingSet> evaluate(DefaultEvaluationStrategy strategy, String sparql) {
+		var parsed = new SPARQLParser().parseQuery(sparql, null);
+		return QueryResults.asList(strategy.precompile(parsed.getTupleExpr()).evaluate(EmptyBindingSet.getInstance()));
+	}
+
+	private static void assertLeftProjection(ValueFactory factory, String projection, List<BindingSet> rows) {
+		assertThat(rows).singleElement().satisfies(row -> {
+			if (projection.contains("?count")) {
+				assertThat(row.getValue("count")).isEqualTo(factory.createLiteral("1", XSD.INTEGER));
+			} else {
+				assertThat(row.getValue("s")).isEqualTo(factory.createIRI("urn:a"));
+			}
+		});
 	}
 
 	@Test
