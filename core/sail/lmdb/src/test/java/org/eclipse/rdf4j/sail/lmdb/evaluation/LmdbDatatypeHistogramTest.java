@@ -405,6 +405,21 @@ public class LmdbDatatypeHistogramTest {
 		assertThat(LmdbNativeDatatypeHistogram.RUNS.get()).isEqualTo(before);
 	}
 
+	/** Only a group key that is the datatype of the literal is a datatype histogram. */
+	@Test
+	void literalsGroupedByAnotherVariableOfThePatternAreNotADatatypeHistogram() {
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		Map<String, Long> datatypes = openMixedRepository(0);
+		long literals = datatypes.values().stream().mapToLong(Long::longValue).sum();
+
+		assertThat(histogram("""
+				SELECT (?p AS ?datatype) (COUNT(*) AS ?literals) {
+				  ?s ?p ?o
+				  FILTER(isLiteral(?o))
+				}
+				GROUP BY ?p""")).isEqualTo(Map.of(EX + "p", literals));
+	}
+
 	@Test
 	public void histogramIncludesExactOverlayCommittedAfterBaseBuild() {
 		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");

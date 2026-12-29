@@ -3771,6 +3771,11 @@ final class LmdbNativeKernelLowering {
 				reason = reasonPrefix + "path-endpoint-maybe-null";
 				return false;
 			}
+			if (path.identity != null && (subject != null || object != null)) {
+				// PathExpand emits a known start without testing whether it is a node of the graph.
+				reason = reasonPrefix + "path-endpoint-graph-node";
+				return false;
+			}
 			if (subject != null && object == null && path.objSlot >= 0 && slotFresh(path.objSlot)) {
 				openDepth();
 				int adj = adjacency(step.predicate, true, false);

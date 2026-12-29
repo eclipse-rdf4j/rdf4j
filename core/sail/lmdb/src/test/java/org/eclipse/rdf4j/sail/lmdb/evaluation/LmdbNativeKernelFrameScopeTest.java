@@ -410,6 +410,22 @@ class LmdbNativeKernelFrameScopeTest {
 				.containsExactly(Integer.toString(expected.length));
 	}
 
+	/** The inner EXISTS can reject the rows of an arm, and the arm then has to end without a match. */
+	@ParameterizedTest(name = "{0} adjacency={1}")
+	@MethodSource("kernels")
+	void unionArmWhoseRowsFailANestedExistsIsNoMatch(String tier, boolean adjacency) throws Exception {
+		assertCounts(tier, adjacency, """
+				:a :p :b .
+				:b :r :c .
+				:d :p :e .
+				:e :r :f ; :p :g .
+				""",
+				"?s :p ?o . FILTER EXISTS { ?o :r ?x . { ?y :p ?o } UNION { ?o :p ?z . FILTER(?o = ?z) } "
+						+ "FILTER EXISTS { ?o :p ?w } }",
+				List.of("s", "o"),
+				"d e");
+	}
+
 	private void assertRowsAndCounts(String tier, boolean adjacency, String data, String pattern,
 			List<String> variables,
 			String... expected) throws Exception {

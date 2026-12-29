@@ -128,6 +128,8 @@ final class PathPlan implements SlotPlan {
 	final int objSlot;
 	final long objConst;
 	final boolean zeroLength;
+	/** Tests whether a bound endpoint is a node of the graph, or {@code null} when it needs no test. */
+	final ZeroLengthPathPlan identity;
 	final double staticEstimate;
 	final long producedMask;
 
@@ -139,6 +141,11 @@ final class PathPlan implements SlotPlan {
 
 	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
 			boolean zeroLength) {
+		this(scope, steps, subjSlot, subjConst, objSlot, objConst, zeroLength, null);
+	}
+
+	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
+			boolean zeroLength, ZeroLengthPathPlan identity) {
 		if (steps.length == 0) {
 			throw new IllegalArgumentException("native path requires at least one step");
 		}
@@ -151,6 +158,7 @@ final class PathPlan implements SlotPlan {
 		this.objSlot = objSlot;
 		this.objConst = objConst;
 		this.zeroLength = zeroLength;
+		this.identity = identity;
 		double estimate = 0D;
 		for (PathStep alternative : steps) {
 			if (!Double.isFinite(alternative.staticEstimate)) {
@@ -315,6 +323,12 @@ final class PathPlan implements SlotPlan {
 			return PatternCursor.contexts(source, probe, subj, predId, obj, contexts.ids);
 		}
 		return PatternCursor.single(probe.open(subj, predId, obj, context));
+	}
+
+	/** Whether the bound endpoint {@code node} relates to itself through zero steps. */
+	boolean admitsIdentity(RowState row, boolean subjectBound, boolean objectBound, long node) throws IOException {
+		return zeroLength && (identity == null
+				|| identity.admitsIdentity(row, subjectBound, objectBound, node, identity.ctxIds));
 	}
 
 	boolean acceptsContext(long contextId) {
@@ -1945,7 +1959,7 @@ final class PathCursor implements RowCursor {
 			return false;
 		}
 		if (!existenceFound) {
-			if (plan.zeroLength && startId == targetId) {
+			if (startId == targetId && plan.admitsIdentity(row, true, true, startId)) {
 				existenceFound = true;
 			} else {
 				int bidirectional = tryBidirectionalExistence();
@@ -2243,7 +2257,7 @@ final class PathCursor implements RowCursor {
 			if (memo != null) {
 				memo.recordTraversal();
 			}
-			startBfs(source, plan.zeroLength);
+			startBfs(source, plan.admitsIdentity(row, mode == MODE_FORWARD, mode == MODE_BACKWARD, source));
 		}
 		while (true) {
 			while (pendingHead >= pendingSize) {
@@ -2530,7 +2544,8 @@ final class PathCursor implements RowCursor {
 	void startBfs(long source, boolean emitSourceUpFront) {
 		expandedStart = source;
 		discovered = new PathDiscoveredRuns();
-		frontier = new long[] { source };
+		// A temporary id stands for a term the store does not hold, so no statement leads away from it.
+		frontier = source < 0L ? EMPTY_FRONTIER : new long[] { source };
 		nextLevelSize = 0;
 		pendingHead = 0;
 		pendingSize = 0;
