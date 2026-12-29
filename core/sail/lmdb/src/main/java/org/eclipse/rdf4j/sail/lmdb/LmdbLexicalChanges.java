@@ -422,10 +422,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// only if both the number of directories and ALL versions in touching directories are small.
 	// Count the entire touching generation, even unrelated planes, deletions and superseded rows.
 	private static Incoming incoming(LmdbAdjacencyOverlaySet rows, long predicate) {
+		return incoming(rows, predicate, rows.generationCount());
+	}
+
+	private static Incoming incoming(LmdbAdjacencyOverlaySet rows, long predicate, int generations) {
+		boolean historical = generations < rows.generationCount();
 		int total = rows.latestRowCount();
-		if (total > BATCH_SIZE && rows.generationCount() <= SINGLE_PASS) {
+		if ((historical || total > BATCH_SIZE) && generations <= SINGLE_PASS) {
 			int versions = 0;
-			for (int i = 0; i < rows.generationCount(); i++) {
+			for (int i = 0; i < generations; i++) {
 				var generation = rows.generation(i);
 				if (generation.hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
 					if (generation.rowCount() > SINGLE_PASS - versions) {
@@ -436,13 +441,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				}
 			}
 			if (versions > 0) {
-				return new Incoming(rows, predicate, versions);
+				return new Incoming(rows, predicate, versions, generations);
 			}
 		}
-		return total <= DIRECTORY_LIMIT ? new Incoming(rows, predicate, 0) : null;
+		return !historical && total <= DIRECTORY_LIMIT ? new Incoming(rows, predicate, 0, generations) : null;
 	}
 
-	private record Incoming(LmdbAdjacencyOverlaySet rows, long predicate, int versions) {
+	private record Incoming(LmdbAdjacencyOverlaySet rows, long predicate, int versions, int generations) {
+		boolean historical() {
+			return generations < rows.generationCount();
+		}
+
 		private void forEach(Runnable checkpoint, LatestRowConsumer consumer) {
 			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 			if (versions == 0) {
@@ -456,7 +465,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				});
 				return;
 			}
-			for (int i = 0; i < rows.generationCount(); i++) {
+			for (int i = 0; i < generations; i++) {
 				var generation = rows.generation(i);
 				if (!generation.hasRows(plane, predicate)) {
 					continue;
@@ -466,6 +475,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						checkpoint.run();
 					}
 					if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
+						// A later edit may hide a visible row in the head directory. Keep every
+						// touched ID in this bounded prefix, deduplicate and check visibility at the pinned revision.
+						if (historical()) {
+							consumer.accept(generation, i, row);
+							continue;
+						}
 						var latest = rows.findLatest(generation.rowKeyAt(row), plane, predicate);
 						if (latest.generation() == generation && latest.rowIndex() == row) {
 							consumer.accept(generation, i, row);
@@ -478,10 +493,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	static LexicalPostingProfile profile(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
 			String needle, boolean lower) {
-		if (rows == null || rows.latestRowCount() <= BATCH_SIZE) {
+		return profile(source, rows, rows == null ? 0 : rows.generationCount(), predicate, needle, lower);
+	}
+
+	static LexicalPostingProfile profile(Plane source, LmdbAdjacencyOverlaySet rows, int generations, long predicate,
+			String needle, boolean lower) {
+		if (rows == null || generations == rows.generationCount() && rows.latestRowCount() <= BATCH_SIZE) {
 			return profile(source, rows == null ? 0 : rows.latestRowCount(), needle, lower);
 		}
-		var incoming = incoming(rows, predicate);
+		var incoming = incoming(rows, predicate, generations);
 		if (incoming == null || incoming.versions == 0) {
 			return null;
 		}
@@ -493,7 +513,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// before filling. Price every scanned version as a latest-row lookup (AVL or radix).
 		int passes = source.changes == null ? 1 : 2;
 		int depth = Integer.SIZE - Integer.numberOfLeadingZeros(rows.latestRowCount());
-		long steps = (1L + passes) * rows.generationCount() * Integer.SIZE
+		long steps = (1L + passes) * generations * Integer.SIZE
 				+ (long) passes * incoming.versions * Math.max(Integer.SIZE, 2 * depth);
 		return new LexicalPostingProfile(profile.maximumIds(), profile.minimumReads(), profile.smallListEntries(),
 				profile.sortUnits(), profile.searchSteps() + steps, false);
@@ -910,13 +930,21 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	static ToIntFunction<long[]> batches(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
 			String needle, boolean lower, Runnable checkpoint, VisibleRange visible) {
+		return batches(source, rows, rows == null ? 0 : rows.generationCount(), predicate, needle, lower, checkpoint,
+				visible);
+	}
+
+	static ToIntFunction<long[]> batches(Plane source, LmdbAdjacencyOverlaySet rows, int generations, long predicate,
+			String needle, boolean lower, Runnable checkpoint, VisibleRange visible) {
 		var index = postings(source);
 		if (index == null || rows == null && source.changes == null) {
 			return null;
 		}
-		var incoming = rows == null ? null : incoming(rows, predicate);
+		var incoming = rows == null ? null : incoming(rows, predicate, generations);
 		int capacity = rows == null ? 0 : incoming == null ? -1 : capacity(source, incoming, checkpoint);
-		if (capacity < 0) {
+		// Overflow compaction relies on latest-only tombstones. A historical prefix can contain
+		// several versions of the same key, so only use the bounded sort-and-deduplicate path.
+		if (capacity < 0 || capacity > BATCH_SIZE && incoming != null && incoming.historical()) {
 			return null;
 		}
 		long[] first = index.candidates(needle, lower);

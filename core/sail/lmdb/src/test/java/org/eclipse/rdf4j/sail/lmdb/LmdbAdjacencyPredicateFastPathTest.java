@@ -181,7 +181,14 @@ class LmdbAdjacencyPredicateFastPathTest {
 					var current = original.store.adjacency(head, P, false, true)) {
 				assertThat(pinned).isInstanceOf(LmdbDecodedNativeAdjacency.class);
 				assertThat(current).isInstanceOf(LmdbDirectNativeAdjacency.class);
-				assertThat(historical.lexicalCandidateBatches("東京", false, null)).isNull();
+				var atDeletion = historical.lexicalCandidateBatches("東京", false, null);
+				assertThat(atDeletion).isNotNull();
+				long[] corrections = new long[LmdbLexicalChanges.BATCH_SIZE];
+				assertThat(atDeletion.applyAsInt(corrections)).isEqualTo(2);
+				assertThat(corrections).startsWith(outside, inside);
+				assertThat(atDeletion.applyAsInt(corrections)).isEqualTo(3);
+				assertThat(Arrays.copyOf(corrections, 3)).containsExactlyInAnyOrder(funded, first, last);
+				assertThat(atDeletion.applyAsInt(corrections)).isZero();
 				var previous = pinned.lexicalCandidateBatches("東京", false, null);
 				assertThat(previous).isNotNull();
 				target.changes = LmdbLexicalChanges.fold(source, head.state().overlays(), P, account);
@@ -226,6 +233,7 @@ class LmdbAdjacencyPredicateFastPathTest {
 			long... keys) {
 		var generation = mock(LmdbAdjacencyDeltaGeneration.class);
 		when(generation.revision()).thenReturn(revision);
+		when(generation.firstRevision()).thenReturn(revision);
 		when(generation.hasRows(plane, P)).thenReturn(true);
 		when(generation.rowCount()).thenReturn((long) keys.length);
 		when(generation.rowPlaneAt(anyInt())).thenReturn(plane);
@@ -512,7 +520,8 @@ class LmdbAdjacencyPredicateFastPathTest {
 		private final LmdbDirectAdjacencyStore store;
 
 		private void incomingCharacters(LmdbCharacterSummary summary) {
-			var plane = mock(LmdbPageSummaries.Plane.class);
+			int pages = Math.toIntExact(base.keyDomain(0L, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).pageCount());
+			var plane = new LmdbPageSummaries.Plane(pages, mock(LmdbAdjacencyMemoryAccount.Charge.class));
 			plane.characters = summary;
 			when(base.eager(0L, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)).thenReturn(plane);
 			when(base.characters(0L, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)).thenReturn(summary);

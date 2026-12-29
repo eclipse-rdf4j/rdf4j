@@ -104,6 +104,40 @@ class LmdbLexicalGenerationSkipTest {
 	}
 
 	@Test
+	void historicalChangesDeduplicateWithoutConsultingLaterRows() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var rows = mock(LmdbAdjacencyOverlaySet.class);
+		var second = incoming(2, 3);
+		when(second.tombstoneAt(0)).thenReturn(true);
+		when(rows.generationCount()).thenReturn(3);
+		var first = incoming(1, 2);
+		when(rows.generation(0)).thenReturn(first);
+		when(rows.generation(1)).thenReturn(second);
+		try (var pages = LmdbPageSummaries.create(1, account)) {
+			var source = install(pages, INCOMING);
+			source.characters = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
+			source.characters.enableTrigrams(account);
+			source.characters.add(id(3), "helmet".toCharArray(), 6, 6, 1);
+			source.characters.add(id(4), "helmet".toCharArray(), 6, 6, 1);
+			var cursor = LmdbLexicalChanges.batches(source, rows, 2, PREDICATE, "helmet", true, null, null);
+			assertThat(cursor).isNotNull();
+			var batch = new long[LmdbLexicalChanges.BATCH_SIZE];
+			assertThat(cursor.applyAsInt(batch)).isEqualTo(3);
+			assertThat(batch).startsWith(id(1), id(2), id(3));
+			assertThat(cursor.applyAsInt(batch)).isOne();
+			assertThat(batch[0]).isEqualTo(id(4));
+			assertThat(cursor.applyAsInt(batch)).isZero();
+			when(second.rowCount()).thenReturn(255L);
+			assertThat(LmdbLexicalChanges.batches(source, rows, 2, PREDICATE, "helmet", true, null, null)).isNull();
+			assertThat(LmdbLexicalChanges.profile(source, rows, 2, PREDICATE, "helmet", true)).isNull();
+			verify(rows, never()).generation(2);
+			verify(rows, never()).findLatest(anyLong(), anyInt(), anyLong());
+			verify(rows, never()).forEachLatestRow(any());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void declineBeforeScanningTooManyGenerationsOrTouchingRows() {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		var rows = mock(LmdbAdjacencyOverlaySet.class);
@@ -216,7 +250,14 @@ class LmdbLexicalGenerationSkipTest {
 			var profile = store.lexicalPostings(head, PREDICATE, true, "helmet", true);
 			assertThat(profile).isNotNull()
 					.isEqualTo(LmdbLexicalChanges.profile(source, rows, PREDICATE, "helmet", true));
+			// A generation straddling the cutoff cannot be split safely.
+			when(rows.generation(2).firstRevision()).thenReturn(3L);
 			assertThat(store.lexicalPostings(historical, PREDICATE, true, "helmet", true)).isNull();
+			when(rows.generation(2).firstRevision()).thenReturn(4L);
+			var prefix = store.lexicalPostings(historical, PREDICATE, true, "helmet", true);
+			assertThat(prefix).isNotNull();
+			assertThat(prefix.maximumIds())
+					.isEqualTo(LmdbLexicalChanges.profile(source, 2, "helmet", true).maximumIds());
 		}
 	}
 

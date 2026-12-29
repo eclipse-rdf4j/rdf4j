@@ -173,7 +173,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		this.overlays = view.state().overlays();
 		this.snapshotRevision = view.snapshotRevision();
 		this.lifetimeId = view.lifetimeId();
-		this.applicableGenerationCount = applicableGenerationCount(overlays, snapshotRevision);
+		this.applicableGenerationCount = overlays == null ? 0 : overlays.visibleGenerations(snapshotRevision);
 		this.sources = sources;
 		this.contexts = contexts;
 		this.adaptiveExecutor = Objects.requireNonNull(adaptiveExecutor, "adaptiveExecutor");
@@ -202,23 +202,6 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		if (decodedBase != null && !decodedBase.neighborsDecoded()) {
 			decodedBase = null;
 		}
-	}
-
-	private static int applicableGenerationCount(LmdbAdjacencyOverlaySet overlays, long snapshotRevision) {
-		if (overlays == null) {
-			return 0;
-		}
-		int low = 0;
-		int high = overlays.generationCount();
-		while (low < high) {
-			int middle = low + high >>> 1;
-			if (overlays.generation(middle).revision() <= snapshotRevision) {
-				low = middle + 1;
-			} else {
-				high = middle;
-			}
-		}
-		return low;
 	}
 
 	static long packHandle(int sourceIndex, long runHandle) {
@@ -301,9 +284,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			}
 			return batches;
 		}
-		return applicableGenerationCount == overlays.generationCount()
-				? correctedBatches(overlays, needle, lower, checkpoint)
-				: null;
+		return correctedBatches(overlays, applicableGenerationCount, needle, lower, checkpoint);
 	}
 
 	// The ordinary posting stream remains available to joins, composites and bounded consumers.
@@ -1164,6 +1145,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	LmdbAdjacencyPlaneStatistics objectStatistics() {
 		ensureOpen();
 		return visibleStatistics(readView, plane);
+	}
+
+	@Override
+	ImmutablePagedQuadCsfIndex.KeyDomain postingGapKeys() {
+		ensureOpen();
+		return plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT ? baseKeys : null;
 	}
 
 	@Override

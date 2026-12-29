@@ -439,6 +439,11 @@ final class LmdbAdjacencyOverlaySet {
 	 * generation newer than the snapshot can.
 	 */
 	boolean splitsSnapshot(long snapshotRevision) {
+		int count = visibleGenerations(snapshotRevision);
+		return count < generationCount() && generation(count).firstRevision() <= snapshotRevision;
+	}
+
+	int visibleGenerations(long snapshotRevision) {
 		int low = 0;
 		int high = generationCount();
 		while (low < high) {
@@ -449,7 +454,7 @@ final class LmdbAdjacencyOverlaySet {
 				high = middle;
 			}
 		}
-		return low < generationCount() && generation(low).firstRevision() <= snapshotRevision;
+		return low;
 	}
 
 	boolean findLatest(long rawKey, int plane, long rawPredicateId, LatestRowLookup result) {

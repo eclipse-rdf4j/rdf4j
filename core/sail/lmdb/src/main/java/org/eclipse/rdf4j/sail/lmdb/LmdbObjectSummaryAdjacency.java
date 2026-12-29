@@ -276,6 +276,11 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	// Unlike range reductions, point membership needs unmodified incoming page and row coordinates.
 	abstract KeyDomain lexicalKeys();
 
+	// Candidate recovery only. The caller separately merges changed IDs and resolves visible rows.
+	KeyDomain postingGapKeys() {
+		return lexicalKeys();
+	}
+
 	@Override
 	public int trigramDecisionAt(long key, long position) {
 		return lexicalKeys() == null || position < 0 ? 0
@@ -547,7 +552,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	@Override
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		var summary = postingIndex();
-		return summary == null ? correctedBatches(null, needle, lower, checkpoint)
+		return summary == null ? correctedBatches(null, 0, needle, lower, checkpoint)
 				: summary.candidateBatches(needle, lower, checkpoint, postingRange(needle, lower, checkpoint));
 	}
 
@@ -597,7 +602,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 			} else if (Thread.currentThread().isInterrupted()) {
 				return false;
 			}
-			var keys = rangeKeys();
+			var keys = postingGapKeys();
 			if (keys == null) {
 				return false;
 			}
@@ -625,14 +630,16 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		};
 	}
 
-	final ToIntFunction<long[]> correctedBatches(LmdbAdjacencyOverlaySet overlays, String needle, boolean lower,
+	final ToIntFunction<long[]> correctedBatches(LmdbAdjacencyOverlaySet overlays, int generations, String needle,
+			boolean lower,
 			Runnable checkpoint) {
 		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || basePages() < 0) {
 			return null;
 		}
 		var domain = lexicalPlane();
 		return domain == null ? null
-				: LmdbLexicalChanges.batches(domain, overlays, summaryPredicate(), needle, lower, checkpoint,
+				: LmdbLexicalChanges.batches(domain, overlays, generations, summaryPredicate(), needle, lower,
+						checkpoint,
 						visibleRange(checkpoint));
 	}
 

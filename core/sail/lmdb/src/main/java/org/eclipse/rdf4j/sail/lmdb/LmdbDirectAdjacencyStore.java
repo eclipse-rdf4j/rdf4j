@@ -4760,8 +4760,15 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (!overlay && domain.changes == null) {
 			return domain.characters == null ? null : domain.characters.profile(needle, lower);
 		}
-		if (!explicit || overlay && view.snapshotRevision() != view.state().appliedRevision()) {
+		if (!explicit) {
 			return null;
+		}
+		if (overlay && view.snapshotRevision() != view.state().appliedRevision()) {
+			if (overlays.splitsSnapshot(view.snapshotRevision())) {
+				return null;
+			}
+			return LmdbLexicalChanges.profile(domain, overlays, overlays.visibleGenerations(view.snapshotRevision()),
+					predicate, needle, lower);
 		}
 		return LmdbLexicalChanges.profile(domain, overlay ? overlays : null, predicate, needle, lower);
 	}

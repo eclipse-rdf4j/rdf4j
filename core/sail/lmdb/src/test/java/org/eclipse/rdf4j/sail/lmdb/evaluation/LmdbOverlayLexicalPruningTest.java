@@ -66,6 +66,22 @@ class LmdbOverlayLexicalPruningTest {
 			var base = check(writer, generic, 0, "base", reporter);
 			check(prior, old, 0, "initial-pinned", reporter);
 			var hit = vf.createLiteral("QZ new label", "ru");
+			var temporary = vf.createIRI("urn:temporary");
+			for (var connection : List.of(writer, generic)) {
+				connection.begin(IsolationLevels.SNAPSHOT);
+				connection.add(temporary, predicate, hit);
+			}
+			check(writer, generic, 1, "private-insert", reporter);
+			check(prior, old, 0, "private-invisible", reporter);
+			for (var connection : List.of(writer, generic)) {
+				connection.remove(temporary, predicate, hit);
+			}
+			check(writer, generic, 0, "private-cancel", reporter);
+			for (var connection : List.of(writer, generic)) {
+				connection.add(temporary, predicate, hit);
+				connection.rollback();
+			}
+			check(writer, generic, 0, "rolled-back", reporter);
 			for (var connection : List.of(writer, generic)) {
 				connection.begin();
 				connection.add(vf.createIRI("urn:a"), predicate, hit);

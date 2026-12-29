@@ -109,7 +109,8 @@ class LmdbLaggingPostingSnapshotTest {
 					try (var cutoff = direct.acquire(revision);
 							var historical = direct.adjacency(cutoff, predicate, false, true)) {
 						assertThat(historical).isNotNull();
-						assertThat(historical.lexicalCandidateBatches("東京", false, null)).isNull();
+						assertThat(drain(postings(historical))).containsExactlyInAnyOrder(first, second, stable);
+						checkBag(middle, SECOND);
 						checkVisibility(historical, second, first, third);
 					}
 					direct.consolidatePrefixNowForTest(1);
