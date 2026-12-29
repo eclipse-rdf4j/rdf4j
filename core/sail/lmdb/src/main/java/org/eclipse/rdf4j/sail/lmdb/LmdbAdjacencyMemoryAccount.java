@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.StringJoiner;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.slf4j.Logger;
@@ -28,6 +29,9 @@ import org.slf4j.LoggerFactory;
  */
 final class LmdbAdjacencyMemoryAccount {
 
+	private static final Runtime VM = Runtime.getRuntime();
+	private static final LongSupplier COMMITTED = VM::totalMemory;
+	private static final LongSupplier FREE = VM::freeMemory;
 	private static final long BYTES_PER_MIB = 1L << 20;
 	private static final long PROGRESS_LOG_INTERVAL_BYTES = 128L << 20;
 	private static final Logger logger = LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
@@ -102,6 +106,7 @@ final class LmdbAdjacencyMemoryAccount {
 	private long refusedCount;
 	private long searchHeapRefusals;
 	private long searchBudgetRefusals;
+	private boolean reportedHeapRefusal;
 
 	private MemoryKind refusedKindForTest;
 
@@ -125,8 +130,19 @@ final class LmdbAdjacencyMemoryAccount {
 	// A store may permit more native memory than the VM has Java heap. Optional arrays must
 	// also fit in currently available heap, including space for the next copy while growing.
 	static boolean fitsHeap(long bytes) {
-		Runtime runtime = Runtime.getRuntime();
-		return bytes >= 0 && bytes <= (runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()) / 2;
+		long max = VM.maxMemory();
+		return fitsHeap(bytes, max, sampleUsedHeap(max, COMMITTED, FREE));
+	}
+
+	private static boolean fitsHeap(long bytes, long max, long used) {
+		return used >= 0 && used <= max && bytes >= 0 && bytes <= (max - used) / 2;
+	}
+
+	// A heap expansion can occur between the committed and free reads. Retry an impossible
+	// observation once, never a valid pressure signal. All admission checks reject invalid usage.
+	static long sampleUsedHeap(long max, LongSupplier committed, LongSupplier free) {
+		long used = committed.getAsLong() - free.getAsLong();
+		return used < 0 || used > max ? committed.getAsLong() - free.getAsLong() : used;
 	}
 
 	static long lexicalHeapReserve(long maxHeapBytes, String warnFreeMb) {
@@ -160,12 +176,46 @@ final class LmdbAdjacencyMemoryAccount {
 		}
 	}
 
-	private boolean fitsSearchHeap(long bytes, long heapHeadroom) {
+	private boolean fitsSearchHeap(long bytes, long heapHeadroom, long publication, boolean charging) {
+		long max = VM.maxMemory();
+		long used = sampleUsedHeap(max, COMMITTED, FREE);
+		if (!fitsHeap(publication + bytes, max, used)) {
+			if (charging) {
+				reportHeapRefusal("half", max, used, bytes, publication, 0, 0, 0);
+			}
+			return false;
+		}
 		// Any store can be building on this heap. Keep the ordinary search policy once all promises are gone.
+		long pending;
+		String warn;
 		synchronized (LEXICAL_HEAP) {
-			return (heapHeadroom == 0 && fragmentPublicationBytes == 0 && pendingLexicalHeapBytes == 0)
-					|| (heapHeadroom <= Long.MAX_VALUE - bytes && fitsLexicalHeapLocked(bytes + heapHeadroom,
-							chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()]));
+			if (heapHeadroom == 0 && fragmentPublicationBytes == 0 && pendingLexicalHeapBytes == 0) {
+				return true;
+			}
+			used = sampleUsedHeap(max, COMMITTED, FREE);
+			pending = pendingLexicalHeapBytes;
+			publication = fragmentPublicationBytes + chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
+			warn = System.getProperty("rdf4j.query.breaker.warn.free.mb");
+			if (heapHeadroom <= Long.MAX_VALUE - bytes
+					&& fitsLexicalHeap(max, used, pending, publication, bytes + heapHeadroom, warn)) {
+				return true;
+			}
+		}
+		if (charging && !reportedHeapRefusal) {
+			reportHeapRefusal("lexical", max, used, bytes, publication, pending, heapHeadroom,
+					lexicalHeapReserve(max, warn));
+		}
+		return false;
+	}
+
+	// The calling root already holds its monitor. Never log under the JVM-wide heap lock.
+	private void reportHeapRefusal(String gate, long max, long used, long bytes, long publication, long pending,
+			long headroom, long reserve) {
+		if (!reportedHeapRefusal) {
+			reportedHeapRefusal = true;
+			logger.info("First adjacency search heap refusal: repository={} gate={} maxBytes={} usedBytes={} "
+					+ "heapBytes={} publicationBytes={} pendingBytes={} headroomBytes={} reserveBytes={}",
+					repositoryId, gate, max, used, bytes, publication, pending, headroom, reserve);
 		}
 	}
 
@@ -173,21 +223,25 @@ final class LmdbAdjacencyMemoryAccount {
 	// other builders on this JVM as well, without counting our allocated fragments twice.
 	synchronized long searchForecastHeap() {
 		synchronized (LEXICAL_HEAP) {
-			Runtime vm = Runtime.getRuntime();
-			long free = vm.maxMemory() - vm.totalMemory() + vm.freeMemory();
+			long max = VM.maxMemory();
+			long used = sampleUsedHeap(max, COMMITTED, FREE);
+			if (used < 0 || used > max) {
+				return 0;
+			}
+			long free = max - used;
 			if (fragmentPublicationBytes == 0 && pendingLexicalHeapBytes == 0) {
 				return free;
 			}
-			long reserve = lexicalHeapReserve(vm.maxMemory(), System.getProperty("rdf4j.query.breaker.warn.free.mb"));
+			long reserve = lexicalHeapReserve(max, System.getProperty("rdf4j.query.breaker.warn.free.mb"));
 			long otherPublication = fragmentPublicationBytes - lexicalFragmentBytes;
 			return Math.max(0, Math.max(0, free - reserve - pendingLexicalHeapBytes) - otherPublication);
 		}
 	}
 
 	private static boolean fitsLexicalHeapLocked(long bytes, long additionalPublication) {
-		Runtime vm = Runtime.getRuntime();
+		long max = VM.maxMemory();
 		return additionalPublication <= Long.MAX_VALUE - fragmentPublicationBytes
-				&& fitsLexicalHeap(vm.maxMemory(), vm.totalMemory() - vm.freeMemory(), pendingLexicalHeapBytes,
+				&& fitsLexicalHeap(max, sampleUsedHeap(max, COMMITTED, FREE), pendingLexicalHeapBytes,
 						fragmentPublicationBytes + additionalPublication, bytes,
 						System.getProperty("rdf4j.query.breaker.warn.free.mb"));
 	}
@@ -838,13 +892,14 @@ final class LmdbAdjacencyMemoryAccount {
 
 	private synchronized boolean fitsSearchGrowth(long bytes, long heapBytes, long headroom, long heapHeadroom) {
 		return heapBytes >= 0 && heapBytes <= bytes && bytes <= maxBytes - totalChargedBytes - retiringDeltaBytes
-				&& pressure(bytes, headroom, heapBytes, heapHeadroom) == Admission.GRANTED
+				&& pressure(bytes, headroom, heapBytes, heapHeadroom, false) == Admission.GRANTED
 				&& (parent == null || parent.fitsSearchGrowth(bytes, heapBytes,
 						parentHeadroom(totalChargedBytes + bytes, headroom),
 						parentHeapHeadroom(heapBytes, heapHeadroom)));
 	}
 
-	private Admission pressure(long bytes, long headroom, long searchHeapBytes, long heapHeadroom) {
+	private Admission pressure(long bytes, long headroom, long searchHeapBytes, long heapHeadroom,
+			boolean charging) {
 		long required = headroom;
 		if (searchHeapBytes >= 0) {
 			// Each ancestor already includes its children. Add its publication space only once.
@@ -853,8 +908,7 @@ final class LmdbAdjacencyMemoryAccount {
 				return Admission.PUBLICATION;
 			}
 			required += publication;
-			if (parent == null
-					&& (!fitsHeap(publication + searchHeapBytes) || !fitsSearchHeap(searchHeapBytes, heapHeadroom))) {
+			if (parent == null && !fitsSearchHeap(searchHeapBytes, heapHeadroom, publication, charging)) {
 				return Admission.HEAP;
 			}
 		}
@@ -871,7 +925,8 @@ final class LmdbAdjacencyMemoryAccount {
 	private synchronized Admission reserve(MemoryKind kind, long bytes, long headroom, long searchHeapBytes,
 			long heapHeadroom) {
 		requireKindAndNonNegative(kind, bytes);
-		Admission admission = pressure(bytes, headroom, searchHeapBytes, heapHeadroom);
+		Admission admission = pressure(bytes, headroom, searchHeapBytes, heapHeadroom,
+				kind == MemoryKind.LEXICAL_SEARCH);
 		if (admission != Admission.GRANTED) {
 			return admission;
 		}

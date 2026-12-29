@@ -951,6 +951,41 @@ class LmdbAdjacencyMemoryAccountTest {
 	}
 
 	@Test
+	@RestoreSystemProperties
+	void logsOnlyTheFirstActualHeapRefusalAtTheRoot() {
+		Logger logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		Level previousLevel = logger.getLevel();
+		logger.setLevel(Level.INFO);
+		logger.addAppender(appender);
+		var root = new LmdbAdjacencyMemoryAccount(4096);
+		var child = root.childBudget(2048);
+		System.setProperty(WARN_FREE_MB, "0");
+		try (var lane = root.tryReserveLexicalScratch(512)) {
+			assertThat(lane).isNotNull();
+			System.setProperty(WARN_FREE_MB, "2147483647");
+			assertThat(child.fitsSearchGrowth(2)).isFalse();
+			assertThat(child.tryChargeLexicalMetadata(5)).isNull();
+			assertThat(child.tryChargeSearch(3, 64)).isNull();
+			assertThat(child.tryChargeSearch(4)).isNull();
+			assertThat(child.searchHeapRefusals()).isEqualTo(2);
+			assertThat(child.searchBudgetRefusals()).isZero();
+			assertThat(appender.list).extracting(ILoggingEvent::getFormattedMessage)
+					.filteredOn(message -> message.startsWith("First adjacency search heap refusal"))
+					.singleElement()
+					.satisfies(
+							message -> assertThat(message).contains("gate=lexical", "heapBytes=3", "pendingBytes=512",
+									"usedBytes=", "maxBytes=", "reserveBytes=" + (Integer.MAX_VALUE * (1L << 20))));
+		} finally {
+			logger.detachAppender(appender);
+			logger.setLevel(previousLevel);
+			appender.stop();
+		}
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void logsOneCoalescedMilestoneWithTheLiveMemoryBreakdown() {
 		long intervalBytes = 128L << 20;
 		Logger logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);

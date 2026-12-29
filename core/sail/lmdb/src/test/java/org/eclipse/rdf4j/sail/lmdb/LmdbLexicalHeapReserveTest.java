@@ -14,6 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.fitsLexicalHeap;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.lexicalHeapReserve;
+import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.sampleUsedHeap;
+
+import java.util.stream.LongStream;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
@@ -51,6 +54,48 @@ class LmdbLexicalHeapReserveTest {
 			assertThat(surplus).isNotNull();
 		}
 		assertThat(other.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void expansionBetweenCommittedAndFreeReadsRetriesOnce() {
+		// During expansion post-GC free bytes can exceed the previous committed size.
+		long heap = 32768 * MIB;
+		long before = 6_341_787_648L;
+		long after = 17_548_967_936L;
+		long free = after - 5_142_216_704L;
+		var samples = LongStream.of(before, after).iterator();
+		var available = LongStream.of(free, free).iterator();
+		long used = sampleUsedHeap(heap, samples::nextLong, available::nextLong);
+		assertThat(fitsLexicalHeap(heap, used, 0, 72_920_900L, MIB, null))
+				.as("heap admission after expansion, sampled used bytes %s", used)
+				.isTrue();
+		assertThat(used).isEqualTo(after - free);
+		assertThat(samples.hasNext()).isFalse();
+		assertThat(available.hasNext()).isFalse();
+	}
+
+	@Test
+	void invalidSecondReadingDeclinesEvenIfTheNextOneWouldFit() {
+		long heap = 512 * MIB;
+		for (long invalid : new long[] { -1, heap + 1 }) {
+			var samples = LongStream.of(invalid, invalid, 0).iterator();
+			long used = sampleUsedHeap(heap, samples::nextLong, () -> 0);
+			assertThat(fitsLexicalHeap(heap, used, 0, 0, 1, "0")).isFalse();
+			assertThat(samples.nextLong()).isZero();
+		}
+	}
+
+	@Test
+	void validPressureAndWarnNeverRetry() {
+		long heap = 512 * MIB;
+		for (long first : new long[] { 212 * MIB, 384 * MIB, heap }) {
+			var samples = LongStream.of(first, 0).iterator();
+			long used = sampleUsedHeap(heap, samples::nextLong, () -> 0);
+			assertThat(used).isEqualTo(first);
+			assertThat(fitsLexicalHeap(heap, used, 0, 0, 1, "300")).isFalse();
+			assertThat(fitsLexicalHeap(heap, used, 0, 0, 1, "0")).isEqualTo(first < 384 * MIB);
+			assertThat(samples.nextLong()).isZero();
+		}
 	}
 
 	@Test
