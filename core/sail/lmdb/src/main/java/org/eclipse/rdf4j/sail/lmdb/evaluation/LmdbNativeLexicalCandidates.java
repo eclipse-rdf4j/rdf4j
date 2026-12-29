@@ -4782,7 +4782,10 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	static LanguageGuard languageGuard(NativeAdjacency view, NativeBooleanFilter filter, int slot, RowState row) {
-		var required = LmdbNativePagePredicate.requiredLanguage(filter, slot);
+		return languageGuard(view, LmdbNativePagePredicate.requiredLanguage(filter, slot), row);
+	}
+
+	static LanguageGuard languageGuard(NativeAdjacency view, Predicate<String> required, RowState row) {
 		if (required == null) {
 			return LanguageGuard.NONE;
 		}

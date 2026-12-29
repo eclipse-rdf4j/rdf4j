@@ -22,6 +22,7 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 final class MultiJoinPlan implements SlotPlan {
@@ -392,6 +393,9 @@ final class MultiJoinPlan implements SlotPlan {
 			for (int f = 0; f < filters.length; f++) {
 				if (plan.filterDepth[f] == 1) {
 					screen = FilterCursor.JoinedPosting.prepare(filters[f], plan);
+					if (screen != null && absentRequiredLanguage(plan, row)) {
+						return EmptyCursor.INSTANCE;
+					}
 					break;
 				}
 			}
@@ -405,6 +409,36 @@ final class MultiJoinPlan implements SlotPlan {
 			leftProduced |= ordered[i].producedMask();
 		}
 		return cursor;
+	}
+
+	// JoinedPosting proved that the second pattern introduces the label. Only skip a
+	// mandatory chain of plain patterns and pure filters, before opening any cursor.
+	private boolean absentRequiredLanguage(OrderedPlan plan, RowState row) throws IOException {
+		var labels = (PatternPlan) plan.order[1];
+		LmdbNativePagePredicate.TagEquality required = null;
+		for (var condition : filters) {
+			var proof = condition.filter.capabilities();
+			if (proof.effects() != EffectClass.PURE || !proof.replaySafe() || proof.fixedPlacement()) {
+				return false;
+			}
+			if (condition.mask == (1L << labels.o.slot)
+					&& LmdbNativePagePredicate.requiredLanguage(condition.filter,
+							labels.o.slot) instanceof LmdbNativePagePredicate.TagEquality equality) {
+				required = equality;
+			}
+		}
+		if (required == null) {
+			return false;
+		}
+		for (int i = 2; i < plan.order.length; i++) {
+			if (!(plan.order[i] instanceof PatternPlan pattern) || !pattern.plainPredicate()) {
+				return false;
+			}
+		}
+		try (var lookup = row.source.newProbe(row.cursorCancellation());
+				var view = lookup.adjacency(labels.p.constant, false)) {
+			return view != null && LmdbNativeLexicalCandidates.languageGuard(view, required, row).absent();
+		}
 	}
 
 	/** Only the first scheduled predicate can move into the producer without crossing another filter. */

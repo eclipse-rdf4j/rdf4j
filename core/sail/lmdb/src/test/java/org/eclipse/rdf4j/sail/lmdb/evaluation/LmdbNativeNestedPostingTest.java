@@ -419,6 +419,27 @@ class LmdbNativeNestedPostingTest {
 			assertThat(metric(plan, "lexicalPostingRejectsActual")).isGreaterThan(7000L);
 			assertThat(metric(plan, "lexicalPostingProbesActual")).isBetween(7000L, 8500L);
 			assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 2999L);
+			String language = "FILTER(LANG(?label) = 'en') ";
+			for (var text : List.of(wide.replace("FILTER", language + "FILTER"), wide.replace("}", language + "}"))) {
+				var guarded = reference(generic, text);
+				assertThat(guarded).hasSize(2050);
+				var screened = verify(actual, text, guarded, true, reporter).toGenericPlanNode();
+				assertThat(budget.usedBytes()).isZero();
+				assertThat(metric(screened, "lexicalNestedPostingFiltersActual")).as(text).isOne();
+				assertThat(metric(screened, "lexicalPostingRejectsActual")).as(text).isGreaterThan(7000L);
+			}
+			String absent = wide.replace("FILTER", "FILTER(LANG(?label) = 'fr') FILTER");
+			var empty = reference(generic, absent);
+			assertThat(empty).isEmpty();
+			var excluded = verify(actual, absent, empty, true, reporter).toGenericPlanNode();
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(metric(excluded, "lexicalNestedPostingFiltersActual")).isNull();
+			assertThat(metric(excluded, "lexicalAbsentLanguageActual")).isOne();
+			assertThat(metric(excluded, "lexicalPostingProbesActual")).isNull();
+			String alternative = wide.replace("FILTER(", "FILTER(LANG(?label) = 'fr' || ");
+			var either = verify(actual, alternative, expected, true, reporter).toGenericPlanNode();
+			assertThat(metric(either, "lexicalAbsentLanguageActual")).isNull();
+			assertThat(budget.usedBytes()).isZero();
 			// The second label expansion must preserve every graph copy of each surviving row.
 			String expanded = wide.replace("SELECT ?item", "SELECT ?other ?item")
 					.replace("FILTER", ". ?item <urn:label> ?other FILTER");
@@ -469,6 +490,14 @@ class LmdbNativeNestedPostingTest {
 			var updated = reference(generic, wide);
 			assertThat(updated).hasSize(2051);
 			verify(actual, wide, updated, true, reporter);
+			for (var connection : List.of(actual, generic)) {
+				var vf = connection.getValueFactory();
+				connection.add(vf.createIRI("urn:i65"), vf.createIRI("urn:label"), vf.createLiteral("Helmet", "fr"));
+			}
+			var french = reference(generic, absent);
+			assertThat(french).hasSize(1);
+			var visible = verify(actual, absent, french, true, reporter).toGenericPlanNode();
+			assertThat(metric(visible, "lexicalAbsentLanguageActual")).isNull();
 			assertThat(budget.usedBytes()).isZero();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
