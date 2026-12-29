@@ -525,6 +525,18 @@ test('an over-limit initial response fails locally instead of committing extra c
     h.controller.dispose();
 });
 
+test('a physical store is asked for one count that covers every graph', async () => {
+    const h = harness({ graphMode: 'physical' });
+    h.controller.start();
+    await until(() => h.controller.sections.outgoing.countStatus === 'ready');
+    const counts = h.requests.filter(url => url.searchParams.get('kind') === 'count'
+        && url.searchParams.get('section') === 'outgoing');
+    assert.equal(counts.length, 1);
+    assert.equal(counts[0].searchParams.has('scope'), false);
+    assert.equal(h.controller.sections.outgoing.count, '7');
+    h.controller.dispose();
+});
+
 test('rows and counts have separate four-request pools and route disposal aborts and cancels active IDs', async () => {
     const waiting = [];
     const cancelled = [];
@@ -618,6 +630,25 @@ test('prefixed resource stays in the form while every section uses the resolved 
     assert.ok(requests.every(request => request.searchParams.get('resource') === '<http://example.org/C++=1>'),
         'rows, counts, and scalars use the resolved operand');
     assert.equal(url.searchParams.get('resource'), 'ex:C++=1', 'navigation retains the typed operand');
+    cleanup();
+});
+
+test('the graph mode of the page decides how its sections are counted', async () => {
+    const requests = [];
+    context.window.fetch = async () => ({});
+    context.workbench.app = { async loadModel(_fetcher, rawUrl) {
+        requests.push(new URL(rawUrl));
+        return { rowStore: store([]), rowCount: 0, vars: ['value'], metadata: { 'explore-count': '0' } };
+    } };
+    context.workbench.views = { renderExploreSections() {} };
+    context.workbench.paging = { setShowDataTypesCheckboxAndSetChangeEvent() {} };
+    const url = new URL('https://example.test/workbench/repositories/r/explore?resource=%3Curn%3Ar%3E');
+    const outlet = { querySelector(selector) { return selector === '#resource' ? { value: '' } : null; } };
+    const model = { metadata: { 'explore-resource': '<urn:r>', 'explore-graph-mode': 'physical' } };
+    const cleanup = explore.mount(outlet, { model, url, context: {}, runtime: {} });
+    // rows for all 14 sections, and one count for each of the 12 sections that have one
+    await until(() => requests.length === 26);
+    assert.ok(requests.every(request => !request.searchParams.has('scope')));
     cleanup();
 });
 

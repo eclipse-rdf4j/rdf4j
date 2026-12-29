@@ -246,8 +246,25 @@ async function chooseGraphView(explorer, mode) {
     await explorer.locator(`.view-menu-popover button[data-view="${mode}"]`).click();
 }
 
+/** Runs a query on the Graph page as a user does: "Add to graph" takes it and adds what it returns to the graph. */
+async function addQueryToGraph(explorer, query) {
+    const { expect } = require('@playwright/test');
+    const dialog = await startAddingQuery(explorer, query);
+    await expect(dialog).toBeHidden({ timeout: 30000 });
+}
+
+/** As addQueryToGraph, without waiting for the answer. The dialog stays open until it is there. */
+async function startAddingQuery(explorer, query) {
+    await explorer.locator('.graph-toolbar').getByRole('button', { name: 'Add to graph' }).click();
+    const dialog = explorer.page().getByRole('dialog', { name: 'Add to graph' });
+    await dialog.getByRole('textbox', { name: 'What to add' }).fill(query);
+    await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+    return dialog;
+}
+
 module.exports = {
     SEED_GRAPHS,
+    addQueryToGraph,
     chooseGraphView,
     createSeededRepository,
     deleteRepository,
@@ -264,6 +281,7 @@ module.exports = {
     serverBaseUrl,
     setQueryEditor,
     signInOnConnectionPage,
+    startAddingQuery,
     typeIntoCodeMirror,
     uniqueRepositoryId,
     waitForRoute,

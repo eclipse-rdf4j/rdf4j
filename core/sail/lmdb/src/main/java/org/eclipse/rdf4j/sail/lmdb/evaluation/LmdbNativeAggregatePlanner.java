@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Count;
@@ -148,6 +149,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 * is therefore evaluated per distinct outer value) even though this scope binds nothing for it.
 	 */
 	Set<String> inheritedLateralFrameInputNames = Set.of();
+	/**
+	 * Names that the row around an EXISTS or LATERAL supplies to the patterns of this scope. The compiled tree cannot
+	 * always show them, because a worker compiles a detached copy.
+	 */
+	Set<String> inheritedRowNames = Set.of();
+	/** The OPTIONAL or MINUS that {@link #compileJoinedOperand} is compiling, which already hides its outer values. */
+	private TupleExpr joinedOperand;
 	/** Identity of the aggregate that feeds the outer result without buffering another operator's input. */
 	Group terminalResultGroup;
 	/** Exact compiled Extension elements executed by the semantic BindingSet tier rather than slot copies. */
@@ -633,6 +641,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			Set<String> frameInputs = Set.copyOf(inheritedFrameInputNames);
 			Set<String> lateralInputs = Set.copyOf(inheritedLateralFrameInputNames);
 			Set<String> lateralNames = Set.copyOf(lateralFrameInputNames);
+			Set<String> rowNames = Set.copyOf(inheritedRowNames);
 			boolean rootScoped = rootEvaluationScoped;
 			groupStep.fullValueCompiler = () -> {
 				Group copied = group.clone();
@@ -643,6 +652,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 					compiler.inheritedFrameInputNames = frameInputs;
 					compiler.inheritedLateralFrameInputNames = lateralInputs;
 					compiler.lateralFrameInputNames = lateralNames;
+					compiler.inheritedRowNames = rowNames;
 					compiler.rootEvaluationScoped = rootScoped;
 					QueryEvaluationStep candidate = compiler.compileGroup(copied,
 							havingCondition == null ? null : havingCondition.clone(), originalExpr);
@@ -2047,30 +2057,43 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (!LmdbNativeValueCodec.nativeTripleTermsEnabled() || !source.supportsTripleTermScan()) {
 			return null;
 		}
-		long[] constants = new long[4];
-		int[] slots = new int[4];
 		Var[] vars = { ref.getSubjectVar(), ref.getPredicateVar(), ref.getObjectVar(), ref.getExprVar() };
+		Term[] terms = new Term[vars.length];
 		boolean constantMiss = false;
+		boolean hasFixedSlots = false;
 		for (int i = 0; i < vars.length; i++) {
 			Var var = vars[i];
 			if (var == null) {
 				return null;
 			}
 			if (var.hasValue()) {
-				slots[i] = -1;
 				long id = idOf(var.getValue(), i < 3 ? 1 << i : layout.positionMask(var.getName()));
-				constants[i] = id;
-				if (id == UNKNOWN) {
-					// a constant the store does not know can never match a stored triple term
-					constantMiss = true;
+				constantMiss |= id == UNKNOWN;
+				// Unlike a syntactic constant, an optimizer-fixed variable must produce its named slot.
+				if (!var.isConstant() && var.getName() != null) {
+					terms[i] = Term.constantSlot(slot(var.getName()), id);
+					hasFixedSlots = true;
+				} else {
+					terms[i] = Term.constant(id);
 				}
 			} else {
-				slots[i] = slot(var.getName());
-				constants[i] = UNKNOWN;
+				terms[i] = Term.slot(slot(var.getName()));
 			}
 		}
-		return new TripleTermScanPlan(slots[0], slots[1], slots[2], slots[3], constants[0], constants[1],
-				constants[2], constants[3], constantMiss);
+		if (hasFixedSlots) {
+			// Repeated occurrences restrict the scan with the same store id, even when the incoming slot
+			// contains a different evaluation-local id for that RDF term. No extra dictionary lookup.
+			for (Term fixed : terms) {
+				if (fixed.bindConstant) {
+					for (int i = 0; i < terms.length; i++) {
+						if (!terms[i].bindConstant && terms[i].slot == fixed.slot) {
+							terms[i] = fixed;
+						}
+					}
+				}
+			}
+		}
+		return new TripleTermScanPlan(terms[0], terms[1], terms[2], terms[3], constantMiss);
 	}
 
 	/**
@@ -2162,6 +2185,22 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			lexicalCompileRoot = previous;
 			lexicalBindingAnalysis = previousAnalysis;
 		}
+	}
+
+	@Override
+	Set<String> enclosingRowNames(TupleExpr operand) {
+		Set<String> names = super.enclosingRowNames(operand);
+		names.addAll(inheritedRowNames);
+		names.addAll(inheritedLateralFrameInputNames);
+		return names;
+	}
+
+	@Override
+	Set<String> substitutedNames(TupleExpr operand) {
+		Set<String> names = super.substitutedNames(operand);
+		names.addAll(inheritedRowNames);
+		names.addAll(inheritedLateralFrameInputNames);
+		return names;
 	}
 
 	private boolean canPruneDuplicateInsensitiveOptional(LeftJoin leftJoin) {
@@ -2402,6 +2441,62 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return false;
 	}
 
+	/** Compiles an OPTIONAL or MINUS that must not see the incoming values of {@code hidden}. */
+	private SlotPlan compileJoinedOperand(TupleExpr expr, boolean duplicateInsensitive, Set<String> partiallyBound) {
+		Set<String> read = namesReadOrBound(expr);
+		Set<String> supplied = namesJoinedWithin(expr, lexicalCompileRoot);
+		supplied.retainAll(read);
+		supplied.removeAll(partiallyBound);
+		Set<String> hidden = new HashSet<>(partiallyBound);
+		// A name that every left solution binds makes the operand a probe. Without one, its rows are worth keeping.
+		boolean reusable = Collections.disjoint(supplied, expr.getAssuredBindingNames());
+		if (reusable) {
+			// The other shared names must not make the kept rows depend on a single incoming row.
+			supplied.removeAll(substitutedNames(expr));
+			supplied.removeIf(name -> needsOuterValue(expr, name));
+			hidden.addAll(supplied);
+		}
+		TupleExpr previous = joinedOperand;
+		Set<String> previousRequired = requiredAggregateNames;
+		joinedOperand = expr;
+		requiredAggregateNames = withRequired(previousRequired, hidden);
+		SlotPlan operand;
+		try {
+			operand = compileTuple(expr, duplicateInsensitive);
+		} finally {
+			joinedOperand = previous;
+			requiredAggregateNames = previousRequired;
+		}
+		if (operand == null || operand == EmptyPlan.INSTANCE) {
+			return operand;
+		}
+		long mask = 0L;
+		for (String name : hidden) {
+			mask |= 1L << slot(name);
+		}
+		return new JoinedOperandPlan(operand, slotsOf(mask), reusable ? reusableMask(expr, operand, read) : 0L);
+	}
+
+	/**
+	 * The slots whose values decide the rows of {@code operand}, or 0 if a value from outside can reach it without a
+	 * slot.
+	 */
+	private long reusableMask(TupleExpr expr, SlotPlan operand, Set<String> read) {
+		Set<String> outside = substitutedNames(expr);
+		outside.addAll(inheritedFrameInputNames);
+		outside.addAll(namesJoinedWithin(expr, lexicalCompileRoot));
+		long mask = operand.producedMask();
+		for (String name : read) {
+			int slot = existingSlot(name);
+			if (slot >= 0) {
+				mask |= 1L << slot;
+			} else if (outside.contains(name)) {
+				return 0L;
+			}
+		}
+		return mask;
+	}
+
 	SlotPlan compileTuple(TupleExpr expr, boolean duplicateInsensitive) {
 		if (OrderedEvaluation.isRequired(expr)) {
 			return null;
@@ -2423,6 +2518,12 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				return nativeScope;
 			}
 			return island(expr);
+		}
+		if (expr != joinedOperand && (expr instanceof LeftJoin || expr instanceof Difference)) {
+			Set<String> hidden = partiallyBoundNames((BinaryTupleOperator) expr, lexicalCompileRoot);
+			if (!hidden.isEmpty()) {
+				return compileJoinedOperand(expr, duplicateInsensitive, hidden);
+			}
 		}
 		if (expr instanceof SingletonSet) {
 			return SlotPlan.singleton();
@@ -2655,11 +2756,12 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				right = SlotPlan.filter(right, filter, placeableFilterMask(condition));
 			}
 			if (lexicalFrame) {
-				// A non-well-designed OPTIONAL may read bindings supplied by its lexical outer frame even when those
-				// names do not occur in this LeftJoin's own left arm. The mutable row is that exact frame. Keep the
-				// operator as a position-pinned nested loop: do not prune its right arm, materialize it independently,
-				// memoize it by an incomplete local mask, or expose it to join reordering.
-				return SlotPlan.lexicalFrameLeftJoin(left, right, optionalProblemSlots(leftJoin));
+				// A non-well-designed OPTIONAL shares names with its lexical outer frame that do not occur in its own
+				// left arm. The mutable row is that exact frame. Keep the operator as a position-pinned nested loop: do
+				// not prune its right arm, materialize it independently, memoize it by an incomplete local mask, or
+				// expose it to join reordering.
+				return SlotPlan.lexicalFrameLeftJoin(left, right, optionalProblemSlots(leftJoin),
+						optionalObservedMask(leftJoin));
 			}
 			if (lexicalReplay) {
 				long sharedMask = 0L;
@@ -2944,20 +3046,38 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return subqueryFrameInputMask(entry.arg);
 		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return subqueryFrameInputMask(joined.arg);
+		}
 		return 0L;
 	}
 
 	private int[] optionalProblemSlots(LeftJoin leftJoin) {
-		LinkedHashSet<String> problemNames = new LinkedHashSet<>(VarNameCollector.process(leftJoin.getRightArg()));
-		if (leftJoin.hasCondition()) {
-			problemNames.addAll(VarNameCollector.process(leftJoin.getCondition()));
-		}
-		problemNames.removeAll(leftJoin.getLeftArg().getBindingNames());
 		long mask = 0L;
-		for (String name : problemNames) {
+		for (String name : optionalProblemNames(leftJoin)) {
 			mask |= 1L << slot(name);
 		}
 		return slotsOf(mask);
+	}
+
+	private long optionalObservedMask(LeftJoin leftJoin) {
+		long mask = 0L;
+		for (String name : optionalProblemNames(leftJoin)) {
+			if (optionalObservesUnbound(leftJoin, name)) {
+				mask |= 1L << slot(name);
+			}
+		}
+		return mask;
+	}
+
+	private Set<String> optionalProblemNames(LeftJoin leftJoin) {
+		LinkedHashSet<String> problemNames = new LinkedHashSet<>(namesUsingSlots(leftJoin.getRightArg()));
+		if (leftJoin.hasCondition()) {
+			problemNames.addAll(namesUsingSlots(leftJoin.getCondition()));
+		}
+		problemNames.removeAll(leftJoin.getLeftArg().getBindingNames());
+		problemNames.removeAll(substitutedNames(leftJoin));
+		return problemNames;
 	}
 
 	private SlotPlan compileNativeSubquery(TupleExpr expr) {
@@ -2989,6 +3109,14 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			// Keep those inputs on that existing proof rather than treating them as ordinary inherited names.
 			frameInputNames.removeAll(lateralFrameInputNames);
 			frameInputNames.removeAll(inheritedLateralFrameInputNames);
+			if (!frameInputNames.isEmpty()
+					&& (expr instanceof Difference || TupleExprs.isVariableScopeChange(expr))) {
+				// A join sibling's value may narrow the patterns of a nested group, but nothing else may observe it.
+				Set<String> supplied = substitutedNames(expr);
+				supplied.addAll(inheritedFrameInputNames);
+				frameInputNames.removeIf(name -> !supplied.contains(name)
+						&& (observesUnbound(expr, name) || bindsPartially(expr, name)));
+			}
 		}
 		if (!lateralFrameInputNames.isEmpty()) {
 			frameInputNames.addAll(Arrays.asList(lateralSubqueryFrameInputNames(expr, lateralFrameInputNames)));
@@ -3026,7 +3154,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		// deferred body cannot be certified by the root's native/generic label-scope admission check.
 		strategy.recordGenericLabelBridge(graph.getArg());
 		return new NativeGraphPlan(graph, context, strategy, source, outSlots, outNames, frameSlots, frameNames,
-				inheritedFrameInputNames, lateral);
+				inheritedFrameInputNames, lateral, substitutedNames(graph));
 	}
 
 	private SlotPlan compileNativeSubquery(TupleExpr expr, String[] frameInputNames,
@@ -3067,8 +3195,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			nestedLateralFrameInputNames = Collections.unmodifiableSet(lateralInputs);
 		}
+		Set<String> rowNames = Set.copyOf(substitutedNames(expr));
 		NativeSubqueryPlan.BoundExecution prepared = prepareNativeSubquery(body, context, strategy, source,
-				nestedFrameInputNames, nestedLateralFrameInputNames, declaredLateralInputs);
+				nestedFrameInputNames, nestedLateralFrameInputNames, rowNames, declaredLateralInputs);
 		if (prepared == null) {
 			return null;
 		}
@@ -3112,7 +3241,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						: recipePositions.copySubtree(recipe, copy);
 				return workerStrategy.withValuePositions(positions,
 						() -> prepareNativeSubquery(copy, workerContext, workerStrategy, worker.source(), recipeFrames,
-								recipeLateralFrames, recipeDeclaredInputs));
+								recipeLateralFrames, rowNames, recipeDeclaredInputs));
 			};
 		}
 		long assured = 0L;
@@ -3136,9 +3265,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	/** One lexical preparation recipe, bound independently to the coordinator or an actual worker authority. */
 	private static NativeSubqueryPlan.BoundExecution prepareNativeSubquery(TupleExpr expr,
 			QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
-			Set<String> frameInputs, Set<String> lateralFrames, Set<String> declaredLateralInputs) {
+			Set<String> frameInputs, Set<String> lateralFrames, Set<String> rowNames,
+			Set<String> declaredLateralInputs) {
 		QueryEvaluationStep step = LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(expr, context, strategy,
-				source, frameInputs, lateralFrames);
+				source, frameInputs, lateralFrames, rowNames);
 		if (step == null) {
 			return null;
 		}
@@ -3160,7 +3290,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						execution.genericContext(context, strategy));
 				QueryEvaluationStep nativeStep = strategy.withValuePositions(positions,
 						() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(scoped, evaluationContext,
-								strategy, source, selectedFrames, selectedLateralFrames));
+								strategy, source, selectedFrames, selectedLateralFrames, rowNames));
 				if (nativeStep != null) {
 					return nativeStep;
 				}

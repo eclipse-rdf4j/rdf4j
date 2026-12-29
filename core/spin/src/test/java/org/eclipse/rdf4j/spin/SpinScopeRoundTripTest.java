@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -23,6 +24,7 @@ import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.evaluation.ModelTripleSource;
+import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.impl.TreeModel;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -32,9 +34,13 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -44,6 +50,7 @@ import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.rio.helpers.StatementCollector;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -84,8 +91,66 @@ class SpinScopeRoundTripTest {
 				.isEqualTo(scopeMetadata(original.getTupleExpr()));
 	}
 
+	@Test
+	void emptyInListIsFalseEvenWhenTheOperandWouldFail() throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var model = new TreeModel();
+		var in = vf.createBNode();
+		var divide = vf.createBNode();
+		model.add(in, RDF.TYPE, SpinWellKnownFunctions.IN);
+		model.add(in, SP.ARG1_PROPERTY, divide);
+		model.add(divide, RDF.TYPE, SP.DIVIDE);
+		model.add(divide, SP.ARG1_PROPERTY, vf.createLiteral(1));
+		model.add(divide, SP.ARG2_PROPERTY, vf.createLiteral(0));
+
+		assertThat(new SpinParser().parseExpression(in, new ModelTripleSource(model)))
+				.isEqualTo(new ValueConstant(BooleanLiteral.FALSE));
+	}
+
+	@Test
+	void singleCandidateInUsesEquality() throws Exception {
+		var model = new TreeModel();
+		var in = SimpleValueFactory.getInstance().createBNode();
+		model.add(in, RDF.TYPE, SpinWellKnownFunctions.IN);
+		model.add(in, SP.ARG1_PROPERTY, iri("urn:a"));
+		model.add(in, SP.ARG2_PROPERTY, iri("urn:b"));
+
+		assertThat(new SpinParser().parseExpression(in, new ModelTripleSource(model)))
+				.isEqualTo(new Compare(new ValueConstant(iri("urn:a")), new ValueConstant(iri("urn:b")),
+						Compare.CompareOp.EQ));
+	}
+
+	@Test
+	void preservesInArgumentOrderAcrossDoubleDigitIndices() throws Exception {
+		String text = "SELECT ?x WHERE { ?x ?p ?o FILTER(?x IN (1, 2, 3, 4, 5, 6, 7, 8, 9)) }";
+		var original = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, text, null, GRAPH);
+		assertThat(roundTrip(original).getTupleExpr()).isEqualTo(original.getTupleExpr());
+	}
+
+	@Test
+	void serviceRetainsInFilter() throws Exception {
+		String text = "SELECT ?s WHERE { SERVICE <urn:service> { ?s <urn:p> ?o FILTER(?s IN (<urn:s1>, <urn:s3>)) } }";
+		var query = roundTrip(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, text, null, GRAPH));
+		var projection = (Projection) ((QueryRoot) query.getTupleExpr()).getArg();
+		var service = (Service) projection.getArg();
+		var request = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				service.getSelectQueryString(Set.of("s")), null, GRAPH);
+		assertThat(evaluate(request, new MapBindingSet(), QueryEvaluationMode.STRICT))
+				.containsExactlyInAnyOrder("s=urn:s1", "s=urn:s3");
+	}
+
 	static Stream<Arguments> semanticCases() {
 		return Stream.of(
+				semanticCase("SELECT ?x WHERE { VALUES ?x { 1 } FILTER(sameTerm(1, 1.0)) }", ""),
+				semanticCase("SELECT ?s WHERE { ?s <urn:p> ?o FILTER(sameTerm(?o, <urn:a>)) }", "",
+						"s=urn:s1", "s=urn:s3"),
+				semanticCase("SELECT ?s WHERE { ?s <urn:p> ?o FILTER(?o IN (<urn:c>, <urn:a>)) }", "",
+						"s=urn:s1", "s=urn:s3"),
+				semanticCase(
+						"SELECT ?x WHERE { VALUES ?x { 'yes'@en-US 'no'@fr } FILTER(LANGMATCHES(LANG(?x), 'en')) }",
+						"", "x=yes"),
+				semanticCase("SELECT ?s WHERE { ?s <urn:p> ?o FILTER(REGEX(STR(?o), '^urn:A$', 'i')) }", "",
+						"s=urn:s1", "s=urn:s3"),
 				semanticCase("SELECT ?s WHERE { ?s <urn:p> ?o }", "", "s=urn:s1", "s=urn:s2", "s=urn:s3"),
 				semanticCase("SELECT ?s WHERE { ?s <urn:p> ?o }", "s", "s=urn:s2"),
 				semanticCase("SELECT ?s WHERE { { ?s <urn:p> ?o } FILTER(?o = <urn:a>) }", "",

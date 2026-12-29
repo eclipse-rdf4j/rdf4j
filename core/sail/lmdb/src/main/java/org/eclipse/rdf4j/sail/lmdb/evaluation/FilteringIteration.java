@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -346,6 +347,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	 * instead of projections — the contract for BGP fragments the generic evaluator drives with its own bindings.
 	 */
 	boolean snapshotRows;
+	/** Whether the entry bindings are those of the row around an EXISTS, which are constants of the whole body. */
+	private final boolean existsBody;
 	/** Optional route label recorded before this step's ordinary bulk dispatcher chooses its concrete strategy. */
 	String entryPath;
 	QueryEvaluationStep genericStep;
@@ -408,6 +411,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		this.strategy = strategy;
 		this.valuePositions = strategy == null ? null : strategy.valuePositionSnapshot();
 		this.originalExpr = originalExpr;
+		this.existsBody = originalExpr != null && originalExpr.getParentNode() instanceof Exists;
 		this.context = context;
 		this.optionalOnlyNames = optionalOnlyNames.isEmpty() ? NO_OPTIONAL_ONLY_NAMES
 				: optionalOnlyNames.toArray(String[]::new);
@@ -790,6 +794,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return new NativeContextClosingIteration(iteration, ((SyntheticValueSource) evalSource).executionContext());
 	}
 
+	RowState entryRow(NativeLmdbQuerySource evalSource, BindingSet base, NativeCancellationToken cancellation) {
+		RowState row = new RowState(evalSource, layout, base, originalExpr, cancellation);
+		if (existsBody) {
+			row.enterLexicalScope(row.lexicalInputMask);
+		}
+		return row;
+	}
+
 	private NativeRowsStep withEntryBindingVariant(NativeEntryBindingVariant variant) {
 		NativeRowsStep result = new NativeRowsStep(source, variant.wrap(arg), layout, sourceSlots, targetNames,
 				distinct,
@@ -950,7 +962,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 			return result;
 		}
-		RowState row = new RowState(evalSource, layout, base, originalExpr, cancellation);
+		RowState row = entryRow(evalSource, base, cancellation);
 		if (!initializeRow(row, base, evalSource, layout)) {
 			LmdbNativeExplain.recordExecutionPath(originalExpr, LmdbNativeAttemptMetrics.PATH_EMPTY_SEED);
 			return List.of();
@@ -3539,7 +3551,7 @@ final class NativeBareRowsIteration implements CloseableIteration<BindingSet>, C
 
 	private boolean initializeWithinScope() throws IOException {
 		initialized = true;
-		row = new RowState(source, step.layout, base, step.originalExpr, cancellation);
+		row = step.bulk.entryRow(source, base, cancellation);
 		row.demand = demand;
 		if (!initializeRow(row, base, source, step.layout)) {
 			LmdbNativeExplain.recordExecutionPath(step.originalExpr, LmdbNativeAttemptMetrics.PATH_EMPTY_SEED);
@@ -4296,7 +4308,7 @@ final class NativeRowsIteration
 
 	private boolean initializeWithinScope() throws IOException {
 		initialized = true;
-		row = new RowState(source, step.layout, base, step.originalExpr, cancellation);
+		row = step.entryRow(source, base, cancellation);
 		row.demand = step.inputDemand(demand);
 		if (!initializeRow(row, base, source, step.layout)) {
 			LmdbNativeExplain.recordExecutionPath(step.originalExpr, LmdbNativeAttemptMetrics.PATH_EMPTY_SEED);

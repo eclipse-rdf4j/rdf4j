@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.ReifiedTripleRef;
+import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -186,6 +187,42 @@ public class LmdbNativeSparql12DifferentialTest {
 		assertSameRows(PREFIX + "SELECT * WHERE { ?x ex:says <<( ?s ex:doesNotExist ?o )>> }");
 		// nested triple terms: the object of the outer term is itself a triple term
 		assertSameRowsNonEmpty(PREFIX + "SELECT * WHERE { ?x ex:claims <<( ?s ex:claims ?inner )>> }");
+	}
+
+	@Test
+	public void fixedNamedSlotsAndSameSpelledConstantsInCompiledTripleTermScans() {
+		var vf = repository.getValueFactory();
+		var a = vf.createIRI("urn:fixed:a");
+		var b = vf.createIRI("urn:fixed:b");
+		var p = vf.createIRI("urn:fixed:predicate");
+		var aa = vf.createTripleTerm(a, p, a);
+		var ab = vf.createTripleTerm(a, p, b);
+		try (var conn = repository.getConnection()) {
+			conn.add(a, p, aa);
+			conn.add(b, p, ab);
+		}
+		String match = new TreeMap<>(Map.of("x", a, "p", p, "t", aa)).toString();
+		String otherObject = new TreeMap<>(Map.of("x", b, "p", p, "t", ab)).toString();
+		String otherSubject = new TreeMap<>(Map.of("x", a, "p", p, "t", ab)).toString();
+		assertFixedScan(new TripleRef(Var.of("x", a), Var.of("p", p), Var.of("x"), Var.of("t")), match);
+		assertFixedScan(new TripleRef(Var.of("x"), Var.of("p", p), Var.of("x", a), Var.of("t")), match);
+		assertFixedScan(new TripleRef(Var.of("x", a, true, true), Var.of("p", p), Var.of("x"), Var.of("t")),
+				match, otherObject);
+		assertFixedScan(new TripleRef(Var.of("x"), Var.of("p", p), Var.of("x", b, true, true), Var.of("t")),
+				otherSubject);
+		assertFixedScan(new TripleRef(Var.of("x"), Var.of("p", p), Var.of("z"), Var.of("t", ab)), otherSubject);
+		assertFixedScan(new TripleRef(Var.of("x", a), Var.of("p", p), Var.of("x", b), Var.of("t")));
+	}
+
+	private void assertFixedScan(TripleRef ref, String... expected) {
+		var root = new QueryRoot(new Projection(ref, new ProjectionElemList(
+				new ProjectionElem("x"), new ProjectionElem("p"), new ProjectionElem("t"))));
+		assertThat(algebraRows(root, false)).containsExactlyInAnyOrder(expected);
+		long compiled = LmdbNativeAggregateCompiler.COMPILED.get();
+		long islands = LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get();
+		assertThat(algebraRows(root, true)).containsExactlyInAnyOrder(expected);
+		assertThat(LmdbNativeAggregateCompiler.COMPILED.get()).isGreaterThan(compiled);
+		assertThat(LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get()).isEqualTo(islands);
 	}
 
 	@Test

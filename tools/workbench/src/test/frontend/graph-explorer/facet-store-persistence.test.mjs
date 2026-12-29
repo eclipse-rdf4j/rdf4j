@@ -17,7 +17,7 @@ import {
   facetNamespace,
   memoryFacetBackend,
 } from "../../../main/frontend/graph-explorer/facet-store-persistence.ts";
-import { dataRevisionKey, readDataRevision, watchDataRevision } from "../../../main/frontend/graph-explorer/data-revision.ts";
+import { dataRevisionKey, readDataRevision, watchDataRevision, writeDataRevision } from "../../../main/frontend/graph-explorer/data-revision.ts";
 
 const entry = (value) => ({ checkedAt: 1, predicatesComplete: true, predicates: [["urn:p", [value], true]] });
 
@@ -87,4 +87,19 @@ test("another tab's write is heard through storage events for this repository on
   assert.deepEqual(heard, ["k2"]);
   stop();
   assert.equal(listeners.length, 0);
+});
+
+test("a write the Graph page makes itself gives the repository a new revision, for the other tabs to hear", () => {
+  const key = dataRevisionKey("/wb", "repo", "server");
+  const storage = new Map();
+  const store = { getItem: (name) => storage.get(name) ?? null, setItem: (name, value) => storage.set(name, value) };
+  assert.equal(readDataRevision(key, store), "0");
+  writeDataRevision(key, store);
+  const first = readDataRevision(key, store);
+  assert.notEqual(first, "0");
+  writeDataRevision(key, store);
+  assert.notEqual(readDataRevision(key, store), first, "every write is a revision of its own");
+  assert.deepEqual([...storage.keys()], [key]);
+  // Storage that is full or blocked: the caches then expire on their own.
+  assert.doesNotThrow(() => writeDataRevision(key, { setItem: () => { throw new Error("full"); } }));
 });

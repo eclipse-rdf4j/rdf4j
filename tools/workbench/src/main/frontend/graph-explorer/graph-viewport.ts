@@ -278,6 +278,20 @@ export function revealPoint(
 }
 
 /**
+ * The transform that brings a point (graph units) to the middle of the visible area, zoomed in to `minimumScale` where
+ * the view is farther away than that.
+ */
+export function focusPoint(
+  point: ViewportPoint,
+  current: ViewportTransform,
+  area: { left: number; top: number; right: number; bottom: number },
+  minimumScale: number,
+): ViewportTransform {
+  const k = Math.max(current.k, minimumScale);
+  return { x: (area.left + area.right) / 2 - point.x * k, y: (area.top + area.bottom) / 2 - point.y * k, k };
+}
+
+/**
  * The smallest pan (at the current zoom) that brings a box (graph units, centred on x and y) at least `margin` inside
  * the visible area, or null when it already is there. On an axis where the box does not fit, it is centred.
  */

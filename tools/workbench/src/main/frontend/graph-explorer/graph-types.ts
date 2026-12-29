@@ -108,6 +108,8 @@ export type EdgeRoute = {
   target: PointerPosition;
   /** From the source card's border to the target card's border, corners included. */
   points: PointerPosition[];
+  /** One curve instead of steps: `points` holds its two ends and, between them, the point it bends towards. */
+  curved?: true;
   /** The centre of the room the layout left for the arrow's label, if it left any. */
   label?: PointerPosition;
 };

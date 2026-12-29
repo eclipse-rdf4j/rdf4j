@@ -156,6 +156,20 @@ export function parseNTriplesTerm(text: string): SparqlValue | null {
   return { type: "literal", value };
 }
 
+/**
+ * The node the page's address asks to be opened at (`?focus=` an N-Triples term, which a second click on "Add to graph"
+ * adds; classic/graphAdditions.ts, graphUrl), and the address without that request; null when it asks for none.
+ * `nodeId` is null when what it names is no resource.
+ */
+export function focusRequest(address: string): { nodeId: string | null; url: string } | null {
+  const url = new URL(address);
+  const text = url.searchParams.get("focus");
+  if (text === null) return null;
+  url.searchParams.delete("focus");
+  const term = parseNTriplesTerm(text);
+  return { nodeId: term && term.type !== "literal" ? sparqlNodeId(term) : null, url: url.href };
+}
+
 /** A queued statement as a ?source ?predicate ?target row, or null when it is not a statement the graph can draw. */
 export function statementBinding(entry: Extract<GraphAddition, { kind: "statement" }>): Binding | null {
   const source = parseNTriplesTerm(entry.subject);
@@ -166,15 +180,21 @@ export function statementBinding(entry: Extract<GraphAddition, { kind: "statemen
 }
 
 /**
- * A query that answers queued statements again. Document-only blank labels are omitted; fixed references replay.
+ * A query that answers ?source ?predicate ?target rows again. Document-only blank labels are omitted; fixed references
+ * replay.
  */
-export function statementsQuery(entries: Array<Extract<GraphAddition, { kind: "statement" }>>) {
-  const rows = entries
-    .flatMap((entry) => {
-      const binding = statementBinding(entry);
-      if (!binding) return [];
-      const terms = [binding.source, binding.predicate, binding.target].map(term => term ? sparqlFacetValueToken(sparqlNodeId(term)) : null);
-      return terms.every(Boolean) ? [`  (${terms.join(" ")})`] : [];
-    });
+export function bindingsQuery(bindings: readonly Binding[]) {
+  const rows = bindings.flatMap((binding) => {
+    const terms = [binding.source, binding.predicate, binding.target].map(term => term ? sparqlFacetValueToken(sparqlNodeId(term)) : null);
+    return terms.every(Boolean) ? [`  (${terms.join(" ")})`] : [];
+  });
   return rows.length ? `SELECT ?source ?predicate ?target WHERE { VALUES (?source ?predicate ?target) {\n${rows.join("\n")}\n} }` : "";
+}
+
+/** A query that answers queued statements again (bindingsQuery). */
+export function statementsQuery(entries: Array<Extract<GraphAddition, { kind: "statement" }>>) {
+  return bindingsQuery(entries.flatMap((entry) => {
+    const binding = statementBinding(entry);
+    return binding ? [binding] : [];
+  }));
 }

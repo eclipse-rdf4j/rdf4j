@@ -1845,7 +1845,6 @@ class LmdbDirectAdjacencyQueryTest {
 					try (var connection = (SailRepositoryConnection) repo.getConnection()) {
 						connection.begin(IsolationLevels.NONE);
 						connection.remove(S1, P1, O1);
-						connection.getSailConnection().flush();
 						assertThat(releaseWriter.await(10, TimeUnit.SECONDS)).isTrue();
 						connection.rollback();
 					}

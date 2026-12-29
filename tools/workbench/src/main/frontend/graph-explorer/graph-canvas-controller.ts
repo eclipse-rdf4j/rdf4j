@@ -13,6 +13,7 @@
 import {LAYOUT_SWITCH_DURATION, layoutEase, projectedLayoutProgress} from "./graph-layout-motion.ts";
 import { selectionModifier } from "./graph-selection.ts";
 import { GraphScene } from "./graph-scene.ts";
+import { drawnLocal, type LocalStatements } from "./local-statements.ts";
 import { nodeVisual } from "./graph-visuals.ts";
 import { IndexedGraphGl } from "./graph-indexed-gl.ts";
 import { GRAPH_WIDTH, GRAPH_HEIGHT } from "./graph-config.ts";
@@ -59,6 +60,8 @@ export type LargeGraphProps = {
   zoomOnScroll?: boolean;
   /** Communities are shown: regions with names, and links between them fainter and bundled. Off unless asked for. */
   showCommunities?: boolean;
+  /** The statements the repository does not have, and the nodes only they hold: drawn dashed, in their own colour. */
+  local?: LocalStatements;
 };
 
 /** The note in the corner of the large canvas. */
@@ -113,6 +116,8 @@ export type CanvasPalette = {
   label: string;
   edgeLabel: string;
   selection: string;
+  /** Statements the repository does not have, and the nodes only they hold. */
+  local: string;
 };
 
 const DEFAULT_PALETTE: CanvasPalette = {
@@ -130,6 +135,7 @@ const DEFAULT_PALETTE: CanvasPalette = {
   label: "#e3eeeb",
   edgeLabel: "#b6cbd0",
   selection: "#ffcf7d",
+  local: "#e0a458",
 };
 
 const PALETTE_TOKENS: Record<keyof CanvasPalette, string> = {
@@ -147,6 +153,7 @@ const PALETTE_TOKENS: Record<keyof CanvasPalette, string> = {
   label: "--graph-explorer-canvas-label",
   edgeLabel: "--graph-explorer-canvas-edge-label",
   selection: "--graph-explorer-canvas-selection",
+  local: "--graph-explorer-canvas-local",
 };
 
 export function readCanvasPalette(element: Element | null): CanvasPalette {
@@ -257,7 +264,7 @@ export class CanvasGraph {
     this.canvas = canvas;
     this.overlay = overlay;
     this.props = props;
-    this.scene = new GraphScene(props().graph);
+    this.scene = new GraphScene(props().graph, props().local);
     this.transform = { ...props().transform };
     this.targetTransform = { ...this.transform };
     this.lastViewProp = props().transform;
@@ -402,7 +409,7 @@ export class CanvasGraph {
       old = this.scene;
     if (props.graph !== old.graph) {
       this.labels = [];
-      const target = new GraphScene(props.graph);
+      const target = new GraphScene(props.graph, props.local);
       if (this.drag)
         for (const i of this.drag.origins.keys()) {
           const id = old.node(i)?.id,
@@ -691,6 +698,39 @@ export class CanvasGraph {
       ctx.stroke();
       ctx.setLineDash([]);
     }
+    // Neither do the statements the repository does not have: dashed in their own colour, and a ring round each node
+    // that only they hold.
+    if (this.scene.localEdges.length || this.scene.localNodes.length) {
+      ctx.strokeStyle = palette.local;
+      // A few stand out; many are as quiet as the links around them, or their colour would be all there is to see.
+      ctx.globalAlpha = this.scene.localEdges.length > 200 ? 0.4 : 0.85;
+      ctx.lineWidth = 0.8;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      for (const e of this.scene.localEdges) {
+        const a = this.scene.edges[2 * e], b = this.scene.edges[2 * e + 1];
+        const ax = x(a), ay = y(a), bx = x(b), by = y(b);
+        if ((ax < 0 && bx < 0) || (ax > this.width && bx > this.width) ||
+          (ay < 0 && by < 0) || (ay > this.height && by > this.height)) continue;
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+      }
+      ctx.stroke();
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      const ring = Math.max(3.5, Math.min(7, 4.5 * Math.sqrt(this.transform.k)));
+      for (const i of this.scene.localNodes) {
+        const px = x(i), py = y(i);
+        if (px < -ring || px > this.width + ring || py < -ring || py > this.height + ring) continue;
+        ctx.moveTo(px + ring, py);
+        ctx.arc(px, py, ring, 0, 2 * Math.PI);
+      }
+      ctx.globalAlpha = this.scene.localNodes.length > 200 ? 0.7 : 1;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
     const focused = props.focused
         ? this.scene.index.get(props.focused)
         : undefined,
@@ -830,6 +870,7 @@ export class CanvasGraph {
     }
     for (const e of edgeDetails) {
       const drawn = this.scene.graph.edges[e], membership = Boolean(drawn.collection && !drawn.collection.via);
+      const local = props.local !== undefined && drawnLocal(drawn, props.local);
       const a = this.scene.edges[2 * e],
         b = this.scene.edges[2 * e + 1],
         ax = x(a),
@@ -837,9 +878,9 @@ export class CanvasGraph {
         bx = x(b),
         by = y(b),
         self = a === b;
-      ctx.strokeStyle = palette.edgeDetail;
+      ctx.strokeStyle = local ? palette.local : palette.edgeDetail;
       ctx.lineWidth = 1;
-      ctx.setLineDash(membership ? [4, 3] : []);
+      ctx.setLineDash(membership || local ? [4, 3] : []);
       ctx.beginPath();
       if (self) ctx.arc(ax, ay - 14, 14, 0, Math.PI * 2);
       else {

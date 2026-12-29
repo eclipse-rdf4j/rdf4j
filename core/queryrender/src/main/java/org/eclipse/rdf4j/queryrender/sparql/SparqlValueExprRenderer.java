@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.query.algebra.Label;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LangDir;
 import org.eclipse.rdf4j.query.algebra.LangMatches;
+import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.LocalName;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Max;
@@ -208,6 +209,21 @@ final class SparqlValueExprRenderer extends AbstractQueryModelVisitor<Exception>
 		mBuffer.append("(");
 		mBuffer.append(renderTupleExpr(theOp.getSubQuery()));
 		mBuffer.append(")");
+	}
+
+	@Override
+	public void meet(ListMemberOperator theOp) throws Exception {
+		var args = theOp.getArguments();
+		mBuffer.append("(");
+		args.get(0).visit(this);
+		mBuffer.append(" in (");
+		for (int i = 1; i < args.size(); i++) {
+			if (i > 1) {
+				mBuffer.append(", ");
+			}
+			args.get(i).visit(this);
+		}
+		mBuffer.append("))");
 	}
 
 	/**

@@ -16,8 +16,7 @@
  * it go out to the right, so a list reads like a table whatever else the graph holds.
  */
 import type { Graph, GraphEdge, GraphNode, PointerPosition } from './graph-types.ts';
-import { edgeLabelSize, graphNodePresentation, graphNodeSize } from './graph-geometry.ts';
-import { COLLECTION_HEADER_HEIGHT, COLLECTION_ROW_HEIGHT } from './collection-presentation.ts';
+import { collectionPortOffset, edgeLabelSize, graphNodePresentation, graphNodeSize } from './graph-geometry.ts';
 import { separateLayoutRectangles } from './graph-layout-overlap.ts';
 
 /** Graphs up to this many cards are small enough for the left-to-right flow (`graph-layout-flow.ts`). */
@@ -81,7 +80,7 @@ function stackColumn(leaves: Leaf[]) {
 
 /** The cards beside one list, relative to the centre of its card. */
 function columnsOf(card: GraphNode, edgesOf: ReadonlyMap<string, GraphEdge[]>, leafIds: readonly string[], nodes: ReadonlyMap<string, GraphNode>) {
-  const presentation = graphNodePresentation(card), rows = presentation.collection?.rows ?? [];
+  const presentation = graphNodePresentation(card), rows = new Set(presentation.collection?.rows.map(row => row.position));
   const leaves: Leaf[] = [];
   for (const id of leafIds) {
     let incoming = 0, local = 0, reach = MIN_REACH, atRow = false;
@@ -90,9 +89,8 @@ function columnsOf(card: GraphNode, edgesOf: ReadonlyMap<string, GraphEdge[]>, l
       const toList = edge.target === card.id;
       if (toList) incoming++;
       const row = toList ? edge.targetRow : edge.sourceRow;
-      const port = row && rows[row.position - 1];
-      if (port) atRow = true;
-      local += (port ? port.y + COLLECTION_ROW_HEIGHT / 2 : COLLECTION_HEADER_HEIGHT / 2) - presentation.height / 2;
+      if (row && rows.has(row.position)) atRow = true;
+      local += collectionPortOffset(card, row?.position) - presentation.height / 2;
       reach = Math.max(reach, edgeLabelSize(edge).width + 34);
     }
     // A card with statements in both directions stands on the side most of them point from.

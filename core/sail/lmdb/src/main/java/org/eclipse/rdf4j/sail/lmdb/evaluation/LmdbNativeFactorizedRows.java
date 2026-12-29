@@ -448,7 +448,8 @@ final class LmdbNativeFactorizedRows {
 				|| root.rejectsNullContextAtBind()) {
 			return null;
 		}
-		if (!root.s.hasSlot() || !root.o.hasSlot()) {
+		// A slot fixed to a constant still filters the edges, which a key enumeration never reads.
+		if (!root.s.hasSlot() || !root.o.hasSlot() || root.s.isConstant() || root.o.isConstant()) {
 			return null;
 		}
 		long fresh = split.fresh[0];
@@ -513,6 +514,9 @@ final class LmdbNativeFactorizedRows {
 		 * key-enumerable view that guarantees non-empty runs — the caller then falls back to the ordinary prefix.
 		 */
 		RowCursor open(RowState row) throws IOException {
+			if (!Term.boundConstantsAgree(pattern, row)) {
+				return EmptyCursor.INSTANCE;
+			}
 			long predicate = pattern.p.lookup(row.slots);
 			NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation());
 			boolean transferred = false;
@@ -531,7 +535,7 @@ final class LmdbNativeFactorizedRows {
 					return null;
 				}
 				transferred = true;
-				return new KeysOnlyRootCursor(row, liveSlot, depth0Filters, probe, view, keys);
+				return new KeysOnlyRootCursor(row, pattern.p, liveSlot, depth0Filters, probe, view, keys);
 			} finally {
 				if (!transferred) {
 					probe.close();
@@ -546,6 +550,9 @@ final class LmdbNativeFactorizedRows {
 
 		private final RowState row;
 		private final int liveSlot;
+		private final long previousLive;
+		/** The fixed predicate binding this cursor owns, or -1 if absent or already supplied by its caller. */
+		private final int predicateSlot;
 		private final NativeBooleanFilter[] filters;
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final NativeLmdbQuerySource.NativeAdjacency view;
@@ -555,7 +562,7 @@ final class LmdbNativeFactorizedRows {
 		private int index;
 		private boolean closed;
 
-		KeysOnlyRootCursor(RowState row, int liveSlot, NativeBooleanFilter[] filters,
+		KeysOnlyRootCursor(RowState row, Term predicate, int liveSlot, NativeBooleanFilter[] filters,
 				NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.NativeAdjacency view,
 				NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor keys) {
 			this.row = row;
@@ -564,13 +571,18 @@ final class LmdbNativeFactorizedRows {
 			this.probe = probe;
 			this.view = view;
 			this.keys = keys;
+			this.previousLive = row.slots[liveSlot];
+			this.predicateSlot = predicate.hasSlot() && row.slots[predicate.slot] == UNKNOWN ? predicate.slot : -1;
+			if (predicateSlot >= 0) {
+				row.replaceSlot(predicateSlot, predicate.constant);
+			}
 		}
 
 		@Override
 		public boolean next() throws IOException {
 			while (!closed) {
 				while (index < filled) {
-					row.slots[liveSlot] = buffer[index++];
+					row.replaceSlot(liveSlot, buffer[index++]);
 					boolean accepted = true;
 					for (NativeBooleanFilter filter : filters) {
 						if (!filter.accept(row)) {
@@ -585,6 +597,7 @@ final class LmdbNativeFactorizedRows {
 				filled = keys.fillKeys(buffer, 0, KEY_CHUNK);
 				index = 0;
 				if (filled == 0) {
+					close();
 					return false;
 				}
 			}
@@ -597,6 +610,10 @@ final class LmdbNativeFactorizedRows {
 				return;
 			}
 			closed = true;
+			row.replaceSlot(liveSlot, previousLive);
+			if (predicateSlot >= 0) {
+				row.replaceSlot(predicateSlot, UNKNOWN);
+			}
 			try {
 				keys.close();
 			} catch (Exception ignored) {
@@ -1043,7 +1060,7 @@ final class LmdbNativeFactorizedRows {
 				long[] values = owner.enumResults[k].values;
 				int base = owner.odometer[k] * branch.valueSlots.length;
 				for (int j = 0; j < branch.valueSlots.length; j++) {
-					row.slots[branch.valueSlots[j]] = values[base + j];
+					row.replaceSlot(branch.valueSlots[j], values[base + j]);
 				}
 			}
 		}
@@ -1051,7 +1068,7 @@ final class LmdbNativeFactorizedRows {
 		private void clearEnumSlots() {
 			for (int k = 0; k < enumCount; k++) {
 				for (int slot : owner.enumBranches[k].valueSlots) {
-					row.slots[slot] = UNKNOWN;
+					row.replaceSlot(slot, UNKNOWN);
 				}
 				owner.enumResults[k] = null;
 				owner.enumBranches[k] = null;

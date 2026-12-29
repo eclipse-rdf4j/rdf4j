@@ -19,13 +19,16 @@
  *    al.'s spline router and Dwyer and Nachmanson's tangent-visibility routing take the same first step), drawn with
  *    rounded corners and kept only when it is not much longer than the straight line.
  *
- * Parallel arrows between the same two cards keep their lanes (curves on alternate sides). Choices 2 and 3 are routes
- * (`EdgeRoute`), which the canvas honours while both cards keep the centres they were computed for.
+ * Parallel arrows between the same two cards are curves side by side, placed among the others in the end (see
+ * graph-edge-bundles). They and choices 2 and 3 are routes (`EdgeRoute`), which the canvas honours while both cards keep
+ * the centres they were computed for.
  */
 import {
-  computeEdgeLanes, computeEdgePorts, edgeBendForLane, edgePortKey, graphNodeDisplayBoxes, graphNodeSize, nodeBoundaryPoint, nodeCornerRadius, nodePortAtParameter,
-  roundedRectBoundaryLocal, roundedRectPerimeterLength, roundedRectPerimeterParameter, segmentDistance,
+  computeEdgeLanes, computeEdgePorts, edgeBendForLane, edgeGeometry, edgePortKey, graphNodeDisplayBoxes, graphNodeSize, nodeBoundaryPoint, nodeCornerRadius, nodePortAtParameter,
+  roundedRectBoundaryLocal, roundedRectPerimeterLength, roundedRectPerimeterParameter, unorderedPairKey,
 } from './graph-geometry.ts';
+import {placeBundles, type ArrowBundles, type ArrowPlace} from './graph-edge-bundles.ts';
+import {uncrossArrows, type ArrowRoom} from './graph-edge-uncrossing.ts';
 import {segmentBoxApart, segmentHitsBox} from './graph-layout-stress.ts';
 import {SpatialGrid, type Bounds} from './spatial-grid.ts';
 import type {EdgeRoute, GraphEdge, GraphNode, PointerPosition} from './graph-types.ts';
@@ -623,11 +626,12 @@ function detour(source: GraphNode, target: GraphNode, o: Obstacles, except: Read
 
 /**
  * Bends (parallel lanes) and routes for the drawn arrows of placed cards. Arrows the canvas already draws cleanly get
- * neither.
+ * neither. With `usualBends`, parallel arrows are not placed among the others, which takes most of the time.
  */
 export function routeEdges(nodes: readonly GraphNode[], edges: readonly GraphEdge[],
   ports = computeEdgePorts(nodes as GraphNode[], edges as GraphEdge[]),
-  {totalEdges = edges.length, badgeWidths}: {totalEdges?: number; badgeWidths?: ReadonlyMap<string, number>} = {}) {
+  {totalEdges = edges.length, badgeWidths, usualBends = false}:
+    {totalEdges?: number; badgeWidths?: ReadonlyMap<string, number>; usualBends?: boolean} = {}) {
   const bends = new Map<string, number>(), routes = new Map<string, EdgeRoute>();
   const byId = new Map(nodes.map(node => [node.id, node]));
   const lanes = computeEdgeLanes(edges as GraphEdge[]);
@@ -665,13 +669,24 @@ export function routeEdges(nodes: readonly GraphNode[], edges: readonly GraphEdg
     return leavesCard(width, height, node.x ?? 0, node.y ?? 0, port, next) && !blocked(o, port, next, except, CLEARANCE) ? port : fallback;
   };
   const excepts = new Map<string, ReadonlySet<string>>();
+  const pairs = new Map<string, GraphEdge[]>();
+  for (const edge of edges) {
+    const key = unorderedPairKey(edge.source, edge.target), pair = pairs.get(key);
+    if (pair) pair.push(edge); else pairs.set(key, [edge]);
+  }
+  // An arrow to or from the row of a list is drawn from its port instead.
+  const bundles = !detours || usualBends ? [] : [...pairs.values()].filter(pair => pair.length > 1 && pair[0].source !== pair[0].target &&
+    byId.has(pair[0].source) && byId.has(pair[0].target) && !pair.some(edge => edge.sourceRow || edge.targetRow));
+  for (const bundle of bundles) bundle.sort((a, b) => (lanes.get(a.id) ?? 0) - (lanes.get(b.id) ?? 0));
+  const parallel = new Set(bundles.flat().map(edge => edge.id));
   for (const edge of edges) {
     const source = byId.get(edge.source), target = byId.get(edge.target);
     if (!source || !target) continue;
     const sc = {x: source.x ?? 0, y: source.y ?? 0}, tc = {x: target.x ?? 0, y: target.y ?? 0};
     const lane = lanes.get(edge.id) ?? 0;
-    if (lane !== 0 || source.id === target.id) {
-      bends.set(edge.id, edgeBendForLane(lane, Math.hypot(tc.x - sc.x, tc.y - sc.y)));
+    if (lane !== 0 || source.id === target.id || parallel.has(edge.id)) {
+      bends.set(edge.id, edgeBendForLane(lane, Math.hypot(tc.x - sc.x, tc.y - sc.y),
+        source.id === target.id ? 0 : pairs.get(unorderedPairKey(source.id, target.id))!.length));
       continue;
     }
     bends.set(edge.id, 0);
@@ -693,7 +708,7 @@ export function routeEdges(nodes: readonly GraphNode[], edges: readonly GraphEdg
     path[path.length - 1] = endAt(target, to, path[path.length - 2], except, path[path.length - 1]);
     routes.set(edge.id, {source: sc, target: tc, points: path});
   }
-  if (!routes.size) return {bends, routes};
+  if (!routes.size && !bundles.length) return {bends, routes};
   // Detours of one card round the same corner are moved apart there.
   for (const [id, arrows] of arrowsOf) {
     const node = byId.get(id);
@@ -724,6 +739,19 @@ export function routeEdges(nodes: readonly GraphNode[], edges: readonly GraphEdg
     aims.set(edgePortKey(edgeId, edge.source), route.points[1]);
     aims.set(edgePortKey(edgeId, edge.target), route.points[route.points.length - 2]);
   }
+  // Parallel arrows, and the ones that give way to them, leave towards the point they bend to.
+  const among = (ends: ReadonlyMap<string, PointerPosition>): ArrowBundles => ({nodes: byId, edges, bundles, lanes, ports: ends,
+    routed: edge => routes.get(edge.id)?.points,
+    cardsNear: around => o.grid.search(around.minX, around.minY, around.maxX, around.maxY).map(i => ({id: o.boxes[i].id, bounds: o.bounds[i]}))});
+  const curved = bundles.length ? placeBundles(among(ports)) : new Map<string, ArrowPlace>();
+  for (const [edgeId, {bend}] of curved) {
+    if (!bend && !parallel.has(edgeId)) { curved.delete(edgeId); continue; }
+    excepts.delete(edgeId);
+    if (!bend) continue;
+    const edge = edgeById.get(edgeId)!, {control} = edgeGeometry(byId.get(edge.source)!, byId.get(edge.target)!, bend);
+    aims.set(edgePortKey(edgeId, edge.source), control);
+    aims.set(edgePortKey(edgeId, edge.target), control);
+  }
   // Each sampled point on an endpoint's perimeter uses the same aim and card dimensions.
   const aimedPorts = computeEdgePorts(nodes as GraphNode[], edges as GraphEdge[], aims,
     (edgeId, nodeId, point, {toward, width, height}) => {
@@ -750,69 +778,30 @@ export function routeEdges(nodes: readonly GraphNode[], edges: readonly GraphEdg
       routes.set(edge.id, {source: {x: source.x ?? 0, y: source.y ?? 0}, target: {x: target.x ?? 0, y: target.y ?? 0}, points: [from, to]});
     }
   }
-  // Two first legs of a card that still cross swap their ends when that uncrosses them.
+  // Two arrows of a card that still cross swap their ends there when that uncrosses them.
+  const room: ArrowRoom = {
+    routed: edge => excepts.has(edge.id),
+    clear: (edge, from, to) => !blocked(o, from, to, excepts.get(edge.id)!, CLEARANCE),
+    leaves: (node, from, to) => { const {width, height} = graphNodeSize(node); return leavesCard(width, height, node.x ?? 0, node.y ?? 0, from, to); },
+  };
   for (const [id, arrows] of arrowsOf) {
     const node = byId.get(id);
     if (!node || arrows.length < 2) continue;
-    uncrossFirstLegs(node, arrows, routes, ports, byId, excepts, o);
+    uncrossArrows(node, arrows, routes, ports, byId, room);
+  }
+  if (!bundles.length) return {bends, routes};
+  const ends = new Map(ports);
+  for (const edgeId of curved.keys()) {
+    const edge = edgeById.get(edgeId)!;
+    for (const key of [edgePortKey(edgeId, edge.source), edgePortKey(edgeId, edge.target)]) if (aimedPorts.has(key)) ends.set(key, aimedPorts.get(key)!);
+  }
+  const start = new Map([...curved].map(([edgeId, {bend}]) => [edgeId, bend]));
+  for (const [edgeId, {bend, from, to}] of placeBundles(among(ends), start)) {
+    if (!bend && !curved.has(edgeId)) continue;
+    const edge = edgeById.get(edgeId)!, source = byId.get(edge.source)!, target = byId.get(edge.target)!, {control} = edgeGeometry(source, target, bend);
+    bends.set(edgeId, bend);
+    routes.set(edgeId, {source: {x: source.x ?? 0, y: source.y ?? 0}, target: {x: target.x ?? 0, y: target.y ?? 0},
+      ...(bend ? {points: [from, control, to], curved: true as const} : {points: [from, to]})});
   }
   return {bends, routes};
-}
-
-/** A card's arrow as it leaves: where, towards what, and whether a route holds its points. */
-type FirstLeg = {edge: GraphEdge; end: PointerPosition; next: PointerPosition; except: ReadonlySet<string>};
-
-/**
- * Exchanges the ends at the card of two arrows whose first legs cross or touch, when both arrows can still leave from
- * the other's end and the exchange crosses fewer arrows; a few passes, as each exchange can expose another pair.
- */
-function uncrossFirstLegs(node: GraphNode, arrows: readonly GraphEdge[], routes: Map<string, EdgeRoute>,
-  ports: ReadonlyMap<string, PointerPosition>, byId: ReadonlyMap<string, GraphNode>, excepts: ReadonlyMap<string, ReadonlySet<string>>,
-  o: Obstacles) {
-  const legs: FirstLeg[] = [];
-  for (const edge of arrows) {
-    const except = excepts.get(edge.id);
-    if (!except) continue;
-    const route = routes.get(edge.id), outward = edge.source === node.id;
-    const other = byId.get(outward ? edge.target : edge.source)!;
-    const end = route ? (outward ? route.points[0] : route.points[route.points.length - 1]) : ports.get(edgePortKey(edge.id, node.id));
-    const next = route ? (outward ? route.points[1] : route.points[route.points.length - 2]) : ports.get(edgePortKey(edge.id, other.id));
-    if (end && next) legs.push({edge, end, next, except});
-  }
-  if (legs.length < 2) return;
-  const {width, height} = graphNodeSize(node), x = node.x ?? 0, y = node.y ?? 0;
-  const touches = (a: FirstLeg, b: FirstLeg) => segmentDistance(a.end, a.next, b.end, b.next) < 0.5;
-  const crossings = (leg: FirstLeg, end: PointerPosition, skip: FirstLeg) => {
-    let count = 0;
-    for (const other of legs) if (other !== leg && other !== skip && segmentDistance(end, leg.next, other.end, other.next) < 0.5) count++;
-    return count;
-  };
-  const canLeave = (leg: FirstLeg, end: PointerPosition) =>
-    leavesCard(width, height, x, y, end, leg.next) && !blocked(o, end, leg.next, leg.except, CLEARANCE);
-  for (let pass = 0; pass < 3; pass++) {
-    let swapped = false;
-    for (let a = 0; a < legs.length; a++) {
-      for (let b = a + 1; b < legs.length; b++) {
-        const first = legs[a], second = legs[b];
-        if (!touches(first, second) || Math.hypot(first.end.x - second.end.x, first.end.y - second.end.y) < 0.5) continue;
-        if (!canLeave(first, second.end) || !canLeave(second, first.end)) continue;
-        const before = crossings(first, first.end, second) + crossings(second, second.end, first) + 1;
-        const after = crossings(first, second.end, second) + crossings(second, first.end, first) +
-          (segmentDistance(second.end, first.next, first.end, second.next) < 0.5 ? 1 : 0);
-        if (after >= before) continue;
-        [first.end, second.end] = [second.end, first.end];
-        swapped = true;
-      }
-    }
-    if (!swapped) break;
-    for (const leg of legs) {
-      const outward = leg.edge.source === node.id, route = routes.get(leg.edge.id);
-      if (route) route.points[outward ? 0 : route.points.length - 1] = leg.end;
-      else {
-        const source = byId.get(leg.edge.source)!, target = byId.get(leg.edge.target)!;
-        routes.set(leg.edge.id, {source: {x: source.x ?? 0, y: source.y ?? 0}, target: {x: target.x ?? 0, y: target.y ?? 0},
-          points: outward ? [leg.end, leg.next] : [leg.next, leg.end]});
-      }
-    }
-  }
 }
