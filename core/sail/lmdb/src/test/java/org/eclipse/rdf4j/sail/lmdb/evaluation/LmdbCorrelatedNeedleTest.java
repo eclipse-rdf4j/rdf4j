@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -94,7 +95,14 @@ class LmdbCorrelatedNeedleTest {
 		checkRequestWeight(65, mode);
 	}
 
+	@ParameterizedTest
+	@ValueSource(longs = { 64, 65, Long.MAX_VALUE })
+	void boundedSelectedWeightsKeepTheProductWide(long physicalEdges) throws Exception {
+		checkRequestWeight(physicalEdges, "selected");
+	}
+
 	private static void checkRequestWeight(long copies, String mode) throws Exception {
+		boolean selected = mode.equals("selected");
 		var source = mock(NativeLmdbQuerySource.class);
 		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
 		var postings = mock(NativeLmdbQuerySource.NativeProbe.class);
@@ -142,6 +150,16 @@ class LmdbCorrelatedNeedleTest {
 				ContextConstraint.UNRESTRICTED, false, copies);
 		SlotPlan[] children = mode.equals("reversed") ? new SlotPlan[] { request, label }
 				: new SlotPlan[] { label, request };
+		long resource = ValueIds.createId(ValueIds.T_URI, 10);
+		if (selected) {
+			when(lookup.adjacency(12, true)).thenReturn(requests);
+			when(requests.find(resource)).thenReturn(1L);
+			when(requests.neighborAt(anyLong(), anyLong())).thenReturn(id);
+			when(labels.size(7)).thenReturn(Long.MAX_VALUE);
+			var entries = new ValuesRow[64];
+			Arrays.fill(entries, new ValuesRow(new int[] { 3 }, new long[] { resource }));
+			children = new SlotPlan[] { new ValuesPlan(entries), label, request };
+		}
 		var join = new MultiJoinPlan(children, new MaskedFilter[] { new MaskedFilter(recording, 6L) });
 		var aggregates = new AggregateSpec[] { AggregateSpec.star("n") };
 		var previous = LmdbNativeHashJoin.queryMemoryOverride;
@@ -161,7 +179,12 @@ class LmdbCorrelatedNeedleTest {
 				assertThat(LmdbNativeLexicalCandidates.NeedleValues.open(join, row)).isNull();
 			} else {
 				var total = LmdbNativeLexicalPageBounds.joinedCount(join, aggregates, row);
-				if (mode.equals("refused") || mode.equals("missing")) {
+				if (selected && copies == 64) {
+					assertThat(total).isEqualTo(BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.valueOf(4096)));
+					verify(statistics).recordFilterOutcome(target, Long.MAX_VALUE, 8192L);
+					verify(labels).close();
+					verify(postings).close();
+				} else if (selected || mode.equals("refused") || mode.equals("missing")) {
 					assertThat(total).isNull();
 				} else {
 					assertThat(total).isEqualTo(BigInteger.valueOf(copies).multiply(BigInteger.valueOf(3)));
@@ -177,7 +200,12 @@ class LmdbCorrelatedNeedleTest {
 				verify(requests).close();
 				verify(lookup).close();
 			}
-			verify(requests, never()).neighborAt(anyLong(), anyLong());
+			if (selected) {
+				verify(requests).find(resource);
+				verify(requests, times(copies == 64 ? 64 : 0)).neighborAt(anyLong(), anyLong());
+			} else {
+				verify(requests, never()).neighborAt(anyLong(), anyLong());
+			}
 			verify(labels, never()).neighborAt(anyLong(), anyLong());
 			assertThat(row.boundMask()).isZero();
 			assertThat(row.mark()).isZero();

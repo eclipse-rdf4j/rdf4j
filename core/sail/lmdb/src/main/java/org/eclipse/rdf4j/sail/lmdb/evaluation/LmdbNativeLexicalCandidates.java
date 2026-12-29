@@ -1624,11 +1624,11 @@ final class LmdbNativeLexicalCandidates {
 			occurrences = new long[capacity];
 			lists = new LmdbNativeLexicalCandidates[capacity];
 			linked = large == null ? null : new ValueLinks(large, capacity);
-			requests = requestSlot < 0 || linked != null ? null : new long[Long.SIZE];
+			requests = requestSlot < 0 || weightedRequests || linked != null ? null : new long[Long.SIZE];
 			this.payloadSlot = payloadSlot;
-			payloads = payloadSlot < 0 || linked != null ? null : new long[Long.SIZE];
+			payloads = payloadSlot < 0 || weightedRequests || linked != null ? null : new long[Long.SIZE];
 			this.tailSlot = tailSlot;
-			tails = tailSlot < 0 || linked != null ? null : new long[Long.SIZE];
+			tails = tailSlot < 0 || weightedRequests || linked != null ? null : new long[Long.SIZE];
 			this.memory = memory;
 		}
 
@@ -1703,7 +1703,7 @@ final class LmdbNativeLexicalCandidates {
 				}
 				if (right != null) {
 					return open(left, right, selected == null ? link : selected, tail, condition.filter, condition.mask,
-							row, false);
+							row, countOnly && selected != null);
 				}
 			}
 			return null;
@@ -1789,7 +1789,8 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			// COUNT(*) never needs the independent payload columns. Keep only a weight per term.
-			long payload = weightedRequests ? 0 : produced & ~needleMask;
+			// A selected table still needs the request key and width for admission and probing.
+			long payload = weightedRequests && !(prefix instanceof ValuesPlan) ? 0 : produced & ~needleMask;
 			int requestSlot = payload == 0 ? -1 : Long.numberOfTrailingZeros(payload);
 			PatternPlan link = prefix instanceof PatternPlan edge ? edge : null;
 			ValuesPlan selected = prefix instanceof ValuesPlan table ? table : null;
@@ -1841,7 +1842,7 @@ final class LmdbNativeLexicalCandidates {
 			bytes += (capacity - MAX_TERMS) * 32L;
 			if (large != null) {
 				bytes += 256L + (long) large.length * Integer.BYTES;
-			} else {
+			} else if (!weightedRequests) {
 				int columns = (requestSlot < 0 ? 0 : 1) + (payloadSlot < 0 ? 0 : 1) + (tailSlot < 0 ? 0 : 1);
 				bytes += columns * (64L + Long.SIZE * Long.BYTES);
 			}
@@ -1910,6 +1911,10 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private boolean addTerm(long id, int occurrence) {
+			return addTerm(id, occurrence, 1);
+		}
+
+		private boolean addTerm(long id, int occurrence, int copies) {
 			int term = 0;
 			while (term < size && terms[term] != id) {
 				term++;
@@ -1924,7 +1929,7 @@ final class LmdbNativeLexicalCandidates {
 				linked.add(term, occurrence);
 			}
 			if (weightedRequests || linked != null) {
-				occurrences[term]++;
+				occurrences[term] += copies;
 			} else {
 				occurrences[term] |= 1L << occurrence;
 			}
@@ -2016,7 +2021,7 @@ final class LmdbNativeLexicalCandidates {
 		// Only the selected request roots can contribute. Probe each distinct key once,
 		// retaining the product of table occurrences and visible statement weights.
 		private boolean groupSelected(PatternPlan source, ValuesRow[] entries) throws IOException {
-			int width = tails != null ? 3 : payloads != null ? 2 : 1;
+			int width = tailSlot >= 0 ? 3 : payloadSlot >= 0 ? 2 : 1;
 			for (var entry : entries) {
 				if (entry.slots.length != width) {
 					return false;
@@ -2054,13 +2059,23 @@ final class LmdbNativeLexicalCandidates {
 						return false;
 					}
 					long count = outgoing.size(run);
-					if (count <= 0 || count > (Long.SIZE - used) / Long.bitCount(matches)) {
+					int copies = Long.bitCount(matches);
+					// Retain the 64-edge traversal budget. Only payload consumers need one slot per
+					// joined occurrence. COUNT can accumulate at most 64 * 64 copies per term.
+					if (count <= 0 || count > (Long.SIZE - used) / (weightedRequests ? 1 : copies)) {
 						return false;
 					}
 					for (int i = 0; i < count; i++) {
 						long term = outgoing.neighborAt(run, i);
 						if (ValueIds.getIdType(term) != ValueIds.T_SHORTSTRING) {
 							return false;
+						}
+						if (weightedRequests) {
+							if (!addTerm(term, used, copies)) {
+								return false;
+							}
+							used++;
+							continue;
 						}
 						for (long bits = matches; bits != 0; bits &= bits - 1) {
 							if (!addTerm(term, used)) {

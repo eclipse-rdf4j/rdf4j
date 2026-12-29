@@ -251,7 +251,10 @@ class LmdbValuesNeedlePayloadTest {
 			String edges = SEARCH + LABEL + STR_FILTER;
 			String full = "VALUES (?request ?ticket) { " + "(<urn:r1> 1) ".repeat(31) + "(<urn:r2> 2) ";
 			check(data, full + "} " + edges, 255);
-			decline(data, full + "(<urn:r3> 3) } " + edges, 258);
+			String overflow = full + "(<urn:r3> 3) } " + edges;
+			check(data, overflow, 258, PostingUse.COUNT_ONLY);
+			checkGrouped(data, "SELECT ?ticket (COUNT(*) AS ?n) WHERE { " + overflow + " } GROUP BY ?ticket", null,
+					false);
 			String partial = "VALUES (?request ?ticket) { (<urn:r1> 1) (<urn:r2> UNDEF) } ";
 			decline(data, partial + edges, 15);
 			String shared = "VALUES (?request ?s) { (<urn:r1> <urn:a>) (<urn:r2> <urn:b>) } ";
@@ -283,7 +286,12 @@ class LmdbValuesNeedlePayloadTest {
 		withData(directory, data -> {
 			String full = "VALUES ?request { " + "<urn:r1> ".repeat(31) + "<urn:r2> ";
 			check(data, full + "} " + SEARCH + LABEL + FILTER, 255);
-			decline(data, full + "<urn:r3> } " + SEARCH + LABEL + FILTER, 258);
+			check(data, full + "<urn:r3> } " + SEARCH + LABEL + FILTER, 258, PostingUse.COUNT_ONLY);
+			// 64 input rows, 128 logical edges. The label weights are four for helm and three for mint.
+			String repeated = "VALUES ?request { " + "<urn:r1> ".repeat(63) + "<urn:r2> ";
+			check(data, repeated + "} " + SEARCH + LABEL + FILTER, 511, PostingUse.COUNT_ONLY);
+			decline(data, repeated + "<urn:r3> } " + SEARCH + LABEL + FILTER, 514);
+			decline(data, full + "<urn:invalid> } " + SEARCH + LABEL + FILTER, 255);
 			String sparse = "VALUES ?request { <urn:r1> <urn:r3> " + "<urn:a> ".repeat(63) + "} ";
 			decline(data, sparse + SEARCH + LABEL + FILTER, 11);
 			String unique = "VALUES ?request { <urn:r1> <urn:r3> <urn:idle0> <urn:idle1> <urn:idle2> "
@@ -534,11 +542,11 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	private static void decline(Data data, String body, int expected) {
-		check(data, body, expected, false);
+		check(data, body, expected, PostingUse.NONE);
 	}
 
 	private static void check(Data data, String body, int expected) {
-		check(data, body, expected, true);
+		check(data, body, expected, PostingUse.BOTH);
 	}
 
 	private enum PostingUse {
@@ -547,7 +555,7 @@ class LmdbValuesNeedlePayloadTest {
 		BOTH
 	}
 
-	private static void check(Data data, String body, int expected, boolean postings) {
+	private static void check(Data data, String body, int expected, PostingUse postings) {
 		String where = " WHERE { " + body + " }";
 		var rows = (SailTupleQuery) data.actual.prepareTupleQuery("SELECT *" + where);
 		var count = (SailTupleQuery) data.actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
@@ -570,18 +578,21 @@ class LmdbValuesNeedlePayloadTest {
 		long end = NativeExpressionDomain.EVALUATIONS.get();
 		String rowPlan = rows.explain(Explanation.Level.Telemetry).toString();
 		String countPlan = count.explain(Explanation.Level.Telemetry).toString();
-		if (postings) {
+		if (postings == PostingUse.BOTH) {
 			assertThat(middle - start).as("SELECT residual checks").isEqualTo(4);
 			assertThat(rowPlan).containsPattern("lexicalCandidateScansActual=2\\b")
 					.containsPattern("lexicalCandidateIdsActual=4\\b")
 					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+		} else {
+			assertThat(rowPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
+					"predicatePostingCountsActual=");
+		}
+		if (postings != PostingUse.NONE) {
 			assertThat(end - middle).as("COUNT residual checks").isEqualTo(4);
 			assertThat(countPlan).containsPattern("lexicalCandidateScansActual=2\\b")
 					.containsPattern("lexicalCandidateIdsActual=4\\b")
 					.containsPattern("predicatePostingCountsActual=1\\b");
 		} else {
-			assertThat(rowPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
-					"predicatePostingCountsActual=");
 			assertThat(countPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
 					"predicatePostingCountsActual=");
 		}
