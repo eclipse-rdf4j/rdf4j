@@ -953,6 +953,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		return !activeSources.isEmpty();
 	}
 
+	// Unordered statement scans concatenate these sources. Keep their page evidence independent.
+	List<NativeLmdbQuerySource> activeSources() {
+		return activeSources;
+	}
+
 	private NativeLmdbQuerySource onlyActiveSource() {
 		return activeSources.size() == 1 ? activeSources.get(0) : null;
 	}

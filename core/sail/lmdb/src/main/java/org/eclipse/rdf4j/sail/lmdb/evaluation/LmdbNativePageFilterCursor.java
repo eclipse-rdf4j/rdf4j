@@ -56,6 +56,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 	private boolean all;
 	private boolean closed;
 	private int tick;
+	private LmdbNativePageFilterCursor secondPlane;
+	private boolean onSecondPlane;
 
 	private LmdbNativePageFilterCursor(RowState row, PatternPlan pattern, NativeBooleanFilter filter, boolean bySubject,
 			LmdbQueryMemoryManager.Reservation memory) {
@@ -68,6 +70,40 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 
 	static LmdbNativePageFilterCursor tryOpen(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row)
 			throws IOException {
+		NativeLmdbQuerySource backing = row.source;
+		while (backing instanceof SyntheticValueSource synthetic) {
+			if (input instanceof PatternPlan candidate && candidate.p.isConstant()
+					&& synthetic.synthetic(candidate.p.constant)) {
+				return null;
+			}
+			backing = synthetic.delegate;
+		}
+		if (backing instanceof CompositeNativeLmdbQuerySource composite && composite.activeSources().size() == 2
+				&& input instanceof PatternPlan pattern && pattern.o.hasSlot() && mask == 1L << pattern.o.slot) {
+			var folded = LmdbNativeLexicalCandidates.foldedPageRecipe(filter, pattern.o.slot);
+			// Both planes must open before output. A missing view on either side requires the ordinary scan.
+			var first = open(input, filter, mask, row, null, folded, null, composite.activeSources().get(0), false);
+			if (first == null) {
+				return null;
+			}
+			// Scalar evaluation consults exactly one active page program on the shared row.
+			// Park the first while preparing the second, then switch only after exhausting the first.
+			Throwable primary = null;
+			row.pageProgram = null;
+			try {
+				first.secondPlane = open(input, filter, mask, row, null, folded, null,
+						composite.activeSources().get(1), true);
+				return first.secondPlane == null ? null : first;
+			} catch (IOException | RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				row.pageProgram = first.program;
+				if (first.secondPlane == null) {
+					KernelRuntime.rethrowCloseFailureIfNotPrimary(first.release(primary), primary);
+				}
+			}
+		}
 		return open(input, filter, mask, row, null, null, null);
 	}
 
@@ -158,6 +194,13 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
 			LmdbNativeLexicalCandidates.Start start, LmdbNativeStringMatcher.Recipe folded,
 			LmdbNativeLexicalCandidates.Union prefix) throws IOException {
+		return open(input, filter, mask, row, start, folded, prefix, row.source, true);
+	}
+
+	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
+			LmdbNativeLexicalCandidates.Start start, LmdbNativeStringMatcher.Recipe folded,
+			LmdbNativeLexicalCandidates.Union prefix, NativeLmdbQuerySource source, boolean lastPlane)
+			throws IOException {
 		boolean postingsOnly = start != null || prefix != null;
 		if (!(input instanceof PatternPlan pattern) || !eligible(pattern, filter, mask, row)) {
 			return null;
@@ -171,8 +214,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		var evidence = incoming == null ? null : incoming.evidenceMask();
 		// A short slice can test necessary masks on demand. Do not open an unpriced posting
 		// or evaluate the whole surviving page before returning its first matching row.
-		boolean bounded = folded != null && row.remainingDemand().bounded();
-		boolean tryPostings = !bounded && !bySubject && prefix == null
+		boolean evidenceOnly = folded != null && (source != row.source || row.remainingDemand().bounded());
+		boolean tryPostings = source == row.source && !evidenceOnly && !bySubject && prefix == null
 				&& (postingsOnly || row.pricedLexicalPattern != pattern);
 		var recipe = !tryPostings ? null
 				: folded != null ? folded
@@ -188,7 +231,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 			recipe = null;
 			union = null;
 		}
-		boolean canScanPages = bounded || folded != null && recipe != null
+		boolean canScanPages = evidenceOnly || folded != null && recipe != null
 				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
 						: predicate != null || learned != null || evidence != null);
 		if (recipe == null && union == null && !canScanPages) {
@@ -209,7 +252,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		boolean opened = false;
 		Throwable primary = null;
 		try {
-			cursor.probe = row.source.newProbe(row.cursorCancellation());
+			cursor.probe = source.newProbe(row.cursorCancellation());
 			cursor.view = cursor.probe.adjacency(pattern.p.constant, bySubject);
 			var language = cursor.view == null || recipe == null && union == null
 					? LmdbNativeLexicalCandidates.LanguageGuard.NONE
@@ -256,7 +299,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 						cursor.program.requireCompositeEvidence(evidence);
 					}
 				}
-				if (bounded) {
+				if (evidenceOnly) {
 					if (!cursor.program.foldedEvidence(folded, memory)) {
 						return null;
 					}
@@ -293,7 +336,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				}
 				cursor.subjectKey = new long[1];
 			}
-			if (row.runtimePlan != null) {
+			// A composite access is selected only after its last plane has opened.
+			if (row.runtimePlan != null && lastPlane) {
 				row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(pattern, row.layout))
 						.selected(true,
 								cursor.candidates != null ? "LEXICAL_CANDIDATES[direction=object-to-subject]"
@@ -336,6 +380,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		if (closed) {
 			return false;
 		}
+		if (onSecondPlane) {
+			return secondPlane.next();
+		}
 		if ((tick++ & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
 			row.cursorCancellation().checkpointNow();
 		}
@@ -373,7 +420,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		} else {
 			while (remaining == 0) {
 				if (nextFiber == fibers && !advanceObject()) {
-					return false;
+					if (secondPlane == null) {
+						return false;
+					}
+					onSecondPlane = true;
+					row.pageProgram = secondPlane.program;
+					return secondPlane.next();
 				}
 				neighbor = pages.neighborAt(nextRow - 1, nextFiber);
 				remaining = pages.fiberContextCount(nextRow - 1, nextFiber++);
@@ -487,6 +539,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 	}
 
 	private void restore() {
+		if (onSecondPlane) {
+			secondPlane.restore();
+		}
 		if (mark >= 0) {
 			row.rollback(mark);
 			mark = -1;
@@ -498,6 +553,10 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 	}
 
 	private Throwable release(Throwable failure) {
+		if (secondPlane != null) {
+			// The filter and row are shared. Only the outer cursor closes the filter.
+			failure = secondPlane.release(failure);
+		}
 		failure = KernelRuntime.closeResource(subjects, failure);
 		failure = KernelRuntime.closeResource(program, failure);
 		failure = KernelRuntime.closeResource(pages, failure);
