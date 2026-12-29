@@ -1469,9 +1469,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private record Selected(int count, Posting optional) {
-		boolean orderedPeers(Posting[] lists) {
-			if (count < 2 || optional != null) {
+		boolean singlePass(Posting[] lists) {
+			if (count == 0 || optional != null) {
 				return false;
+			}
+			if (count == 1) {
+				// Extended drivers already skip duplicate checks and may use frame range proofs.
+				return !lists[0].extended() && lists[0].ordered();
 			}
 			if (lists[count - 1].extended()) {
 				// sealedAnchors already certified every bounded list for the extended peer.
@@ -1722,7 +1726,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		for (int i = 1; i < anchors; i++) {
 			probes += large[i].entries();
 		}
-		if (selected.orderedPeers(large)) {
+		if (selected.singlePass(large)) {
+			if (anchors == 1) {
+				// Price one tail order check independent of worker cuts and snapshot flattening.
+				return new LexicalPostingProfile(ids, ids, 0, 0, POSTING_LIMIT);
+			}
 			for (int i = 0; i < anchors && !large[i].extended(); i++) {
 				probes += large[i].size;
 			}
@@ -1914,7 +1922,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			maxTargets = selected.maxTargets(lists[0]);
 			this.checkpoint = checkpoint;
 			driver.reset(lists[0]);
-			if (selected.orderedPeers(lists)) {
+			if (selected.singlePass(lists)) {
 				hits = null;
 				peers = new Frames[count - 1];
 				for (int i = 0; i < peers.length; i++) {
@@ -2045,15 +2053,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						return -1;
 					}
 				}
-				// Only extended postings guarantee strictly increasing unsigned IDs inside each
-				// frame. Inspect its endpoints before copying or sorting any candidate array.
+				// Only extended drivers are eligible for range skipping. Inspect the endpoints of each
+				// frame before copying or sorting any candidate array.
 				if (range != null && driver.size == POSTING_LIMIT
 						&& range.excludes(driver.id(0), driver.id(driver.size - 1))) {
 					driver.advance();
 					tail = false;
 					continue;
 				}
-				if (peers != null) {
+				if (peers != null && peers.length != 0) {
 					int kept = intersect(batch);
 					if (kept != 0) {
 						return kept;
@@ -2068,6 +2076,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					batch[j] = driver.id(j);
 				}
 				driver.advance();
+				if (peers != null) {
+					// A lone strictly ordered driver needs only the signed batch order correction.
+					if (size > 1 && batch[0] > batch[size - 1]) {
+						Arrays.sort(batch, 0, size);
+					}
+					return size;
+				}
 				// Compare before sorting. If one peer block contains every driver ID, that
 				// remains true after deduplication and all subsequent intersections.
 				int covered = 0;

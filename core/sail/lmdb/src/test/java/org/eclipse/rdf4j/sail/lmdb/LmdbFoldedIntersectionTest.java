@@ -40,6 +40,38 @@ class LmdbFoldedIntersectionTest {
 			"hel lme met", "hel elm met", "hel elm lme");
 
 	@Test
+	void singleOrderedDriverAvoidsRecheckingNewerBatches() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = mixed(account, 105_250, Mixed.ORDERED)) {
+			// The sole bounded list cannot pay to scan the much larger "met" peer.
+			for (String needle : List.of("lme", "lmet")) {
+				var profile = index.profile(needle, true);
+				assertEquals(8605, profile.maximumIds());
+				assertEquals(8605, profile.minimumReads());
+				assertEquals(0, profile.sortUnits());
+				var seen = drain(index, needle, BASE);
+				assertEquals(8605, seen.cardinality());
+				assertEquals(8605, seen.nextClearBit(0));
+				int[] checks = { 0 };
+				var batches = index.candidateBatches(needle, true, () -> checks[0]++);
+				var ids = new long[4096];
+				assertEquals(413, batches.applyAsInt(ids));
+				assertEquals(BASE + 8192, ids[0]);
+				assertEquals(4096, batches.applyAsInt(ids));
+				assertEquals(BASE + 4096, ids[0]);
+				assertEquals(4096, batches.applyAsInt(ids));
+				assertEquals(BASE, ids[0]);
+				assertEquals(0, batches.applyAsInt(ids));
+				assertEquals(3, checks[0]);
+				assertThrows(CancellationException.class, () -> index.candidateBatches(needle, true, () -> {
+					throw new CancellationException();
+				}).applyAsInt(ids));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void matchingEndpointsDoNotHideDifferentPostingInteriors() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var index = LmdbTrigramIndex.create(account)) {
