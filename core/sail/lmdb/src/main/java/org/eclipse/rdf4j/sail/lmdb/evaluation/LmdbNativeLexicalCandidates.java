@@ -3981,7 +3981,9 @@ final class LmdbNativeLexicalCandidates {
 					}
 				}
 			}
-			return merged == null ? null : resolveHandles(view, row, merged.ids(), merged.size(), LIMIT, false);
+			return merged == null ? null
+					: resolveHandles(view, row, merged.ids(), merged.size(), LIMIT, false,
+							row.remainingDemand().bounded());
 		}
 
 		private record SmallUnion(long[] ids, int size) {

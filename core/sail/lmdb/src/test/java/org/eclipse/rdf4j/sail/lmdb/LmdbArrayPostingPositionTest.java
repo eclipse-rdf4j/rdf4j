@@ -174,6 +174,21 @@ class LmdbArrayPostingPositionTest {
 				assertTrue(consumed == 16 || consumed == 17, "unexpected number of resolved IDs: " + consumed);
 			}
 
+			// The two small lists are eagerly deduplicated, but only the consumed IDs need handles.
+			for (String suffix : new String[] { "", " LIMIT 1" }) {
+				boolean all = suffix.isEmpty();
+				var query = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:p> ?o "
+						+ "FILTER(CONTAINS(STR(?o),'qzx') || CONTAINS(STR(?o),'jkp')) }" + suffix);
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				try (var result = query.evaluate()) {
+					assertEquals(all ? 257 : 1, result.stream().count());
+				}
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertEquals(256, work(plan, "lexicalCandidateIdsActual"), plan::toString);
+				assertEquals(all ? 256 : 1, work(plan, "lexicalResolvedHandlesActual"));
+			}
+
 			// Four IDs overlap the 255-entry array and the 4162-entry stream. One ID has two subjects.
 			for (String suffix : new String[] { "", " LIMIT 1" }) {
 				boolean all = suffix.isEmpty();
@@ -218,7 +233,7 @@ class LmdbArrayPostingPositionTest {
 	}
 
 	private static String text(int i) {
-		return (i % 63 == 1 ? "vwx-" : "")
+		return (i == 3 ? "jkp-" : "") + (i % 63 == 1 ? "vwx-" : "")
 				+ (i > 0 && i < ROWS - 1 && i % 1024 == 0 ? "qzx-" : "")
 				+ (i % 64 == 0 ? "HELMET-" : "hel-elm-lme-met-") + i;
 	}
