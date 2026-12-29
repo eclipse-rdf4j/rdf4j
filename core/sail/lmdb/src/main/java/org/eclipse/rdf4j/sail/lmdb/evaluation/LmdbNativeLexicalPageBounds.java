@@ -567,16 +567,20 @@ final class LmdbNativeLexicalPageBounds {
 		// Retain one handle per subject occurrence, including every matching graph.
 		// Reject an uncovered key or excessive fanout before reading a single literal.
 		long[] handles = new long[(int) rows];
+		int sampled = 0;
 		if (rows >= 2 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS
-				&& LmdbNativeParallelPipelines.enabled() && LmdbNativeParallelPipelines.configuredThreads() >= 2
-				&& !reusesLabels(row, check, handle, outgoing, handles)) {
-			return null;
+				&& LmdbNativeParallelPipelines.enabled() && LmdbNativeParallelPipelines.configuredThreads() >= 2) {
+			sampled = sampleSubjectHandles(row, check, handle, outgoing, handles);
+			if (sampled < 0) {
+				return null;
+			}
 		}
 		int runs = 0;
 		long work = 0;
 		for (int i = 0; i < rows; i++) {
 			row.cancellation.poll(i);
-			long run = outgoing.find(check.neighborAt(handle, i));
+			// Compaction only writes at or behind i, so unread sample handles remain intact.
+			long run = i < sampled ? handles[i] : outgoing.find(check.neighborAt(handle, i));
 			if (run == NativeAdjacency.NOT_FOUND) {
 				continue;
 			}
@@ -628,46 +632,49 @@ final class LmdbNativeLexicalPageBounds {
 	}
 
 	// Scattered IDs alone do not justify giving up parallel dictionary reads. Sample a
-	// prefix before the full preflight, borrowing the still empty handle buffer. Keep
-	// half free for sort workspace. This prices the plan only, never the result.
-	private static boolean reusesLabels(RowState row, NativeAdjacency check, long handle,
+	// prefix before the full preflight. Keep handles (including misses) in the first half and
+	// sort label IDs in the second. The unused posting workspace covers the sort temporary
+	// of at most 16K longs. Return the sampled prefix length, or -1 to decline.
+	private static int sampleSubjectHandles(RowState row, NativeAdjacency check, long handle,
 			NativeAdjacency outgoing, long[] scratch) {
 		int limit = Math.min(scratch.length / 2, 1 << 14);
 		int used = 0;
-		for (int i = 0; i < limit && used < limit; i++) {
-			row.cancellation.poll(i);
-			long run = outgoing.find(check.neighborAt(handle, i));
+		int sampled = 0;
+		while (sampled < limit && used < limit) {
+			row.cancellation.poll(sampled);
+			long run = outgoing.find(check.neighborAt(handle, sampled));
+			scratch[sampled++] = run;
 			if (run == NativeAdjacency.NOT_FOUND) {
 				continue;
 			}
 			if (run <= 0) {
-				return false;
+				return -1;
 			}
 			long size = outgoing.size(run);
 			for (long at = 0; at < size && used < limit;) {
 				row.cancellation.poll(used);
 				int length = (int) Math.min(size - at, limit - used);
-				int copied = outgoing.copyNeighbors(run, at, length, scratch, used);
+				int copied = outgoing.copyNeighbors(run, at, length, scratch, limit + used);
 				if (copied <= 0) {
-					return false;
+					return -1;
 				}
 				used += copied;
 				at += copied;
 			}
 		}
 		if (used == 0) {
-			return false;
+			return -1;
 		}
-		Arrays.sort(scratch, 0, used);
+		Arrays.sort(scratch, limit, limit + used);
 		int distinct = 1;
 		for (int i = 1; i < used; i++) {
 			row.cancellation.poll(i);
-			if (scratch[i] != scratch[i - 1]) {
+			if (scratch[limit + i] != scratch[limit + i - 1]) {
 				distinct++;
 			}
 		}
 		// Allow at most one parallel worker's share of residual work after grouping.
-		return distinct <= used / LmdbNativeParallelPipelines.configuredThreads();
+		return distinct <= used / LmdbNativeParallelPipelines.configuredThreads() ? sampled : -1;
 	}
 
 	private static long countSortedLabels(RowState row, LmdbNativeLexicalCandidates.Start start, long[] ids, int used) {

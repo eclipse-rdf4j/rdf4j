@@ -1554,6 +1554,8 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			var ordered = vf.createIRI("urn:ordered");
 			var repeated = vf.createIRI("urn:repeated");
+			// A miss in the sampled prefix compacts subsequent handles without dropping any weights.
+			actual.add(vf.createIRI("urn:no-label"), type, repeated);
 			var scattered = vf.createIRI("urn:scattered");
 			for (int i = 0; i < 32768; i++) {
 				var item = vf.createIRI("urn:ordered-" + i);

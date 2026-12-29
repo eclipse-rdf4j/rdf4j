@@ -71,9 +71,45 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.SetSystemProperty;
 import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
+	@ParameterizedTest
+	@ValueSource(ints = { 8192, 32769 })
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	void joinedSubjectCountReusesSampledHandles(int rows) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var labels = mock(NativeAdjacency.class);
+		var check = new KernelExpansionContractTest.Repeated(new long[] { 101, 102 }, new long[] { 2, rows - 2 });
+		var outgoing = new KernelExpansionContractTest.Repeated(new long[] { 303, 304 }, new long[] { 2, 1 });
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(22L, false)).thenReturn(check);
+		when(probe.adjacency(11L, false)).thenReturn(labels);
+		when(probe.adjacency(11L, true)).thenReturn(outgoing);
+		when(labels.trigramCount(anyLong())).thenReturn(4L * rows);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 262144D);
+		var fixed = new PatternPlan(Term.slot(0), Term.constant(22), Term.constant(202), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, rows);
+		var scalar = NativeScalarPlan.create(containsExpr("com"), name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
+				false, 0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, scalar);
+		var join = new MultiJoinPlan(new SlotPlan[] { pattern, fixed },
+				new MaskedFilter[] { new MaskedFilter(filter, 2L) });
+		var total = LmdbNativeLexicalPageBounds.joinedCount(join, new AggregateSpec[] { AggregateSpec.star("n") }, row);
+		assertThat(total).isEqualTo(3L * rows);
+		assertThat(outgoing.finds).isEqualTo(rows);
+		assertThat(check.reads).isEqualTo(rows);
+	}
+
 	@ParameterizedTest
 	@ValueSource(longs = { 0, 1, 2, 3, 64 })
 	void unknownCoverageSamplesEachDistinctPageOnce(long pages) {
