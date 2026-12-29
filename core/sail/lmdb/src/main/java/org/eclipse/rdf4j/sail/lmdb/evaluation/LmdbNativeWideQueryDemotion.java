@@ -93,7 +93,7 @@ final class LmdbNativeWideQueryDemotion {
 		}
 		List<Set<String>> operandVars = new ArrayList<>(operands.size());
 		for (TupleExpr operand : operands) {
-			operandVars.add(new HashSet<>(VarNameCollector.process(operand)));
+			operandVars.add(LmdbNativeAggregatePlannerBase.namesUsingSlots(operand));
 		}
 		// relief(i) = names only operand i mentions and nothing outside observes
 		List<Integer> byRelief = new ArrayList<>();
