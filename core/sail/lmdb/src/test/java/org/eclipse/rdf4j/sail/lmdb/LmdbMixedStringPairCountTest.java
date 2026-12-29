@@ -38,6 +38,7 @@ class LmdbMixedStringPairCountTest {
 	private static void verifyMixedCount(int resourceKind, boolean deferred, long expected) {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(domain.pageCount()).thenReturn(2L);
 		when(domain.keyCount()).thenReturn(3L);
 		when(domain.quadsBeforeKey(3L)).thenReturn(1031L);
 		var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
@@ -85,6 +86,8 @@ class LmdbMixedStringPairCountTest {
 			assertThat(view.trigramCount(ER | (1L << 12))).isNegative();
 			assertThat(view.trigramCount(((long) 'e' << 42 | (long) 'r' << 21 | 'e') + 1)).isNegative();
 
+			verifyRepartition(table, domain, account, expected);
+
 			// An edited plane can retain the very same exceptions without retaining the original weights.
 			assertThat(table.install(SLOT + 4, 1, 0, words, 0)).isTrue();
 			var reweighted = table.plane(SLOT + 4);
@@ -95,5 +98,44 @@ class LmdbMixedStringPairCountTest {
 			assertThat(view.trigramCount(ER)).isNegative();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void verifyRepartition(LmdbPageSummaries source, ImmutablePagedQuadCsfIndex.KeyDomain before,
+			LmdbAdjacencyMemoryAccount account, long expected) {
+		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
+		var next = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		when(next.predicateCatalog()).thenReturn(catalog);
+		when(previous.predicateCatalog()).thenReturn(catalog);
+		when(catalog.rawForOrdinal(0)).thenReturn(17L);
+		var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		for (int direction = 0; direction < 4; direction++) {
+			if (direction != SLOT) {
+				when(previous.keyDomain(0, direction)).thenReturn(empty);
+				when(next.keyDomain(0, direction)).thenReturn(empty);
+			}
+		}
+		when(previous.keyDomain(0, SLOT)).thenReturn(before);
+		var after = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(after.pageCount()).thenReturn(3L);
+		when(next.keyDomain(0, SLOT)).thenReturn(after);
+		var prefix = mock(LmdbAdjacencyOverlaySet.class);
+		when(prefix.hasApplicableRows(0, SLOT, 17)).thenReturn(true);
+		when(prefix.preservesRowKeys(Long.MAX_VALUE, SLOT, 17)).thenReturn(true);
+		when(prefix.preservesRowWeights(0, SLOT, 17)).thenReturn(true);
+		try (var split = LmdbPageSummaries.create(1, account);
+				var merged = LmdbPageSummaries.create(1, account);
+				var transfer = LmdbPageSummaries.create(1, account)) {
+			split.fold(next, previous, source, prefix, null);
+			assertThat(split.plane(SLOT).changes).isSameAs(source.plane(SLOT).changes);
+			assertThat(LmdbLexicalChanges.mixedStringPairCount(split.plane(SLOT), ER)).as("split").isEqualTo(expected);
+			merged.fold(previous, next, split, prefix, null);
+			assertThat(LmdbLexicalChanges.mixedStringPairCount(merged.plane(SLOT), ER)).as("merge").isEqualTo(expected);
+			when(prefix.preservesRowWeights(0, SLOT, 17)).thenReturn(false);
+			transfer.fold(next, previous, merged, prefix, null);
+			assertThat(transfer.plane(SLOT).changes).isSameAs(source.plane(SLOT).changes);
+			assertThat(LmdbLexicalChanges.mixedStringPairCount(transfer.plane(SLOT), ER)).isNegative();
+			assertThat(LmdbLexicalChanges.mixedStringPairCount(source.plane(SLOT), ER)).isEqualTo(expected);
+		}
 	}
 }

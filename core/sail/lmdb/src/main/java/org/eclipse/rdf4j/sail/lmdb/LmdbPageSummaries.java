@@ -2776,6 +2776,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 			retained += target.changes.bytes();
 		}
 		target.characterSource = source.postingOrigin();
+		// Only the unchanged weighted population can carry a proof across new page boundaries.
+		target.mixedWeightsProven = source.mixedWeightsProven && target.canCountMixed(slot);
 		target.bytes += retained;
 		bytes += retained - sharedCharacterBytes(slot, target);
 	}
