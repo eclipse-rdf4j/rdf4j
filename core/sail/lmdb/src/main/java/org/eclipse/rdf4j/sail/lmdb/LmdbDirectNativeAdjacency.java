@@ -239,6 +239,37 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		return kernelHandle & LOCAL_MASK;
 	}
 
+	// The returned mapper borrows the current incoming view only for the bounded array loop.
+	LongUnaryOperator literalPostingLookup() {
+		ensureOpen();
+		if (!baseOnly || baseKeys == null || baseCsf == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return null;
+		}
+		var summary = base.eager(basePredicateOrdinal, plane);
+		if (summary == null || summary.changes != null || summary.characters == null) {
+			return null;
+		}
+		var corrections = summary.characters.literalRanks();
+		if (corrections == null) {
+			return null;
+		}
+		var keys = baseKeys;
+		long boundPredicate = predicate;
+		var references = keys.ordinalReferences();
+		return id -> {
+			ensureOpen();
+			if (!baseOnly || keys != baseKeys || predicate != boundPredicate) {
+				throw new IllegalStateException("Posting lookup used after predicate rebind");
+			}
+			return correctedHandle(corrections, references, id);
+		};
+	}
+
+	private long correctedHandle(LmdbLiteralRanks corrections, LongUnaryOperator references, long id) {
+		long rank = corrections.rank(id);
+		return rank < 0 ? NOT_FOUND : packHandle(0, sources[0].packCsfHandle(references.applyAsLong(rank)));
+	}
+
 	@Override
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		ensureOpen();
@@ -355,9 +386,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			if (references != null) {
 				if (corrections != null) {
 					for (int i = 0; i < count; i++) {
-						long rank = corrections.rank(ids[i]);
-						handles[i] = rank < 0 ? NOT_FOUND
-								: packHandle(0, sources[0].packCsfHandle(references.applyAsLong(rank)));
+						handles[i] = correctedHandle(corrections, references, ids[i]);
 					}
 					merged = 0;
 					return count;

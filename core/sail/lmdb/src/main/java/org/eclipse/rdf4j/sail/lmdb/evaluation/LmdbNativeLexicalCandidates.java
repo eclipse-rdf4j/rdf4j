@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.LmdbLiteralPostingLookup;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
@@ -4590,10 +4591,11 @@ final class LmdbNativeLexicalCandidates {
 			int count, int limit, boolean joined) {
 		// A late NOT_COVERED must decline the whole attempt before the first row or filter outcome escapes.
 		long[] handles = new long[count];
+		LongUnaryOperator ranked = count < 64 ? null : LmdbLiteralPostingLookup.borrow(view);
 		long remaining = limit;
 		for (int i = 0; i < count; i++) {
 			row.cancellation.poll(i);
-			long handle = view.find(ids[i]);
+			long handle = ranked == null ? view.find(ids[i]) : ranked.applyAsLong(ids[i]);
 			if (handle != NativeAdjacency.NOT_FOUND && handle <= 0) {
 				row.cursorCancellation().checkpointNow();
 				return null;
@@ -4608,6 +4610,9 @@ final class LmdbNativeLexicalCandidates {
 		row.cursorCancellation().checkpointNow();
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", count);
+		if (ranked != null) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalResolvedHandlesActual", count);
+		}
 		return new LmdbNativeLexicalCandidates(ids, handles, null);
 	}
 
