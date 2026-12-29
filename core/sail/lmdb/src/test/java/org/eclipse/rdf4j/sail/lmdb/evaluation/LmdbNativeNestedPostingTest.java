@@ -404,6 +404,15 @@ class LmdbNativeNestedPostingTest {
 			assertThat(metric(expandedPlan, "lexicalNestedPostingFiltersActual")).isEqualTo(1L);
 			assertThat(metric(expandedPlan, "lexicalPostingRejectsActual")).isGreaterThan(7000L);
 			assertThat(metric(expandedPlan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 2999L);
+			String filtered = expanded.replace("}", " FILTER(!sameTerm(?other, 'Helmet 128'@en)) }");
+			var filteredRows = reference(generic, filtered);
+			assertThat(filteredRows).hasSize(4092);
+			var filteredWork = verify(actual, filtered, filteredRows, true, reporter);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(filteredWork.toString()).contains("nativeExecutionPath=nestedLoop,");
+			var filteredPlan = filteredWork.toGenericPlanNode();
+			assertThat(metric(filteredPlan, "lexicalNestedPostingFiltersActual")).isEqualTo(1L);
+			assertThat(metric(filteredPlan, "lexicalPostingRejectsActual")).isGreaterThan(7000L);
 			var early = (SailTupleQuery) actual.prepareTupleQuery(wide);
 			early.setForcedLmdbExecutionStrategy("nestedLoop");
 			try (var rows = early.evaluate()) {

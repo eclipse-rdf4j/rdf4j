@@ -387,17 +387,21 @@ final class MultiJoinPlan implements SlotPlan {
 			row.runtimePlan.actualOrder(plan.order);
 		}
 		SlotPlan[] ordered = plan.order;
-		var screen = screenable && filters.length == 1 && plan.filterDepth[0] == 1
-				&& !row.remainingDemand().bounded() ? FilterCursor.JoinedPosting.prepare(this, plan) : null;
+		FilterCursor.JoinedPosting screen = null;
+		if (screenable && !row.remainingDemand().bounded()) {
+			for (int f = 0; f < filters.length; f++) {
+				if (plan.filterDepth[f] == 1) {
+					screen = FilterCursor.JoinedPosting.prepare(filters[f], plan);
+					break;
+				}
+			}
+		}
 		RowCursor cursor = openFirst(ordered[0], plan.filterDepth, row);
 		long leftProduced = ordered[0].producedMask();
 		for (int i = 1; i < upToExclusive; i++) {
 			cursor = new JoinCursor(cursor, ordered[i], row, leftProduced);
-			cursor = applyFilters(cursor, plan.filterDepth, i, row, screenable ? ordered : null);
-			// The screen belongs to the filtered prefix, before later joins expand its rows.
-			if (i == 1 && screen != null && cursor instanceof FilterCursor filtered) {
-				filtered.joinedPosting = screen;
-			}
+			cursor = applyFilters(cursor, plan.filterDepth, i, row, screenable ? ordered : null,
+					i == 1 ? screen : null);
 			leftProduced |= ordered[i].producedMask();
 		}
 		return cursor;
@@ -469,13 +473,17 @@ final class MultiJoinPlan implements SlotPlan {
 	}
 
 	RowCursor applyFilters(RowCursor cursor, int[] filterDepth, int depth, RowState row) {
-		return applyFilters(cursor, filterDepth, depth, row, null);
+		return applyFilters(cursor, filterDepth, depth, row, null, null);
 	}
 
-	private RowCursor applyFilters(RowCursor cursor, int[] filterDepth, int depth, RowState row, SlotPlan[] order) {
+	private RowCursor applyFilters(RowCursor cursor, int[] filterDepth, int depth, RowState row, SlotPlan[] order,
+			FilterCursor.JoinedPosting screen) {
 		for (int i = 0; i < filterDepth.length; i++) {
 			if (filterDepth[i] == depth) {
 				var filtered = new FilterCursor(cursor, filters[i].filter, row);
+				// Only the first scheduled filter may sample the original join cursor.
+				filtered.joinedPosting = screen;
+				screen = null;
 				if (order != null) {
 					filtered.membershipLabels = membershipProducer(order, depth, filters[i].mask);
 				}
