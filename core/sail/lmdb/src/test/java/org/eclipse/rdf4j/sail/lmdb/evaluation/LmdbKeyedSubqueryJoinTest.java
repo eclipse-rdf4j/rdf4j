@@ -26,6 +26,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -487,6 +488,73 @@ public class LmdbKeyedSubqueryJoinTest {
 		} finally {
 			AdjacencyEngagementTestAccess.pauseApplier(nativeStore, false);
 			AdjacencyEngagementTestAccess.eagerFolding(nativeStore, true);
+		}
+	}
+
+	@Test
+	void keyedRowCountsKeepPinnedWeightsAcrossCommitAndRollback() {
+		String query = MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(*)");
+		try (var pinned = nativeRepository.getConnection(); var writer = nativeRepository.getConnection()) {
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			long probes = NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get();
+			assertThat(lonelyRows(pinned, query, true)).isEqualTo(3);
+			assertThat(NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get()).isGreaterThan(probes);
+			var vf = writer.getValueFactory();
+			var type = vf.createIRI(EX, "Lonely");
+			writer.begin();
+			writer.add(vf.createIRI(EX, "lonely0"), RDF.TYPE, type, vf.createIRI(EX, "g1"));
+			writer.commit();
+			assertThat(lonelyRows(pinned, query, true)).isEqualTo(3);
+			assertThat(lonelyRows(writer, query, true)).isEqualTo(4);
+			writer.begin();
+			writer.remove(vf.createIRI(EX, "lonely0"), RDF.TYPE, type);
+			assertThat(lonelyRows(writer, query, true)).isEqualTo(2);
+			writer.rollback();
+			assertThat(lonelyRows(writer, query, true)).isEqualTo(4);
+			pinned.commit();
+			assertThat(lonelyRows(pinned, query, true)).isEqualTo(4);
+		}
+	}
+
+	@Test
+	void keyedRowCountsMergeInferredAndExplicitContextsOnlyWhenRequested() {
+		for (var repository : List.of(nativeRepository, referenceRepository)) {
+			var store = (LmdbStore) repository.getSail();
+			try (var connection = (InferencerConnection) store.getConnection()) {
+				var vf = store.getValueFactory();
+				var type = vf.createIRI(EX, "Lonely");
+				connection.begin();
+				connection.addInferredStatement(vf.createIRI(EX, "lonely0"), RDF.TYPE, type, vf.createIRI(EX, "g1"));
+				connection.addInferredStatement(vf.createIRI(EX, "lonely3"), RDF.TYPE, type);
+				connection.commit();
+			}
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) nativeRepository.getSail())).isTrue();
+		for (String count : List.of("COUNT(*)", "COUNT(?member)")) {
+			String query = MISSING_KEYS.replace("COUNT(DISTINCT ?member)", count);
+			try (var reference = referenceRepository.getConnection(); var actual = nativeRepository.getConnection()) {
+				for (boolean inferred : List.of(true, false)) {
+					long expected = lonelyRows(reference, query, inferred);
+					assertThat(expected).isEqualTo(inferred ? 5 : 3);
+					long probes = NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get();
+					assertThat(lonelyRows(actual, query, inferred)).isEqualTo(expected);
+					assertThat(NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get()).isGreaterThan(probes);
+				}
+			}
+		}
+	}
+
+	private static long lonelyRows(SailRepositoryConnection connection, String query, boolean inferred) {
+		var prepared = connection.prepareTupleQuery(query);
+		prepared.setIncludeInferred(inferred);
+		try (var result = prepared.evaluate()) {
+			var counts = QueryResults.asList(result)
+					.stream()
+					.filter(row -> row.getValue("category").stringValue().equals(EX + "Lonely"))
+					.map(row -> Long.parseLong(row.getValue("members").stringValue()))
+					.toList();
+			assertThat(counts).hasSize(1);
+			return counts.getFirst();
 		}
 	}
 

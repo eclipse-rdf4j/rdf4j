@@ -39,6 +39,25 @@ public class LmdbAdjacencyRootCounterTest {
 	}
 
 	@Test
+	void rowCountsRetainPeekedKeysAndReopenAfterExhaustion() throws IOException {
+		Fixture fixture = withMetadata();
+		try (var counter = fixture.counter()) {
+			assertThat(counter.rows(15)).isZero();
+			assertThat(counter.rows(17)).isZero();
+			assertThat(counter.rows(20)).isEqualTo(3);
+			assertThat(counter.rows(20)).isEqualTo(3);
+			assertThat(fixture.cursors.getFirst().seeks).isEqualTo(1);
+			assertThat(counter.rows(50)).isZero();
+			assertThat(counter.rows(40)).isEqualTo(1);
+			assertThat(counter.rows(10)).isEqualTo(2);
+			assertThat(counter.reopens()).isEqualTo(2);
+			assertThat(counter.metadataCounts()).isZero();
+		}
+		assertThat(fixture.fineOpens).isZero();
+		assertThat(fixture.cursors).allMatch(cursor -> cursor.closed);
+	}
+
+	@Test
 	public void ascendingKeysNeverReopenTheCursor() throws IOException {
 		Fixture fixture = withMetadata();
 		try (LmdbAdjacencyRootCounter counter = fixture.counter()) {
@@ -171,6 +190,7 @@ public class LmdbAdjacencyRootCounterTest {
 	static final class FakeCursor implements LmdbPrefixRunCursor {
 		private final List<long[]> runs = new ArrayList<>();
 		private final boolean metadata;
+		private final boolean neighborGrain;
 		private int next;
 		private int current = -1;
 		private long[] stopPrefix;
@@ -180,6 +200,7 @@ public class LmdbAdjacencyRootCounterTest {
 
 		FakeCursor(Fixture fixture, boolean neighborGrain) {
 			this.metadata = fixture.metadata;
+			this.neighborGrain = neighborGrain;
 			fixture.neighbors.forEach((root, list) -> {
 				if (neighborGrain) {
 					for (long neighbor : list) {
@@ -244,7 +265,7 @@ public class LmdbAdjacencyRootCounterTest {
 
 		@Override
 		public long runRowCount() {
-			return 1L;
+			return neighborGrain ? 1L : runs.get(current)[2];
 		}
 
 		@Override
