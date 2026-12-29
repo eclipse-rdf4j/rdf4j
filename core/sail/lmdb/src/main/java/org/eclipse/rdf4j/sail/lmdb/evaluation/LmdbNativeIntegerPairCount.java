@@ -35,9 +35,11 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 				|| a.p.constant == b.p.constant || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		// HAVING can add another name for the same COUNT(*) in the grouped renderer.
+		// Both patterns are mandatory. Every surviving pair binds their shared subject and both
+		// objects, so COUNT on any of these slots has the same weight as COUNT(*).
 		for (var spec : aggregates) {
-			if (!spec.isWildcardCount() || spec.distinct) {
+			boolean bound = spec.slot == a.s.slot || spec.slot == a.o.slot || spec.slot == b.o.slot;
+			if (spec.distinct || spec.kind != AggKind.COUNT || !bound && !spec.isWildcardCount()) {
 				return null;
 			}
 		}

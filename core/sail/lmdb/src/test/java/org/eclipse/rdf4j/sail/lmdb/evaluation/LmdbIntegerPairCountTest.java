@@ -74,6 +74,22 @@ class LmdbIntegerPairCountTest {
 			assertThat(query.explain(Explanation.Level.Telemetry).toString())
 					.contains("integerPairRunsActual=3", "integerPairComparisonsActual=236",
 							"strategy: structuralCount(serial)");
+			// Every successful solution binds the common subject and both compared values.
+			String global = text.replace("SELECT ?s ", "SELECT ").replace(" GROUP BY ?s", "");
+			for (String counted : List.of(text.replace("COUNT(*)", "COUNT(?x)"),
+					text.replace("COUNT(*)", "COUNT(?s)").replace("WHERE", "(COUNT(?y) AS ?objects) WHERE")
+							+ " HAVING (COUNT(*) > 1150)",
+					global.replace("COUNT(*)", "COUNT(?s)"), global.replace("COUNT(*)", "COUNT(?x)"),
+					global.replace("COUNT(*)", "COUNT(?y)"))) {
+				var bound = actual.prepareTupleQuery(counted);
+				try (var a = bound.evaluate(); var b = generic.prepareTupleQuery(counted).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(counted)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(bound.explain(Explanation.Level.Telemetry).toString()).as(counted)
+						.contains("integerPairRunsActual=3", "integerPairComparisonsActual=236",
+								"strategy: structuralCount(serial)");
+			}
 			for (String variant : List.of(text.replace("?x < ?y", "?y <= ?x"),
 					text + " HAVING (COUNT(*) > 1150)", text + " ORDER BY DESC(?n) LIMIT 1")) {
 				var grouped = actual.prepareTupleQuery(variant);
@@ -87,7 +103,11 @@ class LmdbIntegerPairCountTest {
 			for (String unsupported : List.of(text.replace("?s (COUNT", "?x (COUNT").replace("BY ?s", "BY ?x"),
 					text.replace("COUNT(*)", "COUNT(DISTINCT ?x)"), text.replace("WHERE", "FROM <urn:g> WHERE"),
 					text.replace("?x < ?y", "?x < ?y || ?x = ?y"),
-					text.replace("WHERE", "(SUM(?x) AS ?sum) WHERE"))) {
+					text.replace("WHERE", "(SUM(?x) AS ?sum) WHERE"),
+					text.replace("COUNT(*)", "COUNT(?missing)"), global.replace("COUNT(*)", "COUNT(?missing)"),
+					global.replace("COUNT(*)", "COUNT(DISTINCT ?y)"),
+					global.replace("COUNT(*)", "COUNT(?x)").replace("WHERE", "(COUNT(?y) AS ?more) WHERE"),
+					text.replace("COUNT(*)", "COUNT(?x / 0)"))) {
 				var grouped = actual.prepareTupleQuery(unsupported);
 				try (var a = grouped.evaluate(); var b = generic.prepareTupleQuery(unsupported).evaluate()) {
 					assertThat(QueryResults.asList(a)).as(unsupported)
