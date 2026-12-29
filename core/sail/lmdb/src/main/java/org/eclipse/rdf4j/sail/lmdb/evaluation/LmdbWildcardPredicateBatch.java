@@ -2445,6 +2445,7 @@ final class LmdbWildcardPredicateBatch {
 			NativeLmdbQuerySource.ParallelSource[] sources = null;
 			Future<?>[] futures = new Future<?>[helpers];
 			AtomicInteger nextChunk = new AtomicInteger();
+			AtomicInteger participatingHelpers = new AtomicInteger();
 			AtomicReference<Throwable> failure = new AtomicReference<>();
 			LmdbFusedSipFactorizedRuntime.Session parentSession = LmdbFusedSipFactorizedRuntime.currentOrNull();
 			admission = WildcardParallelAdmission.ACTIVE_ROUND;
@@ -2461,7 +2462,9 @@ final class LmdbWildcardPredicateBatch {
 						try (var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(parentSession)) {
-							processHelper(source, nextChunk, chunkCount);
+							if (processHelper(source, nextChunk, chunkCount)) {
+								participatingHelpers.incrementAndGet();
+							}
 						} catch (Throwable problem) {
 							failure.compareAndSet(null, problem);
 						}
@@ -2477,13 +2480,8 @@ final class LmdbWildcardPredicateBatch {
 					Arrays.fill(planeStates, UNKNOWN_PLANE);
 					return;
 				}
-				PARALLEL_ROUNDS.incrementAndGet();
-				HELPER_TASKS.addAndGet(helpers);
-				WORKERS.addAndGet(helpers);
 				prepared = true;
-				LAST_PARALLEL_DECLINE.set(null);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelRoundsActual", 1L);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelHelperTasksActual", helpers);
+				recordRound(participatingHelpers.get(), helpers);
 			} finally {
 				Throwable cleanup = closeSources(sources, null);
 				reservation.close();
@@ -2560,6 +2558,7 @@ final class LmdbWildcardPredicateBatch {
 			NativeLmdbQuerySource.NativeProbe coordinatorProbe = null;
 			NativeLmdbQuerySource.WildcardAdjacency coordinatorAdjacency = null;
 			Future<?>[] futures = new Future<?>[helpers];
+			AtomicInteger participatingHelpers = new AtomicInteger();
 			AtomicReference<Throwable> failure = new AtomicReference<>();
 			LmdbFusedSipFactorizedRuntime.Session parentSession = LmdbFusedSipFactorizedRuntime.currentOrNull();
 			admission = WildcardParallelAdmission.ACTIVE_ROUND;
@@ -2582,7 +2581,9 @@ final class LmdbWildcardPredicateBatch {
 						try (var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(parentSession)) {
-							processDataHelper(source, round);
+							if (processDataHelper(source, round)) {
+								participatingHelpers.incrementAndGet();
+							}
 						} catch (Throwable problem) {
 							failure.compareAndSet(null, problem);
 						}
@@ -2597,16 +2598,12 @@ final class LmdbWildcardPredicateBatch {
 				if (row.cancellation.isCancellationRequested()) {
 					return false;
 				}
-				PARALLEL_ROUNDS.incrementAndGet();
-				HELPER_TASKS.addAndGet(helpers);
-				WORKERS.addAndGet(helpers);
-				LAST_PARALLEL_DECLINE.set(null);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelRoundsActual", 1L);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelHelperTasksActual", helpers);
-				if (operation == DataOperation.PAYLOAD) {
-					PARALLEL_PAYLOAD_ROUNDS.incrementAndGet();
-				} else {
-					PARALLEL_MULTIPLICITY_ROUNDS.incrementAndGet();
+				if (recordRound(participatingHelpers.get(), helpers)) {
+					if (operation == DataOperation.PAYLOAD) {
+						PARALLEL_PAYLOAD_ROUNDS.incrementAndGet();
+					} else {
+						PARALLEL_MULTIPLICITY_ROUNDS.incrementAndGet();
+					}
 				}
 				return true;
 			} catch (Throwable problem) {
@@ -2659,7 +2656,34 @@ final class LmdbWildcardPredicateBatch {
 					&& planeStates[predicateOrdinal] == REJECTED_PLANE;
 		}
 
-		private void processHelper(NativeLmdbQuerySource.ParallelSource source, AtomicInteger nextChunk,
+		/**
+		 * Counts a finished round and the helpers that shared its work, and returns whether there was one. The query
+		 * thread did the chunks of the helpers that had no view of the snapshot.
+		 */
+		private boolean recordRound(int participatingHelpers, int helpers) {
+			if (participatingHelpers < helpers) {
+				recordRoundDecline(DECLINE_SNAPSHOT_UNAVAILABLE, false);
+			} else {
+				LAST_PARALLEL_DECLINE.set(null);
+			}
+			if (participatingHelpers == 0) {
+				return false;
+			}
+			PARALLEL_ROUNDS.incrementAndGet();
+			HELPER_TASKS.addAndGet(participatingHelpers);
+			WORKERS.addAndGet(participatingHelpers);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelRoundsActual", 1L);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelHelperTasksActual",
+					participatingHelpers);
+			return true;
+		}
+
+		/**
+		 * Shares the chunks with the query thread. A writer that became dirty after the sources were opened keeps this
+		 * helper from binding its view. It then leaves before it takes a chunk, so that the query thread, whose view is
+		 * already bound, does all the work, and returns false.
+		 */
+		private boolean processHelper(NativeLmdbQuerySource.ParallelSource source, AtomicInteger nextChunk,
 				int chunkCount) throws IOException {
 			RowState workerRow = new RowState(source, row.layout, row.base, row.exactValuesMetrics, row.cancellation);
 			workerRow.parallelOwnership = RowState.ParallelOwnership.WILDCARD_HELPER;
@@ -2674,13 +2698,15 @@ final class LmdbWildcardPredicateBatch {
 			try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe();
 					NativeLmdbQuerySource.WildcardAdjacency adjacency = probe.wildcardAdjacency(shape.bySubject)) {
 				if (adjacency == null || adjacency.predicateCount() != predicateCount) {
-					throw new IOException("wildcard predicate snapshot unavailable");
+					return false;
 				}
 				processChunks(adjacency, workerRow, nextChunk, chunkCount, true);
+				return true;
 			}
 		}
 
-		private void processDataHelper(NativeLmdbQuerySource.ParallelSource source, DataRound round)
+		/** Leaves like {@link #processHelper} when it cannot bind its view. */
+		private boolean processDataHelper(NativeLmdbQuerySource.ParallelSource source, DataRound round)
 				throws IOException {
 			RowState workerRow = new RowState(source, row.layout, row.base, row.exactValuesMetrics, row.cancellation);
 			workerRow.parallelOwnership = RowState.ParallelOwnership.WILDCARD_HELPER;
@@ -2695,9 +2721,10 @@ final class LmdbWildcardPredicateBatch {
 			try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe();
 					NativeLmdbQuerySource.WildcardAdjacency adjacency = probe.wildcardAdjacency(shape.bySubject)) {
 				if (adjacency == null || adjacency.predicateCount() != predicateCount) {
-					throw new IOException("wildcard predicate snapshot unavailable");
+					return false;
 				}
 				processDataChunks(adjacency, workerRow, round, true);
+				return true;
 			}
 		}
 
