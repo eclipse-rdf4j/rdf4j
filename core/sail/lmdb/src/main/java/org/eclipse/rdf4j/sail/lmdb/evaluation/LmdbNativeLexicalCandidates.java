@@ -2801,8 +2801,16 @@ final class LmdbNativeLexicalCandidates {
 			}
 			long checks = start.check.population.objectDegree();
 			var budget = row.cancellation.planningBudget(row.memoryScope);
-			return budget.inspectDegreeRun(checks)
-					&& start.selectedLabelRows(row, checks, degreeThreshold, budget) >= degreeThreshold;
+			long visits = checks;
+			if (!budget.inspectDegreeRun(checks)) {
+				// For a single candidate batch, a few heavy subjects can justify the entire
+				// posting even when the full driver does not fit. Never extrapolate the sample.
+				visits = 16;
+				if (ids > LIMIT || checks <= visits || !budget.inspectDegreeRun(visits)) {
+					return false;
+				}
+			}
+			return start.selectedLabelRows(row, checks, visits, degreeThreshold, budget) >= degreeThreshold;
 		}
 	}
 
@@ -3059,12 +3067,14 @@ final class LmdbNativeLexicalCandidates {
 			// A rare type can select a subject with thousands of labels. Only inspect the
 			// tiny driver admitted above when the population permits this much skew.
 			double threshold = estimate.threshold();
-			return threshold > 0 && selectedLabelRows(row, estimate.checks, threshold, null) < threshold;
+			return threshold > 0
+					&& selectedLabelRows(row, estimate.checks, estimate.checks, threshold, null) < threshold;
 		}
 
 		// Stop at the break-even point. Missing information must favor neither
 		// shortcut, so both comparisons with the unknown result are false.
-		private double selectedLabelRows(RowState row, long checks, double threshold, PlanningBudget budget)
+		private double selectedLabelRows(RowState row, long checks, long visits, double threshold,
+				PlanningBudget budget)
 				throws IOException {
 			double rows = 0;
 			try (var lookup = row.source.newProbe(row.cursorCancellation());
@@ -3078,13 +3088,19 @@ final class LmdbNativeLexicalCandidates {
 				}
 				long previous = 0;
 				long degree = 0;
-				for (int i = 0; i < checks && rows < threshold; i++) {
+				for (int i = 0; i < visits && rows < threshold; i++) {
 					row.cancellation.poll(i);
 					if (budget != null && budget.expired()) {
 						return Double.NaN;
 					}
-					long subject = selected.neighborInContextSpan(handle, i);
+					// Include both ends of the ordered run. Every sampled occurrence is distinct.
+					long offset = visits == checks ? i : i * (checks - 1) / (visits - 1);
+					long subject = selected.neighborInContextSpan(handle, offset);
 					if (i == 0 || subject != previous) {
+						// Decoding the selected subject can itself fault a mapped page.
+						if (budget != null && budget.expired()) {
+							return Double.NaN;
+						}
 						degree = row.source.exactDegree(labels.p.constant, subject, true).orElse(-1L);
 						if (degree < 0) {
 							return Double.NaN;

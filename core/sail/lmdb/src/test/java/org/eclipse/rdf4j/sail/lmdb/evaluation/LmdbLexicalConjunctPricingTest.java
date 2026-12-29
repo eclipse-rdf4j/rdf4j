@@ -136,7 +136,8 @@ final class LmdbLexicalConjunctPricingTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "large", "oneShort", "expired", "affordable", "deadline", "priorFrame" })
+	@ValueSource(strings = { "large", "oneShort", "expired", "affordable", "deadline", "priorFrame", "sampleLast",
+			"sampleLight", "sampleShort", "sampleNeighborExpired" })
 	void speculativeSkewCheckSharesPlanningAllowance(String shape) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
@@ -145,12 +146,14 @@ final class LmdbLexicalConjunctPricingTest {
 		when(source.hasCanonicalIds()).thenReturn(true);
 		when(source.adjacencyKeyDomainCardinality(11, true)).thenReturn(OptionalLong.of(262144));
 		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(524288));
+		boolean sampled = shape.startsWith("sample");
 		when(metadata.lexicalPostings(11, "helmet", false))
-				.thenReturn(new LexicalPostingProfile(16384, 16384, 0, 16384 * 12, 0));
+				.thenReturn(sampled ? new LexicalPostingProfile(2048, 0, 2048, 0, 0)
+						: new LexicalPostingProfile(16384, 16384, 0, 16384 * 12, 0));
 		var scalar = NativeScalarPlan.create(contains("helmet"), name -> 1,
 				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
 		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
-		long checks = shape.equals("large") ? 4096 : shape.equals("oneShort") ? 64 : 63;
+		long checks = sampled ? 128 : shape.equals("large") ? 4096 : shape.equals("oneShort") ? 64 : 63;
 		var labels = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
 				ContextConstraint.UNRESTRICTED, false, null, "", null, 524288D, null,
 				new PatternPlan.Population(524288, -1, -1));
@@ -163,6 +166,9 @@ final class LmdbLexicalConjunctPricingTest {
 		layout.freeze(List.of("s", "o"));
 		var clock = new AtomicInteger();
 		var budget = new PlanningBudget(64, 256, 65536, shape.equals("expired") ? 0 : 10, clock::get);
+		if (shape.equals("sampleShort")) {
+			assertThat(budget.inspectFrame(241, 0)).isTrue();
+		}
 		if (shape.equals("priorFrame")) {
 			assertThat(budget.inspectFrame(194, 0)).isTrue();
 		}
@@ -176,19 +182,35 @@ final class LmdbLexicalConjunctPricingTest {
 		when(selected.find(13)).thenReturn(99L);
 		when(selected.size(99)).thenReturn(checks);
 		when(selected.neighborInContextSpan(anyLong(), anyLong()))
-				.thenAnswer(call -> 100L + (long) call.getArgument(1));
+				.thenAnswer(call -> {
+					if (shape.equals("sampleNeighborExpired")) {
+						clock.set(10);
+					}
+					return 100L + (long) call.getArgument(1);
+				});
 		var reads = new AtomicInteger();
 		when(source.exactDegree(anyLong(), anyLong(), anyBoolean())).thenAnswer(call -> {
 			reads.incrementAndGet();
 			if (shape.equals("deadline")) {
 				clock.set(10);
 			}
-			return OptionalLong.of(shape.equals("affordable") ? 262145 : 1);
+			boolean last = shape.equals("sampleLast") && (long) call.getArgument(1) == 227;
+			return OptionalLong.of(shape.equals("affordable") || last ? 262145 : 1);
 		});
 		try {
 			var offer = start.offer(row);
 			assertThat(offer.degreeThreshold()).isPositive();
-			assertThat(offer.useDirect(row)).isEqualTo(shape.equals("affordable"));
+			assertThat(offer.useDirect(row)).isEqualTo(shape.equals("affordable") || shape.equals("sampleLast"));
+			if (shape.equals("sampleNeighborExpired")) {
+				verify(selected).close();
+				verify(lookup).close();
+				assertThat(reads.get()).isZero();
+				return;
+			}
+			if (sampled && !shape.equals("sampleShort")) {
+				assertThat(reads.get()).isEqualTo(16);
+				return;
+			}
 			if (shape.equals("affordable")) {
 				// The exact-fit reservation is shared, even when one heavy subject decided the first attempt.
 				assertThat(offer.useDirect(row)).isFalse();
