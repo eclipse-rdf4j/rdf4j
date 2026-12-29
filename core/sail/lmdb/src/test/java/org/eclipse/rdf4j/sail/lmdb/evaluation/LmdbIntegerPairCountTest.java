@@ -32,6 +32,76 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbIntegerPairCountTest {
 	@Test
+	void countsOneOrderedPredicateBySubjectWithoutReopeningItsRuns(@TempDir File directory) {
+		var vf = SimpleValueFactory.getInstance();
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var score = vf.createIRI("urn:score");
+		var graph = vf.createIRI("urn:g");
+		var mixed = vf.createIRI("urn:mixed");
+		var tied = vf.createIRI("urn:tied");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = -12; i < 12; i++) {
+					con.add(mixed, score, vf.createLiteral(i));
+					con.add(mixed, score, vf.createLiteral(i), graph);
+					con.add(mixed, score, vf.createLiteral((long) i));
+					con.add(tied, score, vf.createLiteral(0), vf.createIRI("urn:g" + i));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String grouped = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:score> ?x ; <urn:score> ?y "
+					+ "FILTER (?x %s ?y) } GROUP BY ?s";
+			String global = grouped.replace("SELECT ?s ", "SELECT ").replace(" GROUP BY ?s", "");
+			for (String op : List.of("<", "<=", ">", ">=")) {
+				for (String text : List.of(grouped.formatted(op), global.formatted(op))) {
+					var query = actual.prepareTupleQuery(text);
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						var expected = QueryResults.asList(b);
+						assertThat(expected).hasSize(op.length() == 2 && text.contains("GROUP BY") ? 2 : 1);
+						assertThat(QueryResults.asList(a)).as(text).containsExactlyInAnyOrderElementsOf(expected);
+					}
+					// One comparison per adjacent pair of quads, including numeric ties across subtypes.
+					assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(text)
+							.contains("integerPairRunsActual=2", "integerPairComparisonsActual=94",
+									"strategy: structuralCount(serial)");
+				}
+			}
+			for (String unsupported : List.of(grouped.formatted("<").replace("COUNT(*)", "COUNT(DISTINCT ?x)"),
+					grouped.formatted("<").replace("WHERE", "FROM <urn:g> WHERE"),
+					grouped.formatted("<").replace("WHERE {", "WHERE { GRAPH ?g {").replace("} GROUP", "} } GROUP"),
+					grouped.formatted("="), grouped.formatted("<").replace("?y", "?x"))) {
+				var query = actual.prepareTupleQuery(unsupported);
+				try (var a = query.evaluate(); var b = generic.prepareTupleQuery(unsupported).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(unsupported)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(unsupported)
+						.doesNotContain("integerPairRunsActual");
+			}
+			for (var con : List.of(actual, generic)) {
+				con.add(mixed, score, vf.createLiteral("not a number"));
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = actual.prepareTupleQuery(grouped.formatted("<"));
+			try (var a = query.evaluate(); var b = generic.prepareTupleQuery(grouped.formatted("<")).evaluate()) {
+				assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString()).doesNotContain("integerPairRunsActual");
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	void groupsRepeatedContextsBySubjectWithoutEnumeratingPairs(@TempDir File directory) {
 		var vf = SimpleValueFactory.getInstance();
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")

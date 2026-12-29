@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -202,6 +203,19 @@ class LmdbIntegerPairLifecycleTest {
 				assertThat(query.explain(Explanation.Level.Telemetry).toString())
 						.contains("integerPairRunsActual=1");
 			}
+			// The self-product crosses 32-bit range and spans multiple physical pages.
+			String same = BODY.replace("urn:right", "urn:left");
+			for (String op : List.of("<", "<=")) {
+				String filter = same.replace("?x < ?y", "?x " + op + " ?y");
+				String global = "SELECT (COUNT(*) AS ?n) WHERE { " + filter + " }";
+				String grouped = "SELECT ?s (COUNT(?x) AS ?n) WHERE { " + filter + " } GROUP BY ?s";
+				for (String text : List.of(global, grouped)) {
+					var query = prepare(connection, text);
+					checkCount(query, (long) n * (op.equals("<") ? n - 1 : n + 1) / 2);
+					assertThat(query.explain(Explanation.Level.Telemetry).toString())
+							.contains("integerPairRunsActual=1");
+				}
+			}
 		} finally {
 			repo.shutDown();
 		}
@@ -209,16 +223,22 @@ class LmdbIntegerPairLifecycleTest {
 
 	@Test
 	void cancelsInsideOneLongMergeAndClosesAllViews() throws IOException {
-		checkLongMerge(true, false);
-		checkLongMerge(true, true);
+		checkLongMerge(true, false, false);
+		checkLongMerge(true, true, false);
+		checkLongMerge(true, true, true);
 	}
 
 	@Test
 	void emitsSubjectWeightBeyondSignedIntWithoutExpandingPairs() throws IOException {
-		checkLongMerge(false, true);
+		checkLongMerge(false, true, false);
 	}
 
-	private static void checkLongMerge(boolean cancel, boolean grouped) throws IOException {
+	@Test
+	void readsEachSelfPairQuadOnce() throws IOException {
+		checkLongMerge(false, true, true);
+	}
+
+	private static void checkLongMerge(boolean cancel, boolean grouped, boolean self) throws IOException {
 		var source = mock(NativeLmdbQuerySource.class);
 		var probe = mock(NativeProbe.class);
 		var x = mock(NativeAdjacency.class);
@@ -243,7 +263,7 @@ class LmdbIntegerPairLifecycleTest {
 			when(view.keyCount()).thenReturn(1L);
 			when(view.quadCount()).thenReturn(4096L);
 		}
-		long rightRows = cancel ? 4096L : Integer.MAX_VALUE;
+		long rightRows = cancel || self ? 4096L : Integer.MAX_VALUE;
 		when(y.quadCount()).thenReturn(rightRows);
 		when(x.openKeyRunCursor()).thenReturn(cursor);
 		when(cursor.advance()).thenReturn(true, false);
@@ -259,7 +279,7 @@ class LmdbIntegerPairLifecycleTest {
 			}
 			return ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + call.<Long>getArgument(0));
 		});
-		var pair = new LmdbNativeIntegerPairCount(1, 2, false, 4096, rightRows, 1);
+		var pair = new LmdbNativeIntegerPairCount(1, self ? 1 : 2, false, 4096, rightRows, 1);
 		var emitted = new AtomicLong();
 		GroupConsumer output = grouped ? (key, weight, wide) -> {
 			assertThat(key).isEqualTo(3L);
@@ -271,14 +291,21 @@ class LmdbIntegerPairLifecycleTest {
 			assertThat(reads.get()).isBetween(2, 2 + NativeCancellationToken.POLL_INTERVAL);
 			assertThat(emitted.get()).isZero();
 		} else {
-			long expected = 4096L * rightRows;
+			long expected = self ? 4096L * 4095 / 2 : 4096L * rightRows;
 			assertThat(pair.execute(row, output).longValueExact()).isEqualTo(expected);
 			assertThat(emitted.get()).isEqualTo(expected);
 			assertThat(reads.get()).isEqualTo(4096);
 		}
 		verify(cursor).close();
-		for (var view : List.of(x, y, xObjects, yObjects)) {
-			verify(view).close();
+		verify(x).close();
+		verify(xObjects).close();
+		if (self) {
+			verify(probe).adjacency(1, true);
+			verify(probe).adjacency(1, false);
+			verify(x, never()).find(anyLong());
+		} else {
+			verify(y).close();
+			verify(yObjects).close();
 		}
 		verify(probe).close();
 	}

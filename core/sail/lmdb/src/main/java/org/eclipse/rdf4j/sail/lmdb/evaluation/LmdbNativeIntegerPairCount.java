@@ -32,7 +32,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 				|| !(join.children[0] instanceof PatternPlan a) || !(join.children[1] instanceof PatternPlan b)
 				|| !eligible(a) || !eligible(b) || a.s.slot != b.s.slot || a.o.slot == b.o.slot
 				|| group >= 0 && group != a.s.slot
-				|| a.p.constant == b.p.constant || !LmdbNativeStructuralPlan.cleanInput(row)) {
+				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
 		// Both patterns are mandatory. Every surviving pair binds their shared subject and both
@@ -74,9 +74,9 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 		long left = x.p.constant;
 		long right = y.p.constant;
 		long keys = row.source.adjacencyKeyDomainCardinality(left, true).orElse(-1L);
-		long otherKeys = row.source.adjacencyKeyDomainCardinality(right, true).orElse(-1L);
+		long otherKeys = left == right ? keys : row.source.adjacencyKeyDomainCardinality(right, true).orElse(-1L);
 		long leftRows = row.source.exactPredicateCount(left).orElse(-1L);
-		long rightRows = row.source.exactPredicateCount(right).orElse(-1L);
+		long rightRows = left == right ? leftRows : row.source.exactPredicateCount(right).orElse(-1L);
 		// Leave narrow runs to ordinary producers. Recheck the physical totals before using the product bound.
 		if (keys <= 0 || otherKeys <= 0 || leftRows > Integer.MAX_VALUE || rightRows > Integer.MAX_VALUE
 				|| leftRows / keys <= 8 || rightRows / otherKeys <= 8) {
@@ -94,7 +94,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 	}
 
 	long work() {
-		return leftRows + rightRows;
+		return left == right ? leftRows : leftRows + rightRows;
 	}
 
 	LmdbNativeCostQuote quote() {
@@ -102,10 +102,10 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 	}
 
 	LmdbNativeCostQuote quote(boolean grouped) {
-		var cost = LmdbNativeCostVector.point(Feature.OPEN, 4)
+		var cost = LmdbNativeCostVector.point(Feature.OPEN, left == right ? 2 : 4)
 				.plus(LmdbNativeCostVector.point(Feature.SCANNED_ROW, work()))
 				.plus(LmdbNativeCostVector.point(Feature.MEMBERSHIP_TEST, work()))
-				.plus(LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, keys));
+				.plus(LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, left == right ? 0 : keys));
 		if (grouped) {
 			cost = cost.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0, keys, keys));
 			return new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), Double.NaN, false, true);
@@ -120,16 +120,18 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 
 	BigInteger execute(RowState row, GroupConsumer output) throws IOException {
 		row.cancellation.check();
+		boolean self = left == right;
 		try (var probe = row.source.newProbe(row.cursorCancellation());
 				var x = probe.adjacency(left, true);
-				var y = probe.adjacency(right, true);
+				var y = self ? null : probe.adjacency(right, true);
 				var xObjects = probe.adjacency(left, false);
-				var yObjects = probe.adjacency(right, false)) {
-			if (!LmdbNativeDistinctRootCount.eligible(x) || !LmdbNativeDistinctRootCount.eligible(y)
-					|| !x.runsNeighborOrdered() || !y.runsNeighborOrdered() || x.keyCount() != keys
-					|| x.quadCount() != leftRows || y.quadCount() != rightRows
-					|| xObjects == null || !xObjects.hasOrderedIntegerDomain()
-					|| yObjects == null || !yObjects.hasOrderedIntegerDomain()) {
+				var yObjects = self ? null : probe.adjacency(right, false)) {
+			if (!LmdbNativeDistinctRootCount.eligible(x) || !x.runsNeighborOrdered() || x.keyCount() != keys
+					|| x.quadCount() != leftRows || xObjects == null || !xObjects.hasOrderedIntegerDomain()) {
+				return null;
+			}
+			if (!self && (!LmdbNativeDistinctRootCount.eligible(y) || !y.runsNeighborOrdered()
+					|| y.quadCount() != rightRows || yObjects == null || !yObjects.hasOrderedIntegerDomain())) {
 				return null;
 			}
 			// Both totals fit a signed int, so even the unfiltered cross product fits a signed long.
@@ -144,6 +146,37 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 				}
 				while (cursor.advance()) {
 					row.cancellation.poll(tick++);
+					if (self) {
+						long n = cursor.runSize();
+						if (n <= 0) {
+							return null;
+						}
+						// Two independent slots range over the same quads. The first position of
+						// each numeric tie is the number of strictly smaller partners for every
+						// occurrence, regardless of datatype or context. Swapping slots is a
+						// bijection, so the inclusive count is the complement of this strict count.
+						long strictlySmaller = 0;
+						long strict = 0;
+						long previous = cursor.neighborAt(0);
+						for (long i = 1; i < n; i++) {
+							row.cancellation.poll(tick++);
+							long current = cursor.neighborAt(i);
+							if (ValueIds.compareOrderedIntegers(previous, current) != 0) {
+								strictlySmaller = i;
+							}
+							strict += strictlySmaller;
+							previous = current;
+						}
+						long weight = inclusive ? n * n - strict : strict;
+						groups++;
+						comparisons += n - 1;
+						pairs += n * n;
+						count += weight;
+						if (output != null && weight != 0) {
+							output.accept(cursor.key(), weight, null);
+						}
+						continue;
+					}
 					long handle = y.find(cursor.key());
 					if (handle == NativeAdjacency.NOT_FOUND) {
 						continue;
@@ -190,7 +223,9 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			}
 			if (row.runtimePlan != null) {
 				row.runtimePlan.structuralAccess(LmdbNativeStructuralCount.SERIAL, left, true);
-				row.runtimePlan.structuralAccess(LmdbNativeStructuralCount.SERIAL, right, true);
+				if (!self) {
+					row.runtimePlan.structuralAccess(LmdbNativeStructuralCount.SERIAL, right, true);
+				}
 			}
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairRunsActual", groups);
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairComparisonsActual", comparisons);
