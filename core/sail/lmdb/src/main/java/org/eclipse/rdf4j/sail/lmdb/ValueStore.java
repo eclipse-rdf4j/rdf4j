@@ -690,6 +690,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final byte URI_VALUE = ValueStoreRecordCodec.URI_VALUE;
 	// Keep the window bounded so later URI IDs do not cross an additional varint-width boundary.
 	private static final long RESERVED_PREDICATE_ID_COUNT = 64;
+	private static final long NO_FREE_ID = Long.MAX_VALUE;
 
 	private static final byte LITERAL_VALUE = ValueStoreRecordCodec.LITERAL_VALUE;
 
@@ -1259,6 +1260,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Keeps the high-sorting counter key out of the database until an MDB_APPEND stream has finished. */
 	private boolean deferNextIdPersistence;
 	private boolean freeIdsAvailable;
+	/** No free ID of a type is smaller than this one, so finding one does not read those of other types again. */
+	private final long[] firstFreeIds = new long[ValueIds.T_TRIPLE + 1];
+	/** The state of the free IDs before the current write transaction. */
+	private final long[] committedFirstFreeIds = new long[firstFreeIds.length];
+	private boolean committedFreeIdsAvailable;
 
 	private ValueStoreHashFile hashFile;
 	private final Map<Long, Integer> pendingHashUpdates = new HashMap<>();
@@ -1286,6 +1292,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private volatile long nativeDeleteAttempts;
 	private volatile long nativeDeleteSuccesses;
 	private volatile boolean lastBoundedUnusedReclamationProgress;
+	private volatile boolean lastBoundedUnusedReclamationRequiresGrowth;
 	final boolean valueHashCacheEnabled;
 	private final boolean inlineLiterals;
 	private final boolean orderedNumericIds;
@@ -1806,6 +1813,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (auxiliaryDatabasesInitialized) {
 			throw new IllegalStateException("ValueStore auxiliary databases are already initialized");
 		}
+		Arrays.fill(firstFreeIds, 0L);
 		// Bulk appends can legitimately consume the last free pages. Reserve enough page-aligned headroom for the six
 		// deferred named databases, their catalog entries, and the retirement-epoch metadata transaction.
 		reserveWriteCapacity(Math.multiplyExact((long) pageSize, BULK_AUXILIARY_DATABASE_RESERVATION_PAGES));
@@ -2248,7 +2256,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** One post-ready batch. Every visited key consumes the limit, including live, protected and uncertain entries. */
 	int reclaimPersistedUnusedIdsBatch(int maxVisitedRecords) throws IOException {
 		lastBoundedUnusedReclamationProgress = false;
-		long requiredBytes = estimatePersistedUnusedBatchWriteBytes(maxVisitedRecords);
+		lastBoundedUnusedReclamationRequiresGrowth = false;
+		int batchSize = maxVisitedRecords;
+		long requiredBytes = estimatePersistedUnusedBatchWriteBytes(batchSize);
+		// The estimate for a complete batch can exceed the whole map of a small store.
+		while (batchSize > 1 && requiredBytes != 0L
+				&& growthPolicy.hardCapacityRequired(mapSize, occupiedBytes(), requiredBytes)) {
+			batchSize /= 2;
+			requiredBytes = estimatePersistedUnusedBatchWriteBytes(batchSize);
+		}
 		if (requiredBytes == 0L) {
 			return 0;
 		}
@@ -2256,7 +2272,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		try {
 			transaction.invoke(() -> startTransaction(false, DictionaryTransactionPurpose.BOUNDED_RECLAMATION));
 			boolean enabled = isValueReclamationEnabled();
-			boolean protectedValues = enabled && (cleanupReservations != 0L || lazyRevisions.hasProtectedValues());
+			long revisionLimit = lazyRevisions.cleanupRevisionLimit();
+			boolean protectedValues = enabled
+					&& (cleanupReservations != 0L || !hasUnusedIdsBefore(writeTxn, revisionLimit));
 			long occupied = enabled && !protectedValues ? LmdbUtil.getNewSize(pageSize, writeTxn, 0L) : -1L;
 			boolean capacityRequired = enabled && !protectedValues
 					&& growthPolicy.hardCapacityRequired(mapSize, occupied, requiredBytes);
@@ -2265,11 +2283,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			observeBoundedUnusedReclamationForTest(phase, requiredBytes, occupied, mapSize, -1);
 			if (!enabled || protectedValues || capacityRequired) {
 				rollback(transaction);
+				lastBoundedUnusedReclamationRequiresGrowth = capacityRequired;
 				return 0;
 			}
 			UnusedReclamationPass pass;
 			try (MemoryStack stack = stackPush()) {
-				pass = freeUnusedIdsAndValues(stack, writeTxn, null, valueIdLivenessChecker, maxVisitedRecords);
+				pass = freeUnusedIdsAndValues(stack, writeTxn, null, valueIdLivenessChecker, batchSize, revisionLimit);
 			}
 			observeBoundedUnusedReclamationForTest("visited", requiredBytes, occupied, mapSize, pass.visited());
 			transaction.invoke(this::commit);
@@ -2287,14 +2306,81 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	private boolean hasUnusedIdsBefore(long txn, long revisionLimit) throws IOException {
+		if (revisionLimit == Long.MAX_VALUE) {
+			return true;
+		}
+		try (MemoryStack stack = stackPush()) {
+			PointerBuffer pp = stack.mallocPointer(1);
+			E(mdb_cursor_open(txn, unusedDbi, pp));
+			long cursor = pp.get(0);
+			try {
+				MDBVal key = MDBVal.calloc(stack);
+				int rc = mdb_cursor_get(cursor, key, MDBVal.calloc(stack), MDB_FIRST);
+				if (rc == MDB_NOTFOUND) {
+					return false;
+				}
+				E(rc);
+				return Varint.readUnsigned(key.mv_data()) < revisionLimit;
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+		}
+	}
+
 	/** Visiting a pinned/uncertain record is not progress; only committed deletion of a pending marker is. */
 	boolean lastBoundedUnusedReclamationMadeProgress() {
 		return lastBoundedUnusedReclamationProgress;
 	}
 
+	/** Whether the last batch was refused because not even one record fits the map. */
+	boolean lastBoundedUnusedReclamationRequiresGrowth() {
+		return lastBoundedUnusedReclamationRequiresGrowth;
+	}
+
 	/** Lazy values or explicit dictionary scopes may outlive their statement snapshot. */
 	boolean hasCleanupValueProtection() {
 		return lazyRevisions.hasProtectedValues();
+	}
+
+	/**
+	 * Whether the background cleanup may retire or delete values now. The caller owns the publication, so that no
+	 * reader and no other writer of this store is active.
+	 * <p>
+	 * Values that were read protect their revision until they are garbage collected, and the revision that is still in
+	 * use is never collected. If only such values are in the way, this starts a new revision and admits the cleanup
+	 * when all older values are gone, even if newer ones are protected by then. A value that was looked up by its ID
+	 * alone always blocks the cleanup until it is collected.
+	 */
+	boolean admitBackgroundCleanup() throws IOException {
+		if (lazyRevisions.admitCleanup()) {
+			return true;
+		}
+		if (lazyRevisions.needsCleanupBarrier() && hasDeferredValueMaintenance()) {
+			if (lazyRevisions.isCurrentEpochLegacy()) {
+				startNewRevision();
+			}
+			lazyRevisions.setCleanupBarrier();
+		}
+		return false;
+	}
+
+	private void startNewRevision() throws IOException {
+		WriterTransaction transaction = new WriterTransaction();
+		try {
+			transaction.invoke(() -> startTransaction(false, DictionaryTransactionPurpose.BOUNDED_RECLAMATION));
+			invalidateRevisionOnCommit = true;
+			transaction.invoke(this::commit);
+		} catch (IOException | RuntimeException | Error failure) {
+			try {
+				rollback(transaction);
+			} catch (IOException | RuntimeException | Error cleanup) {
+				if (cleanup != failure) {
+					failure.addSuppressed(cleanup);
+				}
+			}
+			throw failure;
+		}
 	}
 
 	int cleanupEpochCountForTest() {
@@ -2306,6 +2392,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Inert observation of existing maintenance decisions; negative sizes/visits were not evaluated. */
 	void observeBoundedUnusedReclamationForTest(String phase, long requiredBytes, long occupiedBytes, long mapBytes,
 			int visited) {
+	}
+
+	/** Inert hook for each free ID that is read to find one for a new value. */
+	void observeFreeIdForTest(long id) {
 	}
 
 	/** Read-only protection counts for tests that observe an already-made protected decision. */
@@ -3280,6 +3370,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (auxiliaryDatabasesInitialized) {
 			throw new IllegalStateException("ValueStore auxiliary databases are already initialized");
 		}
+		Arrays.fill(firstFreeIds, 0L);
 		if (freshBulkLoad) {
 			writeTransaction((stack, txn) -> {
 				unusedDbi = openDatabaseWithTxn(txn, "unused_ids", MDB_CREATE);
@@ -4809,46 +4900,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			freshValueSessionSpoiled = true;
 		}
 		int idType = valueIdType(valueType);
-		if (freeIdsAvailable && isValueReclamationEnabled()) {
+		if (freeIdsAvailable && firstFreeIds[idType] != NO_FREE_ID && isValueReclamationEnabled()) {
 			// next id from store
-			Long reusedId = writeTransaction((stack, txn) -> {
-				long cursor = 0;
-				try {
-					PointerBuffer pp = stack.mallocPointer(1);
-					E(mdb_cursor_open(txn, freeDbi, pp));
-					cursor = pp.get(0);
-
-					MDBVal keyData = MDBVal.calloc(stack);
-					MDBVal valueData = MDBVal.calloc(stack);
-
-					int rc = mdb_cursor_get(cursor, keyData, valueData, MDB_FIRST);
-					freeIdsAvailable = rc == MDB_SUCCESS;
-					while (rc == MDB_SUCCESS) {
-						long freedId = data2id(keyData.mv_data());
-						long value = ValueIds.referenceOrdinal(freedId);
-						int freedType = referenceFamily(ValueIds.getIdType(freedId));
-						if (format.isLegacy() || freedType == idType) {
-							// Format 2 ordinals are global. Format 6 fresh writers allocate by reference family,
-							// so their free records can only be recycled within that same family.
-							boolean owned = referenceOrdinalOwned(stack, txn, value, idType);
-							E(trackedCursorDelete(cursor, 0));
-							if (!owned) {
-								clearStoredHash(freedId);
-								return value;
-							}
-						}
-						rc = mdb_cursor_get(cursor, keyData, valueData, MDB_NEXT);
-					}
-					if (rc != MDB_NOTFOUND) {
-						E(rc);
-					}
-					return null;
-				} finally {
-					if (cursor != 0) {
-						mdb_cursor_close(cursor);
-					}
-				}
-			});
+			Long reusedId = takeFreeOrdinal(idType);
 			if (reusedId != null) {
 				long reused = referenceId(idType, reusedId, coreDatatype);
 				writerReusedIds.add(reused);
@@ -4880,6 +4934,69 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private static int referenceFamily(int type) {
 		return type == ValueIds.T_CORE_LITERAL ? ValueIds.T_LITERAL : type;
+	}
+
+	/** Removes a free ID that a value of the given type can use, and returns its ordinal or {@code null}. */
+	private Long takeFreeOrdinal(int idType) throws IOException {
+		return writeTransaction((stack, txn) -> {
+			long cursor = 0;
+			try {
+				PointerBuffer pp = stack.mallocPointer(1);
+				E(mdb_cursor_open(txn, freeDbi, pp));
+				cursor = pp.get(0);
+
+				MDBVal keyData = MDBVal.calloc(stack);
+				keyData.mv_data(id2data(idBuffer(stack), firstFreeIds[idType]).flip());
+				MDBVal valueData = MDBVal.calloc(stack);
+
+				int rc = mdb_cursor_get(cursor, keyData, valueData, MDB_SET_RANGE);
+				while (rc == MDB_SUCCESS) {
+					long freedId = data2id(keyData.mv_data());
+					observeFreeIdForTest(freedId);
+					long value = ValueIds.referenceOrdinal(freedId);
+					int freedType = referenceFamily(ValueIds.getIdType(freedId));
+					if (format.isLegacy() || freedType == idType) {
+						// Format 2 ordinals are global. Format 6 fresh writers allocate by reference family,
+						// so their free records can only be recycled within that same family.
+						boolean owned = referenceOrdinalOwned(stack, txn, value, idType);
+						E(trackedCursorDelete(cursor, 0));
+						firstFreeIds[idType] = freedId;
+						if (!owned) {
+							clearStoredHash(freedId);
+							return value;
+						}
+					}
+					rc = mdb_cursor_get(cursor, keyData, valueData, MDB_NEXT);
+				}
+				if (rc != MDB_NOTFOUND) {
+					E(rc);
+				}
+				firstFreeIds[idType] = NO_FREE_ID;
+				MDBStat stat = MDBStat.malloc(stack);
+				E(mdb_stat(txn, freeDbi, stat));
+				freeIdsAvailable = stat.ms_entries() > 0;
+				return null;
+			} finally {
+				if (cursor != 0) {
+					mdb_cursor_close(cursor);
+				}
+			}
+		});
+	}
+
+	/** Has to be called for each ID that becomes free. */
+	private void freeIdAdded(long id) {
+		int freedType = referenceFamily(ValueIds.getIdType(id));
+		for (int idType = 0; idType < firstFreeIds.length; idType++) {
+			if (format.isLegacy() || freedType == idType) {
+				firstFreeIds[idType] = Math.min(firstFreeIds[idType], id);
+			}
+		}
+	}
+
+	private void restoreFreeIds() {
+		System.arraycopy(committedFirstFreeIds, 0, firstFreeIds, 0, firstFreeIds.length);
+		freeIdsAvailable = committedFreeIdsAvailable;
 	}
 
 	private boolean referenceOrdinalOwned(MemoryStack stack, long txn, long ordinal, int requestedType)
@@ -5721,6 +5838,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		 */
 		private final AtomicLong reservations = new AtomicLong();
 		private boolean legacy;
+		/** Whether a value was looked up by its ID alone, which is also possible after the ID was retired. */
+		private volatile boolean directLookup;
 		private volatile boolean protectedIds = true;
 
 		private ValueEpoch(long sequence, long revisionId, LazyRevisionTracker tracker) {
@@ -5784,6 +5903,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/** Detached from the store so legacy Cleaner actions cannot retain their raw Lazy referent through it. */
 	private static final class LazyRevisionTracker {
+		/**
+		 * Each batch of the cleanup starts an epoch, and a value that is read during the cleanup and kept for long
+		 * retains all later ones. High enough to delete many values for each garbage collection of the heap.
+		 */
+		private static final int MAX_CLEANUP_EPOCHS = 1024;
 		private final Set<Long> unusedRevisionIds;
 		private final long evictionInterval;
 		private final boolean collectEvictionCohorts;
@@ -5795,6 +5919,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		/** The first of {@link #epochs}: every registered epoch is protected, so this is the oldest protected one. */
 		private volatile ValueEpoch oldestEpoch;
 		private long legacyEpochs;
+		/** The cleanup waits until no older epoch is protected; 0 if there is no such epoch. */
+		private long cleanupBarrier;
 		private volatile long nextValueEvictionTime;
 		/** Set when revisions are queued for eviction; cleared when scheduling finds none left. */
 		private volatile boolean unusedRevisionsQueued;
@@ -5862,6 +5988,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 		}
 
+		/** Like {@link #retainLegacy}, for a value that does not come from a statement or triple term that was read. */
+		boolean retainDirectLookup(ValueStoreRevision.Lazy revision, ConcurrentCleaner cleaner) {
+			if (!retainLegacy(revision, cleaner)) {
+				return false;
+			}
+			ValueEpoch epoch = revision.idEpoch();
+			if (epoch != null && !epoch.directLookup) {
+				synchronized (unusedRevisionIds) {
+					epoch.directLookup = true;
+				}
+			}
+			return true;
+		}
+
 		void retireCurrentEpoch() {
 			if (!collectEvictionCohorts) {
 				// The async worker scans the existing durable unused_ids tree after protection releases. Retaining
@@ -5897,6 +6037,82 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean hasProtectedValues() {
 			synchronized (unusedRevisionIds) {
 				return protectedReservations() != 0L || legacyEpochs != 0L;
+			}
+		}
+
+		/**
+		 * Only IDs that were retired in an older revision may be deleted: values that were read later cannot refer to
+		 * them. This is 0 while a reader has reserved an epoch or a value that was looked up directly is in use.
+		 */
+		long cleanupRevisionLimit() {
+			synchronized (unusedRevisionIds) {
+				// Closes older epochs, so that they cannot become protected again.
+				updateHorizon();
+				if (protectedReservations() != 0L || hasDirectLookup()) {
+					return 0L;
+				}
+				ValueEpoch oldest = oldestLegacyEpoch();
+				return oldest == null ? Long.MAX_VALUE : oldest.revisionId;
+			}
+		}
+
+		private boolean hasDirectLookup() {
+			for (ValueEpoch epoch : epochs.values()) {
+				if (epoch.legacy && epoch.directLookup) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		private ValueEpoch oldestLegacyEpoch() {
+			for (ValueEpoch epoch : epochs.values()) {
+				if (epoch.legacy) {
+					return epoch;
+				}
+			}
+			return null;
+		}
+
+		boolean admitCleanup() {
+			synchronized (unusedRevisionIds) {
+				updateHorizon();
+				if (protectedReservations() != 0L || hasDirectLookup()) {
+					return false;
+				}
+				ValueEpoch oldest = oldestLegacyEpoch();
+				if (oldest == null) {
+					cleanupBarrier = 0L;
+					return true;
+				}
+				if (cleanupBarrier == 0L || oldest.sequence < cleanupBarrier) {
+					return false;
+				}
+				if (epochs.size() < MAX_CLEANUP_EPOCHS) {
+					return true;
+				}
+				cleanupBarrier = currentEpoch.sequence;
+				return false;
+			}
+		}
+
+		/** Whether the current epoch has to end, because it would block the cleanup for as long as it is in use. */
+		boolean needsCleanupBarrier() {
+			synchronized (unusedRevisionIds) {
+				return protectedReservations() == 0L && (cleanupBarrier == 0L
+						|| currentEpoch.legacy && currentEpoch.directLookup && epochs.size() < MAX_CLEANUP_EPOCHS);
+			}
+		}
+
+		boolean isCurrentEpochLegacy() {
+			synchronized (unusedRevisionIds) {
+				return currentEpoch.legacy;
+			}
+		}
+
+		void setCleanupBarrier() {
+			synchronized (unusedRevisionIds) {
+				cleanupBarrier = currentEpoch.sequence;
 			}
 		}
 
@@ -7461,7 +7677,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			try {
 				do {
 					valueRevision = currentReadRevision(id);
-				} while (!lazyRevisions.retainLegacy(valueRevision, cleaner));
+				} while (!lazyRevisions.retainDirectLookup(valueRevision, cleaner));
 				ensureAssociationReadable(valueRevision);
 			} finally {
 				associationGate.unlockWrite();
@@ -15739,14 +15955,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private void freeUnusedIdsAndValues(MemoryStack stack, long txn, Set<Long> revisionIds,
 			ValueIdLivenessChecker livenessChecker) throws IOException {
-		freeUnusedIdsAndValues(stack, txn, revisionIds, livenessChecker, Integer.MAX_VALUE);
+		freeUnusedIdsAndValues(stack, txn, revisionIds, livenessChecker, Integer.MAX_VALUE, Long.MAX_VALUE);
 	}
 
 	private record UnusedReclamationPass(int visited, boolean progress) {
 	}
 
 	private UnusedReclamationPass freeUnusedIdsAndValues(MemoryStack stack, long txn, Set<Long> revisionIds,
-			ValueIdLivenessChecker livenessChecker, int maxVisitedRecords) throws IOException {
+			ValueIdLivenessChecker livenessChecker, int maxVisitedRecords, long revisionLimit) throws IOException {
 		if (!isValueReclamationEnabled() || cleanupReservations != 0L) {
 			return new UnusedReclamationPass(0, false);
 		}
@@ -15784,10 +16000,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				int rc = mdb_cursor_get(unusedIdsCursor, revIdVal, dataVal, MDB_SET_RANGE);
 				if (rc == MDB_SUCCESS) {
 					do {
-						visited++;
 						ByteBuffer keyBb = revIdVal.mv_data();
 						long revisionOfId = Varint.readUnsigned(keyBb);
-						if (revisionId == 0L || revisionOfId == revisionId) {
+						if (revisionOfId < revisionLimit && (revisionId == 0L || revisionOfId == revisionId)) {
+							visited++;
 							idVal.mv_data(keyBb);
 							long id = Varint.readUnsigned(keyBb, keyBb.position() + 1);
 							if (retiredIdStore.hasCurrentRetirement(stack, txn, id)) {
@@ -15838,6 +16054,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							}
 							// add id to free list
 							E(mdb_put(txn, freeDbi, idVal, emptyVal, 0));
+							freeIdAdded(id);
 
 							if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
 								if (termsCursor == 0) {
@@ -15964,6 +16181,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				replayDecision = transaction.replayDecision;
 				writerFirstAppendedId = nextId;
 				writerReusedIds.clear();
+				System.arraycopy(firstFreeIds, 0, committedFirstFreeIds, 0, firstFreeIds.length);
+				committedFreeIdsAvailable = freeIdsAvailable;
 				FreshValueSession session = activeFreshValueSession;
 				if (session != null) {
 					session.startWriter();
@@ -16175,6 +16394,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						releaseNativeWriteTransactionOwnership(publication);
 						associationGate.unlockWrite();
 					}
+					restoreFreeIds();
 					releaseWriteTransactionState();
 					droppedTermIndexDbis.clear();
 				}
@@ -16310,6 +16530,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private int commitAndReleaseWriteTransaction(WriterPublication publication) throws IOException {
 		ValueOverlayRegistry.Prepared overlay = prepareCompressedValueMutation(writeTxn);
 		boolean mutated = nativeMutation;
+		boolean committed = false;
 		long nativeId = mdb_txn_id(writeTxn);
 		long priorNativeId = lastTransactionId();
 		try {
@@ -16331,6 +16552,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				associationGate.unlockWrite();
 			}
 			if (result == MDB_SUCCESS) {
+				committed = true;
 				lastNativeCommitSucceeded = true;
 				long observed = trustedPostCommitTransactionId(nativeId, priorNativeId);
 				if (startupInitializationInProgress) {
@@ -16355,6 +16577,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			discardCompressedValueMutation();
 			// LMDB consumes the transaction on every commit result. Do not let later close/rollback paths abort this
 			// pointer.
+			if (!committed) {
+				restoreFreeIds();
+			}
 			releaseWriteTransactionState();
 			droppedTermIndexDbis.clear();
 		}
