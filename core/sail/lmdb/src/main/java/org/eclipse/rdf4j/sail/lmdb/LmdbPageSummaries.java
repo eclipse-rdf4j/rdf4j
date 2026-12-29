@@ -413,15 +413,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				} finally {
 					original.cancelPostingRepair();
 				}
-				// A shared plane already observes the owner's size. Distinct borrower planes
-				// retain the same character object, but keep their own local footprint.
-				for (int i = slot + 4; i < planes.length; i += 4) {
-					var alias = planes[i];
-					if (alias != null && alias.characters == original && alias != plane
-							&& (alias.firstSlot < 0 || alias.firstSlot == i)) {
-						alias.bytes += growth;
-					}
-				}
+				addBorrowerBytes(slot, plane, growth);
 			} else {
 				if (plane.firstSlot >= 0 || plane.pages == plane.literals || plane.sum < 0
 						|| plane.pages - plane.literals > LmdbLexicalChanges.BATCH_SIZE
@@ -455,6 +447,38 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			plane.bytes += growth;
 			bytes += growth;
+		}
+		// Rank maps are optional. Only after all posting grants have been decided revisit the
+		// owners that lacked trigrams when the fresh character summaries were first combined.
+		for (int slot = incoming; slot < planes.length && !Thread.currentThread().isInterrupted(); slot += 4) {
+			var plane = planes[slot];
+			if (!postingOwner(slot) || plane.changes != null || plane.known != plane.pages
+					|| plane.literals != plane.pages || !plane.characters.hasTrigrams()
+					|| plane.characters.literalRanks() != null) {
+				continue;
+			}
+			var domain = base.keyDomain(slot / 4, incoming);
+			if (build.skippedPostingOwner(slot, domain.keyCount())) {
+				plane.characters.prepareLiteralRanks(account, domain, base.csfBase().quadCount(slot / 4, incoming));
+				var ranks = plane.characters.literalRanks();
+				if (ranks != null) {
+					plane.bytes += ranks.bytes();
+					bytes += ranks.bytes();
+					addBorrowerBytes(slot, plane, ranks.bytes());
+				}
+			}
+		}
+	}
+
+	private void addBorrowerBytes(int slot, Plane plane, long growth) {
+		// A shared plane already observes the owner's size. Distinct borrower planes
+		// retain the same character object, but keep their own local footprint.
+		for (int i = slot + 4; i < planes.length; i += 4) {
+			var alias = planes[i];
+			if (alias != null && alias.characters == plane.characters && alias != plane
+					&& (alias.firstSlot < 0 || alias.firstSlot == i)) {
+				alias.bytes += growth;
+			}
 		}
 	}
 
