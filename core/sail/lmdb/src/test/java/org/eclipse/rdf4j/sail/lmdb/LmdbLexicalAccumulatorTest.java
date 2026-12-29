@@ -36,7 +36,13 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 import java.util.stream.LongStream;
@@ -2608,6 +2614,325 @@ class LmdbLexicalAccumulatorTest {
 			assertEquals(4098, pin.candidates("東丁", null).applyAsInt(ids));
 			assertEquals(265, ids[0]);
 			assertEquals((1L << 22) | 9, ids[1]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSortWorkers", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "0")
+	void disabledWorkersDoNotLaunchBucketSorts() {
+		assertEquals(0, LmdbLexicalAnchors.sortWidth(1 << 23));
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSortWorkers", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	void serialWorkersDoNotLaunchBucketSorts() {
+		assertEquals(1, LmdbLexicalAnchors.sortWidth(1 << 23));
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSortWorkers", value = "17")
+	void sortWidthHonorsCpuReserveAndBlockSize() {
+		assertEquals(1, LmdbLexicalAnchors.sortWidth((1 << 22) - 1));
+		assertEquals(Math.min(4, LmdbLexicalBuildCoordinator.workerLimit()), LmdbLexicalAnchors.sortWidth(1 << 22));
+	}
+
+	@Test
+	void bucketSortPreservesEmptyFencesAndUnsplitHeavyBuckets() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		int[] ends = { 0, 2, 2, 12, 12, 16, 16 };
+		int[] values = { 4, 1, 9, 7, 7, 3, 4, 0, 6, 8, 2, 1, 6, 1, 1, 0 };
+		var helpers = new ArrayList<Thread>();
+		assertTrue(LmdbLexicalAnchors.sortBuckets(account, values, ends, 4, task -> {
+			assertTrue(account.totalChargedBytes() > 0);
+			var thread = Thread.ofPlatform().unstarted(task);
+			helpers.add(thread);
+			return thread;
+		}));
+		assertFalse(helpers.isEmpty());
+		assertTrue(helpers.size() < 3);
+		assertTrue(helpers.stream().noneMatch(Thread::isAlive));
+		assertArrayEquals(new int[] { 0, 2, 2, 12, 12, 16, 16 }, ends);
+		assertArrayEquals(new int[] { 1, 4, 0, 1, 2, 3, 4, 6, 7, 7, 8, 9, 0, 1, 1, 6 }, values);
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void singleBucketAndRefusedHelpersPreserveSerialInputs() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		int[] values = { 4, 1, 9, 7 };
+		ThreadFactory forbidden = task -> {
+			throw new AssertionError("unexpected bucket sort task");
+		};
+		assertFalse(LmdbLexicalAnchors.sortBuckets(account, values, new int[] { 0, 4, 4 }, 4, forbidden));
+		assertEquals(0, account.searchBudgetRefusals());
+		assertFalse(LmdbLexicalAnchors.sortBuckets(account, values, new int[] { 2, 4, 4 }, 2, forbidden));
+		assertEquals(0, account.searchBudgetRefusals());
+		assertEquals(0, account.totalChargedBytes());
+		// Even after a successful capacity check the actual reservation may fail.
+		account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+		assertFalse(LmdbLexicalAnchors.sortBuckets(account, values, new int[] { 2, 4, 4 }, 2, forbidden));
+		assertEquals(1, account.searchBudgetRefusals());
+		assertArrayEquals(new int[] { 4, 1, 9, 7 }, values);
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void interruptedSortAndFailedLaunchJoinEveryStartedHelper() {
+		for (boolean interrupt : new boolean[] { true, false }) {
+			var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+			var helpers = new ArrayList<Thread>();
+			ThreadFactory factory = task -> {
+				if (!helpers.isEmpty()) {
+					if (!interrupt) {
+						throw new IllegalStateException("failed second helper");
+					}
+					Thread.currentThread().interrupt();
+				}
+				var helper = Thread.ofPlatform().unstarted(task);
+				helpers.add(helper);
+				return helper;
+			};
+			try {
+				Runnable attempt = () -> LmdbLexicalAnchors.sortBuckets(account, new int[] { 2, 1, 2, 1, 2, 1 },
+						new int[] { 2, 4, 6, 6 }, 3, factory);
+				if (interrupt) {
+					assertThrows(CancellationException.class, attempt::run);
+					assertTrue(Thread.currentThread().isInterrupted());
+				} else {
+					assertEquals("failed second helper",
+							assertThrows(IllegalStateException.class, attempt::run).getMessage());
+				}
+			} finally {
+				Thread.interrupted();
+			}
+			assertFalse(helpers.isEmpty());
+			assertTrue(helpers.stream().noneMatch(Thread::isAlive));
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void interruptDuringSortJoinRetainsChargeUntilHelperExits() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var entered = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		var helpers = new ArrayList<Thread>();
+		var chargeAtExit = new AtomicLong();
+		var restored = new AtomicBoolean();
+		int[] values = { 2, 1, 4, 3 };
+		int[] ends = { 2, 4, 4 };
+		ThreadFactory factory = task -> {
+			var helper = Thread.ofPlatform().unstarted(() -> {
+				entered.countDown();
+				try {
+					release.await();
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				task.run();
+				chargeAtExit.set(account.totalChargedBytes());
+			});
+			helpers.add(helper);
+			return helper;
+		};
+		var result = new FutureTask<>(() -> {
+			try {
+				return LmdbLexicalAnchors.sortBuckets(account, values, ends, 2, factory);
+			} finally {
+				restored.set(Thread.currentThread().isInterrupted());
+			}
+		});
+		var publisher = Thread.ofPlatform().start(result);
+		try {
+			assertTrue(entered.await(5, TimeUnit.SECONDS));
+			long firstWait = awaitSortJoin(publisher, -1);
+			long reserved = account.totalChargedBytes();
+			assertTrue(reserved > 0);
+			publisher.interrupt();
+			// The publisher must consume the interrupt and rejoin the still-live helper.
+			awaitSortJoin(publisher, firstWait);
+			assertFalse(result.isDone());
+			assertEquals(reserved, account.totalChargedBytes());
+			assertTrue(helpers.getFirst().isAlive());
+			release.countDown();
+			var failure = assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+			assertTrue(failure.getCause() instanceof CancellationException);
+			assertTrue(restored.get());
+			assertEquals(Thread.State.TERMINATED, helpers.getFirst().getState());
+			assertEquals(reserved, chargeAtExit.get());
+			assertEquals(0, account.totalChargedBytes());
+			// Only the publisher sorted its half. The incomplete scratch never reached compaction.
+			assertArrayEquals(new int[] { 2, 1, 3, 4 }, values);
+			assertArrayEquals(new int[] { 2, 4, 4 }, ends);
+		} finally {
+			release.countDown();
+			publisher.join();
+		}
+	}
+
+	private static long awaitSortJoin(Thread publisher, long previousWait) {
+		var threads = ManagementFactory.getThreadMXBean();
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (publisher.isAlive() && System.nanoTime() < deadline) {
+			var info = threads.getThreadInfo(publisher.threadId());
+			if (info != null && info.getThreadState() == Thread.State.WAITING
+					&& info.getWaitedCount() > previousWait && !publisher.isInterrupted()) {
+				return info.getWaitedCount();
+			}
+			Thread.onSpinWait();
+		}
+		throw new AssertionError("publisher did not wait for the held sort helper");
+	}
+
+	@Test
+	void cancelledHelperPreventsPublicationWithoutInterruptingPublisher() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var helpers = new ArrayList<Thread>();
+		assertThrows(CancellationException.class,
+				() -> LmdbLexicalAnchors.sortBuckets(account, new int[] { 2, 1, 2, 1 }, new int[] { 2, 4, 4 }, 2,
+						task -> {
+							var thread = Thread.ofPlatform().unstarted(() -> {
+								Thread.currentThread().interrupt();
+								task.run();
+							});
+							helpers.add(thread);
+							return thread;
+						}));
+		assertEquals(1, helpers.size());
+		assertFalse(helpers.getFirst().isAlive());
+		assertFalse(Thread.currentThread().isInterrupted());
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void reusedBufferUsesOnlyLiveDirectoryAndPositionPrefix() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var helpers = new ArrayList<Thread>();
+		ThreadFactory factory = task -> {
+			var helper = Thread.ofPlatform().unstarted(task);
+			helpers.add(helper);
+			return helper;
+		};
+		int[] values = new int[68];
+		Arrays.setAll(values, i -> i < 64 ? 63 - i : Integer.MIN_VALUE);
+		int[] before = values.clone();
+		assertFalse(LmdbLexicalAnchors.sortBuckets(account, values, new int[] { 0, 64, 64, -1 }, 4, factory));
+		assertTrue(helpers.isEmpty());
+		assertArrayEquals(before, values);
+		int[] ends = { 16, 32, 48, 64, -1 };
+		assertTrue(LmdbLexicalAnchors.sortBuckets(account, values, ends, 4, factory));
+		assertEquals(3, helpers.size());
+		assertArrayEquals(new int[] { 16, 32, 48, 64, -1 }, ends);
+		for (int i = 0; i < 64; i++) {
+			assertEquals(48 - (i / 16) * 16 + i % 16, values[i]);
+		}
+		for (int i = 64; i < values.length; i++) {
+			assertEquals(Integer.MIN_VALUE, values[i]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void threeDedicatedHelpersSortIndependentRangesAndJoinBeforeCompaction() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var helpers = new ArrayList<Thread>();
+		int[] values = { 18, 1, 3, 0, 7, 2, 1, 0 };
+		assertTrue(LmdbLexicalAnchors.sortBuckets(account, values, new int[] { 2, 4, 6, 8, 8 }, 4, task -> {
+			var thread = Thread.ofPlatform().unstarted(task);
+			helpers.add(thread);
+			return thread;
+		}));
+		assertEquals(3, helpers.size());
+		for (var helper : helpers) {
+			assertEquals(Thread.State.TERMINATED, helper.getState());
+		}
+		assertArrayEquals(new int[] { 1, 18, 0, 3, 2, 7, 0, 1 }, values);
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSortWorkers", value = "4")
+	void serialFallbackDoesNotReportMissingPostingCapacity() {
+		checkLargeTransposition(true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSortWorkers", value = "4")
+	void largeTranspositionPreservesTagAlternativesAndDirectoryFences() {
+		checkLargeTransposition(false);
+	}
+
+	private static void checkLargeTransposition(boolean constrained) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			// Two sealed segments contribute sixteen positions each to every bucket.
+			// Only every sixteenth group needs its two halves put back in order.
+			char[] word = { '東', '一' };
+			for (int group = 0; group < 1024; group++) {
+				long base = (long) group << 22 | 9;
+				for (int i = 0; i < 4096; i++) {
+					int offset = group % 16 == 15 ? i : i ^ 2048;
+					word[1] = (char) (0x4e00 + (i & 127));
+					worker.add(base | ((long) offset << 8), word, 2);
+				}
+				// These buckets cross the local sort limit. Duplicate witnesses must
+				// collapse within this group while the same offsets in other groups survive.
+				for (int i = 0; i < 2; i++) {
+					word[1] = (char) (0x4e00 + i);
+					worker.add(base | ((long) i << 8), word, 2);
+				}
+				if (group == 0 || group == 1023) {
+					// The same position can have multiple successor tags. Preserve
+					// them across compaction at both ends of the block.
+					worker.add(base | (4096L << 8), "helmet helmer".toCharArray(), 13);
+					worker.add(base | (4097L << 8), "helmet".toCharArray(), 6);
+					worker.add(base | (4098L << 8), "helmer".toCharArray(), 6);
+				}
+			}
+			worker.sealWorker();
+			// 48 MiB funds the directory, sort buffer and heap output including tags,
+			// but cannot also fund a helper stack.
+			long hold = constrained ? account.availableBytes() - (48L << 20) : 0;
+			try (var pressure = account.tryCharge(MemoryKind.JAVA_METADATA, hold)) {
+				assertNotNull(pressure);
+				worker.finishPublication();
+			}
+			var layout = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(layout);
+			assertEquals(1, layout.featureBlocks);
+			assertEquals(1024L * 4096 + 8, layout.featureEvents);
+			long first = (4096L << 8) | 9;
+			long last = (1023L << 22) | first;
+			assertSuccessorIds(worker, "helmet", first, first + 256, last, last + 256);
+			assertSuccessorIds(worker, "helmer", first, first + 512, last, last + 512);
+			// Distinct buckets in the current 18-bit fingerprint scheme. Verify both
+			// directory fences and every restored ID, including the final bucket.
+			long[] ids = new long[1024 * 32 + 1];
+			for (int key = 0; key < 128; key++) {
+				String needle = "東" + (char) (0x4e00 + key);
+				assertEquals(1024 * 32, worker.packedProfile(needle).maximumIds());
+				var cursor = worker.candidates(needle, null);
+				assertEquals(1024 * 32, cursor.applyAsInt(ids));
+				for (int i = 0; i < 1024 * 32; i++) {
+					long base = (long) (i / 32) << 22 | 9;
+					assertEquals(base | ((long) (128 * (i % 32) + key) << 8), ids[i]);
+				}
+				assertEquals(0, cursor.applyAsInt(ids));
+			}
+			assertEquals(0, account.searchBudgetRefusals());
+			assertEquals(0, account.searchHeapRefusals());
+			assertEquals(worker.bytes(), account.totalChargedBytes());
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

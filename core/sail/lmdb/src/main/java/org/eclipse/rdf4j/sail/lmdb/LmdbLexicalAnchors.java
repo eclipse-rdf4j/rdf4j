@@ -22,7 +22,9 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 
@@ -1334,6 +1336,129 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
+	static int sortWidth(int count) {
+		if (count < 1 << 22) {
+			return 1;
+		}
+		int requested = Integer.getInteger("rdf4j.lmdb.adjacency.lexicalSortWorkers", 1);
+		return Math.min(4, Math.min(requested, LmdbLexicalBuildCoordinator.workerLimit()));
+	}
+
+	// Whole buckets only. The original reservation already includes sort workspace for
+	// every entry. Reserve helper overhead separately and refund it before allocating output.
+	static boolean sortBuckets(LmdbAdjacencyMemoryAccount account, int[] values, int[] ends, int width,
+			ThreadFactory factory) {
+		int buckets = ends.length - 1;
+		// The scratch array may be larger than the live prefix. Ignore the directory sentinel.
+		int count = ends[buckets - 1];
+		if (count < width) {
+			return false;
+		}
+		int first = Arrays.binarySearch(ends, 0, buckets, 1);
+		if (first < 0 && ends[~first] == count) {
+			return false;
+		}
+		long stack = 1L << 20;
+		long heap = 4096L + (width - 1) * 65536L;
+		long stacks = (width - 1) * stack;
+		// The serial path is already funded. Avoid requesting optional helpers
+		// when they cannot fit, but still honor a refusal if headroom changes.
+		if (!account.fitsSearchGrowth(heap + stacks, heap)) {
+			return false;
+		}
+		try (var charge = account.tryChargeSearch(heap, stacks)) {
+			if (charge == null) {
+				return false;
+			}
+			if (factory == null) {
+				factory = Thread.ofPlatform()
+						.name("lmdb-lexical-sort-", 0)
+						.daemon()
+						.stackSize(stack)
+						.inheritInheritableThreadLocals(false)
+						.factory();
+			}
+			Thread[] helpers = new Thread[width - 1];
+			var failure = new AtomicReference<Throwable>();
+			int started = 0;
+			int start = 0;
+			try {
+				for (int i = 1; i < width; i++) {
+					int target = count * i / width;
+					int index = Arrays.binarySearch(ends, 0, buckets, target);
+					int last = index < 0 ? ~index : index;
+					if (ends[last] == count) {
+						break;
+					}
+					if (last < start) {
+						continue;
+					}
+					int lo = start;
+					int hi = last + 1;
+					checkBuild();
+					var helper = factory.newThread(() -> {
+						try {
+							sortRange(values, ends, lo, hi, failure);
+						} catch (RuntimeException | Error problem) {
+							failure.compareAndSet(null, problem);
+						}
+					});
+					helpers[started] = helper;
+					helper.start();
+					started++;
+					start = hi;
+				}
+				if (started == 0) {
+					return false;
+				}
+				sortRange(values, ends, start, buckets, failure);
+			} catch (RuntimeException | Error problem) {
+				failure.compareAndSet(null, problem);
+				throw problem;
+			} finally {
+				// A cancelled task may still be sorting. Keep the scratch charged and
+				// pinned until every helper exits, even on partial startup or interruption.
+				boolean interrupted = false;
+				for (int i = 0; i < started; i++) {
+					while (helpers[i].isAlive()) {
+						try {
+							helpers[i].join();
+						} catch (InterruptedException e) {
+							interrupted = true;
+							failure.compareAndSet(null, new CancellationException("lexical publication interrupted"));
+						}
+					}
+				}
+				if (interrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			if (failure.get() instanceof RuntimeException problem) {
+				throw problem;
+			}
+			if (failure.get() instanceof Error problem) {
+				throw problem;
+			}
+			checkBuild();
+			return true;
+		}
+	}
+
+	private static void sortRange(int[] values, int[] ends, int start, int limit, AtomicReference<Throwable> failure) {
+		int from = start == 0 ? 0 : ends[start - 1];
+		for (int i = start; i < limit; i++) {
+			int end = ends[i];
+			if (end > from) {
+				checkBuild();
+				if (failure.get() != null) {
+					return;
+				}
+				Arrays.sort(values, from, end);
+				from = end;
+			}
+		}
+	}
+
 	private Block transpose(Block next, Long[] bases, Segment[] heads, int n, int[] values, int bits,
 			long directory, Charge memory) {
 		long[] sorted = new long[n];
@@ -1371,13 +1496,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 			}
 		}
+		int width = sortWidth(ends[BUCKETS - 1]);
+		boolean sortedBuckets = width > 1 && sortBuckets(account, values, ends, width, null);
 		int used = 0;
 		int from = 0;
 		for (int i = 0; i < BUCKETS; i++) {
 			int end = ends[i];
 			if (end > from) {
 				checkBuild();
-				Arrays.sort(values, from, end);
+				if (!sortedBuckets) {
+					Arrays.sort(values, from, end);
+				}
 				int previous = -1;
 				while (from < end) {
 					int value = values[from++];
