@@ -2067,7 +2067,7 @@ final class LmdbNativeLexicalCandidates {
 				long siblingRun = sibling ? next.find(request) : 0;
 				for (int i = 0; i < count; i++) {
 					long id = outgoing.neighborAt(values, i);
-					if (ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
+					if (!possibleString(id)) {
 						return false;
 					}
 					if (weightedRequests) {
@@ -2169,7 +2169,7 @@ final class LmdbNativeLexicalCandidates {
 					}
 					for (int i = 0; i < count; i++) {
 						long term = outgoing.neighborAt(run, i);
-						if (ValueIds.getIdType(term) != ValueIds.T_SHORTSTRING || !addTerm(term, used, copies, true)) {
+						if (!possibleString(term) || !addTerm(term, used, copies, true)) {
 							return false;
 						}
 						if (selectedRows != null) {
@@ -2215,7 +2215,7 @@ final class LmdbNativeLexicalCandidates {
 				for (int key = 0; key < keys; key++) {
 					row.cursorCancellation().checkpointNow();
 					long id = needles.keyAt(key);
-					if (ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
+					if (!possibleString(id)) {
 						return false;
 					}
 					long handle = needles.find(id);
@@ -2276,6 +2276,10 @@ final class LmdbNativeLexicalCandidates {
 				}
 				return size > 0;
 			}
+		}
+
+		private static boolean possibleString(long id) {
+			return ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING || ValueIds.isLiteralReference(id);
 		}
 
 		private boolean prepare(SlotPlan sourcePlan, PatternPlan link, PatternPlan tail, ValuesPlan selected,
@@ -2344,17 +2348,22 @@ final class LmdbNativeLexicalCandidates {
 			for (int i = 0; i < size; i++) {
 				row.cursorCancellation().checkpointNow();
 				long id = terms[i];
-				// Do not decode an arbitrarily large dictionary record merely to price a needle.
-				if (!(row.source instanceof SyntheticValueSource source && source.catalog.contains(id))
-						&& ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
-					return false;
+				String label;
+				if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING
+						|| row.source instanceof SyntheticValueSource source && source.catalog.contains(id)) {
+					if (!(row.source.lazyValue(id) instanceof Literal literal)
+							|| literal.getCoreDatatype() != CoreDatatype.XSD.STRING || literal.getLanguage().isPresent()
+							|| literal.getBaseDirection() != Literal.BaseDirection.NONE) {
+						return false;
+					}
+					label = literal.getLabel();
+				} else {
+					var codec = row.source.nativeValueCodec();
+					if (codec == null || (label = codec.storedNeedle(id)) == null) {
+						return false;
+					}
+					remaining -= prior.coefficient(Feature.DECODED_ROW);
 				}
-				if (!(row.source.lazyValue(id) instanceof Literal literal)
-						|| literal.getCoreDatatype() != CoreDatatype.XSD.STRING || literal.getLanguage().isPresent()
-						|| literal.getBaseDirection() != Literal.BaseDirection.NONE) {
-					return false;
-				}
-				String label = literal.getLabel();
 				if (lowerNeedle) {
 					// Bound the temporary case conversion even for a synthetic VALUES term.
 					// Match the built-in LCASE and keep the original term for binding and verification.

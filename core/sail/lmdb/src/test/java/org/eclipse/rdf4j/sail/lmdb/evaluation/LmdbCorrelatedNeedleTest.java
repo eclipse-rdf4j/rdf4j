@@ -627,11 +627,12 @@ class LmdbCorrelatedNeedleTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void sharesPostingsAcrossJoinedNeedles(@TempDir File dir) {
-		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setInlineLiterals(true)
+	void sharesPostingsAcrossJoinedNeedles(boolean inline, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setInlineLiterals(inline)
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)

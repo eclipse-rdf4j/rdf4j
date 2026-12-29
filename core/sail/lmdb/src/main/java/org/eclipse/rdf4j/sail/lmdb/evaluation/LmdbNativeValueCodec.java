@@ -1944,6 +1944,49 @@ final class LmdbNativeValueCodec {
 		private int languageOffset;
 	}
 
+	// Joined search terms are read once per distinct ID, after grouping. Check the size inside
+	// the lease so even a rejected term cannot force an unbounded copy or datatype lookup.
+	String storedNeedle(long id) throws IOException {
+		if (valueStore == null || valueStore.getFormat().isLegacy()) {
+			return null;
+		}
+		var datatype = literalDatatype(valueStore, id, false);
+		if (datatype != CoreDatatype.XSD.STRING && datatype != CoreDatatype.NONE) {
+			return null;
+		}
+		int maxBytes = 3 * 64; // Maximum UTF-8 bytes for 64 UTF-16 units.
+		String text = valueStore.withData(id, (address, length) -> {
+			if (length <= 0 || rawType(address) != LITERAL_VALUE) {
+				return null;
+			}
+			LiteralHeader header;
+			try {
+				header = readLiteralHeader(address, length, new LiteralHeader());
+			} catch (BufferUnderflowException | ArithmeticException | IllegalArgumentException malformed) {
+				// As in LiteralReader, leave malformed headers to the ordinary evaluator.
+				return null;
+			}
+			int size = length - header.languageOffset;
+			if (header.languageLength != 0 || size > maxBytes
+					|| !canMatchLiteral(datatype, header.referenceId, header.direction, 0, false)) {
+				return null;
+			}
+			long bytes = address + header.languageOffset;
+			return NativeLexicalOps.LENGTH.scan(bytes, size, null, null) < 0 ? null : decodeUtf8(bytes, size);
+		}, record -> {
+			if (record.kind() != ValueStoreRecordView.Kind.LITERAL || record.languageByteLength() != 0
+					|| record.lexicalByteLength() > maxBytes
+					|| !canMatchLiteral(datatype, record.referenceId(), record.direction(), 0, false)) {
+				return null;
+			}
+			int size = record.lexicalByteLength();
+			return NativeLexicalOps.LENGTH.scan(0, size, record, utf8Scratch(size)) < 0
+					? null
+					: readOverlayPayload(record).text;
+		});
+		return text != null && text.length() <= 64 ? text : null;
+	}
+
 	private StoredPayload readStoredPayload(long id) throws IOException {
 		return valueStore.withData(id,
 				(address, length) -> length == 0 ? null : readRawPayload(rawType(address), address, length),
