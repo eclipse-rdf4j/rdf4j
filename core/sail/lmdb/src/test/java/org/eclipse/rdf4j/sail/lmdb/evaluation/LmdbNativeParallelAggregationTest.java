@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -293,6 +294,30 @@ public class LmdbNativeParallelAggregationTest {
 	@Test
 	public void groupByTwoSlots() {
 		assertAllThreeAgree(star("?s ?a (COUNT(?b) AS ?c)", "") + " GROUP BY ?s ?a");
+	}
+
+	@Test
+	void countsAndBareGroupsOverSeveralKeysAcceptAFactorizedTail() {
+		long before = LmdbNativeParallelAggregation.PARALLEL_RUNS.get();
+		List<String> counted = rowsWithProperties(star("?s ?a (COUNT(*) AS ?n) (COUNT(?b) AS ?m)", "")
+				+ " GROUP BY ?s ?a", PARALLEL_AGGREGATION, FACTORIZED_TAIL_FLAG, "true");
+		List<String> bare = rowsWithProperties(star("?s ?a", "") + " GROUP BY ?s ?a", PARALLEL_AGGREGATION,
+				FACTORIZED_TAIL_FLAG, "true");
+		assertThat(LmdbNativeParallelAggregation.PARALLEL_RUNS.get()).isEqualTo(before + 2);
+
+		// Each of the 49 joined hubs has four ?a values and six ?b values; hub0 has a seventh ?b in a named graph.
+		List<String> expectedCounts = new ArrayList<>();
+		List<String> expectedGroups = new ArrayList<>();
+		for (int hub = 0; hub < 49; hub++) {
+			String count = "\"" + (hub == 0 ? 7 : 6) + "\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+			for (int i = 0; i < 4; i++) {
+				String a = "a=" + EX + "a" + (hub * 4 + i) % 60;
+				expectedCounts.add("[" + a + ";m=" + count + ";n=" + count + ";s=" + EX + "hub" + hub + "]");
+				expectedGroups.add("[" + a + ";s=" + EX + "hub" + hub + "]");
+			}
+		}
+		assertThat(counted).containsExactlyInAnyOrderElementsOf(expectedCounts);
+		assertThat(bare).containsExactlyInAnyOrderElementsOf(expectedGroups);
 	}
 
 	@Test
