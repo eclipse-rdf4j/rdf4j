@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -1000,6 +1001,7 @@ final class LmdbNativeFactorizedRows {
 			if (metadata == null || metadata.scope() == null) {
 				return;
 			}
+			int limit = (int) Math.min(rows / 4, 4096);
 			LmdbNativeLexicalCandidates.Posting best = null;
 			long predicate = 0;
 			for (var branch : owner.branches) {
@@ -1029,26 +1031,26 @@ final class LmdbNativeFactorizedRows {
 				if (choices == null) {
 					return;
 				}
-				// Only try short lists. The object count does not prove low fanout, so
-				// independently cap the visible subject rows when opening the winner.
 				var posting = choices.choose(metadata, pattern.p.constant,
-						profile -> profile.maximumIds() <= Math.min(rows / 16, 4096)
-								&& profile.minimumReads() + (double) profile.smallListEntries() <= rows / 4);
+						profile -> profile.maximumIds() <= limit
+								|| profile.independentDriver() && profile.minimumReads() > 0
+										&& profile.sortUnits() == 0 && profile.searchSteps() > 0);
 				if (posting != null
-						&& (best == null || posting.subjectPrice() < best.subjectPrice())) {
+						&& (best == null || posting.subjectPrice(limit) < best.subjectPrice(limit))) {
 					best = posting;
 					predicate = pattern.p.constant;
 				}
 			}
 			// Prefix and cross-branch filters were not certified by the checks above.
-			if (best == null || remainingFilters != 0) {
+			if (best == null || remainingFilters != 0 || !worthScreening(best, rows, limit)) {
 				return;
 			}
 			subjectMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
 					.reserveIfAvailable(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 			if (subjectMemory != null) {
 				try {
-					subjects = best.matchingSubjects(row, predicate, (int) Math.min(rows / 4, 4096), subjectMemory);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSubjectTrialsActual", 1);
+					subjects = best.matchingSubjects(row, predicate, limit, subjectMemory);
 				} finally {
 					if (subjects == null) {
 						subjectMemory.close();
@@ -1061,6 +1063,32 @@ final class LmdbNativeFactorizedRows {
 					Arrays.sort(subjects);
 				}
 			}
+		}
+
+		// Credit only the first branch. Subsequent tails may never open. Price the full
+		// posting walk, but only a bounded set of handles can reach subject expansion.
+		private boolean worthScreening(LmdbNativeLexicalCandidates.Posting posting, long rows, int limit) {
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			long ids = Math.min(limit, posting.profile().maximumIds());
+			int depth = ids <= 1 ? 0 : Long.SIZE - Long.numberOfLeadingZeros(ids - 1);
+			double setup = prior.coefficient(Feature.OPEN) + posting.subjectPrice(limit)
+					+ ids * depth * prior.coefficient(Feature.SORT_N_LOG2_N)
+					+ rows * prior.coefficient(Feature.MEMBERSHIP_TEST);
+			var first = owner.branches[0];
+			double probe = prior.coefficient(Feature.BRANCH_OPEN) + prior.coefficient(Feature.ADJACENCY_PROBE);
+			double residual = first.filters.length == 0 ? 0D
+					: prior.coefficient(Feature.INTERPRETED_ROW)
+							+ prior.expected(NativeScalarCosts.additionalFilter(first.filters[0]));
+			if (setup < (rows - ids) * (probe + residual)) {
+				return true;
+			}
+			if (residual == 0) {
+				return false;
+			}
+			// Use cached statistics only. Mean degree is a cost hint, never a fanout proof.
+			long keys = row.source.adjacencyKeyDomainCardinality(first.pattern.p.constant, true).orElse(0);
+			long quads = first.pattern.population.predicateRows();
+			return keys > 0 && quads > keys && setup < (rows - ids) * (probe + residual * quads / keys);
 		}
 
 		@Override

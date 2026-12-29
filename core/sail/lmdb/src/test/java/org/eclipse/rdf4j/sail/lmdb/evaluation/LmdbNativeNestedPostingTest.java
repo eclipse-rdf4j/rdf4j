@@ -215,6 +215,82 @@ class LmdbNativeNestedPostingTest {
 	@Test
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
+	void pricesIntermediateSubjectListsAgainstTheDriver(@TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			seed(actual, generic);
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var kind = vf.createIRI("urn:kind");
+			var type = vf.createIRI("urn:type");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 5635; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					connection.add(item, kind, type);
+					if (i < 630) {
+						connection.add(item, label, vf.createLiteral("Evangelista " + i));
+					}
+					if (i < 1890) {
+						connection.add(item, label, vf.createLiteral("Vortex " + i % 630));
+					}
+				}
+				// Separate common trigrams put both posting ceilings above a batch.
+				for (int i = 0; i < 23467; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					connection.add(item, label, vf.createLiteral((i < 4200 ? "Rock " : "Roc ") + i));
+					if (i >= 4200) {
+						connection.add(item, label, vf.createLiteral("ock " + i));
+					}
+					connection.add(item, label, vf.createLiteral((i < 630 ? "Volt " : "Vol ") + i));
+					if (i >= 630) {
+						connection.add(item, label, vf.createLiteral("olt " + i));
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(16L << 20, 16L << 20);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String query = "SELECT ?item ?label ?tag WHERE { ?item <urn:kind> <urn:type> . "
+					+ "?item <urn:label> ?tag . ?item <urn:label> ?label . "
+					+ "FILTER(CONTAINS(STR(?tag), 'Helmet')) FILTER(CONTAINS(LCASE(STR(?label)), 'evangelista')) }";
+			var work = verifyLate(actual, query, reference(generic, query), "auto", reporter);
+			assertThat(work.toString()).contains("strategy: factorizedRows");
+			var plan = work.toGenericPlanNode();
+			assertThat(metric(plan, "lexicalSubjectRejectsActual")).isEqualTo(5005L);
+			assertThat(metric(plan, "lexicalCandidateIdsActual")).isEqualTo(630L);
+			assertThat(budget.usedBytes()).isZero();
+			String streamed = query.replace("evangelista", "volt");
+			var batches = verifyLate(actual, streamed, reference(generic, streamed), "auto", reporter);
+			assertThat(batches.toString()).contains("strategy: factorizedRows");
+			assertThat(metric(batches.toGenericPlanNode(), "lexicalSubjectRejectsActual")).isEqualTo(5005L);
+			assertThat(budget.usedBytes()).isZero();
+			// Vortex fits by ID count but exceeds the subject cap. Rock overflows in the stream.
+			for (String term : List.of("vortex", "rock")) {
+				String common = query.replace("evangelista", term);
+				var fallback = verifyLate(actual, common, reference(generic, common), "auto", reporter);
+				assertThat(fallback.toString()).contains("strategy: factorizedRows");
+				assertThat(metric(fallback.toGenericPlanNode(), "lexicalSubjectTrialsActual")).isOne();
+				assertThat(metric(fallback.toGenericPlanNode(), "lexicalSubjectRejectsActual")).isNull();
+				assertThat(budget.usedBytes()).isZero();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void screensTheBoundSubjectBeforeAThirdMandatoryProbe(@TempDir File directory, TestReporter reporter) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

@@ -3662,10 +3662,14 @@ final class LmdbNativeLexicalCandidates {
 			return Anchors.price(profile, 0D, false);
 		}
 
+		double subjectPrice(int limit) {
+			return Anchors.price(profile, 0D, false, Math.min(limit, profile.maximumIds()));
+		}
+
 		// The caller owns a full posting workspace. A single common label can exceed
 		// the fanout budget even when the posting itself contains only one ID.
 		long[] matchingSubjects(RowState row, long predicate, int limit, Reservation scratch) throws IOException {
-			if (profile.maximumIds() > LIMIT) {
+			if (limit > LIMIT || profile.maximumIds() > limit && profile.minimumReads() == 0) {
 				return null;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
@@ -3673,7 +3677,7 @@ final class LmdbNativeLexicalCandidates {
 				if (incoming == null) {
 					return null;
 				}
-				long[] ids = new long[LIMIT];
+				long[] ids = new long[limit];
 				int size = append(incoming, row, ids, 0, new long[LIMIT]);
 				if (size < 0) {
 					return null;
@@ -3691,7 +3695,7 @@ final class LmdbNativeLexicalCandidates {
 			if (profile.minimumReads() == 0) {
 				var list = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 				cancellation.checkpointNow();
-				if (list == null || list.length > profile.maximumIds()) {
+				if (list == null || list.length > profile.maximumIds() || list.length > ids.length - count) {
 					return -1;
 				}
 				System.arraycopy(list, 0, ids, count, list.length);
@@ -3705,7 +3709,9 @@ final class LmdbNativeLexicalCandidates {
 			if (stream == null) {
 				return -1;
 			}
-			long end = count + profile.maximumIds();
+			// A loose intersection ceiling is not its output. Decline on the first overflow,
+			// even if prior batches fitted exactly. Only EOF certifies the collected IDs.
+			long end = count + Math.min(profile.maximumIds(), ids.length - count);
 			int n;
 			while ((n = stream.applyAsInt(batch)) != 0) {
 				cancellation.checkpointNow();
@@ -3820,6 +3826,10 @@ final class LmdbNativeLexicalCandidates {
 
 		// Drivers produce the same result rows but can visit different numbers of candidates.
 		private static double price(LexicalPostingProfile profile, double additional, boolean decodes) {
+			return price(profile, additional, decodes, profile.maximumIds());
+		}
+
+		private static double price(LexicalPostingProfile profile, double additional, boolean decodes, long probes) {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			return (profile.minimumReads() + (double) profile.smallListEntries())
 					* prior.coefficient(Feature.SCANNED_ROW)
@@ -3827,7 +3837,7 @@ final class LmdbNativeLexicalCandidates {
 					+ profile.searchSteps() * prior.coefficient(Feature.MEMBERSHIP_TEST)
 					+ (decodes ? Math.max(0, profile.ordinalGaps()) * prior.coefficient(Feature.LEXICAL_ORDINAL_GAP)
 							: 0D)
-					+ profile.maximumIds() * (prior.coefficient(Feature.ADJACENCY_PROBE)
+					+ probes * (prior.coefficient(Feature.ADJACENCY_PROBE)
 							+ prior.coefficient(Feature.INTERPRETED_ROW) + additional);
 		}
 	}
