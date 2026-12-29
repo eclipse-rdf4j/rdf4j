@@ -1562,12 +1562,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		ToIntFunction<long[]> open() {
 			if (!needsRepair()) {
 				var packed = packedChoice(keys, Long.MAX_VALUE);
-				return packed == null ? matches(keys, checkpoint, null)
+				return packed == null ? matches(keys, checkpoint, null, visible)
 						: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
 			}
 			// Finish before returning a cursor so a failed visit never restarts partial output.
 			var repair = new Repair();
-			return repair.collect(visible) ? matches(keys, checkpoint, repair) : null;
+			return repair.collect(visible) ? matches(keys, checkpoint, repair, null) : null;
 		}
 	}
 
@@ -2046,15 +2046,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return unknownTiles != 0 && frequency(keys[keys.length - 1]) == REFUSED;
 	}
 
-	private ToIntFunction<long[]> matches(int[] keys, Runnable checkpoint, Repair repair) {
+	private ToIntFunction<long[]> matches(int[] keys, Runnable checkpoint, Repair repair,
+			VisibleRange visible) {
 		// The ordinal in a packed position is local to its block. With several runs or
 		// residual groups we must union their witnesses for each key before intersecting.
 		if (runs != null && runs.next == null && groups.isEmpty() && !partialLast(keys)) {
 			return LmdbPostingTelemetry.observe("Feature", new PackedMatches(runs.first, keys, checkpoint));
 		}
 		var witnesses = runs == null ? null : LmdbPostingTelemetry.mixedWitnesses();
+		var range = runs == null && unicode() && !partialLast(keys)
+				&& visible instanceof LmdbTrigramIndex.FrameRange proof
+						? proof
+						: null;
 		return LmdbPostingTelemetry.observe(runs == null ? "Segment" : "Mixed",
-				new Matches(groups.entrySet().iterator(), keys, checkpoint, witnesses, repair), witnesses);
+				new Matches(groups.entrySet().iterator(), keys, checkpoint, witnesses, repair, range), witnesses);
 	}
 
 	// Only a single fully transposed run partitions IDs into disjoint blocks. Frequency
@@ -3403,14 +3408,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private final int[] keys;
 		private final int partialIndex;
 		private final Repair repair;
+		private final LmdbTrigramIndex.FrameRange range;
 		private final long[] other;
 		private final long[] bits = new long[(MASK + 1) / Long.SIZE];
 		private int word = bits.length;
 		private long base;
 
 		Matches(Iterator<Map.Entry<Long, Segment>> groups, int[] keys, Runnable checkpoint, Witnesses witnesses,
-				Repair repair) {
+				Repair repair, LmdbTrigramIndex.FrameRange range) {
 			super(checkpoint);
+			this.range = range;
 			this.repair = repair;
 			this.witnesses = witnesses;
 			this.groups = groups;
@@ -3458,6 +3465,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					if (pending != null && pending.getKey() == base) {
 						head = pending.getValue();
 						pending = null;
+					}
+					// A complete sealed group may span many mapped segments. Check the entire
+					// physical ID interval before touching their payloads. Keep short chains cheap.
+					if (range != null && head != null && head.sealed && head.next != null) {
+						if (!proceed()) {
+							return -1;
+						}
+						if (range.excludes(base, restoreId(base, MASK))) {
+							continue;
+						}
 					}
 					word = 0;
 					for (int i = 0; i < keys.length; i++) {

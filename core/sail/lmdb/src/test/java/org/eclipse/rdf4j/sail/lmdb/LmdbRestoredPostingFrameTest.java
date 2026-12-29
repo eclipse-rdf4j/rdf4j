@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
 
@@ -50,8 +51,74 @@ class LmdbRestoredPostingFrameTest {
 	private static final int FRAMES = 17;
 
 	@Test
+	void skipsCertifiedUnicodeGroupsBeforeTouchingSegments() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbLexicalAnchors.regions(account, true)) {
+			String needle = "øЖ東م2026";
+			char[] decoy = "øж東م2026".toCharArray();
+			int width = 1 << 14;
+			long start = ((long) width << 8) | ValueIds.T_LITERAL;
+			for (int i = 0; i < 2 * width; i++) {
+				index.add(start + ((long) i << 8), decoy, decoy.length);
+			}
+			index.sealWorker();
+			var polls = new AtomicInteger();
+			var batch = new long[2 * width + 1];
+			var baseline = index.candidates(needle, polls::incrementAndGet, null);
+			assertThat(baseline.applyAsInt(batch)).isEqualTo(2 * width);
+			int baselinePolls = polls.getAndSet(0);
+			var groups = new AtomicInteger();
+			var withheld = new AtomicInteger(-1);
+			var proof = new LmdbTrigramIndex.FrameRange() {
+				@Override
+				public boolean visit(long first, long last, LongConsumer accept) {
+					throw new AssertionError("complete groups need no repair");
+				}
+
+				@Override
+				public boolean excludes(long first, long last) {
+					assertThat(first).isEqualTo(start + ((long) groups.getAndIncrement() * width << 8));
+					assertThat(last).isEqualTo(first + ((long) (width - 1) << 8));
+					return groups.get() != withheld.get();
+				}
+			};
+			var filtered = index.candidates(needle, polls::incrementAndGet, proof);
+			int emitted = filtered.applyAsInt(batch);
+			System.out.printf("Unicode groups: baseline polls=%d filtered polls=%d ranges=%d emitted=%d%n",
+					baselinePolls, polls.get(), groups.get(), emitted);
+			assertThat(emitted).as("raw case excludes both groups before segment reads").isZero();
+			assertThat(groups.get()).isEqualTo(2);
+			assertThat(polls.get()).isBetween(2, 4);
+			assertThat(baselinePolls).isGreaterThan(32);
+
+			// The first group is certified absent. Even one unproven page in the second group
+			// keeps its full contents in order, including the last ID across the batch boundary.
+			groups.set(0);
+			withheld.set(2);
+			var incomplete = index.candidates(needle, null, proof);
+			long[] shortBatch = new long[WIDTH - 1];
+			int seen = 0;
+			for (int n; (n = incomplete.applyAsInt(shortBatch)) != 0;) {
+				for (int i = 0; i < n; i++) {
+					assertThat(shortBatch[i]).isEqualTo(start + ((long) (width + seen++) << 8));
+				}
+			}
+			assertThat(seen).isEqualTo(width);
+			groups.set(0);
+			var cancelled = index.candidates(needle, () -> {
+				if (groups.get() == 1) {
+					throw new CancellationException();
+				}
+			}, proof);
+			assertThatThrownBy(() -> cancelled.applyAsInt(batch)).isInstanceOf(CancellationException.class);
+			assertThat(groups.get()).isOne();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void restoredFullTailSkipsOnlyCertifiedFrames(@TempDir File directory, TestReporter reporter) throws Exception {
-		seed(directory);
+		seed(directory, false);
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -98,13 +165,62 @@ class LmdbRestoredPostingFrameTest {
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
-	private static void seed(File directory) throws Exception {
+	@Test
+	void restoredUnicodeLimitSkipsGroupsAndKeepsVisibleBindings(@TempDir File directory) throws Exception {
+		seed(directory, true);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(direct.publishedStateForTest().base().lexicalDiagnostics()).contains("lexical=restored");
+			var vf = connection.getValueFactory();
+			for (String needle : List.of("ØЖ東م2026", "øЖ東م2026")) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(
+						"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'" + needle + "')) } LIMIT 25");
+				query.setLmdbResultCacheRequested(false);
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream().toList()).hasSize(needle.startsWith("Ø") ? 0 : 2).allSatisfy(row -> {
+						assertThat(row.getValue("s")).isEqualTo(vf.createIRI("urn:hit"));
+						assertThat(row.getValue("o")).isEqualTo(vf.createLiteral(needle, "en"));
+					});
+				}
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				long skipped = work(plan, "lexicalPostingFramesSkippedActual");
+				long ids = work(plan, "lexicalCandidateIdsActual");
+				System.out.printf("%s restored posting IDs=%d skipped groups=%d%n", needle, ids, skipped);
+				assertThat(work(plan, "lexicalSegmentPostingCursorsActual")).isOne();
+				assertThat(work(plan, "lexicalCandidateScansActual")).isOne();
+				assertThat(skipped).as(needle).isPositive();
+				assertThat(ids).isLessThan(8192);
+				assertThat(work(plan, "lexicalProbeRootsActual")).isEqualTo(ids);
+			}
+			var early = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'øЖ東م2026')) } LIMIT 1");
+			early.setLmdbResultCacheRequested(false);
+			try (var rows = early.evaluate()) {
+				assertThat(rows.stream().toList()).singleElement()
+						.satisfies(row -> assertThat(row.getValue("s")).isEqualTo(vf.createIRI("urn:hit")));
+			}
+			var plan = early.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(plan, "lexicalSegmentPostingCursorsActual")).isOne();
+			assertThat(work(plan, "lexicalProbeRootsActual")).isOne();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+	}
+
+	private static void seed(File directory, boolean unicode) throws Exception {
 		var repo = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
 		try (var connection = repo.getConnection()) {
 			var vf = connection.getValueFactory();
 			var label = vf.createIRI("urn:label");
 			var hit = vf.createIRI("urn:hit");
-			var value = vf.createLiteral(NEEDLE, "en");
+			var value = vf.createLiteral(unicode ? "øЖ東م2026" : NEEDLE, "en");
 			// Keep the sole matching ID in the oldest frame. The newest frame is full and safely skippable.
 			connection.begin();
 			connection.add(hit, label, value);
@@ -113,6 +229,9 @@ class LmdbRestoredPostingFrameTest {
 			connection.begin();
 			for (int i = 1; i <= 262144; i++) {
 				String text = (i < FRAMES * WIDTH ? "ABC!!!!---" : "xyz-------") + i;
+				if (unicode && i % 16 == 0) {
+					text = "øж東م2026" + i;
+				}
 				connection.add(vf.createIRI("urn:i" + i), label, vf.createLiteral(text, "en"));
 			}
 			connection.commit();

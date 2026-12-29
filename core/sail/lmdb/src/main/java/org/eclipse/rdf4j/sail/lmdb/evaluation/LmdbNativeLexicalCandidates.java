@@ -62,6 +62,17 @@ final class LmdbNativeLexicalCandidates {
 	// Three posting/intersection buffers, one run handle per candidate, headers and one bounded mask probe.
 	static final long WORKSPACE_BYTES = 4L * LIMIT * Long.BYTES + 256L + NativeFoldedProbe.BYTES;
 
+	// A bounded raw search can still drain every segmented group on a miss. Restrict
+	// the extra range work to needles with a scalar in the raw group mask.
+	private static boolean hasRawScalar(String needle) {
+		for (int i = 0; i < needle.length(); i++) {
+			if (needle.charAt(i) >= 0x400) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	// A rejected open need not imply a scan. A second posting, bound lookup or other strategy may still win.
 	private static ToIntFunction<long[]> openBatches(NativeAdjacency view, Recipe recipe, RowState row) {
 		return openBatches(view, recipe, row, false, null, null);
@@ -4510,10 +4521,12 @@ final class LmdbNativeLexicalCandidates {
 				either = null;
 			}
 			boolean bounded = start != null && start.probe() == Probe.NONE && row.remainingDemand().bounded();
-			// Reserve the query callback and bound range only on a mandatory unbounded scan.
+			// Reserve the query callback and bound range only on a mandatory scan.
 			// Share the existing workspace's mask with the per-run fallback.
-			boolean frames = pageMemory != null && start != null && start.probe() == Probe.NONE && !bounded
-					&& recipe.kind() == Kind.CONTAINS && pageMemory.tryGrowIfAvailable(512);
+			boolean frames = pageMemory != null && start != null && start.probe() == Probe.NONE
+					&& recipe.kind() == Kind.CONTAINS
+					&& (!bounded || recipe.mode() == CaseMode.NONE && hasRawScalar(recipe.needle()))
+					&& pageMemory.tryGrowIfAvailable(512);
 			int[] raw = frames && recipe.mode() == CaseMode.NONE
 					? NativeLexicalProbe.compile(NativeLexicalOps.contains(recipe.needle()))
 					: null;
