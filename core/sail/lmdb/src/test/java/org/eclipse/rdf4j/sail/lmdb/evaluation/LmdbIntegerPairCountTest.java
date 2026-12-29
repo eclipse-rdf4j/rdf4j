@@ -76,7 +76,10 @@ class LmdbIntegerPairCountTest {
 							"strategy: structuralCount(serial)");
 			// Every successful solution binds the common subject and both compared values.
 			String global = text.replace("SELECT ?s ", "SELECT ").replace(" GROUP BY ?s", "");
-			for (String counted : List.of(text.replace("COUNT(*)", "COUNT(?x)"),
+			String subjects = text.replace("COUNT(*)", "COUNT(DISTINCT ?s)");
+			String mixed = subjects.replace("WHERE", "(COUNT(?x) AS ?pairs) WHERE");
+			for (String counted : List.of(subjects, mixed, mixed + " HAVING (COUNT(DISTINCT ?s) = 1)",
+					mixed + " ORDER BY DESC(?pairs) LIMIT 1", text.replace("COUNT(*)", "COUNT(?x)"),
 					text.replace("COUNT(*)", "COUNT(?s)").replace("WHERE", "(COUNT(?y) AS ?objects) WHERE")
 							+ " HAVING (COUNT(*) > 1150)",
 					global.replace("COUNT(*)", "COUNT(?s)"), global.replace("COUNT(*)", "COUNT(?x)"),
@@ -106,6 +109,9 @@ class LmdbIntegerPairCountTest {
 					text.replace("WHERE", "(SUM(?x) AS ?sum) WHERE"),
 					text.replace("COUNT(*)", "COUNT(?missing)"), global.replace("COUNT(*)", "COUNT(?missing)"),
 					global.replace("COUNT(*)", "COUNT(DISTINCT ?y)"),
+					global.replace("COUNT(*)", "COUNT(DISTINCT ?s)"),
+					text.replace("COUNT(*)", "COUNT(DISTINCT *)"),
+					mixed.replace("COUNT(?x)", "COUNT(DISTINCT ?x)"),
 					global.replace("COUNT(*)", "COUNT(?x)").replace("WHERE", "(COUNT(?y) AS ?more) WHERE"),
 					text.replace("COUNT(*)", "COUNT(?x / 0)"))) {
 				var grouped = actual.prepareTupleQuery(unsupported);

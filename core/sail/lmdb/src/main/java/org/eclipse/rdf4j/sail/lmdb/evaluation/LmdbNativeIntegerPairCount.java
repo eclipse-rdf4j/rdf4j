@@ -36,10 +36,12 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			return null;
 		}
 		// Both patterns are mandatory. Every surviving pair binds their shared subject and both
-		// objects, so COUNT on any of these slots has the same weight as COUNT(*).
+		// objects, so non-distinct counts on them have the same weight as COUNT(*).
+		// CountOutput renders one distinct subject for each nonempty subject group.
 		for (var spec : aggregates) {
 			boolean bound = spec.slot == a.s.slot || spec.slot == a.o.slot || spec.slot == b.o.slot;
-			if (spec.distinct || spec.kind != AggKind.COUNT || !bound && !spec.isWildcardCount()) {
+			if (spec.kind != AggKind.COUNT || !bound && !spec.isWildcardCount()
+					|| spec.distinct && (group < 0 || spec.slot != group)) {
 				return null;
 			}
 		}

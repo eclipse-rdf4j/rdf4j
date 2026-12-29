@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -41,6 +42,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.GroupConsumer;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -207,6 +209,16 @@ class LmdbIntegerPairLifecycleTest {
 
 	@Test
 	void cancelsInsideOneLongMergeAndClosesAllViews() throws IOException {
+		checkLongMerge(true, false);
+		checkLongMerge(true, true);
+	}
+
+	@Test
+	void emitsSubjectWeightBeyondSignedIntWithoutExpandingPairs() throws IOException {
+		checkLongMerge(false, true);
+	}
+
+	private static void checkLongMerge(boolean cancel, boolean grouped) throws IOException {
 		var source = mock(NativeLmdbQuerySource.class);
 		var probe = mock(NativeProbe.class);
 		var x = mock(NativeAdjacency.class);
@@ -231,23 +243,39 @@ class LmdbIntegerPairLifecycleTest {
 			when(view.keyCount()).thenReturn(1L);
 			when(view.quadCount()).thenReturn(4096L);
 		}
+		long rightRows = cancel ? 4096L : Integer.MAX_VALUE;
+		when(y.quadCount()).thenReturn(rightRows);
 		when(x.openKeyRunCursor()).thenReturn(cursor);
 		when(cursor.advance()).thenReturn(true, false);
 		when(cursor.key()).thenReturn(3L);
 		when(cursor.runSize()).thenReturn(4096L);
 		when(y.find(3)).thenReturn(4L);
-		when(y.size(4)).thenReturn(4096L);
+		when(y.size(4)).thenReturn(rightRows);
 		when(y.neighborAt(4, 0)).thenReturn(ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 4096));
 		var reads = new AtomicInteger();
 		when(cursor.neighborAt(anyLong())).thenAnswer(call -> {
-			if (reads.incrementAndGet() == 2) {
+			if (reads.incrementAndGet() == 2 && cancel) {
 				row.cancellation.requestCancellation();
 			}
 			return ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + call.<Long>getArgument(0));
 		});
-		var pair = new LmdbNativeIntegerPairCount(1, 2, false, 4096, 4096, 1);
-		assertThatThrownBy(() -> pair.execute(row)).isInstanceOf(KernelQueryCancelledException.class);
-		assertThat(reads.get()).isBetween(2, 2 + NativeCancellationToken.POLL_INTERVAL);
+		var pair = new LmdbNativeIntegerPairCount(1, 2, false, 4096, rightRows, 1);
+		var emitted = new AtomicLong();
+		GroupConsumer output = grouped ? (key, weight, wide) -> {
+			assertThat(key).isEqualTo(3L);
+			assertThat(wide).isNull();
+			assertThat(emitted.getAndSet(weight)).isZero();
+		} : null;
+		if (cancel) {
+			assertThatThrownBy(() -> pair.execute(row, output)).isInstanceOf(KernelQueryCancelledException.class);
+			assertThat(reads.get()).isBetween(2, 2 + NativeCancellationToken.POLL_INTERVAL);
+			assertThat(emitted.get()).isZero();
+		} else {
+			long expected = 4096L * rightRows;
+			assertThat(pair.execute(row, output).longValueExact()).isEqualTo(expected);
+			assertThat(emitted.get()).isEqualTo(expected);
+			assertThat(reads.get()).isEqualTo(4096);
+		}
 		verify(cursor).close();
 		for (var view : List.of(x, y, xObjects, yObjects)) {
 			verify(view).close();
