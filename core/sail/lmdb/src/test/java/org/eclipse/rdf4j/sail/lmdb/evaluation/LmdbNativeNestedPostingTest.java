@@ -284,6 +284,32 @@ class LmdbNativeNestedPostingTest {
 			assertThat(nullable).anyMatch(row -> !row.hasBinding("label"));
 			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			for (String guarded : guards) {
+				for (String projection : List.of("?item", "?item ?label", "?item ?tag")) {
+					String weighted = guarded.replace("SELECT ?item", "SELECT " + projection);
+					var expectedWeighted = reference(generic, weighted);
+					assertThat(expectedWeighted).hasSize(38);
+					var hidden = verifyLate(actual, weighted, expectedWeighted, "factorizedRows", reporter);
+					assertThat(hidden.toString()).contains("strategy: factorizedRows");
+					var screened = hidden.toGenericPlanNode();
+					assertThat(metric(screened, "lexicalSubjectRejectsActual")).as(projection).isGreaterThan(8000L);
+					assertThat(metric(screened, "lexicalCandidateScansActual")).isOne();
+					assertThat(budget.usedBytes()).isZero();
+				}
+				String projected = guarded.replace("SELECT ?item", "SELECT ?item ?label ?tag");
+				var payload = reference(generic, projected);
+				assertThat(payload).hasSize(38);
+				for (String route : List.of("auto", "factorizedRows")) {
+					var trial = verifyLate(actual, projected, payload, route, reporter);
+					assertThat(trial.toString()).contains("strategy: factorizedRows");
+					var restricted = trial.toGenericPlanNode();
+					assertThat(metric(restricted, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 256L);
+					assertThat(metric(restricted, "lexicalSubjectRejectsActual")).isGreaterThan(8000L);
+					assertThat(metric(restricted, "lexicalCandidateScansActual")).isOne();
+					assertThat(metric(restricted, "lexicalCandidateIdsActual")).isBetween(1L, 128L);
+					assertThat(budget.usedBytes()).isZero();
+				}
+			}
 			for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
 				var work = verifyLate(actual, text, expected, route, reporter);
 				boolean interpreted = route.equals("irKernelInterpreted");
@@ -330,6 +356,23 @@ class LmdbNativeNestedPostingTest {
 					assertThat(budget.usedBytes()).isZero();
 				}
 			}
+			String projected = guards.getFirst().replace("SELECT ?item", "SELECT ?item ?label ?tag");
+			var partial = (SailTupleQuery) actual.prepareTupleQuery(projected);
+			partial.setForcedLmdbExecutionStrategy("factorizedRows");
+			try (var rows = partial.evaluate()) {
+				assertThat(rows.hasNext()).isTrue();
+				rows.next();
+			}
+			assertThat(budget.usedBytes()).isZero();
+			var clipped = verifyLate(actual, projected + " LIMIT 100", reference(generic, projected), "factorizedRows",
+					reporter);
+			assertThat(clipped.toString()).doesNotContain("lexicalCandidateScansActual=");
+			assertThat(budget.usedBytes()).isZero();
+			String ordered = projected + " ORDER BY ?item ?label ?tag";
+			try (var rows = actual.prepareTupleQuery(ordered).evaluate()) {
+				assertThat(QueryResults.asList(rows)).containsExactlyElementsOf(reference(generic, ordered));
+			}
+			assertThat(budget.usedBytes()).isZero();
 			// The second disjunct raises an error on the IRI tag. FILTER still excludes tag128.
 			String error = filtered.replace("<urn:tag128>))", "<urn:tag128>) || LANG(?tag) = 'en')");
 			verifyLate(actual, error, filteredRows, "auto", reporter);
@@ -348,6 +391,13 @@ class LmdbNativeNestedPostingTest {
 			assertThat(residual.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
 					.doesNotContain("lexicalCandidateScansActual=");
 			assertThat(metric(residual.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+					.isGreaterThan(8000L);
+			assertThat(limited.usedBytes()).isZero();
+			String payloadQuery = guards.getFirst().replace("SELECT ?item", "SELECT ?item ?label ?tag");
+			var payloadExpected = reference(generic, payloadQuery);
+			var refusedRows = verifyLate(actual, payloadQuery, payloadExpected, "factorizedRows", reporter);
+			assertThat(refusedRows.toString()).doesNotContain("lexicalCandidateScansActual=");
+			assertThat(metric(refusedRows.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
 					.isGreaterThan(8000L);
 			assertThat(limited.usedBytes()).isZero();
 			var guardedResidual = verifyLate(actual, guards.getLast(), matched, "irKernelInterpreted", reporter);

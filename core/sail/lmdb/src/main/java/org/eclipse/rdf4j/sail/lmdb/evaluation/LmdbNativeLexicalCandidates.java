@@ -3662,6 +3662,29 @@ final class LmdbNativeLexicalCandidates {
 			return Anchors.price(profile, 0D, false);
 		}
 
+		// The caller owns a full posting workspace. A single common label can exceed
+		// the fanout budget even when the posting itself contains only one ID.
+		long[] matchingSubjects(RowState row, long predicate, int limit, Reservation scratch) throws IOException {
+			if (profile.maximumIds() > LIMIT) {
+				return null;
+			}
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var incoming = probe.adjacency(predicate, false)) {
+				if (incoming == null) {
+					return null;
+				}
+				long[] ids = new long[LIMIT];
+				int size = append(incoming, row, ids, 0, new long[LIMIT]);
+				if (size < 0) {
+					return null;
+				}
+				var candidates = resolveHandles(incoming, row, ids, size, limit, true);
+				return candidates == null || !scratch.tryGrowIfAvailable(64L + candidates.joinedRows * Long.BYTES)
+						? null
+						: candidates.copySubjects(incoming, row);
+			}
+		}
+
 		private int append(NativeAdjacency view, RowState row, long[] ids, int count, long[] batch) {
 			var cancellation = row.cursorCancellation();
 			cancellation.checkpointNow();
@@ -5110,6 +5133,28 @@ final class LmdbNativeLexicalCandidates {
 		return result;
 	}
 
+	private long[] copySubjects(NativeAdjacency incoming, RowState row) {
+		int count = joinedRows;
+		long[] subjects = new long[count];
+		int used = 0;
+		for (long handle : handles) {
+			if (handle > 0) {
+				long weight = incoming.size(handle);
+				if (weight < 0 || weight > count - used) {
+					return null;
+				}
+				for (int i = 0; i < weight; i++) {
+					row.cancellation.poll(used);
+					subjects[used++] = incoming.neighborAt(handle, i);
+				}
+			}
+		}
+		if (used != count) {
+			return null;
+		}
+		return subjects;
+	}
+
 	private record LearnedPair(long predicate, long pairKey) {
 		// Ordinary postings declined. The existing query reservation (WORKSPACE_BYTES) covers
 		// two LIMIT arrays and one page mask. Never retain positions across a block unlock.
@@ -5258,21 +5303,8 @@ final class LmdbNativeLexicalCandidates {
 					if (count < 0 || count >= length || !scratch.tryGrowIfAvailable(64L + count * Long.BYTES)) {
 						return domains;
 					}
-					long[] subjects = new long[count];
-					int used = 0;
-					for (long handle : candidates.handles) {
-						if (handle > 0) {
-							long weight = incoming.size(handle);
-							if (weight < 0 || weight > count - used) {
-								return domains;
-							}
-							for (int i = 0; i < weight; i++) {
-								row.cancellation.poll(used);
-								subjects[used++] = incoming.neighborAt(handle, i);
-							}
-						}
-					}
-					if (used != count) {
+					long[] subjects = candidates.copySubjects(incoming, row);
+					if (subjects == null) {
 						return domains;
 					}
 					if (source != null) {

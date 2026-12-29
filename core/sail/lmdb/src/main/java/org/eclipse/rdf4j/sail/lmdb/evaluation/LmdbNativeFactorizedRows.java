@@ -855,7 +855,7 @@ final class LmdbNativeFactorizedRows {
 	}
 
 	FactorizedRowCursor open(RowState row) throws IOException {
-		return new Cursor(this, row, openPrefix(row));
+		return new Cursor(this, row, openPrefix(row), true);
 	}
 
 	/**
@@ -946,7 +946,7 @@ final class LmdbNativeFactorizedRows {
 			prefixStrategy = "chain";
 			prefix = plan.openChainFrom(derived, leftmost, flatCount, row);
 		}
-		return new Cursor(this, row, prefix);
+		return new Cursor(this, row, prefix, false);
 	}
 
 	private static final class Cursor implements FactorizedRowCursor {
@@ -965,14 +965,97 @@ final class LmdbNativeFactorizedRows {
 		boolean adaptiveSuffixFailed;
 		boolean closed;
 
-		Cursor(LmdbNativeFactorizedRows owner, RowState row, RowCursor prefix) {
+		private boolean checkSubjects;
+		private int subjectSlot;
+		private int subjectsChecked;
+		private long subjectsRejected;
+		private long[] subjects;
+		private LmdbQueryMemoryManager.Reservation subjectMemory;
+
+		Cursor(LmdbNativeFactorizedRows owner, RowState row, RowCursor prefix, boolean checkSubjects) {
+			this.checkSubjects = checkSubjects;
 			this.owner = owner;
 			this.row = row;
 			this.prefix = prefix;
 		}
 
+		// A mandatory label must exist whether it is projected or only contributes to
+		// multiplicity. Surviving subjects still enumerate or count every matching label.
+		private void screenSubjects() throws IOException {
+			if (owner.flatCount != 1 || owner.branches.length != 2 || owner.plan.filters.length != 2
+					|| !(owner.derived.order[0] instanceof PatternPlan driver)
+					|| !driver.s.hasSlot() || driver.s.isConstant() || !driver.p.isConstant() || !driver.o.isConstant()
+					|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || row.hashedExpressionDomains
+					|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return;
+			}
+			long rows = driver.population.objectDegree();
+			if (rows <= 4096) {
+				return;
+			}
+			var metadata = row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null) {
+				return;
+			}
+			LmdbNativeLexicalCandidates.Posting best = null;
+			long predicate = 0;
+			for (var branch : owner.branches) {
+				var pattern = branch.pattern;
+				if ((branch.role != ROLE_ENUM && branch.role != ROLE_COUNT)
+						|| pattern == null || !branch.freshObjectFilter()
+						|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || pattern.s.slot != driver.s.slot) {
+					return;
+				}
+				var filter = branch.filters[0];
+				var proof = filter.capabilities();
+				if (!proof.replaySafe() || proof.fixedPlacement() || proof.requiresCompleteReads()
+						|| proof.effects() != EffectClass.PURE
+						|| proof.correlationReads() != (1L << pattern.o.slot)) {
+					return;
+				}
+				var choices = LmdbNativeLexicalCandidates.anchors(filter, pattern.o.slot);
+				if (choices == null) {
+					return;
+				}
+				// Only try short lists. The object count does not prove low fanout, so
+				// independently cap the visible subject rows when opening the winner.
+				var posting = choices.choose(metadata, pattern.p.constant,
+						profile -> profile.maximumIds() <= Math.min(rows / 16, 4096)
+								&& profile.minimumReads() + (double) profile.smallListEntries() <= rows / 4);
+				if (posting != null
+						&& (best == null || posting.subjectPrice() < best.subjectPrice())) {
+					best = posting;
+					predicate = pattern.p.constant;
+				}
+			}
+			if (best == null) {
+				return;
+			}
+			subjectMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+					.reserveIfAvailable(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+			if (subjectMemory != null) {
+				try {
+					subjects = best.matchingSubjects(row, predicate, (int) Math.min(rows / 4, 4096), subjectMemory);
+				} finally {
+					if (subjects == null) {
+						subjectMemory.close();
+						subjectMemory = null;
+					}
+				}
+				if (subjects != null) {
+					subjectMemory.release(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+					subjectSlot = driver.s.slot;
+					Arrays.sort(subjects);
+				}
+			}
+		}
+
 		@Override
 		public boolean next() throws IOException {
+			if (!closed && checkSubjects) {
+				checkSubjects = false;
+				screenSubjects();
+			}
 			nextLoop: while (!closed) {
 				if (ordinarySuffix != null) {
 					try {
@@ -1002,6 +1085,14 @@ final class LmdbNativeFactorizedRows {
 						owner.recordEngagement();
 					}
 					return false;
+				}
+				if (subjects != null) {
+					row.cancellation.poll(++subjectsChecked);
+					if (Arrays.binarySearch(subjects, row.slots[subjectSlot]) < 0) {
+						subjectsRejected++;
+						sawOptimizedPrefix = true;
+						continue;
+					}
 				}
 				if (!owner.acceptPrefix(row)) {
 					sawOptimizedPrefix = true;
@@ -1163,6 +1254,12 @@ final class LmdbNativeFactorizedRows {
 				} catch (RuntimeException | Error problem) {
 					failure = addCloseFailure(failure, problem);
 				}
+			}
+			failure = KernelRuntime.closeResource(subjectMemory, failure);
+			subjects = null;
+			if (subjectsRejected > 0) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSubjectRejectsActual",
+						subjectsRejected);
 			}
 			failure = owner.closePrefixOnlyTailFilters(failure);
 			if (failure == null && suffixSession != null && !adaptiveSuffixFailed) {
