@@ -52,7 +52,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  * value-guarded term (a language-tagged literal that may exist under another spelling) is delegated to the generic
  * provider. When the source is not canonical or has no adjacency plan (an uncommitted transaction overlay), or the kill
  * switch {@code rdf4j.lmdb.keyedSubqueryJoin.adjacency.enabled=false} is set, the whole session is the generic
- * provider's and the reported tag says so. A count of zero never produces a row.
+ * provider's and the reported tag says so. When the source declines a cursor in the middle of a session, because a
+ * writer became dirty after the join opened, the generic provider answers that key and every later key without a cached
+ * count, on the same snapshot. A count of zero never produces a row.
  * </p>
  */
 @Experimental
@@ -248,7 +250,8 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 		LmdbAdjacencyRootCounter counter = new LmdbAdjacencyRootCounter(grain -> {
 			int[] fields = grain ? new int[] { rootField(), neighborField() } : new int[] { rootField() };
 			LmdbPrefixRunPlan runPlan = row.source.prefixRunPlan(fields, UNKNOWN, predicate, UNKNOWN, UNKNOWN);
-			return runPlan == null ? null
+			// A dirty writer turns the plan into one of an LMDB index, whose prefixes start with the bound predicate.
+			return runPlan == null || !runPlan.usesAdjacency() ? null
 					: row.source.prefixRuns(runPlan, UNKNOWN, predicate, UNKNOWN, UNKNOWN, true, null,
 							row.cursorCancellation());
 		}, rootField(), neighborField(), row.cancellation::check);
@@ -266,6 +269,7 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 		private final Map<Long, Long> countIds = new HashMap<>();
 		private Session genericSession;
 		private Session active;
+		private boolean adjacencyDeclined;
 		private long currentCountId;
 		private boolean pending;
 		private long flushedMetadata;
@@ -296,12 +300,18 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 			long count;
 			if (cached != null) {
 				count = cached;
+			} else if (adjacencyDeclined) {
+				return seekGeneric(keyId);
 			} else {
 				try {
 					NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.incrementAndGet();
 					count = counter.distinctNeighbors(keyId);
 				} catch (IOException e) {
 					throw new QueryEvaluationException(e);
+				}
+				if (count == LmdbAdjacencyRootCounter.UNAVAILABLE) {
+					adjacencyDeclined = true;
+					return seekGeneric(keyId);
 				}
 				if (counts.size() < MAX_CACHED_KEYS) {
 					counts.put(keyId, count);

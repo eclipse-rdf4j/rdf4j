@@ -18,6 +18,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.File;
 import java.math.BigInteger;
@@ -30,6 +32,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -50,6 +53,7 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.DirtyWriterTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
@@ -234,6 +238,36 @@ class LmdbNativePackedMorselsTest {
 		String query = (aggregate ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + input;
 		String route = aggregate ? LmdbNativePackedFtree.AGGREGATE_PARALLEL : LmdbNativePackedFtree.ROWS_PARALLEL;
 		assertSameBag(query, route, null);
+	}
+
+	/** The query thread asks for the pool after it opened the sources of the workers and before it starts them. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void workersKeepTheAdjacencyOfTheirSnapshotWhenAWriterStarts(boolean aggregate) {
+		String input = " WHERE { ?s ex:p ?p . OPTIONAL { ?s ex:q ?q . ?s ex:r ?r } }";
+		String query = (aggregate ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + input;
+		String route = aggregate ? LmdbNativePackedFtree.AGGREGATE_PARALLEL : LmdbNativePackedFtree.ROWS_PARALLEL;
+		AtomicLong runs = aggregate ? LmdbNativePackedMorsels.AGGREGATE_RUNS : LmdbNativePackedMorsels.ROW_RUNS;
+		LmdbStore store = (LmdbStore) repository.getSail();
+		List<String> expected = canonical(generic(query, null));
+		assertEquals(expected, canonical(evaluate(query, route, null)));
+
+		long before = runs.get();
+		AtomicLong started = new AtomicLong();
+		List<BindingSet> rows;
+		try (var pipelines = mockStatic(LmdbNativeParallelPipelines.class, CALLS_REAL_METHODS)) {
+			pipelines.when(LmdbNativeParallelPipelines::pool).thenAnswer(invocation -> {
+				DirtyWriterTestAccess.setWriterDirty(store, true);
+				started.incrementAndGet();
+				return invocation.callRealMethod();
+			});
+			rows = evaluate(query, route, null);
+		} finally {
+			DirtyWriterTestAccess.setWriterDirty(store, false);
+		}
+		assertTrue(started.get() > 0L, "the writer starts before the workers");
+		assertTrue(runs.get() > before, "the workers answer the query");
+		assertEquals(expected, canonical(rows));
 	}
 
 	@Test

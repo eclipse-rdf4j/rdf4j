@@ -160,6 +160,29 @@ class LmdbPlannedIndexOrderRaceTest {
 				.isEqualTo(reference(query));
 	}
 
+	/**
+	 * Predicate and object vary in every graph, and the adjacency answers for the graph g3, which is a term without
+	 * statements. The scans are repeated because the source measures only some of them.
+	 */
+	@Test
+	void distinctOfSeveralGraphsReturnsEachPredicateAndObjectOnce() throws Exception {
+		List<Statement> statements = new ArrayList<>(List.of(statement("g3", "named", "graph")));
+		for (String graph : List.of("g1", "g2")) {
+			for (Statement statement : PREDICATE_OBJECT_PAIRS) {
+				statements.add(F.createStatement(statement.getSubject(), statement.getPredicate(),
+						statement.getObject(), F.createIRI(EX, graph)));
+			}
+		}
+		open("spoc,posc", statements);
+		String graphs = " FROM <" + EX + "g1> FROM <" + EX + "g2> FROM <" + EX + "g3> ";
+		String query = "SELECT DISTINCT ?p ?o" + graphs + "WHERE { ?s ?p ?o }";
+		assertThat(reference(query)).containsExactly("o=o1 p=p", "o=o2 p=p");
+
+		for (int run = 0; run < 12; run++) {
+			assertThat(racedRows(query, "orderedDistinct")).as("run %d", run).isEqualTo(reference(query));
+		}
+	}
+
 	/** A writer thread with its own transaction, so that the store itself sets and clears the flags. */
 	@Test
 	void distinctSurvivesARealWriterThatEndsBeforeTheScanOpens() throws Exception {

@@ -28,6 +28,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -36,10 +38,12 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.DirtyWriterTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -60,6 +64,9 @@ class LmdbParallelWorkerDirtyWriterTest {
 	 * The second name is not an operator of a group, so any other operator can take over when the first one declines.
 	 */
 	private static final String INTERSECTION = "existsIntersection,nestedLoop";
+	private static final String HISTOGRAM = "runCountHistogram,nestedLoop";
+	private static final String SUBJECTS_BY_DEGREE = "SELECT ?degree (COUNT(?x) AS ?subjects) WHERE {"
+			+ " { SELECT ?x (COUNT(*) AS ?degree) WHERE { ?x ?p ?o } GROUP BY ?x } } GROUP BY ?degree";
 
 	@TempDir
 	File dataDir;
@@ -101,7 +108,7 @@ class LmdbParallelWorkerDirtyWriterTest {
 				.isTrue();
 	}
 
-	private void add(SailRepositoryConnection connection, IRI subject, IRI predicate, IRI object) {
+	private void add(SailRepositoryConnection connection, Resource subject, IRI predicate, IRI object) {
 		if (!connection.hasStatement(subject, predicate, object, false)) {
 			connection.add(subject, predicate, object);
 			outDegrees.merge(subject, 1, Integer::sum);
@@ -149,15 +156,67 @@ class LmdbParallelWorkerDirtyWriterTest {
 
 	@Test
 	void subjectsAreCountedByTheirNumberOfStatements() {
-		String query = "SELECT ?degree (COUNT(?x) AS ?subjects) WHERE {"
-				+ " { SELECT ?x (COUNT(*) AS ?degree) WHERE { ?x ?p ?o } GROUP BY ?x } } GROUP BY ?degree";
+		assertThat(rowsWithAWriterBeforeTheWorkers(SUBJECTS_BY_DEGREE, HISTOGRAM))
+				.containsExactlyInAnyOrderElementsOf(subjectsByDegree());
+	}
+
+	/**
+	 * The ids of IRIs and of blank nodes are two ranges, and the workers count the part between them with the cursor
+	 * over all subjects, not with the one that knows the position of a subject.
+	 */
+	@Test
+	void subjectsOfTwoKindsAreCountedByTheirNumberOfStatements() throws Exception {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			for (int subject = 0; subject < 700; subject++) {
+				Resource node = F.createBNode("b" + subject);
+				for (int object = 0; object <= subject % 3; object++) {
+					add(connection, node, iri("p1"), iri("other" + object));
+				}
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store))
+				.as(store.getDirectAdjacencyReadinessDescription())
+				.isTrue();
+		List<String> expected = subjectsByDegree();
+		assertThat(memoryStoreRows(SUBJECTS_BY_DEGREE)).containsExactlyInAnyOrderElementsOf(expected);
+
+		long merges = LmdbNativeRunCountHistogram.PARALLEL_ADJACENCY_MERGES.get();
+		long ranges = LmdbNativeRunCountHistogram.ROOT_MERGE_FALLBACK_RANGES.get();
+		assertThat(rows(SUBJECTS_BY_DEGREE, HISTOGRAM)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(LmdbNativeRunCountHistogram.PARALLEL_ADJACENCY_MERGES.get()).isGreaterThan(merges);
+		assertThat(LmdbNativeRunCountHistogram.ROOT_MERGE_FALLBACK_RANGES.get())
+				.as("ranges that need the cursor over all subjects")
+				.isGreaterThan(ranges);
+
+		assertThat(rowsWithAWriterBeforeTheWorkers(SUBJECTS_BY_DEGREE, HISTOGRAM))
+				.containsExactlyInAnyOrderElementsOf(expected);
+	}
+
+	private List<String> subjectsByDegree() {
 		Map<Integer, Integer> subjects = new TreeMap<>();
 		outDegrees.values().forEach(degree -> subjects.merge(degree, 1, Integer::sum));
-		List<String> expected = new ArrayList<>();
-		subjects.forEach((degree, count) -> expected.add("degree=" + degree + " subjects=" + count));
+		List<String> rows = new ArrayList<>();
+		subjects.forEach((degree, count) -> rows.add("degree=" + degree + " subjects=" + count));
+		return rows;
+	}
 
-		assertThat(rowsWithAWriterBeforeTheWorkers(query, "runCountHistogram,nestedLoop"))
-				.containsExactlyInAnyOrderElementsOf(expected);
+	private List<String> memoryStoreRows(String query) {
+		List<Statement> statements;
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			statements = QueryResults.asList(connection.getStatements(null, null, null, false));
+		}
+		SailRepository memory = new SailRepository(new MemoryStore());
+		try (SailRepositoryConnection connection = memory.getConnection()) {
+			connection.add(statements);
+			return QueryResults.asList(connection.prepareTupleQuery(query).evaluate())
+					.stream()
+					.map(LmdbParallelWorkerDirtyWriterTest::text)
+					.toList();
+		} finally {
+			memory.shutDown();
+		}
 	}
 
 	/** The query thread asks for the pool after it opened the sources of the workers and before it starts them. */

@@ -526,17 +526,23 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 		}
 	}
 
+	/**
+	 * Counts one range by the root domains of the adjacency, or by the runs of the ordinary index when a writer has
+	 * become dirty since the plan was made. Both read the snapshot of the worker and see a run as a whole.
+	 *
+	 * @return the number of roots read from the adjacency
+	 */
 	private long collectAdjacencyRange(NativeLmdbQuerySource workerSource, long[] lo, long[] hi,
 			LongHistogram histogram, CursorCancellation cursorCancellation) throws IOException {
 		try (LmdbAdjacencyRootDomainCursor cursor = LmdbAdjacencyRootDomainCursor.open(workerSource, true, lo != null,
 				lo == null ? 0L : lo[0], hi != null, hi == null ? 0L : hi[0], histogram.cancellation,
 				cursorCancellation)) {
-			if (cursor == null) {
-				throw new QueryEvaluationException(
-						"parallel run-count histogram worker could not open its adjacency root domain");
+			if (cursor != null) {
+				return collect(cursor, histogram);
 			}
-			return collect(cursor, histogram);
 		}
+		collectRange(workerSource, lo, hi, histogram, cursorCancellation);
+		return 0L;
 	}
 
 	private void collectRange(NativeLmdbQuerySource workerSource, long[] lo, long[] hi, LongHistogram histogram,
