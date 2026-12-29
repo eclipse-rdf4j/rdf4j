@@ -161,10 +161,15 @@ test("a relation that brings no value Values would show leaves Values as it is",
   const before = { revision: 1, nodes: [film], edges: [] };
   const resources = { revision: 2, nodes: [film, sequel], edges: [{ id: "s", source: film.id, target: sequel.id, predicate: "urn:sequel", label: "sequel" }] };
   assert.equal(valuesRevealedBy(before, resources), null, "resources show without Values");
+});
+
+test("a label relation brings its value as any other relation does, although the value repeats the card's title", () => {
+  const film = { id: "urn:film:1", label: "A New Hope", kind: "iri" };
   const title = { id: '"A New Hope"', label: "A New Hope", kind: "literal" };
+  const before = { revision: 1, nodes: [film], edges: [] };
   const labels = { revision: 2, nodes: [film, title],
     edges: [{ id: "l", source: film.id, target: title.id, predicate: "http://www.w3.org/2000/01/rdf-schema#label", label: "label" }] };
-  assert.equal(valuesRevealedBy(before, labels), null, "a label that repeats the card's title is not drawn with Values either");
+  assert.deepEqual(valuesRevealedBy(before, labels), new Set([title.id]), "the user expanded the relation: Values turn on for its value");
 });
 
 test("the lists loaded whole with a relation are not its links, and their items do not turn Values on", () => {
@@ -194,4 +199,16 @@ test("the lists loaded whole with a relation are not its links, and their items 
   const again = mergeRelationExpansion(mergeRelationExpansion(before, own, [], "batch-1", false).merged, own, list, "batch-2", false);
   assert.equal(again.added, 0);
   assert.equal(again.changed, true);
+});
+
+test("a relation that only finds statements shown without being in the repository changes the graph: they are in it", () => {
+  const row = (source, predicate, target) => ({ source: uri(source), predicate: uri(predicate), target: uri(target) });
+  const pasted = [row("urn:film:1", CHARACTER, "urn:luke")];
+  const before = mergeTriples({ nodes: [], edges: [], revision: 0 }, bindingsToTriples(pasted), false, "pasted");
+  const result = mergeRelationExpansion(before, pasted, [], "batch-1", true, new Set(["pasted"]));
+  assert.equal(result.added, 0, "no link is new");
+  assert.equal(result.merged.edges[0].batchId, "batch-1");
+  assert.equal(result.changed, true, "the statement moved to a load of the repository");
+  // The same answer for a statement the repository was known to have changes nothing.
+  assert.equal(mergeRelationExpansion(before, pasted, [], "batch-1", true).changed, false);
 });

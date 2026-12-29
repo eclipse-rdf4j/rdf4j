@@ -226,7 +226,7 @@ test('named graph scope accepts a fixed blank reference', async ({ page }) => {
     const postedQueries = await openGraph(page);
     await loadGraph(page);
 
-    await page.getByRole('button', { name: 'Query editor' }).click();
+    await page.getByRole('button', { name: 'Config', exact: true }).click();
     const preferences = page.locator('.label-preferences');
     await preferences.locator('summary').click();
     await preferences.getByLabel('Graphs to explore').selectOption('named');

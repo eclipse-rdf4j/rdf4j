@@ -1283,7 +1283,8 @@ namespace workbench {
         function settleRepositoryDeletion(model: PageModel): void {
             const shared: any = (workbench as any).workspace;
             if (shared && typeof shared.deletionDone === 'function') {
-                shared.deletionDone(model).catch(() => { /* Browser storage is best effort. */ });
+                shared.deletionDone(model).then(() => typeof shared.repositoriesListed === 'function'
+                    ? shared.repositoriesListed(model) : undefined).catch(() => { /* Browser storage is best effort. */ });
             }
         }
 

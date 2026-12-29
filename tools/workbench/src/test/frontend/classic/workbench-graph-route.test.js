@@ -156,14 +156,39 @@ test('the graph mount tells the explorer the servlet\'s query length and row lim
     const { workbench } = loadWorkbench();
     const mount = {};
     const model = emptyModel('graph');
-    model.vars = ['id', 'readable', 'writeable', 'max-query-length', 'max-result-rows'];
+    model.vars = ['id', 'readable', 'writeable', 'max-query-length', 'max-result-rows', 'can-add'];
     model.rows = [[{ kind: 'literal', value: 'r' }, { kind: 'literal', value: 'true' }, { kind: 'literal', value: 'false' },
-        { kind: 'literal', value: '150000' }, { kind: 'literal', value: '250' }]];
+        { kind: 'literal', value: '150000' }, { kind: 'literal', value: '250' }, { kind: 'literal', value: 'false' }]];
     model.rowCount = 1;
     workbench.views.render(mount, model, { basePath: '/wb', repositoryId: 'r', workbench: {} }, fakeRuntime());
     const text = templateText(mount.template);
     assert.match(text, /data-max-result-rows="250"/);
     assert.match(text, /data-max-query-length="150000"/);
+    // Whether pasted RDF can be uploaded, and whether that is because the repository cannot be written to at all.
+    assert.match(text, /data-can-add="false"/);
+    assert.match(text, /data-writeable="false"/);
+});
+
+test('the graph mount tells the explorer which of the deployment\'s Graph switches are off', () => {
+    // graph.feature.show-missing-statements and graph.feature.upload-missing-statements of workbench.properties, as the
+    // Graph servlet's page data says them.
+    const { workbench } = loadWorkbench();
+    const literal = (value) => ({ kind: 'literal', value: String(value) });
+    const mountText = (show, upload) => {
+        const mount = {};
+        const model = emptyModel('graph');
+        model.vars = ['id', 'readable', 'writeable', 'max-query-length', 'max-result-rows', 'can-add',
+            'show-missing-statements', 'upload-missing-statements'];
+        model.rows = [[literal('r'), literal(true), literal(true), literal(150000), literal(250), literal(upload),
+            literal(show), literal(upload)]];
+        model.rowCount = 1;
+        workbench.views.render(mount, model, { basePath: '/wb', repositoryId: 'r', workbench: {} }, fakeRuntime());
+        return templateText(mount.template);
+    };
+    assert.match(mountText(false, true), /data-show-missing-statements="false"/);
+    assert.match(mountText(false, true), /data-upload-missing-statements="true"/);
+    assert.match(mountText(true, false), /data-show-missing-statements="true"/);
+    assert.match(mountText(true, false), /data-upload-missing-statements="false"/);
 });
 
 test('the repositories table offers a Graph link only when the policy shows the page', () => {

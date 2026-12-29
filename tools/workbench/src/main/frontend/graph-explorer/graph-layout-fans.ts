@@ -66,6 +66,8 @@ type FanRequest = {
   units: number[];
   shape: (card: number, side: Side) => UnitShape;
   spacing: FanSpacing;
+  /** Length of the arrows to the cards left and right of the anchor, which their names lie along (default `edgeLength`). */
+  sideLength?: number;
   /** Part of the ring the children may use, centred on this side's middle and spanning `span` of the perimeter. */
   facing?: Side;
   span?: number;
@@ -521,6 +523,8 @@ function score(e: Extents, aspectRatio: number) {
   return width * height * (1 + skew * skew);
 }
 
+const besideLength = (request: FanRequest) => request.sideLength ?? request.spacing.edgeLength;
+
 /**
  * Places the units around the anchor: searches the inner rectangle (its half height from the smallest allowed up to a
  * single column holding everything, its half width the smallest that fits) for the drawing with the best score.
@@ -535,7 +539,7 @@ function placePreparedFan(request: FanSearch): Fan {
   if (small) return small;
   if (!units.length) {
     const e = {left: request.halfWidth, right: request.halfWidth, top: request.halfHeight, bottom: request.halfHeight};
-    return {placements: [], extents: e, inner: {hx: request.halfWidth + spacing.edgeLength, hy: request.halfHeight + spacing.edgeLength}};
+    return {placements: [], extents: e, inner: {hx: request.halfWidth + besideLength(request), hy: request.halfHeight + spacing.edgeLength}};
   }
   // Empty/successful ellipse fans need no index, and obstacle-free child fans need no request copy. The ring search
   // reuses static geometry across its many trials; recursive retries still try the ellipse first, exactly once.
@@ -553,7 +557,7 @@ function placePreparedFan(request: FanSearch): Fan {
   const big = ringsFan(request);
   if (big) return big;
   if (!request.sideShapes) request = {...request, sideShapes: new Array<UnitShape | undefined>(4 * units.length)};
-  const hxMin = request.halfWidth + spacing.edgeLength, hyMin = request.halfHeight + spacing.edgeLength * 0.7;
+  const hxMin = request.halfWidth + besideLength(request), hyMin = request.halfHeight + spacing.edgeLength * 0.7;
   // Upper bounds: everything in one column, everything in one row.
   let column = 0, row = 0;
   for (const unit of units) {
@@ -626,7 +630,7 @@ function ellipseFan(request: FanSearch): Fan | null {
     angles = units.map((_, i) => facing - span / 2 + (k === 1 ? 0 : i * span / (k - 1)));
   }
   const halfWidth = Math.max(...shapes.map(unit => unit.extents.left)), halfHeight = Math.max(...shapes.map(unit => unit.extents.top));
-  const a0 = request.halfWidth + spacing.edgeLength + halfWidth;
+  const a0 = request.halfWidth + besideLength(request) + halfWidth;
   const b0 = Math.max(request.halfHeight + spacing.edgeLength + halfHeight, a0 / ELLIPSE_RATIO);
   const anchor = {left: -request.halfWidth, right: request.halfWidth, top: -request.halfHeight, bottom: request.halfHeight};
   // Beside other cards an ellipse that must grow a lot is a poor fit: the ring walk slides units past obstacles instead.
@@ -710,7 +714,7 @@ function ringsFan(request: FanSearch): Fan | null {
     }
   };
   const placements: FanPlacement[] = [];
-  let hx = request.halfWidth + spacing.edgeLength, hy = request.halfHeight + spacing.edgeLength * 0.7;
+  let hx = request.halfWidth + besideLength(request), hy = request.halfHeight + spacing.edgeLength * 0.7;
   let outer = {hx, hy};
   for (let ring = 0; placements.length < units.length && ring < RINGS_MAX; ring++, hx += stepX, hy += stepY) {
     const next = placements.length;
@@ -785,10 +789,10 @@ function runLength(placements: FanPlacement[], hx: number, hy: number, start: nu
 
 /**
  * Shapes of every pendant unit, bottom-up and memoised per outward side. `children` lists each card's pendant
- * children in drawing order; `size` gives card sizes.
+ * children in drawing order; `size` gives card sizes, `sideLength` the `FanRequest.sideLength` of a card's fan.
  */
 export function unitShapes(children: readonly (readonly number[])[], size: (card: number) => {width: number; height: number},
-  spacing: FanSpacing) {
+  spacing: FanSpacing, sideLength?: (card: number) => number) {
   const memo = new Map<number, UnitShape>();
   const shape = (card: number, side: Side): UnitShape => {
     const key = card * 4 + side, known = memo.get(key);
@@ -800,7 +804,8 @@ export function unitShapes(children: readonly (readonly number[])[], size: (card
       result = {extents: own, offsets: new Map([[card, {x: 0, y: 0}], [-1, {x: width / 2, y: height / 2}]])};
     } else {
       const fan = placeFan({halfWidth: width / 2, halfHeight: height / 2, units: [...children[card]], shape,
-        spacing: {...spacing, aspectRatio: side % 2 === 0 ? 2.5 : 0.9}, facing: side, span: 0.5});
+        spacing: {...spacing, aspectRatio: side % 2 === 0 ? 2.5 : 0.9}, facing: side, span: 0.5,
+        sideLength: sideLength?.(card)});
       const offsets = new Map<number, {x: number; y: number}>([[card, {x: 0, y: 0}], [-1, {x: width / 2, y: height / 2}]]);
       for (const p of fan.placements) for (const [id, o] of p.shape.offsets) if (id >= 0) offsets.set(id, {x: p.x + o.x, y: p.y + o.y});
       result = {extents: fan.extents, offsets};

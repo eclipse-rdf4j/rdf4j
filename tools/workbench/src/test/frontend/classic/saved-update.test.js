@@ -447,6 +447,39 @@ test('yasqe helper shows a hint in an empty editor until it has text', () => {
     assert.equal(hint.hidden, false, 'an editor emptied again shows it again');
 });
 
+test('two spaces typed into an empty editor become the example', () => {
+    const harness = createFormBrowserHarness();
+    harness.context.YASQE = createYasqeStub(harness).api;
+    harness.loadScripts(['yasqeHelper.js']);
+    let value = '';
+    let beforeChange;
+    const editor = {
+        getValue: () => value,
+        on(name, handler) { if (name === 'beforeChange') { beforeChange = handler; } }
+    };
+    harness.context.workbench.yasqeHelper.insertExampleOnTwoSpaces(editor, 'SELECT *\nLIMIT 10');
+    const at = (line, ch) => ({ line, ch });
+    /** What a change becomes: null when it is left as it is. */
+    const change = (before, text, more = {}) => {
+        value = before;
+        let updated = null;
+        beforeChange(editor, Object.assign({ origin: '+input', from: at(0, before.length), to: at(0, before.length),
+            text: text.split('\n'), update(from, to, lines) { updated = [from, to, [...lines]]; } }, more));
+        return updated && JSON.parse(JSON.stringify(updated));
+    };
+    const example = (before) => [at(0, 0), at(0, before.length), ['SELECT *', 'LIMIT 10']];
+    assert.equal(change('', ' '), null, 'the first space is a space');
+    assert.deepEqual(change(' ', ' '), example(' '), 'the second one brings the example, in place of the first');
+    assert.deepEqual(change(' ', ' ', { from: at(0, 0), to: at(0, 0) }), example(' '), 'also typed before it');
+    assert.deepEqual(change('', '  '), example(''), 'also when the browser hands over both at once');
+    assert.equal(change('  ', ' '), null, 'a third space is a space');
+    assert.equal(change('SELECT ', ' '), null, 'an editor with a query in it is left alone');
+    assert.equal(change(' ', 'S'), null);
+    assert.equal(change(' ', '\n'), null);
+    assert.equal(change('', '  ', { origin: 'paste' }), null, 'only typing brings it');
+    assert.equal(change(' ', ' ', { from: at(0, 0), to: at(0, 1) }), null, 'a space typed over the first is still the first');
+});
+
 test('yasqe helper registers namespace completer and delegates prefix helpers', () => {
     const harness = createFormBrowserHarness();
     const yasqe = createYasqeStub(harness);

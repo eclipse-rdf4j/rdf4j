@@ -46,7 +46,8 @@
 		<dependency>
 			<groupId>jakarta.json</groupId>
 			<artifactId>jakarta.json-api</artifactId>
-			<version>2.0.2</version>
+			<!-- 2.1, as the Parsson provider the Elasticsearch client brings needs it, in case that one is found first. -->
+			<version>2.1.3</version>
 		</dependency>
 		<dependency>
 			<groupId>org.glassfish</groupId>

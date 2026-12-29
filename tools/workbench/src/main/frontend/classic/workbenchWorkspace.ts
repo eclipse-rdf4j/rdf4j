@@ -211,6 +211,17 @@ namespace workbench {
             return state && Array.isArray(state.tabs) && state.tabs.length ? state : null;
         }
 
+        /** The queries of a tab state that have text: their text only, without results. */
+        function queriesOf(from: any): any[] {
+            return (from && Array.isArray(from.tabs) ? from.tabs : []).filter(function(tab: any) {
+                return tab && typeof tab.query === 'string' && tab.query.trim();
+            }).map(function(tab: any, index: number) {
+                return { id: typeof tab.id === 'string' && tab.id ? tab.id : 'copy-' + index,
+                    title: typeof tab.title === 'string' ? tab.title : null, saved: !!tab.saved, query: tab.query,
+                    queryLn: typeof tab.queryLn === 'string' ? tab.queryLn : 'SPARQL', dirty: false, lastRun: <any>null };
+            });
+        }
+
         /**
          * Replace a repository's query tabs (Undo of a restore): with the queries of `from` (their text only, no
          * results), or with one empty tab. The saved results of the tabs replaced are given up. Returns the state.
@@ -229,13 +240,7 @@ namespace workbench {
                     }
                 });
             });
-            const copied = (from && Array.isArray(from.tabs) ? from.tabs : []).filter(function(tab: any) {
-                return tab && typeof tab.query === 'string' && tab.query.trim();
-            }).map(function(tab: any, index: number) {
-                return { id: typeof tab.id === 'string' && tab.id ? tab.id : 'copy-' + index,
-                    title: typeof tab.title === 'string' ? tab.title : null, saved: !!tab.saved, query: tab.query,
-                    queryLn: typeof tab.queryLn === 'string' ? tab.queryLn : 'SPARQL', dirty: false, lastRun: <any>null };
-            });
+            const copied = queriesOf(from);
             const tabs = copied.length ? copied : [{ id: 't' + Date.now().toString(36), title: null, saved: false,
                 query: '', queryLn: 'SPARQL', dirty: false, lastRun: <any>null }];
             const activeId = from && tabs.some(function(tab: any) { return tab.id === from.activeId; })
@@ -252,6 +257,64 @@ namespace workbench {
         const UPDATE_DRAFT_PREFIX = 'workbench:update-draft:';
         const EXPLORED_PREFIX = 'workbench:explored:';
         const DELETING_KEY = 'rdf4j.workbench.workspace.deleting';
+        /** The label profiles switched on or off for a repository on the Graph page (label-profiles.ts). */
+        const GRAPH_PROFILES_PREFIX = 'graph-field-label-profiles-v1:';
+        /** What was added to a repository's graph before, which "Add to graph" suggests (add-suggestions.ts). */
+        const GRAPH_ADD_HISTORY_PREFIX = 'rdf4j-workbench-graph-add-history:';
+        /** Whether a repository opened for the first time was offered another one's state: 'open' until answered. */
+        const OFFER_PREFIX = 'rdf4j.workbench.workspace.offer.v1:';
+        const ARCHIVE_MARK = '\u0001deleted\u0001';
+        /** How long the state of a deleted repository is kept for copying. */
+        export const ARCHIVE_MILLIS = 30 * 24 * 60 * 60 * 1000;
+
+        /**
+         * The id the state of a deleted repository is kept under: no repository has it (it holds a control
+         * character), so every key of that state is an ordinary key of a repository that is never opened.
+         */
+        export function archiveId(repositoryId: string, at: number): string {
+            return repositoryId + ARCHIVE_MARK + Math.round(at);
+        }
+
+        /** The repository an archive id is of and when it was deleted; null for the id of a repository. */
+        export function archivedRepository(id: string): { repositoryId: string; at: number } | null {
+            const split = typeof id === 'string' ? id.lastIndexOf(ARCHIVE_MARK) : -1;
+            const at = split > 0 ? Number(id.substring(split + ARCHIVE_MARK.length)) : NaN;
+            return split > 0 && isFinite(at) ? { repositoryId: id.substring(0, split), at: at } : null;
+        }
+
+        /** A Graph page scope (repository-v3) for another repository in the same place, for the same user. */
+        function graphScopeFor(text: string, repositoryId: string): string {
+            let parts: any = null;
+            try {
+                parts = JSON.parse(text);
+            } catch (error) {
+                return null;
+            }
+            return Array.isArray(parts) && parts.length === 5 && parts[0] === 'repository-v3'
+                ? JSON.stringify([parts[0], parts[1], parts[2], parts[3], repositoryId]) : null;
+        }
+
+        function updateDraftKey(digest: string, repositoryId: string): string {
+            return UPDATE_DRAFT_PREFIX + encodeURIComponent(digest) + ':' + encodeURIComponent(repositoryId);
+        }
+
+        function text(storage: Storage, key: string): string {
+            try {
+                return storage ? storage.getItem(key) : null;
+            } catch (error) {
+                return null;
+            }
+        }
+
+        function writeText(storage: Storage, key: string, value: string): void {
+            try {
+                if (storage) {
+                    storage.setItem(key, value);
+                }
+            } catch (error) {
+                // Not kept: the storage is full or blocked.
+            }
+        }
 
         /** A Graph page scope (graph-explorer repositoryScope, v2 or v3) of the repository on that server. */
         function graphScopeMatches(text: string, digest: string, repositoryId: string, user?: string): boolean {
@@ -271,70 +334,184 @@ namespace workbench {
                 && serverDigest(parts[2]) === digest && parts[3] === repositoryId;
         }
 
-        /** Deletes the Graph page's stored graphs of the repository (IndexedDB graph-field-workspaces), if any. */
-        function forgetStoredGraphs(digest: string, repositoryId: string, user?: string): void {
-            let factory: any = null;
-            try {
-                factory = typeof window !== 'undefined' ? (<any>window).indexedDB : null;
-            } catch (error) {
-                return;
-            }
-            let request: any;
-            try {
-                request = factory ? factory.open('graph-field-workspaces') : null;
-            } catch (error) {
-                return;
-            }
-            if (!request) {
-                return;
-            }
-            request.onupgradeneeded = function(event: any) {
-                // No graph was ever stored here: opening must not create the database.
-                if ((!event || event.oldVersion === 0) && request.transaction) {
-                    request.transaction.abort();
+        /**
+         * Runs `run` in one read-write transaction on the Graph page's database (IndexedDB graph-field-workspaces)
+         * over those of `stores` it has. Resolves once the transaction is over; at once where no graph was ever stored.
+         */
+        function inGraphDatabase(stores: string[], run: (transaction: any, has: (store: string) => boolean) => void)
+                : Promise<void> {
+            return new Promise<void>(function(resolve) {
+                let request: any = null;
+                try {
+                    const factory = typeof window !== 'undefined' ? (<any>window).indexedDB : null;
+                    request = factory ? factory.open('graph-field-workspaces') : null;
+                } catch (error) {
+                    request = null;
                 }
-            };
-            request.onerror = function() {};
-            request.onsuccess = function() {
-                const database = request.result;
-                database.onversionchange = function() { database.close(); };
-                if (!database.objectStoreNames.contains('workspaces')) {
-                    database.close();
+                if (!request) {
+                    resolve();
                     return;
                 }
-                const transaction = database.transaction('workspaces', 'readwrite');
-                const cursor = transaction.objectStore('workspaces').openCursor();
+                request.onupgradeneeded = function(event: any) {
+                    // No graph was ever stored here: opening must not create the database.
+                    if ((!event || event.oldVersion === 0) && request.transaction) {
+                        request.transaction.abort();
+                    }
+                };
+                request.onerror = function() { resolve(); };
+                request.onsuccess = function() {
+                    const database = request.result;
+                    database.onversionchange = function() { database.close(); };
+                    const present = stores.filter(function(store) { return database.objectStoreNames.contains(store); });
+                    if (!present.length) {
+                        database.close();
+                        resolve();
+                        return;
+                    }
+                    try {
+                        const transaction = database.transaction(present, 'readwrite');
+                        transaction.oncomplete = transaction.onerror = transaction.onabort = function() {
+                            database.close();
+                            resolve();
+                        };
+                        run(transaction, function(store) { return present.indexOf(store) >= 0; });
+                    } catch (error) {
+                        database.close();
+                        resolve();
+                    }
+                };
+            });
+        }
+
+        /**
+         * Visits the Graph page's stored graphs of the repository: `visit` gets the cursor and the graph's scope.
+         */
+        function eachStoredGraph(transaction: any, digest: string, repositoryId: string, user: string,
+                                 visit: (at: any, scope: string) => void): void {
+            const cursor = transaction.objectStore('workspaces').openCursor();
+            cursor.onsuccess = function() {
+                const at = cursor.result;
+                if (!at) {
+                    return;
+                }
+                const key = String(at.key);
+                if (key.indexOf('workspace:') === 0
+                        && graphScopeMatches(key.substring('workspace:'.length), digest, repositoryId, user)) {
+                    visit(at, key.substring('workspace:'.length));
+                }
+                at.continue();
+            };
+        }
+
+        /**
+         * The Graph page's stored graphs of the repository are deleted, or kept under another repository id (`to`):
+         * one of an earlier scope format, or one that could not be read, is deleted either way.
+         */
+        function moveStoredGraphs(digest: string, repositoryId: string, user?: string, to?: string): Promise<void> {
+            return inGraphDatabase(['workspaces'], function(transaction) {
+                eachStoredGraph(transaction, digest, repositoryId, user, function(at, scope) {
+                    const target = to ? graphScopeFor(scope, to) : null;
+                    if (target) {
+                        at.source.put(at.value, 'workspace:' + target);
+                    }
+                    at.delete();
+                });
+            });
+        }
+
+        /** Whether the Graph page has a stored graph for the repository. */
+        export function hasStoredGraph(scope: Scope): Promise<boolean> {
+            let found = false;
+            if (!scope) {
+                return Promise.resolve(false);
+            }
+            return inGraphDatabase(['workspaces'], function(transaction) {
+                eachStoredGraph(transaction, scope.digest, scope.repositoryId, scope.user, function(at, graph) {
+                    found = found || graphScopeFor(graph, scope.repositoryId) !== null;
+                });
+            }).then(function() { return found; });
+        }
+
+        /**
+         * Copy the Graph page's stored graph of one repository to another, in place of the graph that one has: where
+         * the source has none, the target is left with none, and a graph of the target that could not be read goes as
+         * well. Copied too are the graphs saved for the source (which are kept per repository, not per user, and stay
+         * when the repository is deleted). Resolves once copied.
+         */
+        export function copyStoredGraphs(from: Scope, to: Scope): Promise<void> {
+            if (!from || !to || sameScope(from, to)) {
+                return Promise.resolve();
+            }
+            const source = (archivedRepository(from.repositoryId) || from).repositoryId;
+            return inGraphDatabase(['workspaces', 'snapshotMetadata', 'snapshots'], function(transaction, has) {
+                if (has('workspaces')) {
+                    // One pass: a graph of the source is written under the target's key, and a graph of the target
+                    // is deleted unless it is one just written (the cursor meets what is written ahead of it).
+                    const written: { [key: string]: boolean } = {};
+                    const cursor = transaction.objectStore('workspaces').openCursor();
+                    cursor.onsuccess = function() {
+                        const at = cursor.result;
+                        if (!at) {
+                            return;
+                        }
+                        const key = String(at.key);
+                        const scope = key.indexOf('workspace:') === 0 ? key.substring('workspace:'.length) : null;
+                        if (scope !== null && graphScopeMatches(scope, from.digest, from.repositoryId, from.user)) {
+                            const target = graphScopeFor(scope, to.repositoryId);
+                            if (target) {
+                                at.source.put(at.value, 'workspace:' + target);
+                                written['workspace:' + target] = true;
+                            }
+                        } else if (scope !== null && !written[key]
+                                && graphScopeMatches(scope, to.digest, to.repositoryId, to.user)) {
+                            at.delete();
+                        }
+                        at.continue();
+                    };
+                }
+                if (!has('snapshotMetadata') || !has('snapshots') || source === to.repositoryId) {
+                    return;
+                }
+                const cursor = transaction.objectStore('snapshotMetadata').openCursor();
                 cursor.onsuccess = function() {
                     const at = cursor.result;
                     if (!at) {
                         return;
                     }
-                    const key = String(at.key);
-                    if (key.indexOf('workspace:') === 0
-                            && graphScopeMatches(key.substring('workspace:'.length), digest, repositoryId, user)) {
-                        at.delete();
+                    const saved = at.value;
+                    let parts: any = null;
+                    try {
+                        parts = JSON.parse(saved && saved.scope);
+                    } catch (error) {
+                        parts = null;
+                    }
+                    if (Array.isArray(parts) && parts.length === 3 && serverDigest(parts[1]) === from.digest
+                            && parts[2] === source && typeof saved.id === 'string') {
+                        const scope = JSON.stringify([parts[0], parts[1], to.repositoryId]);
+                        const key = JSON.stringify([scope, saved.id]);
+                        const copy: any = {};
+                        Object.keys(saved).forEach(function(name) { copy[name] = saved[name]; });
+                        copy.scope = scope;
+                        if (saved.source && typeof saved.source === 'object') {
+                            copy.source = { basePath: saved.source.basePath, repositoryId: to.repositoryId,
+                                serverIdentity: saved.source.serverIdentity };
+                        }
+                        const content = transaction.objectStore('snapshots').get(at.key);
+                        content.onsuccess = function() {
+                            if (typeof content.result === 'string') {
+                                transaction.objectStore('snapshotMetadata').put(copy, key);
+                                transaction.objectStore('snapshots').put(content.result, key);
+                            }
+                        };
                     }
                     at.continue();
                 };
-                transaction.oncomplete = transaction.onerror = transaction.onabort = function() {
-                    database.close();
-                };
-            };
+            });
         }
 
-        /**
-         * Forget what this browser keeps about a repository of a server: for every user (a deleted repository), or
-         * for one (a repository that user no longer sees). Its query tabs (the latest state and this page's copy),
-         * the page it was left on, its saved results (given up, cleanup deletes them), its Graph page's stored graph
-         * and additions, what Explore last showed, and its SPARQL Update draft.
-         */
-        export function forgetRepository(digest: string, repositoryId: string, user?: string, local?: Storage,
-                                         session?: Storage): void {
-            if (!digest || !repositoryId) {
-                return;
-            }
-            const localStorage = local || browserStorage('localStorage');
-            const sessionStorage = session || browserStorage('sessionStorage');
+        /** What forgetRepository removes from the storages; the saved results of its query tabs are given up. */
+        function forgetKeys(digest: string, repositoryId: string, user: string, localStorage: Storage,
+                            sessionStorage: Storage): void {
             const stream: any = (<any>workbench).queryStream;
             const discard = function(id: string) {
                 if (stream && typeof stream.discardRowStore === 'function') {
@@ -346,7 +523,7 @@ namespace workbench {
                     && (user === undefined || scope.user === user);
             };
             [localStorage, sessionStorage].forEach(function(storage) {
-                [QUERY_TABS_PREFIX, WORKSPACE_PREFIX].forEach(function(prefix) {
+                [QUERY_TABS_PREFIX, WORKSPACE_PREFIX, OFFER_PREFIX].forEach(function(prefix) {
                     keysWithPrefix(storage, prefix).forEach(function(key) {
                         if (!matches(parseScopeKey(prefix, key))) {
                             return;
@@ -361,7 +538,8 @@ namespace workbench {
                         remove(storage, key);
                     });
                 });
-                [GRAPH_ADDITIONS_PREFIX, GRAPH_LEGACY_PREFIX].forEach(function(prefix) {
+                [GRAPH_ADDITIONS_PREFIX, GRAPH_LEGACY_PREFIX, GRAPH_PROFILES_PREFIX,
+                    GRAPH_ADD_HISTORY_PREFIX].forEach(function(prefix) {
                     keysWithPrefix(storage, prefix).forEach(function(key) {
                         if (graphScopeMatches(key.substring(prefix.length), digest, repositoryId, user)) {
                             remove(storage, key);
@@ -369,8 +547,7 @@ namespace workbench {
                     });
                 });
                 if (user === undefined) {
-                    remove(storage, UPDATE_DRAFT_PREFIX + encodeURIComponent(digest) + ':'
-                        + encodeURIComponent(repositoryId));
+                    remove(storage, updateDraftKey(digest, repositoryId));
                     keysWithPrefix(storage, EXPLORED_PREFIX).forEach(function(key) {
                         const rest = key.substring(EXPLORED_PREFIX.length);
                         const split = rest.lastIndexOf(':');
@@ -399,31 +576,317 @@ namespace workbench {
                     discard(key.substring(ROW_STORE_REGISTRY_PREFIX.length));
                 }
             });
-            forgetStoredGraphs(digest, repositoryId, user);
         }
 
-        /** The repository list a user sees: what this browser keeps for that user's other repositories goes. */
-        export function forgetMissingRepositories(digest: string, user: string, present: string[],
-                                                  local?: Storage, session?: Storage): string[] {
+        /**
+         * Forget what this browser keeps about a repository of a server: for every user, or for one. Its query tabs
+         * (the latest state and this page's copy), the page it was left on, its saved results (given up, cleanup
+         * deletes them), its Graph page's stored graph, additions and label profile choices, what Explore last
+         * showed, and its SPARQL Update draft. A deleted repository is set aside first (retireRepository); this is
+         * what removes that archive in the end.
+         */
+        export function forgetRepository(digest: string, repositoryId: string, user?: string, local?: Storage,
+                                         session?: Storage): void {
+            if (!digest || !repositoryId) {
+                return;
+            }
+            forgetKeys(digest, repositoryId, user, local || browserStorage('localStorage'),
+                session || browserStorage('sessionStorage'));
+            moveStoredGraphs(digest, repositoryId, user);
+        }
+
+        /**
+         * A repository is gone from the server (deleted, or no longer shown to this user): what this browser keeps
+         * for it is set aside under an archive id, for every user or for one, so that it can be copied to the
+         * repository that replaces it (copyRepositoryState). Kept are the text of its queries, the pages it was left
+         * on, its stored graph, its label profile choices and its SPARQL Update draft; its saved results are given
+         * up. There is one archive per repository name: what an earlier one holds that this state lacks comes
+         * along. Returns the archive id; '' when nothing was kept for the repository.
+         */
+        export function retireRepository(digest: string, repositoryId: string, user?: string, local?: Storage,
+                                         session?: Storage, now?: number): string {
+            if (!digest || !repositoryId) {
+                return '';
+            }
+            const localStorage = local || browserStorage('localStorage');
+            const sessionStorage = session || browserStorage('sessionStorage');
+            if (archivedRepository(repositoryId)) {
+                forgetRepository(digest, repositoryId, user, localStorage, sessionStorage);
+                return '';
+            }
+            const target = archiveId(repositoryId, now === undefined ? Date.now() : now);
+            const owned = function(scope: Scope): boolean {
+                return !!scope && scope.digest === digest && (user === undefined || scope.user === user);
+            };
+            /** What is kept of the state under `id`, as the entries to write for the archive. */
+            const entriesOf = function(id: string): { key: string; value: string }[] {
+                const entries: { key: string; value: string }[] = [];
+                const withTabs: { [user: string]: boolean } = {};
+                // This page's own copy of the tabs is the latest one.
+                [sessionStorage, localStorage].forEach(function(storage) {
+                    keysWithPrefix(storage, QUERY_TABS_PREFIX).forEach(function(key) {
+                        const scope = parseScopeKey(QUERY_TABS_PREFIX, key);
+                        if (!owned(scope) || scope.repositoryId !== id || withTabs['user:' + scope.user]) {
+                            return;
+                        }
+                        const state = parsed(storage, key);
+                        const tabs = queriesOf(state);
+                        if (tabs.length) {
+                            withTabs['user:' + scope.user] = true;
+                            entries.push({ key: scopeKey(QUERY_TABS_PREFIX, { digest: digest, user: scope.user,
+                                repositoryId: target }), value: JSON.stringify({ version: 1, activeId: tabs.some(
+                                    function(tab) { return tab.id === state.activeId; }) ? state.activeId : tabs[0].id,
+                                tabs: tabs }) });
+                        }
+                    });
+                });
+                keysWithPrefix(localStorage, WORKSPACE_PREFIX).forEach(function(key) {
+                    const scope = parseScopeKey(WORKSPACE_PREFIX, key);
+                    const value = text(localStorage, key);
+                    if (owned(scope) && scope.repositoryId === id && value) {
+                        entries.push({ key: scopeKey(WORKSPACE_PREFIX, { digest: digest, user: scope.user,
+                            repositoryId: target }), value: value });
+                    }
+                });
+                [GRAPH_PROFILES_PREFIX, GRAPH_LEGACY_PREFIX, GRAPH_ADD_HISTORY_PREFIX].forEach(function(prefix) {
+                    keysWithPrefix(localStorage, prefix).forEach(function(key) {
+                        const scope = key.substring(prefix.length);
+                        const moved = graphScopeMatches(scope, digest, id, user) ? graphScopeFor(scope, target) : null;
+                        const value = moved ? text(localStorage, key) : null;
+                        if (value) {
+                            entries.push({ key: prefix + moved, value: value });
+                        }
+                    });
+                });
+                const draft = user === undefined ? text(localStorage, updateDraftKey(digest, id)) : null;
+                if (draft) {
+                    entries.push({ key: updateDraftKey(digest, target), value: draft });
+                }
+                return entries;
+            };
+            const kept = entriesOf(repositoryId);
+            forgetKeys(digest, repositoryId, user, localStorage, sessionStorage);
+            if (!kept.length) {
+                moveStoredGraphs(digest, repositoryId, user);
+                return '';
+            }
+            // Archives of the repository so far, the latest first: what the state set aside now lacks comes along.
+            const earlier: string[] = [];
+            [QUERY_TABS_PREFIX, WORKSPACE_PREFIX].forEach(function(prefix) {
+                keysWithPrefix(localStorage, prefix).forEach(function(key) {
+                    const scope = parseScopeKey(prefix, key);
+                    const archive = owned(scope) ? archivedRepository(scope.repositoryId) : null;
+                    if (archive && archive.repositoryId === repositoryId && earlier.indexOf(scope.repositoryId) < 0) {
+                        earlier.push(scope.repositoryId);
+                    }
+                });
+            });
+            earlier.sort(function(left, right) {
+                return archivedRepository(left).at - archivedRepository(right).at;
+            }).forEach(function(id) {
+                // The oldest first, so that of two stored graphs the later one is the one kept.
+                moveStoredGraphs(digest, id, user, target);
+            });
+            earlier.reverse().forEach(function(id) {
+                entriesOf(id).forEach(function(entry) {
+                    if (!kept.some(function(present) { return present.key === entry.key; })) {
+                        kept.push(entry);
+                    }
+                });
+                forgetKeys(digest, id, user, localStorage, sessionStorage);
+            });
+            kept.forEach(function(entry) {
+                writeText(localStorage, entry.key, entry.value);
+            });
+            moveStoredGraphs(digest, repositoryId, user, target);
+            return target;
+        }
+
+        /**
+         * The repository list a user sees: what this browser keeps for that user's other repositories is set aside
+         * (retireRepository), and what was set aside more than ARCHIVE_MILLIS ago goes. Returns the repositories
+         * set aside now.
+         */
+        export function retireMissingRepositories(digest: string, user: string, present: string[],
+                                                  local?: Storage, session?: Storage, now?: number): string[] {
             const known: { [id: string]: boolean } = {};
-            (present || []).forEach(function(id) { known[id] = true; });
+            (present || []).forEach(function(id) { known['id:' + id] = true; });
+            const time = now === undefined ? Date.now() : now;
             const gone: string[] = [];
+            const expired: string[] = [];
+            [local || browserStorage('localStorage'), session || browserStorage('sessionStorage')]
+                .forEach(function(storage) {
+                    [QUERY_TABS_PREFIX, WORKSPACE_PREFIX].forEach(function(prefix) {
+                        keysWithPrefix(storage, prefix).forEach(function(key) {
+                            const scope = parseScopeKey(prefix, key);
+                            if (!scope || scope.digest !== digest || scope.user !== (user || '')) {
+                                return;
+                            }
+                            const archive = archivedRepository(scope.repositoryId);
+                            const list = archive ? (time - archive.at > ARCHIVE_MILLIS ? expired : null)
+                                : known['id:' + scope.repositoryId] ? null : gone;
+                            if (list && list.indexOf(scope.repositoryId) < 0) {
+                                list.push(scope.repositoryId);
+                            }
+                        });
+                    });
+                });
+            expired.forEach(function(id) {
+                forgetRepository(digest, id, user || '', local, session);
+            });
+            gone.forEach(function(id) {
+                retireRepository(digest, id, user || '', local, session, time);
+            });
+            return gone;
+        }
+
+        /** Somewhere the state of a repository can be copied from: a repository, or one that was deleted. */
+        export interface StateSource {
+            /** The id its state is kept under: the repository's, or an archive id. */
+            id: string;
+            repositoryId: string;
+            /** When the repository was deleted; null for a repository that is there. */
+            deletedAt: number | null;
+        }
+
+        /** Whether this browser keeps queries with text, or a page left, for the repository. */
+        export function hasState(scope: Scope, local?: Storage, session?: Storage): boolean {
+            return !!scope && (!!readWorkspace(scope, local || browserStorage('localStorage'))
+                || queriesOf(queryTabsState(scope, local, session)).length > 0);
+        }
+
+        /**
+         * Where a user can copy state from into the repository `exclude`: the deleted repositories first, the one
+         * deleted last on top, then the other repositories this browser keeps state for, by id.
+         */
+        export function stateSources(digest: string, user: string, exclude: string, local?: Storage,
+                                     session?: Storage): StateSource[] {
+            const ids: string[] = [];
             [local || browserStorage('localStorage'), session || browserStorage('sessionStorage')]
                 .forEach(function(storage) {
                     [QUERY_TABS_PREFIX, WORKSPACE_PREFIX].forEach(function(prefix) {
                         keysWithPrefix(storage, prefix).forEach(function(key) {
                             const scope = parseScopeKey(prefix, key);
                             if (scope && scope.digest === digest && scope.user === (user || '')
-                                    && !known[scope.repositoryId] && gone.indexOf(scope.repositoryId) < 0) {
-                                gone.push(scope.repositoryId);
+                                    && scope.repositoryId !== exclude && ids.indexOf(scope.repositoryId) < 0
+                                    && hasState(scope, local, session)) {
+                                ids.push(scope.repositoryId);
                             }
                         });
                     });
                 });
-            gone.forEach(function(id) {
-                forgetRepository(digest, id, user || '', local, session);
+            const sources = ids.map(function(id): StateSource {
+                const archive = archivedRepository(id);
+                return { id: id, repositoryId: archive ? archive.repositoryId : id, deletedAt: archive ? archive.at : null };
             });
-            return gone;
+            return sources.filter(function(source) { return source.deletedAt !== null; })
+                .sort(function(left, right) { return right.deletedAt - left.deletedAt; })
+                .concat(sources.filter(function(source) { return source.deletedAt === null; })
+                    .sort(function(left, right) {
+                        return left.id.localeCompare(right.id, undefined, { numeric: true, sensitivity: 'base' });
+                    }));
+        }
+
+        /**
+         * Copy what this browser keeps for one repository (or a deleted one, by its archive id) to another, in place
+         * of what that one had: the text of its queries (the saved results of the tabs replaced are given up), the
+         * pages it was left on, its label profile choices and its SPARQL Update draft. The stored graph is copied by
+         * copyStoredGraphs. No page of the target may be open: it would write its own state over the copy.
+         */
+        export function copyRepositoryState(from: Scope, to: Scope, local?: Storage, session?: Storage): boolean {
+            if (!from || !to || sameScope(from, to)) {
+                return false;
+            }
+            const localStorage = local || browserStorage('localStorage');
+            const sessionStorage = session || browserStorage('sessionStorage');
+            const source = (archivedRepository(from.repositoryId) || from).repositoryId;
+            // In place of the target's own, also where the source has no query: the target is left one empty tab.
+            replaceQueryTabs(to, queryTabsState(from, localStorage, sessionStorage), localStorage, sessionStorage);
+            const left = readWorkspace(from, localStorage);
+            if (left) {
+                const was = '/repositories/' + encodeURIComponent(source) + '/';
+                const is = '/repositories/' + encodeURIComponent(to.repositoryId) + '/';
+                const pages: { [viewId: string]: PageState } = {};
+                Object.keys(left.pages).forEach(function(viewId) {
+                    const page = left.pages[viewId];
+                    if (page && typeof page.url === 'string') {
+                        const at = page.url.indexOf(was);
+                        pages[viewId] = { url: at < 0 ? page.url : page.url.substring(0, at) + is
+                            + page.url.substring(at + was.length), scrollY: page.scrollY, form: page.form,
+                            extra: page.extra, at: page.at };
+                    }
+                });
+                write(localStorage, scopeKey(WORKSPACE_PREFIX, to), { lastView: left.lastView, pages: pages,
+                    at: Date.now() });
+            }
+            [GRAPH_PROFILES_PREFIX, GRAPH_LEGACY_PREFIX, GRAPH_ADD_HISTORY_PREFIX].forEach(function(prefix) {
+                keysWithPrefix(localStorage, prefix).forEach(function(key) {
+                    const scope = key.substring(prefix.length);
+                    const copied = graphScopeMatches(scope, from.digest, from.repositoryId, from.user)
+                        ? graphScopeFor(scope, to.repositoryId) : null;
+                    const value = copied ? text(localStorage, key) : null;
+                    if (value) {
+                        writeText(localStorage, prefix + copied, value);
+                    }
+                });
+            });
+            const draft = text(localStorage, updateDraftKey(from.digest, from.repositoryId));
+            if (draft) {
+                writeText(localStorage, updateDraftKey(to.digest, to.repositoryId), draft);
+            }
+            answerOffer(to, localStorage);
+            return true;
+        }
+
+        /**
+         * What to offer a repository that is opened: the sources to copy state from (stateSources) when this browser
+         * keeps nothing for the repository and a repository was deleted, from then on until that is answered
+         * (answerOffer); else nothing.
+         */
+        export function copyOffer(scope: Scope, local?: Storage, session?: Storage): StateSource[] {
+            if (!scope || archivedRepository(scope.repositoryId)) {
+                return [];
+            }
+            const localStorage = local || browserStorage('localStorage');
+            const key = scopeKey(OFFER_PREFIX, scope);
+            const mark = text(localStorage, key);
+            if (mark === 'done') {
+                return [];
+            }
+            const sources = stateSources(scope.digest, scope.user, scope.repositoryId, local, session);
+            const deleted = sources.some(function(source) { return source.deletedAt !== null; });
+            if (mark !== 'open') {
+                if (hasState(scope, local, session)) {
+                    writeText(localStorage, key, 'done');
+                    return [];
+                }
+                if (!deleted) {
+                    return [];
+                }
+                writeText(localStorage, key, 'open');
+            }
+            return deleted ? sources : [];
+        }
+
+        /**
+         * Whether the repository list could bring an offer (copyOffer) for a repository that has none: this browser
+         * keeps nothing for it, its offer is not answered, and it keeps state for another repository that the list
+         * may show to be gone (retireMissingRepositories). Without such a repository the list changes nothing.
+         */
+        export function listMayOffer(scope: Scope, local?: Storage, session?: Storage): boolean {
+            if (!scope || archivedRepository(scope.repositoryId) || hasState(scope, local, session)
+                    || text(local || browserStorage('localStorage'), scopeKey(OFFER_PREFIX, scope)) === 'done') {
+                return false;
+            }
+            return stateSources(scope.digest, scope.user, scope.repositoryId, local, session)
+                .some(function(source) { return source.deletedAt === null; });
+        }
+
+        /** The offer to copy state into a repository was taken or dismissed: it is not made again. */
+        export function answerOffer(scope: Scope, local?: Storage): void {
+            if (scope) {
+                writeText(local || browserStorage('localStorage'), scopeKey(OFFER_PREFIX, scope), 'done');
+            }
         }
 
         /** Read a complete Repositories response before using absence from it to discard browser state. */
@@ -457,7 +920,28 @@ namespace workbench {
                 && metadata['server-user'] === user;
         }
 
-        /** A repository is about to be deleted on this page: forgotten once the deletion is confirmed (deletionDone). */
+        /**
+         * A Repositories list is shown: what this browser keeps for the repositories its user no longer sees there is
+         * set aside (retireMissingRepositories). A list that failed to load, or is incomplete, says nothing.
+         */
+        export async function repositoriesListed(model: PageModel, local?: Storage, session?: Storage)
+                : Promise<string[]> {
+            const metadata = model && model.metadata;
+            const digest = metadata ? serverDigest(metadata['server-identity']) : '';
+            const user = metadata ? metadata['server-user'] : null;
+            if (!digest || typeof user !== 'string' || model.viewId !== 'repositories' || model.error) {
+                return [];
+            }
+            try {
+                const repositories = await readRepositoryList(model);
+                return retireMissingRepositories(digest, user, repositories.map((repository) => repository.id),
+                    local, session);
+            } catch (error) {
+                return [];
+            }
+        }
+
+        /** A repository is about to be deleted on this page: set aside once the deletion is confirmed (deletionDone). */
         export function deletionStarted(serverIdentity: string, repositoryId: string, user = '', session?: Storage): void {
             write(session || browserStorage('sessionStorage'), DELETING_KEY,
                 { digest: serverDigest(serverIdentity), repositoryId, user, at: Date.now() });
@@ -486,7 +970,7 @@ namespace workbench {
             } catch (error) {
                 return '';
             }
-            forgetRepository(pending.digest, pending.repositoryId, undefined, local, sessionStorage);
+            retireRepository(pending.digest, pending.repositoryId, undefined, local, sessionStorage);
             return pending.repositoryId;
         }
 

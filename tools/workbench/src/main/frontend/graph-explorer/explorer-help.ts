@@ -49,6 +49,7 @@ export function graphGuide(apple: boolean): GuideSection[] {
     {
       title: "Keyboard",
       items: [
+        { keys: "A, or paste", text: "Add to the graph: an IRI, a prefixed name, a list, RDF in any syntax, a query" },
         { keys: "/", text: "Find a node, or search the repository" },
         { keys: "Arrow keys", text: "Go to the nearest node in that direction" },
         { keys: "Enter", text: "Show the node's details" },

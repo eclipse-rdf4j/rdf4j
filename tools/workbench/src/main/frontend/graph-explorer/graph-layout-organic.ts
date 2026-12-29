@@ -26,7 +26,7 @@
  * arrow, so that whitespace says what is not connected; orphans are gathered into grids by type
  * (`graph-layout-orphans.ts`).
  */
-import {graphNodeSize} from './graph-geometry.ts';
+import {edgeLabelSize, graphNodeSize} from './graph-geometry.ts';
 import {withCollapsedClassLinks} from './graph-class-links.ts';
 import {routedEdgesOf} from './graph-layout-routed-repair.ts';
 import {openNetworkEdgeSpace} from './graph-layout-network-clearance.ts';
@@ -44,6 +44,11 @@ import type {LayoutOptions, LayoutResult} from './graph-layout-engine.ts';
 
 /** Visible length of an arrow between two cards. */
 export const ARROW_LENGTH = 90;
+/** How much longer than its name an arrow between two cards side by side is: the name keeps clear of both. */
+const NAME_ROOM = 28;
+/** From this many arrows between two cards on, their names stand among curves, which leave them less of that length. */
+const CURVED_ARROWS = 3;
+const CURVED_NAME_ROOM = 40;
 /** A card with at least this many pendant children fans them; fewer stay in the stress layout. */
 export const FAN_MIN = 4;
 /** Part of the ring a fan uses when its anchor has links into the rest of the drawing. */
@@ -69,6 +74,10 @@ type Prepared = {
   fixed: Uint8Array;
   /** Drawing order key of a card under its parent: predicate of the link, kind, type, label. */
   order: (parent: number, child: number) => string;
+  /** How many arrows run between two linked cards, and the length that makes room for the longest name on them. */
+  names: (a: number, b: number) => {count: number; length: number};
+  /** Length of the arrows from a card to the `children` left and right of it: enough for the longest name on them. */
+  sideLength: (parent: number, children: readonly number[]) => number;
 };
 
 function prepare(graph: Graph, options: LayoutOptions): Prepared {
@@ -82,13 +91,15 @@ function prepare(graph: Graph, options: LayoutOptions): Prepared {
   // Links to classes with many instances are collapsed on the canvas: they neither shape nor draw.
   const {graph: shaping} = withCollapsedClassLinks(graph);
   const sets = graph.nodes.map(() => new Set<number>());
-  const predicate = new Map<number, string>();
+  const predicate = new Map<number, string>(), named = new Map<number, {count: number; width: number}>();
   for (const edge of shaping.edges) {
     const a = index.get(edge.source), b = index.get(edge.target);
     if (a === undefined || b === undefined || a === b) continue;
     sets[a].add(b); sets[b].add(a);
     const key = a < b ? a * n + b : b * n + a;
     if (!predicate.has(key)) predicate.set(key, edge.label || edge.predicate);
+    const names = named.get(key);
+    named.set(key, {count: (names?.count ?? 0) + 1, width: Math.max(names?.width ?? 0, edgeLabelSize(edge).width)});
   }
   const neighbors = sets.map(set => [...set].sort((x, y) => x - y));
   const all = graph.nodes.map(() => new Set<number>());
@@ -103,7 +114,13 @@ function prepare(graph: Graph, options: LayoutOptions): Prepared {
     const key = parent < child ? parent * n + child : child * n + parent;
     return [predicate.get(key) ?? '', node.kind === 'literal' ? '1' : '0', node.types?.[0]?.label ?? '', node.label, node.id].join('\u0000');
   };
-  return {graph, width, height, neighbors, linked, fixed, order};
+  const names = (a: number, b: number) => {
+    const {count, width} = named.get(a < b ? a * n + b : b * n + a) ?? {count: 0, width: 0};
+    return {count, length: width + (count < CURVED_ARROWS ? NAME_ROOM : CURVED_NAME_ROOM)};
+  };
+  const sideLength = (parent: number, children: readonly number[]) =>
+    children.reduce((length, child) => Math.max(length, names(parent, child).length), ARROW_LENGTH);
+  return {graph, width, height, neighbors, linked, fixed, order, names, sideLength};
 }
 
 type Point = {x: number; y: number};
@@ -191,7 +208,8 @@ type Context = {p: Prepared; d: Decomposition; shape: (card: number, side: Side)
 /** A fanned card's room in a stress layout: its fan packed on one side, as a box centred on the card. */
 function fanFootprint(c: Context, card: number): Extents {
   const {p, d, shape, spacing} = c;
-  const e = placeFan({halfWidth: p.width[card] / 2, halfHeight: p.height[card] / 2, units: d.children[card], shape, spacing, facing: 0, span: 1}).extents;
+  const e = placeFan({halfWidth: p.width[card] / 2, halfHeight: p.height[card] / 2, units: d.children[card], shape, spacing,
+    sideLength: p.sideLength(card, d.children[card]), facing: 0, span: 1}).extents;
   const halfWidth = Math.max(p.width[card] / 2, (e.left + e.right) / 2), halfHeight = Math.max(p.height[card] / 2, (e.top + e.bottom) / 2);
   return {left: halfWidth, right: halfWidth, top: halfHeight, bottom: halfHeight};
 }
@@ -214,7 +232,8 @@ function layoutGroup(c: Context, cards: number[], hub?: {card: number; axis: 'x'
     result.set(root, at);
     if (held(c, root)) holdFan(c, root, at, result, drawnOf(p, [root], () => at, []));
     else if (fanned.has(root)) {
-      writeFan(result, placeFan({halfWidth: p.width[root] / 2, halfHeight: p.height[root] / 2, units: d.children[root], shape, spacing, spread: true}), at.x, at.y);
+      writeFan(result, placeFan({halfWidth: p.width[root] / 2, halfHeight: p.height[root] / 2, units: d.children[root], shape, spacing,
+        sideLength: p.sideLength(root, d.children[root]), spread: true}), at.x, at.y);
     }
     return result;
   }
@@ -224,6 +243,12 @@ function layoutGroup(c: Context, cards: number[], hub?: {card: number; axis: 'x'
     if (j !== undefined && card < k) links.push(local.get(card)!, j);
   }
   const linkLengths = hubLinkLengths(m, links);
+  // One or two arrows have their names above and below them, however short they are. Lengths are in hops, each an
+  // arrow and half of the cards at its ends.
+  for (let l = 0; l < links.length; l += 2) {
+    const a = group[links[l]], b = group[links[l + 1]], {count, length} = p.names(a, b);
+    if (count >= CURVED_ARROWS) linkLengths[l / 2] += Math.max(0, length - ARROW_LENGTH) / (ARROW_LENGTH + (p.width[a] + p.width[b] + p.height[a] + p.height[b]) / 4);
+  }
   const springs = c.keep || m > MULTI_START_LIMIT ? [] : similaritySprings(p, group, local);
   const refans = (card: number) => fanned.has(card) && card !== hub?.card && !held(c, card);
   const estimate = group.map(card => (refans(card) ? fanFootprint(c, card) : cardExtents(p, card)));
@@ -346,7 +371,7 @@ function drawFans(c: Context, group: number[], local: Map<number, number>, links
       // so its neighbours sit in the gap instead of behind its fan.
       const span = obstacles.directions.length ? FAN_OPEN_SPAN : 1;
       const fan = placeFan({halfWidth: p.width[card] / 2, halfHeight: p.height[card] / 2, units: d.children[card], shape,
-        spacing, facing, span, obstacles, direction: Math.hypot(vx, vy) > 1e-6 ? Math.atan2(vy, vx) : undefined});
+        spacing, sideLength: p.sideLength(card, d.children[card]), facing, span, obstacles, direction: Math.hypot(vx, vy) > 1e-6 ? Math.atan2(vy, vx) : undefined});
       fans.set(i, fan);
       for (const unit of fan.placements) {
         placedUnits.push({left: ax + unit.x - unit.shape.extents.left, right: ax + unit.x + unit.shape.extents.right,
@@ -510,7 +535,8 @@ function fanAround(c: Context, card: number, at: Point, away: Point[], units: nu
   let vx = 0, vy = 0;
   for (const q of away) { const dx = q.x - at.x, dy = q.y - at.y, length = Math.hypot(dx, dy) || 1; vx -= dx / length; vy -= dy / length; }
   const facing: Side = Math.abs(vx) >= Math.abs(vy) ? (vx >= 0 ? 0 : 2) : (vy >= 0 ? 1 : 3);
-  const fan = placeFan({halfWidth: p.width[card] / 2, halfHeight: p.height[card] / 2, units, shape, spacing, facing,
+  const fan = placeFan({halfWidth: p.width[card] / 2, halfHeight: p.height[card] / 2, units, shape, spacing,
+    sideLength: p.sideLength(card, units), facing,
     span: away.length ? FAN_OPEN_SPAN : 1, obstacles, direction: Math.hypot(vx, vy) > 1e-6 ? Math.atan2(vy, vx) : undefined});
   const placed: number[] = [];
   for (const unit of fan.placements) for (const [k, o] of unit.shape.offsets) {
@@ -692,7 +718,8 @@ function layoutComponent(p: Prepared, members: number[][], placed: {x: Float64Ar
     const keys = new Map(list.map(child => [child, p.order(parent, child)]));
     list.sort((a, b) => (keys.get(a)! < keys.get(b)! ? -1 : keys.get(a)! > keys.get(b)! ? 1 : 0));
   }
-  const shape = unitShapes(d.children, card => ({width: p.width[card], height: p.height[card]}), spacing);
+  const shape = unitShapes(d.children, card => ({width: p.width[card], height: p.height[card]}), spacing,
+    card => p.sideLength(card, d.children[card]));
   // Stress cards: the core, and pendant cards whose parent is a stress card with too few children to fan.
   const fanned = new Set<number>(), stressCards: number[] = [];
   const frontier = [...d.core];

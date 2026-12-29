@@ -299,10 +299,8 @@ namespace workbench {
         body: any;
         confirmLabel: string;
         danger?: boolean;
-        /** When set, the confirm button stays disabled until this exact text is typed. */
+        /** When set, the dialog asks for this exact text, and the confirm button stays disabled until it is typed. */
         requireText?: string;
-        /** Label of the typed confirmation; "Type <requireText> to confirm" when omitted. */
-        requireLabel?: string;
     }
 
     /**
@@ -419,16 +417,23 @@ namespace workbench {
             if (options.requireText) {
                 var field = doc.createElement('div');
                 field.className = 'workbench-field workbench-dialog__field';
-                var label = doc.createElement('label');
-                label.setAttribute('for', id + '-input');
-                label.textContent = options.requireLabel || 'Type ' + options.requireText + ' to confirm';
+                // Not a label: a press on a label goes to its field, and the text here is there to be copied.
+                var prompt = doc.createElement('div');
+                prompt.id = id + '-prompt';
+                prompt.className = 'workbench-dialog__prompt';
+                var required = doc.createElement('strong');
+                required.textContent = options.requireText;
+                prompt.appendChild(doc.createTextNode('Type '));
+                prompt.appendChild(required);
+                prompt.appendChild(doc.createTextNode(' to confirm'));
                 input = <HTMLInputElement>doc.createElement('input');
                 input.id = id + '-input';
                 input.type = 'text';
+                input.setAttribute('aria-labelledby', prompt.id);
                 input.setAttribute('autocomplete', 'off');
                 input.setAttribute('spellcheck', 'false');
                 input.setAttribute('data-workbench-confirm-text', options.requireText);
-                field.appendChild(label);
+                field.appendChild(prompt);
                 field.appendChild(input);
                 dialog.appendChild(field);
             }
@@ -556,14 +561,16 @@ namespace workbench {
     }
 
     /**
-     * A short notice at the bottom of the page that something happened, with an optional action (Undo): one at a
-     * time, announced politely, gone after a while unless the pointer or focus is on it, or when Close is pressed.
+     * A short notice at the bottom of the page that something happened, with an optional action (Undo, or a link to
+     * where the result is): one at a time, announced politely, gone after a while unless the pointer or focus is on it, or when Close is pressed.
      */
     export namespace toast {
         export interface ToastOptions {
             message: string;
             actionLabel?: string;
             onAction?: () => void;
+            /** Where the action leads, when it is a place to go to rather than something to do: it is a link then. */
+            actionHref?: string;
             /** Milliseconds before it goes (default 10 s); 0 keeps it until it is closed. */
             timeout?: number;
         }
@@ -621,7 +628,20 @@ namespace workbench {
                     timer = setTimeout(close, wait);
                 }
             };
-            if (options.actionLabel && options.onAction) {
+            if (options.actionLabel && options.actionHref) {
+                // A link, so that it opens in another tab or window as any link does; following it closes the notice.
+                var link = doc.createElement('a');
+                link.className = 'workbench-toast__action';
+                link.setAttribute('href', options.actionHref);
+                link.textContent = options.actionLabel;
+                link.addEventListener('click', function() {
+                    close();
+                    if (options.onAction) {
+                        options.onAction();
+                    }
+                });
+                element.appendChild(link);
+            } else if (options.actionLabel && options.onAction) {
                 var action = button(doc, 'workbench-toast__action', options.actionLabel);
                 action.addEventListener('click', function() {
                     close();

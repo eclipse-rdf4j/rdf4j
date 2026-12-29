@@ -98,7 +98,8 @@ final class WorkbenchNamespaces {
 		return character == ',' || Character.isWhitespace(character);
 	}
 
-	private static boolean isAbsoluteIri(String namespace) {
+	/** Whether a text is an absolute IRI without the characters an IRI cannot hold in SPARQL or Turtle. */
+	static boolean isAbsoluteIri(String namespace) {
 		if (namespace.isEmpty() || namespace.chars().anyMatch(c -> c <= ' ' || "<>\"{}|^`\\".indexOf(c) >= 0)) {
 			return false;
 		}

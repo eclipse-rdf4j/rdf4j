@@ -4737,9 +4737,9 @@ namespace workbench {
             });
             workbench.yasqeHelper.enableToolbarKeyboard(paneEditor);
             if (paneKey !== 'compare') {
-                workbench.yasqeHelper.showEmptyHint(paneEditor,
-                    'Write a SPARQL query, for example: SELECT * WHERE { ?s ?p ?o } LIMIT 10');
+                workbench.yasqeHelper.showEmptyHint(paneEditor, 'Write a SPARQL query, or press Space twice for an example');
             }
+            workbench.yasqeHelper.insertExampleOnTwoSpaces(paneEditor, 'SELECT * WHERE {\n  ?a a ?type\n} LIMIT 10');
             var queryPage = document.getElementById('query-page');
             var pageUrl = queryEndpointUrl || absolutePageUrl('query');
             var serverUrl = queryPage ? queryPage.getAttribute('data-query-server-url') || '' : '';
