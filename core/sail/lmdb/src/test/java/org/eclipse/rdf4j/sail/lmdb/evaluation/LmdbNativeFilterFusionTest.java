@@ -460,8 +460,11 @@ class LmdbNativeFilterFusionTest {
 		ValueExpr withinSummary = new Compare(integer(4), summaryLength, CompareOp.LT);
 		assertThat(truth(withinSummary, worker).evaluator.eval(summary)).isEqualTo(LmdbNativeTruth.TRUE);
 
-		assertPrimitiveTruth(region(FN.SUBSTRING, text("😀"), integer(2), integer(2)), worker, LABEL_ID,
+		assertPrimitiveTruth(region(FN.SUBSTRING, text("😀"), integer(2), integer(1)), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
+		assertPrimitiveTruth(region(FN.SUBSTRING, text("b\u0301"), integer(3)), worker, LABEL_ID,
+				LmdbNativeTruth.TRUE);
+		assertPrimitiveTruth(region(FN.SUBSTRING, text(""), integer(99)), worker, LABEL_ID, LmdbNativeTruth.TRUE);
 		assertPrimitiveTruth(region(FN.SUBSTRING, text("a"), integer(-1), integer(3)), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
 		assertPrimitiveTruth(region(FN.SUBSTRING, text(""), integer(99), integer(0)), worker, LABEL_ID,
@@ -469,7 +472,7 @@ class LmdbNativeFilterFusionTest {
 		assertPrimitiveTruth(region(FN.SUBSTRING, text("a😀b\u0301"), integer(1), integer(8)), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
 		assertPrimitiveTruth(new Not(region(FN.SUBSTRING, text(""), integer(99), integer(1))), worker, LABEL_ID,
-				LmdbNativeTruth.ERROR);
+				LmdbNativeTruth.FALSE);
 
 		when(codec.decode(LABEL_ID, ValuePosition.NONE)).thenReturn(decoded(VF.createLiteral("abc@@def@@")));
 		assertPrimitiveTruth(region(FN.SUBSTRING_BEFORE, text("abc"), text("@@")), worker, LABEL_ID,

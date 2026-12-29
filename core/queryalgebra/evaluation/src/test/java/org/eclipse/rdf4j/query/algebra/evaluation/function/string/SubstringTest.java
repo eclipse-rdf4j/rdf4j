@@ -12,8 +12,11 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.string;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+
+import java.math.BigInteger;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -228,5 +231,35 @@ public class SubstringTest {
 		} catch (ValueExprEvaluationException e) {
 			// do nothing, expected
 		}
+	}
+	@Test
+	public void pastEndReturnsEmptyLiteralOfSameKind() {
+		assertEquals(f.createLiteral(""), substrFunc.evaluate(f, f.createLiteral("abc"), f.createLiteral(5)));
+		assertEquals(f.createLiteral(""), substrFunc.evaluate(f, f.createLiteral(""), f.createLiteral(2), f.createLiteral(2)));
+		Literal input = f.createLiteral("abc", "en", Literal.BaseDirection.RTL);
+		assertEquals(f.createLiteral("", "en", Literal.BaseDirection.RTL),
+				substrFunc.evaluate(f, input, f.createLiteral(5), f.createLiteral(2)));
+		assertThrows(ValueExprEvaluationException.class,
+				() -> substrFunc.evaluate(f, input, f.createLiteral(5), f.createLiteral(1.5)));
+	}
+
+	@Test
+	public void countsCodePointsInBothBounds() {
+		Literal input = f.createLiteral("a😀b\u0301", "en");
+		assertEquals(f.createLiteral("😀", "en"), substrFunc.evaluate(f, input, f.createLiteral(2), f.createLiteral(1)));
+		assertEquals(f.createLiteral("b\u0301", "en"), substrFunc.evaluate(f, input, f.createLiteral(3)));
+		assertEquals(f.createLiteral("b", "en"), substrFunc.evaluate(f, input, f.createLiteral(3), f.createLiteral(1)));
+		assertEquals(f.createLiteral("a😀", "en"), substrFunc.evaluate(f, input, f.createLiteral(0), f.createLiteral(3)));
+	}
+
+	@Test
+	public void computesEndBeforeClippingWithoutOverflow() {
+		Literal input = f.createLiteral("abc");
+		assertEquals("bc", substrFunc.evaluate(f, input, f.createLiteral(2), f.createLiteral(Integer.MAX_VALUE)).getLabel());
+		assertEquals("abc", substrFunc.evaluate(f, input, f.createLiteral(Integer.MIN_VALUE)).getLabel());
+		BigInteger huge = BigInteger.ONE.shiftLeft(80);
+		assertEquals("", substrFunc.evaluate(f, input, f.createLiteral(huge)).getLabel());
+		assertEquals("ab", substrFunc.evaluate(f, input, f.createLiteral(huge.negate()),
+				f.createLiteral(huge.add(BigInteger.valueOf(3)))).getLabel());
 	}
 }

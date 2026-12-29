@@ -69,6 +69,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Substring;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
@@ -926,7 +927,7 @@ public final class LmdbNativeExpressionCompiler {
 		int offset = start - 1;
 		int from = Math.max(0, offset);
 		if (args.size() == 2) {
-			return text -> compareRegion(text, from, text.length(), expected, equal);
+			return text -> compareRegion(text, Substring.codePointOffset(text, 0, from), text.length(), expected, equal);
 		}
 		Integer width = LmdbNativeScalarExpressionCompiler.exactIntConstant(args.get(2));
 		if (width == null) {
@@ -940,14 +941,17 @@ public final class LmdbNativeExpressionCompiler {
 		if (end > Integer.MAX_VALUE) {
 			return null;
 		}
-		return text -> compareRegion(text, from, Math.min((int) end, text.length()), expected, equal);
+		int count = (int) end - from;
+		return text -> {
+			int begin = Substring.codePointOffset(text, 0, from);
+			return compareRegion(text, begin, Substring.codePointOffset(text, begin, count), expected, equal);
+		};
 	}
 
 	private static LmdbNativeTruth compareRegion(String text, int from, int to, String expected, boolean equal) {
 		if (from > to) {
 			return ERROR;
 		}
-		// SUBSTR uses UTF-16 offsets and truncates its end to the input length, as in RDF4J's Substring evaluator.
 		boolean matches = to - from == expected.length() && text.regionMatches(from, expected, 0, expected.length());
 		return matches == equal ? TRUE : FALSE;
 	}
