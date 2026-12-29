@@ -454,6 +454,48 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void projectedNodeWithResidualDoesNotScanAllItsGroupsForPricing() throws Exception {
+		openPreferStore("spoc,posc");
+		try (var connection = repo.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 64; i++) {
+				connection.add(S2, F.createIRI("urn:fan:" + i), O1);
+			}
+			connection.add(S1, P1, O1, G1);
+			connection.commit();
+		}
+		LmdbTestUtil.awaitPostReadyInitialization(sail, 30L, TimeUnit.SECONDS);
+		awaitDirectAdjacencyReady();
+		assertThat(direct.rebuildNowForTest()).isTrue();
+		try (CloseableDataset dataset = dataset();
+				var parallel = dataset.source.openParallelSources(1)[0]) {
+			for (NativeLmdbQuerySource source : List.of(dataset.source, parallel)) {
+				List<String> events = new ArrayList<>();
+				var observer = recordingObserver(events);
+				// Neither index starts with O. Every projected predicate contributes at least one row.
+				try (var probe = source.newProbe()) {
+					var rows = CloseableDataset.collect(probe.open(-1, -1, o1, -1, observer));
+					assertThat(rows).hasSize(68)
+							.allSatisfy(quad -> assertThat(quad[TripleIndex.OBJ_IDX]).isEqualTo(o1));
+					assertThat(rows).filteredOn(quad -> quad[TripleIndex.PRED_IDX] == p1).hasSize(3);
+				}
+				assertThat(source.has(-1, -1, o1, -1, observer)).isTrue();
+				assertThat(events).filteredOn(reason -> reason.startsWith("SELECTED_ADJACENCY")).hasSize(2);
+				assertThat(events).noneMatch(reason -> reason.startsWith("CANDIDATE_LMDB"));
+
+				// The subject is an index prefix, so both candidates still need prices.
+				events.clear();
+				assertThat(CloseableDataset.collect(source.statements(s1, -1, -1, -1, observer))).hasSize(5);
+				assertThat(events).anyMatch(reason -> reason.startsWith("CANDIDATE_LMDB"));
+				// Context pruning may drop entire groups, invalidating the bound.
+				events.clear();
+				assertThat(CloseableDataset.collect(source.statements(-1, -1, o1, g1, observer))).hasSize(1);
+				assertThat(events).anyMatch(reason -> reason.startsWith("CANDIDATE_LMDB"));
+			}
+		}
+	}
+
+	@Test
 	void lowDegreePointsDoNotResolveRowsJustForStatementPricing() throws Exception {
 		openPreferStore("spoc,posc,cspo");
 		for (int degree = 5; degree <= 6; degree++) {

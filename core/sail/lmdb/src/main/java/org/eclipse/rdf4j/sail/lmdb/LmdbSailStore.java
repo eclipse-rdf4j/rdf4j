@@ -15019,6 +15019,13 @@ class LmdbSailStore implements SailStore {
 		if (residuals < 0) {
 			return StatementAccess.ONLY_ORDER;
 		}
+		if (range == null && order == null && pred < 0 && context < 0 && (subj > 0 ^ obj > 0)
+				&& residuals > 0 && LmdbStatementAccessArbiter.workHigh(2D) < LmdbStatementAccessArbiter.workLow(4D)
+				&& directAdjacency.projectedGroupsBoundedByRows(view, subj > 0 ? subj : obj, subj > 0, explicit)) {
+			// For R unrestricted rows adjacency costs at most 2R versus at least 8 + 4R for LMDB.
+			// Counting the rows here would open every run even for a first-match lookup.
+			return StatementAccess.DIRECT;
+		}
 		boolean point = pred > 0 && subj > 0 && obj > 0;
 		if (point && range == null && order == null && context < 0
 				&& directAdjacency.cheapPointProbe(view, pred, explicit)) {
