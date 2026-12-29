@@ -1838,22 +1838,34 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 
+		// Only a mandatory search can drive both inputs. Keep the entire original
+		// filter for verification while the needle and the candidate are bound.
+		private static NativeScalarPlan searchPlan(NativeBooleanFilter filter, long mask) {
+			var inspected = LmdbNativeStructuralPlan.inspect(filter);
+			if (inspected instanceof FragmentTruthFilter fragment) {
+				inspected = fragment.exactFilter();
+			}
+			if (inspected instanceof BooleanCombinationFilter both && both.conjunction) {
+				var left = searchPlan(both.left, mask);
+				return left != null ? left : searchPlan(both.right, mask);
+			}
+			if (!(inspected instanceof LmdbNativeCompiledBoolean scalar) || scalar.requiredMask() != mask) {
+				return null;
+			}
+			var plan = scalar.scalarPlan();
+			return plan != null && plan.effect() == EffectClass.PURE && plan.dependencyMask() == mask
+					? plan
+					: null;
+		}
+
 		private static NeedleValues open(SlotPlan left, SlotPlan right, SlotPlan prefix, PatternPlan tail,
 				NativeBooleanFilter filter, long mask, RowState row, Output output) throws IOException {
 			boolean weightedRequests = output == Output.COUNT;
 			if (mask <= 0 || Long.bitCount(mask) != 2 || row.remainingDemand().bounded()) {
 				return null;
 			}
-			var inspected = LmdbNativeStructuralPlan.inspect(filter);
-			if (inspected instanceof FragmentTruthFilter fragment) {
-				inspected = fragment.exactFilter();
-			}
-			if (!(inspected instanceof LmdbNativeCompiledBoolean scalar) || scalar.requiredMask() != mask) {
-				return null;
-			}
-			var plan = scalar.scalarPlan();
-			if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != mask
-					|| !(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 2
+			var plan = searchPlan(filter, mask);
+			if (plan == null || !(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 2
 					|| LmdbNativeFunctionLibrary.entry(call) == null) {
 				return null;
 			}

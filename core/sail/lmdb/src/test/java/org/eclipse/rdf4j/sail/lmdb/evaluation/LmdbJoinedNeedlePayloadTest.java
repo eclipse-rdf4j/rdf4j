@@ -470,6 +470,12 @@ class LmdbJoinedNeedlePayloadTest {
 			String ends = FILTER.replace("CONTAINS", "STRENDS");
 			// Five helm requests and one mint request. Each term occurs at both boundaries on different IDs.
 			check(actual, generic, joined, 23, true);
+			String english = "FILTER(LANG(?o) = 'en') ";
+			check(actual, generic, joined, english + FILTER, 23, true, 8);
+			check(actual, generic, joined, FILTER + english, 23, true, 8);
+			check(actual, generic, joined, FILTER + " FILTER(LANG(?o) = 'fr')", 0, true, 8);
+			check(actual, generic, joined, "FILTER(CONTAINS(LCASE(STR(?o)), ?needle)"
+					+ " || STR(?o) = '0ordinary')", 29, false);
 			check(actual, generic, joined, starts, 16, true);
 			check(actual, generic, joined, ends, 7, true);
 			check(actual, generic, optional, starts, 16, true);
@@ -496,6 +502,11 @@ class LmdbJoinedNeedlePayloadTest {
 
 	private static void check(RepositoryConnection actual, RepositoryConnection generic, String patterns,
 			String filter, int expected, boolean postings) {
+		check(actual, generic, patterns, filter, expected, postings, 4);
+	}
+
+	private static void check(RepositoryConnection actual, RepositoryConnection generic, String patterns,
+			String filter, int expected, boolean postings, int evaluations) {
 		String where = " WHERE { " + patterns + filter + " }";
 		var select = actual.prepareTupleQuery("SELECT *" + where);
 		var count = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
@@ -518,8 +529,8 @@ class LmdbJoinedNeedlePayloadTest {
 		String rows = select.explain(Explanation.Level.Telemetry).toString();
 		String total = count.explain(Explanation.Level.Telemetry).toString();
 		if (postings) {
-			assertThat(middle - before).as("SELECT residual checks").isEqualTo(4);
-			assertThat(after - middle).as("COUNT residual checks").isEqualTo(4);
+			assertThat(middle - before).as("SELECT residual checks").isEqualTo(evaluations);
+			assertThat(after - middle).as("COUNT residual checks").isEqualTo(evaluations);
 			assertAll(() -> assertThat(rows).as(patterns)
 					.containsPattern("lexicalCandidateScansActual=2\\b")
 					.containsPattern("lexicalCandidateIdsActual=4\\b")
