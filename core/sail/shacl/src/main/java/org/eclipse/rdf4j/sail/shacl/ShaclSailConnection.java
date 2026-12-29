@@ -40,6 +40,8 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SESAME;
+import org.eclipse.rdf4j.model.vocabulary.SHACL;
+import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
@@ -54,6 +56,7 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.eclipse.rdf4j.sail.shacl.ShaclSail.TransactionSettings.ValidationApproach;
 import org.eclipse.rdf4j.sail.shacl.ast.ContextWithShape;
 import org.eclipse.rdf4j.sail.shacl.ast.Shape;
+import org.eclipse.rdf4j.sail.shacl.ast.planNodes.UnionSailConnection;
 import org.eclipse.rdf4j.sail.shacl.results.ValidationReport;
 import org.eclipse.rdf4j.sail.shacl.results.lazy.LazyValidationReport;
 import org.eclipse.rdf4j.sail.shacl.results.lazy.ValidationResultIterator;
@@ -639,6 +642,20 @@ public class ShaclSailConnection extends NotifyingSailConnectionWrapper implemen
 
 	}
 
+	private boolean shapesContainSparqlTarget() {
+		try (RepositoryResult<Statement> targets = shapesRepoConnection.getStatements(null, SHACL.TARGET_PROP, null,
+				false)) {
+			while (targets.hasNext()) {
+				Value target = targets.next().getObject();
+				if (target.isResource() && shapesRepoConnection.hasStatement((Resource) target, SHACL.SELECT, null,
+						false)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	ConnectionsGroup getConnectionsGroup() {
 		return getConnectionsGroup(this, previousStateConnection, sail.isIncludeInferredStatements(),
 				sail.isRdfsSubClassReasoning());
@@ -653,10 +670,20 @@ public class ShaclSailConnection extends NotifyingSailConnectionWrapper implemen
 		Sail effectiveRemovedStatements = getEffectiveRemovedStatements(includeInferredStatements,
 				useRdfsSubClassReasoning);
 
-		return new ConnectionsGroup(
-				new VerySimpleRdfsBackwardsChainingConnection(baseConnection, reasoner, includeInferredStatements),
+		SailConnection queryConnection = baseConnection;
+		if (useDefaultShapesGraph && shapesContainSparqlTarget()) {
+			// SPARQL targets may refer to triples in the shapes graph, which is stored separately from the data
+			queryConnection = new UnionSailConnection(baseConnection, shapesRepoConnection);
+		}
+
+		ConnectionsGroup connectionsGroup = new ConnectionsGroup(
+				new VerySimpleRdfsBackwardsChainingConnection(queryConnection, reasoner, includeInferredStatements),
 				previousStateConnection, effectiveAddedStatements, effectiveRemovedStatements, stats,
 				provider, includeInferredStatements, transactionSettings, sail.sparqlValidation);
+		if (useDefaultShapesGraph) {
+			connectionsGroup.setShapesConnection(shapesRepoConnection);
+		}
+		return connectionsGroup;
 	}
 
 	private Sail getEffectiveAddedStatements(boolean includeInferredStatements, boolean useRdfsSubClassReasoning) {

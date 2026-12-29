@@ -17,6 +17,7 @@ import java.util.Objects;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MalformedQueryException;
@@ -26,6 +27,7 @@ import org.eclipse.rdf4j.query.parser.ParsedQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserFactory;
 import org.eclipse.rdf4j.query.parser.QueryParserRegistry;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.memory.MemoryStoreConnection;
 import org.eclipse.rdf4j.sail.shacl.ast.Shape;
@@ -52,6 +54,7 @@ public class SparqlConstraintSelect implements PlanNode {
 	private final Dataset dataset;
 	private final ParsedQuery parsedQuery;
 	private final boolean includeInferredStatements;
+	private final RepositoryConnection shapesConnection;
 	private final boolean printed = false;
 	private ValidationExecutionLogger validationExecutionLogger;
 
@@ -59,6 +62,14 @@ public class SparqlConstraintSelect implements PlanNode {
 			ConstraintComponent.Scope scope,
 			Resource[] dataGraph, boolean produceValidationReports, SparqlConstraintComponent constraintComponent,
 			Shape shape, boolean includeInferredStatements) {
+		this(connection, targets, query, scope, dataGraph, produceValidationReports, constraintComponent, shape,
+				includeInferredStatements, null);
+	}
+
+	public SparqlConstraintSelect(SailConnection connection, PlanNode targets, String query,
+			ConstraintComponent.Scope scope,
+			Resource[] dataGraph, boolean produceValidationReports, SparqlConstraintComponent constraintComponent,
+			Shape shape, boolean includeInferredStatements, RepositoryConnection shapesConnection) {
 		this.connection = connection;
 		this.targets = targets;
 		this.query = query;
@@ -70,6 +81,10 @@ public class SparqlConstraintSelect implements PlanNode {
 		this.scope = scope;
 		this.dataset = PlanNodeHelper.asDefaultGraphDataset(dataGraph);
 		this.includeInferredStatements = includeInferredStatements;
+		this.shapesConnection = shapesConnection != null && shape != null
+				&& shape.getContexts() != null && Arrays.asList(shape.getContexts()).contains(RDF4J.SHACL_SHAPE_GRAPH)
+						? shapesConnection
+						: null;
 
 		QueryParserFactory queryParserFactory = QueryParserRegistry.getInstance()
 				.get(QueryLanguage.SPARQL)
@@ -84,6 +99,13 @@ public class SparqlConstraintSelect implements PlanNode {
 			throw e;
 		}
 
+	}
+
+	private CloseableIteration<? extends BindingSet> evaluate(BindingSet bindings) {
+		SailConnection evaluationConnection = shapesConnection == null ? connection
+				: new UnionSailConnection(connection, shapesConnection);
+		return evaluationConnection.evaluate(parsedQuery.getTupleExpr(), dataset, bindings,
+				includeInferredStatements);
 	}
 
 	@Override
@@ -109,8 +131,7 @@ public class SparqlConstraintSelect implements PlanNode {
 					if (results == null && targetIterator.hasNext()) {
 						nextTarget = targetIterator.next();
 						BindingSet bindings = resultMapper.createBindings(nextTarget);
-						results = connection.evaluate(parsedQuery.getTupleExpr(), dataset, bindings,
-								includeInferredStatements);
+						results = evaluate(bindings);
 					}
 
 					if (results.hasNext()) {
