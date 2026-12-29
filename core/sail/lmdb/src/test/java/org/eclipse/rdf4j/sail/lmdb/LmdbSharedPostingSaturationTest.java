@@ -27,6 +27,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSharedPostingSaturationTest {
@@ -319,6 +320,7 @@ class LmdbSharedPostingSaturationTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
 	@CsvSource({ "false,256", "true,256", "false,512", "true,512" })
@@ -406,6 +408,7 @@ class LmdbSharedPostingSaturationTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
 	@CsvSource({ "257,false,false", "257,false,true", "257,true,false", "257,true,true",
@@ -565,6 +568,7 @@ class LmdbSharedPostingSaturationTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
 	@CsvSource({ "true", "false" })
@@ -610,6 +614,7 @@ class LmdbSharedPostingSaturationTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
 	@ValueSource(ints = { 0, 3840, 4096, 4352 })
@@ -682,6 +687,7 @@ class LmdbSharedPostingSaturationTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
 	@CsvSource({ "false,false", "true,false", "false,true" })

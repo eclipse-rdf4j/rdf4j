@@ -50,8 +50,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+// Restore the two-page shard target between parameterized invocations and before other fixtures run.
+@RestoreSystemProperties
 @SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.scanAggregates.enabled", value = "true")

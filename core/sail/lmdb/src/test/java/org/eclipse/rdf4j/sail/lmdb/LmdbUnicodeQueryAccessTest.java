@@ -41,6 +41,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
 
@@ -60,6 +61,7 @@ import ch.qos.logback.core.read.ListAppender;
 @SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+@RestoreSystemProperties
 class LmdbUnicodeQueryAccessTest {
 
 	private static final int KEYS = 262_144;

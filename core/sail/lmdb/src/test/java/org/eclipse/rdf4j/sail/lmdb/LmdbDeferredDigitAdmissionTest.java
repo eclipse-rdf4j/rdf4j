@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
@@ -47,6 +48,7 @@ class LmdbDeferredDigitAdmissionTest {
 	private static final long KEYS = 2_877_440L;
 	private static final long WEIGHT = 2L * PAGES * ROWS;
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "12")
 	@CsvSource({ "1,64,false", "12,512,false", "12,64,false", "12,64,true", "12,512,true", "1,64,true" })

@@ -20,12 +20,14 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbUnicodeStripeAccountingTest {
 	private static final long SCRATCH = 256L + (1L << 18) * Integer.BYTES;
 	private static final int LIMIT = 1 << 18;
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { -1, 0, 1 })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
@@ -60,6 +62,7 @@ class LmdbUnicodeStripeAccountingTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { -1, 0 })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")

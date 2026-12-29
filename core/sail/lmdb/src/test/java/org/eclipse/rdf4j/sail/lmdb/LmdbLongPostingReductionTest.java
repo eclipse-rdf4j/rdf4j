@@ -32,6 +32,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @DefaultLocale("en")
@@ -42,6 +43,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 class LmdbLongPostingReductionTest {
 	// The second spelling cannot fit the generated mask words. It still has the same necessary driver.
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(strings = { "abc!!!!!!!!!!!!!!!!!!!!", "abc!a!b!c!d!e!f!g!h!i!j!k!l!m!n!o!p!q!r!s!t!u!v!w!x!y!z!" })
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "0")

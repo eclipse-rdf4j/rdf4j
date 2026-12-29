@@ -44,9 +44,11 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated("Changes the Janino compiler properties")
+@RestoreSystemProperties
 class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 

@@ -36,6 +36,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbPrivateCleanupRetryTest {
@@ -44,6 +45,7 @@ class LmdbPrivateCleanupRetryTest {
 	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "streamBuildBytes", value = "67108864")
 	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minFreeBytes", value = "1048576")
 	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "mapOnSave", value = "false")
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void repositoryRetriesOnlyOwnedUnlink(boolean unlinked, @TempDir Path root) throws Exception {

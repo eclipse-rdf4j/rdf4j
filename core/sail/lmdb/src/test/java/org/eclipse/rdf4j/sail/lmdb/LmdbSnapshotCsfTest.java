@@ -37,6 +37,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 
 class LmdbSnapshotCsfTest {
 
@@ -98,6 +99,7 @@ class LmdbSnapshotCsfTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { 15, 25, 100 })
 	@ClearSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT)

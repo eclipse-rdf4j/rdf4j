@@ -33,12 +33,14 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @ClearSystemProperty(key = "rdf4j.lmdb.adjacency.futureSetting")
+@RestoreSystemProperties
 class LmdbSnapshotTuningTest {
 	private static final String WORKERS = "rdf4j.lmdb.adjacency.lexicalWorkers";
 	private static final String MAPPED_CHARGE = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT;

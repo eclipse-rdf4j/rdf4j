@@ -104,6 +104,7 @@ class LmdbLexicalPostingPressureTest {
 		assertThat(standalone.refused).isZero();
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")

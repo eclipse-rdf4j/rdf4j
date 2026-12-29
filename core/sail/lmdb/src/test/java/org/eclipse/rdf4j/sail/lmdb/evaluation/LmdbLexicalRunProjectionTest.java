@@ -27,9 +27,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalRunProjectionTest {
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@DefaultLocale("en")

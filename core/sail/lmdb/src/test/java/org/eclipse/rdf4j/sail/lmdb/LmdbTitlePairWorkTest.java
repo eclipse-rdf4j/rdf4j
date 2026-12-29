@@ -28,6 +28,7 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -44,6 +45,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 @SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
 @SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "8")
+@RestoreSystemProperties
 class LmdbTitlePairWorkTest {
 	private static final int KEYS = 8_225;
 	private static final String TITLE = "http://www.wikidata.org/prop/direct/P1476";

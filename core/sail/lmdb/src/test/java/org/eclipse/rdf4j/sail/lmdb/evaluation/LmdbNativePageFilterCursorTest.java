@@ -71,10 +71,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { 8192, 32769 })
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")

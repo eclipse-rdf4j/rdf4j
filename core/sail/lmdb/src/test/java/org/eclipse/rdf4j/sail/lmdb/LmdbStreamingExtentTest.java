@@ -40,6 +40,7 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbStreamingExtentTest {
@@ -499,6 +500,7 @@ class LmdbStreamingExtentTest {
 		}
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { 128, 256 })
 	@SetSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, value = "25")

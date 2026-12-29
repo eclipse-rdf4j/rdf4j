@@ -53,6 +53,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
 
@@ -64,6 +65,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+@RestoreSystemProperties
 class LmdbNativeValueRunAggregateTest {
 	// Exercise full-scan, dictionary and learned-page contracts without an earlier posting driver.
 	private static final String UNICODE_POSTINGS = "rdf4j.lmdb.adjacency.unicodePostings";

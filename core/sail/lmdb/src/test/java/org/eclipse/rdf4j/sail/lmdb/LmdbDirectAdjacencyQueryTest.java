@@ -56,7 +56,6 @@ import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
-import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
@@ -1976,27 +1975,31 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void admittedWorkerBindsCommittedAdjacencyDuringUncommittedWrite() throws Exception {
 		openPreferStore();
+		// A NONE flush can commit its chunk before the probe binds. Hold a synchronous removal until rollback.
+		backing.enableMultiThreading = false;
+		var writerReady = new CountDownLatch(1);
 		var releaseWriter = new CountDownLatch(1);
 		try (var executor = Executors.newSingleThreadExecutor()) {
 			Future<?> writer = null;
 			try (var dataset = dataset();
 					var source = dataset.source.openParallelSources(1)[0]) {
 				writer = executor.submit(() -> {
-					try (var connection = (SailRepositoryConnection) repo.getConnection()) {
-						connection.begin(IsolationLevels.NONE);
-						connection.remove(S1, P1, O1);
-						connection.getSailConnection().flush();
-						assertThat(releaseWriter.await(10, TimeUnit.SECONDS)).isTrue();
-						connection.rollback();
+					try (SailSink sink = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
+						try {
+							sink.deprecate(F.createStatement(S1, P1, O1));
+							writerReady.countDown();
+							assertThat(releaseWriter.await(10, TimeUnit.SECONDS)).isTrue();
+						} finally {
+							backing.rollback();
+						}
 					}
 					return null;
 				});
-				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-				while (!direct.writeTransactionBlocksAdjacency()) {
-					assertThat(System.nanoTime()).as("the writer must dirty the store before the worker binds")
-							.isLessThan(deadline);
-					Thread.onSpinWait();
-				}
+				assertThat(writerReady.await(5, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.storeTxnDirtyFlag()).as("the removal must still be uncommitted").isTrue();
+				assertThat(direct.writeTransactionBlocksAdjacency())
+						.as("the writer must dirty the store before the worker binds")
+						.isTrue();
 				try (var worker = source.newProbe();
 						var adjacency = worker.adjacency(p1, true)) {
 					assertThat(adjacency).as("the worker still owns the original committed snapshot").isNotNull();

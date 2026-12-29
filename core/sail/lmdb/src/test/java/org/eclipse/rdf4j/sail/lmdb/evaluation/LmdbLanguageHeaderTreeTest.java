@@ -30,10 +30,12 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated("Changes the Janino compiler properties")
 class LmdbLanguageHeaderTreeTest {
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(strings = { "irKernel", "irKernelInterpreted", "irAggregate", "irAggregateInterpreted" })
 	@DefaultLocale("en")

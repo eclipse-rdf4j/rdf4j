@@ -81,6 +81,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	private record SparseWindowUsage(long counters, long publication, long scratch) {
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@CsvSource({ "8192", "400" })
 	@SetSystemProperty(key = "rdf4j.query.breaker.warn.free.mb", value = "1")
@@ -218,6 +219,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		return Long.parseLong(line.split(" " + name + "=")[1].split(" ")[0]);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@CsvSource({ "true", "false" })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
@@ -827,6 +829,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@CsvSource({ "0,false", "1,false", "4,true", "4,false" })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "4")
@@ -992,6 +995,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@CsvSource({ "inline", "missing", "unavailable" })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")

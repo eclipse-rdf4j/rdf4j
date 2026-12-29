@@ -24,10 +24,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+@RestoreSystemProperties
 class LmdbLexicalAnchorSaturationTest {
 	private static final int LIMIT = 1 << 18;
 

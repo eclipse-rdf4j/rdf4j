@@ -45,11 +45,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @ResourceLock(Resources.LOCALE)
 class LmdbNativeContainsPairTest {
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@CsvSource({ "irKernel,||", "irKernelInterpreted,||", "irKernel,&&", "irKernelInterpreted,&&" })
 	@DefaultLocale("en")

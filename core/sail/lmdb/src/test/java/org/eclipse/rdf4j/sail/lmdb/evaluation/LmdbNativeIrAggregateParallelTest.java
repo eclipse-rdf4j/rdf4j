@@ -74,6 +74,7 @@ import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 import jdk.jfr.Recording;
@@ -1101,6 +1102,7 @@ class LmdbNativeIrAggregateParallelTest {
 		assertAllExecutionRungs(DUPLICATE_DOMAIN_QUERY);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(strings = { "irKernelParallel", "irKernelParallelInterpreted", "irAggregateParallel",
 			"irAggregateParallelInterpreted" })

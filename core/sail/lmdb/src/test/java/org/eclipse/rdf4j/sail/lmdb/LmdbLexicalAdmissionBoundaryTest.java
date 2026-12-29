@@ -29,6 +29,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -116,6 +117,7 @@ class LmdbLexicalAdmissionBoundaryTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@CsvSource({ "262143,false", "262144,true", "262145,true" })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "false")

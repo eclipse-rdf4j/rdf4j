@@ -49,10 +49,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @DefaultLocale("en")
 class LmdbGeneratedFoldedProbeTest {
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")

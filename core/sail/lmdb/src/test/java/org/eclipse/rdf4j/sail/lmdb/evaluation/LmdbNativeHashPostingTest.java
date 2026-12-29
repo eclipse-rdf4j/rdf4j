@@ -40,6 +40,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -49,6 +50,7 @@ class LmdbNativeHashPostingTest {
 	private static final String SELECT = "SELECT ?item ?label WHERE { ?item <urn:member> <urn:company> . "
 			+ "?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(strings = { "irKernelInterpreted", "irKernel" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")

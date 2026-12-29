@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalRegexCoverageTest {
@@ -40,6 +41,7 @@ class LmdbLexicalRegexCoverageTest {
 						.setDirectAdjacencyMaxBytes(256L << 20));
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(strings = { "memory", "auto", "irKernel", "irKernelInterpreted" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
@@ -83,6 +85,7 @@ class LmdbLexicalRegexCoverageTest {
 		}
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(strings = { "memory", "auto", "irKernel", "irKernelInterpreted" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
