@@ -1461,8 +1461,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (mixedRegions == null || !mixedRegions.unicode() || needle.length() <= 3) {
 			return null;
 		}
-		return mixedRegions.cheaperWindow(needle, checkpoint, driver.entries(), driver.minimumReads(),
+		long ids = driver.entries();
+		var window = mixedRegions.cheaperWindow(needle, checkpoint, ids, driver.minimumReads(),
 				driverSortUnits(driver));
+		if (window == null || driver.extended()) {
+			return window;
+		}
+		// A single ordered driver checks its tail once, without sorting or rereading newer batches.
+		// Allow one bounded lookup per avoided candidate. Check order only if it changes the choice.
+		var price = window.profile();
+		long steps = POSTING_LIMIT + (ids - price.maximumIds()) * searchDepth(POSTING_LIMIT);
+		return (price.minimumReads() > ids || price.searchSteps() > steps) && driver.ordered() ? null : window;
 	}
 
 	private static long driverSortUnits(Posting driver) {

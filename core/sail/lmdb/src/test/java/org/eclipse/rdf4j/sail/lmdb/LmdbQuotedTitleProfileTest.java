@@ -23,6 +23,7 @@ import java.util.BitSet;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -206,6 +207,75 @@ class LmdbQuotedTitleProfileTest {
 			assertTrue(actual <= selected.maximumIds());
 			assertTrue(actual <= prefix.maximumIds(), "the complete supplementary window must bound the scan");
 			assertTrue(selected.maximumIds() <= prefix.maximumIds());
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	void orderedFoldedScanAvoidsBroadQuoteButKeepsSelectiveWindow() {
+		int roots = 11_573;
+		// The middle case pays more steps than a tail check but still avoids 1,573 lookups.
+		for (int quoted : new int[] { 3, 10_000, roots - 1 }) {
+			var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+			try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 262_144)) {
+				for (int i = 1; i <= roots; i++) {
+					add(index, i, i <= quoted ? QUOTED : "other");
+				}
+				index.sealWorker();
+				index.finishPublication();
+				var common = index.profile("The", false);
+				var prefix = index.profile(PREFIX, false);
+				var selected = index.profile(QUOTED, false);
+				assertEquals(roots, common.maximumIds());
+				assertEquals(roots, common.minimumReads());
+				assertEquals(0, common.sortUnits());
+				assertEquals(quoted, prefix.maximumIds());
+				var telemetry = new LmdbPostingTelemetry();
+				var seen = new BitSet();
+				try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+					var stream = index.candidateBatches(QUOTED, false, null);
+					long[] batch = new long[4096];
+					for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+						assertTrue(n > 0);
+						for (int i = 0; i < n; i++) {
+							int ordinal = Math.toIntExact(ValueIds.referenceOrdinal(batch[i]));
+							assertFalse(seen.get(ordinal));
+							seen.set(ordinal);
+						}
+					}
+				}
+				var report = new SingletonSet();
+				report.setRuntimeTelemetryEnabled(true);
+				telemetry.report(report);
+				boolean selective = quoted < roots - 1;
+				int expected = selective ? quoted : roots;
+				assertEquals(selective ? prefix : common, selected);
+				assertEquals(expected, seen.cardinality());
+				assertEquals(expected + 1, seen.nextClearBit(1));
+				assertEquals(selective ? 1L : -1L, report.getLongMetricActual("lexicalSegmentPostingCursorsActual"));
+				assertEquals(selective ? -1L : 1L, report.getLongMetricActual("lexicalTrigramPostingCursorsActual"));
+				assertEquals(selective ? quoted : -1L, report.getLongMetricActual("lexicalSegmentPostingIdsActual"));
+				assertEquals(selective ? -1L : roots, report.getLongMetricActual("lexicalTrigramPostingIdsActual"));
+			}
+			assertEquals(0L, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void unorderedFoldedScanKeepsOriginalMixedWindowBudget() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 262_144)) {
+			for (int i = 11_573; i > 0; i--) {
+				add(index, i, i == 1 ? "other" : QUOTED);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			var common = index.profile("The", false);
+			assertTrue(common.minimumReads() > common.maximumIds());
+			assertTrue(common.sortUnits() > 0);
+			var prefix = index.profile(PREFIX, false);
+			assertEquals(11_572, prefix.maximumIds());
+			assertEquals(prefix, index.profile(QUOTED, false));
 		}
 		assertEquals(0L, account.totalChargedBytes());
 	}
