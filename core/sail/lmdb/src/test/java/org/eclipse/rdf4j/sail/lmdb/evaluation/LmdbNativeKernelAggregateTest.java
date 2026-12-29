@@ -716,6 +716,14 @@ public class LmdbNativeKernelAggregateTest {
 	}
 
 	@Test
+	public void invalidIntegerHavingDoesNotBecomeAnExactKernelGuard() {
+		String query = HAVING_GROUPED_QUERY.replace("> 1", "> \"-1\"^^<" + XSD.UNSIGNED_BYTE + ">");
+		assertTrue(genericRows(query).isEmpty(), "ill-typed HAVING must reject every group");
+		assertAggregateExecutor(List.of(), query);
+		assertEquals(0L, KernelExecutionTestAccess.havingSinks());
+	}
+
+	@Test
 	public void nonCountHavingKeepsTheKernelWithoutSinking() {
 		List<String> expected = genericRows(HAVING_SUM_QUERY);
 		assertFalse(expected.isEmpty(), "fixture must keep at least one group past the SUM guard");

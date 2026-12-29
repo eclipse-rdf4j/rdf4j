@@ -28,9 +28,7 @@ import java.util.Set;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
-import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -252,34 +250,19 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			return null;
 		}
 		String variable = rangeVariable(compare.getLeftArg());
-		Value constant = constantValue(compare.getRightArg());
-		if (variable == null || constant == null) {
+		ValueExpr constant = compare.getRightArg();
+		if (variable == null) {
 			variable = rangeVariable(compare.getRightArg());
-			constant = constantValue(compare.getLeftArg());
+			constant = compare.getLeftArg();
 			operator = reverseRangeOperator(operator);
 		}
 		if (variable == null || constant == null) {
 			return null;
 		}
-		Long integer = orderedIntegerConstant(constant);
-		return integer == null ? null : new OrderedRangeFilter(variable, operator, integer);
-	}
-
-	private Long orderedIntegerConstant(Value value) {
-		if (!(value instanceof Literal)) {
-			return null;
-		}
-		Literal literal = (Literal) value;
-		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (datatype == null || !datatype.isIntegerDatatype()) {
-			return null;
-		}
-		try {
-			long integer = literal.integerValue().longValueExact();
-			return integer >= -ValueIds.ORDERED_BIAS && integer < ValueIds.ORDERED_BIAS ? integer : null;
-		} catch (ArithmeticException | IllegalArgumentException ignored) {
-			return null;
-		}
+		Long integer = LmdbNativeScalarExpressionCompiler.exactLongIntegerConstant(constant);
+		return integer != null && integer >= -ValueIds.ORDERED_BIAS && integer < ValueIds.ORDERED_BIAS
+				? new OrderedRangeFilter(variable, operator, integer)
+				: null;
 	}
 
 	private boolean orderedRangeOperator(Compare.CompareOp operator) {

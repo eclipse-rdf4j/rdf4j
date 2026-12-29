@@ -29,8 +29,6 @@ import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
-import org.eclipse.rdf4j.model.Literal;
-import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -1550,19 +1548,7 @@ final class LmdbNativeKernelLowering {
 	}
 
 	private static Long exactIntegerConstant(ValueExpr expr) {
-		if (!(expr instanceof ValueConstant) || !(((ValueConstant) expr).getValue() instanceof Literal)) {
-			return null;
-		}
-		Literal literal = (Literal) ((ValueConstant) expr).getValue();
-		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (datatype == null || !datatype.isIntegerDatatype()) {
-			return null;
-		}
-		try {
-			return literal.integerValue().longValueExact();
-		} catch (ArithmeticException | IllegalArgumentException ignored) {
-			return null;
-		}
+		return expr instanceof ValueConstant ? LmdbNativeScalarExpressionCompiler.exactLongIntegerConstant(expr) : null;
 	}
 
 	private static Compare.CompareOp reverseCompare(Compare.CompareOp op) {
@@ -2088,6 +2074,7 @@ final class LmdbNativeKernelLowering {
 				}
 			}
 			int[] columnsBefore = slotColumn.clone();
+			int[] depthsBefore = slotColumnDepth.clone();
 			long assuredBefore = assuredMask;
 			// Give the arm a lexical depth even when its first operation is only a guard over an outer column. This
 			// makes that guard harvestable instead of letting it escape beside the outer producer.
@@ -2115,7 +2102,10 @@ final class LmdbNativeKernelLowering {
 				return false;
 			}
 			for (int slot = 0; slot < slotColumn.length; slot++) {
-				if (columnsBefore[slot] < 0 && slotColumn[slot] >= 0) {
+				if (columnsBefore[slot] >= 0) {
+					// The arm may have written this column again at a depth that was just harvested.
+					slotColumnDepth[slot] = depthsBefore[slot];
+				} else if (slotColumn[slot] >= 0) {
 					optionalColMask |= 1L << slotColumn[slot];
 					slotColumnDepth[slot] = homeDepth;
 				}
