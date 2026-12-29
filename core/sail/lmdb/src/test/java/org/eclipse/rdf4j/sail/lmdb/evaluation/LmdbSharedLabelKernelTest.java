@@ -230,6 +230,66 @@ class LmdbSharedLabelKernelTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted", "auto" })
+	void shortPeerKeepsOnlyUsefulLengthChecks(String route, @TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.SELECTED)
+				.setDirectAdjacencyPredicates(List.of(Values.iri("urn:label")))
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var member = vf.createIRI("urn:member");
+			var company = vf.createIRI("urn:company");
+			var label = vf.createIRI("urn:label");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 440; i++) {
+					connection.add(vf.createIRI("urn:i" + i), member, company);
+				}
+				// The stride permutes the labels independently of subject order. A short plane
+				// can still reject on length even without a complete scalar group.
+				for (int i = 0; i < 17 * 1024; i++) {
+					int index = (i * 4099) % (17 * 1024);
+					String text = index == 439 ? "Blue HeLmEt Corporation" : "other " + i;
+					connection.add(vf.createIRI("urn:i" + index), label, vf.createLiteral(text, "en"));
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String text = """
+					SELECT * WHERE {
+						?item <urn:member> <urn:company> . ?item <urn:label> ?label . ?peer <urn:label> ?label .
+						FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) FILTER(LANG(?label) = 'en')
+					} LIMIT 100
+					""";
+			String longer = text.replace("helmet", "helmet corporation");
+			var control = verifyLate(actual, longer, reference(generic, longer), route, reporter);
+			assertThat(metric(control.toGenericPlanNode(), "lexicalMembershipRowsActual")).isGreaterThan(100L);
+			var expected = reference(generic, text);
+			assertThat(expected).hasSize(1);
+			var work = verifyLate(actual, text, expected, route, reporter);
+			assertThat(work.toString())
+					.contains("nativeExecutionPath=" + (route.equals("auto") ? "irKernel" : route) + ",");
+			var plan = work.toGenericPlanNode();
+			assertThat(metric(plan, "nativeIrScanOpensActual")).isEqualTo(1L);
+			assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isEqualTo(440L);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(metric(plan, "lexicalMembershipProbesActual")).as(route).isNull();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private static Explanation verifyLate(SailRepositoryConnection actual, String text, List<BindingSet> expected,
 			String route, TestReporter reporter) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);

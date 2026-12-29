@@ -141,6 +141,26 @@ class LmdbScalarMaskGapTest {
 	}
 
 	@Test
+	void shortPlaneKeepsLastPageLengthRejectionWithoutScalarGroups() {
+		for (int pages : new int[] { 17, 63 }) {
+			try (var table = LmdbPageSummaries.create(1, account)) {
+				var words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+				words[1] = -2;
+				words[5] = 1;
+				for (int page = 0; page < pages; page++) {
+					words[4] = page == pages - 1 ? 6 : 8;
+					assertThat(table.install(1, pages, page, words, 0)).isTrue();
+				}
+				var plane = table.plane(1);
+				assertThat(plane.mayExcludeFolded(6)).isFalse();
+				assertThat(plane.mayExcludeFolded(7)).isTrue();
+				assertThat(plane.maskGap(pages - 1, new int[] { 7 << 16, ScalarPairs.hash('B', 'e') }, 1)).isOne();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void shortShardAndGroupBypassGeneratedWordComparisons() {
 		var domain = mock(KeyDomain.class);
 		when(domain.pageCount()).thenReturn(192L);

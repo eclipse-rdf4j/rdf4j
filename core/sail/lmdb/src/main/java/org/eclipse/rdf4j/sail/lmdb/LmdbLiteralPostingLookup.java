@@ -26,4 +26,17 @@ public final class LmdbLiteralPostingLookup {
 	public static LongUnaryOperator borrow(NativeAdjacency view) {
 		return view instanceof LmdbDirectNativeAdjacency direct ? direct.literalPostingLookup() : null;
 	}
+
+	/** Admission hint for a single folded mask on a pinned peer. Never certifies a match or a miss. */
+	public static boolean mayExcludeFolded(NativeAdjacency view, int minimum) {
+		if (!(view instanceof LmdbObjectSummaryAdjacency local) || local.base == null) {
+			return true;
+		}
+		long pages = local.basePages();
+		if (pages <= 0 || pages >= NativeAdjacency.LEXICAL_GROUP_PAGES) {
+			return true;
+		}
+		var facts = local.base.eager(local.summaryOrdinal(), local.plane);
+		return facts == null || facts.pages != pages || facts.mayExcludeFolded(minimum);
+	}
 }

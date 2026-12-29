@@ -1999,6 +1999,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return sharedMasks == null ? firstSlot : sharedMasks.firstSlot;
 		}
 
+		// Below one complete group a fresh plane has no scalar masks. Shared or restored masks
+		// can still prune. Otherwise maskGap can only reject by the resident page length bound.
+		boolean mayExcludeFolded(int minimum) {
+			if (pages >= GROUP || sharedMasks != null || prefixes != null) {
+				return true;
+			}
+			var block = block(0);
+			if (block != null) {
+				for (int page = 0; page < pages; page++) {
+					if (minimum > block.pageLongest(page)) {
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
 		// Use the same per-page literal length proof as maskGap. Skip remapped coverage
 		// entirely for pricing. No hash probes or cross-shard extrapolation are needed.
 		boolean shorterThan(long first, int count, int minimum) {

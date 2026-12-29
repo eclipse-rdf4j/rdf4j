@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.sail.lmdb.LmdbLiteralPostingLookup;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
@@ -688,7 +689,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (peerMemory != null) {
 				peerMask = LmdbNativeStructuralFilter.exclusionMask(hook.source.filter, hook.argSlots[0], peerMemory);
 			}
-			if (peerMask == null) {
+			if (peerMask == null || peerMask.folded() != null
+					&& !LmdbLiteralPostingLookup.mayExcludeFolded(peerView, peerMask.folded().minimumLength())) {
 				retirePeer();
 				return false;
 			}

@@ -466,6 +466,10 @@ final class NativeFoldedProbe {
 		}
 	}
 
+	int minimumLength() {
+		return NativeLexicalProbe.minimumLength(lower.header);
+	}
+
 	static int minimumLength(Recipe recipe) {
 		int[] words = encode(recipe);
 		return words == null ? 0 : words[rawEnd(words) + 1] >>> 16;
