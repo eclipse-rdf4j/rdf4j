@@ -5756,6 +5756,10 @@ final class LmdbNativePackedFtree {
 			if (valid && Long.compareUnsigned(value, target) >= 0) {
 				return true;
 			}
+			if (offset >= size) {
+				valid = false;
+				return false;
+			}
 			// Prefer finishing inside the staged window before paying for a cursor-side seek.
 			long windowEnd = windowBase + windowLength;
 			if (neighborWindow != null && offset >= windowBase && offset < windowEnd
