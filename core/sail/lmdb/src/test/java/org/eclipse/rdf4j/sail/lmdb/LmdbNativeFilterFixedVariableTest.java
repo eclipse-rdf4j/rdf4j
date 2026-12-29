@@ -197,6 +197,54 @@ class LmdbNativeFilterFixedVariableTest {
 				"a=n1 c=n1 d=d2 k=false m=m2 t=t2", "a=n1 c=n1 d=d3 k=false m=m3 t=t3");
 	}
 
+	/** Something has a :lead, so an EXISTS that leaves ?t open is true for every solution of the inner OPTIONAL. */
+	@Test
+	void existsInANestedOptionalDoesNotReadAVariableThatOnlyTheOuterGroupBinds() {
+		String[] all = { "d=d1 m=m1 t=t1", "d=d2 m=m2 t=t2", "d=d3 m=m3 t=t3" };
+		String outer = "{ ?d :works ?t . OPTIONAL { ?d :email ?m . OPTIONAL { ";
+		String exists = "EXISTS { ?t :lead ?z }";
+		for (String filter : List.of("NOT " + exists, "(?b = :o1 || NOT " + exists + ")",
+				"(IF(" + exists + ", ?b = :o1, ?b != :o1))")) {
+			for (String pattern : List.of("?a :u ?b . ", "?a :u ?b . ?b :of ?o . ",
+					"{ ?a :u ?b } UNION { ?x :next ?b } ", "?a :u ?b . OPTIONAL { ?b :of ?o } ")) {
+				String body = outer + pattern + "FILTER " + filter + " } } }";
+				assertRows("SELECT * " + body, all);
+				assertRows("SELECT (COUNT(*) AS ?n) " + body, "n=3");
+			}
+		}
+		for (String filter : List.of(exists, "(?b = :o1 || " + exists + ")", "(IF(" + exists
+				+ ", ?b != :o1, ?b = :o1))")) {
+			assertRows("SELECT ?d (COUNT(*) AS ?n) " + outer + "?a :u ?b . FILTER " + filter + " } } } GROUP BY ?d",
+					"d=d1 n=3", "d=d2 n=3", "d=d3 n=3");
+		}
+		// The left side of the inner OPTIONAL binds ?t here, so the condition does read it.
+		assertRows("SELECT * { ?m :of ?o . OPTIONAL { ?d :works ?t . OPTIONAL { ?a :self ?x . FILTER NOT " + exists
+				+ " } } }", "d=d1 m=b1 o=o1 t=t1", "d=d2 m=b1 o=o1 t=t2", "a=n1 d=d3 m=b1 o=o1 t=t3 x=n1",
+				"d=d1 m=b2 o=o2 t=t1", "d=d2 m=b2 o=o2 t=t2", "a=n1 d=d3 m=b2 o=o2 t=t3 x=n1");
+	}
+
+	/** The sub-select does not project ?d, so its ?d is another variable than the ?d around it. */
+	@Test
+	void subselectInAnOptionalHidesItsFixedVariable() {
+		String outer = "{ ?d :works ?t . OPTIONAL { ?t :lead ?l . ";
+		String pattern = "{ ?d :email ?e . FILTER(?d = :d2) }";
+		String[] rows = { "d=d1 e=m2 l=x1 t=t1", "d=d2 e=m2 l=x2 t=t2", "d=d3 t=t3" };
+		for (String subselect : List.of("SELECT ?e " + pattern, "SELECT DISTINCT ?e " + pattern,
+				"SELECT ?e " + pattern + " ORDER BY ?e LIMIT 1",
+				"SELECT (MAX(?f) AS ?e) { ?d :email ?f . FILTER(?d = :d2) }",
+				"SELECT ?e { { SELECT ?e " + pattern + " } }")) {
+			String body = outer + "{ " + subselect + " } } }";
+			assertRows("SELECT * " + body, rows);
+			assertRows("SELECT (COUNT(?e) AS ?n) " + body, "n=2");
+		}
+		// The outer sub-select projects ?d, the one inside it does not.
+		assertRows("SELECT * " + outer + "{ SELECT ?d ?e { ?d :email ?m . OPTIONAL { ?x :self ?y . { SELECT ?e "
+				+ pattern + " } } } } } }", rows);
+		// A projected ?d is the variable of the outer group, so it does join.
+		assertRows("SELECT * " + outer + "{ SELECT ?d ?e " + pattern + " } } }", "d=d1 t=t1", "d=d2 e=m2 l=x2 t=t2",
+				"d=d3 t=t3");
+	}
+
 	@Test
 	void optionalConditionReadsTheLeftValueWhenItsInnerOptionalHasNoMatch() {
 		String left = "{ { ?d :works ?t } UNION { ?d :self ?x } ";

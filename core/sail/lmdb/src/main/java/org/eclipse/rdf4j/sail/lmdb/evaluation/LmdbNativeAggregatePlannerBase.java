@@ -1159,13 +1159,14 @@ abstract class LmdbNativeAggregatePlannerBase {
 	/** Whether an expression of the OPTIONAL's right operand can read {@code name} before that operand binds it. */
 	boolean optionalObservesUnbound(LeftJoin leftJoin, String name) {
 		TupleExpr operand = leftJoin.getRightArg();
-		if (needsOuterValue(operand, name)) {
+		// The left operand does not bind the name either, so only an operand inside the right one can supply it.
+		if (needsOuterValue(operand, name, false, false, false)) {
 			return false;
 		}
 		Set<String> hidden = Set.of(name);
 		return leftJoin.hasCondition()
 				&& expressionObservesHidden(leftJoin.getCondition(), operand.getAssuredBindingNames(), hidden)
-				|| observesUnbound(operand, name);
+				|| containsUnsafeScopeChange(operand, Set.of(), Set.of(), hidden, true);
 	}
 
 	/** Whether an OPTIONAL or MINUS in {@code operand} compares {@code name} when only some solutions bind it. */
@@ -1214,64 +1215,73 @@ abstract class LmdbNativeAggregatePlannerBase {
 			}
 			child = parent;
 		}
-		return needsOuterValue(operand, name, joined, false);
+		return needsOuterValue(operand, name, joined, true, false);
 	}
 
 	/**
 	 * Whether {@code filter} reads {@code name} from around its operand. The optimizer records what a filter can read
 	 * when it moves the filter into another scope.
 	 *
-	 * @param joined the answer if neither the filter nor its place in the tree shows it
+	 * @param joined   the answer if neither the filter nor its place in the tree shows it
+	 * @param supplied whether an operand evaluated before the filter can bind {@code name}
 	 */
-	private static boolean readsFromOutside(Filter filter, String name, boolean joined) {
+	private static boolean readsFromOutside(Filter filter, String name, boolean joined, boolean supplied) {
 		if (filter.getArg().getBindingNames().contains(name)) {
 			return joined;
 		}
 		ConditionBindingScope recorded = filter.getConditionBindingScope();
 		if (!recorded.isAuto()) {
-			return recorded.allows(name);
+			// The record also lists names from beyond an OPTIONAL that its condition cannot read.
+			return supplied && recorded.allows(name);
 		}
 		ConditionBindingScope resolved = FilterBindingScope.resolve(filter);
-		// An EXISTS also lists the names of its own pattern, wherever they are bound.
-		return resolved.retainsAllBindings() || filter.getCondition() instanceof Exists ? joined
-				: resolved.allows(name);
+		if (resolved.retainsAllBindings()
+				|| LmdbNativeAggregateFilterCompiler.containsExists(filter.getCondition())) {
+			// An EXISTS also lists the names of its own pattern, wherever they are bound.
+			return joined;
+		}
+		return resolved.allows(name);
 	}
 
 	/**
-	 * @param joined whether the scope of {@code node} joins it with an operand that binds {@code name}
-	 * @param arm    whether {@code node} is the top of a UNION arm. A filter that is moved into the arms can end up
-	 *               below the scope mark of an arm, whereas one that was written inside the arm carries the mark
-	 *               itself.
+	 * @param joined   whether the scope of {@code node} joins it with an operand that binds {@code name}
+	 * @param supplied whether an operand around {@code node} can bind {@code name}, whatever its scope
+	 * @param arm      whether {@code node} is the top of a UNION arm. A filter that is moved into the arms can end up
+	 *                 below the scope mark of an arm, whereas one that was written inside the arm carries the mark
+	 *                 itself.
 	 */
-	private boolean needsOuterValue(TupleExpr node, String name, boolean joined, boolean arm) {
+	private boolean needsOuterValue(TupleExpr node, String name, boolean joined, boolean supplied, boolean arm) {
 		if (node instanceof Union union) {
-			return needsOuterValue(union.getLeftArg(), name, joined, true)
-					|| needsOuterValue(union.getRightArg(), name, joined, true);
+			return needsOuterValue(union.getLeftArg(), name, joined, supplied, true)
+					|| needsOuterValue(union.getRightArg(), name, joined, supplied, true);
 		}
 		boolean marked = TupleExprs.isVariableScopeChange(node);
 		boolean sameScope = joined && (!marked || arm && !(node instanceof Filter));
 		if (node instanceof Join join) {
 			TupleExpr left = join.getLeftArg();
 			TupleExpr right = join.getRightArg();
-			return needsOuterValue(left, name, sameScope || right.getBindingNames().contains(name), false)
-					|| needsOuterValue(right, name, sameScope || left.getBindingNames().contains(name), false);
+			boolean leftBinds = left.getBindingNames().contains(name);
+			boolean rightBinds = right.getBindingNames().contains(name);
+			return needsOuterValue(left, name, sameScope || rightBinds, supplied || rightBinds, false)
+					|| needsOuterValue(right, name, sameScope || leftBinds, supplied || leftBinds, false);
 		}
 		if (node instanceof Filter filter) {
-			return readsFromOutside(filter, name, sameScope)
+			return readsFromOutside(filter, name, sameScope, supplied)
 					&& expressionObservesHidden(filter.getCondition(), filter.getArg().getAssuredBindingNames(),
 							Set.of(name))
-					|| needsOuterValue(filter.getArg(), name, sameScope, arm && !marked);
+					|| needsOuterValue(filter.getArg(), name, sameScope, supplied, arm && !marked);
 		}
 		if (node instanceof Extension extension) {
-			return needsOuterValue(extension.getArg(), name, sameScope, arm && !marked);
+			return needsOuterValue(extension.getArg(), name, sameScope, supplied, arm && !marked);
 		}
 		if (node instanceof LeftJoin leftJoin) {
-			return needsOuterValue(leftJoin.getLeftArg(), name, sameScope, false)
-					|| needsOuterValue(leftJoin.getRightArg(), name, false, false);
+			return needsOuterValue(leftJoin.getLeftArg(), name, sameScope, supplied, false)
+					|| needsOuterValue(leftJoin.getRightArg(), name, false,
+							leftJoin.getLeftArg().getBindingNames().contains(name), false);
 		}
 		if (node instanceof Difference difference) {
-			return needsOuterValue(difference.getLeftArg(), name, sameScope, false)
-					|| needsOuterValue(difference.getRightArg(), name, false, false);
+			return needsOuterValue(difference.getLeftArg(), name, sameScope, supplied, false)
+					|| needsOuterValue(difference.getRightArg(), name, false, false, false);
 		}
 		return false;
 	}

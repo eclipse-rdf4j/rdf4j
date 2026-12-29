@@ -172,6 +172,23 @@ public class TupleExprsTest {
 		}
 	}
 
+	@Test
+	public void subqueryObservesALocalVariableThatItsFilterHasFixed() {
+		Var fixed = Var.of("s", f.createIRI("http://example.org/s"));
+		for (Var subject : List.of(Var.of("s"), fixed)) {
+			assertThat(observesInjectedSubject(subject, "o")).isTrue();
+			assertThat(observesInjectedSubject(subject, "s")).as("projected").isFalse();
+		}
+		assertThat(observesInjectedSubject(fixed.withApiInputOrigin(), "o")).as("initial binding").isFalse();
+		assertThat(observesInjectedSubject(Var.of("s", fixed.getValue(), true, true), "o")).as("constant").isFalse();
+	}
+
+	private static boolean observesInjectedSubject(Var subject, String projected) {
+		TupleExpr subquery = new Projection(new StatementPattern(subject.clone(), Var.of("p"), Var.of("o")),
+				new ProjectionElemList(new ProjectionElem(projected)), true);
+		return TupleExprs.subqueryObservesInjectedBindings(new Join(join(), subquery), Set.of("s"));
+	}
+
 	private static Service service(TupleExpr body) {
 		return new Service(Var.of("endpoint"), body, "", Map.of(), null, false);
 	}
