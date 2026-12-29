@@ -1590,6 +1590,46 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
+		// Selected request IDs are probed once each, so all edges for one request are adjacent.
+		// A term's occurrence mask names physical edges. Each edge in turn names the original
+		// VALUES rows, including distinct payloads for duplicate request IDs.
+		private static final class SelectedRows {
+			static final long BYTES = 256L + Long.SIZE * (Long.BYTES + Byte.BYTES) + MAX_TERMS * Long.BYTES;
+			final ValuesRow[] entries;
+			final long[] matches = new long[Long.SIZE];
+			final byte[] terms = new byte[Long.SIZE];
+			final long[] copies = new long[MAX_TERMS];
+			int edges;
+			int total;
+			long pending;
+
+			SelectedRows(ValuesRow[] entries) {
+				this.entries = entries;
+			}
+
+			int groups(int[] keys, long[] rows, long[] weights) {
+				int end = 0;
+				for (int edge = 0; edge < edges;) {
+					long mask = matches[edge];
+					long weight = 0;
+					do {
+						weight = Math.addExact(weight, weights[terms[edge++]]);
+					} while (edge < edges && matches[edge] == mask);
+					if (weight != 0) {
+						for (long bits = mask; bits != 0; bits &= bits - 1) {
+							var entry = entries[Long.numberOfTrailingZeros(bits)];
+							for (int key : keys) {
+								rows[end++] = selectedValue(entry, key);
+							}
+							rows[end++] = weight;
+						}
+					}
+				}
+				return end;
+			}
+		}
+
+		private final SelectedRows selectedRows;
 		private final boolean weightedRequests;
 		private final long[] occurrences;
 		private final int requestSlot;
@@ -1613,7 +1653,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private NeedleValues(RowState row, PatternPlan pattern, NativeBooleanFilter filter, int slot,
 				int requestSlot, int payloadSlot, int tailSlot, Reservation memory, boolean weightedRequests,
-				ValuesRow[] large, int capacity) {
+				ValuesRow[] large, int capacity, ValuesPlan selected) {
 			this.row = row;
 			this.pattern = pattern;
 			this.filter = filter;
@@ -1624,11 +1664,13 @@ final class LmdbNativeLexicalCandidates {
 			occurrences = new long[capacity];
 			lists = new LmdbNativeLexicalCandidates[capacity];
 			linked = large == null ? null : new ValueLinks(large, capacity);
-			requests = requestSlot < 0 || weightedRequests || linked != null ? null : new long[Long.SIZE];
+			selectedRows = selected == null || weightedRequests ? null : new SelectedRows(selected.rows);
+			boolean borrowed = weightedRequests || linked != null || selectedRows != null;
+			requests = requestSlot < 0 || borrowed ? null : new long[Long.SIZE];
 			this.payloadSlot = payloadSlot;
-			payloads = payloadSlot < 0 || weightedRequests || linked != null ? null : new long[Long.SIZE];
+			payloads = payloadSlot < 0 || borrowed ? null : new long[Long.SIZE];
 			this.tailSlot = tailSlot;
-			tails = tailSlot < 0 || weightedRequests || linked != null ? null : new long[Long.SIZE];
+			tails = tailSlot < 0 || borrowed ? null : new long[Long.SIZE];
 			this.memory = memory;
 		}
 
@@ -1837,11 +1879,24 @@ final class LmdbNativeLexicalCandidates {
 							? values.rows
 							: null;
 			int capacity = source instanceof ValuesPlan values ? termCapacity(values.rows.length) : MAX_TERMS;
+			if (prefix == null && source instanceof PatternPlan requests) {
+				// A plain request edge needs two visible occurrences per term beyond the
+				// small-table allowance. Only COUNT can retain weights instead of request IDs.
+				int limit = weightedRequests ? MAX_REPEATED_TERMS : Long.SIZE / 2;
+				long rows = requests.population.predicateRows();
+				long keys = row.source.adjacencyKeyDomainCardinality(requests.p.constant, false).orElse(-1);
+				if (keys > limit || keys > MAX_TERMS && rows >= 0 && rows < 2 * keys) {
+					return null;
+				}
+				capacity = keys < 0 ? limit : Math.max(MAX_TERMS, (int) keys);
+			}
 			long bytes = 65536L + WORKSPACE_BYTES + 4096L * MAX_TERMS + 2L * LIMIT * Long.BYTES;
 			// Two longs, a list reference and up to two link indices per additional slot.
 			bytes += (capacity - MAX_TERMS) * 32L;
 			if (large != null) {
 				bytes += 256L + (long) large.length * Integer.BYTES;
+			} else if (selected != null && !weightedRequests) {
+				bytes += SelectedRows.BYTES;
 			} else if (!weightedRequests) {
 				int columns = (requestSlot < 0 ? 0 : 1) + (payloadSlot < 0 ? 0 : 1) + (tailSlot < 0 ? 0 : 1);
 				bytes += columns * (64L + Long.SIZE * Long.BYTES);
@@ -1855,7 +1910,7 @@ final class LmdbNativeLexicalCandidates {
 			Throwable primary = null;
 			try {
 				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, tailSlot, memory,
-						weightedRequests, large, capacity);
+						weightedRequests, large, capacity, selected);
 				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst(), lowerNeedle)) {
 					row.cursorCancellation().checkpointNow();
 					return null;
@@ -1925,7 +1980,11 @@ final class LmdbNativeLexicalCandidates {
 				}
 				terms[size++] = id;
 			}
-			if (linked != null) {
+			if (selectedRows != null) {
+				selectedRows.terms[occurrence] = (byte) term;
+				selectedRows.copies[term] += copies;
+				selectedRows.total += copies;
+			} else if (linked != null) {
 				linked.add(term, occurrence);
 			}
 			if (weightedRequests || linked != null) {
@@ -2071,38 +2130,23 @@ final class LmdbNativeLexicalCandidates {
 					}
 					long count = outgoing.size(run);
 					int copies = Long.bitCount(matches);
-					// Retain the 64-edge traversal budget. Only payload consumers need one slot per
-					// joined occurrence. COUNT can accumulate at most 64 * 64 copies per term.
-					if (count <= 0 || count > (Long.SIZE - used) / (weightedRequests ? 1 : copies)) {
+					// All consumers visit at most 64 physical edges, independent of table multiplicity.
+					if (count <= 0 || count > Long.SIZE - used) {
 						return false;
 					}
 					for (int i = 0; i < count; i++) {
 						long term = outgoing.neighborAt(run, i);
-						if (ValueIds.getIdType(term) != ValueIds.T_SHORTSTRING) {
+						if (ValueIds.getIdType(term) != ValueIds.T_SHORTSTRING || !addTerm(term, used, copies)) {
 							return false;
 						}
-						if (weightedRequests) {
-							if (!addTerm(term, used, copies)) {
-								return false;
-							}
-							used++;
-							continue;
+						if (selectedRows != null) {
+							selectedRows.matches[used] = matches;
 						}
-						for (long bits = matches; bits != 0; bits &= bits - 1) {
-							if (!addTerm(term, used)) {
-								return false;
-							}
-							requests[used] = request;
-							if (payloads != null) {
-								var entry = entries[Long.numberOfTrailingZeros(bits)];
-								payloads[used] = selectedValue(entry, payloadSlot);
-								if (tails != null) {
-									tails[used] = selectedValue(entry, tailSlot);
-								}
-							}
-							used++;
-						}
+						used++;
 					}
+				}
+				if (selectedRows != null) {
+					selectedRows.edges = used;
 				}
 				return size > 0;
 			}
@@ -2130,7 +2174,7 @@ final class LmdbNativeLexicalCandidates {
 					return false;
 				}
 				long keys = needles.keyCount();
-				if (keys <= 0 || keys > MAX_TERMS) {
+				if (keys <= 0 || keys > terms.length) {
 					return false;
 				}
 				int inputs = 0;
@@ -2146,7 +2190,7 @@ final class LmdbNativeLexicalCandidates {
 						return false;
 					}
 					long weight = needles.size(handle);
-					if (weight <= 0) {
+					if (weight <= 0 || keys > MAX_TERMS && weight == 1) {
 						return false;
 					}
 					if (weightedRequests && links == null) {
@@ -2231,7 +2275,7 @@ final class LmdbNativeLexicalCandidates {
 					scan -= tail == null ? edge : 2 * edge;
 				}
 			}
-			// Extend only direct VALUES tables where each additional posting can be reused.
+			// Extend only tables and plain request edges where every posting can be reused.
 			// Do not allocate the extra recipes until the complete input has qualified.
 			if (size > MAX_TERMS) {
 				for (int i = 0; i < size; i++) {
@@ -2319,6 +2363,9 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private long copies(int index) {
+			if (selectedRows != null) {
+				return selectedRows.copies[index];
+			}
 			return weightedRequests || linked != null ? occurrences[index] : Long.bitCount(occurrences[index]);
 		}
 
@@ -2376,7 +2423,7 @@ final class LmdbNativeLexicalCandidates {
 			if (capacity == 0 || capacity > (Integer.MAX_VALUE - 8) / (groups.length + 1)) {
 				return false;
 			}
-			// Stage at most one weight per VALUES row or 64 joined occurrences. Release the posting reservation before
+			// Stage at most one combined weight per VALUES row. Release the posting reservation before
 			// the normal group table claims its own arena and canonicalizes the RDF terms.
 			int width = groups.length + 1;
 			long bytes = 128L + (termCapacity(capacity) + (long) capacity * width) * Long.BYTES;
@@ -2390,9 +2437,11 @@ final class LmdbNativeLexicalCandidates {
 					if (cursor == null) {
 						return false;
 					}
-					// A label statement contributes at most once per request occurrence.
+					// Selected rows can each match several edges, even though their staged weights
+					// each occupy just one row. Bound the aggregate by the expanded multiplicity.
 					long quads = cursor.view.quadCount();
-					if (quads < 0 || quads > Long.MAX_VALUE / capacity) {
+					int occurrences = cursor.selectedRows == null ? capacity : cursor.selectedRows.total;
+					if (quads < 0 || quads > Long.MAX_VALUE / occurrences) {
 						return false;
 					}
 					rows = new long[capacity * width];
@@ -2420,6 +2469,10 @@ final class LmdbNativeLexicalCandidates {
 			long[] weights = new long[size];
 			while (advance()) {
 				weights[current] = Math.addExact(weights[current], lists[current].weight());
+			}
+			if (selectedRows != null) {
+				row.cursorCancellation().checkpointNow();
+				return selectedRows.groups(groups, rows, weights);
 			}
 			int end = 0;
 			for (int term = 0; term < size; term++) {
@@ -2484,9 +2537,14 @@ final class LmdbNativeLexicalCandidates {
 			mark = row.mark();
 			try {
 				int occurrence = occurrenceIndex(pending);
+				if (selectedRows != null && selectedRows.pending == 0) {
+					selectedRows.pending = selectedRows.matches[occurrence];
+				}
 				if (!row.bind(slot, terms[current]) || !row.bind(pattern.o.slot, list.id())
 						|| !row.bind(pattern.s.slot, subject)
-						|| linked != null && requestSlot >= 0 && !bindLinked(occurrence)
+						|| linked != null && requestSlot >= 0 && !bindEntry(linked.entries[occurrence])
+						|| selectedRows != null
+								&& !bindEntry(selectedRows.entries[Long.numberOfTrailingZeros(selectedRows.pending)])
 						|| requests != null && !row.bind(requestSlot, requests[occurrence])
 						|| payloads != null && !row.bind(payloadSlot, payloads[occurrence])
 						|| tails != null && !row.bind(tailSlot, tails[occurrence])) {
@@ -2496,6 +2554,12 @@ final class LmdbNativeLexicalCandidates {
 				restore();
 				throw failure;
 			}
+			if (selectedRows != null) {
+				selectedRows.pending &= selectedRows.pending - 1;
+				if (selectedRows.pending != 0) {
+					return true;
+				}
+			}
 			pending = pending == 0 ? 0 : nextOccurrence(pending);
 			if (pending == 0) {
 				remaining--;
@@ -2503,8 +2567,7 @@ final class LmdbNativeLexicalCandidates {
 			return true;
 		}
 
-		private boolean bindLinked(int occurrence) {
-			var entry = linked.entries[occurrence];
+		private boolean bindEntry(ValuesRow entry) {
 			for (int i = 0; i < entry.slots.length; i++) {
 				if (entry.slots[i] != slot && !row.bind(entry.slots[i], entry.values[i])) {
 					return false;

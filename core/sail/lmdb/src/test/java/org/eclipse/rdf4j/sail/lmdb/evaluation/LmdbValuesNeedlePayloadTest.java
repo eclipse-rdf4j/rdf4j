@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -263,9 +264,9 @@ class LmdbValuesNeedlePayloadTest {
 			String full = "VALUES (?request ?ticket) { " + "(<urn:r1> 1) ".repeat(31) + "(<urn:r2> 2) ";
 			check(data, full + "} " + edges, 255);
 			String overflow = full + "(<urn:r3> 3) } " + edges;
-			check(data, overflow, 258, PostingUse.COUNT_ONLY);
+			check(data, overflow, 258);
 			checkGrouped(data, "SELECT ?ticket (COUNT(*) AS ?n) WHERE { " + overflow + " } GROUP BY ?ticket", null,
-					false);
+					true);
 			String partial = "VALUES (?request ?ticket) { (<urn:r1> 1) (<urn:r2> UNDEF) } ";
 			decline(data, partial + edges, 15);
 			String shared = "VALUES (?request ?s) { (<urn:r1> <urn:a>) (<urn:r2> <urn:b>) } ";
@@ -293,14 +294,54 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	void streamsSelectedPayloadRowsByEdge(@TempDir File directory) {
+		withData(directory, data -> {
+			var values = new StringBuilder("VALUES (?ticket ?request ?tag) { ");
+			for (int i = 0; i < 64; i++) {
+				String request = i % 2 == 0 ? "r1" : "r2";
+				values.append("(")
+						.append(i)
+						.append(" <urn:")
+						.append(request)
+						.append("> 'tag")
+						.append(i % 3)
+						.append("'@en) ");
+			}
+			String table = values + "} ";
+			String body = table + SEARCH + LABEL + FILTER;
+			// Both request keys have two edges, through either repeated contexts or distinct terms.
+			check(data, body, 32 * (8 + 7));
+			checkGrouped(data, "SELECT ?ticket ?tag (COUNT(*) AS ?n) WHERE { " + body
+					+ " } GROUP BY ?ticket ?tag", null, true);
+			checkGrouped(data, "SELECT ?tag (COUNT(*) AS ?n) WHERE { " + body
+					+ " } GROUP BY ?tag", null, true);
+			checkGrouped(data, "SELECT ?needle (COUNT(*) AS ?n) WHERE { " + body
+					+ " } GROUP BY ?needle", null, false);
+			var previous = LmdbNativeHashJoin.queryMemoryOverride;
+			try {
+				var budget = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				assertThat(earlyClose(data, table + SEARCH, "ticket", budget))
+						.isEqualTo(earlyClose(data, TICKETS + SEARCH, "tag", budget));
+				var tiny = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+				LmdbNativeHashJoin.queryMemoryOverride = tiny;
+				decline(data, body, 480);
+				assertThat(tiny.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
+		});
+	}
+
+	@Test
 	void boundsExpansionAfterRequestWeights(@TempDir File directory) {
 		withData(directory, data -> {
 			String full = "VALUES ?request { " + "<urn:r1> ".repeat(31) + "<urn:r2> ";
 			check(data, full + "} " + SEARCH + LABEL + FILTER, 255);
-			check(data, full + "<urn:r3> } " + SEARCH + LABEL + FILTER, 258, PostingUse.COUNT_ONLY);
+			check(data, full + "<urn:r3> } " + SEARCH + LABEL + FILTER, 258);
 			// 64 input rows, 128 logical edges. The label weights are four for helm and three for mint.
 			String repeated = "VALUES ?request { " + "<urn:r1> ".repeat(63) + "<urn:r2> ";
-			check(data, repeated + "} " + SEARCH + LABEL + FILTER, 511, PostingUse.COUNT_ONLY);
+			check(data, repeated + "} " + SEARCH + LABEL + FILTER, 511);
 			decline(data, repeated + "<urn:r3> } " + SEARCH + LABEL + FILTER, 514);
 			decline(data, full + "<urn:invalid> } " + SEARCH + LABEL + FILTER, 255);
 			String sparse = "VALUES ?request { <urn:r1> <urn:r3> " + "<urn:a> ".repeat(63) + "} ";
@@ -330,6 +371,75 @@ class LmdbValuesNeedlePayloadTest {
 
 	private static String rareNeedle(int id) {
 		return "z" + (char) ('a' + id / 26) + (char) ('a' + id % 26);
+	}
+
+	private static int singleNeedleCandidates(Data data, String needle) {
+		String text = "SELECT * WHERE { VALUES ?needle { '" + needle + "' '" + needle + "' } "
+				+ LABEL + FILTER + " }";
+		var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate(); var reference = data.generic.prepareTupleQuery(text).evaluate()) {
+			assertThat(QueryResults.asList(rows)).hasSize(4)
+					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+		}
+		String plan = query.explain(Explanation.Level.Telemetry).toString();
+		assertThat(plan).containsPattern("lexicalCandidateScansActual=1\\b");
+		var ids = Pattern.compile("lexicalCandidateIdsActual=([0-9]+)").matcher(plan);
+		assertThat(ids.find()).as(needle).isTrue();
+		return Integer.parseInt(ids.group(1));
+	}
+
+	@Test
+	void sharesPostingsForRepeatedUnselectedRequestEdges(@TempDir File directory) {
+		withData(directory, "helm", "mint", 65, data -> {
+			// Nine terms average two occurrences but one is a singleton. An average cannot certify reuse.
+			decline(data, "?request <urn:skew> ?needle . " + LABEL + FILTER, 36);
+			// Independent single-term scans include any false positives before residual verification.
+			int[] candidates = new int[66];
+			for (int i = 0; i < 65; i++) {
+				candidates[i + 1] = candidates[i] + singleNeedleCandidates(data, rareNeedle(i));
+			}
+			record Edge(String name, int terms) {
+			}
+			for (var edge : List.of(new Edge("repeat9", 9), new Edge("repeat32", 32), new Edge("alternate64", 64),
+					new Edge("repeat64", 64), new Edge("repeat65", 65))) {
+				int terms = edge.terms();
+				String request = "?request <urn:" + edge.name() + "> ?needle . ";
+				String where = " WHERE { " + request + LABEL + FILTER + " }";
+				for (boolean count : List.of(false, true)) {
+					String text = (count ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + where;
+					var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+					query.setLmdbResultCacheRequested(false);
+					try (var rows = query.evaluate(); var reference = data.generic.prepareTupleQuery(text).evaluate()) {
+						var result = QueryResults.asList(rows);
+						assertThat(result).containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+						if (count) {
+							assertThat(result).singleElement()
+									.satisfies(binding -> assertThat(binding.getValue("n")
+											.stringValue()).isEqualTo(Integer.toString(4 * terms)));
+						} else {
+							assertThat(result).hasSize(4 * terms);
+						}
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					if (terms <= (count ? 64 : 32)) {
+						int expected = edge.name().equals("alternate64")
+								? candidates[65] - (candidates[63] - candidates[62])
+								: candidates[terms];
+						assertThat(plan).containsPattern("lexicalCandidateScansActual=" + terms + "\\b")
+								.containsPattern("lexicalCandidateIdsActual=" + expected + "\\b");
+						if (count) {
+							assertThat(plan).containsPattern("predicatePostingCountsActual=1\\b");
+						} else {
+							assertThat(plan).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+						}
+					} else {
+						assertThat(plan).doesNotContain("lexicalCandidateScansActual=",
+								"predicatePostingCountsActual=");
+					}
+				}
+			}
+		});
 	}
 
 	@Test
@@ -490,12 +600,13 @@ class LmdbValuesNeedlePayloadTest {
 				assertThat(budget.usedBytes()).isZero();
 				String two = "VALUES (?request ?needle) { (<urn:r1> 'helm') (<urn:r2> 'mint') "
 						+ "(<urn:r3> 'helm') (<urn:r1> 'helm') } ";
-				earlyClose(data, SELECTED + SEARCH, "request", budget);
+				long masks = earlyClose(data, SELECTED + SEARCH, "request", budget);
 				long first = earlyClose(data, two, "request", budget);
 				long second = earlyClose(data, TABLE, "tag", budget);
 				long third = earlyClose(data, FOUR, "team", budget);
-				assertThat(earlyClose(data, TICKETS + SEARCH, "tag", budget)).isEqualTo(third);
-				// Each additional payload slot owns a full occurrence array, including at partial occupancy.
+				assertThat(earlyClose(data, TICKETS + SEARCH, "tag", budget)).isEqualTo(masks);
+				assertThat(masks).isBetween(first, second);
+				// Direct VALUES retains a full array per payload column. The selected join uses fixed masks.
 				assertThat(second - first).isEqualTo(64L + Long.SIZE * Long.BYTES);
 				assertThat(third - second).isEqualTo(64L + Long.SIZE * Long.BYTES);
 				var tiny = LmdbQueryMemoryManager.createForTesting(1024, 1024);
@@ -643,6 +754,31 @@ class LmdbValuesNeedlePayloadTest {
 					var value = vf.createLiteral(rareNeedle(i) + " example", "en");
 					connection.add(a, label, value);
 					connection.add(a, label, value, graph);
+					if (terms == 65) {
+						var request = vf.createIRI("urn:req" + i);
+						var needle = vf.createLiteral(rareNeedle(i));
+						for (int width : List.of(9, 32, 64, 65)) {
+							if (i < width) {
+								var edge = vf.createIRI("urn:repeat" + width);
+								connection.add(request, edge, needle);
+								connection.add(request, edge, needle, graph);
+							}
+						}
+						if (i != 62) {
+							connection.add(request, vf.createIRI("urn:alternate64"), needle);
+							connection.add(request, vf.createIRI("urn:alternate64"), needle, graph);
+						}
+						if (i < 9) {
+							var skew = vf.createIRI("urn:skew");
+							connection.add(request, skew, needle);
+							if (i != 8) {
+								connection.add(request, skew, needle, graph);
+							}
+							if (i == 0) {
+								connection.add(b, skew, needle);
+							}
+						}
+					}
 				}
 				connection.add(a, label, vf.createLiteral("Helm touring", "en"));
 				connection.add(a, label, vf.createLiteral("Helm touring", "en"), graph);

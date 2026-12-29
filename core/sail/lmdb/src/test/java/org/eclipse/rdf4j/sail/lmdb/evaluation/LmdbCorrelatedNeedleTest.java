@@ -99,10 +99,16 @@ class LmdbCorrelatedNeedleTest {
 	@ValueSource(longs = { 64, 65, Long.MAX_VALUE })
 	void boundedSelectedWeightsKeepTheProductWide(long physicalEdges) throws Exception {
 		checkRequestWeight(physicalEdges, "selected");
+		checkRequestWeight(physicalEdges, "selectedRows");
+		if (physicalEdges == 64) {
+			checkRequestWeight(physicalEdges, "groupOverflow");
+		}
 	}
 
 	private static void checkRequestWeight(long copies, String mode) throws Exception {
-		boolean selected = mode.equals("selected");
+		boolean selectedRows = mode.equals("selectedRows");
+		boolean overflow = mode.equals("groupOverflow");
+		boolean selected = selectedRows || overflow || mode.equals("selected");
 		var source = mock(NativeLmdbQuerySource.class);
 		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
 		var postings = mock(NativeLmdbQuerySource.NativeProbe.class);
@@ -155,7 +161,16 @@ class LmdbCorrelatedNeedleTest {
 			when(lookup.adjacency(12, true)).thenReturn(requests);
 			when(requests.find(resource)).thenReturn(1L);
 			when(requests.neighborAt(anyLong(), anyLong())).thenReturn(id);
-			when(labels.size(7)).thenReturn(Long.MAX_VALUE);
+			if (overflow) {
+				// Safe for 64 individual rows, unsafe for their product with the 64 edges.
+				when(labels.quadCount()).thenReturn(Long.MAX_VALUE / 64);
+			} else if (selectedRows) {
+				when(labels.neighborAt(7, 0)).thenReturn(41L);
+				when(labels.neighborAt(7, 1)).thenReturn(42L);
+				when(labels.neighborAt(7, 2)).thenReturn(43L);
+			} else {
+				when(labels.size(7)).thenReturn(Long.MAX_VALUE);
+			}
 			var entries = new ValuesRow[64];
 			Arrays.fill(entries, new ValuesRow(new int[] { 3 }, new long[] { resource }));
 			children = new SlotPlan[] { new ValuesPlan(entries), label, request };
@@ -175,7 +190,27 @@ class LmdbCorrelatedNeedleTest {
 				assertThatThrownBy(() -> LmdbNativeLexicalPageBounds.joinedCount(join, aggregates, row))
 						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
-			} else if (mode.equals("rows")) {
+			} else if (overflow) {
+				var groups = mock(NativeGroupTable.class);
+				assertThat(LmdbNativeLexicalCandidates.NeedleValues.countGroups(join, row, new int[] { 3 }, groups))
+						.isFalse();
+				verify(labels, never()).size(anyLong());
+				verify(labels).close();
+				verify(postings).close();
+			} else if (selectedRows && copies == 64) {
+				try (var cursor = LmdbNativeLexicalCandidates.NeedleValues.open(join, row)) {
+					assertThat(cursor).isNotNull();
+					for (int i = 0; i < 3 * 4096; i++) {
+						assertThat(cursor.next()).isTrue();
+						assertThat(row.slots).containsExactly(41L + i / 4096, 101, id, resource);
+						assertThat(cursor.multiplicity()).isOne();
+					}
+					assertThat(cursor.next()).isFalse();
+				}
+				verify(statistics).recordFilterOutcome(target, 12288L, 8192L);
+				verify(labels).close();
+				verify(postings).close();
+			} else if (selectedRows || mode.equals("rows")) {
 				assertThat(LmdbNativeLexicalCandidates.NeedleValues.open(join, row)).isNull();
 			} else {
 				var total = LmdbNativeLexicalPageBounds.joinedCount(join, aggregates, row);
@@ -206,7 +241,7 @@ class LmdbCorrelatedNeedleTest {
 			} else {
 				verify(requests, never()).neighborAt(anyLong(), anyLong());
 			}
-			verify(labels, never()).neighborAt(anyLong(), anyLong());
+			verify(labels, times(selectedRows && copies == 64 ? 3 : 0)).neighborAt(anyLong(), anyLong());
 			assertThat(row.boundMask()).isZero();
 			assertThat(row.mark()).isZero();
 			assertThat(budget.usedBytes()).isZero();
