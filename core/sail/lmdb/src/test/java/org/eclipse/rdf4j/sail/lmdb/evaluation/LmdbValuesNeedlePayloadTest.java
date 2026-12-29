@@ -469,6 +469,28 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	void accountsForTraversalWhenPricingRepeatedNeedleStartup(@TempDir File directory) {
+		withData(directory, "helm", "mint", 10, data -> {
+			for (int terms : List.of(8, 9, 10)) {
+				var table = new StringBuilder("VALUES (?tag ?needle) { ");
+				for (int i = 0; i < terms; i++) {
+					table.append("('a' '")
+							.append(rareNeedle(i))
+							.append("') ('b' '")
+							.append(rareNeedle(i))
+							.append("') ");
+				}
+				String prefix = table + "} ?s <urn:tiny> ?o . ";
+				for (boolean count : List.of(false, true)) {
+					checkTermWork(data, prefix + FILTER, terms, 1, true, count);
+					checkTermWork(data, prefix + FILTER.replace("LCASE(STR(?o))", "STR(?o)"), terms, 1,
+							terms == 8, count);
+				}
+			}
+		});
+	}
+
+	@Test
 	void pricesRepeatedTermsAgainstTheCompleteJoin(@TempDir File directory) {
 		withData(directory, "helm", "mint", 10, data -> {
 			for (int terms : List.of(2, 8, 9, 10)) {
@@ -873,6 +895,11 @@ class LmdbValuesNeedlePayloadTest {
 				var b = vf.createIRI("urn:b");
 				connection.begin();
 				if (terms == 10) {
+					var tiny = vf.createIRI("urn:tiny");
+					for (int i = 0; i < 80; i++) {
+						String prefix = i < 10 ? rareNeedle(i) : "other";
+						connection.add(a, tiny, vf.createLiteral(prefix + " " + i, "en"));
+					}
 					for (int hits : List.of(360, 450)) {
 						var edge = vf.createIRI("urn:width" + hits);
 						for (int i = 0; i < 512; i++) {

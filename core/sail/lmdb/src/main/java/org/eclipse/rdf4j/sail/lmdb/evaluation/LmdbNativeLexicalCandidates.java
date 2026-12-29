@@ -2264,9 +2264,11 @@ final class LmdbNativeLexicalCandidates {
 			double additional = prior.expected(residual);
 			boolean decodes = residual.expected(Feature.DECODED_ROW) > 0;
 			double scan = keys * (prior.coefficient(Feature.GENERATED_ROW) + additional);
-			// Do not open a stack of lists when setup alone costs a complete label scan.
+			// The fallback opens and enumerates the label source before testing joined
+			// pairs. Compare list startup with that traversal and one term's filter work.
 			double open = prior.coefficient(Feature.OPEN);
-			if (!(size * open < scan)) {
+			double traversal = open + keys * prior.coefficient(Feature.GENERATED_ROW);
+			if (!(size * open < traversal + scan)) {
 				return false;
 			}
 			// The fallback evaluates the label/needle pairs. Price one generated row and
