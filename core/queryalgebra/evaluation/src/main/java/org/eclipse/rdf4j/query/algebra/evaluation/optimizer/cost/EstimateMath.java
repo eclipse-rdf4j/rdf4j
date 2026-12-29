@@ -30,8 +30,25 @@ public final class EstimateMath {
 
 	public static BagEstimate innerJoin(BagEstimate left, BagEstimate right, Set<String> sharedVars) {
 		Set<String> joinVars = safeSet(sharedVars);
-		EvidenceComposition composition = left.evidenceProfile()
-				.composeInnerJoin(right.evidenceProfile(), joinVars);
+		return innerJoin(left, right, joinVars, left.evidenceProfile()
+				.composeInnerJoin(right.evidenceProfile(), joinVars));
+	}
+
+	/**
+	 * The evidence of an inner join whose right side was estimated with the left side as its prefix, which bound
+	 * {@code conditionedVars}. The distributions of these variables on the right side already hold those of the left
+	 * side and are not multiplied with them a second time. The rows of the result still are the product of both sides:
+	 * a caller that knows the rows of the right side to be the rows of the join has to set them.
+	 */
+	public static BagEstimate innerJoinWithConditionedRight(BagEstimate left, BagEstimate right,
+			Set<String> sharedVars, Set<String> conditionedVars) {
+		Set<String> joinVars = safeSet(sharedVars);
+		return innerJoin(left, right, joinVars, left.evidenceProfile()
+				.composeInnerJoin(right.evidenceProfile(), joinVars, safeSet(conditionedVars)));
+	}
+
+	private static BagEstimate innerJoin(BagEstimate left, BagEstimate right, Set<String> joinVars,
+			EvidenceComposition composition) {
 		BagEstimate result = composition.profile()
 				.toBagEstimate();
 		return exactJoinedRelation(left, right, joinVars)

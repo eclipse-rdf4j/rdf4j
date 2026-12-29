@@ -48,6 +48,17 @@ public final class ProductDistributionSketch implements DistributionSketch {
 		return new ProductDistributionSketch(factors, distinctRows, totalRows);
 	}
 
+	/**
+	 * The distribution after a join with a side that already is the result of that join: the factors of {@code joined}
+	 * are the factors of the result. A caller that estimated {@code joined} with the other side as its prefix has the
+	 * factors of that side among them; where a leaf was not conditioned on its prefix they are left out.
+	 */
+	static DistributionSketch ofJoined(DistributionSketch joined, double distinctRows, double totalRows) {
+		List<DistributionSketch> factors = new ArrayList<>(4);
+		addFactor(factors, joined);
+		return new ProductDistributionSketch(factors, distinctRows, totalRows);
+	}
+
 	@Override
 	public double distinctRows() {
 		return distinctRows;

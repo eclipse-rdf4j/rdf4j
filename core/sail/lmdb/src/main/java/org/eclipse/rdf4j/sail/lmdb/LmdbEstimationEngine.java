@@ -276,7 +276,8 @@ final class LmdbEstimationEngine {
 					.withPrefixEstimate(left)
 					.withInvocationCount(Math.max(1.0d, left.rows()));
 			BagEstimate right = estimate(lateral.getRightArg(), rightContext);
-			return EstimateMath.innerJoin(left, right, sharedNames(lateral.getLeftArg(), lateral.getRightArg()));
+			return EstimateMath.innerJoinWithConditionedRight(left, right,
+					sharedNames(lateral.getLeftArg(), lateral.getRightArg()), rightContext.boundNames());
 		}
 
 		private BagEstimate innerJoin(TupleExpr leftExpression, TupleExpr rightExpression, EstimateContext context) {
@@ -285,7 +286,8 @@ final class LmdbEstimationEngine {
 			EstimateContext rightContext = joinRightContext(leftExpression, rightExpression, context, left);
 			if (rightContext != context) {
 				BagEstimate right = estimate(rightExpression, rightContext);
-				BagEstimate composed = EstimateMath.innerJoin(left, right, shared);
+				BagEstimate composed = EstimateMath.innerJoinWithConditionedRight(left, right, shared,
+						rightContext.boundNames());
 				double workRows = saturatingSum(left.workRows(), right.workRows());
 				Map<String, Double> metrics = new LinkedHashMap<>(composed.metrics());
 				metrics.put("plannedSelectedPrefixRows", left.rows());

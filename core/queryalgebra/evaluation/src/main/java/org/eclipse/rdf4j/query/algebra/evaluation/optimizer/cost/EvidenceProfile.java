@@ -205,12 +205,21 @@ public record EvidenceProfile(double rows, double workRows, double memoryRows, d
 	}
 
 	public EvidenceComposition composeInnerJoin(EvidenceProfile right, Set<String> sharedVars) {
+		return composeInnerJoin(right, sharedVars, Set.of());
+	}
+
+	/**
+	 * An inner join whose right side was estimated with this side as its prefix: its distributions of
+	 * {@code conditionedVars} already hold the ones of this side.
+	 */
+	EvidenceComposition composeInnerJoin(EvidenceProfile right, Set<String> sharedVars, Set<String> conditionedVars) {
 		Set<String> joinVars = safeSet(sharedVars);
 		EvidenceScalar scalar = innerJoinScalar(right, joinVars);
 		double joinedRows = scalar.usable() ? scalar.rows() : fallbackJoinRows(right, joinVars);
 		Map<String, VariableEstimate> joinedVariables = joinedVariables(right, joinedRows, joinedRows, 0.0d, joinVars,
-				false);
-		Map<VariableSetKey, SketchEvidence> joinedSketches = joinedSketches(right, joinVars, joinedRows);
+				false, conditionedVars);
+		Map<VariableSetKey, SketchEvidence> joinedSketches = joinedSketches(right, joinVars, joinedRows,
+				conditionedVars.containsAll(joinVars));
 		Map<VariableSetKey, SketchEvidence> joinedSupporting = joinedSupportingSketches(right, joinedSketches.keySet(),
 				joinedRows, "inner-join-supporting");
 		// Exactness is a counting proof: it needs both inputs counted. A finite relation may describe only a value
@@ -369,7 +378,7 @@ public record EvidenceProfile(double rows, double workRows, double memoryRows, d
 		double unmatchedLeftRows = Math.max(0.0d, rows - matchedLeftRows);
 		double leftJoinRows = joinRows + unmatchedLeftRows;
 		Map<String, VariableEstimate> leftJoinVariables = joinedVariables(right, leftJoinRows, joinRows,
-				unmatchedLeftRows, joinVars, true);
+				unmatchedLeftRows, joinVars, true, Set.of());
 		Map<VariableSetKey, SketchEvidence> support = new LinkedHashMap<>(
 				staleSupportingSketches(leftJoinRows, "left-join-left"));
 		support.putAll(right.staleSupportingSketches(leftJoinRows, "left-join-right"));
@@ -520,7 +529,7 @@ public record EvidenceProfile(double rows, double workRows, double memoryRows, d
 	}
 
 	private Map<VariableSetKey, SketchEvidence> joinedSketches(EvidenceProfile right, Set<String> joinVars,
-			double joinedRows) {
+			double joinedRows, boolean rightHoldsLeft) {
 		if (joinVars.isEmpty()) {
 			return Map.of();
 		}
@@ -530,15 +539,22 @@ public record EvidenceProfile(double rows, double workRows, double memoryRows, d
 			return Map.of();
 		}
 		SketchEvidencePair pair = sketchPair.get();
-		DistributionSketch joinedSketch = ProductDistributionSketch.join(pair.left().sketch(), pair.right().sketch(),
+		DistributionSketch joinedSketch = joinedSketch(pair.left().sketch(), pair.right().sketch(),
 				Math.min(tupleDistinct(joinVars), right.tupleDistinct(joinVars)),
-				joinedRows);
+				joinedRows, rightHoldsLeft);
 		if (joinedSketch == null) {
 			return Map.of();
 		}
 		VariableSetKey key = VariableSetKey.of(joinVars);
 		return Map.of(key, new SketchEvidence(key, joinedSketch, joinedRows, joinedSketch.distinctRows(),
 				EvidenceQuality.COMPOSED_SKETCH, "inner-join"));
+	}
+
+	private static DistributionSketch joinedSketch(DistributionSketch left, DistributionSketch right,
+			double distinctRows, double totalRows, boolean rightHoldsLeft) {
+		return rightHoldsLeft && left != null && right != null
+				? ProductDistributionSketch.ofJoined(right, distinctRows, totalRows)
+				: ProductDistributionSketch.join(left, right, distinctRows, totalRows);
 	}
 
 	private Optional<SketchEvidencePair> currentSketchPair(EvidenceProfile right, Set<String> joinVars) {
@@ -827,7 +843,8 @@ public record EvidenceProfile(double rows, double workRows, double memoryRows, d
 	}
 
 	private Map<String, VariableEstimate> joinedVariables(EvidenceProfile right, double joinedRows,
-			double rightBoundRows, double rightNullableRows, Set<String> joinVars, boolean leftJoin) {
+			double rightBoundRows, double rightNullableRows, Set<String> joinVars, boolean leftJoin,
+			Set<String> conditionedVars) {
 		Map<String, VariableEstimate> output = new LinkedHashMap<>();
 		Set<String> names = new LinkedHashSet<>();
 		names.addAll(variables.keySet());
@@ -843,7 +860,8 @@ public record EvidenceProfile(double rows, double workRows, double memoryRows, d
 				double distinct = joinVars.contains(name) ? sharedDistinct
 						: Math.min(Math.max(leftVar.distinctRows(), rightVar.distinctRows()), joinedRows);
 				DistributionSketch sketch = !leftJoin && joinVars.contains(name)
-						? ProductDistributionSketch.join(leftVar.sketch(), rightVar.sketch(), distinct, joinedRows)
+						? joinedSketch(leftVar.sketch(), rightVar.sketch(), distinct, joinedRows,
+								conditionedVars.contains(name))
 						: null;
 				output.put(name, new VariableEstimate(distinct, joinedRows, 0.0d, sketch));
 			} else if (inLeft) {
