@@ -53,7 +53,7 @@ final class LmdbNativeKeyedSelectivity {
 			return cached;
 		}
 		var population = KeyPopulation.fromValues(values, keySlot, row, budget);
-		if (population == null) {
+		if (population == null || !budget.canPrice(frame, population)) {
 			return null;
 		}
 		long hits = 0L;

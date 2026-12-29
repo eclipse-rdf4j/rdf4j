@@ -77,6 +77,58 @@ class LmdbNativeKeyedSelectivityTest {
 	}
 
 	@Test
+	void oversizedJoinFrameLeavesAllDegreeReadsForAffordableAlternatives() {
+		var seen = new ArrayList<Long>();
+		var source = source(true, seen);
+		var target = LmdbNativeFactorizedQuoteTest.edge(0, P, 1, 4D);
+		var keys = new ValuesRow[65];
+		for (int i = 0; i < keys.length; i++) {
+			keys[i] = key(A + i);
+		}
+		var row = row(source, new PlanningBudget(64, 256, 65536L, 10L, () -> 0L));
+		try {
+			new JoinPlan(new ValuesPlan(keys), target).estimateRows(row, 0L);
+			assertThat(seen).isEmpty();
+			var small = new ValuesPlan(new ValuesRow[] { key(A), key(C) });
+			assertThat(new JoinPlan(small, target).estimateRows(row, 0L)).isEqualTo(4D);
+			assertThat(seen).containsExactly(A, C);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void distinctFrameCanReuseCachedDegreeAndUndefinedScan() {
+		var seen = new ArrayList<Long>();
+		var target = LmdbNativeFactorizedQuoteTest.edge(0, P, 1, 4D);
+		var undefined = new ValuesRow(new int[0], new long[0]);
+		var row = row(source(true, seen), new PlanningBudget(3, 8, 4096L, 10L, () -> 0L));
+		try {
+			var first = new ValuesPlan(new ValuesRow[] { key(A), undefined });
+			assertThat(new JoinPlan(first, target).estimateRows(row, 0L)).isEqualTo(7D);
+			var next = new ValuesPlan(new ValuesRow[] { key(B), key(A), undefined, key(A) });
+			assertThat(new LeftJoinPlan(next, target).estimateRows(row, 0L)).isEqualTo(11D);
+			assertThat(seen).containsExactly(A, B);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void unfundedUndefinedScanDoesNotSpendDegreeBytes() {
+		var seen = new ArrayList<Long>();
+		var target = LmdbNativeFactorizedQuoteTest.edge(0, P, 1, 4D);
+		var values = new ValuesPlan(new ValuesRow[] { key(A), new ValuesRow(new int[0], new long[0]) });
+		var row = row(source(true, seen), new PlanningBudget(2, 8, 447L, 10L, () -> 0L));
+		try {
+			assertThat(LmdbNativeKeyedSelectivity.estimate(values, target, row, 0L)).isNull();
+			assertThat(seen).isEmpty();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void insufficientCreditsNeverTreatAnUnvisitedKeyAsAMiss() {
 		var seen = new ArrayList<Long>();
 		var source = source(true, seen);
@@ -86,10 +138,12 @@ class LmdbNativeKeyedSelectivityTest {
 		var row = row(source, new PlanningBudget(1, 8, 4096L, 10L, clock::get));
 		try {
 			assertThat(LmdbNativeKeyedSelectivity.estimate(values, target, row, 0L)).isNull();
-			assertThat(seen).containsExactly(A);
+			assertThat(seen).isEmpty();
 			clock.set(10L);
+			var small = new ValuesPlan(new ValuesRow[] { key(C) });
+			assertThat(LmdbNativeKeyedSelectivity.estimate(small, target, row, 0L)).isNull();
 			assertThat(LmdbNativeKeyedSelectivity.estimate(values, target, row, 0L)).isNull();
-			assertThat(seen).containsExactly(A);
+			assertThat(seen).isEmpty();
 		} finally {
 			row.memoryScope.close();
 		}

@@ -82,6 +82,32 @@ final class PlanningBudget {
 		return clock.getAsLong() - start >= duration;
 	}
 
+	/**
+	 * A partial frame cannot supply an exact estimate. Reject it before a degree lookup can fault a mapped page. This
+	 * is a preflight only. Each lookup still checks the shared credits, deadline and snapshot.
+	 */
+	synchronized boolean canPrice(FrameKey frame, KeyPopulation population) {
+		boolean scan = population.undefinedRows() != 0;
+		long required = population.frequencies().size() + (scan ? 1L : 0L);
+		long shortfall = required - Math.min(lookups, bytes / CACHED_DEGREE_BYTES);
+		if (shortfall <= 0) {
+			return true;
+		}
+		if (shortfall > degrees.size()) {
+			return false;
+		}
+		if (scan && degrees
+				.containsKey(new DegreeKey(frame.scope(), frame.request(), NativeLmdbQuerySource.UNKNOWN_ID))) {
+			shortfall--;
+		}
+		for (long key : population.frequencies().keySet()) {
+			if (degrees.containsKey(new DegreeKey(frame.scope(), frame.request(), key))) {
+				shortfall--;
+			}
+		}
+		return shortfall <= 0;
+	}
+
 	synchronized OptionalLong population(AccessMetadata metadata, SnapshotScope scope, StorageRequest request,
 			long key) {
 		DegreeKey cacheKey = new DegreeKey(scope, request, key);
