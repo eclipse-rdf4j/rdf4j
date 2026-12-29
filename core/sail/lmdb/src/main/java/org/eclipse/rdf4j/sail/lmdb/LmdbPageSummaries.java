@@ -25,6 +25,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -413,7 +414,6 @@ final class LmdbPageSummaries implements AutoCloseable {
 				} finally {
 					original.cancelPostingRepair();
 				}
-				addBorrowerBytes(slot, plane, growth);
 			} else {
 				if (plane.firstSlot >= 0 || plane.pages == plane.literals || plane.sum < 0
 						|| plane.pages - plane.literals > LmdbLexicalChanges.BATCH_SIZE
@@ -448,36 +448,32 @@ final class LmdbPageSummaries implements AutoCloseable {
 			plane.bytes += growth;
 			bytes += growth;
 		}
-		// Rank maps are optional. Only after all posting grants have been decided revisit the
-		// owners that lacked trigrams when the fresh character summaries were first combined.
-		for (int slot = incoming; slot < planes.length && !Thread.currentThread().isInterrupted(); slot += 4) {
+	}
+
+	// Only spend spare capacity on ranks after all ordinary, digit and supplemental posting grants.
+	// Owners precede their borrowers, so one forward pass also finalizes every local footprint.
+	void finishFreshCharacters(LmdbInMemoryAdjacencyIndex base, BooleanSupplier current) {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		for (int slot = incoming; slot < planes.length && current.getAsBoolean()
+				&& !Thread.currentThread().isInterrupted(); slot += 4) {
 			var plane = planes[slot];
-			if (!postingOwner(slot) || plane.changes != null || plane.known != plane.pages
-					|| plane.literals != plane.pages || !plane.characters.hasTrigrams()
-					|| plane.characters.literalRanks() != null) {
+			if (plane == null || plane.characters == null || plane.firstSlot >= 0 && plane.firstSlot != slot) {
+				continue;
+			}
+			if (plane.sharesCharacters()) {
+				plane.bytes += plane.characters.bytes();
+				continue;
+			}
+			if (plane.changes != null || plane.known != plane.pages || plane.literals != plane.pages
+					|| !plane.characters.hasTrigrams() || plane.characters.literalRanks() != null) {
 				continue;
 			}
 			var domain = base.keyDomain(slot / 4, incoming);
-			if (build.skippedPostingOwner(slot, domain.keyCount())) {
-				plane.characters.prepareLiteralRanks(account, domain, base.csfBase().quadCount(slot / 4, incoming));
-				var ranks = plane.characters.literalRanks();
-				if (ranks != null) {
-					plane.bytes += ranks.bytes();
-					bytes += ranks.bytes();
-					addBorrowerBytes(slot, plane, ranks.bytes());
-				}
-			}
-		}
-	}
-
-	private void addBorrowerBytes(int slot, Plane plane, long growth) {
-		// A shared plane already observes the owner's size. Distinct borrower planes
-		// retain the same character object, but keep their own local footprint.
-		for (int i = slot + 4; i < planes.length; i += 4) {
-			var alias = planes[i];
-			if (alias != null && alias.characters == plane.characters && alias != plane
-					&& (alias.firstSlot < 0 || alias.firstSlot == i)) {
-				alias.bytes += growth;
+			plane.characters.prepareLiteralRanks(account, domain, base.csfBase().quadCount(slot / 4, incoming));
+			var ranks = plane.characters.literalRanks();
+			if (ranks != null) {
+				plane.bytes += ranks.bytes();
+				bytes += ranks.bytes();
 			}
 		}
 	}
@@ -1937,9 +1933,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private int characterSource = -1;
 
 		void retainCharacters(Plane source, int slot) {
+			borrowFreshCharacters(source, slot);
+			bytes += characters.bytes();
+		}
+
+		// Fresh owners can still grow. Account their final size in finishFreshCharacters.
+		void borrowFreshCharacters(Plane source, int slot) {
 			characters = source.characters.retain();
 			characterSource = slot;
-			bytes += characters.bytes();
 		}
 
 		boolean sharesCharacters() {

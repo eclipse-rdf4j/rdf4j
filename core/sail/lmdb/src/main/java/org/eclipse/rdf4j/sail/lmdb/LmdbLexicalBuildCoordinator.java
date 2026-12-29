@@ -2242,6 +2242,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						table.bytes - before,
 						elapsed);
 			}
+			if (table != null) {
+				table.finishFreshCharacters(base, () -> !stop);
+			}
 			synchronized (this) {
 				if (stop || Thread.currentThread().isInterrupted()) {
 					result = "cancelled";
@@ -2431,13 +2434,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					int representative = characterSource(p, plane);
 					var original = representative == 0 ? null : table.plane(representative);
 					if (original != null && original.characters != null && original.characters.covers(quads)) {
-						domain.retainCharacters(original, representative);
+						domain.borrowFreshCharacters(original, representative);
 					} else {
 						domain.characters = languageWorkers.combineCharacters(slot, quads);
 						if (domain.characters != null) {
-							if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
-								domain.characters.prepareLiteralRanks(account, base.keyDomain(p, plane), quads);
-							}
 							domain.bytes += domain.characters.bytes();
 							table.bytes += domain.characters.bytes();
 						}
@@ -2619,16 +2619,6 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					added += delta;
 					if (!hadText) {
 						indexes++;
-					}
-					// Differently paged aliases own separate plane totals but share the same charge.
-					for (int q = p + 1; !inferred && characters != null && characterSources != null
-							&& q < predicateCount; q++) {
-						if (characterSources[q] == slot) {
-							var alias = table.plane(q * 4 + plane);
-							if (alias != null && alias.characters == characters) {
-								alias.bytes += delta;
-							}
-						}
 					}
 				}
 			} catch (IOException failure) {
