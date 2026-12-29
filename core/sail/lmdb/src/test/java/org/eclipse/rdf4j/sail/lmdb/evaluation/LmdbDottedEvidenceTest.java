@@ -40,14 +40,18 @@ class LmdbDottedEvidenceTest {
 	@Test
 	void missingFinalScalarSkipsUnanchoredDot() {
 		var view = mock(NativeAdjacency.class);
-		when(view.lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea) }, 3)).thenReturn(2);
+		when(view.lexicalMaskGap(7,
+				new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea), lowerScalar('ж'), lowerScalar(0x1f9ea) }, 3))
+						.thenReturn(2);
 		assertEquals(-2, advance(view, NativeLexicalOps.regex("Ж.🧪")));
 	}
 
 	@Test
 	void anchoredPairsStayWithinLiteralRuns() {
 		var view = mock(NativeAdjacency.class);
-		int[] expected = { (7 << 16) | 2, scalar(0x1f9ea), scalar('Ж'), pairHash('a', 'b'), pairHash(0x1f9ea, 'Ж') };
+		int[] expected = { (7 << 16) | 2, scalar(0x1f9ea), scalar('Ж'), pairHash('a', 'b'), pairHash(0x1f9ea, 'Ж'),
+				lowerScalar('a'), lowerScalar('b'), lowerPair('a', 'b'), lowerScalar(0x1f9ea), lowerScalar('ж'),
+				lowerPair(0x1f9ea, 'ж') };
 		when(view.lexicalMaskGap(7, expected, 3)).thenReturn(3);
 		assertEquals(-3, advance(view, NativeLexicalOps.regex("^ab..🧪Ж.")));
 		verify(view).lexicalMaskGap(7, expected, 3);
@@ -57,7 +61,10 @@ class LmdbDottedEvidenceTest {
 	void requireOnlyCompleteTriplesWithinEachRegexRun() {
 		var op = NativeLexicalOps.regex("^1A2.🧪3C");
 		assertArrayEquals(new int[] { (7 << 16) | 1, scalar(0x1f9ea), pairHash('1', 'A'), pairHash('A', '2'),
-				pairHash(0x1f9ea, '3'), pairHash('3', 'C'), NativeLexicalProbe.trigramHash('1', 'A', '2'),
+				pairHash(0x1f9ea, '3'), pairHash('3', 'C'),
+				lowerScalar('1'), lowerScalar('a'), lowerPair('1', 'a'), lowerScalar('2'), lowerPair('a', '2'),
+				lowerScalar(0x1f9ea), lowerScalar('3'), lowerPair(0x1f9ea, '3'), lowerScalar('c'), lowerPair('3', 'c'),
+				NativeLexicalProbe.trigramHash('1', 'A', '2'),
 				NativeLexicalProbe.trigramHash(0x1f9ea, '3', 'C') }, op.probe());
 	}
 
@@ -67,14 +74,18 @@ class LmdbDottedEvidenceTest {
 		for (String pattern : List.of("Ж.🧪", "^Ж..🧪.")) {
 			assertEquals(0, advance(view, NativeLexicalOps.regex(pattern)));
 		}
-		verify(view).lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea) }, 3);
-		verify(view).lexicalMaskGap(7, new int[] { (5 << 16) | 2, scalar('Ж'), scalar(0x1f9ea) }, 3);
+		verify(view).lexicalMaskGap(7,
+				new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea), lowerScalar('ж'), lowerScalar(0x1f9ea) }, 3);
+		verify(view).lexicalMaskGap(7,
+				new int[] { (5 << 16) | 2, scalar('Ж'), scalar(0x1f9ea), lowerScalar('ж'), lowerScalar(0x1f9ea) }, 3);
 		for (var op : List.of(NativeLexicalOps.starts("Ж.🧪"), NativeLexicalOps.ends("Ж.🧪"),
 				NativeLexicalOps.contains("Ж.🧪"))) {
 			var raw = mock(NativeAdjacency.class);
 			assertEquals(0, advance(raw, op));
 			verify(raw).lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('Ж'), scalar(0x1f9ea),
-					pairHash('Ж', '.'), pairHash('.', 0x1f9ea), NativeLexicalProbe.trigramHash('Ж', '.', 0x1f9ea) }, 3);
+					pairHash('Ж', '.'), pairHash('.', 0x1f9ea), lowerScalar('ж'), lowerScalar('.'), lowerPair('ж', '.'),
+					lowerScalar(0x1f9ea), lowerPair('.', 0x1f9ea), NativeLexicalProbe.trigramHash('Ж', '.', 0x1f9ea) },
+					3);
 		}
 	}
 
@@ -92,7 +103,8 @@ class LmdbDottedEvidenceTest {
 		assertEquals(0, advance(view, NativeLexicalPipeline.compile(lower, name -> 0, op).operation()));
 		verifyNoInteractions(view);
 		assertEquals(0, advance(view, op));
-		verify(view).lexicalMaskGap(7, new int[] { (3 << 16) | 2, scalar('ж'), scalar(0x1f9ea) }, 3);
+		verify(view).lexicalMaskGap(7,
+				new int[] { (3 << 16) | 2, scalar('ж'), scalar(0x1f9ea), lowerScalar('ж'), lowerScalar(0x1f9ea) }, 3);
 	}
 
 	@Test
@@ -107,6 +119,15 @@ class LmdbDottedEvidenceTest {
 				assertEquals(Pattern.compile(pattern).matcher(text).find() ? 1 : 0, sink.finish());
 			}
 		}
+	}
+
+	// State the required lowercase points and adjacencies explicitly, independently of the encoder.
+	private static int lowerScalar(int point) {
+		return NativeLexicalProbe.LOWER_SCALAR_WORD * Long.SIZE + NativeLexicalProbe.scalarHash(point);
+	}
+
+	private static int lowerPair(int left, int right) {
+		return NativeLexicalProbe.LOWER_PAIR_WORD * Long.SIZE + pairHash(left, right);
 	}
 
 	private static Regex regex(String flag) {
