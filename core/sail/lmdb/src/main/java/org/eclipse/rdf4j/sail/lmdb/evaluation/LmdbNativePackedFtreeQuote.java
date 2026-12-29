@@ -230,22 +230,16 @@ final class LmdbNativePackedFtreeQuote {
 	}
 
 	private static Roots adjacencyRoots(RootSeed seed, RowState row, long boundMask) {
-		long predicate = seed.pattern.p.constant;
+		OptionalLong domain = seed.cardinality(row.source);
+		if (!knownCount(domain)) {
+			return null;
+		}
+		double count = domain.getAsLong();
 		if (seed.variableIsKey) {
-			OptionalLong domain = row.source.adjacencyKeyDomainCardinality(predicate, seed.bySubjectForVariableKey);
-			if (knownCount(domain)) {
-				// The adjacency key directory is walked once, lazily in chunks.
-				double keys = domain.getAsLong();
-				return new Roots(keys, new LmdbNativeWork.RowBounds(keys, keys),
-						LmdbNativeCostVectors.perRow(Feature.SCANNED_ROW, keys), false, null);
-			}
-			return null;
+			// The adjacency key directory is walked once, lazily in chunks.
+			return new Roots(count, new LmdbNativeWork.RowBounds(count, count),
+					LmdbNativeCostVectors.perRow(Feature.SCANNED_ROW, count), false, null);
 		}
-		OptionalLong degree = row.source.exactDegree(predicate, seed.constantNeighbor, seed.bySubjectForConstantKey);
-		if (!knownCount(degree)) {
-			return null;
-		}
-		double count = degree.getAsLong();
 		// A run's degree counts statements; context restrictions or duplicate neighbors may yield fewer root lanes.
 		return new Roots(count, new LmdbNativeWork.RowBounds(0D, count),
 				LmdbNativeCostVectors.pattern(seed.pattern, row, boundMask), false, seed.pattern);

@@ -155,6 +155,80 @@ class LmdbNativeDomainRootHashQuoteTest {
 	}
 
 	@Test
+	void discardedPackedTreeReusesOnlyTheCompiledSnapshotDegree() throws Exception {
+		String query = "SELECT ?value WHERE { ?s <" + BUILD + "> <" + VALUE + "> . ?s <" + PROBE + "> ?value }";
+		var optimized = optimizeAndRun(query);
+		assertThat(optimized.bag()).isEqualTo(bag(memoryRepository, query));
+		var parsed = optimized.expression();
+		set("rdf4j.lmdb.packedFtree.enabled", "true");
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var actual = (NativeLmdbQuerySource) dataset;
+			long predicate = actual.idOf(BUILD);
+			long key = actual.idOf(VALUE);
+			var source = mockScanSource(NativeLmdbQuerySource.class, delegatesTo(actual));
+			AtomicLong calls = new AtomicLong();
+			doAnswer(request -> {
+				calls.incrementAndGet();
+				return actual.exactDegree(predicate, key, false);
+			}).when(source).exactDegree(predicate, key, false);
+			assertThat(source.accessMetadata().scope()).isNotNull();
+			var triples = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
+			var strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
+					new EvaluationStatistics(), false));
+			doReturn(ROUTE).when(strategy).forcedExecutionStrategyName();
+			var step = (NativeRowsStep) LmdbNativeAggregateCompiler.tryCompile(parsed,
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
+			RowState row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
+			try {
+				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout)).isTrue();
+				var join = (MultiJoinPlan) step.arg;
+				assertThat(calls.get()).as("compiler exact degree").isOne();
+				var unary = (PatternPlan) join.children[0];
+				if (!unary.o.isConstant()) {
+					unary = (PatternPlan) join.children[1];
+				}
+				assertThat(unary.runDegree().count()).isEqualTo(BUILD_ROWS);
+				long root = 1L << unary.s.slot;
+				var plan = LmdbNativePackedFtree.Planner.planRooted(join, row, root);
+				assertThat(plan.root.seed.pattern).isSameAs(unary);
+				var work = plan.estimateRowWork(source);
+				var quote = LmdbNativePackedFtreeQuote.quote(plan, row, LmdbNativePackedFtreeQuote.Site.ROWS,
+						0L, BUILD_ROWS);
+				assertThat(quote).isNotNull();
+				try (var offer = LmdbNativePackedFtree.proposeRows(join, row, new int[] { unary.s.slot },
+						false, parsed)) {
+					assertThat(offer).isNotNull();
+				}
+				assertThat(calls.get()).as("compiled, rooted, priced and discarded").isOne();
+
+				// The same physical ID is absent as a subject. Never reuse the incoming degree in reverse.
+				var reversed = new LmdbNativePackedFtree.RootSeed(unary, false, false, true, key);
+				assertThat(reversed.cardinality(source)).hasValue(0L);
+				var named = new PatternPlan(unary.s, unary.p, unary.o, unary.c, unary.contexts, true,
+						unary.statementOrder, unary.indexName, unary.range, unary.staticEstimate, unary.accessProfile,
+						unary.population);
+				var restricted = new LmdbNativePackedFtree.RootSeed(named, false, false, false, key);
+				assertThat(restricted.cardinality(source)).hasValue(BUILD_ROWS);
+				assertThat(calls.get()).as("named scope must re-read the degree").isEqualTo(2L);
+
+				var changed = mock(AccessMetadata.class);
+				doReturn(new NativeLmdbQuerySource.SnapshotScope()).when(changed).scope();
+				doReturn(changed).when(source).accessMetadata();
+				assertThat(plan.estimateRowWork(source)).isEqualTo(work);
+				assertThat(LmdbNativePackedFtreeQuote.quote(plan, row, LmdbNativePackedFtreeQuote.Site.ROWS,
+						0L, BUILD_ROWS)).isEqualTo(quote);
+				assertThat(calls.get()).as("a different scope must re-read the degree").isGreaterThan(2L);
+				long changedCalls = calls.get();
+				doReturn(AccessMetadata.UNAVAILABLE).when(source).accessMetadata();
+				assertThat(plan.root.seed.cardinality(source)).hasValue(BUILD_ROWS);
+				assertThat(calls.get()).isEqualTo(changedCalls + 1);
+			} finally {
+				row.memoryScope.close();
+			}
+		}
+	}
+
+	@Test
 	void parallelPricingReusesOnlyTheCompiledSnapshotDegree() throws Exception {
 		TupleExpr parsed = NativeHashQuoteTestFixture.probeFirst(optimizeAndRun(QUERY).expression(), PROBE);
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {

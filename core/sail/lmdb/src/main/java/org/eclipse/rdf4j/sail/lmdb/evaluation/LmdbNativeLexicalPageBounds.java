@@ -770,7 +770,11 @@ final class LmdbNativeLexicalPageBounds {
 				boolean comparePrefix = union == null && recipe != null && predicate != null && operation != null
 						&& operation.startsNeedle() != null
 						&& broadPrefix(row, pattern.p.constant, operation.startsNeedle(), view);
-				boolean prefixPages = comparePrefix && worthReducing(view, predicate, row.source.nativeValueCodec());
+				// Outgoing pages lack literal bounds and compound resource tests always return
+				// unknown for literals. Neither can recover a failed IRI sample with a literal trial.
+				boolean sampleLiterals = !bySubject && compound == null;
+				boolean prefixPages = comparePrefix
+						&& worthReducing(view, predicate, row.source.nativeValueCodec(), sampleLiterals);
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
 				if (!prefixPages && (recipe != null || union != null || postings || measure != null || trigram != 0)) {
@@ -853,7 +857,7 @@ final class LmdbNativeLexicalPageBounds {
 				}
 				// A declined posting does not change the sample on this pinned view.
 				if (!prefixPages && (comparePrefix || !LmdbNativeDistinctRootCount.eligible(view)
-						|| !worthReducing(view, predicate, row.source.nativeValueCodec()))) {
+						|| !worthReducing(view, predicate, row.source.nativeValueCodec(), sampleLiterals))) {
 					return null;
 				}
 				try (var pages = view.openPageCursor();
@@ -994,7 +998,7 @@ final class LmdbNativeLexicalPageBounds {
 	// Only bypass parallel competition when a bounded sample indicates little residual work. The sample
 	// changes cost, never correctness. Every actual page still has to pass its own proof.
 	private static boolean worthReducing(NativeAdjacency view, LmdbNativePagePredicate predicate,
-			LmdbNativeValueCodec codec) {
+			LmdbNativeValueCodec codec, boolean sampleLiterals) {
 		if (!predicate.requiresLexicalBounds()) {
 			return false;
 		}
@@ -1021,6 +1025,9 @@ final class LmdbNativeLexicalPageBounds {
 		}
 		if (n <= 4) {
 			return LmdbNativePagePredicate.hasBounds(view);
+		}
+		if (!sampleLiterals) {
+			return false;
 		}
 		long covered = view.lexicalPageCount();
 		if (covered >= 0 && covered < n - n / 4) {

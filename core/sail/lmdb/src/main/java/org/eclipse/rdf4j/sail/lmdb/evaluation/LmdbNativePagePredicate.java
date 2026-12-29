@@ -61,9 +61,12 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			return covered > 0;
 		}
 		long n = view.pageCount();
+		if (n <= 0) {
+			return false;
+		}
 		long[] scratch = new long[5];
-		return n > 0 && (view.readLexicalBounds(0, scratch) || view.readLexicalBounds(n / 2, scratch)
-				|| view.readLexicalBounds(n - 1, scratch));
+		return view.readLexicalBounds(0, scratch) || n > 1 && view.readLexicalBounds(n / 2, scratch)
+				|| n > 2 && view.readLexicalBounds(n - 1, scratch);
 	}
 
 	int decide(NativeAdjacency view, long ordinal, AdjacencyPageCursor page, long[] scratch) {

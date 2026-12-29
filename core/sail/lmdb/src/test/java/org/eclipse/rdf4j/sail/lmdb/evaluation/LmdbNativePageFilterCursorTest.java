@@ -46,6 +46,7 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -73,6 +74,66 @@ import org.junitpioneer.jupiter.DefaultLocale;
 import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
+	@ParameterizedTest
+	@ValueSource(longs = { 0, 1, 2, 3, 64 })
+	void unknownCoverageSamplesEachDistinctPageOnce(long pages) {
+		var view = mock(NativeAdjacency.class);
+		when(view.lexicalPageCount()).thenReturn(-1L);
+		when(view.pageCount()).thenReturn(pages);
+		assertThat(LmdbNativePagePredicate.hasBounds(view)).isFalse();
+		verify(view, times((int) Math.min(3, pages))).readLexicalBounds(anyLong(), any());
+		if (pages > 0) {
+			verify(view).readLexicalBounds(eq(0L), any());
+			verify(view).readLexicalBounds(eq(pages / 2), any());
+			verify(view).readLexicalBounds(eq(pages - 1), any());
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "subject", "subject-hit", "compound-object", "object" })
+	void resourcePrefixOnlySamplesApplicableBounds(String path) throws Exception {
+		boolean subject = path.startsWith("subject");
+		boolean hit = path.equals("subject-hit");
+		boolean literal = path.equals("object");
+		int slot = subject ? 0 : 1;
+		String variable = subject ? "s" : "o";
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11L, subject)).thenReturn(view);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(view.keyCount()).thenReturn(2000L);
+		when(view.quadCount()).thenReturn(2000L);
+		when(view.pageCount()).thenReturn(32L);
+		when(view.hasIriPrefix("ab")).thenReturn(true);
+		when(view.iriPrefixDecision(anyLong(), eq("ab"))).thenReturn(hit ? 1 : 0);
+		when(view.iriPrefixWeight(anyLong(), eq("ab"))).thenReturn(-1L);
+		when(view.lexicalPageCount()).thenReturn(subject ? -1L : 32L);
+		when(view.readLexicalBounds(anyLong(), any())).thenReturn(literal);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 2000D);
+		var starts = new FunctionCall(FN.STARTS_WITH.stringValue(), new Str(Var.of(variable)),
+				new ValueConstant(Values.literal("ab")));
+		var expression = path.equals("compound-object") ? new And(new IsURI(Var.of(variable)), starts) : starts;
+		var scalar = NativeScalarPlan.create(expression, name -> slot, NativeScalarPlan.ResultKind.BOOLEAN, false,
+				0L, false, false);
+		long mask = 1L << slot;
+		var filter = new LmdbNativeCompiledBoolean(mask, input -> LmdbNativeTruth.FALSE, scalar);
+		assertThat(LmdbNativeLexicalPageBounds.count(new FilterPlan(pattern, filter, mask),
+				new AggregateSpec[] { AggregateSpec.star("n") }, row)).isNull();
+		verify(view, times(hit ? 12 : 5)).iriPrefixDecision(anyLong(), eq("ab"));
+		verify(view, times(literal ? 12 : 0)).readLexicalBounds(anyLong(), any());
+		verify(view, times(literal ? 1 : 0)).lexicalPageCount();
+		verify(view, times(hit || literal ? 1 : 0)).openPageCursor();
+	}
+
 	@Test
 	void prefixSamplingStopsWhenTheChoiceIsCertain() throws Exception {
 		// Five unknown pages make 12 of 16 impossible even if every remaining page resolves.

@@ -1839,18 +1839,10 @@ final class LmdbNativePackedFtree {
 		}
 
 		private double rootDomainEstimate(NativeLmdbQuerySource source) {
-			if (root.seed != null && root.seed.variableIsKey) {
-				OptionalLong cardinality = source.adjacencyKeyDomainCardinality(root.seed.pattern.p.constant,
-						root.seed.bySubjectForVariableKey);
-				if (cardinality.isPresent()) {
-					return Math.max(1D, cardinality.getAsLong());
-				}
-			}
-			if (root.seed != null && !root.seed.variableIsKey) {
-				OptionalLong degree = source.exactDegree(root.seed.pattern.p.constant, root.seed.constantNeighbor,
-						root.seed.bySubjectForConstantKey);
-				if (degree.isPresent()) {
-					return Math.max(1D, degree.getAsLong());
+			if (root.seed != null) {
+				OptionalLong count = root.seed.cardinality(source);
+				if (count.isPresent()) {
+					return Math.max(1D, count.getAsLong());
 				}
 			}
 			return 1024D;
@@ -1946,6 +1938,13 @@ final class LmdbNativePackedFtree {
 			this.bySubjectForVariableKey = bySubjectForVariableKey;
 			this.bySubjectForConstantKey = bySubjectForConstantKey;
 			this.constantNeighbor = constantNeighbor;
+		}
+
+		OptionalLong cardinality(NativeLmdbQuerySource source) {
+			return variableIsKey
+					? source.adjacencyKeyDomainCardinality(pattern.p.constant, bySubjectForVariableKey)
+					: PatternPlan.RunDegree.lookup(source, pattern.p.constant, constantNeighbor,
+							bySubjectForConstantKey, pattern.runDegree());
 		}
 
 		@Override
@@ -2364,7 +2363,7 @@ final class LmdbNativePackedFtree {
 				Map<Long, List<EdgePlan>> edgesByPair, Map<Integer, List<UnaryPlan>> unary,
 				NativeLmdbQuerySource source) {
 			for (RootSeed seed : chooseSeeds(slot, graph, edgesByPair, unary, source)) {
-				OptionalLong size = seedCardinality(seed, source);
+				OptionalLong size = seed.cardinality(source);
 				if (size.isPresent()) {
 					// A run of constant matches can repeat neighbours. Only a free key directory proves its
 					// splittable population.
@@ -2426,19 +2425,13 @@ final class LmdbNativePackedFtree {
 		}
 
 		private static double seedEstimate(RootSeed seed, NativeLmdbQuerySource source) {
-			OptionalLong count = seedCardinality(seed, source);
+			OptionalLong count = seed.cardinality(source);
 			if (count.isPresent()) {
 				return Math.max(1D, count.getAsLong());
 			}
 			return !seed.variableIsKey && Double.isFinite(seed.pattern.staticEstimate)
 					? Math.max(1D, seed.pattern.staticEstimate)
 					: 1024D;
-		}
-
-		private static OptionalLong seedCardinality(RootSeed seed, NativeLmdbQuerySource source) {
-			return seed.variableIsKey
-					? source.adjacencyKeyDomainCardinality(seed.pattern.p.constant, seed.bySubjectForVariableKey)
-					: source.exactDegree(seed.pattern.p.constant, seed.constantNeighbor, seed.bySubjectForConstantKey);
 		}
 
 		private static double rootDomainEstimate(int slot, Map<Integer, Set<Integer>> graph,
@@ -2456,8 +2449,8 @@ final class LmdbNativePackedFtree {
 				}
 			}
 			for (UnaryPlan unaryPlan : unary.getOrDefault(slot, List.of())) {
-				OptionalLong degree = source.exactDegree(unaryPlan.pattern.p.constant, unaryPlan.constantNeighbor,
-						!unaryPlan.variableIsSubject);
+				OptionalLong degree = PatternPlan.RunDegree.lookup(source, unaryPlan.pattern.p.constant,
+						unaryPlan.constantNeighbor, !unaryPlan.variableIsSubject, unaryPlan.pattern.runDegree());
 				if (degree.isPresent()) {
 					best = Math.min(best, Math.max(1D, degree.getAsLong()));
 				} else if (Double.isFinite(unaryPlan.pattern.staticEstimate)) {
