@@ -725,10 +725,10 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 							int group = groups.get(pages.neighborAt(i, j));
 							if ((candidates & (1L << group)) != 0) {
 								long subject = pages.rowAt(i);
-									// An existing winner needs no comparison regardless of the witness bounds.
-									if (subject == minima[group] || subject == maxima[group]) {
-										continue;
-									}
+								// An existing winner needs no comparison regardless of the witness bounds.
+								if (subject == minima[group] || subject == maxima[group]) {
+									continue;
+								}
 								if (proof != null && proof.excludes(witnesses, peer, subject, group, cancellation)) {
 									witnessPruned++;
 								} else {
