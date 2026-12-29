@@ -112,6 +112,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// Physical page summaries, predicate proofs and postings are immutable. Per-query learned memberships and
 	// the prior completion table have independent lifetimes and must never be persisted with this generation.
 	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
+		writeSnapshot(out, null);
+	}
+
+	void writeSnapshot(LmdbSnapshotOutput out, LmdbInMemoryAdjacencyIndex base) throws IOException {
 		out.writeLong(missingPages);
 		for (int slot = 0; slot < planes.length; slot++) {
 			LmdbSnapshotCodec.checkCancelled();
@@ -144,8 +148,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 					LmdbSnapshotCodec.write(out, block.data);
 				}
 			}
-			out.writeInt(plane.prefixes == null ? 0 : plane.prefixes.data.length / Prefixes.STRIDE);
-			if (plane.prefixes != null) {
+			if (plane.sharedMasks != null) {
+				plane.sharedMasks.writeSnapshot(out, plane, base == null ? null : base.keyDomain(slot / 4, slot % 4));
+			} else if (plane.prefixes == null) {
+				out.writeInt(0);
+			} else {
+				out.writeInt(plane.prefixes.data.length / Prefixes.STRIDE);
 				LmdbSnapshotCodec.write(out, plane.prefixes.data);
 				out.write(plane.prefixes.slices);
 				out.writeBoolean(plane.prefixes.groups != null);
@@ -1716,13 +1724,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	// Folded planes can retain immutable masks without retaining the previous plane. Each triple
-	// maps [first, end) to its first original page. Unrepresented pages remain unknown, including
-	// any excess fragments. Only native page geometry is serialized, never these runtime mappings.
+	// A range translates [start, end) by one constant shift into the pinned mask owner.
+	// Short ranges may also name holes, one bit per unknown page. Longer runs are dense.
 	private static final class SharedMasks {
-		private static final int WORDS = 32 * 3;
-		private final int[] ranges = new int[WORDS];
-		private final Charge charge;
+		private static final int STRIDE = 4;
+		private static final int WORDS = 8 * STRIDE;
+		private int[] ranges = new int[WORDS];
+		private Charge charge;
 		private final Prefixes origin;
 		private final int firstSlot;
 		private int used;
@@ -1733,23 +1741,148 @@ final class LmdbPageSummaries implements AutoCloseable {
 			firstSlot = source.firstMaskSlot();
 		}
 
-		private void append(int from, int to, int count) {
-			if (used > 0 && ranges[used - 2] == to && from - ranges[used - 1] == to - ranges[used - 3]) {
-				ranges[used - 2] += count;
-			} else if (used < WORDS) {
-				ranges[used++] = to;
-				ranges[used++] = to + count;
-				ranges[used++] = from;
+		private boolean append(int from, int to, int count) {
+			int last = used - STRIDE;
+			int shift = from - to;
+			int end = to + count;
+			if (last >= 0 && ranges[last + 2] == shift) {
+				int previous = ranges[last + 1];
+				if (previous == to && ranges[last + 3] == 0) {
+					ranges[last + 1] = end;
+					return true;
+				}
+				int start = ranges[last];
+				if (end - start <= Integer.SIZE) {
+					// Both endpoints are known, so neither shift can reach the word width.
+					ranges[last + 3] |= (-1 << (previous - start)) & ~(-1 << (to - start));
+					ranges[last + 1] = end;
+					return true;
+				}
+			}
+			if (used == ranges.length) {
+				return false;
+			}
+			ranges[used++] = to;
+			ranges[used++] = end;
+			ranges[used++] = shift;
+			ranges[used++] = 0;
+			return true;
+		}
+
+		// Only promote whole ranges with the same shard and group cuts. A clipped shard or even
+		// one unproven page leaves this optional section absent, just as on an allocation refusal.
+		private int retainedShards(Plane plane, KeyDomain domain) throws IOException {
+			int page = 0;
+			int count = 0;
+			int group = 0;
+			for (int i = 0; i < used; i += STRIDE) {
+				if (ranges[i] != page || ranges[i + 3] != 0) {
+					return 0;
+				}
+				int shift = ranges[i + 2];
+				int shard = origin.shard(page + shift);
+				if (page + shift != (shard == 0 ? 0 : origin.data[(shard - 1) * Prefixes.STRIDE] + 1)) {
+					return 0;
+				}
+				while (page < ranges[i + 1]) {
+					LmdbSnapshotCodec.checkCancelled();
+					int end = (int) origin.data[shard++ * Prefixes.STRIDE] + 1 - shift;
+					if (end > ranges[i + 1] || domain != null && domain.shardStartPage(end - 1) != page) {
+						return 0;
+					}
+					while (page < end) {
+						int size = Math.min(GROUP, end - page);
+						if (plane.groupSize(group++) != size || origin.groups != null
+								&& Math.min(origin.groups.remaining(page + shift),
+										origin.pages - (page + shift)) != size) {
+							return 0;
+						}
+						page += size;
+					}
+					count++;
+				}
+			}
+			return page == plane.pages ? count : 0;
+		}
+
+		private void writeSnapshot(LmdbSnapshotOutput out, Plane plane, KeyDomain domain) throws IOException {
+			int count = retainedShards(plane, domain);
+			out.writeInt(count);
+			if (count == 0) {
+				return;
+			}
+			writeShards(out, false);
+			// Redirected readers never use the old page slices. Their nibble positions and
+			// band layout belong to the original blocks. Zero means no exclusion proof.
+			for (long left = Prefixes.sliceBytes(plane.pages, plane.starts != null); left > 0; left--) {
+				out.writeByte(0);
+			}
+			var groups = plane.pages >= GROUP ? origin.groups : null;
+			out.writeBoolean(groups != null);
+			if (groups != null) {
+				int i = 0;
+				for (int group = 0; group < plane.groupCount(); group++) {
+					int page = plane.groupStart(group);
+					if (page >= ranges[i + 1]) {
+						i += STRIDE;
+					}
+					int base = groups.base(page + ranges[i + 2]);
+					for (int j = 0; j < ScalarGroups.WIDTH; j++) {
+						out.writeLong(groups.bits[base + j]);
+					}
+				}
+			}
+			boolean paired = groups != null && groups.pairs != null;
+			out.writeBoolean(paired);
+			if (paired) {
+				writeShards(out, true);
 			}
 		}
 
-		private int range(int page) {
-			for (int i = 0; i < used && ranges[i] <= page; i += 3) {
-				if (page < ranges[i + 1]) {
-					return i;
+		private void writeShards(LmdbSnapshotOutput out, boolean paired) throws IOException {
+			long[] words = paired ? origin.groups.pairs.bits : origin.data;
+			int width = paired ? ScalarPairs.WORDS : Prefixes.STRIDE;
+			for (int i = 0; i < used; i += STRIDE) {
+				int shift = ranges[i + 2];
+				int shard = origin.shard(ranges[i] + shift);
+				int last = origin.shard(ranges[i + 1] - 1 + shift);
+				for (; shard <= last; shard++) {
+					LmdbSnapshotCodec.checkCancelled();
+					int base = shard * width;
+					if (!paired) {
+						out.writeLong(words[base] - shift);
+					}
+					for (int j = paired ? 0 : 1; j < width; j++) {
+						out.writeLong(words[base + j]);
+					}
 				}
 			}
-			return -1;
+		}
+
+		private int firstEndingAfter(int page) {
+			int low = 0;
+			int high = used / STRIDE;
+			while (low < high) {
+				int mid = (low + high) >>> 1;
+				if (ranges[mid * STRIDE + 1] <= page) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
+			}
+			return low * STRIDE;
+		}
+
+		private int range(int page) {
+			int i = firstEndingAfter(page);
+			return i < used && ranges[i] <= page ? i : -1;
+		}
+
+		private int bound(int i, int page, int limit) {
+			int count = Math.min(limit, ranges[i + 1] - page);
+			int holes = ranges[i + 3];
+			return holes == 0 ? count
+					: Math.min(count, Integer.numberOfTrailingZeros(holes >>> (page - ranges[i])));
 		}
 
 		private int gap(int page, int left, int right, int limit, boolean pair) {
@@ -1757,8 +1890,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (i < 0) {
 				return 0;
 			}
-			int old = ranges[i + 2] + (page - ranges[i]);
-			int bound = Math.min(limit, ranges[i + 1] - page);
+			int old = page + ranges[i + 2];
+			int bound = bound(i, page, limit);
+			if (bound == 0) {
+				return 0;
+			}
 			if (pair) {
 				return origin.pairGap(old, left, right, bound);
 			}
@@ -2110,9 +2246,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (i < 0) {
 					return 0;
 				}
-				int[] ranges = sharedMasks.ranges;
-				old = ranges[i + 2] + (first - ranges[i]);
-				limit = Math.min(limit, ranges[i + 1] - first);
+				limit = sharedMasks.bound(i, first, limit);
+				if (limit == 0) {
+					return 0;
+				}
+				old = first + sharedMasks.ranges[i + 2];
 			}
 			var origin = maskOrigin();
 			if (origin != null) {
@@ -2964,8 +3102,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return 0;
 	}
 
-	// Detached aliases retain one immutable mask allocation. Only a redirected reference is
-	// omitted on disk, so never discount a second independently serialized direct payload.
+	// Count a redirected live allocation only once. A checkpoint may materialize independent
+	// planes from its retained shards. Restore admits and charges those copies separately.
 	private long sharedMaskBytes(int slot, Plane source) {
 		var origin = source.maskOrigin();
 		if (origin == null) {
@@ -3091,12 +3229,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 			} else if (source.sharedMasks != null) {
 				var shared = source.sharedMasks;
 				int[] ranges = shared.ranges;
-				for (int i = 0; i < shared.used && ranges[i] < from + count && !masksDeclined; i += 3) {
+				for (int i = shared.firstEndingAfter(from); i < shared.used && ranges[i] < from + count
+						&& !masksDeclined; i += SharedMasks.STRIDE) {
 					int start = Math.max(from, ranges[i]);
 					int end = Math.min(from + count, ranges[i + 1]);
-					if (start < end) {
-						shareMasks(source, ranges[i + 2] + (start - ranges[i]), to + (start - from),
-								end - start);
+					while (start < end && !masksDeclined) {
+						int length = shared.bound(i, start, end - start);
+						if (length == 0) {
+							int holes = ranges[i + 3] >>> (start - ranges[i]);
+							start += Integer.numberOfTrailingZeros(~holes);
+						} else {
+							shareMasks(source, start + ranges[i + 2], to + (start - from), length);
+							start += length;
+						}
 					}
 				}
 			}
@@ -3120,7 +3265,30 @@ final class LmdbPageSummaries implements AutoCloseable {
 					throw failure;
 				}
 			}
-			target.sharedMasks.append(from, to, count);
+			var shared = target.sharedMasks;
+			if (shared.append(from, to, count)) {
+				return;
+			}
+			// Both arrays are live during the copy. Refusal leaves all prior proofs intact.
+			int size = shared.ranges.length;
+			var charge = size > Integer.MAX_VALUE / 2 ? null
+					: account.tryChargeLexicalMetadata(128L + 2L * size * Integer.BYTES);
+			if (charge == null) {
+				masksDeclined = true;
+				return;
+			}
+			try {
+				shared.ranges = Arrays.copyOf(shared.ranges, 2 * size);
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+			long growth = charge.bytes() - shared.charge.bytes();
+			shared.charge.close();
+			shared.charge = charge;
+			target.bytes += growth;
+			bytes += growth;
+			shared.append(from, to, count);
 		}
 
 		void copy(Plane source, int from, int to, int count) {

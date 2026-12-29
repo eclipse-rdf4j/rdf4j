@@ -168,7 +168,7 @@ final class LmdbSnapshotCodec {
 		var summaries = base.summaries();
 		out.writeBoolean(summaries != null);
 		if (summaries != null) {
-			summaries.writeSnapshot(out);
+			summaries.writeSnapshot(out, base);
 		}
 	}
 

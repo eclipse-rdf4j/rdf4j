@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.SharedPageRangeConsumer;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -116,7 +117,7 @@ class LmdbScalarFoldCoverageTest {
 	}
 
 	@Test
-	void fragmentationCanOnlyLoseProofs() {
+	void fragmentedFoldsRetainEveryCertifiedPage() {
 		try (var source = original(); var next = LmdbPageSummaries.create(1, account)) {
 			int[] ranges = new int[3 * 64];
 			for (int i = 0; i < 64; i++) {
@@ -126,8 +127,94 @@ class LmdbScalarFoldCoverageTest {
 			}
 			fold(source, next, 192, 192, false, ranges);
 			for (int page = 0; page < 192; page++) {
+				int expected = page < 128 && page % 2 == 0 ? 1 : 0;
 				assertThat(next.plane(1).pairGap(page, LEFT, RIGHT, 192 - page))
-						.isEqualTo(page < 64 && page % 2 == 0 ? 1 : 0);
+						.as("pair proof at page %s", page)
+						.isEqualTo(expected);
+				assertThat(next.plane(1).prefixGap(page, 'Ж', 192 - page)).isEqualTo(expected);
+			}
+			try (var shifted = LmdbPageSummaries.create(1, account)) {
+				fold(next, shifted, 192, 193, false, new int[] { 0, 1, 192 });
+				for (int page = 0; page < 193; page++) {
+					int expected = page < 129 && page % 2 == 1 ? 1 : 0;
+					assertThat(shifted.plane(1).pairGap(page, LEFT, RIGHT, 193 - page)).isEqualTo(expected);
+				}
+				assertThat(shifted.incomingFoldReads).isZero();
+				assertThat(source.plane(1).pairGap(0, LEFT, RIGHT, 192)).isEqualTo(128);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 31, 32, 33, 48 })
+	void scatteredEditsClipCompiledAndInterpretedProbes(int edits) {
+		try (var source = original(); var next = LmdbPageSummaries.create(1, account)) {
+			int[] ranges = new int[3 * (edits + 1)];
+			for (int i = 0; i <= edits; i++) {
+				ranges[3 * i] = 2 * i;
+				ranges[3 * i + 1] = 2 * i;
+				ranges[3 * i + 2] = i == edits ? 192 - 2 * i : 1;
+			}
+			fold(source, next, 192, 192, false, ranges);
+			int bit = ScalarPairs.hash(LEFT, RIGHT);
+			int[] probe = { 0, bit };
+			var compiled = new NativeLexicalProbe.WordTest() {
+				@Override
+				public boolean excludesShard(long[] words, int base, long[] pairs, int pairBase) {
+					return (pairs[pairBase + (bit >>> 6)] & (1L << bit)) == 0;
+				}
+
+				@Override
+				public boolean excludesGroup(long[] words, int base) {
+					return false;
+				}
+			};
+			var plane = next.plane(1);
+			for (int page = 0; page < 192; page++) {
+				int expected = page < 2 * edits ? 1 - page % 2 : Math.max(0, 128 - page);
+				assertThat(plane.maskGap(page, probe, 192 - page)).as("interpreted %s", page).isEqualTo(expected);
+				assertThat(plane.maskGap(page, probe, 192 - page, compiled)).as("compiled %s", page)
+						.isEqualTo(expected);
+				assertThat(plane.pairGap(page, LEFT, RIGHT, 1)).isEqualTo(Math.min(1, expected));
+			}
+			assertThat(next.incomingFoldReads).isZero();
+			assertThat(next.missingPages).isEqualTo(edits);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void differentTranslationsGrowOrDeclineWithoutCoveringAHole(boolean refuse) {
+		try (var next = LmdbPageSummaries.create(1, account)) {
+			try (var source = original()) {
+				int[] ranges = new int[3 * 96];
+				for (int i = 0; i < 96; i++) {
+					ranges[3 * i] = 2 * i;
+					ranges[3 * i + 1] = i;
+					ranges[3 * i + 2] = 1;
+				}
+				try {
+					fold(source, next, 192, 96, false, ranges, refuse ? account : null);
+				} finally {
+					account.clearRefusalForTest();
+				}
+				assertThat(account.refusedCount() > 0).isEqualTo(refuse);
+				assertThat(source.plane(1).pairGap(0, LEFT, RIGHT, 192)).isEqualTo(128);
+			}
+			assertThat(next.bytes).isEqualTo(account.totalChargedBytes());
+			var plane = next.plane(1);
+			for (int page = 0; page < 96; page++) {
+				int expected = page < (refuse ? 32 : 64) ? 1 : 0;
+				assertThat(plane.pairGap(page, LEFT, RIGHT, 96 - page)).as("translated %s", page)
+						.isEqualTo(expected);
+			}
+			try (var shifted = LmdbPageSummaries.create(1, account)) {
+				fold(next, shifted, 96, 65, false, new int[] { 30, 0, 2, 33, 3, 62 });
+				assertThat(shifted.plane(1).pairGap(2, LEFT, RIGHT, 1)).isZero();
+				assertThat(shifted.plane(1).pairGap(33, LEFT, RIGHT, 1)).isEqualTo(refuse ? 0 : 1);
+				assertThat(shifted.plane(1).pairGap(34, LEFT, RIGHT, 1)).isZero();
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
@@ -169,6 +256,11 @@ class LmdbScalarFoldCoverageTest {
 
 	private static void fold(LmdbPageSummaries source, LmdbPageSummaries result, int oldPages, int newPages,
 			boolean recycled, int[] ranges) {
+		fold(source, result, oldPages, newPages, recycled, ranges, null);
+	}
+
+	private static void fold(LmdbPageSummaries source, LmdbPageSummaries result, int oldPages, int newPages,
+			boolean recycled, int[] ranges, LmdbAdjacencyMemoryAccount pressure) {
 		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
 		var next = mock(LmdbInMemoryAdjacencyIndex.class);
 		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
@@ -187,6 +279,9 @@ class LmdbScalarFoldCoverageTest {
 		doAnswer(call -> {
 			SharedPageRangeConsumer consumer = call.getArgument(1);
 			for (int i = 0; i < ranges.length; i += 3) {
+				if (pressure != null && i == 3 * 32) {
+					pressure.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+				}
 				consumer.accept(ranges[i], ranges[i + 1], ranges[i + 2]);
 			}
 			return null;

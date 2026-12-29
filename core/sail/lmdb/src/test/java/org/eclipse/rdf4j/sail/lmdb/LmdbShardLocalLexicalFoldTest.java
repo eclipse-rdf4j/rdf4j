@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.BitSet;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
@@ -44,7 +45,7 @@ class LmdbShardLocalLexicalFoldTest {
 		checkShift(64);
 	}
 
-	private record DeletePrefix(int size) implements RowUpdateSource {
+	private record Deletions(int size, int first, int step) implements RowUpdateSource {
 		@Override
 		public int partitionAt(int index) {
 			return IN;
@@ -52,7 +53,7 @@ class LmdbShardLocalLexicalFoldTest {
 
 		@Override
 		public long rowAt(int index) {
-			return ValueIds.createId(ValueIds.T_LITERAL, index + 1);
+			return ValueIds.createId(ValueIds.T_LITERAL, first + index * step);
 		}
 
 		@Override
@@ -72,6 +73,50 @@ class LmdbShardLocalLexicalFoldTest {
 		}
 	}
 
+	@Test
+	void scatteredRootDeletionsPreserveAllUntouchedMaskProofs() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		ImmutablePagedQuadCsfIndex.MemoryBudget budget = (nativeBytes, javaBytes) -> () -> {
+		};
+		try (var full = CsfFragmentTestSupport.buildFragments(1, List.of(
+				b -> rows(b, 1, 128 * ROOTS), b -> rows(b, 128 * ROOTS + 1, 65 * ROOTS)), budget);
+				var old = LmdbPageSummaries.create(1, account)) {
+			var before = full.keyDomain(0, IN);
+			assertThat(before.pageCount()).isEqualTo(193);
+			var prefixes = old.beginPrefixes(IN, before);
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = -2;
+			header[5] = ROOTS;
+			header[6] = Long.MIN_VALUE;
+			long[] masks = new long[LmdbPageSummaries.SCALAR_MASK_WORDS];
+			for (int page = 0; page < 193; page++) {
+				assertThat(old.install(IN, 193, page, header, 0)).isTrue();
+				prefixes.add(page, masks, 0, 0xfff << 17);
+			}
+			for (int edits : new int[] { 31, 32, 48 }) {
+				try (var rewritten = full.rewrite(1, new Deletions(edits, ROOTS + 1, 2 * ROOTS), budget).index();
+						var next = LmdbPageSummaries.create(1, account)) {
+					var after = rewritten.keyDomain(0, IN);
+					assertThat(after.pageCount()).isEqualTo(193);
+					var shared = new BitSet();
+					after.forEachSharedPageRange(before, (from, to, count) -> {
+						assertThat(from).isEqualTo(to);
+						shared.set(to, to + count);
+					});
+					assertThat(shared.cardinality()).isEqualTo(193 - edits);
+					fold(old, next, before, after);
+					assertThat(next.incomingFoldReads).isZero();
+					for (int page = 0; page < 193; page++) {
+						int skipped = next.plane(IN).prefixGap(page, '߆', 193 - page);
+						assertThat(skipped > 0).as("edits=%s page=%s", edits, page).isEqualTo(shared.get(page));
+						assertThat(page + skipped).isLessThanOrEqualTo(shared.nextClearBit(page));
+					}
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static void checkShift(int shift) {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		ImmutablePagedQuadCsfIndex.MemoryBudget budget = (nativeBytes, javaBytes) -> () -> {
@@ -85,7 +130,7 @@ class LmdbShardLocalLexicalFoldTest {
 		try (var full = CsfFragmentTestSupport.buildFragments(1, List.of(
 				b -> rows(b, 1, keys), b -> rows(b, keys + 1, 128 * ROOTS),
 				b -> rows(b, keys + 1 + 128 * ROOTS, 3 * ROOTS)), budget);
-				var shortened = full.rewrite(1, new DeletePrefix(keys), budget).index()) {
+				var shortened = full.rewrite(1, new Deletions(keys, 1, 1), budget).index()) {
 			assertThat(full.shardCount()).isEqualTo(3);
 			var before = (shift > 0 ? shortened : full).keyDomain(0, IN);
 			var after = (shift > 0 ? full : shortened).keyDomain(0, IN);
