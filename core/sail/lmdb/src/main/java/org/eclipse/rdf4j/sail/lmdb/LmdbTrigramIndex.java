@@ -3761,18 +3761,25 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			long leftSize = old == null ? sizes[slot] : old.entries();
 			long rightSize = incoming == null ? source.sizes[slot] : incoming.entries();
 			// Spliced segments remain ordered even below the usual duplicate limit.
-			if (leftSize + rightSize <= (long) MAX_BATCHES * POSTING_LIMIT
-					&& (old == null || old.older == null) && (incoming == null || incoming.older == null)) {
+			boolean bounded = leftSize + rightSize <= (long) MAX_BATCHES * POSTING_LIMIT
+					&& (old == null || old.older == null) && (incoming == null || incoming.older == null);
+			// An overlapping pair of ordered workers can keep the one-pass query path.
+			// Only speculate when the destination can restore its original prefix on refusal.
+			if (bounded && (old == null || incoming == null || borrowedIds || ids == null || !idCharge.exclusive())) {
 				return false;
 			}
 			boolean ordered = ascending(slot);
 			boolean sourceOrdered = source.ascending(slot);
+			if (bounded && (!ordered || !sourceOrdered)) {
+				return false;
+			}
 			long last = old == null ? inlineId(slot * LIMIT + sizes[slot] - 1) : old.id(old.size - 1);
 			if (ordered && sourceOrdered && Long.compareUnsigned(last, source.inlineId(slot * LIMIT)) <= 0) {
 				return false;
 			}
 			long bytes = WorkerRun.scratchBytes(old, leftSize, ordered)
-					+ WorkerRun.scratchBytes(incoming, rightSize, sourceOrdered);
+					+ WorkerRun.scratchBytes(incoming, rightSize, sourceOrdered)
+					+ (bounded ? 32L + LIMIT * Long.BYTES : 0);
 			try (var scratch = reserve(account, bytes)) {
 				if (scratch == null) {
 					// Ordinary replay can still succeed, for example on a repeated boundary block.
@@ -3782,6 +3789,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						&& LmdbLexicalAnchors.nativePostingsEnabled();
 				var left = new WorkerRun(this, slot, leftSize, ordered);
 				var right = new WorkerRun(source, slot, rightSize, sourceOrdered);
+				var prefix = bounded ? Arrays.copyOfRange(ids, slot * LIMIT, (slot + 1) * LIMIT) : null;
 				// Detach without releasing the left input until its final read. Inline inputs have
 				// already been copied. The normal record path handles copy-on-write and refusal.
 				postings[slot] = null;
@@ -3828,6 +3836,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 							previous = id;
 						}
 					}
+					if (prefix != null && sizes[slot] < 0) {
+						// Invalidation released the speculative chain. Reattach the still-live
+						// original without charging it twice, then let ordinary replay proceed.
+						System.arraycopy(prefix, 0, ids, slot * LIMIT, LIMIT);
+						sizes[slot] = LIMIT;
+						postings[slot] = old;
+						postingBytes += old.bytes();
+						return false;
+					}
 					if (postings[slot] != null && postings[slot].extended()) {
 						writer.extendedIndex = writer.foldedBase + position;
 					}
@@ -3835,7 +3852,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					invalidate(slot);
 					throw failure;
 				} finally {
-					if (old != null) {
+					if (old != null && postings[slot] != old) {
 						old.release();
 					}
 				}
@@ -3883,7 +3900,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						if (splice(source, i, tail, list)) {
 							continue;
 						}
-						if (sizes[i] > 0 && (list != null && list.multiBatch() || tail != null && tail.multiBatch())
+						if (sizes[i] > 0 && (list != null && list.multiBatch() || tail != null && tail.multiBatch()
+								|| tail != null && list != null && tail.size + list.size > POSTING_LIMIT)
 								&& mergeWorkers(writer, source, i, i - firstFolded)) {
 							continue;
 						}

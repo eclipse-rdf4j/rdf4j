@@ -95,6 +95,33 @@ class LmdbFoldedMultiMergeTest {
 		assertThat(frameHeaders(account)).isEqualTo((roots - 1) / 4096);
 	}
 
+	@ParameterizedTest
+	@ValueSource(longs = { 262_146, 2_097_154 })
+	void twoStripedWorkersKeepBoundedDriverOrderedForExtendedPeer(long keys) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		char[] both = "beer".toCharArray();
+		char[] prefix = "bee".toCharArray();
+		char[] suffix = "eer".toCharArray();
+		LmdbLanguageHistogram.Worker next = null;
+		for (int lane = 0; lane < 2; lane++) {
+			next = new LmdbLanguageHistogram.Worker(account, 4, next, slot -> keys,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL), slot -> false, 0, Long.MAX_VALUE);
+			var part = next.characters(1);
+			for (int i = lane + 1; i <= 145_001; i += 2) {
+				char[] label = i <= 5_001 ? both : i <= 50_001 ? prefix : suffix;
+				part.add(ValueIds.createId(ValueIds.T_LITERAL, i), label, label.length, label.length, 2);
+			}
+			part.sealPostings();
+		}
+		try (var workers = next; var result = workers.combineCharacters(1, 290_002)) {
+			assertThat(result.trigram(0x5000_0000_0062_6565L)).isEqualTo(100_002);
+			assertThat(result.trigram(0x5000_0000_0065_6572L)).isEqualTo(200_002);
+			checkIds(result, "beer", 5_001);
+			assertThat(result.profile("beer", true).sortUnits()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	void boundedUnequalPeersUseSinglePassAfterStripedPublication() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
@@ -338,6 +365,71 @@ class LmdbFoldedMultiMergeTest {
 					.tryChargeSearch(longThat(bytes -> bytes >= 4096 * Integer.BYTES));
 			checkRepeated(workers, rows);
 			assertThat(attempts.get()).isGreaterThan(1);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void lateNativeRefusalReplaysBothBoundedWorkers() {
+		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+		int roots = 18_001;
+		long weight = 0;
+		LmdbLanguageHistogram.Worker next = null;
+		for (int lane = 0; lane < 2; lane++) {
+			next = new LmdbLanguageHistogram.Worker(account, 4, next, slot -> 1L << 23,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL), slot -> false, 0, Long.MAX_VALUE);
+			var part = next.characters(1);
+			for (int i = 1; i <= roots; i++) {
+				// The shared ID must be emitted once, with both contributions counted.
+				if (i % 2 == lane || i == 8192) {
+					part.add(ValueIds.createId(ValueIds.T_LITERAL, i), TEXT, 3, 3, lane + 1);
+					weight += lane + 1;
+				}
+			}
+			part.sealPostings();
+		}
+		try (var workers = next) {
+			var headers = new AtomicInteger();
+			var refused = new AtomicInteger();
+			var smallTails = new AtomicInteger();
+			doAnswer(call -> {
+				long bytes = call.getArgument(0);
+				if (bytes == 256L && headers.incrementAndGet() == 3) {
+					// Two native seals have reused the first full tail. Refuse the third
+					// header, then the replacement eight-ordinal tail on the normal path.
+					assertThat(smallTails).hasValue(1);
+					refused.incrementAndGet();
+					return null;
+				}
+				if (bytes == 256L + 8L * Integer.BYTES) {
+					smallTails.incrementAndGet();
+					if (refused.compareAndSet(1, 2)) {
+						return null;
+					}
+				}
+				return call.callRealMethod();
+			}).when(account).tryChargeSearch(anyLong());
+			try (var result = workers.combineCharacters(1, weight)) {
+				assertThat(refused).hasValue(2);
+				assertThat(result.trigram(0x5000_0000_0061_6263L)).isEqualTo(weight);
+				var stream = result.candidateBatches("abc", true, null);
+				assertThat(stream).isNotNull();
+				var ids = new long[4096];
+				var seen = new BitSet();
+				for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+					assertThat(n).isPositive();
+					for (int i = 0; i < n; i++) {
+						int ordinal = Math.toIntExact(ValueIds.referenceOrdinal(ids[i]));
+						assertThat(ordinal).isBetween(1, roots);
+						assertThat(ids[i]).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, ordinal));
+						assertThat(seen.get(ordinal)).isFalse();
+						seen.set(ordinal);
+					}
+				}
+				assertThat(seen.cardinality()).isEqualTo(roots);
+				var price = result.profile("abc", true);
+				assertThat(price.minimumReads()).isGreaterThan(price.maximumIds());
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

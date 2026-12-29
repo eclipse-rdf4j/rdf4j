@@ -18,6 +18,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -39,6 +41,167 @@ class LmdbFoldedIntersectionTest {
 	private static final long BASE = Long.MAX_VALUE - 53_000;
 	private static final List<String> LABELS = List.of("HelMet", "hel elm lme met", "elm lme met",
 			"hel lme met", "hel elm met", "hel elm lme");
+
+	@Test
+	void interleavedBoundedPairKeepsOrderedDriverAcrossRestore(@TempDir Path dir) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = dir.resolve("pair");
+		try (var left = pairWorker(account, 0, 11_000, false);
+				var right = pairWorker(account, 1, 11_000, false)) {
+			left.absorbWorker(right);
+			left.finishPublication();
+			checkOrderedPair(left, 11_000);
+			try (var file = Files.newOutputStream(payload); var out = new LmdbSnapshotOutput(descriptor, file)) {
+				left.writeSnapshot(out);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			checkOrderedPair(restored, 11_000);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void interleavedShortTailsAndLastBoundedPairUseOnePass() {
+		for (int count : new int[] { 4097, 65_534 }) {
+			var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+			try (var left = pairWorker(account, 0, count, false); var right = pairWorker(account, 1, count, false)) {
+				left.absorbWorker(right);
+				left.finishPublication();
+				checkOrderedPair(left, count);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void unorderedBoundedWorkerRetainsDuplicateSafeFallback() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var left = pairWorker(account, 0, 11_000, false);
+				var right = pairWorker(account, 1, 11_000, true)) {
+			left.absorbWorker(right);
+			left.finishPublication();
+			var price = left.profile("helm", true);
+			assertTrue(price.minimumReads() > price.maximumIds());
+			checkPairMembership(left, 11_000, true);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void refusedBoundedRebuildReplaysFromOriginalPrefix() {
+		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+		try (var left = pairWorker(account, 0, 11_000, false);
+				var right = pairWorker(account, 1, 11_000, false)) {
+			// Refuse the first freshly rebuilt full-width eight-ID tail. The speculative
+			// output has already overwritten the four inline IDs at this point.
+			doReturn(null).doCallRealMethod().when(account).tryChargeSearch(256L + 8L * Long.BYTES);
+			left.absorbWorker(right);
+			left.finishPublication();
+			var price = left.profile("helm", true);
+			assertTrue(price.minimumReads() > price.maximumIds());
+			checkPairMembership(left, 11_000, false);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void borrowedLeftWorkerRemainsReadableAfterPairMerge() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var pinned = pairWorker(account, 0, 11_000, false)) {
+			try (var left = LmdbTrigramIndex.create(account);
+					var right = pairWorker(account, 1, 11_000, false)) {
+				left.merge(pinned);
+				left.absorbWorker(right);
+				left.finishPublication();
+				checkPairMembership(left, 11_000, false);
+			}
+			assertEquals(11_000, pinned.count(0x5000_0000_0068_656cL));
+			var seen = drain(pinned, "helm", Long.MAX_VALUE - 40);
+			assertEquals(5500, seen.cardinality());
+			for (int i = 0; i < 11_000; i++) {
+				assertEquals(i % 2 == 0, seen.get(i));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void consumedRightWorkerRetainsPinnedMembershipAndWeights() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var pinned = LmdbTrigramIndex.create(account)) {
+			try (var left = pairWorker(account, 0, 11_000, false);
+					var right = pairWorker(account, 1, 11_000, false)) {
+				pinned.merge(right);
+				left.absorbWorker(right);
+				left.finishPublication();
+				checkOrderedPair(left, 11_000);
+			}
+			assertEquals(11_003, pinned.count(0x5000_0000_0068_656cL));
+			var seen = drain(pinned, "helm", Long.MAX_VALUE - 40);
+			assertEquals(5501, seen.cardinality());
+			for (int i = 0; i < 11_000; i++) {
+				assertEquals(i % 2 == 1 || i == 50, seen.get(i));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void interruptedBoundedMergeReleasesBothWorkers() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var left = pairWorker(account, 0, 11_000, false);
+				var right = pairWorker(account, 1, 11_000, false)) {
+			Thread.currentThread().interrupt();
+			try {
+				assertThrows(CancellationException.class, () -> left.absorbWorker(right));
+				assertTrue(Thread.currentThread().isInterrupted());
+			} finally {
+				Thread.interrupted();
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static LmdbTrigramIndex pairWorker(LmdbAdjacencyMemoryAccount account, int stripe, int count,
+			boolean repeat) {
+		var index = LmdbTrigramIndex.create(account);
+		char[] label = "helm".toCharArray();
+		long first = Long.MAX_VALUE - 40;
+		for (int i = 0; i < count; i++) {
+			if (i % 2 == stripe || i == 50) {
+				index.add(first + i, label, label.length, 2);
+			}
+		}
+		if (repeat) {
+			index.add(first + 50, label, label.length, 2);
+		}
+		if (stripe == 1) {
+			index.add(first + count, label, 3, 1);
+		}
+		index.sealWorker();
+		return index;
+	}
+
+	private static void checkOrderedPair(LmdbTrigramIndex index, int count) {
+		var price = index.profile("helm", true);
+		assertEquals(count + 1L, price.minimumReads());
+		assertEquals(count + 1L, price.maximumIds());
+		checkPairMembership(index, count, false);
+	}
+
+	private static void checkPairMembership(LmdbTrigramIndex index, int count, boolean repeat) {
+		long weight = 2L * (count + (repeat ? 2 : 1));
+		assertEquals(weight + 1, index.count(0x5000_0000_0068_656cL));
+		assertEquals(weight, index.count(0x5000_0000_0065_6c6dL));
+		var seen = drain(index, "helm", Long.MAX_VALUE - 40);
+		assertEquals(count, seen.cardinality());
+		assertEquals(count, seen.nextClearBit(0));
+	}
 
 	@Test
 	void singleBoundedDriverRefinesAgainstComparableExtendedPeer() {
