@@ -1703,6 +1703,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {
+		return profile(needle, lower, false);
+	}
+
+	LexicalPostingProfile profile(String needle, boolean lower, boolean priceSegments) {
 		needle = postingNeedle(needle, lower);
 		if (!compatible || needle == null) {
 			return null;
@@ -1734,7 +1738,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (anchors < 2 || large[0].extended()) {
 			var longer = selectLonger(needle, null, null, anchors > 0 && large[0].extended());
 			if (longer != null) {
-				var price = longer.profile();
+				var price = priceSegments ? longer.correctedProfile() : longer.profile();
 				if (price == null || anchors == 0 || !large[0].extended()) {
 					return price;
 				}

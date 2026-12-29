@@ -1713,6 +1713,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return LmdbLexicalAnchors.this.profile(keys);
 		}
 
+		LexicalPostingProfile correctedProfile() {
+			// Large correction streams need a ceiling for the combined work. Count actual
+			// segment entries within the same bounded walk used for Unicode alternatives.
+			return runs == null && !needsRepair() ? regionProfile(keys) : profile();
+		}
+
 		// Price a segmented longer anchor only when an actual Unicode alternative exists.
 		// The bounded segment walk counts entries, including collisions and repeated IDs.
 		// It never turns an advisory frequency into a reservation or an absence proof.

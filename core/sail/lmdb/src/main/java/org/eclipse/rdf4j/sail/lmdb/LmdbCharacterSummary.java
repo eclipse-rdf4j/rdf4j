@@ -567,10 +567,14 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {
+		return profile(needle, lower, false);
+	}
+
+	LexicalPostingProfile profile(String needle, boolean lower, boolean priceSegments) {
 		if (compact != null && weight >= 0) {
 			return compact.profile(needle, lower);
 		}
-		return trigrams == null || weight < 0 ? null : trigrams.profile(needle, lower);
+		return trigrams == null || weight < 0 ? null : trigrams.profile(needle, lower, priceSegments);
 	}
 
 	long[] candidates(String needle, boolean lower) {

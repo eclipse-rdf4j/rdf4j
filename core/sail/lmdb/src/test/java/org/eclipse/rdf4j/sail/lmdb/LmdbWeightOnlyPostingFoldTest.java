@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -56,7 +57,10 @@ class LmdbWeightOnlyPostingFoldTest {
 		var hit = vf.createLiteral("東京", "ja");
 		var miss = vf.createLiteral("bonjour", "fr");
 		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		// Measure the admitted fold. LmdbWeightFoldAdmissionTest separately exhausts
+		// dictionary readers and verifies the deferred repair path.
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyBuildOnStart(false)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -388,6 +392,32 @@ class LmdbWeightOnlyPostingFoldTest {
 					long before = account.chargedBytes(kind);
 					var last = vf.createLiteral("東京都", "ja");
 					writer.add(item, label, last);
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					try (var pending = direct.acquire(start + 4);
+							var live = direct.adjacency(pending, predicate, false, true)) {
+						assertThat(pending.base().baseRevision()).isEqualTo(start + 3);
+						assertThat(candidates(live, 2 * limit + 3)).containsOnlyOnce(hit, extra, values.getId(last))
+								.doesNotHaveDuplicates();
+						var source = pending.base()
+								.eager(pending.base().bindPredicate(predicate),
+										LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+						var price = LmdbLexicalChanges.profile(source, 2, "東京", false);
+						assertThat(price).isNotNull();
+						assertThat(price.maximumIds()).isGreaterThanOrEqualTo(2 * limit + 3L);
+						assertThat(direct.lexicalPostings(pending, predicate, true, "東京", false)).isEqualTo(price);
+						boolean[] stop = { false };
+						var stream = live.lexicalCandidateBatches("東京", false, () -> {
+							if (stop[0]) {
+								throw new CancellationException();
+							}
+						});
+						long[] batch = new long[limit];
+						assertThat(stream.applyAsInt(batch)).isEqualTo(limit);
+						stop[0] = true;
+						assertThatThrownBy(() -> stream.applyAsInt(batch)).isInstanceOf(CancellationException.class);
+						stop[0] = false;
+						assertThat(stream.applyAsInt(batch)).isEqualTo(limit);
+					}
 					fold(direct, start + 4);
 					long fresh = values.getId(last);
 					try (var latest = direct.acquire(start + 4);
@@ -412,15 +442,37 @@ class LmdbWeightOnlyPostingFoldTest {
 									.isInstanceOf(IOException.class);
 						}
 					}
+					var temporary = vf.createLiteral("東京湾", "ja");
+					var other = vf.createIRI("urn:other");
 					writer.begin();
+					writer.add(other, label, temporary);
+					writer.add(other, label, original);
+					writer.add(other, label, last);
+					writer.remove(item, label, added);
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					try (var pending = direct.acquire(start + 5);
+							var live = direct.adjacency(pending, predicate, false, true)) {
+						assertThat(pending.base().baseRevision()).isEqualTo(start + 4);
+						assertThat(candidates(live, 2 * limit + 4))
+								.containsOnlyOnce(hit, fresh, values.getId(temporary))
+								.doesNotHaveDuplicates();
+						assertThat(live.find(extra)).isEqualTo(NativeAdjacency.NOT_FOUND);
+						assertThat(live.size(live.find(hit))).isEqualTo(2);
+						assertThat(live.size(live.find(fresh))).isEqualTo(2);
+					}
+					writer.begin();
+					writer.remove(other, label, temporary);
+					writer.remove(other, label, original);
+					writer.remove(other, label, last);
 					writer.remove(item, label, last);
 					writer.remove(item, label, added);
 					for (int i = 0; i < limit; i++) {
 						writer.remove(item, label, vf.createLiteral("z" + Integer.toString(1_000_000 + i, 36), "en"));
 					}
 					writer.commit();
-					fold(direct, start + 5);
-					try (var shrunk = direct.acquire(start + 5);
+					fold(direct, start + 6);
+					try (var shrunk = direct.acquire(start + 6);
 							var latest = direct.adjacency(shrunk, predicate, false, true)) {
 						assertThat(latest.find(extra)).isEqualTo(NativeAdjacency.NOT_FOUND);
 						assertThat(candidates(latest, limit + 1)).containsExactlyInAnyOrderElementsOf(previous);
