@@ -230,6 +230,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	private volatile boolean committersWaitWhilePaused;
 	private volatile CompletableFuture<Void> startupScheduling;
 	private final LmdbAdjacencyCheckpoint checkpoint;
+	/** One-shot test seam between lexical completion and asynchronous checkpoint scheduling. */
+	volatile Runnable beforeDeferredCheckpointForTest;
 	// Read-only performance runs must decline missing or incompatible images before scanning either plane.
 	private final boolean requireExistingPostings = Boolean.getBoolean(
 			LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS);
@@ -2189,6 +2191,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					} else if (base.lexicalPending()) {
 						base.startLexical(() -> {
 							try {
+								var before = beforeDeferredCheckpointForTest;
+								if (before != null) {
+									beforeDeferredCheckpointForTest = null;
+									before.run();
+								}
 								save.run();
 							} finally {
 								applier.requestCompaction();

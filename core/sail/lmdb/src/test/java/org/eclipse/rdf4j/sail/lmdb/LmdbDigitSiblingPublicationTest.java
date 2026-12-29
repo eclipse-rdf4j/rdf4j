@@ -20,6 +20,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -199,6 +200,9 @@ class LmdbDigitSiblingPublicationTest {
 					// Preserve sibling text first. The deferred pass can then admit the ordered catalogue.
 					try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - (15L << 20))) {
 						assertThat(hold).isNotNull();
+						// Keep pressure through attachment. The callback can start the writer
+						// before awaitLexicalForTest returns and the writer needs its own scratch.
+						direct.beforeDeferredCheckpointForTest = hold::close;
 						ApplierStepping.stepUntil(direct, () -> !direct.buildInFlightForTest(), "publish scan");
 						direct.publishedStateForTest().base().awaitLexicalForTest();
 					}
@@ -314,6 +318,7 @@ class LmdbDigitSiblingPublicationTest {
 			account = direct.memoryAccount();
 			var values = backing.valueStore();
 			var opens = new AtomicInteger();
+			var refusedBeforeSupplement = new AtomicLong();
 			try {
 				// Reserve after physical construction, before deferred forecast. Keep the charge through attachment.
 				ApplierStepping.holdBuildAfterScan(direct);
@@ -327,6 +332,7 @@ class LmdbDigitSiblingPublicationTest {
 						// Only refuse search storage after every primary reader has opened.
 						values.beforeLexicalWorkerForTest = () -> {
 							if (opens.incrementAndGet() == supplementOpen && digits == Digits.REFUSE_SUPPLEMENT) {
+								refusedBeforeSupplement.set(direct.memoryAccount().refusedBytes());
 								direct.memoryAccount().refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
 							}
 						};
@@ -337,6 +343,7 @@ class LmdbDigitSiblingPublicationTest {
 					base.awaitLexicalForTest();
 					assertThat(base.summaries()).isNotNull();
 					assertThat(base.summaries().missingPages).isZero();
+					long rankBytes = 0;
 					for (String iri : List.of(CATALOGUE, LABEL)) {
 						long id = backing.valueStore().getId(connection.getValueFactory().createIRI(iri));
 						long ordinal = base.bindPredicate(id);
@@ -344,6 +351,22 @@ class LmdbDigitSiblingPublicationTest {
 						assertThat(base.keyDomain(ordinal, INCOMING).keyCount()).isEqualTo(keys);
 						long expected = iri.equals(CATALOGUE) ? keys + 2 : keys;
 						assertThat(base.csfBase().quadCount(ordinal, INCOMING)).isEqualTo(expected);
+						if (!mixed && digits != Digits.OFF) {
+							var domain = base.keyDomain(ordinal, INCOMING);
+							long first = domain.keyAt(0);
+							long last = domain.keyAt(keys - 1);
+							long span = ((last - first) >>> LmdbLexicalPostingBlock.ordinalShift(first)) + 1;
+							long bytes = 160L + 12L * Math.ceilDiv(span, Long.SIZE);
+							rankBytes += bytes;
+							var text = base.eager(ordinal, INCOMING).characters;
+							assertThat(text.hasTrigrams()).as(iri).isTrue();
+							if (digits == Digits.REFUSE_SUPPLEMENT) {
+								assertThat(text.literalRanks()).as(iri).isNull();
+							} else {
+								assertThat(text.literalRanks()).as(iri).isNotNull();
+								assertThat(text.literalRanks().bytes()).as(iri).isEqualTo(bytes);
+							}
+						}
 						if (mixed && iri.equals(CATALOGUE)) {
 							var plane = base.summaries().plane(Math.toIntExact(ordinal * 4 + INCOMING));
 							assertThat(plane.known).isEqualTo(plane.pages);
@@ -358,7 +381,11 @@ class LmdbDigitSiblingPublicationTest {
 						assertThat(opens.get()).as("primaries plus supplement").isEqualTo(supplementOpen);
 					}
 					if (digits == Digits.REFUSE_SUPPLEMENT) {
-						assertThat(account.searchBudgetRefusals()).isEqualTo(1);
+						// The hook stays active through publication. Both interleaved literal
+						// domains request their rank maps after the digit directory.
+						assertThat(account.refusedBytes() - refusedBeforeSupplement.get())
+								.isEqualTo(768L + rankBytes);
+						assertThat(account.searchBudgetRefusals()).isEqualTo(1 + 2);
 					} else {
 						assertThat(account.searchBudgetRefusals()).isZero();
 					}
