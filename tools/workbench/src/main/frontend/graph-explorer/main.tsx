@@ -13,6 +13,7 @@
 import { createRoot } from "react-dom/client";
 import { missingStatementSwitches } from "./add-document.ts";
 import { GraphExplorerApp } from "./GraphExplorerApp.tsx";
+import { focusRequest } from "./graph-additions.ts";
 import { graphEndpoint, resolveServerIdentity } from "./transport.ts";
 import "./graph-explorer.css";
 
@@ -144,8 +145,16 @@ export function mount(outlet: HTMLElement, ctx?: GraphRouteContext): GraphExplor
     return Number.isInteger(value) && value > 0 ? value : undefined;
   };
   const limits = { maxResultRows: limit("maxResultRows"), maxQueryLength: limit("maxQueryLength") };
+  // The address may ask for a node to be shown. Once that is done the request leaves the address, so that a reload or
+  // Back does not move the view there again.
+  const focus = focusRequest(String(ctx?.url ?? view?.location.href ?? document.baseURI));
+  const focusTaken = () => {
+    const asked = view && focusRequest(view.location.href);
+    if (asked) view.history.replaceState(view.history.state, "", asked.url);
+  };
   const renderExplorer = (identity: string) => root.render(
     <GraphExplorerApp key={identity} basePath={basePath} repositoryId={repositoryId!} serverIdentity={identity} serverUser={serverUser} limits={limits}
+      focusNodeId={focus?.nodeId} onFocusTaken={focusTaken}
       canUpload={host.dataset.canAdd === "true"}
       repositoryWritable={host.dataset.writeable === "true" ? true : host.dataset.writeable === "false" ? false : undefined}
       // The deployment's switches (graph.feature.* in workbench.properties), as the page data says them.
@@ -160,7 +169,14 @@ export function mount(outlet: HTMLElement, ctx?: GraphRouteContext): GraphExplor
       // any persistent scope, keeping these supported entry points identical to an ordinary Graph navigation.
       void resolveServerIdentity(graphEndpoint(basePath, repositoryId), controller.signal)
         .then(identity => { if (!controller.signal.aborted) renderExplorer(identity); })
-        .catch(error => { if (!controller.signal.aborted) root.render(<p className="workbench-empty">{error.message}</p>); });
+        .catch(error => {
+          if (!controller.signal.aborted) root.render(
+            <div className="workbench-empty" role="alert">
+              <p>{error.message}</p>
+              <button type="button" onClick={renderRoute}>Retry</button>
+            </div>,
+          );
+        });
     } else {
       root.render(<p className="workbench-empty">Choose a repository to explore it as a graph.</p>);
     }

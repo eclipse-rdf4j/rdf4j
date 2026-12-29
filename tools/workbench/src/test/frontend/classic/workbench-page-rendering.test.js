@@ -2708,6 +2708,28 @@ test('Types and Named Graphs offer Add to graph only for IRIs a SPARQL query can
     }
 });
 
+// Types are listed again in count order, in the same elements: the mark belongs to the type and not to its row.
+test('a type that was added opens the graph at it on the second click, wherever it is listed', () => {
+    const workbench = loadWorkbench();
+    const queued = [];
+    const opened = [];
+    workbench.graphAdditions = {
+        addAndTell: (graph, entry) => queued.push(entry.term),
+        open: (graph, entry) => opened.push(entry.term),
+        graphUrl: () => ''
+    };
+    const context = { basePath: '/workbench', repositoryId: 'repo-1', serverIdentity: 'sha256:server', workbench: {} };
+    const row = (value) => [{ kind: 'iri', value }, { kind: 'literal', value: '3' }];
+    const model = { viewId: 'types', vars: ['type', 'count'], rows: [row('urn:A'), row('urn:B')], metadata: {} };
+    const handlers = () => addToGraphHandlers(workbench.views.pageTemplate(model, context, fakeRuntime()));
+    handlers()[0]({});
+    assert.deepEqual([queued, opened], [['<urn:A>'], []]);
+    model.rows = [row('urn:B'), row('urn:A')];
+    handlers()[1]({});
+    handlers()[0]({});
+    assert.deepEqual([queued, opened], [['<urn:A>', '<urn:B>'], ['<urn:A>']]);
+});
+
 test('Types and Named Graphs offer no Add to graph without a server identity', () => {
     const workbench = loadWorkbench();
     workbench.graphAdditions = { add: () => assert.fail('nothing may be queued'), graphUrl: () => '' };

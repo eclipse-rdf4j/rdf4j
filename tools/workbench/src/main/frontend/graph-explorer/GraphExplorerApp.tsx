@@ -36,6 +36,8 @@ import { nodeDetails } from "./node-details.ts";
 import { applyNodeTypes, LABEL_CHUNKS, labelLookupIds, lookupTypes, LookupRetries, needsTypes, nextTypeRound, resolveLabels, statedTypes, typeRoundSize, typesFromBindings, viewBounds } from "./metadata-lookup.ts";
 import { useStoredWorkspace } from "./use-stored-workspace.ts";
 import { restoredListStyle } from "./workspace.ts";
+import { problemOf, repositoryUnreached, type GraphProblem } from "./graph-problem.ts";
+import { LayoutSpinner, ProblemNotice, WaitingNotice, useHeldFor } from "./problem-notice.tsx";
 import { UnreadableWorkspaceNotice } from "./workspace-notice.tsx";
 import { useUndoHistory } from "./use-undo-history.ts";
 import { restoredIds } from "./history-stack.ts";
@@ -124,6 +126,7 @@ import {
   pinchPanTransform,
   revealBox,
   revealBoxesIncrementally,
+  focusPoint,
   revealPoint,
   visibleArea,
   zoomTransformAt,
@@ -172,13 +175,27 @@ export type GraphExplorerProps = {
    */
   showMissingStatements?: boolean;
   uploadMissingStatements?: boolean;
+  /**
+   * The node the page is opened at (focusRequest): shown with its details once what other pages queued is drawn.
+   * `onFocusTaken` is called then.
+   */
+  focusNodeId?: string | null;
+  onFocusTaken?: () => void;
 };
 
 const EMPTY_LABEL_EVIDENCE: LabelEvidence = { properties: [], languages: [], complete: false };
 
+/** The page is opened at a node once nothing was laid out for this long (ms); a layout after measuring starts within it. */
+const FOCUS_SETTLE_DELAY = 220;
+/** The size, of the full one, that node is shown at least at: legible, with what is around it still in view. */
+const FOCUS_MINIMUM_SCALE = 0.6;
 /** What adding says when the graph has all of it already. */
 const ALREADY_IN_GRAPH = "Already in the graph.";
 /** What is said of an addition whose dialog was closed while it was on its way. */
+/** A layout that takes longer than this has a spinner over the graph. */
+const LAYOUT_SPINNER_DELAY = 2000;
+/** An answer that takes longer than this is said to be awaited, with a way to stop waiting. */
+const WAITING_NOTICE_DELAY = 8000;
 const ADDING_STOPPED = "Adding was stopped.";
 const EMPTY_GRAPH: Graph = { nodes: [], edges: [], revision: 0 };
 const LIST_STYLE_STORAGE_KEY = "graph-field-list-style-v1";
@@ -231,7 +248,7 @@ function browserStorage() {
 
 export function GraphExplorerApp({
   basePath, repositoryId, serverIdentity, serverUser = "", limits, canUpload = false, repositoryWritable,
-  showMissingStatements = true, uploadMissingStatements = false,
+  showMissingStatements = true, uploadMissingStatements = false, focusNodeId, onFocusTaken,
 }: GraphExplorerProps) {
   const workspaceScope = repositoryScope(basePath, repositoryId, serverIdentity, serverUser);
   // This browser session's graph from before graphs were kept per user, brought along once.
@@ -342,6 +359,27 @@ export function GraphExplorerApp({
     statusRef.current = typeof next === "function" ? next(statusRef.current) : next;
     setStatusState(statusRef.current);
   }, []);
+  /** The last error, shown in the middle of the view until something else is started or it is dismissed. */
+  const [problem, setProblem] = useState<GraphProblem | null>(null);
+  /** Why the action that was started last failed; null while it has not. */
+  const failureRef = useRef<{ error: unknown } | null>(null);
+  /** The dialog "Add to graph" says itself why what it adds could not be added. */
+  const dialogAddingRef = useRef(false);
+  const beginAction = useCallback(() => {
+    failureRef.current = null;
+    setProblem(null);
+  }, []);
+  const fail = useCallback((title: string, error?: unknown, retry?: () => void, retryLabel?: string) => {
+    failureRef.current = { error };
+    const said = problemOf(title, error);
+    setStatus(said.status);
+    if (!dialogAddingRef.current) setProblem({ ...said, retry, retryLabel });
+  }, [setStatus]);
+  /** What the browser's storage has to say: a whole sentence, about a failure or not. */
+  const notify = useCallback((message: string, failed = false) => {
+    setStatus(message);
+    if (failed) setProblem({ title: message, message: "", status: message });
+  }, [setStatus]);
   // Something to do about what the status says, offered beside it until the status says something else.
   const [statusAction, setStatusAction] = useState<(StatusAction & { status: string }) | null>(null);
   const [isQuerying, setIsQuerying] = useState(false);
@@ -475,6 +513,7 @@ export function GraphExplorerApp({
   /** What Escape may close below the menus, as of the last render (see `escapeStep`). */
   const escapeTargetsRef = useRef({ card: false, selection: false });
   const layoutIntentRef = useRef<LayoutIntent | null>(null);
+  const arrangeLayoutRef = useRef<(mode: LayoutMode, wholeGraph?: boolean) => void>(() => {});
   const awaitingListLayout = layoutIntentRef.current?.mode === "replace" &&
     layoutIntentRef.current.revision === graph.revision && listFlowApplies(drawnGraph);
   const expansionSceneRef = useRef<ExpansionScene | null>(null);
@@ -1015,9 +1054,9 @@ export function GraphExplorerApp({
       (dropped) => {
         if (dropped) openAdd(dropped);
       },
-      (error) => setStatus(error instanceof Error ? error.message : "The file could not be read."),
+      (error) => fail("The file could not be read", error),
     );
-  }, [openAdd, setStatus]);
+  }, [fail, openAdd]);
 
   const invalidateAsyncRequests = useCallback(() => {
     requestedLayoutRef.current = null;
@@ -1295,7 +1334,7 @@ export function GraphExplorerApp({
       showStored(saved);
       setStatus(message);
     },
-    notify: setStatus,
+    notify,
   });
 
   // An identity that cannot name a library leaves its actions unavailable; the explorer itself still works.
@@ -1316,7 +1355,7 @@ export function GraphExplorerApp({
       dismissContextMenu(true);
       showStored(saved);
     },
-    notify: setStatus,
+    notify,
   });
   currentNamedSnapshotRef.current = workspaceLibrary.getActive;
   restoreNamedSnapshotRef.current = workspaceLibrary.restoreActive;
@@ -2091,8 +2130,9 @@ export function GraphExplorerApp({
           setIsLayoutComputing(false);
           setIsLayoutAnimating(false);
         }
-        setStatus(placementStarted ? "Expanded the nodes. Some arrows could not be routed." :
-          "Could not place the expanded nodes. Drag them to adjust their positions.");
+        if (placementStarted) setStatus("Expanded the nodes. Some arrows could not be routed.");
+        else fail("The new nodes could not be placed", new Error("Drag them to where they fit, or lay the graph out again."),
+          () => arrangeLayoutRef.current("network", true), "Organize network");
       });
       return () => {
         stopMotion?.();
@@ -2303,7 +2343,8 @@ export function GraphExplorerApp({
       if (layoutIntentRef.current?.revision === graphSnapshot.revision) {
         layoutIntentRef.current = null;
       }
-      setStatus("The layout could not be completed. Your graph is unchanged; try Layout → Organize network, or drag nodes manually.");
+      fail("The layout could not be completed", new Error("Your graph is unchanged."),
+        () => arrangeLayoutRef.current(requestedLayout?.mode ?? "network", true));
     });
 
     return () => {
@@ -2853,6 +2894,7 @@ export function GraphExplorerApp({
       dismissContextMenu(true);
       // Undo after a replacing query brings back the graph as it is now, groups, selection and focus included.
       const before = makeHistorySnapshot();
+      beginAction();
       setStatus("Running the query…");
       const started = performance.now();
 
@@ -2937,7 +2979,7 @@ export function GraphExplorerApp({
         return true;
       } catch (error) {
         if (queryRunRef.current !== runId) return false;
-        setStatus(error instanceof Error ? `Query failed: ${error.message}` : "Query failed.");
+        fail("Query failed", error, () => void executeRef.current(queryToRun, replace, endpointToRun, rowLimit, onResult, readsRepository));
         return true;
       } finally {
         if (queryRunRef.current === runId) setIsQuerying(false);
@@ -2945,6 +2987,9 @@ export function GraphExplorerApp({
     },
     [dismissContextMenu, endpoint, explorer, invalidateAsyncRequests, limits, makeHistorySnapshot, placeOnlyNewNodes, pushHistory, withLabels],
   );
+
+  const executeRef = useRef(execute);
+  executeRef.current = execute;
 
   const searchForSeed = useCallback(
     /** Resolves as `execute` does; `onResult` hears what the search changed. */
@@ -3285,6 +3330,8 @@ export function GraphExplorerApp({
         ) {
           return;
         }
+        // The menu says why; the status line no longer says that it is loading.
+        setStatus(problemOf(`Loading ${option.label} links failed`, error).status);
         setMenu((current) =>
           current?.openedAt === currentMenu.openedAt
             ? {
@@ -3319,6 +3366,7 @@ export function GraphExplorerApp({
       const anchor = graphRef.current.nodes.find((node) => node.id === anchorId);
       const subject = expandable.length > 1 ? `${expandable.length} nodes` : anchor?.label ?? "the node";
       setExpandingNodeIds(new Set(expandable));
+      beginAction();
       setStatus(`Expanding ${subject}…`);
       try {
         const perNodeLimit = expandable.length === 1 ? 80 : 12;
@@ -3394,7 +3442,7 @@ export function GraphExplorerApp({
         return true;
       } catch (error) {
         if (!routeMountedRef.current || queryRunRef.current !== expansionRequestId) return false;
-        setStatus(error instanceof Error ? `Expanding failed: ${error.message}` : "Expanding failed.");
+        fail(`Expanding ${subject} failed`, error, () => void expandNodesRef.current(nodeIds, anchorId));
         return "failed";
       } finally {
         if (graphRequestAbortRef.current?.controller === controller) graphRequestAbortRef.current = null;
@@ -3403,6 +3451,9 @@ export function GraphExplorerApp({
     },
     [dismissContextMenu, endpoint, explorer, graphScope, invalidateAsyncRequests, pushHistory, revealExpansion],
   );
+
+  const expandNodesRef = useRef(expandNodes);
+  expandNodesRef.current = expandNodes;
 
   /** Adds resources with their neighbourhood (as Expand would) and statements as they are. */
   const addToGraph = useCallback(
@@ -3428,6 +3479,7 @@ export function GraphExplorerApp({
         const runId = queryRunRef.current;
         dismissContextMenu(true);
         setIsQuerying(true);
+        beginAction();
         const subject = resourceIds.length === 1 ? compactTerm(resourceIds[0], 60) : "the additions";
         setStatus(`Adding ${subject}…`);
         try {
@@ -3514,7 +3566,9 @@ export function GraphExplorerApp({
           return report(true, `Added ${addedEdges.toLocaleString()} ${addedEdges === 1 ? "statement" : "statements"}.` + listCompletionNote(lists) + unknownNote);
         } catch (error) {
           if (queryRunRef.current !== runId) return false;
-          return report(false, error instanceof Error ? `Adding failed: ${error.message}` : "Adding failed.");
+          fail("Adding failed", error,
+            () => void addToGraphRef.current(resourceIds, statements, statementsQueryText, batchLabel, notInRepository));
+          return { ok: false, message: statusRef.current };
         } finally {
           if (queryRunRef.current === runId) setIsQuerying(false);
         }
@@ -3523,6 +3577,9 @@ export function GraphExplorerApp({
     },
     [dismissContextMenu, endpoint, expandNodes, explorer, graphScope, invalidateAsyncRequests, placeOnlyNewNodes, pushHistory, setStatus, withLabels],
   );
+
+  const addToGraphRef = useRef(addToGraph);
+  addToGraphRef.current = addToGraph;
 
   /**
    * The RDF "Add to graph" last read, which of its statements the repository has, and what became of those: kept
@@ -3824,9 +3881,12 @@ export function GraphExplorerApp({
         setStatus(ADDING_STOPPED);
       };
       signal?.addEventListener("abort", stop, { once: true });
+      dialogAddingRef.current = true;
+      beginAction();
       try {
         return await addInput(input, decision, signal, matched);
       } finally {
+        dialogAddingRef.current = false;
         signal?.removeEventListener("abort", stop);
       }
     },
@@ -3874,6 +3934,7 @@ export function GraphExplorerApp({
       const runId = queryRunRef.current;
       dismissContextMenu(true);
       setIsQuerying(true);
+      beginAction();
       const subject = ids.length === 1 ? compactTerm(terms[0].value, 60) : `${ids.length} resources`;
       setStatus(`Adding ${subject}…`);
       try {
@@ -3948,52 +4009,90 @@ export function GraphExplorerApp({
       const queries = additions.flatMap((entry) => (entry.kind === "query" ? [entry.query] : []));
       // What the user starts meanwhile wins; the additions it interrupted are handed back for later.
       if (nodeTerms.length && !(await addNodesToGraph(nodeTerms))) return additions;
-      const rest = additions.filter((entry) => entry.kind !== "node");
-      if ((resourceIds.length || statements.length) && !(await addToGraph(resourceIds, statements, statementsQuery(statementEntries))))
-        return rest;
-      for (const [index, queryToAdd] of queries.entries()) {
-        if (!(await execute(queryToAdd, false, endpoint, QUEUED_QUERY_ROW_LIMIT)))
-          return queries.slice(index).map((text) => ({ kind: "query" as const, query: text }));
+      const steps = [
+        { entries: additions.filter((entry) => entry.kind === "resource" || entry.kind === "statement"),
+          add: async () => !(resourceIds.length || statements.length) ||
+            await addToGraph(resourceIds, statements, statementsQuery(statementEntries)) },
+        ...queries.map((query) => ({ entries: [{ kind: "query" as const, query }] as GraphAddition[],
+          add: () => execute(query, false, endpoint, QUEUED_QUERY_ROW_LIMIT) as Promise<unknown> })),
+      ];
+      const failed: GraphAddition[] = [];
+      let failure: { error: unknown } | null = null;
+      const askAgain = () => {
+        // Each step starts afresh and takes the error of the one before away: the last one is said for all of them.
+        if (failure) fail("Adding failed", failure.error, () => resumeAdditionsRef.current(failed));
+      };
+      for (const [index, step] of steps.entries()) {
+        failureRef.current = null;
+        if (!(await step.add())) return [...failed, ...steps.slice(index).flatMap(({ entries }) => entries)];
+        failure = failureRef.current ?? failure;
+        if (!failureRef.current) continue;
+        if (repositoryUnreached(failure!.error)) {
+          // The rest would fail as well. It waits in the browser's storage, also through a reload of the page.
+          const left = [...failed.splice(0), ...steps.slice(index).flatMap(({ entries }) => entries)];
+          additionsPausedRef.current = true;
+          askAgain();
+          return left;
+        }
+        failed.push(...step.entries);
       }
+      askAgain();
       return [] as GraphAddition[];
     },
-    [addNodesToGraph, addToGraph, endpoint, execute],
+    [addNodesToGraph, addToGraph, endpoint, execute, fail],
   );
 
   // Takes the queue once the stored graph is back, whenever another tab adds to it and when this tab comes back into
   // view, but only while nothing else runs here and only in a visible tab (a hidden one would apply them to a graph the
   // tab in front no longer sees). Coming into view, a newer graph saved by another tab is loaded first.
+  /** Additions that failed or were stopped are not taken from the queue again before the user has a hand in it. */
+  const additionsPausedRef = useRef(false);
+  const resumeAdditionsRef = useRef<(failed: GraphAddition[]) => void>(() => {});
   const addFromWorkbenchRef = useRef(addFromWorkbench);
   addFromWorkbenchRef.current = addFromWorkbench;
   const additionsIdle = workspaceRestored && !isQuerying && !isDiscoveringEdges && expandingNodeIds.size === 0;
   const additionsIdleRef = useRef(additionsIdle);
   additionsIdleRef.current = additionsIdle;
   const takeAdditionsRef = useRef<() => void>(() => {});
+  /** Whether additions of other pages are on their way into the graph. */
+  const applyingAdditionsRef = useRef(false);
   useEffect(() => {
     if (!workspaceRestored) return;
     let stopped = false;
     let applying = false;
+    const setApplying = (value: boolean) => {
+      applying = applyingAdditionsRef.current = value;
+    };
     const take = () => {
-      if (stopped || applying || !additionsIdleRef.current || document.visibilityState === "hidden") return;
+      if (stopped || applying || additionsPausedRef.current || !additionsIdleRef.current || document.visibilityState === "hidden") return;
       const additions = takeAdditions(basePath, repositoryId, undefined, serverIdentity, serverUser);
       if (!additions.length) return;
-      applying = true;
+      setApplying(true);
       void addFromWorkbenchRef.current(additions)
         .then((left) => returnAdditions(basePath, repositoryId, left, undefined, serverIdentity, serverUser))
         .catch(() => {})
         .finally(() => {
-          applying = false;
+          setApplying(false);
           take(); // what was queued meanwhile
         });
     };
+    const resume = () => {
+      additionsPausedRef.current = false;
+      take();
+    };
     takeAdditionsRef.current = take;
+    resumeAdditionsRef.current = (failed) => {
+      returnAdditions(basePath, repositoryId, failed, undefined, serverIdentity, serverUser);
+      beginAction();
+      resume();
+    };
     const key = additionsKey(basePath, repositoryId, serverIdentity, serverUser);
     const onStorage = (event: StorageEvent) => {
-      if (event.key === key && event.newValue) take();
+      if (event.key === key && event.newValue) resume();
     };
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
-      void checkForNewer().finally(take);
+      void checkForNewer().finally(resume);
     };
     take();
     window.addEventListener("storage", onStorage);
@@ -4002,6 +4101,7 @@ export function GraphExplorerApp({
       stopped = true;
       // Leaving the page while additions load: they are interrupted and so handed back for the next Graph page.
       if (applying) invalidateAsyncRequests();
+      setApplying(false);
       takeAdditionsRef.current = () => {};
       window.removeEventListener("storage", onStorage);
       document.removeEventListener("visibilitychange", onVisible);
@@ -4028,6 +4128,7 @@ export function GraphExplorerApp({
     }
 
     finishTransientAction();
+    beginAction();
     setIsQuerying(true);
     setIsDiscoveringEdges(true);
     const discoveredById = new Map<
@@ -4109,11 +4210,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       );
     } catch (error) {
       if (queryRunRef.current !== discoveryRequestId) return;
-      setStatus(
-        error instanceof Error
-          ? `Finding links failed: ${error.message}`
-          : "Finding links failed.",
-      );
+      fail("Finding links failed", error, () => void discoverMissingEdgesRef.current());
     } finally {
       if (queryRunRef.current === discoveryRequestId) {
         setIsDiscoveringEdges(false);
@@ -4121,6 +4218,18 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       }
     }
   }, [endpoint, finishTransientAction, invalidateAsyncRequests, pushHistory, graphScope]);
+  const discoverMissingEdgesRef = useRef(discoverMissingEdges);
+  discoverMissingEdgesRef.current = discoverMissingEdges;
+
+  /** Gives up what the repository is taking long to answer. Additions of other pages stay queued. */
+  const stopWaiting = () => {
+    if (applyingAdditionsRef.current) additionsPausedRef.current = true;
+    invalidateAsyncRequests();
+    setStatus("Stopped waiting for the repository.");
+  };
+  const awaitingAnswer = isQuerying || isDiscoveringEdges || expandingNodeIds.size > 0;
+  const waitingLong = useHeldFor(awaitingAnswer, WAITING_NOTICE_DELAY);
+  const layoutTakesLong = useHeldFor(isLayoutComputing, LAYOUT_SPINNER_DELAY);
 
   wheelHandlerRef.current = (event) => {
     event.preventDefault();
@@ -4875,7 +4984,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       await copyToClipboard(text);
       setStatus("Copied.");
     } catch {
-      setStatus("Copying is not available here; select the text instead.");
+      fail("Copying is not available here", new Error("Select the text instead."));
     }
   };
 
@@ -4902,6 +5011,56 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
   };
 
   revealNodeRef.current = revealNode;
+
+  /** The node the page was opened at, once its details are asked for: the view goes to it. */
+  const [centredNode, setCentredNode] = useState<{ nodeId: string } | null>(null);
+  /** Shows the node the page was opened at: its details, and the node in the middle at a size that can be read. */
+  const showRequestedNode = (nodeId: string) => {
+    if (!graphRef.current.nodes.some((node) => node.id === nodeId)) {
+      // Where adding it failed, the status says why already.
+      if (!statusRef.current) setStatus(`${compactTerm(nodeId, 60)} is not in the graph.`);
+      return;
+    }
+    setViewMode("graph");
+    selectNode(nodeId);
+    setCentredNode({ nodeId });
+  };
+  // Once the details card, which covers a part of the canvas, is drawn: the frame after it, when selectNode has moved
+  // the node out from under it.
+  useEffect(() => {
+    if (!centredNode) return;
+    const frame = window.requestAnimationFrame(() => {
+      const canvasId = collectionCanvasId(centredNode.nodeId, collectionProjectionRef.current);
+      const node = drawnGraphRef.current.nodes.find((candidate) => candidate.id === canvasId);
+      const canvas = canvasWrapRef.current?.getBoundingClientRect();
+      if (node?.x === undefined || node.y === undefined || !canvas) return;
+      const viewport = { width: GRAPH_WIDTH, height: GRAPH_HEIGHT };
+      const scale = Math.min(canvas.width / GRAPH_WIDTH, canvas.height / GRAPH_HEIGHT) || 1;
+      const area = visibleArea(canvas, detailsCardRef.current?.getBoundingClientRect() ?? null, viewport);
+      animateProgrammaticGraph(graphRef.current, focusPoint({ x: node.x, y: node.y }, transformRef.current, area, FOCUS_MINIMUM_SCALE / scale));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [centredNode, animateProgrammaticGraph]);
+  const showRequestedNodeRef = useRef(showRequestedNode);
+  showRequestedNodeRef.current = showRequestedNode;
+  const requestedNodeRef = useRef(focusNodeId ?? null);
+  // Not before the additions are drawn and the layout they started is done, which places the node and moves the view.
+  useEffect(() => {
+    const nodeId = requestedNodeRef.current;
+    if (!nodeId || !additionsIdle || isLayoutComputing || isLayoutAnimating) return;
+    let timer = 0;
+    const show = () => {
+      if (applyingAdditionsRef.current || layoutIntentRef.current) {
+        timer = window.setTimeout(show, FOCUS_SETTLE_DELAY);
+        return;
+      }
+      requestedNodeRef.current = null;
+      onFocusTaken?.();
+      showRequestedNodeRef.current(nodeId);
+    };
+    timer = window.setTimeout(show, FOCUS_SETTLE_DELAY);
+    return () => window.clearTimeout(timer);
+  }, [additionsIdle, isLayoutComputing, isLayoutAnimating, graph.revision, onFocusTaken]);
 
   /** Follow a link in the details card: show that node's details and bring it into view. */
   const focusLinkedNode = (nodeId: string) => {
@@ -5067,6 +5226,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     if (!graph.nodes.length) return;
     const selection = wholeGraph ? null : layoutSelection;
     setViewMode("graph");
+    beginAction();
     invalidateAsyncRequests();
     pushHistory();
     requestedLayoutRef.current = {mode};
@@ -5228,11 +5388,19 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       downloadFile(blob, `${exportName}.${format}`);
       setStatus(`Downloaded ${exportName}.${format}.`);
     } catch (error) {
-      setStatus(error instanceof Error ? `The image could not be created: ${error.message}` : "The image could not be created.");
+      fail("The image could not be created", error, () => void exportImage(format));
     }
   };
 
   /** The empty graph's first step: the repository's first statements. */
+  const graphIsEmpty = !graph.nodes.length && workspaceRestored && !isQuerying;
+  const problemNotice = problem ? (
+    <ProblemNotice key={problem.status} problem={problem} plain={graphIsEmpty && viewMode === "graph"} onDismiss={() => setProblem(null)} />
+  ) : null;
+  const waitingNotice = waitingLong ? <WaitingNotice onStop={stopWaiting} /> : null;
+
+  arrangeLayoutRef.current = arrangeLayout;
+
   const loadFirstStatements = () => {
     setViewMode("graph");
     void execute(DEFAULT_QUERY, true);
@@ -5498,6 +5666,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
             />
             {/* Under the find field: the selection bar, then the offer to lay the changed graph out again. */}
             <div className="canvas-notices">
+              {waitingNotice}
               {hasSelectionCriteria || selectedNodeIds.size > 1 ? (
                 <div className="focus-summary selection-summary" aria-live="polite">
                   <strong>
@@ -5555,7 +5724,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                 </button>
               ) : null}
             </div>
-            {!graph.nodes.length && workspaceRestored && !isQuerying && (
+            {graphIsEmpty && !problem && (
               <div className="empty-state">
                 <h3>The graph is empty</h3>
                 <div className="empty-actions">
@@ -5688,7 +5857,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               </NodeDetailsCard>
             ) : null}
             {awaitingListLayout ? (
-              <div className="empty-state" role="status"><p>Arranging the graph…</p></div>
+              layoutTakesLong ? null : <div className="empty-state" role="status"><p>Arranging the graph…</p></div>
             ) : dotView ? <LargeGraphCanvas
               expansionFrameRef={canvasExpansionFrameRef}
               expansionRevision={layoutIntentRef.current?.mode === "expansion" ? layoutIntentRef.current.revision : lastExpansionRef.current?.revision}
@@ -6172,6 +6341,8 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               <rect ref={marqueeRectRef} className="selection-marquee" visibility="hidden" />
             </svg>
             </>}
+            {layoutTakesLong ? <LayoutSpinner /> : null}
+            {problemNotice}
           </div>
           {filterSidebarOpen && (
             <FilterPanel
@@ -6214,6 +6385,8 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
           {provenanceOpen && <LoadHistoryPanel batches={provenanceBatches} onRemove={removeLocalBatch} onClose={() => setProvenanceOpen(false)} />}
           </div>
           ) : (
+            <div className="view-area">
+            {waitingNotice ? <div className="view-notices">{waitingNotice}</div> : null}
             <DataViews
               viewMode={viewMode as DataViewMode}
               graph={graph}
@@ -6233,10 +6406,13 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                 setManualSelectedNodeIds(new Set(nodeIds));
               }}
             />
+            {problemNotice}
+            </div>
           )}
 
           <StatusBar
             status={status}
+            failed={problem !== null && problem.status === status}
             action={statusAction?.status === status ? statusAction : null}
             hasGraph={graph.nodes.length > 0}
             graphView={viewMode === "graph"}

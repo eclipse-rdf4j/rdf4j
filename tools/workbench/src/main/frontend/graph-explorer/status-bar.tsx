@@ -25,6 +25,8 @@ export type StatusAction = {
 
 export type StatusBarProps = {
   status: string;
+  /** The status is an error: it stands out as one. */
+  failed?: boolean;
   action?: StatusAction | null;
   hasGraph: boolean;
   graphView: boolean;
@@ -43,6 +45,7 @@ export type StatusBarProps = {
 /** The line under the canvas: the latest status, the size of the drawn graph and the type legend. */
 export function StatusBar({
   status,
+  failed = false,
   action,
   hasGraph,
   graphView,
@@ -70,7 +73,7 @@ export function StatusBar({
   }, [drawnNodes]);
   return (
     <footer className="graph-footer">
-      <p className="status-line" key={status} title={status}>
+      <p className={`status-line${failed ? " is-error" : ""}`} key={status} title={status}>
         {status ? <span className="status-dot" /> : null}
         <span className="status-text">{status}</span>
       </p>

@@ -178,3 +178,16 @@ test("handing additions back never throws on a malformed entry already in the qu
   assert.doesNotThrow(() => returnAdditions("/wb", "repo", [{ kind: "resource", term: "<urn:back>" }], storage, "server"));
   assert.deepEqual(takeAdditions("/wb", "repo", storage, "server").map((entry) => entry.term), ["<urn:back>", "<urn:kept>"]);
 });
+
+import { focusRequest } from "../../../main/frontend/graph-explorer/graph-additions.ts";
+
+test("the page's address may name the node to open it at, which is taken out of the address again", () => {
+  const page = "http://localhost:8080/wb/repositories/r/graph";
+  const focus = (term, rest = "") => focusRequest(`${page}?focus=${encodeURIComponent(term)}${rest}`);
+  assert.deepEqual(focus("<urn:a?b&c>"), { nodeId: "urn:a?b&c", url: page });
+  assert.deepEqual(focus("<urn:a>", "&router=off#x"), { nodeId: "urn:a", url: `${page}?router=off#x` });
+  // Nothing to show: no request, a literal, no term at all.
+  assert.equal(focusRequest(page), null);
+  assert.deepEqual(focus('"text"'), { nodeId: null, url: page });
+  assert.deepEqual(focus("nonsense"), { nodeId: null, url: page });
+});
