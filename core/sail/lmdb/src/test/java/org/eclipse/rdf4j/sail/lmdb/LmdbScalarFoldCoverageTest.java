@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIOException;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -28,6 +29,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowConsumer;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.ScalarGroups;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.ScalarPairs;
@@ -233,8 +235,7 @@ class LmdbScalarFoldCoverageTest {
 		checkMixedShardCheckpoint(1, width, root);
 	}
 
-	private void checkMixedShardCheckpoint(int gap, int width, Path root) throws IOException {
-		var descriptor = new ByteArrayOutputStream();
+	private static LmdbInMemoryAdjacencyIndex checkpointBase(int width) {
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
 		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
 		var csf = mock(ImmutablePagedQuadCsfIndex.class);
@@ -246,6 +247,68 @@ class LmdbScalarFoldCoverageTest {
 		when(domain.pageCount()).thenReturn(192L);
 		when(domain.shardStartPage(anyLong())).thenAnswer(call -> (long) call.getArgument(0) / width * width);
 		when(csf.quadCount(0, 1)).thenReturn(192L);
+		return base;
+	}
+
+	@Test
+	void restoreUnderPressureKeepsEachFundedMaskAndConsumesRefusedSections(@TempDir Path root) throws IOException {
+		var base = checkpointBase(128);
+		var descriptor = new ByteArrayOutputStream();
+		try (var source = original();
+				var folded = LmdbPageSummaries.create(1, account);
+				var output = new LmdbSnapshotOutput(descriptor, OutputStream.nullOutputStream())) {
+			fold(source, folded, 192, 192, false, new int[] { 0, 0, 191 });
+			folded.writeSnapshot(output, base);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+
+		long limit = 128L << 20;
+		var constrained = new LmdbAdjacencyMemoryAccount(limit);
+		long available = limit - 1;
+		byte[] image = descriptor.toByteArray();
+		try (var file = FileChannel.open(Files.createFile(root.resolve("payload")))) {
+			// Leave one byte less than the previous restore needed, dropping one more optional tier each time.
+			for (int tiers = 3; tiers >= 0; tiers--) {
+				long reserved = limit - available;
+				try (var pressure = constrained.tryCharge(MemoryKind.BASE, reserved);
+						var input = new LmdbSnapshotInput(new ByteArrayInputStream(image), file);
+						var restored = LmdbPageSummaries.readSnapshot(input, base, constrained)) {
+					assertThat(pressure).isNotNull();
+					assertThat(input.read()).isEqualTo(-1);
+					assertThat(constrained.totalChargedBytes()).isEqualTo(reserved + restored.bytes);
+					var plane = restored.plane(1);
+					assertThat(plane.known).isEqualTo(191);
+					assertThat(plane.pairGap(0, LEFT, RIGHT, 128)).as("pair, tiers %s", tiers)
+							.isEqualTo(tiers >= 3 ? 128 : 0);
+					assertThat(plane.prefixGap(0, RIGHT, 64)).as("group, tiers %s", tiers)
+							.isEqualTo(tiers >= 2 ? 64 : 0);
+					assertThat(plane.prefixGap(0, '京', 128)).as("shard, tiers %s", tiers)
+							.isEqualTo(tiers >= 1 ? 128 : 0);
+					assertThat(plane.prefixGap(0, LEFT, 64)).isZero();
+					assertThat(plane.pairGap(128, LEFT, RIGHT, 64)).isZero();
+					assertThat(plane.prefixGap(191, '京', 1)).isZero();
+					available = restored.bytes - 1;
+				}
+				assertThat(constrained.totalChargedBytes()).isZero();
+				if (tiers == 2) {
+					// The two-shard pair payload is still part of the descriptor even when it cannot be funded.
+					int cut = image.length - ScalarPairs.WORDS * Long.BYTES;
+					try (var pressure = constrained.tryCharge(MemoryKind.BASE, reserved);
+							var input = new LmdbSnapshotInput(new ByteArrayInputStream(image, 0, cut), file)) {
+						assertThat(pressure).isNotNull();
+						assertThatIOException()
+								.isThrownBy(() -> LmdbPageSummaries.readSnapshot(input, base, constrained));
+						assertThat(constrained.totalChargedBytes()).isEqualTo(reserved);
+					}
+					assertThat(constrained.totalChargedBytes()).isZero();
+				}
+			}
+		}
+	}
+
+	private void checkMixedShardCheckpoint(int gap, int width, Path root) throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		var base = checkpointBase(width);
 		try (var source = original();
 				var folded = LmdbPageSummaries.create(1, account);
 				var output = new LmdbSnapshotOutput(descriptor, OutputStream.nullOutputStream())) {
