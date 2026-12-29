@@ -391,9 +391,7 @@ class LmdbWeightOnlyPostingFoldTest {
 					var kind = LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH;
 					long before = account.chargedBytes(kind);
 					var last = vf.createLiteral("東京都", "ja");
-					writer.add(item, label, last);
-					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
-					try (var pending = direct.acquire(start + 4);
+					try (var pending = pinOverlay(direct, start + 4, () -> writer.add(item, label, last));
 							var live = direct.adjacency(pending, predicate, false, true)) {
 						assertThat(pending.base().baseRevision()).isEqualTo(start + 3);
 						assertThat(candidates(live, 2 * limit + 3)).containsOnlyOnce(hit, extra, values.getId(last))
@@ -449,9 +447,7 @@ class LmdbWeightOnlyPostingFoldTest {
 					writer.add(other, label, original);
 					writer.add(other, label, last);
 					writer.remove(item, label, added);
-					writer.commit();
-					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
-					try (var pending = direct.acquire(start + 5);
+					try (var pending = pinOverlay(direct, start + 5, writer::commit);
 							var live = direct.adjacency(pending, predicate, false, true)) {
 						assertThat(pending.base().baseRevision()).isEqualTo(start + 4);
 						assertThat(candidates(live, 2 * limit + 4))
@@ -484,6 +480,21 @@ class LmdbWeightOnlyPostingFoldTest {
 			repository.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static LmdbAdjacencyReadView pinOverlay(LmdbDirectAdjacencyStore direct, long revision, Runnable commit) {
+		// Disabling eager folding still allows policy-driven compaction. Pin the applied
+		// overlay before the applier can publish a replacement base.
+		direct.pauseApplierForTest(true);
+		try {
+			commit.run();
+			ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().appliedRevision() == revision,
+					"posting correction applied");
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			return direct.acquire(revision);
+		} finally {
+			direct.pauseApplierForTest(false);
+		}
 	}
 
 	private static void fold(LmdbDirectAdjacencyStore direct, long revision) throws Exception {
