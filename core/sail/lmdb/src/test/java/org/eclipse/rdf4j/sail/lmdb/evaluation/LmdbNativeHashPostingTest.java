@@ -799,6 +799,16 @@ class LmdbNativeHashPostingTest {
 		checkJoinedPositions(directory, true, false, true);
 	}
 
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	void hashPostingRejectsDuplicateChainsBeforeExpansion(@TempDir File directory) {
+		checkJoinedPositions(directory, false, false, true);
+	}
+
 	private static void checkJoinedPositions(File directory, boolean merge, boolean cold) {
 		checkJoinedPositions(directory, merge, cold, false);
 	}
@@ -835,7 +845,7 @@ class LmdbNativeHashPostingTest {
 				boolean hit = i < 8192 && i % 128 == 127;
 				// The extra 2,048 Qxzy labels have no mirrors. Their posting alone is too expensive.
 				String prefix = "";
-				if (merge) {
+				if (merge || oversized) {
 					prefix = i == 127 || i == 4095 || i >= 8192 && i < 10240 ? "Qxzy "
 							: i == 3 ? "qxz xzy " : i == 19 ? "qxz XZY " : "";
 				}
@@ -887,6 +897,16 @@ class LmdbNativeHashPostingTest {
 				String admitted = query.replace("rtz", "pqv");
 				var hits = reference(generic, admitted);
 				assertThat(hits).hasSize(5 + 9 * 11);
+				if (!merge) {
+					measuredHash(actual, admitted, hits);
+					var expected = reference(generic, query);
+					assertThat(expected).hasSize(5 + 2 * 2);
+					var plan = measuredHash(actual, query, expected).toGenericPlanNode();
+					assertThat(metric(plan, "lexicalPostingFiltersActual")).isOne();
+					assertThat(budget.usedBytes()).isZero();
+					assertThat(metric(plan, "lexicalHashRejectedChainsActual")).isGreaterThanOrEqualTo(9L);
+					return;
+				}
 				long before = LmdbNativeMergeJoin.RUN_RESCANS.get();
 				measuredMerge(actual, admitted, hits);
 				assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).isGreaterThan(before);

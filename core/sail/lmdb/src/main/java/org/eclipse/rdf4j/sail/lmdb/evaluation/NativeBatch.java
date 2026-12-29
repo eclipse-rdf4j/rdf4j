@@ -521,9 +521,12 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 				membership = LmdbNativeLexicalCandidates.MembershipFilter.open(labels, filter, row, batch);
 				if (membership == null && sharedLabels != null) {
 					membership = LmdbNativeLexicalCandidates.MembershipFilter.open(sharedLabels, filter, row, batch);
-					if (membership == null && arg instanceof HashJoinBatchCursor) {
+					if (membership == null && arg instanceof HashJoinBatchCursor hash) {
 						posting = LmdbNativeLexicalCandidates.PostingFilter.openShared(labels, sharedLabels, filter,
 								row, batch);
+						if (posting != null) {
+							hash.borrowPosting(labels.o.slot, posting);
+						}
 					} else if (membership == null && arg instanceof MergeJoinBatchCursor merge) {
 						posting = LmdbNativeLexicalCandidates.PostingFilter.openMerged(labels, sharedLabels, filter,
 								row, batch);

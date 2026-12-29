@@ -919,6 +919,8 @@ final class HashJoinBatchCursor implements BatchCursor {
 	final int maxBuildRows;
 	PrimitiveHashJoinTable table;
 	private LmdbDirectAddressJoin direct;
+	private LmdbNativeLexicalCandidates.PostingFilter posting;
+	private int rejectedChains;
 	BatchCursor probeCursor;
 	NativeBatch probeBatch;
 	/** Intermediate hashes during hashing; prefetched first-bucket words after entryBatch(). */
@@ -987,6 +989,24 @@ final class HashJoinBatchCursor implements BatchCursor {
 				: payloadSlots.length == 0 ? fillCountedChains(output) : fillChained(output);
 	}
 
+	// The enclosing filter owns the posting. Only screen new duplicate chains,
+	// never a continuation that already contributed to an earlier batch.
+	void borrowPosting(int slot, LmdbNativeLexicalCandidates.PostingFilter filter) {
+		if (keySlots.length == 1 && keySlots[0] == slot) {
+			posting = filter;
+		}
+	}
+
+	private boolean rejectChain() {
+		long id = probeBatch.get(keySlots[0], currentProbeRow);
+		if (id <= 0 || !posting.rejects(id)) {
+			return false;
+		}
+		LmdbNativeProbeDeadline.poll(rejectedChains++);
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalHashRejectedChainsActual", 1);
+		return true;
+	}
+
 	private int fillDirect(NativeBatch output) throws IOException {
 		int rows = 0;
 		int tick = 0;
@@ -1009,6 +1029,10 @@ final class HashJoinBatchCursor implements BatchCursor {
 				currentProbeRow = probeBatch.selection[probeIndex++];
 				currentPayload = direct.first(probeBatch.get(keySlots[0], currentProbeRow));
 				if (currentPayload < 0) {
+					continue;
+				}
+				if (posting != null && direct.next(currentPayload) >= 0 && rejectChain()) {
+					currentPayload = -1;
 					continue;
 				}
 			}
@@ -1051,6 +1075,10 @@ final class HashJoinBatchCursor implements BatchCursor {
 				if (currentPayload < 0) {
 					continue;
 				}
+				if (posting != null && table.next[currentPayload] >= 0 && rejectChain()) {
+					currentPayload = -1;
+					continue;
+				}
 			}
 			copyBatchRow(probeBatch, currentProbeRow, output, outputRows);
 			if (mergePayload(output, outputRows, currentPayload)) {
@@ -1076,7 +1104,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 				if (count == END_OF_PROBE) {
 					break;
 				}
-				if (count <= 0) {
+				if (count <= 0 || (count > 1 && posting != null && rejectChain())) {
 					continue;
 				}
 				remainingChainCopies = count;
