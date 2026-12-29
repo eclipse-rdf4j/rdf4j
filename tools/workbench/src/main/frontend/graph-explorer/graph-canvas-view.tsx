@@ -19,7 +19,7 @@ import {
   type PointerEvent,
 } from "react";
 import { NODE_TEXT_LEFT, NODE_TEXT_RIGHT } from "./graph-config.ts";
-import { COLLECTION_MEMBER_LEFT, COLLECTION_ROW_HEIGHT, collectionMemberTitle } from "./collection-presentation.ts";
+import { COLLECTION_GAP_HEIGHT, COLLECTION_MEMBER_LEFT, COLLECTION_ROW_HEIGHT, collectionMemberTitle } from "./collection-presentation.ts";
 import { edgeLabelSize, graphNodePresentation, MORE_BADGE_HEIGHT, moreBadgeWidth, nodeCornerRadius } from "./graph-geometry.ts";
 import { edgeTooltip, nodeTooltip } from "./graph-terms.ts";
 import type { EdgeCurve, EdgeLabelPlacement, GraphEdge, GraphNode } from "./graph-types.ts";
@@ -185,7 +185,7 @@ export const NodeView = memo(function NodeView({
             >
               <title>{collectionMemberTitle(row)}</title>
               <rect className="collection-member-hit" x="1" y="1" width={width - 2} height={COLLECTION_ROW_HEIGHT - 2} />
-              <line className="collection-divider" x1="0" x2={width} y1="0" y2="0" />
+              {collection.gaps.some((gap) => gap.y + COLLECTION_GAP_HEIGHT === row.y) ? null : <line className="collection-divider" x1="0" x2={width} y1="0" y2="0" />}
               <text className="collection-index" x="28" y={COLLECTION_ROW_HEIGHT / 2 + 4} textAnchor="end">{row.position}</text>
               <text
                 className="collection-value"
@@ -194,6 +194,13 @@ export const NodeView = memo(function NodeView({
                 direction={row.direction ?? "ltr"}
                 unicodeBidi="plaintext"
               >{row.text}</text>
+            </g>
+          ))}
+          {collection.gaps.map((gap) => (
+            <g className="collection-gap" key={gap.y} transform={`translate(0 ${gap.y + COLLECTION_GAP_HEIGHT / 2})`}>
+              {gap.lines.map(([from, to]) => <line className="collection-divider" key={from} x1={from} x2={to} y1="0" y2="0" />)}
+              {gap.dots.map((x) => <circle key={x} cx={x} cy="0" r="1.5" />)}
+              <text x={gap.textX} y="3.5">{gap.text}</text>
             </g>
           ))}
           {collection.footer ? <text className="collection-footer" x={NODE_TEXT_LEFT} y={collection.footerY}>{collection.footer}</text> : null}

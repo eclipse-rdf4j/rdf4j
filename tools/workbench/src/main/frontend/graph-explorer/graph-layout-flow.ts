@@ -18,7 +18,7 @@
  * its items stands on its left, what the items point at on its right, and every arrow is routed to its own port and
  * round the cards in between. Graphviz (dot) does the layering, the ordering within a layer and the routes.
  */
-import { edgeLabelSize, graphNodePresentation, graphNodeSize } from './graph-geometry.ts';
+import { collectionPortOffset, edgeLabelSize, graphNodePresentation, graphNodeSize } from './graph-geometry.ts';
 import { COLLECTION_HEADER_HEIGHT, COLLECTION_ROW_HEIGHT } from './collection-presentation.ts';
 import { graphvizRuntime } from './graph-layout-graphviz.ts';
 import { renderedRoutePath, renderedPathsCross } from './graph-layout-path-crossings.ts';
@@ -56,8 +56,7 @@ const LIST_MARGIN = 18;
 /** Where a port of a card is: beside a row, or beside the header when no row is given. */
 export function collectionPort(card: GraphNode & PointerPosition, side: -1 | 1, position?: number): PointerPosition {
   const { width, height } = graphNodeSize(card);
-  const y = position ? COLLECTION_HEADER_HEIGHT + (position - 0.5) * COLLECTION_ROW_HEIGHT : COLLECTION_HEADER_HEIGHT / 2;
-  return { x: card.x + side * width / 2, y: card.y - height / 2 + y };
+  return { x: card.x + side * width / 2, y: card.y - height / 2 + collectionPortOffset(card, position) };
 }
 
 type DotResult = {
@@ -71,16 +70,25 @@ type DotResult = {
  * the room the layout keeps round a list. A card that is placed already is an obstacle of its own size, no more: the
  * cards beside it may be nearer than that room, and Graphviz routes nothing round obstacles that touch.
  */
-function cardTable(cardWidth: number, height: number, rows: number, lead: number) {
+function cardTable(cardWidth: number, height: number, rows: readonly { position: number; y: number }[], lead: number) {
   const width = cardWidth + 2 * lead;
   const cell = (port: string, cellHeight: number) =>
     `<TR><TD PORT="${port}" FIXEDSIZE="TRUE" WIDTH="${width}" HEIGHT="${cellHeight}"></TD></TR>`;
-  const footer = height - COLLECTION_HEADER_HEIGHT - rows * COLLECTION_ROW_HEIGHT, margin = (port: string) => (lead ? cell(port, LIST_MARGIN) : '');
+  // A divider between two rows takes room of its own in the table, as on the card.
+  let bottom = COLLECTION_HEADER_HEIGHT;
+  const body = rows.map(({ position, y }) => {
+    const divider = y > bottom ? cell(`g${position}`, y - bottom) : '';
+    bottom = y + COLLECTION_ROW_HEIGHT;
+    return divider + cell(`r${position}`, COLLECTION_ROW_HEIGHT);
+  }).join('');
+  const footer = height - bottom, margin = (port: string) => (lead ? cell(port, LIST_MARGIN) : '');
   return `<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0">${margin('above')}${cell('h', COLLECTION_HEADER_HEIGHT)}${
-    Array.from({ length: rows }, (_, row) => cell(`r${row + 1}`, COLLECTION_ROW_HEIGHT)).join('')}${footer > 0 ? cell('f', footer) : ''}${margin('below')}</TABLE>`;
+    body}${footer > 0 ? cell('f', footer) : ''}${margin('below')}</TABLE>`;
 }
 
 type Flow = { positions: Map<string, PointerPosition>; bends: Map<string, number>; routes: Map<string, EdgeRoute> };
+/** The list positions each card has a row for. */
+type CardRows = ReadonlyMap<string, ReadonlySet<number>>;
 type Attributes = Record<string, string | number | boolean | { html: string }>;
 type Side = -1 | 1;
 /** The sides of the drawn arrow, and whether dot laid out the arrow in the opposite direction. */
@@ -90,7 +98,7 @@ type Sides = { from?: Side; to?: Side; plainFrom?: Side; plainTo?: Side; stacked
  * When a hub reaches the same list through its header and its rows, reserve consecutive places in the fan for
  * those branches. Otherwise unrelated branches can stand between them, forcing a long detour around those cards.
  */
-function collectionFans(graph: Graph, rowsOf: ReadonlyMap<string, number>, drawn: ReadonlySet<string>) {
+function collectionFans(graph: Graph, rowsOf: CardRows, drawn: ReadonlySet<string>) {
   const outgoing = new Map<string, GraphEdge[]>(), incoming = new Map<string, GraphEdge[]>();
   for (const edge of graph.edges) {
     if (!drawn.has(edge.id) || edge.source === edge.target || edge.collection) continue;
@@ -105,7 +113,7 @@ function collectionFans(graph: Graph, rowsOf: ReadonlyMap<string, number>, drawn
     if (rowsOf.has(source)) continue; // Its ports already give its arrows an order.
     const lists = new Map<string, GraphEdge[]>();
     for (const edge of edges) {
-      if (!edge.targetRow || edge.targetRow.position > (rowsOf.get(edge.target) ?? 0)) continue;
+      if (!edge.targetRow || !rowsOf.get(edge.target)?.has(edge.targetRow.position)) continue;
       const list = lists.get(edge.target);
       if (list) list.push(edge);
       else lists.set(edge.target, [edge]);
@@ -173,13 +181,13 @@ function listRankFeedback(edges: readonly GraphEdge[], forward: ReadonlySet<Grap
 }
 
 /** Find overlapping fans into a plain card and a visible list row. */
-function overlappingRankFans(edges: readonly GraphEdge[], rowsOf: ReadonlyMap<string, number>,
+function overlappingRankFans(edges: readonly GraphEdge[], rowsOf: CardRows,
   positions: ReadonlyMap<string, PointerPosition>, forward: ReadonlySet<GraphEdge>) {
   const rowsBySource = new Map<string, Set<string>>();
   const direction = (edge: GraphEdge) => Math.sign(positions.get(edge.target)!.x - positions.get(edge.source)!.x);
   for (const edge of edges) {
     if (edge.collection || rowsOf.has(edge.source) || !edge.targetRow ||
-        edge.targetRow.position > (rowsOf.get(edge.target) ?? 0)) continue;
+        !rowsOf.get(edge.target)?.has(edge.targetRow.position)) continue;
     const side = direction(edge);
     if (!side) continue;
     const key = JSON.stringify([edge.source, side]);
@@ -212,18 +220,18 @@ function dotCards(graph: Graph, cards: readonly GraphNode[], lead: number,
   const names = new Map(graph.nodes.map((node, index) => [node.id, `n${index}`]));
   const cardIds = new Set(cards.map(node => node.id));
   const drawn = new Set(routedEdgesOf(graph).map(edge => edge.id));
-  const rowsOf = new Map<string, number>();
+  const rowsOf = new Map<string, ReadonlySet<number>>();
   const nodes = cards.map((node): { name: string; attributes: Attributes } => {
     const { width, height } = graphNodeSize(node);
-    const rows = graphNodePresentation(node).collection?.rows.length ?? 0;
-    const shape: Attributes = rows
+    const rows = graphNodePresentation(node).collection?.rows ?? [];
+    const shape: Attributes = rows.length
       ? { shape: 'plain', margin: 0, label: { html: cardTable(width, height, rows, lead) } }
       : { shape: 'box', label: '', fixedsize: true, width: width / 72, height: height / 72 };
-    if (rows) rowsOf.set(node.id, rows);
+    if (rows.length) rowsOf.set(node.id, new Set(rows.map(row => row.position)));
     return { name: names.get(node.id)!, attributes: { ...shape, ...attributesOf?.(node) } };
   });
-  // A row beyond the card's last drawn row has no port: its arrow joins the card like any other.
-  const port = (id: string, position?: number) => (position ? (position <= rowsOf.get(id)! ? `r${position}` : null) : 'h');
+  // A list position without a row on the card has no port: its arrow joins the card like any other.
+  const port = (id: string, position?: number) => (position ? (rowsOf.get(id)!.has(position) ? `r${position}` : null) : 'h');
   const fans = lead && rowsOf.size ? collectionFans(graph, rowsOf, drawn) : undefined;
   const feedback = fans && listRankFeedback(graph.edges, fans.forward, cardIds);
   let orderedEdges = graph.edges.map((edge, index) => ({ edge, index }));

@@ -15,7 +15,11 @@
  * only for the cards the user points at or selects. The class card itself stays, placed among its instances.
  */
 import { RDF_TYPE } from "./graph-canvas-scope.ts";
+import { COLLECTION_PREVIEW_LIMIT, type CollectionRowPort } from "./graph-collections.ts";
 import type { Graph, GraphEdge } from "./graph-types.ts";
+
+/** An item's own row, not one of the first rows that every list card has: it stands in for a node of its own. */
+const isFurtherRow = (row: CollectionRowPort) => row.position > COLLECTION_PREVIEW_LIMIT;
 
 /** A class with at least this many drawn instances is a class hub. */
 export const CLASS_HUB_MIN_INSTANCES = 6;
@@ -30,15 +34,26 @@ export function classHubsOf(graph: Graph) {
 export type CollapsedClassLinks = { graph: Graph; collapsed: readonly GraphEdge[] };
 const collapsedGraphs = new WeakMap<Graph, CollapsedClassLinks>();
 
-/** The graph without its links to class hubs (the same object when there are none), and those links. */
+/**
+ * The graph without its links to class hubs (the same object when there are none), and those links. The links of the
+ * first rows of a list card stay, whichever end is the row. An item further down is a row in place of a node, so its
+ * links are collapsed as the links of that node would be.
+ */
 export function withCollapsedClassLinks(graph: Graph): CollapsedClassLinks {
   const known = collapsedGraphs.get(graph);
   if (known) return known;
-  const hubs = classHubsOf(graph);
+  // A class that is a row counts for itself, not for the list its links end at.
+  const instances = new Map<string, number>();
+  for (const { predicate, target, targetRow } of graph.edges) if (predicate === RDF_TYPE) {
+    const id = targetRow?.memberId ?? target;
+    instances.set(id, (instances.get(id) ?? 0) + 1);
+  }
+  const isHub = (id: string) => (instances.get(id) ?? 0) >= CLASS_HUB_MIN_INSTANCES;
   const collapsed: GraphEdge[] = [];
-  const edges = hubs.size
+  const edges = instances.size
     ? graph.edges.filter((edge) => {
-        const hide = edge.predicate === RDF_TYPE && hubs.has(edge.target) && !edge.sourceRow && !edge.targetRow;
+        const hide = edge.predicate === RDF_TYPE && isHub(edge.targetRow?.memberId ?? edge.target) &&
+          (!edge.sourceRow || isFurtherRow(edge.sourceRow)) && (!edge.targetRow || isFurtherRow(edge.targetRow));
         if (hide) collapsed.push(edge);
         return !hide;
       })

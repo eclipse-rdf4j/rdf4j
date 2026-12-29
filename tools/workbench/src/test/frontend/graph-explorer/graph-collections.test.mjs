@@ -133,17 +133,18 @@ test("hiding a list item keeps the folded list intact and removes only the item'
   assert.deepEqual(card.preview.map(row => row.memberId), ["urn:a", "urn:b", "urn:c"]);
   assert.ok(!after.graph.nodes.some(node => node.id === "cell1" || node.id === "urn:b"));
 
-  // An off-card item that has its own node is hidden the same way: its node goes, the list keeps its count.
+  // An item further down that has a row for its statements is hidden the same way: its row goes, the list keeps its count.
   const long = list(Array.from({ length: 6 }, (_, i) => iri(`urn:m${i}`)));
   long.nodes.push(iri("urn:author"));
   long.edges.push(edge("urn:m5", "urn:writtenBy", "urn:author"));
   const longAnalysis = analyzeCollections(long);
   const longProjection = projectCollections(long, longAnalysis);
-  assert.ok(longProjection.graph.nodes.some(node => node.id === "urn:m5"));
+  assert.equal(longProjection.memberRows.get("urn:m5").position, 6);
   const offCard = collectionHidePlan(longAnalysis, longProjection, new Set(["urn:m5"]));
   const withoutNode = projectCollections(removeGraphNodes(long, offCard.removed, { ids: offCard.listItems, edgeIds: offCard.membershipEdgeIds }));
   assert.equal(withoutNode.graph.nodes.find(node => node.id === "cell0").collection.count, 6);
   assert.ok(!withoutNode.graph.nodes.some(node => node.id === "urn:m5"));
+  assert.ok(!withoutNode.memberRows.has("urn:m5"));
 
   // Hiding the list with one of its items removes both: nothing is left that would need the item.
   const whole = collectionHidePlan(analysis, projection, new Set(["cell0", "urn:b"]));
