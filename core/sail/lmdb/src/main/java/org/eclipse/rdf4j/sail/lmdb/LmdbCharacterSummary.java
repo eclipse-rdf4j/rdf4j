@@ -612,6 +612,11 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	// Terminal step after the gap merger proves identical logical keys. Share sealed
 	// ID memberships while keeping this summary's own adjusted character counts.
 	void retainReweightedPostings(LmdbCharacterSummary source) {
+		// A negative weight adjustment invalidates the tentative range until the last gap is checked.
+		if (source.mixedRoots == 0 && source.firstLiteral > 0) {
+			firstLiteral = source.firstLiteral;
+			lastLiteral = source.lastLiteral;
+		}
 		if (source.compact != null) {
 			compact = source.compact.retain();
 		} else if (trigrams != null && source.trigrams != null) {

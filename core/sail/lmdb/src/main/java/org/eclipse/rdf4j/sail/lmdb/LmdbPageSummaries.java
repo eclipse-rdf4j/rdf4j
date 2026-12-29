@@ -652,6 +652,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					if (source.changes == null && source.characters.literalRanks() != null) {
 						repaired.adoptLiteralRanks(source.characters.literalRanks().retain());
 					}
+					restoreLiteralRange(base, slot, source, repaired);
 					retained = target.changes == null ? repaired.bytes() : target.changes.bytes();
 				}
 				target.firstSlot = source.firstSlot;
@@ -686,6 +687,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (!published) {
 				table.close();
 			}
+		}
+	}
+
+	// Only the owner knows when its regular postings become available. Borrowers already
+	// share the character object and must not inspect another partition's endpoints.
+	private static void restoreLiteralRange(LmdbInMemoryAdjacencyIndex base, int slot, Plane proof,
+			LmdbCharacterSummary owner) {
+		if (slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && proof.changes == null
+				&& proof.known == proof.pages && proof.literals == proof.pages && owner.hasTrigrams()
+				&& owner.literalRanks() == null && base.planeStatistics() != null) {
+			owner.restoreLiteralRange(base.keyDomain(slot / 4, slot % 4),
+					base.planeStatistics().restoredLiteralTag(slot / 4));
 		}
 	}
 
@@ -882,8 +895,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 						work.repairCompact = true;
 					} else if (pending[i] != null) {
 						planes[i].bytes += pending[i].bytes();
-						LmdbLexicalChanges.postings(planes[i]).adoptRecovered(pending[i]);
+						var owner = LmdbLexicalChanges.postings(plane);
+						owner.adoptRecovered(pending[i]);
 						pending[i] = null;
+						restoreLiteralRange(base, i, plane, owner);
 					}
 				}
 				bytes = total;
@@ -1153,10 +1168,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 					index.cancelPostingRepair();
 				}
 				LmdbSnapshotCodec.check(index.covers(quads));
-				if (source == slot && slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && index.hasTrigrams()
-						&& p.known == p.pages && p.literals == p.pages && base.planeStatistics() != null) {
-					index.restoreLiteralRange(base.keyDomain(slot / 4, slot % 4),
-							base.planeStatistics().restoredLiteralTag(slot / 4));
+				if (source == slot) {
+					restoreLiteralRange(base, slot, p, index);
 				}
 				// Offer only a complete, direct literal owner. A later corrected borrower can
 				// still revoke this offer for every alias, before any reader sees the table.

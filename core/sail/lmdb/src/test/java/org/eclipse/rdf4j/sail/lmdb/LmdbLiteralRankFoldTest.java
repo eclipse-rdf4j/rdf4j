@@ -48,6 +48,96 @@ class LmdbLiteralRankFoldTest {
 		checkFold(test, directory, true);
 	}
 
+	@Test
+	void decreasingWeightKeepsOnlyProvenConsecutiveRanges(TestInfo test, @TempDir File directory) throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var c = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			var vf = c.getValueFactory();
+			var subject = vf.createIRI("urn:subject");
+			var second = vf.createIRI("urn:second");
+			var label = vf.createIRI("urn:label");
+			var alias = vf.createIRI("urn:alias");
+			var changed = vf.createIRI("urn:changed");
+			var hit = vf.createLiteral(text(64), "en");
+			var replacement = vf.createLiteral("qzx-new", "en");
+			c.begin();
+			for (int i = 0; i < ROOTS; i++) {
+				var value = vf.createLiteral(text(i), "en");
+				c.add(subject, label, value);
+				c.add(subject, alias, value);
+				c.add(subject, changed, value);
+			}
+			c.add(second, label, hit);
+			c.add(second, alias, hit);
+			c.add(second, changed, hit);
+			c.commit();
+			assertTrue(direct.rebuildNowForTest());
+			assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			var values = backing.valueStore();
+			long predicate = values.getId(label);
+			long peer = values.getId(alias);
+			long other = values.getId(changed);
+			long hitId = values.getId(hit);
+			long first = base.keyDomain(base.bindPredicate(predicate), PLANE_INCOMING_EXPLICIT).keyAt(0);
+			var source = base.eager(base.bindPredicate(predicate), PLANE_INCOMING_EXPLICIT).characters;
+			assertSame(source, base.eager(base.bindPredicate(peer), PLANE_INCOMING_EXPLICIT).characters);
+			assertSame(source, base.eager(base.bindPredicate(other), PLANE_INCOMING_EXPLICIT).characters);
+			assertEquals(first, source.contiguousLiteralBase(ROOTS, ROOTS + 1));
+			var expected = new HashSet<Long>();
+			for (int i = 0; i < ROOTS; i += 64) {
+				assertTrue(expected.add(values.getId(vf.createLiteral(text(i), "en"))));
+			}
+			try (var old = direct.acquire(base.baseRevision());
+					var previous = direct.adjacency(old, predicate, false, true)) {
+				c.begin();
+				c.remove(second, label, hit);
+				c.remove(second, changed, hit);
+				c.remove(subject, changed, hit);
+				c.add(subject, changed, replacement);
+				c.commit();
+				assertTrue(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS));
+				long revision = backing.getTripleStore().getDataRevision();
+				direct.consolidateNowForTest();
+				try (var pin = direct.acquire(revision);
+						var next = direct.adjacency(pin, predicate, false, true);
+						var untouched = direct.adjacency(pin, peer, false, true);
+						var replaced = direct.adjacency(pin, other, false, true)) {
+					var current = pin.base();
+					assertEquals(revision, current.baseRevision());
+					assertTrue(current.summaries().reweightedRoots > 0);
+					long ordinal = current.bindPredicate(other);
+					assertEquals(ROOTS, current.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT).keyCount());
+					var different = current.eager(ordinal, PLANE_INCOMING_EXPLICIT).characters;
+					assertEquals(0, different == null ? 0 : different.contiguousLiteralBase(ROOTS, ROOTS));
+					assertEquals(NativeAdjacency.NOT_FOUND, replaced.find(hitId));
+					assertEquals(1, replaced.size(replaced.find(values.getId(replacement))));
+					checkHandles(untouched, expected, hitId);
+					checkHandles(previous, expected, hitId);
+					var reweighted = current.eager(current.bindPredicate(predicate),
+							PLANE_INCOMING_EXPLICIT).characters;
+					assertEquals(first, reweighted.contiguousLiteralBase(ROOTS, ROOTS));
+					checkHandles(next, expected, -1);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private static void checkFold(TestInfo test, File directory, boolean replace) throws Exception {
 		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
 			return;
