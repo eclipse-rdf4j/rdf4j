@@ -22,6 +22,7 @@ import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -29,6 +30,9 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -481,6 +485,41 @@ class LmdbAdjacencySnapshotDefaultTest {
 			checkOpen(directory, 6, false);
 		} finally {
 			System.clearProperty(ENABLED);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	void pendingStoreCanPriceAnUntouchedMappedKeyWithoutAnExactPlane(@TempDir File directory) throws Exception {
+		seed(directory);
+		checkOpen(directory, 6, true);
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			direct.pauseApplierForTest(true);
+			try {
+				connection.add(RDF.REST, RDF.TYPE, RDF.ALT);
+				assertThat(direct.publishedStateForTest().appliedRevision())
+						.isLessThan(backing.getTripleStore().getDataRevision());
+				try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					var source = (NativeLmdbQuerySource) dataset;
+					var metadata = source.accessMetadata();
+					var request = new StorageRequest(-1L, source.idOf(RDF.TYPE), -1L, -1L, true, GraphScope.QUADS,
+							null, null);
+					assertThat(metadata.scope()).isNotNull();
+					assertThat(metadata.statistics(request).rows()).isEmpty();
+					assertThat(metadata.degree(request, source.idOf(RDF.FIRST)).exact()).hasValue(2L);
+				}
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+		} finally {
+			repo.shutDown();
 		}
 	}
 

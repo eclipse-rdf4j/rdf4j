@@ -76,6 +76,33 @@ class LmdbNativeKeyedSelectivityTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void undefinedInputWithoutExactScanLeavesMappedKeysUntouched(boolean forward) {
+		var seen = new ArrayList<Long>();
+		var statistics = forward
+				? new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(), OptionalDouble.of(2D),
+						OptionalDouble.of(2D), AccessEvidence.SAMPLED)
+				: AccessStatistics.UNKNOWN;
+		var target = LmdbNativeFactorizedQuoteTest.edge(forward ? 0 : 1, P, forward ? 1 : 0, 4D);
+		var rows = new ValuesRow[64];
+		for (int i = 0; i < rows.length - 1; i++) {
+			rows[i] = key(A + i);
+		}
+		rows[63] = new ValuesRow(new int[0], new long[0]);
+		var row = row(source(forward, seen, statistics), new PlanningBudget(64, 256, 65536L, 10L, () -> 0L));
+		try {
+			var frame = new ValuesPlan(rows);
+			assertThat(LmdbNativeKeyedSelectivity.estimate(frame, target, row, 0L)).isNull();
+			assertThat(seen).as("degree lookups for a frame with no exact scan").isEmpty();
+			var small = new ValuesPlan(new ValuesRow[] { key(A), key(C), key(A + 100) });
+			assertThat(new JoinPlan(small, target).estimateRows(row, 0L)).isEqualTo(4D);
+			assertThat(seen).containsExactly(A, C, A + 100);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@Test
 	void oversizedJoinFrameLeavesAllDegreeReadsForAffordableAlternatives() {
 		var seen = new ArrayList<Long>();
@@ -150,6 +177,11 @@ class LmdbNativeKeyedSelectivityTest {
 	}
 
 	private static NativeLmdbQuerySource source(boolean forward, List<Long> seen) {
+		return source(forward, seen, new AccessStatistics(OptionalLong.of(4L), OptionalLong.of(2L),
+				OptionalDouble.of(2D), OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT));
+	}
+
+	private static NativeLmdbQuerySource source(boolean forward, List<Long> seen, AccessStatistics statistics) {
 		var source = mock(NativeLmdbQuerySource.class);
 		when(source.hasCanonicalIds()).thenReturn(true);
 		when(source.meanFanOut(P, forward)).thenReturn(OptionalDouble.of(2D));
@@ -162,8 +194,7 @@ class LmdbNativeKeyedSelectivityTest {
 
 			@Override
 			public AccessStatistics statistics(StorageRequest request) {
-				return new AccessStatistics(OptionalLong.of(4L), OptionalLong.of(2L), OptionalDouble.of(2D),
-						OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
+				return statistics;
 			}
 
 			@Override
