@@ -1357,7 +1357,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private ToIntFunction<long[]> complement(ToIntFunction<long[]> source, Posting peer, Runnable checkpoint) {
 		var probe = new Frames();
 		var owner = anchors;
-		return ids -> {
+		ToIntFunction<long[]> intersection = ids -> {
 			// A callback may close the view during a fully rejected batch. Keep both
 			// inputs alive across retries, then release them before returning to the caller.
 			peer.charge.retain();
@@ -1397,6 +1397,27 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			} finally {
 				peer.release();
+			}
+		};
+		if (!(source instanceof LexicalPostingBatches driver)) {
+			return intersection;
+		}
+		// The packed anchor alone remains a complete necessary condition for bound probes.
+		// Visiting it does not consume the refined stream or assert that any ID is a match.
+		return new LexicalPostingBatches() {
+			@Override
+			public int applyAsInt(long[] ids) {
+				return intersection.applyAsInt(ids);
+			}
+
+			@Override
+			public long minimumPostingReads() {
+				return driver.minimumPostingReads();
+			}
+
+			@Override
+			public boolean visitDriver(LongConsumer visitor) {
+				return driver.visitDriver(visitor);
 			}
 		};
 	}
@@ -1563,13 +1584,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (peer == null) {
 			return estimate;
 		}
+		return new LexicalSegmentEstimate(estimate.expectedIds(),
+				estimate.expectedSegmentProbes() + complementarySteps(estimate.expectedIds(), peer));
+	}
+
+	private static long complementarySteps(long ids, Posting peer) {
 		// Price a short walk and binary search per ID, plus one frame traversal per full-sized
 		// batch. Order breaks can restart the cursor. This is advice only, with no pruning discount.
-		long ids = estimate.expectedIds();
 		int seek = LINEAR_SEEK_STEPS + searchDepth(POSTING_LIMIT - LINEAR_SEEK_STEPS);
 		long frames = Math.ceilDiv(ids, POSTING_LIMIT) * peer.batches();
-		return new LexicalSegmentEstimate(ids, estimate.expectedSegmentProbes() + ids * seek
-				+ frames * (peer.older == null ? 1 : seek));
+		return ids * seek + frames * (peer.older == null ? 1 : seek);
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {
@@ -1604,7 +1628,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (anchors < 2 || large[0].extended()) {
 			var longer = selectLonger(needle, null, null);
 			if (longer != null) {
-				return longer.profile();
+				var price = longer.profile();
+				if (price == null || anchors == 0 || !large[0].extended()) {
+					return price;
+				}
+				var peer = complementaryPosting(needle, longer.oppositeEnd(needle));
+				return peer == null ? price
+						: new LexicalPostingProfile(price.maximumIds(), price.minimumReads(), price.smallListEntries(),
+								price.sortUnits(), price.searchSteps() + complementarySteps(price.maximumIds(), peer),
+								price.independentDriver());
 			}
 		}
 		if (anchors == 0) {

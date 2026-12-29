@@ -1550,10 +1550,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return keys.length == 1 && partialLast(keys);
 		}
 
-		// A lone segmented window does not constrain both ends of a longer needle. The
+		// A lone sampled window does not constrain both ends of a longer needle. The
 		// low bits identify a nonterminal sampled window even with successor storage off.
 		int oppositeEnd(String needle) {
-			if (unicode() || keys.length != 1 || runs != null || successorBits != 0 || needle.length() < 6) {
+			if (unicode() || keys.length != 1 || successorBits != 0 || needle.length() < 6) {
 				return -1;
 			}
 			return (keys[0] & MASK) == 0 ? 0 : needle.offsetByCodePoints(needle.length(), -3);

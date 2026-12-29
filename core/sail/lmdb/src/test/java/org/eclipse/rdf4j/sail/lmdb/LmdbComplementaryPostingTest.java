@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -47,6 +48,55 @@ class LmdbComplementaryPostingTest {
 			check(index);
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	void packedAnchorStillRejectsPrefixOnlyIds(@TempDir Path root) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = root.resolve("packed");
+		try (var index = index(account);
+				var out = new LmdbSnapshotOutput(descriptor, Files.newOutputStream(payload))) {
+			// Disjoint groups fund the feature directory without changing the sampled ASCII windows.
+			for (int group = 10; group < 910; group++) {
+				char[] filler = { '東', (char) (0x5000 + group) };
+				for (int i = 0; i < 1024; i++) {
+					index.add(id((group << 15) + 2 * i), filler, filler.length, 1);
+				}
+			}
+			populate(index);
+			var layout = new LmdbLexicalAnchors.Layout();
+			index.recordAnchorLayout(layout);
+			assertTrue(layout.featureBlocks > 0, "expected feature-first publication");
+			assertEquals(0, layout.residualGroups());
+			checkPacked(index);
+			index.writeSnapshot(out);
+		}
+		assertEquals(0, account.totalChargedBytes());
+		try (var file = FileChannel.open(payload, StandardOpenOption.READ);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			checkPacked(restored);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void checkPacked(LmdbTrigramIndex index) {
+		var profile = index.profile("helmet", true);
+		assertNotNull(profile);
+		assertTrue(profile.independentDriver());
+		assertTrue(profile.searchSteps() > profile.maximumIds(), "price opposite-edge seeks");
+		var batches = (LexicalPostingBatches) index.candidateBatches("helmet", true, null);
+		assertEquals(profile.minimumReads(), batches.minimumPostingReads());
+		var driver = new HashSet<Long>();
+		assertTrue(batches.visitDriver(driver::add));
+		assertEquals(profile.maximumIds(), driver.size());
+		assertTrue(driver.contains(id(2)), "prefix-only ID remains in the independent driver");
+		long[] ids = new long[4096];
+		assertEquals(1, batches.applyAsInt(ids));
+		assertEquals(id(8192), ids[0]);
+		check(index);
 	}
 
 	@Test
