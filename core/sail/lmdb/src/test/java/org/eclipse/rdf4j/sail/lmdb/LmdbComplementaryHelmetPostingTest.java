@@ -56,6 +56,33 @@ class LmdbComplementaryHelmetPostingTest {
 	private static final int TOTAL = PREFIX + 66_560;
 
 	@Test
+	void nonterminalWindowWithUnencodedSuccessorStillChecksTheOppositeEnd() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var sample = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL, 0).fixedFolded(true);
+		try (var index = LmdbTrigramIndex.create(account, sample, TOTAL, LmdbTrigramIndex.Alphabet.of(""), false)) {
+			for (int i = 1; i <= TOTAL; i++) {
+				String label = i <= PREFIX ? "state"
+						: i == TOTAL ? "state-the state7the state🚲the the-state"
+								: "sta.tat.ate.the";
+				index.add(i * 256L + ValueIds.T_LITERAL, label.toCharArray(), label.length(), 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			for (String needle : List.of("state-the", "state7the", "state🚲the", "the-state")) {
+				for (boolean lower : new boolean[] { false, true }) {
+					var stream = index.candidateBatches(needle, lower, null);
+					assertThat(stream).as(needle).isNotNull();
+					long[] batch = new long[128];
+					assertThat(stream.applyAsInt(batch)).as(needle).isOne();
+					assertThat(batch[0]).isEqualTo(TOTAL * 256L + ValueIds.T_LITERAL);
+					assertThat(stream.applyAsInt(batch)).isZero();
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void foldedSuffixPrunesSampledPrefixBeforeLookup(@TempDir File directory) throws Exception {
 		check(directory, true);
 	}

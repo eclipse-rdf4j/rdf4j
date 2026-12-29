@@ -48,6 +48,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private int coverage = ALL;
 	private static final int SHIFT = 14;
 	private static final int MASK = (1 << SHIFT) - 1;
+	// Query-only position marker in the offset bits when no successor payload is stored.
+	private static final int NONTERMINAL = 1 << 5;
 	private static final int INITIAL_CAPACITY = 16;
 	private static final int CAPACITY = 2048;
 	private static final int MAX_RESIDUAL_CHECKS = 256;
@@ -1731,7 +1733,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (unicode() || keys.length != 1 || successorBits != 0 || needle.length() < 6) {
 				return -1;
 			}
-			return (keys[0] & MASK) == 0 ? 0 : needle.offsetByCodePoints(needle.length(), -3);
+			return (keys[0] & NONTERMINAL) == 0 ? 0 : needle.offsetByCodePoints(needle.length(), -3);
 		}
 
 		ToIntFunction<long[]> open() {
@@ -2204,7 +2206,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				System.arraycopy(keys, at, keys, at + 1, count - at - 1);
 				// Keys are aligned on SHIFT. The low bits carry an optional necessary
 				// successor for this probe only. A terminal window accepts every context.
-				int required = reader.sampled && i < needle.length() ? Successors.code(needle.codePointAt(i)) : 0;
+				int required = 0;
+				if (reader.sampled && i < needle.length()) {
+					// An unencoded separator such as '-' does not make this the last window.
+					required = successorBits == 0 ? NONTERMINAL : Successors.code(needle.codePointAt(i));
+				}
 				keys[at] = key | required;
 				if (count == keys.length && frequency(keys[count - 1]) == 0) {
 					return keys;
