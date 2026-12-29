@@ -135,8 +135,7 @@ class LmdbAsyncValueCleanupProtectionTest {
 			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
 			while (values.hasDeferredValueMaintenance() || freeIds(values) < 2000) {
 				assertTrue(System.nanoTime() < deadline, "the worker must delete the values that nobody can read");
-				System.gc();
-				Thread.sleep(20);
+				awaitCleanupStep(values);
 				if (whileReading) {
 					// There is always a value that protects the current dictionary epoch.
 					read = readValues(store, "kept");
@@ -152,7 +151,7 @@ class LmdbAsyncValueCleanupProtectionTest {
 	@Test
 	void valuesHeldDuringTheCleanupKeepTheirTexts(@TempDir File directory) throws Exception {
 		LmdbStore store = new LmdbStore(directory,
-				new LmdbStoreConfig("spoc,posc").setAsyncValueCleanupBatchSize(4).setForceSync(false));
+				new LmdbStoreConfig("spoc,posc").setAsyncValueCleanupBatchSize(32).setForceSync(false));
 		store.init();
 		try {
 			ValueStore values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
@@ -167,30 +166,46 @@ class LmdbAsyncValueCleanupProtectionTest {
 			removeStatements(store, "second");
 			assertTexts("first", first);
 			first = null;
-			int epochs = 0;
-			long stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-			while (System.nanoTime() < stop) {
-				System.gc();
-				Thread.sleep(20);
-				epochs = Math.max(epochs, values.cleanupEpochCountForTest());
+			assertTrue(store.getBackingStore().asyncValueCleanupCoordinator().awaitEmpty(10, TimeUnit.SECONDS));
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+			while (values.hasRetiredIds()) {
+				assertTrue(System.nanoTime() < deadline, "the cleanup must continue after the first value was dropped");
+				awaitCleanupStep(values);
 			}
-			assertTrue(epochs > 3, "the cleanup must continue after the first value was dropped: " + epochs);
+			// Enough time for the worker to delete all values if it ignored that some are still held.
+			Thread.sleep(1000);
 			assertTrue(values.hasDeferredValueMaintenance());
 			assertTexts("second", second);
 			second = null;
-			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+			deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
 			while (values.hasDeferredValueMaintenance()) {
 				assertTrue(System.nanoTime() < deadline, "the cleanup must finish after the last value was dropped");
-				System.gc();
-				Thread.sleep(20);
+				awaitCleanupStep(values);
 			}
 		} finally {
 			store.shutDown();
 		}
 	}
 
+	/** Collects garbage only if the cleanup does not advance without it, because this also stops the worker. */
+	private static void awaitCleanupStep(ValueStore values) throws Exception {
+		long unused = entries(values, "unused_ids");
+		long free = freeIds(values);
+		for (int i = 0; i < 10; i++) {
+			Thread.sleep(20);
+			if (entries(values, "unused_ids") != unused || freeIds(values) != free) {
+				return;
+			}
+		}
+		System.gc();
+	}
+
 	private static long freeIds(ValueStore values) throws IOException {
-		return values.getLmdbStats().get("free_ids").entries();
+		return entries(values, "free_ids");
+	}
+
+	private static long entries(ValueStore values, String database) throws IOException {
+		return values.getLmdbStats().get(database).entries();
 	}
 
 	private static IRI predicate(String name) {
