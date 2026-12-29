@@ -56,24 +56,26 @@ public interface AggregateNAryFunctionFactory {
 	/**
 	 * Builds an aggregate function with input evaluation step
 	 *
+	 * @param arity                 number of arguments passed to the function
 	 * @param evaluationStepByIndex used to process values from an iterator's binding set
 	 * @return an aggregate function evaluator
 	 */
-	AggregateNAryFunction buildFunction(BiFunction<Integer, BindingSet, Value> evaluationStepByIndex);
+	AggregateNAryFunction buildFunction(int arity, BiFunction<Integer, BindingSet, Value> evaluationStepByIndex);
 
 	/** Builds a query-bound evaluator with the value factory selected for its declared blank-node effects. */
-	default AggregateNAryFunction buildFunction(BiFunction<Integer, BindingSet, Value> evaluationStep,
+	default AggregateNAryFunction buildFunction(int arity, BiFunction<Integer, BindingSet, Value> evaluationStep,
 			ValueFactory valueFactory) {
-		return buildFunction(evaluationStep);
+		return buildFunction(arity, evaluationStep);
 	}
 
 	/**
+	 * @param arity number of arguments passed to the function
 	 * @return result collector associated with given function type
 	 */
-	AggregateCollector getCollector();
+	AggregateCollector getCollector(int arity);
 
-	/** Creates a collector with the value factory selected for its declared blank-node effects. */
-	default AggregateCollector getCollector(ValueFactory valueFactory) {
-		return getCollector();
-	}
+    /** Creates a collector with the value factory selected for its declared blank-node effects. */
+    default AggregateCollector getCollector(int arity, ValueFactory valueFactory) {
+        return getCollector(arity);
+    }
 }
