@@ -1411,23 +1411,18 @@ public class SpinParser {
 				patternTypes.put(r, Iterations.asSet(TripleSources.getObjectURIs(r, RDF.TYPE, store)));
 			}
 
-			// first process filters
-			TupleExpr currentNode = tupleNode;
-			SingletonSet nextNode = new SingletonSet();
-			tupleNode = nextNode;
+			List<Resource> filters = new ArrayList<>();
 			for (Iterator<Map.Entry<Resource, Set<IRI>>> iter = patternTypes.entrySet().iterator(); iter.hasNext();) {
 				Map.Entry<Resource, Set<IRI>> entry = iter.next();
 				if (entry.getValue().contains(SP.FILTER_CLASS)) {
-					visitFilter(entry.getKey());
+					filters.add(entry.getKey());
 					iter.remove();
 				}
 			}
-			currentNode.replaceWith(tupleNode);
-			tupleNode = nextNode;
 
 			// then binds
-			currentNode = tupleNode;
-			nextNode = new SingletonSet();
+			TupleExpr currentNode = tupleNode;
+			SingletonSet nextNode = new SingletonSet();
 			tupleNode = nextNode;
 			for (Iterator<Map.Entry<Resource, Set<IRI>>> iter = patternTypes.entrySet().iterator(); iter.hasNext();) {
 				Map.Entry<Resource, Set<IRI>> entry = iter.next();
@@ -1443,6 +1438,12 @@ public class SpinParser {
 			for (Iterator<Map.Entry<Resource, Set<IRI>>> iter = patternTypes.entrySet().iterator(); iter.hasNext();) {
 				Map.Entry<Resource, Set<IRI>> entry = iter.next();
 				visitPattern(entry.getKey(), entry.getValue(), groupRoot.getArg());
+			}
+
+			for (Resource filter : filters) {
+				Value expr = TripleSources.singleValue(filter, SP.EXPRESSION_PROPERTY, store);
+				ValueExpr condition = visitExpression(expr);
+				groupRoot.setArg(new Filter(groupRoot.getArg(), condition));
 			}
 
 			TupleExpr groupExpr = groupRoot.getArg();
@@ -1667,12 +1668,6 @@ public class SpinParser {
 				join.setRightArg(tupleNode);
 				tupleNode = join;
 			}
-		}
-
-		private void visitFilter(Resource r) throws RDF4JException {
-			Value expr = TripleSources.singleValue(r, SP.EXPRESSION_PROPERTY, store);
-			ValueExpr valueExpr = visitExpression(expr);
-			tupleNode = new Filter(tupleNode, valueExpr);
 		}
 
 		private void visitBind(Resource r) throws RDF4JException {

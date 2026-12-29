@@ -51,6 +51,18 @@ test('newly visible chains and hidden values emerge from their own attachment, a
   assert.equal(origins.has('right'), false);
 });
 
+test('an expansion names the list cards that grow with it, so that the layout makes room for them', () => {
+  const row = position => ({position, cellId: 'c' + position, memberId: 'm' + position, label: 'Item ' + position, kind: 'iri'});
+  const list = (id, ...positions) => ({id, kind: 'blank', label: id, x: 0, y: 0,
+    collection: {headId: id, status: 'complete', count: 9, loadedCount: 9, preview: positions.map(row), hiddenCount: 9 - positions.length}});
+  const draw = graph => graph;
+  const before = {revision: 1, edges: [], nodes: [list('grows', 1, 2, 3, 4), list('same', 1, 2, 3, 4), list('shrinks', 1, 2, 3, 4, 7)]};
+  const after = {revision: 2, edges: [], nodes: [list('grows', 1, 2, 3, 4, 7), list('same', 1, 2, 3, 4), list('shrinks', 1, 2, 3, 4),
+    list('new', 1, 2)]};
+  const intent = motion.expansionIntent(before, after, false, false, ['grows'], 'grows', {x: 0, y: 0, k: 1}, draw);
+  assert.deepEqual([...intent.resizedNodeIds], ['grows']);
+});
+
 test('completing or cancelling an SVG transition restores declarative attributes', () => {
   const node = {id: 'moving', label: 'moving', kind:'iri', x:75, y:56};
   const attrs = new Map([['transform','original']]);

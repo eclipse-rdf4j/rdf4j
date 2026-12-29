@@ -12,6 +12,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  COLLECTION_EXTRA_ROW_LIMIT,
   COLLECTION_LINK_LIMIT,
   COLLECTION_STYLES,
   analyzeCollections,
@@ -175,12 +176,80 @@ test("card: a named item whose own statements lead back to the list it is in kee
   assert.deepEqual([fromRow.source, fromRow.target, fromRow.collection], ["c0", "urn:food", undefined]);
 });
 
-test("linked: an item further down than the card's rows is joined to the card itself", () => {
+test("linked: an item further down than the card's first rows gets a row of its own and is joined to it", () => {
   const members = ["urn:a", "urn:b", "urn:c", "urn:d", "urn:e", "urn:f"];
   const raw = graphOf([...list(members), edge("urn:f", "urn:subClassOf", "urn:top", "subclass of")]);
   const projection = projectCollections(raw, analyzeCollections(raw), { style: "linked" });
   const join = projection.graph.edges.find((e) => e.collection);
-  assert.deepEqual([join.source, join.target, join.label, join.sourceRow], ["cell0", "urn:f", "6", undefined]);
+  assert.deepEqual([join.source, join.target, join.label, join.sourceRow],
+    ["cell0", "urn:f", "6", { headId: "cell0", memberId: "urn:f", position: 6 }]);
+});
+
+const numbered = (count) => Array.from({ length: count }, (_, i) => `urn:m${i + 1}`);
+const about = (...positions) => positions.map((n) => edge(`urn:m${n}`, "urn:knows", `urn:x${n}`, "knows"));
+const cardOf = (projection, head = "cell0") => projection.graph.nodes.find((node) => node.id === head).collection;
+
+test("card: an item further down that has statements of its own is a row, and its arrow leaves that row", () => {
+  const raw = graphOf([...list(numbered(12)), ...about(9, 6)]);
+  const projection = projectCollections(raw);
+  assert.deepEqual(cardOf(projection).preview.map((row) => row.position), [1, 2, 3, 4, 6, 9]);
+  assert.equal(collectionFooter(cardOf(projection)), "3 more in details", "the dividers already count the items between the rows");
+  const toTheEnd = graphOf([...list(numbered(12)), ...about(12)]);
+  assert.equal(collectionFooter(cardOf(projectCollections(toTheEnd))), null, "nothing follows the last row");
+  assert.deepEqual(drawn(projection), ["cell0", "urn:owner", "urn:x6", "urn:x9"], "no item is left as a node of its own");
+  assert.deepEqual(projection.graph.edges.find((e) => e.target === "urn:x9").sourceRow, { headId: "cell0", memberId: "urn:m9", position: 9 });
+});
+
+test("card: an item that already has a row does not get another one for a later occurrence", () => {
+  const raw = graphOf([...list([...numbered(6), "urn:m2", "urn:m6"]), ...about(2, 6)]);
+  assert.deepEqual(cardOf(projectCollections(raw)).preview.map((row) => row.position), [1, 2, 3, 4, 6]);
+});
+
+test("card: an item further down that several lists hold keeps its node and is joined to its row in each", () => {
+  const raw = graphOf([...list(numbered(6)), ...list([...numbered(4).map((id) => `${id}b`), "urn:s", "urn:m6"], "other", "urn:second"), ...about(6)]);
+  const joins = projectCollections(raw).graph.edges.filter((e) => e.collection).map((e) => [e.source, e.target, e.sourceRow?.position]).sort();
+  assert.deepEqual(joins, [["cell0", "urn:m6", 6], ["other0", "urn:m6", 6]]);
+});
+
+test("card: showing the connections of a list leaves the links of the items that have a row at their rows", () => {
+  const raw = graphOf([...list(numbered(8)), ...list(["urn:s", "urn:m6"], "other", "urn:second"), ...about(6)]);
+  const analysis = analyzeCollections(raw);
+  const joins = (options) => projectCollections(raw, analysis, options).graph.edges.filter((e) => e.collection && e.source === "cell0")
+    .map((e) => [e.target, e.sourceRow?.position]).sort();
+  assert.deepEqual(joins({}), [["urn:m6", 6]]);
+  assert.deepEqual(joins({ connectedHeads: new Set(["cell0"]) }),
+    [["urn:m5", undefined], ["urn:m6", 6], ["urn:m7", undefined], ["urn:m8", undefined]]);
+});
+
+test("card: an item that leads back to its list is linked to its row for good while the connections are shown", () => {
+  const raw = graphOf([...list(numbered(8)), edge("urn:m6", "urn:partOf", "urn:owner", "part of")]);
+  const analysis = analyzeCollections(raw);
+  const join = (options) => projectCollections(raw, analysis, options).graph.edges.find((e) => e.collection && e.target === "urn:m6");
+  assert.equal(join({}).collection.mention, true, "a mention is drawn only when it is pointed at");
+  const asked = join({ connectedHeads: new Set(["cell0"]) });
+  assert.deepEqual([asked.sourceRow?.position, asked.collection.mention], [6, undefined]);
+});
+
+test("card: the extra rows are bounded, and the items beyond them are joined to the card", () => {
+  const extra = COLLECTION_EXTRA_ROW_LIMIT, last = 4 + extra + 2;
+  const raw = graphOf([...list(numbered(last)), ...about(...Array.from({ length: extra + 2 }, (_, i) => i + 5))]);
+  const projection = projectCollections(raw);
+  assert.equal(cardOf(projection).preview.length, 4 + extra);
+  assert.deepEqual(projection.graph.edges.filter((e) => e.collection).map((e) => [e.source, e.target, e.sourceRow]),
+    [["cell0", `urn:m${last - 1}`, undefined], ["cell0", `urn:m${last}`, undefined]]);
+});
+
+test("fan: an item beyond the first links that has statements of its own is linked too", () => {
+  const raw = graphOf([...list(numbered(COLLECTION_LINK_LIMIT + 6)), ...about(COLLECTION_LINK_LIMIT + 3)]);
+  const projection = projectCollections(raw, analyzeCollections(raw), { style: "fan" });
+  assert.ok(projection.graph.edges.some((e) => e.collection && e.target === `urn:m${COLLECTION_LINK_LIMIT + 3}`));
+  assert.equal(collectionFooter(cardOf(projection)), "5 more in details");
+});
+
+test("card: a large graph joins an item far down the list to its summary card", () => {
+  const filler = Array.from({ length: 520 }, (_, i) => edge(`urn:f${i}`, "urn:next", `urn:f${i + 1}`, "next"));
+  const raw = graphOf([...filler, ...list(numbered(40)), ...about(35)]);
+  assert.ok(projectCollections(raw).graph.edges.some((e) => e.collection && e.source === "cell0" && e.target === "urn:m35"));
 });
 
 test("raw: every cell is drawn, but rdf:nil is not when it only ends lists", () => {
