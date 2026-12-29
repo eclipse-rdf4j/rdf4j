@@ -559,16 +559,17 @@ final class LmdbNativeLexicalPageBounds {
 			NativeAdjacency check, long handle, NativeAdjacency outgoing, long hits, Reservation memory) {
 		long rows = check.size(handle);
 		if (outgoing == null || rows > 1 << 20
-				|| !memory.tryGrowIfAvailable(rows * Long.BYTES + 32L)) {
+				|| !memory.tryGrowIfAvailable(rows * Long.BYTES + 32L + 64L)) {
 			return null;
 		}
 		// Retain one handle per subject occurrence, including every matching graph.
 		// Reject an uncovered key or excessive fanout before reading a single literal.
 		long[] handles = new long[(int) rows];
+		var labels = new SubjectLabels(outgoing);
 		int sampled = 0;
 		if (rows >= 2 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS
 				&& LmdbNativeParallelPipelines.enabled() && LmdbNativeParallelPipelines.configuredThreads() >= 2) {
-			sampled = sampleSubjectHandles(row, check, handle, outgoing, handles);
+			sampled = sampleSubjectHandles(row, check, handle, labels, handles);
 			if (sampled < 0) {
 				return null;
 			}
@@ -578,14 +579,14 @@ final class LmdbNativeLexicalPageBounds {
 		for (int i = 0; i < rows; i++) {
 			row.cancellation.poll(i);
 			// Compaction only writes at or behind i, so unread sample handles remain intact.
-			long run = i < sampled ? handles[i] : outgoing.find(check.neighborAt(handle, i));
+			long run = i < sampled ? handles[i] : labels.find(check.neighborAt(handle, i));
 			if (run == NativeAdjacency.NOT_FOUND) {
 				continue;
 			}
 			if (run <= 0) {
 				return null;
 			}
-			long size = outgoing.size(run);
+			long size = labels.size(run);
 			if (size > hits - work) {
 				// Only indexed handle lookups have run. No label was consumed or filter evaluated.
 				return new SubjectCount(0, (double) work + size);
@@ -604,11 +605,13 @@ final class LmdbNativeLexicalPageBounds {
 		for (int i = 0; i < runs; i++) {
 			row.cancellation.poll(i);
 			long run = handles[i];
-			long size = outgoing.size(run);
+			long size = labels.size(run);
 			for (long at = 0; at < size;) {
 				row.cursorCancellation().checkpointNow();
 				int length = (int) Math.min(size - at, capacity - used);
-				int copied = outgoing.copyNeighbors(run, at, length, ids, used);
+				int copied = at == 0 && i > 0 && handles[i - 1] == run && used >= size
+						? repeat(ids, used, (int) size, length)
+						: outgoing.copyNeighbors(run, at, length, ids, used);
 				if (copied <= 0) {
 					return null;
 				}
@@ -634,13 +637,13 @@ final class LmdbNativeLexicalPageBounds {
 	// sort label IDs in the second. The unused posting workspace covers the sort temporary
 	// of at most 16K longs. Return the sampled prefix length, or -1 to decline.
 	private static int sampleSubjectHandles(RowState row, NativeAdjacency check, long handle,
-			NativeAdjacency outgoing, long[] scratch) {
+			SubjectLabels labels, long[] scratch) {
 		int limit = Math.min(scratch.length / 2, 1 << 14);
 		int used = 0;
 		int sampled = 0;
 		while (sampled < limit && used < limit) {
 			row.cancellation.poll(sampled);
-			long run = outgoing.find(check.neighborAt(handle, sampled));
+			long run = labels.find(check.neighborAt(handle, sampled));
 			scratch[sampled++] = run;
 			if (run == NativeAdjacency.NOT_FOUND) {
 				continue;
@@ -648,11 +651,13 @@ final class LmdbNativeLexicalPageBounds {
 			if (run <= 0) {
 				return -1;
 			}
-			long size = outgoing.size(run);
+			long size = labels.size(run);
 			for (long at = 0; at < size && used < limit;) {
 				row.cancellation.poll(used);
 				int length = (int) Math.min(size - at, limit - used);
-				int copied = outgoing.copyNeighbors(run, at, length, scratch, limit + used);
+				int copied = at == 0 && sampled > 1 && scratch[sampled - 2] == run && used >= size
+						? repeat(scratch, limit + used, (int) size, length)
+						: labels.outgoing.copyNeighbors(run, at, length, scratch, limit + used);
 				if (copied <= 0) {
 					return -1;
 				}
@@ -673,6 +678,43 @@ final class LmdbNativeLexicalPageBounds {
 		}
 		// Allow at most one parallel worker's share of residual work after grouping.
 		return distinct <= used / LmdbNativeParallelPipelines.configuredThreads() ? sampled : -1;
+	}
+
+	// The fixed-object run is ordered by subject then graph. Keep the last lookup, including
+	// a certified miss, across the sample boundary. Handles live only on this pinned view.
+	private static final class SubjectLabels {
+		private final NativeAdjacency outgoing;
+		private long subject;
+		private long handle;
+		private long sized;
+		private long count;
+
+		private SubjectLabels(NativeAdjacency outgoing) {
+			this.outgoing = outgoing;
+		}
+
+		private long find(long id) {
+			if (handle == 0 || id != subject) {
+				subject = id;
+				handle = outgoing.find(id);
+			}
+			return handle;
+		}
+
+		private long size(long run) {
+			if (run != sized) {
+				sized = run;
+				count = outgoing.size(run);
+			}
+			return count;
+		}
+	}
+
+	// Only the immediately preceding complete run is reusable. Sorting flushes the buffer,
+	// so a run straddling that boundary must be read again.
+	private static int repeat(long[] ids, int end, int size, int length) {
+		System.arraycopy(ids, end - size, ids, end, length);
+		return length;
 	}
 
 	private static long countSortedLabels(RowState row, LmdbNativeLexicalCandidates.Start start, long[] ids, int used) {

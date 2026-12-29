@@ -27,6 +27,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -78,15 +79,55 @@ import org.mockito.stubbing.Answer;
 final class LmdbNativePageFilterCursorTest {
 	@RestoreSystemProperties
 	@ParameterizedTest
-	@ValueSource(ints = { 8192, 32769 })
+	@ValueSource(ints = { 7, 8192, 32769 })
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
 	void joinedSubjectCountReusesSampledHandles(int rows) throws Exception {
+		var check = new KernelExpansionContractTest.Repeated(new long[] { 101, 102 }, new long[] { 2, rows - 2 });
+		var outgoing = new KernelExpansionContractTest.Repeated(new long[] { 303, 304 }, new long[] { 2, 1 });
+		var total = joinedSubjectCount(rows, check, outgoing, -1);
+		assertThat(total).isEqualTo(3L * rows);
+		// The same subject in many graphs has one pinned label run, including at the sample cut.
+		assertThat(outgoing.finds).isEqualTo(2);
+		// At most two runs in the sample and one copy per subject per output buffer (including a split).
+		assertThat(outgoing.reads).isLessThanOrEqualTo(15);
+		assertThat(check.reads).isEqualTo(rows);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void joinedSubjectCountKeepsWeightsAcrossMissingRuns(boolean uncovered) throws Exception {
+		// The first run spans a sort boundary. The second subject has no label, or no coverage.
+		var check = new KernelExpansionContractTest.Repeated(new long[] { 101, 102, 103 },
+				new long[] { 22000, 5, 7 });
+		var outgoing = mock(NativeAdjacency.class, CALLS_REAL_METHODS);
+		when(outgoing.find(101)).thenReturn(1L);
+		when(outgoing.find(102)).thenReturn(uncovered ? NativeAdjacency.NOT_COVERED : NativeAdjacency.NOT_FOUND);
+		when(outgoing.find(103)).thenReturn(2L);
+		when(outgoing.size(1)).thenReturn(3L);
+		when(outgoing.size(2)).thenReturn(2L);
+		when(outgoing.neighborAt(1, 0)).thenReturn(301L);
+		when(outgoing.neighborAt(1, 1)).thenReturn(302L);
+		when(outgoing.neighborAt(1, 2)).thenReturn(302L);
+		when(outgoing.neighborAt(2, 0)).thenReturn(303L);
+		when(outgoing.neighborAt(2, 1)).thenReturn(304L);
+		var total = joinedSubjectCount(22012, check, outgoing, 302);
+		verify(outgoing).find(101);
+		verify(outgoing).find(102);
+		if (uncovered) {
+			assertThat(total).isNull();
+			verify(outgoing, never()).find(103);
+		} else {
+			assertThat(total).isEqualTo(22000 + 7 * 2);
+			verify(outgoing).find(103);
+		}
+	}
+
+	private static BigInteger joinedSubjectCount(int rows, NativeAdjacency check, NativeAdjacency outgoing,
+			long excluded) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		var labels = mock(NativeAdjacency.class);
-		var check = new KernelExpansionContractTest.Repeated(new long[] { 101, 102 }, new long[] { 2, rows - 2 });
-		var outgoing = new KernelExpansionContractTest.Repeated(new long[] { 303, 304 }, new long[] { 2, 1 });
 		when(source.hasCanonicalIds()).thenReturn(true);
 		when(source.newProbe(any())).thenReturn(probe);
 		when(probe.adjacency(22L, false)).thenReturn(check);
@@ -103,13 +144,17 @@ final class LmdbNativePageFilterCursorTest {
 				ContextConstraint.UNRESTRICTED, false, rows);
 		var scalar = NativeScalarPlan.create(containsExpr("com"), name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
 				false, 0L, false, false);
-		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, scalar);
+		var filter = new LmdbNativeCompiledBoolean(2L,
+				input -> input.id(1) == excluded ? LmdbNativeTruth.FALSE : LmdbNativeTruth.TRUE, scalar);
 		var join = new MultiJoinPlan(new SlotPlan[] { pattern, fixed },
 				new MaskedFilter[] { new MaskedFilter(filter, 2L) });
-		var total = LmdbNativeLexicalPageBounds.joinedCount(join, new AggregateSpec[] { AggregateSpec.star("n") }, row);
-		assertThat(total).isEqualTo(3L * rows);
-		assertThat(outgoing.finds).isEqualTo(rows);
-		assertThat(check.reads).isEqualTo(rows);
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		try {
+			return LmdbNativeLexicalPageBounds.joinedCount(join, new AggregateSpec[] { AggregateSpec.star("n") }, row);
+		} finally {
+			assertThat(ledger.usedBytes()).isZero();
+			row.memoryScope.close();
+		}
 	}
 
 	@ParameterizedTest
