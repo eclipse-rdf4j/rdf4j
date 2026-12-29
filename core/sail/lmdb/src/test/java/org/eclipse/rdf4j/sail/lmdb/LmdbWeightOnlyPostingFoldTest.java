@@ -21,6 +21,7 @@ import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -33,12 +34,154 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 class LmdbWeightOnlyPostingFoldTest {
+	@ParameterizedTest
+	@ValueSource(ints = { 2_000, 10_000 })
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "65")
+	void signedTransferThenNeighborSwapKeepsPinnedWeights(int transfer, @TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		var anchor = vf.createIRI("urn:anchor");
+		var replacement = vf.createIRI("urn:replacement");
+		var graph = vf.createIRI("urn:graph");
+		var moved = vf.createIRI("urn:moved");
+		var hit = vf.createLiteral("東京", "ja");
+		var miss = vf.createLiteral("bonjour", "fr");
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repository.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			writer.begin();
+			writer.add(anchor, label, hit, graph);
+			writer.add(anchor, label, miss, graph);
+			for (int i = 0; i < transfer; i++) {
+				writer.add(vf.createIRI("urn:s" + i), label, miss, graph);
+			}
+			for (int i = 0; i < 262_144; i++) {
+				writer.add(replacement, label, vf.createLiteral("x" + Integer.toString(1_000_000 + i, 36), "en"));
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			var values = backing.valueStore();
+			long predicate = values.getId(label);
+			long first = values.getId(hit);
+			long second = values.getId(miss);
+			long subject = values.getId(anchor);
+			long context = values.getId(graph);
+			long[] subjects = new long[transfer];
+			for (int i = 0; i < transfer; i++) {
+				subjects[i] = values.getId(vf.createIRI("urn:s" + i));
+			}
+			var expected = new Transfer(first, second, subject, context, subjects);
+			long start = direct.publishedStateForTest().baseRevision();
+			try (var original = direct.acquire(start);
+					var old = direct.adjacency(original, predicate, false, true)) {
+				long ordinal = original.base().bindPredicate(predicate);
+				var keys = original.base().keyDomain(ordinal, incoming);
+				var facts = original.base().eager(ordinal, incoming);
+				expected.check(old, false, subject, context);
+				writer.begin();
+				for (int i = 0; i < transfer; i++) {
+					var item = vf.createIRI("urn:s" + i);
+					writer.remove(item, label, miss, graph);
+					writer.add(item, label, hit, graph);
+				}
+				writer.commit();
+				fold(direct, start + 1);
+				try (var weighted = direct.acquire(start + 1);
+						var middle = direct.adjacency(weighted, predicate, false, true)) {
+					var current = weighted.base();
+					assertThat(LmdbLexicalShardGroups.sameCuts(keys, current.keyDomain(ordinal, incoming))).isTrue();
+					var adjusted = current.eager(ordinal, incoming);
+					assertThat((Object) adjusted.block(130)).isNotNull().isSameAs(facts.block(130));
+					assertThat(current.summaries().reweightedRoots).isEqualTo(2);
+					var before = keys.pageCursor();
+					var after = current.keyDomain(ordinal, incoming).pageCursor();
+					int changed = 0;
+					while (before.advance()) {
+						assertThat(after.advance()).isTrue();
+						if (before.roots() != after.roots() || before.firstRoot() != after.firstRoot()
+								|| before.lastRoot() != after.lastRoot()) {
+							changed++;
+						}
+					}
+					assertThat(after.advance()).isFalse();
+					// The same shard cuts can still hide a redistributed boundary root.
+					if (transfer == 2_000) {
+						assertThat(changed).isZero();
+						assertThat(current.summaries().incomingFoldReads).isLessThanOrEqualTo(2);
+					} else {
+						assertThat(changed).isEqualTo(2);
+					}
+					expected.check(middle, true, subject, context);
+
+					writer.begin();
+					writer.remove(anchor, label, hit, graph);
+					writer.add(replacement, label, hit, moved);
+					writer.commit();
+					fold(direct, start + 2);
+					try (var latest = direct.acquire(start + 2);
+							var head = direct.adjacency(latest, predicate, false, true)) {
+						assertThat(latest.base().eager(ordinal, incoming)).isSameAs(adjusted);
+						assertThat(latest.base().summaries().incomingFoldReads).isZero();
+						expected.check(head, true, values.getId(replacement), values.getId(moved));
+						expected.check(middle, true, subject, context);
+						expected.check(old, false, subject, context);
+					}
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private record Transfer(long first, long second, long subject, long context, long[] subjects) {
+		private void check(NativeAdjacency rows, boolean transferred, long anchor, long graph) {
+			long hits = transferred ? subjects.length + 1 : 1;
+			long misses = subjects.length + 2 - hits;
+			assertThat(candidates(rows)).containsExactly(first);
+			checkEdges(rows, first, transferred, anchor, graph);
+			checkEdges(rows, second, !transferred, subject, context);
+			assertThat(rows.languageCount("ja")).isEqualTo(hits);
+			assertThat(rows.languageCount("fr")).isEqualTo(misses);
+			assertThat(rows.lexicalLengthSum(-1)).isEqualTo(262_144L * 5 + hits * 2 + misses * 7);
+		}
+
+		private void checkEdges(NativeAdjacency rows, long key, boolean many, long anchor, long graph) {
+			long handle = rows.find(key);
+			long[] expected = many ? Arrays.copyOf(subjects, subjects.length + 1) : new long[1];
+			expected[expected.length - 1] = anchor;
+			assertThat(rows.size(handle)).isEqualTo(expected.length);
+			long[] actual = new long[expected.length];
+			for (int i = 0; i < actual.length; i++) {
+				actual[i] = rows.neighborAt(handle, i);
+				assertThat(rows.contextAt(handle, i)).isEqualTo(actual[i] == anchor ? graph : context);
+			}
+			Arrays.sort(expected);
+			Arrays.sort(actual);
+			assertThat(actual).containsExactly(expected);
+		}
+	}
+
 	@Test
 	void movingOneGraphPreservesPostingsWithoutDictionary(@TempDir File directory) throws Exception {
 		exercise(directory, false);
