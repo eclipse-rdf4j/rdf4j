@@ -2088,10 +2088,25 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		int remaining = MAX_RESIDUAL_CHECKS;
 		for (var head : groups.values()) {
 			for (var part = head; part != null; part = part.next) {
-				if (part.ids == null || part.size > remaining) {
+				// Keep the original linear budget for mutable and tiny heads. Larger
+				// sealed segments need at most two prefix reads and two binary searches
+				// per selected fingerprint, independent of the number of matches.
+				if (part.sealed && part.size >= INITIAL_CAPACITY) {
+					remaining -= 2 + 2 * (Integer.SIZE - Integer.numberOfLeadingZeros(part.size));
+					if (remaining < 0) {
+						return false;
+					}
+					for (int key : keys) {
+						if (part.occurrences(key) != 0) {
+							return false;
+						}
+					}
+					continue;
+				}
+				remaining -= Math.max(1, part.size);
+				if (remaining < 0) {
 					return false;
 				}
-				remaining -= part.size;
 				for (int i = 0; i < part.size; i++) {
 					for (int key : keys) {
 						if ((part.ids[i] >>> SHIFT) == (key >>> SHIFT)) {

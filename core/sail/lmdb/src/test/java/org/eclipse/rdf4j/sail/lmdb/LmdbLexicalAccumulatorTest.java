@@ -2556,12 +2556,48 @@ class LmdbLexicalAccumulatorTest {
 				pin.merge(worker);
 			}
 			assertEquals(pin.bytes(), account.totalChargedBytes());
+			// Group zero still owns two packed segments and a sealed tail. Only the first
+			// fingerprint occurs there. The second can use the feature run on its own.
+			assertNull(pin.packedProfile("東一"));
+			assertNotNull(pin.packedProfile("東丁"));
+			assertEquals(4097, pin.packedProfile("東丁").maximumIds());
 			long[] ids = new long[4098];
 			assertEquals(4097, pin.candidates("東一", null).applyAsInt(ids));
 			assertEquals(9, ids[0]);
-			assertEquals(4097, pin.candidates("東丁", null).applyAsInt(ids));
+			var packed = pin.candidates("東丁", null);
+			assertTrue(packed instanceof LexicalPostingBatches);
+			assertEquals(4097, packed.applyAsInt(ids));
 			assertEquals((1L << 22) | 9, ids[0]);
+			// Only the packed prefix of this additional group contains the colliding
+			// fingerprint of helme. It must prevent a false empty packed offer.
+			assertNotNull(pin.packedProfile("helme"));
+			long collision = (1025L << 22) | 9;
+			try (var extra = new LmdbLexicalAnchors(account)) {
+				extra.add(collision, "aksju".toCharArray(), 5);
+				char[] filler = "東一".toCharArray();
+				for (int i = 1; i <= 2048; i++) {
+					extra.add(collision | ((long) i << 8), filler, 2);
+				}
+				extra.sealWorker();
+				pin.merge(extra);
+			}
+			assertNull(pin.packedProfile("helme"));
+			assertSuccessorIds(pin, "helme", collision);
+			assertNotNull(pin.packedProfile("東丁"));
+			// Even unrelated sealed segments must stop consuming planning work.
+			try (var bounded = pin.retain().writable()) {
+				char[] filler = "東一".toCharArray();
+				for (int i = 0; i < 10 * 2048; i++) {
+					bounded.add((1026L << 22) + ((long) i << 8) + 9, filler, 2);
+				}
+				bounded.sealWorker();
+				assertNull(bounded.packedProfile("東丁"));
+				assertEquals(4097, bounded.candidates("東丁", null).applyAsInt(ids));
+				assertEquals((1L << 22) | 9, ids[0]);
+			}
+			assertNotNull(pin.packedProfile("東丁"));
 			pin.add(265, "東丁".toCharArray(), 2);
+			assertNull(pin.packedProfile("東丁"));
 			assertEquals(4098, pin.candidates("東丁", null).applyAsInt(ids));
 			assertEquals(265, ids[0]);
 			assertEquals((1L << 22) | 9, ids[1]);
