@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -49,6 +50,20 @@ final class NativeGroupTable implements AutoCloseable {
 		/** Two or more group keys: primitive tuple table with parallel AggState array. */
 		TUPLE_STATES
 	}
+
+	/** Expected members of a DISTINCT set in the only group of an ungrouped aggregate, and in one of many groups. */
+	private static final int SINGLE_GROUP_MEMBERS = 65_536;
+	private static final int GROUP_MEMBERS = 16;
+	/** An {@link AggState} with its counters' array header, and a {@link LongHashSet} with its table's header. */
+	private static final long STATE_BYTES = 160L;
+	private static final long MEMBER_SET_BYTES = 80L;
+	/** A running SUM or AVG: a numeric literal with its decimal or big-integer payload. */
+	private static final long NUMERIC_RESULT_BYTES = 192L;
+	/** A runtime term kept beside a set whose authority has no canonical keys: map node, boxed id and term. */
+	private static final long RUNTIME_MEMBER_BYTES = 256L;
+	/** Slots of a new {@link LongAggStateMap}, and tuples of a new {@link PrimitiveTupleTable}. */
+	private static final int SINGLE_KEY_SLOTS = 32;
+	private static final int EXPECTED_TUPLES = 256;
 
 	final int[] groupSlots;
 	final AggregateSpec[] aggregates;
@@ -84,6 +99,25 @@ final class NativeGroupTable implements AutoCloseable {
 	 */
 	AggState spareGroupState;
 	private Runnable beforeGroupInsert;
+	/**
+	 * Pays for everything this table retains when a parallel worker fills it; null when the table is bounded or its
+	 * owner accounts for the groups.
+	 */
+	private KernelRuntime.MemoryAccount memory;
+	/** What a new group costs in the key columns, and in its untouched state (none for dense counts). */
+	private long keyBytes, stateBytes;
+	/** What this table held before its first group. */
+	private long emptyTableBytes;
+	/** The part of {@link #stateBytes} that holds the empty DISTINCT tables. */
+	private long emptyMemberBytes;
+	/** The charge for the next inserted group; a state adopted from another worker is already paid for. */
+	private long insertBytes;
+	/** The extremes of the group being updated, to charge a replaced value; null when no group keeps one. */
+	private Value[] previousExtremes;
+	/** The groups and the DISTINCT growth already charged for a table that a tail fills by itself. */
+	private int chargedTailGroups;
+	private long chargedTailMemberGrowth;
+	private int tailRowsSinceMeasured;
 	private boolean boundedAllowed, boundedChecked, unboundedReady, boundedConsumed, closed;
 	private NativeCountGroupStore boundedCounts;
 	private LmdbQueryMemoryManager.QueryLedger countLedger;
@@ -124,18 +158,18 @@ final class NativeGroupTable implements AutoCloseable {
 		unboundedReady = true;
 		switch (mode) {
 		case ZERO:
-			this.single = new AggState(aggregates, 65_536, ctx, channels);
+			this.single = new AggState(aggregates, SINGLE_GROUP_MEMBERS, ctx, channels);
 			break;
 		case SINGLE_SLOT:
 			this.longGroups = new LongAggStateMap(termKeys);
 			break;
 		case TUPLE_COUNTS:
-			this.tuples = new PrimitiveTupleTable(groupSlots.length, 256, rowMetrics,
+			this.tuples = new PrimitiveTupleTable(groupSlots.length, EXPECTED_TUPLES, rowMetrics,
 					java.util.function.IntUnaryOperator.identity(), termKeys);
 			this.tupleCounts = new long[Math.max(16, aggregates.length * 16)];
 			break;
 		case TUPLE_STATES:
-			this.tuples = new PrimitiveTupleTable(groupSlots.length, 256, rowMetrics,
+			this.tuples = new PrimitiveTupleTable(groupSlots.length, EXPECTED_TUPLES, rowMetrics,
 					java.util.function.IntUnaryOperator.identity(), termKeys);
 			this.tupleStates = new AggState[16];
 			break;
@@ -255,6 +289,272 @@ final class NativeGroupTable implements AutoCloseable {
 	}
 
 	/**
+	 * A worker table whose retained bytes are reserved from {@code memory} before they are allocated. A refusal raises
+	 * {@link KernelRuntime.AllocationDeniedException}. The worker group owns the account and releases what the tables
+	 * still hold when it closes it. Without an account nothing is reserved.
+	 */
+	static NativeGroupTable createAccounted(int[] groups, AggregateSpec[] aggregates, AggContext context,
+			AggregateDistinctChannels channels, boolean countColumns, boolean rowMetrics,
+			KernelRuntime.MemoryAccount memory) {
+		if (memory == null) {
+			return createParallel(groups, aggregates, context, channels, countColumns, rowMetrics, null);
+		}
+		long reserved = emptyTableBytes(nominalMode(groups.length, aggregates, countColumns), groups.length, aggregates,
+				channels);
+		memory.reserve(reserved);
+		NativeGroupTable table = createParallel(groups, aggregates, context, channels, countColumns, rowMetrics, null);
+		table.account(memory, groups.length, reserved);
+		return table;
+	}
+
+	/** {@link #tailGrouped(AggregateSpec[], AggContext, AggregateDistinctChannels)} for a worker with an account. */
+	static NativeGroupTable tailGrouped(AggregateSpec[] aggregates, AggContext ctx, AggregateDistinctChannels channels,
+			KernelRuntime.MemoryAccount memory) {
+		if (memory == null) {
+			return tailGrouped(aggregates, ctx, channels);
+		}
+		long reserved = emptyTableBytes(Mode.SINGLE_SLOT, 1, aggregates, channels);
+		memory.reserve(reserved);
+		NativeGroupTable table = tailGrouped(aggregates, ctx, channels);
+		table.account(memory, 1, reserved);
+		return table;
+	}
+
+	/**
+	 * The bytes {@code workers} accounted tables hold together when they retain {@code groups} groups between them. A
+	 * group that several workers meet, and DISTINCT members beyond a set's initial table, add to it.
+	 */
+	static double accountedBytes(double groups, int workers, int[] groupSlots, AggregateSpec[] aggregates,
+			AggregateDistinctChannels channels, boolean countColumns) {
+		Mode mode = nominalMode(groupSlots.length, aggregates, countColumns);
+		double tables = (double) workers * emptyTableBytes(mode, groupSlots.length, aggregates, channels);
+		return mode == Mode.ZERO ? tables
+				: tables + groups * (keyBytes(mode, groupSlots.length, aggregates.length)
+						+ stateBytes(mode, aggregates, channels));
+	}
+
+	private void account(KernelRuntime.MemoryAccount account, int width, long reserved) {
+		memory = account;
+		// a key authority that generates terms keeps a single key in the tuple table instead
+		emptyTableBytes = emptyTableBytes(mode, width, aggregates, channels);
+		charge(emptyTableBytes - reserved);
+		keyBytes = keyBytes(mode, width, aggregates.length);
+		stateBytes = stateBytes(mode, aggregates, channels);
+		emptyMemberBytes = emptyMemberBytes(mode, channels);
+		insertBytes = keyBytes + stateBytes;
+		beforeGroupInsert = () -> memory.reserve(insertBytes);
+		for (AggregateSpec aggregate : aggregates) {
+			// An ungrouped aggregate keeps one value per aggregate, whatever the input; the serial path does not
+			// charge it either.
+			if (mode != Mode.ZERO && (aggregate.kind == AggKind.MIN || aggregate.kind == AggKind.MAX)) {
+				previousExtremes = new Value[aggregates.length];
+				break;
+			}
+		}
+	}
+
+	/** The mode of a worker table whose terms have store keys. */
+	private static Mode nominalMode(int width, AggregateSpec[] aggregates, boolean countColumns) {
+		if (width == 0) {
+			return Mode.ZERO;
+		}
+		if (width == 1) {
+			return Mode.SINGLE_SLOT;
+		}
+		return countColumns && pureCounts(aggregates) ? Mode.TUPLE_COUNTS : Mode.TUPLE_STATES;
+	}
+
+	/** A table before its first group. The state of an ungrouped aggregate exists from the start. */
+	private static long emptyTableBytes(Mode mode, int width, AggregateSpec[] aggregates,
+			AggregateDistinctChannels channels) {
+		return switch (mode) {
+		case ZERO -> stateBytes(mode, aggregates, channels);
+		case SINGLE_SLOT -> 32L + 2L * Long.BYTES * SINGLE_KEY_SLOTS;
+		// two buckets of an index and a fingerprint, the key columns and a hash per expected tuple
+		case TUPLE_COUNTS, TUPLE_STATES -> 96L + EXPECTED_TUPLES * (2L * 5L + (long) width * Long.BYTES + 4L)
+				+ 16L * Long.BYTES * Math.max(1, aggregates.length);
+		};
+	}
+
+	/**
+	 * One group's share of the key columns at the moment they double: the old arrays are full at three quarters (open
+	 * addressing) or completely (dense columns), and the new ones are twice as long.
+	 */
+	private static long keyBytes(Mode mode, int width, int aggregates) {
+		return switch (mode) {
+		case ZERO -> 0L;
+		case SINGLE_SLOT -> 4L * 2L * Long.BYTES;
+		case TUPLE_COUNTS -> 4L * 5L + 3L * (4L + (long) (width + aggregates) * Long.BYTES);
+		case TUPLE_STATES -> 4L * 5L + 3L * (4L + (long) (width + 1) * Long.BYTES);
+		};
+	}
+
+	/** One group's accumulator before its first row, with room for a numeric result per running sum. */
+	private static long stateBytes(Mode mode, AggregateSpec[] aggregates, AggregateDistinctChannels channels) {
+		if (mode == Mode.TUPLE_COUNTS) {
+			return 0L;
+		}
+		long bytes = STATE_BYTES + (long) aggregates.length * Long.BYTES;
+		boolean valueTyped = false;
+		for (AggregateSpec aggregate : aggregates) {
+			valueTyped |= aggregate.kind != AggKind.COUNT;
+			if (aggregate.kind == AggKind.SUM || aggregate.kind == AggKind.AVG) {
+				bytes += NUMERIC_RESULT_BYTES;
+			}
+		}
+		if (valueTyped) {
+			// the sum, average, extreme, extreme-id and type-error arrays
+			bytes += 5L * 16L + aggregates.length * (4L * Long.BYTES + 1L);
+		}
+		if (channels.channelCount() > 0) {
+			// the sets, the per-aggregate aliases, the last ids and the two flag arrays
+			bytes += 5L * 16L + (long) aggregates.length * Long.BYTES
+					+ channels.channelCount() * (2L * Long.BYTES + 2L);
+			for (NativeDistinctChannelMode channel : channels.modes) {
+				if (channel == NativeDistinctChannelMode.HASH) {
+					bytes += MEMBER_SET_BYTES;
+				}
+			}
+		}
+		return bytes + emptyMemberBytes(mode, channels);
+	}
+
+	/** A set starts with two slots per expected member; both expectations are powers of two. */
+	private static long emptyMemberBytes(Mode mode, AggregateDistinctChannels channels) {
+		if (mode == Mode.TUPLE_COUNTS) {
+			return 0L;
+		}
+		long bytes = 0L;
+		for (NativeDistinctChannelMode channel : channels.modes) {
+			if (channel == NativeDistinctChannelMode.HASH) {
+				bytes += 2L * Long.BYTES * (mode == Mode.ZERO ? SINGLE_GROUP_MEMBERS : GROUP_MEMBERS);
+			}
+		}
+		return bytes;
+	}
+
+	/** What a group's DISTINCT tables hold now. */
+	private static long memberBytes(AggState state) {
+		long bytes = 0L;
+		for (LongHashSet members : state.channelSets) {
+			if (members != null) {
+				bytes += (long) members.table.length * Long.BYTES;
+				if (members.nonCanonicalValues != null) {
+					bytes += RUNTIME_MEMBER_BYTES * members.nonCanonicalValues.size();
+				}
+			}
+		}
+		return bytes;
+	}
+
+	private static long valueBytes(Value value) {
+		long bytes = AggContext.ownedValueBytes(value);
+		return bytes >= 0L ? bytes : NativeRuntimeValueTable.retainedValueBytes(value, 0);
+	}
+
+	/** Folds one row into a group. A DISTINCT table that this row can double is paid for before it is allocated. */
+	private void accumulate(AggState state, RowState row, long weight) {
+		if (memory == null) {
+			state.add(row, weight);
+			return;
+		}
+		long reserved = 0L;
+		for (LongHashSet members : state.channelSets) {
+			if (members != null && members.size >= members.threshold) {
+				reserved += 2L * members.table.length * Long.BYTES;
+			}
+		}
+		if (reserved != 0L) {
+			memory.reserve(reserved);
+		}
+		long before = beginUpdate(state);
+		state.add(row, weight);
+		endUpdate(state, before, reserved);
+	}
+
+	/**
+	 * Folds one prefix row's tail into a group. The tail adds any number of members in one call, so what the tables
+	 * grew by is charged when it returns.
+	 */
+	private boolean accumulate(AggState state, RowState row, FactorizedTail tail) throws IOException {
+		if (memory == null) {
+			return tail.aggregate(row, state);
+		}
+		long before = beginUpdate(state);
+		boolean matched = tail.aggregate(row, state);
+		endUpdate(state, before, 0L);
+		return matched;
+	}
+
+	private long beginUpdate(AggState state) {
+		if (previousExtremes != null) {
+			System.arraycopy(state.extremes, 0, previousExtremes, 0, previousExtremes.length);
+		}
+		return memberBytes(state);
+	}
+
+	/** Corrects the bytes {@code reserved} for an update to what the group really gained. */
+	private void endUpdate(AggState state, long before, long reserved) {
+		long gained = memberBytes(state) - before;
+		if (previousExtremes != null) {
+			for (int i = 0; i < previousExtremes.length; i++) {
+				Value extreme = state.extremes[i];
+				if (extreme != previousExtremes[i]) {
+					gained += valueBytes(extreme) - valueBytes(previousExtremes[i]);
+				}
+			}
+		}
+		charge(gained - reserved);
+	}
+
+	private void charge(long bytes) {
+		if (bytes > 0L) {
+			memory.reserve(bytes);
+		} else if (bytes < 0L) {
+			memory.release(-bytes);
+		}
+	}
+
+	/** Folds one prefix row into groups keyed by the tail, which inserts them itself. */
+	void aggregateTailGrouped(RowState row, FactorizedTail tail) throws IOException {
+		tail.aggregateGrouped(row, longGroups(), ctx);
+		if (memory != null) {
+			chargeTailGroups(false);
+		}
+	}
+
+	/**
+	 * Charges the groups a tail inserted. Which older groups' DISTINCT sets grew is not known, so all sets are measured
+	 * once per as many prefix rows as there are groups: constant work per row.
+	 */
+	private void chargeTailGroups(boolean complete) {
+		int added = longGroups.size - chargedTailGroups;
+		if (added != 0) {
+			memory.reserve(added * insertBytes);
+			chargedTailGroups = longGroups.size;
+		}
+		if (emptyMemberBytes == 0L || !complete && ++tailRowsSinceMeasured < longGroups.size) {
+			return;
+		}
+		tailRowsSinceMeasured = 0;
+		long growth = -longGroups.size * emptyMemberBytes;
+		for (AggState state : longGroups.values) {
+			if (state != null) {
+				growth += memberBytes(state);
+			}
+		}
+		charge(growth - chargedTailMemberGrowth);
+		chargedTailMemberGrowth = growth;
+	}
+
+	/** A worker calls this after its last row, so that the merge releases exactly what was charged. */
+	void finishInput() {
+		if (memory != null && groupSlots == null) {
+			chargeTailGroups(true);
+		}
+	}
+
+	/**
 	 * A table for {@link FactorizedTail#groupsByTail()} mode, where the tail itself keys the map by its branch values
 	 * (single-slot keys by construction) through {@link #longGroups()}.
 	 */
@@ -313,7 +613,7 @@ final class NativeGroupTable implements AutoCloseable {
 		switch (mode) {
 		case ZERO:
 			sawRow = true;
-			single.add(row, weight);
+			accumulate(single, row, weight);
 			break;
 		case SINGLE_SLOT: {
 			long key = groupValue(row.slots[groupSlots[0]]);
@@ -323,7 +623,7 @@ final class NativeGroupTable implements AutoCloseable {
 				state = newGroupState();
 				longGroups.put(key, state);
 			}
-			state.add(row, weight);
+			accumulate(state, row, weight);
 			break;
 		}
 		case TUPLE_COUNTS: {
@@ -353,7 +653,7 @@ final class NativeGroupTable implements AutoCloseable {
 				state = newGroupState();
 				tupleStates[group] = state;
 			}
-			state.add(row, weight);
+			accumulate(state, row, weight);
 			if (rowMetrics) {
 				primitiveTupleRows++;
 			}
@@ -370,7 +670,7 @@ final class NativeGroupTable implements AutoCloseable {
 		switch (mode) {
 		case ZERO:
 			sawRow = true;
-			single.add(row);
+			accumulate(single, row, 1L);
 			break;
 		case SINGLE_SLOT: {
 			long key = groupValue(row.slots[groupSlots[0]]);
@@ -380,7 +680,7 @@ final class NativeGroupTable implements AutoCloseable {
 				state = newGroupState();
 				longGroups.put(key, state);
 			}
-			state.add(row);
+			accumulate(state, row, 1L);
 			break;
 		}
 		case TUPLE_COUNTS: {
@@ -410,7 +710,7 @@ final class NativeGroupTable implements AutoCloseable {
 				state = newGroupState();
 				tupleStates[group] = state;
 			}
-			state.add(row);
+			accumulate(state, row, 1L);
 			if (rowMetrics) {
 				primitiveTupleRows++;
 			}
@@ -435,7 +735,7 @@ final class NativeGroupTable implements AutoCloseable {
 		initializeUnbounded();
 		switch (mode) {
 		case ZERO:
-			sawRow |= tail.aggregate(row, single);
+			sawRow |= accumulate(single, row, tail);
 			break;
 		case SINGLE_SLOT: {
 			long key = groupValue(row.slots[groupSlots[0]]);
@@ -447,7 +747,7 @@ final class NativeGroupTable implements AutoCloseable {
 				}
 				state = spareGroupState;
 			}
-			if (tail.aggregate(row, state) && fresh) {
+			if (accumulate(state, row, tail) && fresh) {
 				admitGroup();
 				longGroups.put(key, state);
 				spareGroupState = null;
@@ -465,7 +765,7 @@ final class NativeGroupTable implements AutoCloseable {
 			} else {
 				state = tupleStates[group];
 			}
-			if (tail.aggregate(row, state) && group < 0) {
+			if (accumulate(state, row, tail) && group < 0) {
 				group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
 				if (group >= tupleStates.length) {
 					tupleStates = Arrays.copyOf(tupleStates, tupleStates.length << 1);
@@ -677,9 +977,11 @@ final class NativeGroupTable implements AutoCloseable {
 				tuples.mergeMetricsFrom(other.tuples);
 			}
 		}
+		// A state this table adopts was paid for by the worker that built it. Only its key moves.
+		insertBytes = keyBytes;
 		switch (mode) {
 		case ZERO:
-			single.mergeFrom(other.single, cancellation);
+			mergeState(single, other.single, other, cancellation);
 			sawRow |= other.sawRow;
 			break;
 		case SINGLE_SLOT:
@@ -692,7 +994,10 @@ final class NativeGroupTable implements AutoCloseable {
 						admitGroup();
 						longGroups.put(other.longGroups.keys[i], other.longGroups.values[i]);
 					} else {
-						existing.mergeFrom(other.longGroups.values[i], cancellation);
+						mergeState(existing, other.longGroups.values[i], other, cancellation);
+						if (memory != null) {
+							other.longGroups.values[i] = null;
+						}
 					}
 				}
 			}
@@ -736,12 +1041,75 @@ final class NativeGroupTable implements AutoCloseable {
 				if (tupleStates[group] == null) {
 					tupleStates[group] = other.tupleStates[otherGroup];
 				} else {
-					tupleStates[group].mergeFrom(other.tupleStates[otherGroup], cancellation);
+					mergeState(tupleStates[group], other.tupleStates[otherGroup], other, cancellation);
+					if (memory != null) {
+						other.tupleStates[otherGroup] = null;
+					}
 				}
 			}
 			break;
 		}
 		}
+		insertBytes = keyBytes + stateBytes;
+		if (memory != null) {
+			other.releaseMerged();
+		}
+	}
+
+	/** Merges one group and releases the consumed state, which the caller drops. */
+	private void mergeState(AggState target, AggState consumed, NativeGroupTable other,
+			NativeCancellationToken cancellation) {
+		if (memory == null) {
+			target.mergeFrom(consumed, cancellation);
+			return;
+		}
+		long consumedBytes = other.stateBytes - other.emptyMemberBytes + memberBytes(consumed);
+		if (previousExtremes != null) {
+			for (Value extreme : consumed.extremes) {
+				consumedBytes += valueBytes(extreme);
+			}
+		}
+		long reserved = 0L;
+		for (int channel = 0; channel < target.channelSets.length; channel++) {
+			if (target.channelSets[channel] != null) {
+				reserved += unionBytes(target.channelSets[channel], consumed.channelSets[channel]);
+			}
+		}
+		if (reserved != 0L) {
+			memory.reserve(reserved);
+		}
+		long before = beginUpdate(target);
+		target.mergeFrom(consumed, cancellation);
+		endUpdate(target, before, reserved);
+		other.memory.release(consumedBytes);
+	}
+
+	/** The most a union allocates beyond the target's table: the last rehash holds two tables. */
+	private static long unionBytes(LongHashSet target, LongHashSet consumed) {
+		long members = (long) target.size + consumed.size;
+		long slots = target.table.length;
+		while (members > slots >>> 1) {
+			slots <<= 1;
+		}
+		return slots == target.table.length ? 0L
+				: (slots + (slots >>> 1) - target.table.length) * Long.BYTES;
+	}
+
+	/** Drops the key columns of a table whose states were adopted or consumed one by one. */
+	private void releaseMerged() {
+		long bytes = 0L;
+		if (mode != Mode.ZERO) {
+			int groups = mode == Mode.SINGLE_SLOT ? longGroups.size : tuples.size;
+			bytes = groups * keyBytes + emptyTableBytes;
+		}
+		single = null;
+		longGroups = null;
+		tuples = null;
+		tupleCounts = null;
+		tupleStates = null;
+		spareGroupState = null;
+		closed = true;
+		memory.release(bytes);
 	}
 
 	static int[] identitySlots(int width) {
@@ -942,6 +1310,6 @@ final class NativeGroupTable implements AutoCloseable {
 	}
 
 	AggState newGroupState() {
-		return new AggState(aggregates, 16, ctx, channels);
+		return new AggState(aggregates, GROUP_MEMBERS, ctx, channels);
 	}
 }

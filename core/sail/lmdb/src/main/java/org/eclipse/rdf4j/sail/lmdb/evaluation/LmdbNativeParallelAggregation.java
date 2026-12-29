@@ -160,6 +160,15 @@ final class LmdbNativeParallelAggregation {
 			FactorizedTail.Selection orderSelection, int desiredWorkers, double totalWork) {
 		MultiJoinPlan.OrderedPlan derived = orderSelection.derived;
 		PatternPlan root = (PatternPlan) derived.order[0];
+		long boundMask = row.boundMask();
+		LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(plan, row,
+				boundMask, it.groupSlots);
+		if (!groupsFit(it, row, knownGroups(it, plan, row, boundMask, shape.rowsOut()), desiredWorkers,
+				orderSelection.tail == null)
+				&& !LmdbNativeForceableStrategies
+						.forces(it.forcedExecutionStrategy, LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION)) {
+			return reject(it, "group-memory");
+		}
 		long preflightAggregateSlots = preflightAggregateSlots(it, plan, derived, root, row);
 		LmdbRootScanPartition[] partitions = null;
 		if (LmdbNativeParallelPipelines.rangePartitionEnabled()) {
@@ -187,16 +196,13 @@ final class LmdbNativeParallelAggregation {
 		}
 		int sourceCount = threads + (morselMode ? 1 : 0);
 		double estCost = LmdbNativeWork.parallelCost(totalWork, threads);
-		AggregateCandidate candidate = new AggregateCandidate(it, plan, parentMetrics, derived, root,
+		AggregateCandidate candidate = new AggregateCandidate(it, plan, row, parentMetrics, derived, root,
 				preflightAggregateSlots, partitions, reservation, threads, sourceCount);
 		// declare the genuinely front-loaded worker-start cost separately (gap-analysis C4): workers, snapshot
 		// sources and read transactions all exist before the first group can be produced, exactly as in the
 		// parallel row pipelines' proposal
 		// Both partition and queue workers stop their pipeline at the selected tail and fold its
 		// multiplicities directly. Only a declined tail enumerates the full join.
-		long boundMask = row.boundMask();
-		LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(plan, row,
-				boundMask, it.groupSlots);
 		// In queue mode one producer owns the scan. Workers still bind and filter every input row.
 		LmdbNativeCostVector scan = morselMode ? LmdbNativeCostVectors.pattern(root, row, boundMask)
 				: LmdbNativeCostVector.zero();
@@ -225,6 +231,36 @@ final class LmdbNativeParallelAggregation {
 						.withCostQuote(new LmdbNativeCostQuote(startup, streaming,
 								it.groupSlots.length == 0 && it.havingCondition == null ? 1D : Double.NaN, false,
 								false));
+	}
+
+	/**
+	 * Worker tables stay in memory until they are merged, unlike the serial table, which spills. Groups that cannot fit
+	 * would only be refused after part of the input has been read, so the attempt is not offered. Groups that no
+	 * statistic vouches for are left to the limits that bind while the tables grow.
+	 */
+	private static boolean groupsFit(NativeGroupIteration it, RowState row, double knownGroups, int workers,
+			boolean countColumns) {
+		long budget = Math.min(NativeCountGroupStore.configuredMaxBytes(), row.memoryScope.regularRemainingBytes());
+		return NativeGroupTable.accountedBytes(knownGroups, workers, it.groupSlots, it.aggregates,
+				it.hashDistinctChannels, countColumns) <= budget;
+	}
+
+	/**
+	 * The groups to expect from the group key with the largest known domain, capped by the rows. A key without a known
+	 * domain counts for nothing: the rows only bound its values, so many rows in a few graphs would look like as many
+	 * groups. Nor do several keys multiply, because correlated keys never form most of their combinations.
+	 */
+	private static double knownGroups(NativeGroupIteration it, MultiJoinPlan plan, RowState row, long boundMask,
+			double rows) {
+		double groups = 0D;
+		for (int slot : it.groupSlots) {
+			double domain = LmdbNativeStaticPrior.ParallelShape.groupRows(plan, row, boundMask, new int[] { slot },
+					Double.NaN);
+			if (domain > groups) {
+				groups = domain;
+			}
+		}
+		return rows < groups ? rows : groups;
 	}
 
 	/** The first worker table is the destination. Each remaining table sends each retained key once. */
@@ -267,6 +303,7 @@ final class LmdbNativeParallelAggregation {
 		NativeLmdbQuerySource.ParallelSource[] sources = null;
 		LmdbNativeAttemptMetrics metrics = null;
 		List<BindingSet> results = null;
+		GroupMemory groupMemory = null;
 		String dynamicDecline = null;
 		Throwable primaryFailure = null;
 		try {
@@ -315,7 +352,9 @@ final class LmdbNativeParallelAggregation {
 		}
 		if (primaryFailure == null && workerPlans != null) {
 			try {
-				results = evaluate(it, plan, workerPlans, root, sources, threads, metrics, preparedRoot, partitions);
+				groupMemory = new GroupMemory(candidate.row.memoryScope, threads);
+				results = evaluate(it, plan, workerPlans, root, sources, threads, metrics, preparedRoot, partitions,
+						groupMemory);
 			} catch (RuntimeException | Error problem) {
 				primaryFailure = problem;
 			}
@@ -326,6 +365,14 @@ final class LmdbNativeParallelAggregation {
 			if (preparedRoot != null) {
 				try {
 					preparedRoot.close();
+				} catch (RuntimeException | Error closeFailure) {
+					cleanup.resourceFailed();
+					primaryFailure = addCleanupFailure(primaryFailure, closeFailure);
+				}
+			}
+			if (groupMemory != null) {
+				try {
+					groupMemory.close();
 				} catch (RuntimeException | Error closeFailure) {
 					cleanup.resourceFailed();
 					primaryFailure = addCleanupFailure(primaryFailure, closeFailure);
@@ -382,6 +429,7 @@ final class LmdbNativeParallelAggregation {
 	private static final class AggregateCandidate {
 		final NativeGroupIteration it;
 		final MultiJoinPlan plan;
+		final RowState row;
 		final LmdbNativeAttemptMetrics parentMetrics;
 		final MultiJoinPlan.OrderedPlan derived;
 		final PatternPlan root;
@@ -391,12 +439,13 @@ final class LmdbNativeParallelAggregation {
 		final int threads;
 		final int sourceCount;
 
-		AggregateCandidate(NativeGroupIteration it, MultiJoinPlan plan, LmdbNativeAttemptMetrics parentMetrics,
-				MultiJoinPlan.OrderedPlan derived, PatternPlan root,
+		AggregateCandidate(NativeGroupIteration it, MultiJoinPlan plan, RowState row,
+				LmdbNativeAttemptMetrics parentMetrics, MultiJoinPlan.OrderedPlan derived, PatternPlan root,
 				long preflightAggregateSlots, LmdbRootScanPartition[] partitions,
 				LmdbNativeParallelPipelines.TaskReservation reservation, int threads, int sourceCount) {
 			this.it = it;
 			this.plan = plan;
+			this.row = row;
 			this.parentMetrics = parentMetrics;
 			this.derived = derived;
 			this.root = root;
@@ -410,7 +459,7 @@ final class LmdbNativeParallelAggregation {
 		List<BindingSet> open(NativeFilterLease filters) {
 			MultiJoinPlan execution = filters.borrow(plan);
 			return LmdbNativeParallelAggregation.open(new AggregateCandidate(it.withArg(execution), execution,
-					parentMetrics, filters.borrow(derived), root, preflightAggregateSlots, partitions,
+					row, parentMetrics, filters.borrow(derived), root, preflightAggregateSlots, partitions,
 					reservation, threads, sourceCount));
 		}
 
@@ -766,6 +815,14 @@ final class LmdbNativeParallelAggregation {
 			MultiJoinPlan[] workerPlans, PatternPlan root, NativeLmdbQuerySource.ParallelSource[] sources, int threads,
 			LmdbNativeAttemptMetrics metrics, PreparedRootScan preparedRoot,
 			LmdbRootScanPartition[] plannedPartitions) {
+		return evaluate(it, templatePlan, workerPlans, root, sources, threads, metrics, preparedRoot,
+				plannedPartitions, null);
+	}
+
+	private static List<BindingSet> evaluate(NativeGroupIteration it, MultiJoinPlan templatePlan,
+			MultiJoinPlan[] workerPlans, PatternPlan root, NativeLmdbQuerySource.ParallelSource[] sources, int threads,
+			LmdbNativeAttemptMetrics metrics, PreparedRootScan preparedRoot,
+			LmdbRootScanPartition[] plannedPartitions, GroupMemory groupMemory) {
 		int expectedSources = threads + (plannedPartitions != null ? 0 : 1);
 		if (workerPlans == null || workerPlans.length != threads || sources == null
 				|| sources.length != expectedSources) {
@@ -807,7 +864,7 @@ final class LmdbNativeParallelAggregation {
 							NativeExecutionPhaseEvent.activateInput("expressions", it.cancellation);
 						}
 						NativeGroupTable result = runWorkerOwned(it, workerPlan, root, source, queue, partitions,
-								failure, workerMetric);
+								failure, workerMetric, groupMemory == null ? null : groupMemory.workers[worker]);
 						if (failure.get() == null) {
 							inputPhases.complete();
 						}
@@ -895,6 +952,13 @@ final class LmdbNativeParallelAggregation {
 		if (problems.fallback != null) {
 			throw problems.fallback;
 		}
+		if (problems.memoryRefusal != null) {
+			// No row has left the attempt: the dispatcher answers with the serial path, whose table can spill.
+			throw problems.memoryRefusal;
+		}
+		if (groupMemory != null) {
+			groupMemory.returnUnused();
+		}
 		List<BindingSet> merged = mergeResults(it, results, metrics);
 		for (NativeGroupTable table : results) {
 			if (table.factorizedTailUsed) {
@@ -908,6 +972,8 @@ final class LmdbNativeParallelAggregation {
 	static final class FailureOutcome {
 		Throwable realFailure;
 		EncounterOrderFallback fallback;
+		/** A refused group table, reported by its worker and by the peers that stopped with it. */
+		KernelRuntime.AllocationDeniedException memoryRefusal;
 
 		void add(Throwable problem) {
 			if (problem == null) {
@@ -926,11 +992,129 @@ final class LmdbNativeParallelAggregation {
 			if (problem == null) {
 				return;
 			}
+			KernelRuntime.AllocationDeniedException refusal = findMemoryRefusal(problem);
+			if (refusal != null) {
+				memoryRefusal = refusal;
+				problem = LmdbNativeParallelKernelAggregate.realFailureInControlGraph(problem);
+				if (problem == null) {
+					return;
+				}
+			}
 			if (realFailure == null) {
 				realFailure = problem;
 			} else if (realFailure != problem) {
 				realFailure.addSuppressed(problem);
 			}
+		}
+
+		private static KernelRuntime.AllocationDeniedException findMemoryRefusal(Throwable problem) {
+			for (Throwable cause = problem; cause != null; cause = cause.getCause()) {
+				if (cause instanceof KernelRuntime.AllocationDeniedException refusal) {
+					return refusal;
+				}
+			}
+			return null;
+		}
+	}
+
+	/**
+	 * The memory of one attempt's group tables. The operator limit binds the sum over all workers, as it binds the one
+	 * table of the serial path, and every byte is also charged to the query's ledger. Closing it releases what the
+	 * tables still hold.
+	 */
+	private static final class GroupMemory implements AutoCloseable {
+		/** One worker's step towards the shared accounts, so that not every new group takes their locks. */
+		private static final long MAX_CHUNK_BYTES = 64L << 10;
+
+		final LmdbNativeQueryMemoryScope scope;
+		final WorkerMemory[] workers;
+		private final KernelRuntime.AggregateMemory account;
+		private final long limit = NativeCountGroupStore.configuredMaxBytes();
+		private final long chunk;
+		private final AtomicLong reserved = new AtomicLong();
+
+		GroupMemory(LmdbNativeQueryMemoryScope scope, int threads) {
+			this.scope = scope;
+			account = KernelRuntime.AggregateMemory.forLedger(scope.ledger(LmdbNativeHashJoin.queryMemory()),
+					"parallel-group-tables");
+			// Unused steps of all workers together stay below an eighth of the budget.
+			chunk = Math.min(MAX_CHUNK_BYTES, Math.min(limit, account.regularBudgetBytes()) / (8L * threads));
+			workers = new WorkerMemory[threads];
+			for (int i = 0; i < threads; i++) {
+				workers[i] = new WorkerMemory(this);
+			}
+		}
+
+		private boolean tryReserve(long bytes) {
+			long current;
+			do {
+				current = reserved.get();
+				if (bytes > limit - current) {
+					return false;
+				}
+			} while (!reserved.compareAndSet(current, current + bytes));
+			if (account.tryReserve(bytes)) {
+				return true;
+			}
+			reserved.addAndGet(-bytes);
+			return false;
+		}
+
+		private void release(long bytes) {
+			account.release(bytes);
+			reserved.addAndGet(-bytes);
+		}
+
+		/** Called once every worker is terminal: the merge continues on one worker's account. */
+		void returnUnused() {
+			for (WorkerMemory worker : workers) {
+				worker.returnUnused();
+			}
+		}
+
+		@Override
+		public void close() {
+			account.close();
+		}
+	}
+
+	/** One worker's account. Only one thread at a time uses it: the worker, then the coordinator that merges. */
+	private static final class WorkerMemory implements KernelRuntime.MemoryAccount {
+		private final GroupMemory group;
+		private long unused;
+
+		WorkerMemory(GroupMemory group) {
+			this.group = group;
+		}
+
+		@Override
+		public boolean tryReserve(long bytes) {
+			if (bytes > unused) {
+				long missing = bytes - unused;
+				long step = Math.max(missing, group.chunk);
+				if (!group.tryReserve(step)) {
+					if (step == missing || !group.tryReserve(missing)) {
+						return false;
+					}
+					step = missing;
+				}
+				unused += step;
+			}
+			unused -= bytes;
+			return true;
+		}
+
+		@Override
+		public void release(long bytes) {
+			unused += bytes;
+			if (unused > group.chunk) {
+				returnUnused();
+			}
+		}
+
+		void returnUnused() {
+			group.release(unused);
+			unused = 0L;
 		}
 	}
 
@@ -960,7 +1144,19 @@ final class LmdbNativeParallelAggregation {
 			PatternPlan root, NativeLmdbQuerySource source, ArrayBlockingQueue<LmdbNativeExchange.Morsel> queue,
 			LmdbNativeExchange.PartitionClaims partitions, AtomicReference<Throwable> failure,
 			LmdbNativeAttemptMetrics metrics) throws IOException {
+		return runWorker(it, plan, derived, root, source, queue, partitions, failure, metrics, null);
+	}
+
+	private static NativeGroupTable runWorker(NativeGroupIteration it, MultiJoinPlan plan,
+			MultiJoinPlan.OrderedPlan derived, PatternPlan root, NativeLmdbQuerySource source,
+			ArrayBlockingQueue<LmdbNativeExchange.Morsel> queue, LmdbNativeExchange.PartitionClaims partitions,
+			AtomicReference<Throwable> failure, LmdbNativeAttemptMetrics metrics, WorkerMemory memory)
+			throws IOException {
 		RowState row = new RowState(source, it.layout, it.base, it.explainTarget, it.cancellation);
+		if (memory != null) {
+			// what a worker's operators reserve counts against the query that started it
+			row.memoryScope = memory.group.scope;
+		}
 		if (!NativeRowSeeder.seed(row.slots, it.layout, it.base, source)) {
 			// the main thread seeded the identical bindings against the same value store before gating in
 			throw new IllegalStateException("worker seeding diverged from the query thread");
@@ -994,9 +1190,9 @@ final class LmdbNativeParallelAggregation {
 			FactorizedTail.MemoBudget prefixBudget = tail != null ? tail.memoBudget
 					: new FactorizedTail.MemoBudget(FactorizedTail.MEMO_BYPASSES, metrics);
 			NativeGroupTable table = tail != null && tail.groupsByTail()
-					? NativeGroupTable.tailGrouped(it.aggregates, ctx, it.hashDistinctChannels)
-					: NativeGroupTable.createParallel(it.groupSlots, it.aggregates, ctx, it.hashDistinctChannels,
-							tail == null, true, null);
+					? NativeGroupTable.tailGrouped(it.aggregates, ctx, it.hashDistinctChannels, memory)
+					: NativeGroupTable.createAccounted(it.groupSlots, it.aggregates, ctx, it.hashDistinctChannels,
+							tail == null, true, memory);
 			RowCursor prefix = LmdbNativeChunkPipeline.externalRootCandidateEnabled()
 					? LmdbNativeChunkPipeline.tryOpenPrefixFrom(plan, derived, chainLength, row, leftmost, prefixBudget)
 					: null;
@@ -1006,7 +1202,7 @@ final class LmdbNativeParallelAggregation {
 			try (RowCursor cursor = prefix) {
 				if (tail != null && tail.groupsByTail()) {
 					while (row.advance(cursor)) {
-						tail.aggregateGrouped(row, table.longGroups(), ctx);
+						table.aggregateTailGrouped(row, tail);
 					}
 				} else if (tail != null) {
 					while (row.advance(cursor)) {
@@ -1018,6 +1214,7 @@ final class LmdbNativeParallelAggregation {
 					}
 				}
 			}
+			table.finishInput();
 			table.factorizedTailUsed = tail != null;
 			table.workerMetrics = metrics;
 			result = table;
@@ -1048,11 +1245,11 @@ final class LmdbNativeParallelAggregation {
 	private static NativeGroupTable runWorkerOwned(NativeGroupIteration it, MultiJoinPlan plan, PatternPlan root,
 			NativeLmdbQuerySource source, ArrayBlockingQueue<LmdbNativeExchange.Morsel> queue,
 			LmdbNativeExchange.PartitionClaims partitions, AtomicReference<Throwable> failure,
-			LmdbNativeAttemptMetrics metrics) throws IOException {
+			LmdbNativeAttemptMetrics metrics, WorkerMemory memory) throws IOException {
 		NativeGroupTable result = null;
 		Throwable failureOutcome = null;
 		try {
-			result = runWorker(it, plan, null, root, source, queue, partitions, failure, metrics);
+			result = runWorker(it, plan, null, root, source, queue, partitions, failure, metrics, memory);
 		} catch (IOException | RuntimeException | Error problem) {
 			failureOutcome = problem;
 		}
