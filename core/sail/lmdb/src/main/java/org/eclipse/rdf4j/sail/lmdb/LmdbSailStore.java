@@ -14998,17 +14998,13 @@ class LmdbSailStore implements SailStore {
 		if (graphProbe && lookup.directGraphProbe(subj > 0)) {
 			return StatementAccess.DIRECT;
 		}
-		StatementAccess access = statementAccess(txn, view, explicit, null, null, false,
-				subj, pred, obj, context, observer, cancellation);
-		if (graphProbe && access == StatementAccess.DIRECT) {
-			lookup.rememberDirectGraphProbe(subj > 0);
-		}
-		return access;
+		return statementAccess(txn, view, explicit, null, null, false,
+				subj, pred, obj, context, observer, cancellation, graphProbe ? lookup : null);
 	}
 
 	private StatementAccess statementAccess(Txn txn, LmdbAdjacencyReadView view, boolean explicit,
 			StatementOrder order, LmdbKeyRange range, boolean existence, long subj, long pred, long obj, long context,
-			AdjacencyAccessObserver observer, CursorCancellation cancellation) {
+			AdjacencyAccessObserver observer, CursorCancellation cancellation, LmdbAdjacencyLookupContext graphProbe) {
 		boolean oneSided = pred > 0 && (subj > 0 ^ obj > 0);
 		if (range == null && order == null && oneSided && context < 0) {
 			// The lookup already locates the complete run. Do not resolve it again just to price a cursor.
@@ -15027,17 +15023,21 @@ class LmdbSailStore implements SailStore {
 			return StatementAccess.DIRECT;
 		}
 		boolean point = pred > 0 && subj > 0 && obj > 0;
-		if (point && range == null && order == null
-				&& directAdjacency.cheapPointProbe(view, pred, context, explicit)) {
-			if (context >= 0 && cancellation != null) {
-				cancellation.forWorker().checkpointNow();
-			}
-			return StatementAccess.DIRECT;
-		}
 		if (range == null && order != StatementOrder.C && pred > 0 && !point
 				&& (oneSided && context < 0 || residuals > 0)) {
 			// With a residual binding, LMDB costs at least 8 + 4R versus at most 1.125R for a fixed
 			// predicate. Even the worst adjacency estimate beats the best LMDB estimate for every R.
+			if (graphProbe != null) {
+				// Only this index-shape proof is valid across predicates in the same direction.
+				graphProbe.rememberDirectGraphProbe(subj > 0);
+			}
+			return StatementAccess.DIRECT;
+		}
+		if ((point || oneSided) && range == null && order == null
+				&& directAdjacency.cheapBoundProbe(view, subj, pred, obj, context, explicit)) {
+			if (context >= 0 && cancellation != null) {
+				cancellation.forWorker().checkpointNow();
+			}
 			return StatementAccess.DIRECT;
 		}
 
@@ -15100,7 +15100,7 @@ class LmdbSailStore implements SailStore {
 			long pinnedVersion, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
 			CursorCancellation cancellation, LmdbSailDataset.StatementMatchIteration pointMatches) throws IOException {
 		StatementAccess access = statementAccess(txn, view, explicit, null, null, true, subj, pred, obj, context,
-				observer, cancellation);
+				observer, cancellation, null);
 		long started = access.start();
 		boolean result;
 		double work = 1D;
@@ -15660,7 +15660,7 @@ class LmdbSailStore implements SailStore {
 				LmdbKeyRange range, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
 				CursorCancellation cancellation) throws IOException {
 			StatementAccess access = statementAccess(txn, view, explicit, order, range, false, subj, pred, obj, context,
-					observer, cancellation);
+					observer, cancellation, null);
 			RecordIterator opened = null;
 			try {
 				long started = access.start();
@@ -17518,7 +17518,7 @@ class LmdbSailStore implements SailStore {
 			StatementAccess access = null;
 			try {
 				access = statementAccess(txn, adjacencyView, explicit, order, range, false,
-						subj, pred, obj, context, observer, cancellation);
+						subj, pred, obj, context, observer, cancellation, null);
 				long started = access.start();
 				if (access.adjacency()) {
 					if (range != null) {

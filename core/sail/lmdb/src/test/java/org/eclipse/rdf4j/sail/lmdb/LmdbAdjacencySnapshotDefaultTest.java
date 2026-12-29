@@ -538,19 +538,7 @@ class LmdbAdjacencySnapshotDefaultTest {
 			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
 			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 			List<String> events = new ArrayList<>();
-			var observer = new NativeLmdbQuerySource.AdjacencyAccessObserver() {
-				@Override
-				public void access(boolean used, String reason, StatementOrder order, long subj, long pred, long obj,
-						long context) {
-					events.add(reason);
-				}
-
-				@Override
-				public void candidate(String source, String reason, StatementOrder order, long subj, long pred,
-						long obj, long context) {
-					events.add(reason);
-				}
-			};
+			var observer = recordingObserver(events);
 			for (int degree = 2; degree <= 5; degree++) {
 				if (degree > 2) {
 					connection.add(RDF.FIRST, RDF.TYPE, connection.getValueFactory().createIRI("urn:extra:" + degree),
@@ -582,6 +570,94 @@ class LmdbAdjacencySnapshotDefaultTest {
 			}
 		} finally {
 			repo.shutDown();
+		}
+	}
+
+	private static NativeLmdbQuerySource.AdjacencyAccessObserver recordingObserver(List<String> events) {
+		return new NativeLmdbQuerySource.AdjacencyAccessObserver() {
+			@Override
+			public void access(boolean used, String reason, StatementOrder order, long subj, long pred, long obj,
+					long context) {
+				events.add(reason);
+			}
+
+			@Override
+			public void candidate(String source, String reason, StatementOrder order, long subj, long pred,
+					long obj, long context) {
+				events.add(reason);
+			}
+		};
+	}
+
+	@Test
+	void oneSidedGraphPricingDoesNotLeakAcrossPredicates(@TempDir File directory) throws Exception {
+		LmdbSnapshotTestHeap.requireHeadroom();
+		String indexes = "spoc,posc,cspo,cpos";
+		var seed = new SailRepository(new LmdbStore(directory, config(false).setTripleIndexes(indexes)));
+		try (var connection = seed.getConnection()) {
+			connection.begin();
+			for (var predicate : List.of(RDF.TYPE, RDF.VALUE)) {
+				connection.add(RDF.FIRST, predicate, RDF.BAG, RDF.ALT);
+				for (int i = 1; i < 9; i++) {
+					var other = connection.getValueFactory().createIRI("urn:key:" + i);
+					connection.add(RDF.FIRST, predicate, other);
+					connection.add(other, predicate, RDF.BAG);
+				}
+			}
+			// Opposite skews catch a price taken from the wrong endpoint's plane.
+			connection.add(RDF.FIRST, RDF.VALUE, RDF.SEQ);
+			connection.add(RDF.SEQ, RDF.TYPE, RDF.BAG);
+			connection.commit();
+		} finally {
+			seed.shutDown();
+		}
+		for (int pass = 0; pass < 2; pass++) {
+			var store = new LmdbStore(directory, config(true).setTripleIndexes(indexes));
+			var repo = new SailRepository(store);
+			try (var connection = repo.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				var direct = backing.directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				if (pass == 0) {
+					assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(
+							directory.toPath().resolve("adjacency.snapshot.meta"))
+							&& direct.snapshotMetrics().buildCounterBytes == 0, 30, TimeUnit.SECONDS)).isTrue();
+					continue;
+				}
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					var source = (NativeLmdbQuerySource) dataset;
+					long subject = source.idOf(RDF.FIRST);
+					long object = source.idOf(RDF.BAG);
+					long graph = source.idOf(RDF.ALT);
+					List<String> events = new ArrayList<>();
+					var observer = recordingObserver(events);
+					List<Long> offers = new ArrayList<>();
+					try (var probe = source.newProbe()) {
+						for (boolean outgoing : new boolean[] { true, false }) {
+							var predicates = outgoing ? List.of(RDF.TYPE, RDF.VALUE) : List.of(RDF.VALUE, RDF.TYPE);
+							for (var property : predicates) {
+								events.clear();
+								long predicate = source.idOf(property);
+								try (var rows = probe.open(outgoing ? subject : -1L, predicate,
+										outgoing ? -1L : object, graph, observer)) {
+									assertThat(rows.next()).containsExactly(subject, predicate, object, graph);
+									assertThat(rows.next()).isNull();
+								}
+								if (property.equals(predicates.get(0))) {
+									assertThat(events).anyMatch(e -> e.startsWith("SELECTED_ADJACENCY"));
+								}
+								offers.add(events.stream().filter(e -> e.startsWith("CANDIDATE_LMDB")).count());
+							}
+						}
+					}
+					// Reuse the same retained probe. Only degree nine has a strict upper-price proof.
+					assertThat(offers).containsExactly(0L, 1L, 0L, 1L);
+				}
+			} finally {
+				repo.shutDown();
+			}
 		}
 	}
 

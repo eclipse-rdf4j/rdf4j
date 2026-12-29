@@ -3203,22 +3203,25 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				&& nodePredicateDecline(view, node, plane(bySubject, explicit)) == null;
 	}
 
-	/** Only for pricing unordered point probes. Never use a fanout bound as the actual result count. */
-	boolean cheapPointProbe(LmdbAdjacencyReadView view, long predicate, long context, boolean explicit) {
+	/** Only for pricing unordered bound probes. Never use a fanout bound as the actual result count. */
+	boolean cheapBoundProbe(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
+			boolean explicit) {
 		if (!exactFullSnapshot(view) || view.snapshotRevision() != view.state().appliedRevision()) {
 			return false;
 		}
-		// A graph restriction can only remove candidates, but adds tuple filtering work.
-		// At degree four even the unpruned upper price still beats one LMDB seek.
-		long limit = context >= 0 ? 4L : 5L;
+		// A point costs one LMDB seek and one row. A one-sided graph probe costs at least
+		// 8 + R against 1.125R. The price gap is narrowest at the largest possible R.
+		boolean point = subject > 0 && object > 0;
+		long limit = point ? (context >= 0 ? 4L : 5L) : 9L;
 		double work = limit + graphFilterWork(context, limit);
-		if (LmdbStatementAccessArbiter.workHigh(work) >= LmdbStatementAccessArbiter.workLow(9D)) {
+		double lmdb = point ? 9D : 8D + limit;
+		if (LmdbStatementAccessArbiter.workHigh(work) >= LmdbStatementAccessArbiter.workLow(lmdb)) {
 			return false;
 		}
 		var statistics = view.state().planeStatistics();
-		int outgoing = plane(true, explicit);
-		long rows = statistics.quadCount(predicate, outgoing);
-		long keys = statistics.keyCount(predicate, outgoing);
+		int direction = plane(subject > 0, explicit);
+		long rows = statistics.quadCount(predicate, direction);
+		long keys = statistics.keyCount(predicate, direction);
 		if (keys <= 0 || rows < keys) {
 			return false;
 		}
@@ -3228,7 +3231,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		// Every positive degree d contributes a nonnegative (d-1)(d-2). A single degree above
 		// the limit would spend at least limit*(limit-1) of that sum. Check before doubling.
-		long squares = statistics.exactDegreeSquareSum(predicate, outgoing).orElse(-1L);
+		long squares = statistics.exactDegreeSquareSum(predicate, direction).orElse(-1L);
 		return squares >= rows && extra <= (squares - rows) / 2
 				&& squares - rows - 2 * extra < limit * (limit - 1);
 	}
