@@ -128,6 +128,7 @@ test.afterAll(async () => {
 /**
  * `continuationHeld.held`: the stand-in has nothing beyond the loaded statements yet, as a server that has not stored the
  * rest of a list. `continuationHeld.fails`: it answers the question about the rest of a list with an error.
+ * `continuationHeld.expansion`: the statements it has beyond the loaded ones about the resource they are about.
  */
 async function openGraph(page, bindings = complete, continuationHeld = { held: false }) {
     test.skip(!baseUrl, 'build the Workbench front end first (npm run build in tools/workbench)');
@@ -145,6 +146,10 @@ async function openGraph(page, bindings = complete, continuationHeld = { held: f
             queries.push(query);
             if (query === DEFAULT_QUERY) {
                 body = results(['source', 'predicate', 'target'], bindings);
+            } else if (continuationHeld.expansion && /SELECT\s+(?:DISTINCT\s+)?\?selected\s+\?source\s+\?predicate\s+\?target\b/i.test(query)
+                    && query.includes(`<${continuationHeld.expansion[0].source.value}>`)) {
+                body = results(['selected', 'source', 'predicate', 'target'],
+                    continuationHeld.expansion.map(statement => ({ selected: statement.source, ...statement })));
             } else if (continuationHeld.fails && query.includes('<_:pending-tail>')) {
                 await route.fulfill({ status: 500, headers, contentType: 'text/plain', body: 'The repository is not available.' });
                 return;
@@ -715,14 +720,18 @@ test('a linked resource shared by two lists keeps its own node, and both directi
     expect(turtle.match(/rdf:first/g)).toHaveLength(4);
 });
 
-test('long lists bound the card and the optional overlay, and keep off-card RDF edges on their resources', async ({ page }) => {
+test('long lists bound the card and the optional overlay, and give an item with links of its own a row after a gap', async ({ page }) => {
     const books = Array.from({ length: 24 }, (_, i) => ['book' + i, 'Book ' + (i + 1), i === 23 ? 'Last author' : '']);
     await openGraph(page, readingOrder(books));
     const list = node(page, '<_:reading-1>');
-    await expect(list.locator('.collection-member')).toHaveCount(4);
-    await expect(list).toContainText('20 more in details');
-    await expect(node(page, EX + 'book23')).toHaveCount(1);
-    await expect(relation(page, EX + 'book23', EX + 'writtenBy', EX + 'book23-author')).not.toHaveClass(/collection-row-edge/);
+    await expect(list.locator('.collection-member')).toHaveCount(5);
+    await expect(list.locator('.collection-gap')).toHaveText('19 hidden');
+    await expect(list.locator('.collection-footer')).toHaveCount(0);
+    await expect(node(page, EX + 'book23')).toHaveCount(0);
+    await expect(page.locator('.collection-port[data-port-position="24"]')).toHaveCount(1);
+    // The divider is centred: as much line on the left of the dots as on the right of the count.
+    const lines = await list.locator('.collection-gap line').evaluateAll(all => all.map(line => line.getBoundingClientRect().width));
+    expect(Math.abs(lines[0] - lines[1])).toBeLessThan(2);
     const details = await inspect(page, '<_:reading-1>');
     await details.getByRole('button', { name: 'Show connections to items 5–8' }).click();
     await expect(page.locator('.edge.collection-membership')).toHaveCount(4);
@@ -731,7 +740,27 @@ test('long lists bound the card and the optional overlay, and keep off-card RDF 
     await details.locator('[data-member-position="1"]').press('End');
     await details.locator('[data-member-position="24"]').press('Enter');
     await expect(details).toContainText(EX + 'book23');
-    await expect(page.locator('.graph-node')).toHaveCount(4);
+    await expect(page.locator('.graph-node')).toHaveCount(3);
+});
+
+test('expanding an item the card does not show gives it a row between the rows around it', async ({ page }) => {
+    const books = Array.from({ length: 12 }, (_, i) => ['book' + i, 'Book ' + (i + 1), i === 8 ? 'Author 9' : '']);
+    const { pageErrors } = await openGraph(page, readingOrder(books),
+        { held: false, expansion: [binding(uri(EX + 'book6'), EX + 'writtenBy', uri(EX + 'late'))] });
+    const list = node(page, '<_:reading-1>');
+    const positions = () => list.locator('.collection-member').evaluateAll(rows => rows.map(item => item.getAttribute('data-collection-index')));
+    await expect(list.locator('.collection-gap')).toHaveText(['4 hidden']);
+    await expect(list.locator('.collection-footer')).toHaveText('3 more in details');
+    const details = await inspect(page, '<_:reading-1>');
+    await details.locator('[data-member-position="7"]').click();
+    await page.locator('.node-details').getByRole('button', { name: 'Expand' }).click();
+    await expect(node(page, EX + 'late')).toHaveCount(1);
+    await expect.poll(positions).toEqual(['1', '2', '3', '4', '7', '9']);
+    await expect(list.locator('.collection-gap')).toHaveText(['2 hidden', '1 hidden']);
+    await expect(node(page, EX + 'book6')).toHaveCount(0);
+    await expect(relation(page, EX + 'book6', EX + 'writtenBy', EX + 'late')).toHaveClass(/collection-row-edge/);
+    await expect(page.locator('.collection-port[data-port-position="7"]')).toHaveCount(1);
+    expect(pageErrors).toEqual([]);
 });
 
 test('paths use RDF endpoints for both a row relationship and a path through the hidden spine', async ({ page }) => {

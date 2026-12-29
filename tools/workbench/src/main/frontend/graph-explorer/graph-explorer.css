@@ -3347,6 +3347,11 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   pointer-events: none;
 }
 
+.graph-explorer .graph-node .collection-gap circle {
+  stroke: none;
+}
+
+.graph-explorer .graph-node .collection-gap text,
 .graph-explorer .graph-node .collection-footer {
   font-size: 10.5px;
   font-weight: 400;
