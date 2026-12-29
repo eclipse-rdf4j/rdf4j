@@ -1120,12 +1120,39 @@ class LmdbNativeHashPostingTest {
 		assertThat(funded.usedBytes()).isZero();
 
 		String excluded = merge ? "<urn:i4095>" : "<urn:i0>";
+		// Separate groups retain a subject filter before the posting in both textual orders.
+		String lexical = text.substring(text.indexOf("FILTER("), text.lastIndexOf(" }"));
+		String label = "?item <urn:label> ?label ";
+		String mirror = "?other <urn:mirror> ?label ";
+		String guarded = "{ " + (merge ? mirror : label) + "FILTER(!sameTerm(" + subject + ", " + excluded + ")) }";
+		String filtered = "{ " + (merge ? label : mirror) + lexical + " }";
+		String groups = "SELECT ?item ?other ?label WHERE { %s %s }";
+		String separate = groups.formatted(guarded, filtered);
+		for (String braced : List.of(separate, groups.formatted(filtered, guarded))) {
+			var oracle = reference(generic, braced);
+			assertThat(oracle).hasSize(merge ? 4 : 2);
+			var result = merge ? measuredMerge(actual, braced, oracle) : measuredHash(actual, braced, oracle);
+			assertThat(funded.usedBytes()).isZero();
+			var plan = result.toGenericPlanNode();
+			assertThat(metric(plan, "lexicalPostingFiltersActual")).as(braced).isOne();
+			assertThat(metric(plan, "lexicalPostingRejectsActual")).isGreaterThan(6000L);
+			assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 64L);
+			assertThat(metric(plan, merge ? "lexicalMergeRejectedRunsActual" : "lexicalHashRejectedChainsActual"))
+					.isNull();
+		}
 		String selected = text.replace("FILTER(", "FILTER(" + subject + " != " + excluded + ") FILTER(");
 		var surviving = reference(generic, selected);
 		assertThat(surviving).hasSize(merge ? 4 : 2);
 		var screened = merge ? measuredMerge(actual, selected, surviving) : measuredHash(actual, selected, surviving);
 		assertThat(metric(screened.toGenericPlanNode(), "lexicalPostingFiltersActual")).isOne();
 		assertThat(funded.usedBytes()).isZero();
+		checkGuardedCloseAndRefusal(actual, selected, surviving, merge, funded);
+		assertThat(reference(generic, separate)).containsExactlyInAnyOrderElementsOf(surviving);
+		checkGuardedCloseAndRefusal(actual, separate, surviving, merge, funded);
+	}
+
+	private static void checkGuardedCloseAndRefusal(SailRepositoryConnection actual, String selected,
+			List<BindingSet> surviving, boolean merge, LmdbQueryMemoryManager funded) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(selected);
 		query.setLmdbResultCacheRequested(false);
 		query.setForcedLmdbExecutionStrategy("batch");

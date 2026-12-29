@@ -521,13 +521,16 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 
 	// A preceding key filter can thin or fully reject batches. Price against the first
 	// nonempty surviving selection and never start a posting on a hash fallback.
-	private boolean activeJoin() {
+	private BatchCursor activeJoin() {
 		BatchCursor input = arg;
 		while (input instanceof FilterBatchCursor preceding) {
 			input = preceding.arg;
 		}
-		return input instanceof MergeJoinBatchCursor
-				|| input instanceof HashJoinBatchCursor hash && hash.fallback == null;
+		if (input instanceof MergeJoinBatchCursor
+				|| input instanceof HashJoinBatchCursor hash && hash.fallback == null) {
+			return input;
+		}
+		return null;
 	}
 
 	@Override
@@ -539,7 +542,8 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// a fully-rejecting filter spins over batches without returning; tick 0 forces a real deadline check
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
-			boolean first = observedRows == 0 && labels != null && activeJoin();
+			BatchCursor join = observedRows == 0 && labels != null ? activeJoin() : null;
+			boolean first = join != null;
 			observedRows += batch.selectedCount;
 			if (first) {
 				boolean unary = sharedLabels == null || readMask == (1L << labels.o.slot);
@@ -553,16 +557,17 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 				}
 				var guard = unary ? filter : mandatoryPosting(filter, labels.o.slot);
 				if (membership == null && sharedLabels != null && guard != null) {
-					if (arg instanceof HashJoinBatchCursor hash) {
+					// Price after preceding filters. Borrowing across them could skip their evaluation.
+					if (join instanceof HashJoinBatchCursor hash) {
 						posting = LmdbNativeLexicalCandidates.PostingFilter.openShared(labels, sharedLabels, guard,
 								row, batch);
-						if (posting != null) {
+						if (posting != null && join == arg) {
 							hash.borrowPosting(labels.o.slot, posting);
 						}
-					} else if (arg instanceof MergeJoinBatchCursor merge) {
+					} else if (join instanceof MergeJoinBatchCursor merge) {
 						posting = LmdbNativeLexicalCandidates.PostingFilter.openMerged(labels, sharedLabels, guard,
 								row, batch);
-						if (posting != null) {
+						if (posting != null && join == arg) {
 							merge.borrowPosting(labels.o.slot, posting);
 						}
 					}
