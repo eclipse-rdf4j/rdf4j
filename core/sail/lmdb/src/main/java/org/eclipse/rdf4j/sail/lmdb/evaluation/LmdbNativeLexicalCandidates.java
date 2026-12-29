@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralFilter.MaskTree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ResolvedLexicalBatches;
@@ -3662,18 +3663,6 @@ final class LmdbNativeLexicalCandidates {
 			return Anchors.price(profile, 0D, false);
 		}
 
-		double subjectPrice(int limit) {
-			return Anchors.price(profile, 0D, false, Math.min(limit, profile.maximumIds()));
-		}
-
-		static int subjectLimit(long rows) {
-			return (int) Math.min(rows / 4, MAX_JOIN_KEYS);
-		}
-
-		long subjectWorkspace(int limit) {
-			return WORKSPACE_BYTES + (subjectCapacity(limit) > LIMIT ? SubjectGrowth.BYTES : 0L);
-		}
-
 		private static final class SubjectGrowth {
 			static final long BYTES = 64L;
 			final int capacity;
@@ -3698,49 +3687,6 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
-		private int subjectCapacity(int limit) {
-			return (int) Math.min(limit, profile.maximumIds());
-		}
-
-		// The caller owns a full posting workspace. A single common label can exceed
-		// the fanout budget even when the posting itself contains only one ID.
-		long[] matchingSubjects(RowState row, long predicate, int limit, Reservation scratch) throws IOException {
-			if (limit > MAX_JOIN_KEYS || profile.maximumIds() > limit && profile.minimumReads() == 0) {
-				return null;
-			}
-			try (var probe = row.source.newProbe(row.cursorCancellation());
-					var incoming = probe.adjacency(predicate, false)) {
-				if (incoming == null) {
-					return null;
-				}
-				int capacity = subjectCapacity(limit);
-				var growth = capacity > LIMIT ? new SubjectGrowth(capacity, scratch) : null;
-				long[] ids = new long[Math.min(capacity, LIMIT)];
-				int size = append(incoming, row, ids, 0, new long[LIMIT], growth);
-				if (size < 0) {
-					return null;
-				}
-				long expandedBytes = 0;
-				if (growth != null) {
-					if (growth.expanded != null) {
-						ids = growth.expanded;
-						expandedBytes = growth.bytes;
-					}
-					// Only the arrays survive collection. Keep their charge until expansion finishes.
-					scratch.release(SubjectGrowth.BYTES);
-				}
-				var candidates = resolveHandles(incoming, row, ids, size, limit, true);
-				if (candidates == null || !scratch.tryGrowIfAvailable(64L + candidates.joinedRows * Long.BYTES)) {
-					return null;
-				}
-				long[] subjects = candidates.copySubjects(incoming, row);
-				if (expandedBytes != 0) {
-					scratch.release(expandedBytes);
-				}
-				return subjects;
-			}
-		}
-
 		private int append(NativeAdjacency view, RowState row, long[] ids, int count, long[] batch) {
 			return append(view, row, ids, count, batch, null);
 		}
@@ -3761,6 +3707,14 @@ final class LmdbNativeLexicalCandidates {
 			}
 			// A small corrected posting emits changed IDs first, then the remaining base.
 			// Every part must fit its own ceiling and reach EOF before it can reject an ID.
+			int capacity = growth == null ? ids.length : growth.capacity;
+			long end = count + Math.min(profile.maximumIds(), capacity - count);
+			return appendBatches(view, recipe, row, ids, count, batch, end, growth);
+		}
+
+		private static int appendBatches(NativeAdjacency view, Recipe recipe, RowState row, long[] ids, int count,
+				long[] batch, long end, SubjectGrowth growth) {
+			var cancellation = row.cursorCancellation();
 			var stream = openBatches(view, recipe, row);
 			cancellation.checkpointNow();
 			if (stream == null) {
@@ -3768,8 +3722,6 @@ final class LmdbNativeLexicalCandidates {
 			}
 			// A loose intersection ceiling is not its output. Decline on the first overflow,
 			// even if prior batches fitted exactly. Only EOF certifies the collected IDs.
-			int capacity = growth == null ? ids.length : growth.capacity;
-			long end = count + Math.min(profile.maximumIds(), capacity - count);
 			int n;
 			while ((n = stream.applyAsInt(batch)) != 0) {
 				cancellation.checkpointNow();
@@ -3787,6 +3739,79 @@ final class LmdbNativeLexicalCandidates {
 			}
 			cancellation.checkpointNow();
 			return count;
+		}
+	}
+
+	// A segmented posting can be priced without a certified maximum. Its promotion counter
+	// may omit an arbitrary prefix. Only the driver budget bounds that trial, never the estimate.
+	record SubjectTrial(Posting posting, Recipe folded, LexicalSegmentEstimate estimate) {
+		long expectedIds(int limit) {
+			return posting == null ? estimate.expectedIds() : subjectCapacity(limit);
+		}
+
+		double subjectPrice(int limit) {
+			if (posting != null) {
+				return Anchors.price(posting.profile, 0D, false, subjectCapacity(limit));
+			}
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			return estimate.expectedSegmentProbes() * prior.coefficient(Feature.MEMBERSHIP_TEST)
+					+ estimate.expectedIds() * (prior.coefficient(Feature.ADJACENCY_PROBE)
+							+ prior.coefficient(Feature.INTERPRETED_ROW));
+		}
+
+		static int subjectLimit(long rows) {
+			return (int) Math.min(rows / 4, MAX_JOIN_KEYS);
+		}
+
+		long subjectWorkspace(int limit) {
+			return WORKSPACE_BYTES + (subjectCapacity(limit) > LIMIT ? Posting.SubjectGrowth.BYTES : 0L);
+		}
+
+		private int subjectCapacity(int limit) {
+			return posting == null ? limit : (int) Math.min(limit, posting.profile.maximumIds());
+		}
+
+		// The caller owns a full posting workspace. A single common label can exceed
+		// the fanout budget even when the posting itself contains only one ID.
+		long[] matchingSubjects(RowState row, long predicate, int limit, Reservation scratch) throws IOException {
+			if (limit > MAX_JOIN_KEYS
+					|| posting != null && posting.profile.maximumIds() > limit && posting.profile.minimumReads() == 0) {
+				return null;
+			}
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var incoming = probe.adjacency(predicate, false)) {
+				if (incoming == null) {
+					return null;
+				}
+				int capacity = subjectCapacity(limit);
+				var growth = capacity > LIMIT ? new Posting.SubjectGrowth(capacity, scratch) : null;
+				long[] ids = new long[Math.min(capacity, LIMIT)];
+				row.cursorCancellation().checkpointNow();
+				int size = posting == null
+						? Posting.appendBatches(incoming, folded, row, ids, 0, new long[LIMIT], capacity, growth)
+						: posting.append(incoming, row, ids, 0, new long[LIMIT], growth);
+				if (size < 0) {
+					return null;
+				}
+				long expandedBytes = 0;
+				if (growth != null) {
+					if (growth.expanded != null) {
+						ids = growth.expanded;
+						expandedBytes = growth.bytes;
+					}
+					// Only the arrays survive collection. Keep their charge until expansion finishes.
+					scratch.release(Posting.SubjectGrowth.BYTES);
+				}
+				var candidates = resolveHandles(incoming, row, ids, size, limit, true);
+				if (candidates == null || !scratch.tryGrowIfAvailable(64L + candidates.joinedRows * Long.BYTES)) {
+					return null;
+				}
+				long[] subjects = candidates.copySubjects(incoming, row);
+				if (expandedBytes != 0) {
+					scratch.release(expandedBytes);
+				}
+				return subjects;
+			}
 		}
 	}
 
@@ -3830,6 +3855,25 @@ final class LmdbNativeLexicalCandidates {
 		// on each incoming plane, including planes with different coverage.
 		Posting choose(AccessMetadata metadata, long predicate, Predicate<LexicalPostingProfile> eligible) {
 			return choose(metadata, predicate, eligible, false, 0D, false);
+		}
+
+		SubjectTrial subjectTrial(AccessMetadata metadata, long predicate, NativeBooleanFilter filter, int limit,
+				boolean allowEstimate) {
+			Predicate<LexicalPostingProfile> eligible = profile -> profile.maximumIds() <= limit
+					|| profile.independentDriver() && profile.minimumReads() > 0
+							&& profile.sortUnits() == 0 && profile.searchSteps() > 0;
+			if (allowEstimate && size == 1 && directFoldedStr(filter, options[0])) {
+				var recipe = options[0];
+				var profile = metadata.lexicalPostings(predicate, recipe.needle(), true);
+				if (profile != null) {
+					return eligible.test(profile) ? new SubjectTrial(new Posting(recipe, profile), null, null) : null;
+				}
+				var estimate = metadata.foldedSegmentEstimate(predicate, recipe.needle());
+				return estimate != null && estimate.expectedIds() > 0 && estimate.expectedIds() <= limit
+						&& estimate.expectedSegmentProbes() > 0 ? new SubjectTrial(null, recipe, estimate) : null;
+			}
+			var posting = choose(metadata, predicate, eligible);
+			return posting == null ? null : new SubjectTrial(posting, null, null);
 		}
 
 		private Posting forRows(AccessMetadata metadata, long predicate, RowState row, NativeBooleanFilter residual) {

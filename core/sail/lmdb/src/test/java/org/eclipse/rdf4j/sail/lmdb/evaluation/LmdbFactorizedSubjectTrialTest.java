@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -57,6 +58,16 @@ class LmdbFactorizedSubjectTrialTest {
 	@ParameterizedTest
 	@EnumSource(End.class)
 	void requiresCompleteSubjectTrialBeforeRejectingRows(End end) throws IOException {
+		checkTrial(end, false);
+	}
+
+	@ParameterizedTest
+	@EnumSource(End.class)
+	void foldedEstimateDoesNotBoundTheSubjectTrial(End end) throws IOException {
+		checkTrial(end, true);
+	}
+
+	private static void checkTrial(End end, boolean folded) throws IOException {
 		var source = mock(NativeLmdbQuerySource.class);
 		when(source.hasCanonicalIds()).thenReturn(true);
 		var row = LmdbNativeFactorizedQuoteTest.row(source);
@@ -64,12 +75,18 @@ class LmdbFactorizedSubjectTrialTest {
 		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
 		when(source.accessMetadata()).thenReturn(metadata);
 		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
-		when(metadata.lexicalPostings(11, "volt", false))
-				.thenReturn(new LexicalPostingProfile(8192, 8192, 0, 0, 8192, true));
+		String needle = folded ? "evangelista" : "volt";
+		if (folded) {
+			// The segment estimate misses nearly the entire posting before promotion.
+			when(metadata.foldedSegmentEstimate(11, needle)).thenReturn(new LexicalSegmentEstimate(1, 16));
+		} else {
+			when(metadata.lexicalPostings(11, "volt", false))
+					.thenReturn(new LexicalPostingProfile(8192, 8192, 0, 0, 8192, true));
+		}
 
 		var incoming = mock(NativeAdjacency.class);
 		var pulls = new AtomicInteger();
-		when(incoming.lexicalCandidateBatches(eq("volt"), eq(false), any())).thenReturn(batch -> {
+		when(incoming.lexicalCandidateBatches(eq(needle), eq(folded), any())).thenReturn(batch -> {
 			assertThat(ledger.usedBytes()).isGreaterThanOrEqualTo(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 			if (pulls.incrementAndGet() == 1) {
 				for (int i = 0; i < LIMIT; i++) {
@@ -126,8 +143,8 @@ class LmdbFactorizedSubjectTrialTest {
 		var first = LmdbNativeFactorizedQuoteTest.edge(0, 11, 1, 8192);
 		var second = LmdbNativeFactorizedQuoteTest.edge(0, 12, 2, 8192);
 		var join = new MultiJoinPlan(new SlotPlan[] { driver, first, second }, new MaskedFilter[] {
-				MultiJoinPlan.compiledFilter(filter("a", "volt", 1), 2L, 1),
-				MultiJoinPlan.compiledFilter(filter("b", "rock", 2), 4L, 2) });
+				MultiJoinPlan.compiledFilter(filter("a", needle, 1, folded), 2L, 1),
+				MultiJoinPlan.compiledFilter(filter("b", "rock", 2, false), 4L, 2) });
 		var producer = LmdbNativeFactorizedRows.tryCreate(join, join.deriveExplicit(0L, join.children), row, 0L,
 				new int[] { 0, 1, 2 }, false);
 		assertThat(producer).isNotNull();
@@ -155,8 +172,10 @@ class LmdbFactorizedSubjectTrialTest {
 		assertThat(ledger.usedBytes()).isZero();
 	}
 
-	private static LmdbNativeCompiledBoolean filter(String name, String needle, int slot) {
-		var expr = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of(name)),
+	private static LmdbNativeCompiledBoolean filter(String name, String needle, int slot, boolean folded) {
+		var string = new Str(Var.of(name));
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(),
+				folded ? new FunctionCall(FN.LOWER_CASE.stringValue(), string) : string,
 				new ValueConstant(Values.literal(needle)));
 		var scalar = NativeScalarPlan.create(expr, ignored -> slot, NativeScalarPlan.ResultKind.BOOLEAN,
 				false, 0L, false, false);

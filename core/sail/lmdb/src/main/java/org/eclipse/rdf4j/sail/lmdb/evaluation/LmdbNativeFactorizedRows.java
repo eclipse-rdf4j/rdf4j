@@ -1005,8 +1005,8 @@ final class LmdbNativeFactorizedRows {
 			if (metadata == null || metadata.scope() == null) {
 				return;
 			}
-			int limit = LmdbNativeLexicalCandidates.Posting.subjectLimit(rows);
-			LmdbNativeLexicalCandidates.Posting best = null;
+			int limit = LmdbNativeLexicalCandidates.SubjectTrial.subjectLimit(rows);
+			LmdbNativeLexicalCandidates.SubjectTrial best = null;
 			long predicate = 0;
 			for (var branch : owner.branches) {
 				var pattern = branch.pattern;
@@ -1035,10 +1035,7 @@ final class LmdbNativeFactorizedRows {
 				if (choices == null) {
 					return;
 				}
-				var posting = choices.choose(metadata, pattern.p.constant,
-						profile -> profile.maximumIds() <= limit
-								|| profile.independentDriver() && profile.minimumReads() > 0
-										&& profile.sortUnits() == 0 && profile.searchSteps() > 0);
+				var posting = choices.subjectTrial(metadata, pattern.p.constant, filter, limit, consumed == 0);
 				if (posting != null
 						&& (best == null || posting.subjectPrice(limit) < best.subjectPrice(limit))) {
 					best = posting;
@@ -1054,6 +1051,9 @@ final class LmdbNativeFactorizedRows {
 			if (subjectMemory != null) {
 				try {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSubjectTrialsActual", 1);
+					if (best.estimate() != null) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSegmentSubjectTrialsActual", 1);
+					}
 					subjects = best.matchingSubjects(row, predicate, limit, subjectMemory);
 				} finally {
 					if (subjects == null) {
@@ -1071,9 +1071,9 @@ final class LmdbNativeFactorizedRows {
 
 		// Credit only the first branch. Subsequent tails may never open. Price the full
 		// posting walk, but only a bounded set of handles can reach subject expansion.
-		private boolean worthScreening(LmdbNativeLexicalCandidates.Posting posting, long rows, int limit) {
+		private boolean worthScreening(LmdbNativeLexicalCandidates.SubjectTrial posting, long rows, int limit) {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
-			long ids = Math.min(limit, posting.profile().maximumIds());
+			long ids = posting.expectedIds(limit);
 			int depth = ids <= 1 ? 0 : Long.SIZE - Long.numberOfLeadingZeros(ids - 1);
 			double setup = prior.coefficient(Feature.OPEN) + posting.subjectPrice(limit)
 					+ ids * depth * prior.coefficient(Feature.SORT_N_LOG2_N)

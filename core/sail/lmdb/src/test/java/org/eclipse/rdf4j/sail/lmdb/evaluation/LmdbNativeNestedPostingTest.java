@@ -213,6 +213,79 @@ class LmdbNativeNestedPostingTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	void screensFoldedSegmentsOnlyAfterExhaustion(@TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(512L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var kind = vf.createIRI("urn:kind");
+			var type = vf.createIRI("urn:type");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				// Common trigrams leave only the longer folded segments selective.
+				for (int i = 262143; i >= 0; i--) {
+					var item = vf.createIRI("urn:i" + i);
+					if (i < 23467) {
+						connection.add(item, kind, type);
+					}
+					String name = i < 1532 ? "Evangelista " : "eva.van.ang.nge.gel.eli.lis.ist.sta.alpha.bravo.delta.";
+					var value = vf.createLiteral(name + i, "en");
+					connection.add(item, label, value);
+					if (i < 152) {
+						connection.add(vf.createIRI("urn:i" + (2000 + i)), label, value);
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(16L << 20, 16L << 20);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String query = "SELECT ?item ?label ?tag WHERE { ?item <urn:kind> <urn:type> . "
+					+ "?item <urn:label> ?tag . ?item <urn:label> ?label . "
+					+ "FILTER(CONTAINS(STR(?tag), 'sta')) FILTER(CONTAINS(LCASE(STR(?label)), 'evangelista')) }";
+			var expected = reference(generic, query);
+			assertThat(expected).hasSize(1532 + 2 * 152);
+			var work = verifyLate(actual, query, expected, "auto", reporter);
+			assertThat(work.toString()).contains("strategy: factorizedRows");
+			var plan = work.toGenericPlanNode();
+			assertThat(metric(plan, "lexicalSubjectTrialsActual")).isOne();
+			assertThat(metric(plan, "lexicalSegmentSubjectTrialsActual")).isOne();
+			assertThat(metric(plan, "lexicalCandidateIdsActual")).isEqualTo(1532L);
+			assertThat(metric(plan, "lexicalSubjectRejectsActual")).isEqualTo(23467L - 1684);
+			assertThat(budget.usedBytes()).isZero();
+
+			// The driver cap spans batches, but only one is needed. The temporary growth
+			// descriptor is released before the exact charge for the matching subjects.
+			long singleBatch = LmdbNativeLexicalCandidates.WORKSPACE_BYTES;
+			long exact = singleBatch + 64L + 1684L * Long.BYTES;
+			var tight = LmdbQueryMemoryManager.createForTesting(exact, exact);
+			LmdbNativeHashJoin.queryMemoryOverride = tight;
+			var small = verifyLate(actual, query, expected, "factorizedRows", reporter);
+			assertThat(metric(small.toGenericPlanNode(), "lexicalSubjectRejectsActual")).isEqualTo(23467L - 1684);
+			assertThat(tight.usedBytes()).isZero();
+
+			// Pricing 1,532 candidates cannot eliminate the growth reservation.
+			var limited = LmdbQueryMemoryManager.createForTesting(singleBatch, singleBatch);
+			LmdbNativeHashJoin.queryMemoryOverride = limited;
+			var refused = verifyLate(actual, query, expected, "factorizedRows", reporter);
+			assertThat(metric(refused.toGenericPlanNode(), "lexicalSubjectTrialsActual")).isNull();
+			assertThat(limited.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void pricesIntermediateSubjectListsAgainstTheDriver(@TempDir File directory, TestReporter reporter) {
@@ -435,6 +508,24 @@ class LmdbNativeNestedPostingTest {
 				assertThat(control.toString()).doesNotContain("lexicalSubjectRejectsActual=");
 				assertThat(budget.usedBytes()).isZero();
 			}
+			String language = " FILTER(LANG(?label) = 'en')";
+			for (String filters : List.of(rare + language, language + rare)) {
+				for (String projection : List.of("?item ?tag ?label", "?item")) {
+					String query = pair.replace("SELECT ?item", "SELECT " + projection) + first + second + broad
+							+ filters + " }";
+					var rows = reference(generic, query);
+					assertThat(rows).hasSize(38);
+					var trial = verifyLate(actual, query, rows, "factorizedRows", reporter);
+					var work = trial.toGenericPlanNode();
+					assertThat(metric(work, "lexicalSubjectRejectsActual")).as(query).isGreaterThan(8000L);
+					assertThat(metric(work, "lexicalCandidateScansActual")).isOne();
+					assertThat(budget.usedBytes()).isZero();
+				}
+			}
+			String mismatch = pair + first + second + broad + rare + language.replace("'en'", "'fr'") + " }";
+			assertThat(reference(generic, mismatch)).isEmpty();
+			verifyLate(actual, mismatch, List.of(), "factorizedRows", reporter);
+			assertThat(budget.usedBytes()).isZero();
 			for (String guarded : guards) {
 				for (String projection : List.of("?item", "?item ?label", "?item ?tag")) {
 					String weighted = guarded.replace("SELECT ?item", "SELECT " + projection);
