@@ -1301,9 +1301,26 @@ final class LmdbNativeLexicalCandidates {
 			return charge;
 		}
 
+		// The unary hook needs the original signed order. Page fences compare unsigned IDs.
+		static PageCandidates objects(long[] labels) {
+			if (labels.length > MAX_LABELS) {
+				return null;
+			}
+			var keys = labels.clone();
+			for (int i = 0; i < keys.length; i++) {
+				keys[i] ^= Long.MIN_VALUE;
+			}
+			Arrays.sort(keys);
+			return new PageCandidates(keys);
+		}
+
+		static PageCandidates subjects(long predicate, long[] labels, RowState row) {
+			return subjects(predicate, labels, row, false);
+		}
+
 		// Use only the complete inverse of the enumerated predicate. A posting may have
 		// been selected from a different predicate with unrelated subject IDs.
-		static PageCandidates subjects(long predicate, long[] labels, RowState row) {
+		static PageCandidates subjects(long predicate, long[] labels, RowState row, boolean rootGuard) {
 			if (labels.length > MAX_LABELS) {
 				return null;
 			}
@@ -1311,7 +1328,9 @@ final class LmdbNativeLexicalCandidates {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			double setup = prior.coefficient(Feature.OPEN) + labels.length * prior.coefficient(Feature.ADJACENCY_PROBE);
 			double scan = prior.coefficient(Feature.SCANNED_ROW);
-			if (setup >= roots * scan) {
+			// Credit at most one avoided root check, even for a chain of guards.
+			double avoided = scan + (rootGuard ? prior.coefficient(Feature.MEMBERSHIP_TEST) : 0);
+			if (setup >= roots * avoided) {
 				return null;
 			}
 			var cancellation = row.cursorCancellation();
@@ -1346,7 +1365,7 @@ final class LmdbNativeLexicalCandidates {
 				int depth = Integer.SIZE - Integer.numberOfLeadingZeros(count);
 				double work = setup + count * (scan + 10 * prior.coefficient(Feature.MEMBERSHIP_TEST)
 						+ depth * prior.coefficient(Feature.SORT_N_LOG2_N));
-				if (work >= (roots - count) * scan) {
+				if (work >= (roots - count) * avoided) {
 					return null;
 				}
 				subjects = new long[count];

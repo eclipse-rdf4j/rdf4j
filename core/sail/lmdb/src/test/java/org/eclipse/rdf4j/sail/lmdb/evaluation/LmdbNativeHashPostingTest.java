@@ -1157,6 +1157,27 @@ class LmdbNativeHashPostingTest {
 			assertThat(metric(plan, merge ? "lexicalMergeRejectedRunsActual" : "lexicalHashRejectedChainsActual"))
 					.isNull();
 			checkGuardedCloseAndRefusal(actual, paired, candidates, merge, funded);
+			String reversed = groups.formatted(guarded, filtered.replace(" }", " FILTER(" + kind + ") }"));
+			for (String queryText : List.of(paired, reversed)) {
+				assertThat(reference(generic, queryText)).containsExactlyInAnyOrderElementsOf(candidates);
+				var automatic = guardedAutomatic(actual, queryText, candidates);
+				assertThat(funded.usedBytes()).isZero();
+				assertThat(automatic.toString()).containsPattern("nativeExecutionPath=irKernel(Interpreted)?,");
+				var work = automatic.toGenericPlanNode();
+				assertThat(metric(work, "nativeIrValueFilterEvaluationsActual")).as(queryText).isBetween(1L, 128L);
+				assertThat(metric(work, "lexicalPostingProbesActual")).isBetween(1L, 64L);
+				assertThat(metric(work, "nativeIrRootsVisitedActual")).isBetween(1L, 64L);
+				long capacity = LmdbNativeLexicalCandidates.Union.BYTES - 1;
+				var limited = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
+				LmdbNativeHashJoin.queryMemoryOverride = limited;
+				try {
+					var fallback = guardedAutomatic(actual, queryText, candidates).toGenericPlanNode();
+					assertThat(metric(fallback, "lexicalPostingProbesActual")).isNull();
+					assertThat(limited.usedBytes()).isZero();
+				} finally {
+					LmdbNativeHashJoin.queryMemoryOverride = funded;
+				}
+			}
 		}
 		String selected = text.replace("FILTER(", "FILTER(" + subject + " != " + excluded + ") FILTER(");
 		var surviving = reference(generic, selected);
@@ -1167,6 +1188,16 @@ class LmdbNativeHashPostingTest {
 		checkGuardedCloseAndRefusal(actual, selected, surviving, merge, funded);
 		assertThat(reference(generic, separate)).containsExactlyInAnyOrderElementsOf(surviving);
 		checkGuardedCloseAndRefusal(actual, separate, surviving, merge, funded);
+	}
+
+	private static Explanation guardedAutomatic(SailRepositoryConnection actual, String text,
+			List<BindingSet> expected) {
+		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate()) {
+			assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		return query.explain(Explanation.Level.Telemetry);
 	}
 
 	private static void checkGuardedCloseAndRefusal(SailRepositoryConnection actual, String selected,

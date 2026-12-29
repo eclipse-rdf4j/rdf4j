@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentBinding;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.LongPredicateFragment;
@@ -776,32 +777,77 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 	}
 
-	// Require a serial enumeration -> unary filter -> incoming inner probe prefix.
-	// The same object column must survive unchanged into the mandatory probe.
+	// A serial enumeration and its mandatory peer share one object column.
+	// The build, if present, is an independent unfiltered subject enumeration.
 	private void restrictSharedObject(LmdbNativeKernelIr.Kernel kernel, RowState row) throws IOException {
 		if (kernel.pipeline.size() < 3 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
 				|| emit.distinct || emit.mods.limit >= 0 || emit.mods.offset != 0 || emit.mods.orderKeys != null
-				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan)
-				|| scan.wildcard || scan.ctxActive() || scan.sipDriven || scan.valueCol < 0
-				|| scan.keyCol == scan.valueCol
-				|| !(kernel.pipeline.get(1) instanceof LmdbNativeKernelIr.FilterValue filter)
-				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
-				|| filter.args[0].index != scan.valueCol
-				|| !(kernel.pipeline.get(2) instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()
-				|| probe.key.kind != LmdbNativeKernelIr.Operand.COL || probe.key.index != scan.valueCol
-				|| probe.valueCol == scan.keyCol || probe.valueCol == scan.valueCol
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
 		}
-		if (!mandatoryProbeSuffix(kernel, 3)) {
+		var build = kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.HashBuild hash ? hash : null;
+		int at = build == null ? 0 : 1;
+		if (!(kernel.pipeline.get(at++) instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan)
+				|| scan.wildcard || scan.ctxActive() || scan.sipDriven || scan.valueCol < 0
+				|| scan.keyCol == scan.valueCol) {
+			return;
+		}
+		int join = LmdbNativeProducerSchedule.sharedObjectJoin(kernel, scan);
+		if (join < 0 || !mandatoryProbeSuffix(kernel, join + 1)) {
+			return;
+		}
+		// Page pruning skips preceding guards too. Cross only pure, replayable unary
+		// checks on this scan. Survivors still execute every filter in its original order.
+		boolean rootGuard = false;
+		int object = scan.bySubject ? scan.valueCol : scan.keyCol;
+		LmdbNativeKernelIr.FilterValue filter = null;
+		for (int i = at; i < join; i++) {
+			var gate = (LmdbNativeKernelIr.FilterValue) kernel.pipeline.get(i);
+			var candidate = filters[gate.filterId];
+			var proof = candidate.source.filter.capabilities();
+			int column = gate.args[0].index;
+			if (candidate.argSlots.length != 1 || column != scan.valueCol && column != scan.keyCol
+					|| proof.effects() != EffectClass.PURE || !proof.replaySafe() || proof.fixedPlacement()
+					|| proof.requiresCompleteReads() || proof.requiresQueryScope()) {
+				return;
+			}
+			rootGuard |= column == scan.keyCol;
+			if (filter == null && column == object && gate.probesUnaryMemo()
+					&& (build == null && join == at + 1
+							|| LmdbNativeLexicalCandidates.anchors(candidate.source.filter,
+									candidate.argSlots[0]) != null)) {
+				filter = gate;
+			}
+		}
+		if (filter == null) {
 			return;
 		}
 		var first = adjacencyRequests[scan.adjacency];
-		var second = adjacencyRequests[probe.adjacency];
+		LmdbNativeKernelBindings.AdjacencyRequest second;
+		if (build == null) {
+			var probe = (LmdbNativeKernelIr.Probe) kernel.pipeline.get(join);
+			second = adjacencyRequests[probe.adjacency];
+			if (probe.ctxActive() || probe.valueCol == scan.keyCol || probe.valueCol == scan.valueCol
+					|| second.bySubject) {
+				return;
+			}
+		} else {
+			var probe = (LmdbNativeKernelIr.HashProbe) kernel.pipeline.get(join);
+			if (probe.tableId != build.tableId
+					|| build.keyCols.length != 1 || build.pipeline.size() != 1
+					|| !(build.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys peer)
+					|| peer.wildcard || peer.ctxActive() || peer.sipDriven || peer.adjacency == scan.adjacency
+					|| peer.valueCol != build.keyCols[0] || peer.valueCol < 0 || peer.valueCol == peer.keyCol) {
+				return;
+			}
+			second = adjacencyRequests[peer.adjacency];
+			if (!second.bySubject) {
+				return;
+			}
+		}
 		var hook = filters[filter.filterId];
 		long workspace = LmdbNativeLexicalCandidates.Union.BYTES;
-		if (!first.bySubject || second.bySubject || hook.argSlots.length != 1
-				|| !memory.tryGrowIfAvailable(workspace)) {
+		if (!memory.tryGrowIfAvailable(workspace)) {
 			return;
 		}
 		long retained = 0;
@@ -809,20 +855,21 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var ids = LmdbNativeLexicalCandidates.PostingFilter.sharedRows(first.predicate, second.predicate,
 					hook.source.filter, hook.argSlots[0], row);
 			if (ids != null) {
-				PageCandidates subjects = null;
+				PageCandidates roots = null;
 				if (memory.tryGrowIfAvailable(PageCandidates.SUBJECT_BYTES)) {
 					workspace += PageCandidates.SUBJECT_BYTES;
-					subjects = PageCandidates.subjects(first.predicate, ids, row);
+					roots = first.bySubject ? PageCandidates.subjects(first.predicate, ids, row, rootGuard)
+							: PageCandidates.objects(ids);
 				}
-				sharedRows = new SharedRows(filter.filterId, ids, scan.adjacency, subjects);
+				sharedRows = new SharedRows(filter.filterId, ids, scan.adjacency, roots);
 				retained = 64L + arrayBytes(ids.length, Long.BYTES)
-						+ (subjects == null ? 0 : subjects.retainedBytes());
+						+ (roots == null ? 0 : roots.retainedBytes());
 			}
 		} finally {
 			memory.release(workspace - retained);
 		}
 		if (sharedRows == null) {
-			// The mandatory incoming probe uses the same object ID. Always translate
+			// The mandatory peer uses the same object ID. Always translate
 			// in its own pinned predicate domain, never reuse the outgoing rank.
 			sharedExclusions = MembershipFilter.openExclusions(second.predicate,
 					hook.argSlots[0], hook.source.filter, row);
@@ -834,15 +881,15 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		private final int filterId;
 		private final long[] ids;
 		private final int adjacency;
-		private final PageCandidates subjects;
+		private final PageCandidates roots;
 		private long probes;
 		private long rejected;
 
-		private SharedRows(int filterId, long[] ids, int adjacency, PageCandidates subjects) {
+		private SharedRows(int filterId, long[] ids, int adjacency, PageCandidates roots) {
 			this.filterId = filterId;
 			this.ids = ids;
 			this.adjacency = adjacency;
-			this.subjects = subjects;
+			this.roots = roots;
 		}
 
 		@Override
@@ -852,7 +899,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 		@Override
 		public long[] candidateRows(AdjacencyPageCursor page, int rows) {
-			return page.orderedRowIds() ? subjects.select(page, rows) : null;
+			return page.orderedRowIds() ? roots.select(page, rows) : null;
 		}
 
 		@Override
@@ -1064,10 +1111,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public PageProgram pageProgram(NativeLmdbQuerySource.NativeAdjacency view, int adjacency, int filter, int bind) {
+		if (sharedRows != null && sharedRows.adjacency == adjacency && sharedRows.roots != null) {
+			return sharedRows;
+		}
 		if (filter < 0 && bind < 0) {
-			return sharedRows != null && sharedRows.adjacency == adjacency && sharedRows.subjects != null
-					? sharedRows
-					: null;
+			return null;
 		}
 		if (scratch.pageProgram != null || view.pageCount() <= 0
 				|| adjacencyRequests[adjacency].bySubject && filter < 0) {

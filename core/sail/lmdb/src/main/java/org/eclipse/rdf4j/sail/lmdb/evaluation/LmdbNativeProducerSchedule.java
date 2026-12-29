@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterRangeUnsi
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterResidual;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LexicalFrameLeftJoin;
@@ -558,6 +559,38 @@ final class LmdbNativeProducerSchedule {
 		return site != null && site.filter() >= 0 ? (FilterValue) programs.get(ROOT).getFirst() : null;
 	}
 
+	// Only offer a mask site here. The hooks check placement, effects and both
+	// predicate directions against the bound requests before funding any mask.
+	static int sharedObjectJoin(Kernel kernel, EnumerateAdjKeys keys) {
+		var nodes = kernel.pipeline;
+		if (nodes.size() < 3) {
+			return -1;
+		}
+		boolean hash = nodes.getFirst() instanceof HashBuild;
+		int at = hash ? 1 : 0;
+		if (nodes.get(at++) != keys) {
+			return -1;
+		}
+		int object = keys.bySubject ? keys.valueCol : keys.keyCol;
+		boolean eligible = false;
+		while (at < nodes.size() && nodes.get(at) instanceof FilterValue filter) {
+			if (filter.args.length != 1 || filter.args[0].kind != Operand.COL) {
+				return -1;
+			}
+			eligible |= filter.probesUnaryMemo() && filter.args[0].index == object;
+			at++;
+		}
+		if (!eligible || at >= nodes.size()) {
+			return -1;
+		}
+		if (hash) {
+			return nodes.get(at) instanceof HashProbe probe && probe.keys.length == 1
+					&& probe.keys[0].kind == Operand.COL && probe.keys[0].index == object ? at : -1;
+		}
+		return keys.bySubject && nodes.get(at) instanceof Probe probe && probe.key.kind == Operand.COL
+				&& probe.key.index == object ? at : -1;
+	}
+
 	PageSite pageSite(Kernel kernel) {
 		if (!(producer instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.keyCol < 0) {
 			return null;
@@ -574,13 +607,9 @@ final class LmdbNativeProducerSchedule {
 							|| terminal.kind == LmdbNativeKernelIr.AGG_COUNT && terminal.col == keys.keyCol);
 			return new PageSite(filter.filterId, -1, reduce);
 		}
-		// A reverse subject list can prune this enumeration. The actual filter is
-		// on a neighbor, so no root test can be skipped and no weight can be reduced.
-		if (!aggregate && kernel.pipeline.size() >= 3 && kernel.pipeline.getFirst() == keys
-				&& kernel.pipeline.get(1) instanceof FilterValue filter && filter.probesUnaryMemo()
-				&& filter.args[0].kind == Operand.COL && filter.args[0].index == keys.valueCol
-				&& kernel.pipeline.get(2) instanceof Probe probe && probe.key.kind == Operand.COL
-				&& probe.key.index == keys.valueCol) {
+		// A shared-object posting can prune this enumeration. No filter can
+		// be skipped and no weight can be reduced for surviving rows.
+		if (!aggregate && sharedObjectJoin(kernel, keys) >= 0) {
 			return new PageSite(-1, -1, false);
 		}
 		if (terminal != null && instructionGrains.length == 0 && terminal.kind == LmdbNativeKernelIr.AGG_SUM
