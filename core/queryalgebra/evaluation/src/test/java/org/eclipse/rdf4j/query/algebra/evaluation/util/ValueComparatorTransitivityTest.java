@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.stream.Stream;
 
 import javax.xml.datatype.DatatypeConstants;
 
@@ -31,7 +32,11 @@ import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * The {@link ValueComparator} backs ORDER BY in multiple query engines that use different (stable) sort algorithms. For
@@ -425,25 +430,129 @@ public class ValueComparatorTransitivityTest {
 				}
 			}
 
-			for (Value a : values) {
-				for (Value b : values) {
-					int ab = signum(cmp.compare(a, b));
-					for (Value c : values) {
-						int bc = signum(cmp.compare(b, c));
-						int ac = signum(cmp.compare(a, c));
-						if (ab < 0 && bc < 0) {
-							assertTrue(ac < 0, () -> "transitivity violated (policy=" + policy + ", strict=" + strict
-									+ "): " + label(a) + " < " + label(b) + " and " + label(b) + " < " + label(c)
-									+ " but compare(" + label(a) + ", " + label(c) + ")=" + ac);
-						}
-						if (ab == 0) {
-							assertEquals(bc, ac, () -> "equality substitution violated (policy=" + policy + ", strict="
-									+ strict + "): " + label(a) + " == " + label(b) + " but compare(" + label(a) + ", "
-									+ label(c) + ")=" + ac + " while compare(" + label(b) + ", " + label(c) + ")="
-									+ bc);
-						}
+			assertTransitive(values, cmp, "policy=" + policy + ", strict=" + strict);
+		}
+	}
+
+	private void assertTransitive(List<Value> values, ValueComparator cmp, String configuration) {
+		for (Value a : values) {
+			for (Value b : values) {
+				int ab = signum(cmp.compare(a, b));
+				for (Value c : values) {
+					int bc = signum(cmp.compare(b, c));
+					int ac = signum(cmp.compare(a, c));
+					if (ab < 0 && bc < 0) {
+						assertTrue(ac < 0, () -> "transitivity violated (" + configuration
+								+ "): " + label(a) + " < " + label(b) + " and " + label(b) + " < " + label(c)
+								+ " but compare(" + label(a) + ", " + label(c) + ")=" + ac);
+					}
+					if (ab == 0) {
+						assertEquals(bc, ac, () -> "equality substitution violated (" + configuration + "): "
+								+ label(a) + " == " + label(b) + " but compare(" + label(a) + ", "
+								+ label(c) + ")=" + ac + " while compare(" + label(b) + ", " + label(c) + ")="
+								+ bc);
 					}
 				}
+			}
+		}
+	}
+
+	private List<Value> literals(List<String> labels, IRI... datatypes) {
+		List<Value> values = new ArrayList<>();
+		for (IRI datatype : datatypes) {
+			labels.forEach(label -> values.add(vf.createLiteral(label, datatype)));
+		}
+		return values;
+	}
+
+	static Stream<Arguments> literalsWithPartialOperatorOrder() {
+		ValueComparatorTransitivityTest test = new ValueComparatorTransitivityTest();
+		List<Value> numbers = test
+				.literals(List.of("1", "01", "2", "10", "-1", "-0", "1.0", "1.5", "NaN", "INF", "-INF",
+						"abc", "", "300", " 2 ", "\t10\n"), XSD.INTEGER, XSD.BYTE, XSD.DECIMAL, XSD.FLOAT, XSD.DOUBLE);
+		List<Value> closeNumbers = test.literals(List.of("0.1", "0.10000000000000001", "0.10000000149011612",
+				"16777216", "16777217", "9007199254740992", "9007199254740993", "1e400", "-1e400", "INF"),
+				XSD.INTEGER, XSD.LONG, XSD.DECIMAL, XSD.FLOAT, XSD.DOUBLE);
+		List<Value> durations = test.literals(List.of("P1M", "P28D", "P30D", "P31D", "P32D", "P1Y", "P12M", "P365D",
+				"P366D", "-P1M", "-P30D", "PT0.5S", "P1MT1S", " P30D ", "abc"), XSD.DURATION,
+				XSD.DAYTIMEDURATION, XSD.YEARMONTHDURATION);
+		durations.addAll(test.literals(List.of("P1M", "0a"), XSD.HEXBINARY, XSD.TOKEN));
+		List<Value> others = test.literals(List.of("1", "0", "true", "false", "abc"), XSD.BOOLEAN, XSD.STRING, XSD.INT,
+				XSD.ANYURI, XSD.TOKEN, XSD.YEARMONTHDURATION);
+		for (String datatype : List.of("http://example.com/a", "zz:a", XSD.NAMESPACE + "c", XSD.NAMESPACE + "z")) {
+			others.addAll(test.literals(List.of("1", "abc"), test.vf.createIRI(datatype)));
+		}
+		others.addAll(List.of(test.vf.createLiteral("abc", "en"), test.vf.createLiteral("xyz", "EN"),
+				test.vf.createLiteral("abc", "EN"), test.vf.createLiteral("abc", "de"),
+				test.vf.createLiteral("2000-01-01", XSD.DATE)));
+		return Stream.of(Arguments.of("numbers", numbers), Arguments.of("close numbers", closeNumbers),
+				Arguments.of("durations", durations), Arguments.of("other datatypes", others));
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("literalsWithPartialOperatorOrder")
+	void sortOrderIsTransitiveAndExtendsTheComparisonOperators(String name, List<Value> values) {
+		for (boolean strict : new boolean[] { true, false }) {
+			ValueComparator cmp = new ValueComparator();
+			cmp.setStrict(strict);
+			for (Value a : values) {
+				for (Value b : values) {
+					int order = signum(cmp.compare(a, b));
+					assertEquals(-order, signum(cmp.compare(b, a)), () -> label(a) + " and " + label(b));
+					if (a.equals(b)) {
+						assertEquals(0, order, () -> label(a) + " and " + label(b) + " are the same term");
+					}
+					if (QueryEvaluationUtility.compareLiterals((Literal) a, (Literal) b, CompareOp.LT, strict)
+							.orElse(false)) {
+						assertEquals(-1, order, () -> label(a) + " < " + label(b) + ", strict=" + strict);
+					}
+				}
+			}
+			assertTransitive(values, cmp, "strict=" + strict);
+		}
+	}
+
+	@Test
+	void numbersThatAreEqualAfterPromotionLeaveTheDecisionToTheNextSortKey() {
+		ValueComparator cmp = new ValueComparator();
+		List<Value> ones = literals(List.of("1", "01", "+1"), XSD.INTEGER, XSD.INT, XSD.DECIMAL, XSD.FLOAT, XSD.DOUBLE);
+		for (Value left : ones) {
+			ones.forEach(right -> assertEquals(0, cmp.compare(left, right), () -> label(left) + " " + label(right)));
+		}
+		assertEquals(0, cmp.compare(vf.createLiteral("0.1", XSD.DECIMAL), vf.createLiteral("0.1", XSD.DOUBLE)));
+	}
+
+	@Test
+	void whitespaceAroundANumberDoesNotChangeItsPosition() {
+		ValueComparator cmp = new ValueComparator();
+		for (IRI datatype : List.of(XSD.INTEGER, XSD.LONG, XSD.DECIMAL, XSD.FLOAT, XSD.DOUBLE)) {
+			Literal padded = vf.createLiteral(" 2 ", datatype);
+			for (IRI other : List.of(XSD.INTEGER, XSD.DECIMAL, XSD.DOUBLE)) {
+				assertEquals(0, cmp.compare(padded, vf.createLiteral("2", other)), () -> label(padded));
+				assertTrue(cmp.compare(padded, vf.createLiteral("10", other)) < 0, () -> label(padded));
+				assertTrue(cmp.compare(vf.createLiteral("1", other), padded) < 0, () -> label(padded));
+			}
+		}
+	}
+
+	@Test
+	void durationsOfAnyLengthAreSorted() {
+		ValueComparator cmp = new ValueComparator();
+		cmp.setStrict(false);
+		List<Value> ascending = literals(List.of("-P99999999999Y", "-P2147483648Y", "PT0S", "P1Y", "P2147483648Y",
+				"P2147483648Y1D", "P99999999999Y", "PT99999999999999999999999S"), XSD.DURATION);
+		for (int i = 1; i < ascending.size(); i++) {
+			Value longer = ascending.get(i);
+			assertTrue(cmp.compare(ascending.get(i - 1), longer) < 0, label(longer));
+		}
+	}
+
+	@Test
+	void numbersWithoutAValueFollowEveryNumber() {
+		ValueComparator cmp = new ValueComparator();
+		for (Value number : literals(List.of("-INF", "5", "NaN"), XSD.DOUBLE)) {
+			for (Value invalid : literals(List.of("", "abc"), XSD.INTEGER, XSD.BYTE, XSD.DOUBLE)) {
+				assertTrue(cmp.compare(number, invalid) < 0, () -> label(number) + " before " + label(invalid));
 			}
 		}
 	}

@@ -15,8 +15,11 @@ package org.eclipse.rdf4j.query.algebra.evaluation.util;
 import java.lang.ref.WeakReference;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -34,6 +37,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 
 /**
@@ -44,6 +48,10 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy;
  * @author Arjohn Kampman
  */
 public class ValueComparator implements Comparator<Value> {
+
+	/** From section 3.2.6.2 of XML Schema Part 2: Datatypes. */
+	private static final List<LocalDate> DURATION_REFERENCES = List.of(LocalDate.of(1696, 9, 1),
+			LocalDate.of(1697, 2, 1), LocalDate.of(1903, 3, 1), LocalDate.of(1903, 7, 1));
 
 	private static final ThreadLocal<CalendarSortKeyCache> CALENDAR_SORT_KEY_CACHE = ThreadLocal
 			.withInitial(CalendarSortKeyCache::new);
@@ -157,24 +165,160 @@ public class ValueComparator implements Comparator<Value> {
 		if (!(QueryEvaluationUtility.isPlainLiteral(leftLit) || QueryEvaluationUtility.isPlainLiteral(rightLit))) {
 			CoreDatatype.XSD leftDatatype = leftLit.getCoreDatatype().asXSDDatatypeOrNull();
 			CoreDatatype.XSD rightDatatype = rightLit.getCoreDatatype().asXSDDatatypeOrNull();
-			if (leftDatatype != null && rightDatatype != null && leftDatatype.isCalendarDatatype()
-					&& rightDatatype.isCalendarDatatype()) {
-				return compareCalendars(leftLit, leftDatatype, rightLit, rightDatatype);
-			}
-			QueryEvaluationUtility.Order order = QueryEvaluationUtility.compareLiterals(leftLit, rightLit, strict);
-			if (order == QueryEvaluationUtility.Order.illegalArgument) {
-				throw new IllegalStateException();
-			}
-			// Order.notEqual means the values are known to be unequal but have no SPARQL-defined order, e.g.
-			// indeterminate XMLGregorianCalendar comparisons between temporal values. Such pairs must use the
-			// deterministic datatype/label ordering below: picking a fixed direction would make this comparator
-			// asymmetric, so ORDER BY output would depend on the sort algorithm used.
-			if (order != QueryEvaluationUtility.Order.notEqual && order.isValid()) {
-				return order.asInt();
+			if (leftDatatype != null && rightDatatype != null) {
+				// The comparison operators define only a partial order. Every datatype family needs a complete order of
+				// its own, because falling back to datatypes and labels for single pairs produces comparison cycles.
+				if (leftDatatype.isCalendarDatatype() && rightDatatype.isCalendarDatatype()) {
+					return compareCalendars(leftLit, leftDatatype, rightLit, rightDatatype);
+				}
+				if (leftDatatype.isNumericDatatype() && rightDatatype.isNumericDatatype()) {
+					return compareValues(leftLit, numberOf(leftLit, leftDatatype), rightLit,
+							numberOf(rightLit, rightDatatype), ValueComparator::compareNumbers);
+				}
+				if (leftDatatype == CoreDatatype.XSD.BOOLEAN && rightDatatype == CoreDatatype.XSD.BOOLEAN) {
+					return compareValues(leftLit, booleanOf(leftLit), rightLit, booleanOf(rightLit),
+							Boolean::compare);
+				}
+				if (!strict && leftDatatype.isDurationDatatype() && rightDatatype.isDurationDatatype()) {
+					return compareValues(leftLit, durationOf(leftLit), rightLit, durationOf(rightLit),
+							ValueComparator::compareDurations);
+				}
 			}
 		}
 
 		return comparePlainLiterals(leftLit, rightLit);
+	}
+
+	/** Literals without a value, represented by null, follow the others and are ordered as terms. */
+	private <T> int compareValues(Literal leftLit, T left, Literal rightLit, T right, Comparator<T> valueOrder) {
+		if (left != null && right != null) {
+			return valueOrder.compare(left, right);
+		}
+		if (left != null) {
+			return -1;
+		}
+		return right != null ? 1 : comparePlainLiterals(leftLit, rightLit);
+	}
+
+	/** The value in the literal's own datatype, so that its validity does not depend on the other operand. */
+	private static Number numberOf(Literal literal, CoreDatatype.XSD datatype) {
+		try {
+			if (datatype.isIntegerDatatype()) {
+				return QueryOperands.integerValue(literal);
+			}
+			return switch (datatype) {
+			case FLOAT -> (double) QueryOperands.floatValue(literal);
+			case DOUBLE -> QueryOperands.doubleValue(literal);
+			default -> QueryOperands.decimalValue(literal);
+			};
+		} catch (IllegalArgumentException e) {
+			return null;
+		}
+	}
+
+	private static int compareNumbers(Number left, Number right) {
+		if (left instanceof BigInteger l && right instanceof BigInteger r) {
+			return l.compareTo(r);
+		}
+		if (left instanceof Double l) {
+			if (right instanceof Double r) {
+				double leftValue = l;
+				double rightValue = r;
+				return leftValue == rightValue ? 0 : Double.compare(leftValue, rightValue);
+			}
+			return -compareToFloatingPoint(exactValue(right), l);
+		}
+		return right instanceof Double r ? compareToFloatingPoint(exactValue(left), r)
+				: exactValue(left).compareTo(exactValue(right));
+	}
+
+	private static BigDecimal exactValue(Number number) {
+		return number instanceof BigInteger integer ? new BigDecimal(integer) : (BigDecimal) number;
+	}
+
+	/**
+	 * Promotion maps many exact numbers to one floating-point value, so equality after promotion is not transitive.
+	 * Among those numbers the floating-point value stands for its shortest decimal form: 0.1 and 0.1e0 stay equal.
+	 */
+	private static int compareToFloatingPoint(BigDecimal exact, double floating) {
+		double promoted = exact.doubleValue();
+		if (promoted != floating) {
+			return promoted < floating || Double.isNaN(floating) ? -1 : 1;
+		}
+		if (Double.isInfinite(floating)) {
+			return floating > 0 ? -1 : 1;
+		}
+		return exact.compareTo(BigDecimal.valueOf(floating));
+	}
+
+	private static Boolean booleanOf(Literal literal) {
+		try {
+			return QueryOperands.booleanValue(literal);
+		} catch (IllegalArgumentException e) {
+			return null;
+		}
+	}
+
+	private static Duration durationOf(Literal literal) {
+		try {
+			return XMLDatatypeUtil.parseDuration(XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel()));
+		} catch (IllegalArgumentException e) {
+			return null;
+		}
+	}
+
+	/**
+	 * XML Schema calls a duration shorter if it is shorter from each of four reference dates. The first date that
+	 * separates two durations extends that partial order to all of them.
+	 */
+	private static int compareDurations(Duration left, Duration right) {
+		BigInteger leftMonths = signed(left, sum(left, DatatypeConstants.YEARS, 12, DatatypeConstants.MONTHS));
+		BigInteger rightMonths = signed(right, sum(right, DatatypeConstants.YEARS, 12, DatatypeConstants.MONTHS));
+		BigDecimal leftSeconds = secondsWithoutMonths(left);
+		BigDecimal rightSeconds = secondsWithoutMonths(right);
+		if (leftMonths.equals(rightMonths)) {
+			return leftSeconds.compareTo(rightSeconds);
+		}
+		for (LocalDate reference : DURATION_REFERENCES) {
+			int result = secondsOfMonths(leftMonths, reference).add(leftSeconds)
+					.compareTo(secondsOfMonths(rightMonths, reference).add(rightSeconds));
+			if (result != 0) {
+				return result;
+			}
+		}
+		return 0;
+	}
+
+	private static BigDecimal secondsWithoutMonths(Duration duration) {
+		BigInteger hours = sum(duration, DatatypeConstants.DAYS, 24, DatatypeConstants.HOURS);
+		BigInteger minutes = hours.multiply(BigInteger.valueOf(60)).add(field(duration, DatatypeConstants.MINUTES));
+		BigDecimal seconds = new BigDecimal(minutes.multiply(BigInteger.valueOf(60)));
+		if (duration.getField(DatatypeConstants.SECONDS) instanceof BigDecimal fraction) {
+			seconds = seconds.add(fraction);
+		}
+		return duration.getSign() < 0 ? seconds.negate() : seconds;
+	}
+
+	private static BigInteger sum(Duration duration, DatatypeConstants.Field large, long factor,
+			DatatypeConstants.Field small) {
+		return field(duration, large).multiply(BigInteger.valueOf(factor)).add(field(duration, small));
+	}
+
+	private static BigInteger field(Duration duration, DatatypeConstants.Field field) {
+		return duration.getField(field) instanceof BigInteger value ? value : BigInteger.ZERO;
+	}
+
+	private static BigInteger signed(Duration duration, BigInteger magnitude) {
+		return duration.getSign() < 0 ? magnitude.negate() : magnitude;
+	}
+
+	private static BigDecimal secondsOfMonths(BigInteger months, LocalDate reference) {
+		// The Gregorian calendar repeats after 400 years, which are 146097 days.
+		BigInteger[] cycles = months.divideAndRemainder(BigInteger.valueOf(400 * 12));
+		long days = ChronoUnit.DAYS.between(reference, reference.plusMonths(cycles[1].longValue()));
+		return new BigDecimal(cycles[0].multiply(BigInteger.valueOf(146097))
+				.add(BigInteger.valueOf(days))
+				.multiply(BigInteger.valueOf(24 * 60 * 60)));
 	}
 
 	/**
@@ -600,7 +744,8 @@ public class ValueComparator implements Comparator<Value> {
 
 		if (leftLanguage.isPresent()) {
 			if (rightLanguage.isPresent()) {
-				result = leftLanguage.get().compareTo(rightLanguage.get());
+				// Terms whose tags differ only in case are equal and must not be separated by the order.
+				result = leftLanguage.get().compareToIgnoreCase(rightLanguage.get());
 				if (result != 0) {
 					return result;
 				}
@@ -645,12 +790,28 @@ public class ValueComparator implements Comparator<Value> {
 		}
 
 		if (leftDatatype != null && rightDatatype != null) {
+			boolean leftDuration = leftDatatype.isDurationDatatype();
+			if (!strict && leftDuration != rightDatatype.isDurationDatatype()) {
+				// Durations are compared by value across their datatypes, so no other datatype may come in between.
+				return leftDuration ? CoreDatatype.XSD.DAYTIMEDURATION.compareTo(rightDatatype)
+						: leftDatatype.compareTo(CoreDatatype.XSD.DAYTIMEDURATION);
+			}
 			return leftDatatype.compareTo(rightDatatype);
 		}
 
 		// incompatible or unordered datatype
+		if (leftDatatype != null) {
+			return -compareToXsdDatatypes(rightDatatypeIRI);
+		}
+		if (rightDatatype != null) {
+			return compareToXsdDatatypes(leftDatatypeIRI);
+		}
 		return compareIRIs(leftDatatypeIRI, rightDatatypeIRI);
+	}
 
+	/** The known XML Schema datatypes have their own order, so another datatype is before or after all of them. */
+	private static int compareToXsdDatatypes(IRI datatype) {
+		return datatype.stringValue().compareTo(XSD.NAMESPACE) < 0 ? -1 : 1;
 	}
 
 	private int compareTriples(TripleTerm leftTripleTerm, TripleTerm rightTripleTerm) {
