@@ -267,6 +267,57 @@ class LmdbNativeWeightedTreeTest {
 	}
 
 	@Test
+	void repeatedTerminalDegreesKeepExactSpillsAndQuadWeights() {
+		long[] degrees = { 0, 254, 255, 256, 257 };
+		long[] ids = new long[8192];
+		long expected = 0;
+		for (int i = 0; i < ids.length / 2; i++) {
+			ids[2 * i] = ids[2 * i + 1] = ((long) (i + 1) << 7) | 2L;
+			expected += 2 * (i < degrees.length ? degrees[i] : 3);
+		}
+		var child = mock(NativeAdjacency.class);
+		var probes = new AtomicInteger();
+		when(child.findBatch(any(), anyInt(), anyInt(), any(), anyInt())).thenAnswer(call -> {
+			long[] keys = call.getArgument(0);
+			int n = call.getArgument(2);
+			long[] handles = call.getArgument(3);
+			probes.addAndGet(n);
+			int found = 0;
+			for (int i = 0; i < n; i++) {
+				handles[i] = keys[i] == ids[0] ? NativeAdjacency.NOT_FOUND : keys[i];
+				if (handles[i] > 0) {
+					found++;
+				}
+			}
+			return found;
+		});
+		when(child.size(anyLong())).thenAnswer(call -> {
+			int i = (int) (call.<Long>getArgument(0) >>> 7) - 1;
+			return i < degrees.length ? degrees[i] : 3L;
+		});
+		try (var parent = pairedRoot(mock(NativeAdjacency.KeyRunCursor.class), ids, ids.length);
+				var tail = new WeightedTreeCursor(child, null)) {
+			assertThat(parent.range(0L, -1L)).isTrue();
+			for (int pass = 0; pass < 3; pass++) {
+				assertThat(parent.sumDegrees(7, tail, false)).isEqualTo(expected);
+			}
+			probes.set(0);
+			assertThat(parent.sumDegrees(7, tail, false)).isEqualTo(expected);
+			assertThat(probes.get()).isLessThanOrEqualTo(3);
+			assertThat(tail.degree(ids[0])).isZero();
+			assertThat(tail.degree(ids[2])).isEqualTo(254);
+			verify(child, never()).find(anyLong());
+
+			// A different tag, a hole in the window, and the first position outside must all probe.
+			for (long key : new long[] { ids[0] + 1, ids[0] + (5000L << 7), ids[0] + (8192L << 7) }) {
+				when(child.find(key)).thenReturn(NativeAdjacency.NOT_COVERED);
+				assertThatThrownBy(() -> tail.degree(key)).isInstanceOf(WeightedTreeCursor.Uncovered.class);
+				verify(child).find(key);
+			}
+		}
+	}
+
+	@Test
 	void uncoveredTerminalDegreeIsNeverCachedAsAbsent() {
 		var child = mock(NativeAdjacency.class);
 		when(child.findBatch(any(), anyInt(), anyInt(), any(), anyInt())).thenAnswer(call -> {

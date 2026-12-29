@@ -134,6 +134,99 @@ class LmdbWeightedChainDriverTest {
 	}
 
 	@Test
+	void twoDensePassesTrainThroughTheLastTaggedPosition() {
+		// The unsigned interval straddles the sign bit. Position 8191 is still inside the window.
+		long first = Long.MIN_VALUE - (4096L << 7) + 2;
+		var probes = new AtomicInteger();
+		var target = terminalView(first, probes);
+		try (var parent = repeatedParent(first, 2);
+				var tail = new WeightedTreeCursor(target, null)) {
+			for (int pass = 1; pass <= 2; pass++) {
+				assertThat(parent.advance()).isEqualTo(pass);
+				assertThat(parent.sumDegrees(pass, tail, false)).isEqualTo(8192L * 3);
+				// Training does not introduce extra probes or save a full scan until a subsequent pass.
+				assertThat(probes.get()).isEqualTo(pass * 8192);
+			}
+			long last = first + (8191L << 7);
+			// Evict the ordinary hash entry with the same low index in a later interval.
+			long collision = last + (8192L << 7);
+			when(target.find(collision)).thenReturn(NativeAdjacency.NOT_FOUND);
+			assertThat(tail.degree(collision)).isZero();
+			assertThat(tail.degree(first)).isEqualTo(3);
+			assertThat(tail.degree(last)).isEqualTo(3);
+			verify(target, never()).find(first);
+			verify(target, never()).find(last);
+			for (long miss : new long[] { first - 128, first + 1, last + 128 }) {
+				when(target.find(miss)).thenReturn(NativeAdjacency.NOT_COVERED);
+				assertThatThrownBy(() -> tail.degree(miss)).isInstanceOf(WeightedTreeCursor.Uncovered.class);
+			}
+		}
+	}
+
+	@Test
+	void trainedTailReplaysOverflowAtFirstOutsidePosition() {
+		long first = 130;
+		var probes = new AtomicInteger();
+		var target = terminalView(first, probes);
+		var plan = price(pricingSource(), new JoinPlan(Chain.edge(0), Chain.edge(1)));
+		var tree = (LmdbNativeWeightedTree) plan.program();
+		try (var parent = repeatedParent(first, 3);
+				var tail = new WeightedTreeCursor(target, null)) {
+			var inputs = new WeightedTreeCursor[2];
+			inputs[plan.partition()] = parent;
+			inputs[1 - plan.partition()] = tail;
+			// Two full passes train the byte window. The third root adds one Long.MAX_VALUE degree
+			// immediately outside it. Checked addition must rebind that root and use the wide replay.
+			assertThat(tree.count(inputs, plan.partition(), tree, null, null))
+					.isEqualTo(BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.valueOf(3L * 8192 * 3)));
+			assertThat(probes.get()).isEqualTo(2 * 8192 + 1);
+			verify(target, never()).find(anyLong());
+		}
+	}
+
+	private static NativeAdjacency terminalView(long first, AtomicInteger probes) {
+		var target = mock(NativeAdjacency.class);
+		when(target.findBatch(any(), anyInt(), anyInt(), any(), anyInt())).thenAnswer(call -> {
+			long[] ids = call.getArgument(0);
+			int count = call.getArgument(2);
+			long[] handles = call.getArgument(3);
+			probes.addAndGet(count);
+			for (int i = 0; i < count; i++) {
+				handles[i] = 1 + ((ids[i] - first) >>> 7);
+			}
+			return count;
+		});
+		when(target.size(anyLong())).thenAnswer(call -> call.<Long>getArgument(0) == 8193 ? Long.MAX_VALUE : 3L);
+		return target;
+	}
+
+	private static WeightedTreeCursor repeatedParent(long first, int roots) {
+		var view = mock(NativeAdjacency.class);
+		var runs = mock(KeyRunCursor.class);
+		var current = new AtomicInteger();
+		when(view.keyCount()).thenReturn((long) roots);
+		when(view.openKeyRunCursor(0, roots)).thenReturn(runs);
+		when(runs.nextKey()).thenAnswer(call -> current.incrementAndGet() <= roots ? (long) current.get() : -1L);
+		when(runs.runSize()).thenAnswer(call -> current.get() == 3 ? 8193L : 8192L);
+		when(runs.neighborAt(anyLong())).thenAnswer(call -> first + (call.<Long>getArgument(0) << 7));
+		when(runs.copyFibers(anyLong(), anyInt(), any(), anyInt(), any(), anyInt())).thenAnswer(call -> {
+			long at = call.getArgument(0);
+			int size = current.get() == 3 ? 8193 : 8192;
+			int n = Math.min(call.getArgument(1), size - Math.toIntExact(at));
+			long[] ids = call.getArgument(2);
+			long[] weights = call.getArgument(4);
+			for (int i = 0; i < n; i++) {
+				ids[i] = first + ((at + i) << 7);
+				weights[i] = 1;
+			}
+			return n;
+		});
+		var cursor = new WeightedTreeCursor(view, null);
+		assertThat(cursor.range(0, -1)).isTrue();
+		return cursor;
+	}
+
+	@Test
 	void chainReadsEachPayloadPositionOnce() {
 		try (var index = index()) {
 			var payload = cursor(index);
