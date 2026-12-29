@@ -1503,7 +1503,8 @@ final class LmdbNativeLexicalCandidates {
 		private final NativeBooleanFilter filter;
 		private final int slot;
 		private final long[] terms = new long[MAX_TERMS];
-		// One bit per input row. Equal needles share a posting, even when their request IDs differ.
+		// One bit per input row, except for a plain joined COUNT(*) where only the run weight matters.
+		private final boolean weightedRequests;
 		private final long[] occurrences = new long[MAX_TERMS];
 		private final int requestSlot;
 		private final long[] requests;
@@ -1525,13 +1526,14 @@ final class LmdbNativeLexicalCandidates {
 		private boolean closed;
 
 		private NeedleValues(RowState row, PatternPlan pattern, NativeBooleanFilter filter, int slot,
-				int requestSlot, int payloadSlot, int tailSlot, Reservation memory) {
+				int requestSlot, int payloadSlot, int tailSlot, Reservation memory, boolean weightedRequests) {
 			this.row = row;
 			this.pattern = pattern;
 			this.filter = filter;
 			this.slot = slot;
 			this.requestSlot = requestSlot;
-			requests = requestSlot < 0 ? null : new long[Long.SIZE];
+			this.weightedRequests = weightedRequests;
+			requests = requestSlot < 0 || weightedRequests ? null : new long[Long.SIZE];
 			this.payloadSlot = payloadSlot;
 			payloads = payloadSlot < 0 ? null : new long[Long.SIZE];
 			this.tailSlot = tailSlot;
@@ -1540,6 +1542,16 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		static NeedleValues open(SlotPlan input, RowState row) throws IOException {
+			return open(input, row, false);
+		}
+
+		static BigInteger count(SlotPlan input, RowState row) throws IOException {
+			try (var cursor = open(input, row, true)) {
+				return cursor == null ? null : cursor.count();
+			}
+		}
+
+		private static NeedleValues open(SlotPlan input, RowState row, boolean countOnly) throws IOException {
 			// Only a plain request edge may supply the optional needle. Each supported outer
 			// predicate errors on an unbound RHS, so unmatched requests cannot survive.
 			// A condition inside OPTIONAL or a recovering outer expression must decline.
@@ -1554,7 +1566,7 @@ final class LmdbNativeLexicalCandidates {
 						&& (owner.producedMask() & filter.filterMask) == 0
 						&& (owner.producedMask() & requests.producedMask()) != 0
 						&& left.children[1 - link] instanceof PatternPlan labels) {
-					return open(requests, labels, owner, null, filter.filter, filter.filterMask, row);
+					return open(requests, labels, owner, null, filter.filter, filter.filterMask, row, false);
 				}
 				return null;
 			}
@@ -1562,7 +1574,7 @@ final class LmdbNativeLexicalCandidates {
 			// Never move a left-side filter across a join to supply a missing binding.
 			if (input instanceof JoinPlan pair && pair.left instanceof PatternPlan pattern
 					&& pair.right instanceof FilterPlan right && right.arg instanceof ValuesPlan values) {
-				return open(pattern, values, null, null, right.filter, right.filterMask, row);
+				return open(pattern, values, null, null, right.filter, right.filterMask, row, false);
 			}
 			if (!(input instanceof MultiJoinPlan join) || join.filters.length != 1) {
 				return null;
@@ -1570,7 +1582,9 @@ final class LmdbNativeLexicalCandidates {
 			var condition = join.filters[0];
 			var children = join.children;
 			if (children.length == 2) {
-				return open(children[0], children[1], null, null, condition.filter, condition.mask, row);
+				boolean weighted = countOnly && children[0] instanceof PatternPlan
+						&& children[1] instanceof PatternPlan;
+				return open(children[0], children[1], null, null, condition.filter, condition.mask, row, weighted);
 			}
 			// Extra mandatory edges may bind payloads but neither filter operand.
 			if (children.length == 3 || children.length == 4) {
@@ -1600,14 +1614,14 @@ final class LmdbNativeLexicalCandidates {
 				}
 				if (right != null) {
 					return open(left, right, selected == null ? link : selected, tail, condition.filter, condition.mask,
-							row);
+							row, false);
 				}
 			}
 			return null;
 		}
 
 		private static NeedleValues open(SlotPlan left, SlotPlan right, SlotPlan prefix, PatternPlan tail,
-				NativeBooleanFilter filter, long mask, RowState row) throws IOException {
+				NativeBooleanFilter filter, long mask, RowState row, boolean weightedRequests) throws IOException {
 			if (mask <= 0 || Long.bitCount(mask) != 2 || row.remainingDemand().bounded()) {
 				return null;
 			}
@@ -1727,7 +1741,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			// One probe and transient posting workspace, bounded recipes, plus retained ID/handle pairs.
 			long bytes = 65536L + WORKSPACE_BYTES + 4096L * MAX_TERMS + 2L * LIMIT * Long.BYTES
-					+ (requestSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES)
+					+ (requestSlot < 0 || weightedRequests ? 0 : 64L + Long.SIZE * Long.BYTES)
 					+ (payloadSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES)
 					+ (tailSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES);
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
@@ -1738,7 +1752,8 @@ final class LmdbNativeLexicalCandidates {
 			boolean opened = false;
 			Throwable primary = null;
 			try {
-				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, tailSlot, memory);
+				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, tailSlot, memory,
+						weightedRequests);
 				if (!cursor.prepare(source, link, tail, selected, plan, call.getArgs().getFirst(), lowerNeedle)) {
 					row.cursorCancellation().checkpointNow();
 					return null;
@@ -1990,7 +2005,17 @@ final class LmdbNativeLexicalCandidates {
 						return false;
 					}
 					long weight = needles.size(handle);
-					if (weight <= 0 || weight > Long.SIZE - inputs) {
+					if (weight <= 0) {
+						return false;
+					}
+					if (weightedRequests) {
+						// The request subject is independent of the labels and the residual. All its
+						// visible statements, including copies in different contexts, contribute.
+						terms[size] = id;
+						occurrences[size++] = weight;
+						continue;
+					}
+					if (weight > Long.SIZE - inputs) {
 						return false;
 					}
 					inputs += (int) weight;
@@ -2123,6 +2148,10 @@ final class LmdbNativeLexicalCandidates {
 			return true;
 		}
 
+		private long copies() {
+			return weightedRequests ? occurrences[current] : Long.bitCount(occurrences[current]);
+		}
+
 		private boolean advance() {
 			while (current < size) {
 				row.cursorCancellation().checkpointNow();
@@ -2132,7 +2161,7 @@ final class LmdbNativeLexicalCandidates {
 						throw new IllegalStateException("Unexpected bound needle slot");
 					}
 					if (lists[current].advance(view, row, pattern.o.slot, filter, null, 0,
-							Long.bitCount(occurrences[current]))) {
+							copies())) {
 						return true;
 					}
 				} finally {
@@ -2240,7 +2269,7 @@ final class LmdbNativeLexicalCandidates {
 			BigInteger total = BigInteger.ZERO;
 			while (advance()) {
 				var weight = BigInteger.valueOf(lists[current].weight());
-				total = total.add(weight.multiply(BigInteger.valueOf(Long.bitCount(occurrences[current]))));
+				total = total.add(weight.multiply(BigInteger.valueOf(copies())));
 			}
 			return total;
 		}
@@ -5102,7 +5131,7 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	private boolean advance(NativeAdjacency view, RowState row, int slot, NativeBooleanFilter filter,
-			NativeAdjacency subjectCheck, long requiredObject, int copies) {
+			NativeAdjacency subjectCheck, long requiredObject, long copies) {
 		// A precise posting or an early LIMIT often needs just one lookup. Only amortize a reader
 		// over sustained residual work, and never leave thread-local state installed across a yield.
 		for (int misses = 0; misses < 8; misses++) {
@@ -5125,14 +5154,14 @@ final class LmdbNativeLexicalCandidates {
 
 	// The cursor addresses physical neighbours and COUNT uses a wide accumulator. Only
 	// optimizer feedback needs the joined multiplicity narrowed to a non-negative long.
-	private long feedbackRows(int copies) {
+	private long feedbackRows(long copies) {
 		if (copies == 1) {
 			return weight;
 		}
 		return weight > Long.MAX_VALUE / copies ? Long.MAX_VALUE : weight * copies;
 	}
 
-	private boolean accept(RowState row, int slot, NativeBooleanFilter filter, int copies) {
+	private boolean accept(RowState row, int slot, NativeBooleanFilter filter, long copies) {
 		int mark = row.mark();
 		try {
 			if (!row.bind(slot, ids[index])) {
@@ -5149,7 +5178,7 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	private boolean nextVisible(NativeAdjacency view, RowState row, NativeAdjacency subjectCheck, long requiredObject,
-			NativeBooleanFilter filter, int copies) {
+			NativeBooleanFilter filter, long copies) {
 		while (true) {
 			if (++index >= size) {
 				if (batches == null) {

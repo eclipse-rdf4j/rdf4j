@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -42,6 +43,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -78,6 +80,112 @@ class LmdbCorrelatedNeedleTest {
 		}
 		parent.close();
 		verify(stats).recordFilterOutcome(node, Long.MAX_VALUE, Long.MAX_VALUE);
+	}
+
+	@ParameterizedTest
+	@ValueSource(longs = { 63, 64, 65, Long.MAX_VALUE })
+	void joinedCountUsesRequestWeightsWithoutExpandingSubjects(long copies) throws Exception {
+		checkRequestWeight(copies, "count");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "refused", "cancelled", "missing", "rows", "reversed" })
+	void joinedCountPreservesFallbackAndReleasesItsReservation(String mode) throws Exception {
+		checkRequestWeight(65, mode);
+	}
+
+	private static void checkRequestWeight(long copies, String mode) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var postings = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var requests = mock(NativeAdjacency.class);
+		var labels = mock(NativeAdjacency.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope(1, true));
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(262144));
+		when(source.newProbe(any())).thenReturn(lookup, postings);
+		when(lookup.adjacency(12, false)).thenReturn(requests);
+		when(postings.adjacency(11, false)).thenReturn(labels);
+		long id = ValueIds.createId(ValueIds.T_SHORTSTRING, 0x68656c6d04L);
+		when(source.lazyValue(id)).thenReturn(Values.literal("helm"));
+		when(requests.supportsKeyEnumeration()).thenReturn(true);
+		when(requests.keyCount()).thenReturn(1L);
+		when(requests.keyAt(0)).thenReturn(id);
+		when(requests.find(id)).thenReturn(mode.equals("missing") ? NativeAdjacency.NOT_COVERED : 1L);
+		when(requests.size(1)).thenReturn(copies);
+		when(metadata.lexicalPostings(11, "helm", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(2, 0, 2, 0, 0));
+		when(labels.lexicalCandidates("helm", false)).thenReturn(new long[] { 101, 102 });
+		when(labels.find(101)).thenReturn(7L);
+		when(labels.find(102)).thenReturn(8L);
+		when(labels.size(7)).thenReturn(3L);
+		when(labels.size(8)).thenReturn(2L);
+		var slots = Map.of("s", 0, "o", 1, "needle", 2, "request", 3);
+		var layout = new NativeSlotLayout(slots, null);
+		layout.freeze(List.of("s", "o", "needle", "request"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")), Var.of("needle"));
+		var scalar = NativeScalarPlan.create(expr, slots::get, NativeScalarPlan.ResultKind.BOOLEAN, false, 6L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(6L, input -> input.id(1) == 101
+				? LmdbNativeTruth.TRUE
+				: LmdbNativeTruth.FALSE, scalar);
+		var statistics = mock(EvaluationStatistics.class);
+		var target = mock(Filter.class);
+		var recording = new RecordingNativeBooleanFilter(filter, target, statistics);
+		var label = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 262144D);
+		var request = new PatternPlan(Term.slot(3), Term.constant(12), Term.slot(2), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, copies);
+		SlotPlan[] children = mode.equals("reversed") ? new SlotPlan[] { request, label }
+				: new SlotPlan[] { label, request };
+		var join = new MultiJoinPlan(children, new MaskedFilter[] { new MaskedFilter(recording, 6L) });
+		var aggregates = new AggregateSpec[] { AggregateSpec.star("n") };
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		long limit = mode.equals("refused") ? 1024L : 1L << 20;
+		var budget = LmdbQueryMemoryManager.createForTesting(limit, limit);
+		LmdbNativeHashJoin.queryMemoryOverride = budget;
+		try {
+			if (mode.equals("cancelled")) {
+				when(requests.size(1)).thenAnswer(call -> {
+					row.cancellation.requestCancellation();
+					return copies;
+				});
+				assertThatThrownBy(() -> LmdbNativeLexicalPageBounds.joinedCount(join, aggregates, row))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else if (mode.equals("rows")) {
+				assertThat(LmdbNativeLexicalCandidates.NeedleValues.open(join, row)).isNull();
+			} else {
+				var total = LmdbNativeLexicalPageBounds.joinedCount(join, aggregates, row);
+				if (mode.equals("refused") || mode.equals("missing")) {
+					assertThat(total).isNull();
+				} else {
+					assertThat(total).isEqualTo(BigInteger.valueOf(copies).multiply(BigInteger.valueOf(3)));
+					verify(statistics).recordFilterOutcome(target, copies == Long.MAX_VALUE ? copies : copies * 3,
+							copies == Long.MAX_VALUE ? copies : copies * 2);
+					verify(labels).close();
+					verify(postings).close();
+				}
+			}
+			if (mode.equals("refused")) {
+				verify(source, never()).newProbe(any());
+			} else {
+				verify(requests).close();
+				verify(lookup).close();
+			}
+			verify(requests, never()).neighborAt(anyLong(), anyLong());
+			verify(labels, never()).neighborAt(anyLong(), anyLong());
+			assertThat(row.boundMask()).isZero();
+			assertThat(row.mark()).isZero();
+			assertThat(budget.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			row.memoryScope.close();
+		}
 	}
 
 	@Test
@@ -354,6 +462,13 @@ class LmdbCorrelatedNeedleTest {
 				c.add(vf.createIRI("urn:second"), search, helm);
 				c.add(vf.createIRI("urn:third"), search, vf.createLiteral("quar"));
 
+				var repeated = vf.createIRI("urn:repeated");
+				for (int i = 0; i < 63; i++) {
+					c.add(vf.createIRI("urn:r" + i), repeated, helm);
+				}
+				c.add(vf.createIRI("urn:r0"), repeated, helm, vf.createIRI("urn:requests"));
+				c.add(first, repeated, vf.createLiteral("quar"));
+
 				var invalid = vf.createIRI("urn:invalid");
 				c.add(first, invalid, helm);
 				c.add(first, invalid, vf.createLiteral(17));
@@ -376,6 +491,11 @@ class LmdbCorrelatedNeedleTest {
 					.doesNotContain("lexicalCandidateScansActual=");
 			assertThat(check(actual, generic, count + body.replace("urn:search", "urn:many"), 33))
 					.doesNotContain("lexicalCandidateScansActual=", "predicatePostingCountsActual=");
+
+			// 64 request statements match three label statements, and one matches four.
+			String repeated = check(actual, generic, count + body.replace("urn:search", "urn:repeated"), 196);
+			assertWork(repeated, 2, 4);
+			assertThat(repeated).containsPattern("predicatePostingCountsActual=1\\b");
 
 			String rowWork = check(actual, generic, rows + body, 13);
 			String countWork = check(actual, generic, count + body, 13);

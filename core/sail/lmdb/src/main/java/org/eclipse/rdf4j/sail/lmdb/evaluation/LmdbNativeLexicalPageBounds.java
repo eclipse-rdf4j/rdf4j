@@ -453,12 +453,10 @@ final class LmdbNativeLexicalPageBounds {
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		try (var needles = LmdbNativeLexicalCandidates.NeedleValues.open(input, row)) {
-			if (needles != null) {
-				var total = needles.count();
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
-				return total;
-			}
+		var needleTotal = LmdbNativeLexicalCandidates.NeedleValues.count(input, row);
+		if (needleTotal != null) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
+			return needleTotal;
 		}
 		var start = LmdbNativeLexicalCandidates.Start.match(input);
 		if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.JOIN
