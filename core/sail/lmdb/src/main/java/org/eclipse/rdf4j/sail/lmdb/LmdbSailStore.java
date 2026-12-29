@@ -123,6 +123,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource.StatementObjectTerms;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
 import org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator;
@@ -14661,18 +14662,18 @@ class LmdbSailStore implements SailStore {
 	private record ContextCatalogVersion(TripleStore store, long statementRevision) {
 	}
 
-	/** Holds the transaction-manager read lock until every source in one parallel snapshot family has closed. */
+	/**
+	 * Keeps the read view and adjacency generation of one parallel snapshot family alive until its last source has
+	 * closed. It holds no lock: every native read takes the transaction manager's read lock itself, so a worker that
+	 * waits for its caller to read more rows never keeps a commit waiting.
+	 */
 	private final class ParallelSnapshotLease {
 
-		private final StampedLongAdderLockManager lockManager;
 		private final ReadView readView;
 		private final LmdbAdjacencyReadView adjacencyView;
-		private final long readStamp;
 		private final AtomicInteger references = new AtomicInteger(1);
 
-		private ParallelSnapshotLease(StampedLongAdderLockManager lockManager, long readStamp, ReadView readView,
-				LmdbAdjacencyReadView adjacencyView) {
-			this.lockManager = lockManager;
+		private ParallelSnapshotLease(ReadView readView, LmdbAdjacencyReadView adjacencyView) {
 			this.adjacencyView = adjacencyView;
 			this.readView = readView.retain();
 			if (adjacencyView != null) {
@@ -14689,7 +14690,6 @@ class LmdbSailStore implements SailStore {
 					throw failure;
 				}
 			}
-			this.readStamp = readStamp;
 		}
 
 		private void retain() {
@@ -14708,15 +14708,11 @@ class LmdbSailStore implements SailStore {
 			int remaining = references.decrementAndGet();
 			if (remaining == 0) {
 				try {
-					try {
-						if (adjacencyView != null) {
-							adjacencyView.releaseLease();
-						}
-					} finally {
-						readView.close();
+					if (adjacencyView != null) {
+						adjacencyView.releaseLease();
 					}
 				} finally {
-					lockManager.unlockRead(readStamp);
+					readView.close();
 				}
 			} else if (remaining < 0) {
 				references.incrementAndGet();
@@ -15454,10 +15450,32 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public void close() {
 			if (closed.compareAndSet(false, true)) {
+				boolean interrupted = false;
 				try {
-					txn.close();
+					// Native retirement must not race an exclusive map resize or environment close.
+					StampedLongAdderLockManager lockManager = txn.lockManager();
+					long readStamp;
+					while (true) {
+						try {
+							readStamp = lockManager.readLock();
+							break;
+						} catch (InterruptedException e) {
+							interrupted = true;
+						}
+					}
+					try {
+						txn.close();
+					} finally {
+						lockManager.unlockRead(readStamp);
+					}
 				} finally {
-					lease.release();
+					try {
+						lease.release();
+					} finally {
+						if (interrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
 				}
 			}
 		}
@@ -15492,9 +15510,14 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public void requireTripleTermSnapshot() {
+			lease.readView.requireDictionaryTermSnapshot();
+		}
+
+		@Override
 		public RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
 				throws IOException {
-			lease.readView.requireDictionaryTermSnapshot();
+			requireTripleTermSnapshot();
 			return valueStore.getTripleTerms(lease.readView.valueSnapshot(), subj, pred, obj, cancellation);
 		}
 
@@ -16585,7 +16608,8 @@ class LmdbSailStore implements SailStore {
 	}
 
 	final class LmdbSailDataset
-			implements SailDataset, NativeLmdbQuerySource, StableStatementSailDataset, BNodeIdResolver, AccessMetadata {
+			implements SailDataset, NativeLmdbQuerySource, StableStatementSailDataset, BNodeIdResolver, AccessMetadata,
+			StatementObjectTerms {
 
 		private static final EmptyIteration<Boolean> NO_STATEMENT_MATCHES = new EmptyIteration<>();
 		private static final ExactStatementMatch DIRECT_STATEMENT_HIT = new ExactStatementMatch("direct", true);
@@ -17320,13 +17344,18 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public void requireTripleTermSnapshot() {
+			ensureSnapshot();
+			readView.requireDictionaryTermSnapshot();
+		}
+
+		@Override
 		public RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
 				throws IOException {
 			long readStamp = acquireNativeSourceReadLock();
 			try {
 				assertNativeSourceOpen();
-				ensureSnapshot();
-				readView.requireDictionaryTermSnapshot();
+				requireTripleTermSnapshot();
 				RecordIterator iteration = valueStore.getTripleTerms(readView.valueSnapshot(), subj, pred, obj,
 						nativeTermIterations::remove, cancellation);
 				nativeTermIterations.add(iteration);
@@ -18785,11 +18814,12 @@ class LmdbSailStore implements SailStore {
 						// for siblings, even if a later writer makes fresh adjacency admission unavailable.
 						LmdbAdjacencyReadView retainedAdjacency = count != 0 && adjacencyEligible
 								&& adjacencyView != null && adjacencyView.isExact() ? adjacencyView : null;
-						lease = new ParallelSnapshotLease(txnLockManager, txnStamp, readView, retainedAdjacency);
+						lease = new ParallelSnapshotLease(readView, retainedAdjacency);
 						pending = new ParallelSnapshotSource[count];
 						admitted = count == 0 ? new Txn[0]
 								: reservation.openPinnedFamilyUnderReadLock(txn::snapshotRevision);
-						// The lease keeps commits, reset, and map-resize renewals out until the final sibling closes.
+						// The read lock keeps commits and map growth out only while the family opens. After that, a
+						// commit leaves the pinned siblings on their snapshot, and map growth invalidates them.
 						// Refuse instead of mixing a stale original dataset with newly opened worker transactions.
 						for (int i = 0; i < count; i++) {
 							Txn siblingTxn = admitted[i];
@@ -18846,9 +18876,11 @@ class LmdbSailStore implements SailStore {
 							}
 						}
 						try {
-							if (lease != null) {
-								lease.release();
-							} else {
+							try {
+								if (lease != null) {
+									lease.release();
+								}
+							} finally {
 								txnLockManager.unlockRead(txnStamp);
 							}
 						} catch (RuntimeException | Error closeFailure) {
@@ -19934,6 +19966,11 @@ class LmdbSailStore implements SailStore {
 			ensureSnapshot();
 			return valueStore.getFormat().isLegacy() ? Set.of()
 					: tripleStore.getPrefixPreservingOrders(txn, fixedMask, possiblyBoundMask);
+		}
+
+		@Override
+		public Runnable statementObjectTermValidator() {
+			return this::requireTripleTermSnapshot;
 		}
 
 		@Override

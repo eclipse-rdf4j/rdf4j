@@ -47,7 +47,6 @@ function sampleGraph(size) {
   return {
     graph,
     transform: { x: 1, y: 2, k: 0.5 },
-    query: "CONSTRUCT WHERE { ?s ?p ?o }",
     provenanceBatches: [{ id: "batch-1", label: "SPARQL result", endpoint: "/wb/graph", query: "q", tripleCount: 6, loadedAt: "2026-10-15T00:00:00.000Z", limit: null, complete: true }],
     namedGroups: [{ id: "g1", name: "Group", color: "#123456", nodeIds: ["urn:alice", "urn:bob"] }],
     selectedNodeIds: ["urn:bob"],
@@ -66,8 +65,17 @@ test("the compact form restores the same graph, positions to two decimals", () =
   assert.deepEqual(plain(restored.graph.nodes), plain(payload.graph.nodes.map((node) => ({ ...node, x: round(node.x), y: round(node.y) }))));
   assert.deepEqual(restored.graph.edges, payload.graph.edges);
   assert.deepEqual(restored.graph.statementLinks, payload.graph.statementLinks);
-  for (const key of ["transform", "query", "provenanceBatches", "namedGroups", "selectedNodeIds", "focusedNodeId", "scope", "savedAt"])
+  for (const key of ["transform", "provenanceBatches", "namedGroups", "selectedNodeIds", "focusedNodeId", "scope", "savedAt"])
     assert.deepEqual(restored[key], payload[key], key);
+});
+
+test("a graph saved with a query in the editor of the time opens without it", () => {
+  const payload = sampleGraph(3), saved = JSON.parse(encodeWorkspace(payload));
+  for (const query of ["CONSTRUCT WHERE { ?s ?p ?o }", "x".repeat(1_000_001)]) {
+    const restored = parseWorkspacePayload(JSON.stringify({ ...saved, query }));
+    assert.equal(restored.graph.nodes.length, payload.graph.nodes.length);
+    assert.ok(!("query" in restored));
+  }
 });
 
 test("a large graph takes a fraction of the space of the plain form", () => {

@@ -2048,30 +2048,43 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (!LmdbNativeValueCodec.nativeTripleTermsEnabled() || !source.supportsTripleTermScan()) {
 			return null;
 		}
-		long[] constants = new long[4];
-		int[] slots = new int[4];
 		Var[] vars = { ref.getSubjectVar(), ref.getPredicateVar(), ref.getObjectVar(), ref.getExprVar() };
+		Term[] terms = new Term[vars.length];
 		boolean constantMiss = false;
+		boolean hasFixedSlots = false;
 		for (int i = 0; i < vars.length; i++) {
 			Var var = vars[i];
 			if (var == null) {
 				return null;
 			}
 			if (var.hasValue()) {
-				slots[i] = -1;
 				long id = idOf(var.getValue(), i < 3 ? 1 << i : layout.positionMask(var.getName()));
-				constants[i] = id;
-				if (id == UNKNOWN) {
-					// a constant the store does not know can never match a stored triple term
-					constantMiss = true;
+				constantMiss |= id == UNKNOWN;
+				// Unlike a syntactic constant, an optimizer-fixed variable must produce its named slot.
+				if (!var.isConstant() && var.getName() != null) {
+					terms[i] = Term.constantSlot(slot(var.getName()), id);
+					hasFixedSlots = true;
+				} else {
+					terms[i] = Term.constant(id);
 				}
 			} else {
-				slots[i] = slot(var.getName());
-				constants[i] = UNKNOWN;
+				terms[i] = Term.slot(slot(var.getName()));
 			}
 		}
-		return new TripleTermScanPlan(slots[0], slots[1], slots[2], slots[3], constants[0], constants[1],
-				constants[2], constants[3], constantMiss);
+		if (hasFixedSlots) {
+			// Repeated occurrences restrict the scan with the same store id, even when the incoming slot
+			// contains a different evaluation-local id for that RDF term. No extra dictionary lookup.
+			for (Term fixed : terms) {
+				if (fixed.bindConstant) {
+					for (int i = 0; i < terms.length; i++) {
+						if (!terms[i].bindConstant && terms[i].slot == fixed.slot) {
+							terms[i] = fixed;
+						}
+					}
+				}
+			}
+		}
+		return new TripleTermScanPlan(terms[0], terms[1], terms[2], terms[3], constantMiss);
 	}
 
 	/**

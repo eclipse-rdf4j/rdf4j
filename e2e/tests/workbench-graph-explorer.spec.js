@@ -84,15 +84,18 @@ test('leaving and returning mounts exactly one explorer, keeps the graph and the
     await expect(page.locator('.graph-explorer .empty-state')).toHaveCount(0);
 });
 
-test('the query editor hands the SPARQL over to the Query page', async ({ page }) => {
+test('Config hands the query of the filters over to the Query page', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(repositoryPageUrl(REPOSITORY_ID, 'graph'));
     await waitForRoute(page, 'graph');
     await page.locator('.graph-explorer').getByRole('button', { name: 'Load 100 statements' }).click();
     await expect(page.locator('.graph-explorer .graph-node').first()).toBeAttached({ timeout: 30000 });
 
-    await page.getByRole('button', { name: 'Query editor' }).click();
-    const link = page.locator('.graph-explorer .endpoint-caption a', { hasText: 'Open on the Query page' });
+    await page.getByRole('button', { name: 'Config', exact: true }).click();
+    const config = page.getByRole('complementary', { name: 'Config' });
+    await expect(config.locator('textarea')).toHaveCount(0);
+    await config.locator('.filter-query > summary').click();
+    const link = config.getByRole('link', { name: 'Open on the Query page' });
     await expect(link).toHaveAttribute('href', /\/query\?query=SELECT/);
     await link.click();
     await waitForRoute(page, 'query');

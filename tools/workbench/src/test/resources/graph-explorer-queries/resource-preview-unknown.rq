@@ -1,0 +1,3 @@
+SELECT ?p ?o WHERE {
+ VALUES ?s { <urn:ex:nobody> } ?s ?p ?o .
+} LIMIT 51

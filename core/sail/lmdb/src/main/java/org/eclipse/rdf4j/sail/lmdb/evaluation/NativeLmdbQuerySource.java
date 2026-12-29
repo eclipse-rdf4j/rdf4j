@@ -382,6 +382,10 @@ public interface NativeLmdbQuerySource {
 		return false;
 	}
 
+	/** Preserve the term scan's snapshot check when a bound value proves the result empty without a cursor. */
+	default void requireTripleTermSnapshot() {
+	}
+
 	/**
 	 * All triple terms of the store matching the bound component ids ({@link #UNKNOWN_ID} = wildcard), as quad records
 	 * whose subject/predicate/object fields carry the component ids and whose context field carries the triple term's
@@ -4018,8 +4022,9 @@ public interface NativeLmdbQuerySource {
 	/**
 	 * Opens {@code count} additional sources over the same committed snapshot as this source, for intra-query
 	 * parallelism: each returned source owns its own read-only transaction and may be used from its own thread
-	 * independently of this source and of the other siblings. Returns {@code null} when the implementation cannot
-	 * guarantee same-snapshot siblings (the default), which callers must treat as "parallelism unsupported".
+	 * independently of this source and of the other siblings. An open sibling does not keep other connections from
+	 * committing; it stays on its snapshot when they do. Returns {@code null} when the implementation cannot guarantee
+	 * same-snapshot siblings (the default), which callers must treat as "parallelism unsupported".
 	 */
 	default ParallelSource[] openParallelSources(int count) throws IOException {
 		return null;

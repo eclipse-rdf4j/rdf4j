@@ -1362,8 +1362,10 @@ public final class QueryAlgebraBindingAnalysis {
 					&& right.guaranteedOutputs == right.possibleOutputs ? possible
 							: unionOf(left.guaranteedOutputs, right.guaranteedOutputs);
 			Set<String> overwritten = unionOf(left.overwrittenInputNames, right.overwrittenInputNames);
+			// An empty operand lists no retained names, but there is no row that could have lost one.
+			Set<String> retained = left.isKnownEmpty() ? input.maybeBoundNames : left.retainedInputNames;
 			return OutputFacts.known(possible, guaranteed, joinFixedValues(left, right, guaranteed),
-					joinKinds(left, right, guaranteed), input, true, left.retainedInputNames)
+					joinKinds(left, right, guaranteed), input, true, retained)
 					.withOverwrittenInputs(overwritten);
 		}
 		if (expression instanceof Lateral lateral) {
