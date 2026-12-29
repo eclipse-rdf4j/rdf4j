@@ -31,7 +31,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 /**
  * Conservative correction to incoming postings. Keep the original index and one flat set of uncovered or touched IDs,
  * never a chain of prior generations. The reader checks visibility (including tombstones) and evaluates the full
- * expression against its own dictionary. No count, weight or literal classification survives through this route.
+ * expression against its own dictionary. A correction set alone never certifies the original weights.
  */
 final class LmdbLexicalChanges implements AutoCloseable {
 	// Small overlays need only one pass. For larger ones, bound both directory work (including
@@ -333,6 +333,18 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return keys.length + (prefix == null ? 0 : prefix.keys.length);
 	}
 
+	boolean onlyBlankNodeExceptions() {
+		if (prefix != null || gaps != null || keys.length == 0 || keys.length > BATCH_SIZE) {
+			return false;
+		}
+		for (long key : keys) {
+			if (ValueIds.termKind(key) != ValueIds.TERM_KIND_BNODE) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private long keyAt(int position) {
 		if (prefix == null) {
 			return keys[position];
@@ -392,6 +404,18 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// Borrowed for candidate traversal and physical accounting. Counts may exclude corrected keys.
 	static LmdbCharacterSummary postings(Plane source) {
 		return source.changes == null ? source.characters : source.changes.original;
+	}
+
+	// A fold can retain the same correction set even when weights moved between literals.
+	// Only this plane's independent weight proof can authorize the original aggregate.
+	static long mixedStringPairCount(Plane domain, long key) {
+		if (domain == null || !domain.mixedWeightsProven || domain.changes == null
+				|| key >>> 12 != 0x6000_0000_0000_0L) {
+			return -1;
+		}
+		int first = (int) (key >>> 6) & 63;
+		int second = (int) key & 63;
+		return first > 0 && first <= 52 && second > 0 && second <= 52 ? domain.changes.original.trigram(key) : -1;
 	}
 
 	// Latest rows are ordered by key, not predicate. For a large overlay use generation metadata
@@ -516,7 +540,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	// Mixed pages contribute their literal roots to the same postings as pure pages.
 	// Require their full quad weight before pruning. Other terms always need verification.
-	// Only the candidate stream can use the result. Counts still require complete coverage.
+	// For STR, blank nodes are errors. Every other exception still requires verification.
 	static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbLanguageHistogram.Worker workers,
 			int slot, LmdbAdjacencyMemoryAccount account) {
 		boolean compact = LmdbCompactLiteralPostings.eligible(domain.keyCount());
@@ -624,6 +648,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				Arrays.sort(keys, 0, used);
 				var changes = new LmdbLexicalChanges(index, Arrays.copyOf(keys, used), charge);
 				charge.adjustTo(retainedBytes(used));
+				plane.mixedWeightsProven = workers != null && slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						&& changes.onlyBlankNodeExceptions() && index.hasTrigrams() && index.covers(covered);
 				retained = true;
 				return changes;
 			}

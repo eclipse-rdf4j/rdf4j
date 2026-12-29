@@ -135,6 +135,14 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
+		writeSnapshot(out, false);
+	}
+
+	boolean restoredMixedWeights() {
+		return trigrams != null && trigrams.restoredMixedWeights();
+	}
+
+	void writeSnapshot(LmdbSnapshotOutput out, boolean mixedWeights) throws IOException {
 		out.writeLong(weight);
 		out.writeLong(length);
 		out.writeInt(mixedRoots);
@@ -145,7 +153,7 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		out.writeBoolean(trigrams != null);
 		if (trigrams != null) {
 			LmdbSnapshotCodec.check(out.postings != null);
-			out.postings.write(trigrams::writeSnapshot);
+			out.postings.write(section -> trigrams.writeSnapshot(section, mixedWeights));
 		}
 	}
 
@@ -191,10 +199,10 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
-	void writeRecovered(LmdbSnapshotOutput out) throws IOException {
+	void writeRecovered(LmdbSnapshotOutput out, boolean mixedWeights) throws IOException {
 		out.writeLong(weight);
 		out.writeLong(length);
-		out.postings.write(trigrams::writeSnapshot);
+		out.postings.write(section -> trigrams.writeSnapshot(section, mixedWeights));
 	}
 
 	void verifyRecovered(LmdbSnapshotInput in) throws IOException {

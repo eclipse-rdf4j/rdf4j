@@ -68,6 +68,43 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private final boolean[] borrowed;
 	private final boolean[] missing;
 	private short stamp;
+	private PairCounts pairCounts;
+	private boolean restoredMixedWeights;
+
+	// Exact adjacency in the original spelling. Positional wildcard lists and regex-dot
+	// counts have different semantics. Do not allocate posting heads for count-only keys.
+	private static final class PairCounts {
+		private static final int SIZE = ASCII_LETTERS * ASCII_LETTERS;
+		private final Charge charge;
+		private final long[] weights = new long[SIZE];
+		private final short[] seen = new short[SIZE];
+
+		private PairCounts(Charge charge) {
+			this.charge = charge;
+		}
+
+		private static PairCounts create(LmdbAdjacencyMemoryAccount account) {
+			var charge = reserve(account, 192L + SIZE * (Long.BYTES + Short.BYTES));
+			if (charge == null) {
+				return null;
+			}
+			try {
+				return new PairCounts(charge);
+			} catch (RuntimeException | Error e) {
+				charge.close();
+				throw e;
+			}
+		}
+
+		private void adjust(int first, int last, short stamp, long delta) {
+			int at = first * ASCII_LETTERS + last;
+			if (seen[at] != stamp) {
+				seen[at] = stamp;
+				weights[at] += delta;
+			}
+		}
+	}
+
 	private long bytes;
 	private boolean compatible = true;
 	private LmdbLexicalAnchors anchors;
@@ -313,6 +350,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			sampling = sampling.fixedFolded(true);
 		}
 		var index = allocate(account, extra, size, sampling, keys <= 128L * MIXED_BUCKETS);
+		if (index != null && keys >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
+			index.enablePairCounts();
+		}
 		if (index != null && sampling.anchors() > 0 && (unicode || !index.outsideLetters && extra.length == 0
 				&& Boolean.getBoolean("rdf4j.lmdb.adjacency.mixedLexicalRegions"))) {
 			try {
@@ -424,9 +464,22 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// A fold borrows immutable blocks by position. Only a fresh build can choose another alphabet.
 	// Start with unrestricted anchors so merge can retain the original coverage and payload directly.
 	LmdbTrigramIndex emptyForFold(LmdbAdjacencyMemoryAccount account) {
-		return hasCoverage()
+		var copy = hasCoverage()
 				? allocate(account, extra, blocks.length, new Sampling(LmdbLexicalAnchors.ALL), outsideLetters)
 				: null;
+		if (copy != null && pairCounts != null) {
+			copy.enablePairCounts();
+		}
+		return copy;
+	}
+
+	private void enablePairCounts() {
+		try {
+			pairCounts = PairCounts.create(account);
+		} catch (RuntimeException | Error failure) {
+			close();
+			throw failure;
+		}
 	}
 
 	// Only the completed same-key fold can reuse the original region coverage, including
@@ -601,6 +654,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	long bytes() {
 		long retained = bytes + anchorBytes() + (digits == null ? 0 : digits.bytes());
+		if (pairCounts != null) {
+			retained += pairCounts.charge.bytes();
+		}
 		if (pendingCharge != null) {
 			retained += pendingCharge.bytes();
 		}
@@ -675,6 +731,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long count(long key) {
+		// Two nonzero six-bit digits cannot alias a longer learned key. Bit 12
+		// distinguishes plain literals from STR on mixed predicates.
+		if (key >>> 13 == 0x6000_0000_0000_0000L >>> 13) {
+			int a = (int) (key >>> 6 & 63) - 1;
+			int b = (int) (key & 63) - 1;
+			return compatible && pairCounts != null && (a | b) >= 0 && a < ASCII_LETTERS && b < ASCII_LETTERS
+					? pairCounts.weights[a * ASCII_LETTERS + b]
+					: -1;
+		}
 		int index = index(key);
 		if (index < 0 || missing[index >>> SHIFT]) {
 			return -1;
@@ -846,6 +911,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return;
 		}
 		if (++stamp == 0) {
+			if (pairCounts != null) {
+				Arrays.fill(pairCounts.seen, (short) 0);
+			}
 			for (int b = 0; b < blocks.length; b++) {
 				if (!borrowed[b] && blocks[b] != null) {
 					Arrays.fill(blocks[b].stampsOrMasks, 0, firstMixedSlot(b), (short) 0);
@@ -858,6 +926,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int c = Character.codePointAt(text, i, units);
 			i += Character.charCount(c);
 			int last = letter(c);
+			if (pairCounts != null && (second | last) >= 0 && second < ASCII_LETTERS && last < ASCII_LETTERS) {
+				pairCounts.adjust(second, last, stamp, delta);
+			}
 			if (first >= 0 && last >= 0) {
 				if (second >= 0) {
 					mark((first * letters + second) * letters + last, id, delta, recordId, false);
@@ -2305,6 +2376,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			compatible = false;
 			return;
 		}
+		// Missing contributions must invalidate the entire aggregate, including known zeros.
+		if (pairCounts != null) {
+			if (part.pairCounts == null) {
+				pairCounts.charge.close();
+				pairCounts = null;
+			} else {
+				for (int i = 0; i < PairCounts.SIZE; i++) {
+					pairCounts.weights[i] += part.pairCounts.weights[i];
+				}
+			}
+		}
 		// Only an exclusive worker transfer preserves the complete digit stream.
 		// A fold that borrows its input must decline until it has its own coverage proof.
 		if (!consume || digitWidth != part.digitWidth || digitSample != null || part.digitSample != null
@@ -2379,6 +2461,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	@Override
 	public void close() {
 		detachSaturation();
+		if (pairCounts != null) {
+			pairCounts.charge.close();
+		}
 		for (Block block : blocks) {
 			if (block != null) {
 				block.release();
@@ -2391,6 +2476,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
+		writeSnapshot(out, false);
+	}
+
+	boolean restoredMixedWeights() {
+		return restoredMixedWeights;
+	}
+
+	void writeSnapshot(LmdbSnapshotOutput out, boolean mixedWeights) throws IOException {
 		out.writeInt(extra.length);
 		for (int code : extra) {
 			out.writeInt(code);
@@ -2449,6 +2542,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			out.writeBoolean(sawFiveDigits);
 			digits.writeSnapshot(out);
 		}
+		out.writeByte(pairCounts == null ? 0 : mixedWeights ? 2 : 1);
+		if (pairCounts != null) {
+			LmdbSnapshotCodec.write(out, pairCounts.weights);
+		}
 	}
 
 	static LmdbTrigramIndex readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account)
@@ -2491,6 +2588,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (result.digitWidth != 0) {
 				result.sawFiveDigits = in.readBoolean();
 				result.digits = LmdbDigitPostings.readSnapshot(in, account, result.digitWidth);
+			}
+			int pairs = in.readUnsignedByte();
+			if (pairs != 0) {
+				LmdbSnapshotCodec.check(result.hasText() && pairs <= 2);
+				result.pairCounts = PairCounts.create(account);
+				if (result.pairCounts == null) {
+					for (int i = 0; i < PairCounts.SIZE; i++) {
+						in.readLong();
+					}
+				} else {
+					LmdbSnapshotCodec.read(in, result.pairCounts.weights);
+					result.restoredMixedWeights = pairs == 2;
+				}
 			}
 			return result;
 		} catch (IOException | RuntimeException | Error failure) {

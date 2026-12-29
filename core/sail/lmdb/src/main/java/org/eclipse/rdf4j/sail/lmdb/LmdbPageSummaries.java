@@ -186,7 +186,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				out.writeInt(source);
 				if (source == slot) {
-					postings.writeSnapshot(out);
+					postings.writeSnapshot(out, plane.changes != null && plane.mixedWeightsProven);
 				}
 				out.writeBoolean(plane.changes != null);
 				if (plane.changes != null) {
@@ -302,7 +302,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (compactStamp != null) {
 				out.writeByte(0);
 			}
-			owner.writeRecovered(out);
+			owner.writeRecovered(out, p.changes != null && p.mixedWeightsProven);
 			any = true;
 		}
 		// The same owner may have both a repaired trigram section and a rank map. Keep
@@ -653,6 +653,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 						repaired.adoptLiteralRanks(source.characters.literalRanks().retain());
 					}
 					restoreLiteralRange(base, slot, source, repaired);
+					// Every stripe was rebuilt with the current root weights and checked by
+					// repair.finish(). Never confer this proof on a borrowed or folded owner.
+					target.mixedWeightsProven = repaired.hasTrigrams() && target.canCountMixed(slot);
 					retained = target.changes == null ? repaired.bytes() : target.changes.bytes();
 				}
 				target.firstSlot = source.firstSlot;
@@ -898,6 +901,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 						var owner = LmdbLexicalChanges.postings(plane);
 						owner.adoptRecovered(pending[i]);
 						pending[i] = null;
+						plane.mixedWeightsProven = owner.restoredMixedWeights() && plane.canCountMixed(i);
 						restoreLiteralRange(base, i, plane, owner);
 					}
 				}
@@ -1144,6 +1148,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			long size;
 			if (in.readBoolean()) {
 				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index, quads);
+				p.mixedWeightsProven = source == slot && index.restoredMixedWeights() && p.canCountMixed(slot);
 				// Reconstruct only an independent literal index with a verified resource exception list.
 				if (index.needsPostings() && (original != null || !LmdbTrigramIndex.unicodeEnabled()
 						|| p.known != p.pages || p.literals == 0 || p.literals == p.pages
@@ -1972,6 +1977,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 		LmdbLanguageHistogram languages;
 		LmdbCharacterSummary characters;
 		LmdbLexicalChanges changes;
+		// A fold may share candidate IDs after a weight transfer. Only this plane owns the proof.
+		boolean mixedWeightsProven;
+
+		private boolean canCountMixed(int slot) {
+			return slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && !sharesCharacters()
+					&& changes != null && changes.onlyBlankNodeExceptions();
+		}
+
 		private final AtomicInteger refs = new AtomicInteger(1);
 		private final Charge directory;
 		private final Block[] blocks;

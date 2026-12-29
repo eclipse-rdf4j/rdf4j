@@ -436,8 +436,8 @@ class LmdbPostingSectionTest {
 		var table = caseTable(earlier);
 		var hash = LmdbSnapshotCodec.sha256();
 		hash.update(table);
-		String rule = LmdbTrigramIndex.unicodeEnabled() ? "RDF4J Unicode window admission v3"
-				: "RDF4J ASCII window admission v2";
+		String rule = LmdbTrigramIndex.unicodeEnabled() ? "RDF4J Unicode weighted pairs v5"
+				: "RDF4J ASCII weighted pairs v4";
 		return hash.digest(rule.getBytes(StandardCharsets.US_ASCII));
 	}
 

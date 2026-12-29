@@ -480,8 +480,15 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 
 	@Override
 	public long trigramCount(long key) {
-		var summary = characters();
-		return summary == null ? -1 : summary.trigram(key);
+		if (basePages() < 0 || LmdbAdjacencyPlane.isOutgoing(plane) || !baseWeightsVisible()) {
+			return -1;
+		}
+		var domain = base.eager(summaryOrdinal(), plane);
+		if (domain == null) {
+			return -1;
+		}
+		return domain.characters != null ? domain.characters.trigram(key)
+				: LmdbLexicalChanges.mixedStringPairCount(domain, key);
 	}
 
 	@Override

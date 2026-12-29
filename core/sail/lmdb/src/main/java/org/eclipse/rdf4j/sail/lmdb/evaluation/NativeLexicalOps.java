@@ -111,20 +111,27 @@ final class NativeLexicalOps {
 	// Three 21-bit Unicode scalars, with the sign bit distinguishing unflagged
 	// regex dot from literal dot. Reserve zero for unsupported operations.
 	long countKey() {
+		return countKey(false);
+	}
+
+	long countKey(boolean str) {
 		// A leading scalar above U+10FFFF cannot collide with an encoded triple. Ten nonzero
 		// six-bit digits preserve length, spelling and case without retaining a query string.
-		if (hasMandatoryTriples() && needle.length <= 10) {
+		boolean pair = pipeline == null && kind == Kind.CONTAINS && needle.length == 2;
+		if (pair || hasMandatoryTriples() && needle.length <= 10) {
 			long digits = 0;
 			for (int c : needle) {
 				int digit = c >= 'a' && c <= 'z' ? c - 'a' + 1
 						: c >= 'A' && c <= 'Z' ? c - 'A' + 27
 								: c >= '0' && c <= '9' ? c - '0' + 53 : 0;
-				if (digit == 0) {
+				if (digit == 0 || pair && digit > 52) {
 					return 0;
 				}
 				digits = (digits << 6) | digit;
 			}
-			return 0x6000000000000000L | digits;
+			// A four-character key has at least 19 significant bits. Separate
+			// literal-only pairs from STR so mixed-domain proofs cannot cross.
+			return 0x6000000000000000L | digits | (pair && !str ? 1L << 12 : 0);
 		}
 		if (pipeline != null || needle.length != 3 || kind != Kind.CONTAINS && kind != Kind.DOT) {
 			return 0;

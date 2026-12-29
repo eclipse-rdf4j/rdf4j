@@ -368,7 +368,7 @@ final class LmdbNativeLexicalPageBounds {
 		var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter),
 				pattern.o.slot);
 		var operation = filter == null ? null : filter.pageOperation();
-		long key = operation == null ? 0 : operation.countKey();
+		long key = operation == null ? 0 : operation.countKey(filter.str());
 		if (key != 0 && results.getFirst().getValue(name) instanceof Literal count) {
 			publishTrigram(row, pattern.p.constant, key, count.integerValue());
 		}
@@ -490,7 +490,7 @@ final class LmdbNativeLexicalPageBounds {
 				var condition = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(start.filter()),
 						slot);
 				var operation = condition == null ? null : condition.pageOperation();
-				long key = operation == null ? 0 : operation.countKey();
+				long key = operation == null ? 0 : operation.countKey(condition.str());
 				double rejectedRows = 0;
 				if (key != 0) {
 					long hits = labels.trigramCount(key);
@@ -732,7 +732,7 @@ final class LmdbNativeLexicalPageBounds {
 				: null;
 		var operation = filter == null ? null : filter.pageOperation();
 		var measure = operation == null ? null : operation.characterMeasure();
-		long trigram = operation == null ? 0 : operation.countKey();
+		long trigram = operation == null ? 0 : operation.countKey(filter.str());
 		boolean postings = operation != null && operation.hasMandatoryTriples();
 		var recipe = !bySubject && input.filterMask == 1L << slot
 				? LmdbNativeLexicalCandidates.recipe(input.filter, slot, row, pattern.p.constant)

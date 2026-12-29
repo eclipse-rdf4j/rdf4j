@@ -58,8 +58,8 @@ final class LmdbSnapshotFiles {
 	// Bump when any logical proof, lexical transformation or physical encoding changes.
 	private static final int FORMAT = 9;
 	// Regular and Unicode postings are both current, selectable feature sets.
-	private static final int POSTING_VERSION = 2;
-	private static final int UNICODE_POSTING_VERSION = 3;
+	private static final int POSTING_VERSION = 4;
+	private static final int UNICODE_POSTING_VERSION = 5;
 	// A typed repair companion. Primary descriptors retain the existing ordinary posting ABI.
 	private static final int COMPACT_COMPANION_VERSION = 0x434d5002;
 	static final int HEADER = 16 << 10;
@@ -828,8 +828,8 @@ final class LmdbSnapshotFiles {
 	// by recording only deviations from identity and transitions in letter membership.
 	private static final class PostingSemantics {
 		private static final byte[] CASE_TABLE = fingerprint();
-		private static final byte[] ASCII_STAMP = windowFingerprint("RDF4J ASCII window admission v2");
-		private static final byte[] UNICODE_STAMP = windowFingerprint("RDF4J Unicode window admission v3");
+		private static final byte[] ASCII_STAMP = windowFingerprint("RDF4J ASCII weighted pairs v4");
+		private static final byte[] UNICODE_STAMP = windowFingerprint("RDF4J Unicode weighted pairs v5");
 		private static final byte[] COMPACT_STAMP = compactFingerprint();
 
 		private static byte[] stamp(int version) {

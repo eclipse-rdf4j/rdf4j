@@ -12,9 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
 import java.io.ByteArrayInputStream;
@@ -42,6 +44,62 @@ class LmdbEarlyNativeTrigramTest {
 	private static final char[] TEXT = "CoM".toCharArray();
 	private static final long FOLDED_AAA = 0x5000_0000_0061_6161L;
 	private static final long FOLDED_COM = 0x5000_0000_0063_6f6dL;
+
+	private static final long PAIR_BYTES = 192L + 52 * 52 * (Long.BYTES + Short.BYTES);
+
+	@Test
+	void pairAllocationFailureRefundsNewDirectories() {
+		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+		try (var original = worker(account, LARGE, 0, "")) {
+			long retained = account.totalChargedBytes();
+			doThrow(new IllegalStateException("pair charge")).when(account).tryChargeSearch(PAIR_BYTES);
+			assertThatThrownBy(() -> worker(account, LARGE, 0, "")).hasMessage("pair charge");
+			assertThat(account.totalChargedBytes()).isEqualTo(retained);
+			assertThatThrownBy(() -> original.emptyForFold(account)).hasMessage("pair charge");
+			assertThat(account.totalChargedBytes()).isEqualTo(retained);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void refusedPairWeightsDeclineAfterMerge() {
+		var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
+		try (var complete = worker(account, LARGE, 0, "")) {
+			doReturn(null).when(account).tryChargeSearch(PAIR_BYTES);
+			try (var partial = worker(account, LARGE, 0, "")) {
+				complete.add(1, TEXT, 3, 4);
+				partial.add(2, TEXT, 3, 3);
+				complete.merge(partial);
+				assertThat(complete.count(0x6000_0000_0000_0000L | (29 << 6) | 15)).isNegative();
+				assertThat(complete.count(FOLDED_COM)).isEqualTo(7);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void countsAdjacentPairsOncePerWeightedRoot() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		long er = 0x6000_0000_0000_0000L | (5 << 6) | 18;
+		try (var left = worker(account, LARGE, 0, ""); var right = worker(account, LARGE, 0, "")) {
+			left.add(1, "er".toCharArray(), 2, 3);
+			left.add(2, "erer".toCharArray(), 4, 5);
+			left.add(3, "e.r".toCharArray(), 3, 7);
+			right.add(4, "ER".toCharArray(), 2, 11);
+			right.add(5, "Жer".toCharArray(), 3, 13);
+			left.merge(right);
+			assertThat(left.count(er)).isEqualTo(21);
+			assertThat(left.count(er + 1)).isZero();
+			assertThat(left.candidates(er, new long[8])).isNegative();
+			try (var fold = left.emptyForFold(account)) {
+				fold.merge(left);
+				fold.adjust(2, "erer".toCharArray(), 4, -4, false);
+				assertThat(fold.count(er)).isEqualTo(17);
+				assertThat(left.count(er)).isEqualTo(21);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void extraSamplingRoomPreservesFundedFoldedStream() {
@@ -506,6 +564,8 @@ class LmdbEarlyNativeTrigramTest {
 		try (var file = FileChannel.open(payload);
 				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
 				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			// "Co" with original case. The count is independent of the folded candidate list.
+			assertThat(restored.count(0x6000_0000_0000_0000L | (29 << 6) | 15)).isEqualTo(BATCH + 1L);
 			assertThat(restored.candidateBatches("com", true, null)).isNotNull();
 			assertThat(nativeBytes(account)).isZero();
 		}
