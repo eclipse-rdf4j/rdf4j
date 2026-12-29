@@ -6287,10 +6287,10 @@ final class LmdbWildcardPredicateBatch {
 							if (inputPredicate != UNKNOWN && inputPredicate != predicate) {
 								continue;
 							}
-							matched[physical >>> 6] |= 1L << (physical & 63);
-							markRoutedPlaneMatched();
-							emitMultiplicity(physical, predicate, runSize);
-							return true;
+							if (tryEmitMultiplicity(physical, predicate, runSize)) {
+								markRoutedPlaneMatched();
+								return true;
+							}
 						}
 						advanceRoutedIncidence();
 						continue;
@@ -6411,13 +6411,14 @@ final class LmdbWildcardPredicateBatch {
 				}
 				if (multiplicityOnly) {
 					long statementCount = runSize;
-					matched[physical >>> 6] |= 1L << (physical & 63);
+					advanceLane();
+					if (!tryEmitMultiplicity(physical, predicate, statementCount)) {
+						continue;
+					}
 					if (!planeMatched) {
 						planeMatched = true;
 						PREDICATES_MATCHED.incrementAndGet();
 					}
-					advanceLane();
-					emitMultiplicity(physical, predicate, statementCount);
 					return true;
 				}
 				while (true) {
@@ -6503,13 +6504,22 @@ final class LmdbWildcardPredicateBatch {
 			multiplicity = leftWeights[physical];
 		}
 
-		private void emitMultiplicity(int physical, long predicate, long statementCount) {
+		private boolean tryEmitMultiplicity(int physical, long predicate, long statementCount) {
 			leftBatch.copyToRow(physical, row.slots);
+			// A named constant fixes the lookup key but still has to join with, or supply, its visible binding.
+			Term root = bySubject ? right.s : right.o;
+			if (root.bindConstant && !bind(root, root.constant, row.slots, preservedMask)
+					&& !root.agreesWithBoundSlot(row)) {
+				row.recomputeBoundMask();
+				return false;
+			}
 			if (!bind(right.p, predicate, row.slots, preservedMask)) {
 				throw new IllegalStateException("qualified correlated wildcard predicate could not be rebound");
 			}
 			row.recomputeBoundMask();
 			multiplicity = Math.multiplyExact(leftWeights[physical], statementCount);
+			matched[physical >>> 6] |= 1L << (physical & 63);
+			return true;
 		}
 
 		@Override
