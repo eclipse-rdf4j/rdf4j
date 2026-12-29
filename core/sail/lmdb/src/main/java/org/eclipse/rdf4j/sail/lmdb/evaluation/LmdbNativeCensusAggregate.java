@@ -264,7 +264,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				}
 				boolean reduceShards = canReduceGraphShard(requiredIds);
 				while (true) {
-					boolean shard = reduceShards && advanceShard(pages);
+					int contributions = reduceShards ? advanceKindShard(pages, null) : 0;
+					boolean shard = reduceShards && (contributions > 0 || advanceShard(pages));
 					if (!shard && !pages.advance()) {
 						break;
 					}
@@ -281,8 +282,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					}
 					allRowsSelected &= common;
 					if (shard) {
-						updatesPayload++;
-						updatesDomain++;
+						updatesPayload += Math.max(1, contributions);
+						updatesDomain += Math.max(1, contributions);
 						reducedIfPayload = true;
 						reducedIfDomain = true;
 						continue;
@@ -346,6 +347,16 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 
 	private boolean canReduceGraphShard(int requiredIds) {
 		return (requiredIds & ((1 << S) | (1 << O))) == 0;
+	}
+
+	private int advanceKindShard(AdjacencyPageCursor pages, long[] weights) {
+		boolean rows = (kindMask & (1 << S)) != 0;
+		boolean neighbors = (kindMask & (1 << O)) != 0;
+		// With a uniform subject kind each object weight is also an exact joint weight.
+		if (neighbors) {
+			return pages.tryAdvanceTermKindShard(TermKindColumn.NEIGHBOR, rows, weights);
+		}
+		return rows ? pages.tryAdvanceTermKindShard(TermKindColumn.ROW, false, weights) : 0;
 	}
 
 	private boolean advanceShard(AdjacencyPageCursor pages) {
@@ -1005,14 +1016,23 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					}
 					boolean reduceShards = excluded == null && canReduceGraphShard(requiredIds);
 					while (true) {
-						if (reduceShards && advanceShard(pages)) {
+						int contributions = reduceShards ? advanceKindShard(pages, graphIds) : 0;
+						if (reduceShards && (contributions > 0 || advanceShard(pages))) {
 							checkCancelled(cancellation);
 							ids[C] = pages.commonContext();
 							boolean selected = acceptsContext(ids[C]);
 							if (telemetry != null) {
 								telemetry.uniformShard(selected);
 							}
-							if (selected) {
+							if (selected && contributions > 0) {
+								boolean objects = (kindMask & (1 << O)) != 0;
+								ids[S] = objects && (kindMask & (1 << S)) != 0 ? pages.firstRow() : UNKNOWN;
+								ids[O] = UNKNOWN;
+								collector.acceptHeaderKinds(ids, !objects, graphIds);
+								if (telemetry != null) {
+									telemetry.kindCountHeader(contributions);
+								}
+							} else if (selected) {
 								ids[S] = (kindMask & (1 << S)) != 0 ? pages.firstRow() : UNKNOWN;
 								ids[O] = (kindMask & (1 << O)) != 0 ? pages.firstNeighbor() : UNKNOWN;
 								collector.accept(ids, pages.quadCount());

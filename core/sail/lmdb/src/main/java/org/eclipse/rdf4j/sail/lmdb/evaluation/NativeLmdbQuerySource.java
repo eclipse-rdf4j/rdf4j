@@ -2182,6 +2182,17 @@ public interface NativeLmdbQuerySource {
 			}
 
 			/**
+			 * Consume one complete common-context shard and return its nonempty term-kind count, or zero without
+			 * advancing. On success fill weights by IRI, literal and blank-node kind index unless null for pricing.
+			 * Common context and quad count are available. Requiring uniform rows also proves one subject kind and
+			 * makes firstRow() available as its witness.
+			 */
+			@InternalUseOnly
+			default int tryAdvanceTermKindShard(TermKindColumn column, boolean requireUniformRows, long[] weights) {
+				return 0;
+			}
+
+			/**
 			 * Classify the minimum and maximum ordered integer root IDs. Return the number of consumed pages, negative
 			 * for rejection and positive for an exact count with firstRow() as witness. Zero declines without
 			 * advancing. Only an unrestricted reduction may consume the count.

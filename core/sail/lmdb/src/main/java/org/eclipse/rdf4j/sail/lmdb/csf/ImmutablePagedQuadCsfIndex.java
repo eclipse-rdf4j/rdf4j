@@ -6972,6 +6972,20 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return true;
 		}
 
+		/** Consume a complete common-context shard only when one column accounts for every quad. */
+		@InternalUseOnly
+		public int tryAdvanceTermKindShard(boolean rows, boolean requireUniformRows, long[] weights) {
+			CsfShard shard = completeShard();
+			if (shard == null || requireUniformRows && !shard.uniformKinds(true, false)) {
+				return 0;
+			}
+			int contributions = shard.kindWeights(rows, weights);
+			if (contributions > 0) {
+				consumeShard(shard);
+			}
+			return contributions;
+		}
+
 		/** Number of physical shards covered by the last successful range classification. */
 		@InternalUseOnly
 		public int consumedShardCount() {
@@ -7167,7 +7181,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long firstRoot() {
 			if (shardReady) {
 				ensureOwnerOpen();
-				return current.pageFirstRow(page);
+				return page == 0 ? current.firstRow() : current.pageFirstRow(page);
 			}
 			ensurePageReady();
 			return current.pageFirstRow(page);

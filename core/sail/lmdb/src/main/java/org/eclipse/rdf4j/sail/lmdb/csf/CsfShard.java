@@ -32,7 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 final class CsfShard {
 
 	static final int MAX_PAGES = 4096;
-	static final long MODELED_JAVA_BYTES = 208;
+	static final long MODELED_JAVA_BYTES = 256;
 
 	private static final int MAGIC = 0x53435346; // SCSF
 	private static final int VERSION = 6;
@@ -87,6 +87,13 @@ final class CsfShard {
 	private final int pageCount;
 	private final long rowCount;
 	private final long quadCount;
+	private final boolean commonGraph;
+	private final long graphId;
+	private final int uniformTerms;
+	private final long rowIris;
+	private final long rowLiterals;
+	private final long neighborIris;
+	private final long neighborLiterals;
 	final long integerLow;
 	final long integerHigh;
 	private final long firstRow;
@@ -133,19 +140,75 @@ final class CsfShard {
 			// These fields and all directory summaries were sealed before the image was written.
 			integerLow = low;
 			integerHigh = high;
-			return;
-		}
-		UnsafeAccess.putIntLE(address + INTEGER_ROWS_AT, integerGroups());
-		if (integerRunEnd(0) == pageCount) {
-			var total = new CsfIntegerSum();
-			for (int page = 0; page < pageCount; page++) {
-				addPage(total, page);
-			}
-			integerLow = total.low;
-			integerHigh = total.high;
 		} else {
-			integerLow = integerHigh = 0;
+			UnsafeAccess.putIntLE(address + INTEGER_ROWS_AT, integerGroups());
+			if (integerRunEnd(0) == pageCount) {
+				var total = new CsfIntegerSum();
+				for (int page = 0; page < pageCount; page++) {
+					addPage(total, page);
+				}
+				integerLow = total.low;
+				integerHigh = total.high;
+			} else {
+				integerLow = integerHigh = 0;
+			}
+			writeGraphProof();
 		}
+		commonGraph = UnsafeAccess.getIntLE(address + UNIFORM_GRAPH_AT) != 0;
+		graphId = UnsafeAccess.getLongLE(address + GRAPH_AT);
+		uniformTerms = UnsafeAccess.getIntLE(address + UNIFORM_KINDS_AT);
+		// Keep the two marginals separate. Neither tells us how subject and object kinds correlate.
+		long ri = 0, rl = 0, ni = 0, nl = 0;
+		boolean rows = commonGraph, neighbors = commonGraph;
+		for (int page = 0; page < pageCount && (rows || neighbors); page++) {
+			int quads = summaryInt(page, CompactCsfPageFormat.QUAD_COUNT_AT);
+			if (rows) {
+				// Integer pages reuse the row counters for their sum.
+				if (integerPage(page)) {
+					rl += quads;
+				} else {
+					int iris = summaryInt(page, KIND_COUNTS);
+					int literals = summaryInt(page, KIND_COUNTS + 4);
+					rows = completeKinds(quads, iris, literals, summaryInt(page, KIND_COUNTS + 8));
+					ri += iris;
+					rl += literals;
+				}
+			}
+			if (neighbors) {
+				int iris = summaryInt(page, KIND_COUNTS + 12);
+				int literals = summaryInt(page, KIND_COUNTS + 16);
+				neighbors = completeKinds(quads, iris, literals, summaryInt(page, KIND_COUNTS + 20));
+				ni += iris;
+				nl += literals;
+			}
+		}
+		rowIris = rows ? ri : -1;
+		rowLiterals = rl;
+		neighborIris = neighbors ? ni : -1;
+		neighborLiterals = nl;
+	}
+
+	private static boolean completeKinds(int quads, int iris, int literals, int blanks) {
+		// A missing contribution (e.g. a triple term) cannot be attributed to blank nodes.
+		return iris >= 0 && literals >= 0 && blanks >= 0 && (long) iris + literals + blanks == quads;
+	}
+
+	int kindWeights(boolean rows, long[] weights) {
+		long iris = rows ? rowIris : neighborIris;
+		if (iris < 0) {
+			return 0;
+		}
+		long literals = rows ? rowLiterals : neighborLiterals;
+		long blanks = quadCount - iris - literals;
+		if (weights != null) {
+			weights[ValueIds.TERM_KIND_IRI] = iris;
+			weights[ValueIds.TERM_KIND_LITERAL] = literals;
+			weights[ValueIds.TERM_KIND_BNODE] = blanks;
+		}
+		return (iris > 0 ? 1 : 0) + (literals > 0 ? 1 : 0) + (blanks > 0 ? 1 : 0);
+	}
+
+	private void writeGraphProof() {
 		long graph = summaryLong(0, CompactCsfPageFormat.COMMON_CONTEXT_AT);
 		int rowKind = ValueIds.termKind(firstRow);
 		int neighborKind = ValueIds.termKind(summaryLong(0, FIRST_NEIGHBOR));
@@ -224,15 +287,15 @@ final class CsfShard {
 	boolean uniformKinds(boolean rows, boolean neighbors) {
 		int needed = (rows ? CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND : 0)
 				| (neighbors ? CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND : 0);
-		return (UnsafeAccess.getIntLE(address + UNIFORM_KINDS_AT) & needed) == needed;
+		return (uniformTerms & needed) == needed;
 	}
 
 	boolean hasCommonContext() {
-		return UnsafeAccess.getIntLE(address + UNIFORM_GRAPH_AT) != 0;
+		return commonGraph;
 	}
 
 	long commonContext() {
-		return UnsafeAccess.getLongLE(address + GRAPH_AT);
+		return graphId;
 	}
 
 	static long nativeBytesFor(int pageCount, long pageCapacityBytes) {

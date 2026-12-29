@@ -1542,6 +1542,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		}
 
 		@Override
+		public int tryAdvanceTermKindShard(TermKindColumn column, boolean requireUniformRows, long[] weights) {
+			return overlay == null
+					? delegate.tryAdvanceTermKindShard(column == TermKindColumn.ROW, requireUniformRows, weights)
+					: 0;
+		}
+
+		@Override
 		public boolean tryAdvanceCommonContextShard(boolean rows, boolean neighbors) {
 			return overlay == null && delegate.tryAdvanceCommonContextShard(rows, neighbors);
 		}
