@@ -16,6 +16,7 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
@@ -1453,7 +1454,13 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		private long memoryOffset;
 		private long segments;
 		private Path file;
-		private FileChannel output;
+		/**
+		 * Deliberately not a {@link FileChannel}. An interrupt closes an interruptible channel under its owner, and
+		 * cancellation is exactly when the owning transaction must still truncate this file back to its committed
+		 * prefix. Spilling is a bounded local write, so it leaves the interrupt for the caller's own cancellation
+		 * points.
+		 */
+		private RandomAccessFile output;
 		private FileChannel inputChannel;
 		private boolean validated;
 		private long count;
@@ -1597,10 +1604,10 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		private void spoolCommittedPrefix() throws IOException {
 			materializeCommittedPrefix();
 			if (output == null) {
-				output = FileChannel.open(file, StandardOpenOption.WRITE);
+				output = openOutput(false);
 			}
-			output.truncate(committedCount * Long.BYTES);
-			forceStream(output, file);
+			truncateOutput();
+			forceStream(output.getChannel(), file);
 			output.close();
 			output = null;
 			closeInput();
@@ -1620,20 +1627,17 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 					Files.createDirectories(directory);
 					if (file == null) {
 						file = directory.resolve(UUID.randomUUID() + ".ids");
-						output = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+						output = openOutput(true);
 					} else {
-						output = FileChannel.open(file, StandardOpenOption.WRITE);
+						output = openOutput(false);
 					}
 				}
-				output.position((count - size) * Long.BYTES);
+				output.seek((count - size) * Long.BYTES);
 				for (Segment segment = head; segment != null; segment = segment.next) {
 					// Do not mutate committed in-memory prefixes until every write succeeds. Rollback must still
 					// be able to retain an earlier checkpoint after a partially written first spill.
-					ByteBuffer data = segment.data.duplicate();
-					data.flip();
-					while (data.hasRemaining()) {
-						output.write(data);
-					}
+					ByteBuffer data = segment.data;
+					output.write(data.array(), data.arrayOffset(), data.position());
 				}
 			} catch (IOException failure) {
 				if (firstSpill) {
@@ -1670,8 +1674,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		public void clear() {
 			try {
 				if (output != null) {
-					output.truncate(committedCount * Long.BYTES);
-					output.position(committedCount * Long.BYTES);
+					truncateOutput();
 				}
 				if (file == null) {
 					long remaining = committedCount - memoryOffset;
@@ -1793,6 +1796,23 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 				}
 			}
 			readSegment = null;
+		}
+
+		private RandomAccessFile openOutput(boolean create) throws IOException {
+			if (create) {
+				Files.createFile(file);
+			} else if (!Files.isRegularFile(file)) {
+				throw new NoSuchFileException(file.toString());
+			}
+			return new RandomAccessFile(file.toFile(), "rw");
+		}
+
+		/** Never extends a short stream, which the worker must still reject as partial. Every spill seeks first. */
+		private void truncateOutput() throws IOException {
+			long committedBytes = committedCount * Long.BYTES;
+			if (output.length() > committedBytes) {
+				output.setLength(committedBytes);
+			}
 		}
 
 		private void closeOutput() {

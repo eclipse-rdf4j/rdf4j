@@ -293,6 +293,10 @@ class LmdbParallelOpenResultCommitTest {
 		AtomicInteger commits = new AtomicInteger();
 		try (ExecutorService readers = Executors.newFixedThreadPool(2)) {
 			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+			// A query gets no workers while a commit is being written, so on a slow machine two seconds may pass
+			// without
+			// a parallel one. Both readers then go on until there is one.
+			long parallelDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
 			// Each reader asks for a commit in the middle of its own result. It lands anywhere in the other result.
 			Callable<Void> reader = () -> {
 				do {
@@ -306,7 +310,8 @@ class LmdbParallelOpenResultCommitTest {
 						assertThat(rows).hasSize(3 * RINGS + 3).doesNotHaveDuplicates();
 						commit.get(COMMIT_LIMIT_SECONDS, TimeUnit.SECONDS);
 					}
-				} while (System.nanoTime() < deadline);
+				} while (System.nanoTime() < deadline || (plan.parallelRuns.getAsLong() == parallelRuns
+						&& System.nanoTime() < parallelDeadline));
 				return null;
 			};
 			for (Future<Void> future : readers.invokeAll(List.of(reader, reader))) {

@@ -760,8 +760,7 @@ final class LmdbNativeOrderPlanner {
 			LeftJoinPlan join = (LeftJoinPlan) plan;
 			NativeOrderedPlan left = best(join.left, requested, row, groupDrivers);
 			return new NativeOrderedPlan(
-					new LeftJoinPlan(left.plan, join.right, join.lexicalSharedSlots, join.lexicalHashKeys,
-							join.lexicalProblemSlots),
+					join.withArms(left.plan, join.right),
 					expansionOrder(left.order, left.plan, join.right.producedMask()));
 		}
 		if (plan instanceof MinusPlan) {

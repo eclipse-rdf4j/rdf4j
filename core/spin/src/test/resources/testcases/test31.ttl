@@ -18,17 +18,17 @@ WHERE {
         sp:where ([ sp:object _:age ;
                     sp:predicate ex:age ;
                     sp:subject spin:_this
+                  ] [ a sp:Minus ;
+				    sp:elements ([ sp:subject spin:_this ;
+				                   sp:predicate rdf:type ;
+				                   sp:object  ex:Student ;
+				                 ])
                   ] [ a       sp:Filter ;
 	               	sp:expression
                   		[ a sp:gt;
                   			sp:arg1 _:age ;
                   			sp:arg2 25
                   		]
-        	      ] [ a sp:Minus ;
-				    sp:elements ([ sp:subject spin:_this ;
-				                   sp:predicate rdf:type ;
-				                   sp:object  ex:Student ;
-				                 ])
                   ]) ;
       ].
 

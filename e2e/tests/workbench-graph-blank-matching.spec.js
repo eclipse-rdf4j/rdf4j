@@ -318,8 +318,9 @@ test('more than fifty pairs come a page at a time, and only the page in view is 
 	// n0 has a second statement in the text, which the repository does not have.
 	await expect(pairRows(page).nth(0).getByRole('cell').nth(REPOSITORY_CELL)).toHaveText(/1 of 2 statements already there$/);
 	await expect(pairRows(page).nth(49).getByRole('cell').nth(REPOSITORY_CELL)).toHaveText(/1 of 1 statement already there$/);
-	// What the repository's nodes are was read for those fifty, in one query.
-	const glimpses = () => queries.filter((query) => query.startsWith('SELECT ?at ?p ?o'));
+	// What the repository's nodes are was read for those fifty, in one query. A row that the pointer comes to rest on is
+	// compared, which asks about its one node in the same form: that is not a lookup of the page.
+	const glimpses = () => queries.filter((query) => query.startsWith('SELECT ?at ?p ?o') && query.includes('} UNION {'));
 	expect(glimpses()).toHaveLength(1);
 	expect(glimpses()[0]).not.toContain('<_:n50>');
 
