@@ -1280,7 +1280,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			var longer = selectLonger(needle, checkpoint, anchors == 0 ? visible : null,
 					anchors > 0 && large[0].extended());
 			if (longer != null && !longer.needsRepair()) {
-				var source = longer.open();
+				var source = longer.open(visible);
 				// selectLonger replaces the initial choice only when a mixed profile wins.
 				if (longer.belongsTo(mixedRegions)) {
 					LmdbPostingTelemetry.profileChoice(source);
@@ -1298,7 +1298,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (anchors > 0) {
 				var window = cheaperWindow(needle, large[0], checkpoint);
 				if (window != null) {
-					return LmdbPostingTelemetry.profileChoice(window.selection().open());
+					return LmdbPostingTelemetry.profileChoice(window.selection().open(visible));
 				}
 			}
 			var mixed = anchors == 0 && mixedRegions != null ? mixedRegions.select(needle, checkpoint, visible) : null;

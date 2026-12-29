@@ -1765,10 +1765,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 
 		ToIntFunction<long[]> open() {
+			return open(visible);
+		}
+
+		// A complete window can use the caller's range proof even if selected without a
+		// visibility walk. Incomplete windows still need the original repair domain.
+		ToIntFunction<long[]> open(VisibleRange proof) {
 			if (!needsRepair()) {
 				var packed = packedChoice(keys, Long.MAX_VALUE);
-				return packed == null ? matches(keys, checkpoint, null, visible)
-						: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint, unicodeRange(visible)));
+				return packed == null ? matches(keys, checkpoint, null, proof)
+						: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint, unicodeRange(proof)));
 			}
 			// Finish before returning a cursor so a failed visit never restarts partial output.
 			var repair = new Repair();

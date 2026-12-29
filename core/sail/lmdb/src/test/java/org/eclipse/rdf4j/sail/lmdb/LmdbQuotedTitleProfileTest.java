@@ -21,6 +21,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
+import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -47,6 +48,107 @@ class LmdbQuotedTitleProfileTest {
 	private static final String SAMPLED = "«The";
 	private static final String PREFIX = "\"Th";
 	private static final int COMMON = 65_537;
+
+	@Test
+	void pricedPrefixSkipsOnlyProvenGroupsBeforeReadingSegments() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 262_144)) {
+			int width = 1 << 14;
+			for (int i = 1; i <= COMMON; i++) {
+				// Each full group has a prefix-only decoy. Only the final group has a match.
+				add(index, i, i % width == 1 && i < COMMON ? "\"Thing other!" : "other!");
+			}
+			add(index, COMMON + 1, QUOTED);
+			index.sealWorker();
+			index.finishPublication();
+			assertEquals(5, index.profile(QUOTED, false).maximumIds());
+			int[] polls = new int[2];
+			var batch = new long[8];
+			var baseline = index.candidateBatches(QUOTED, false, () -> polls[0]++);
+			assertEquals(5, baseline.applyAsInt(batch));
+			int[] groups = new int[1];
+			var proof = new LmdbTrigramIndex.FrameRange() {
+				@Override
+				public boolean visit(long first, long last, LongConsumer accept) {
+					throw new AssertionError("No repair");
+				}
+
+				@Override
+				public boolean excludes(long first, long last) {
+					groups[0]++;
+					return last < id(COMMON);
+				}
+			};
+			var stream = index.candidateBatches(QUOTED, false, () -> polls[1]++, proof);
+			int count = stream.applyAsInt(batch);
+			assertEquals(1, count);
+			assertEquals(id(COMMON + 1), batch[0]);
+			assertEquals(0, stream.applyAsInt(batch));
+			assertEquals(4, groups[0]);
+			assertTrue(polls[1] * 2 < polls[0]);
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void denseMixedProofAndSingleSeparatorControl() {
+		for (boolean dense : List.of(true, false)) {
+			var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+			var sample = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL, 0).fixedFolded(true);
+			try (var index = LmdbTrigramIndex.create(account, sample, 262_144, LmdbTrigramIndex.Alphabet.of(""),
+					false)) {
+				int width = 1 << 14;
+				String needle = dense ? "state-the" : "ation-the";
+				for (int i = 1; i <= COMMON; i++) {
+					add(index, i, (dense ? i % 4 == 0 : i == width || i == 2 * width - 1) ? needle
+							: needle.replace('-', '.'));
+				}
+				if (!dense) {
+					// Force the large-region price directory and keep two bounded folded streams.
+					for (int i = 5; i <= 270; i++) {
+						add(index, i * width, "ation.the");
+					}
+					for (int i = 1; i <= 8192; i++) {
+						add(index, 271 * width + i, "xyzq");
+					}
+				}
+				index.sealWorker();
+				index.finishPublication();
+				// Dense groups all remain possible. Only the two sparse hits share one group.
+				int[] ranges = new int[2];
+				int[] polls = new int[2];
+				for (int mode = 0; mode <= 1; mode++) {
+					int pass = mode;
+					var proof = new LmdbTrigramIndex.FrameRange() {
+						@Override
+						public boolean visit(long first, long last, LongConsumer accept) {
+							throw new AssertionError("No repair");
+						}
+
+						@Override
+						public boolean excludes(long first, long last) {
+							ranges[pass]++;
+							return !dense && (last < id(width) || first > id(2 * width - 1));
+						}
+					};
+					var stream = index.candidateBatches(needle, true, () -> polls[pass]++, pass == 0 ? null : proof);
+					var batch = new long[257];
+					int count = 0;
+					for (int n; (n = stream.applyAsInt(batch)) > 0;) {
+						for (int i = 0; i < n; i++) {
+							count++;
+							assertEquals(id(dense ? count * 4 : count == 1 ? width : 2 * width - 1), batch[i]);
+						}
+					}
+					assertEquals(dense ? 16384 : 2, count);
+				}
+				assertTrue(ranges[1] >= 4);
+				assertTrue(dense ? polls[1] == polls[0] + ranges[1] : polls[1] < polls[0]);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
 
 	@Test
 	void pricesClippedLongAnchorWithoutCertifyingACeiling() {
