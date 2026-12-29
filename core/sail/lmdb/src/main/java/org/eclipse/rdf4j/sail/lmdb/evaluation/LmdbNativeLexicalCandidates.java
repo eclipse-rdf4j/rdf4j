@@ -2681,29 +2681,41 @@ final class LmdbNativeLexicalCandidates {
 			if (probes + evaluations * filterCost >= startup) {
 				return null;
 			}
-			return new Startup(checks, probes, filterCost, startup, rows == subjects);
+			return new Startup(checks, probes, filterCost, startup, rows, subjects);
 		}
 
-		private record Startup(long checks, double probes, double filterCost, double budget, boolean unit) {
+		private record Startup(long checks, double probes, double filterCost, double budget, long rows,
+				long subjects) {
+			// Charge both the optional degree check and the eventual probes, as in the skew fallback.
+			double threshold() {
+				return (budget - 2 * probes) / filterCost;
+			}
+
+			boolean prefersBound(RowState row, long predicate) {
+				if (rows == subjects) {
+					return true;
+				}
+				double threshold = threshold();
+				// Even if every selected quad names the same subject, its degree cannot consume
+				// the rows required by other subjects. Consult the snapshot squares only on a tie or worse.
+				return threshold > 0 && ((double) checks * (rows - subjects + 1) < threshold
+						|| (double) checks * LmdbNativeAdjacencyOverlap.subjectDegreeCeiling(row, predicate,
+								rows, subjects) < threshold);
+			}
 		}
 
 		boolean preferBoundLabels(RowState row) throws IOException {
 			var estimate = startup(row);
-			if (estimate == null || estimate.unit) {
-				return estimate != null;
-			}
-			long checks = estimate.checks;
-			double startup = estimate.budget;
-			double filterCost = estimate.filterCost;
-			double probes = estimate.probes;
-			// A rare type can select a subject with thousands of labels. Only inspect the
-			// tiny driver admitted above. Charge both this check and the eventual probes.
-			double cost = 2 * probes;
-			if (cost >= startup) {
+			if (estimate == null) {
 				return false;
 			}
-			double threshold = (startup - cost) / filterCost;
-			return selectedLabelRows(row, checks, threshold) < threshold;
+			if (estimate.prefersBound(row, labels.p.constant)) {
+				return true;
+			}
+			// A rare type can select a subject with thousands of labels. Only inspect the
+			// tiny driver admitted above when the population permits this much skew.
+			double threshold = estimate.threshold();
+			return threshold > 0 && selectedLabelRows(row, estimate.checks, threshold) < threshold;
 		}
 
 		// Stop at the break-even point. Missing information must favor neither
@@ -2719,13 +2731,19 @@ final class LmdbNativeLexicalCandidates {
 				if (handle <= 0 || selected.size(handle) != checks) {
 					return Double.NaN;
 				}
+				long previous = 0;
+				long degree = 0;
 				for (int i = 0; i < checks && rows < threshold; i++) {
 					row.cancellation.poll(i);
 					long subject = selected.neighborInContextSpan(handle, i);
-					long degree = row.source.exactDegree(labels.p.constant, subject, true).orElse(-1L);
-					if (degree < 0) {
-						return Double.NaN;
+					if (i == 0 || subject != previous) {
+						degree = row.source.exactDegree(labels.p.constant, subject, true).orElse(-1L);
+						if (degree < 0) {
+							return Double.NaN;
+						}
+						previous = subject;
 					}
+					// Repeated contexts still multiply the filter work.
 					rows += degree;
 				}
 				return rows;
@@ -2990,15 +3008,18 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var estimate = startup(row);
 			if (estimate != null) {
-				if (!estimate.unit && estimate.probes * 2 < estimate.budget) {
+				if (estimate.prefersBound(row, labels.p.constant)) {
+					LmdbNativeStrategyPreview.direct("lexical access", "ordinary row offers",
+							estimate.rows == estimate.subjects
+									? "Unit-degree bound subject probes cost less than posting startup"
+									: "Bound subject probes cost less than posting startup at maximum degree",
+							null);
+					return null;
+				}
+				if (estimate.threshold() > 0) {
 					LmdbNativeStrategyPreview.runtime("lexical access",
 							List.of("LEXICAL_CANDIDATES", "bound subject probes"),
 							"Selected subject degrees must be checked at execution");
-					return null;
-				}
-				if (estimate.unit) {
-					LmdbNativeStrategyPreview.direct("lexical access", "ordinary row offers",
-							"Unit-degree bound subject probes cost less than posting startup", null);
 					return null;
 				}
 			}

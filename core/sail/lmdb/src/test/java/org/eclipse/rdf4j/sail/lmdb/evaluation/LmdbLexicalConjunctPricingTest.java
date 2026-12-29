@@ -38,8 +38,89 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 final class LmdbLexicalConjunctPricingTest {
+	@ParameterizedTest
+	@ValueSource(strings = { "oneExtra", "balanced", "repeated", "weighted", "different", "heavy", "missing" })
+	void startupAvoidsOnlyRedundantSubjectLookups(String shape) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, true)).thenReturn(OptionalLong.of(1000));
+		long statements = shape.equals("oneExtra") ? 1001L : 2000L;
+		if (shape.equals("balanced")) {
+			when(metadata.exactDegreeSquareSum(any())).thenReturn(OptionalLong.of(4000L));
+		}
+		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var selected = mock(NativeAdjacency.class);
+		var incoming = mock(NativeAdjacency.class);
+		when(source.newProbe(any())).thenReturn(lookup);
+		when(lookup.adjacency(12, false)).thenReturn(selected);
+		when(lookup.adjacency(11, false)).thenReturn(incoming);
+		when(incoming.lexicalCandidates("helmet", false)).thenReturn(new long[0]);
+		when(selected.find(13)).thenReturn(99L);
+		when(selected.size(99)).thenReturn(2L);
+		// The repeated subject contributes twice. A different second subject needs a fresh lookup.
+		when(selected.neighborInContextSpan(99, 0)).thenReturn(21L);
+		when(selected.neighborInContextSpan(99, 1)).thenReturn(shape.equals("different") ? 22L : 21L);
+		when(source.exactDegree(11, 22, true)).thenReturn(OptionalLong.of(900L));
+		var labels = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, statements, null,
+				new PatternPlan.Population(statements, -1, -1));
+		var check = new PatternPlan(Term.slot(0), Term.constant(12), Term.constant(13), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 2D, null,
+				new PatternPlan.Population(2L, -1, 2L));
+		var scalar = NativeScalarPlan.create(contains("helmet"), name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+		// Two driver rows mean one lookup and two probes, charged at both pricing and execution.
+		// Choose a degree that crosses the break-even point only after both graph occurrences.
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		double threshold = (prior.coefficient(Feature.OPEN) - 6 * prior.coefficient(Feature.ADJACENCY_PROBE))
+				/ (prior.coefficient(Feature.INTERPRETED_ROW)
+						+ prior.expected(NativeScalarCosts.additionalFilter(filter)));
+		when(source.exactDegree(11, 21, true)).thenReturn(switch (shape) {
+		case "heavy" -> OptionalLong.of(1000L);
+		case "weighted" -> OptionalLong.of((long) Math.ceil(threshold / 2));
+		case "missing" -> OptionalLong.empty();
+		default -> OptionalLong.of(2L);
+		});
+		var join = new MultiJoinPlan(new PatternPlan[] { check, labels },
+				new MaskedFilter[] { new MaskedFilter(filter, 2L) });
+		var start = LmdbNativeLexicalCandidates.Start.match(join);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		try (var cursor = LmdbNativePageFilterCursor.open(start, row)) {
+			if (List.of("heavy", "missing", "weighted", "different").contains(shape)) {
+				assertThat(cursor).isNotNull();
+				assertThat(cursor.next()).isFalse();
+				verify(incoming).lexicalCandidates("helmet", false);
+			} else {
+				assertThat(cursor).isNull();
+			}
+			if (shape.equals("oneExtra") || shape.equals("balanced")) {
+				verify(source, never()).newProbe(any());
+				verify(source, never()).exactDegree(11, 21, true);
+			} else {
+				verify(source).exactDegree(11, 21, true);
+				if (shape.equals("different")) {
+					verify(source).exactDegree(11, 22, true);
+				}
+				if (shape.equals("weighted")) {
+					verify(selected).neighborInContextSpan(99, 1);
+				}
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@Test
 	void pricesResidualBeforeChoosingTheJoinDriver() throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
