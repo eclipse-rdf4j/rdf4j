@@ -1140,6 +1140,24 @@ class LmdbNativeHashPostingTest {
 			assertThat(metric(plan, merge ? "lexicalMergeRejectedRunsActual" : "lexicalHashRejectedChainsActual"))
 					.isNull();
 		}
+		// The first object gate only needs term kinds. It still runs before the posting,
+		// which can now screen the remaining IDs for the second object filter.
+		for (String kind : List.of("isLiteral(?label)", "!isBlank(?label)")) {
+			String combined = filtered.replace("FILTER(", "FILTER(" + kind + ") FILTER(");
+			String paired = groups.formatted(guarded, combined);
+			var candidates = reference(generic, paired);
+			assertThat(candidates).hasSize(merge ? 4 : 2);
+			var result = merge ? measuredMerge(actual, paired, candidates) : measuredHash(actual, paired, candidates);
+			assertThat(funded.usedBytes()).isZero();
+			var plan = result.toGenericPlanNode();
+			assertThat(metric(plan, "lexicalPostingFiltersActual")).as(paired).isOne();
+			long rejected = metric(plan, "lexicalPostingRejectsActual");
+			assertThat(rejected).isGreaterThan(6000L);
+			assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, rejected + 64);
+			assertThat(metric(plan, merge ? "lexicalMergeRejectedRunsActual" : "lexicalHashRejectedChainsActual"))
+					.isNull();
+			checkGuardedCloseAndRefusal(actual, paired, candidates, merge, funded);
+		}
 		String selected = text.replace("FILTER(", "FILTER(" + subject + " != " + excluded + ") FILTER(");
 		var surviving = reference(generic, selected);
 		assertThat(surviving).hasSize(merge ? 4 : 2);

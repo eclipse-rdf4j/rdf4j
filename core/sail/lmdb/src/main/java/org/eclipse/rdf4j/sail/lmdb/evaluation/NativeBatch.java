@@ -490,7 +490,8 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 		// on the other columns. Keep the whole filter and its original read mask.
 		long object = 1L << left.o.slot;
 		boolean offered = false;
-		for (var condition : filters) {
+		for (int i = 0; i < filters.length; i++) {
+			var condition = filters[i];
 			var filter = condition.filter;
 			var proof = filter.capabilities();
 			if (!offered && (condition.mask & object) != 0 && proof.replaySafe()
@@ -498,6 +499,15 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 					&& (condition.mask == object || filters.length == 1 && condition.mask > 0
 							&& proof.effects() == EffectClass.PURE
 							&& !proof.fixedPlacement() && !proof.requiresCompleteReads())) {
+				// An exact term-kind gate cannot use a lexical posting. Leave it in place
+				// and let a later filter price the surviving selection, without borrowing across it.
+				if (i + 1 < filters.length && condition.mask == object) {
+					var gate = LmdbNativeStructuralFilter.incomingFilter(left, filter, row);
+					if (gate != null && !gate.lexical()) {
+						arg = new FilterBatchCursor(arg, filter, row, condition.mask);
+						continue;
+					}
+				}
 				arg = new FilterBatchCursor(arg, filter, row, condition.mask, left, right);
 				offered = true;
 			} else {
