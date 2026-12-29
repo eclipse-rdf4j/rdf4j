@@ -40,6 +40,17 @@ class LmdbPostingFrameTest {
 
 	@Test
 	void pricesElidedFramesBeforeChoosingScan(@TempDir File directory, TestReporter reporter) throws Exception {
+		checkFramePrices(directory, reporter, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "17")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void pricesElidedFramesAcrossShortShards(@TempDir File directory, TestReporter reporter) throws Exception {
+		checkFramePrices(directory, reporter, true);
+	}
+
+	private void checkFramePrices(File directory, TestReporter reporter, boolean shortShards) throws Exception {
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {
@@ -72,6 +83,12 @@ class LmdbPostingFrameTest {
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			long predicate = store.getBackingStore().valueStore().getId(label);
 			try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision())) {
+				if (shortShards) {
+					var keys = pin.base()
+							.keyDomain(pin.base().bindPredicate(predicate),
+									LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertThat(keys.shardStartPage(17)).isEqualTo(17);
+				}
 				for (boolean lower : new boolean[] { false, true }) {
 					for (String n : List.of(NEEDLE, "abc!!!!!")) {
 						var profile = direct.lexicalPostings(pin, predicate, true, n, lower);

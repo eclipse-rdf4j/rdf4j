@@ -95,6 +95,83 @@ class LmdbLexicalShardGroupsTest {
 				.isInstanceOf(IllegalStateException.class);
 	}
 
+	@Test
+	@SetSystemProperty(key = TARGET, value = "16")
+	void admitsFoldedProbeOnSingletonAfterShortShard() {
+		checkLengths(17, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = TARGET, value = "16")
+	void pricesEachWindowUsingLocalPageLengths() {
+		checkLengths(17, false);
+		checkLengths(63, false);
+		checkLengths(81, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = TARGET, value = "16")
+	void missingBlocksAndHolesNeverEarnALengthDiscount() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = build(49); var table = LmdbPageSummaries.create(2, account)) {
+			var domain = index.keyDomain(1, 1);
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = -2;
+			words[4] = 8;
+			words[5] = 1;
+			assertThat(table.install(5, 49, 16, words, 0, domain)).isTrue();
+			var plane = table.plane(5);
+			assertThat(plane.mayExcludeFolded(7)).isFalse();
+			assertThat(plane.shorterThan(15, 2, 9)).isFalse();
+			assertThat(plane.shorterThan(16, 2, 9)).isFalse();
+			assertThat(plane.shorterThan(16, 1, 9)).isTrue();
+			words[4] = 6;
+			words[6] = -1;
+			assertThat(table.install(5, 49, 48, words, 0, domain)).isTrue();
+			assertThat(plane.mayExcludeFolded(7)).isTrue();
+			assertThat(plane.shorterThan(47, 2, 7)).isFalse();
+			assertThat(plane.shorterThan(48, 1, 7)).isTrue();
+			assertThat(plane.shorterThan(48, 2, 9)).isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkLengths(int pages, boolean admission) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = build(pages); var table = LmdbPageSummaries.create(2, account)) {
+			var domain = index.keyDomain(1, 1);
+			assertThat(domain.shardStartPage(16)).isEqualTo(16);
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = -2;
+			words[5] = 1;
+			int[] lengths = new int[pages];
+			for (int page = 0; page < pages; page++) {
+				lengths[page] = page == pages - 1 || page > 16 && page % 5 == 1 ? 6 : 8;
+				words[4] = lengths[page];
+				words[6] = page / 16 % 2 == 0 ? 0 : -1;
+				assertThat(table.install(5, pages, page, words, 0, domain)).isTrue();
+			}
+			var plane = table.plane(5);
+			if (admission) {
+				assertThat(plane.mayExcludeFolded(7)).isTrue();
+				assertThat(plane.mayExcludeFolded(6)).isFalse();
+			} else {
+				for (int minimum : new int[] { 6, 7, 9 }) {
+					for (int first = 0; first < pages; first++) {
+						int longest = 0;
+						for (int n = 1; n <= Math.min(64, pages - first); n++) {
+							longest = Math.max(longest, lengths[first + n - 1]);
+							assertThat(plane.shorterThan(first, n, minimum))
+									.as("first=%s count=%s minimum=%s", first, n, minimum)
+									.isEqualTo(longest < minimum);
+						}
+					}
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static ImmutablePagedQuadCsfIndex build(int pages) {
 		ImmutablePagedQuadCsfIndex.BuildPlan plan;
 		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(2)) {

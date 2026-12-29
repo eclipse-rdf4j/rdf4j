@@ -2047,15 +2047,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (pages >= GROUP || sharedMasks != null || prefixes != null) {
 				return true;
 			}
-			var block = block(0);
-			if (block != null) {
-				for (int page = 0; page < pages; page++) {
-					if (minimum > block.pageLongest(page)) {
-						return true;
-					}
-				}
-			}
-			return false;
+			return lengthExcludes(0, pages, minimum, false);
 		}
 
 		// Use the same per-page literal length proof as maskGap. Skip remapped coverage
@@ -2064,14 +2056,31 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (sharedMasks != null || first < 0 || count <= 0 || first > pages - count) {
 				return false;
 			}
-			for (int i = 0; i < count; i++) {
-				int page = (int) first + i;
-				var block = block(page);
-				if (block == null || block.pageLongest(page) >= minimum) {
-					return false;
+			return lengthExcludes((int) first, (int) first + count, minimum, true);
+		}
+
+		// Admission needs one certified short page. Pricing needs every page to be short.
+		// A shard can end inside a 64-page span, so restart offsets at each actual group.
+		private boolean lengthExcludes(int first, int end, int minimum, boolean requireAll) {
+			for (int group = group(first); first < end; group++) {
+				Block block = blocks[group];
+				int start = groupStart(group);
+				int stop = Math.min(end, groupStart(group + 1));
+				if (block == null) {
+					if (requireAll) {
+						return false;
+					}
+				} else {
+					for (int local = first - start; local < stop - start; local++) {
+						boolean shorter = block.pageLongest(local) < minimum;
+						if (shorter != requireAll) {
+							return shorter;
+						}
+					}
 				}
+				first = stop;
 			}
-			return true;
+			return requireAll;
 		}
 
 		// Each probe stores a minimum length and scalar count, packed scalar words, then ordered
