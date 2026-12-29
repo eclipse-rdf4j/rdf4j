@@ -17,6 +17,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.ClearSystemProperty;
@@ -236,6 +238,12 @@ class LmdbLexicalReadinessTest {
 
 	@Test
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	void recycledRootWithOneChangedEdgeCannotBorrowOldPageMasks(@TempDir File directory) throws Exception {
+		assertReplacementIsSummarized(12_000, directory, Replacement.MASK);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void recycledLanguageWinnerMovesFromMaximumToMinimum(@TempDir File directory) throws Exception {
 		assertReplacementIsSummarized(1, directory, Replacement.LANGUAGE);
 	}
@@ -261,6 +269,7 @@ class LmdbLexicalReadinessTest {
 	}
 
 	private enum Replacement {
+		MASK,
 		LENGTH,
 		LANGUAGE,
 		DIGITS,
@@ -269,6 +278,7 @@ class LmdbLexicalReadinessTest {
 
 	private static void assertReplacementIsSummarized(int subjects, File directory, Replacement kind) throws Exception {
 		boolean language = kind == Replacement.LANGUAGE;
+		boolean mask = kind == Replacement.MASK;
 		boolean han = kind == Replacement.DIGITS_AND_HAN;
 		boolean digits = kind == Replacement.DIGITS || han;
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
@@ -290,13 +300,16 @@ class LmdbLexicalReadinessTest {
 					: vf.createLiteral(digits ? "inventory-8884-old" : "original label");
 			var replacement = language ? vf.createLiteral("!replacement", "en")
 					: vf.createLiteral(digits ? "inventory-7773-new" : "!replacement, this is a longer label");
-			if (han) {
+			if (mask) {
+				replacement = vf.createLiteral("QZ replacement");
+			} else if (han) {
 				original = vf.createLiteral("inventory-8884-old東京");
 				replacement = vf.createLiteral("inventory-7773-new京都");
 			}
 			int expected = subjects * replacement.getLabel().length();
 			connection.begin();
-			int labels = digits ? 262_144 : language ? 65_536 : 32;
+			// The shard pair mask requires at least 64 pages of incoming roots.
+			int labels = digits ? 262_144 : language || mask ? 65_536 : 32;
 			for (int i = 1; i <= labels; i++) {
 				var label = language ? vf.createLiteral("initial label " + i, "en")
 						: vf.createLiteral(digits ? "inventory-0000-" + Integer.toString(i, 36) : "initial label " + i);
@@ -326,6 +339,11 @@ class LmdbLexicalReadinessTest {
 			}
 			long id = values.getId(original);
 			assertThat(id).isPositive();
+			if (mask) {
+				direct.publishedStateForTest().base().awaitLexicalForTest();
+				assertThat(assertRecycledMasks(direct, values.getId(property), id, subjects, true)).isPositive();
+				assertRootBindings(connection, original, subjects, true);
+			}
 			// Apply the two commits together. Their raw quads match, but the label has changed.
 			direct.eagerFoldingForTest(false);
 			direct.pauseApplierForTest(true);
@@ -343,7 +361,7 @@ class LmdbLexicalReadinessTest {
 				assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
 				connection.begin();
 				for (int i = 0; i < subjects; i++) {
-					connection.add(vf.createIRI("urn:same:" + i), property, replacement);
+					connection.add(vf.createIRI(mask && i == 0 ? "urn:s:1" : "urn:same:" + i), property, replacement);
 				}
 				connection.commit();
 				assertThat(values.getId(replacement)).isEqualTo(id);
@@ -358,7 +376,15 @@ class LmdbLexicalReadinessTest {
 					direct.consolidateNowForTest();
 					assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
 				}
-				if (digits) {
+				if (mask) {
+					int shared = assertRecycledMasks(direct, values.getId(property), id, subjects, false);
+					if (fold) {
+						assertThat(shared).as("refreshed physical pages").isPositive();
+					} else {
+						assertThat(shared).as("old pages after recycling the dictionary ID").isZero();
+					}
+					assertRootBindings(connection, replacement, subjects, false);
+				} else if (digits) {
 					assertDigitReplacement(connection, true);
 					if (han) {
 						assertHanReplacement(connection, true);
@@ -369,8 +395,79 @@ class LmdbLexicalReadinessTest {
 					assertReplacementFacts(connection, expected, subjects);
 				}
 			}
+			if (mask) {
+				// With a stable dictionary identity a sparse deletion can share clean continuation pages.
+				connection.remove(vf.createIRI("urn:same:" + (subjects - 1)), property, replacement);
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().overlays()).isNotNull();
+				assertThat(assertRecycledMasks(direct, values.getId(property), id, subjects - 1, false))
+						.as("stable continuation pages shared after a deletion")
+						.isPositive();
+				assertRootBindings(connection, replacement, subjects - 1, false);
+			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	private static void assertRootBindings(SailRepositoryConnection connection, Literal value, int subjects,
+			boolean original) {
+		var expected = new HashSet<String>();
+		for (int i = 0; i < subjects; i++) {
+			expected.add(!original && i == 0 ? "urn:s:1" : "urn:same:" + i);
+		}
+		String needle = original ? "original" : "QZ";
+		try (var result = connection.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:p> ?o "
+				+ "FILTER(CONTAINS(STR(?o), '" + needle + "')) }").evaluate()) {
+			while (result.hasNext()) {
+				var row = result.next();
+				assertThat(row.getValue("o")).isEqualTo(value);
+				assertThat(expected.remove(row.getValue("s").stringValue())).as("unexpected binding %s", row).isTrue();
+			}
+		}
+		assertThat(expected).isEmpty();
+	}
+
+	private static int assertRecycledMasks(LmdbDirectAdjacencyStore owner, long predicate, long id, int subjects,
+			boolean original) {
+		int pair = NativeLexicalProbe.pairHash('Q', 'Z');
+		int[] probe = { 2 << 16, pair };
+		var compiled = new NativeLexicalProbe.WordTest() {
+			@Override
+			public boolean excludesShard(long[] words, int base, long[] pairs, int pairBase) {
+				return pairs != null && (pairs[pairBase + (pair >>> 6)] & (1L << pair)) == 0;
+			}
+
+			@Override
+			public boolean excludesGroup(long[] words, int base) {
+				return false;
+			}
+		};
+		var state = owner.publishedStateForTest();
+		try (var pin = owner.acquire(state.appliedRevision());
+				var view = owner.adjacency(pin, predicate, false, true);
+				var pages = view.openPageCursor()) {
+			int matched = 0;
+			int physical = 0;
+			long weight = 0;
+			long page = 0;
+			while (pages.advance()) {
+				for (int row = 0; row < pages.rowCount(); row++) {
+					if (pages.rowAt(row) == id) {
+						matched++;
+						weight += pages.rowQuadCount(row);
+						if (((LmdbObjectSummaryAdjacency) view).physicalPage(page, 1) >= 0) {
+							physical++;
+						}
+						assertThat(view.lexicalMaskExcludesPage(pages, probe)).as("page %s", page).isEqualTo(original);
+						assertThat(view.lexicalMaskExcludesPage(pages, probe, compiled)).isEqualTo(original);
+					}
+				}
+				page++;
+			}
+			assertThat(weight).isEqualTo(subjects);
+			assertThat(matched).isGreaterThan(1);
+			return physical;
 		}
 	}
 
