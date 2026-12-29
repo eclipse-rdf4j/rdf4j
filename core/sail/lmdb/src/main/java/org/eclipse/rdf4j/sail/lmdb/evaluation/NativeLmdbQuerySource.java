@@ -1552,6 +1552,20 @@ public interface NativeLmdbQuerySource {
 	@Experimental
 	interface NativeAdjacency extends RunView, AutoCloseable {
 
+		/** Exact statement weights for one column over a complete single-context relation. */
+		@InternalUseOnly
+		record PlaneKindWeights(long context, long iris, long literals, long blanks) {
+			int contributions() {
+				return (iris > 0 ? 1 : 0) + (literals > 0 ? 1 : 0) + (blanks > 0 ? 1 : 0);
+			}
+		}
+
+		/** Clipped, corrected or unproven views decline without opening a cursor. */
+		@InternalUseOnly
+		default PlaneKindWeights planeKindWeights(AdjacencyPageCursor.TermKindColumn column) {
+			return null;
+		}
+
 		/**
 		 * Identity shared by the explicit relations of one immutable base. Only usable together with the predicate and
 		 * direction. Decline if any visible change affects this relation.

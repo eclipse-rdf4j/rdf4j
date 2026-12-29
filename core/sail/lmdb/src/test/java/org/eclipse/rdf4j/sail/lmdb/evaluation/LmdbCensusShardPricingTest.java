@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess.mockScanSource;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
@@ -42,9 +43,13 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.PlaneKindWeights;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
@@ -53,6 +58,30 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbCensusShardPricingTest {
 	@Test
 	void bothPricingAndExecutionConsumeOnlyProvenShards(@TempDir File directory) throws Exception {
+		run(directory, false, null, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "2")
+	void completePlanesBypassCursorOpeningInBothPhases(@TempDir File directory) throws Exception {
+		run(directory, true, null, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "2")
+	void cancellationDuringSummaryReadStopsBeforeNextPredicate(@TempDir File directory) throws Exception {
+		run(directory, true, null, true);
+	}
+
+	@ParameterizedTest
+	@EnumSource(TermKindColumn.class)
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "2")
+	void uniformColumnPricesAndReducesJointKindsWithoutOpeningPages(TermKindColumn uniform, @TempDir File directory)
+			throws Exception {
+		run(directory, true, uniform, false);
+	}
+
+	private static void run(File directory, boolean rollup, TermKindColumn uniform, boolean cancel) throws Exception {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true));
@@ -61,12 +90,18 @@ class LmdbCensusShardPricingTest {
 			try (var c = repo.getConnection()) {
 				var vf = c.getValueFactory();
 				var p = vf.createIRI("urn:p");
+				var other = vf.createIRI("urn:other");
 				c.begin();
 				for (int i = 0; i < 4096; i++) {
 					var s = vf.createBNode("s" + i);
 					c.add(s, p, vf.createLiteral(i));
-					c.add(s, p, vf.createIRI("urn:o:" + i));
-					c.add(vf.createIRI("urn:s:" + i), p, vf.createLiteral(i));
+					if (cancel) {
+						c.add(s, other, vf.createLiteral(i));
+					}
+					c.add(s, p,
+							uniform == TermKindColumn.NEIGHBOR ? vf.createLiteral(-i - 1) : vf.createIRI("urn:o:" + i));
+					c.add(uniform == TermKindColumn.ROW ? vf.createBNode("b" + i) : vf.createIRI("urn:s:" + i), p,
+							vf.createLiteral(i));
 				}
 				c.commit();
 			}
@@ -74,14 +109,37 @@ class LmdbCensusShardPricingTest {
 			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 				var triples = new SailDatasetTripleTermSource(repo.getValueFactory(), dataset);
 				var actual = (NativeLmdbQuerySource) dataset;
-				check(actual, triples, "isBlank(?s)", TermKindColumn.ROW, false, 8192);
-				check(actual, triples, "isLiteral(?o)", TermKindColumn.NEIGHBOR, false, 8192);
-				check(actual, triples, "isLiteral(?o)", TermKindColumn.NEIGHBOR, true, 8192);
-				check(actual, triples, "isBlank(?s) && isLiteral(?o)", null, false, 4096);
+				if (cancel) {
+					check(actual, triples, "isLiteral(?o)", TermKindColumn.NEIGHBOR, false, 0, true, Joint.CANCEL);
+					// No object is blank, so no aggregate update will poll on our behalf.
+					check(actual, triples, "isBlank(?o)", TermKindColumn.NEIGHBOR, false, 0, true, Joint.CANCEL);
+					return;
+				}
+				if (uniform != null) {
+					// Every triple matches one side, two out of three match both.
+					check(actual, triples, "isBlank(?s) || isLiteral(?o)", null, false, 12_288, true, Joint.UNIFORM);
+					check(actual, triples, "isBlank(?s) && isLiteral(?o)", null, false, 8192, true, Joint.UNIFORM);
+					for (var failure : new Joint[] { Joint.MISSING, Joint.WRONG_CONTEXT, Joint.SHORT }) {
+						check(actual, triples, "isBlank(?s) && isLiteral(?o)", null, false, 8192, true, failure);
+					}
+					return;
+				}
+				check(actual, triples, "isBlank(?s)", TermKindColumn.ROW, false, 8192, rollup);
+				check(actual, triples, "isLiteral(?o)", TermKindColumn.NEIGHBOR, false, 8192, rollup);
+				check(actual, triples, "isLiteral(?o)", TermKindColumn.NEIGHBOR, true, 8192, false);
+				check(actual, triples, "isBlank(?s) && isLiteral(?o)", null, false, 4096, rollup);
 			}
 		} finally {
 			repo.shutDown();
 		}
+	}
+
+	private enum Joint {
+		CANCEL,
+		UNIFORM,
+		MISSING,
+		WRONG_CONTEXT,
+		SHORT
 	}
 
 	private static Group group(TupleExpr expression) {
@@ -92,7 +150,12 @@ class LmdbCensusShardPricingTest {
 	}
 
 	private static void check(NativeLmdbQuerySource actual, SailDatasetTripleTermSource triples, String filter,
-			TermKindColumn column, boolean refuse, int expected) throws Exception {
+			TermKindColumn column, boolean refuse, int expected, boolean rollup) throws Exception {
+		check(actual, triples, filter, column, refuse, expected, rollup, null);
+	}
+
+	private static void check(NativeLmdbQuerySource actual, SailDatasetTripleTermSource triples, String filter,
+			TermKindColumn column, boolean refuse, int expected, boolean rollup, Joint joint) throws Exception {
 		var work = new Work();
 		var source = mockScanSource(NativeLmdbQuerySource.class, delegatesTo(actual));
 		doAnswer(open -> {
@@ -101,6 +164,30 @@ class LmdbCensusShardPricingTest {
 			doAnswer(bind -> {
 				var real = realProbe.adjacency(bind.getArgument(0), bind.getArgument(1));
 				var view = mock(NativeAdjacency.class, delegatesTo(real));
+				doAnswer(read -> {
+					TermKindColumn requested = read.getArgument(0);
+					assertThat(requested).isEqualTo(column != null ? column
+							: work.planes == 0 ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR);
+					var weights = refuse ? null : real.planeKindWeights(requested);
+					if (requested == TermKindColumn.NEIGHBOR && joint != null) {
+						assertThat(weights).isNotNull();
+						weights = switch (joint) {
+						case CANCEL, UNIFORM -> weights;
+						case MISSING -> null;
+						case WRONG_CONTEXT -> new PlaneKindWeights(weights.context() + 1, weights.iris(),
+								weights.literals(), weights.blanks());
+						case SHORT -> new PlaneKindWeights(weights.context(), weights.iris(),
+								weights.literals() - 1, weights.blanks());
+						};
+					}
+					if (weights != null) {
+						work.planes++;
+						if (work.cancelOnRead != null) {
+							work.cancelOnRead.requestCancellation();
+						}
+					}
+					return weights;
+				}).when(view).planeKindWeights(any(TermKindColumn.class));
 				doAnswer(cursor -> work.observe(real.openPageCursor(), column, refuse)).when(view).openPageCursor();
 				return view;
 			}).when(probe).adjacency(anyLong(), anyBoolean());
@@ -120,22 +207,38 @@ class LmdbCensusShardPricingTest {
 		var row = new RowState(source, NativeSlotLayout.empty(), empty);
 		var prepared = ((LmdbNativeCensusAggregate) candidate).prepare(row);
 		assertThat(prepared.quote(row)).isNotNull();
-		work.verify(column, refuse);
+		if (joint == Joint.CANCEL) {
+			assertThat(work.planes).as("both predicates have summaries").isEqualTo(2);
+			work.planes = 0;
+			work.cancelOnRead = row.cancellation;
+			assertThatThrownBy(() -> {
+				try (var rows = prepared.evaluate(empty, row.cancellation)) {
+					rows.hasNext();
+				}
+			}).isInstanceOf(KernelQueryCancelledException.class);
+			assertThat(work.planes).as("unvisited second predicate").isOne();
+			return;
+		}
+		work.verify(column, refuse, rollup, joint);
 		work.executing = true;
 		try (var rows = prepared.evaluate(empty, row.cancellation)) {
 			assertThat(((Literal) rows.next().getValue("n")).longValue()).as(filter).isEqualTo(expected);
 			assertThat(rows.hasNext()).isFalse();
 		}
-		work.verify(column, refuse);
+		work.verify(column, refuse, rollup, joint);
 	}
 
 	private static final class Work {
+		private NativeCancellationToken cancelOnRead;
 		private boolean executing;
+		private int planes;
+		private int opened;
 		private int pages;
 		private int attempts;
 		private int shards;
 
 		AdjacencyPageCursor observe(AdjacencyPageCursor real, TermKindColumn expected, boolean refuse) {
+			opened++;
 			var observed = mock(AdjacencyPageCursor.class, delegatesTo(real));
 			doAnswer(step -> {
 				boolean advanced = real.advance();
@@ -161,17 +264,24 @@ class LmdbCensusShardPricingTest {
 			return observed;
 		}
 
-		void verify(TermKindColumn column, boolean refuse) {
+		void verify(TermKindColumn column, boolean refuse, boolean rollup, Joint joint) {
 			String phase = executing ? "execution" : "preparation";
-			if (column == null || refuse) {
+			boolean reduced = rollup && (column != null || joint == Joint.UNIFORM);
+			assertThat(opened).as(phase).isEqualTo(reduced ? 0 : 1);
+			int expectedPlanes = column == null && joint != Joint.MISSING ? 2 : 1;
+			assertThat(planes).as(phase).isEqualTo(rollup ? expectedPlanes : 0);
+			if (joint != null && !reduced) {
+				assertThat(attempts).as(phase).isPositive();
+				assertThat(pages + shards).as(phase).isPositive();
+			} else if (!reduced && (column == null || refuse)) {
 				assertThat(pages).as(phase).isGreaterThan(1);
-				assertThat(shards).as(phase).isZero();
+				assertThat(shards).as(phase).isEqualTo(rollup ? 1 : 0);
 				assertThat(attempts).as(phase).isPositive();
 			} else {
-				assertThat(shards).as(phase).isOne();
+				assertThat(shards).as(phase).isEqualTo(rollup ? 0 : 1);
 				assertThat(pages).as(phase).isZero();
 			}
-			pages = attempts = shards = 0;
+			planes = opened = pages = attempts = shards = 0;
 		}
 	}
 }

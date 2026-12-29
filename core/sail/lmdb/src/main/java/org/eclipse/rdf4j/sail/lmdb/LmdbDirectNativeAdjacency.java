@@ -1240,6 +1240,14 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public PlaneKindWeights planeKindWeights(AdjacencyPageCursor.TermKindColumn column) {
+		ensureOpen();
+		return baseOnly && !baseAbsent && LmdbAdjacencyPlane.isOutgoing(plane)
+				? base.planeKindWeights(basePredicateOrdinal, plane, column == AdjacencyPageCursor.TermKindColumn.ROW)
+				: null;
+	}
+
+	@Override
 	public DirectPageCursor openPageCursor() {
 		return openPageCursor(null);
 	}

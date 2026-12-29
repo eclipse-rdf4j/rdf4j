@@ -200,7 +200,7 @@ final class LmdbPagedCsfConsolidator {
 						predicates, contexts, coverage, newCsf, newNodePredicates, sharedDictionaryCharge,
 						new Charge[0],
 						persistentMetadata,
-						statements, incidences, statistics);
+						statements, incidences, statistics, oldBase, overlays);
 				catalog = null;
 				contexts = null;
 				persistentMetadata = null;

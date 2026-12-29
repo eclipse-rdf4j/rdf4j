@@ -74,6 +74,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.PlaneKindWeights;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NodePredicates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.WildcardAdjacency;
@@ -236,6 +237,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			}
 		}
 		int domainIds = requiredIds & ~distinctNodeIds;
+		var kinds = planeKinds(requiredIds);
 		double planes = wildcard.predicateCount();
 		double headers = 0D, totalQuads = 0D, excludedQuads = 0D, planeKeys = 0D;
 		double decodedPayload = 0D, updatesPayload = 0D, decodedDomain = 0D, updatesDomain = 0D;
@@ -257,6 +259,24 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			NativeAdjacency view = probe.adjacency(predicate, true);
 			if (view == null) {
 				return RecipeCount.unavailable("adjacency view unavailable");
+			}
+			var plane = kinds == null ? null : kinds.read(view);
+			if (kinds != null) {
+				headers += kinds.reads;
+			}
+			if (plane != null) {
+				long quads = plane.iris() + plane.literals() + plane.blanks();
+				totalQuads += quads;
+				if (!acceptsContext(plane.context())) {
+					allRowsSelected = false;
+					excludedQuads += quads;
+					continue;
+				}
+				updatesPayload += plane.contributions();
+				updatesDomain += plane.contributions();
+				reducedIfPayload = true;
+				reducedIfDomain = true;
+				continue;
 			}
 			try (AdjacencyPageCursor pages = view.openPageCursor()) {
 				if (pages == null) {
@@ -347,6 +367,61 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 
 	private boolean canReduceGraphShard(int requiredIds) {
 		return (requiredIds & ((1 << S) | (1 << O))) == 0;
+	}
+
+	private PlaneKinds planeKinds(int requiredIds) {
+		int columns = kindMask & ((1 << S) | (1 << O));
+		return canReduceGraphShard(requiredIds) && columns != 0 && !distinctFields[S] && !distinctFields[O]
+				? new PlaneKinds(columns)
+				: null;
+	}
+
+	/** One scratch descriptor per pass. Neither the quote nor the collector retains a plane view. */
+	private static final class PlaneKinds {
+		private final int columns;
+		private boolean roots;
+		private int other;
+		private int reads;
+
+		private PlaneKinds(int columns) {
+			this.columns = columns;
+		}
+
+		private PlaneKindWeights read(NativeAdjacency view) {
+			roots = (columns & (1 << S)) != 0;
+			other = ValueIds.TERM_KIND_UNKNOWN;
+			var first = view.planeKindWeights(roots ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR);
+			reads = first == null ? 0 : 1;
+			if (first == null || columns != ((1 << S) | (1 << O))) {
+				return first;
+			}
+			var neighbors = view.planeKindWeights(TermKindColumn.NEIGHBOR);
+			if (neighbors == null) {
+				return null;
+			}
+			reads++;
+			if (first.context() != neighbors.context()
+					|| first.iris() + first.literals() + first.blanks() != neighbors.iris() + neighbors.literals()
+							+ neighbors.blanks()) {
+				return null;
+			}
+			// Only a constant kind on one side turns the opposite marginal into exact joint weights.
+			if (first.contributions() == 1) {
+				roots = false;
+				other = uniformKind(first);
+				return neighbors;
+			}
+			if (neighbors.contributions() == 1) {
+				other = uniformKind(neighbors);
+				return first;
+			}
+			return null;
+		}
+
+		private static int uniformKind(PlaneKindWeights weights) {
+			return weights.iris() > 0 ? ValueIds.TERM_KIND_IRI
+					: weights.literals() > 0 ? ValueIds.TERM_KIND_LITERAL : ValueIds.TERM_KIND_BNODE;
+		}
 	}
 
 	private int advanceKindShard(AdjacencyPageCursor pages, long[] weights) {
@@ -1001,6 +1076,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			long[] neighbors = new long[BATCH];
 			long[] multiplicities = new long[BATCH];
 			long[] graphIds = new long[BATCH];
+			var kinds = excluded == null ? planeKinds(requiredIds) : null;
 			for (int p = 0; p < predicates; p++) {
 				NativeAdjacency view = views[p];
 				if (view == null) {
@@ -1009,6 +1085,25 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				ids[P] = wildcard.predicateAt(p);
 				if (telemetry != null) {
 					telemetry.planeVisited();
+				}
+				var plane = kinds == null ? null : kinds.read(view);
+				if (kinds != null && kinds.reads > 0 && telemetry != null) {
+					telemetry.planeMetadataReads(kinds.reads);
+				}
+				if (plane != null) {
+					checkCancelled(cancellation);
+					ids[C] = plane.context();
+					if (acceptsContext(ids[C])) {
+						ids[S] = ids[O] = UNKNOWN;
+						graphIds[ValueIds.TERM_KIND_IRI] = plane.iris();
+						graphIds[ValueIds.TERM_KIND_LITERAL] = plane.literals();
+						graphIds[ValueIds.TERM_KIND_BNODE] = plane.blanks();
+						collector.acceptHeaderKinds(ids, kinds.roots, kinds.other, graphIds);
+						if (telemetry != null) {
+							telemetry.kindCountHeader(plane.contributions());
+						}
+					}
+					continue;
 				}
 				try (AdjacencyPageCursor pages = view.openPageCursor()) {
 					if (pages == null) {
@@ -1582,7 +1677,10 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		}
 
 		private void acceptHeaderKinds(long[] ids, boolean roots, long[] weights) {
-			int other = ValueIds.termKind(ids[roots ? O : S]);
+			acceptHeaderKinds(ids, roots, ValueIds.termKind(ids[roots ? O : S]), weights);
+		}
+
+		private void acceptHeaderKinds(long[] ids, boolean roots, int other, long[] weights) {
 			for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_BNODE; kind++) {
 				if (weights[kind] != 0) {
 					accept(ids, weights[kind], roots ? kind : other, roots ? other : kind);

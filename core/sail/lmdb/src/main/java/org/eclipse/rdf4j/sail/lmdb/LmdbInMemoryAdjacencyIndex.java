@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.PlaneKindWeights;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.TrigramWork;
 
@@ -71,6 +72,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final long statementCount;
 	private final long incidenceCount;
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
+	private final PlaneKinds planeKinds;
 	private LmdbRelationshipProofs relationships;
 
 	LmdbRelationshipProofs relationships() {
@@ -256,6 +258,18 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			LmdbNodePredicateIndex nodePredicateIndex,
 			LmdbAdjacencySharedCharge sharedBaseCharge, Charge[] ownedNativeCharges, Charge metadataCharge,
 			long statementCount, long incidenceCount, LmdbAdjacencyPlaneStatistics planeStatistics) {
+		this(baseRevision, arenaCatalog, predicateCatalog, contextCatalog, coverage, csfBase, nodePredicateIndex,
+				sharedBaseCharge, ownedNativeCharges, metadataCharge, statementCount, incidenceCount, planeStatistics,
+				null, null);
+	}
+
+	LmdbInMemoryAdjacencyIndex(long baseRevision, LmdbAdjacencyArenaCatalog arenaCatalog,
+			LmdbAdjacencyPredicateCatalog predicateCatalog, LmdbAdjacencyContextCatalog contextCatalog,
+			LmdbAdjacencyCoverage coverage, ImmutablePagedQuadCsfIndex csfBase,
+			LmdbNodePredicateIndex nodePredicateIndex,
+			LmdbAdjacencySharedCharge sharedBaseCharge, Charge[] ownedNativeCharges, Charge metadataCharge,
+			long statementCount, long incidenceCount, LmdbAdjacencyPlaneStatistics planeStatistics,
+			LmdbInMemoryAdjacencyIndex previous, LmdbAdjacencyOverlaySet folded) {
 		this.baseRevision = baseRevision;
 		this.arenaCatalog = arenaCatalog;
 		this.predicateCatalog = predicateCatalog;
@@ -274,6 +288,111 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		this.planeStatistics = planeStatistics;
 		relationships = new LmdbRelationshipProofs(csfBase.predicateCount());
 		planeStatistics.attachBase(metadataCharge);
+		planeKinds = PlaneKinds.build(this, previous, folded);
+	}
+
+	PlaneKindWeights planeKindWeights(long predicate, int plane, boolean rows) {
+		return planeKinds == null ? null : planeKinds.columns[PlaneKinds.slot((int) predicate, plane, rows)];
+	}
+
+	// Only outgoing views support the wildcard census. Each owns two independent marginals.
+	// Build from resident shard fields on every new immutable base, including restore and fold.
+	private record PlaneKinds(Charge charge, PlaneKindWeights[] columns) {
+		private static int slot(int predicate, int plane, boolean rows) {
+			return predicate * 4 + plane + (rows ? 0 : 1);
+		}
+
+		static PlaneKinds build(LmdbInMemoryAdjacencyIndex base, LmdbInMemoryAdjacencyIndex previous,
+				LmdbAdjacencyOverlaySet folded) {
+			var csf = base.csfBase;
+			var metadata = base.metadataCharge;
+			int predicates = csf.predicateCount();
+			if (metadata == null || predicates > Integer.MAX_VALUE / 4 || csf.shardCount() < 2) {
+				return null;
+			}
+			// Directory, wrapper, charge, at most two 48-byte records per multi-shard plane.
+			// Reserve the cursor and reusable counters for the duration of this walk only.
+			long fixed = 160L + predicates * 4L * Long.BYTES;
+			long peak = fixed + Math.min(predicates * 4L, csf.shardCount()) * 48L + 2048;
+			if (!metadata.statisticsHeadroom(peak) || !LmdbAdjacencyMemoryAccount.fitsHeap(peak)) {
+				return null;
+			}
+			var charge = metadata.trySibling(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA, peak);
+			if (charge == null) {
+				return null;
+			}
+			boolean retained = false;
+			try {
+				PlaneKindWeights[] columns = null;
+				long[] scratch = new long[ValueIds.TERM_KIND_BNODE + 1];
+				int filled = 0;
+				for (int p = 0; p < predicates; p++) {
+					for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
+						if (Thread.currentThread().isInterrupted()) {
+							return null;
+						}
+						var keys = csf.keyDomain(p, plane);
+						if (keys.pageCount() == 0 || keys.shardStartPage(keys.pageCount() - 1) <= 0) {
+							continue;
+						}
+						// A fold can keep both marginals only if no row changed in this predicate and plane.
+						// Equal keys or degrees alone cannot prove identical neighbors or contexts.
+						boolean reuse = previous != null && previous.planeKinds != null
+								&& p < previous.csfBase.predicateCount()
+								&& previous.predicateCatalog.rawForOrdinal(p) == base.predicateCatalog.rawForOrdinal(p)
+								&& !folded.hasApplicableRows(base.baseRevision, plane,
+										base.predicateCatalog.rawForOrdinal(p));
+						long quads = csf.quadCount(p, plane);
+						for (int side = 0; side < 2; side++) {
+							var weights = reuse ? copy(previous.planeKindWeights(p, plane, side == 0))
+									: sum(keys, side == 0, scratch, quads);
+							if (weights != null) {
+								if (columns == null) {
+									columns = new PlaneKindWeights[predicates * 4];
+								}
+								columns[slot(p, plane, side == 0)] = weights;
+								filled++;
+							}
+						}
+					}
+				}
+				if (columns == null) {
+					return null;
+				}
+				var result = new PlaneKinds(charge, columns);
+				charge.adjustTo(fixed + filled * 48L);
+				retained = true;
+				return result;
+			} finally {
+				if (!retained) {
+					charge.close();
+				}
+			}
+		}
+
+		private static PlaneKindWeights copy(PlaneKindWeights weights) {
+			return weights == null ? null
+					: new PlaneKindWeights(weights.context(), weights.iris(), weights.literals(), weights.blanks());
+		}
+
+		private static PlaneKindWeights sum(ImmutablePagedQuadCsfIndex.KeyDomain keys, boolean rows, long[] scratch,
+				long expected) {
+			var cursor = keys.pageCursor();
+			long context = 0, iris = 0, literals = 0, blanks = 0;
+			long total = 0;
+			while (cursor.tryAdvanceTermKindShard(rows, false, scratch) > 0) {
+				if (Thread.currentThread().isInterrupted() || total != 0 && context != cursor.commonContext()) {
+					return null;
+				}
+				context = cursor.commonContext();
+				iris += scratch[ValueIds.TERM_KIND_IRI];
+				literals += scratch[ValueIds.TERM_KIND_LITERAL];
+				blanks += scratch[ValueIds.TERM_KIND_BNODE];
+				total += cursor.quads();
+			}
+			// A failed shard offer leaves the cursor in place. Never publish a prefix.
+			return total == 0 || total != expected ? null : new PlaneKindWeights(context, iris, literals, blanks);
+		}
 	}
 
 	private record DegreeDirection(long predicateOrdinal, int plane) {
@@ -1242,6 +1361,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		bytes = saturatingAdd(bytes, contextCatalog.ownedBytes());
 		bytes = saturatingAdd(bytes, metadataCharge.bytes());
 		bytes = saturatingAdd(bytes, planeStatistics.summaryBytes());
+		if (planeKinds != null) {
+			bytes = saturatingAdd(bytes, planeKinds.charge.bytes());
+		}
 		if (summaries != null) {
 			bytes = saturatingAdd(bytes, summaries.bytes);
 		}
@@ -1693,6 +1815,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			iriPrefixes = null;
 			if (lastPhysical && summaries != null) {
 				summaries.close();
+			}
+			if (planeKinds != null) {
+				planeKinds.charge.close();
 			}
 			planeStatistics.releaseColumns();
 			metadataCharge.close();

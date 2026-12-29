@@ -149,15 +149,22 @@ class NativeCensusCostQuoteTest {
 				JsonNode total = census.path("total");
 				long visitedPages = countMetric(plan, "nativeAdjacencyPagesVisitedActual");
 				long reducedShards = countMetric(plan, "nativeAdjacencyShardsReducedActual");
+				long planeSummaries = Math.max(0L, countMetric(plan, "nativeAdjacencyPlaneMetadataReadsActual"));
+				long summaries = Math.max(0L, reducedShards) + planeSummaries;
 				if (recipe != Recipe.MIXED_CONTEXT) {
-					assertThat(reducedShards).as("one or two shards per two-root predicate").isBetween(3L, 6L);
+					if (recipe.extraChannel.isEmpty()) {
+						assertThat(planeSummaries).isZero();
+						assertThat(reducedShards).as("one or two shards per two-root predicate").isBetween(3L, 6L);
+					} else {
+						assertThat(summaries).as("one shard or plane histogram per predicate").isEqualTo(3L);
+					}
 					assertThat(visitedPages).as("shard reduction skips page visits").isEqualTo(-1L);
 				} else {
+					assertThat(planeSummaries).isZero();
 					assertThat(visitedPages).as("mixed contexts require pages").isPositive();
 				}
 				// Only visited grains publish counters. A mixed graph may also have uniform shards.
 				long pages = Math.max(0L, visitedPages);
-				long shards = Math.max(0L, reducedShards);
 				long headers = countMetric(plan, "nativeAdjacencyHeaderBulkCountPagesActual");
 				long roots = countMetric(plan, "nativeAdjacencyRootIdsDecodedActual");
 				long neighbors = countMetric(plan, "nativeAdjacencyNeighborIdsDecodedActual");
@@ -165,19 +172,16 @@ class NativeCensusCostQuoteTest {
 				for (long count : new long[] { headers, roots, neighbors, contexts }) {
 					assertThat(count).as("the census execution counter is present").isNotNegative();
 				}
-				// A histogram replaces the single bulk update for its shard. Count each kind once.
+				// A histogram replaces the bulk update. Count each populated kind once per predicate.
 				long kinds = countMetric(plan, "nativeAdjacencyKindCountContributionsActual");
 				long histograms = countMetric(plan, "nativeAdjacencyKindCountHeadersActual");
-				assertThat(histograms).isEqualTo(recipe.extraChannel.isEmpty() ? -1L : shards);
-				// Splitting the roots separates the two subject kinds. The first root always
-				// retains both neighbor kinds in the mixed-neighbor case.
+				assertThat(histograms).isEqualTo(recipe.extraChannel.isEmpty() ? -1L : summaries);
 				assertThat(kinds).isEqualTo(switch (recipe) {
-				case MIXED_SUBJECTS -> 6L;
-				case NEIGHBOR -> shards + 3L;
-				case PAGE_MULTIPLE_CHANNELS -> shards;
+				case MIXED_SUBJECTS, NEIGHBOR -> 6L;
+				case PAGE_MULTIPLE_CHANNELS -> 3L;
 				default -> 0L;
 				});
-				double contributions = (recipe.extraChannel.isEmpty() ? shards : kinds)
+				double contributions = (recipe.extraChannel.isEmpty() ? summaries : kinds)
 						+ headers + (neighbors == 0L ? roots : neighbors);
 				double decoded = roots + neighbors + contexts
 						+ (recipe.extraChannel.isEmpty() ? 0D : contributions);
@@ -198,7 +202,7 @@ class NativeCensusCostQuoteTest {
 						() -> assertThat(total.path("INTERPRETED_ROW").path("expected").asDouble())
 								.isEqualTo(contributions),
 						() -> assertThat(total.path("SCANNED_ROW").path("expected").asDouble())
-								.isEqualTo(3D + shards + 2D * pages + contributions),
+								.isEqualTo(3D + summaries + 2D * pages + contributions),
 						() -> assertThat(total.path("INDEX_SEEK").path("expected").asDouble()).isEqualTo(3D),
 						() -> assertThat(total.path("DECODED_ROW").path("expected").asDouble())
 								.isEqualTo(decoded));
