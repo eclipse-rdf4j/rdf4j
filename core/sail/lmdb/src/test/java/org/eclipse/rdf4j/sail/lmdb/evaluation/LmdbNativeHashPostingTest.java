@@ -789,7 +789,21 @@ class LmdbNativeHashPostingTest {
 		return work;
 	}
 
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeMergeJoin.MAX_RUN_ROWS_PROPERTY, value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootScan.enabled", value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	void mergedPostingRejectsOversizedRunsBeforeRescan(@TempDir File directory) {
+		checkJoinedPositions(directory, true, false, true);
+	}
+
 	private static void checkJoinedPositions(File directory, boolean merge, boolean cold) {
+		checkJoinedPositions(directory, merge, cold, false);
+	}
+
+	private static void checkJoinedPositions(File directory, boolean merge, boolean cold, boolean oversized) {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -828,9 +842,25 @@ class LmdbNativeHashPostingTest {
 				if (cold) {
 					prefix = i == 127 ? "Ж߆ " : i == 129 ? "߆Ж " : "";
 				}
-				var value = vf.createLiteral(prefix + (hit ? "가붷가" : "other") + i, "ko");
+				String suffix = oversized ? (i == 6001 ? "pqv" : i == 6002 ? "rtz" : "") : "";
+				var value = vf.createLiteral(prefix + (hit ? "가붷가" : "other") + i + suffix, "ko");
 				for (var connection : connections) {
 					connection.add(item, label, value);
+					// One overflow on just the label side and one on just the mirror side.
+					if (oversized && (i == 5997 || i == 5998)) {
+						for (int j = 1; j < 8; j++) {
+							connection.add(vf.createIRI("urn:extra" + j), i == 5997 ? label : mirror, value);
+						}
+					}
+					if (oversized && (i == 6001 || i == 6002)) {
+						for (int j = 1; j < (i == 6001 ? 11 : 2); j++) {
+							var extra = vf.createIRI("urn:extra" + j);
+							connection.add(extra, mirror, value);
+							if (j < 9) {
+								connection.add(extra, label, value);
+							}
+						}
+					}
 					if (i < (cold && merge ? fixtureRows : 8192)) {
 						connection.add(item, member, company);
 						// Different ranks on purpose. Each predicate learns a different needle.
@@ -848,6 +878,28 @@ class LmdbNativeHashPostingTest {
 			actual.commit();
 			generic.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			if (oversized) {
+				var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				String query = "SELECT ?item ?other ?label WHERE { ?other <urn:mirror> ?label . "
+						+ "?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'qxzy') "
+						+ "|| CONTAINS(STR(?label), 'rtz')) }";
+				String admitted = query.replace("rtz", "pqv");
+				var hits = reference(generic, admitted);
+				assertThat(hits).hasSize(5 + 9 * 11);
+				long before = LmdbNativeMergeJoin.RUN_RESCANS.get();
+				measuredMerge(actual, admitted, hits);
+				assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).isGreaterThan(before);
+				var expected = reference(generic, query);
+				assertThat(expected).hasSize(5 + 2 * 2);
+				before = LmdbNativeMergeJoin.RUN_RESCANS.get();
+				var plan = measuredMerge(actual, query, expected).toGenericPlanNode();
+				assertThat(metric(plan, "lexicalPostingFiltersActual")).isOne();
+				assertThat(metric(plan, "lexicalMergeRejectedRunsActual")).isEqualTo(2L);
+				assertThat(budget.usedBytes()).isZero();
+				assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).as("absent shared key").isEqualTo(before);
+				return;
+			}
 			if (cold) {
 				String driver = merge ? "?other <urn:mirror> ?label" : "?item <urn:member> <urn:company>";
 				String text = "SELECT ?item ?label WHERE { " + driver

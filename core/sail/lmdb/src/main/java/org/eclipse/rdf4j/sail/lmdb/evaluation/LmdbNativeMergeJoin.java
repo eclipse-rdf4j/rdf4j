@@ -558,6 +558,7 @@ final class MergeJoinBatchCursor implements BatchCursor {
 	private final LmdbNativeMergeJoin.Side left;
 	private final LmdbNativeMergeJoin.Side right;
 	private final int maxRunRows;
+	private LmdbNativeLexicalCandidates.PostingFilter posting;
 
 	private long[] seed;
 	private long[] scratch;
@@ -734,6 +735,14 @@ final class MergeJoinBatchCursor implements BatchCursor {
 		return true;
 	}
 
+	// The enclosing filter owns the posting and closes this cursor before releasing it.
+	// Never interrupt a run that already supplied part of the first output batch.
+	void borrowPosting(int slot, LmdbNativeLexicalCandidates.PostingFilter filter) {
+		if (keyWidth == 1 && keySeqSlots[0] == slot) {
+			posting = filter;
+		}
+	}
+
 	/**
 	 * Buffers the right side's equal-key run (bounded) and switches to draining the cross product. When the right run
 	 * overflows the bound, the left run is buffered instead if it fits (the completed side is the cheaper build);
@@ -744,6 +753,20 @@ final class MergeJoinBatchCursor implements BatchCursor {
 			runKey[i] = right.keyAt(i);
 		}
 		bufferRightRun();
+		if (runOverflow && posting != null && runKey[0] > 0 && posting.rejects(runKey[0])) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMergeRejectedRunsActual", 1);
+			// Leave right pending on this key. The ordinary catch-up can seek over its tail
+			// once the next left key is known, or finish without touching it if left ends.
+			int skipped = 0;
+			do {
+				row.cancellation.poll(skipped++);
+				if (!fetch(left)) {
+					done = true;
+					return;
+				}
+			} while (inRun(left));
+			return;
+		}
 		if (!runOverflow) {
 			drainMode = RIGHT_BUFFERED;
 			replayIndex = 0;
