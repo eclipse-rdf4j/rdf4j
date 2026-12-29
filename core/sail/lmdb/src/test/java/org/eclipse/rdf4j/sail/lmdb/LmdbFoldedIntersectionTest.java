@@ -250,6 +250,38 @@ class LmdbFoldedIntersectionTest {
 	}
 
 	@Test
+	void orderedBoundedPeersCrossWorkerSpliceAndSignedBoundary(@TempDir Path dir) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = dir.resolve("ordered-splice");
+		long splicedSteps;
+		try (var index = mixed(account, 12_500, Mixed.ORDERED_SPLICE)) {
+			var price = index.profile("helmet", true);
+			assertEquals(8605, price.minimumReads());
+			assertEquals(8605, price.maximumIds());
+			splicedSteps = price.searchSteps();
+			checkSplice(index);
+			try (var file = Files.newOutputStream(payload); var out = new LmdbSnapshotOutput(descriptor, file)) {
+				index.writeSnapshot(out);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			var price = restored.profile("helmet", true);
+			assertEquals(8605, price.minimumReads());
+			assertEquals(8605, price.maximumIds());
+			// All four bounded lists retained a separate 41-ID older segment before serialization.
+			// Flattening moves those IDs into each logical tail's order check. Replay would
+			// have flattened the tails before the first profile, giving no difference here.
+			assertEquals(4 * 41, price.searchSteps() - splicedSteps);
+			checkSplice(restored);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void optionalProbeCrossesSpliceAndSignedBoundaryAfterRestore(@TempDir Path dir) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		var descriptor = new ByteArrayOutputStream();
@@ -303,6 +335,7 @@ class LmdbFoldedIntersectionTest {
 		REPEAT_PEER,
 		REPEAT_MISS,
 		SPLICE,
+		ORDERED_SPLICE,
 		INCOMPLETE,
 		DENSE
 	}
@@ -321,9 +354,10 @@ class LmdbFoldedIntersectionTest {
 		int repeat = variant == Mixed.REPEAT_MISS ? 250 : 50;
 		int helStart = 8605 + 14_447 - survivors;
 		int metStart = helStart + 63_765 - survivors;
-		// Only the splice variant splits the two workers exactly at the signed boundary.
-		long base = variant == Mixed.SPLICE ? Long.MAX_VALUE - 40 : BASE;
-		try (var second = variant == Mixed.SPLICE
+		// Both splice variants split the two workers exactly at the signed boundary.
+		boolean split = variant == Mixed.SPLICE || variant == Mixed.ORDERED_SPLICE;
+		long base = split ? Long.MAX_VALUE - 40 : BASE;
+		try (var second = split
 				? LmdbTrigramIndex.create(account, sampling, 86_235 + extended, alphabet, false)
 				: null) {
 			for (int i = 0; i < metStart + extended - 77; i++) {
