@@ -47,7 +47,18 @@ class LmdbLexicalOrderPreparationTest {
 		check(operation, new PlaneKindWeights(0, 100000, 0, 0));
 	}
 
+	@ParameterizedTest
+	@ValueSource(longs = { -1, 75, 100 })
+	void objectOrderChecksCoverageOnceBeforeTheHeaderPass(long covered) throws Exception {
+		check("top", null, false, covered);
+	}
+
 	private static void check(String operation, PlaneKindWeights weights) throws Exception {
+		check(operation, weights, true, -1);
+	}
+
+	private static void check(String operation, PlaneKindWeights weights, boolean bySubject, long covered)
+			throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var codec = mock(LmdbNativeValueCodec.class);
 		when(source.hasCanonicalIds()).thenReturn(true);
@@ -56,7 +67,8 @@ class LmdbLexicalOrderPreparationTest {
 		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		var view = mock(NativeAdjacency.class);
 		when(source.newProbe(any())).thenReturn(probe);
-		when(probe.adjacency(11, true)).thenReturn(view);
+		when(probe.adjacency(11, bySubject)).thenReturn(view);
+		when(view.lexicalPageCount()).thenReturn(covered);
 		when(view.pageCount()).thenReturn(100L);
 		when(view.quadCount()).thenReturn(100000L);
 		when(view.keyCount()).thenReturn(100000L);
@@ -73,7 +85,7 @@ class LmdbLexicalOrderPreparationTest {
 		try {
 			if (top) {
 				var step = new NativeRowsStep(source, pattern, layout, new int[] { 0, 1 }, new String[] { "s", "o" },
-						false, new int[] { 0 }, new boolean[] { true }, 0L, 25L, false,
+						false, new int[] { bySubject ? 0 : 1 }, new boolean[] { true }, 0L, 25L, false,
 						mock(LmdbNativeEvaluationStrategy.class), null, null, Set.of(), null, null);
 				assertThat(LmdbNativeLexicalTopK.tryRank(step, row, null, null, 25)).isNull();
 			} else {
@@ -84,7 +96,11 @@ class LmdbLexicalOrderPreparationTest {
 				assertThat(prepared.lookup()).isNull();
 			}
 			boolean mixed = weights != null && weights.blanks() > 0;
-			verify(view).planeKindWeights(TermKindColumn.ROW);
+			if (bySubject) {
+				verify(view).planeKindWeights(TermKindColumn.ROW);
+			} else {
+				verify(view).lexicalPageCount();
+			}
 			verify(view, mixed || top ? never() : times(1)).openPageCursor();
 			verify(view, mixed || !top ? never() : times(1)).openPageCursor(anyLong(), anyLong());
 		} finally {

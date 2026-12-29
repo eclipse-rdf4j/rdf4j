@@ -14,6 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
@@ -44,6 +50,69 @@ class LmdbPagedCsfBaseBuilderTest {
 			assertThat(base.lexicalPageCount(0, plane, 3)).isEqualTo(2);
 			assertThat(base.lexicalBounds(0, plane, 3, 2, words, true)).isTrue();
 			assertThat(base.lexicalPageCount(0, plane, 3)).isEqualTo(3);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void mixedLexicalCoverageSkipsWholeGroupsAndStopsAtLastLearnedGroup() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			int pages = 259;
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[0] = 12;
+			words[1] = 13;
+			for (int page = 1; page < 145; page++) {
+				assertThat(base.lexicalBounds(0, plane, pages, page, words, true)).isTrue();
+			}
+			var table = LmdbPageSummaries.create(1, account);
+			for (int page = 0; page < 68; page++) {
+				assertThat(table.install(plane, pages, page, words, 0)).isTrue();
+			}
+			assertThat(table.install(plane, pages, 192, words, 0)).isTrue();
+			assertThat(table.install(plane, pages, 256, words, 0)).isTrue();
+			base.attachSummaries(table);
+			var eager = spy(base.eager(0, plane));
+			var pricing = spy(base);
+			doReturn(eager).when(pricing).eager(0, plane);
+			long charged = account.totalChargedBytes();
+			// Full eager, full learned and empty eager groups need at most one block each.
+			assertThat(pricing.lexicalPageCount(0, plane, pages)).isEqualTo(147);
+			verify(eager, atMost(3)).block(anyLong());
+
+			assertThat(base.lexicalBounds(0, plane, pages, 258, words, true)).isTrue();
+			assertThat(pricing.lexicalPageCount(0, plane, pages)).isEqualTo(148);
+			// Two partially covered groups, including the three-page tail, share one page each.
+			for (int page : new int[] { 192, 194, 256 }) {
+				assertThat(base.lexicalBounds(0, plane, pages, page, words, true)).isTrue();
+			}
+			assertThat(pricing.lexicalPageCount(0, plane, pages)).isEqualTo(149);
+			assertThat(account.totalChargedBytes()).isEqualTo(charged);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void completeLearnedCoverageRequiresNoEagerBlockLookups() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = -1;
+			for (int page = 0; page < 65; page++) {
+				assertThat(base.lexicalBounds(0, plane, 65, page, words, true)).isTrue();
+			}
+			var table = LmdbPageSummaries.create(1, account);
+			assertThat(table.install(plane, 65, 32, words, 0)).isTrue();
+			base.attachSummaries(table);
+			var eager = spy(base.eager(0, plane));
+			var pricing = spy(base);
+			doReturn(eager).when(pricing).eager(0, plane);
+			assertThat(pricing.lexicalPageCount(0, plane, 65)).isEqualTo(65);
+			verify(eager, never()).block(anyLong());
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

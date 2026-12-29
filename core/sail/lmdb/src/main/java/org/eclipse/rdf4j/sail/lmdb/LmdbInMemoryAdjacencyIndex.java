@@ -879,13 +879,37 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		if (data == null || p.literals == 0) {
 			return data == null ? p.literals : data[data.length - 2];
 		}
+		long remaining = data[data.length - 2];
+		if (remaining == pages) {
+			return pages;
+		}
 		long count = p.literals;
-		for (int page = 0; page < pages; page++) {
-			int at = page * PAGE_BOUND_WORDS;
-			if ((data[at] | data[at + 1]) != 0) {
-				var block = p.block(page);
-				if (block == null || !block.literal(block.offset(page))) {
-					count++;
+		// Each learned page contributes once to its aligned group. The short tail has no
+		// group summary, so its count is exactly what remains after the full groups.
+		for (int first = 0; remaining > 0 && first < p.pages; first += LEXICAL_GROUP_PAGES) {
+			int size = Math.min(LEXICAL_GROUP_PAGES, p.pages - first);
+			long learned = size == LEXICAL_GROUP_PAGES
+					? data[(p.pages + first / LEXICAL_GROUP_PAGES) * PAGE_BOUND_WORDS]
+					: remaining;
+			if (learned == 0) {
+				continue;
+			}
+			remaining -= learned;
+			var block = p.block(first);
+			if (block == null || block.literals == 0) {
+				count += learned;
+			} else if (learned == size) {
+				count += size - block.literals;
+			} else if (block.literals < size) {
+				// Only two partial sets require checking their actual overlap.
+				for (int page = first; page < first + size && learned > 0; page++) {
+					int at = page * PAGE_BOUND_WORDS;
+					if ((data[at] | data[at + 1]) != 0) {
+						learned--;
+						if (!block.literal(block.offset(page))) {
+							count++;
+						}
+					}
 				}
 			}
 		}

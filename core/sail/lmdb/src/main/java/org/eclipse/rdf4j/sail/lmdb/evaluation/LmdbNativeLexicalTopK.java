@@ -34,6 +34,7 @@ final class LmdbNativeLexicalTopK {
 	private final AggContext values;
 	private final boolean bySubject;
 	private final boolean iri;
+	private final boolean overlay;
 	private final int rootSlot;
 	private final long predicateId;
 	private PageCandidates candidates;
@@ -60,7 +61,7 @@ final class LmdbNativeLexicalTopK {
 
 	private LmdbNativeLexicalTopK(NativeRowsStep step, RowState row, AggContext values, PatternPlan driver,
 			LmdbNativeTopKExpression expression, LmdbNativeTopKJoin join, FilterPlan condition, boolean bySubject,
-			boolean iri) {
+			boolean iri, boolean overlay) {
 		this.step = step;
 		predicateId = driver.p.constant;
 		this.row = row;
@@ -68,6 +69,7 @@ final class LmdbNativeLexicalTopK {
 		this.values = values;
 		this.bySubject = bySubject;
 		this.iri = iri;
+		this.overlay = overlay;
 		rootSlot = bySubject ? driver.s.slot : driver.o.slot;
 		this.expression = expression;
 		this.join = join;
@@ -142,7 +144,7 @@ final class LmdbNativeLexicalTopK {
 					return null;
 				}
 				return new LmdbNativeLexicalTopK(step, row, values, pattern, expression, join, condition, bySubject,
-						iri)
+						iri, covered < 0)
 								.rank(view, comparator, capacity);
 			}
 		} catch (KernelRuntime.AllocationDeniedException denied) {
@@ -159,14 +161,15 @@ final class LmdbNativeLexicalTopK {
 		try (var reader = row.source.openWorkerDictionaryReader();
 				var dependent = join == null ? null : row.source.newProbe(row.cursorCancellation())) {
 			// Only an unconditional driver can seed an order threshold without probing its join.
-			if ((join == null || iri || view.lexicalPageCount() < 0) && !visit(view, capacity, null, null, null)) {
+			if ((join == null || iri || overlay) && !visit(view, capacity, null, null, null)) {
 				return null;
 			}
 			var metrics = step.explainSortMetrics();
 			try (var sort = step.querySort(row, packed.length, comparator, capacity, metrics)) {
-				boolean reorder = join != null && !iri && expression == null && filter == null
-						&& view.lexicalPageCount() == view.pageCount();
-				var group = filter != null && !iri && view.lexicalPageCount() == view.pageCount()
+				// tryRank selects literal order on a base only with complete coverage.
+				boolean complete = !iri && !overlay;
+				boolean reorder = join != null && complete && expression == null && filter == null;
+				var group = filter != null && complete
 						? Union.forRanking(filter, rootSlot, row, predicateId)
 						: null;
 				var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
@@ -202,7 +205,6 @@ final class LmdbNativeLexicalTopK {
 			PageOrder order)
 			throws IOException {
 		long count = view.pageCount();
-		boolean overlay = view.lexicalPageCount() < 0;
 		// Validation streams one key at a time. Charge each uncertain key against the
 		// maximum number of roots a bounded sort could avoid visiting on this input.
 		long remaining = overlay && sort == null ? Math.max(0L, view.keyCount() - capacity) : 0;
