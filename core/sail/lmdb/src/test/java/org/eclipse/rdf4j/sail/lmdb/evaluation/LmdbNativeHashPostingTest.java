@@ -20,6 +20,8 @@ import java.util.stream.Collectors;
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -799,14 +801,15 @@ class LmdbNativeHashPostingTest {
 		checkJoinedPositions(directory, true, false, true);
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
 	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
 	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
 	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
-	void hashPostingRejectsDuplicateChainsBeforeExpansion(@TempDir File directory) {
-		checkJoinedPositions(directory, false, false, true);
+	void hashPostingRejectsDuplicateChainsBeforeExpansion(boolean dense, @TempDir File directory) {
+		checkJoinedPositions(directory, false, false, true, dense);
 	}
 
 	private static void checkJoinedPositions(File directory, boolean merge, boolean cold) {
@@ -814,6 +817,11 @@ class LmdbNativeHashPostingTest {
 	}
 
 	private static void checkJoinedPositions(File directory, boolean merge, boolean cold, boolean oversized) {
+		checkJoinedPositions(directory, merge, cold, oversized, false);
+	}
+
+	private static void checkJoinedPositions(File directory, boolean merge, boolean cold, boolean oversized,
+			boolean dense) {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -853,13 +861,22 @@ class LmdbNativeHashPostingTest {
 					prefix = i == 127 ? "Ж߆ " : i == 129 ? "߆Ж " : "";
 				}
 				String suffix = oversized ? (i == 6001 ? "pqv" : i == 6002 ? "rtz" : "") : "";
-				var value = vf.createLiteral(prefix + (hit ? "가붷가" : "other") + i + suffix, "ko");
+				String text = prefix + (hit ? "가붷가" : "other") + i + suffix;
+				// Core language-tagged IDs carry additional datatype bits. A private datatype
+				// leaves consecutive dictionary ordinals eligible for direct addressing.
+				var value = dense ? vf.createLiteral(text, vf.createIRI("urn:dense")) : vf.createLiteral(text, "ko");
 				for (var connection : connections) {
 					connection.add(item, label, value);
 					// One overflow on just the label side and one on just the mirror side.
 					if (oversized && (i == 5997 || i == 5998)) {
 						for (int j = 1; j < 8; j++) {
 							connection.add(vf.createIRI("urn:extra" + j), i == 5997 ? label : mirror, value);
+						}
+					}
+					// Each of two matching probe rows must resume a 2,050-entry positive chain.
+					if (dense && i == 6002) {
+						for (int j = 0; j < 2048; j++) {
+							connection.add(vf.createIRI("urn:continued" + j), mirror, value);
 						}
 					}
 					if (oversized && (i == 6001 || i == 6002)) {
@@ -900,11 +917,18 @@ class LmdbNativeHashPostingTest {
 				if (!merge) {
 					measuredHash(actual, admitted, hits);
 					var expected = reference(generic, query);
-					assertThat(expected).hasSize(5 + 2 * 2);
+					assertThat(expected).hasSize(5 + 2 * (dense ? 2050 : 2));
+					long direct = LmdbNativeHashJoin.DIRECT_BUILDS.get();
 					var plan = measuredHash(actual, query, expected).toGenericPlanNode();
+					// Evaluation and telemetry each build their own index.
+					assertThat(LmdbNativeHashJoin.DIRECT_BUILDS.get() - direct).isEqualTo(dense ? 2 : 0);
 					assertThat(metric(plan, "lexicalPostingFiltersActual")).isOne();
 					assertThat(budget.usedBytes()).isZero();
 					assertThat(metric(plan, "lexicalHashRejectedChainsActual")).isGreaterThanOrEqualTo(9L);
+					if (dense) {
+						checkCountedChains(actual, generic, query);
+						assertThat(budget.usedBytes()).isZero();
+					}
 					return;
 				}
 				long before = LmdbNativeMergeJoin.RUN_RESCANS.get();
@@ -1040,6 +1064,34 @@ class LmdbNativeHashPostingTest {
 			repository.shutDown();
 			oracle.shutDown();
 		}
+	}
+
+	private static void checkCountedChains(SailRepositoryConnection actual, SailRepositoryConnection generic,
+			String query) {
+		String projected = query.replace("SELECT ?item ?other", "SELECT ?item");
+		var counted = (SailTupleQuery) actual.prepareTupleQuery(projected);
+		// Projection alone retains the build subject slot. Use an algebra wildcard so the
+		// build stores only chain counts. The projected SPARQL query is the independent oracle.
+		var pattern = StatementPatternCollector.process(counted.getParsedQuery().getTupleExpr())
+				.stream()
+				.filter(p -> p.getSubjectVar().getName().equals("other"))
+				.findFirst()
+				.orElseThrow();
+		pattern.getSubjectVar().replaceWith(Var.of("other", null, true, true));
+		counted.setForcedLmdbExecutionStrategy("batch");
+		long before = LmdbNativeHashJoin.COUNTED_CHAIN_PROBES.get();
+		long direct = LmdbNativeHashJoin.DIRECT_BUILDS.get();
+		try (var rows = counted.evaluate()) {
+			assertThat(QueryResults.asList(rows)).hasSize(4105)
+					.containsExactlyInAnyOrderElementsOf(reference(generic, projected));
+		}
+		assertThat(LmdbNativeHashJoin.COUNTED_CHAIN_PROBES.get()).isGreaterThan(before);
+		var work = counted.explain(Explanation.Level.Telemetry);
+		assertThat(work.toString()).contains("nativeExecutionPath=batch,");
+		assertThat(LmdbNativeHashJoin.DIRECT_BUILDS.get()).isEqualTo(direct);
+		var plan = work.toGenericPlanNode();
+		assertThat(metric(plan, "lexicalPostingFiltersActual")).isOne();
+		assertThat(metric(plan, "lexicalHashRejectedChainsActual")).isGreaterThanOrEqualTo(9L);
 	}
 
 	private static void checkMergedPostings(SailRepositoryConnection actual, SailRepositoryConnection generic,
