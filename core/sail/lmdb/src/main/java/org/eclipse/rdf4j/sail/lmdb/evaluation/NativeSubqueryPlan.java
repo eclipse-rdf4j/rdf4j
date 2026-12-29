@@ -626,23 +626,28 @@ final class NativeSubqueryPlan implements SlotPlan {
 				state = evaluateOnce(row, frameBindings(row, row.base));
 				ownsState = true;
 			} else {
-				long[] frameIds = new long[frameInputSlots.length];
-				Value[] suppliedGraphs = null;
-				for (int i = 0; i < frameInputSlots.length; i++) {
-					if (graphFrameInputs[i] && GraphFrameBindings.isSupplied(row.base, frameParameterNames[i])) {
-						if (suppliedGraphs == null) {
-							suppliedGraphs = new Value[frameInputSlots.length];
-						}
-						suppliedGraphs[i] = row.base.getValue(frameParameterNames[i]);
-					} else {
-						frameIds[i] = row.slots[frameInputSlots[i]];
-					}
-				}
-				state = replayState(execution, new FrameKey(this, frameIds, suppliedGraphs),
-						() -> evaluateOnce(row, frameBindings(row, row.base)));
+				state = framedState(row, execution);
 			}
 		}
 		return new NativeSubqueryCursor(this, row, state.cursor(row.cancellation), ownsState ? state : null);
+	}
+
+	/** The keyed reader and compatibility fallback must consume the same attempt's exact frame. */
+	NativeLazyResultReplay framedState(RowState row, NativeExecutionContext execution) {
+		long[] frameIds = new long[frameInputSlots.length];
+		Value[] suppliedGraphs = null;
+		for (int i = 0; i < frameInputSlots.length; i++) {
+			if (graphFrameInputs[i] && GraphFrameBindings.isSupplied(row.base, frameParameterNames[i])) {
+				if (suppliedGraphs == null) {
+					suppliedGraphs = new Value[frameInputSlots.length];
+				}
+				suppliedGraphs[i] = row.base.getValue(frameParameterNames[i]);
+			} else {
+				frameIds[i] = row.slots[frameInputSlots[i]];
+			}
+		}
+		return replayState(execution, new FrameKey(this, frameIds, suppliedGraphs),
+				() -> evaluateOnce(row, frameBindings(row, row.base)));
 	}
 
 	/** Whether this boundary's solutions depend on the entry base only, never on the current outer row. */

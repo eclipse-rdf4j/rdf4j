@@ -46,6 +46,7 @@ import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -60,6 +61,7 @@ import org.eclipse.rdf4j.query.algebra.IsTriple;
 import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.MultiProjection;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
@@ -74,6 +76,7 @@ import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
+import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -1909,8 +1912,122 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		for (String name : subArg.getAssuredBindingNames()) {
 			assured |= 1L << slot(name);
 		}
-		return new NativeKeyedSubqueryJoinPlan(compiledProbe, subPlan, keyedProvider(subArg, key, subPlan), slot(key),
+		NativeKeyedSubqueryProvider provider = keyedProvider(subArg, key, subPlan);
+		SlotPlan cycle = thinGroupedCycle(join, subIsLeft ? rightArg : leftArg, subPlan, provider, key);
+		if (cycle != null) {
+			return cycle;
+		}
+		return new NativeKeyedSubqueryJoinPlan(compiledProbe, subPlan, provider, slot(key),
 				assured, join, subIsLeft);
+	}
+
+	/**
+	 * Restrict two independent grouped branches by the small, mandatory driver. The first group variable becomes a
+	 * lexical input to each branch. Both outputs retain both keys, so the second remains a join condition. The domain
+	 * sizes are cost gates only and never establish membership.
+	 */
+	private SlotPlan thinGroupedCycle(Join join, TupleExpr probe, NativeSubqueryPlan driver,
+			NativeKeyedSubqueryProvider provider, String key) {
+		if (!(provider instanceof LmdbKeyedAdjacencyCountProvider count) || !(probe instanceof Join pair)
+				|| terminalResultGroup == null || terminalResultGroup.getArg() != join
+				|| !terminalResultGroup.getGroupBindingNames().isEmpty()
+				|| terminalResultGroup.getGroupElements().size() != 1
+				|| !(terminalResultGroup.getGroupElements().get(0).getOperator() instanceof Sum sum)
+				|| !inheritedFrameInputNames.isEmpty()
+				|| !lateralFrameInputNames.isEmpty() || !inheritedLateralFrameInputNames.isEmpty()
+				|| context.getDataset() != null || source == null) {
+			return null;
+		}
+		// Keep frame setup bounded and decline if either population lacks a clear selectivity margin.
+		long keys = source.adjacencyKeyDomainCardinality(count.predicate(), count.keyIsSubject()).orElse(-1L);
+		if (keys <= 0 || keys > 64) {
+			return null;
+		}
+		Set<String> shared = new HashSet<>(pair.getLeftArg().getBindingNames());
+		shared.retainAll(pair.getRightArg().getBindingNames());
+		Set<String> counts = new HashSet<>(join.getBindingNames());
+		counts.removeAll(shared);
+		if (shared.size() != 2 || !shared.contains(key) || counts.size() != 3
+				|| !countProduct(sum.getArg(), counts) || !counts.isEmpty()
+				|| !groupedBranch(pair.getLeftArg(), shared, key, keys)
+				|| !groupedBranch(pair.getRightArg(), shared, key, keys)) {
+			return null;
+		}
+		String[] frame = { key };
+		SlotPlan first = compileNativeSubquery(pair.getLeftArg(), frame, Set.of());
+		SlotPlan second = compileNativeSubquery(pair.getRightArg(), frame, Set.of());
+		if (!(first instanceof NativeSubqueryPlan left) || !(second instanceof NativeSubqueryPlan right)
+				|| left.frameInputMask() != (1L << slot(key)) || right.frameInputMask() != left.frameInputMask()
+				|| SlotPlan.requiresPhysicalCells(left) || SlotPlan.requiresPhysicalCells(right)) {
+			return null;
+		}
+		// Both branches assure both grouping keys. Within one driver frame the second group key is unique.
+		// Keep the frame key in the indexed payload so binding still checks every shared output.
+		shared.remove(key);
+		int secondary = slot(shared.iterator().next());
+		var matches = new NativeKeyedSubqueryJoinPlan(left, right, new NativeKeyedSubqueryIndex(right), secondary,
+				left.assuredMask() | right.assuredMask(), pair, false);
+		return new JoinPlan(driver, matches);
+	}
+
+	// Reordering an exact integer sum of the three COUNT payloads cannot change encounter-sensitive results.
+	private static boolean countProduct(ValueExpr expr, Set<String> remaining) {
+		if (expr instanceof Var variable) {
+			return !variable.hasValue() && remaining.remove(variable.getName());
+		}
+		return expr instanceof MathExpr math && math.getOperator() == MathExpr.MathOp.MULTIPLY
+				&& countProduct(math.getLeftArg(), remaining) && countProduct(math.getRightArg(), remaining);
+	}
+
+	private boolean groupedBranch(TupleExpr expr, Set<String> shared, String key, long keys) {
+		if (!(expr instanceof Projection projection) || !projection.isSubquery()
+				|| projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null
+				|| projection.getProjectionElemList().getElements().size() != 3
+				|| projection.getProjectionElemList()
+						.getElements()
+						.stream()
+						.anyMatch(e -> e.getProjectionAlias().isPresent())) {
+			return false;
+		}
+		if (!(projection.getArg() instanceof Extension extension) || extension.getElements().size() != 1
+				|| !(extension.getArg() instanceof Group group) || !group.getGroupBindingNames().equals(shared)
+				|| group.getGroupElements().size() != 1
+				|| !(group.getGroupElements().get(0).getOperator() instanceof Count count)
+				|| count.isDistinct() || count.getArg() != null
+				|| !extension.getElements().get(0).getExpr().equals(count)
+				|| !extension.getElements().get(0).getName().equals(group.getGroupElements().get(0).getName())
+				|| !projection.getBindingNames().contains(group.getGroupElements().get(0).getName())) {
+			return false;
+		}
+		TupleExpr input = group.getArg();
+		if (input instanceof LeftJoin optional && optional.getCondition() == null
+				&& optional.getRightArg() instanceof StatementPattern pattern && ordinaryEdge(pattern)) {
+			input = optional.getLeftArg();
+		} else if (input instanceof Filter filter && filter.getCondition() instanceof Exists exists
+				&& exists.getSubQuery() instanceof StatementPattern pattern && ordinaryEdge(pattern)) {
+			input = filter.getArg();
+		}
+		if (!(input instanceof Join path) || !(path.getLeftArg() instanceof StatementPattern first)
+				|| !(path.getRightArg() instanceof StatementPattern second)
+				|| !ordinaryEdge(first) || !ordinaryEdge(second)
+				|| !path.getAssuredBindingNames().containsAll(shared)) {
+			return false;
+		}
+		StatementPattern start = first.getSubjectVar().getName().equals(key) ? first : second;
+		StatementPattern end = start == first ? second : first;
+		if (!start.getSubjectVar().getName().equals(key)
+				|| !start.getObjectVar().getName().equals(end.getSubjectVar().getName())
+				|| shared.contains(start.getObjectVar().getName()) || !shared.contains(end.getObjectVar().getName())) {
+			return false;
+		}
+		long predicate = idOf(start.getPredicateVar().getValue(), ValuePosition.PREDICATE);
+		return predicate != UNKNOWN && source.adjacencyKeyDomainCardinality(predicate, true).orElse(-1L) >= 16 * keys;
+	}
+
+	private static boolean ordinaryEdge(StatementPattern pattern) {
+		return pattern.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS && pattern.getContextVar() == null
+				&& pattern.getPredicateVar().hasValue() && !pattern.getSubjectVar().hasValue()
+				&& !pattern.getObjectVar().hasValue();
 	}
 
 	/** Lets the native compiler validate the physical operands of an eligible keyed join before choosing a host. */

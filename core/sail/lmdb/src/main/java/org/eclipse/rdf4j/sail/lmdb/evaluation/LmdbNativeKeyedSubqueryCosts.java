@@ -23,12 +23,19 @@ final class LmdbNativeKeyedSubqueryCosts {
 	}
 
 	/** A new cursor repeats its probe and lookups; the independent index survives those cursor closes. */
-	record Parts(LmdbNativeCostVector perOpen, LmdbNativeCostVector cachedBuild) {
+	record Parts(LmdbNativeCostVector perOpen, LmdbNativeCostVector cachedBuild, boolean framed) {
+		Parts(LmdbNativeCostVector perOpen, LmdbNativeCostVector cachedBuild) {
+			this(perOpen, cachedBuild, false);
+		}
+
 		LmdbNativeCostVector total() {
 			return perOpen.plus(cachedBuild);
 		}
 
 		LmdbNativeCostVector repeated(double opens, LmdbNativeWork.RowBounds bounds) {
+			if (framed) {
+				return LmdbNativeCostVectors.repeated(total(), opens, bounds);
+			}
 			return LmdbNativeCostVectors.repeated(perOpen, opens, bounds)
 					.plus(LmdbNativeCostVectors.firstOpen(cachedBuild, opens, bounds));
 		}
@@ -49,8 +56,9 @@ final class LmdbNativeKeyedSubqueryCosts {
 			return new Parts(probe, LmdbNativeCostVector.zero());
 		}
 		double probeRows = LmdbNativeCostVectors.rows(keyed.probe, row, mask);
-		// openSolutions reads the query-entry lexical frame, never the key supplied by this probe occurrence.
-		long entryMask = row == null ? 0L : row.baseBindingMask;
+		// A grouped cycle reads the driver frame as well as the entry bindings, never the secondary probe key.
+		long frame = keyed.subPlan.frameInputMask();
+		long entryMask = (row == null ? 0L : row.baseBindingMask) | (mask & frame);
 		// UNKNOWN or summary keys can bypass the provider entirely, even when a probe row is mandatory.
 		LmdbNativeCostVector build = optionalWork(genericBuild(keyed, row, entryMask));
 		LmdbNativeCostVector lookups = optionalWork(LmdbNativeCostVectors.perInputRow(Feature.HASH_PROBE, 1D,
@@ -71,7 +79,7 @@ final class LmdbNativeKeyedSubqueryCosts {
 		}
 		LmdbNativeCostVector direct = probe.plus(lookups).plus(payload);
 		return new Parts(withFallback(direct, direct.plus(fallback)),
-				LmdbNativeCostVectors.firstOpen(build, probeRows, probeBounds));
+				LmdbNativeCostVectors.firstOpen(build, probeRows, probeBounds), frame != 0L);
 	}
 
 	static LmdbNativeCostVector body(NativeKeyedSubqueryJoinPlan keyed, RowState row, long mask) {
