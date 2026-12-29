@@ -95,6 +95,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private NativeLmdbQuerySource.NativeAdjacency peerView;
 	private LmdbNativeStructuralFilter.MaskTree peerMask;
 	private LmdbQueryMemoryManager.Reservation peerMemory;
+	private long peerPredicate;
 	private int peerSamples;
 	private int peerMisses;
 	private MembershipFilter.Scatter peerScatter;
@@ -463,29 +464,36 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 	}
 
+	private void openMandatoryRows(long predicate, int observed) {
+		var hook = filters[sharedFilterId];
+		long workspace = LmdbNativeLexicalCandidates.Union.BYTES;
+		if (!memory.tryGrowIfAvailable(workspace)) {
+			return;
+		}
+		long retained = 0;
+		try {
+			var ids = LmdbNativeLexicalCandidates.PostingFilter.mandatoryRows(predicate,
+					hook.source.filter, hook.argSlots[0], scratch, observed);
+			if (ids != null) {
+				sharedRows = new SharedRows(sharedFilterId, ids, -1, null);
+				retained = 64L + arrayBytes(ids.length, Long.BYTES);
+			}
+		} catch (IOException failure) {
+			throw new QueryEvaluationException(failure);
+		} finally {
+			memory.release(workspace - retained);
+		}
+	}
+
 	private void openOptionalFilter() {
 		long predicate = optionalPredicate;
 		optionalPredicate = 0;
+		if (mandatoryLabel) {
+			openMandatoryRows(predicate, optionalRows);
+			return;
+		}
 		var hook = filters[sharedFilterId];
 		try {
-			if (mandatoryLabel) {
-				long workspace = LmdbNativeLexicalCandidates.Union.BYTES;
-				if (!memory.tryGrowIfAvailable(workspace)) {
-					return;
-				}
-				long retained = 0;
-				try {
-					var ids = LmdbNativeLexicalCandidates.PostingFilter.mandatoryRows(predicate,
-							hook.source.filter, hook.argSlots[0], scratch, optionalRows);
-					if (ids != null) {
-						sharedRows = new SharedRows(sharedFilterId, ids, -1, null);
-						retained = 64L + arrayBytes(ids.length, Long.BYTES);
-					}
-				} finally {
-					memory.release(workspace - retained);
-				}
-				return;
-			}
 			sharedExclusions = MembershipFilter.openJoinedExclusions(predicate, hook.argSlots[0],
 					hook.source.filter, scratch);
 			if (sharedExclusions != null && scratch.remainingDemand().bounded()) {
@@ -709,6 +717,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (hook.argSlots.length == 1 && hook.source.filter.capabilities().replaySafe()) {
 			sharedFilterId = filter.filterId;
 			peerView = views[peer.adjacency];
+			peerPredicate = adjacencyRequests[outgoing].predicate;
 		}
 	}
 
@@ -747,6 +756,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		} else if (++peerSamples == MembershipFilter.EXCLUSION_SAMPLE) {
 			if (MembershipFilter.sparseRejections(peerSamples, peerMisses)) {
 				retirePeer();
+				// The outgoing label is mandatory even when the incoming peer uses another predicate.
+				if (sharedRows == null) {
+					openMandatoryRows(peerPredicate, peerSamples);
+				}
 			}
 			peerSamples = peerMisses = 0;
 		}
