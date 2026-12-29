@@ -15,23 +15,37 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.query.BindingSet;
 
 /**
  * An OPTIONAL or MINUS that reads a variable which only some of its left solutions bind, while the row it is joined
  * with binds that variable too. The operand must see such a variable unbound where its own left solution leaves it
  * unbound. This plan hides the value of the incoming row while the operand runs and joins it with every row of the
  * operand. All other values of the incoming row still narrow the operand.
+ * <p>
+ * If the incoming rows bind nothing that every left solution of the operand binds, they hardly narrow it, and running
+ * it for each of them would read the same rows every time. The first complete run then keeps its rows, and the
+ * following incoming rows look up the ones they join with.
  */
 @Experimental
 final class JoinedOperandPlan implements SlotPlan {
 	final SlotPlan arg;
 	final int[] hiddenSlots;
+	/** The slots that the operand reads or binds if its rows can be kept for the next incoming row, otherwise 0. */
+	private final long reusableMask;
 
-	JoinedOperandPlan(SlotPlan arg, int[] hiddenSlots) {
+	JoinedOperandPlan(SlotPlan arg, int[] hiddenSlots, long reusableMask) {
 		this.arg = arg;
 		this.hiddenSlots = hiddenSlots;
+		this.reusableMask = reusableMask;
+	}
+
+	/** The same operator over another binding of its operand. */
+	JoinedOperandPlan withArg(SlotPlan newArg) {
+		return new JoinedOperandPlan(newArg, hiddenSlots, reusableMask);
 	}
 
 	private long hiddenMask(RowState row, long boundMask) {
@@ -42,7 +56,121 @@ final class JoinedOperandPlan implements SlotPlan {
 	@Override
 	public RowCursor open(RowState row) throws IOException {
 		long hidden = hiddenMask(row, row.boundMask());
-		return hidden == 0L ? arg.open(row) : new Cursor(arg, slotsOf(hidden), row);
+		LmdbNativeTermAuthority authority = reusableMask == 0L ? null : NativeKeyedRows.authorityOf(row);
+		if (authority == null || row.boundMask() == 0L) {
+			return hidden == 0L ? arg.open(row) : new Cursor(arg, slotsOf(hidden), row, null);
+		}
+		Reuse reuse = NativeSubqueryPlan.attemptScopedState(authority.executionContext(), new ReuseKey(this),
+				() -> new Reuse(slotsOf(arg.producedMask()), authority));
+		return reuse.open(this, row, hidden);
+	}
+
+	/** Cache key of the kept rows of one plan instance. */
+	private record ReuseKey(JoinedOperandPlan plan) {
+	}
+
+	/** The rows of the last complete run of the operand, together with the outer values that the run could see. */
+	private static final class Reuse implements AutoCloseable {
+		private final int[] slots;
+		private final LmdbNativeTermAuthority authority;
+		private NativeKeyedRows rows;
+		private BindingSet base;
+		private long[] visible;
+		private boolean refused;
+		private boolean closed;
+
+		private Reuse(int[] slots, LmdbNativeTermAuthority authority) {
+			this.slots = slots;
+			this.authority = authority;
+		}
+
+		private synchronized RowCursor open(JoinedOperandPlan plan, RowState row, long hidden) {
+			long mask = row.boundMask() & plan.reusableMask & ~hidden;
+			long[] values = new long[Long.bitCount(mask) + 1];
+			values[0] = mask;
+			int next = 1;
+			for (int slot : slotsOf(mask)) {
+				if (row.summaryCell(slot) != null) {
+					return new Cursor(plan.arg, slotsOf(hidden), row, null);
+				}
+				values[next++] = row.slots[slot];
+			}
+			boolean usable = !closed && NativeKeyedRows.authorityOf(row) == authority;
+			if (usable && rows != null && base == row.base && Arrays.equals(visible, values)) {
+				RowCursor kept = rows.open(row);
+				if (kept != null) {
+					return kept;
+				}
+				// Another operator needed the memory.
+				rows.close();
+				rows = null;
+				refused = true;
+			}
+			return new Cursor(plan.arg, slotsOf(hidden), row,
+					usable && !refused ? new Recording(this, row.base, values) : null);
+		}
+
+		private synchronized void publish(NativeKeyedRows complete, BindingSet completeBase, long[] values) {
+			if (closed) {
+				complete.close();
+				return;
+			}
+			if (rows != null) {
+				rows.close();
+			}
+			rows = complete;
+			base = completeBase;
+			visible = values;
+		}
+
+		private synchronized void refuse() {
+			refused = true;
+		}
+
+		@Override
+		public synchronized void close() {
+			closed = true;
+			if (rows != null) {
+				rows.close();
+				rows = null;
+			}
+		}
+	}
+
+	/** Keeps the rows of one run of the operand, unless they do not fit in memory. */
+	private static final class Recording {
+		private final Reuse owner;
+		private final BindingSet base;
+		private final long[] visible;
+		private NativeKeyedRows rows;
+
+		private Recording(Reuse owner, BindingSet base, long[] visible) {
+			this.owner = owner;
+			this.base = base;
+			this.visible = visible;
+			this.rows = new NativeKeyedRows(owner.slots, owner.authority);
+		}
+
+		private void add(RowState row, long multiplicity) {
+			if (rows != null && !rows.add(row, multiplicity)) {
+				owner.refuse();
+				discard();
+			}
+		}
+
+		private void complete() {
+			if (rows != null) {
+				owner.publish(rows, base, visible);
+				rows = null;
+			}
+		}
+
+		private void discard() {
+			if (rows != null) {
+				rows.close();
+				rows = null;
+			}
+		}
 	}
 
 	@Override
@@ -66,16 +194,18 @@ final class JoinedOperandPlan implements SlotPlan {
 		private final RowState row;
 		private final int[] slots;
 		private final long[] values;
+		private final Recording recording;
 		private RowCursor arg;
 		/** The hidden values that this cursor, not the operand, wrote into the current row. */
 		private long completed;
 		private boolean closed;
 		private int pollTick;
 
-		private Cursor(SlotPlan plan, int[] slots, RowState row) {
+		private Cursor(SlotPlan plan, int[] slots, RowState row, Recording recording) {
 			this.plan = plan;
 			this.row = row;
 			this.slots = slots;
+			this.recording = recording;
 			this.values = new long[slots.length];
 		}
 
@@ -91,9 +221,15 @@ final class JoinedOperandPlan implements SlotPlan {
 			}
 			while (row.advance(arg)) {
 				LmdbNativeProbeDeadline.poll(++pollTick);
+				if (recording != null) {
+					recording.add(row, multiplicity());
+				}
 				if (joinHidden()) {
 					return true;
 				}
+			}
+			if (recording != null && !row.cancellation.isCancellationRequested()) {
+				recording.complete();
 			}
 			close();
 			return false;
@@ -151,6 +287,9 @@ final class JoinedOperandPlan implements SlotPlan {
 				return;
 			}
 			closed = true;
+			if (recording != null) {
+				recording.discard();
+			}
 			if (arg == null) {
 				return;
 			}

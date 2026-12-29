@@ -159,7 +159,7 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 			return new EntryBindingCompatibilityPlan(bind(entry.arg), entry.slots, entry.ids, entry.restoredMask);
 		}
 		if (input instanceof JoinedOperandPlan joined) {
-			return new JoinedOperandPlan(bind(joined.arg), joined.hiddenSlots);
+			return joined.withArg(bind(joined.arg));
 		}
 		if (input instanceof NativeAliasJoinPlan alias) {
 			return alias.clonePlan(bind(alias.original.left), bind(alias.original.right));

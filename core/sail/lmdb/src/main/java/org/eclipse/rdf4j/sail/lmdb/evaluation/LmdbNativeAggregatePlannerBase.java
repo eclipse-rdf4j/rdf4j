@@ -698,19 +698,24 @@ abstract class LmdbNativeAggregatePlannerBase {
 		if (partial.isEmpty()) {
 			return partial;
 		}
-		Set<String> outside = new HashSet<>();
-		QueryModelNode child = operator;
-		while (child != root && child.getParentNode() instanceof TupleExpr parent) {
-			outside.addAll(joinedNames(parent, child));
-			child = parent;
-		}
-		partial.retainAll(outside);
+		partial.retainAll(namesJoinedWithin(operator, root));
 		// An EXISTS expression that was prepared apart from its query does not say what its row binds. The plan decides
 		// that when it runs.
 		if (!partial.isEmpty() && !isDetachedExists(operator)) {
 			partial.removeAll(substitutedNames(operator));
 		}
 		return partial;
+	}
+
+	/** The names that the operands around {@code operand} within {@code root} can bind before {@code operand} runs. */
+	static Set<String> namesJoinedWithin(TupleExpr operand, TupleExpr root) {
+		Set<String> names = new HashSet<>();
+		QueryModelNode child = operand;
+		while (child != root && child.getParentNode() instanceof TupleExpr parent) {
+			names.addAll(joinedNames(parent, child));
+			child = parent;
+		}
+		return names;
 	}
 
 	private static boolean isDetachedExists(QueryModelNode node) {
@@ -768,6 +773,21 @@ abstract class LmdbNativeAggregatePlannerBase {
 			}
 		});
 		return names.size() == free.size() ? free : names;
+	}
+
+	/** Like {@link #namesUsingSlots}, with the names that {@code expr} binds without a variable, such as VALUES. */
+	static Set<String> namesReadOrBound(TupleExpr expr) {
+		Set<String> names = new HashSet<>(expr.getBindingNames());
+		expr.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(true) {
+			@Override
+			public void meet(Var var) {
+				if (var.hasValue()) {
+					names.remove(var.getName());
+				}
+			}
+		});
+		names.addAll(namesUsingSlots(expr));
+		return names;
 	}
 
 	/**
@@ -1176,7 +1196,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * there when an earlier operand has bound the name already. The filter must then read the value of the incoming
 	 * row, which is the right one: the join only keeps rows with the same value.
 	 */
-	private boolean needsOuterValue(TupleExpr operand, String name) {
+	boolean needsOuterValue(TupleExpr operand, String name) {
 		// The filter can belong to the scope around the operand: the optimizer also moves filters into UNION arms.
 		boolean joined = false;
 		TupleExpr child = operand;

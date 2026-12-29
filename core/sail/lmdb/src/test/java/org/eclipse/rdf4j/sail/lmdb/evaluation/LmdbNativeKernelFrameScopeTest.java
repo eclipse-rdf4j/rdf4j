@@ -377,6 +377,39 @@ class LmdbNativeKernelFrameScopeTest {
 				"a3 b3 a3 b3");
 	}
 
+	/** ?d is not bound in the second UNION arm, so its filter fails although the OPTIONAL has a value for ?d. */
+	@ParameterizedTest(name = "{0} adjacency={1}")
+	@MethodSource("kernels")
+	void unionArmOfAnOptionalDoesNotReadAVariableOfTheLeftSide(String tier, boolean adjacency) throws Exception {
+		String data = """
+				:a1 :p :b1 .
+				:c1 :q :d1 ; :r :b2 .
+				""";
+		String union = "{ ?c :q ?d } UNION { ?c :r ?b . FILTER(?b != ?d) }";
+		SailRepository repository = open(adjacency, data);
+		try {
+			for (String filter : List.of("", " FILTER(?b != ?d)")) {
+				String optional = "?c :q ?d . OPTIONAL { " + union + filter + " }";
+				assertRowsAndTotal(repository, tier, optional, List.of("c", "d", "b"), "c1 d1 -");
+				assertRowsAndTotal(repository, tier, "?a :p ?b . OPTIONAL { " + optional + " }",
+						List.of("a", "b", "c", "d"), "a1 b1 c1 d1");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/** Not every aggregate kernel accepts a UNION that is evaluated on its own, so the nested loop counts the rows. */
+	private static void assertRowsAndTotal(SailRepository repository, String tier, String pattern,
+			List<String> variables, String... expected) throws Exception {
+		String select = "SELECT ?" + String.join(" ?", variables) + " { " + pattern + " }";
+		assertThat(rows(repository, select, strategy(tier, "irKernel"), variables)).as(select)
+				.containsExactlyInAnyOrder(expected);
+		String count = "SELECT (COUNT(*) AS ?n) { " + pattern + " }";
+		assertThat(rows(repository, count, "nestedLoop", List.of("n"))).as(count)
+				.containsExactly(Integer.toString(expected.length));
+	}
+
 	private void assertRowsAndCounts(String tier, boolean adjacency, String data, String pattern,
 			List<String> variables,
 			String... expected) throws Exception {

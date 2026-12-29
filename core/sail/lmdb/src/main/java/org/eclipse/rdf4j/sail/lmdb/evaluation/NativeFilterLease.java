@@ -96,7 +96,7 @@ final class NativeFilterLease {
 			return new EntryBindingCompatibilityPlan(borrow(entry.arg), entry.slots, entry.ids, entry.restoredMask);
 		}
 		if (plan instanceof JoinedOperandPlan joined) {
-			return new JoinedOperandPlan(borrow(joined.arg), joined.hiddenSlots);
+			return joined.withArg(borrow(joined.arg));
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
 			return alias.clonePlan(borrow(alias.original.left), borrow(alias.original.right));

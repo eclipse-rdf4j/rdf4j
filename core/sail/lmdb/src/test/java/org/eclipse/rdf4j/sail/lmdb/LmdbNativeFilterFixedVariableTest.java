@@ -452,7 +452,7 @@ class LmdbNativeFilterFixedVariableTest {
 
 	/** :m5 has no department, so only its solution leaves ?d unbound and joins with every outer row. */
 	@Test
-	void minusInANestedGroupRunsForEachOuterRow() {
+	void minusInANestedGroupHidesAVariableOfTheOuterGroup() {
 		String outer = "SELECT * { ?q :dept ?d . { ?p :role ?r . OPTIONAL { ?p :dept ?d } ";
 		String shared = outer + "MINUS { ?d :head ?l } } }";
 		assertRows(shared, "d=e1 p=m1 q=m1 r=boss", "d=e1 p=m5 q=m1 r=clerk", "d=e2 p=m5 q=m4 r=clerk");
@@ -461,7 +461,7 @@ class LmdbNativeFilterFixedVariableTest {
 		REPOSITORIES.forEach((name, repository) -> {
 			try (var connection = repository.getConnection()) {
 				for (String query : List.of(shared, both)) {
-					// A subquery plan would walk all rows of the nested group again for every outer row.
+					// A subquery plan could not use the other values of the outer row to narrow the nested group.
 					softly.assertThat(connection.prepareTupleQuery(PREFIX + query)
 							.explain(Explanation.Level.Executed)
 							.toString())

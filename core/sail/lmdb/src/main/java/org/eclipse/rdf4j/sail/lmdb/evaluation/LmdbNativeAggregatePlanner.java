@@ -2442,7 +2442,20 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/** Compiles an OPTIONAL or MINUS that must not see the incoming values of {@code hidden}. */
-	private SlotPlan compileJoinedOperand(TupleExpr expr, boolean duplicateInsensitive, Set<String> hidden) {
+	private SlotPlan compileJoinedOperand(TupleExpr expr, boolean duplicateInsensitive, Set<String> partiallyBound) {
+		Set<String> read = namesReadOrBound(expr);
+		Set<String> supplied = namesJoinedWithin(expr, lexicalCompileRoot);
+		supplied.retainAll(read);
+		supplied.removeAll(partiallyBound);
+		Set<String> hidden = new HashSet<>(partiallyBound);
+		// A name that every left solution binds makes the operand a probe. Without one, its rows are worth keeping.
+		boolean reusable = Collections.disjoint(supplied, expr.getAssuredBindingNames());
+		if (reusable) {
+			// The other shared names must not make the kept rows depend on a single incoming row.
+			supplied.removeAll(substitutedNames(expr));
+			supplied.removeIf(name -> needsOuterValue(expr, name));
+			hidden.addAll(supplied);
+		}
 		TupleExpr previous = joinedOperand;
 		Set<String> previousRequired = requiredAggregateNames;
 		joinedOperand = expr;
@@ -2461,7 +2474,27 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		for (String name : hidden) {
 			mask |= 1L << slot(name);
 		}
-		return new JoinedOperandPlan(operand, slotsOf(mask));
+		return new JoinedOperandPlan(operand, slotsOf(mask), reusable ? reusableMask(expr, operand, read) : 0L);
+	}
+
+	/**
+	 * The slots whose values decide the rows of {@code operand}, or 0 if a value from outside can reach it without a
+	 * slot.
+	 */
+	private long reusableMask(TupleExpr expr, SlotPlan operand, Set<String> read) {
+		Set<String> outside = substitutedNames(expr);
+		outside.addAll(inheritedFrameInputNames);
+		outside.addAll(namesJoinedWithin(expr, lexicalCompileRoot));
+		long mask = operand.producedMask();
+		for (String name : read) {
+			int slot = existingSlot(name);
+			if (slot >= 0) {
+				mask |= 1L << slot;
+			} else if (outside.contains(name)) {
+				return 0L;
+			}
+		}
+		return mask;
 	}
 
 	SlotPlan compileTuple(TupleExpr expr, boolean duplicateInsensitive) {
