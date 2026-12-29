@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
@@ -128,6 +129,10 @@ final class LmdbNativeFactorizedRows {
 	int mergeStages;
 	boolean engagementRecorded;
 	boolean prefixOnlyTailFiltersClosed;
+	private PatternPlan delayedProducer;
+	private MembershipFilter delayedMembership;
+	private int delayedRows;
+	private boolean delayedAttempted;
 	LmdbNativeJoinPrefix prefixObservation;
 
 	private LmdbNativeFactorizedRows(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived, int flatCount,
@@ -422,6 +427,21 @@ final class LmdbNativeFactorizedRows {
 		}
 		LmdbNativeFactorizedRows result = new LmdbNativeFactorizedRows(plan, derived, flatCount, prefixDepths, branches,
 				prefixOnly.toArray(new NativeBooleanFilter[0]), metrics);
+		if (allPrefixDepthsArePatterns && seedMask == 0 && filters.length == 1 && prefixOnly.size() == 1
+				&& Long.bitCount(filters[0].mask) == 1 && !row.hashedExpressionDomains && !row.encounterOrderRequired
+				&& !row.directLmdbSweep && LmdbNativeStructuralPlan.cleanInput(row)) {
+			for (int d = 0; d < flatCount; d++) {
+				if ((fresh[d] & filters[0].mask) != 0) {
+					PatternPlan producer = (PatternPlan) order[d];
+					if (LmdbNativeValueRunExtrema.unrestricted(producer)
+							&& filters[0].mask == (1L << producer.o.slot)
+							&& LmdbNativeStructuralFilter.incomingFilter(producer, filters[0].filter, row) != null) {
+						result.delayedProducer = producer;
+					}
+					break;
+				}
+			}
+		}
 		if (prefixDepths != null) {
 			for (PrefixDepth prefixDepth : prefixDepths) {
 				prefixDepth.memoBudget = result.memoBudget;
@@ -913,6 +933,7 @@ final class LmdbNativeFactorizedRows {
 		boolean sawRefusal;
 		boolean sawOptimizedPrefix;
 		boolean adaptiveSuffixAttempted;
+		private MultiJoinPlan.OrderedPlan gatedSuffix;
 		boolean adaptiveSuffixFailed;
 		boolean closed;
 
@@ -954,11 +975,9 @@ final class LmdbNativeFactorizedRows {
 					}
 					return false;
 				}
-				for (NativeBooleanFilter filter : owner.prefixOnlyTailFilters) {
-					if (!filter.accept(row)) {
-						sawOptimizedPrefix = true;
-						continue nextLoop;
-					}
+				if (!owner.acceptPrefix(row)) {
+					sawOptimizedPrefix = true;
+					continue nextLoop;
 				}
 				multiplicity = 1L;
 				enumCount = 0;
@@ -1017,6 +1036,14 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		private RowCursor openOrdinarySuffix() throws IOException {
+			if (owner.delayedProducer != null) {
+				// The sole pure filter has already accepted this prefix. Keep it there on refusal:
+				// a suffix filter would replay it for every edge and close the prefix's live filter.
+				if (gatedSuffix == null) {
+					gatedSuffix = new MultiJoinPlan.OrderedPlan(owner.derived.order, new int[] { owner.flatCount - 1 });
+				}
+				return owner.plan.openSuffix(gatedSuffix, owner.flatCount, row);
+			}
 			if (!adaptiveSuffixAttempted) {
 				adaptiveSuffixAttempted = true;
 				adaptiveSuffixSession = LmdbNativeAdaptiveFilterPlacement.tryCreateSuffixSession(
@@ -1121,11 +1148,45 @@ final class LmdbNativeFactorizedRows {
 		}
 	}
 
+	// Evaluate at the original gate so a rejected prefix is still observed even after a suffix refusal.
+	// Only a single unary filter with an object produced in this prefix can have a membership screen.
+	private boolean acceptPrefix(RowState row) throws IOException {
+		if (delayedProducer != null) {
+			row.cancellation.poll(++delayedRows);
+			NativeBooleanFilter filter = prefixOnlyTailFilters[0];
+			if (!delayedAttempted && MembershipFilter.ready(row, delayedRows)) {
+				delayedMembership = MembershipFilter.openJoined(delayedProducer, filter, row, delayedRows);
+				delayedAttempted = true;
+			}
+			if (delayedMembership != null) {
+				int decision = delayedMembership.decision(row);
+				if (delayedMembership.unproductive()) {
+					var retired = delayedMembership;
+					delayedMembership = null;
+					retired.close();
+				}
+				if (decision != 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", 1);
+					filter.recordPageOutcome(decision > 0, 1);
+					return decision > 0;
+				}
+			}
+		}
+		for (NativeBooleanFilter filter : prefixOnlyTailFilters) {
+			if (!filter.accept(row)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private Throwable closePrefixOnlyTailFilters(Throwable failure) {
 		if (prefixOnlyTailFiltersClosed) {
 			return failure;
 		}
 		prefixOnlyTailFiltersClosed = true;
+		failure = KernelRuntime.closeResource(delayedMembership, failure);
+		delayedMembership = null;
 		return closeFilters(prefixOnlyTailFilters, failure);
 	}
 
@@ -1190,10 +1251,8 @@ final class LmdbNativeFactorizedRows {
 				return false;
 			}
 			prefixLoop: while (prefix.next()) {
-				for (NativeBooleanFilter filter : owner.prefixOnlyTailFilters) {
-					if (!filter.accept(row)) {
-						continue prefixLoop;
-					}
+				if (!owner.acceptPrefix(row)) {
+					continue prefixLoop;
 				}
 				multiplicity = 1L;
 				enumCount = 0;
