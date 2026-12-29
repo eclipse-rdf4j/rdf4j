@@ -46,7 +46,8 @@ function measureRoutes(graph: Graph, positions: ReadonlyMap<string, PointerPosit
   }
   const hasBadges = obstacles.length > nodes.length;
   const ports = computeEdgePorts(nodes, graph.edges);
-  const {bends, routes} = routeEdges(nodes, graph.edges, ports);
+  // Every candidate drawing is measured: their parallel arrows keep the usual bends.
+  const {bends, routes} = routeEdges(nodes, graph.edges, ports, {usualBends: true});
   let hits = 0;
   const cards = new Set<number>();
   for (const edge of graph.edges) {

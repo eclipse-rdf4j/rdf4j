@@ -88,6 +88,9 @@ final class PatternMembershipProbe {
 		if (disabled) {
 			return NOT_APPLICABLE;
 		}
+		if (!pattern.boundConstantsAgree(row)) {
+			return 0;
+		}
 		int boundSlots = collectBoundSlots(row);
 		if (boundSlots == 0 || !sameOrCaptureKeyShape(boundSlots)) {
 			return NOT_APPLICABLE;
@@ -168,6 +171,12 @@ final class PatternMembershipProbe {
 		for (int slot : keySlots) {
 			seed[slot] = UNKNOWN;
 			keyMask |= 1L << slot;
+		}
+		for (Term term : new Term[] { pattern.s, pattern.p, pattern.o, pattern.c }) {
+			if (term.bindConstant) {
+				// The table outlives this row, and each probe checks these slots itself.
+				seed[term.slot] = UNKNOWN;
+			}
 		}
 		long[] scratch = new long[seed.length];
 		long batchRows = 0L;
@@ -369,6 +378,10 @@ final class AdjacencyIntersectionProbe implements java.io.Closeable {
 		if (disabled) {
 			return PatternMembershipProbe.NOT_APPLICABLE;
 		}
+		if (!constantAgrees(s, row, allowedMask) || !constantAgrees(p, row, allowedMask)
+				|| !constantAgrees(o, row, allowedMask)) {
+			return 0;
+		}
 		if (lookup(c, row, allowedMask) != UNKNOWN) {
 			// a per-row context restriction: leave it to the exact fallback paths
 			return PatternMembershipProbe.NOT_APPLICABLE;
@@ -519,6 +532,10 @@ final class AdjacencyIntersectionProbe implements java.io.Closeable {
 			incoming = probe.adjacency(p.constant, false);
 		}
 		return incoming;
+	}
+
+	private static boolean constantAgrees(Term term, RowState row, long allowedMask) {
+		return !term.bindConstant || (allowedMask >>> term.slot & 1L) == 0L || term.agreesWithBoundSlot(row);
 	}
 
 	private static long lookup(Term term, RowState row, long allowedMask) {

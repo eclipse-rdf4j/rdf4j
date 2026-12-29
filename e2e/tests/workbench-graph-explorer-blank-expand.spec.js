@@ -12,6 +12,7 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const {
+    addQueryToGraph,
     deleteRepository,
     memoryRepositoryConfiguration,
     repositoryPageUrl,
@@ -51,12 +52,8 @@ test('Expand loads a stored blank neighbour through a predicate a template blank
     await page.goto(repositoryPageUrl(REPOSITORY_ID, 'graph'));
     await waitForRoute(page, 'graph');
     const explorer = page.locator('.graph-explorer');
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill(
+    await addQueryToGraph(explorer,
         `CONSTRUCT { <${EX}alice> <${EX}address> [ <${EX}street> "Template street" ] } WHERE {}`);
-    await explorer.getByRole('button', { name: 'Run query' }).click();
-    await expect(explorer.getByRole('button', { name: 'Run query' })).toBeEnabled({ timeout: 30000 });
-    await explorer.getByRole('button', { name: 'Close query editor' }).click();
     const addresses = () => page.evaluate(() => [...document.querySelectorAll('.graph-explorer .edge title')]
         .filter((title) => / — address → /.test(title.textContent ?? '')).length);
     await expect.poll(addresses, { timeout: 30000 }).toBe(1);

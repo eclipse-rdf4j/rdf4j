@@ -13,6 +13,7 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const {
+    addQueryToGraph,
     deleteRepository,
     memoryRepositoryConfiguration,
     repositoryPageUrl,
@@ -62,18 +63,31 @@ test.afterAll(async ({ request }) => {
     await deleteRepository(request, serverBaseUrl(), REPOSITORY_ID);
 });
 
-/** A point `offset` pixels beside the middle of the edge (0: on the line itself). */
+/**
+ * A point `offset` pixels beside the middle of the edge. 0 is on the line itself: a whole pixel then, the one nearest to
+ * the line around its middle. Firefox drops the fraction of a pointer position, which can take it off a thin line.
+ */
 async function besideEdge(page, title, offset = 4) {
     return page.evaluate(([prefix, offset]) => {
         const edge = [...document.querySelectorAll('.graph-explorer .edge')]
             .find((candidate) => candidate.querySelector('title')?.textContent?.startsWith(prefix));
         const path = edge.querySelector('path');
-        const length = path.getTotalLength();
-        const middle = path.getPointAtLength(length / 2);
-        const ahead = path.getPointAtLength(length / 2 + 1);
+        const middle = path.getTotalLength() / 2;
         const matrix = path.getScreenCTM();
-        const screen = (point) => new DOMPoint(point.x, point.y).matrixTransform(matrix);
-        const [a, b] = [screen(middle), screen(ahead)];
+        const screenAt = (length) => {
+            const { x, y } = path.getPointAtLength(length);
+            return new DOMPoint(x, y).matrixTransform(matrix);
+        };
+        if (offset === 0) {
+            let nearest = null;
+            for (let along = -8; along <= 8; along += 0.25) {
+                const point = screenAt(middle + along), x = Math.round(point.x), y = Math.round(point.y);
+                const distance = Math.hypot(point.x - x, point.y - y);
+                if (!nearest || distance < nearest.distance) nearest = { x, y, distance };
+            }
+            return { x: nearest.x, y: nearest.y };
+        }
+        const [a, b] = [screenAt(middle), screenAt(middle + 1)];
         const norm = Math.hypot(b.x - a.x, b.y - a.y) || 1;
         return { x: a.x - ((b.y - a.y) / norm) * offset, y: a.y + ((b.x - a.x) / norm) * offset };
     }, [title, offset]);
@@ -323,11 +337,7 @@ async function graphLayerTransform(explorer) {
 }
 
 async function loadAllStatements(explorer) {
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill('CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }');
-    await explorer.getByRole('button', { name: 'Run query' }).click();
-    await expect(explorer.getByRole('button', { name: 'Run query' })).toBeEnabled({ timeout: 30000 });
-    await explorer.getByRole('button', { name: 'Close query editor' }).click();
+    await addQueryToGraph(explorer, 'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }');
 }
 
 test('a click beside a link opens its statement, with the predicate and what is said about the statement', async ({ page }) => {
@@ -367,6 +377,11 @@ test('a click beside a link opens its statement, with the predicate and what is 
 
     await reference.getByRole('button', { name: 'Add Carol to the graph' }).click();
     await expect(node('Carol')).toBeAttached({ timeout: 30000 });
+
+    // The property is a resource too: it is added as a node, with what the repository says about it.
+    await expect(node('knows')).toHaveCount(0);
+    await card.getByRole('button', { name: 'Add property to graph as a node', exact: true }).click();
+    await expect(node('knows')).toBeAttached({ timeout: 30000 });
 
     await page.keyboard.press('Escape');
     await expect(card).toHaveCount(0);

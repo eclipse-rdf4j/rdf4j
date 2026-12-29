@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { fixedBlankNodeReference } = require('../../tools/workbench/src/main/frontend/graph-explorer/rdf-terms.ts');
 const {
+	addQueryToGraph,
 	deleteRepository,
 	memoryRepositoryConfiguration,
 	openQueryPage,
@@ -213,7 +214,7 @@ async function graphDiagnosticSnapshot(page) {
 }
 
 async function setGraphScope(page, scope) {
-	await page.getByRole('button', { name: 'Query editor', exact: true }).click();
+	await page.getByRole('button', { name: 'Config', exact: true }).click();
 	const preferences = page.locator('.label-preferences');
 	await expect(preferences).toBeVisible();
 	await preferences.locator('summary').click();
@@ -222,7 +223,7 @@ async function setGraphScope(page, scope) {
 		await preferences.getByLabel('Named graph IRI').fill(blankGraph.reference);
 		await preferences.getByRole('button', { name: 'Use graph' }).click();
 	}
-	await page.getByRole('button', { name: 'Close query editor' }).click();
+	await page.getByRole('button', { name: 'Close config' }).click();
 }
 
 async function findStoredAlice(page, traffic) {
@@ -253,13 +254,13 @@ async function applyBlankBobFacet(page, traffic, scope) {
 	await expect(value).toBeVisible();
 	const priorQueryCount = traffic.queries.length;
 	await value.click();
-	const queryWorkspace = page.locator('#query-workspace');
-	if (!(await queryWorkspace.isVisible())) {
-		await page.getByRole('button', { name: 'Query editor', exact: true }).click();
+	const config = page.locator('#graph-config');
+	if (!(await config.isVisible())) {
+		await page.getByRole('button', { name: 'Config', exact: true }).click();
 	}
-	await queryWorkspace.locator('.visual-query summary').click();
-	await queryWorkspace.getByRole('button', { name: 'Copy to the editor' }).click();
-	const query = await queryWorkspace.locator('textarea#sparql').inputValue();
+	await config.locator('.filter-query > summary').click();
+	const query = await config.locator('.filter-query pre').textContent();
+	await page.getByRole('button', { name: 'Close config' }).click();
 	expect(query).toContain(bob.reference);
 	expect(query).toContain('SELECT DISTINCT ?source ?predicate ?target');
 	if (scope === 'named') {
@@ -268,7 +269,7 @@ async function applyBlankBobFacet(page, traffic, scope) {
 		expect(query).not.toContain('GRAPH ');
 	}
 	const priorResponseCount = traffic.responses.length;
-	await queryWorkspace.getByRole('button', { name: 'Run query' }).click();
+	await addQueryToGraph(page.locator('.graph-explorer'), query);
 	await expect.poll(() => traffic.queries.slice(priorQueryCount).some(candidate => candidate === query)).toBe(true);
 	await expect.poll(() => traffic.responses.slice(priorResponseCount))
 		.toContainEqual({ query, status: 200, identity: traffic.responses[0].identity });

@@ -3293,8 +3293,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		int at = 0;
 		for (int i = 0; i < leftBag.children.length; i++) {
 			if (i == firstKeepIndex) {
-				children[at++] = new LeftJoinPlan(keepPlan, leftJoinPlan.right, leftJoinPlan.lexicalSharedSlots,
-						leftJoinPlan.lexicalHashKeys, leftJoinPlan.lexicalProblemSlots);
+				children[at++] = leftJoinPlan.withArms(keepPlan, leftJoinPlan.right);
 			} else if (!kept[i]) {
 				children[at++] = leftBag.children[i];
 			}

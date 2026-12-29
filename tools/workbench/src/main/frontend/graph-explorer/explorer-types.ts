@@ -89,6 +89,11 @@ export type LoadBatch = {
   loadedAt: string;
   limit: number | null;
   complete: boolean;
+  /**
+   * Its statements are on the graph without being in the repository: "Add to graph" showed them from pasted RDF
+   * (local-statements.ts). They are drawn dashed.
+   */
+  local?: true;
 };
 
 export type NamedGroup = {
@@ -116,7 +121,10 @@ export type LayoutIntent =
       previousNodeIds: Set<string>;
       newNodeIds: Set<string>;
       changedEdgeIds: Set<string>;
+      /** Cards that take more room than before: the cards around them make way. */
       resizedNodeIds?: Set<string>;
+      /** Makes room after labels or badges of an expansion already placed have grown. */
+      repair?: boolean;
       startTransform: GraphTransform;
     }
   | {

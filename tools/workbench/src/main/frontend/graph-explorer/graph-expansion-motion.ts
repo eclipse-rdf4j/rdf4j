@@ -20,6 +20,11 @@ export type ExpansionIntent = Extract<LayoutIntent, {mode: 'expansion'}>;
 type Positions = Map<string, PointerPosition>;
 export type CanvasExpansionFrame = (revision: number, positions: ReadonlyMap<string, PointerPosition>, view?: GraphTransform) => void;
 
+function outgrows(node: GraphNode, previous: GraphNode) {
+  const a = graphNodeSize(previous), b = graphNodeSize(node);
+  return b.width > a.width || b.height > a.height;
+}
+
 /** Compare the visible states on either side of the edit; showing Values can reveal cards already present in RDF.
  * `draw` is the view the canvas shows: with folded lists, the cards and arrows differ from the loaded statements. */
 export function expansionIntent(before: Graph, after: Graph, oldValues: boolean, newValues: boolean,
@@ -37,9 +42,16 @@ export function expansionIntent(before: Graph, after: Graph, oldValues: boolean,
     }
   }
   const newNodeIds = new Set(next.nodes.filter(n => !previousNodeIds.has(n.id)).map(n => n.id));
+  // A list card that gets a row for an item grows where it stands: the cards around it have to make room.
+  const previousLists = new Map(old.nodes.filter(n => n.collection).map(n => [n.id, n]));
+  const resizedNodeIds = new Set(next.nodes.filter(n => {
+    const previous = n.collection && previousLists.get(n.id);
+    return previous && outgrows(n, previous);
+  }).map(n => n.id));
   const anchorIds = [...new Set(ids)].filter(id => previousNodeIds.has(id));
   return {mode: 'expansion', revision: after.revision, anchorId: anchorIds.includes(focus) ? focus : anchorIds[0] ?? focus,
-    anchorIds, previousNodeIds, newNodeIds, changedEdgeIds, startTransform: {...startTransform}};
+    anchorIds, previousNodeIds, newNodeIds, changedEdgeIds, resizedNodeIds,
+    startTransform: {...startTransform}};
 }
 
 /** Seed the first displayed frame near the actual attachment. A multi-hop addition inherits the
@@ -248,8 +260,7 @@ export function resizedCards(before: readonly GraphNode[], after: readonly Graph
     if (!previous) return false;
     if ((newBadges.get(node.id) ?? 0) > (oldBadges.get(node.id) ?? 0)) return true;
     if (previous.label === node.label && previous.kind === node.kind) return false;
-    const a = graphNodeSize(previous), b = graphNodeSize(node);
-    return b.width > a.width || b.height > a.height;
+    return outgrows(node, previous);
   });
   const boxes = (n: GraphNode) => graphNodeDisplayBoxes(n, newBadges.get(n.id)).map(b => ({
     minX: b.minX + (n.x ?? 0), maxX: b.maxX + (n.x ?? 0), minY: b.minY + (n.y ?? 0), maxY: b.maxY + (n.y ?? 0),

@@ -166,15 +166,21 @@ export function statementBinding(entry: Extract<GraphAddition, { kind: "statemen
 }
 
 /**
- * A query that answers queued statements again. Document-only blank labels are omitted; fixed references replay.
+ * A query that answers ?source ?predicate ?target rows again. Document-only blank labels are omitted; fixed references
+ * replay.
  */
-export function statementsQuery(entries: Array<Extract<GraphAddition, { kind: "statement" }>>) {
-  const rows = entries
-    .flatMap((entry) => {
-      const binding = statementBinding(entry);
-      if (!binding) return [];
-      const terms = [binding.source, binding.predicate, binding.target].map(term => term ? sparqlFacetValueToken(sparqlNodeId(term)) : null);
-      return terms.every(Boolean) ? [`  (${terms.join(" ")})`] : [];
-    });
+export function bindingsQuery(bindings: readonly Binding[]) {
+  const rows = bindings.flatMap((binding) => {
+    const terms = [binding.source, binding.predicate, binding.target].map(term => term ? sparqlFacetValueToken(sparqlNodeId(term)) : null);
+    return terms.every(Boolean) ? [`  (${terms.join(" ")})`] : [];
+  });
   return rows.length ? `SELECT ?source ?predicate ?target WHERE { VALUES (?source ?predicate ?target) {\n${rows.join("\n")}\n} }` : "";
+}
+
+/** A query that answers queued statements again (bindingsQuery). */
+export function statementsQuery(entries: Array<Extract<GraphAddition, { kind: "statement" }>>) {
+  return bindingsQuery(entries.flatMap((entry) => {
+    const binding = statementBinding(entry);
+    return binding ? [binding] : [];
+  }));
 }

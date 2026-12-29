@@ -1,0 +1,3 @@
+SELECT ?resource ?p ?o WHERE {
+ VALUES ?resource { <urn:ex:one> <urn:ex:two> } VALUES ?p { <urn:ex:labelCode> <http://www.w3.org/2004/02/skos/core#prefLabel> } ?resource ?p ?o .
+} LIMIT 4096

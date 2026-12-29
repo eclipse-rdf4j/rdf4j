@@ -285,6 +285,19 @@ namespace workbench {
             update();
         }
 
+        /** Two spaces typed into an empty editor become the example query. Undo takes it out again. */
+        export function insertExampleOnTwoSpaces(editor: any, example: string): void {
+            editor.on('beforeChange', function(instance: any, change: any) {
+                var inserts = change.from.line === change.to.line && change.from.ch === change.to.ch;
+                if (change.origin === '+input' && inserts && change.text.length === 1) {
+                    var before = editor.getValue();
+                    if (before + change.text[0] === '  ') {
+                        change.update({ line: 0, ch: 0 }, { line: 0, ch: before.length }, example.split('\n'));
+                    }
+                }
+            });
+        }
+
         /** Make the editor's Share and Full screen controls buttons that a keyboard can reach and press. */
         export function enableToolbarKeyboard(editor: any): void {
             var wrapper: HTMLElement = editor && editor.getWrapperElement ? editor.getWrapperElement() : null;

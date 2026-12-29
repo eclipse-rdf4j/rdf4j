@@ -26,6 +26,7 @@ import java.util.Map;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.Count;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -643,6 +644,50 @@ public class TupleExprBuilderTest {
 			service.setExpressionString(expression);
 			assertEquals(expression, service.getServiceExpressionString(), expression);
 		}
+	}
+
+	@Test
+	void filterBeforeOptionalSeesFollowingBind() throws Exception {
+		Slice ask = assertAskSlice("ASK { FILTER(BOUND(?y)) OPTIONAL { VALUES ?x { 1 } } BIND(?x AS ?y) }", 0, 1);
+
+		assertThat(ask.getArg()).isInstanceOf(Filter.class);
+		assertThat(((Filter) ask.getArg()).getArg()).isInstanceOf(Extension.class);
+	}
+
+	@Test
+	void filterBeforeOptionalSeesFollowingValues() throws Exception {
+		Slice ask = assertAskSlice("ASK { FILTER(BOUND(?y)) OPTIONAL { VALUES ?x { 1 } } VALUES ?y { 2 } }", 0, 1);
+
+		assertThat(ask.getArg()).isInstanceOf(Filter.class);
+		assertThat(((Filter) ask.getArg()).getArg().getBindingNames()).contains("x", "y");
+	}
+
+	@Test
+	void filterBeforeMinusSeesFollowingBind() throws Exception {
+		Slice ask = assertAskSlice("ASK { FILTER(BOUND(?y)) VALUES ?x { 1 } MINUS { VALUES ?x { 2 } } BIND(?x AS ?y) }",
+				0, 1);
+
+		assertThat(ask.getArg()).isInstanceOf(Filter.class);
+		assertThat(((Filter) ask.getArg()).getArg()).isInstanceOf(Extension.class);
+	}
+
+	@Test
+	void filterBeforeOptionalAndMinusStaysSeparateFromMinusFilter() throws Exception {
+		Slice ask = assertAskSlice("ASK { FILTER(BOUND(?y)) OPTIONAL { VALUES ?x { 1 } } "
+				+ "MINUS { VALUES ?x { 1 } FILTER(?x = 2) } BIND(?x AS ?y) }", 0, 1);
+
+		assertThat(ask.getArg()).isInstanceOf(Filter.class);
+		assertThat(findNode(ask, Difference.class).getRightArg()).isInstanceOf(Filter.class);
+	}
+
+	@Test
+	void minusPreservesNamedGraphScopeForFollowingPattern() throws Exception {
+		Slice ask = assertAskSlice("ASK { GRAPH ?g { ?a ?b ?c MINUS { ?a ?p 1 } ?d ?e ?f } }", 0, 1);
+		StatementPattern pattern = StatementPatternCollector.process(ask).getLast();
+
+		assertThat(pattern.getSubjectVar().getName()).isEqualTo("d");
+		assertThat(pattern.getScope()).isEqualTo(StatementPattern.Scope.NAMED_CONTEXTS);
+		assertThat(pattern.getContextVar().getName()).isEqualTo("g");
 	}
 
 	@Test

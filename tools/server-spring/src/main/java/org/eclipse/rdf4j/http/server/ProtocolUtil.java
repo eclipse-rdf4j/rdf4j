@@ -23,10 +23,12 @@ import java.util.Map;
 import java.util.Optional;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.lang.FileFormat;
 import org.eclipse.rdf4j.common.lang.service.FileFormatServiceRegistry;
 import org.eclipse.rdf4j.common.webapp.util.HttpServerUtil;
 import org.eclipse.rdf4j.http.client.QueryLoggingContext;
+import org.eclipse.rdf4j.http.protocol.ParserSettingParameters;
 import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.http.protocol.error.ErrorInfo;
 import org.eclipse.rdf4j.http.protocol.error.ErrorType;
@@ -37,6 +39,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.repository.sail.SailQuery;
+import org.eclipse.rdf4j.rio.ParserConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -163,6 +166,16 @@ public class ProtocolUtil {
 			return defaultValue;
 		} else {
 			return Boolean.parseBoolean(paramValue);
+		}
+	}
+
+	/** The Rio parser settings the request chooses for the data it carries; none is set when it chooses nothing. */
+	@InternalUseOnly
+	public static ParserConfig parseParserSettings(HttpServletRequest request) throws ClientHTTPException {
+		try {
+			return ParserSettingParameters.fromParameters(request.getParameterMap());
+		} catch (IllegalArgumentException e) {
+			throw new ClientHTTPException(SC_BAD_REQUEST, e.getMessage());
 		}
 	}
 
