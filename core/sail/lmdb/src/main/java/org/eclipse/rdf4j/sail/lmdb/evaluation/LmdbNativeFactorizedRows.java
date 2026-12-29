@@ -982,7 +982,10 @@ final class LmdbNativeFactorizedRows {
 		// A mandatory label must exist whether it is projected or only contributes to
 		// multiplicity. Surviving subjects still enumerate or count every matching label.
 		private void screenSubjects() throws IOException {
-			if (owner.flatCount != 1 || owner.branches.length != 2 || owner.plan.filters.length != 2
+			// Price at most three branches, with at least two independent lexical filters.
+			int remainingFilters = owner.plan.filters.length;
+			if (owner.flatCount != 1 || owner.branches.length < 2 || owner.branches.length > 3
+					|| remainingFilters < 2 || remainingFilters > owner.branches.length
 					|| !(owner.derived.order[0] instanceof PatternPlan driver)
 					|| !driver.s.hasSlot() || driver.s.isConstant() || !driver.p.isConstant() || !driver.o.isConstant()
 					|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || row.hashedExpressionDomains
@@ -1002,10 +1005,19 @@ final class LmdbNativeFactorizedRows {
 			for (var branch : owner.branches) {
 				var pattern = branch.pattern;
 				if ((branch.role != ROLE_ENUM && branch.role != ROLE_COUNT)
-						|| pattern == null || !branch.freshObjectFilter()
-						|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || pattern.s.slot != driver.s.slot) {
+						|| pattern == null || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+						|| pattern.s.slot != driver.s.slot || branch.freshSlots.length != 1
+						|| branch.freshSlots[0] != pattern.o.slot) {
 					return;
 				}
+				// A plain sibling neither supplies a screen nor consumes another branch's object.
+				if (branch.filters.length == 0) {
+					continue;
+				}
+				if (branch.filters.length != 1) {
+					return;
+				}
+				remainingFilters--;
 				var filter = branch.filters[0];
 				var proof = filter.capabilities();
 				if (!proof.replaySafe() || proof.fixedPlacement() || proof.requiresCompleteReads()
@@ -1028,7 +1040,8 @@ final class LmdbNativeFactorizedRows {
 					predicate = pattern.p.constant;
 				}
 			}
-			if (best == null) {
+			// Prefix and cross-branch filters were not certified by the checks above.
+			if (best == null || remainingFilters != 0) {
 				return;
 			}
 			subjectMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())

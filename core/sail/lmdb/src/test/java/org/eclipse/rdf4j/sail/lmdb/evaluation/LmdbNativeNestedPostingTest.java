@@ -284,6 +284,40 @@ class LmdbNativeNestedPostingTest {
 			assertThat(nullable).anyMatch(row -> !row.hasBinding("label"));
 			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String star = pair.replace("SELECT ?item", "SELECT ?item ?label ?tag ?other") + first + second;
+			String three = star + "?item <urn:label> ?other . " + broad + rare
+					+ " FILTER(CONTAINS(STR(?other), 'Helmet')) }";
+			String sibling = star + "?item <urn:tag> ?other . " + broad + rare + " }";
+			for (String query : List.of(three, sibling)) {
+				var answer = reference(generic, query);
+				assertThat(answer).hasSize(query.equals(three) ? 76 : 46);
+				for (String route : List.of("auto", "factorizedRows")) {
+					var trial = verifyLate(actual, query, answer, route, reporter);
+					assertThat(trial.toString()).contains("strategy: factorizedRows");
+					var restricted = trial.toGenericPlanNode();
+					assertThat(metric(restricted, "lexicalSubjectRejectsActual")).isGreaterThan(8000L);
+					assertThat(metric(restricted, "lexicalCandidateScansActual")).isOne();
+					assertThat(metric(restricted, "lexicalCandidateIdsActual")).isBetween(1L, 128L);
+					assertThat(metric(restricted, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 384L);
+					assertThat(budget.usedBytes()).isZero();
+				}
+				for (String output : List.of("?item", "?item ?tag", "?item ?other")) {
+					String weighted = query.replace("?item ?label ?tag ?other", output);
+					var expectedWeighted = reference(generic, weighted);
+					assertThat(expectedWeighted).hasSameSizeAs(answer);
+					var trial = verifyLate(actual, weighted, expectedWeighted, "factorizedRows", reporter);
+					assertThat(metric(trial.toGenericPlanNode(), "lexicalSubjectRejectsActual")).as(output)
+							.isGreaterThan(8000L);
+					assertThat(budget.usedBytes()).isZero();
+				}
+			}
+			for (String guarded : List.of(three + " LIMIT 100", sibling + " LIMIT 100",
+					sibling.replace("?item <urn:tag> ?other .", "GRAPH <urn:graph> { ?item <urn:tag> ?other . }"),
+					sibling.replace(" }", " FILTER(STRLEN(STR(?other)) > 0) }"))) {
+				var control = verifyLate(actual, guarded, reference(generic, guarded), "factorizedRows", reporter);
+				assertThat(control.toString()).doesNotContain("lexicalSubjectRejectsActual=");
+				assertThat(budget.usedBytes()).isZero();
+			}
 			for (String guarded : guards) {
 				for (String projection : List.of("?item", "?item ?label", "?item ?tag")) {
 					String weighted = guarded.replace("SELECT ?item", "SELECT " + projection);
@@ -400,6 +434,14 @@ class LmdbNativeNestedPostingTest {
 			assertThat(metric(refusedRows.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
 					.isGreaterThan(8000L);
 			assertThat(limited.usedBytes()).isZero();
+			for (String query : List.of(three, sibling)) {
+				var fallback = verifyLate(actual, query, reference(generic, query), "factorizedRows", reporter);
+				assertThat(fallback.toString()).doesNotContain("lexicalSubjectRejectsActual=",
+						"lexicalCandidateScansActual=");
+				assertThat(metric(fallback.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+						.isGreaterThan(8000L);
+				assertThat(limited.usedBytes()).isZero();
+			}
 			var guardedResidual = verifyLate(actual, guards.getLast(), matched, "irKernelInterpreted", reporter);
 			assertThat(guardedResidual.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
 					.doesNotContain("lexicalCandidateScansActual=");
