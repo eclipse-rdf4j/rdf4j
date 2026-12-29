@@ -314,6 +314,102 @@ class LmdbCorrelatedNeedleTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(ints = { 64, 65 })
+	void repeatedTermsRespectTheDistinctPostingLimit(int terms) throws Exception {
+		checkRepeatedTerms(terms, true, false);
+		checkRepeatedTerms(terms, false, false);
+		checkRepeatedTerms(terms, true, true);
+	}
+
+	private static void checkRepeatedTerms(int terms, boolean payload, boolean count) throws Exception {
+		var backing = mock(NativeLmdbQuerySource.class);
+		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(backing.hasCanonicalIds()).thenReturn(true);
+		when(backing.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope(1, true));
+		when(backing.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(262144));
+		when(backing.newProbe(any())).thenReturn(lookup);
+		when(lookup.adjacency(11, false)).thenReturn(view);
+		var catalog = new PlanValueCatalog.Builder();
+		var entries = new ValuesRow[terms * 2];
+		for (int i = 0; i < terms; i++) {
+			String name = "needle" + i;
+			long term = catalog.internConstant(Values.literal(name));
+			// At capacity the two rows alias in a single 64-bit occurrence mask.
+			for (int index : new int[] { i, i + terms }) {
+				entries[index] = payload ? new ValuesRow(new int[] { 2, 3 }, new long[] { term, 500L + index })
+						: new ValuesRow(new int[] { 2 }, new long[] { term });
+			}
+			when(metadata.lexicalPostings(11, name, false))
+					.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 0, 1, 0, 0));
+			when(view.lexicalCandidates(name, false)).thenReturn(new long[] { 101L + i });
+			when(view.find(101L + i)).thenReturn(201L + i);
+			when(view.size(201L + i)).thenReturn(2L);
+			when(view.neighborAt(201L + i, 0)).thenReturn(301L + i);
+			when(view.neighborAt(201L + i, 1)).thenReturn(401L + i);
+		}
+		var slots = Map.of("s", 0, "o", 1, "needle", 2, "tag", 3);
+		var layout = new NativeSlotLayout(slots, null);
+		layout.freeze(List.of("s", "o", "needle", "tag"));
+		var row = new RowState(new SyntheticValueSource(backing, catalog.build()), layout,
+				EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var before = row.slots.clone();
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 262144D);
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")), Var.of("needle"));
+		var scalar = NativeScalarPlan.create(expr, slots::get, NativeScalarPlan.ResultKind.BOOLEAN, false, 6L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(6L, input -> LmdbNativeTruth.TRUE, scalar);
+		var join = new MultiJoinPlan(new SlotPlan[] { pattern, new ValuesPlan(entries) },
+				new MaskedFilter[] { new MaskedFilter(filter, 6L) });
+		try {
+			if (count) {
+				assertThat(LmdbNativeLexicalCandidates.NeedleValues.count(join, row))
+						.isEqualTo(terms == 64 ? BigInteger.valueOf(4L * terms) : null);
+			} else {
+				try (var cursor = LmdbNativeLexicalCandidates.NeedleValues.open(join, row)) {
+					if (terms == 65) {
+						assertThat(cursor).isNull();
+					} else {
+						assertThat(cursor).isNotNull();
+						assertThat(ledger.usedBytes()).isPositive();
+						for (int i = 0; i < terms; i++) {
+							for (long subject : new long[] { 301L + i, 401L + i }) {
+								for (int copy = 0; copy < (payload ? 2 : 1); copy++) {
+									assertThat(cursor.next()).isTrue();
+									assertThat(cursor.multiplicity()).isEqualTo(payload ? 1 : 2);
+									assertThat(row.slots).containsExactly(subject, 101L + i, entries[i].values[0],
+											payload ? 500L + i + copy * terms : before[3]);
+								}
+							}
+						}
+						assertThat(cursor.next()).isFalse();
+					}
+				}
+			}
+			assertThat(row.slots).containsExactly(before);
+			assertThat(row.boundMask()).isZero();
+			assertThat(ledger.usedBytes()).isZero();
+			if (terms == 65) {
+				verify(backing, never()).newProbe(any());
+			} else {
+				for (int i = 0; i < terms; i++) {
+					verify(view).lexicalCandidates("needle" + i, false);
+					verify(view).find(101L + i);
+				}
+				verify(view).close();
+				verify(lookup).close();
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "reuse", "closeEarly", "missingLast", "cancelLast", "ordered", "limited",
 			"nineTerms", "manyOneOff", "manyCost", "manyIds", "manyCancel", "manyClose", "linkedRows", "weightedValues",
 			"weightedPayload", "feedbackCount", "feedbackOverflow" })
