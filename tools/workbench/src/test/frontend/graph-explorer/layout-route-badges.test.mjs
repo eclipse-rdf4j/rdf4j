@@ -81,7 +81,7 @@ test('Organize counts an arrow across a nonincident visible badge even when its 
 test('parallel lanes and a pair of self loops each hit only the visible badge in their path', () => {
   const badge = new Map([['badge', moreBadgeWidth('1000+')]]);
   const parallel = [edge('a', 'b'), edge('a', 'b', 'q')];
-  const across = [card('a', -200, 0), card('b', 200, 0), card('badge', -56, 67)];
+  const across = [card('a', -200, 0), card('b', 200, 0), card('badge', -44, 47)];
   assert.equal(conflicts(across, parallel).hits, 0);
   assert.equal(conflicts(across, parallel, badge).hits, 1);
 

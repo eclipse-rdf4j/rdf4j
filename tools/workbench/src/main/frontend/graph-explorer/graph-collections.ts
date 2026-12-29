@@ -523,6 +523,8 @@ function projectionTopology(
         // The number comes first: a long relation label is cut at its end.
         link.label = `${link.collection!.positions.join(", ")} · ${statement.label}`;
         link.collection = { ...link.collection!, via: { edgeId: statement.id, predicate: statement.predicate, label: statement.label } };
+        // It is of the statement's load, and so drawn dashed where the repository does not have the statement.
+        if (statement.batchId !== undefined) link.batchId = statement.batchId;
       }
     }
   }

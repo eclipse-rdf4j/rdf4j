@@ -896,7 +896,7 @@ test('each query editor gets keyboard buttons for its toolbar controls', () => {
         initialExplanationFormat: 'text',
         query: 'SELECT * WHERE {?s ?p ?o}',
         compareQuery: '',
-        workbench: { yasqeHelper: { setupCompleters() {}, showEmptyHint() {},
+        workbench: { yasqeHelper: { setupCompleters() {}, showEmptyHint() {}, insertExampleOnTwoSpaces() {},
             enableToolbarKeyboard(editor) { prepared.push(editor); } } }
     });
     harness.runPageLoad();
@@ -908,20 +908,26 @@ test('each query editor gets keyboard buttons for its toolbar controls', () => {
     assert.ok(prepared[1] === harness.yasqeState.instances['query-compare'], 'the compare editor is prepared');
 });
 
-test('the query editor shows an example when it is empty; the compare editor does not', () => {
+test('the query editor says what an empty one takes; two spaces bring the example in both editors', () => {
     const hints = [];
+    const examples = [];
     const harness = createQueryBrowserHarness({
         initialExplanationFormat: 'text',
         query: 'SELECT * WHERE {?s ?p ?o}',
         compareQuery: '',
         workbench: { yasqeHelper: { setupCompleters() {}, enableToolbarKeyboard() {},
-            showEmptyHint(editor, text) { hints.push([editor, text]); } } }
+            showEmptyHint(editor, text) { hints.push([editor, text]); },
+            insertExampleOnTwoSpaces(editor, query) { examples.push([editor, query]); } } }
     });
     harness.runPageLoad();
     harness.context.workbench.query.toggleCompareMode();
     assert.equal(hints.length, 1, 'one editor shows the hint');
     assert.ok(hints[0][0] === harness.yasqeState.instances.query, 'it is the query editor');
-    assert.equal(hints[0][1], 'Write a SPARQL query, for example: SELECT * WHERE { ?s ?p ?o } LIMIT 10');
+    assert.equal(hints[0][1], 'Write a SPARQL query, or press Space twice for an example');
+    assert.equal(examples.length, 2);
+    assert.ok(examples[0][0] === harness.yasqeState.instances.query);
+    assert.ok(examples[1][0] === harness.yasqeState.instances['query-compare']);
+    examples.forEach(([, query]) => assert.equal(query, 'SELECT * WHERE {\n  ?a a ?type\n} LIMIT 10'));
 });
 
 test('editor shortcuts click Execute, Explain and Save and never use the YASQE endpoint', () => {

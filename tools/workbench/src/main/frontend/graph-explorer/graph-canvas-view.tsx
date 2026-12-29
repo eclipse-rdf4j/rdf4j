@@ -25,6 +25,7 @@ import { edgeTooltip, nodeTooltip } from "./graph-terms.ts";
 import type { EdgeCurve, EdgeLabelPlacement, GraphEdge, GraphNode } from "./graph-types.ts";
 import { nodeVisual, UNTYPED_IRI_TYPE } from "./graph-visuals.ts";
 import { moreLinksPhrase } from "./link-counts.ts";
+import { NOT_IN_REPOSITORY } from "./local-statements.ts";
 import { isApplePlatform } from "./graph-viewport.ts";
 import { selectionKeys, selectionModifier } from "./graph-selection.ts";
 
@@ -69,6 +70,8 @@ export type NodeViewProps = {
   more: string | null;
   /** The one node Tab reaches (the canvas is one stop; arrow keys move between nodes). */
   tabbable: boolean;
+  /** Only statements the repository does not have hold it (local-statements.ts): its outline is dashed. */
+  local?: boolean;
   handlers: NodeHandlers;
 };
 
@@ -93,6 +96,7 @@ export const NodeView = memo(function NodeView({
   expanding,
   more,
   tabbable,
+  local = false,
   handlers,
 }: NodeViewProps) {
   // The row a press started on. The card captures the pointer to follow a drag, so the click (and double click)
@@ -108,7 +112,8 @@ export const NodeView = memo(function NodeView({
   const typeLabels = typeLabelsOf(node);
   const className =
     `graph-node ${node.kind}${collection ? " collection" : ""}${active ? " is-focused" : ""}${related ? " is-related" : ""}${selected ? " is-selected" : ""}` +
-    `${onPath ? " is-on-path" : ""}${node.pinned ? " is-pinned" : ""}${dragging ? " is-dragging" : ""}${expanding ? " is-expanding" : ""}`;
+    `${onPath ? " is-on-path" : ""}${node.pinned ? " is-pinned" : ""}${dragging ? " is-dragging" : ""}${expanding ? " is-expanding" : ""}` +
+    `${local ? " is-local" : ""}`;
   return (
     <g
       className={className}
@@ -119,7 +124,7 @@ export const NodeView = memo(function NodeView({
       data-collection-head={collection ? node.id : undefined}
       role={collection ? "group" : "button"}
       aria-pressed={collection ? undefined : pressed}
-      aria-label={`${collection ? `${label}. ` : ""}${node.label}. ${typeLabels}.${more ? ` ${moreLinksPhrase(more)}.` : ""}${selected ? " Selected; dragging it moves the whole selection." : ""} Select to show its details; double-click to load its neighbours, or double-click and keep dragging to move it with its leaf neighbours. ${SELECTION_KEYS}click to add or remove it from the selection. Right-click or long-press for more actions. Arrow keys move to the next node in that direction; Delete hides it.`}
+      aria-label={`${collection ? `${label}. ` : ""}${node.label}. ${typeLabels}.${local ? ` ${NOT_IN_REPOSITORY}.` : ""}${more ? ` ${moreLinksPhrase(more)}.` : ""}${selected ? " Selected; dragging it moves the whole selection." : ""} Select to show its details; double-click to load its neighbours, or double-click and keep dragging to move it with its leaf neighbours. ${SELECTION_KEYS}click to add or remove it from the selection. Right-click or long-press for more actions. Arrow keys move to the next node in that direction; Delete hides it.`}
       onClick={(event) => handlers.click(node.id, event, memberAt(event))}
       onDoubleClick={(event) => handlers.doubleClick(memberAt(event) ?? node.id, event)}
       onMouseEnter={() => handlers.hover(node.id, true)}
@@ -142,7 +147,7 @@ export const NodeView = memo(function NodeView({
       onLostPointerCapture={(event) => handlers.pointerEnd(event, true)}
       onKeyDown={(event) => handlers.keyDown(node.id, event)}
     >
-      <title>{nodeTooltip(node, typeLabels)}</title>
+      <title>{`${nodeTooltip(node, typeLabels)}${local ? `\n${NOT_IN_REPOSITORY}` : ""}`}</title>
       <rect width={width} height={height} rx={nodeCornerRadius(node)} filter="url(#node-shadow)" />
       <circle cx="17" cy={collection ? 21 : height / 2} r="4" />
       <text x={NODE_TEXT_LEFT} y={collection ? 25 : height / 2 + 4}>
@@ -228,6 +233,8 @@ export type EdgeViewProps = {
   onPath: boolean;
   selected: boolean;
   hoverNodeId?: string;
+  /** A statement the repository does not have (local-statements.ts): its line is dashed. */
+  local?: boolean;
 };
 
 /** One edge of the SVG canvas: its curve and its label when placed; `data-edge-id` lets the canvas pick it. */
@@ -242,6 +249,7 @@ export const EdgeView = memo(function EdgeView({
   onPath,
   selected,
   hoverNodeId,
+  local = false,
 }: EdgeViewProps) {
   const labelSize = edgeLabelSize(edge);
   // A numbered connection to a list item is a dash without an arrowhead, unless it stands for the owner's statement.
@@ -250,15 +258,16 @@ export const EdgeView = memo(function EdgeView({
   const className =
     `edge${edge.source === edge.target ? " is-self-loop" : ""}${touchesActive ? " touches-active" : ""}` +
     `${touchesSelection ? " touches-selection" : ""}${onPath ? " is-on-path" : ""}${labelPlacement ? " show-label" : ""}` +
-    `${selected ? " is-selected" : ""}${edge.collection?.via ? " collection-via-link" : membership ? (edge.collection?.directed ? " collection-item-link" : " collection-membership") : ""}${edge.sourceRow || edge.targetRow ? " collection-row-edge" : ""}`;
+    `${selected ? " is-selected" : ""}${edge.collection?.via ? " collection-via-link" : membership ? (edge.collection?.directed ? " collection-item-link" : " collection-membership") : ""}${edge.sourceRow || edge.targetRow ? " collection-row-edge" : ""}${local ? " is-local" : ""}`;
   return (
     // The canvas picks edges on pointer-up (it captures the pointer, so a click here would land on the canvas).
     <g className={className} data-edge-id={edge.id} data-hover-node-id={hoverNodeId}>
-      <title>{edge.collection?.via ? `${sourceLabel} ${edge.collection.via.label} ${targetLabel} (${positions})`
-        : edge.collection ? `${targetLabel}: ${positions}` : edgeTooltip(sourceLabel, edge, targetLabel)}</title>
+      <title>{`${edge.collection?.via ? `${sourceLabel} ${edge.collection.via.label} ${targetLabel} (${positions})`
+        : edge.collection ? `${targetLabel}: ${positions}` : edgeTooltip(sourceLabel, edge, targetLabel)}${
+        local ? `\n${NOT_IN_REPOSITORY}` : ""}`}</title>
       <path
         d={curve.path}
-        markerEnd={membership && !edge.collection?.directed ? undefined : "url(#arrow)"}
+        markerEnd={membership && !edge.collection?.directed ? undefined : local ? "url(#arrow-local)" : "url(#arrow)"}
         style={membership && !edge.collection?.directed ? { markerEnd: "none" } : undefined}
       />
       {labelPlacement && (

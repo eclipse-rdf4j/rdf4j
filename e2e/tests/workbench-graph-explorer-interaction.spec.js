@@ -12,6 +12,7 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const {
+    addQueryToGraph,
     deleteRepository,
     memoryRepositoryConfiguration,
     repositoryPageUrl,
@@ -53,11 +54,16 @@ test.afterAll(async ({ request }) => {
     await deleteRepository(request, serverBaseUrl(), REPOSITORY_ID);
 });
 
-async function openGraphPage(page) {
+async function openEmptyGraph(page) {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(repositoryPageUrl(REPOSITORY_ID, 'graph'));
     await waitForRoute(page, 'graph');
     const explorer = page.locator('.graph-explorer');
+    return explorer;
+}
+
+async function openGraphPage(page) {
+    const explorer = await openEmptyGraph(page);
     await explorer.getByRole('button', { name: 'Load 100 statements' }).click();
     await expect(explorer.locator('.graph-node', { hasText: 'Oslo' })).toBeAttached({ timeout: 30000 });
     await expectStableGraphNode(explorer, 'Oslo');
@@ -96,14 +102,11 @@ test('Values draws literal values and types as nodes', async ({ page }) => {
 });
 
 test('a double-click loads the neighbours of a node', async ({ page }) => {
-    const explorer = await openGraphPage(page);
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill(
+    const explorer = await openEmptyGraph(page);
+    await addQueryToGraph(explorer,
         'SELECT ?source ?predicate ?target WHERE { BIND(<http://example.org/gestures/alice> AS ?source) ?source ?predicate ?target }');
-    await explorer.getByRole('button', { name: 'Run query' }).click();
     await expect(explorer.locator('.graph-node')).toHaveCount(2);
     await expectStableGraphNode(explorer, 'Bob');
-    await explorer.getByRole('button', { name: 'Close query editor' }).click();
 
     await node(explorer, 'Bob').dblclick();
     await expect(node(explorer, 'Acme')).toBeAttached();
@@ -112,14 +115,11 @@ test('a double-click loads the neighbours of a node', async ({ page }) => {
 
 /** Alice and Bob only, Bob dragged to where the details card's Explore link appears. */
 async function openWithBobUnderTheCard(page) {
-    const explorer = await openGraphPage(page);
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill(
+    const explorer = await openEmptyGraph(page);
+    await addQueryToGraph(explorer,
         'SELECT ?source ?predicate ?target WHERE { BIND(<http://example.org/gestures/alice> AS ?source) ?source ?predicate ?target }');
-    await explorer.getByRole('button', { name: 'Run query' }).click();
     await expect(explorer.locator('.graph-node')).toHaveCount(2);
     await expectStableGraphNode(explorer, 'Alice');
-    await explorer.getByRole('button', { name: 'Close query editor' }).click();
     await node(explorer, 'Alice').click();
     const explore = await centre(explorer.locator('.node-details').getByRole('link', { name: 'Explore' }));
     await explorer.getByRole('button', { name: 'Close details' }).click();

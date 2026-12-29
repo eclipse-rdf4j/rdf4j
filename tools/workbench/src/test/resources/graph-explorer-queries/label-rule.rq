@@ -1,0 +1,5 @@
+PREFIX ex: <urn:ex:>
+SELECT ?resource ?label WHERE {
+ VALUES ?resource { <urn:ex:one> <urn:ex:two> } ?resource ex:labelCode ?code . BIND(CONCAT("Code: ", STR(?code)) AS ?label) # the code, said
+
+} LIMIT 4096

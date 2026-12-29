@@ -180,6 +180,31 @@ namespace workbench {
                 + encodeURIComponent(String(context.repositoryId || '')) + '/graph';
         }
 
+        interface Notices {
+            show(options: { message: string; actionLabel?: string; actionHref?: string }): any;
+        }
+
+        /** What a notice says after an addition: what was added, and how much is waiting for the Graph page. */
+        export function notice(what: string, waiting: number): string {
+            return 'Added ' + what + ' to the graph.' + (waiting > 1 ? ' ' + waiting + ' additions are waiting there.' : '');
+        }
+
+        /**
+         * Queues additions as `add` does and, when they are queued, says so in a notice that offers the way to the
+         * Graph page (workbench.toast): every "Add to graph" on a Workbench page goes through here, so each confirms
+         * what it did and none leaves the user looking for the graph. `what` names what was added ("this resource and
+         * its neighbours"). Returns how many additions are waiting, 0 when nothing could be queued.
+         */
+        export function addAndTell(context: GraphContext, entries: GraphAddition | GraphAddition[], what: string,
+                                   storage?: QueueStorage | null, notices?: Notices | null): number {
+            var waiting = add(context, entries, storage);
+            var toast: Notices = notices === undefined ? (workbench as any).toast : notices;
+            if (waiting > 0 && toast && typeof toast.show === 'function') {
+                toast.show({ message: notice(what, waiting), actionLabel: 'Go to graph', actionHref: graphUrl(context) });
+            }
+            return waiting;
+        }
+
         export var DATA_REVISION_PREFIX = 'rdf4j-workbench-data-revision:';
 
         /**

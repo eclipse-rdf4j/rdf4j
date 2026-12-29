@@ -13,11 +13,13 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const {
+    addQueryToGraph,
     chooseGraphView,
     deleteRepository,
     memoryRepositoryConfiguration,
     repositoryPageUrl,
     serverBaseUrl,
+    startAddingQuery,
     uniqueRepositoryId,
     waitForRoute
 } = require('./workbench-test-helpers.js');
@@ -76,14 +78,6 @@ async function loadAll(page) {
     await expect(node(page, 'Alice')).toBeAttached({ timeout: 30000 });
     await page.waitForTimeout(1500); // the layout settles
     return explorer;
-}
-
-async function runQuery(explorer, query) {
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill(query);
-    await explorer.getByRole('button', { name: 'Run query' }).click();
-    await expect(explorer.getByRole('button', { name: 'Run query' })).toBeEnabled({ timeout: 30000 });
-    await explorer.getByRole('button', { name: 'Close query editor' }).click();
 }
 
 /** The stored graph of this repository, as text, from the browser's database. */
@@ -179,19 +173,24 @@ test('a stored graph this version cannot read is kept, not saved over when the p
     expect(await storedGraph(page, ':unreadable')).toBe(unreadable);
 });
 
-test('Undo after a replacing query brings back the selection and the focus; a query without statements changes nothing',
+test('Undo after clearing the graph brings back the selection and the focus; a query without statements changes nothing',
     async ({ page }) => {
         const explorer = await loadAll(page);
         await node(page, 'Bob').click({ modifiers: ['Shift'] });
         await node(page, 'Oslo').click();
         const stats = await explorer.locator('.graph-stats').textContent();
 
-        await runQuery(explorer, `SELECT ?x WHERE { BIND(1 AS ?x) }`);
-        await expect(explorer.locator('.status-text')).toContainText('no statements');
+        const refused = await startAddingQuery(explorer, `SELECT ?x WHERE { BIND(1 AS ?x) }`);
+        await expect(refused).toContainText('no statements');
+        await refused.getByRole('button', { name: 'Close add to graph' }).click();
         await expect(explorer.locator('.graph-stats')).toHaveText(stats);
 
-        await runQuery(explorer, `CONSTRUCT { <${EX}oslo> ?p ?o } WHERE { <${EX}oslo> ?p ?o }`);
+        await explorer.getByLabel('Open workspace tools').click();
+        await explorer.locator('.toolbar-menu-popover').getByRole('button', { name: 'Clear graph' }).click();
+        await expect(explorer.getByRole('heading', { name: 'The graph is empty' })).toBeVisible();
+        await addQueryToGraph(explorer, `CONSTRUCT { <${EX}oslo> ?p ?o } WHERE { <${EX}oslo> ?p ?o }`);
         await expect(explorer.locator('.graph-stats')).toHaveText('1 node · 0 links');
+        await explorer.getByRole('button', { name: 'Undo the last graph change' }).click();
         await explorer.getByRole('button', { name: 'Undo the last graph change' }).click();
         await expect(explorer.locator('.graph-stats')).toHaveText(stats);
         await expect(node(page, 'Bob')).toHaveClass(/is-selected/);
@@ -237,9 +236,7 @@ test('an addition from another tab waits for the query running here, and both ar
         if ((route.request().postData() ?? '').includes('# slow')) await held;
         await route.continue();
     });
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill(`# slow\nCONSTRUCT { <${EX}oslo> <${EX}twin> <${EX}reykjavik> } WHERE {}`);
-    await explorer.getByRole('button', { name: 'Run query' }).click();
+    await startAddingQuery(explorer, `# slow\nCONSTRUCT { <${EX}oslo> <${EX}twin> <${EX}reykjavik> } WHERE {}`);
 
     const other = await context.newPage();
     await other.goto(`${repositoryPageUrl(REPOSITORY_ID, 'explore')}?resource=${encodeURIComponent(`<${EX}dave>`)}`);
@@ -319,7 +316,7 @@ test('an image exported from another view has the same colours as one exported f
 test('Labels and the graph scope come back after a reload, and a restored focus has its card', async ({ page }) => {
     const explorer = await loadAll(page);
     await explorer.getByRole('button', { name: 'Show all relation labels' }).click();
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
     await explorer.locator('.label-preferences > summary').click();
     // Not the scope a new exploration starts on (the default graph, which holds the named graphs too): one named
     // graph has to be restored.
@@ -329,7 +326,7 @@ test('Labels and the graph scope come back after a reload, and a restored focus 
     await explorer.getByLabel('Graphs to explore').selectOption('named');
     await explorer.getByLabel('Named graph IRI').fill(`${EX}graph`);
     await explorer.getByRole('button', { name: 'Use graph' }).click();
-    await explorer.getByRole('button', { name: 'Close query editor' }).click();
+    await explorer.getByRole('button', { name: 'Close config' }).click();
     await node(page, 'Oslo').click();
     await expect(node(page, 'Oslo')).toHaveClass(/is-focused/);
     await expect(explorer.locator('.node-details h3')).toHaveText('Oslo');
@@ -342,7 +339,7 @@ test('Labels and the graph scope come back after a reload, and a restored focus 
     await expect(node(page, 'Oslo')).toHaveClass(/is-focused/, { timeout: 30000 });
     await expect(explorer.locator('.node-details h3')).toHaveText('Oslo');
     await expect(explorer.getByRole('button', { name: 'Show all relation labels' })).toHaveAttribute('aria-pressed', 'true');
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
     await explorer.locator('.label-preferences > summary').click();
     await expect(explorer.getByLabel('Graphs to explore')).toHaveValue('named');
     await expect(explorer.getByLabel('Named graph IRI')).toHaveValue(`${EX}graph`);

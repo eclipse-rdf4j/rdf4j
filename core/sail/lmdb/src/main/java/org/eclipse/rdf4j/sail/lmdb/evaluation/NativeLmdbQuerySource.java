@@ -3065,8 +3065,9 @@ public interface NativeLmdbQuerySource {
 	/**
 	 * Opens {@code count} additional sources over the same committed snapshot as this source, for intra-query
 	 * parallelism: each returned source owns its own read-only transaction and may be used from its own thread
-	 * independently of this source and of the other siblings. Returns {@code null} when the implementation cannot
-	 * guarantee same-snapshot siblings (the default), which callers must treat as "parallelism unsupported".
+	 * independently of this source and of the other siblings. An open sibling does not keep other connections from
+	 * committing; it stays on its snapshot when they do. Returns {@code null} when the implementation cannot guarantee
+	 * same-snapshot siblings (the default), which callers must treat as "parallelism unsupported".
 	 */
 	default ParallelSource[] openParallelSources(int count) throws IOException {
 		return null;
