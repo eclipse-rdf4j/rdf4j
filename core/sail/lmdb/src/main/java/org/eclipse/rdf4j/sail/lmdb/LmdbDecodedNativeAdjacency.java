@@ -128,6 +128,30 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	}
 
 	@Override
+	ImmutablePagedQuadCsfIndex.KeyDomain lexicalKeys() {
+		checkOpen();
+		return base == null ? null : rangeKeys();
+	}
+
+	@Override
+	@InternalUseOnly
+	public long trigramPosition(long object) {
+		return lexicalKeys() == null || object <= 0 ? -1L : lexicalPosition(lookup.findDecodedOrdinal(object));
+	}
+
+	@Override
+	@InternalUseOnly
+	public long lexicalPositionOfRun(long handle) {
+		return lexicalKeys() == null ? -1L : lexicalPosition(handle);
+	}
+
+	private long lexicalPosition(long token) {
+		// A decoded handle is ordinal + 1, never a packed page reference.
+		return token <= 0 || token > keys.keyCount() ? -1L
+				: keys.pageRowOfRunHandle(csf.packHandle(lookup.decodedLocalReference(token)));
+	}
+
+	@Override
 	@InternalUseOnly
 	public long rootPageToken(long runHandle) {
 		return lookup.decodedRootPageToken(runHandle);

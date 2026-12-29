@@ -250,6 +250,36 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		return base == null ? -2 : page;
 	}
 
+	// Unlike range reductions, point membership needs unmodified incoming page and row coordinates.
+	abstract KeyDomain lexicalKeys();
+
+	@Override
+	public int trigramDecisionAt(long key, long position) {
+		return lexicalKeys() == null || position < 0 ? 0
+				: base.trigramDecision(summaryOrdinal(), plane, position >>> 32, key, (int) position);
+	}
+
+	@Override
+	public boolean lexicalMaskExcludesAt(long position, int[] probe) {
+		return lexicalKeys() != null && position >= 0 && probe != null && lexicalMaskGap(position >>> 32, probe, 1) > 0;
+	}
+
+	@Override
+	public boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe) {
+		return lexicalMaskExcludesPage(cursor, probe, null);
+	}
+
+	@Override
+	public boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe,
+			NativeLexicalProbe.WordTest compiled) {
+		var keys = lexicalKeys();
+		if (keys == null || probe == null || !(cursor instanceof LmdbDirectNativeAdjacency.DirectPageCursor direct)) {
+			return false;
+		}
+		long page = direct.lexicalPage(keys);
+		return page >= 0 && lexicalMaskGap(page, probe, 1, compiled) > 0;
+	}
+
 	@Override
 	public boolean readLexicalBounds(long page, long[] target) {
 		return lexicalBounds(page, target, false);

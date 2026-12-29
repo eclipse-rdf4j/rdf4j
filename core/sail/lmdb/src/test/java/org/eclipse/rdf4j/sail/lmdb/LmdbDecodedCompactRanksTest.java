@@ -21,7 +21,11 @@ import static org.mockito.Mockito.verify;
 import java.io.File;
 
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
@@ -59,7 +63,7 @@ class LmdbDecodedCompactRanksTest {
 			connection.begin();
 			for (int i = 0; i < ROWS; i++) {
 				boolean hit = i % 3 == 0 && i / 3 < HITS;
-				var label = vf.createLiteral((hit ? "Tromsø-" : "other-") + i, "no");
+				var label = vf.createLiteral((hit ? "Tromsø-" : "other-") + i, i == 0 ? "fr" : "no");
 				connection.add(subject, predicate, label);
 				if (i == 3) {
 					connection.add(other, predicate, label);
@@ -71,11 +75,15 @@ class LmdbDecodedCompactRanksTest {
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			long revision = direct.publishedStateForTest().baseRevision();
 			long p = store.getBackingStore().valueStore().getId(predicate);
+			long[] positions = new long[ROWS];
 			for (int lifetime = 0; lifetime < 2; lifetime++) {
 				try (var pin = direct.acquire(revision); var cold = direct.adjacency(pin, p, false, true)) {
 					assertThat(cold.keyCount()).isEqualTo(ROWS);
 					for (int key = 0; key < ROWS; key++) {
 						long id = cold.keyAt(key);
+						if (lifetime == 0) {
+							positions[key] = cold.trigramPosition(id);
+						}
 						for (int i = 0; i < 4; i++) {
 							assertThat(cold.find(id)).isPositive();
 						}
@@ -85,6 +93,8 @@ class LmdbDecodedCompactRanksTest {
 			direct.awaitAdaptiveAccelerationForTest();
 			try (var pin = direct.acquire(revision); var view = direct.adjacency(pin, p, false, true)) {
 				assertThat(view).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+				checkPositions(view, positions);
+				checkLanguage(connection);
 				var warm = spy((LmdbDecodedNativeAdjacency) view);
 				checkResolved(warm, view);
 				var telemetry = new LmdbPostingTelemetry();
@@ -110,6 +120,10 @@ class LmdbDecodedCompactRanksTest {
 					try (var fresh = direct.acquire(current.appliedRevision());
 							var updated = direct.adjacency(fresh, p, false, true)) {
 						assertThat(updated).isNotInstanceOf(LmdbDecodedNativeAdjacency.class);
+						assertThat(updated.lexicalPositionOfRun(updated.find(addedId))).isNegative();
+						assertThat(updated.trigramPosition(addedId)).isNegative();
+						assertThat(view.trigramPosition(addedId)).isNegative();
+						assertThat(view.lexicalPositionOfRun(view.find(view.keyAt(0)))).isEqualTo(positions[0]);
 						var corrected = updated.lexicalCandidateBatches("msø", false, null);
 						assertThat(corrected).isNotNull().isNotInstanceOf(ResolvedLexicalBatches.class);
 						long[] ids = new long[4096];
@@ -130,6 +144,7 @@ class LmdbDecodedCompactRanksTest {
 				verify(warm, never()).find(anyLong());
 				var stream = (ResolvedLexicalBatches) warm.lexicalCandidateBatches("msø", false, null);
 				warm.close();
+				assertThatThrownBy(() -> warm.lexicalPositionOfRun(1)).isInstanceOf(IllegalStateException.class);
 				assertThatThrownBy(() -> stream.readResolved(new long[1], new long[1]))
 						.isInstanceOf(IllegalStateException.class);
 			}
@@ -137,6 +152,47 @@ class LmdbDecodedCompactRanksTest {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkLanguage(SailRepositoryConnection connection) {
+		String start = "SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(";
+		var train = (SailTupleQuery) connection.prepareTupleQuery(start + "LANG(?o) = 'fr') }");
+		train.setForcedLmdbExecutionStrategy("nestedLoop");
+		train.setLmdbResultCacheRequested(false);
+		var expected = connection.getValueFactory().createLiteral("Tromsø-0", "fr");
+		try (var rows = train.evaluate()) {
+			assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(expected);
+		}
+		var query = (SailTupleQuery) connection.prepareTupleQuery(
+				start + "CONTAINS(STR(?o), 'msø') && LANG(?o) = 'fr') }");
+		query.setForcedLmdbExecutionStrategy("nestedLoop");
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(expected);
+		}
+		assertThat(query.explain(Explanation.Level.Telemetry).toJson())
+				.contains("LEXICAL_CANDIDATES")
+				.containsPattern("\"lexicalLanguageRunPositionsActual\"\\s*:\\s*4099\\b")
+				.containsPattern("\"lexicalLanguageMembershipRejectsActual\"\\s*:\\s*4098\\b")
+				.containsPattern("\"lexicalProbeValuesVerifiedActual\"\\s*:\\s*1\\b");
+	}
+
+	private static void checkPositions(NativeAdjacency view, long[] positions) {
+		for (int key = 0; key < ROWS; key++) {
+			long id = view.keyAt(key);
+			long token = view.find(id);
+			assertThat(positions[key]).isNotNegative();
+			assertThat(view.lexicalPositionOfRun(token)).as("decoded ordinal %s", key).isEqualTo(positions[key]);
+			assertThat(view.trigramPosition(id)).isEqualTo(positions[key]);
+		}
+		assertThat(view.lexicalPositionOfRun(NativeAdjacency.NOT_FOUND)).isNegative();
+		int[] absent = { 32 << 16, NativeLexicalProbe.pairHash('x', 'x') };
+		assertThat(view.lexicalMaskExcludesAt(positions[ROWS - 1], absent)).isTrue();
+		try (var page = view.openPageCursor(1, 2)) {
+			assertThat(view.lexicalMaskExcludesPage(page, absent)).isFalse();
+			assertThat(page.advance()).isTrue();
+			assertThat(view.lexicalMaskExcludesPage(page, absent)).isTrue();
+		}
 	}
 
 	private static void checkResolved(NativeAdjacency warm, NativeAdjacency oracle) {

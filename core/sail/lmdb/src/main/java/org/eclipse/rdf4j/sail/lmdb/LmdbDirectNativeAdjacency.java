@@ -28,7 +28,6 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
@@ -1186,56 +1185,19 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	ImmutablePagedQuadCsfIndex.KeyDomain lexicalKeys() {
+		ensureOpen();
+		return baseOnly && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT ? baseKeys : null;
+	}
+
+	@Override
 	public long trigramPosition(long object) {
-		ensureOpen();
-		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
-			return -1L;
-		}
-		return baseKeys.findPageRow(object, searchContext.csfCursor());
-	}
-
-	@Override
-	public int trigramDecisionAt(long key, long coordinate) {
-		ensureOpen();
-		if (coordinate < 0) {
-			return 0;
-		}
-		return base.trigramDecision(basePredicateOrdinal, plane, coordinate >>> 32, key, (int) coordinate);
-	}
-
-	@Override
-	public boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe) {
-		return lexicalMaskExcludesPage(cursor, probe, null);
-	}
-
-	@Override
-	public boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe,
-			NativeLexicalProbe.WordTest compiled) {
-		ensureOpen();
-		if (probe == null || !baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				|| !(cursor instanceof DirectPageCursor direct) || direct.overlay != null) {
-			return false;
-		}
-		long page = baseKeys.pageOfCursor(direct.delegate);
-		return page >= 0 && lexicalMaskGap(page, probe, 1, compiled) > 0;
+		return lexicalKeys() == null ? -1L : baseKeys.findPageRow(object, searchContext.csfCursor());
 	}
 
 	@Override
 	public long lexicalPositionOfRun(long handle) {
-		ensureOpen();
-		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				|| sourceIndexOf(handle) != 0) {
-			return -1L;
-		}
-		return baseKeys.pageRowOfRunHandle(localOf(handle));
-	}
-
-	@Override
-	public boolean lexicalMaskExcludesAt(long position, int[] probe) {
-		ensureOpen();
-		return position >= 0 && probe != null && baseOnly && baseKeys != null
-				&& plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				&& lexicalMaskGap(position >>> 32, probe, 1) > 0;
+		return lexicalKeys() == null || sourceIndexOf(handle) != 0 ? -1L : baseKeys.pageRowOfRunHandle(localOf(handle));
 	}
 
 	@Override
@@ -1532,6 +1494,10 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		private DirectPageCursor(LmdbOverlayPages.Cursor overlay, LmdbStoreFormat format) {
 			this.overlay = overlay;
 			this.format = format;
+		}
+
+		long lexicalPage(ImmutablePagedQuadCsfIndex.KeyDomain keys) {
+			return overlay == null ? keys.pageOfCursor(delegate) : -1L;
 		}
 
 		private boolean partial() {
