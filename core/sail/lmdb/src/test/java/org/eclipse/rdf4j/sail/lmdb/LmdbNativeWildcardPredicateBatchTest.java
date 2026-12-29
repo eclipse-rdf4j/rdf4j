@@ -2986,6 +2986,43 @@ class LmdbNativeWildcardPredicateBatchTest {
 		}
 	}
 
+	@ParameterizedTest
+	@CsvSource({
+			"'?root ?q ?x', true, 12",
+			"'?root ?p ?x', true, 3",
+			"'?x ?q ?root', true, 3",
+			"'?root ?q ?x FILTER(sameTerm(?root, ex:s2))', false, 12"
+	})
+	void preparedWildcardConstantRoot(String optional, boolean bindRoot, int count, @TempDir File dataDir) {
+		open(dataDir);
+		String query = "PREFIX ex: <" + NS + "> SELECT ?root (COUNT(*) AS ?count) WHERE { "
+				+ "ex:s1 ?p ?o . OPTIONAL { " + optional + " } } GROUP BY ?root";
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+		List<String> generic = groupedRootRows(query, bindRoot);
+		assertThat(generic).containsExactly("count=" + count + "|root=" + NS + "s2");
+
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		long batches = LmdbNativeKernelIrTestAccess.wildcardOptionalBatches();
+		long decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+		assertThat(groupedRootRows(query, bindRoot)).containsExactlyElementsOf(generic);
+		assertThat(LmdbNativeKernelIrTestAccess.wildcardOptionalBatches()).isGreaterThan(batches);
+		assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded()).isEqualTo(decoded);
+	}
+
+	private List<String> groupedRootRows(String query, boolean bindRoot) {
+		try (RepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = wildcardQuery(connection, query);
+			if (bindRoot) {
+				prepared.setBinding("root", connection.getValueFactory().createIRI(NS, "s2"));
+			}
+			return QueryResults.asList(prepared.evaluate())
+					.stream()
+					.map(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+					.sorted()
+					.toList();
+		}
+	}
+
 	@Test
 	void groupedCountBatchesWildcardOptionalRightArm(@TempDir File dataDir) {
 		open(dataDir);
