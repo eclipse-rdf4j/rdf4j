@@ -43,6 +43,117 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 class LmdbWeightOnlyPostingFoldTest {
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void singleLiteralGrowthAndShrinkRetainMembershipAcrossPinnedFolds(@TempDir File directory) throws Exception {
+		checkSingleLiteralFold(directory, 10_000);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void splitLiteralGrowthAndShrinkRetainMembershipAcrossPinnedFolds(@TempDir File directory) throws Exception {
+		checkSingleLiteralFold(directory, 80_000);
+	}
+
+	private static void checkSingleLiteralFold(File directory, int added) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		var anchor = vf.createIRI("urn:anchor");
+		var graph = vf.createIRI("urn:expanded");
+		var common = vf.createLiteral("東京", "ja");
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(4L << 30));
+		var repository = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repository.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			writer.begin();
+			writer.add(anchor, label, common);
+			for (int i = 0; i < 262_144; i++) {
+				writer.add(anchor, label, vf.createLiteral("x" + Integer.toString(1_000_000 + i, 36), "en"));
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			long predicate = backing.valueStore().getId(label);
+			long hit = backing.valueStore().getId(common);
+			long start = direct.publishedStateForTest().baseRevision();
+			try (var original = direct.acquire(start);
+					var old = direct.adjacency(original, predicate, false, true)) {
+				checkSingleWeight(old, hit, 1);
+				writer.begin();
+				for (int i = 0; i < added; i++) {
+					writer.add(vf.createIRI("urn:extra:" + i), label, common, graph);
+				}
+				writer.commit();
+				fold(direct, start + 1);
+				try (var enlarged = direct.acquire(start + 1);
+						var middle = direct.adjacency(enlarged, predicate, false, true)) {
+					checkSingleWeight(middle, hit, added + 1L);
+					writer.remove((IRI) null, label, common, graph);
+					fold(direct, start + 2);
+					try (var restored = direct.acquire(start + 2);
+							var latest = direct.adjacency(restored, predicate, false, true)) {
+						checkSingleWeight(latest, hit, 1);
+						checkSingleWeight(middle, hit, added + 1L);
+						checkSingleWeight(old, hit, 1);
+						long ordinal = original.base().bindPredicate(predicate);
+						int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+						var initial = original.base().eager(ordinal, plane);
+						assertThat(initial.pairGap(0, '東', '京', 1)).isZero();
+						assertThat(initial.pairGap(0, '京', '東', 1)).isOne();
+						if (added == 80_000) {
+							assertThat(enlarged.base().eager(ordinal, plane).pages).isGreaterThan(initial.pages);
+							assertThat(restored.base().eager(ordinal, plane).pages)
+									.isLessThan(enlarged.base().eager(ordinal, plane).pages);
+						}
+						for (var pin : List.of(enlarged, restored)) {
+							var current = pin.base().eager(ordinal, plane);
+							var keys = pin.base().keyDomain(ordinal, plane);
+							long first = keys.firstPageEndingAtOrAfter(hit);
+							long end = keys.firstPageStartingAfter(hit);
+							assertThat(end).isGreaterThan(first);
+							if (added == 80_000 && pin == enlarged) {
+								assertThat(end - first).isGreaterThan(1);
+							}
+							for (long page = first; page < end; page++) {
+								assertThat(current.pairGap(page, '東', '京', 1)).isZero();
+								assertThat(current.pairGap(page, '京', '東', 1))
+										.as("absent pair on page %s after %s", page,
+												pin == enlarged ? "growth" : "shrink")
+										.isOne();
+							}
+							var facts = pin.base().summaries();
+							assertThat(facts.reweightedRoots).isOne();
+							assertThat(facts.incomingFoldReads).as("fold %s", pin == enlarged ? "growth" : "shrink")
+									.isLessThanOrEqualTo(3);
+						}
+					}
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkSingleWeight(NativeAdjacency rows, long hit, long weight) {
+		assertThat(rows.keyCount()).isEqualTo(262_145);
+		assertThat(rows.size(rows.find(hit))).isEqualTo(weight);
+		assertThat(rows.languageCount("ja")).isEqualTo(weight);
+		assertThat(rows.languageCount("en")).isEqualTo(262_144);
+		assertThat(rows.lexicalLengthSum(-1)).isEqualTo(262_144L * 5 + 2 * weight);
+		assertThat(candidates(rows)).containsExactly(hit);
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { 2_000, 10_000 })
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")

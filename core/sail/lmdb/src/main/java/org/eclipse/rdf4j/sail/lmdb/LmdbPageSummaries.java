@@ -3399,7 +3399,38 @@ final class LmdbPageSummaries implements AutoCloseable {
 					reweightedRoots++;
 				}
 			}
-			return !left.ready && !right.ready;
+			if (left.ready || right.ready) {
+				return false;
+			}
+			retainGapMasks(oldEnd, end);
+			return true;
+		}
+
+		// The gap has exactly the same ordered terms, but their physical cuts can differ.
+		// Reuse only negative proofs common to every contributing page. A continuation
+		// may map several pages back to one original group. Never reuse page slices.
+		private void retainGapMasks(int oldEnd, int end) {
+			var origin = original.maskOrigin();
+			if (origin == null || oldPosition == oldEnd || masksDeclined) {
+				return;
+			}
+			var shared = original.sharedMasks;
+			int first = shared == null ? oldPosition : shared.translated(oldPosition, 1);
+			if (first < 0) {
+				return;
+			}
+			int shard = origin.shard(first);
+			int group = origin.groups == null ? -1 : origin.groups.base(first);
+			for (int page = oldPosition + 1; page < oldEnd; page++) {
+				int old = shared == null ? page : shared.translated(page, 1);
+				if (old < 0 || origin.shard(old) != shard
+						|| origin.groups != null && origin.groups.base(old) != group) {
+					return;
+				}
+			}
+			for (int page = position; page < end && !masksDeclined; page++) {
+				shareMasks(original, first, page, 1);
+			}
 		}
 
 		private final class Roots {
@@ -3513,6 +3544,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 									split = old;
 								}
 							} else if (!worker.stopped() && adjustPage(old, cursor)) {
+								copyMasks(original, oldPosition, position, 1);
 								if (write(target, position, words, 0)) {
 									copiedPages++;
 								}
