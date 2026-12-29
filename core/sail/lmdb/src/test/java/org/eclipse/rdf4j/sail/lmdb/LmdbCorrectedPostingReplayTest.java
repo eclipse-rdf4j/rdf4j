@@ -16,14 +16,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -32,6 +39,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
@@ -47,6 +60,136 @@ class LmdbCorrectedPostingReplayTest {
 	private static final Literal ADDED = VF.createLiteral("東京", "ja");
 	private static final Literal REMOVED = VF.createLiteral("removed", "en");
 	private static final Literal DECOY = VF.createLiteral("bonjour", "fr");
+
+	private static final String JOIN = "SELECT ?s ?tag ?hit WHERE { ?s <urn:kind> <urn:type> ; "
+			+ "<urn:label> ?tag ; <urn:label> ?hit . FILTER(CONTAINS(STR(?tag),'tag')) "
+			+ "FILTER(CONTAINS(LCASE(STR(?hit)),'helmet')) }";
+	private static final Literal FIRST = VF.createLiteral("Helmet A", "en");
+	private static final Literal SECOND = VF.createLiteral("Helmet B", "en");
+
+	@Test
+	void factorizedSubjectsKeepGraphWeightsThroughFoldsAndReplay(@TempDir File directory) throws Exception {
+		var kind = VF.createIRI("urn:kind");
+		var type = VF.createIRI("urn:type");
+		var seed = new SailRepository(new LmdbStore(directory, config(false)));
+		try (var writer = seed.getConnection()) {
+			writer.begin();
+			for (int i = 0; i < 262144; i++) {
+				var item = VF.createIRI("urn:i" + i);
+				writer.add(item, LABEL, VF.createLiteral("tag " + i));
+				if (i < 5635) {
+					writer.add(item, kind, type);
+				}
+			}
+			var first = VF.createIRI("urn:i0");
+			writer.add(first, kind, type, GRAPH);
+			writer.add(first, LABEL, VF.createLiteral("tag 0"), GRAPH);
+			writer.add(first, LABEL, FIRST);
+			writer.add(first, LABEL, FIRST, GRAPH);
+			// Keep both IDs live in the dictionary even when absent from the label predicate.
+			writer.add(first, OTHER, FIRST);
+			writer.add(first, OTHER, SECOND);
+			writer.commit();
+		} finally {
+			seed.shutDown();
+		}
+
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection(); var old = repo.getConnection(); var middle = repo.getConnection()) {
+			direct = ready(store);
+			direct.eagerFoldingForTest(false);
+			var image = directory.toPath().resolve("adjacency.snapshot");
+			assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS)).isTrue();
+			var first = VF.createIRI("urn:i0");
+			var second = VF.createIRI("urn:i1");
+			var start = direct.publishedStateForTest().baseRevision();
+			// The three independent patterns each see both contexts on the first subject.
+			checkJoin(writer, 8, 0, true);
+			old.begin(IsolationLevels.SNAPSHOT);
+			checkJoin(old, 8, 0, false);
+			writer.begin();
+			writer.remove(first, LABEL, FIRST, GRAPH);
+			writer.add(second, LABEL, SECOND);
+			writer.commit();
+			middle.begin(IsolationLevels.SNAPSHOT);
+			checkJoin(middle, 4, 1, false);
+			writer.begin();
+			writer.remove(first, LABEL, FIRST);
+			writer.add(second, LABEL, SECOND, GRAPH);
+			writer.commit();
+			foldPrefix(direct, start + 1);
+			checkJoin(writer, 0, 2, false);
+			writer.add(second, LABEL, VF.createLiteral("tag 1"), GRAPH);
+			foldPrefix(direct, start + 2);
+			checkJoin(writer, 0, 4, false);
+			direct.consolidateNowForTest();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 3);
+			assertThat(direct.publishedStateForTest().overlays()).isNull();
+			checkJoin(writer, 0, 4, true);
+			checkJoin(middle, 4, 1, false);
+			checkJoin(old, 8, 0, false);
+			middle.rollback();
+			old.rollback();
+			direct.awaitCommitCleanupForTest();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+
+		long mapped = Files.size(directory.toPath().resolve("adjacency.snapshot")) - LmdbSnapshotFiles.HEADER;
+		assertThat(mapped).isPositive();
+		var reopened = new LmdbStore(directory, config(true));
+		var restored = new SailRepository(reopened);
+		// Explicit routing would reject a non-empty replay suffix. Observe normal mapped restore instead.
+		var logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		var events = new ListAppender<ILoggingEvent>();
+		var previous = logger.getLevel();
+		events.start();
+		logger.addAppender(events);
+		logger.setLevel(Level.INFO);
+		try (var reader = restored.getConnection()) {
+			direct = ready(reopened);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(direct.applierStateForTest().base().lexicalDiagnostics()).contains("restored+replay");
+			assertThat(events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(line -> line.startsWith("Restored LMDB adjacency checkpoint for " + directory))
+					.toList())
+							.singleElement()
+							.asString()
+							.contains("csfMappedBytes=" + mapped + ",");
+			checkJoin(reader, 0, 4, true);
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			restored.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static void checkJoin(RepositoryConnection reader, int left, int right, boolean screen) {
+		var expected = new ArrayList<BindingSet>();
+		for (int i = 0; i < 2; i++) {
+			var row = new MapBindingSet();
+			row.addBinding("s", VF.createIRI("urn:i" + i));
+			row.addBinding("tag", VF.createLiteral("tag " + i));
+			row.addBinding("hit", i == 0 ? FIRST : SECOND);
+			expected.addAll(Collections.nCopies(i == 0 ? left : right, row));
+		}
+		var query = (SailTupleQuery) reader.prepareTupleQuery(JOIN);
+		query.setLmdbResultCacheRequested(false);
+		try (var actual = query.evaluate()) {
+			assertThat(QueryResults.asList(actual)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		if (screen) {
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("strategy: factorizedRows", "lexicalSubjectTrialsActual=1",
+							"lexicalSubjectRejectsActual=");
+		}
+	}
 
 	@Test
 	void untouchedCorrectionSurvivesWeightChangeAndJournalReplay(@TempDir File directory) throws Exception {

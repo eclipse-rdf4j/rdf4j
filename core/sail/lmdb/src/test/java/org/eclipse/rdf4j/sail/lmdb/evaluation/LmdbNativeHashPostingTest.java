@@ -17,6 +17,7 @@ import java.io.File;
 import java.util.List;
 import java.util.stream.Collectors;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
@@ -115,6 +116,111 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void rebindsGuardedSharedLabelsAcrossFold(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var mirror = vf.createIRI("urn:mirror");
+			var graph = vf.createIRI("urn:g");
+			seedSharedLabels(actual, generic);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String text = "SELECT ?item ?other ?label WHERE { "
+					+ "{ ?item <urn:label> ?label FILTER(!sameTerm(?item, ?skip)) } "
+					+ "{ ?other <urn:mirror> ?label FILTER(isLiteral(?label)) "
+					+ "FILTER(CONTAINS(LCASE(STR(?label)), ?needle)) } }";
+			var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+			query.setLmdbResultCacheRequested(false);
+			var reference = generic.prepareTupleQuery(text);
+			record Trial(Literal needle, int skip, int before, int after) {
+			}
+			// Only the excluded subject changes in the first two evaluations. The numeric needle
+			// would have hits under an erroneous string coercion. Return to the first binding last.
+			var selective = new Trial(vf.createLiteral("qxzy"), 0, 2, 1);
+			var trials = List.of(selective, new Trial(selective.needle(), 4097, 6, 7),
+					new Trial(vf.createLiteral("other"), 0, 16378, 16378),
+					new Trial(vf.createLiteral(""), 0, 16382, 16381),
+					new Trial(vf.createLiteral("nonmatching"), 0, 0, 0),
+					new Trial(vf.createLiteral(123), 0, 0, 0),
+					new Trial(vf.createLiteral("ffzz"), 4097, 6, 6), selective);
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			for (boolean folded : List.of(false, true)) {
+				if (folded) {
+					for (var connection : List.of(actual, generic)) {
+						connection.begin();
+						connection.remove(vf.createIRI("urn:i4097"), label, vf.createLiteral("Qxzy FFZZ 4097", "en"));
+						var added = vf.createLiteral("qxzy post-fold", "en");
+						connection.add(graph, label, added);
+						connection.add(graph, mirror, added);
+						connection.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
+					AdjacencyEngagementTestAccess.foldHead(store);
+					assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isZero();
+				}
+				for (String route : List.of("irKernel", "irKernelInterpreted")) {
+					query.setForcedLmdbExecutionStrategy(route);
+					for (var trial : trials) {
+						for (var request : List.of(query, reference)) {
+							request.setBinding("needle", trial.needle());
+							request.setBinding("skip", vf.createIRI("urn:i" + trial.skip()));
+						}
+						try (var expected = reference.evaluate(); var results = query.evaluate()) {
+							var bag = expected.stream()
+									.collect(Collectors.groupingBy(row -> row, Collectors.counting()));
+							assertThat(bag.values().stream().mapToLong(Long::longValue).sum()).as(trial.toString())
+									.isEqualTo(folded ? trial.after() : trial.before());
+							assertThat(
+									results.stream().collect(Collectors.groupingBy(row -> row, Collectors.counting())))
+											.as(trial.toString())
+											.isEqualTo(bag);
+						}
+						var evidence = query.explain(Explanation.Level.Telemetry);
+						assertThat(evidence.toString()).contains("nativeExecutionPath=" + route + ",");
+						var plan = evidence.toGenericPlanNode();
+						boolean generated = route.equals("irKernel");
+						assertThat(metric(plan, generated ? "nativeIrGeneratedFillEntriesActual"
+								: "nativeIrInterpretedFillEntriesActual")).isPositive();
+						switch (trial.needle().getLabel()) {
+						case "qxzy", "ffzz" -> {
+							boolean driver = trial.needle().equals(selective.needle());
+							assertThat(metric(plan, driver ? "lexicalIrScanPostingIdsActual"
+									: "lexicalIrProbePostingIdsActual")).isBetween(1L, 64L);
+							assertThat(metric(plan, "nativeIrRootsVisitedActual")).isBetween(1L, 64L);
+						}
+						case "other", "", "123" -> {
+							assertThat(metric(plan, "lexicalIrScanPostingIdsActual")).isNull();
+							assertThat(metric(plan, "lexicalIrProbePostingIdsActual")).isNull();
+						}
+						}
+						assertThat(budget.usedBytes()).isZero();
+					}
+				}
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	void screensSharedObjectFromEitherHashSide(@TempDir File directory, TestReporter reporter) {
 		checkSharedObject(directory, reporter, true);
 	}
@@ -125,6 +231,38 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	void sharedObjectsRespectPostingOptOut(@TempDir File directory, TestReporter reporter) {
 		checkSharedObject(directory, reporter, false);
+	}
+
+	private static void seedSharedLabels(SailRepositoryConnection actual, SailRepositoryConnection generic) {
+		var vf = actual.getValueFactory();
+		var label = vf.createIRI("urn:label");
+		var mirror = vf.createIRI("urn:mirror");
+		var graph = vf.createIRI("urn:g");
+		// The edit below exposes this blank node through the opposite pattern. Reuse it in the oracle.
+		var bad = vf.createBNode();
+		for (var connection : List.of(actual, generic)) {
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				var item = vf.createIRI("urn:i" + i);
+				String prefix = i == 0 || i == 4097 ? "Qxzy FFZZ " : i == 3 ? "qxz xzy ffz fzz " : "other ";
+				var value = vf.createLiteral(prefix + i, "en");
+				connection.add(item, label, value);
+				connection.add(item, mirror, value);
+				connection.add(vf.createIRI("urn:j" + i), mirror, value);
+				if (i == 0) {
+					connection.add(item, label, value, graph);
+					connection.add(item, mirror, value, graph);
+				}
+				// Broaden only one of the two incoming lists for each needle.
+				if (i < 2048) {
+					connection.add(item, label, vf.createLiteral("ffzz only " + i));
+					connection.add(item, mirror, vf.createLiteral("qxzy only " + i));
+				}
+			}
+			connection.add(graph, label, bad);
+			connection.add(graph, mirror, bad);
+			connection.commit();
+		}
 	}
 
 	private static void checkSharedObject(File directory, TestReporter reporter, boolean enabled) {
@@ -140,31 +278,7 @@ class LmdbNativeHashPostingTest {
 			var label = vf.createIRI("urn:label");
 			var mirror = vf.createIRI("urn:mirror");
 			var graph = vf.createIRI("urn:g");
-			// The edit below exposes this blank node through the opposite pattern. Reuse it in the oracle.
-			var bad = vf.createBNode();
-			for (var connection : List.of(actual, generic)) {
-				connection.begin();
-				for (int i = 0; i < 8192; i++) {
-					var item = vf.createIRI("urn:i" + i);
-					String prefix = i == 0 || i == 4097 ? "Qxzy FFZZ " : i == 3 ? "qxz xzy ffz fzz " : "other ";
-					var value = vf.createLiteral(prefix + i, "en");
-					connection.add(item, label, value);
-					connection.add(item, mirror, value);
-					connection.add(vf.createIRI("urn:j" + i), mirror, value);
-					if (i == 0) {
-						connection.add(item, label, value, graph);
-						connection.add(item, mirror, value, graph);
-					}
-					// Broaden only one of the two incoming lists for each needle.
-					if (i < 2048) {
-						connection.add(item, label, vf.createLiteral("ffzz only " + i));
-						connection.add(item, mirror, vf.createLiteral("qxzy only " + i));
-					}
-				}
-				connection.add(graph, label, bad);
-				connection.add(graph, mirror, bad);
-				connection.commit();
-			}
+			seedSharedLabels(actual, generic);
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
