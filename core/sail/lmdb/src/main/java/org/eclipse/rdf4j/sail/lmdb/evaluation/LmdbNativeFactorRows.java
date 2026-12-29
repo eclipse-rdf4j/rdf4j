@@ -589,6 +589,7 @@ final class LmdbNativeFactorRows {
 		private int rows;
 		private boolean attempted;
 		private MembershipFilter membership;
+		private MembershipFilter.Scatter scatter;
 
 		private OptionalLabels(PatternPlan pattern, NativeBooleanFilter filter) {
 			this.pattern = pattern;
@@ -621,21 +622,25 @@ final class LmdbNativeFactorRows {
 			if (!attempted && MembershipFilter.ready(row, ++rows)) {
 				attempted = true;
 				membership = MembershipFilter.openJoined(pattern, filter, row, rows);
+				if (membership != null && row.remainingDemand().bounded()) {
+					scatter = new MembershipFilter.Scatter();
+				}
 			}
 			if (membership == null) {
 				return false;
 			}
-			boolean reject = membership.decision(row) < 0;
-			// Consecutive subjects can share a possible label region. Use the page exclusion window
-			// before retiring the probe across all remaining rebindings.
-			if (membership.sparseRejections()) {
+			int decision = membership.decision(row);
+			// A possible page can cover many consecutive subjects. Only shorten the sample
+			// when inconclusive probes repeatedly jump between distant IDs.
+			if ((scatter != null && scatter.retire(row.slots[pattern.o.slot], decision != 0))
+					|| membership.sparseRejections()) {
 				close();
 			}
-			if (reject) {
+			if (decision < 0) {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", 1);
 				filter.recordPageOutcome(false, 1);
 			}
-			return reject;
+			return decision < 0;
 		}
 
 		@Override
@@ -643,6 +648,7 @@ final class LmdbNativeFactorRows {
 			if (membership != null) {
 				var closing = membership;
 				membership = null;
+				scatter = null;
 				closing.close();
 			}
 		}

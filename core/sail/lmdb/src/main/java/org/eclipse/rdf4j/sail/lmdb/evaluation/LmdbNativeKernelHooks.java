@@ -87,6 +87,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private SharedRows sharedRows;
 	private long optionalPredicate;
 	private int optionalRows;
+	private MembershipFilter.Scatter optionalScatter;
 	private MembershipFilter sharedExclusions;
 	private int sharedFilterId;
 	private NativeLmdbQuerySource.NativeAdjacency peerView;
@@ -463,6 +464,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		try {
 			sharedExclusions = MembershipFilter.openJoinedExclusions(predicate, hook.argSlots[0],
 					hook.source.filter, scratch);
+			if (sharedExclusions != null && scratch.remainingDemand().bounded()) {
+				optionalScatter = new MembershipFilter.Scatter();
+			}
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
 		}
@@ -1288,7 +1292,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		if (sharedExclusions != null && sharedFilterId == filterId) {
 			boolean reject = sharedExclusions.rejects(scratch, id);
-			if (sharedExclusions.sparseRejections()) {
+			if ((optionalScatter != null && optionalScatter.retire(id, reject))
+					|| sharedExclusions.sparseRejections()) {
+				optionalScatter = null;
 				var retired = sharedExclusions;
 				sharedExclusions = null;
 				retired.close();
@@ -2486,6 +2492,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		peerView = null;
 		peerMask = null;
 		peerScatter = null;
+		optionalScatter = null;
 		failure = KernelRuntime.closeResource(sharedExclusions, failure);
 		sharedExclusions = null;
 		try {
