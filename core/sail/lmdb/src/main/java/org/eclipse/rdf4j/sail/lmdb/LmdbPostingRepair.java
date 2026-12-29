@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -58,6 +60,10 @@ final class LmdbPostingRepair {
 	private volatile boolean cancelled;
 	private ExecutorService pool;
 	private int peak;
+	private final WaveTrace trace = logger.isInfoEnabled()
+			&& Boolean.getBoolean("rdf4j.lmdb.adjacency.tracePostingRepair")
+					? new WaveTrace()
+					: null;
 	private int splitOwners;
 	private long largestKeys;
 	private int largestReaders;
@@ -293,6 +299,8 @@ final class LmdbPostingRepair {
 			}
 		}
 		peak = Math.max(peak, parts.size());
+		long started = trace == null ? 0 : trace.start();
+		long recovery = 0;
 		try {
 			if (parts.size() == 1) {
 				parts.getFirst().call();
@@ -302,8 +310,10 @@ final class LmdbPostingRepair {
 			if (!current()) {
 				return false;
 			}
+			long collected = trace == null ? 0 : System.nanoTime();
 			for (int i = 0; i < parts.size(); i++) {
 				var part = parts.get(i);
+				long retryStart = trace != null && (part.resume >= 0 || part.heapLoss) ? System.nanoTime() : 0;
 				// All peers have relinquished their dictionary leases. Try only the unread suffix
 				// once, serially, without waiting behind a queued ordinary reader.
 				if (part.resume >= 0) {
@@ -311,7 +321,7 @@ final class LmdbPostingRepair {
 						return false;
 					}
 					resumed++;
-					part.call();
+					part.run("resume");
 					if (!current()) {
 						return false;
 					}
@@ -325,10 +335,13 @@ final class LmdbPostingRepair {
 					part.postings.close();
 					part = new Part(part.owner, part.from, part.to);
 					parts.set(i, part);
-					part.call();
+					part.run("retry");
 					if (!current() || part.resume >= 0) {
 						return part.owner.decline("heap-retry-interrupted");
 					}
+				}
+				if (retryStart != 0) {
+					recovery += System.nanoTime() - retryStart;
 				}
 				var proof = part.owner.proof;
 				if (proof != null) {
@@ -342,6 +355,7 @@ final class LmdbPostingRepair {
 					return part.owner.decline("part-merge-refused");
 				}
 			}
+			long merged = trace == null ? 0 : System.nanoTime();
 			for (var owner : batch) {
 				if (!owner.target.matchesPostingTotals(owner.weight, owner.length)) {
 					return owner.decline("weight-or-length-mismatch");
@@ -357,6 +371,12 @@ final class LmdbPostingRepair {
 					largestKeys = owner.keys;
 					largestReaders = owner.count;
 				}
+			}
+			if (trace != null) {
+				logger.info("Adjacency posting repair wave: repository={} wave={} parts={} peakParts={} peakActive={} "
+						+ "collectNanos={} recoveryNanos={} mergeNanos={} publishNanos={}",
+						account.repositoryId(), trace.wave, parts.size(), peak, trace.peakActive, collected - started,
+						recovery, merged - collected - recovery, System.nanoTime() - merged);
 			}
 			return true;
 		} finally {
@@ -570,6 +590,32 @@ final class LmdbPostingRepair {
 		}
 	}
 
+	// A wave has at most one task per admitted reader. Do not retain completed ranges or sample the key loop.
+	private static final class WaveTrace {
+		private final ThreadMXBean cpu = ManagementFactory.getThreadMXBean();
+		private int wave;
+		private int active;
+		private int peakActive;
+
+		long start() {
+			wave++;
+			peakActive = 0;
+			return System.nanoTime();
+		}
+
+		long cpuTime() {
+			return cpu.isCurrentThreadCpuTimeSupported() ? cpu.getCurrentThreadCpuTime() : -1;
+		}
+
+		synchronized void enter() {
+			peakActive = Math.max(peakActive, ++active);
+		}
+
+		synchronized int leave() {
+			return --active;
+		}
+	}
+
 	private final class Part implements Callable<Void> {
 		final Owner owner;
 		final long from;
@@ -593,6 +639,18 @@ final class LmdbPostingRepair {
 
 		@Override
 		public Void call() throws IOException {
+			return run("initial");
+		}
+
+		private Void run(String attempt) throws IOException {
+			long started = 0, cpu = 0, first = 0;
+			if (trace != null) {
+				trace.enter();
+				started = System.nanoTime();
+				cpu = trace.cpuTime();
+				first = resume >= 0 ? resume : from;
+			}
+			long dictionary = 0, inline = 0, repeats = 0, seeksTaken = 0, steps = 0;
 			account.buildLexicalHeadroom(0, LmdbPostingRepair.this::current);
 			long refusals = account.searchHeapRefusals();
 			boolean continuing = resume >= 0;
@@ -602,6 +660,13 @@ final class LmdbPostingRepair {
 					try {
 						complete = scan(reader);
 					} finally {
+						if (trace != null) {
+							dictionary = reader.dictionaryReads();
+							inline = reader.inlineReads();
+							repeats = reader.repeats();
+							seeksTaken = reader.seeks();
+							steps = reader.advances();
+						}
 						synchronized (LmdbPostingRepair.this) {
 							if (complete && owner.proof != null) {
 								unsupported |= continuing || reader.repeats() != 0;
@@ -621,6 +686,16 @@ final class LmdbPostingRepair {
 			} finally {
 				if (!complete && (continuing || resume < 0)) {
 					cancelled = true;
+				}
+				if (trace != null) {
+					int remaining = trace.leave();
+					long endCpu = trace.cpuTime();
+					logger.info("Adjacency posting repair part: repository={} wave={} slot={} from={} to={} "
+							+ "attempt={} complete={} activeAfter={} reads={} inline={} repeats={} seeks={} advances={} "
+							+ "wallNanos={} cpuNanos={}",
+							account.repositoryId(), trace.wave, owner.slot, first, to, attempt, complete, remaining,
+							dictionary, inline, repeats, seeksTaken, steps, System.nanoTime() - started,
+							cpu < 0 || endCpu < 0 ? -1 : endCpu - cpu);
 				}
 			}
 			if (postings != null && account.searchHeapRefusals() != refusals) {

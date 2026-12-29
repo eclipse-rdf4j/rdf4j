@@ -37,12 +37,68 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestReporter;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "3")
 class LmdbPostingSkewTest {
 	private static final int SLICE = 1 << 17;
 	private static final int BIG = 3 * SLICE + 1;
+
+	private static final String TRACE = "rdf4j.lmdb.adjacency.tracePostingRepair";
+
+	@Test
+	@SetSystemProperty(key = TRACE, value = "true")
+	void reportsPartWorkAndWaveWidths() throws Exception {
+		int lanes = Math.min(3, LmdbLexicalBuildCoordinator.workerLimit());
+		var events = traceWaves();
+		var parts = events.stream().filter(s -> s.startsWith("Adjacency posting repair part:")).toList();
+		assertThat(parts).hasSize(lanes + 2);
+		long from = 0;
+		for (int i = 0; i < lanes; i++) {
+			long size = BIG / lanes + (i < BIG % lanes ? 1 : 0);
+			String range = "from=" + from + " to=" + (from + size) + " ";
+			assertThat(parts).filteredOn(line -> line.contains(range))
+					.singleElement()
+					.satisfies(line -> assertThat(line).contains("reads=0 inline=" + size + " repeats=0",
+							"seeks=0 advances=0", "wallNanos=", "cpuNanos=",
+							"attempt=initial complete=true activeAfter="));
+			from += size;
+		}
+		assertThat(events).anySatisfy(line -> assertThat(line).startsWith("Adjacency posting repair wave:")
+				.contains("parts=1 peakParts=" + lanes + " peakActive=1 ", "collectNanos=", "recoveryNanos=",
+						"mergeNanos=", "publishNanos="));
+	}
+
+	@Test
+	@ClearSystemProperty(key = TRACE)
+	void repairTraceIsOptIn() throws Exception {
+		assertThat(traceWaves()).noneMatch(line -> line.startsWith("Adjacency posting repair part:")
+				|| line.startsWith("Adjacency posting repair wave:"));
+	}
+
+	private static List<String> traceWaves() throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbPostingRepair.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		try {
+			logger.setLevel(Level.INFO);
+			checkWaves(false, true, 3);
+			return events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+		}
+	}
 
 	@Test
 	void fullWaveStillDividesTheLargestOwner() throws Exception {
