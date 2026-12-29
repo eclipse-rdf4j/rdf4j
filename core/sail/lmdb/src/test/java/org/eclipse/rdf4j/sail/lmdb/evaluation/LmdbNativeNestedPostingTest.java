@@ -115,6 +115,84 @@ class LmdbNativeNestedPostingTest {
 	}
 
 	@Test
+	void boundedCompanySearchScreensTheLabelBesideLanguage(@TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var member = vf.createIRI("urn:member");
+			var company = vf.createIRI("urn:company");
+			var country = vf.createIRI("urn:country");
+			var norway = vf.createIRI("urn:NO");
+			var label = vf.createIRI("urn:label");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 131072; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					connection.add(item, label, vf.createLiteral("other " + i, "en"));
+					if (i == 122881) {
+						connection.add(item, label, vf.createLiteral("other", "fr"));
+					}
+					if ((i & 15) == 1) {
+						connection.add(item, member, company);
+						connection.add(item, country, norway);
+					}
+					if (i == 4097) {
+						var hit = vf.createLiteral("Blue HeLmEt", "en");
+						connection.add(item, label, hit);
+						connection.add(item, label, hit, vf.createIRI("urn:graph"));
+						connection.add(item, label, vf.createLiteral("Blue HeLmEt", "fr"));
+						connection.add(item, label, vf.createLiteral("hel elm lme met", "en"));
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String contains = " FILTER(CONTAINS(LCASE(STR(?label)), 'helmet'))";
+			String language = " FILTER(LANG(?label) = 'en')";
+			for (String edge : List.of("?item <urn:country> ?country . ", "")) {
+				for (String filters : List.of(contains + language, language + contains)) {
+					String text = "SELECT * WHERE { ?item <urn:member> <urn:company> . " + edge
+							+ "?item <urn:label> ?label " + filters + " } LIMIT 100";
+					var expected = reference(generic, text);
+					assertThat(expected).hasSize(2);
+					var work = verifyLate(actual, text, expected, "nestedLoop", reporter);
+					assertThat(budget.usedBytes()).isZero();
+					var plan = work.toGenericPlanNode();
+					assertThat(metric(plan, "lexicalMembershipProbesActual")).as(text).isGreaterThan(1000L);
+					assertThat(metric(plan, "lexicalMembershipRowsActual")).as(text).isGreaterThan(5000L);
+					assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).as(text).isBetween(1L, 3200L);
+				}
+			}
+			String base = "SELECT * WHERE { ?item <urn:member> <urn:company> . ?item <urn:label> ?label ";
+			String union = base + "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet') || LANG(?label) = 'fr') } LIMIT 100";
+			var alternatives = reference(generic, union);
+			assertThat(alternatives).hasSize(4);
+			verifyLate(actual, union, alternatives, "nestedLoop", reporter);
+			assertThat(budget.usedBytes()).isZero();
+
+			// Enough space for the scalar cursor and memo alone, but not its folded probe.
+			var tight = LmdbQueryMemoryManager.createForTesting(70000, 70000);
+			LmdbNativeHashJoin.queryMemoryOverride = tight;
+			String bounded = base + contains + language + " } LIMIT 100";
+			var fallback = verifyLate(actual, bounded, reference(generic, bounded), "nestedLoop", reporter);
+			assertThat(tight.usedBytes()).isZero();
+			assertThat(metric(fallback.toGenericPlanNode(), "lexicalMembershipProbesActual")).isNull();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void screensTheBoundSubjectBeforeAThirdMandatoryProbe(@TempDir File directory, TestReporter reporter) {

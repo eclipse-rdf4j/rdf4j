@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler.StoredString;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
@@ -35,7 +36,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 	// Scratch row, bounded compiled expression and the direct-mapped ID cache. Decoded values are charged separately.
 	static final long WORKSPACE_BYTES = 32768L;
 
-	static LmdbNativeStructuralFilter tryCreate(NativeBooleanFilter filter, int slot) {
+	private static NativeScalarPlan purePlan(NativeBooleanFilter filter, int slot) {
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
 		}
@@ -44,6 +45,14 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 		var plan = scalar.scalarPlan();
 		if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != scalar.requiredMask()) {
+			return null;
+		}
+		return plan;
+	}
+
+	static LmdbNativeStructuralFilter tryCreate(NativeBooleanFilter filter, int slot) {
+		var plan = purePlan(filter, slot);
+		if (plan == null) {
 			return null;
 		}
 		var proof = plan.termKindProof(new int[] { slot });
@@ -66,7 +75,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return new LmdbNativeStructuralFilter(slot, plan, accepted, null, null, false, null);
 	}
 
-	private static boolean canProbe(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+	static boolean canProbe(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
 		return row.source != null && pattern.p.isConstant() && pattern.o.hasSlot()
 				&& filter.capabilities().replaySafe();
 	}
@@ -92,9 +101,14 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 	}
 
 	// Necessary conditions for a cold scan or probe. No learned row key is required or implied.
-	static MaskTree evidenceMask(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
-		var single = incomingFilter(pattern, filter, row);
-		return single == null ? null : single.evidenceMask();
+	static MaskTree exclusionMask(NativeBooleanFilter filter, int slot, Reservation memory) {
+		var inspected = LmdbNativeStructuralPlan.inspect(filter);
+		var plan = purePlan(inspected, slot);
+		if (plan == null) {
+			return null;
+		}
+		var tree = MaskTree.compile(plan, slot, plan.expression(), MaskTree.MAX_LEAVES, memory);
+		return tree != null && tree.canSkipPrefix() ? tree : null;
 	}
 
 	MaskTree evidenceMask() {
@@ -164,7 +178,11 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 	// For positive FILTER trees, TRUE is the union or intersection of the operands' TRUE sets.
 	// FALSE and ERROR are both rejected. This representation cannot be negated or projected as a value.
 	record MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape,
-			int[] probe) {
+			int[] probe, NativeFoldedProbe folded) {
+		MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape, int[] probe) {
+			this(key, left, right, leaves, union, shape, probe, null);
+		}
+
 		MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape) {
 			this(key, left, right, leaves, union, shape, null);
 		}
@@ -192,13 +210,16 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				return union ? left.canSkipPrefix() && right.canSkipPrefix()
 						: left.canSkipPrefix() || right.canSkipPrefix();
 			}
-			return probe != null;
+			return probe != null || folded != null;
 		}
 
 		// Only the possible-TRUE set matters in FILTER. Either absent side rules out an AND,
 		// while OR is absent only on the prefix proved absent by both sides.
 		int gap(NativeLmdbQuerySource.NativeAdjacency view, long page, int limit) {
 			if (left == null) {
+				if (folded != null) {
+					return folded.gap(view, page, limit);
+				}
 				return probe == null ? 0 : view.lexicalMaskGap(page, probe, limit);
 			}
 			int first = left.gap(view, page, limit);
@@ -209,25 +230,41 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 
 		static MaskTree compile(NativeScalarPlan plan, int slot, ValueExpr expression, int budget) {
+			return compile(plan, slot, expression, budget, null);
+		}
+
+		private static MaskTree compile(NativeScalarPlan plan, int slot, ValueExpr expression, int budget,
+				Reservation exclusionMemory) {
 			if (expression instanceof And || expression instanceof Or) {
 				if (budget < 2) {
 					return null;
 				}
 				var binary = (BinaryValueOperator) expression;
-				var left = compile(plan, slot, binary.getLeftArg(), budget - 1);
+				var left = compile(plan, slot, binary.getLeftArg(), budget - 1, exclusionMemory);
+				// One impossible conjunct rules out a FILTER match. Never drop an alternative
+				// from a union or use a partial expression to certify a positive result.
+				boolean partial = exclusionMemory != null && expression instanceof And;
 				if (left == null) {
-					return null;
+					return partial ? compile(plan, slot, binary.getRightArg(), budget - 1, exclusionMemory) : null;
 				}
-				var right = compile(plan, slot, binary.getRightArg(), budget - left.leaves);
+				var right = compile(plan, slot, binary.getRightArg(), budget - left.leaves, exclusionMemory);
 				if (right == null) {
-					return null;
+					return partial ? left : null;
 				}
 				return new MaskTree(0, left, right, left.leaves + right.leaves, expression instanceof Or,
 						"(" + left.shape + (expression instanceof Or ? "|" : "&") + right.shape + ")");
 			}
 			var leaf = lexical(plan, slot, expression);
 			if (leaf == null) {
-				return null;
+				// Folded probes have mutable scratch and belong only to this cursor's exclusion tree.
+				var recipe = exclusionMemory != null
+						? LmdbNativeLexicalCandidates.foldedMaskRecipe(expression, plan, slot)
+						: null;
+				if (recipe == null || !exclusionMemory.tryGrowIfAvailable(NativeFoldedProbe.BYTES)) {
+					return null;
+				}
+				var folded = NativeFoldedProbe.compile(recipe);
+				return folded == null ? null : new MaskTree(0, null, null, 1, false, "x", null, folded);
 			}
 			var op = leaf.pageOperation();
 			long key = op == null ? 0 : op.membershipKey(leaf.str);
@@ -252,6 +289,9 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		// A known match settles OR and a known rejection settles AND even if the other leaf lacks coverage.
 		private int decision(NativeLmdbQuerySource.NativeAdjacency view, long position) {
 			if (left == null) {
+				if (folded != null) {
+					return folded.gap(view, position >>> 32, 1) > 0 ? -1 : 0;
+				}
 				int exact = key == 0 ? 0 : view.trigramDecisionAt(key, position);
 				// A missing learned bit may still have a page proof. A possible hit proves nothing.
 				return exact == 0 && probe != null && view.lexicalMaskExcludesAt(position, probe) ? -1 : exact;

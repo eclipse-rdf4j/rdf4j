@@ -183,6 +183,7 @@ final class LmdbNativeLexicalCandidates {
 		private final int slot;
 		private int samples;
 		private int misses;
+		private boolean productiveExclusions;
 		private int memoSize;
 		private long previous;
 		private int outcome;
@@ -234,14 +235,10 @@ final class LmdbNativeLexicalCandidates {
 			MaskTree mask = LmdbNativeStructuralFilter.learnedMask(pattern, filter, row);
 			// Joined rows retain the original FILTER for individual misses. Batch screens
 			// require complete decisions and have their own admission policy.
-			boolean exclusionsOnly = mask == null && capacity == 0;
-			if (exclusionsOnly) {
-				mask = LmdbNativeStructuralFilter.evidenceMask(pattern, filter, row);
-			}
-			if (mask == null) {
+			if (mask == null && (capacity > 0 || !LmdbNativeStructuralFilter.canProbe(pattern, filter, row))) {
 				return null;
 			}
-			return borrow(pattern.p.constant, pattern.o.slot, row, mask, capacity, exclusionsOnly, false);
+			return borrow(pattern.p.constant, pattern.o.slot, row, mask, capacity, filter, false);
 		}
 
 		// After exact membership and posting admission have declined, retain the original
@@ -253,13 +250,11 @@ final class LmdbNativeLexicalCandidates {
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 				return null;
 			}
-			var condition = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(filter), slot);
-			var mask = condition == null ? null : condition.evidenceMask();
-			return mask == null ? null : borrow(predicate, slot, row, mask, 0, true, true);
+			return borrow(predicate, slot, row, null, 0, filter, true);
 		}
 
 		private static MembershipFilter borrow(long predicate, int slot, RowState row, MaskTree mask, int capacity,
-				boolean exclusionsOnly, boolean requireGroups) throws IOException {
+				NativeBooleanFilter filter, boolean requireGroups) throws IOException {
 			long bytes = 65536L + 256 + (capacity > 0
 					? 2L * PostingFilter.WINDOW * Long.BYTES + (long) capacity * Integer.BYTES
 					: 32L + 2L * SAMPLE * Long.BYTES);
@@ -270,6 +265,14 @@ final class LmdbNativeLexicalCandidates {
 			NativeProbe probe = null;
 			NativeAdjacency view = null;
 			try {
+				boolean exclusionsOnly = mask == null;
+				if (exclusionsOnly) {
+					mask = LmdbNativeStructuralFilter.exclusionMask(filter, slot, memory);
+					if (mask == null) {
+						memory.close();
+						return null;
+					}
+				}
 				var cancellation = row.cursorCancellation();
 				cancellation.checkpointNow();
 				probe = row.source.newProbe(cancellation);
@@ -375,10 +378,16 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		boolean unproductive() {
+			// Retire ineffective probes promptly. Once useful, page evidence can have long
+			// runs of neighboring possible IDs, so judge it over the batch exclusion window.
+			if (productiveExclusions) {
+				return sparseRejections();
+			}
 			if (samples < SAMPLE) {
 				return false;
 			}
 			boolean retire = misses > SAMPLE / 2;
+			productiveExclusions = exclusionsOnly && !retire;
 			samples = 0;
 			misses = 0;
 			return retire;
@@ -3516,7 +3525,11 @@ final class LmdbNativeLexicalCandidates {
 		if (plan == null || plan.scalarOperation() != KernelScalar.Operation.CONTAINS) {
 			return null;
 		}
-		var recipe = containsRecipe(plan.expression(), plan, slot, 1);
+		return foldedMaskRecipe(plan.expression(), plan, slot);
+	}
+
+	static Recipe foldedMaskRecipe(ValueExpr expression, NativeScalarPlan plan, int slot) {
+		var recipe = containsRecipe(expression, plan, slot, 1);
 		return recipe != null && recipe.mode() == CaseMode.LOWER ? recipe : null;
 	}
 
