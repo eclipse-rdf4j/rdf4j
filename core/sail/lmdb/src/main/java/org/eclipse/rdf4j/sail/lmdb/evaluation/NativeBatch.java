@@ -486,20 +486,37 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 				|| row.remainingDemand().bounded() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return wrapAll(arg, filters, row);
 		}
-		// Preserve filter order. Only one unary condition can borrow the shared object screen.
+		// A mandatory object conjunct may reject a shared key, never certify a condition
+		// on the other columns. Keep the whole filter and its original read mask.
 		long object = 1L << left.o.slot;
 		boolean offered = false;
 		for (var condition : filters) {
 			var filter = condition.filter;
-			if (!offered && condition.mask == object && filter.capabilities().replaySafe()
-					&& filter.capabilities().correlationReads() == object && filter.batchReadMask() == object) {
-				arg = new FilterBatchCursor(arg, filter, row, object, left, right);
+			var proof = filter.capabilities();
+			if (!offered && (condition.mask & object) != 0 && proof.replaySafe()
+					&& proof.correlationReads() == condition.mask && filter.batchReadMask() == condition.mask
+					&& (condition.mask == object || filters.length == 1 && condition.mask > 0
+							&& proof.effects() == EffectClass.PURE
+							&& !proof.fixedPlacement() && !proof.requiresCompleteReads())) {
+				arg = new FilterBatchCursor(arg, filter, row, condition.mask, left, right);
 				offered = true;
 			} else {
 				arg = new FilterBatchCursor(arg, filter, row, condition.mask);
 			}
 		}
 		return arg;
+	}
+
+	private static NativeBooleanFilter mandatoryPosting(NativeBooleanFilter filter, int slot) {
+		if (filter.batchReadMask() == (1L << slot)) {
+			return filter.capabilities().correlationReads() == (1L << slot)
+					&& LmdbNativeLexicalCandidates.anchors(filter, slot) != null ? filter : null;
+		}
+		if (LmdbNativeStructuralPlan.inspect(filter) instanceof BooleanCombinationFilter both && both.conjunction) {
+			var left = mandatoryPosting(both.left, slot);
+			return left != null ? left : mandatoryPosting(both.right, slot);
+		}
+		return null;
 	}
 
 	// A preceding key filter can thin or fully reject batches. Price against the first
@@ -525,17 +542,25 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			boolean first = observedRows == 0 && labels != null && activeJoin();
 			observedRows += batch.selectedCount;
 			if (first) {
-				membership = LmdbNativeLexicalCandidates.MembershipFilter.open(labels, filter, row, batch);
-				if (membership == null && sharedLabels != null) {
-					membership = LmdbNativeLexicalCandidates.MembershipFilter.open(sharedLabels, filter, row, batch);
-					if (membership == null && arg instanceof HashJoinBatchCursor hash) {
-						posting = LmdbNativeLexicalCandidates.PostingFilter.openShared(labels, sharedLabels, filter,
+				boolean unary = sharedLabels == null || readMask == (1L << labels.o.slot);
+				// Exact membership may accept a row outright, so require the entire condition.
+				if (unary) {
+					membership = LmdbNativeLexicalCandidates.MembershipFilter.open(labels, filter, row, batch);
+					if (membership == null && sharedLabels != null) {
+						membership = LmdbNativeLexicalCandidates.MembershipFilter.open(sharedLabels, filter, row,
+								batch);
+					}
+				}
+				var guard = unary ? filter : mandatoryPosting(filter, labels.o.slot);
+				if (membership == null && sharedLabels != null && guard != null) {
+					if (arg instanceof HashJoinBatchCursor hash) {
+						posting = LmdbNativeLexicalCandidates.PostingFilter.openShared(labels, sharedLabels, guard,
 								row, batch);
 						if (posting != null) {
 							hash.borrowPosting(labels.o.slot, posting);
 						}
-					} else if (membership == null && arg instanceof MergeJoinBatchCursor merge) {
-						posting = LmdbNativeLexicalCandidates.PostingFilter.openMerged(labels, sharedLabels, filter,
+					} else if (arg instanceof MergeJoinBatchCursor merge) {
+						posting = LmdbNativeLexicalCandidates.PostingFilter.openMerged(labels, sharedLabels, guard,
 								row, batch);
 						if (posting != null) {
 							merge.borrowPosting(labels.o.slot, posting);
@@ -561,6 +586,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
 			}
 			if (first && posting == null && batch.selectedCount >= 64
+					&& (sharedLabels == null || readMask == (1L << labels.o.slot))
 					&& LmdbNativeValueRunExtrema.unrestricted(labels)) {
 				exclusions = LmdbNativeLexicalCandidates.MembershipFilter.openExclusions(labels.p.constant,
 						labels.o.slot, filter, row);

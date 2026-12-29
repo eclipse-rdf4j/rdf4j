@@ -212,6 +212,7 @@ class LmdbNativeHashPostingTest {
 					}
 					continue;
 				}
+				checkGuardedPosting(actual, generic, text, expected, false, budget);
 				var telemetry = measuredHash(actual, text, expected);
 				reporter.publishEntry(needle, telemetry.toJson());
 				String work = telemetry.toString();
@@ -1094,6 +1095,62 @@ class LmdbNativeHashPostingTest {
 		assertThat(metric(plan, "lexicalHashRejectedChainsActual")).isGreaterThanOrEqualTo(9L);
 	}
 
+	private static void checkGuardedPosting(SailRepositoryConnection actual, SailRepositoryConnection generic,
+			String text, List<BindingSet> expected, boolean merge, LmdbQueryMemoryManager funded) {
+		String subject = merge ? "?other" : "?item";
+		for (String expression : List.of("isIRI(" + subject + ")", "STRLEN(STR(" + subject + ")) > 0",
+				"STRSTARTS(STR(" + subject + "), 'urn:')")) {
+			String guard = "FILTER(" + expression + ")";
+			for (String guarded : List.of(text.replace(" }", " " + guard + " }"),
+					text.replace("FILTER(", guard + " FILTER("))) {
+				assertThat(reference(generic, guarded)).containsExactlyInAnyOrderElementsOf(expected);
+				var work = merge ? measuredMerge(actual, guarded, expected) : measuredHash(actual, guarded, expected);
+				var plan = work.toGenericPlanNode();
+				assertThat(funded.usedBytes()).isZero();
+				assertThat(metric(plan, "lexicalPostingFiltersActual")).as(guarded).isOne();
+				assertThat(metric(plan, "lexicalPostingRejectsActual")).isGreaterThan(6000L);
+			}
+		}
+		// The alternative accepts a key outside the lexical posting.
+		String either = text.replace("FILTER(", "FILTER(" + subject + " = <urn:i51> || ");
+		var alternatives = reference(generic, either);
+		assertThat(alternatives.size()).isGreaterThan(expected.size());
+		var union = merge ? measuredMerge(actual, either, alternatives) : measuredHash(actual, either, alternatives);
+		assertThat(metric(union.toGenericPlanNode(), "lexicalPostingFiltersActual")).isNull();
+		assertThat(funded.usedBytes()).isZero();
+
+		String excluded = merge ? "<urn:i4095>" : "<urn:i0>";
+		String selected = text.replace("FILTER(", "FILTER(" + subject + " != " + excluded + ") FILTER(");
+		var surviving = reference(generic, selected);
+		assertThat(surviving).hasSize(merge ? 4 : 2);
+		var screened = merge ? measuredMerge(actual, selected, surviving) : measuredHash(actual, selected, surviving);
+		assertThat(metric(screened.toGenericPlanNode(), "lexicalPostingFiltersActual")).isOne();
+		assertThat(funded.usedBytes()).isZero();
+		var query = (SailTupleQuery) actual.prepareTupleQuery(selected);
+		query.setLmdbResultCacheRequested(false);
+		query.setForcedLmdbExecutionStrategy("batch");
+		try (var rows = query.evaluate()) {
+			assertThat(surviving).contains(rows.next());
+			Thread.currentThread().interrupt();
+			try {
+				assertThat(rows.hasNext()).isFalse();
+			} finally {
+				Thread.interrupted();
+			}
+		}
+		assertThat(funded.usedBytes()).isZero();
+		var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+		LmdbNativeHashJoin.queryMemoryOverride = refused;
+		try {
+			var fallback = merge ? measuredMerge(actual, selected, surviving)
+					: measuredHash(actual, selected, surviving);
+			assertThat(metric(fallback.toGenericPlanNode(), "lexicalPostingFiltersActual")).isNull();
+			assertThat(refused.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = funded;
+		}
+	}
+
 	private static void checkMergedPostings(SailRepositoryConnection actual, SailRepositoryConnection generic,
 			String shared, String reversed, LmdbQueryMemoryManager tiny, LmdbQueryMemoryManager funded) {
 		// The known Korean mask above covers a different expression. A complete pair of rare
@@ -1146,6 +1203,7 @@ class LmdbNativeHashPostingTest {
 		String single = shared.replace("CONTAINS(STR(?label),'가붷')", "CONTAINS(LCASE(STR(?label)), 'qxzy')");
 		var singleRows = reference(generic, single);
 		assertThat(singleRows).hasSize(5);
+		checkGuardedPosting(actual, generic, single, singleRows, true, funded);
 		var only = measuredMerge(actual, single, singleRows);
 		assertThat(metric(only.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
 				.isBetween(1L, 64L);
