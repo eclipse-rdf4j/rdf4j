@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
  * Factorized execution of the trailing join positions of a non-aggregate SELECT (steps 5–6 of the native-engine
@@ -355,6 +356,13 @@ final class LmdbNativeFactorizedRows {
 			return null;
 		}
 		MaskedFilter[] filters = plan.filters;
+		PatternPlan delayed = delayedProducer(plan, derived, row, seedMask, flatCount, fresh);
+		if (delayed != null && derived.filterDepth[0] == flatCount - 1) {
+			// The terminal prefix check and the prefix-only tail gate run at the same binding
+			// boundary. Let the gate own it once, before opening the peer on the bound object.
+			derived = new MultiJoinPlan.OrderedPlan(order, new int[] { flatCount },
+					new FilterPlacementEnvelope[1], derived.sunkCount);
+		}
 		int[] filterDepth = derived.filterDepth;
 		long outputMask = outputMask(sourceSlots);
 		TailBranch[] branches = new TailBranch[n - flatCount];
@@ -427,21 +435,7 @@ final class LmdbNativeFactorizedRows {
 		}
 		LmdbNativeFactorizedRows result = new LmdbNativeFactorizedRows(plan, derived, flatCount, prefixDepths, branches,
 				prefixOnly.toArray(new NativeBooleanFilter[0]), metrics);
-		if (allPrefixDepthsArePatterns && seedMask == 0 && filters.length == 1 && prefixOnly.size() == 1
-				&& Long.bitCount(filters[0].mask) == 1 && !row.hashedExpressionDomains && !row.encounterOrderRequired
-				&& !row.directLmdbSweep && LmdbNativeStructuralPlan.cleanInput(row)) {
-			for (int d = 0; d < flatCount; d++) {
-				if ((fresh[d] & filters[0].mask) != 0) {
-					PatternPlan producer = (PatternPlan) order[d];
-					if (LmdbNativeValueRunExtrema.unrestricted(producer)
-							&& filters[0].mask == (1L << producer.o.slot)
-							&& LmdbNativeStructuralFilter.incomingFilter(producer, filters[0].filter, row) != null) {
-						result.delayedProducer = producer;
-					}
-					break;
-				}
-			}
-		}
+		result.delayedProducer = delayed;
 		if (prefixDepths != null) {
 			for (PrefixDepth prefixDepth : prefixDepths) {
 				prefixDepth.memoBudget = result.memoBudget;
@@ -454,6 +448,40 @@ final class LmdbNativeFactorizedRows {
 			result.keysOnlyRoot = detectKeysOnlyRoot(order, split, flatCount, outputMask, requiredPrefixMask);
 		}
 		return result;
+	}
+
+	private static PatternPlan delayedProducer(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived, RowState row,
+			long seedMask, int flatCount, long[] fresh) {
+		if (plan.filters.length != 1 || flatCount == 0 || seedMask != 0 || row.hashedExpressionDomains
+				|| row.encounterOrderRequired || row.directLmdbSweep) {
+			return null;
+		}
+		var gate = plan.filters[0];
+		if (Long.bitCount(gate.mask) != 1 || derived.filterDepth[0] < flatCount - 1) {
+			return null;
+		}
+		if (derived.filterDepth[0] == flatCount - 1 && (flatCount == 1
+				|| !(derived.order[flatCount] instanceof PatternPlan peer) || !peer.o.hasSlot()
+				|| gate.mask != (1L << peer.o.slot))) {
+			return null;
+		}
+		var capabilities = gate.filter.capabilities();
+		if (capabilities.effects() != EffectClass.PURE || capabilities.correlationReads() != gate.mask
+				|| capabilities.requiresCompleteReads() || capabilities.fixedPlacement()
+				|| !capabilities.replaySafe() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		PatternPlan producer = null;
+		for (int d = 0; d < flatCount; d++) {
+			if (!(derived.order[d] instanceof PatternPlan pattern)) {
+				return null;
+			}
+			if ((fresh[d] & gate.mask) != 0 && LmdbNativeValueRunExtrema.unrestricted(pattern)
+					&& gate.mask == (1L << pattern.o.slot)) {
+				producer = pattern;
+			}
+		}
+		return producer;
 	}
 
 	/**
@@ -1368,8 +1396,10 @@ final class LmdbNativeFactorizedRows {
 		private boolean checkedMembership;
 		private long driverRows = -1;
 		private int probesBeforeFilter;
+		private int joinedRows;
 		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
-		private LmdbNativeLexicalCandidates.MembershipFilter coldMembership;
+		private MembershipFilter coldMembership;
+		private boolean boundedMembership;
 		private LmdbNativeStructuralFilter.MaskTree membership;
 		private NativeLmdbQuerySource.NativeAdjacency incoming;
 		private LmdbQueryMemoryManager.Reservation membershipMemory;
@@ -1456,14 +1486,19 @@ final class LmdbNativeFactorizedRows {
 			}
 			if (checkedMembership) {
 				if (probesBeforeFilter > 0 && --probesBeforeFilter == 0) {
+					// Empty probes do not count as sustained demand. Never advance a branch to sample it.
+					if (!MembershipFilter.ready(row, joinedRows)) {
+						probesBeforeFilter = 1;
+						return;
+					}
 					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.open(pattern, filters[0], row);
 					if (postingFilter != null) {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 					} else {
 						// Leave the learned and posting routes first choice. Only a sustained
 						// run of actual probes can justify a second, independent incoming cursor.
-						coldMembership = LmdbNativeLexicalCandidates.MembershipFilter.openJoined(pattern, filters[0],
-								row);
+						boundedMembership = row.remainingDemand().bounded();
+						coldMembership = MembershipFilter.openJoined(pattern, filters[0], row, joinedRows);
 					}
 				}
 				return;
@@ -1847,6 +1882,9 @@ final class LmdbNativeFactorizedRows {
 				for (int j = 0; j < freshSlots.length && ok; j++) {
 					ok = row.bind(freshSlots[j], buffer[base + freshQuadPos[j]]);
 				}
+				if (ok && probesBeforeFilter > 0 && joinedRows < Integer.MAX_VALUE) {
+					joinedRows++;
+				}
 				if (ok && postingFilter != null && postingFilter.rejects(row.slots[pattern.o.slot])) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", 1);
 					filters[0].recordPageOutcome(false, 1);
@@ -1862,7 +1900,9 @@ final class LmdbNativeFactorizedRows {
 				}
 				if (ok && coldMembership != null) {
 					int decision = coldMembership.decision(row);
-					if (coldMembership.unproductive()) {
+					// A bounded search can reach its opening threshold in the middle of one
+					// possible page. Give it the existing two-page rejection sample.
+					if (boundedMembership ? coldMembership.sparseRejections() : coldMembership.unproductive()) {
 						var retired = coldMembership;
 						coldMembership = null;
 						retired.close();
