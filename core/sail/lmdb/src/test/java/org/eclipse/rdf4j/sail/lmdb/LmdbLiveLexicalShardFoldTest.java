@@ -15,10 +15,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
 import java.io.File;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -162,6 +164,85 @@ class LmdbLiveLexicalShardFoldTest {
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	void inferredPageMasksStaySeparateFromExplicitAndOverlayMatches(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, config(true).setDirectAdjacencyBuildOnStart(false));
+		LmdbDirectAdjacencyStore owner;
+		var repo = new SailRepository(store);
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:item");
+		var label = vf.createIRI("urn:label");
+		var hit = vf.createLiteral("QZ overlay", "en");
+		try (var writer = repo.getConnection()) {
+			var inference = (InferencerConnection) writer.getSailConnection();
+			writer.begin();
+			writer.add(subject, label, vf.createLiteral("QZ explicit", "en"));
+			for (int i = 0; i < SHARD * ROOTS; i++) {
+				inference.addInferredStatement(subject, label, vf.createLiteral("ordinary label " + i, "en"));
+			}
+			writer.commit();
+			var backing = store.getBackingStore();
+			owner = backing.directAdjacencyStore();
+			owner.eagerFoldingForTest(false);
+			assertThat(owner.rebuildNowForTest()).isTrue();
+			owner.applierStateForTest().base().awaitLexicalForTest();
+			long predicate = backing.valueStore().getId(label);
+			long revision = owner.publishedStateForTest().baseRevision();
+			int[] probe = { 2 << 16, NativeLexicalProbe.pairHash('Q', 'Z') };
+			try (var pin = owner.acquire(revision);
+					var derived = owner.adjacency(pin, predicate, false, false);
+					var explicit = owner.adjacency(pin, predicate, false, true);
+					var pages = derived.openPageCursor()) {
+				assertThat(derived.lexicalMaskGap(0, probe, 1)).isOne();
+				assertThat(pages.advance()).isTrue();
+				assertThat(explicit.lexicalMaskExcludesPage(pages, probe)).isFalse();
+				assertThat(derived.lexicalMaskExcludesPage(pages, probe)).isTrue();
+				writer.begin();
+				assertThat(inference.addInferredStatement(subject, label, hit)).isTrue();
+				writer.commit();
+				assertThat(owner.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				long id = backing.valueStore().getId(hit);
+				assertThat(derived.find(id)).isEqualTo(NativeAdjacency.NOT_FOUND);
+				try (var latest = owner.acquire(owner.publishedStateForTest().appliedRevision());
+						var overlay = owner.adjacency(latest, predicate, false, false);
+						var cursor = overlay.openPageCursor()) {
+					assertThat(overlay.size(overlay.find(id))).isOne();
+					assertThat(overlay.lexicalMaskExcludesPage(cursor, probe)).isFalse();
+					int skipped = 0;
+					int hits = 0;
+					while (cursor.advance()) {
+						boolean excluded = overlay.lexicalMaskExcludesPage(cursor, probe);
+						assertThat(derived.lexicalMaskExcludesPage(cursor, probe)).isFalse();
+						if (cursor.firstRow() == id) {
+							assertThat(excluded).isFalse();
+							hits++;
+						}
+						if (excluded) {
+							skipped++;
+						}
+					}
+					assertThat(hits).isOne();
+					assertThat(skipped).isGreaterThanOrEqualTo(SHARD - 1);
+				}
+				for (boolean include : new boolean[] { false, true }) {
+					var query = writer
+							.prepareTupleQuery("SELECT ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'QZ')) }");
+					query.setIncludeInferred(include);
+					try (var result = query.evaluate()) {
+						assertThat(result.stream().map(row -> row.getValue("o").stringValue()).sorted().toList())
+								.containsExactlyElementsOf(include ? List.of("QZ explicit", "QZ overlay")
+										: List.of("QZ explicit"));
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(owner.memoryAccount().totalChargedBytes()).isZero();
+	}
+
 	private static void assertGroupSpans(NativeAdjacency view, int second) {
 		int tail = second + SHARD;
 		long[] bounds = new long[5];
@@ -205,6 +286,7 @@ class LmdbLiveLexicalShardFoldTest {
 						assertThat(cursor.trySkipShardPages(n -> n)).isZero();
 						assertThat(cursor.advance()).isTrue();
 						assertThat(cursor.quadCount()).isEqualTo(weight);
+						assertThat(view.lexicalMaskExcludesPage(cursor, probe)).isFalse();
 					}
 					assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(6, probe, n, test))).isEqualTo(3);
 					assertThat(cursor.advance()).isFalse();
@@ -220,6 +302,7 @@ class LmdbLiveLexicalShardFoldTest {
 						.isEqualTo(SHARD - 2);
 				assertThat(cursor.advance()).isTrue();
 				assertThat(cursor.quadCount()).isEqualTo(ROOTS);
+				assertThat(view.lexicalMaskExcludesPage(cursor, probe)).as("clean page in shifted shard").isTrue();
 				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(third - 1, probe, n, test))).isOne();
 				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(third, probe, n, test))).isEqualTo(2);
 				assertThat(cursor.advance()).isFalse();
@@ -257,6 +340,9 @@ class LmdbLiveLexicalShardFoldTest {
 				assertThat(cursor.trySkipShardPages(n -> view.lexicalMaskGap(last, probe, n, test))).isZero();
 				assertThat(cursor.advance()).isTrue();
 				assertThat(cursor.firstRow()).isEqualTo(hit);
+				assertThat(view.lexicalMaskExcludesPage(cursor, probe, test))
+						.as("the shifted singleton group contains the requested scalar")
+						.isFalse();
 				assertThat(cursor.advance()).isFalse();
 			}
 		}

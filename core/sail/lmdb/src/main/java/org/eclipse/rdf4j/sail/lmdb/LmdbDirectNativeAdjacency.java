@@ -1154,6 +1154,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	ImmutablePagedQuadCsfIndex.KeyDomain maskKeys() {
+		ensureOpen();
+		return LmdbAdjacencyPlane.isOutgoing(plane) ? null : baseKeys;
+	}
+
+	@Override
 	ImmutablePagedQuadCsfIndex.KeyDomain lexicalKeys() {
 		ensureOpen();
 		return baseOnly && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT ? baseKeys : null;
@@ -1485,8 +1491,11 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			this.format = format;
 		}
 
-		long lexicalPage(ImmutablePagedQuadCsfIndex.KeyDomain keys) {
-			return overlay == null ? keys.pageOfCursor(delegate) : -1L;
+		long lexicalPage(LmdbObjectSummaryAdjacency view, ImmutablePagedQuadCsfIndex.KeyDomain keys) {
+			if (overlay != null && !overlay.wholeBasePage(view)) {
+				return -1L;
+			}
+			return delegate == null ? -1L : keys.pageOfCursor(delegate);
 		}
 
 		private boolean partial() {

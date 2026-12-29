@@ -130,6 +130,12 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	}
 
 	@Override
+	ImmutablePagedQuadCsfIndex.KeyDomain maskKeys() {
+		checkOpen();
+		return base == null || LmdbAdjacencyPlane.isOutgoing(plane) ? null : keys;
+	}
+
+	@Override
 	ImmutablePagedQuadCsfIndex.KeyDomain lexicalKeys() {
 		checkOpen();
 		return base == null ? null : rangeKeys();

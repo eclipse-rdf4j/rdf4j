@@ -276,6 +276,9 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	// Unlike range reductions, point membership needs unmodified incoming page and row coordinates.
 	abstract KeyDomain lexicalKeys();
 
+	// A page proof needs only the physical incoming partition. It grants no row lookup or posting access.
+	abstract KeyDomain maskKeys();
+
 	// Candidate recovery only. The caller separately merges changed IDs and resolves visible rows.
 	KeyDomain postingGapKeys() {
 		return lexicalKeys();
@@ -300,12 +303,14 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	@Override
 	public boolean lexicalMaskExcludesPage(AdjacencyPageCursor cursor, int[] probe,
 			NativeLexicalProbe.WordTest compiled) {
-		var keys = lexicalKeys();
+		var keys = maskKeys();
 		if (keys == null || probe == null || !(cursor instanceof LmdbDirectNativeAdjacency.DirectPageCursor direct)) {
 			return false;
 		}
-		long page = direct.lexicalPage(keys);
-		return page >= 0 && lexicalMaskGap(page, probe, 1, compiled) > 0;
+		// The delegate already has physical coordinates. Applying the overlay translation twice
+		// would test a different page after a deletion or a split.
+		long page = direct.lexicalPage(this, keys);
+		return page >= 0 && physicalMaskGap(page, probe, 1, compiled) > 0;
 	}
 
 	@Override
@@ -323,7 +328,10 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		if (base == null || limit <= 0 || LmdbAdjacencyPlane.isOutgoing(plane)) {
 			return 0;
 		}
-		long physical = physicalPage(page, limit);
+		return physicalMaskGap(physicalPage(page, limit), probe, limit, compiled);
+	}
+
+	private int physicalMaskGap(long physical, int[] probe, int limit, NativeLexicalProbe.WordTest compiled) {
 		var facts = physical < 0 ? null : lexicalPlane();
 		if (facts == null) {
 			return 0;

@@ -319,6 +319,10 @@ final class LmdbOverlayPages {
 			return skipped;
 		}
 
+		boolean wholeBasePage(LmdbObjectSummaryAdjacency view) {
+			return view == adjacency && !partial && replacement == null && delegate != null;
+		}
+
 		private PageCursor openBase(int at, long local) {
 			long stop = Math.min(first[at + 1], end) - first[at];
 			return base.pageCursor(source[at] + local, source[at] + stop);
