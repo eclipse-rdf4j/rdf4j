@@ -172,6 +172,26 @@ class LmdbNativeNestedPostingTest {
 				}
 			}
 			String base = "SELECT * WHERE { ?item <urn:member> <urn:company> . ?item <urn:label> ?label ";
+			String chain = base + ". ?alias <urn:label> ?label . ?alias <urn:label> ?other . "
+					+ contains + language + " } LIMIT 100";
+			var chained = reference(generic, chain);
+			assertThat(chained).hasSize(20);
+			var early = verifyLate(actual, chain, chained, "nestedLoop", reporter);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(metric(early.toGenericPlanNode(), "lexicalMembershipRowsActual"))
+					.as(early.toString())
+					.isGreaterThan(5000L);
+			assertThat(metric(early.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+					.isBetween(1L, 3200L);
+			String separate = chain.replace("} LIMIT", "FILTER(CONTAINS(STR(?other), 'Blue')) } LIMIT");
+			var matching = reference(generic, separate);
+			assertThat(matching).hasSize(12);
+			var multiple = verifyLate(actual, separate, matching, "nestedLoop", reporter);
+			assertThat(metric(multiple.toGenericPlanNode(), "lexicalMembershipRowsActual"))
+					.as(multiple.toString())
+					.isGreaterThan(5000L);
+			verifyLate(actual, separate, matching, "auto", reporter);
+			assertThat(budget.usedBytes()).isZero();
 			String union = base + "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet') || LANG(?label) = 'fr') } LIMIT 100";
 			var alternatives = reference(generic, union);
 			assertThat(alternatives).hasSize(4);

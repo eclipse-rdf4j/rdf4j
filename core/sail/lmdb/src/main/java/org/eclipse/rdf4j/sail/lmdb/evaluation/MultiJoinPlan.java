@@ -128,47 +128,46 @@ final class MultiJoinPlan implements SlotPlan {
 			return cursor;
 		}
 		OrderedPlan plan = derivedPlan(row);
-		// Only the complete serial chain owns a screen. Never reopen one per suffix or partition.
-		int last = children.length - 1;
-		int depth = filters.length == 1 ? plan.filterDepth[0] : -1;
-		boolean screenable = depth > 0 && depth >= last - 1
+		// Only the complete serial chain owns screens. Never reopen one per suffix or partition.
+		boolean screenable = filters.length != 0 && children.length > 1
 				&& !row.encounterOrderRequired && !row.directLmdbSweep && !row.hashedExpressionDomains
 				&& LmdbNativeStructuralPlan.cleanInput(row);
-		var screen = screenable && last == 1 && !row.remainingDemand().bounded()
-				? FilterCursor.JoinedPosting.prepare(this, plan)
-				: null;
-		RowCursor result = openChain(plan, children.length, row);
-		if (!screenable) {
-			return result;
-		}
-		RowCursor filtered = result;
-		if (depth < last) {
-			// The preceding pattern supplies the same object. Only borrow the last predicate's lexical
-			// evidence. Missing positions still run the filter, and the final join still checks every edge.
-			if (!(result instanceof JoinCursor join) || !(plan.order[depth] instanceof PatternPlan producer)
-					|| !LmdbNativeValueRunExtrema.unrestricted(producer)
-					|| !(plan.order[last] instanceof PatternPlan peer) || producer.o.slot != peer.o.slot) {
-				return result;
-			}
-			filtered = join.leftCursor;
-		}
-		if (filtered instanceof FilterCursor cursor) {
+		var screen = screenable && children.length == 2 && filters.length == 1 && plan.filterDepth[0] == 1
+				&& !row.remainingDemand().bounded() ? FilterCursor.JoinedPosting.prepare(this, plan) : null;
+		RowCursor result = openChain(plan, children.length, row, screenable);
+		if (screen != null && result instanceof FilterCursor cursor) {
 			cursor.joinedPosting = screen;
-			if (plan.order[last] instanceof PatternPlan labels && LmdbNativeValueRunExtrema.unrestricted(labels)
-					&& labels.s.hasSlot() && filters[0].mask == (1L << labels.o.slot)) {
-				long prefix = 0;
-				for (int i = 0; i < depth; i++) {
-					if (!(plan.order[i] instanceof PatternPlan driver)) {
-						return result;
-					}
-					prefix |= driver.producedMask();
-				}
-				if ((prefix & (1L << labels.s.slot)) != 0 && (prefix & (1L << labels.o.slot)) == 0) {
-					cursor.membershipLabels = labels;
-				}
-			}
 		}
 		return result;
+	}
+
+	// Find the pattern that originally bound this object, even if the filter was scheduled later.
+	// Do not infer a binding through a nullable or non-pattern prefix.
+	private static PatternPlan membershipProducer(SlotPlan[] order, int depth, long mask) {
+		if (Long.bitCount(mask) != 1) {
+			return null;
+		}
+		long prefix = 0;
+		for (int i = 0; i <= depth; i++) {
+			if (!(order[i] instanceof PatternPlan producer)) {
+				return null;
+			}
+			if ((producer.producedMask() & mask) != 0) {
+				if (!LmdbNativeValueRunExtrema.unrestricted(producer) || mask != (1L << producer.o.slot)) {
+					return null;
+				}
+				// Preserve the existing mandatory peer probe before the last join. A missing
+				// position is unknown and the suffix still checks every edge.
+				if (i == depth && i + 2 == order.length && order[i + 1] instanceof PatternPlan peer
+						&& LmdbNativeValueRunExtrema.unrestricted(peer) && producer.o.slot == peer.o.slot
+						&& peer.s.hasSlot() && (prefix & (1L << peer.s.slot)) != 0) {
+					return peer;
+				}
+				return producer.s.hasSlot() && (prefix & (1L << producer.s.slot)) != 0 ? producer : null;
+			}
+			prefix |= producer.producedMask();
+		}
+		return null;
 	}
 
 	@Override
@@ -375,6 +374,11 @@ final class MultiJoinPlan implements SlotPlan {
 	 * filters assigned to those depths. {@code upToExclusive == children.length} is the full plan.
 	 */
 	RowCursor openChain(OrderedPlan plan, int upToExclusive, RowState row) throws IOException {
+		return openChain(plan, upToExclusive, row, false);
+	}
+
+	private RowCursor openChain(OrderedPlan plan, int upToExclusive, RowState row, boolean screenable)
+			throws IOException {
 		if (row.runtimePlan != null) {
 			row.runtimePlan.actualOrder(plan.order);
 		}
@@ -383,7 +387,7 @@ final class MultiJoinPlan implements SlotPlan {
 		long leftProduced = ordered[0].producedMask();
 		for (int i = 1; i < upToExclusive; i++) {
 			cursor = new JoinCursor(cursor, ordered[i], row, leftProduced);
-			cursor = applyFilters(cursor, plan.filterDepth, i, row);
+			cursor = applyFilters(cursor, plan.filterDepth, i, row, screenable ? ordered : null);
 			leftProduced |= ordered[i].producedMask();
 		}
 		return cursor;
@@ -455,9 +459,17 @@ final class MultiJoinPlan implements SlotPlan {
 	}
 
 	RowCursor applyFilters(RowCursor cursor, int[] filterDepth, int depth, RowState row) {
+		return applyFilters(cursor, filterDepth, depth, row, null);
+	}
+
+	private RowCursor applyFilters(RowCursor cursor, int[] filterDepth, int depth, RowState row, SlotPlan[] order) {
 		for (int i = 0; i < filterDepth.length; i++) {
 			if (filterDepth[i] == depth) {
-				cursor = new FilterCursor(cursor, filters[i].filter, row);
+				var filtered = new FilterCursor(cursor, filters[i].filter, row);
+				if (order != null) {
+					filtered.membershipLabels = membershipProducer(order, depth, filters[i].mask);
+				}
+				cursor = filtered;
 			}
 		}
 		return cursor;
