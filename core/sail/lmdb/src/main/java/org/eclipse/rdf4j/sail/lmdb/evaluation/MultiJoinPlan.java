@@ -133,8 +133,10 @@ final class MultiJoinPlan implements SlotPlan {
 		int depth = filters.length == 1 ? plan.filterDepth[0] : -1;
 		boolean screenable = depth > 0 && depth >= last - 1
 				&& !row.encounterOrderRequired && !row.directLmdbSweep && !row.hashedExpressionDomains
-				&& !row.remainingDemand().bounded() && LmdbNativeStructuralPlan.cleanInput(row);
-		var screen = screenable && last == 1 ? FilterCursor.JoinedPosting.prepare(this, plan) : null;
+				&& LmdbNativeStructuralPlan.cleanInput(row);
+		var screen = screenable && last == 1 && !row.remainingDemand().bounded()
+				? FilterCursor.JoinedPosting.prepare(this, plan)
+				: null;
 		RowCursor result = openChain(plan, children.length, row);
 		if (!screenable) {
 			return result;

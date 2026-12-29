@@ -204,17 +204,29 @@ final class LmdbNativeLexicalCandidates {
 			return open(pattern, filter, row, first.capacity);
 		}
 
+		static boolean ready(RowState row, int joinedRows) {
+			return joinedRows > SAMPLE || !row.remainingDemand().bounded();
+		}
+
 		static MembershipFilter openJoined(PatternPlan pattern, NativeBooleanFilter filter, RowState row)
 				throws IOException {
+			return openJoined(pattern, filter, row, 0);
+		}
+
+		static MembershipFilter openJoined(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				int joinedRows)
+				throws IOException {
 			// Avoid a second cursor for a tiny plane. A small driver may still fan out into many labels.
-			return pattern.population.predicateRows() >= 0 && pattern.population.predicateRows() <= SAMPLE
-					? null
-					: open(pattern, filter, row, 0);
+			return !ready(row, joinedRows)
+					|| (pattern.population.predicateRows() >= 0 && pattern.population.predicateRows() <= SAMPLE)
+							? null
+							: open(pattern, filter, row, 0);
 		}
 
 		private static MembershipFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
 				int capacity) throws IOException {
-			if (row.encounterOrderRequired || row.remainingDemand().bounded() || row.directLmdbSweep
+			// A scalar probe only tests the current binding. Batch admission still needs unrestricted demand.
+			if (row.encounterOrderRequired || (capacity > 0 && row.remainingDemand().bounded()) || row.directLmdbSweep
 					|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeValueRunExtrema.unrestricted(pattern)
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 				return null;

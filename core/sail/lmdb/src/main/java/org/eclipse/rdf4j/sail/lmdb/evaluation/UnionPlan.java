@@ -359,9 +359,9 @@ final class FilterCursor implements FactorizedRowCursor {
 			if (row != null) {
 				row.cancellation.poll(probePollTick);
 			}
-			if (membershipLabels != null) {
-				// The first joined row establishes demand. A refused open leaves the posting path intact.
-				membership = MembershipFilter.openJoined(membershipLabels, filter, row);
+			if (membershipLabels != null && MembershipFilter.ready(row, probePollTick)) {
+				// Let short slices finish without opening a second cursor. Never advance the producer to sample.
+				membership = MembershipFilter.openJoined(membershipLabels, filter, row, probePollTick);
 				membershipLabels = null;
 			}
 			if (membership != null) {

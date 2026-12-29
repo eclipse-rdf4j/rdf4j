@@ -78,6 +78,30 @@ class LmdbNativeNestedPostingTest {
 			String text = SELECT.replace("LCASE(STR(?label)), 'helmet'", "STR(?label), 'Ж߆'");
 			var expected = reference(generic, text);
 			assertThat(expected).hasSize(4);
+			if (route.equals("nestedLoop")) {
+				var limited = verifyLate(actual, text + " LIMIT 100", expected, route, reporter);
+				assertThat(budget.usedBytes()).isZero();
+				assertThat(limited.toString()).contains("strategy: " + route);
+				assertThat(metric(limited.toGenericPlanNode(), "lexicalMembershipProbesActual")).isGreaterThan(1000L);
+				assertThat(metric(limited.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+						.isBetween(1L, 512L);
+				var first = (SailTupleQuery) actual.prepareTupleQuery(SELECT + " LIMIT 1");
+				first.setLmdbResultCacheRequested(false);
+				first.setForcedLmdbExecutionStrategy(route);
+				try (var rows = first.evaluate()) {
+					assertThat(QueryResults.asList(rows)).hasSize(1).isSubsetOf(reference(generic, SELECT));
+				}
+				assertThat(first.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalMembershipProbesActual=", "lexicalNestedPostingFiltersActual=");
+				assertThat(budget.usedBytes()).isZero();
+
+				var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+				LmdbNativeHashJoin.queryMemoryOverride = refused;
+				var fallback = verifyLate(actual, text + " LIMIT 100", expected, route, reporter);
+				assertThat(fallback.toString()).doesNotContain("lexicalMembershipProbesActual=");
+				assertThat(refused.usedBytes()).isZero();
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+			}
 			var work = verifyLate(actual, text, expected, route, reporter);
 			assertThat(budget.usedBytes()).isZero();
 			assertThat(work.toString()).contains("strategy: " + route);
