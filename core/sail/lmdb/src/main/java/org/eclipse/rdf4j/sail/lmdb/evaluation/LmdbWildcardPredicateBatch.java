@@ -2009,7 +2009,7 @@ final class LmdbWildcardPredicateBatch {
 			// Keep the original unary filter at the terminal payload consumer. Its input must
 			// contain both a fresh predicate and a fresh object from this exact occurrence.
 			if (physical.demand == Demand.PAYLOAD && physical.bySubject && !scanAll && suffix == null
-					&& prefix instanceof PatternPlan && filters.length == 1 && wildcard.o.hasSlot()
+					&& filters.length == 1 && wildcard.o.hasSlot() && patternPrefix()
 					&& !wildcard.o.isConstant() && !wildcard.hasRepeatedSlot() && !wildcard.namedContextScope
 					&& !wildcard.contexts.isFixed() && !wildcard.c.hasSlot() && !wildcard.c.isConstant()
 					&& (prefix.producedMask() & ((1L << predicateSlot) | (1L << wildcard.o.slot))) == 0
@@ -2018,6 +2018,21 @@ final class LmdbWildcardPredicateBatch {
 			}
 			BatchCursor filtered = FilterBatchCursor.wrapAll(cursor, filters, row);
 			return suffix == null ? filtered : openSuffix(filtered, row, capacity);
+		}
+
+		private boolean patternPrefix() {
+			if (!(prefix instanceof MultiJoinPlan join)) {
+				return prefix instanceof PatternPlan;
+			}
+			if (join.filters.length != 0) {
+				return false;
+			}
+			for (SlotPlan child : join.children) {
+				if (!(child instanceof PatternPlan pattern) || !pattern.p.isConstant()) {
+					return false;
+				}
+			}
+			return true;
 		}
 
 		private BatchCursor openSuffix(BatchCursor edges, RowState row, int capacity) {

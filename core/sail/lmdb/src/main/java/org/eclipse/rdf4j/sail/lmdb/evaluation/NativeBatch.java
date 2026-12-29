@@ -598,7 +598,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			}
 			if (wildcard != null && exclusions == null) {
 				exclusions = wildcard.openBatch(batch, filter, row);
-				if (exclusions == null) {
+				if (exclusions == null && !wildcard.retryEmptySample()) {
 					wildcard = null;
 				}
 			}

@@ -335,6 +335,36 @@ final class LmdbNativeLexicalCandidates {
 			return decision(row, row.slots[slot]);
 		}
 
+		// A predicate-major batch can stay inside one possible shard for the entire
+		// exclusion sample. Prefer a tiny complete posting when it fits the unused memo.
+		int wildcardPosting(RowState row, long predicate, NativeBooleanFilter filter) {
+			var choices = anchors(filter, slot);
+			var metadata = choices == null ? null : row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null) {
+				return -1;
+			}
+			var posting = choices.choose(metadata, predicate,
+					profile -> smallPosting(profile) && profile.smallListEntries() <= SAMPLE
+							&& profile.maximumIds() <= SAMPLE);
+			if (posting == null || !memory.tryGrowIfAvailable(WORKSPACE_BYTES)) {
+				return -1;
+			}
+			try {
+				int size = posting.append(view, row, memo, 0, null);
+				if (size >= 0) {
+					Arrays.sort(memo, 0, size);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+				}
+				return size;
+			} finally {
+				memory.release(WORKSPACE_BYTES);
+			}
+		}
+
+		boolean outsidePosting(long id, int size) {
+			return id > 0 && Arrays.binarySearch(memo, 0, size, id) < 0;
+		}
+
 		boolean rejects(RowState row, long id) {
 			return decision(row, id) < 0;
 		}
@@ -3889,9 +3919,12 @@ final class LmdbNativeLexicalCandidates {
 
 		SubjectTrial subjectTrial(AccessMetadata metadata, long predicate, NativeBooleanFilter filter, int limit,
 				boolean allowEstimate) {
+			// A lone ordered driver pays a fixed tail-order check without narrowing any IDs.
+			// For an oversized stream, require at least one search step per candidate as
+			// evidence of refinement. Only reaching EOF within the limit proves a fit.
 			Predicate<LexicalPostingProfile> eligible = profile -> profile.maximumIds() <= limit
 					|| profile.independentDriver() && profile.minimumReads() > 0
-							&& profile.sortUnits() == 0 && profile.searchSteps() > 0;
+							&& profile.sortUnits() == 0 && profile.searchSteps() >= profile.maximumIds();
 			if (allowEstimate && size == 1 && directFoldedStr(filter, options[0])) {
 				var recipe = options[0];
 				var profile = metadata.lexicalPostings(predicate, recipe.needle(), true);

@@ -427,6 +427,8 @@ final class FilterCursor implements FactorizedRowCursor {
 		private final MembershipFilter.Scatter scatter = new MembershipFilter.Scatter();
 		private long predicate;
 		private int votes;
+		private int sampledBatches;
+		private int postingSize = -1;
 
 		Wildcard(PatternPlan labels) {
 			predicateSlot = labels.p.slot;
@@ -442,9 +444,17 @@ final class FilterCursor implements FactorizedRowCursor {
 			}
 		}
 
+		boolean retryEmptySample() {
+			// A predicate-major prefix can fill the first batch with resource edges alone.
+			// Never retry a refused membership or sample a short result batch again.
+			return sampledBatches == 1 && predicate == 0;
+		}
+
 		MembershipFilter openBatch(NativeBatch batch, NativeBooleanFilter filter, RowState row) throws IOException {
+			sampledBatches++;
 			// Sample the delivered selection, including when predicates are clustered by physical plane.
 			if (batch.selectedCount < JoinedPosting.SAMPLE) {
+				sampledBatches = 0;
 				return null;
 			}
 			for (int i = 0; i < JoinedPosting.SAMPLE; i++) {
@@ -455,6 +465,10 @@ final class FilterCursor implements FactorizedRowCursor {
 		}
 
 		boolean exclude(NativeBatch batch, MembershipFilter membership, NativeBooleanFilter filter, RowState row) {
+			if (sampledBatches == 2) {
+				sampledBatches = 0;
+				postingSize = membership.wildcardPosting(row, predicate, filter);
+			}
 			int kept = 0;
 			boolean retire = false;
 			for (int i = 0; i < batch.selectedCount; i++) {
@@ -462,6 +476,13 @@ final class FilterCursor implements FactorizedRowCursor {
 				int lane = batch.selection[i];
 				if (!retire && batch.get(predicateSlot, lane) == predicate) {
 					long id = batch.get(objectSlot, lane);
+					if (postingSize >= 0) {
+						if (membership.outsidePosting(id, postingSize)) {
+							continue;
+						}
+						batch.selection[kept++] = lane;
+						continue;
+					}
 					boolean rejected = membership.rejects(row, id);
 					retire = scatter.retire(id, rejected) || membership.sparseRejections();
 					if (rejected) {

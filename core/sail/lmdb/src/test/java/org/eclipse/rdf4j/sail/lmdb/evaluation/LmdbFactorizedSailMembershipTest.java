@@ -45,6 +45,15 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbFactorizedSailMembershipTest {
 	@Test
 	void boundedCompanySearch(@TempDir File directory, TestReporter reporter) {
+		checkCompanySearch(directory, reporter, false);
+	}
+
+	@Test
+	void wildcardCompanySearch(@TempDir File directory, TestReporter reporter) {
+		checkCompanySearch(directory, reporter, true);
+	}
+
+	private static void checkCompanySearch(File directory, TestReporter reporter, boolean wildcardLabel) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -59,6 +68,7 @@ class LmdbFactorizedSailMembershipTest {
 			var country = vf.createIRI("urn:country");
 			var norway = vf.createIRI("urn:NO");
 			var label = vf.createIRI("urn:label");
+			var alias = vf.createIRI("urn:alias");
 			for (var connection : List.of(actual, generic)) {
 				connection.begin();
 				for (int i = 0; i < 131072; i++) {
@@ -71,6 +81,13 @@ class LmdbFactorizedSailMembershipTest {
 						connection.add(item, member, company);
 						connection.add(item, country, norway);
 						connection.add(item, label, vf.createLiteral("repeated " + (i / 64), "en"));
+					}
+					if (wildcardLabel && i == 122881) {
+						// The small sibling predicate has no incoming postings. Keep both graph copies.
+						var sibling = vf.createLiteral("alias HELMET", "en");
+						connection.add(item, alias, sibling);
+						connection.add(item, alias, sibling, vf.createIRI("urn:graph"));
+						connection.add(item, alias, vf.createLiteral("alias HELMET", "fr"));
 					}
 					if (i == 4097 || i == 8193) {
 						var hit = vf.createLiteral("Blue HeLmEt", "en");
@@ -91,6 +108,30 @@ class LmdbFactorizedSailMembershipTest {
 			String countryEdge = "?item <urn:country> ?country . ";
 			String labels = "?item <urn:label> ?label . ";
 			String peer = "?peer <urn:label> ?label . ";
+			if (wildcardLabel) {
+				String wildcard = memberEdge + countryEdge + "?item ?property ?label . ";
+				for (String filters : List.of(contains + language, language + contains)) {
+					String text = "SELECT * WHERE { " + wildcard + filters + " } LIMIT 100";
+					var expected = reference(generic, text);
+					assertThat(expected).hasSize(6);
+					assertThat(expected.stream().filter(b -> alias.equals(b.getValue("property"))).count())
+							.isEqualTo(2);
+					var work = verifyLate(actual, text, expected, "auto", reporter);
+					assertThat(budget.usedBytes()).isZero();
+					assertThat(work.toString()).contains("strategy: wildcardPredicateBatch");
+					var plan = work.toGenericPlanNode();
+					assertThat(metric(plan, "lexicalPostingFiltersActual")).as(text).isEqualTo(1L);
+					assertThat(metric(plan, "lexicalMembershipRowsActual")).as(text).isGreaterThan(8000L);
+					assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).as(text).isBetween(1L, 24000L);
+				}
+				var tight = LmdbQueryMemoryManager.createForTesting(70000, 70000);
+				LmdbNativeHashJoin.queryMemoryOverride = tight;
+				String text = "SELECT * WHERE { " + wildcard + contains + language + " } LIMIT 100";
+				var fallback = verifyLate(actual, text, reference(generic, text), "auto", reporter);
+				assertThat(fallback.toString()).doesNotContain("lexicalPostingFiltersActual=");
+				assertThat(tight.usedBytes()).isZero();
+				return;
+			}
 			for (String body : List.of(memberEdge + countryEdge + labels, memberEdge + labels + peer,
 					memberEdge + labels)) {
 				for (String filters : List.of(contains + language, language + contains)) {

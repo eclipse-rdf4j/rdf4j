@@ -288,6 +288,86 @@ class LmdbNativeNestedPostingTest {
 	@Test
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	void prefersReduciblePostingAfterUnproductivePrefix(@TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			seed(actual, generic);
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var kind = vf.createIRI("urn:kind");
+			var type = vf.createIRI("urn:type");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 23467; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					if (i < 5635) {
+						connection.add(item, kind, type);
+					}
+					if (i == 0) {
+						connection.add(item, label, vf.createLiteral("Start-now"));
+					}
+					if (i >= 600 && i < 606 || i >= 6000 && i < 13000) {
+						connection.add(item, label, vf.createLiteral("Sau " + i));
+					}
+					connection.add(item, label, vf.createLiteral((i < 630 ? "Volt " : "Vol ") + i));
+					if (i >= 630) {
+						connection.add(item, label, vf.createLiteral("olt " + i));
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(16L << 20, 16L << 20);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String query = "SELECT ?item ?label ?tag WHERE { ?item <urn:kind> <urn:type> . "
+					+ "?item <urn:label> ?tag . ?item <urn:label> ?label . "
+					+ "FILTER(CONTAINS(STR(?tag), 'Sau')) FILTER(CONTAINS(LCASE(STR(?label)), 'volt')) } LIMIT 25";
+			var expected = reference(generic, query);
+			assertThat(expected).hasSize(6);
+			var work = verifyLate(actual, query, expected, "auto", reporter);
+			assertThat(work.toString()).contains("strategy: factorizedRows");
+			var plan = work.toGenericPlanNode();
+			assertThat(metric(plan, "lexicalSubjectTrialsActual")).isOne();
+			assertThat(metric(plan, "lexicalTrigramPostingIdsActual")).isEqualTo(630L);
+			assertThat(metric(plan, "lexicalCandidateIdsActual")).isEqualTo(630L);
+			assertThat(metric(plan, "lexicalSubjectRejectsActual")).isEqualTo(5635L - 630);
+			assertThat(budget.usedBytes()).isZero();
+
+			assertThat(metric(plan, "nativeInvocationsActual")).isOne();
+			assertThat(metric(plan, "lexicalTrigramPostingCursorsActual")).isOne();
+			assertThat(metric(plan, "lexicalCandidateScansActual")).isOne();
+			assertThat(work.toString()).contains("opens: 630\n");
+
+			String absent = query.replace("volt", "qqzx1281notpresent");
+			var missing = reference(generic, absent);
+			assertThat(missing).isEmpty();
+			var miss = verifyLate(actual, absent, missing, "auto", reporter).toGenericPlanNode();
+			assertThat(metric(miss, "lexicalSubjectRejectsActual")).isEqualTo(5635L - 512);
+			assertThat(metric(miss, "lexicalTrigramPostingCursorsActual")).isNull();
+
+			String early = query.replace("Sau", "Start-now");
+			var first = reference(generic, early);
+			assertThat(first).hasSize(1);
+			var hit = verifyLate(actual, early, first, "auto", reporter).toGenericPlanNode();
+			assertThat(metric(hit, "lexicalSubjectTrialsActual")).isNull();
+			assertThat(budget.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void pricesIntermediateSubjectListsAgainstTheDriver(@TempDir File directory, TestReporter reporter) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
