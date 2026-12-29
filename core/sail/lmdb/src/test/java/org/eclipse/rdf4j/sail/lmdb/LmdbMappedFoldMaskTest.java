@@ -35,15 +35,28 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
-@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "8")
 class LmdbMappedFoldMaskTest {
 	private static final int IN = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 	private static final int ROWS = 65 * 1024;
 	private static final String HIT = "Жx";
 
 	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "8")
 	void retainedShardsPruneAfterFoldAndTwoCleanReopens(@TempDir File directory) throws Exception {
-		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
+		checkReopens(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "512")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
+	void splitContinuationsKeepMaskProofsAcrossTwoCleanReopens(@TempDir File directory) throws Exception {
+		checkReopens(directory, true);
+	}
+
+	private static void checkReopens(File directory, boolean split) throws Exception {
+		long budget = split ? 4L << 30 : 256L << 20;
+		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)
+				.setDirectAdjacencyMaxBytes(budget)));
 		try (var c = seed.getConnection()) {
 			var vf = c.getValueFactory();
 			c.begin();
@@ -59,7 +72,7 @@ class LmdbMappedFoldMaskTest {
 		var retained = new BitSet();
 		Object refreshed = null;
 		for (int open = 0; open < 4; open++) {
-			var store = new LmdbStore(directory, MappedPostingFixture.config(true));
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(budget));
 			var repo = new SailRepository(store);
 			LmdbDirectAdjacencyStore direct;
 			try (var c = repo.getConnection()) {
@@ -80,6 +93,7 @@ class LmdbMappedFoldMaskTest {
 						var base = pin.base();
 						assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
 						long ordinal = base.bindPredicate(predicate);
+						long hitId = backing.valueStore().getId(c.getValueFactory().createLiteral(HIT));
 						var domain = base.keyDomain(ordinal, IN);
 						assertThat(domain.pageCount()).isGreaterThan(64);
 						if (open == 1) {
@@ -90,25 +104,40 @@ class LmdbMappedFoldMaskTest {
 							var hit = c.getValueFactory().createLiteral(HIT);
 							c.add(RDF.BAG, RDF.VALUE, hit);
 							c.add(RDF.LIST, RDF.VALUE, hit);
+							if (split) {
+								for (int i = 0; i < 80_000; i++) {
+									c.add(c.getValueFactory().createIRI("urn:extra:" + i), RDF.VALUE, hit);
+								}
+							}
 							c.commit();
 							assertThat(direct.awaitHeadAppliedForTest(15, TimeUnit.SECONDS)).isTrue();
 							direct.consolidateNowForTest();
 							try (var live = direct.acquire(cut + 1)) {
 								assertThat(live.base().baseRevision()).isEqualTo(cut + 1);
 								var current = live.base().keyDomain(ordinal, IN);
-								retainedShards(domain, current, retained);
-								checkMasks(live.base().eager(ordinal, IN), retained, "fold");
-								checkMasks(base.eager(ordinal, IN), retained, "pin");
+								if (split) {
+									assertThat(current.pageCount()).isGreaterThan(domain.pageCount());
+									checkSplitMasks(base.eager(ordinal, IN), domain, hitId, "pin");
+									checkSplitMasks(live.base().eager(ordinal, IN), current, hitId, "fold");
+								} else {
+									retainedShards(domain, current, retained);
+									checkMasks(live.base().eager(ordinal, IN), retained, "fold");
+									checkMasks(base.eager(ordinal, IN), retained, "pin");
+								}
 							}
 							assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
 									&& !first.equals(identity(image)), 30, TimeUnit.SECONDS)).isTrue();
 							refreshed = identity(image);
 						} else {
 							assertThat(identity(image)).isEqualTo(refreshed);
-							checkMasks(base.eager(ordinal, IN), retained, "reopen " + (open - 1));
+							if (split) {
+								checkSplitMasks(base.eager(ordinal, IN), domain, hitId, "reopen " + (open - 1));
+							} else {
+								checkMasks(base.eager(ordinal, IN), retained, "reopen " + (open - 1));
+							}
 						}
 					}
-					checkResults(c);
+					checkResults(c, split);
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).as("open %s", open).isZero();
 				}
 			} finally {
@@ -142,7 +171,19 @@ class LmdbMappedFoldMaskTest {
 		}
 	}
 
-	private static void checkResults(RepositoryConnection c) {
+	private static void checkSplitMasks(LmdbPageSummaries.Plane plane, KeyDomain domain, long hitId, String phase) {
+		long first = domain.firstPageEndingAtOrAfter(hitId);
+		long end = domain.firstPageStartingAfter(hitId);
+		assertThat(end).as(phase).isGreaterThan(first);
+		for (long page = 0; page < domain.pageCount(); page++) {
+			if (page >= first && page < end) {
+				assertThat(plane.pairGap(page, 'Ж', 'x', 1)).as("%s positive %s", phase, page).isZero();
+			}
+			assertThat(plane.pairGap(page, 'x', 'Ж', 1)).as("%s negative %s", phase, page).isOne();
+		}
+	}
+
+	private static void checkResults(RepositoryConnection c, boolean split) {
 		var subjects = new ArrayList<String>();
 		String pattern = "{ ?s <" + RDF.VALUE + "> ?o FILTER(CONTAINS(STR(?o), ";
 		try (var rows = c.prepareTupleQuery("SELECT ?s ?o " + pattern + "\"Жx\")) }").evaluate()) {
@@ -152,7 +193,18 @@ class LmdbMappedFoldMaskTest {
 				subjects.add(row.getValue("s").stringValue());
 			}
 		}
-		assertThat(subjects).containsExactlyInAnyOrder("urn:s:0", RDF.BAG.stringValue(), RDF.LIST.stringValue());
+		var expected = new ArrayList<String>();
+		expected.add("urn:s:0");
+		expected.add(RDF.BAG.stringValue());
+		expected.add(RDF.LIST.stringValue());
+		if (split) {
+			for (int i = 0; i < 80_000; i++) {
+				expected.add("urn:extra:" + i);
+			}
+		}
+		subjects.sort(null);
+		expected.sort(null);
+		assertThat(subjects).isEqualTo(expected);
 		assertThat(c.prepareBooleanQuery("ASK " + pattern + "\"߆\")) }").evaluate()).isFalse();
 	}
 

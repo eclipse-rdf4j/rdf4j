@@ -1776,18 +1776,46 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		private int sourceShard(int first, int end) {
-			int old = translated(first, end - first);
-			if (old < 0) {
-				return -1;
-			}
-			int shard = origin.shard(old);
-			return origin.data[shard * Prefixes.STRIDE] >= (long) old + (end - first) - 1 ? shard : -1;
+			return commonSource(first, end, false);
 		}
 
 		private int sourceGroup(Plane plane, int group) {
-			int length = plane.groupSize(group);
-			int old = translated(plane.groupStart(group), length);
-			return old >= 0 && origin.groups.remaining(old) >= length ? origin.groups.base(old) : -1;
+			int first = plane.groupStart(group);
+			return commonSource(first, first + plane.groupSize(group), true);
+		}
+
+		// A split can map several continuation pages to one original page. The mask remains a
+		// superset if every range is covered and all translations stay within the same mask.
+		private int commonSource(int first, int end, boolean group) {
+			int source = -1;
+			for (int i = firstEndingAfter(first); first < end; i += STRIDE) {
+				if (i >= used || ranges[i] > first) {
+					return -1;
+				}
+				int count = Math.min(end, ranges[i + 1]) - first;
+				if (bound(i, first, count) != count) {
+					return -1;
+				}
+				int old = first + ranges[i + 2];
+				int index;
+				if (group) {
+					if (origin.groups.remaining(old) < count) {
+						return -1;
+					}
+					index = origin.groups.base(old);
+				} else {
+					index = origin.shard(old);
+					if (origin.data[index * Prefixes.STRIDE] < (long) old + count - 1) {
+						return -1;
+					}
+				}
+				if (source >= 0 && source != index) {
+					return -1;
+				}
+				source = index;
+				first += count;
+			}
+			return source;
 		}
 
 		// Group cuts alone cannot distinguish two 64-page shards from one 128-page shard.
