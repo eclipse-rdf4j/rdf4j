@@ -349,6 +349,8 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 		try (var connection = repo.getConnection()) {
 			var vf = connection.getValueFactory();
 			var subject = vf.createIRI("urn:s");
+			var a = vf.createIRI("urn:a");
+			var b = vf.createIRI("urn:b");
 			var labels = vf.createIRI("urn:labels");
 			var names = vf.createIRI("urn:names");
 			var second = vf.createIRI("urn:second");
@@ -356,6 +358,9 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 			connection.begin();
 			for (int i = 0; i < ROWS; i++) {
 				var label = vf.createLiteral("label-" + (1000 + i), i % 2 == 0 ? "en-gb" : "fr");
+				var root = vf.createIRI("urn:root:" + i);
+				connection.add(root, a, label);
+				connection.add(root, b, label);
 				connection.add(subject, labels, label);
 				connection.add(second, names, label);
 				if (i % 4 == 0) {
@@ -381,6 +386,8 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 			// Membership for an absent substring is valid for either aligned object sequence.
 			long absent = 0xe200_0000_0000_0000L | (1 << 21) | ('o' << 14) | ('t' << 7) | 'h';
 			long revision = backing.getTripleStore().getDataRevision();
+			checkRelationshipPromotion(connection, direct, revision, backing.valueStore().getId(a),
+					backing.valueStore().getId(b), refuse);
 			for (int lifetime = 0; lifetime < 3; lifetime++) {
 				try (var view = direct.acquire(revision);
 						var incoming = direct.adjacency(view, id, false, true);
@@ -473,6 +480,42 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 		}
 	}
 
+	private static void checkRelationshipPromotion(SailRepositoryConnection connection, LmdbDirectAdjacencyStore direct,
+			long revision, long a, long b, boolean refuse) throws Exception {
+		for (long predicate : new long[] { a, b }) {
+			for (int lifetime = 0; lifetime < 2; lifetime++) {
+				try (var view = direct.acquire(revision);
+						var arm = direct.adjacency(view, predicate, true, true)) {
+					for (int round = 0; round < 4; round++) {
+						for (int i = 0; i < ROWS; i++) {
+							assertThat(arm.find(arm.keyAt(i))).isPositive();
+						}
+					}
+				}
+			}
+			direct.awaitAdaptiveAccelerationForTest();
+			try (var view = direct.acquire(revision);
+					var left = direct.adjacency(view, a, true, true);
+					var right = direct.adjacency(view, b, true, true);
+					var reverse = direct.adjacency(view, b, false, true)) {
+				assertThat(left instanceof LmdbDecodedNativeAdjacency).isEqualTo(!refuse);
+				assertThat(right instanceof LmdbDecodedNativeAdjacency).isEqualTo(!refuse && predicate == b);
+				assertThat(left.equivalentUnitRelation(right)).as("stored proof after promotion").isTrue();
+				assertThat(right.equivalentUnitRelation(left)).isTrue();
+				assertThat(left.equivalentUnitRelation(reverse)).isFalse();
+			}
+			var query = connection.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:a> ?o . ?s <urn:b> ?o }");
+			try (var rows = query.evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo(Integer.toString(ROWS));
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("structuralCountStoredRelationshipProofActual=1")
+					.doesNotContain("structuralCountRangesActual=");
+		}
+	}
+
 	private static void checkSharedLabels(SailRepositoryConnection connection) {
 		var graph = connection.prepareTupleQuery(
 				"SELECT ?s ?g WHERE { GRAPH ?g { ?s <urn:names> ?o } FILTER(STR(?o) = 'label-1000') }");
@@ -509,9 +552,12 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 		var gap = new LmdbKeyRange(boundary(1), boundary(2), "posc", TripleIndex.OBJ_IDX);
 		// Five keys -4, -2, 0, 2 and 4, with a second subject on -4 and 2.
 		var counts = new ObjectRangeCounts(5, 7);
+		// The even sequence and its repeated every-third subsequence both average -1.
+		var weighted = BigInteger.valueOf(-ROWS - (ROWS + 2) / 3);
 		for (int lifetime = 0; lifetime < 2; lifetime++) {
 			try (var view = store.acquire(tripleStore.getDataRevision());
 					var incoming = store.adjacency(view, NUMBERS, false, true)) {
+				assertThat(incoming.integerSum()).as("packed weighted sum").isEqualTo(weighted);
 				assertThat(incoming.objectRangeCounts(middle)).isEqualTo(counts);
 				for (int round = 0; round < 4; round++) {
 					for (int i = 0; i < ROWS; i++) {
@@ -524,6 +570,9 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 		try (var view = store.acquire(tripleStore.getDataRevision());
 				var incoming = store.adjacency(view, NUMBERS, false, true)) {
 			assertThat(incoming instanceof LmdbDecodedNativeAdjacency).isEqualTo(!refuse);
+			assertThat(incoming.integerSum(true)).isEqualTo(BigInteger.valueOf(-ROWS));
+			assertThat(incoming.integerSum(false)).isEqualTo(weighted);
+			assertThat(incoming.integerSum()).as("weighted sum after promotion").isEqualTo(weighted);
 			assertThat(incoming.objectRangeCounts(middle)).as("exact range after promotion").isEqualTo(counts);
 			assertThat(incoming.integerRangeTotals(middle).counts()).isEqualTo(counts);
 			assertThat(incoming.integerRangeTotals(middle).sum()).isEqualTo(BigInteger.valueOf(-2));
@@ -555,6 +604,7 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 					assertThat(updated.integerRangeTotals(middle).sum()).isEqualTo(BigInteger.valueOf(-1));
 				}
 				assertThat(incoming.objectRangeCounts(gap)).isEqualTo(new ObjectRangeCounts(0, 0));
+				assertThat(incoming.integerSum()).as("pinned weighted sum").isEqualTo(weighted);
 				assertThat(incoming.integerRangeTotals(middle).sum()).isEqualTo(BigInteger.valueOf(-2));
 			}
 		}

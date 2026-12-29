@@ -220,6 +220,18 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		return new ObjectRangeCounts(roots, quads);
 	}
 
+	@Override
+	public final boolean equivalentUnitRelation(NativeLmdbQuerySource.NativeAdjacency other) {
+		if (!(other instanceof LmdbObjectSummaryAdjacency peer) || plane != peer.plane) {
+			return false;
+		}
+		// Promotion changes run handles, but preserves the immutable relation and its predicate ordinals.
+		Object space = explicitRelationSpace();
+		return space != null && peer.explicitRelationSpace() == space && summaryOrdinal() >= 0
+				&& peer.summaryOrdinal() >= 0
+				&& base.relationships().equivalent(summaryOrdinal(), peer.summaryOrdinal());
+	}
+
 	abstract long summaryOrdinal();
 
 	abstract long basePages();
