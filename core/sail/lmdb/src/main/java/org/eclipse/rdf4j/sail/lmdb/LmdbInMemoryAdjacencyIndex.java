@@ -515,7 +515,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		long ordinal = bindPredicate(predicate);
 		int slot = iriPrefixSlot(ordinal, plane);
 		return slot >= 0 && summaries != null
-				&& summaries.install(slot, keyDomain(ordinal, plane).pageCount(), page, words, offset);
+				&& summaries.install(slot, keyDomain(ordinal, plane).pageCount(), page, words, offset,
+						keyDomain(ordinal, plane));
 	}
 
 	// Retain the common prefix shared by every IRI in the aligned group. A gap or a
@@ -557,7 +558,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	boolean iriGroup(long ordinal, int plane, long pages, long page, String prefix, long[] counts) {
 		var p = eager(ordinal, plane);
 		if (p != null) {
-			if (pages != p.pages || page < 0 || page % LEXICAL_GROUP_PAGES != 0 || page > pages - LEXICAL_GROUP_PAGES) {
+			if (pages != p.pages || page < 0 || page > pages - LEXICAL_GROUP_PAGES || !p.fullGroup(page)) {
 				return false;
 			}
 			long[] data = p.iriData(page);
@@ -580,7 +581,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		var p = eager(ordinal, plane);
 		if (p != null) {
 			long[] data = p.iriData(page);
-			int at = LmdbPageSummaries.iriOffset(page);
+			int at = data == null ? 0 : p.local(page) * IRI_WORDS;
 			if (data == null || data[at + IRI_WORDS - 1] == 0 || data[at] == 0) {
 				return false;
 			}
@@ -671,7 +672,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		var p = eager(ordinal, plane);
 		if (p != null && validIriPrefix(prefix)) {
 			long[] data = p.iriData(page);
-			int at = LmdbPageSummaries.iriOffset(page);
+			int at = data == null ? 0 : p.local(page) * IRI_WORDS;
 			if (data != null && data[at + IRI_WORDS - 1] > 0) {
 				long counts = data[at + IRI_WORDS - 1];
 				long iris = counts >>> 32;
@@ -705,7 +706,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		var p = eager(ordinal, plane);
 		if (p != null && validIriPrefix(prefix)) {
 			long[] data = p.iriData(page);
-			int at = LmdbPageSummaries.iriOffset(page);
+			int at = data == null ? 0 : p.local(page) * IRI_WORDS;
 			if (data != null && data[at + IRI_WORDS - 1] > 0) {
 				long counts = data[at + IRI_WORDS - 1];
 				long iris = counts >>> 32;
@@ -896,7 +897,19 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			}
 			remaining -= learned;
 			var block = p.block(first);
-			if (block == null || block.literals == 0) {
+			if (p.local(first) != 0 || p.groupSize(p.group(first)) != size) {
+				// Learned counters cover plane-aligned ranges. A range may now span multiple shards.
+				for (int page = first; page < first + size && learned > 0; page++) {
+					int at = page * PAGE_BOUND_WORDS;
+					if ((data[at] | data[at + 1]) != 0) {
+						learned--;
+						var current = p.block(page);
+						if (current == null || !current.literal(current.offset(p.local(page)))) {
+							count++;
+						}
+					}
+				}
+			} else if (block == null || block.literals == 0) {
 				count += learned;
 			} else if (learned == size) {
 				count += size - block.literals;
@@ -906,7 +919,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 					int at = page * PAGE_BOUND_WORDS;
 					if ((data[at] | data[at + 1]) != 0) {
 						learned--;
-						if (!block.literal(block.offset(page))) {
+						if (!block.literal(block.offset(p.local(page)))) {
 							count++;
 						}
 					}
@@ -1078,7 +1091,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				return p.literals == pages ? p.sum : -1;
 			}
 			var block = p.block(page);
-			int at = block == null ? 0 : block.offset(page);
+			int at = block == null ? 0 : block.offset(p.local(page));
 			return block != null && block.literal(at) ? block.data[at + 5] : -1;
 		}
 		return learnedLexicalLengthSum(ordinal, plane, pages, page);
@@ -1107,7 +1120,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 		long pages = domain.pageCount();
 		if (summaries != null) {
-			return summaries.install(iriPrefixSlot(ordinal, plane), pages, page, words, offset);
+			return summaries.install(iriPrefixSlot(ordinal, plane), pages, page, words, offset, domain);
 		}
 		if (words[offset] == 0 && words[offset + 1] == 0) {
 			if (pages > (long) MAX_ARRAY_LENGTH * Long.SIZE) {
@@ -1169,14 +1182,14 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				return true;
 			}
 			var block = p.block(page);
-			int at = block == null ? 0 : block.offset(page);
+			int at = block == null ? 0 : block.offset(p.local(page));
 			if (block != null && block.literal(at) && bounds.length >= PAGE_BOUND_WORDS) {
 				if (!publish) {
 					int copied = Math.min(bounds.length, block.literalWidth());
 					System.arraycopy(block.data, at, bounds, 0, copied);
 					Arrays.fill(bounds, copied, bounds.length, 0L);
 					if (bounds.length > LmdbPageSummaries.LITERAL_WORDS) {
-						bounds[LmdbPageSummaries.LITERAL_WORDS] = block.absentBands(page);
+						bounds[LmdbPageSummaries.LITERAL_WORDS] = block.absentBands(p.local(page));
 					}
 				}
 				return true;
@@ -1273,8 +1286,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	boolean lexicalGroup(long ordinal, int plane, long pages, long first, long[] target) {
 		var p = eager(ordinal, plane);
-		if (p != null && p.pages == pages && first >= 0 && first % LEXICAL_GROUP_PAGES == 0
-				&& first <= pages - LEXICAL_GROUP_PAGES && target.length >= PAGE_BOUND_WORDS) {
+		if (p != null && p.pages == pages && first >= 0 && first <= pages - LEXICAL_GROUP_PAGES
+				&& p.fullGroup(first) && target.length >= PAGE_BOUND_WORDS) {
 			var block = p.block(first);
 			if (block != null && block.literals == LEXICAL_GROUP_PAGES) {
 				target[0] = 0;

@@ -80,6 +80,34 @@ class LmdbScalarGroupBuildTest {
 	}
 
 	@Test
+	void shortShardsHaveIndependentScalarMasks() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 22);
+		var domain = mock(KeyDomain.class);
+		when(domain.pageCount()).thenReturn(64L);
+		when(domain.shardStartPage(63)).thenReturn(32L);
+		try (var table = LmdbPageSummaries.create(1, account)) {
+			var groups = ScalarGroups.create(account, domain);
+			groups.prepareMasks(account, domain);
+			var masks = table.beginPrefixes(1, domain, groups);
+			assertThat(groups.plan(64)).isZero();
+			// Force both shards to pass the coarse filter.
+			var shard = new long[LmdbPageSummaries.SCALAR_MASK_WORDS];
+			Arrays.fill(shard, -1L);
+			for (int page = 0; page < 64; page++) {
+				collect(groups, page, page < 32 ? LEFT : RIGHT);
+				masks.add(page, shard, 0, 0);
+			}
+			assertThat(table.takeGroups(1, groups)).isTrue();
+			var plane = table.plane(1);
+			assertThat(plane.prefixGap(0, RIGHT, 64)).isEqualTo(32);
+			assertThat(plane.prefixGap(31, RIGHT, 33)).isOne();
+			assertThat(plane.prefixGap(32, RIGHT, 32)).isZero();
+			assertThat(plane.prefixGap(32, LEFT, 32)).isEqualTo(32);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void missingOrOverlappingGeometryCannotBecomeAnEmptyFilter() {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		var domain = mock(KeyDomain.class);

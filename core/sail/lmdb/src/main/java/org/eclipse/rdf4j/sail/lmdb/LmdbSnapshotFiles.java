@@ -56,7 +56,8 @@ final class LmdbSnapshotFiles {
 	private static final int HASH = 32;
 	private static final int MAX_HASH_BYTES = 4 << 20;
 	// Bump when any logical proof, lexical transformation or physical encoding changes.
-	private static final int FORMAT = 9;
+	// Summary block lengths now follow the authenticated CSF shard cuts.
+	private static final int FORMAT = 10;
 	// Regular and Unicode postings are both current, selectable feature sets.
 	private static final int POSTING_VERSION = 4;
 	private static final int UNICODE_POSTING_VERSION = 5;

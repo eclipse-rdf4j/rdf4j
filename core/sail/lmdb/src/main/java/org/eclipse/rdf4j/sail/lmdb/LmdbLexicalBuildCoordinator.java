@@ -626,12 +626,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					groups.recordPairs(finalPage, acc.pagePairs());
 				}
 				int first = maskOffset(offset);
+				int groupBase = groups == null || finalPage < 0 ? -1 : groups.base(finalPage);
 				for (int j = 0; j < SCALAR_MASK_WORDS; j++) {
 					long word = acc.prefixWord(j);
 					if (word != 0) {
 						WORD.getAndBitwiseOr(prefixes, first + j, word);
-						if (groups != null && finalPage >= 0 && j >= 4 && j < 4 + LmdbPageSummaries.SCALAR_HASH_WORDS) {
-							groups.add(finalPage, j - 4, word);
+						if (groupBase >= 0 && j >= 4 && j < 4 + LmdbPageSummaries.SCALAR_HASH_WORDS) {
+							groups.addAt(groupBase, j - 4, word);
 						}
 					}
 				}
@@ -826,7 +827,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	private boolean sameLiteralPages(ImmutablePagedQuadCsfIndex.KeyDomain a, ImmutablePagedQuadCsfIndex.KeyDomain b) {
-		if (a.keyCount() != b.keyCount() || a.pageCount() != b.pageCount()) {
+		if (a.keyCount() != b.keyCount() || !LmdbLexicalShardGroups.sameCuts(a, b)) {
 			return false;
 		}
 		var left = a.pageCursor(0, a.pageCount());
@@ -916,7 +917,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 				scalarGroups = new ScalarGroups[winners.length];
 			}
-			var groups = ScalarGroups.create(account, domain.pageCount());
+			var groups = ScalarGroups.create(account, domain);
 			scalarGroups[slot] = groups;
 			if (groups != null) {
 				groups.prepareMasks(account, domain);
@@ -2370,7 +2371,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						int i = f.offset;
 						boolean iri = (int) f.data[i + WORDS - 1] != 0;
 						boolean eligiblePage = iri || f.data[i + 1] != 0;
-						if (page % LEXICAL_GROUP_PAGES == 0) {
+						if (table.plane(slot) == null || table.plane(slot).local(page) == 0) {
 							groupBand = Integer.MAX_VALUE;
 							groupSlices = 0;
 						}
@@ -2385,7 +2386,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 								groupSlices |= tag & 255;
 							}
 						}
-						boolean installedPage = table.install(slot, expected, page, f.data, i);
+						boolean installedPage = table.install(slot, expected, page, f.data, i, geometry);
 						if (prefixes != null) {
 							boolean known = installedPage && !iri && eligiblePage;
 							boolean covered = known && f.prefixes != null;
@@ -2408,7 +2409,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						if (eligiblePage) {
 							installedEligible++;
 						}
-						if (groupSlices != 0 && (page + 1) % LEXICAL_GROUP_PAGES == 0) {
+						if (groupSlices != 0 && table.plane(slot).local(page) == LEXICAL_GROUP_PAGES - 1) {
 							table.plane(slot).block(page).sealSlices(groupSlices);
 						}
 						if (!iri && f.runs != null && f.runs[i / WORDS] != null) {

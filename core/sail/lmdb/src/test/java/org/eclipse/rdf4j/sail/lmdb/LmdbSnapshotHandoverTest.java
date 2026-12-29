@@ -1057,7 +1057,7 @@ class LmdbSnapshotHandoverTest {
 		var meta = directory.toPath().resolve("adjacency.snapshot.meta");
 		try (var input = new DataInputStream(Files.newInputStream(meta))) {
 			input.readLong();
-			assertThat(input.readInt()).isEqualTo(9);
+			assertThat(input.readInt()).isEqualTo(10);
 			input.skipNBytes(Long.BYTES + 32);
 			assertThat(input.readUnsignedByte()).isOne();
 		}

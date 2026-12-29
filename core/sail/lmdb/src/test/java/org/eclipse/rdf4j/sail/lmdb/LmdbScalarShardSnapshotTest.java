@@ -52,6 +52,22 @@ class LmdbScalarShardSnapshotTest {
 	}
 
 	@Test
+	void rejectsAliasWithDifferentShardCuts() throws IOException {
+		var base = base();
+		var other = mock(KeyDomain.class);
+		when(other.pageCount()).thenReturn(64L);
+		when(base.keyDomain(1, 1)).thenReturn(other);
+		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
+		byte[] bytes = image();
+		assertThatIOException().isThrownBy(() -> {
+			try (var in = input(bytes); var ignored = LmdbPageSummaries.readSnapshot(in, base, account)) {
+				// Both planes have 64 pages, but the alias has no cut at page 32.
+			}
+		}).withMessageContaining("incompatible");
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void truncatedHashRefundsAlreadyReadBlocksAndDirectory() throws IOException {
 		byte[] current = image();
 		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
@@ -137,7 +153,7 @@ class LmdbScalarShardSnapshotTest {
 				1L << point, 0, 0, 0, 0, 0 };
 	}
 
-	// Independent format-7 descriptor with one literal group, two shards and a plane alias.
+	// Independent descriptor with two short literal groups, two shards and a plane alias.
 	private static byte[] image() throws IOException {
 		var bytes = new ByteArrayOutputStream();
 		try (var out = new DataOutputStream(bytes)) {
@@ -147,21 +163,19 @@ class LmdbScalarShardSnapshotTest {
 			out.writeInt(64);
 			out.writeLong(0);
 			out.writeLong(0);
-			out.writeInt(12);
-			out.writeLong(0);
-			out.writeInt(64);
-			out.writeInt(64);
-			out.writeInt(0);
-			out.writeLong(64);
-			for (int page = 0; page < 64; page++) {
-				long[] words = header(page < 32 ? LEFT : RIGHT);
-				for (int i = 0; i < 12; i++) {
-					out.writeLong(words[i]);
+			for (int point : new int[] { LEFT, RIGHT }) {
+				out.writeInt(12);
+				out.writeLong(0);
+				out.writeInt(32);
+				out.writeInt(32);
+				out.writeInt(0);
+				out.writeLong(32);
+				for (int page = 0; page < 32; page++) {
+					long[] words = header(point);
+					for (int i = 0; i < 12; i++) {
+						out.writeLong(words[i]);
+					}
 				}
-			}
-			for (long word : new long[] { 64, -2, (long) RIGHT << 48, (long) LEFT << 48, 0x100000001L,
-					0, -1, -1, -1, -1, -1, -1 }) {
-				out.writeLong(word);
 			}
 			out.writeInt(2);
 			for (int point : new int[] { LEFT, RIGHT }) {
@@ -177,6 +191,9 @@ class LmdbScalarShardSnapshotTest {
 			}
 			for (int i = 0; i < 96; i++) {
 				out.writeByte(i < 64 ? 255 : 0x77);
+			}
+			for (int i = 0; i < 64; i++) {
+				out.writeByte(126);
 			}
 			out.writeBoolean(false); // No group mask.
 			out.writeBoolean(false); // No pair mask.

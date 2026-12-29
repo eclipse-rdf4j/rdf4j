@@ -168,7 +168,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				if (block == null) {
 					return mixedRefusal(predicate, buildSlot, "mixed-missing-block");
 				}
-				if (block.literal(block.offset(page))) {
+				if (block.literal(block.offset(plane.local(page)))) {
 					continue;
 				}
 				var cursor = domain.pageCursor(page, page + 1L);
@@ -597,7 +597,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					throw new CancellationException("lexical publication interrupted");
 				}
 				var block = plane.block(page);
-				if (block.literal(block.offset(page))) {
+				if (block.literal(block.offset(plane.local(page)))) {
 					continue;
 				}
 				var cursor = domain.pageCursor(page, page + 1L);
