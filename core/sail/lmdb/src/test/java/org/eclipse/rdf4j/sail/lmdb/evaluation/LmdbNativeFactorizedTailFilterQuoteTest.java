@@ -96,28 +96,40 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 	@Test
 	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void learnedIncomingMaskReducesOnlyExpectedSerialFilterWork(@TempDir Path dir) throws Exception {
-		checkFoldedPrefix(dir, 4096, false);
+		checkFoldedPrefix(dir, 4096, Driver.LEARNED);
 	}
 
 	@Test
 	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
 	void learnedDenseBlockPricesEverySurvivingBatch(@TempDir Path dir) throws Exception {
-		checkFoldedPrefix(dir, 64 * 1024, false);
+		checkFoldedPrefix(dir, 64 * 1024, Driver.LEARNED);
+	}
+
+	@Test
+	@SetSystemProperty(key = UNICODE_POSTINGS, value = "false")
+	void skippedShardsKeepUnlearnedBatchesInTheQuote(@TempDir Path dir) throws Exception {
+		checkFoldedPrefix(dir, 64 * 1024, Driver.PARTIAL);
 	}
 
 	@Test
 	@ClearSystemProperty(key = UNICODE_POSTINGS)
 	void defaultPostingsDriveFoldedPrefix(@TempDir Path dir) throws Exception {
-		checkFoldedPrefix(dir, 4096, true);
+		checkFoldedPrefix(dir, 4096, Driver.POSTINGS);
 	}
 
 	@Test
 	@ClearSystemProperty(key = UNICODE_POSTINGS)
 	void defaultPostingsDriveDenseFoldedPrefix(@TempDir Path dir) throws Exception {
-		checkFoldedPrefix(dir, 64 * 1024, true);
+		checkFoldedPrefix(dir, 64 * 1024, Driver.POSTINGS);
 	}
 
-	private static void checkFoldedPrefix(Path dir, int objects, boolean postings) throws Exception {
+	private enum Driver {
+		POSTINGS,
+		LEARNED,
+		PARTIAL
+	}
+
+	private static void checkFoldedPrefix(Path dir, int objects, Driver driver) throws Exception {
 		var store = new LmdbStore(dir.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -128,9 +140,12 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 			IRI id = vf.createIRI(NS, "id");
 			IRI tag = vf.createIRI(NS, "tag");
 			connection.begin();
+			// Learning needs a full scan. Include every trigram of "0824-33" in the decoys
+			// without the complete needle, so shard masks cannot skip their pages.
+			String decoy = driver == Driver.LEARNED ? "GrO0824-x4-33-" : "GrO0824-x";
 			for (int i = 0; i < objects; i++) {
 				IRI subject = vf.createIRI(NS, "s" + i);
-				connection.add(subject, id, vf.createLiteral((i < 4096 ? "GrO0824-" : "GrO0824-x") + i));
+				connection.add(subject, id, vf.createLiteral((i < 4096 ? "GrO0824-" : decoy) + i));
 				connection.add(subject, tag, id);
 				connection.add(subject, tag, tag);
 			}
@@ -149,7 +164,7 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 			String telemetry = train.explain(Explanation.Level.Telemetry).toString();
 			// The default driver visits only the 111 matching IDs. Learning an exhaustive mask requires
 			// a complete scan, so exercise it separately with Unicode postings unavailable.
-			if (postings) {
+			if (driver == Driver.POSTINGS) {
 				assertThat(telemetry).contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
 						.containsPattern("lexicalCandidateScansActual=1\\b")
 						.containsPattern("lexicalCandidateIdsActual=111\\b")
@@ -173,7 +188,17 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 				int unitsPerBatch = 4;
 				assertThat(first.expectedFeatures()[dispatch]).as("cold scalar work")
 						.isEqualTo((double) objects / LmdbNativeValueCodec.DictionaryBatch.WIDTH * unitsPerBatch);
-				assertThat(learned.expectedFeatures()[dispatch] / unitsPerBatch).as("residual batches").isEqualTo(4D);
+				double batches = learned.expectedFeatures()[dispatch] / unitsPerBatch;
+				if (driver == Driver.PARTIAL) {
+					// A skipped shard proves a miss for this scan but leaves no learned row mask.
+					assertThat(telemetry).containsPattern("lexicalPrefixPagesSkippedActual=[1-9]");
+					assertThat(batches).as("partial learning")
+							.isGreaterThan(4D)
+							.isLessThan(first.expectedFeatures()[dispatch] / unitsPerBatch);
+					return;
+				}
+				assertThat(telemetry).doesNotContain("lexicalPrefixPagesSkippedActual=");
+				assertThat(batches).as("residual batches").isEqualTo(4D);
 				int decoded = Feature.DECODED_ROW.ordinal();
 				// STR contributes a separate scalar decode per dispatch in both quotes.
 				double scalarDelta = (first.expectedFeatures()[dispatch] - learned.expectedFeatures()[dispatch])
