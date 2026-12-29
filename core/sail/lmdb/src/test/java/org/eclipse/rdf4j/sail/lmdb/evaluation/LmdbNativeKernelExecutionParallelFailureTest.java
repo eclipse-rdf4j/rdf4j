@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -132,19 +133,7 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		Arrays.setAll(ids, index -> index + 1L);
 		var domains = new LmdbNativeKernelBindings.BoundDomains(new long[][] { ids }, new int[1],
 				new int[] { ids.length });
-		var bindings = new LmdbNativeKernelBindings(
-				new LmdbNativeKernelBindings.AdjacencyRequest[] {
-						new LmdbNativeKernelBindings.AdjacencyRequest(PREDICATE, true, false) },
-				new long[0], new int[0],
-				new LmdbNativeKernelBindings.DomainRequest[] { new LmdbNativeKernelBindings.DomainRequest(ids) },
-				new LmdbNativeKernelBindings.FilterHook[] {
-						new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(filter, 2L), new int[] { 1 }) },
-				new int[] { 0, 1 }, List.of());
-		var kernel = new Kernel(2, List.of(new LmdbNativeKernelIr.SipDomainProbe(0, 0, 0, 1, -1, null, false),
-				new LmdbNativeKernelIr.FilterValue(0,
-						new LmdbNativeKernelIr.Operand[] { LmdbNativeKernelIr.Operand.col(1) }, true)),
-				new LmdbNativeKernelIr.Emit(new int[] { 0, 1 }, false, LmdbNativeKernelIr.OutputMods.none()));
-		var lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
+		var lowered = lexicalJoin(ids, filter);
 		Throwable problem = catchThrowable(() -> {
 			try (var cursor = LmdbNativeParallelKernelRows.tryOpen(lowered,
 					new NativeLmdbQuerySource.NativeAdjacency[] { mock(NativeLmdbQuerySource.NativeAdjacency.class) },
@@ -166,6 +155,66 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		try (var reservation = LmdbNativeParallelPipelines.tryReserveTasks(false, 2)) {
 			assertThat(reservation).isNotNull();
 			assertThat(reservation.grantedWorkers()).isEqualTo(2);
+		}
+	}
+
+	private static LmdbNativeKernelLowering.Lowered lexicalJoin(long[] ids, NativeBooleanFilter filter) {
+		var bindings = new LmdbNativeKernelBindings(
+				new LmdbNativeKernelBindings.AdjacencyRequest[] {
+						new LmdbNativeKernelBindings.AdjacencyRequest(PREDICATE, true, false) },
+				new long[0], new int[0],
+				new LmdbNativeKernelBindings.DomainRequest[] { new LmdbNativeKernelBindings.DomainRequest(ids) },
+				new LmdbNativeKernelBindings.FilterHook[] {
+						new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(filter, 2L), new int[] { 1 }) },
+				new int[] { 0, 1 }, List.of());
+		var kernel = new Kernel(2, List.of(new LmdbNativeKernelIr.SipDomainProbe(0, 0, 0, 1, -1, null, false),
+				new LmdbNativeKernelIr.FilterValue(0,
+						new LmdbNativeKernelIr.Operand[] { LmdbNativeKernelIr.Operand.col(1) }, true)),
+				new LmdbNativeKernelIr.Emit(new int[] { 0, 1 }, false, LmdbNativeKernelIr.OutputMods.none()));
+		return new LmdbNativeKernelLowering.Lowered(kernel, bindings);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "small", "limited", "ordered", "eligible" })
+	void onlyPricesUsableSubjectRestrictions(String shape) throws IOException {
+		setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.demand = shape.equals("limited") ? NativeRowDemand.FIRST : NativeRowDemand.ALL;
+		row.encounterOrderRequired = shape.equals("ordered");
+		var vf = SimpleValueFactory.getInstance();
+		var both = new And(new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(vf.createLiteral("helmet"))),
+				new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+						new ValueConstant(vf.createLiteral("blue"))));
+		var scalar = NativeScalarPlan.create(both, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+		long[] ids = new long[shape.equals("small") ? 4096 : 4097];
+		Arrays.setAll(ids, index -> index + 1L);
+		var domains = new LmdbNativeKernelBindings.BoundDomains(new long[][] { ids }, new int[1],
+				new int[] { ids.length });
+		try (var shared = LmdbNativeKernelHooks.sharedLexicalDomain(lexicalJoin(ids, filter), domains, probe, row, 2)) {
+			assertThat(shared).isNull();
+			if (shape.equals("eligible")) {
+				verify(metadata).lexicalPostings(PREDICATE, "helmet", false);
+				verify(metadata).lexicalPostings(PREDICATE, "blue", false);
+				verify(probe).adjacency(PREDICATE, false);
+			} else {
+				verify(metadata, never()).lexicalPostings(PREDICATE, "helmet", false);
+				verify(metadata, never()).lexicalPostings(PREDICATE, "blue", false);
+				verify(probe, never()).adjacency(PREDICATE, false);
+			}
+		} finally {
+			row.memoryScope.close();
 		}
 	}
 

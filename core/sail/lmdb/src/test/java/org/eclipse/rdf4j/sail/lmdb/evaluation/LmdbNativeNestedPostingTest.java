@@ -259,6 +259,19 @@ class LmdbNativeNestedPostingTest {
 			assertThat(expected.stream().distinct().count()).isEqualTo(16);
 			assertThat(expected).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i128")).hasSize(8);
 
+			String pair = "SELECT ?item WHERE { ?item <urn:wide> <urn:company> . ";
+			String first = "?item <urn:label> ?tag . ";
+			String second = "?item <urn:label> ?label . ";
+			String broad = " FILTER(CONTAINS(STR(?tag), 'Helmet'))";
+			String rare = " FILTER(CONTAINS(LCASE(STR(?label)), 'quartz'))";
+			var guards = List.of(pair + first + second + broad + rare + " }",
+					pair + first + second + rare + broad + " }",
+					pair + second + first + broad + rare + " }", pair + second + first + rare + broad + " }");
+			var matched = reference(generic, guards.getFirst());
+			assertThat(matched).hasSize(38);
+			for (String guarded : guards.subList(1, guards.size())) {
+				assertThat(reference(generic, guarded)).containsExactlyInAnyOrderElementsOf(matched);
+			}
 			String filtered = text.replace("}", " FILTER(!sameTerm(?tag, <urn:tag128>)) }");
 			var filteredRows = reference(generic, filtered);
 			assertThat(filteredRows).hasSize(15);
@@ -283,6 +296,18 @@ class LmdbNativeNestedPostingTest {
 				assertThat(metric(plan, "lexicalCandidateScansActual")).isOne();
 				assertThat(metric(plan, "lexicalCandidateIdsActual")).isBetween(1L, 128L);
 				assertThat(budget.usedBytes()).isZero();
+				for (String guarded : guards) {
+					var trial = verifyLate(actual, guarded, matched, route, reporter);
+					assertThat(trial.toString())
+							.contains("nativeExecutionPath=" + (interpreted ? route : "irKernel") + ",");
+					var restricted = trial.toGenericPlanNode();
+					assertThat(metric(restricted, interpreted ? "nativeIrInterpretedFillEntriesActual"
+							: "nativeIrGeneratedFillEntriesActual")).isPositive();
+					assertThat(metric(restricted, "lexicalCandidateScansActual")).as(guarded).isOne();
+					assertThat(metric(restricted, "lexicalCandidateIdsActual")).isBetween(1L, 128L);
+					assertThat(metric(restricted, "nativeIrValueFilterEvaluationsActual")).isBetween(1L, 256L);
+					assertThat(budget.usedBytes()).isZero();
+				}
 				var extra = verifyLate(actual, filtered, filteredRows, route, reporter);
 				assertThat(extra.toString())
 						.contains("nativeExecutionPath=" + (interpreted ? route : "irKernel") + ",");
@@ -323,6 +348,12 @@ class LmdbNativeNestedPostingTest {
 			assertThat(residual.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
 					.doesNotContain("lexicalCandidateScansActual=");
 			assertThat(metric(residual.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+					.isGreaterThan(8000L);
+			assertThat(limited.usedBytes()).isZero();
+			var guardedResidual = verifyLate(actual, guards.getLast(), matched, "irKernelInterpreted", reporter);
+			assertThat(guardedResidual.toString()).contains("nativeExecutionPath=irKernelInterpreted,")
+					.doesNotContain("lexicalCandidateScansActual=");
+			assertThat(metric(guardedResidual.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
 					.isGreaterThan(8000L);
 			assertThat(limited.usedBytes()).isZero();
 			var filteredResidual = verifyLate(actual, filtered, filteredRows, "irKernelInterpreted", reporter);

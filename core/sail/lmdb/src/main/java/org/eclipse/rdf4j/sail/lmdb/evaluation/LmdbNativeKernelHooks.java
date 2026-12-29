@@ -832,58 +832,73 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests,
 			LmdbNativeKernelBindings.FilterHook[] filters, KernelRuntime.MemoryAccount memory) {
 		if (domainCount != 1 || kernel.pipeline.size() < 2
-				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)) {
+				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)
+				|| !LmdbNativeLexicalCandidates.SubjectRestriction.eligible(row)) {
 			return null;
 		}
 		// A necessary conjunct may restrict the subject domain. Keep all filters in place for
 		// survivors and never suppress a residual or an observable callback for rejected rows.
-		int filterAt = -1;
+		int first = -1;
+		int last = -1;
 		for (int i = 1; i < kernel.pipeline.size(); i++) {
 			var node = kernel.pipeline.get(i);
-			if (node instanceof LmdbNativeKernelIr.Probe) {
-				continue;
-			}
-			if (!LmdbNativeKernelIr.isFilter(node) || node.reorderingBarrier()) {
-				return null;
-			}
-			if (node instanceof LmdbNativeKernelIr.FilterValue candidate && candidate.args.length == 1
-					&& candidate.args[0].kind == LmdbNativeKernelIr.Operand.COL) {
-				var hook = filters[candidate.filterId];
-				if (filterAt < 0 || LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]) != null) {
-					filterAt = i;
-				}
-			}
-		}
-		if (filterAt < 0 || !LmdbNativeStructuralPlan.cleanInput(row)) {
-			return null;
-		}
-		var filter = (LmdbNativeKernelIr.FilterValue) kernel.pipeline.get(filterAt);
-		int value = filter.args[0].index;
-		int producer = value == join.valueCol ? join.probeAdjacency : -1;
-		// A slot number alone cannot prove provenance across an optional arm, union or correlated
-		// subplan. Admit only uninterrupted mandatory probes on the same unmodified domain key.
-		for (int i = 1; i < kernel.pipeline.size(); i++) {
-			if (LmdbNativeKernelIr.isFilter(kernel.pipeline.get(i))) {
-				continue;
-			}
-			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.Probe step)
-					|| step.key.kind != LmdbNativeKernelIr.Operand.COL || step.key.index != join.keyCol
-					|| step.valueCol == join.keyCol || join.ctxActive() || step.ctxActive()) {
-				return null;
-			}
-			if (step.valueCol == value) {
-				if (i > filterAt || producer >= 0) {
+			if (node instanceof LmdbNativeKernelIr.Probe step) {
+				if (step.key.kind != LmdbNativeKernelIr.Operand.COL || step.key.index != join.keyCol
+						|| step.valueCol == join.keyCol || join.ctxActive() || step.ctxActive()) {
 					return null;
 				}
-				producer = step.adjacency;
+			} else if (!LmdbNativeKernelIr.isFilter(node) || node.reorderingBarrier()) {
+				return null;
+			} else if (node instanceof LmdbNativeKernelIr.FilterValue filter && filter.args.length == 1
+					&& filter.args[0].kind == LmdbNativeKernelIr.Operand.COL) {
+				if (first < 0) {
+					first = i;
+				}
+				last = i;
 			}
 		}
-		if (producer < 0 || !adjacencyRequests[producer].bySubject) {
+		if (first < 0 || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		var hook = filters[filter.filterId];
-		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], row,
-				adjacencyRequests[producer].predicate);
+		var metadata = first == last ? null : row.source.accessMetadata();
+		LmdbNativeLexicalCandidates.Posting best = null;
+		LmdbNativeKernelBindings.FilterHook hook = null;
+		long predicate = 0;
+		int priced = 0;
+		for (int i = first; i <= last; i++) {
+			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.FilterValue filter) || filter.args.length != 1
+					|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL) {
+				continue;
+			}
+			var candidate = filters[filter.filterId];
+			var anchors = first == last ? null
+					: LmdbNativeLexicalCandidates.anchors(candidate.source.filter, candidate.argSlots[0]);
+			if (first != last && anchors == null) {
+				continue;
+			}
+			// Bound producer walks and resident profile comparisons even for long filter chains.
+			if (++priced > 4) {
+				break;
+			}
+			int producer = subjectProducer(kernel, join, filter.args[0].index, i);
+			if (producer < 0 || !adjacencyRequests[producer].bySubject) {
+				continue;
+			}
+			// Never open a posting for comparison. If all quotes are missing retain
+			// the last eligible runtime fallback. The original single-filter path needs no quote.
+			long plane = adjacencyRequests[producer].predicate;
+			var posting = metadata == null ? null : anchors.choose(metadata, plane, profile -> true);
+			if (best == null || posting != null && posting.subjectPrice() < best.subjectPrice()) {
+				best = posting;
+				hook = candidate;
+				predicate = plane;
+			}
+		}
+		if (hook == null) {
+			return null;
+		}
+		var recipe = best == null ? LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], row,
+				predicate) : best.recipe();
 		if (recipe == null) {
 			return null;
 		}
@@ -894,14 +909,30 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			pairKey = LmdbNativeLexicalCandidates.pairKey(single);
 		}
 		return new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe,
-				adjacencyRequests[producer].predicate, memory, pairKey);
+				predicate, memory, pairKey);
+	}
+
+	private static int subjectProducer(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelIr.SipDomainProbe join,
+			int value, int filterAt) {
+		int producer = value == join.valueCol ? join.probeAdjacency : -1;
+		for (int i = 1; i < kernel.pipeline.size(); i++) {
+			if (kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.Probe step && step.valueCol == value) {
+				if (i > filterAt || producer >= 0) {
+					return -1;
+				}
+				producer = step.adjacency;
+			}
+		}
+		return producer;
 	}
 
 	// Reduce the coordinator's validated input once. Workers borrow slices of this array, so its
 	// reservation must outlive both the coordinator probe and any individual worker's hooks.
 	static SharedDomain sharedLexicalDomain(LmdbNativeKernelLowering.Lowered lowered, BoundDomains domains,
 			NativeLmdbQuerySource.NativeProbe probe, RowState row, int workers) throws IOException {
-		if (probe == null || domains.count() != 1 || lowered.kernel.pipeline.size() < 2
+		if (probe == null || domains.count() != 1
+				|| !LmdbNativeLexicalCandidates.SubjectRestriction.largeEnough(domains.length(0))
+				|| lowered.kernel.pipeline.size() < 2
 				|| !(lowered.kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe)) {
 			return null;
 		}

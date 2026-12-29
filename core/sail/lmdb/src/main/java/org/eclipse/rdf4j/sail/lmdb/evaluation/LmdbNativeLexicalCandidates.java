@@ -3658,6 +3658,10 @@ final class LmdbNativeLexicalCandidates {
 	// A posting can only reject an object. Even a complete posting does not certify
 	// the other conjuncts, so leave the original expression and its evaluation order intact.
 	record Posting(Recipe recipe, LexicalPostingProfile profile) {
+		double subjectPrice() {
+			return Anchors.price(profile, 0D, false);
+		}
+
 		private int append(NativeAdjacency view, RowState row, long[] ids, int count, long[] batch) {
 			var cancellation = row.cursorCancellation();
 			cancellation.checkpointNow();
@@ -5173,6 +5177,15 @@ final class LmdbNativeLexicalCandidates {
 	// Only the original outgoing probe and FILTER establish a match or its multiplicity.
 	/** One serial binding attempt. A refusal must not reopen the candidate stream after copying. */
 	static final class SubjectRestriction {
+		static boolean eligible(RowState row) {
+			return !row.remainingDemand().bounded() && !row.encounterOrderRequired
+					&& LmdbAdjacencyAggregatePlan.enabled();
+		}
+
+		static boolean largeEnough(int length) {
+			return length > LIMIT;
+		}
+
 		private final Recipe recipe;
 		private final RowState row;
 		private final NativeLmdbQuerySource.NativeProbe probe;
@@ -5224,8 +5237,7 @@ final class LmdbNativeLexicalCandidates {
 		private BoundDomains reduce(BoundDomains domains, NativeAdjacency source, long run, int length,
 				NativeAdjacency.NeighborSlice borrowed)
 				throws IOException {
-			if (length <= LIMIT || row.remainingDemand().bounded() || row.encounterOrderRequired
-					|| !LmdbAdjacencyAggregatePlan.enabled()) {
+			if (!largeEnough(length) || !eligible(row)) {
 				return domains;
 			}
 			try (var incoming = probe.adjacency(predicate, false)) {
