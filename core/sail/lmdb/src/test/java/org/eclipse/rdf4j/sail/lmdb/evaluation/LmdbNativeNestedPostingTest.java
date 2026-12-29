@@ -242,8 +242,10 @@ class LmdbNativeNestedPostingTest {
 					}
 				}
 				// Separate common trigrams put both posting ceilings above a batch.
+				var population = vf.createIRI("urn:population");
 				for (int i = 0; i < 23467; i++) {
 					var item = vf.createIRI("urn:i" + i);
+					connection.add(item, population, type);
 					connection.add(item, label, vf.createLiteral((i < 4200 ? "Rock " : "Roc ") + i));
 					if (i >= 4200) {
 						connection.add(item, label, vf.createLiteral("ock " + i));
@@ -272,6 +274,42 @@ class LmdbNativeNestedPostingTest {
 			assertThat(batches.toString()).contains("strategy: factorizedRows");
 			assertThat(metric(batches.toGenericPlanNode(), "lexicalSubjectRejectsActual")).isEqualTo(5005L);
 			assertThat(budget.usedBytes()).isZero();
+			// Even a selective posting can span multiple batches on a larger driver.
+			String larger = query.replace("urn:kind", "urn:population").replace("evangelista", "rock");
+			var expected = reference(generic, larger);
+			assertThat(expected).hasSize(1050);
+			var expanded = verifyLate(actual, larger, expected, "auto", reporter);
+			assertThat(expanded.toString()).contains("strategy: factorizedRows");
+			var screened = expanded.toGenericPlanNode();
+			assertThat(metric(screened, "lexicalSubjectTrialsActual")).isOne();
+			assertThat(metric(screened, "lexicalCandidateIdsActual")).isEqualTo(4200L);
+			assertThat(metric(screened, "lexicalSubjectRejectsActual")).isEqualTo(23467L - 4200);
+			assertThat(budget.usedBytes()).isZero();
+			long singleBatch = LmdbNativeLexicalCandidates.WORKSPACE_BYTES;
+			var limited = LmdbQueryMemoryManager.createForTesting(singleBatch, singleBatch);
+			LmdbNativeHashJoin.queryMemoryOverride = limited;
+			try {
+				var refused = verifyLate(actual, larger, expected, "factorizedRows", reporter);
+				assertThat(metric(refused.toGenericPlanNode(), "lexicalSubjectTrialsActual")).isNull();
+				assertThat(limited.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+			}
+			String narrow = larger.replace("rock", "volt");
+			var narrowExpected = reference(generic, narrow);
+			long exact = singleBatch + 64L + 630L * Long.BYTES;
+			for (long bytes : new long[] { exact, 150000, 166000 }) {
+				var tight = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+				LmdbNativeHashJoin.queryMemoryOverride = tight;
+				try {
+					var small = verifyLate(actual, narrow, narrowExpected, "factorizedRows", reporter);
+					assertThat(metric(small.toGenericPlanNode(), "lexicalSubjectRejectsActual"))
+							.isEqualTo(23467L - 630);
+					assertThat(tight.usedBytes()).isZero();
+				} finally {
+					LmdbNativeHashJoin.queryMemoryOverride = budget;
+				}
+			}
 			// Vortex fits by ID count but exceeds the subject cap. Rock overflows in the stream.
 			for (String term : List.of("vortex", "rock")) {
 				String common = query.replace("evangelista", term);

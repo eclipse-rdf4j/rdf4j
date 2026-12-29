@@ -3666,10 +3666,46 @@ final class LmdbNativeLexicalCandidates {
 			return Anchors.price(profile, 0D, false, Math.min(limit, profile.maximumIds()));
 		}
 
+		static int subjectLimit(long rows) {
+			return (int) Math.min(rows / 4, MAX_JOIN_KEYS);
+		}
+
+		long subjectWorkspace(int limit) {
+			return WORKSPACE_BYTES + (subjectCapacity(limit) > LIMIT ? SubjectGrowth.BYTES : 0L);
+		}
+
+		private static final class SubjectGrowth {
+			static final long BYTES = 64L;
+			final int capacity;
+			final Reservation scratch;
+			long[] expanded;
+			long bytes;
+
+			SubjectGrowth(int capacity, Reservation scratch) {
+				this.capacity = capacity;
+				this.scratch = scratch;
+			}
+
+			long[] expand(long[] ids) {
+				// Charge the replacement while the first batch is still live, plus additional handles.
+				long extra = 32L + (2L * capacity - LIMIT) * Long.BYTES;
+				if (!scratch.tryGrowIfAvailable(extra)) {
+					return null;
+				}
+				bytes = extra;
+				expanded = Arrays.copyOf(ids, capacity);
+				return expanded;
+			}
+		}
+
+		private int subjectCapacity(int limit) {
+			return (int) Math.min(limit, profile.maximumIds());
+		}
+
 		// The caller owns a full posting workspace. A single common label can exceed
 		// the fanout budget even when the posting itself contains only one ID.
 		long[] matchingSubjects(RowState row, long predicate, int limit, Reservation scratch) throws IOException {
-			if (limit > LIMIT || profile.maximumIds() > limit && profile.minimumReads() == 0) {
+			if (limit > MAX_JOIN_KEYS || profile.maximumIds() > limit && profile.minimumReads() == 0) {
 				return null;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
@@ -3677,19 +3713,40 @@ final class LmdbNativeLexicalCandidates {
 				if (incoming == null) {
 					return null;
 				}
-				long[] ids = new long[limit];
-				int size = append(incoming, row, ids, 0, new long[LIMIT]);
+				int capacity = subjectCapacity(limit);
+				var growth = capacity > LIMIT ? new SubjectGrowth(capacity, scratch) : null;
+				long[] ids = new long[Math.min(capacity, LIMIT)];
+				int size = append(incoming, row, ids, 0, new long[LIMIT], growth);
 				if (size < 0) {
 					return null;
 				}
+				long expandedBytes = 0;
+				if (growth != null) {
+					if (growth.expanded != null) {
+						ids = growth.expanded;
+						expandedBytes = growth.bytes;
+					}
+					// Only the arrays survive collection. Keep their charge until expansion finishes.
+					scratch.release(SubjectGrowth.BYTES);
+				}
 				var candidates = resolveHandles(incoming, row, ids, size, limit, true);
-				return candidates == null || !scratch.tryGrowIfAvailable(64L + candidates.joinedRows * Long.BYTES)
-						? null
-						: candidates.copySubjects(incoming, row);
+				if (candidates == null || !scratch.tryGrowIfAvailable(64L + candidates.joinedRows * Long.BYTES)) {
+					return null;
+				}
+				long[] subjects = candidates.copySubjects(incoming, row);
+				if (expandedBytes != 0) {
+					scratch.release(expandedBytes);
+				}
+				return subjects;
 			}
 		}
 
 		private int append(NativeAdjacency view, RowState row, long[] ids, int count, long[] batch) {
+			return append(view, row, ids, count, batch, null);
+		}
+
+		private int append(NativeAdjacency view, RowState row, long[] ids, int count, long[] batch,
+				SubjectGrowth growth) {
 			var cancellation = row.cursorCancellation();
 			cancellation.checkpointNow();
 			if (profile.minimumReads() == 0) {
@@ -3711,12 +3768,19 @@ final class LmdbNativeLexicalCandidates {
 			}
 			// A loose intersection ceiling is not its output. Decline on the first overflow,
 			// even if prior batches fitted exactly. Only EOF certifies the collected IDs.
-			long end = count + Math.min(profile.maximumIds(), ids.length - count);
+			int capacity = growth == null ? ids.length : growth.capacity;
+			long end = count + Math.min(profile.maximumIds(), capacity - count);
 			int n;
 			while ((n = stream.applyAsInt(batch)) != 0) {
 				cancellation.checkpointNow();
 				if (n < 0 || n > batch.length || n > end - count) {
 					return -1;
+				}
+				if (n > ids.length - count) {
+					ids = growth.expand(ids);
+					if (ids == null) {
+						return -1;
+					}
 				}
 				System.arraycopy(batch, 0, ids, count, n);
 				count += n;

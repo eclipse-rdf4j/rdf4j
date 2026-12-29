@@ -1005,7 +1005,7 @@ final class LmdbNativeFactorizedRows {
 			if (metadata == null || metadata.scope() == null) {
 				return;
 			}
-			int limit = (int) Math.min(rows / 4, 4096);
+			int limit = LmdbNativeLexicalCandidates.Posting.subjectLimit(rows);
 			LmdbNativeLexicalCandidates.Posting best = null;
 			long predicate = 0;
 			for (var branch : owner.branches) {
@@ -1049,8 +1049,8 @@ final class LmdbNativeFactorizedRows {
 			if (best == null || remainingFilters != 0 || !worthScreening(best, rows, limit)) {
 				return;
 			}
-			subjectMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
-					.reserveIfAvailable(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+			long workspace = best.subjectWorkspace(limit);
+			subjectMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(workspace);
 			if (subjectMemory != null) {
 				try {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSubjectTrialsActual", 1);
