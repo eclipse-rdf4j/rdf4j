@@ -1925,10 +1925,20 @@ class LmdbPostingSectionTest {
 					long retained = hold.bytes() - (24L << 20);
 					backing.valueStore().beforeLexicalWorkerForTest = releaseDuringBuild ? hold::close
 							: () -> assertTrue(hold.adjustTo(retained));
+					if (!releaseDuringBuild) {
+						// Keep pressure through attachment, then free the checkpoint writer's scratch.
+						direct.beforeDeferredCheckpointForTest = hold::close;
+					}
 				}
 				assertTrue(direct.buildNowForTest());
+				if (first && !releaseDuringBuild) {
+					// Publication must not rely on the test thread winning the race to release the hold.
+					assertTrue(ApplierStepping.awaitCondition(() -> Files.isRegularFile(side),
+							30, TimeUnit.SECONDS));
+				}
 			} finally {
 				backing.valueStore().beforeLexicalWorkerForTest = null;
+				direct.beforeDeferredCheckpointForTest = null;
 			}
 			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
 			var base = direct.publishedStateForTest().base();

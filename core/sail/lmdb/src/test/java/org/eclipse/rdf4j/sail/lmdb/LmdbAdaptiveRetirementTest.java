@@ -185,7 +185,7 @@ class LmdbAdaptiveRetirementTest {
 			when(domain.pageCount()).thenReturn(plane == IN ? (long) pages : 0L);
 			when(domain.keyCount()).thenReturn(plane == IN ? (long) pages * ROWS : 0L);
 			if (plane == IN) {
-				stubLiteralSample(domain);
+				stubLiteralDomain(domain, pages);
 			}
 			when(sealed.keyDomain(0, plane)).thenReturn(domain);
 			when(base.keyDomain(0, plane)).thenReturn(domain);
@@ -606,7 +606,7 @@ class LmdbAdaptiveRetirementTest {
 			when(domain.pageCount()).thenReturn(plane == IN ? (long) pages : 0L);
 			when(domain.keyCount()).thenReturn(plane == IN ? (long) pages * ROWS : 0L);
 			if (plane == IN) {
-				stubLiteralSample(domain);
+				stubLiteralDomain(domain, pages);
 			}
 			when(sealed.keyDomain(0, plane)).thenReturn(domain);
 			when(base.keyDomain(0, plane)).thenReturn(domain);
@@ -784,6 +784,11 @@ class LmdbAdaptiveRetirementTest {
 				var plane = attached.get().plane(IN);
 				assertThat(plane.known).isEqualTo(pages);
 				assertThat(plane.characters.covers((long) pages * ROWS)).isTrue();
+				var ranks = plane.characters.literalRanks();
+				assertThat(ranks).isNotNull();
+				assertThat(ranks.rank(literal(1))).isZero();
+				assertThat(ranks.rank(ValueIds.createId(ValueIds.T_LITERAL, 3))).isEqualTo(-1);
+				assertThat(ranks.rank(literal(pages * ROWS))).isEqualTo((long) pages * ROWS - 1);
 				var candidates = plane.characters.candidateBatches("abcde", true, null);
 				assertThat(candidates).isNotNull();
 				// A sealed trigram driver can emit its entire 4096-entry block in one call.
@@ -833,7 +838,16 @@ class LmdbAdaptiveRetirementTest {
 		assertThat(gate.await(30, TimeUnit.SECONDS)).isTrue();
 	}
 
-	private static void stubLiteralSample(ImmutablePagedQuadCsfIndex.KeyDomain domain) {
+	private static void stubLiteralDomain(ImmutablePagedQuadCsfIndex.KeyDomain domain, int pages) {
+		// Publication builds literal ranks over the merged domain. Visit the same gapped IDs
+		// as the fragments, with independent position for each cursor.
+		when(domain.cursor()).thenAnswer(call -> {
+			var cursor = mock(ImmutablePagedQuadCsfIndex.KeyCursor.class);
+			var row = new AtomicInteger();
+			when(cursor.advance()).thenAnswer(next -> row.incrementAndGet() <= pages * ROWS);
+			when(cursor.key()).thenAnswer(key -> literal(row.get()));
+			return cursor;
+		});
 		when(domain.pageCursor(anyLong(), anyLong())).thenAnswer(call -> {
 			int page = Math.toIntExact(call.getArgument(0, Long.class));
 			var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);

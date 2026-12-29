@@ -36,15 +36,19 @@ class LmdbDeferredWidthTest {
 	private static final long KEYS = 7_362_751;
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
 	void compactOnlyLaunchPricesPrivatePostingBatches() throws IOException {
 		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() > 1);
-		// Rebuild has one reserved accumulator. After a second one, the forecast has room
-		// for only one 4096-root compact fragment, even though the shared account is roomy.
+		// Rebuild already reserved one accumulator. After the 25% margin, allow the
+		// second accumulator plus 144 KiB for publication and private fragments.
+		// Two 2048-root batches fit (96 KiB plus headers), two 4096-root batches do not.
+		long heap = (LmdbLexicalAccumulator.WORKER_BYTES + (144L << 10)) * 4 / 3;
 		assertThat(opens(140, 2, 8192, 400L << 10, true)).isOne();
+		assertThat(opens(140, 2, 8192, heap, true)).isOne();
 		assertThat(opens(140, 2, 8192, 1024L << 10, true)).isEqualTo(2);
 		assertThat(opens(140, 2, 8192, 400L << 10, false)).isEqualTo(2);
 		// A smaller domain allocates shorter arrays. A larger one still starts at one batch.
-		assertThat(opens(140, 2, 2048, 400L << 10, true)).isEqualTo(2);
+		assertThat(opens(140, 2, 2048, heap, true)).isEqualTo(2);
 		assertThat(opens(140, 2, 65_536, 1024L << 10, true)).isEqualTo(2);
 	}
 

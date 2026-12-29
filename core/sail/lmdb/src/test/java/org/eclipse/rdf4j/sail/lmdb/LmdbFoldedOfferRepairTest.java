@@ -252,6 +252,10 @@ class LmdbFoldedOfferRepairTest {
 		try (var data = FileChannel.open(file);
 				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data);
 				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			// As on checkpoint restore, price optional Unicode bounds after all mandatory owners fit.
+			long before = account.totalChargedBytes();
+			assertThat(restored.priceRestoredRegions()).isPositive().isEqualTo(account.totalChargedBytes() - before);
+			assertThat(restored.priceRestoredRegions()).isZero();
 			verifyPublished(restored);
 			assertThat(in.read()).isEqualTo(-1);
 			assertThat(data.position()).isEqualTo(data.size());

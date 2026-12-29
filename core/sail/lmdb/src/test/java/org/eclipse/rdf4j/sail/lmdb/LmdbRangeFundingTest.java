@@ -55,10 +55,10 @@ class LmdbRangeFundingTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 25, 100 })
+	@ValueSource(ints = { 15, 25, 100 })
 	@RestoreSystemProperties
 	void chargesVerifiedPagesThroughFinalUnmap(int percent, @TempDir Path scratch) throws IOException {
-		if (percent == 25) {
+		if (percent == 15) {
 			System.clearProperty(LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT);
 		} else {
 			System.setProperty(LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, Integer.toString(percent));
@@ -75,7 +75,7 @@ class LmdbRangeFundingTest {
 			assertThat(usage.mapped()).isEqualTo(build.storage.totalChargedBytes());
 			assertThat(build.child.chargedBytes(MemoryKind.BASE)).isEqualTo(usage.charged());
 			assertThat(usage.charged()).isEqualTo(prefix + Math.ceilDiv(body * percent, 100L));
-			if (percent == 25) {
+			if (percent < 100) {
 				assertThat(usage.charged()).isLessThan(usage.mapped());
 			} else {
 				assertThat(usage.charged()).isEqualTo(usage.mapped());

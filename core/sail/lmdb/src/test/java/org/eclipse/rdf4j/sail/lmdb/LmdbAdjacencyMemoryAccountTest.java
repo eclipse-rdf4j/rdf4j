@@ -18,6 +18,7 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.File;
 import java.lang.management.ManagementFactory;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -28,6 +29,8 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.slf4j.LoggerFactory;
 
@@ -476,11 +479,16 @@ class LmdbAdjacencyMemoryAccountTest {
 	}
 
 	@Test
-	void retiringLexicalBlocksDoesNotAllocatePerRefund() {
+	void retiringLexicalBlocksDoesNotAllocatePerRefund(TestInfo test, @TempDir File directory) throws Exception {
 		var platform = ManagementFactory.getThreadMXBean();
 		assumeTrue(platform instanceof ThreadMXBean);
 		var bean = (ThreadMXBean) platform;
 		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		// Mockito can instrument the account in a reused test JVM. Measure the original
+		// refund path without the per-call allocation of an earlier test's mock dispatcher.
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
 		var repository = new LmdbAdjacencyMemoryAccount(1L << 25);
 		var child = repository.childBudget(1L << 24);
 		Charge[] blocks = new Charge[4096];
