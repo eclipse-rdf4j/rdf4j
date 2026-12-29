@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.DefaultLocale;
@@ -136,6 +137,22 @@ class LmdbPostingFrameTest {
 
 	@Test
 	void rejectsWholeOrderedFramesBeforeProbing(@TempDir File directory, TestReporter reporter) throws Exception {
+		checkOrderedFrames(directory, reporter, false);
+	}
+
+	@Test
+	// Ordered frames need at least 262,144 keys. The default 1 MiB per accelerator array
+	// cannot admit that many decoded neighbours. Isolate the larger allowance in a fresh JVM.
+	@SetSystemProperty(key = "rdf4j.lmdb.csf.adaptiveAccelerators.maxObjectBytes", value = "8388608")
+	void decodedFramesRetainCertifiedPageProof(@TempDir File directory, TestReporter reporter, TestInfo test)
+			throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
+		checkOrderedFrames(directory, reporter, true);
+	}
+
+	private void checkOrderedFrames(File directory, TestReporter reporter, boolean decoded) throws Exception {
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {
@@ -159,8 +176,23 @@ class LmdbPostingFrameTest {
 			var direct = store.getBackingStore().directAdjacencyStore();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			long predicate = store.getBackingStore().valueStore().getId(label);
+			if (decoded) {
+				for (int pass = 0; pass < 2; pass++) {
+					try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision());
+							var cold = direct.adjacency(pin, predicate, false, true)) {
+						long count = cold.keyCount();
+						for (int i = 0; i < count; i++) {
+							assertThat(cold.find(cold.keyAt(i))).isPositive();
+						}
+					}
+				}
+				direct.awaitAdaptiveAccelerationForTest();
+			}
 			try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision());
 					var view = direct.adjacency(pin, predicate, false, true)) {
+				if (decoded) {
+					assertThat(view).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+				}
 				for (boolean lower : new boolean[] { false, true }) {
 					var stream = view.lexicalCandidateBatches(NEEDLE, lower, null);
 					assertThat(stream).isNotNull();

@@ -26,7 +26,6 @@ import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
-import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
@@ -425,40 +424,6 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			}
 			return count;
 		}
-	}
-
-	@Override
-	VisibleRange postingRange(String needle, boolean lower, Runnable checkpoint) {
-		var visible = super.postingRange(needle, lower, checkpoint);
-		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				|| !(checkpoint instanceof LexicalPostingProbe probe)) {
-			return visible;
-		}
-		var keys = baseKeys;
-		long boundPredicate = predicate;
-		var gap = probe.postingMaskGap(this, needle, lower);
-		if (gap == null) {
-			return visible;
-		}
-		return new LmdbTrigramIndex.FrameRange() {
-			@Override
-			public boolean visit(long first, long last, LongConsumer accept) {
-				return visible.visit(first, last, accept);
-			}
-
-			@Override
-			public boolean excludes(long first, long last) {
-				ensureOpen();
-				if (!baseOnly || predicate != boundPredicate || keys != baseKeys
-						|| Long.compareUnsigned(first, last) > 0) {
-					return false;
-				}
-				// Include every continuation of either endpoint, even across shards.
-				long from = keys.firstPageEndingAtOrAfter(first);
-				long count = keys.firstPageStartingAfter(last) - from;
-				return count > 0 && count <= LEXICAL_GROUP_PAGES && gap.applyAsLong(from, count) == count;
-			}
-		};
 	}
 
 	@Override

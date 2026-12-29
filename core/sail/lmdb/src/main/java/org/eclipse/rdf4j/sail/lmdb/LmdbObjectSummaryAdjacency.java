@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.BitSet;
+import java.util.function.LongConsumer;
 import java.util.function.ObjLongConsumer;
 import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
@@ -459,8 +460,38 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 				: summary.candidateBatches(needle, lower, checkpoint, postingRange(needle, lower, checkpoint));
 	}
 
-	VisibleRange postingRange(String needle, boolean lower, Runnable checkpoint) {
-		return visibleRange(checkpoint);
+	private VisibleRange postingRange(String needle, boolean lower, Runnable checkpoint) {
+		var visible = visibleRange(checkpoint);
+		if (!(checkpoint instanceof LexicalPostingProbe probe)) {
+			return visible;
+		}
+		var keys = lexicalKeys();
+		if (keys == null) {
+			return visible;
+		}
+		long boundPredicate = summaryPredicate();
+		var gap = probe.postingMaskGap(this, needle, lower);
+		if (gap == null) {
+			return visible;
+		}
+		return new LmdbTrigramIndex.FrameRange() {
+			@Override
+			public boolean visit(long first, long last, LongConsumer accept) {
+				return visible.visit(first, last, accept);
+			}
+
+			@Override
+			public boolean excludes(long first, long last) {
+				if (keys != lexicalKeys() || summaryPredicate() != boundPredicate
+						|| Long.compareUnsigned(first, last) > 0) {
+					return false;
+				}
+				// Include every continuation of either endpoint, even across shards.
+				long from = keys.firstPageEndingAtOrAfter(first);
+				long count = keys.firstPageStartingAfter(last) - from;
+				return count > 0 && count <= LEXICAL_GROUP_PAGES && gap.applyAsLong(from, count) == count;
+			}
+		};
 	}
 
 	// A missing segment has no ordinal to inspect. Seek only the affected interval in
