@@ -467,7 +467,7 @@ final class FilterCursor implements FactorizedRowCursor {
 		boolean exclude(NativeBatch batch, MembershipFilter membership, NativeBooleanFilter filter, RowState row) {
 			if (sampledBatches == 2) {
 				sampledBatches = 0;
-				postingSize = membership.wildcardPosting(row, predicate, filter);
+				postingSize = membership.tinyPosting(row, predicate, filter);
 			}
 			int kept = 0;
 			boolean retire = false;

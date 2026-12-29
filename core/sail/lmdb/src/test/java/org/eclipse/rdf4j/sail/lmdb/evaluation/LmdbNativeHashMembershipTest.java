@@ -152,6 +152,12 @@ final class LmdbNativeHashMembershipTest {
 		verify(lookup).close();
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "streamTiny", "streamTinyOverflow", "streamTinyCancel" })
+	void boundedMembershipRequiresCompleteStream(String path) throws Exception {
+		checkSharedKey(path, false);
+	}
+
 	private static void checkSharedKey(String path, boolean kernel) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
@@ -199,6 +205,40 @@ final class LmdbNativeHashMembershipTest {
 			default -> ids;
 			};
 		});
+		if (path.startsWith("streamTiny")) {
+			row.demand = new NativeRowDemand(100);
+			when(view.trigramPosition(anyLong())).thenReturn(-1L);
+			int[] calls = new int[1];
+			when(view.lexicalCandidateBatches(eq("helmet"), eq(false), any())).thenReturn(output -> {
+				if (calls[0]++ == 0) {
+					// This ID hashes to slot zero. A leaked prefix would alias an ordinary memo hit.
+					output[0] = 1053;
+					return 1;
+				}
+				if (path.equals("streamTinyCancel")) {
+					row.cancellation.requestCancellation();
+				}
+				return path.equals("streamTinyOverflow") ? 2 : 0;
+			});
+			if (path.equals("streamTinyCancel")) {
+				assertThatThrownBy(
+						() -> LmdbNativeLexicalCandidates.MembershipFilter.openJoined(probe, filter, row, 65))
+								.isInstanceOf(KernelQueryCancelledException.class);
+			} else {
+				try (var gate = LmdbNativeLexicalCandidates.MembershipFilter.openJoined(probe, filter, row, 65)) {
+					boolean complete = path.equals("streamTiny");
+					assertThat(gate.tinyPosting(row, 11, filter)).isEqualTo(complete ? 1 : -1);
+					assertThat(gate.rejects(row, 1053)).isFalse();
+					assertThat(gate.rejects(row, 1024)).isEqualTo(complete);
+					verify(view, times(complete ? 0 : 1)).trigramPosition(1053);
+				}
+			}
+			assertThat(calls[0]).isEqualTo(2);
+			verify(view).close();
+			verify(lookup).close();
+			assertThat(ledger.usedBytes()).isZero();
+			return;
+		}
 		if (path.startsWith("stream")) {
 			int[] calls = new int[1];
 			when(view.lexicalCandidateBatches(eq("helmet"), eq(false), any())).thenReturn(output -> {

@@ -188,6 +188,8 @@ final class LmdbNativeLexicalCandidates {
 		private int misses;
 		private boolean productiveExclusions;
 		private int memoSize;
+		private int postingSize = -1;
+		private boolean postingAttempted;
 		private long previous;
 		private int outcome;
 
@@ -321,7 +323,15 @@ final class LmdbNativeLexicalCandidates {
 				// could construct a merged domain, while a position lookup must decline.
 				if (view != null && (!requireGroups || view.shardStartPage(0) == 0
 						&& view.pageCount() >= NativeAdjacency.LEXICAL_GROUP_PAGES)) {
-					return new MembershipFilter(mask, memory, probe, view, capacity, slot, exclusionsOnly);
+					var membership = new MembershipFilter(mask, memory, probe, view, capacity, slot, exclusionsOnly);
+					// Only a scalar gate with sustained demand can spend its unused memo on a posting.
+					// A complete learned decision and the separate batch screen retain their own policy.
+					var demand = row.remainingDemand();
+					if (exclusionsOnly && capacity == 0 && demand.bounded() && demand.rows() > SAMPLE
+							&& !row.hashedExpressionDomains && Start.reorderable(row)) {
+						membership.tinyPosting(row, predicate, filter);
+					}
+					return membership;
 				}
 			} catch (IOException | RuntimeException | Error failure) {
 				KernelRuntime.rethrowCloseFailureIfNotPrimary(release(view, probe, memory, failure), failure);
@@ -335,29 +345,43 @@ final class LmdbNativeLexicalCandidates {
 			return decision(row, row.slots[slot]);
 		}
 
-		// A predicate-major batch can stay inside one possible shard for the entire
-		// exclusion sample. Prefer a tiny complete posting when it fits the unused memo.
-		int wildcardPosting(RowState row, long predicate, NativeBooleanFilter filter) {
+		// A whole sample can lie in one possible shard. Reuse only an untouched memo,
+		// and never retry a refusal if the wildcard batch asks about the same predicate.
+		int tinyPosting(RowState row, long predicate, NativeBooleanFilter filter) {
+			if (postingAttempted || previous != 0) {
+				return postingSize;
+			}
+			postingAttempted = true;
 			var choices = anchors(filter, slot);
 			var metadata = choices == null ? null : row.source.accessMetadata();
 			if (metadata == null || metadata.scope() == null) {
 				return -1;
 			}
 			var posting = choices.choose(metadata, predicate,
-					profile -> smallPosting(profile) && profile.smallListEntries() <= SAMPLE
-							&& profile.maximumIds() <= SAMPLE);
-			if (posting == null || !memory.tryGrowIfAvailable(WORKSPACE_BYTES)) {
+					profile -> Union.valid(profile) && profile.minimumReads() <= SAMPLE
+							&& profile.smallListEntries() <= SAMPLE && profile.maximumIds() <= SAMPLE);
+			if (posting == null) {
+				return -1;
+			}
+			boolean streamed = posting.profile.minimumReads() > 0;
+			long bytes = WORKSPACE_BYTES + (streamed ? 32L + LIMIT * (long) Long.BYTES : 0L);
+			if (!memory.tryGrowIfAvailable(bytes)) {
 				return -1;
 			}
 			try {
-				int size = posting.append(view, row, memo, 0, null);
-				if (size >= 0) {
-					Arrays.sort(memo, 0, size);
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+				// A corrected list can yield changes before the base. Only EOF authorizes
+				// rejection. Clear a partial prefix before falling back to ordinary memo probes.
+				int size = posting.append(view, row, memo, 0, streamed ? new long[LIMIT] : null);
+				if (size < 0) {
+					Arrays.fill(memo, 0);
+					return -1;
 				}
+				Arrays.sort(memo, 0, size);
+				postingSize = size;
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 				return size;
 			} finally {
-				memory.release(WORKSPACE_BYTES);
+				memory.release(bytes);
 			}
 		}
 
@@ -376,14 +400,16 @@ final class LmdbNativeLexicalCandidates {
 			// Adjacent graph contexts share an object, but contribute one solution each.
 			// A miss may bypass a second lookup. It must never bypass the original filter.
 			if (id != previous) {
-				int index = PostingFilter.find(memo, id);
-				if (memo[index] != 0) {
+				// A sorted posting occupies the memo for the rest of its lifetime. Both
+				// representations retain the same cancellation, feedback and retirement checks.
+				int index = postingSize < 0 ? PostingFilter.find(memo, id) : -1;
+				if (index >= 0 && memo[index] != 0) {
 					previous = id;
 					// Positive entries in an exclusion-only view always need the residual.
 					outcome = memo[index] < 0 ? -1 : exclusionsOnly ? 0 : 1;
 					return outcome;
 				}
-				int result = mask.probe(view, id);
+				int result = index >= 0 ? mask.probe(view, id) : outsidePosting(id, postingSize) ? -1 : 0;
 				if (exclusionsOnly && result > 0) {
 					// A partially learned subtree never authorizes acceptance on the cold path.
 					result = 0;
@@ -394,7 +420,7 @@ final class LmdbNativeLexicalCandidates {
 					misses++;
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipMissesActual", 1);
 				}
-				if (result != 0 || exclusionsOnly) {
+				if (index >= 0 && (result != 0 || exclusionsOnly)) {
 					// Reuse possible matches as well as misses for the same pinned exclusion mask.
 					// Never fill the linear probe table.
 					if (memoSize == SAMPLE) {

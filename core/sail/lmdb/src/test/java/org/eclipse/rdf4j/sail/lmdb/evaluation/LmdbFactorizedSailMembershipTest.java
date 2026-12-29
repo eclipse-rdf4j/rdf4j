@@ -170,6 +170,21 @@ class LmdbFactorizedSailMembershipTest {
 					.doesNotContain("lexicalMembershipProbesActual=");
 			assertThat(budget.usedBytes()).isZero();
 
+			// Fund the incoming mask, but decline transient posting capture. An empty memo
+			// remains available for ordinary exclusion probes, never a certified empty list.
+			String fixed = "SELECT * WHERE { " + memberEdge + countryEdge + labels
+					+ contains + language + " } LIMIT 100";
+			var fixedBag = reference(generic, fixed);
+			var selected = verifyLate(actual, fixed, fixedBag, "factorizedRows", reporter).toGenericPlanNode();
+			assertThat(metric(selected, "lexicalPostingFiltersActual")).isEqualTo(1L);
+			assertThat(budget.usedBytes()).isZero();
+			var maskOnly = LmdbQueryMemoryManager.createForTesting(1L << 17, 1L << 17);
+			LmdbNativeHashJoin.queryMemoryOverride = maskOnly;
+			var refused = verifyLate(actual, fixed, fixedBag, "factorizedRows", reporter).toGenericPlanNode();
+			assertThat(metric(refused, "lexicalPostingFiltersActual")).isNull();
+			assertThat(metric(refused, "lexicalMembershipProbesActual")).isPositive();
+			assertThat(maskOnly.usedBytes()).isZero();
+
 			// Room for the scalar cursor and memo, but not the folded probe.
 			var tight = LmdbQueryMemoryManager.createForTesting(70000, 70000);
 			LmdbNativeHashJoin.queryMemoryOverride = tight;
