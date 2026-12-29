@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -41,6 +42,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.Dependencies;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.OutputFacts;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.ReadOnlyContext;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
  * Removes a UNION scope boundary only when its branches can accept every possible incoming row without changing
@@ -72,7 +74,9 @@ public class UnionScopeChangeOptimizer implements QueryOptimizer {
 				continue;
 			}
 			CandidateInputs candidateInputs = candidateInputs(union, analysis);
-			if (candidateInputs == null || !canAcceptInputs(union, candidateInputs, analysis)) {
+			if (candidateInputs == null || !supportsInputs(union, candidateInputs)
+					|| !expressionFramesStable(union, candidateInputs, analysis)
+							&& !hideLeftSideVariables(tupleExpr, union, candidateInputs, analysis)) {
 				continue;
 			}
 
@@ -152,15 +156,84 @@ public class UnionScopeChangeOptimizer implements QueryOptimizer {
 		return false;
 	}
 
-	private boolean canAcceptInputs(Union union, CandidateInputs candidateInputs,
-			QueryAlgebraBindingAnalysis sourceAnalysis) {
-		if (!supportsInputPropagation(union.getLeftArg(), candidateInputs.allInputNames)
-				|| !supportsInputPropagation(union.getRightArg(), candidateInputs.allInputNames)
-				|| !AlgebraEvaluationSafety.isRepeatable(union.getLeftArg())
-				|| !AlgebraEvaluationSafety.isRepeatable(union.getRightArg())) {
+	/**
+	 * A variable that only the left side of an OPTIONAL binds has no value in an arm of a UNION on the right side. This
+	 * gives it another name in the expressions of the arm. They can then no longer read the left row, while the arm can
+	 * still use the other values of that row as lookup keys. The UNION is left as it was if that is not enough.
+	 */
+	private boolean hideLeftSideVariables(TupleExpr root, Union union, CandidateInputs inputs,
+			QueryAlgebraBindingAnalysis analysis) {
+		if (!(union.getParentNode() instanceof LeftJoin leftJoin) || leftJoin.getRightArg() != union) {
+			return false;
+		}
+		List<Var> reads = new ArrayList<>();
+		collectLeftSideReads(union.getLeftArg(), inputs, reads);
+		collectLeftSideReads(union.getRightArg(), inputs, reads);
+		if (reads.isEmpty()) {
 			return false;
 		}
 
+		Set<String> usedNames = new HashSet<>(VarNameCollector.process(root));
+		usedNames.addAll(inputs.allInputNames);
+		usedNames.addAll(union.getBindingNames());
+		List<Var> hidden = new ArrayList<>(reads.size());
+		for (Var read : reads) {
+			String name = "_unbound_" + read.getName();
+			while (usedNames.contains(name)) {
+				name = "_" + name;
+			}
+			Var replacement = Var.of(name);
+			read.replaceWith(replacement);
+			hidden.add(replacement);
+		}
+		analysis.invalidate(root);
+		if (expressionFramesStable(union, inputs, analysis)) {
+			return true;
+		}
+		for (int i = 0; i < hidden.size(); i++) {
+			// A Var can be given a parent only once, so the original itself cannot return.
+			hidden.get(i).replaceWith(reads.get(i).clone());
+		}
+		analysis.invalidate(root);
+		return false;
+	}
+
+	/** Collects the reads of variables that the left side can bind, but neither the arm nor the caller of the query. */
+	private void collectLeftSideReads(TupleExpr arm, CandidateInputs inputs, List<Var> reads) {
+		Set<String> names = new HashSet<>(inputs.possibleSiblingInputs);
+		names.removeAll(inputs.unionInput.visibleNames());
+		names.removeAll(inputs.unionInput.externalGuaranteedNames());
+		names.removeAll(arm.getBindingNames());
+		if (names.isEmpty()) {
+			return;
+		}
+		arm.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				// A subquery of an expression has names of its own.
+				if (!(node instanceof SubQueryValueOperator)) {
+					super.meetNode(node);
+				}
+			}
+
+			@Override
+			public void meet(Var var) {
+				if (!var.hasValue() && names.contains(var.getName())) {
+					reads.add(var);
+				}
+			}
+		});
+	}
+
+	private boolean supportsInputs(Union union, CandidateInputs candidateInputs) {
+		return supportsInputPropagation(union.getLeftArg(), candidateInputs.allInputNames)
+				&& supportsInputPropagation(union.getRightArg(), candidateInputs.allInputNames)
+				&& AlgebraEvaluationSafety.isRepeatable(union.getLeftArg())
+				&& AlgebraEvaluationSafety.isRepeatable(union.getRightArg());
+	}
+
+	private boolean expressionFramesStable(Union union, CandidateInputs candidateInputs,
+			QueryAlgebraBindingAnalysis sourceAnalysis) {
 		Union candidateUnion = union.clone();
 		candidateUnion.setVariableScopeChange(false);
 		clearCandidateBranchScopes(candidateUnion.getLeftArg());

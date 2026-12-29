@@ -680,9 +680,9 @@ public class UnionScopeChangeOptimizerTest extends QueryOptimizerTest {
 		String optional = "?c <urn:q> ?d OPTIONAL { " + union + " }";
 
 		assertOptionalUnion("SELECT * WHERE { " + optional + " }", source,
-				List.of(Map.of("c", "urn:c", "d", "urn:d")), true);
+				List.of(Map.of("c", "urn:c", "d", "urn:d")), false);
 		assertOptionalUnion("SELECT * WHERE { ?a <urn:p> ?b OPTIONAL { " + optional + " } }", source,
-				List.of(Map.of("a", "urn:a", "b", "urn:b", "c", "urn:c", "d", "urn:d")), true);
+				List.of(Map.of("a", "urn:a", "b", "urn:b", "c", "urn:c", "d", "urn:d")), false);
 		assertOptionalUnion("SELECT * WHERE { ?c <urn:q> ?d OPTIONAL { { ?c <urn:q> ?d } UNION { ?c <urn:r> ?b } } }",
 				source, List.of(Map.of("c", "urn:c", "d", "urn:d"), Map.of("c", "urn:c", "d", "urn:d", "b", "urn:b2")),
 				false);
@@ -691,6 +691,53 @@ public class UnionScopeChangeOptimizerTest extends QueryOptimizerTest {
 						+ "UNION { ?c <urn:r> ?b FILTER(?b != ?c) } } }",
 				source, List.of(Map.of("c", "urn:c", "d", "urn:d"), Map.of("c", "urn:c", "d", "urn:d", "b", "urn:b2")),
 				false);
+	}
+
+	/** Only the left side binds ?x, so ?x has no value in an arm and the arm can still use the left row's ?c. */
+	@Test
+	public void unionArmOfAnOptionalHidesAVariableThatOnlyTheLeftSideBinds() throws Exception {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		IRI c = values.createIRI("urn:c");
+		TripleSource source = tripleSource(List.of(
+				values.createStatement(c, values.createIRI("urn:p"), values.createIRI("urn:x")),
+				values.createStatement(c, values.createIRI("urn:q"), values.createIRI("urn:v"))));
+		String query = "SELECT * WHERE { ?c <urn:p> ?x OPTIONAL { "
+				+ "{ ?c <urn:q> ?v BIND(BOUND(?x) AS ?seen) } UNION { ?c <urn:none> ?v } } }";
+		assertOptionalUnion(query, source,
+				List.of(Map.of("c", "urn:c", "x", "urn:x", "v", "urn:v", "seen", "false")), false);
+		assertOptionalUnion(query.replace("BOUND(?x) AS", "BOUND(?x) || BOUND(?_unbound_x) AS"), source,
+				List.of(Map.of("c", "urn:c", "x", "urn:x", "v", "urn:v", "seen", "false")), false);
+		assertOptionalUnion(query.replace("BIND(BOUND(?x) AS ?seen)", "FILTER(BOUND(?x))"), source,
+				List.of(Map.of("c", "urn:c", "x", "urn:x")), false);
+	}
+
+	/** The arm can bind ?x itself in some rows only, or assigns it. Such a UNION must run without the left row. */
+	@Test
+	public void unionArmOfAnOptionalStaysScopedWhenItCanBindTheVariableItself() throws Exception {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		IRI c = values.createIRI("urn:c");
+		TripleSource source = tripleSource(List.of(
+				values.createStatement(c, values.createIRI("urn:p"), values.createIRI("urn:x")),
+				values.createStatement(c, values.createIRI("urn:q"), values.createIRI("urn:v"))));
+		String left = "SELECT * WHERE { ?c <urn:p> ?x OPTIONAL { ";
+		String none = " UNION { ?c <urn:none> ?v } } }";
+		assertOptionalUnion(left + "{ VALUES (?c ?x) { (<urn:c> UNDEF) (<urn:c> <urn:x>) } ?c <urn:q> ?v "
+				+ "FILTER(!BOUND(?x)) }" + none, source,
+				List.of(Map.of("c", "urn:c", "x", "urn:x", "v", "urn:v")), true);
+		assertOptionalUnion(left + "{ ?c <urn:q> ?v BIND(<urn:other> AS ?x) }" + none, source,
+				List.of(Map.of("c", "urn:c", "x", "urn:x")), true);
+	}
+
+	/** The renaming is undone when another expression of the UNION still needs the scope. */
+	@Test
+	public void unionArmOfAnOptionalKeepsItsVariablesWhenItStaysScoped() throws Exception {
+		TupleExpr optimized = parse("SELECT * WHERE { ?c <urn:p> ?x OPTIONAL { "
+				+ "{ ?c <urn:q> ?v FILTER(BOUND(?x)) } UNION { ?c <urn:q> ?v FILTER EXISTS { ?v <urn:r> ?x } } } }");
+		TupleExpr original = optimized.clone();
+		new UnionScopeChangeOptimizer().optimize(optimized, null, EmptyBindingSet.getInstance());
+
+		assertThat(optimized).isEqualTo(original);
+		assertThat(findOnlyUnion(optimized).isVariableScopeChange()).isTrue();
 	}
 
 	/** The optimizer has already replaced ?d by its value in the left side when it looks at the UNION. */
