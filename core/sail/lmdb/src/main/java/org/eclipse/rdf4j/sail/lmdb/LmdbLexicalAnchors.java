@@ -1196,6 +1196,50 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		tracking = null;
 	}
 
+	// Private to one publishing owner. Scatter overwrites [0,count) before sort reads it.
+	// The directory and the sorted group bases, in contrast, escape into the immutable block.
+	private static final class SortSpace implements AutoCloseable {
+		private int[] values;
+		private Charge charge;
+
+		private static long bytes(int count) {
+			return 32L + Integer.BYTES * (long) count;
+		}
+
+		private Charge reserve(LmdbAdjacencyMemoryAccount account, int count, long total, boolean nativePostings) {
+			if (values != null && values.length != count) {
+				// Avoid holding a large array for a small tail or crowding out the final native slab.
+				long remaining = total - bytes(count);
+				if (values.length < count || values.length - count > count / 16
+						|| !account.fitsSearchGrowth(remaining + (nativePostings ? 513L + 3L * count : 0),
+								remaining + (nativePostings ? 512 : 0))) {
+					close();
+				}
+			}
+			if (values != null) {
+				return LmdbTrigramIndex.reserve(account, total - bytes(count));
+			}
+			return LmdbTrigramIndex.reserve(account, total);
+		}
+
+		private int[] acquire(int count, Charge memory) {
+			if (values == null) {
+				charge = memory.split(bytes(count));
+				values = new int[count];
+			}
+			return values;
+		}
+
+		@Override
+		public void close() {
+			values = null;
+			if (charge != null) {
+				charge.close();
+				charge = null;
+			}
+		}
+	}
+
 	private void transposeGroups() {
 		if (frequencies == null || allocationRefused || groups.isEmpty()
 				|| !Boolean.getBoolean("rdf4j.lmdb.adjacency.featureFirstPostings")) {
@@ -1204,7 +1248,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (owners.get() != 1 || runs != null) {
 			throw new IllegalStateException("Expected exclusive lexical workers");
 		}
-		try (var workspace = LmdbTrigramIndex.reserve(account, 512L + GROUPS * 16L)) {
+		try (var workspace = LmdbTrigramIndex.reserve(account, 512L + GROUPS * 16L);
+				var space = new SortSpace()) {
 			if (workspace == null) {
 				return;
 			}
@@ -1254,7 +1299,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					continue;
 				}
 				long scratch = (nativePostings ? 8L : 11L) * count;
-				try (var memory = LmdbTrigramIndex.reserve(account, directory + scratch + tags + 256)) {
+				try (var memory = space.reserve(account, count, directory + scratch + tags + 256, nativePostings)) {
 					if (memory == null) {
 						return;
 					}
@@ -1262,7 +1307,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						runs = new Run(null, memory.split(128));
 						bytes += runs.charge.bytes();
 					}
-					var replacement = transpose(runs.first, bases, heads, n, count, bits, directory, memory);
+					var replacement = transpose(runs.first, bases, heads, n, space.acquire(count, memory), bits,
+							directory, memory);
 					if (replacement == null) {
 						if (runs.first == null) {
 							bytes -= runs.charge.bytes();
@@ -1288,11 +1334,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private Block transpose(Block next, Long[] bases, Segment[] heads, int n, int count, int bits,
+	private Block transpose(Block next, Long[] bases, Segment[] heads, int n, int[] values, int bits,
 			long directory, Charge memory) {
 		long[] sorted = new long[n];
 		int[] ends = new int[BUCKETS + 1];
-		int[] values = new int[count];
 		for (int pass = 0; pass < 2; pass++) {
 			for (int group = 0; group < n; group++) {
 				sorted[group] = bases[n - 1 - group];

@@ -15,19 +15,24 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
+
+import com.sun.management.ThreadMXBean;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
 class LmdbLexicalAnchorsTest {
@@ -114,6 +119,91 @@ class LmdbLexicalAnchorsTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
 	void nativePostingsRetainMixedReferences() {
 		checkMixedReferences(true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void consecutiveBlocksReuseSortSpace() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var anchors = new LmdbLexicalAnchors(account)) {
+			var expected = sealBlocks(anchors, 1024, 1024, 1024);
+			long before = bean.getCurrentThreadAllocatedBytes();
+			anchors.finishPublication();
+			long allocated = bean.getCurrentThreadAllocatedBytes() - before;
+			var layout = new LmdbLexicalAnchors.Layout();
+			anchors.recordLayout(layout);
+			assertEquals(3, layout.featureBlocks);
+			assertEquals(3072, layout.featureGroups);
+			assertTrue(layout.nativeBytes > 0);
+			assertCandidates(anchors, expected, true);
+			// Three 1 MiB directories, one 4 MiB workspace and headroom for control objects.
+			assertTrue(allocated < (11L << 20), () -> "Publication allocated " + allocated + " bytes");
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void resizingScratchPreservesEveryBlock() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var anchors = new LmdbLexicalAnchors(account)) {
+			var expected = sealBlocks(anchors, 1024, 1000, 1600, 800);
+			anchors.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			anchors.recordLayout(layout);
+			assertEquals(4, layout.featureBlocks);
+			assertEquals(0, layout.residualGroups());
+			assertCandidates(anchors, expected, true);
+			assertEquals(anchors.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void secondBlockRefusalReleasesWorkspaceAndRetainsBothRepresentations() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var anchors = new LmdbLexicalAnchors(account)) {
+			var expected = sealBlocks(anchors, 800, 1900);
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - (12L << 20))) {
+				assertNotNull(hold);
+				anchors.finishPublication();
+			}
+			var layout = new LmdbLexicalAnchors.Layout();
+			anchors.recordLayout(layout);
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(1, layout.featureBlocks);
+			assertEquals(1024, layout.residualGroups());
+			assertCandidates(anchors, expected, false);
+			assertEquals(anchors.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static Set<Long> sealBlocks(LmdbLexicalAnchors anchors, int... counts) {
+		var expected = new HashSet<Long>();
+		// The publisher consumes 1024 groups at a time in descending base order.
+		for (int group = 1; group <= counts.length * 1024; group++) {
+			char[] filler = { '東', (char) (0x5000 + group) };
+			int count = counts[counts.length - 1 - (group - 1) / 1024];
+			for (int i = 0; i < count; i++) {
+				anchors.add(core((group << 14) + i), filler, filler.length);
+			}
+			if (group % 1024 == 0) {
+				long id = core((group << 14) + count);
+				expected.add(id);
+				anchors.add(id, "abcdefg".toCharArray(), 7);
+			}
+		}
+		anchors.sealWorker();
+		return expected;
 	}
 
 	private static void checkMixedReferences(boolean nativePostings) {
