@@ -2998,20 +2998,21 @@ class LmdbNativeWildcardPredicateBatchTest {
 		String query = "PREFIX ex: <" + NS + "> SELECT ?root (COUNT(*) AS ?count) WHERE { "
 				+ "ex:s1 ?p ?o . OPTIONAL { " + optional + " } } GROUP BY ?root";
 		System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
-		List<String> generic = groupedRootRows(query, bindRoot);
+		List<String> generic = groupedRootRows(query, bindRoot, true);
 		assertThat(generic).containsExactly("count=" + count + "|root=" + NS + "s2");
 
 		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
 		long batches = LmdbNativeKernelIrTestAccess.wildcardOptionalBatches();
 		long decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
-		assertThat(groupedRootRows(query, bindRoot)).containsExactlyElementsOf(generic);
+		assertThat(groupedRootRows(query, bindRoot, true)).containsExactlyElementsOf(generic);
 		assertThat(LmdbNativeKernelIrTestAccess.wildcardOptionalBatches()).isGreaterThan(batches);
 		assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded()).isEqualTo(decoded);
 	}
 
-	private List<String> groupedRootRows(String query, boolean bindRoot) {
+	private List<String> groupedRootRows(String query, boolean bindRoot, boolean forceWildcard) {
 		try (RepositoryConnection connection = repository.getConnection()) {
-			SailTupleQuery prepared = wildcardQuery(connection, query);
+			SailTupleQuery prepared = forceWildcard ? wildcardQuery(connection, query)
+					: (SailTupleQuery) connection.prepareTupleQuery(query);
 			if (bindRoot) {
 				prepared.setBinding("root", connection.getValueFactory().createIRI(NS, "s2"));
 			}
@@ -3020,6 +3021,61 @@ class LmdbNativeWildcardPredicateBatchTest {
 					.map(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
 					.sorted()
 					.toList();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?root ?q ?x }",
+			"VALUES ?root { ex:s1 ex:s2 } ?root ?q ?x",
+			"?root ?q ?x VALUES ?root { ex:s1 ex:s2 }",
+			"VALUES ?root { ex:s1 ex:s2 ex:s2 UNDEF } OPTIONAL { ?root ?q ?x }",
+			"VALUES ?root { ex:s1 ex:s2 ex:s2 UNDEF } ?root ?q ?x",
+			"VALUES ?root { ex:s1 ex:s2 ex:s2 UNDEF }",
+			"VALUES ?root { ex:s1 ex:s2 } ex:s1 ?q ?x",
+			"ex:s1 ?p ?o . VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?root ?q ?x }",
+			"VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?root ?q ?x FILTER(sameTerm(?root, ex:s2)) }",
+			"VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?root ex:common ?x }",
+			"VALUES ?root { ex:s1 ex:s2 } ?root ex:common ?x",
+			"VALUES ?root { ex:s1 ex:s2 } ?root ?q ?x FILTER(sameTerm(?root, ex:s2))",
+			"VALUES ?root { ex:s1 ex:s2 } { SELECT ?x WHERE { ?root ?q ?x } }",
+			"VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?x ?q ?root }",
+			"VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?root ?q ?x } FILTER(!BOUND(?x))"
+	})
+	void apiValuesConflict(String body, @TempDir File dataDir) {
+		open(dataDir);
+		boolean bindRoot = !body.contains("sameTerm");
+		for (String shape : List.of("SELECT ?root", "SELECT ?root (COUNT(*) AS ?count)",
+				"SELECT (COUNT(*) AS ?count)")) {
+			String query = "PREFIX ex: <" + NS + "> " + shape + " WHERE { " + body + " }"
+					+ (shape.startsWith("SELECT ?root (") ? " GROUP BY ?root" : "");
+			System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+			List<String> generic = groupedRootRows(query, bindRoot, false);
+			System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+			assertThat(groupedRootRows(query, bindRoot, false)).as(query).containsExactlyElementsOf(generic);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+			"'VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?root ?q ?x }', true",
+			"'VALUES ?root { ex:s2 ex:s2 UNDEF } OPTIONAL { ?root ?q ?x }', false",
+			"'VALUES ?root { ex:s1 ex:s2 } ex:s1 ?q ?x', false",
+			"'VALUES ?root { ex:s1 ex:s2 } { SELECT ?x WHERE { ?root ?q ?x } }', false"
+	})
+	void onlyConflictingVisibleValuesRequireGenericRoot(String body, boolean conflict, @TempDir File dataDir) {
+		open(dataDir);
+		String query = "PREFIX ex: <" + NS + "> SELECT ?root (COUNT(*) AS ?count) WHERE { " + body
+				+ " } GROUP BY ?root";
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+		List<String> generic = groupedRootRows(query, true, false);
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		long before = KernelExecutionTestAccess.hostedGenericCompiles();
+		assertThat(groupedRootRows(query, true, false)).containsExactlyElementsOf(generic);
+		assertThat(KernelExecutionTestAccess.hostedGenericCompiles() > before).isEqualTo(conflict);
+		if (conflict) {
+			assertThat(generic).containsExactly("count=8|root=" + NS + "s2");
+			assertThat(groupedRootRows(query, true, true)).containsExactlyElementsOf(generic);
 		}
 	}
 
