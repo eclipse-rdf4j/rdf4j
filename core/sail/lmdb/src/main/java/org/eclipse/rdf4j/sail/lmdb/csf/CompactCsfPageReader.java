@@ -940,7 +940,9 @@ class CompactCsfPageReader {
 		if (fromOrdinal < 0 || fromOrdinal > rowQuads) {
 			throw new IllegalArgumentException("fromOrdinal out of range");
 		}
-		int fiberContextStart = contextStart(rowFiberStart);
+		if (fromOrdinal == rowQuads) {
+			return rowQuads;
+		}
 		int neighborTailStart = rowFiberStart - rowIndex;
 		long currentNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
 		int ordinal = 0;
@@ -959,19 +961,19 @@ class CompactCsfPageReader {
 			int neighborCmp = Long.compareUnsigned(currentNeighbor, neighbor);
 			if (neighborCmp < 0 || end <= fromOrdinal) {
 				ordinal = end;
-				fiberContextStart += contexts;
 				continue;
 			}
 			decodedFiber = fiber;
 			decodedNeighbor = currentNeighbor;
-			if (neighborCmp > 0) {
+			// Zero is the unsigned minimum, including when the clip falls inside this fiber.
+			if (neighborCmp > 0 || context == 0) {
 				return Math.max(ordinal, fromOrdinal);
 			}
 			int startContext = Math.max(0, fromOrdinal - ordinal);
 			long currentContext = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
 					? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 					: PackedLongVector.nativeGet(firstContextsAddress(), fiber);
-			int contextTailStart = fiberContextStart - fiber;
+			int contextTailStart = contexts == 1 ? 0 : contextStart(rowFiberStart) + ordinal - fiber;
 			for (int c = 0; c < contexts; c++) {
 				if (poll != null && (c & 255) == 0) {
 					poll.run();
@@ -984,7 +986,6 @@ class CompactCsfPageReader {
 				}
 			}
 			ordinal = end;
-			fiberContextStart += contexts;
 		}
 		return rowQuads;
 	}

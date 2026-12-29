@@ -18,6 +18,42 @@ import org.junit.jupiter.api.Test;
 
 class CompactCsfLowerBoundTest {
 	@Test
+	void zeroContextAndExhaustedSeeksSkipContextTails() {
+		var data = new CsfPageData();
+		data.beginRow(130);
+		data.appendPair(neighbor(0), 0, true);
+		data.appendPair(neighbor(0), 130, false);
+		data.endRow();
+		data.beginRow(258);
+		data.appendPair(neighbor(1), 130, true);
+		data.appendPair(neighbor(1), 258, false);
+		for (int i = 0; i < 513; i++) {
+			data.appendPair(neighbor(2), neighbor(i), i == 0);
+		}
+		data.appendPair(neighbor(3), 0, true);
+		data.endRow();
+		var page = new CompactCsfPageEncoder().tryEncode(data, false, 17);
+		long address = UnsafeAccess.allocateZeroed(page.capacity() + PackedLongVector.READ_TAIL_PADDING);
+		try {
+			UnsafeAccess.copyFromArray(page.bytes(), 0, address, page.bytes().length);
+			var reader = new CompactCsfPageReader(address);
+			int[] polls = new int[3];
+			assertThat(reader.lowerBound(1, 514, neighbor(2), 0, () -> polls[0]++)).isEqualTo(514);
+			assertThat(reader.lowerBound(1, 516, neighbor(2), 1, () -> polls[1]++)).isEqualTo(516);
+			// A real context tie still reads the last delta and polls through the long fiber.
+			assertThat(reader.lowerBound(1, 0, neighbor(2), neighbor(512), () -> polls[2]++)).isEqualTo(514);
+			assertThat(reader.lowerBound(1, 0, neighbor(2), -1L)).isEqualTo(515);
+			assertThat(reader.lowerBound(1, 515, neighbor(2), 0)).isEqualTo(515);
+			assertThat(reader.lowerBound(1, 0, neighbor(2), 0)).isEqualTo(2);
+			assertThatThrownBy(() -> reader.lowerBound(1, 517, neighbor(2), 0))
+					.isInstanceOf(IllegalArgumentException.class);
+			assertThat(polls).as("clipped zero context, exhausted row, context tie").containsExactly(1, 0, 4);
+		} finally {
+			UnsafeAccess.free(address);
+		}
+	}
+
+	@Test
 	void seeksRespectContextTiesAndClippedTailsAcrossRebinds() {
 		var reader = new CompactCsfPageReader();
 		// Replace a page at the same address only after releasing its previous binding.
