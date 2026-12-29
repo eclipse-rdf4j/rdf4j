@@ -189,7 +189,7 @@ export class RdfExplorer {
           return await query(q, combined, bindings);
         } catch (error) {
           if (timeout.aborted && !signal?.aborted)
-            throw new QueryFailure("Metadata query timed out.", 408);
+            throw new QueryFailure("The repository did not answer within 20 seconds.", 408);
           throw error;
         }
       }, signal);

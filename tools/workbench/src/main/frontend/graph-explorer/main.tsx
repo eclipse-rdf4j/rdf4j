@@ -169,7 +169,14 @@ export function mount(outlet: HTMLElement, ctx?: GraphRouteContext): GraphExplor
       // any persistent scope, keeping these supported entry points identical to an ordinary Graph navigation.
       void resolveServerIdentity(graphEndpoint(basePath, repositoryId), controller.signal)
         .then(identity => { if (!controller.signal.aborted) renderExplorer(identity); })
-        .catch(error => { if (!controller.signal.aborted) root.render(<p className="workbench-empty">{error.message}</p>); });
+        .catch(error => {
+          if (!controller.signal.aborted) root.render(
+            <div className="workbench-empty" role="alert">
+              <p>{error.message}</p>
+              <button type="button" onClick={renderRoute}>Retry</button>
+            </div>,
+          );
+        });
     } else {
       root.render(<p className="workbench-empty">Choose a repository to explore it as a graph.</p>);
     }

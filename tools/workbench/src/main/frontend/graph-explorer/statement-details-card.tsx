@@ -196,7 +196,7 @@ export function StatementDetailsCard({
         </dl>
       ) : null}
       {details.status === "loading" ? <p className="statement-details-note" aria-live="polite">Loading…</p> : null}
-      {details.status === "failed" ? <p className="statement-details-note">The statement's details could not be loaded.</p> : null}
+      {details.status === "failed" ? <p className="statement-details-note is-error" role="alert">The statement's details could not be loaded.</p> : null}
       {details.status === "ready" && details.unnamed ? (
         <p className="statement-details-note">
           This statement involves a blank node, so statements about it cannot be looked up.

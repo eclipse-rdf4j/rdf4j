@@ -190,3 +190,47 @@ test('no animation where motion is to be reduced', async ({ page }) => {
     await page.waitForTimeout(300);
     expect(await animations()).toEqual([]);
 });
+
+test('the Graph menu item pulses and has a blue dot until the graph is opened', async ({ page }) => {
+    await explore(page, 'alice');
+    const item = page.locator('#navigation').getByRole('link', { name: 'Graph', exact: true });
+    const dot = item.locator('.workbench-nav-news');
+    await expect(dot).toHaveCount(0);
+    const animations = await recordAnimations(item);
+    await page.locator('#explore-resource-card').getByRole('button', { name: 'Add to graph' }).first().click();
+    await expect(dot).toBeVisible();
+    await expect.poll(animations).toContain('workbench-graph-added-ring');
+    await expect(item).toHaveAccessibleDescription('New in the graph');
+    const [red, green, blue] = await dot.evaluate((element) => getComputedStyle(element).backgroundColor.match(/\d+/g).map(Number));
+    expect(blue).toBeGreaterThan(Math.max(red, green) + 40);
+
+    // On other pages, and after a reload, it is still there.
+    await page.locator('#navigation').getByRole('link', { name: 'Namespaces', exact: true }).click();
+    await waitForRoute(page, 'namespaces');
+    await expect(dot).toBeVisible();
+    await page.reload();
+    await waitForRoute(page, 'namespaces');
+    await expect(dot).toBeVisible();
+
+    await item.click();
+    await waitForRoute(page, 'graph');
+    await expect(dot).toHaveCount(0);
+    await expect(page.locator('.graph-explorer .graph-node').first()).toBeAttached({ timeout: 30000 });
+    await page.locator('#navigation').getByRole('link', { name: 'Namespaces', exact: true }).click();
+    await waitForRoute(page, 'namespaces');
+    await expect(dot, 'the graph has been seen').toHaveCount(0);
+});
+
+test('on a phone the dot is on the menu button, and another tab that opens the graph takes it away', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 780 });
+    await explore(page, 'bob');
+    await page.getByRole('button', { name: 'Add to graph' }).first().click();
+    await expect(page.locator('#workbench-menu-button .workbench-nav-news')).toBeVisible();
+    await page.locator('#workbench-menu-button').click();
+    await expect(page.locator('#workbench-menu-sheet-nav .workbench-nav-news')).toBeVisible();
+
+    const other = await page.context().newPage();
+    await openPage(other, 'graph');
+    await expect(other.locator('.graph-explorer .graph-node').first()).toBeAttached({ timeout: 30000 });
+    await expect(page.locator('.workbench-nav-news')).toHaveCount(0);
+});

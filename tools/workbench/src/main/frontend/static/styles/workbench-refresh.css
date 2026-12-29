@@ -19,6 +19,7 @@
 	--workbench-selected: #def3fb;
 	--workbench-teal: var(--workbench-primary);
 	--workbench-teal-dark: var(--workbench-primary-hover);
+	--workbench-news: #2563eb;
 	--workbench-danger: #b42318;
 	--workbench-danger-surface: #fff1f0;
 	--workbench-danger-hover: #912018;
@@ -2577,6 +2578,28 @@ body.workbench-body .workbench-nav-activity[data-activity="running"] {
 
 body.workbench-body .workbench-nav-activity[data-activity="ready"] {
 	background: var(--workbench-primary);
+}
+
+/* Something added on another page waits in the graph: a dot at the end of the Graph item, and on the button that opens
+   the menu on narrow screens, until the Graph page is opened. */
+body.workbench-body .workbench-nav-news {
+	flex: none;
+	width: 8px;
+	height: 8px;
+	margin-left: auto;
+	border-radius: 50%;
+	background: var(--workbench-news);
+}
+
+body.workbench-body .workbench-menu-button {
+	position: relative;
+}
+
+body.workbench-body .workbench-menu-button > .workbench-nav-news {
+	position: absolute;
+	top: 5px;
+	right: 5px;
+	box-shadow: 0 0 0 2px var(--workbench-surface);
 }
 
 @keyframes workbench-nav-activity-spin {
@@ -5490,6 +5513,7 @@ html[data-theme="dark"] {
 	--workbench-selected: #15323d;
 	--workbench-teal: var(--workbench-primary);
 	--workbench-teal-dark: var(--workbench-primary-hover);
+	--workbench-news: #6ea8fe;
 	--workbench-danger: #ff7c73;
 	--workbench-danger-surface: #391b1b;
 	--workbench-danger-hover: #ff9a93;

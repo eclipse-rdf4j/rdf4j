@@ -230,6 +230,39 @@ namespace workbench {
             button.addEventListener('animationend', over);
         }
 
+        /** The menu says when something waits for the Graph page (workbench.views): drawn again when that changes. */
+        function menuChanged(): void {
+            var views: any = (workbench as any).views;
+            if (views && typeof views.refreshShell === 'function') {
+                views.refreshShell();
+            }
+        }
+
+        /** Something was added on this page: the menu marks its Graph item, which answers as the button does. */
+        function tellMenu(): void {
+            menuChanged();
+            if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+                return;
+            }
+            var marks: any = document.querySelectorAll('.workbench-nav-news');
+            for (var index = 0; index < marks.length; index++) {
+                var item = marks[index].closest('a, button');
+                // The menu that is not shown (the sidebar on a phone) would play it when it is.
+                if (item && item.getClientRects().length) {
+                    celebrate(item);
+                }
+            }
+        }
+
+        // Another tab adds something, or takes what waits because its Graph page opened.
+        if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+            window.addEventListener('storage', (event: any) => {
+                if (event && (event.key === null || String(event.key).indexOf(STORAGE_PREFIX) === 0)) {
+                    menuChanged();
+                }
+            }, false);
+        }
+
         interface Notices {
             show(options: { message: string; actionLabel?: string; actionHref?: string }): any;
         }
@@ -246,12 +279,16 @@ namespace workbench {
          * Queues additions as `add` does and, when they are queued, says so in a notice that offers the way to the
          * Graph page (workbench.toast): every "Add to graph" on a Workbench page goes through here, so each confirms
          * what it did and none leaves the user looking for the graph. `what` names what was added ("this resource and
-         * its neighbours"). Returns how many additions are waiting, 0 when nothing could be queued.
+         * its neighbours"). The menu's Graph item pulses and keeps a dot until that page is opened. Returns how many
+         * additions are waiting, 0 when nothing could be queued.
          */
         export function addAndTell(context: GraphContext, entries: GraphAddition | GraphAddition[], what: string,
                                    storage?: QueueStorage | null, notices?: Notices | null): number {
             var waiting = add(context, entries, storage);
             var toast: Notices = notices === undefined ? (workbench as any).toast : notices;
+            if (waiting > 0) {
+                tellMenu();
+            }
             if (waiting > 0 && toast && typeof toast.show === 'function') {
                 dismissNotice = toast.show({ message: notice(what, waiting), actionLabel: 'Go to graph', actionHref: graphUrl(context) });
             }

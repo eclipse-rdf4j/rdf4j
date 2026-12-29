@@ -1096,6 +1096,13 @@ namespace workbench {
                 ? page.activity(context.repositoryId || '', context.serverIdentity, context.basePath, context.serverUser) : '';
         }
 
+        /** Whether something added on other pages waits for the repository's Graph page, which is not the page shown. */
+        function graphHasNews(context: ViewContext, active: string): boolean {
+            const additions: any = (workbench as any).graphAdditions;
+            return active !== 'graph' && !!additions && typeof additions.pending === 'function'
+                && additions.pending(graphContext(context)).length > 0;
+        }
+
         function navigationItem(runtime: LitRuntime, context: ViewContext, info: any, item: any,
                                 active: string, idPrefix: string): any {
             const h = runtime.html;
@@ -1105,6 +1112,8 @@ namespace workbench {
             // The Query item says when a query runs on, or has finished, out of sight; its name stays "Query".
             const activity = id === 'query' && active !== 'query' ? queryActivity(context) : '';
             const activityId = idPrefix + '-query-activity';
+            const news = id === 'graph' && graphHasNews(context, active);
+            const newsId = idPrefix + '-graph-news';
             const unavailable = disabledReason(item, info);
             return h`<li class=${active === id ? 'current' : ''}>
                 ${unavailable
@@ -1112,12 +1121,13 @@ namespace workbench {
                         title=${unavailable}>${icon(runtime, item.icon || item['menu-item-icon'] || id)}${label}</span>`
                     : h`<a href=${href} data-workbench-nav-href=${href}
                         aria-current=${active === id ? 'page' : 'false'}
-                        aria-describedby=${activity ? activityId : runtime.nothing}>
+                        aria-describedby=${activity ? activityId : news ? newsId : runtime.nothing}>
                         ${icon(runtime, item.icon || item['menu-item-icon'] || id)}${label}${activity
                             ? h`<span class="workbench-nav-activity" data-activity=${activity} aria-hidden="true"></span>`
-                            : ''}
+                            : ''}${news ? h`<span class="workbench-nav-news" aria-hidden="true"></span>` : ''}
                     </a>${activity ? h`<span id=${activityId} class="workbench-visually-hidden">${
-                        activity === 'running' ? 'Query running' : 'Results ready'}</span>` : ''}`}
+                        activity === 'running' ? 'Query running' : 'Results ready'}</span>` : ''}${news
+                        ? h`<span id=${newsId} class="workbench-visually-hidden">New in the graph</span>` : ''}`}
             </li>`;
         }
 
@@ -1238,7 +1248,8 @@ namespace workbench {
                 <span class="workbench-contextbar__spacer"></span>
                 <button id="workbench-menu-button" class="workbench-action workbench-action--ghost workbench-action--icon workbench-menu-button"
                         type="button" aria-haspopup="dialog" aria-controls="workbench-menu-sheet"
-                        aria-label="Menu" title="Menu">${icon(runtime, 'menu')}</button>
+                        aria-label="Menu" title="Menu">${icon(runtime, 'menu')}${graphHasNews(context, active)
+                            ? h`<span class="workbench-nav-news" aria-hidden="true"></span>` : ''}</button>
             </header>`;
         }
 
