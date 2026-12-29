@@ -39,6 +39,11 @@ public final class DirtyWriterTestAccess {
 		return store.getBackingStore().directAdjacencyStore().writeTransactionBlocksAdjacency();
 	}
 
+	/** How often a writer under isolation NONE has committed a part of its transaction, for example by a flush. */
+	public static long noneCheckpoints(LmdbStore store) {
+		return store.getBackingStore().noneIngestionMetrics().checkpoints();
+	}
+
 	/** Opens the explicit statements. The dataset implements the native query source, and the caller closes it. */
 	public static SailDataset openSnapshot(LmdbStore store) {
 		return store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);

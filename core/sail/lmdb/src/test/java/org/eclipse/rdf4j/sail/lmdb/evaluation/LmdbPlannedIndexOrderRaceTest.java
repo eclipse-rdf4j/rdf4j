@@ -25,6 +25,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -189,31 +190,44 @@ class LmdbPlannedIndexOrderRaceTest {
 		open("spoc,posc", PREDICATE_OBJECT_PAIRS);
 		String query = "SELECT DISTINCT ?p ?o WHERE { ?s ?p ?o }";
 		List<String> expected = reference(query);
+		CountDownLatch removed = new CountDownLatch(1);
 		CountDownLatch release = new CountDownLatch(1);
 		AtomicInteger raced = new AtomicInteger();
+		AtomicReference<Boolean> dirtyAtFirstScan = new AtomicReference<>();
 		try (var executor = Executors.newSingleThreadExecutor();
 				SailRepositoryConnection reader = repository.getConnection()) {
 			reader.begin(IsolationLevels.SNAPSHOT);
 			assertThat(reader.hasStatement(null, null, null, true)).isTrue();
+			long checkpoints = DirtyWriterTestAccess.noneCheckpoints(store);
 			Future<?> writer = executor.submit(() -> {
 				try (SailRepositoryConnection connection = repository.getConnection()) {
 					connection.begin(IsolationLevels.NONE);
-					connection.remove(F.createIRI(EX, "s2"), null, null);
-					connection.getSailConnection().flush();
+					try {
+						// NONE writes this into the open native transaction at once. A flush would commit it.
+						connection.remove(F.createIRI(EX, "s2"), null, null);
+					} finally {
+						removed.countDown();
+					}
 					assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
 					connection.rollback();
 				}
 				return null;
 			});
 			try {
-				awaitWriterState(true);
+				assertThat(removed.await(30, TimeUnit.SECONDS)).as("the writer finished its removal").isTrue();
+				assertThat(DirtyWriterTestAccess.writerBlocksAdjacency(store)).as("the writer must be dirty").isTrue();
+				assertThat(DirtyWriterTestAccess.noneCheckpoints(store)).as("the writer committed nothing")
+						.isEqualTo(checkpoints);
 				List<String> actual = DirtyWriterTestAccess.observingOrderedScans(store, exact -> {
+					// This thread holds the read lock of the reader's dataset. The rollback does not wait for it.
+					dirtyAtFirstScan.compareAndSet(null, DirtyWriterTestAccess.writerBlocksAdjacency(store));
 					release.countDown();
-					awaitWriterState(false);
+					awaitEndOfWriter();
 					if (exact) {
 						raced.incrementAndGet();
 					}
 				}, () -> evaluate(reader, query, "orderedDistinct"));
+				assertThat(dirtyAtFirstScan).as("the writer was dirty until the first ordered scan").hasValue(true);
 				assertThat(raced).as("ordered scans of a snapshot that the adjacency serves").hasPositiveValue();
 				assertThat(actual).isEqualTo(expected);
 			} finally {
@@ -221,6 +235,11 @@ class LmdbPlannedIndexOrderRaceTest {
 				writer.get(30, TimeUnit.SECONDS);
 				reader.rollback();
 			}
+		}
+		String all = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertThat(evaluate(connection, all, null)).as("the rollback of the writer kept every statement")
+					.isEqualTo(reference(all));
 		}
 	}
 
@@ -443,10 +462,11 @@ class LmdbPlannedIndexOrderRaceTest {
 				quad[TripleIndex.OBJ_IDX], Math.max(0L, quad[TripleIndex.CONTEXT_IDX]) });
 	}
 
-	private void awaitWriterState(boolean dirty) {
+	/** The end of the writer lasts, so it can be polled for. That a writer is dirty must be asserted instead. */
+	private void awaitEndOfWriter() {
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-		while (DirtyWriterTestAccess.writerBlocksAdjacency(store) != dirty) {
-			assertThat(System.nanoTime()).as("the writer must become dirty=%s", dirty).isLessThan(deadline);
+		while (DirtyWriterTestAccess.writerBlocksAdjacency(store)) {
+			assertThat(System.nanoTime()).as("the writer must end").isLessThan(deadline);
 			Thread.onSpinWait();
 		}
 	}
