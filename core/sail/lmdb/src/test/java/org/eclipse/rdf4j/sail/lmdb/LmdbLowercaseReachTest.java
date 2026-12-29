@@ -35,6 +35,8 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+// Parallel range cuts can split the final page or shift the eight-page shard boundaries.
+@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 // Force the first-use scan even when a longer needle could drive a Unicode posting.
 @SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
@@ -133,6 +135,9 @@ class LmdbLowercaseReachTest {
 			db.add(item, label, VF.createLiteral("HEL-ЌА-MET-" + i, "en"));
 			db.add(item, type, VF.createIRI("urn:c"));
 		}
+		// Fence the final two labels against allocation reordering within the decoy transaction.
+		db.commit();
+		db.begin();
 		for (int i = 0; i < 2; i++) {
 			var item = VF.createIRI("urn:hit:" + i);
 			db.add(item, label, VF.createLiteral("A HeLmEt! Ж", "en"));

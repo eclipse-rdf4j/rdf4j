@@ -37,6 +37,8 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+// Parallel range cuts can split the final page or shift the eight-page shard boundaries.
+@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 // Force the first-use scan even when a longer needle could drive a Unicode posting.
 @SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
@@ -147,6 +149,9 @@ class LmdbLexicalLengthPruningTest {
 			var marker = VF.createIRI("urn:marker");
 			connection.add(VF.createIRI("urn:lower"), marker, marker);
 			connection.add(VF.createIRI("urn:scalar"), marker, marker);
+			// Fence the final two labels against allocation reordering within the decoy transaction.
+			connection.commit();
+			connection.begin();
 			var equal = VF.createLiteral(NEEDLE, "nb");
 			var item = VF.createIRI("urn:equal");
 			connection.add(item, mixed, equal);
@@ -168,6 +173,12 @@ class LmdbLexicalLengthPruningTest {
 			var domain = base.keyDomain(ordinal, plane);
 			pages = domain.pageCount();
 			assertThat(domain.keyCount()).isEqualTo(ROOTS + 2);
+			if (positive) {
+				var values = backing.valueStore();
+				for (var label : List.of(VF.createLiteral(NEEDLE, "nb"), VF.createLiteral("A Bergen title", "en"))) {
+					assertThat(domain.firstPageEndingAtOrAfter(values.getId(label))).isEqualTo(pages - 1);
+				}
+			}
 			assertThat(pages).isGreaterThan(64);
 			assertThat(domain.shardStartPage(pages - 1)).isPositive();
 			var facts = base.eager(ordinal, plane);

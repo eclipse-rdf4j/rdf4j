@@ -31,8 +31,9 @@ import org.lwjgl.system.MemoryUtil;
 final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDataReader<Boolean>,
 		Function<ValueStoreRecordVisitor.Record, Boolean> {
 	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk, <2 KiB scalar masks,
-	// 32 KiB of pairs, 128 KiB of trigrams, 512 B of lowercase scalars and room for the cursor.
-	static final long WORKER_BYTES = 289L << 10;
+	// 512 B of lowercase scalars and room for the cursor. IRI lanes never allocate pagePairs.
+	static final long IRI_WORKER_BYTES = 129L << 10;
+	static final long WORKER_BYTES = IRI_WORKER_BYTES + (160L << 10); // 32 KiB pairs and 128 KiB trigrams.
 	private static final int MAX_UNITS = 16 << 10;
 	// Short folds rarely need full page scratch. Keep the worst-case worker reservation even before growth.
 	private static final int INITIAL_UNITS = 256;

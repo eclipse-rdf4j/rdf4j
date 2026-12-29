@@ -22,6 +22,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -43,6 +44,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalScratchCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -75,7 +77,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	@RestoreSystemProperties
 	void mergesDistantPredicateRunsByDictionaryKey(int roots, boolean roomForLanes, boolean singleRootTail)
 			throws Exception {
-		sparseWindowUsage(roots, roomForLanes, singleRootTail, roomForLanes ? 8L << 20 : 400L << 10);
+		sparseWindowUsage(roots, roomForLanes, singleRootTail, roomForLanes ? 8L << 20 : 400L << 10, false);
 	}
 
 	private record SparseWindowUsage(long counters, long publication, long scratch) {
@@ -86,22 +88,25 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	@CsvSource({ "8192", "400" })
 	@SetSystemProperty(key = "rdf4j.query.breaker.warn.free.mb", value = "1")
 	void sparseLanesUseHeapWithoutConsumingAdjacencyOrPublicationRoom(long kib) throws Exception {
-		var direct = sparseWindowUsage(1, true, false, kib << 10);
-		var overlap = sparseWindowUsage(2, true, false, kib << 10);
-		assertThat(overlap.scratch()).isEqualTo(direct.scratch() + 2 * LmdbLexicalAccumulator.WORKER_BYTES);
-		assertThat(overlap.counters()).as("BUILD_COUNTERS while both lanes are live").isEqualTo(direct.counters());
-		assertThat(overlap.publication()).as("publication headroom while both lanes are live")
-				.isEqualTo(direct.publication());
+		for (boolean incoming : List.of(false, true)) {
+			var direct = sparseWindowUsage(1, true, false, kib << 10, incoming);
+			var overlap = sparseWindowUsage(2, true, false, kib << 10, incoming);
+			long lane = incoming ? LmdbLexicalAccumulator.WORKER_BYTES : LmdbLexicalAccumulator.IRI_WORKER_BYTES;
+			assertThat(overlap.scratch()).isEqualTo(direct.scratch() + 2 * lane);
+			assertThat(overlap.counters()).as("BUILD_COUNTERS while both lanes are live").isEqualTo(direct.counters());
+			assertThat(overlap.publication()).as("publication headroom while both lanes are live")
+					.isEqualTo(direct.publication());
+		}
 	}
 
 	@Test
 	@RestoreSystemProperties
 	void sparseLanesRespectHeapWarningEvenWithSpareAdjacencyRoom() throws Exception {
-		sparseWindowUsage(2, false, false, 8L << 20);
+		sparseWindowUsage(2, false, false, 8L << 20, false);
 	}
 
 	private static SparseWindowUsage sparseWindowUsage(int roots, boolean roomForLanes, boolean singleRootTail,
-			long budget) throws Exception {
+			long budget, boolean incoming) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(budget);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		var worker = mock(LmdbLexicalAccumulator.class, RETURNS_SELF);
@@ -114,8 +119,10 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		});
 		List<Long> order = new ArrayList<>();
 		long[] live = new long[2];
-		when(worker.acceptIri(anyLong())).thenAnswer(call -> {
-			if (order.isEmpty()) {
+		when(incoming ? worker.accept(anyLong(), eq(1L)) : worker.acceptIri(anyLong())).thenAnswer(call -> {
+			// Both literal planes own a histogram. Direct processing opens the second one only
+			// on its first row, whereas a merged window binds both before reading any row.
+			if (order.size() == (incoming ? 1 : 0)) {
 				live[0] = account.chargedBytes(MemoryKind.BUILD_COUNTERS);
 				live[1] = account.lexicalPublicationBytes();
 			}
@@ -124,36 +131,13 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		});
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
 		var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
-		when(base.keyDomain(0, 1)).thenReturn(empty);
-		when(base.keyDomain(0, 3)).thenReturn(empty);
+		when(base.keyDomain(0, incoming ? 0 : 1)).thenReturn(empty);
+		when(base.keyDomain(0, incoming ? 2 : 3)).thenReturn(empty);
 		long scratch;
 		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 2, 1, System.nanoTime())) {
 			for (int run = 0; run < 2; run++) {
-				long first = 1 + run;
-				var fragment = mock(ImmutablePagedQuadCsfIndex.class);
-				var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
-				when(fragment.predicateCount()).thenReturn(1);
-				when(fragment.pageCount()).thenReturn(3);
-				when(fragment.keyDomain(0, run * 2)).thenReturn(domain);
-				when(base.keyDomain(0, run * 2)).thenReturn(domain);
-				when(domain.pageCount()).thenReturn(3L);
-				when(domain.pageCursor(anyLong(), anyLong())).thenAnswer(call -> {
-					long[] page = { (long) call.getArgument(0) - 1 };
-					long limit = call.getArgument(1);
-					var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
-					when(cursor.advance()).thenAnswer(next -> ++page[0] < limit);
-					when(cursor.roots()).thenAnswer(row -> singleRootTail && page[0] == 2 ? 1 : roots);
-					when(cursor.kindQuads(true, ValueIds.TERM_KIND_IRI)).thenAnswer(row -> (long) cursor.roots());
-					when(cursor.quads()).thenAnswer(row -> (long) cursor.roots());
-					when(cursor.firstRoot())
-							.thenAnswer(row -> ValueIds.createId(ValueIds.T_URI, first + 20000 * page[0]));
-					when(cursor.rootAt(0)).thenAnswer(row -> cursor.firstRoot());
-					when(cursor.rootAt(1)).thenAnswer(row -> ValueIds.createId(ValueIds.T_URI,
-							first + 10000 + 20000 * page[0]));
-					when(cursor.lastRoot()).thenAnswer(row -> cursor.rootAt(cursor.roots() - 1));
-					return cursor;
-				});
-				coordinator.completed(run, run * 2, fragment, 0, System.nanoTime(), 0, 3, 3, 3, PREDICATE, PREDICATE);
+				int plane = 2 * run + (incoming ? 1 : 0);
+				addWindowRange(coordinator, base, run, plane, roots, singleRootTail, 1 + run, 20000);
 			}
 			coordinator.finish();
 			List<Long> expected = new ArrayList<>();
@@ -177,6 +161,93 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 		assertThat(account.lexicalPublicationBytes()).isZero();
 		return new SparseWindowUsage(live[0], live[1], scratch);
+	}
+
+	@RestoreSystemProperties
+	@ParameterizedTest
+	@CsvSource({ "true", "false" })
+	@SetSystemProperty(key = "rdf4j.query.breaker.warn.free.mb", value = "1")
+	void subjectLanesUpgradeOnceBeforeSparseLiteralReuse(boolean refuse) throws Exception {
+		long subjects = 2 * LmdbLexicalAccumulator.IRI_WORKER_BYTES;
+		long upgrade = 2 * LmdbLexicalAccumulator.WORKER_BYTES - subjects;
+		var account = spy(new LmdbAdjacencyMemoryAccount(8L << 20));
+		// Scratch reservations are separate from totalChargedBytes. Check each real refund.
+		var reservations = new ArrayList<LexicalScratchCharge>();
+		doAnswer(call -> {
+			long bytes = call.getArgument(0);
+			if (bytes != subjects && bytes != upgrade) {
+				return call.callRealMethod();
+			}
+			if (refuse && bytes == upgrade) {
+				return null;
+			}
+			var reservation = mock(LexicalScratchCharge.class, delegatesTo(call.callRealMethod()));
+			reservations.add(reservation);
+			return reservation;
+		}).when(account).tryReserveLexicalScratch(anyLong());
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var worker = mock(LmdbLexicalAccumulator.class, RETURNS_SELF);
+		when(snapshot.openWorker(any())).thenReturn(worker);
+		var order = new ArrayList<Long>();
+		when(worker.acceptIri(anyLong())).thenAnswer(call -> order.add(ValueIds.getValue(call.getArgument(0))));
+		when(worker.accept(anyLong(), eq(1L))).thenAnswer(call -> order.add(ValueIds.getValue(call.getArgument(0))));
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 4, 1, System.nanoTime())) {
+			// Alternate overlapping outgoing IRI and incoming literal pages in the same worker.
+			for (int plane = 0; plane < 4; plane++) {
+				long first = 1 + plane / 2 + (plane % 2) * 20000;
+				addWindowRange(coordinator, base, plane, plane, 2, false, first, 40000);
+			}
+			coordinator.finish();
+			var expected = new ArrayList<Long>();
+			for (long start = 0; start < 120000; start += 40000) {
+				expected.addAll(List.of(start + 1, start + 2, start + 10001, start + 10002));
+				// Refusal must leave the second literal page queued for single-page processing.
+				expected.addAll(List.of(start + 20001, start + (refuse ? 30001 : 20002),
+						start + (refuse ? 20002 : 30001), start + 30002));
+			}
+			assertThat(order).containsExactlyElementsOf(expected);
+			verify(account).tryReserveLexicalScratch(subjects);
+			verify(account).tryReserveLexicalScratch(upgrade);
+		}
+		assertThat(reservations).hasSize(refuse ? 1 : 2);
+		for (var reservation : reservations) {
+			verify(reservation).close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(account.lexicalPublicationBytes()).isZero();
+	}
+
+	private static void addWindowRange(LmdbLexicalBuildCoordinator coordinator, LmdbInMemoryAdjacencyIndex base,
+			int run, int plane, int roots, boolean singleRootTail, long first, int stride) {
+		boolean outgoing = LmdbAdjacencyPlane.isOutgoing(plane);
+		int type = outgoing ? ValueIds.T_URI : ValueIds.T_LITERAL;
+		int kind = outgoing ? ValueIds.TERM_KIND_IRI : ValueIds.TERM_KIND_LITERAL;
+		var fragment = mock(ImmutablePagedQuadCsfIndex.class);
+		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(fragment.predicateCount()).thenReturn(1);
+		when(fragment.pageCount()).thenReturn(3);
+		when(fragment.keyDomain(0, plane)).thenReturn(domain);
+		when(base.keyDomain(0, plane)).thenReturn(domain);
+		when(domain.pageCount()).thenReturn(3L);
+		when(domain.pageCursor(anyLong(), anyLong())).thenAnswer(call -> {
+			long[] page = { (long) call.getArgument(0) - 1 };
+			long limit = call.getArgument(1);
+			var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+			when(cursor.advance()).thenAnswer(next -> ++page[0] < limit);
+			when(cursor.roots()).thenAnswer(row -> singleRootTail && page[0] == 2 ? 1 : roots);
+			when(cursor.rootQuadCount(anyInt())).thenReturn(1L);
+			when(cursor.kindQuads(true, kind)).thenAnswer(row -> (long) cursor.roots());
+			when(cursor.quads()).thenAnswer(row -> (long) cursor.roots());
+			when(cursor.firstRoot())
+					.thenAnswer(row -> ValueIds.createId(type, first + stride * page[0]));
+			when(cursor.rootAt(0)).thenAnswer(row -> cursor.firstRoot());
+			when(cursor.rootAt(1)).thenAnswer(row -> ValueIds.createId(type,
+					first + 10000 + stride * page[0]));
+			when(cursor.lastRoot()).thenAnswer(row -> cursor.rootAt(cursor.roots() - 1));
+			return cursor;
+		});
+		coordinator.completed(run, plane, fragment, 0, System.nanoTime(), 0, 3, 3, 3, PREDICATE, PREDICATE);
 	}
 
 	private static long checkWindowAttribution(LmdbLexicalBuildCoordinator coordinator,

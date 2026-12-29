@@ -1017,7 +1017,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	// Sparse pages from different predicates can span the same large dictionary interval.
 	// Interleave the roots while preserving each page's order and independent decoder state.
-	// At most 36 MiB of charged accumulator state per worker, grown on demand. Keep dense
+	// Charge accumulator state on demand as overlapping inputs arrive. Keep dense
 	// streams separate so a dense page cannot split a group of overlapping sparse intervals.
 	private static final int MAX_LANES = 256;
 
@@ -1114,27 +1114,37 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		private final Lane[] heap = new Lane[MAX_LANES];
 		private final LexicalScratchCharge[] reservations = new LexicalScratchCharge[MAX_LANES];
 		private int capacity;
+		private int charges;
+		private long laneBytes = LmdbLexicalAccumulator.IRI_WORKER_BYTES;
 		private boolean full;
 		private int size;
 
 		// Charge only pages whose intervals actually overlap. A refused expansion leaves the
 		// next page in the heap and the worker can still use its previously admitted lanes.
-		private boolean grow() {
-			if (full || capacity == MAX_LANES) {
+		private boolean admitLane(boolean subjects) {
+			// Only pure outgoing IRI pages use subjectHeads. Once a sparse object window
+			// borrows these lanes, keep the full reservation until the arrays are released.
+			long nextBytes = subjects ? laneBytes : LmdbLexicalAccumulator.WORKER_BYTES;
+			if (size < capacity && nextBytes == laneBytes) {
+				return true;
+			}
+			if (full) {
 				return false;
 			}
-			int added = capacity == 0 ? 2 : 1;
-			long bytes = added * LmdbLexicalAccumulator.WORKER_BYTES;
+			int nextCapacity = Math.max(capacity, size + 1);
+			long bytes = nextCapacity * nextBytes - capacity * laneBytes;
 			var charge = account.tryReserveLexicalScratch(bytes);
 			if (charge == null) {
 				refusals++;
 				full = true;
 				return false;
 			}
-			reservations[capacity] = charge;
+			// The first charge covers two lanes, leaving a slot for the single upgrade.
+			reservations[charges++] = charge;
 			scratch += bytes;
 			peakScratch = Math.max(peakScratch, scratch);
-			capacity += added;
+			capacity = nextCapacity;
+			laneBytes = nextBytes;
 			return true;
 		}
 
@@ -1148,7 +1158,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			int width = queue == subjectHeads ? Math.min(queue.size(), MAX_LANES) : MAX_LANES;
 			long end = queue.peek().cursor.lastRoot();
 			chunks[size++] = nextChunk(queue);
-			while (size < width && !queue.isEmpty() && queue.peek().key <= end && (size < capacity || grow())) {
+			while (size < width && !queue.isEmpty() && queue.peek().key <= end && admitLane(queue == subjectHeads)) {
 				// An overlapping predicate can connect the current subjects to another page.
 				// Keep sparse object windows independent of these dense subject runs.
 				if (queue == subjectHeads) {
@@ -1222,7 +1232,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			Arrays.fill(heap, null);
 			Arrays.fill(chunks, null);
 			Arrays.fill(reservations, null);
-			size = capacity = 0;
+			size = capacity = charges = 0;
+			laneBytes = LmdbLexicalAccumulator.IRI_WORKER_BYTES;
 			full = false;
 			paused = true;
 			pausedAt = processed;
@@ -1258,7 +1269,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 			synchronized (LmdbLexicalBuildCoordinator.this) {
-				scratch -= capacity * LmdbLexicalAccumulator.WORKER_BYTES;
+				scratch -= capacity * laneBytes;
 			}
 			for (LexicalScratchCharge reservation : reservations) {
 				if (reservation != null) {
