@@ -469,6 +469,52 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	@Test
+	void pricesRepeatedTermsAgainstTheCompleteJoin(@TempDir File directory) {
+		withData(directory, "helm", "mint", 10, data -> {
+			for (int terms : List.of(2, 8, 9, 10)) {
+				var table = new StringBuilder("VALUES (?tag ?needle) { ");
+				for (int i = 0; i < terms; i++) {
+					table.append("('a' '")
+							.append(rareNeedle(i))
+							.append("') ('b' '")
+							.append(rareNeedle(i))
+							.append("') ");
+				}
+				// Nine disjoint lists still fit the total ID bound, ten do not.
+				String body = table + "} ?s <urn:medium> ?o . " + FILTER;
+				checkTermWork(data, body, terms, 450, terms < 10, false);
+				checkTermWork(data, body, terms, 450, terms < 10, true);
+				if (terms < 10) {
+					// Overlapping lists on 512 keys. A broad list must still lose even
+					// with duplicate payloads, regardless of the number of sibling lists.
+					checkTermWork(data, table + "} ?s <urn:width360> ?o . " + FILTER, terms, 360, true, false);
+					checkTermWork(data, table + "} ?s <urn:width450> ?o . " + FILTER, terms, 450, false, false);
+				}
+			}
+		});
+	}
+
+	private static void checkTermWork(Data data, String body, int terms, int hits, boolean postings, boolean count) {
+		String text = (count ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + " WHERE { " + body + " }";
+		var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate(); var reference = data.generic.prepareTupleQuery(text).evaluate()) {
+			var result = QueryResults.asList(rows);
+			assertThat(result).containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+			if (!count) {
+				assertThat(result).hasSize(2 * hits * terms);
+			}
+		}
+		String plan = query.explain(Explanation.Level.Telemetry).toJson();
+		if (postings) {
+			assertThat(plan).containsPattern("\"lexicalCandidateScansActual\"\\s*:\\s*" + terms + "\\b")
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*" + hits * terms + "\\b");
+		} else {
+			assertThat(plan).doesNotContain("lexicalCandidateScansActual");
+		}
+	}
+
+	@Test
 	void sharesPostingsForRepeatedUnselectedRequestEdges(@TempDir File directory) {
 		withData(directory, "helm", "mint", 65, data -> {
 			// Nine terms average two occurrences but one is a singleton. An average cannot certify reuse.
@@ -826,6 +872,19 @@ class LmdbValuesNeedlePayloadTest {
 				var a = vf.createIRI("urn:a");
 				var b = vf.createIRI("urn:b");
 				connection.begin();
+				if (terms == 10) {
+					for (int hits : List.of(360, 450)) {
+						var edge = vf.createIRI("urn:width" + hits);
+						for (int i = 0; i < 512; i++) {
+							String prefix = i < hits ? "zaa zab zac zad zae zaf zag zah zai " : "ordinary ";
+							connection.add(a, edge, vf.createLiteral(prefix + i, "en"));
+						}
+					}
+					var medium = vf.createIRI("urn:medium");
+					for (int i = 0; i < 4500; i++) {
+						connection.add(a, medium, vf.createLiteral(rareNeedle(i % 10) + " " + i, "en"));
+					}
+				}
 				for (int i = 0; i < 8192; i++) {
 					connection.add(vf.createIRI("urn:s" + (i % 32)), label, vf.createLiteral(i + "ordinary", "en"));
 				}

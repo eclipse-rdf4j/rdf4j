@@ -2264,15 +2264,24 @@ final class LmdbNativeLexicalCandidates {
 			double additional = prior.expected(residual);
 			boolean decodes = residual.expected(Feature.DECODED_ROW) > 0;
 			double scan = keys * (prior.coefficient(Feature.GENERATED_ROW) + additional);
+			// Do not open a stack of lists when setup alone costs a complete label scan.
+			double open = prior.coefficient(Feature.OPEN);
+			if (!(size * open < scan)) {
+				return false;
+			}
+			// The fallback evaluates the label/needle pairs. Price one generated row and
+			// residual per distinct joined term and key, ignoring duplicate payloads.
+			// Request preparation is shared, but no list may exceed its own scan price.
+			double remaining = size * scan;
 			if (sourcePlan instanceof PatternPlan) {
 				int probes = selected != null ? selected.rows.length : link == null ? size : Long.SIZE;
-				scan -= prior.coefficient(Feature.OPEN) + probes * prior.coefficient(Feature.ADJACENCY_PROBE)
+				remaining -= open + probes * prior.coefficient(Feature.ADJACENCY_PROBE)
 						+ Long.SIZE * prior.coefficient(Feature.GENERATED_ROW);
 				if (link != null) {
-					double edge = prior.coefficient(Feature.OPEN)
+					double edge = open
 							+ Long.SIZE * (prior.coefficient(Feature.ADJACENCY_PROBE)
 									+ prior.coefficient(Feature.GENERATED_ROW));
-					scan -= tail == null ? edge : 2 * edge;
+					remaining -= tail == null ? edge : 2 * edge;
 				}
 			}
 			// Extend only tables and plain request edges where every posting can be reused.
@@ -2319,13 +2328,11 @@ final class LmdbNativeLexicalCandidates {
 				if (!Union.valid(profile) || !smallPosting(profile) || profile.maximumIds() > capacity) {
 					return false;
 				}
-				double cost = Anchors.price(profile, additional, decodes) + prior.coefficient(Feature.OPEN);
-				if (!(cost < scan)) {
+				double cost = Anchors.price(profile, additional, decodes) + open;
+				if (!(cost < scan && cost < remaining)) {
 					return false;
 				}
-				if (size > MAX_TERMS) {
-					scan -= cost;
-				}
+				remaining -= cost;
 				capacity -= profile.maximumIds();
 				offers[i] = new Posting(recipe, profile);
 			}
