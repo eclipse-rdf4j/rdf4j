@@ -242,6 +242,15 @@ class LmdbCorrelatedNeedleTest {
 					() -> assertThat(countWork).containsPattern("predicatePostingCountsActual=1\\b"),
 					() -> assertThat(rowWork).contains("LEXICAL_CANDIDATES[direction=object-to-subject]"));
 
+			// The payload varies independently of the two search terms. Each helm row
+			// contributes three label statements and each quartz row contributes four.
+			StringBuilder table = new StringBuilder(" WHERE { VALUES (?tag ?needle) { ");
+			for (int i = 0; i < 65; i++) {
+				table.append('(').append(i).append(i % 2 == 0 ? " 'helm') " : " 'quar') ");
+			}
+			table.append("} ?s <urn:large> ?o FILTER(CONTAINS(LCASE(STR(?o)), ?needle)) }");
+			assertWork(check(actual, generic, count + table, 227), 2, 4);
+
 			// A long, simple plan literal absent from the dictionary. Compare the projected
 			// spelling and all repeated bindings, with the table written after the pattern.
 			String reversed = " WHERE { ?s <urn:large> ?o VALUES ?needle { 'helmet quartz' 'quar' 'helmet quartz' } "
@@ -306,7 +315,7 @@ class LmdbCorrelatedNeedleTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "reuse", "closeEarly", "missingLast", "cancelLast", "ordered", "limited",
-			"nineTerms", "tooManyRows", "feedbackCount", "feedbackOverflow" })
+			"nineTerms", "tooManyRows", "weightedValues", "weightedPayload", "feedbackCount", "feedbackOverflow" })
 	void opensOnlyCompleteNeedleTablesAndRefunds(String path) throws Exception {
 		var backing = mock(NativeLmdbQuerySource.class);
 		var lookup = mock(NativeLmdbQuerySource.NativeProbe.class);
@@ -320,17 +329,22 @@ class LmdbCorrelatedNeedleTest {
 		when(lookup.adjacency(11, false)).thenReturn(view);
 		var catalog = new PlanValueCatalog.Builder();
 		boolean overflow = path.equals("feedbackOverflow");
-		boolean count = overflow || path.equals("feedbackCount");
-		var entries = new ValuesRow[path.equals("nineTerms") ? 9 : path.equals("tooManyRows") ? 65 : count ? 5 : 3];
+		boolean payload = path.equals("weightedPayload");
+		boolean weighted = payload || path.equals("weightedValues");
+		boolean count = weighted || overflow || path.equals("feedbackCount");
+		var entries = new ValuesRow[path.equals("nineTerms") ? 9
+				: (weighted || path.equals("tooManyRows")) ? 65 : count ? 5 : 3];
 		for (int i = 0; i < entries.length; i++) {
 			String name = "needle" + (path.equals("nineTerms") ? i : i % 2);
-			entries[i] = new ValuesRow(new int[] { 2 }, new long[] { catalog.internConstant(Values.literal(name)) });
+			long term = catalog.internConstant(Values.literal(name));
+			entries[i] = payload ? new ValuesRow(new int[] { 3, 2 }, new long[] { 200 + i, term })
+					: new ValuesRow(new int[] { 2 }, new long[] { term });
 			when(metadata.lexicalPostings(11, name, false))
 					.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 0, 1, 0, 0));
 		}
-		var slots = Map.of("s", 0, "o", 1, "needle", 2);
+		var slots = payload ? Map.of("s", 0, "o", 1, "needle", 2, "tag", 3) : Map.of("s", 0, "o", 1, "needle", 2);
 		var layout = new NativeSlotLayout(slots, null);
-		layout.freeze(List.of("s", "o", "needle"));
+		layout.freeze(payload ? List.of("s", "o", "needle", "tag") : List.of("s", "o", "needle"));
 		var source = new SyntheticValueSource(backing, catalog.build());
 		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
@@ -345,7 +359,7 @@ class LmdbCorrelatedNeedleTest {
 				false, false);
 		int[] calls = new int[2];
 		var filter = new LmdbNativeCompiledBoolean(6L, input -> {
-			long expected = input.id(2) == entries[0].values[0] ? 101 : 102;
+			long expected = input.id(2) == entries[0].values[payload ? 1 : 0] ? 101 : 102;
 			assertThat(input.id(1)).as("owned list per needle").isEqualTo(expected);
 			calls[expected == 101 ? 0 : 1]++;
 			return count && expected == 102 ? LmdbNativeTruth.FALSE : LmdbNativeTruth.TRUE;
@@ -376,7 +390,9 @@ class LmdbCorrelatedNeedleTest {
 		when(view.neighborAt(8, 0)).thenReturn(42L);
 		long[] before = row.slots.clone();
 		boolean bypass = List.of("ordered", "limited", "nineTerms", "tooManyRows").contains(path);
-		if (path.equals("cancelLast")) {
+		if (weighted) {
+			assertThat(LmdbNativeLexicalCandidates.NeedleValues.count(join, row)).isEqualTo(BigInteger.valueOf(66));
+		} else if (path.equals("cancelLast")) {
 			assertThatThrownBy(() -> LmdbNativeLexicalCandidates.NeedleValues.open(join, row))
 					.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 							signal -> assertThat(row.cancellation.owns(signal)).isTrue());
@@ -420,8 +436,8 @@ class LmdbCorrelatedNeedleTest {
 			verify(view).find(101);
 			assertThat(calls).as("one residual evaluation per distinct needle and object").containsExactly(1, 1);
 			// Logical feedback includes both the graph weight and the VALUES multiplicity.
-			long passed = overflow ? Long.MAX_VALUE : count ? 6L : 3L;
-			long filtered = overflow ? Long.MAX_VALUE : count ? 10L : 0L;
+			long passed = overflow ? Long.MAX_VALUE : weighted ? 66L : count ? 6L : 3L;
+			long filtered = overflow ? Long.MAX_VALUE : weighted ? 160L : count ? 10L : 0L;
 			verify(statistics).recordFilterOutcome(target, passed, filtered);
 		}
 	}

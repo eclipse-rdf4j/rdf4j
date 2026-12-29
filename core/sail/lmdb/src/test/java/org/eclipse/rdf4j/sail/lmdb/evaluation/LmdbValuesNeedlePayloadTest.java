@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
 import java.util.List;
@@ -317,7 +316,8 @@ class LmdbValuesNeedlePayloadTest {
 			String last = "('mint' <urn:r2> 7 <urn:a>) ";
 			String full = "VALUES (?needle ?request ?tag ?team) { " + row.repeat(63) + last;
 			check(data, full + "} " + LABEL + FILTER, 255);
-			decline(data, full + row + "} " + LABEL + FILTER, 259);
+			// Row output needs a bit per occurrence, while COUNT only needs term weights.
+			check(data, full + row + "} " + LABEL + FILTER, 259, PostingUse.COUNT_ONLY);
 			String wide = "VALUES (?request ?tag ?needle ?a ?b) { "
 					+ "(<urn:r1> 'blue'@en 'helm' 1 2) (<urn:r2> 7 'mint' 3 4) } ";
 			decline(data, wide + LABEL + FILTER, 7);
@@ -449,14 +449,20 @@ class LmdbValuesNeedlePayloadTest {
 	}
 
 	private static void decline(Data data, String body, int expected) {
-		check(data, body, expected, false);
+		check(data, body, expected, PostingUse.NONE);
 	}
 
 	private static void check(Data data, String body, int expected) {
-		check(data, body, expected, true);
+		check(data, body, expected, PostingUse.BOTH);
 	}
 
-	private static void check(Data data, String body, int expected, boolean postings) {
+	private enum PostingUse {
+		NONE,
+		COUNT_ONLY,
+		BOTH
+	}
+
+	private static void check(Data data, String body, int expected, PostingUse postings) {
 		String where = " WHERE { " + body + " }";
 		var rows = (SailTupleQuery) data.actual.prepareTupleQuery("SELECT *" + where);
 		var count = (SailTupleQuery) data.actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
@@ -479,21 +485,24 @@ class LmdbValuesNeedlePayloadTest {
 		long end = NativeExpressionDomain.EVALUATIONS.get();
 		String rowPlan = rows.explain(Explanation.Level.Telemetry).toString();
 		String countPlan = count.explain(Explanation.Level.Telemetry).toString();
-		if (!postings) {
-			for (var plan : List.of(rowPlan, countPlan)) {
-				assertThat(plan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
-						"predicatePostingCountsActual=");
-			}
-			return;
+		if (postings == PostingUse.BOTH) {
+			assertThat(middle - start).as("SELECT residual checks").isEqualTo(4);
+			assertThat(rowPlan).containsPattern("lexicalCandidateScansActual=2\\b")
+					.containsPattern("lexicalCandidateIdsActual=4\\b")
+					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+		} else {
+			assertThat(rowPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
+					"predicatePostingCountsActual=");
 		}
-		assertAll(() -> assertThat(middle - start).as("SELECT residual checks").isEqualTo(4),
-				() -> assertThat(end - middle).as("COUNT residual checks").isEqualTo(4),
-				() -> assertThat(rowPlan).containsPattern("lexicalCandidateScansActual=2\\b")
-						.containsPattern("lexicalCandidateIdsActual=4\\b")
-						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]"),
-				() -> assertThat(countPlan).containsPattern("lexicalCandidateScansActual=2\\b")
-						.containsPattern("lexicalCandidateIdsActual=4\\b")
-						.containsPattern("predicatePostingCountsActual=1\\b"));
+		if (postings == PostingUse.NONE) {
+			assertThat(countPlan).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=",
+					"predicatePostingCountsActual=");
+		} else {
+			assertThat(end - middle).as("COUNT residual checks").isEqualTo(4);
+			assertThat(countPlan).containsPattern("lexicalCandidateScansActual=2\\b")
+					.containsPattern("lexicalCandidateIdsActual=4\\b")
+					.containsPattern("predicatePostingCountsActual=1\\b");
+		}
 	}
 
 	private record Data(RepositoryConnection actual, RepositoryConnection generic) {

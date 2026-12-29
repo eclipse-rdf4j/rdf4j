@@ -1508,7 +1508,7 @@ final class LmdbNativeLexicalCandidates {
 		private final NativeBooleanFilter filter;
 		private final int slot;
 		private final long[] terms = new long[MAX_TERMS];
-		// One bit per input row, except for a plain joined COUNT(*) where only the run weight matters.
+		// One bit per input row, except for a plain COUNT(*) where only the run weight matters.
 		private final boolean weightedRequests;
 		private final long[] occurrences = new long[MAX_TERMS];
 		private final int requestSlot;
@@ -1579,7 +1579,7 @@ final class LmdbNativeLexicalCandidates {
 			// Never move a left-side filter across a join to supply a missing binding.
 			if (input instanceof JoinPlan pair && pair.left instanceof PatternPlan pattern
 					&& pair.right instanceof FilterPlan right && right.arg instanceof ValuesPlan values) {
-				return open(pattern, values, null, null, right.filter, right.filterMask, row, false);
+				return open(pattern, values, null, null, right.filter, right.filterMask, row, countOnly);
 			}
 			if (!(input instanceof MultiJoinPlan join) || join.filters.length != 1) {
 				return null;
@@ -1587,9 +1587,7 @@ final class LmdbNativeLexicalCandidates {
 			var condition = join.filters[0];
 			var children = join.children;
 			if (children.length == 2) {
-				boolean weighted = countOnly && children[0] instanceof PatternPlan
-						&& children[1] instanceof PatternPlan;
-				return open(children[0], children[1], null, null, condition.filter, condition.mask, row, weighted);
+				return open(children[0], children[1], null, null, condition.filter, condition.mask, row, countOnly);
 			}
 			// Extra mandatory edges may bind payloads but neither filter operand.
 			if (children.length == 3 || children.length == 4) {
@@ -1690,7 +1688,8 @@ final class LmdbNativeLexicalCandidates {
 			}
 			if (source instanceof ValuesPlan values) {
 				if (values.exactFilterRewrite || !values.bindsAllSlotsEveryRow
-						|| values.rows.length == 0 || values.rows.length > Long.SIZE || Long.bitCount(produced) > 4) {
+						|| values.rows.length == 0 || (!weightedRequests && values.rows.length > Long.SIZE)
+						|| Long.bitCount(produced) > 4) {
 					return null;
 				}
 			} else if (!(source instanceof PatternPlan requests)
@@ -1703,7 +1702,8 @@ final class LmdbNativeLexicalCandidates {
 					|| !LmdbNativePageFilterCursor.eligible(pattern, filter, 1L << pattern.o.slot, row)) {
 				return null;
 			}
-			long payload = produced & ~needleMask;
+			// COUNT(*) never needs the independent payload columns. Keep only a weight per term.
+			long payload = weightedRequests ? 0 : produced & ~needleMask;
 			int requestSlot = payload == 0 ? -1 : Long.numberOfTrailingZeros(payload);
 			PatternPlan link = prefix instanceof PatternPlan edge ? edge : null;
 			ValuesPlan selected = prefix instanceof ValuesPlan table ? table : null;
@@ -1777,9 +1777,13 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
-		private boolean group(ValuesRow[] entries) {
-			int width = tails != null ? 4 : payloads != null ? 3 : requests != null ? 2 : 1;
+		private boolean group(ValuesPlan values) {
+			var entries = values.rows;
+			int width = Long.bitCount(values.producedMask);
 			for (int i = 0; i < entries.length; i++) {
+				if ((i & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
+					row.cursorCancellation().checkpointNow();
+				}
 				var entry = entries[i];
 				// Every row binds the full mask. Matching its width also rules out repeated slots.
 				if (entry.slots.length != width) {
@@ -1792,6 +1796,9 @@ final class LmdbNativeLexicalCandidates {
 						if (!addTerm(value, i)) {
 							return false;
 						}
+					} else if (weightedRequests) {
+						// The complete table and disjoint slot checks above prove independence.
+						continue;
 					} else if (key == requestSlot) {
 						requests[i] = value;
 					} else if (key == payloadSlot) {
@@ -1817,7 +1824,11 @@ final class LmdbNativeLexicalCandidates {
 				}
 				terms[size++] = id;
 			}
-			occurrences[term] |= 1L << occurrence;
+			if (weightedRequests) {
+				occurrences[term]++;
+			} else {
+				occurrences[term] |= 1L << occurrence;
+			}
 			return true;
 		}
 
@@ -2067,7 +2078,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0L);
 			if (keys <= 0 || !(sourcePlan instanceof ValuesPlan values
-					? group(values.rows)
+					? group(values)
 					: selected != null ? groupSelected((PatternPlan) sourcePlan, selected.rows)
 							: group((PatternPlan) sourcePlan, link, tail))) {
 				return false;
