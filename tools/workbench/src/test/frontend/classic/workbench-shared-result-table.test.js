@@ -239,6 +239,40 @@ test('"Add to graph" follows every IRI, calls its owner with the term and marks 
     table.dispose();
 });
 
+// The rows are drawn again on every scroll of a long result: what was added stays marked, on its own row only.
+test('a second click on "Add to graph" shows the resource in the graph, also after the rows are drawn again', async () => {
+    const workbench = loadWorkbench();
+    const rows = [[iri('http://example.org/a')], [iri('http://example.org/b')]];
+    const added = [];
+    const shown = [];
+    const { root, table } = standaloneTable(workbench, rows, ['subject'], {
+        layout: 'table',
+        addToGraph: term => added.push(term.value) > 0,
+        showInGraph: term => shown.push(term.value)
+    });
+    const click = index => root.querySelectorAll('.resource-add-to-graph')[index]
+        .dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+    await table.render();
+    click(0);
+    const button = root.querySelectorAll('.resource-add-to-graph')[0];
+    assert.equal(button.getAttribute('aria-label'), 'Show http://example.org/a in the graph');
+    assert.equal(button.getAttribute('title'), 'Show in graph');
+    click(0);
+    assert.deepEqual([added, shown], [['http://example.org/a'], ['http://example.org/a']]);
+
+    rows.reverse();
+    table.setShowDatatypes(false);
+    await table.render();
+    const again = root.querySelectorAll('.resource-add-to-graph');
+    assert.deepEqual(again.map(entry => entry.classList.contains('is-added')), [false, true],
+        'the mark follows the resource, not the row');
+    click(1);
+    click(0);
+    assert.deepEqual(added, ['http://example.org/a', 'http://example.org/b']);
+    assert.deepEqual(shown, ['http://example.org/a', 'http://example.org/a']);
+    table.dispose();
+});
+
 test('tables without a Graph page have no "Add to graph"', async () => {
     const workbench = loadWorkbench();
     const { root, table } = standaloneTable(workbench, [[iri('http://example.org/a')]], ['subject'], { layout: 'table' });

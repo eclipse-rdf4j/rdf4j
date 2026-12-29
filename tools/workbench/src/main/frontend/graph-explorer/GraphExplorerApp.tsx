@@ -124,6 +124,7 @@ import {
   pinchPanTransform,
   revealBox,
   revealBoxesIncrementally,
+  focusPoint,
   revealPoint,
   visibleArea,
   zoomTransformAt,
@@ -172,10 +173,20 @@ export type GraphExplorerProps = {
    */
   showMissingStatements?: boolean;
   uploadMissingStatements?: boolean;
+  /**
+   * The node the page is opened at (focusRequest): shown with its details once what other pages queued is drawn.
+   * `onFocusTaken` is called then.
+   */
+  focusNodeId?: string | null;
+  onFocusTaken?: () => void;
 };
 
 const EMPTY_LABEL_EVIDENCE: LabelEvidence = { properties: [], languages: [], complete: false };
 
+/** The page is opened at a node once nothing was laid out for this long (ms); a layout after measuring starts within it. */
+const FOCUS_SETTLE_DELAY = 220;
+/** The size, of the full one, that node is shown at least at: legible, with what is around it still in view. */
+const FOCUS_MINIMUM_SCALE = 0.6;
 /** What adding says when the graph has all of it already. */
 const ALREADY_IN_GRAPH = "Already in the graph.";
 /** What is said of an addition whose dialog was closed while it was on its way. */
@@ -231,7 +242,7 @@ function browserStorage() {
 
 export function GraphExplorerApp({
   basePath, repositoryId, serverIdentity, serverUser = "", limits, canUpload = false, repositoryWritable,
-  showMissingStatements = true, uploadMissingStatements = false,
+  showMissingStatements = true, uploadMissingStatements = false, focusNodeId, onFocusTaken,
 }: GraphExplorerProps) {
   const workspaceScope = repositoryScope(basePath, repositoryId, serverIdentity, serverUser);
   // This browser session's graph from before graphs were kept per user, brought along once.
@@ -3969,20 +3980,25 @@ export function GraphExplorerApp({
   const additionsIdleRef = useRef(additionsIdle);
   additionsIdleRef.current = additionsIdle;
   const takeAdditionsRef = useRef<() => void>(() => {});
+  /** Whether additions of other pages are on their way into the graph. */
+  const applyingAdditionsRef = useRef(false);
   useEffect(() => {
     if (!workspaceRestored) return;
     let stopped = false;
     let applying = false;
+    const setApplying = (value: boolean) => {
+      applying = applyingAdditionsRef.current = value;
+    };
     const take = () => {
       if (stopped || applying || !additionsIdleRef.current || document.visibilityState === "hidden") return;
       const additions = takeAdditions(basePath, repositoryId, undefined, serverIdentity, serverUser);
       if (!additions.length) return;
-      applying = true;
+      setApplying(true);
       void addFromWorkbenchRef.current(additions)
         .then((left) => returnAdditions(basePath, repositoryId, left, undefined, serverIdentity, serverUser))
         .catch(() => {})
         .finally(() => {
-          applying = false;
+          setApplying(false);
           take(); // what was queued meanwhile
         });
     };
@@ -4002,6 +4018,7 @@ export function GraphExplorerApp({
       stopped = true;
       // Leaving the page while additions load: they are interrupted and so handed back for the next Graph page.
       if (applying) invalidateAsyncRequests();
+      setApplying(false);
       takeAdditionsRef.current = () => {};
       window.removeEventListener("storage", onStorage);
       document.removeEventListener("visibilitychange", onVisible);
@@ -4902,6 +4919,56 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
   };
 
   revealNodeRef.current = revealNode;
+
+  /** The node the page was opened at, once its details are asked for: the view goes to it. */
+  const [centredNode, setCentredNode] = useState<{ nodeId: string } | null>(null);
+  /** Shows the node the page was opened at: its details, and the node in the middle at a size that can be read. */
+  const showRequestedNode = (nodeId: string) => {
+    if (!graphRef.current.nodes.some((node) => node.id === nodeId)) {
+      // Where adding it failed, the status says why already.
+      if (!statusRef.current) setStatus(`${compactTerm(nodeId, 60)} is not in the graph.`);
+      return;
+    }
+    setViewMode("graph");
+    selectNode(nodeId);
+    setCentredNode({ nodeId });
+  };
+  // Once the details card, which covers a part of the canvas, is drawn: the frame after it, when selectNode has moved
+  // the node out from under it.
+  useEffect(() => {
+    if (!centredNode) return;
+    const frame = window.requestAnimationFrame(() => {
+      const canvasId = collectionCanvasId(centredNode.nodeId, collectionProjectionRef.current);
+      const node = drawnGraphRef.current.nodes.find((candidate) => candidate.id === canvasId);
+      const canvas = canvasWrapRef.current?.getBoundingClientRect();
+      if (node?.x === undefined || node.y === undefined || !canvas) return;
+      const viewport = { width: GRAPH_WIDTH, height: GRAPH_HEIGHT };
+      const scale = Math.min(canvas.width / GRAPH_WIDTH, canvas.height / GRAPH_HEIGHT) || 1;
+      const area = visibleArea(canvas, detailsCardRef.current?.getBoundingClientRect() ?? null, viewport);
+      animateProgrammaticGraph(graphRef.current, focusPoint({ x: node.x, y: node.y }, transformRef.current, area, FOCUS_MINIMUM_SCALE / scale));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [centredNode, animateProgrammaticGraph]);
+  const showRequestedNodeRef = useRef(showRequestedNode);
+  showRequestedNodeRef.current = showRequestedNode;
+  const requestedNodeRef = useRef(focusNodeId ?? null);
+  // Not before the additions are drawn and the layout they started is done, which places the node and moves the view.
+  useEffect(() => {
+    const nodeId = requestedNodeRef.current;
+    if (!nodeId || !additionsIdle || isLayoutComputing || isLayoutAnimating) return;
+    let timer = 0;
+    const show = () => {
+      if (applyingAdditionsRef.current || layoutIntentRef.current) {
+        timer = window.setTimeout(show, FOCUS_SETTLE_DELAY);
+        return;
+      }
+      requestedNodeRef.current = null;
+      onFocusTaken?.();
+      showRequestedNodeRef.current(nodeId);
+    };
+    timer = window.setTimeout(show, FOCUS_SETTLE_DELAY);
+    return () => window.clearTimeout(timer);
+  }, [additionsIdle, isLayoutComputing, isLayoutAnimating, graph.revision, onFocusTaken]);
 
   /** Follow a link in the details card: show that node's details and bring it into view. */
   const focusLinkedNode = (nodeId: string) => {

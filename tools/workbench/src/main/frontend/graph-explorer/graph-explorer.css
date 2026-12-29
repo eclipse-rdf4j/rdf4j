@@ -688,6 +688,8 @@ html[data-theme="dark"] .graph-explorer {
 
 .graph-explorer #graph-explorer-app .is-working {
   color: var(--accent);
+  /* The point as far from each of the layout icon's three nodes, (12, 10.5) of 24: around the middle of its box it wobbles. */
+  transform-origin: 50% 43.75%;
   animation: menu-spinner 1.2s linear infinite;
 }
 

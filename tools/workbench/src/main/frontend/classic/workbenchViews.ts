@@ -928,12 +928,24 @@ namespace workbench {
             };
         }
 
+        /** What was added to the graph from each page that is or was shown, by the addition. */
+        const addedToGraph = new WeakMap<PageModel, { [addition: string]: boolean }>();
+
         /**
-         * An "Add to graph" button that queues `entry` for the repository's Graph page, says so in a notice with the
-         * way to that page (graphAdditions.addAndTell) and then turns into a link to it; nothing when the Graph page is
-         * unavailable. `label` says what it adds: "Add … to the graph".
+         * An attribute value that lit-html writes on every render. It leaves out one that is the same as the last it
+         * wrote; the button of addToGraphControl changes its own attributes when it is clicked, and its element may
+         * then be drawn for another row, whose value was the same before.
          */
-        function addToGraphControl(runtime: LitRuntime, context: ViewContext, entry: any, label: string,
+        function writtenAlways(value: string): any {
+            return { toString: () => value };
+        }
+
+        /**
+         * An "Add to graph" button that queues `entry` for the repository's Graph page and says so in a notice with the
+         * way to that page (graphAdditions.addAndTell). From then on it is marked and opens that page at what was added;
+         * nothing when the Graph page is unavailable. `label` says what it adds: "Add … to the graph".
+         */
+        function addToGraphControl(runtime: LitRuntime, model: PageModel, context: ViewContext, entry: any, label: string,
                                    compact: boolean): any {
             const h = runtime.html;
             const graph = graphContext(context);
@@ -941,27 +953,40 @@ namespace workbench {
                 return '';
             }
             const additions: any = (workbench as any).graphAdditions;
-            const add = (event: any) => {
-                const button = event && event.currentTarget;
-                const what = label.replace(/^Add /, '').replace(/ to the graph$/, '');
-                if (!additions.addAndTell(graph, entry, what) || !button || !button.ownerDocument) {
+            const added = addedToGraph.get(model) || {};
+            addedToGraph.set(model, added);
+            const key = JSON.stringify(entry);
+            const what = label.replace(/^Add /, '').replace(/ to the graph$/, '');
+            // A graph adds statements, which have no node of their own to show.
+            const shown = entry.kind === 'query' ? 'Open graph' : 'Show ' + what + ' in the graph';
+            const click = (event: any) => {
+                if (added[key]) {
+                    additions.open(graph, entry, event);
                     return;
                 }
-                const link = button.ownerDocument.createElement('a');
-                link.className = button.className + ' is-added';
-                link.setAttribute('href', additions.graphUrl(graph));
-                link.setAttribute('title', 'Added. Open the Graph page');
-                if (!compact) {
-                    link.textContent = 'Open graph';
+                if (!additions.addAndTell(graph, entry, what)) {
+                    return;
                 }
-                workbench.icons.decorateButton(link, 'graph', compact ? 'Added. Open the Graph page' : 'Open graph');
-                button.replaceWith(link);
+                added[key] = true;
+                const button = event && event.currentTarget;
+                if (button) {
+                    button.classList.add('is-added');
+                    button.setAttribute('title', shown);
+                    if (compact) {
+                        button.setAttribute('aria-label', shown);
+                    }
+                    additions.celebrate(button);
+                }
             };
+            const state = writtenAlways(added[key] ? 'is-added' : '');
+            const title = writtenAlways(added[key] ? shown : label);
             return compact
-                ? h`<button class="workbench-action workbench-action--ghost workbench-action--icon workbench-add-to-graph" type="button"
-                    aria-label=${label} title=${label} @click=${add}>${icon(runtime, 'graph')}</button>`
-                : h`<button class="workbench-action workbench-action--secondary workbench-add-to-graph" type="button"
-                    title=${label} @click=${add}>${icon(runtime, 'graph')}<span>Add to graph</span></button>`;
+                ? h`<button class="workbench-action workbench-action--ghost workbench-action--icon workbench-add-to-graph ${state}"
+                    type="button" aria-label=${title} title=${title} @click=${click}>${icon(runtime, 'graph')}</button>`
+                : h`<button class="workbench-action workbench-action--secondary workbench-add-to-graph ${state}"
+                    type="button" title=${title} @click=${click}>${icon(runtime, 'graph')}<span
+                    class="workbench-add-to-graph__add">Add to graph</span><span
+                    class="workbench-add-to-graph__show">Show in graph</span></button>`;
         }
 
         function pageEnabled(context: ViewContext, pageId: string): boolean {
@@ -1640,6 +1665,7 @@ namespace workbench {
                 const table = new stream.ResultTable(host, source, {
                     addToGraph: graph && typeof stream.addResourceToGraph === 'function'
                         ? (term: any, title?: string) => stream.addResourceToGraph(graph, term, title) : undefined,
+                    showInGraph: (term: any, event: any) => stream.showResourceInGraph(graph, term, event),
                     layout: presentation.layout,
                     wrap: presentation.wrap,
                     label: spec.label,
@@ -2604,9 +2630,9 @@ namespace workbench {
             const iri = term.kind === 'iri' && /^[A-Za-z][A-Za-z0-9+.-]*:[^<>"{}|^`\\\s]+$/.test(term.value)
                 ? '<' + term.value + '>' : '';
             const addition = !context || !iri ? '' : list.column === 'type'
-                ? addToGraphControl(runtime, context, { kind: 'node', term: iri }, 'Add ' + label + ' to the graph', true)
+                ? addToGraphControl(runtime, model, context, { kind: 'node', term: iri }, 'Add ' + label + ' to the graph', true)
                 : list.column === 'context'
-                    ? addToGraphControl(runtime, context, { kind: 'query', query: 'CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ' + iri
+                    ? addToGraphControl(runtime, model, context, { kind: 'query', query: 'CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ' + iri
                         + ' { ?s ?p ?o } } LIMIT 200' }, 'Add up to 200 statements from ' + label + ' to the graph', true)
                     : '';
             const href = resultExploreHref(term);
@@ -2955,7 +2981,7 @@ namespace workbench {
             const actions = isQueryable ? [
                 pageEnabled(context, 'query') ? h`<a class="workbench-action workbench-action--secondary explore-resource-card__query"
                     href=${'query?query=' + encodeURIComponent('SELECT * WHERE { ' + key + ' ?p ?o }')}>${icon(runtime, 'query')}<span>Query this resource</span></a>` : '',
-                addToGraphControl(runtime, context, { kind: 'resource', term: key },
+                addToGraphControl(runtime, model, context, { kind: 'resource', term: key },
                     'Add this resource and its neighbours to the graph', false)
             ].filter((action: any) => !!action) : [];
             return h`<section id="explore-resource-card" class="workbench-island explore-resource-card" aria-label="Explored resource">

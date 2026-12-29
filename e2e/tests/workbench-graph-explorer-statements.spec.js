@@ -98,7 +98,7 @@ async function openAliceGraph(page) {
     await page.goto(`${repositoryPageUrl(REPOSITORY_ID, 'explore')}?resource=${encodeURIComponent(`<${ALICE}>`)}`);
     await waitForRoute(page, 'explore');
     await page.getByRole('button', { name: 'Add to graph' }).first().click();
-    await page.getByRole('link', { name: 'Open graph' }).click();
+    await page.getByRole('button', { name: 'Show in graph' }).click();
     await waitForRoute(page, 'graph');
     const explorer = page.locator('.graph-explorer');
     await expect(explorer.locator('.graph-node').filter({ has: page.locator('text', { hasText: 'Bob' }) })).toBeAttached({ timeout: 30000 });
@@ -345,7 +345,7 @@ test('a click beside a link opens its statement, with the predicate and what is 
     await page.goto(`${repositoryPageUrl(REPOSITORY_ID, 'explore')}?resource=${encodeURIComponent(`<${ALICE}>`)}`);
     await waitForRoute(page, 'explore');
     await page.getByRole('button', { name: 'Add to graph' }).first().click();
-    await page.getByRole('link', { name: 'Open graph' }).click();
+    await page.getByRole('button', { name: 'Show in graph' }).click();
     await waitForRoute(page, 'graph');
     const explorer = page.locator('.graph-explorer');
     const node = (label) => explorer.locator('.graph-node').filter({ has: page.locator('text', { hasText: label }) }).first();
