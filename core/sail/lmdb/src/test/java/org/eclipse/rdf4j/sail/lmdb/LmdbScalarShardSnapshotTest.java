@@ -26,12 +26,73 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 
 class LmdbScalarShardSnapshotTest {
 	// Same high byte, last 12-bit slice and last group slice. Only the shard hash separates these.
 	private static final int LEFT = 0x07ff;
 	private static final int RIGHT = 0x07c6;
 	private static final long LIMIT = 1L << 20;
+
+	@Test
+	void splitBandsSurviveBasicAndMixedFullGroups(TestReporter reporter) throws IOException {
+		var base = base();
+		var domain = mock(KeyDomain.class);
+		when(domain.pageCount()).thenReturn(130L);
+		when(domain.shardStartPage(129)).thenReturn(65L);
+		when(base.keyDomain(0, 1)).thenReturn(domain);
+		when(base.csfBase().quadCount(0, 1)).thenReturn(130L);
+
+		var bytes = new ByteArrayOutputStream();
+		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
+		long charged;
+		try (var table = LmdbPageSummaries.create(2, account);
+				var out = new LmdbSnapshotOutput(bytes, OutputStream.nullOutputStream())) {
+			var prefixes = table.beginPrefixes(1, domain);
+			var masks = new long[68];
+			// No rejection at shard level. Force page slices to do the work.
+			Arrays.fill(masks, -1L);
+			for (int page = 0; page < 130; page++) {
+				var words = header(LEFT);
+				int tag = 0x1f800 | 128 | (1 << 28);
+				words[12] = (long) tag << 32;
+				if (page < 64) {
+					words[6] = 0; // BASIC, no group band words.
+				} else if (page == 128) {
+					// Promote the second full group, retaining the preceding 63 literals.
+					words = new long[13];
+					words[12] = 1;
+					tag = -1;
+				}
+				assertThat(table.install(1, 130, page, words, 0)).isTrue();
+				prefixes.add(page, masks, 0, tag);
+			}
+			checkSplitBands(table.plane(1), true);
+			table.writeSnapshot(out);
+			charged = account.totalChargedBytes();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		for (long budget : new long[] { charged, charged - 1 }) {
+			var target = new LmdbAdjacencyMemoryAccount(budget);
+			try (var in = input(bytes.toByteArray()); var restored = LmdbPageSummaries.readSnapshot(in, base, target)) {
+				assertThat(in.read()).isEqualTo(-1);
+				checkSplitBands(restored.plane(1), budget == charged);
+				reporter.publishEntry("budget=" + budget + ", retained=" + restored.bytes + ", image=" + bytes.size());
+				assertThat(restored.bytes).isEqualTo(target.totalChargedBytes());
+			}
+			assertThat(target.totalChargedBytes()).isZero();
+			assertThat(target.highWaterBytes()).isLessThanOrEqualTo(budget);
+		}
+	}
+
+	private static void checkSplitBands(LmdbPageSummaries.Plane plane, boolean admitted) {
+		for (int page = 0; page < 130; page++) {
+			assertThat(plane.prefixGap(page, LEFT, 1)).as("present at %s", page).isZero();
+			int expected = admitted && page != 128 ? 1 : 0;
+			assertThat(plane.prefixGap(page, 0x0801, 1)).as("other band at %s", page).isEqualTo(expected);
+			assertThat(plane.prefixGap(page, 0x0400, 1)).as("same band at %s", page).isEqualTo(expected);
+		}
+	}
 
 	@Test
 	void writesAndRestoresBothShardHashesExactlyOnce() throws IOException {
