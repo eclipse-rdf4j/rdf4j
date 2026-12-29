@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -26,6 +27,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
@@ -49,10 +51,26 @@ class LmdbSharedLabelKernelTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "irKernelInterpreted", "irKernel", "auto" })
 	void sharedLabelUsesIncomingPeerEvidence(String route, @TempDir File directory, TestReporter reporter) {
-		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+		verifyPeer(route, directory, reporter, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted", "auto" })
+	void scannedLabelUsesIncomingPeerEvidence(String route, @TempDir File directory, TestReporter reporter) {
+		verifyPeer(route, directory, reporter, true);
+	}
+
+	private static void verifyPeer(String route, File directory, TestReporter reporter, boolean scan) {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyMaxBytes(256L << 20));
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		if (scan) {
+			// Preserve the label views but require an LMDB scan for the membership edge.
+			config.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.SELECTED);
+			config.setDirectAdjacencyPredicates(List.of(Values.iri("urn:label")));
+		}
+		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
 		var previous = LmdbNativeHashJoin.queryMemoryOverride;
@@ -104,9 +122,12 @@ class LmdbSharedLabelKernelTest {
 				var plan = work.toGenericPlanNode();
 				assertThat(metric(plan, interpreted ? "nativeIrInterpretedFillEntriesActual"
 						: "nativeIrGeneratedFillEntriesActual")).isPositive();
+				if (scan) {
+					assertThat(metric(plan, "nativeIrScanOpensActual")).isEqualTo(1L);
+				}
 				long terms = metric(plan, "nativeRowTermDomainEvaluationsActual");
-				long probes = metric(plan, "lexicalMembershipProbesActual");
-				long rejected = metric(plan, "lexicalMembershipRowsActual");
+				Long probes = metric(plan, "lexicalMembershipProbesActual");
+				Long rejected = metric(plan, "lexicalMembershipRowsActual");
 				assertThat(terms).as(text).isBetween(1L, 6000L);
 				assertThat(probes).as(text).isGreaterThan(5000L);
 				assertThat(rejected).as(text).isGreaterThan(5000L);
@@ -146,6 +167,62 @@ class LmdbSharedLabelKernelTest {
 			assertThat(fallback.toString()).contains("nativeExecutionPath=irKernel")
 					.doesNotContain("lexicalMembershipProbesActual=");
 			assertThat(tight.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	void scatteredPeerRetiresAfterInconclusiveSample(String route, @TempDir File directory, TestReporter reporter) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.SELECTED)
+				.setDirectAdjacencyPredicates(List.of(Values.iri("urn:label")))
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var member = vf.createIRI("urn:member");
+			var company = vf.createIRI("urn:company");
+			var label = vf.createIRI("urn:label");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 4096; i++) {
+					connection.add(vf.createIRI("urn:i" + i), member, company);
+				}
+				// First register the subjects, then scatter the label ordinals. Every decoy has all trigrams.
+				for (int i = 0; i < 65536; i++) {
+					int index = (i * 8193) & 65535;
+					String text = index == 4095 ? "Blue HeLmEt" : "hel elm lme met " + i;
+					connection.add(vf.createIRI("urn:i" + index), label, vf.createLiteral(text, "en"));
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String text = """
+					SELECT * WHERE {
+						?item <urn:member> <urn:company> . ?item <urn:label> ?label . ?peer <urn:label> ?label .
+						FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) FILTER(LANG(?label) = 'en')
+					} LIMIT 100
+					""";
+			var expected = reference(generic, text);
+			assertThat(expected).hasSize(1);
+			var work = verifyLate(actual, text, expected, route, reporter);
+			assertThat(work.toString()).contains("nativeExecutionPath=" + route + ",");
+			var plan = work.toGenericPlanNode();
+			assertThat(metric(plan, "nativeIrScanOpensActual")).isEqualTo(1L);
+			assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isEqualTo(4096L);
+			assertThat(metric(plan, "lexicalMembershipProbesActual")).isEqualTo(64L);
+			assertThat(metric(plan, "lexicalMembershipMissesActual")).isEqualTo(64L);
+			assertThat(budget.usedBytes()).isZero();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			repository.shutDown();

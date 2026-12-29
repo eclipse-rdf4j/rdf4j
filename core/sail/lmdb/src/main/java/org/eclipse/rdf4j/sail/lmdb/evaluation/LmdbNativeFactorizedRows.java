@@ -28,7 +28,6 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
-import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -1400,10 +1399,7 @@ final class LmdbNativeFactorizedRows {
 		private int joinedRows;
 		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
 		private MembershipFilter coldMembership;
-		private boolean boundedMembership;
-		private int sampledKeys;
-		private int distantSteps;
-		private long lastOrdinal;
+		private MembershipFilter.Scatter scatter;
 		private LmdbNativeStructuralFilter.MaskTree membership;
 		private NativeLmdbQuerySource.NativeAdjacency incoming;
 		private LmdbQueryMemoryManager.Reservation membershipMemory;
@@ -1501,8 +1497,10 @@ final class LmdbNativeFactorizedRows {
 					} else {
 						// Leave the learned and posting routes first choice. Only a sustained
 						// run of actual probes can justify a second, independent incoming cursor.
-						boundedMembership = row.remainingDemand().bounded();
 						coldMembership = MembershipFilter.openJoined(pattern, filters[0], row, joinedRows);
+						if (coldMembership != null && row.remainingDemand().bounded()) {
+							scatter = new MembershipFilter.Scatter();
+						}
 					}
 				}
 				return;
@@ -1904,7 +1902,9 @@ final class LmdbNativeFactorizedRows {
 				}
 				if (ok && coldMembership != null) {
 					int decision = coldMembership.decision(row);
-					if (boundedMembership ? retireBounded(row, decision) : coldMembership.unproductive()) {
+					if (scatter == null ? coldMembership.unproductive()
+							: scatter.retire(row.slots[pattern.o.slot], decision != 0)
+									|| coldMembership.sparseRejections()) {
 						var retired = coldMembership;
 						coldMembership = null;
 						retired.close();
@@ -1926,31 +1926,6 @@ final class LmdbNativeFactorizedRows {
 			}
 		}
 
-		private boolean retireBounded(RowState row, int decision) {
-			// A clustered prefix may lie entirely on one possible page. Keep the two-page window
-			// unless the first 64 keys repeatedly jump far apart and give no decisions. Dictionary
-			// ordinal gaps only price the optional probe, never prove physical location or truth.
-			if (sampledKeys < 64) {
-				if (decision != 0) {
-					sampledKeys = 64;
-				} else {
-					long ordinal = ValueIds.referenceOrdinal(row.slots[pattern.o.slot]);
-					if (ordinal != 0 && ordinal != lastOrdinal) {
-						if (lastOrdinal != 0 && Math.abs(ordinal - lastOrdinal) >= BATCH_ROWS) {
-							distantSteps++;
-						}
-						lastOrdinal = ordinal;
-						if (++sampledKeys == 64 && distantSteps >= 8) {
-							return true;
-						}
-					}
-				}
-			}
-			return coldMembership.sparseRejections();
-		}
-
-		// Tail results depend on the subject too. Only reuse the pure FILTER outcome, never the
-		// matching bindings or their multiplicity. The first 32 actual pairs price the optional table.
 		private boolean acceptPair(RowState row) {
 			var filter = filters[0];
 			int left = Long.numberOfTrailingZeros(pairMask);

@@ -206,6 +206,33 @@ final class LmdbNativeLexicalCandidates {
 			return open(pattern, filter, row, first.capacity);
 		}
 
+		// Ordinal gaps price an optional probe only. A clustered prefix can fit on one
+		// possible page, so keep the full two-page sample unless keys repeatedly jump.
+		static final class Scatter {
+			private int sampledKeys;
+			private int distantSteps;
+			private long lastOrdinal;
+
+			boolean retire(long id, boolean decided) {
+				if (sampledKeys >= SAMPLE) {
+					return false;
+				}
+				if (decided) {
+					sampledKeys = SAMPLE;
+					return false;
+				}
+				long ordinal = ValueIds.referenceOrdinal(id);
+				if (ordinal == 0 || ordinal == lastOrdinal) {
+					return false;
+				}
+				if (lastOrdinal != 0 && Math.abs(ordinal - lastOrdinal) >= PostingFilter.WINDOW) {
+					distantSteps++;
+				}
+				lastOrdinal = ordinal;
+				return ++sampledKeys == SAMPLE && distantSteps >= 8;
+			}
+		}
+
 		static boolean ready(RowState row, int joinedRows) {
 			return joinedRows > SAMPLE || !row.remainingDemand().bounded();
 		}
@@ -246,7 +273,16 @@ final class LmdbNativeLexicalCandidates {
 		// filter for every possible match. No prior learning or complete coverage is needed.
 		static MembershipFilter openExclusions(long predicate, int slot, NativeBooleanFilter filter, RowState row)
 				throws IOException {
-			if (!Start.unrestricted(row) || row.hashedExpressionDomains || !filter.capabilities().replaySafe()
+			return row.remainingDemand().bounded() ? null : openJoinedExclusions(predicate, slot, filter, row);
+		}
+
+		// Unlike a whole batch, this view is also useful after a sustained run of OPTIONAL probes.
+		static MembershipFilter openJoinedExclusions(long predicate, int slot, NativeBooleanFilter filter, RowState row)
+				throws IOException {
+			// A generated arm can fill a whole output batch even when the caller only needs one row.
+			var demand = row.remainingDemand();
+			if ((demand.bounded() && demand.rows() <= SAMPLE) || !Start.reorderable(row)
+					|| row.hashedExpressionDomains || !filter.capabilities().replaySafe()
 					|| !LmdbAdjacencyAggregatePlan.enabled()
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 				return null;

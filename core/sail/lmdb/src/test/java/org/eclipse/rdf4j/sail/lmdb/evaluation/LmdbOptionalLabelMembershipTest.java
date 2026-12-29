@@ -42,9 +42,11 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 @SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 @SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
+@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 class LmdbOptionalLabelMembershipTest {
 	@ParameterizedTest
-	@ValueSource(strings = { "auto", "nestedLoop" })
+	@ValueSource(strings = { "auto", "nestedLoop", "irKernel", "irKernelInterpreted" })
 	void nullableLabelsKeepUnmatchedAndDuplicateRows(String route, @TempDir File directory, TestReporter reporter) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -114,12 +116,8 @@ class LmdbOptionalLabelMembershipTest {
 			reporter.publishEntry(route, work.toJson());
 			var plan = work.toGenericPlanNode();
 			assertThat(budget.usedBytes()).isZero();
-			if (route.equals("auto") && !work.toString().contains("strategy: nestedLoop")) {
-				// The IR kernel implements its own optional operator.
-				assertThat(work.toString()).contains("strategy: irKernel");
-				return;
-			}
-			assertThat(work.toString()).contains("strategy: nestedLoop");
+			String selected = route.equals("auto") ? "irKernel" : route;
+			assertThat(work.toString()).contains("strategy: " + selected);
 			assertThat(metric(plan, "lexicalMembershipProbesActual")).as(work.toString()).isGreaterThan(1000L);
 			assertThat(metric(plan, "lexicalMembershipRowsActual")).isGreaterThan(5000L);
 			assertThat(metric(plan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 3000L);
@@ -127,7 +125,9 @@ class LmdbOptionalLabelMembershipTest {
 			for (int limit : List.of(1, 128)) {
 				var shortQuery = (SailTupleQuery) actual
 						.prepareTupleQuery(text.replace("LIMIT 9000", "LIMIT " + limit));
-				shortQuery.setForcedLmdbExecutionStrategy("nestedLoop");
+				if (!route.equals("auto")) {
+					shortQuery.setForcedLmdbExecutionStrategy(route);
+				}
 				shortQuery.setLmdbResultCacheRequested(false);
 				try (var result = shortQuery.evaluate()) {
 					assertThat(QueryResults.asList(result)).hasSize(limit).isSubsetOf(expected);
@@ -139,13 +139,32 @@ class LmdbOptionalLabelMembershipTest {
 				assertThat(budget.usedBytes()).isZero();
 			}
 
+			if (route.equals("auto")) {
+				// A conflicting initial binding is retained by the unmatched arm. It must not turn into
+				// evidence about the whole OPTIONAL or be overwritten by a fresh object column.
+				var bound = vf.createLiteral("other 1", "en");
+				var initial = (SailTupleQuery) actual.prepareTupleQuery(text);
+				initial.setLmdbResultCacheRequested(false);
+				initial.setBinding("label", bound);
+				var reference = generic.prepareTupleQuery(text);
+				reference.setBinding("label", bound);
+				try (var observed = initial.evaluate(); var rows = reference.evaluate()) {
+					var expectedBound = QueryResults.asList(rows);
+					assertThat(expectedBound).isNotEmpty();
+					assertThat(QueryResults.asList(observed)).containsExactlyInAnyOrderElementsOf(expectedBound);
+				}
+				assertThat(initial.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalMembershipProbesActual=");
+				assertThat(budget.usedBytes()).isZero();
+			}
+
 			var tight = LmdbQueryMemoryManager.createForTesting(65536, 65536);
 			LmdbNativeHashJoin.queryMemoryOverride = tight;
 			try (var result = query.evaluate()) {
 				assertThat(QueryResults.asList(result)).containsExactlyInAnyOrderElementsOf(expected);
 			}
 			assertThat(query.explain(Explanation.Level.Telemetry).toString())
-					.contains("strategy: nestedLoop")
+					.contains("strategy: " + selected)
 					.doesNotContain("lexicalMembershipProbesActual=");
 			assertThat(tight.usedBytes()).isZero();
 		} finally {
