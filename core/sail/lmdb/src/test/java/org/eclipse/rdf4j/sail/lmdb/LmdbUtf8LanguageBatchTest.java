@@ -39,6 +39,11 @@ class LmdbUtf8LanguageBatchTest {
 	}
 
 	@Test
+	void warmExportsReuseImmutableTagsButDetachBytes(@TempDir File directory) {
+		check(directory, Mode.LANGUAGE, true);
+	}
+
+	@Test
 	void directionalAndTypedLiteralsUseModelRows(@TempDir File directory) {
 		check(directory, Mode.FALLBACK);
 	}
@@ -55,6 +60,10 @@ class LmdbUtf8LanguageBatchTest {
 	}
 
 	private static void check(File directory, Mode mode) {
+		check(directory, mode, false);
+	}
+
+	private static void check(File directory, Mode mode, boolean repeat) {
 		var config = new LmdbStoreConfig("spoc,posc,ospc,cspo").setNativeEvaluationEnabled(true)
 				.setInlineLiterals(false)
 				.setDirectAdjacencyEnabled(true)
@@ -86,6 +95,18 @@ class LmdbUtf8LanguageBatchTest {
 					+ " WHERE { ?s <urn:label> ?o } LIMIT " + limit);
 			query.setLmdbResultCacheRequested(false);
 			query.evaluate(sink);
+			if (repeat) {
+				assertThat(sink.first).isNotNull();
+				sink.first.lexical()[0] ^= 1;
+				var warm = new BatchWriter(expected);
+				query.evaluate(warm);
+				assertThat(warm.rows).containsExactlyInAnyOrderEntriesOf(expected);
+				assertThat(warm.models).isZero();
+				assertThat(warm.first).isNotNull();
+				assertThat(warm.first.lexical()).isNotSameAs(sink.first.lexical());
+				assertThat(warm.first.language()).as("immutable tag retained in the dictionary epoch")
+						.isSameAs(sink.first.language());
+			}
 		} finally {
 			repo.shutDown();
 		}
@@ -107,6 +128,7 @@ class LmdbUtf8LanguageBatchTest {
 			implements WriterBindingSet.BatchSink, Utf8BindingSet.Sink {
 		private final Map<String, Literal> expected;
 		private final Map<String, Value> rows = new HashMap<>();
+		private Utf8BindingSet.Term first;
 		private int batched;
 		private int models;
 		private boolean resumed;
@@ -155,6 +177,9 @@ class LmdbUtf8LanguageBatchTest {
 			assertThat(subject.type()).isEqualTo(Value.Type.IRI);
 			assertThat(object.type()).isEqualTo(Value.Type.Literal);
 			var key = new String(subject.lexical(), StandardCharsets.UTF_8);
+			if (key.equals("urn:subject:0")) {
+				first = object;
+			}
 			var label = expected.get(key);
 			assertThat(label).isNotNull();
 			assertThat(subject.language()).isNull();

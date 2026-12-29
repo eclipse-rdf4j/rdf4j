@@ -7252,7 +7252,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (term == null) {
 					return null;
 				}
-				int bytes = term.lexical().length + (term.language() == null ? 0 : term.language().length());
+				int bytes = Utf8Entry.size(term.lexical(), term.language());
 				remaining -= bytes;
 				if (bytes <= MAX_CACHED_BYTES) {
 					ids[slot] = id;
@@ -7277,7 +7277,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						}
 						if (entry.id == id) {
 							sharedCredits = Math.min(SLOTS, sharedCredits + 8);
-							return entry.bytes.length <= remaining ? new Term(entry.type, entry.bytes.clone()) : null;
+							return entry.size() <= remaining
+									? new Term(entry.type, entry.bytes.clone(), entry.language)
+									: null;
 						}
 					}
 					if (sharedCredits > 0) {
@@ -7295,10 +7297,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				case LITERAL_VALUE -> string(id, data + 1, length - 1);
 				default -> null;
 				};
-				// The shared cache has no qualifier field. Keep tagged terms local to this projection.
-				if (slot >= 0 && term != null && term.language() == null
-						&& term.lexical().length <= Utf8Entry.MAX_BYTES) {
-					shared[slot] = new Utf8Entry(id, term.type(), term.lexical().clone());
+				// Short language tags were validated as ASCII. Only the immutable tag may escape by reference.
+				if (slot >= 0 && term != null
+						&& Utf8Entry.size(term.lexical(), term.language()) <= Utf8Entry.MAX_BYTES) {
+					shared[slot] = new Utf8Entry(id, term.type(), term.lexical().clone(), term.language());
 				}
 				return term;
 			}
@@ -7839,9 +7841,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * statement ID memo, a racing replacement can only cause a miss, since the entry publishes its key and data
 	 * together.
 	 */
-	private record Utf8Entry(long id, Value.Type type, byte[] bytes) {
+	private record Utf8Entry(long id, Value.Type type, byte[] bytes, String language) {
 		// At the default maximum of 256K slots this retains at most 32 MiB of lexical data.
 		private static final int MAX_BYTES = 128;
+
+		private int size() {
+			return size(bytes, language);
+		}
+
+		private static int size(byte[] bytes, String language) {
+			return bytes.length + (language == null ? 0 : language.length());
+		}
 	}
 
 	private static final class ValueCacheEpoch {
