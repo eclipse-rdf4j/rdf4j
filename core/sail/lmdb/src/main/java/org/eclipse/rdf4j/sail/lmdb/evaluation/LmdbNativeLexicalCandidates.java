@@ -173,6 +173,7 @@ final class LmdbNativeLexicalCandidates {
 	/** Exact learned outcomes on a mandatory object slot. Stage batch decisions until every row is covered. */
 	static final class MembershipFilter implements AutoCloseable {
 		private static final int SAMPLE = 64;
+		static final int EXCLUSION_SAMPLE = 2 * PostingFilter.WINDOW;
 		private final MaskTree mask;
 		private final boolean exclusionsOnly;
 		private final Reservation memory;
@@ -342,11 +343,15 @@ final class LmdbNativeLexicalCandidates {
 
 		// Consecutive keys may all belong to the same possible page. Sample two
 		// standard pages before retiring a probe with fewer than one in eight rejections.
+		static boolean sparseRejections(int samples, int misses) {
+			return misses * 8L > samples * 7L;
+		}
+
 		boolean sparseRejections() {
-			if (samples < 2 * PostingFilter.WINDOW) {
+			if (samples < EXCLUSION_SAMPLE) {
 				return false;
 			}
-			boolean retire = misses * 8L > samples * 7L;
+			boolean retire = sparseRejections(samples, misses);
 			samples = 0;
 			misses = 0;
 			return retire;

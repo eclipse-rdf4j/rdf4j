@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PageCandidates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PostingWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -84,8 +85,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private long pairSketch;
 	private long[] pairAnswers;
 	private SharedRows sharedRows;
-	private LmdbNativeLexicalCandidates.MembershipFilter sharedExclusions;
+	private MembershipFilter sharedExclusions;
 	private int sharedFilterId;
+	private NativeLmdbQuerySource.NativeAdjacency peerView;
+	private LmdbNativeStructuralFilter.MaskTree peerMask;
+	private LmdbQueryMemoryManager.Reservation peerMemory;
+	private int peerSamples;
+	private int peerMisses;
 	private PostingSibling postingSibling;
 	/** Lazy and worker-local. A query owns every matcher and its reservation. */
 	private LmdbNativeStringMatcher[][] storedMatchers;
@@ -560,6 +566,90 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				: new CountPosting(driver, partner, keys - work.savedRoots(), work.setup(), condition);
 	}
 
+	// A failed inner probe cannot reach any later mandatory expansion. Leave every
+	// surviving row to the original pipeline, including any repeated subjects or graphs.
+	private static boolean mandatoryProbeSuffix(LmdbNativeKernelIr.Kernel kernel) {
+		for (int i = 3; i < kernel.pipeline.size(); i++) {
+			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.Probe next) || next.ctxActive()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// The input domain binds subjects. Its outgoing label flows unchanged through the unary
+	// filter into a mandatory incoming probe. Borrow that exact view for rejection only.
+	void bindLabelPeer(LmdbNativeKernelIr.Kernel kernel, NativeLmdbQuerySource.NativeAdjacency[] views,
+			RowState row) {
+		if (kernel.pipeline.size() < 3 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
+				|| emit.distinct || emit.mods.offset != 0 || emit.mods.orderKeys != null
+				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)
+				|| join.ctxActive() || join.valueCol < 0 || join.valueCol == join.keyCol
+				|| !(kernel.pipeline.get(1) instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
+				|| filter.args[0].index != join.valueCol
+				|| !(kernel.pipeline.get(2) instanceof LmdbNativeKernelIr.Probe peer) || peer.ctxActive()
+				|| peer.key.kind != LmdbNativeKernelIr.Operand.COL || peer.key.index != join.valueCol
+				|| peer.valueCol == join.keyCol || peer.valueCol == join.valueCol
+				|| !adjacencyRequests[join.probeAdjacency].bySubject || adjacencyRequests[peer.adjacency].bySubject
+				|| row.encounterOrderRequired || row.directLmdbSweep || row.hashedExpressionDomains
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return;
+		}
+		if (!mandatoryProbeSuffix(kernel)) {
+			return;
+		}
+		var hook = filters[filter.filterId];
+		if (hook.argSlots.length == 1 && hook.source.filter.capabilities().replaySafe()) {
+			sharedFilterId = filter.filterId;
+			peerView = views[peer.adjacency];
+		}
+	}
+
+	private boolean rejectLabel(long id) {
+		if (peerMask == null) {
+			// A short slice may finish before a second lookup is worth opening.
+			if (!MembershipFilter.ready(scratch, ++peerSamples)) {
+				return false;
+			}
+			peerSamples = 0;
+			var hook = filters[sharedFilterId];
+			peerMemory = memory.ledger.reserveIfAvailable(LmdbNativeStructuralFilter.WORKSPACE_BYTES);
+			if (peerMemory != null) {
+				peerMask = LmdbNativeStructuralFilter.exclusionMask(hook.source.filter, hook.argSlots[0], peerMemory);
+			}
+			if (peerMask == null) {
+				retirePeer();
+				return false;
+			}
+		}
+		scratch.cancellation.poll(peerSamples);
+		boolean rejected = peerMask.probe(peerView, id) < 0;
+		LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalMembershipProbesActual", 1);
+		LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget,
+				rejected ? "lexicalMembershipRowsActual" : "lexicalMembershipMissesActual", 1);
+		if (!rejected) {
+			peerMisses++;
+		}
+		// Give correlated pages the same two-page sample as ordinary joined exclusions.
+		if (++peerSamples == MembershipFilter.EXCLUSION_SAMPLE) {
+			if (MembershipFilter.sparseRejections(peerSamples, peerMisses)) {
+				retirePeer();
+			}
+			peerSamples = peerMisses = 0;
+		}
+		return rejected;
+	}
+
+	private void retirePeer() {
+		peerView = null;
+		peerMask = null;
+		if (peerMemory != null) {
+			peerMemory.close();
+			peerMemory = null;
+		}
+	}
+
 	// Require a serial enumeration -> unary filter -> incoming inner probe prefix.
 	// The same object column must survive unchanged into the mandatory probe.
 	private void restrictSharedObject(LmdbNativeKernelIr.Kernel kernel, RowState row) throws IOException {
@@ -577,12 +667,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
 		}
-		// A failed inner probe cannot reach any later mandatory expansion. Leave every
-		// surviving row to the original pipeline, including any repeated subjects or graphs.
-		for (int i = 3; i < kernel.pipeline.size(); i++) {
-			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.Probe next) || next.ctxActive()) {
-				return;
-			}
+		if (!mandatoryProbeSuffix(kernel)) {
+			return;
 		}
 		var first = adjacencyRequests[scan.adjacency];
 		var second = adjacencyRequests[probe.adjacency];
@@ -612,7 +698,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (sharedRows == null) {
 			// The mandatory incoming probe uses the same object ID. Always translate
 			// in its own pinned predicate domain, never reuse the outgoing rank.
-			sharedExclusions = LmdbNativeLexicalCandidates.MembershipFilter.openExclusions(second.predicate,
+			sharedExclusions = MembershipFilter.openExclusions(second.predicate,
 					hook.argSlots[0], hook.source.filter, row);
 			sharedFilterId = filter.filterId;
 		}
@@ -1119,6 +1205,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		// A missing probe-side candidate only rules out this joined row. Never record it as
 		// expression truth in the scalar memo or the filter's selectivity observations.
 		if (sharedRows != null && sharedRows.filterId == filterId && id > 0 && sharedRows.rejects(id)) {
+			return KernelTermKindProof.FALSE_BIT;
+		}
+		if (peerView != null && sharedFilterId == filterId && id > 0 && rejectLabel(id)) {
 			return KernelTermKindProof.FALSE_BIT;
 		}
 		if (sharedExclusions != null && sharedFilterId == filterId) {
@@ -2315,6 +2404,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				failure = problem;
 			}
 		}
+		failure = KernelRuntime.closeResource(peerMemory, failure);
+		peerMemory = null;
+		peerView = null;
+		peerMask = null;
 		failure = KernelRuntime.closeResource(sharedExclusions, failure);
 		sharedExclusions = null;
 		try {

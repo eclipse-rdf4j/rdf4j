@@ -2250,6 +2250,9 @@ final class LmdbNativeKernelExecution {
 				domains = restriction.afterBinding(domains);
 			}
 			if (hooks != null) {
+				if (domains.count() == 1 && restriction == null) {
+					hooks.bindLabelPeer(lowered.kernel, views, row);
+				}
 				LmdbNativeKernelIr.OutputMods mods = lowered.kernel.terminal.mods;
 				if (mods.orderKeys != null && mods.valueOrder) {
 					hooks.orderComparatorStrict(lowered.strictOrderCompare);
