@@ -3247,6 +3247,123 @@ class LmdbLexicalAccumulatorTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void skewedPackedWindowsBeatRepeatedFoldedDriverReads() {
+		// All four folded trigrams survive. Only the final ID has the second five-letter window.
+		checkWindowChoice("helme met", 5000, 1, "Feature", "Trigram");
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void equallyBroadPackedWindowsKeepFoldedDriver() {
+		// Even with six batches of duplicate checks the pair cannot eliminate a single ID.
+		checkWindowChoice("helmet", 20480, 20481, "Trigram", "Feature");
+	}
+
+	private static void checkWindowChoice(String value, int count, int expected, String chosen, String declined) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] repeated = value.toCharArray();
+			for (int i = 1; i <= count; i++) {
+				index.add(((long) i << 8) | 9, repeated, repeated.length, 1);
+			}
+			long hit = ((long) (count + 1) << 8) | 9;
+			index.add(hit, "helmet".toCharArray(), 6, 1);
+			char[] filler = "abcdefghijklmno".toCharArray();
+			for (int i = count + 2; i <= 450000; i++) {
+				index.add(((long) i << 8) | 9, filler, filler.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			assertNull(index.candidates("helmet", true));
+			var profile = index.profile("helmet", true);
+			var telemetry = new LmdbPostingTelemetry();
+			var actual = new HashSet<Long>();
+			try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+				var stream = (LexicalPostingBatches) index.candidateBatches("helmet", true, null);
+				assertEquals(profile.minimumReads(), stream.minimumPostingReads());
+				long[] ids = new long[4096];
+				for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+					assertTrue(n > 0);
+					for (int i = 0; i < n; i++) {
+						assertTrue(actual.add(ids[i]));
+					}
+				}
+			}
+			var report = new SingletonSet();
+			report.setRuntimeTelemetryEnabled(true);
+			telemetry.report(report);
+			assertTrue(actual.contains(hit));
+			assertEquals(expected, actual.size(), () -> "profile=" + profile + ", trigram IDs="
+					+ report.getLongMetricActual("lexicalTrigramPostingIdsActual"));
+			assertEquals(expected, profile.maximumIds());
+			assertEquals(expected, report.getLongMetricActual("lexical" + chosen + "PostingIdsActual"));
+			assertEquals(-1L, report.getLongMetricActual("lexical" + declined + "PostingCursorsActual"));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void boundedDemandKeepsFirstFoldedHitBeforeSeparatedPackedWindows() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] separated = "helme elmet".toCharArray();
+			char[] prefix = "helme met".toCharArray();
+			char[] match = "helmet".toCharArray();
+			char[] filler = "abcdefghijklmno".toCharArray();
+			// The newest batch has just the single true hit. The packed pair starts at the oldest ID.
+			int last = 5 * 4096 + 1;
+			for (int i = 1; i <= 450000; i++) {
+				char[] value = i <= 5000 ? separated : i < last ? prefix : i == last ? match : filler;
+				index.add(((long) i << 8) | 9, value, value.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			assertNull(index.candidates("helmet", true));
+			assertEquals(5001, index.profile("helmet", true).maximumIds());
+			var full = index.candidateBatches("helmet", true, null);
+			long[] ids = new long[4096];
+			int total = 0;
+			for (int n; (n = full.applyAsInt(ids)) != 0;) {
+				assertTrue(n > 0);
+				total += n;
+			}
+			assertEquals(5001, total);
+			for (int limit : new int[] { 1, 25 }) {
+				var demand = new LexicalPostingProbe() {
+					@Override
+					public boolean boundedDemand() {
+						return true;
+					}
+
+					@Override
+					public int preferredBatchSize() {
+						return limit;
+					}
+
+					@Override
+					public void run() {
+						// No cancellation requested.
+					}
+
+					@Override
+					public void skippedWindow(boolean saturated, boolean refused) {
+						throw new AssertionError();
+					}
+				};
+				var first = index.candidateBatches("helmet", true, demand);
+				assertEquals(1, first.applyAsInt(ids));
+				assertEquals(((long) last << 8) | 9, ids[0]);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
 	void packedWindowsBeatRedundantSealedTrigrams() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var index = LmdbTrigramIndex.create(account)) {

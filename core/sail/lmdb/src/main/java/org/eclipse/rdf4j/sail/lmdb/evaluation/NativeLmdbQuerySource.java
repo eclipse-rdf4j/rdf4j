@@ -1623,6 +1623,12 @@ public interface NativeLmdbQuerySource {
 				return null;
 			}
 
+			/** A direct scan may stop early and can use a different driver from the full-drain profile. */
+			@InternalUseOnly
+			default boolean boundedDemand() {
+				return false;
+			}
+
 			/** Advisory size of the next pull. A shorter batch must retain all remaining candidates for resumption. */
 			@InternalUseOnly
 			default int preferredBatchSize() {

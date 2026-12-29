@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.slf4j.LoggerFactory;
 
 /**
@@ -1311,7 +1312,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 		if (anchors >= 2) {
-			var packed = this.anchors.cheaperPacked(needle, large[0].entries(), checkpoint);
+			var packed = cheaperPacked(needle, large, selected, checkpoint);
 			if (packed != null) {
 				return LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
 			}
@@ -1432,6 +1433,24 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		var mixed = mixedRegions.select(needle, checkpoint, null);
 		var price = mixed == null ? null : mixed.profile();
 		return price != null && longer.prefers(price) ? mixed : longer;
+	}
+
+	private LmdbLexicalAnchors.PackedChoice cheaperPacked(String needle, Posting[] lists, Selected selected,
+			Runnable checkpoint) {
+		var driver = lists[0];
+		long entries = driver.entries();
+		// Ordered intersections read the driver once. Bounded batches also check newer IDs for duplicates.
+		// A bounded direct scan may stop in the first batch, before any duplicate pass is needed.
+		if (lists[selected.count() - 1].extended() || selected.optional() != null
+				|| checkpoint instanceof LexicalPostingProbe probe && probe.boundedDemand()) {
+			return anchors.cheaperPacked(needle, entries, checkpoint);
+		}
+		var packed = anchors.cheaperPacked(needle, Math.min(driver.minimumReads(), 2 * entries), checkpoint);
+		// Only spend the reread allowance if the tighter candidate ceiling saves more than the extra
+		// posting steps. The folded intersection can itself prune, so this is a price, not a proof.
+		return packed != null && packed.profile.searchSteps() + packed.profile.maximumIds() < 2 * entries
+				? packed
+				: null;
 	}
 
 	private LmdbLexicalAnchors.PricedWindow cheaperWindow(String needle, Posting driver, Runnable checkpoint) {
@@ -1652,7 +1671,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				return window.profile();
 			}
 		}
-		var packed = anchors > 1 ? this.anchors.cheaperPacked(needle, driver.entries(), null) : null;
+		var packed = anchors > 1 ? cheaperPacked(needle, large, selected, null) : null;
 		if (packed != null) {
 			return packed.profile;
 		}

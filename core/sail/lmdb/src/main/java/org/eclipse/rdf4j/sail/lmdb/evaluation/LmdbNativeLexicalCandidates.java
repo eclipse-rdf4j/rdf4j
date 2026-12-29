@@ -123,6 +123,11 @@ final class LmdbNativeLexicalCandidates {
 			}
 
 			@Override
+			public boolean boundedDemand() {
+				return bounded;
+			}
+
+			@Override
 			public int preferredBatchSize() {
 				if (!bounded) {
 					return LIMIT;
@@ -4520,7 +4525,8 @@ final class LmdbNativeLexicalCandidates {
 				}
 				either = null;
 			}
-			boolean bounded = start != null && start.probe() == Probe.NONE && row.remainingDemand().bounded();
+			boolean bounded = joinMemory == null && start != null && start.probe() == Probe.NONE
+					&& row.remainingDemand().bounded();
 			// Reserve the query callback and bound range only on a mandatory scan.
 			// Share the existing workspace's mask with the per-run fallback.
 			boolean frames = pageMemory != null && start != null && start.probe() == Probe.NONE
