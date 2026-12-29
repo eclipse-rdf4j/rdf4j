@@ -836,6 +836,10 @@ final class LmdbNativeLexicalUnionTest {
 			verify(view).lexicalCandidateBatches(eq("quartz"), eq(false), any());
 			verify(view, never()).lexicalCandidates("widget", false);
 			verify(view, never()).lexicalCandidateBatches(eq("helmet"), eq(false), any());
+			if (reason.equals("largerDemand")) {
+				verify(metadata, never()).lexicalPostings(11, "helmet", false);
+				verify(metadata, never()).lexicalPostings(11, "widget", false);
+			}
 		}
 		verify(view).close();
 		verify(probe).close();

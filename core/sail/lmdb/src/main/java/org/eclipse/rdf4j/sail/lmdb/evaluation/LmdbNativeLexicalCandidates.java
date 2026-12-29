@@ -2491,7 +2491,9 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private Union smallAlternative(RowState row) {
-			if (!canCombine(row)) {
+			// Only a first witness can justify opening both arrays under bounded demand.
+			var demand = row.remainingDemand();
+			if (demand.bounded() && demand.rows() != 1 || !canCombine(row)) {
 				return null;
 			}
 			return smallAlternative(filter, labels.o.slot, row, labels.p.constant);
