@@ -3183,12 +3183,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		} else if (order == StatementOrder.C) {
 			work += rows * (Math.log(Math.max(2D, rows)) / Math.log(2D));
 		}
-		if (context >= 0) {
-			// Mixed pages and encoded delta runs still require tuple-level filtering; candidate page counts remain a
-			// conservative upper bound on that work.
-			work += rows * 0.125D;
-		}
-		return work;
+		return work + graphFilterWork(context, rows);
+	}
+
+	private static double graphFilterWork(long context, double rows) {
+		// Mixed pages and encoded delta runs still require tuple-level filtering; candidate page counts remain a
+		// conservative upper bound on that work.
+		return context >= 0 ? rows * 0.125D : 0D;
 	}
 
 	/** A clean projected node has at most one predicate group per candidate statement. */
@@ -3203,13 +3204,15 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	/** Only for pricing unordered point probes. Never use a fanout bound as the actual result count. */
-	boolean cheapPointProbe(LmdbAdjacencyReadView view, long predicate, boolean explicit) {
+	boolean cheapPointProbe(LmdbAdjacencyReadView view, long predicate, long context, boolean explicit) {
 		if (!exactFullSnapshot(view) || view.snapshotRevision() != view.state().appliedRevision()) {
 			return false;
 		}
-		// Even at degree five the upper cost of adjacency is below the lower cost of one LMDB seek.
-		long limit = 5L;
-		if (LmdbStatementAccessArbiter.workHigh(limit) >= LmdbStatementAccessArbiter.workLow(9D)) {
+		// A graph restriction can only remove candidates, but adds tuple filtering work.
+		// At degree four even the unpruned upper price still beats one LMDB seek.
+		long limit = context >= 0 ? 4L : 5L;
+		double work = limit + graphFilterWork(context, limit);
+		if (LmdbStatementAccessArbiter.workHigh(work) >= LmdbStatementAccessArbiter.workLow(9D)) {
 			return false;
 		}
 		var statistics = view.state().planeStatistics();

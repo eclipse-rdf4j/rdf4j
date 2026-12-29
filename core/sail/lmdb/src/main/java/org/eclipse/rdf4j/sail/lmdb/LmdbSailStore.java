@@ -15027,8 +15027,11 @@ class LmdbSailStore implements SailStore {
 			return StatementAccess.DIRECT;
 		}
 		boolean point = pred > 0 && subj > 0 && obj > 0;
-		if (point && range == null && order == null && context < 0
-				&& directAdjacency.cheapPointProbe(view, pred, explicit)) {
+		if (point && range == null && order == null
+				&& directAdjacency.cheapPointProbe(view, pred, context, explicit)) {
+			if (context >= 0 && cancellation != null) {
+				cancellation.forWorker().checkpointNow();
+			}
 			return StatementAccess.DIRECT;
 		}
 		if (range == null && order != StatementOrder.C && pred > 0 && !point

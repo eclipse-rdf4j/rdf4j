@@ -17,11 +17,13 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -517,6 +519,66 @@ class LmdbAdjacencySnapshotDefaultTest {
 				}
 			} finally {
 				direct.pauseApplierForTest(false);
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	void graphPointsSkipDominatedPricingOnMappedRows(@TempDir File directory) throws Exception {
+		seed(directory);
+		checkOpen(directory, 6, true);
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			List<String> events = new ArrayList<>();
+			var observer = new NativeLmdbQuerySource.AdjacencyAccessObserver() {
+				@Override
+				public void access(boolean used, String reason, StatementOrder order, long subj, long pred, long obj,
+						long context) {
+					events.add(reason);
+				}
+
+				@Override
+				public void candidate(String source, String reason, StatementOrder order, long subj, long pred,
+						long obj, long context) {
+					events.add(reason);
+				}
+			};
+			for (int degree = 2; degree <= 5; degree++) {
+				if (degree > 2) {
+					connection.add(RDF.FIRST, RDF.TYPE, connection.getValueFactory().createIRI("urn:extra:" + degree),
+							RDF.ALT);
+					assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				}
+				try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					var source = (NativeLmdbQuerySource) dataset;
+					long subject = source.idOf(RDF.FIRST);
+					long predicate = source.idOf(RDF.TYPE);
+					long object = source.idOf(RDF.BAG);
+					long graph = source.idOf(RDF.ALT);
+					events.clear();
+					assertThat(source.has(subject, predicate, object, graph, observer)).isTrue();
+					assertThat(source.has(subject, predicate, object, 0, observer)).isTrue();
+					assertThat(source.has(source.idOf(RDF.REST), predicate, object, 0, observer)).isFalse();
+					try (var probe = source.newProbe();
+							var rows = probe.open(subject, predicate, object, graph, observer)) {
+						assertThat(rows.next()).containsExactly(subject, predicate, object, graph);
+						assertThat(rows.next()).isNull();
+					}
+					assertThat(events).filteredOn(reason -> reason.startsWith("CANDIDATE_LMDB"))
+							.as("degree %d", degree)
+							.hasSize(degree <= 4 ? 0 : 4);
+					if (degree <= 4) {
+						assertThat(events).filteredOn(reason -> reason.startsWith("SELECTED_ADJACENCY")).hasSize(4);
+					}
+				}
 			}
 		} finally {
 			repo.shutDown();
