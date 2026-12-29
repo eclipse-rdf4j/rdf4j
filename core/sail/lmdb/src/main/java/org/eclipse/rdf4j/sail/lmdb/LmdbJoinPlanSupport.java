@@ -56,6 +56,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterSelectivityKey
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.StreamBindingSchema;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 
@@ -98,6 +100,61 @@ final class LmdbJoinPlanSupport {
 		Set<String> names = new HashSet<>(VarNameCollector.process(condition));
 		names.removeIf(name -> name == null || name.startsWith("_const_"));
 		return names.isEmpty() ? Set.of() : Set.copyOf(names);
+	}
+
+	/**
+	 * The names an expression reads, or null if an EXISTS in it can read names that are not known here. An EXISTS also
+	 * reads a variable that its body names only as a column of a VALUES or as the target of a BIND.
+	 */
+	static Set<String> expressionReads(ValueExpr expression) {
+		if (!TupleExprs.containsSubQueryValueOperator(expression)) {
+			return VarNameCollector.process(expression);
+		}
+		var reads = FilterBindingScope.conditionBindingReads(expression);
+		return reads.complete() ? reads.bindingNames() : null;
+	}
+
+	/**
+	 * Whether a filter among the operators that produce the rows of an expression can read one of the names. A filter
+	 * can stand on the right operand of a join and read a variable that only the left operand binds.
+	 */
+	static boolean filterMayRead(TupleExpr tupleExpr, Set<String> names) {
+		boolean[] found = { false };
+		tupleExpr.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Filter filter) {
+				if (conditionMayRead(filter, names)) {
+					found[0] = true;
+					return;
+				}
+				filter.getArg().visit(this);
+			}
+
+			@Override
+			public void meet(Exists exists) {
+				// The filters of a nested query do not produce the rows of the expression.
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean conditionMayRead(Filter filter, Set<String> names) {
+		if (!Collections.disjoint(VarNameCollector.process(filter.getCondition()), names)) {
+			return true;
+		}
+		if (!TupleExprs.containsSubQueryValueOperator(filter.getCondition())) {
+			return false;
+		}
+		Set<String> reads = expressionReads(filter.getCondition());
+		var scope = FilterBindingScope.resolve(filter);
+		for (String name : names) {
+			if ((reads == null || reads.contains(name))
+					&& (filter.getRequiredInputBindingNames().contains(name) || scope.retainsAllBindings()
+							|| scope.bindingNames().contains(name))) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	static boolean containsEquivalentRequiredPattern(TupleExpr tupleExpr, StatementPattern expectedPattern) {

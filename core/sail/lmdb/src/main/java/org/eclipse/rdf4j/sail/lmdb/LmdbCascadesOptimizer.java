@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
@@ -1012,8 +1013,11 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 			annotateDistinctPhysicalRequirements(projection.getArg(), distinctVars, blockedVars,
 					source + "|projection");
 		} else if (tupleExpr instanceof Order order) {
-			if (!distinctVars.containsAll(VarNameCollector.process(order.getElements()))) {
-				return;
+			for (OrderElem element : order.getElements()) {
+				Set<String> reads = LmdbJoinPlanSupport.expressionReads(element.getExpr());
+				if (reads == null || !distinctVars.containsAll(reads)) {
+					return;
+				}
 			}
 			annotateDistinctPhysicalRequirements(order.getArg(), distinctVars, blockedVars, source + "|order");
 		} else if (tupleExpr instanceof Union union) {
@@ -1025,8 +1029,15 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 			Set<String> sharedNames = intersect(join.getLeftArg().getBindingNames(), join.getRightArg()
 					.getBindingNames());
 			Set<String> childBlockedVars = union(blockedVars, sharedNames);
-			annotateDistinctPhysicalRequirements(join.getLeftArg(), distinctVars, childBlockedVars,
-					source + "|joinLeft");
+			// A filter on the right operand can read a variable of the left one without binding it.
+			Set<String> readOnTheRight = new LinkedHashSet<>();
+			for (String name : join.getLeftArg().getBindingNames()) {
+				if (LmdbJoinPlanSupport.filterMayRead(join.getRightArg(), Set.of(name))) {
+					readOnTheRight.add(name);
+				}
+			}
+			annotateDistinctPhysicalRequirements(join.getLeftArg(), distinctVars,
+					union(childBlockedVars, readOnTheRight), source + "|joinLeft");
 			annotateDistinctPhysicalRequirements(join.getRightArg(), distinctVars, childBlockedVars,
 					source + "|joinRight");
 		} else if (tupleExpr instanceof Difference difference) {
@@ -1035,8 +1046,12 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 			annotateDistinctPhysicalRequirements(difference.getLeftArg(), distinctVars,
 					union(blockedVars, sharedNames), source + "|minusLeft");
 		} else if (tupleExpr instanceof Filter filter) {
-			annotateDistinctPhysicalRequirements(filter.getArg(), distinctVars,
-					union(blockedVars, VarNameCollector.process(filter.getCondition())), source + "|filter");
+			Set<String> reads = LmdbJoinPlanSupport.expressionReads(filter.getCondition());
+			if (reads == null) {
+				return;
+			}
+			annotateDistinctPhysicalRequirements(filter.getArg(), distinctVars, union(blockedVars, reads),
+					source + "|filter");
 		}
 	}
 

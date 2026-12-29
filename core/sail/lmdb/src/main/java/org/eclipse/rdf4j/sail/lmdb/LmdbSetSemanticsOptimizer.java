@@ -344,7 +344,7 @@ final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 			if (retainedCorrelationBindings.isEmpty()) {
 				return null;
 			}
-			if (conditionMentionsAnyFiniteBinding(remaining, anchorBindings)) {
+			if (LmdbJoinPlanSupport.filterMayRead(remaining, anchorBindings)) {
 				return null;
 			}
 			Join membershipProbe = new Join(anchor.clone(), pattern.clone());
@@ -413,27 +413,6 @@ final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 				root = new Join(root, factors.get(i));
 			}
 			return root;
-		}
-
-		private boolean conditionMentionsAnyFiniteBinding(TupleExpr tupleExpr, Set<String> finiteBindings) {
-			boolean[] found = { false };
-			tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-				@Override
-				public void meet(Filter node) {
-					if (!Collections.disjoint(VarNameCollector.process(node.getCondition()),
-							finiteBindings)) {
-						found[0] = true;
-						return;
-					}
-					node.getArg().visit(this);
-				}
-
-				@Override
-				public void meet(Exists node) {
-					// Nested scope conditions are not part of the remaining row-producing membership path.
-				}
-			});
-			return found[0];
 		}
 
 		private void annotateDistinctMembershipSemiFilter(TupleExpr tupleExpr, Set<String> duplicateKeyVars) {
