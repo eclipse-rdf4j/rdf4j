@@ -298,8 +298,10 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void readinessReportsAdjacencyMemory() throws IOException {
 		openStore(DirectAdjacencyMode.PREFER, null, null);
-		// Consolidation can change the charge between the two independent snapshots.
+		// Consolidation and deferred lexical construction can each change the charge between snapshots.
 		assertThat(direct.awaitApplierIdleForTest(20, TimeUnit.SECONDS)).isTrue();
+		var base = direct.publishedStateForTest().base();
+		assertThat(ApplierStepping.awaitCondition(() -> !base.lexicalActiveForTest(), 20, TimeUnit.SECONDS)).isTrue();
 		var metrics = direct.snapshotMetrics();
 		assertThat(sail.getDirectAdjacencyReadinessDescription())
 				.contains("totalChargedBytes=" + metrics.totalChargedBytes,
