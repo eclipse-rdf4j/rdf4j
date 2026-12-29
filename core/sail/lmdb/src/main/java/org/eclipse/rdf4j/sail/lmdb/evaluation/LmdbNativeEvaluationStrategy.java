@@ -60,6 +60,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -190,7 +191,8 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 				Set<String> names = assignment.getPossibleBindingNames();
 				for (Var term : assignedTerms) {
 					String name = term.getName();
-					if (names.contains(name) && bindingScope(term, name) == bindingScope(assignment, name)) {
+					if (names.contains(name) && bindingScope(term, name) == bindingScope(assignment, name)
+							&& !followsScopedUnion(assignment, term)) {
 						if (columns == null) {
 							columns = new HashMap<>();
 						}
@@ -206,6 +208,21 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 							}
 						}
 					}
+				}
+			}
+			return false;
+		}
+
+		// A scoped UNION evaluates its arms against its own entry. A VALUES sibling on the right
+		// checks those output rows, so its cells never reach an earlier statement as input bindings.
+		private static boolean followsScopedUnion(BindingSetAssignment assignment, Var term) {
+			if (!(assignment.getParentNode() instanceof Join join) || join.getRightArg() != assignment
+					|| !(join.getLeftArg() instanceof Union union) || !TupleExprs.isVariableScopeChange(union)) {
+				return false;
+			}
+			for (QueryModelNode node = term.getParentNode(); node != null; node = node.getParentNode()) {
+				if (node == union) {
+					return true;
 				}
 			}
 			return false;
