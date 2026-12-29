@@ -42,6 +42,128 @@ class LmdbFoldedIntersectionTest {
 	private static final List<String> LABELS = List.of("HelMet", "hel elm lme met", "elm lme met",
 			"hel lme met", "hel elm met", "hel elm lme");
 
+	private static final class BoundedProbe implements LexicalPostingProbe {
+		private final int request;
+		private int polls;
+		private boolean cancelled;
+
+		BoundedProbe(int request) {
+			this.request = request;
+		}
+
+		@Override
+		public void run() {
+			polls++;
+			if (cancelled) {
+				throw new CancellationException();
+			}
+		}
+
+		@Override
+		public void skippedWindow(boolean saturated, boolean refused) {
+		}
+
+		@Override
+		public boolean boundedDemand() {
+			return true;
+		}
+
+		@Override
+		public int preferredBatchSize() {
+			return request;
+		}
+	}
+
+	@Test
+	void shortDemandDefersPeerUntilSecondPull() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(1024, LmdbLexicalAnchors.ALL);
+		try (var index = LmdbTrigramIndex.create(account, sampling, 120_000,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			var both = "ford".toCharArray();
+			var left = "for".toCharArray();
+			var right = "ord".toCharArray();
+			for (int i = 0; i < 120_000; i++) {
+				var label = i >= 100_000 || (i & 1) != 0 ? right : i % 10 == 0 ? both : left;
+				index.add(BASE + i, label, label.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			var demand = new BoundedProbe(25);
+			var early = index.candidateBatches("ford", true, demand);
+			long[] batch = new long[4096];
+			int before = demand.polls;
+			assertEquals(25, early.applyAsInt(batch));
+			assertEquals(before + 1, demand.polls);
+			for (int i = 0; i < 25; i++) {
+				assertEquals(BASE + 98_304 + 2 * i, batch[i]);
+			}
+			BitSet remaining = new BitSet();
+			for (int n; (n = early.applyAsInt(batch)) != 0;) {
+				assertTrue(n > 0);
+				for (int i = 0; i < n; i++) {
+					int pos = Math.toIntExact(batch[i] - BASE);
+					assertEquals(0, pos % 10);
+					assertFalse(remaining.get(pos));
+					assertTrue(i == 0 || batch[i - 1] < batch[i]);
+					remaining.set(pos);
+				}
+			}
+			for (int i = 0; i < 100_000; i += 10) {
+				assertEquals(i < 98_304 || i >= 98_354, remaining.get(i));
+			}
+			assertEquals(9995, remaining.cardinality());
+
+			var ask = new BoundedProbe(1);
+			var first = index.candidateBatches("ford", true, ask);
+			int initial = ask.polls;
+			assertEquals(1, first.applyAsInt(batch));
+			assertEquals(BASE + 98_304, batch[0]);
+			assertEquals(initial + 1, ask.polls);
+			ask.cancelled = true;
+			assertThrows(CancellationException.class, () -> first.applyAsInt(batch));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void firstTailCrossingTheSignBitKeepsSignedOrderBeforeResuming() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(1024, LmdbLexicalAnchors.ALL);
+		try (var index = LmdbTrigramIndex.create(account, sampling, 120_000,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			long start = Long.MAX_VALUE - 49_500;
+			var both = "ford".toCharArray();
+			var right = "ord".toCharArray();
+			for (int i = 0; i < 120_000; i++) {
+				var label = i < 50_000 ? both : right;
+				index.add(start + i, label, label.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			var early = index.candidateBatches("ford", true, new BoundedProbe(1));
+			long[] batch = new long[4096];
+			int n = early.applyAsInt(batch);
+			assertEquals(848, n);
+			assertEquals(Long.MIN_VALUE, batch[0]);
+			assertEquals(Long.MAX_VALUE, batch[n - 1]);
+			BitSet seen = new BitSet();
+			while (n > 0) {
+				for (int i = 0; i < n; i++) {
+					int pos = Math.toIntExact(batch[i] - start);
+					assertFalse(seen.get(pos));
+					assertTrue(i == 0 || batch[i - 1] < batch[i]);
+					seen.set(pos);
+				}
+				n = early.applyAsInt(batch);
+			}
+			assertEquals(0, n);
+			assertEquals(50_000, seen.cardinality());
+			assertEquals(50_000, seen.nextClearBit(0));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void interleavedBoundedPairKeepsOrderedDriverAcrossRestore(@TempDir Path dir) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);

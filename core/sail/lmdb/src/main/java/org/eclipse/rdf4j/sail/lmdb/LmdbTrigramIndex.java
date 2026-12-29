@@ -1326,7 +1326,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
 		return LmdbPostingTelemetry.observe("Trigram",
-				new Batches(large, selected.refineDriver(large, checkpoint), checkpoint, visible));
+				new Batches(large, selected.refineDriver(large), checkpoint, visible));
 	}
 
 	// A complete folded edge trigram can eliminate a prefix-only or suffix-only
@@ -1482,9 +1482,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Only after longer and mixed windows have declined. With one bounded list there
 		// are no other bounded peer rescans to price against. Cap a sequential peer pass
 		// at the duplicate checks a bounded replay would require for this driver.
-		Selected refineDriver(Posting[] lists, Runnable checkpoint) {
-			if (count != 1 || lists[1] == null || !lists[1].extended() || lists[0].extended()
-					|| checkpoint instanceof LexicalPostingProbe probe && probe.boundedDemand()) {
+		Selected refineDriver(Posting[] lists) {
+			if (count != 1 || lists[1] == null || !lists[1].extended() || lists[0].extended()) {
 				return this;
 			}
 			Posting driver = lists[0];
@@ -1731,7 +1730,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (packed != null) {
 			return packed.profile;
 		}
-		var folded = foldedProfile(large, selected.refineDriver(large, null));
+		var folded = foldedProfile(large, selected.refineDriver(large));
 		if (anchors > 1 && !driver.extended()) {
 			var phrase = this.anchors.cheaperPhrase(needle, null, folded);
 			if (phrase != null) {
@@ -1937,6 +1936,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private final Frames driver = new Frames();
 		private final Frames probe = new Frames();
 		private boolean tail = true;
+		private int emitted;
 
 		Batches(Posting[] lists, Selected selected, Runnable checkpoint, VisibleRange visible) {
 			range = selected.count() == 1 && lists[0].extended() && visible instanceof FrameRange proof ? proof : null;
@@ -2008,7 +2008,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		private int intersect(long[] batch) {
 			int end = driver.size;
-			for (int i = driver.size - 1; i >= 0; i--) {
+			for (int i = driver.size - 1; i >= emitted; i--) {
 				long id = driver.id(i);
 				int keep = 1;
 				for (var peer : peers) {
@@ -2025,6 +2025,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			int size = driver.size - end;
+			emitted = 0;
 			driver.advance();
 			if (end != 0 && size > 0) {
 				System.arraycopy(batch, end, batch, 0, size);
@@ -2087,6 +2088,22 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					continue;
 				}
 				if (peers != null && peers.length != 0) {
+					if (tail && count == 2 && !lists[0].extended() && lists[1].extended()
+							&& checkpoint instanceof LexicalPostingProbe demand && demand.boundedDemand()) {
+						// A LIMIT may be satisfied without touching the extended peer. Resume
+						// inside this same driver frame only if the consumer asks for more.
+						tail = false;
+						boolean crossesSign = driver.id(0) > driver.id(driver.size - 1);
+						emitted = crossesSign ? driver.size : Math.clamp(demand.preferredBatchSize(), 1, driver.size);
+						for (int i = 0; i < emitted; i++) {
+							batch[i] = driver.id(i);
+						}
+						if (crossesSign) {
+							// Preserve the old signed order across the entire unsplit frame.
+							Arrays.sort(batch, 0, emitted);
+						}
+						return emitted;
+					}
 					int kept = intersect(batch);
 					if (kept != 0) {
 						return kept;

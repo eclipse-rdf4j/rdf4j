@@ -148,6 +148,22 @@ class LmdbMixedPostingLifecycleTest {
 	}
 
 	private static void check(RepositoryConnection c, Map<Row, Integer> expected, String phase) {
+		String pattern = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(LCASE(STR(?o)), 'beer')) }";
+		var limited = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o" + pattern + " LIMIT 25");
+		limited.setIncludeInferred(false);
+		limited.setLmdbResultCacheRequested(false);
+		var bounded = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		try (var rows = limited.evaluate()) {
+			var result = drain(rows, null);
+			assertThat(result).hasSize(25);
+			assertThat(expected).containsAllEntriesOf(result);
+		}
+		assertThat(work(bounded, "lexicalTrigramPostingCursorsActual")).as(phase).isEqualTo(1);
+		assertThat(work(bounded, "lexicalTrigramPostingIdsActual")).as(phase).isBetween(26L, 120L);
+		assertThat(work(bounded, "lexicalProbeRootsActual")).as(phase).isBetween(26L, 60L);
+		var ask = c.prepareBooleanQuery("ASK" + pattern);
+		ask.setIncludeInferred(false);
+		assertThat(ask.evaluate()).as(phase).isTrue();
 		var q = query(c);
 		var plan = q.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		try (var rows = q.evaluate()) {
