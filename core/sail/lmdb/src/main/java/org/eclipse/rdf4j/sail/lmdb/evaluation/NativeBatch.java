@@ -474,18 +474,25 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	// one object domain, even when both sides bind the same ID at different ranks.
 	static BatchCursor wrapSharedKey(BatchCursor arg, MaskedFilter[] filters, RowState row,
 			long keys, PatternPlan left, PatternPlan right) {
-		if (filters.length == 1 && !row.encounterOrderRequired && !row.hashedExpressionDomains
-				&& !row.remainingDemand().bounded() && LmdbNativeStructuralPlan.cleanInput(row)) {
-			var key = filters[0];
-			int slot = Long.numberOfTrailingZeros(key.mask);
-			if (Long.bitCount(key.mask) == 1 && (key.mask & keys) != 0 && left.o.slot == slot
-					&& right.o.slot == slot && key.filter.capabilities().replaySafe()
-					&& key.filter.capabilities().correlationReads() == key.mask
-					&& key.filter.batchReadMask() == key.mask) {
-				return new FilterBatchCursor(arg, key.filter, row, key.mask, left, right);
+		if (filters.length == 0 || !left.o.hasSlot() || left.o.slot != right.o.slot
+				|| (keys & (1L << left.o.slot)) == 0 || row.encounterOrderRequired || row.hashedExpressionDomains
+				|| row.remainingDemand().bounded() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return wrapAll(arg, filters, row);
+		}
+		// Preserve filter order. Only one unary condition can borrow the shared object screen.
+		long object = 1L << left.o.slot;
+		boolean offered = false;
+		for (var condition : filters) {
+			var filter = condition.filter;
+			if (!offered && condition.mask == object && filter.capabilities().replaySafe()
+					&& filter.capabilities().correlationReads() == object && filter.batchReadMask() == object) {
+				arg = new FilterBatchCursor(arg, filter, row, object, left, right);
+				offered = true;
+			} else {
+				arg = new FilterBatchCursor(arg, filter, row, condition.mask);
 			}
 		}
-		return wrapAll(arg, filters, row);
+		return arg;
 	}
 
 	// A preceding key filter can thin or fully reject batches. Price against the first

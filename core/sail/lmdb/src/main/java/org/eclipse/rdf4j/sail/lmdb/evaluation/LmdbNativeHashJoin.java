@@ -863,9 +863,12 @@ final class LmdbNativeHashJoin {
 					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
 			}
+			long keys = HashJoinBatchCursor.maskOf(keySlots);
+			if (probe.o.hasSlot() && probe.o.slot == other.o.slot) {
+				return FilterBatchCursor.wrapSharedKey(cursor, plan.filters, row, keys, probe, other);
+			}
 			// Keep all key predicates at their original positions. At most one remaining condition
 			// can own a posting, and only for a fresh object from one mandatory producer.
-			long keys = HashJoinBatchCursor.maskOf(keySlots);
 			MaskedFilter candidate = null;
 			for (var condition : plan.filters) {
 				if (condition.mask != 0 && (condition.mask & ~keys) == 0
@@ -881,7 +884,7 @@ final class LmdbNativeHashJoin {
 				candidate = condition;
 			}
 			if (candidate == null) {
-				return FilterBatchCursor.wrapSharedKey(cursor, plan.filters, row, keys, probe, other);
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
 			}
 			PatternPlan labels = (probe.producedMask() & candidate.mask) != 0 ? probe : other;
 			if (labels.o.slot != Long.numberOfTrailingZeros(candidate.mask)) {
