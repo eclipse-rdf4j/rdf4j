@@ -92,6 +92,39 @@ class LmdbPostingCoordinatesTest {
 		}
 	}
 
+	@Test
+	void shortShardsRestartSlotsWithoutRestartingRanks() {
+		int middle = 65 * ROWS;
+		try (var index = CsfFragmentTestSupport.buildFragments(2, List.of(
+				builder -> rows(builder, 0, 17),
+				builder -> rows(builder, 17, 17 + middle),
+				builder -> rows(builder, 17 + middle, 18 + middle)), (nativeBytes, javaBytes) -> () -> {
+				})) {
+			var domain = index.keyDomain(1, INCOMING);
+			assertEquals(67, domain.pageCount());
+			assertEquals(1, domain.shardStartPage(1));
+			assertEquals(66, domain.shardStartPage(66));
+			var scope = new Scope(index, 1, 1);
+			var first = Group.capture(scope, 0);
+			assertEquals(1, first.heads.length);
+			assertThrows(IllegalArgumentException.class, () -> first.rank(slot(1, 0)));
+			var full = Group.capture(scope, 1);
+			assertEquals(17 + 65535, full.rank((short) 0xffff));
+			assertEquals(17 + 65536, Group.capture(scope, 65).rank((short) 0));
+			assertEquals(17 + middle, Group.capture(scope, 66).rank((short) 0));
+			assertThrows(IllegalArgumentException.class, () -> Group.capture(scope, 64));
+			check(index, 18 + middle, false);
+		}
+	}
+
+	private static void rows(ImmutablePagedQuadCsfIndex.Builder builder, int first, int end) {
+		for (int i = first; i < end; i++) {
+			builder.beginRow(1, INCOMING, object(i));
+			builder.pair(subject(1, 0), 0);
+			builder.endRow();
+		}
+	}
+
 	private static ImmutablePagedQuadCsfIndex fixture(int count, boolean wide) {
 		return CsfFragmentTestSupport.buildFragments(2, List.of(builder -> {
 			for (int predicate = 0; predicate < 2; predicate++) {
@@ -124,8 +157,10 @@ class LmdbPostingCoordinatesTest {
 		var walk = domain.cursor();
 		var resolved = new RowCursor();
 		int seen = 0;
-		for (int start = 0; start < domain.pageCount(); start += GROUP) {
-			var group = Group.capture(scope, start);
+		var capture = new Capture(scope);
+		while (capture.page < domain.pageCount()) {
+			int start = capture.page;
+			var group = capture.next();
 			var pages = domain.pageCursor(start, start + group.heads.length);
 			var first = new BitSet();
 			var second = new BitSet();
@@ -133,7 +168,7 @@ class LmdbPostingCoordinatesTest {
 				int page = Math.toIntExact(domain.pageOfCursor(pages) - start);
 				for (int row = 0; row < group.heads[page]; row++) {
 					int code = Short.toUnsignedInt(slot(page, row));
-					assertEquals(object(group.rank((short) code)), pages.rootAt(row));
+					assertEquals(object(Math.toIntExact(group.rank((short) code))), pages.rootAt(row));
 					// Independent writers overlap. Merge in reverse order without treating a slot as a rank.
 					if (row % 3 != 0) {
 						first.set(code);
@@ -170,6 +205,8 @@ class LmdbPostingCoordinatesTest {
 				seen++;
 			}
 		}
+		assertEquals(domain.pageCount(), capture.page);
+		assertEquals(count, capture.prefix);
 		assertFalse(walk.advance());
 		assertEquals(count, seen);
 		if (seen > 64) {
@@ -188,29 +225,64 @@ class LmdbPostingCoordinatesTest {
 	private record Scope(ImmutablePagedQuadCsfIndex base, int predicate, long dictionary) {
 	}
 
-	private record Group(Scope scope, KeyDomain domain, int firstGlobalPage, int[] heads, int[] prefixes) {
-		static Group capture(Scope scope, int start) {
-			var domain = scope.base.keyDomain(scope.predicate, INCOMING);
-			int[] heads = new int[Math.min(GROUP, Math.toIntExact(domain.pageCount()) - start)];
-			int[] prefixes = new int[heads.length];
-			int prefix = 0;
-			for (int page = 0; page < start; page++) {
-				prefix += domain.pageUniqueRows(page);
+	// Walk head counts once. Short shard tails restart the slot space, never the partition rank.
+	private static final class Capture {
+		private final Scope scope;
+		private final KeyDomain domain;
+		private final int origin;
+		private int page;
+		private long prefix;
+
+		Capture(Scope scope) {
+			this.scope = scope;
+			domain = scope.base.keyDomain(scope.predicate, INCOMING);
+			if (domain.pageCount() == 0) {
+				origin = 0;
+				return;
 			}
-			for (int i = 0; i < heads.length; i++) {
-				prefixes[i] = prefix;
-				heads[i] = domain.pageUniqueRows(start + i);
-				prefix += heads[i];
-			}
-			// Get the global partition origin once from a forward cursor. No ID lookup or reverse bound.
 			var cursor = domain.cursor();
 			assertTrue(cursor.advance());
 			long token = ImmutablePagedQuadCsfIndex.rootPageToken(scope.base.packHandle(cursor.localReference()));
 			assertNotEquals(0, token);
-			return new Group(scope, domain, Math.toIntExact(token - 1 + start), heads, prefixes);
+			origin = Math.toIntExact(token - 1);
 		}
 
-		int rank(short slot) {
+		Group next() {
+			int start = page;
+			long shard = domain.shardStartPage(start);
+			if (shard < 0) {
+				throw new IllegalArgumentException();
+			}
+			int length = 1;
+			while (length < GROUP && domain.shardStartPage((long) start + length) == shard) {
+				length++;
+			}
+			int[] heads = new int[length];
+			long[] prefixes = new long[length];
+			for (int i = 0; i < length; i++) {
+				prefixes[i] = prefix;
+				heads[i] = domain.pageUniqueRows(page++);
+				assertTrue(heads[i] >= 0 && heads[i] <= ROWS);
+				prefix += heads[i];
+			}
+			return new Group(scope, domain, Math.addExact(origin, start), heads, prefixes);
+		}
+	}
+
+	private record Group(Scope scope, KeyDomain domain, int firstGlobalPage, int[] heads, long[] prefixes) {
+		// Random fixture assertions only. The posting producer above keeps one forward capture.
+		static Group capture(Scope scope, int start) {
+			var capture = new Capture(scope);
+			while (capture.page < start) {
+				capture.next();
+			}
+			if (capture.page != start) {
+				throw new IllegalArgumentException();
+			}
+			return capture.next();
+		}
+
+		long rank(short slot) {
 			int page = Short.toUnsignedInt(slot) >>> ROW_BITS;
 			int row = slot & (ROWS - 1);
 			if (page >= heads.length || row >= heads[page]) {
