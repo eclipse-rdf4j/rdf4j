@@ -3208,7 +3208,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
-		// One old page split into a residual page and continuation fragments.
+		// A split or redistribution left one old page without its first or last root.
 		// An interior split cannot distribute page totals across both residuals.
 		private boolean reuseBoundary(PageCursor old, PageCursor current) throws IOException {
 			int rows = current.roots();
@@ -3267,9 +3267,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 				var cursor = domain.pageCursor(position, end);
 				var old = before == null ? null : before.pageCursor(oldPosition, oldEnd);
 				PageCursor split = null;
+				PageCursor paired = null;
 				try {
 					while (cursor.advance() && !worker.unavailable()) {
 						Arrays.fill(words, 0L);
+						if (paired != null) {
+							oldPosition++;
+							split = paired.advance() ? paired : null;
+						}
 						if (old != null) {
 							boolean hasOld = old.advance();
 							if (!hasOld || oldEnd - oldPosition != end - position
@@ -3277,6 +3282,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 									|| old.lastRoot() != cursor.lastRoot()) {
 								if (!adjustGap(oldEnd, end)) {
 									discardAdjustment();
+								} else if (hasOld && oldEnd - oldPosition == end - position) {
+									// The logical deltas are complete. A boundary can move between
+									// neighboring pages without changing the page count. Pair the
+									// remaining pages by position and still verify every surviving root.
+									paired = old;
+									split = old;
 								} else if (hasOld && oldEnd == oldPosition + 1 && end > position + 1) {
 									split = old;
 								}

@@ -130,6 +130,10 @@ class LmdbWeightOnlyPostingFoldTest {
 						assertThat(current.summaries().incomingFoldReads).isLessThanOrEqualTo(2);
 					} else {
 						assertThat(changed).isEqualTo(2);
+						// Transfer the two predicate weights, rescan the two-root page, then
+						// subtract one boundary root from the page that lost it.
+						assertThat(current.summaries().incomingFoldReads).isLessThanOrEqualTo(5);
+						checkResidualPage(original.base(), current, ordinal, incoming);
 					}
 					expected.check(middle, true, subject, context);
 
@@ -152,6 +156,30 @@ class LmdbWeightOnlyPostingFoldTest {
 			repository.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkResidualPage(LmdbInMemoryAdjacencyIndex original, LmdbInMemoryAdjacencyIndex current,
+			long ordinal, int incoming) {
+		var keys = original.keyDomain(ordinal, incoming);
+		var before = keys.pageCursor(1, 2);
+		var after = current.keyDomain(ordinal, incoming).pageCursor(1, 2);
+		assertThat(before.advance()).isTrue();
+		assertThat(after.advance()).isTrue();
+		assertThat(before.roots()).isEqualTo(1024);
+		assertThat(after.roots()).isEqualTo(1023);
+		assertThat(after.firstRoot()).isEqualTo(before.rootAt(1));
+		long moved = before.firstRoot();
+		long[] bounds = new long[12];
+		assertThat(original.lexicalBounds(ordinal, incoming, keys.pageCount(), 1, bounds, false)).isTrue();
+		assertThat(moved).isIn(bounds[8], bounds[9]);
+		assertThat(current.lexicalBounds(ordinal, incoming, keys.pageCount(), 1, bounds, false)).isTrue();
+		assertThat(moved).isNotIn(bounds[0], bounds[1], bounds[8], bounds[9]);
+		assertThat(bounds[4] >>> 32).isLessThanOrEqualTo(5);
+		assertThat((int) bounds[4]).isGreaterThanOrEqualTo(5);
+		assertThat(bounds[5]).isEqualTo(1023L * 5);
+		long english = 1023L << 10 | 4 * 26 + 13;
+		assertThat(bounds[10]).isEqualTo(english << 32);
+		assertThat(bounds[11]).isZero();
 	}
 
 	private record Transfer(long first, long second, long subject, long context, long[] subjects) {
