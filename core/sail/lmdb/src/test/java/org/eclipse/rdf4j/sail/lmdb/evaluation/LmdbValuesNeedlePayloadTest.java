@@ -12,9 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -167,6 +172,80 @@ class LmdbValuesNeedlePayloadTest {
 			decline(data, TICKETS + SEARCH + LABEL + folded, 20);
 			decline(data, TICKETS + SEARCH + LABEL + FILTER.replace("?needle", "STR(LCASE(?needle))"), 20);
 		});
+	}
+
+	@Test
+	void declinesPrivateReplayAfterWeightedPostingAdmission(@TempDir File directory) {
+		withData(directory, data -> {
+			// 37 inputs and 71 logical request edges. The extra tickets join repeated contexts.
+			String tickets = TICKETS.replace("}", "(1 <urn:r1> 'red'@en) ".repeat(32) + "}");
+			String text = "SELECT ?ticket (COUNT(*) AS ?n) WHERE { " + tickets + SEARCH + LABEL + STR_FILTER
+					+ " } GROUP BY ?ticket";
+			checkGrouped(data, text, null, true);
+			// Telemetry executes a separate query. Exercise refusal independently on each traversal.
+			for (boolean telemetry : List.of(false, true)) {
+				var budget = LmdbQueryMemoryManager.createForTesting(8L << 20, 8L << 20);
+				var refusals = new AtomicInteger();
+				var previous = LmdbNativeHashJoin.queryMemoryOverride;
+				try (var pressure = budget.openQuery()) {
+					LmdbNativeHashJoin.queryMemoryOverride = refuseReplayGrowth(budget, pressure, refusals);
+					var query = (SailTupleQuery) data.actual.prepareTupleQuery(text);
+					query.setLmdbResultCacheRequested(false);
+					if (telemetry) {
+						String plan = query.explain(Explanation.Level.Telemetry).toString();
+						assertThat(plan).containsPattern("nativeExecutionPath=(?!structuralCount\\b)[^, ]+")
+								.containsPattern("lexicalCandidateScansActual=2\\b")
+								.containsPattern("lexicalCandidateIdsActual=4\\b")
+								.doesNotContain("predicatePostingCountsActual=");
+					} else {
+						try (var rows = query.evaluate();
+								var oracle = data.generic.prepareTupleQuery(text).evaluate()) {
+							assertThat(QueryResults.asList(rows)).hasSize(4)
+									.containsExactlyInAnyOrderElementsOf(QueryResults.asList(oracle));
+						}
+					}
+					assertThat(refusals.get()).isOne();
+					assertThat(budget.usedBytes()).isZero();
+				} finally {
+					LmdbNativeHashJoin.queryMemoryOverride = previous;
+				}
+			}
+		});
+	}
+
+	// Keep the real manager and reservation arithmetic. Compete for the remaining global budget
+	// when the private replay has filled its first page. Release it on the failed replay's close.
+	private static LmdbQueryMemoryManager refuseReplayGrowth(LmdbQueryMemoryManager budget,
+			LmdbQueryMemoryManager.QueryLedger pressure, AtomicInteger refusals) {
+		var manager = mock(LmdbQueryMemoryManager.class, delegatesTo(budget));
+		long start = NativeExpressionDomain.EVALUATIONS.get();
+		doAnswer(open -> {
+			var real = budget.openQuery();
+			var ledger = mock(LmdbQueryMemoryManager.QueryLedger.class, delegatesTo(real));
+			doAnswer(reserve -> {
+				var owner = real.reserveCompletedResult(reserve.getArgument(0));
+				if (refusals.get() != 0 || owner == null) {
+					return owner;
+				}
+				var replay = mock(LmdbQueryMemoryManager.Reservation.class, delegatesTo(owner));
+				doAnswer(grow -> {
+					assertThat(NativeExpressionDomain.EVALUATIONS.get() - start).isEqualTo(4);
+					assertThat(pressure.reserveIfAvailable(budget.maxBytes() - budget.usedBytes())).isNotNull();
+					refusals.incrementAndGet();
+					boolean granted = owner.tryGrowIfAvailable(grow.getArgument(0));
+					assertThat(granted).isFalse();
+					return granted;
+				}).when(replay).tryGrowIfAvailable(anyLong());
+				doAnswer(close -> {
+					owner.close();
+					pressure.close();
+					return null;
+				}).when(replay).close();
+				return replay;
+			}).when(ledger).reserveCompletedResult(anyLong());
+			return ledger;
+		}).when(manager).openQuery();
+		return manager;
 	}
 
 	@Test
