@@ -142,7 +142,9 @@ class LmdbRestoredLexicalBuildTest {
 			long predicate = backing.valueStore().getId(LABEL);
 			prior.begin(IsolationLevels.SNAPSHOT);
 			assertEnglish(prior, 2560);
-			try (var pin = direct.acquire(base.baseRevision())) {
+			try (var pin = direct.acquire(base.baseRevision());
+					var pinnedRows = direct.adjacency(pin, predicate, false, true)) {
+				assertThat(pinnedRows.languageCount("en-gb")).isNegative();
 				writer.begin();
 				var item = VF.createIRI("urn:item");
 				writer.remove(item, LABEL, VF.createLiteral("a long dictionary label 1", "en-gb"));
@@ -152,14 +154,17 @@ class LmdbRestoredLexicalBuildTest {
 				assertThat(direct.publishedStateForTest().base()).isSameAs(base);
 				release.countDown();
 				base.awaitLexicalForTest();
+				assertThat(pinnedRows.languageCount("en-gb")).isEqualTo(2560);
 				assertEnglish(writer, 2559);
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(base.baseRevision() + 1);
 				assertEnglish(writer, 2559);
 				assertEnglish(prior, 2560);
-				try (var pinnedRows = direct.adjacency(pin, predicate, false, true)) {
-					assertThat(pinnedRows.languageCount("en-gb")).isEqualTo(2560);
-					assertThat(pinnedRows.languageCount("fr-ca")).isZero();
+				assertThat(pinnedRows.languageCount("en-gb")).isEqualTo(2560);
+				assertThat(pinnedRows.languageCount("fr-ca")).isZero();
+				try (var reopened = direct.adjacency(pin, predicate, false, true)) {
+					assertThat(reopened.languageCount("en-gb")).isEqualTo(2560);
+					assertThat(reopened.languageCount("fr-ca")).isZero();
 				}
 			}
 			prior.rollback();
@@ -189,10 +194,18 @@ class LmdbRestoredLexicalBuildTest {
 			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
 			var base = direct.publishedStateForTest().base();
 			assertThat(base.lexicalPending()).isTrue();
-			try {
+			var values = store.getBackingStore().valueStore();
+			long predicate = values.getId(LABEL);
+			long key = values.getId(VF.createLiteral("a long dictionary label 0", "en-gb"));
+			try (var pin = direct.acquire(base.baseRevision());
+					var rows = direct.adjacency(pin, predicate, false, true)) {
+				assertThat(rows.languageCount("en-gb")).isNegative();
+				assertThat(rows.size(rows.find(key))).isEqualTo(2);
 				cancel.submit(base::cancelLexical).get(5, TimeUnit.SECONDS);
 				assertThat(base.lexicalActiveForTest()).isFalse();
 				assertThat(base.summaries()).isNull();
+				assertThat(rows.languageCount("en-gb")).isNegative();
+				assertThat(rows.size(rows.find(key))).isEqualTo(2);
 				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 			} finally {
 				release.countDown();

@@ -101,11 +101,13 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 
 	@Override
 	long summaryOrdinal() {
+		checkOpen();
 		return basePredicateOrdinal;
 	}
 
 	@Override
 	long basePages() {
+		checkOpen();
 		return base == null ? -1 : keys.pageCount();
 	}
 

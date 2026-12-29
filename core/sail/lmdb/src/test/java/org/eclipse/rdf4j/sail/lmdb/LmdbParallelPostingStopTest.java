@@ -177,17 +177,25 @@ class LmdbParallelPostingStopTest {
 			var original = base.summaries();
 			var account = direct.memoryAccount();
 			long before = account.chargedBytes(MemoryKind.LEXICAL_SEARCH);
-			release.countDown();
-			// Wait for another worker's private output to be live before failing this one.
-			assertThat(ApplierStepping.awaitCondition(
-					() -> account.chargedBytes(MemoryKind.LEXICAL_SEARCH) > before, 10, TimeUnit.SECONDS)).isTrue();
-			fail.countDown();
-			base.awaitLexicalForTest();
-			assertThat(failures.get()).isOne();
-			assertThat(account.chargedBytes(MemoryKind.LEXICAL_SEARCH)).isEqualTo(before);
-			assertThat(base.summaries()).isSameAs(original);
-			assertThat(base.lexicalPending()).isFalse();
-			assertThat(original.needsPostings()).isTrue();
+			long label = store.getBackingStore().valueStore().getId(c.getValueFactory().createIRI("urn:label"));
+			try (var pin = direct.acquire(base.baseRevision());
+					var rows = direct.adjacency(pin, label, false, true)) {
+				assertThat(rows.languageCount("en")).isEqualTo(N);
+				assertThat(rows.lexicalCandidates("東京", false)).isNull();
+				release.countDown();
+				// Wait for another worker's private output to be live before failing this one.
+				assertThat(ApplierStepping.awaitCondition(
+						() -> account.chargedBytes(MemoryKind.LEXICAL_SEARCH) > before, 10, TimeUnit.SECONDS)).isTrue();
+				fail.countDown();
+				base.awaitLexicalForTest();
+				assertThat(failures.get()).isOne();
+				assertThat(account.chargedBytes(MemoryKind.LEXICAL_SEARCH)).isEqualTo(before);
+				assertThat(base.summaries()).isSameAs(original);
+				assertThat(base.lexicalPending()).isFalse();
+				assertThat(original.needsPostings()).isTrue();
+				assertThat(rows.languageCount("en")).isEqualTo(N);
+				assertThat(rows.lexicalCandidates("東京", false)).isNull();
+			}
 			checkHits(c, 1);
 		} finally {
 			release.countDown();

@@ -12,10 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -72,6 +75,31 @@ class LmdbScalarMaskGapTest {
 	}
 
 	@Test
+	void pageAndGroupFactsUseTheSameBindingAsMasks() {
+		var base = mock(LmdbInMemoryAdjacencyIndex.class, CALLS_REAL_METHODS);
+		var keys = mock(KeyDomain.class);
+		var lookup = mock(ImmutablePagedQuadCsfIndex.SharedPartitionLookup.class);
+		when(lookup.neighborsDecoded()).thenReturn(true);
+		when(keys.pageCount()).thenReturn(192L);
+		try (var table = fixture();
+				var adjacency = new LmdbDecodedNativeAdjacency(mock(ImmutablePagedQuadCsfIndex.class),
+						lookup, keys, 192, null, 130, 1, null, base, 0)) {
+			doReturn(table.plane(1)).when(base).eager(0, 1);
+			assertThat(adjacency.lexicalMaskGap(0, probe(new int[] { A, B }, A, B), 192)).isEqualTo(128);
+			var bounds = new long[12];
+			assertThat(adjacency.readLexicalBounds(64, bounds)).isTrue();
+			assertThat(bounds[5]).isOne();
+			assertThat(adjacency.readLexicalGroup(64, bounds)).isTrue();
+			assertThat(adjacency.incompatibleLexicalPage(64)).isFalse();
+			assertThat(adjacency.lexicalPageCount()).isEqualTo(192);
+			assertThat(adjacency.lexicalLengthSum(64)).isOne();
+			assertThat(adjacency.lexicalLengthSum(-1)).isEqualTo(192);
+			verify(base).eager(0, 1);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void decodedPlaneRejectsMismatchedLayoutAndBorrowsOnlyVisibleFacts() {
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
 		var keys = mock(KeyDomain.class);
@@ -92,6 +120,10 @@ class LmdbScalarMaskGapTest {
 			assertThat(adjacency.languageCount("en")).isNegative();
 			assertThat(adjacency.lexicalCandidates("helmet", true)).isNull();
 			assertThat(adjacency.lexicalMaskGap(127, needle, 65)).isOne();
+			adjacency.close();
+			assertThatThrownBy(() -> adjacency.lexicalMaskGap(0, needle, 192))
+					.isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> adjacency.languageCount("en")).isInstanceOf(IllegalStateException.class);
 			verify(base, times(2)).eager(0, 1);
 		}
 		assertThat(account.totalChargedBytes()).isZero();

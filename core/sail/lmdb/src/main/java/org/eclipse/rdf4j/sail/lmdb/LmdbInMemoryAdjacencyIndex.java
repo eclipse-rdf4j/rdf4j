@@ -867,7 +867,10 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	long lexicalPageCount(long ordinal, int plane, long pages) {
-		var p = eager(ordinal, plane);
+		return lexicalPageCount(ordinal, plane, pages, eager(ordinal, plane));
+	}
+
+	long lexicalPageCount(long ordinal, int plane, long pages, LmdbPageSummaries.Plane p) {
 		if (p != null && pages == p.pages) {
 			// A query may have learned some of these same pages before the eager table arrived.
 			return p.literals == pages ? pages : combinedPageCount(ordinal, plane, pages, p);
@@ -935,7 +938,10 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	boolean incompatibleLexicalPage(long ordinal, int plane, long pages, long page) {
-		var p = eager(ordinal, plane);
+		return incompatibleLexicalPage(ordinal, plane, pages, page, eager(ordinal, plane));
+	}
+
+	boolean incompatibleLexicalPage(long ordinal, int plane, long pages, long page, LmdbPageSummaries.Plane p) {
 		if (p != null && pages == p.pages) {
 			return p.incompatible(page);
 		}
@@ -1091,7 +1097,10 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	long lexicalLengthSum(long ordinal, int plane, long pages, long page) {
-		var p = eager(ordinal, plane);
+		return lexicalLengthSum(ordinal, plane, pages, page, eager(ordinal, plane));
+	}
+
+	long lexicalLengthSum(long ordinal, int plane, long pages, long page, LmdbPageSummaries.Plane p) {
 		if (p != null && pages == p.pages) {
 			if (page == -1) {
 				return p.literals == pages ? p.sum : -1;
@@ -1178,7 +1187,11 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	/** Publish and copy under the same lock so concurrent readers can never see a partially learned page. */
 	boolean lexicalBounds(long ordinal, int plane, long pages, long page, long[] bounds, boolean publish) {
-		var p = eager(ordinal, plane);
+		return lexicalBounds(ordinal, plane, pages, page, bounds, publish, eager(ordinal, plane));
+	}
+
+	boolean lexicalBounds(long ordinal, int plane, long pages, long page, long[] bounds, boolean publish,
+			LmdbPageSummaries.Plane p) {
 		if (p != null && pages == p.pages) {
 			if (page == -1 && p.min != 0 && bounds.length >= 2) {
 				if (!publish) {
@@ -1291,7 +1304,10 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	boolean lexicalGroup(long ordinal, int plane, long pages, long first, long[] target) {
-		var p = eager(ordinal, plane);
+		return lexicalGroup(ordinal, plane, pages, first, target, eager(ordinal, plane));
+	}
+
+	boolean lexicalGroup(long ordinal, int plane, long pages, long first, long[] target, LmdbPageSummaries.Plane p) {
 		if (p != null && p.pages == pages && first >= 0 && first <= pages - LEXICAL_GROUP_PAGES
 				&& p.fullGroup(first) && target.length >= PAGE_BOUND_WORDS) {
 			var block = p.block(first);

@@ -334,7 +334,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	public boolean readLexicalGroup(long page, long[] target) {
 		page = physicalPage(page, LEXICAL_GROUP_PAGES);
 		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.lexicalGroup(summaryOrdinal(), plane, basePages(), page, target);
+				&& base.lexicalGroup(summaryOrdinal(), plane, basePages(), page, target, lexicalPlane());
 	}
 
 	@Override
@@ -613,14 +613,14 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 			page = physicalPage(page, 1);
 		}
 		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalLengthSum(summaryOrdinal(), plane, basePages(), page)
+				? base.lexicalLengthSum(summaryOrdinal(), plane, basePages(), page, lexicalPlane())
 				: -1;
 	}
 
 	@Override
 	public long lexicalPageCount() {
 		return physicalPage(-1, 1) == -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalPageCount(summaryOrdinal(), plane, basePages())
+				? base.lexicalPageCount(summaryOrdinal(), plane, basePages(), lexicalPlane())
 				: -1;
 	}
 
@@ -628,7 +628,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	public boolean incompatibleLexicalPage(long page) {
 		page = physicalPage(page, 1);
 		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.incompatibleLexicalPage(summaryOrdinal(), plane, basePages(), page);
+				&& base.incompatibleLexicalPage(summaryOrdinal(), plane, basePages(), page, lexicalPlane());
 	}
 
 	@Override
@@ -639,7 +639,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	private boolean lexicalBounds(long page, long[] bounds, boolean publish) {
 		page = physicalPage(page, 1);
 		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.lexicalBounds(summaryOrdinal(), plane, basePages(), page, bounds, publish);
+				&& base.lexicalBounds(summaryOrdinal(), plane, basePages(), page, bounds, publish, lexicalPlane());
 	}
 
 }
