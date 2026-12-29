@@ -12,17 +12,23 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.AbstractTupleQueryResultHandler;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -30,9 +36,89 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbUtf8LanguageBatchTest {
+	@Test
+	@Timeout(60)
+	void disconnectedBatchReleasesPinnedViewAfterConcurrentCommit(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setInlineLiterals(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		var pausedSubject = new CompletableFuture<String>();
+		var resume = new CountDownLatch(1);
+		var disconnect = new TupleQueryResultHandlerException("export disconnected");
+		var expected = new HashMap<String, Literal>();
+		var sink = new BatchWriter(expected) {
+			@Override
+			public void handleBatch(WriterBindingSet.Batch batch) {
+				int column = batch.names()[0].equals("s") ? 0 : 1;
+				pausedSubject.complete(new String(batch.term(0, column).lexical(), StandardCharsets.UTF_8));
+				try {
+					assertThat(resume.await(20, TimeUnit.SECONDS)).isTrue();
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw new AssertionError(e);
+				}
+				// The writer still owns the original batch after a concurrent replacement.
+				super.handleBatch(batch);
+				throw disconnect;
+			}
+		};
+		try (var c = repo.getConnection(); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+			var vf = c.getValueFactory();
+			var predicate = vf.createIRI("urn:label");
+			c.begin();
+			for (int i = 0; i < 8193; i++) {
+				var subject = vf.createIRI("urn:subject:" + i);
+				var label = vf.createLiteral("Tromsø " + i, "nb");
+				expected.put(subject.stringValue(), label);
+				c.add(subject, predicate, label);
+			}
+			c.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			var before = direct.snapshotMetrics().activeViews;
+			String sparql = "SELECT ?s ?o WHERE { ?s <urn:label> ?o }";
+			var task = workers.submit(() -> {
+				try (var export = repo.getConnection()) {
+					var query = (SailTupleQuery) export.prepareTupleQuery(sparql);
+					query.setLmdbResultCacheRequested(false);
+					assertThatThrownBy(() -> query.evaluate(sink)).isSameAs(disconnect);
+					assertThat(direct.snapshotMetrics().activeViews).isEqualTo(before);
+				}
+			});
+			var replacement = vf.createLiteral("Bergen", "nb");
+			String key;
+			try {
+				key = pausedSubject.get(15, TimeUnit.SECONDS);
+				var subject = vf.createIRI(key);
+				assertThat(direct.snapshotMetrics().activeViews).isGreaterThan(before);
+				c.begin();
+				c.remove(subject, predicate, expected.get(key));
+				c.add(subject, predicate, replacement);
+				c.commit();
+				var lookup = c.prepareBooleanQuery("ASK { ?s <urn:label> 'Bergen'@nb }");
+				lookup.setBinding("s", subject);
+				assertThat(lookup.evaluate()).isTrue();
+			} finally {
+				resume.countDown();
+			}
+			task.get(15, TimeUnit.SECONDS);
+			expected.put(key, replacement);
+			var fresh = new BatchWriter(expected);
+			c.prepareTupleQuery(sparql).evaluate(fresh);
+			assertThat(fresh.rows).containsExactlyInAnyOrderEntriesOf(expected);
+			assertThat(direct.snapshotMetrics().activeViews).isEqualTo(before);
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	@Test
 	void languageTagsTransferWithoutModelRows(@TempDir File directory) {
 		check(directory, Mode.LANGUAGE);
@@ -124,7 +210,7 @@ class LmdbUtf8LanguageBatchTest {
 		}
 	}
 
-	private static final class BatchWriter extends AbstractTupleQueryResultHandler
+	private static class BatchWriter extends AbstractTupleQueryResultHandler
 			implements WriterBindingSet.BatchSink, Utf8BindingSet.Sink {
 		private final Map<String, Literal> expected;
 		private final Map<String, Value> rows = new HashMap<>();
