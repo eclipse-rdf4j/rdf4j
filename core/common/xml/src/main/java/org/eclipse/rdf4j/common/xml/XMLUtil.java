@@ -12,10 +12,41 @@
 
 package org.eclipse.rdf4j.common.xml;
 
+import java.io.CharConversionException;
+
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Utility methods for handling and processing XML data.
  */
 public class XMLUtil {
+
+	/**
+	 * Fails when the supplied text holds a character that an XML 1.0 document cannot contain, not even as a character
+	 * reference. Unpaired surrogates pass, because the encoder that writes the document replaces them.
+	 *
+	 * @throws CharConversionException naming the first such character
+	 */
+	@InternalUseOnly
+	public static void checkCharacterData(String text) throws CharConversionException {
+		// Copied in blocks, because a loop over String.charAt can be several times slower for long texts.
+		char[] block = new char[Math.min(text.length(), 1024)];
+		for (int start = 0; start < text.length(); start += block.length) {
+			int length = Math.min(text.length() - start, block.length);
+			text.getChars(start, start + length, block, 0);
+			for (int i = 0; i < length; i++) {
+				if (hasNoXmlForm(block[i])) {
+					throw new CharConversionException(
+							String.format("XML 1.0 cannot represent the character U+%04X (at index %d of the text)",
+									(int) block[i], start + i));
+				}
+			}
+		}
+	}
+
+	private static boolean hasNoXmlForm(char c) {
+		return !isValidCharacterDataChar(c) && !Character.isSurrogate(c);
+	}
 
 	/**
 	 * Escapes any special characters in the supplied text so that it can be included as character data in an XML
@@ -56,16 +87,19 @@ public class XMLUtil {
 	 * Makes the supplied text safe to include in an XML comment. XML offers no escape mechanism inside a comment: a
 	 * comment can neither contain <var>--</var> nor end with <var>-</var>. A space is therefore inserted before every
 	 * <var>-</var> that follows another <var>-</var>, and after a trailing <var>-</var>, so the text cannot end the
-	 * comment it is written into.
+	 * comment it is written into. A space also replaces every character that XML cannot represent.
 	 */
 	public static String escapeCommentData(String text) {
-		if (text.indexOf('-') < 0) {
+		if (text.isEmpty()) {
 			return text;
 		}
 
 		StringBuilder escaped = new StringBuilder(text.length() + 8);
 		for (int i = 0; i < text.length(); i++) {
 			char c = text.charAt(i);
+			if (hasNoXmlForm(c)) {
+				c = ' ';
+			}
 			if (c == '-' && escaped.length() > 0 && escaped.charAt(escaped.length() - 1) == '-') {
 				escaped.append(' ');
 			}

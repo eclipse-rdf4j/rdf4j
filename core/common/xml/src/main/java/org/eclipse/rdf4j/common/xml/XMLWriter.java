@@ -24,8 +24,9 @@ import java.util.Map.Entry;
 
 /**
  * A utility class offering convenience methods for writing XML. This class takes care of character escaping,
- * identation, etc. This class does not verify that the written data is legal XML. It is the callers responsibility to
- * make sure that elements are properly nested, etc.
+ * identation, etc. Text and attribute values that hold a character XML 1.0 cannot represent, such as U+0001, are
+ * refused with an {@link IOException}. Apart from that, this class does not verify that the written data is legal XML.
+ * It is the callers responsibility to make sure that elements are properly nested, etc.
  * <h3>Example:</h3>
  * <p>
  * To write the following XML:
@@ -353,8 +354,11 @@ public class XMLWriter {
 	 * Writes a piece of text.
 	 *
 	 * @param text The text.
+	 * @throws IOException If an I/O error occurs, or if the text holds a character that XML 1.0 cannot represent, such
+	 *                     as U+0001.
 	 */
 	public void text(String text) throws IOException {
+		XMLUtil.checkCharacterData(text);
 		_write(XMLUtil.escapeCharacterData(text));
 	}
 
@@ -387,6 +391,7 @@ public class XMLWriter {
 
 			_write(" " + name + "='");
 			if (value != null) {
+				XMLUtil.checkCharacterData(value);
 				_write(XMLUtil.escapeSingleQuotedAttValue(value));
 			}
 			_write("'");

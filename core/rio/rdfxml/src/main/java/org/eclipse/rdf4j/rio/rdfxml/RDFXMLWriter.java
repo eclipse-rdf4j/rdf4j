@@ -367,6 +367,7 @@ public class RDFXMLWriter extends AbstractRDFWriter implements CharSink {
 		// label
 		if (isXMLLiteral) {
 			// Write XML literal as plain XML
+			XMLUtil.checkCharacterData(objLit.getLabel());
 			writer.write(objLit.getLabel());
 		} else {
 			writeCharacterData(objLit.getLabel());
@@ -516,6 +517,7 @@ public class RDFXMLWriter extends AbstractRDFWriter implements CharSink {
 	 * @throws IOException ioException
 	 */
 	protected void writeQuotedAttribute(String attName, String value) throws IOException {
+		XMLUtil.checkCharacterData(value);
 		String str = (quote == '\"') ? XMLUtil.escapeDoubleQuotedAttValue(value)
 				: XMLUtil.escapeSingleQuotedAttValue(value);
 		writer.write(attName);
@@ -567,6 +569,7 @@ public class RDFXMLWriter extends AbstractRDFWriter implements CharSink {
 	 * @throws IOException ioException
 	 */
 	protected void writeCharacterData(String chars) throws IOException {
+		XMLUtil.checkCharacterData(chars);
 		String str;
 		if (!entityQuote) {
 			str = XMLUtil.escapeCharacterData(chars);
