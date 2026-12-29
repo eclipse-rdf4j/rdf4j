@@ -1791,6 +1791,14 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					offerStructuralCount(arbiter, row, metrics, structural, workers);
 				}
 			} else if (groupSlots.length == 0) {
+				var pair = LmdbNativeIntegerPairCount.prepare(arg, aggregates, row);
+				if (pair != null) {
+					String tag = LmdbNativeStructuralCount.SERIAL;
+					var quote = pair.quote();
+					arbiter.offer(tag,
+							() -> estimatedProposal(() -> structuralResult(pair.execute(row), row, metrics, tag),
+									tag, LmdbNativeWork.exact(pair.work())).withProducerWork(quote, quote));
+				}
 				var path = LmdbNativeStructuralPathCount.prepare(arg, aggregates, row);
 				if (path != null) {
 					String tag = LmdbNativeStructuralCount.SERIAL;
