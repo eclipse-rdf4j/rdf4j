@@ -1434,6 +1434,7 @@ final class LmdbNativeLexicalCandidates {
 	private final long[] handles;
 	private final ToIntFunction<long[]> batches;
 	private ResolvedLexicalBatches resolved;
+	private LongUnaryOperator lazyRank;
 	private ProbeWork probes;
 	private boolean checkedBatch;
 	private long languageKey;
@@ -4473,9 +4474,13 @@ final class LmdbNativeLexicalCandidates {
 			Start start, Reservation memory) {
 		var result = resolve(view, recipe, row, null, 0, start, null, null, memory);
 		// Only the final stream can certify matching handles. Do not resolve a full batch ahead of LIMIT.
-		if (result != null && result.batches instanceof ResolvedLexicalBatches stream
-				&& !row.remainingDemand().bounded()) {
-			result.resolved = stream;
+		if (result != null && result.batches instanceof ResolvedLexicalBatches stream) {
+			if (row.remainingDemand().bounded()) {
+				// A LIMIT may stop inside the first batch. Resolve only consumed IDs on the pinned view.
+				result.lazyRank = LmdbLiteralPostingLookup.borrow(view);
+			} else {
+				result.resolved = stream;
+			}
 		}
 		return result;
 	}
@@ -4567,7 +4572,8 @@ final class LmdbNativeLexicalCandidates {
 				count = ids.length;
 			}
 		}
-		var result = resolveHandles(view, row, ids, count, limit, joinMemory != null);
+		var result = resolveHandles(view, row, ids, count, limit, joinMemory != null,
+				pageMemory != null && row.remainingDemand().bounded());
 		return restriction == null ? requireLiteral(result, recipe) : result;
 	}
 
@@ -4589,11 +4595,19 @@ final class LmdbNativeLexicalCandidates {
 
 	private static LmdbNativeLexicalCandidates resolveHandles(NativeAdjacency view, RowState row, long[] ids,
 			int count, int limit, boolean joined) {
+		return resolveHandles(view, row, ids, count, limit, joined, false);
+	}
+
+	private static LmdbNativeLexicalCandidates resolveHandles(NativeAdjacency view, RowState row, long[] ids,
+			int count, int limit, boolean joined, boolean boundedPage) {
 		// A late NOT_COVERED must decline the whole attempt before the first row or filter outcome escapes.
 		long[] handles = new long[count];
 		LongUnaryOperator ranked = count < 64 ? null : LmdbLiteralPostingLookup.borrow(view);
+		// Only a pinned, exact ordinal lookup can rule out late NOT_COVERED. Joins still preflight fanout.
+		boolean lazy = boundedPage && !joined && ranked != null;
 		long remaining = limit;
-		for (int i = 0; i < count; i++) {
+		int eager = lazy ? 0 : count;
+		for (int i = 0; i < eager; i++) {
 			row.cancellation.poll(i);
 			long handle = ranked == null ? view.find(ids[i]) : ranked.applyAsLong(ids[i]);
 			if (handle != NativeAdjacency.NOT_FOUND && handle <= 0) {
@@ -4610,10 +4624,13 @@ final class LmdbNativeLexicalCandidates {
 		row.cursorCancellation().checkpointNow();
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", count);
-		if (ranked != null) {
+		var result = new LmdbNativeLexicalCandidates(ids, handles, null);
+		if (lazy) {
+			result.lazyRank = ranked;
+		} else if (ranked != null) {
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalResolvedHandlesActual", count);
 		}
-		return new LmdbNativeLexicalCandidates(ids, handles, null);
+		return result;
 	}
 
 	private record LearnedPair(long predicate, long pairKey) {
@@ -5060,7 +5077,10 @@ final class LmdbNativeLexicalCandidates {
 				}
 			}
 			row.cancellation.poll(index);
-			if (batches != null && !checkedBatch) {
+			if (lazyRank != null) {
+				handles[index] = lazyRank.applyAsLong(ids[index]);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalResolvedHandlesActual", 1);
+			} else if (batches != null && !checkedBatch) {
 				handles[index] = view.find(ids[index]);
 			}
 			if (handles[index] == NativeAdjacency.NOT_FOUND) {

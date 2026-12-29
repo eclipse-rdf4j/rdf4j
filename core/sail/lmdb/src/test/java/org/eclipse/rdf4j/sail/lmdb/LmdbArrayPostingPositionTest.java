@@ -117,6 +117,38 @@ class LmdbArrayPostingPositionTest {
 				}
 				assertEquals(255, work(plan, "lexicalResolvedHandlesActual"));
 				assertEquals(0, work(plan, "lexicalMergedHandlesActual"));
+
+				// More than one posting batch, and no second subject for these labels.
+				for (int offset : new int[] { 0, 4090 }) {
+					var limited = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <" + iri
+							+ "> ?o FILTER(CONTAINS(STR(?o),'vwx')) } OFFSET " + offset + " LIMIT 17");
+					limited.setIncludeInferred(false);
+					limited.setLmdbResultCacheRequested(false);
+					var early = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertEquals(1, work(early, "lexicalCandidateScansActual"), early::toString);
+					try (var result = limited.evaluate()) {
+						var rows = result.stream().toList();
+						assertEquals(17, rows.size());
+						assertTrue(rows.stream().allMatch(row -> row.getValue("o").stringValue().startsWith("vwx-")));
+					}
+					assertEquals(offset + 17, work(early, "lexicalResolvedHandlesActual"));
+				}
+
+				// A single object has two subject bindings. The LIMIT counts rows, not handles.
+				var small = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <" + iri
+						+ "> ?o FILTER(CONTAINS(LCASE(STR(?o)),'qzx')) } OFFSET 9 LIMIT 8");
+				small.setIncludeInferred(false);
+				small.setLmdbResultCacheRequested(false);
+				var sliced = small.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertEquals(1, work(sliced, "lexicalCandidateScansActual"));
+				assertEquals(255, work(sliced, "lexicalCandidateIdsActual"));
+				try (var result = small.evaluate()) {
+					var rows = result.stream().toList();
+					assertEquals(8, rows.size());
+					assertTrue(rows.stream().allMatch(row -> row.getValue("o").stringValue().startsWith("qzx-")));
+				}
+				long consumed = work(sliced, "lexicalResolvedHandlesActual");
+				assertTrue(consumed == 16 || consumed == 17, "unexpected number of resolved IDs: " + consumed);
 			}
 		} finally {
 			repo.shutDown();
@@ -125,6 +157,7 @@ class LmdbArrayPostingPositionTest {
 	}
 
 	private static String text(int i) {
-		return (i > 0 && i < ROWS - 1 && i % 1024 == 0 ? "qzx-HELMET-" : "hel-elm-lme-met-") + i;
+		return (i % 63 == 1 ? "vwx-" : "")
+				+ (i > 0 && i < ROWS - 1 && i % 1024 == 0 ? "qzx-HELMET-" : "hel-elm-lme-met-") + i;
 	}
 }
