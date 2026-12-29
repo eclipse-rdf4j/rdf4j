@@ -180,6 +180,9 @@ final class NativeGraphPlan implements SlotPlan {
 
 	NativeGraphPlan forWorker(NativeScalarPlan.WorkerContext worker) {
 		Graph copy = graph.clone();
+		if (substitutedEntry) {
+			GeneralPathPlan.markInExistsBody(copy);
+		}
 		LmdbNativeEvaluationStrategy workerStrategy = strategy.forWorker(worker.source(),
 				strategy.copyValuePositions(graph, copy));
 		WORKER_BINDINGS.incrementAndGet();

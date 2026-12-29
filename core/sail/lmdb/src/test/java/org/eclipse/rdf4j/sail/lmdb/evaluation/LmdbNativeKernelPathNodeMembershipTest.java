@@ -180,11 +180,7 @@ class LmdbNativeKernelPathNodeMembershipTest {
 		assertKernelRows(null, pattern, rows, Traversal.ANY);
 	}
 
-	/**
-	 * The rows of the LMDB store are not asserted here yet. The right answer is 0, but the plan of a compound path has
-	 * its own defect with the same cause, which is corrected apart from this one. This only shows that the kernel
-	 * leaves the path to that plan, so the kernel is right when the plan is.
-	 */
+	/** The kernel leaves a sequence under a star to the plan of the compound path, which asks for the node too. */
 	@Test
 	void aSequenceUnderAStarIsLeftToThePlanOfTheCompoundPath() {
 		String query = query(null, FORMS.get(0), "VALUES ?s { ex:p } ?s (ex:p/ex:q)* ?c");
@@ -192,7 +188,7 @@ class LmdbNativeKernelPathNodeMembershipTest {
 		for (Tier tier : Tier.values()) {
 			LmdbNativeKernelExecution.resetMetrics();
 			long before = GeneralPathPlan.ENGAGED.get();
-			evaluate(lmdb, query, tier);
+			assertThat(canonical(evaluate(lmdb, query, tier))).as("%s", tier).isEqualTo(List.of("n=" + count(0)));
 			assertThat(kernels()).as("%s: kernels opened", tier).isPositive();
 			assertThat(GeneralPathPlan.ENGAGED.get()).as("%s: plan of the compound path", tier).isGreaterThan(before);
 		}

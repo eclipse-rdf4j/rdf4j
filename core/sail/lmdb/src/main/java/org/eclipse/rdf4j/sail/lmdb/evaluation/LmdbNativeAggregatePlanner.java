@@ -3719,6 +3719,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		String stepSubjName = "#pathStart" + pathScope;
 		String stepObjName = "#pathEnd" + pathScope;
 		TupleExpr stepExpr = alp.getPathExpression().clone();
+		boolean inExistsBody = compilingLexicalExistsWitness || entrySubstituted(alp)
+				|| GeneralPathPlan.inExistsBody(alp);
+		if (inExistsBody) {
+			GeneralPathPlan.markInExistsBody(stepExpr);
+		}
 		PathIteration.replaceExpansionEndpoints(stepExpr, alp.getSubjectVar(), Var.of(stepSubjName, true),
 				alp.getObjectVar(), Var.of(stepObjName, true));
 		int stepSubjSlot = slot(stepSubjName);
@@ -3728,8 +3733,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (step == null || step instanceof GenericEvalPlan) {
 			return null;
 		}
+		ZeroLengthPathPlan identity = alp.getMinLength() > 0L || inExistsBody ? null
+				: new ZeroLengthPathPlan((int) subj[0], subj[1], (int) obj[0], obj[1], enumerationContexts,
+						alp.getSubjectVar().isConstant() || alp.getObjectVar().isConstant(),
+						context.getSubstitutionBindingNames().contains(subjName),
+						context.getSubstitutionBindingNames().contains(objName));
 		return new GeneralPathPlan(step, stepSubjSlot, stepObjSlot, (int) subj[0], subj[1], (int) obj[0], obj[1],
-				alp.getMinLength(), enumerationContexts, contextSlot, contextConst);
+				alp.getMinLength(), enumerationContexts, contextSlot, contextConst, identity);
 	}
 
 	/** Conservative upper bound: false proves every successful path step must consume a statement. */

@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -289,6 +290,10 @@ final class NativeGraphFusion {
 		}
 		if (logical instanceof Filter original && physical instanceof Filter copied) {
 			FilterBindingScope.preserve(copied, FilterBindingScope.resolve(original));
+		}
+		if (logical instanceof ArbitraryLengthPath original && physical instanceof ArbitraryLengthPath copied
+				&& GeneralPathPlan.inExistsBody(original)) {
+			GeneralPathPlan.markInExistsBody(copied);
 		}
 		if (origins && logical instanceof TupleExpr logicalTuple && physical instanceof TupleExpr physicalTuple) {
 			LmdbNativeExplain.bindLogicalOrigin(physicalTuple, logicalTuple);

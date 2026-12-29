@@ -69,6 +69,7 @@ import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -1034,6 +1035,11 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	/** Prepares an expression that the native engine runs or hosts; null if the ordinary operator evaluates it. */
 	private QueryEvaluationStep precompileNative(TupleExpr expr, QueryEvaluationContext context,
 			boolean finalTupleResult) {
+		if (expr.getParentNode() instanceof SubQueryValueOperator
+				|| expr instanceof ArbitraryLengthPath path && GeneralPathPlan.inExistsBody(path)) {
+			// The ordinary operators evaluate copies of their operands, such as the step of a path, without parents.
+			GeneralPathPlan.markInExistsBody(expr);
+		}
 		if (requireExactOrigins) {
 			NativeExactOriginStep.Admission admission = nativeEnabled && nativeSource != null
 					&& nativeSource.hasStatementsInSource() ? NativeExactOriginStep.admit(expr) : null;

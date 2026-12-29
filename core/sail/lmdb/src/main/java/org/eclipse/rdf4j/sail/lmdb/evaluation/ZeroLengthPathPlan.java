@@ -143,14 +143,19 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	}
 
 	boolean allowsIdentity(RowState row, long subject, long object) throws IOException {
+		return allowsIdentity(row, subject, object, ctxIds);
+	}
+
+	/** The same rule for a path whose graph is known only once it is opened; {@code contexts} is as {@link #ctxIds}. */
+	boolean allowsIdentity(RowState row, long subject, long object, long[] contexts) throws IOException {
 		return !requiresNodeMembership(subject != UNKNOWN, object != UNKNOWN)
-				|| isGraphNode(row, subject != UNKNOWN ? subject : object);
+				|| isGraphNode(row, subject != UNKNOWN ? subject : object, contexts);
 	}
 
 	/** Ordinary Join bindings restrict a variable domain; they do not turn variables into query constants. */
-	private boolean isGraphNode(RowState row, long identity) throws IOException {
+	private boolean isGraphNode(RowState row, long identity, long[] contexts) throws IOException {
 		row.cancellation.check();
-		if (ctxIds != null && ctxIds.length == 0) {
+		if (contexts != null && contexts.length == 0) {
 			return false;
 		}
 		NativeLmdbQuerySource stored = row.source;
@@ -166,11 +171,11 @@ final class ZeroLengthPathPlan implements SlotPlan {
 			if (storedId == UNKNOWN) {
 				return false;
 			}
-			if (ctxIds == null) {
+			if (contexts == null) {
 				return hasNode(row, storedId, UNKNOWN);
 			}
 			int tick = 0;
-			for (long ctx : ctxIds) {
+			for (long ctx : contexts) {
 				LmdbNativeProbeDeadline.poll(++tick);
 				row.cancellation.poll(tick);
 				if (hasNode(row, storedId, ctx)) {
@@ -185,13 +190,13 @@ final class ZeroLengthPathPlan implements SlotPlan {
 			return false;
 		}
 		try (NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation())) {
-			int contexts = ctxIds == null ? 1 : ctxIds.length;
+			int scopes = contexts == null ? 1 : contexts.length;
 			int tick = 0;
-			for (int context = 0; context < contexts; context++) {
+			for (int context = 0; context < scopes; context++) {
 				LmdbNativeProbeDeadline.poll(++tick);
 				row.cancellation.poll(tick);
 				try (RecordIterator records = probe.open(UNKNOWN, UNKNOWN, UNKNOWN,
-						ctxIds == null ? UNKNOWN : ctxIds[context])) {
+						contexts == null ? UNKNOWN : contexts[context])) {
 					long[] record;
 					while ((record = records.next()) != null) {
 						LmdbNativeProbeDeadline.poll(++tick);
