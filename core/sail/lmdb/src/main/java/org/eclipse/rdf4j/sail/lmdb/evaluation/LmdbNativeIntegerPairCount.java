@@ -18,22 +18,50 @@ import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.GroupConsumer;
 
 /** A single ordered comparison between two independent object runs sharing the same subject. */
 record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long leftRows, long rightRows, long keys) {
 	static LmdbNativeIntegerPairCount prepare(SlotPlan input, AggregateSpec[] aggregates, RowState row) {
+		return prepare(input, aggregates, row, -1);
+	}
+
+	static LmdbNativeIntegerPairCount prepare(SlotPlan input, AggregateSpec[] aggregates, RowState row, int group) {
 		if (!(input instanceof MultiJoinPlan join) || join.children.length != 2 || join.filters.length != 1
-				|| aggregates.length != 1 || !aggregates[0].isWildcardCount() || aggregates[0].distinct
+				|| aggregates.length == 0 || group < 0 && aggregates.length != 1
 				|| !(join.children[0] instanceof PatternPlan a) || !(join.children[1] instanceof PatternPlan b)
 				|| !eligible(a) || !eligible(b) || a.s.slot != b.s.slot || a.o.slot == b.o.slot
-				|| a.p.constant == b.p.constant || !LmdbNativeStructuralPlan.cleanInput(row)
-				|| !(LmdbNativeStructuralPlan.inspect(join.filters[0].filter) instanceof OrderedSlotCompareFilter f)
-				|| f.op != CompareOp.LT && f.op != CompareOp.LE && f.op != CompareOp.GT && f.op != CompareOp.GE) {
+				|| group >= 0 && group != a.s.slot
+				|| a.p.constant == b.p.constant || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		boolean reverse = f.op == CompareOp.GT || f.op == CompareOp.GE;
-		int lower = reverse ? f.rightSlot : f.leftSlot;
-		int upper = reverse ? f.leftSlot : f.rightSlot;
+		// HAVING can add another name for the same COUNT(*) in the grouped renderer.
+		for (var spec : aggregates) {
+			if (!spec.isWildcardCount() || spec.distinct) {
+				return null;
+			}
+		}
+		var filter = LmdbNativeStructuralPlan.inspect(join.filters[0].filter);
+		int first;
+		int second;
+		CompareOp op;
+		if (filter instanceof OrderedSlotCompareFilter f) {
+			first = f.leftSlot;
+			second = f.rightSlot;
+			op = f.op;
+		} else if (group >= 0 && filter instanceof LmdbNativePredicateProof.OrderedPairFilter f) {
+			first = f.first();
+			second = f.second();
+			op = f.integerComparison();
+		} else {
+			return null;
+		}
+		if (op != CompareOp.LT && op != CompareOp.LE && op != CompareOp.GT && op != CompareOp.GE) {
+			return null;
+		}
+		boolean reverse = op == CompareOp.GT || op == CompareOp.GE;
+		int lower = reverse ? second : first;
+		int upper = reverse ? first : second;
 		PatternPlan x = lower == a.o.slot ? a : b;
 		PatternPlan y = x == a ? b : a;
 		if (x.o.slot != lower || y.o.slot != upper) {
@@ -50,7 +78,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 				|| leftRows / keys <= 8 || rightRows / otherKeys <= 8) {
 			return null;
 		}
-		return new LmdbNativeIntegerPairCount(left, right, f.op == CompareOp.LE || f.op == CompareOp.GE,
+		return new LmdbNativeIntegerPairCount(left, right, op == CompareOp.LE || op == CompareOp.GE,
 				leftRows, rightRows, keys);
 	}
 
@@ -66,15 +94,27 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 	}
 
 	LmdbNativeCostQuote quote() {
+		return quote(false);
+	}
+
+	LmdbNativeCostQuote quote(boolean grouped) {
 		var cost = LmdbNativeCostVector.point(Feature.OPEN, 4)
 				.plus(LmdbNativeCostVector.point(Feature.SCANNED_ROW, work()))
 				.plus(LmdbNativeCostVector.point(Feature.MEMBERSHIP_TEST, work()))
-				.plus(LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, keys))
-				.plus(LmdbNativeCostVector.point(Feature.OUTPUT_MATERIALIZATION, 1));
+				.plus(LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, keys));
+		if (grouped) {
+			cost = cost.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0, keys, keys));
+			return new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), Double.NaN, false, true);
+		}
+		cost = cost.plus(LmdbNativeCostVector.point(Feature.OUTPUT_MATERIALIZATION, 1));
 		return new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), 1D, true, true);
 	}
 
 	BigInteger execute(RowState row) throws IOException {
+		return execute(row, null);
+	}
+
+	BigInteger execute(RowState row, GroupConsumer output) throws IOException {
 		row.cancellation.check();
 		try (var probe = row.source.newProbe(row.cursorCancellation());
 				var x = probe.adjacency(left, true);
@@ -112,6 +152,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 					if (n <= 0 || m <= 0) {
 						return null;
 					}
+					long before = count;
 					groups++;
 					pairs += n * m;
 					long i = 0;
@@ -136,6 +177,10 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 							}
 							b = y.neighborAt(handle, j);
 						}
+					}
+					// A subject whose entire product fails the filter has no group.
+					if (output != null && count != before) {
+						output.accept(cursor.key(), count - before, null);
 					}
 				}
 			}

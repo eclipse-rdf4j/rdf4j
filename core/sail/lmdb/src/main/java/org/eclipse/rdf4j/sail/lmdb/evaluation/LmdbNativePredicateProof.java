@@ -1414,6 +1414,15 @@ final class LmdbNativePredicateProof {
 
 	record OrderedPairFilter(int first, int second, int third, PairCondition proof, TupleExpr telemetry)
 			implements NativeBooleanFilter {
+		// Only a single comparison in slot order is a monotone boundary for the run merge.
+		CompareOp integerComparison() {
+			return third < 0 && proof instanceof PairComparison pair
+					&& pair.instruction instanceof KernelScalar.OrderedPair predicate
+					&& predicate.firstArg() == 0 && predicate.secondArg() == 1
+					&& predicate.firstType() == ValueIds.T_ORD_INTEGER
+					&& predicate.secondType() == ValueIds.T_ORD_INTEGER ? predicate.op() : null;
+		}
+
 		private boolean matches(long a, long b, long c) {
 			if (telemetry != null) {
 				LmdbNativeExplain.addRuntimeMetric(telemetry, "packedFusedValuesActual", 1);

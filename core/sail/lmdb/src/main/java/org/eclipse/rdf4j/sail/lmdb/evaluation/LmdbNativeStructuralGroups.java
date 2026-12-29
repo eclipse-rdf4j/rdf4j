@@ -37,7 +37,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.Grou
  * ordinary bounded reducers one weighted input per edge, independently of the subtree's fanout.
  */
 record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStructuralCount producer,
-		Bridge bridge, double work, LmdbNativeCostQuote quote) {
+		Bridge bridge, LmdbNativeIntegerPairCount pairs, double work, LmdbNativeCostQuote quote) {
 
 	private record Bridge(long predicate, boolean outgoing) {
 	}
@@ -107,6 +107,10 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		}
 		if (requiredRoot < 0 && Arrays.stream(aggregates)
 				.allMatch(a -> a.kind == AggKind.COUNT && (!a.distinct || a.slot == group))) {
+			var pairs = LmdbNativeIntegerPairCount.prepare(arg, aggregates, row, group);
+			if (pairs != null) {
+				return new LmdbNativeStructuralGroups(null, null, null, pairs, pairs.work(), pairs.quote(true));
+			}
 			var roots = LmdbNativeStructuralPlan.tryCreateRoot(arg, group, row);
 			if (roots != null) {
 				return prepare(roots, null, row, aggregates);
@@ -121,7 +125,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 					|| tree.leaves().get(tree.partition()).filter() != null)) {
 				var quote = new LmdbNativeCostQuote(tree.quote(1).startup(), LmdbNativeCostVector.zero(),
 						Double.NaN, false, true);
-				return new LmdbNativeStructuralGroups(null, tree, null, tree.work(), quote);
+				return new LmdbNativeStructuralGroups(null, tree, null, null, tree.work(), quote);
 			}
 		}
 		if (arg instanceof MergeOrderedJoinPlan merge) {
@@ -205,13 +209,14 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			}
 			work += keys + rows;
 		}
-		return new LmdbNativeStructuralGroups(roots, producer, edge, work,
+		return new LmdbNativeStructuralGroups(roots, producer, edge, null, work,
 				new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), Double.NaN, false, true));
 	}
 
 	int workers(RowState row) {
 		// A bridge merges different roots into one group in key order. Only complete groups are independent.
-		return bridge == null && LmdbNativePackedFtree.parallelGroupsEnabled() ? producer.workers(row) : 1;
+		return pairs == null && bridge == null && LmdbNativePackedFtree.parallelGroupsEnabled() ? producer.workers(row)
+				: 1;
 	}
 
 	LmdbNativeCostQuote parallelQuote(int workers, int lanes) {
@@ -227,7 +232,9 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		List<BindingSet> result;
 		if (bridge == null) {
 			try (var output = owner.collectResults()) {
-				boolean complete = producer.executeGroups(row, workers, new CountOutput(owner, output));
+				var counts = new CountOutput(owner, output);
+				boolean complete = pairs != null ? pairs.execute(row, counts) != null
+						: producer.executeGroups(row, workers, counts);
 				result = complete ? output.finish() : null;
 			}
 		} else {

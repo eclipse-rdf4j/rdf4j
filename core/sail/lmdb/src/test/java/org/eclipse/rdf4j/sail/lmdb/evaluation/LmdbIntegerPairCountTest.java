@@ -32,6 +32,77 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbIntegerPairCountTest {
 	@Test
+	void groupsRepeatedContextsBySubjectWithoutEnumeratingPairs(@TempDir File directory) {
+		var vf = SimpleValueFactory.getInstance();
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = vf.createIRI("urn:left");
+		var right = vf.createIRI("urn:right");
+		var graph = vf.createIRI("urn:g");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int s = 0; s < 4; s++) {
+					var key = vf.createIRI("urn:key" + s);
+					for (int i = -12; i < 12; i++) {
+						con.add(key, left, vf.createLiteral(i));
+						con.add(key, left, vf.createLiteral(i), graph);
+						if (s != 3) {
+							var value = vf.createLiteral((long) i + (s == 2 ? -100 : s));
+							con.add(key, right, value);
+							con.add(key, right, value, graph);
+						}
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String text = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:left> ?x ; <urn:right> ?y "
+					+ "FILTER (?x < ?y) } GROUP BY ?s";
+			var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+			try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+				var expected = QueryResults.asList(b);
+				assertThat(expected).hasSize(2);
+				assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(expected);
+			}
+			// Three common keys, including one without a qualifying pair. Each run has 48 quads.
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("integerPairRunsActual=3", "integerPairComparisonsActual=236",
+							"strategy: structuralCount(serial)");
+			for (String variant : List.of(text.replace("?x < ?y", "?y <= ?x"),
+					text + " HAVING (COUNT(*) > 1150)", text + " ORDER BY DESC(?n) LIMIT 1")) {
+				var grouped = actual.prepareTupleQuery(variant);
+				try (var a = grouped.evaluate(); var b = generic.prepareTupleQuery(variant).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(variant)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(grouped.explain(Explanation.Level.Telemetry).toString()).as(variant)
+						.contains("integerPairRunsActual=3");
+			}
+			for (String unsupported : List.of(text.replace("?s (COUNT", "?x (COUNT").replace("BY ?s", "BY ?x"),
+					text.replace("COUNT(*)", "COUNT(DISTINCT ?x)"), text.replace("WHERE", "FROM <urn:g> WHERE"),
+					text.replace("?x < ?y", "?x < ?y || ?x = ?y"),
+					text.replace("WHERE", "(SUM(?x) AS ?sum) WHERE"))) {
+				var grouped = actual.prepareTupleQuery(unsupported);
+				try (var a = grouped.evaluate(); var b = generic.prepareTupleQuery(unsupported).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(unsupported)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(grouped.explain(Explanation.Level.Telemetry).toString()).as(unsupported)
+						.doesNotContain("integerPairRunsActual");
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	void countsIndependentIntegerRunsWithoutEnumeratingPairs(@TempDir File directory) {
 		var vf = SimpleValueFactory.getInstance();
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
