@@ -1054,10 +1054,65 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 	}
 
+	// Split a selective mandatory incoming posting by candidate rank, even when all hits
+	// occupy a single physical page. Workers still evaluate the filter and every join.
+	static SharedDomain sharedIncomingKeys(LmdbNativeKernelLowering.Lowered lowered, int adjacency,
+			NativeLmdbQuerySource.NativeAdjacency view, RowState row, int workers, long hashBytes) {
+		var root = LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline);
+		var schedule = root == null ? null : lowered.kernel.producerSchedules.forNode(root);
+		var filter = schedule == null ? null : schedule.incomingFilter(lowered.kernel);
+		if (filter == null || schedule.contextObserved || schedule.layout.contextMatch() != null
+				|| schedule.layout.excludeDefault()) {
+			return null;
+		}
+		var hook = lowered.bindings.filterHooks[filter.filterId];
+		long predicate = lowered.bindings.adjacencies[adjacency].predicate;
+		if (hook.argSlots.length != 1) {
+			return null;
+		}
+		var work = LmdbNativeLexicalCandidates.Start.fixedIncoming(hook.source.filter, hook.argSlots[0], row,
+				predicate);
+		if (work == null || work.group() != null) {
+			return null;
+		}
+		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], row, predicate);
+		var owner = new SharedDomain(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+		try {
+			// Keep mandatory replicas funded first. Refusal leaves ordinary key windows available.
+			if (hashBytes > 0 && !owner.tryReserve(hashBytes)) {
+				return null;
+			}
+			var candidates = LmdbNativeLexicalCandidates.PageCandidates.open(view, predicate, recipe, row, owner);
+			if (candidates == null) {
+				return null;
+			}
+			owner.length = candidates.visibleKeys(view, row);
+			if (owner.length < 2L * workers) {
+				return null;
+			}
+			owner.keys = candidates.keys();
+			return owner;
+		} finally {
+			if (owner.keys == null) {
+				owner.close();
+			}
+		}
+	}
+
 	static final class SharedDomain implements KernelRuntime.MemoryAccount, AutoCloseable {
 		private final LmdbQueryMemoryManager.QueryLedger ledger;
 		private LmdbQueryMemoryManager.Reservation reservation;
 		private BoundDomains domains;
+		private long[] keys;
+		private int length;
+
+		long[] keys() {
+			return keys;
+		}
+
+		int length() {
+			return length;
+		}
 
 		private SharedDomain(LmdbQueryMemoryManager.QueryLedger ledger) {
 			this.ledger = ledger;

@@ -55,6 +55,30 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeKernelPartitionsPageTest {
 
 	@Test
+	void postingWindowsSeekWithinUnsignedCandidateRanksButProbeTheWholePlane() {
+		var source = mock(NativeAdjacency.class);
+		when(source.supportsKeyEnumeration()).thenReturn(true);
+		when(source.find(Long.MIN_VALUE)).thenReturn(11L);
+		when(source.size(11)).thenReturn(3L);
+		when(source.find(9)).thenReturn(12L);
+		long[] keys = { 9, Long.MAX_VALUE, Long.MIN_VALUE, -8, -2 };
+		var window = new LmdbNativeKernelPartitions.KeyWindowView(source, 1, 4, keys);
+		assertEquals(3, window.keyCount());
+		assertEquals(0, window.lowerBoundKeyOrdinal(9));
+		assertEquals(1, window.lowerBoundKeyOrdinal(Long.MIN_VALUE));
+		assertEquals(2, window.lowerBoundKeyOrdinal(-9));
+		assertEquals(3, window.lowerBoundKeyOrdinal(-2));
+		assertEquals(12, window.find(9));
+		var cursor = window.openKeyRunCursor(1, 2);
+		assertTrue(cursor.advance());
+		assertEquals(Long.MIN_VALUE, cursor.key());
+		assertEquals(11, cursor.runHandle());
+		assertEquals(3, cursor.runSize());
+		assertFalse(cursor.advance());
+		assertThrows(IllegalArgumentException.class, () -> window.openKeyRunCursor(1, 4));
+	}
+
+	@Test
 	void shardCutsCoverIrregularWindowsAndRefuseOversizedOrUnavailableShards() {
 		var initial = LmdbNativeParallelKernelAggregate.aggregateWindows(17, 2, 0);
 		var directory = new PageAdjacency(17, 17, false) {

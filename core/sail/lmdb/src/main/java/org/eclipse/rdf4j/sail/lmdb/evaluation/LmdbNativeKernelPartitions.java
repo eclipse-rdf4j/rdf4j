@@ -1154,10 +1154,16 @@ final class LmdbNativeKernelPartitions {
 	 */
 	static final class KeyWindowView implements NativeLmdbQuerySource.NativeAdjacency {
 		private final NativeLmdbQuerySource.NativeAdjacency delegate;
+		private final long[] keys;
 		private final long from;
 		private final long to;
 
 		KeyWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long from, long to) {
+			this(delegate, from, to, null);
+		}
+
+		KeyWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long from, long to, long[] keys) {
+			this.keys = keys;
 			this.delegate = delegate;
 			this.from = from;
 			this.to = to;
@@ -1242,11 +1248,14 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public long keyAt(long keyOrdinal) {
-			return delegate.keyAt(from + keyOrdinal);
+			return keys == null ? delegate.keyAt(from + keyOrdinal) : keys[Math.toIntExact(from + keyOrdinal)];
 		}
 
 		@Override
 		public long lowerBoundKeyOrdinal(long key) {
+			if (keys != null) {
+				return NativeLmdbQuerySource.NativeAdjacency.super.lowerBoundKeyOrdinal(key);
+			}
 			long ordinal = delegate.lowerBoundKeyOrdinal(key);
 			if (ordinal <= from) {
 				return 0;
@@ -1256,6 +1265,9 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public KeyRunCursor openKeyRunCursor() {
+			if (keys != null) {
+				return NativeLmdbQuerySource.NativeAdjacency.super.openKeyRunCursor();
+			}
 			return delegate.openKeyRunCursor(from, to);
 		}
 
@@ -1270,6 +1282,9 @@ final class LmdbNativeKernelPartitions {
 			if (fromOrdinal < 0 || toOrdinal < fromOrdinal || toOrdinal > count) {
 				throw new IllegalArgumentException(
 						"invalid key window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
+			}
+			if (keys != null) {
+				return new KeyWindowView(delegate, from + fromOrdinal, from + toOrdinal, keys).openKeyRunCursor();
 			}
 			return cancellationPoll == null ? delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal)
 					: delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal, cancellationPoll);

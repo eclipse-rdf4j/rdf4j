@@ -518,6 +518,9 @@ final class LmdbNativeParallelKernelRows {
 				reservation.close();
 				return debugDecline(explainTarget, "task-budget");
 			}
+			long hashBytes = hashBytesPerWorker > Long.MAX_VALUE / threads
+					? Long.MAX_VALUE
+					: hashBytesPerWorker * threads;
 			NativeLmdbQuerySource.ParallelSource[] sources;
 			ConcurrentLinkedQueue<long[]> ranges;
 			boolean pageWindows;
@@ -546,9 +549,21 @@ final class LmdbNativeParallelKernelRows {
 								rangesPerWorker(false));
 						pageWindows = ranges != null;
 					}
+					if (!pageWindows && view != null && shared == null && subquery == null
+							&& unrestrictedRows(row, emit)
+							&& !bindings.adjacencies[rootAdjacency].bySubject) {
+						shared = LmdbNativeKernelHooks.sharedIncomingKeys(lowered, rootAdjacency, view, row, threads,
+								hashBytes);
+						if (shared != null) {
+							rootKeys = shared.length();
+							// Physical prefix counts do not describe the selected root sequence.
+							view = null;
+						}
+					}
 					if (!pageWindows) {
-						ranges = LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(rank != null),
-								view);
+						// A short posting should not rebuild the same hash table for each tiny window.
+						int windows = shared != null && shared.keys() != null ? 1 : rangesPerWorker(rank != null);
+						ranges = LmdbNativeKernelPartitions.ranges(rootKeys, threads, windows, view);
 					}
 				}
 				try {
@@ -587,13 +602,8 @@ final class LmdbNativeParallelKernelRows {
 							queryViews[rootAdjacency]);
 				}
 			}
-			if (hashBytesPerWorker > 0L) {
-				long hashBytes = hashBytesPerWorker > Long.MAX_VALUE / threads
-						? Long.MAX_VALUE
-						: hashBytesPerWorker * threads;
-				workerMemory = row.memoryScope
-						.ledger(LmdbNativeHashJoin.queryMemory())
-						.reserve(hashBytes, null);
+			if (hashBytes > 0L && shared == null) {
+				workerMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserve(hashBytes, null);
 				if (workerMemory == null) {
 					LmdbNativeParallelPipelines.closeSources(sources, null);
 					reservation.close();
@@ -604,7 +614,7 @@ final class LmdbNativeParallelKernelRows {
 			Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
 			int fillRows = LmdbNativeKernelExecution.boundedScanFill(arg, row, FILL_ROWS);
 			RowCursor cursor = start(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, ranges,
-					pageWindows,
+					pageWindows, shared == null ? null : shared.keys(),
 					scanPartitions,
 					sources, threads, row, workerFactory, composedWork, kernelFactory, reservation, emit,
 					distinctAuthority,
@@ -656,7 +666,8 @@ final class LmdbNativeParallelKernelRows {
 	 */
 	private static RowCursor start(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
 			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
-			ConcurrentLinkedQueue<long[]> ranges, boolean pageWindows, LmdbRootScanPartition[] scanPartitions,
+			ConcurrentLinkedQueue<long[]> ranges, boolean pageWindows, long[] postingKeys,
+			LmdbRootScanPartition[] scanPartitions,
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			Supplier<JaninoKernel> kernelFactory, List<Morsel> composedWork,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
@@ -665,7 +676,7 @@ final class LmdbNativeParallelKernelRows {
 			Reservation workerMemory, NativeParallelRank rank, int fillRows) {
 		// One work queue either way: page or key windows over an adjacency or domain root, or planned scan ranges.
 		Queue<Morsel> composedQueue = composedWork == null ? null : new ConcurrentLinkedQueue<>(composedWork);
-		var donation = !pageWindows && composedQueue == null
+		var donation = postingKeys == null && !pageWindows && composedQueue == null
 				? rowDonation(lowered, rootAdjacency, ranges, row, emit, threads, rank)
 				: null;
 		if (donation != null) {
@@ -700,8 +711,9 @@ final class LmdbNativeParallelKernelRows {
 			}
 			NativeLmdbQuerySource.ParallelSource source = sources[w];
 			Morsel firstArm = composedQueue == null ? null : composedQueue.remove();
-			// Stable rank ties need contiguous input in worker-index order. Assign one range before submitting.
-			Queue<long[]> workerRanges = rank == null ? ranges
+			// Rank ties need contiguous input in worker order. A bounded posting also gives
+			// each worker exactly one range, even when all hits share one physical page.
+			Queue<long[]> workerRanges = rank == null && postingKeys == null ? ranges
 					: new ConcurrentLinkedQueue<>(List.<long[]>of(ranges.remove()));
 			int workerIndex = w;
 			AtomicBoolean startupReported = new AtomicBoolean();
@@ -744,7 +756,8 @@ final class LmdbNativeParallelKernelRows {
 										row.cancellation);
 								runWorker(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, source,
 										row, workerCancellation,
-										workerRanges, pageWindows, scanQueue, output, kernelFactory, failure,
+										workerRanges, pageWindows, postingKeys, scanQueue, output, kernelFactory,
+										failure,
 										ownerCancellation,
 										cancelled,
 										composedQueue, firstArm, morselFactory,
@@ -1034,7 +1047,7 @@ final class LmdbNativeParallelKernelRows {
 	private static void runWorker(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
 			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
 			NativeLmdbQuerySource source, RowState consumerRow, NativeCancellationToken workerCancellation,
-			Queue<long[]> ranges, boolean pageWindows,
+			Queue<long[]> ranges, boolean pageWindows, long[] postingKeys,
 			Queue<LmdbRootScanPartition> scanQueue,
 			PageOutput output, Supplier<JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
 			AtomicReference<RuntimeException> ownerCancellation, AtomicBoolean cancelled,
@@ -1190,7 +1203,7 @@ final class LmdbNativeParallelKernelRows {
 								? new LmdbNativeKernelPartitions.PageWindowView(views[rootAdjacency], range[0],
 										range[1])
 								: new LmdbNativeKernelPartitions.KeyWindowView(views[rootAdjacency],
-										range[0], range[1]);
+										range[0], range[1], postingKeys);
 					} else if (rootDomain >= 0) {
 						windowDomains = domains.window(rootDomain, range[0], range[1]);
 					} else {

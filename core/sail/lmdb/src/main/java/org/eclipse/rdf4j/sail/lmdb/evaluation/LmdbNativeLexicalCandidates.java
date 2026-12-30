@@ -1525,6 +1525,35 @@ final class LmdbNativeLexicalCandidates {
 			return result;
 		}
 
+		// Transfer this private list to the parallel root windows only after checking visibility.
+		// Retain the unsigned sort order, discarding duplicate hits from overlapping posting batches.
+		int visibleKeys(NativeAdjacency view, RowState row) {
+			if (rejectionOnly || size > view.keyCount() / 8) {
+				return -1;
+			}
+			int end = 0;
+			for (int i = 0; i < size; i++) {
+				row.cancellation.poll(i);
+				long key = ids[i] ^ Long.MIN_VALUE;
+				if (end > 0 && ids[end - 1] == key) {
+					continue;
+				}
+				long handle = view.find(key);
+				if (handle == NativeAdjacency.NOT_FOUND) {
+					continue;
+				}
+				if (handle <= 0) {
+					return -1;
+				}
+				ids[end++] = key;
+			}
+			return end;
+		}
+
+		long[] keys() {
+			return ids;
+		}
+
 		private boolean read(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {
 			row.cursorCancellation().checkpointNow();
 			boolean lower = recipe.mode() == CaseMode.LOWER;
