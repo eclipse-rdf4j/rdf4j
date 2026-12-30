@@ -1717,6 +1717,60 @@ class LmdbPostingSectionTest {
 	}
 
 	@Test
+	void interruptedRetentionLinksDoNotBlockTheNextPostingGeneration() throws Exception {
+		var first = singleFundedOwner();
+		var root = dir.toPath();
+		var body = root.resolve("adjacency.snapshot.postings");
+		var meta = root.resolve("adjacency.snapshot.postings.meta");
+		var primary = root.resolve("adjacency.snapshot");
+		var descriptor = root.resolve("adjacency.snapshot.meta");
+		var parent = LmdbSnapshotFileKey.read(primary);
+		var parentMeta = LmdbSnapshotFileKey.read(descriptor);
+		var alias = Files.createLink(root.resolve("other-posting-name"), body);
+		// Simulate termination after creating both links but before publishing either replacement.
+		var savedMeta = Files.createLink(root.resolve("triples/.adjacency.snapshot.postings.meta.previous"), meta);
+		var savedBody = Files.createLink(root.resolve("triples/.adjacency.snapshot.postings.previous"), body);
+		try (var reader = FileChannel.open(body); var arena = Arena.ofConfined()) {
+			var pinned = reader.map(FileChannel.MapMode.READ_ONLY, 0, reader.size(), arena);
+			long last = pinned.byteSize() - 1;
+			byte old = pinned.get(ValueLayout.JAVA_BYTE, last);
+			var second = verifyExtension(2, first);
+			assertFalse(first.equals(second));
+			assertTrue(Files.notExists(savedMeta));
+			assertTrue(Files.notExists(savedBody));
+			assertEquals(second, verifyExtension(2, null));
+			assertEquals(first, LmdbSnapshotFileKey.read(alias));
+			assertEquals(old, pinned.get(ValueLayout.JAVA_BYTE, last));
+			assertEquals(parent, LmdbSnapshotFileKey.read(primary));
+			assertEquals(parentMeta, LmdbSnapshotFileKey.read(descriptor));
+		}
+	}
+
+	@Test
+	void identicalDescriptorCopyCannotBeUsedForRollback() throws Exception {
+		var first = singleFundedOwner();
+		var root = dir.toPath();
+		var meta = root.resolve("adjacency.snapshot.postings.meta");
+		var previous = Files.copy(meta, root.resolve("triples/.adjacency.snapshot.postings.meta.previous"));
+		var copy = LmdbSnapshotFileKey.read(previous);
+		assertFalse(Files.isSameFile(meta, previous));
+		assertEquals(first, verifyExtension(2, first, false, null));
+		assertEquals(copy, LmdbSnapshotFileKey.read(previous));
+		assertEquals(-1, Files.mismatch(meta, previous));
+	}
+
+	@Test
+	@EnabledOnOs({ OS.MAC, OS.LINUX })
+	void symlinkToTheCurrentPayloadCannotBeUsedForRollback() throws Exception {
+		var first = singleFundedOwner();
+		var root = dir.toPath();
+		var body = root.resolve("adjacency.snapshot.postings");
+		var previous = Files.createSymbolicLink(root.resolve("triples/.adjacency.snapshot.postings.previous"), body);
+		assertEquals(first, verifyExtension(2, first, false, null));
+		assertEquals(body, Files.readSymbolicLink(previous));
+	}
+
+	@Test
 	void blockedReferenceRetainsPreviousPostingGeneration() throws Exception {
 		var first = singleFundedOwner();
 		Path root = dir.toPath();

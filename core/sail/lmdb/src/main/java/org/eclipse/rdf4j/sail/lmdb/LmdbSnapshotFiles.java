@@ -655,7 +655,7 @@ final class LmdbSnapshotFiles {
 		@Override
 		public void close() throws IOException {
 			try (meta; body) {
-				// Release only the links this replacement created.
+				// Release only the verified predecessor links held by this replacement.
 			}
 		}
 	}
@@ -922,7 +922,7 @@ final class LmdbSnapshotFiles {
 			}
 		}
 
-		// The reverse move may only replace this exact staged successor. Never adopt a pre-existing link.
+		// The reverse move may only replace this exact staged successor.
 		private Staged(Staged successor) {
 			target = successor.target;
 			role = successor.role;
@@ -932,7 +932,14 @@ final class LmdbSnapshotFiles {
 
 		private void link(Object expected) throws IOException {
 			LmdbSnapshotCodec.check(expected.equals(existingKey(target, false)));
-			Files.createLink(temporary, target);
+			// A stopped writer may have linked either file before publishing its successor.
+			// Only the same verified predecessor is reusable. A copy with identical bytes is foreign.
+			Object prior = existingKey(temporary, false);
+			if (prior == null) {
+				Files.createLink(temporary, target);
+			} else {
+				LmdbSnapshotCodec.check(expected.equals(prior));
+			}
 			created = expected;
 			LmdbSnapshotCodec.check(expected.equals(existingKey(temporary, false)));
 		}
