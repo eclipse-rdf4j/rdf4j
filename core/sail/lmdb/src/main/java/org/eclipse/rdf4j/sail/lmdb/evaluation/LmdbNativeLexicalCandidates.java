@@ -3891,7 +3891,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private static long accumulate(Anchors search, RowState row, boolean batch,
 				NativeLmdbQuerySource.AccessMetadata metadata, long id, LmdbNativeCostVector.Builder work) {
-			var posting = search.choose(metadata, id, profile -> !batch || smallPosting(profile));
+			var posting = search.choose(metadata, id, profile -> !batch || wildcardPosting(profile, row));
 			return posting == null ? 0 : accumulate(posting.profile, row, batch, id, work);
 		}
 
@@ -3971,9 +3971,29 @@ final class LmdbNativeLexicalCandidates {
 				&& profile.maximumIds() <= LIMIT;
 	}
 
+	static boolean wildcardPosting(LexicalPostingProfile profile, RowState row) {
+		// Reconcile a priced, bounded correction stream only for a full drain.
+		// Early-stop requests retain the direct array path.
+		return smallPosting(profile) || PostingFilter.sharedCandidate(profile) && !profile.independentDriver()
+				&& profile.searchSteps() > 0 && !row.remainingDemand().bounded();
+	}
+
 	// A posting can only reject an object. Even a complete posting does not certify
 	// the other conjuncts, so leave the original expression and its evaluation order intact.
 	record Posting(Recipe recipe, LexicalPostingProfile profile) {
+		long wildcardBytes() {
+			return profile.minimumReads() == 0 ? WORKSPACE_BYTES : Union.BYTES;
+		}
+
+		long[] wildcardCandidates(NativeAdjacency view, RowState row) {
+			if (profile.minimumReads() == 0) {
+				return view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
+			}
+			long[] ids = new long[(int) profile.maximumIds()];
+			int used = append(view, row, ids, 0, new long[LIMIT]);
+			return used < 0 ? null : used == ids.length ? ids : Arrays.copyOf(ids, used);
+		}
+
 		double subjectPrice() {
 			return Anchors.price(profile, 0D, false);
 		}

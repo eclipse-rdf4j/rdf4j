@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -37,6 +38,10 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "270402")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
+@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 class LmdbHybridCorrectionRestartTest {
 	private static final int ADDITIONS = LmdbLexicalChanges.BATCH_SIZE + 1;
 	private static final int STABLE = 8193;
@@ -102,6 +107,10 @@ class LmdbHybridCorrectionRestartTest {
 				checkRows(writer, phase, List.of(SURVIVOR, LAST));
 				checkRows(writer, phase + " union", List.of(SURVIVOR, LAST),
 						"CONTAINS(STR(?o), 'survivor') || CONTAINS(STR(?o), 'helmet-new')");
+				for (String route : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
+					checkWildcard(writer, phase, route);
+				}
+				checkValues(writer, phase);
 				assertThat(plane.correctionIndex).as(phase).isNotNull();
 				assertThat(owner.hasCompactPostings()).as(phase).isTrue();
 			} finally {
@@ -134,13 +143,52 @@ class LmdbHybridCorrectionRestartTest {
 				.isEqualTo(expected.size());
 	}
 
+	private static void checkWildcard(RepositoryConnection writer, String phase, String route) {
+		var query = (SailTupleQuery) writer.prepareTupleQuery(
+				"SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), 'helmet')) }");
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		query.setForcedLmdbExecutionStrategy(route);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.stream().map(r -> List.of(r.getValue("s"), r.getValue("p"), r.getValue("o"))).toList())
+					.containsExactlyInAnyOrder(List.of(RDF.BAG, RDF.VALUE, SURVIVOR),
+							List.of(RDF.LIST, RDF.VALUE, LAST), List.of(RDF.LIST, RDF.TYPE, SURVIVOR));
+		}
+		var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		String backend = route.equals("irKernelWildcard") ? "nativeIrFusedWildcardScansActual"
+				: "nativeIrInterpretedWildcardScansActual";
+		assertThat(work(root, backend)).as("%s %s", phase, route).isPositive();
+		assertThat(work(root, "nativeIrRootsVisitedActual")).isEqualTo(3);
+		assertThat(work(root, "lexicalCandidateScansActual")).as("%s %s", phase, route).isEqualTo(2);
+		assertThat(work(root, "lexicalCandidateIdsActual")).isEqualTo(3);
+	}
+
+	private static void checkValues(RepositoryConnection writer, String phase) {
+		var query = (SailTupleQuery) writer.prepareTupleQuery(
+				"SELECT ?s ?p ?o WHERE { VALUES ?p { <" + RDF.TYPE + "> UNDEF } "
+						+ "?s ?p ?o FILTER(CONTAINS(STR(?o), 'helmet')) }");
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.stream().map(r -> List.of(r.getValue("s"), r.getValue("p"), r.getValue("o"))).toList())
+					.containsExactlyInAnyOrder(List.of(RDF.BAG, RDF.VALUE, SURVIVOR),
+							List.of(RDF.LIST, RDF.VALUE, LAST), List.of(RDF.LIST, RDF.TYPE, SURVIVOR),
+							List.of(RDF.LIST, RDF.TYPE, SURVIVOR));
+		}
+		var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		assertThat(work(root, "lexicalCandidateScansActual")).as("%s VALUES %s", phase, root).isEqualTo(3);
+		assertThat(work(root, "lexicalCandidateIdsActual")).isEqualTo(4);
+	}
+
 	private static void seed(File directory) {
 		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
 		try (var writer = seed.getConnection()) {
 			writer.begin();
 			writer.add(RDF.BAG, RDF.VALUE, SURVIVOR);
+			writer.add(RDF.LIST, RDF.TYPE, SURVIVOR);
 			for (int i = 1; i < STABLE; i++) {
 				writer.add(RDF.BAG, RDF.VALUE, VF.createLiteral("stable-" + i, "en"));
+				writer.add(RDF.LIST, RDF.TYPE, VF.createLiteral("stable-" + i, "en"));
 			}
 			writer.commit();
 		} finally {

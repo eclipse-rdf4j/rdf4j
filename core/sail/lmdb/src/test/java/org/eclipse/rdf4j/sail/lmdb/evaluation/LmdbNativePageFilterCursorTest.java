@@ -2122,12 +2122,42 @@ final class LmdbNativePageFilterCursorTest {
 		assertThat(both.savedRoots()).isEqualTo(1797);
 		assertThat(both.setup().expected(LmdbNativeCostVector.Feature.OPEN)).isEqualTo(2);
 		assertThat(both.setup().expected(LmdbNativeCostVector.Feature.ADJACENCY_PROBE)).isEqualTo(3);
-		// A corrected stream is available only to the unbounded IR route.
+		// Without a search price only the unbounded IR route accepts a correction stream.
 		when(metadata.lexicalPostings(11, "abcd", false))
 				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(3, 2, 1, 0, 0, false));
 		assertThat(LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, true).savedRoots()).isEqualTo(798);
 		assertThat(LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, false).savedRoots()).isEqualTo(1795);
+		when(metadata.lexicalPostings(11, "abcd", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(3, 2, 1, 0, 4, false));
+		assertThat(LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, true).savedRoots()).isEqualTo(1795);
+		row.demand = NativeRowDemand.FIRST;
+		assertThat(LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, true).savedRoots()).isEqualTo(798);
 		verify(source, never()).newProbe(any());
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { -1, 0, 1 })
+	void wildcardCorrectionRequiresEofBeforeUsingThePrefix(int terminal) {
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		var recipe = LmdbNativeStringMatcher.compile("helmet", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		var profile = new NativeLmdbQuerySource.LexicalPostingProfile(1, 1, 1, 0, 4, false);
+		var posting = new LmdbNativeLexicalCandidates.Posting(recipe, profile);
+		int[] calls = { 0 };
+		when(view.lexicalCandidateBatches(eq("helmet"), eq(true), any())).thenReturn(ids -> {
+			ids[0] = 35;
+			return calls[0]++ == 0 ? 1 : terminal;
+		});
+		var ids = posting.wildcardCandidates(view, row);
+		assertThat(calls[0]).isEqualTo(2);
+		if (terminal == 0) {
+			assertThat(ids).containsExactly(35);
+		} else {
+			assertThat(ids).isNull();
+		}
 	}
 
 	@Test

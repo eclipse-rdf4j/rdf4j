@@ -29,7 +29,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Demand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.DuplicatePolicy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Scope;
@@ -3210,6 +3209,7 @@ final class LmdbWildcardPredicateBatch {
 		private final LmdbNativeLexicalCandidates.Anchors search;
 		private long[] candidates;
 		private int candidateIndex;
+		private long candidateBytes;
 		private static final long REUSE_BYTES = arrayBytes(Long.SIZE, Long.BYTES);
 		private long[] verified;
 		private long matches;
@@ -3488,15 +3488,16 @@ final class LmdbWildcardPredicateBatch {
 					|| plane.keyCount() != adjacency.keyCount()) {
 				return false;
 			}
-			var posting = search.choose(metadata, predicate(), LmdbNativeLexicalCandidates::smallPosting);
+			var posting = search.choose(metadata, predicate(),
+					profile -> LmdbNativeLexicalCandidates.wildcardPosting(profile, row));
 			if (posting == null || posting.profile().maximumIds() >= plane.keyCount()
-					|| !memory.claim(LmdbNativeLexicalCandidates.WORKSPACE_BYTES)) {
+					|| !memory.claim(posting.wildcardBytes())) {
 				return false;
 			}
+			candidateBytes = posting.wildcardBytes();
 			try {
 				row.cursorCancellation().checkpointNow();
-				var recipe = posting.recipe();
-				candidates = plane.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
+				candidates = posting.wildcardCandidates(plane, row);
 				if (candidates == null) {
 					return false;
 				}
@@ -3516,7 +3517,7 @@ final class LmdbWildcardPredicateBatch {
 				return true;
 			} finally {
 				if (candidates == null) {
-					memory.release(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+					memory.release(candidateBytes);
 				}
 			}
 		}
@@ -3544,7 +3545,7 @@ final class LmdbWildcardPredicateBatch {
 		private void releaseCandidates() {
 			if (candidates != null) {
 				candidates = null;
-				memory.release(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+				memory.release(candidateBytes);
 			}
 		}
 
