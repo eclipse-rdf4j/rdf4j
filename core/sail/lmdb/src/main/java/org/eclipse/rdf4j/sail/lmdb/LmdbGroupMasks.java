@@ -205,6 +205,28 @@ final class LmdbGroupMasks implements AutoCloseable {
 		}
 	}
 
+	// The fold has proved one page's key identity. Its old group is a superset
+	// of that page's features, but certifies no other page in the new layout.
+	void includePage(int destination, int page, LmdbGroupMasks source, int origin, int oldPage) {
+		for (int field = 0; field < FIELDS; field++) {
+			long[] previous = source.fields[field];
+			long[] target = fields[field];
+			if (previous == null || target == null) {
+				continue;
+			}
+			int words = LmdbGroupFeatures.words(field);
+			int from = origin * (words + 1);
+			if ((previous[from + words] & (1L << oldPage)) == 0) {
+				continue;
+			}
+			int to = destination * (words + 1);
+			for (int i = 0; i < words; i++) {
+				target[to + i] |= previous[from + i];
+			}
+			target[to + words] |= 1L << page;
+		}
+	}
+
 	// A completed page can be submitted from any worker. Publish only after all workers have joined.
 	void add(int group, int localPage, LmdbGroupFeatures page) {
 		if (group < 0 || group >= groups || localPage < 0 || localPage >= Long.SIZE) {

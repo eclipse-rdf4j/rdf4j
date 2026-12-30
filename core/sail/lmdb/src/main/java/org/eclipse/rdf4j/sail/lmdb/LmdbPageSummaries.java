@@ -3121,6 +3121,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 		long[] scratch = new long[IRI_WORDS];
 		long[] endpoints = worker == null ? null : new long[GROUP];
 		var changes = changedPages(next, prefix);
+		// Share admission across all replacement pages in this fold. Published runs
+		// belong to their pinned planes and cannot be displaced by this budget.
+		var replacementRuns = worker != null && old != null && old.runPages > 0
+				? new LmdbLexicalRuns.Budget(account)
+				: null;
 		for (int slot = 0; slot < planes.length; slot++) {
 			int ordinal = slot / 4;
 			int direction = slot % 4;
@@ -3150,6 +3155,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
+			if (source != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
+				merger.rebuildGroupMasks = source.groupMasks != null;
+				merger.rebuildRuns = source.runs == null ? null : replacementRuns;
+			}
 			boolean prepared = false;
 			boolean firstBatch = false;
 			if (source != null) {
@@ -3665,22 +3674,38 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private boolean masksDeclined;
 		private boolean groupMasksDeclined;
 
-		// The posting corrections are predicate-wide. Group coverage is instead tied to
-		// identical physical pages, with changed IDs excluded by the shared-range walk.
-		private void copyGroupMasks(Plane source, int origin, int destination) {
-			if (source.groupMasks == null || groupMasksDeclined) {
-				return;
+		private boolean rebuildGroupMasks;
+		private LmdbLexicalRuns.Budget rebuildRuns;
+
+		private LmdbGroupMasks writableGroupMasks() {
+			if (groupMasksDeclined) {
+				return null;
 			}
 			if (target.groupMasks == null) {
 				target.groupMasks = LmdbGroupMasks.create(account, target.groupCount());
 				if (target.groupMasks == null) {
 					groupMasksDeclined = true;
-					return;
+					return null;
 				}
 				target.bytes += target.groupMasks.bytes();
 				bytes += target.groupMasks.bytes();
 			}
+			return target.groupMasks;
+		}
+
+		// Only unchanged complete groups can copy every field and its page coverage.
+		private void copyGroupMasks(Plane source, int origin, int destination) {
+			if (source.groupMasks == null || writableGroupMasks() == null) {
+				return;
+			}
 			target.groupMasks.copyGroup(destination, source.groupMasks, origin);
+		}
+
+		private void includeGroupPage(Plane source, int from) {
+			if (source.groupMasks != null && writableGroupMasks() != null) {
+				target.groupMasks.includePage(target.group(position), target.local(position),
+						source.groupMasks, source.group(from), source.local(from));
+			}
 		}
 
 		// copy receives only identical page spans after excluding changed IDs and their continuations.
@@ -3788,6 +3813,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					from += size;
 					count -= size;
 				} else {
+					includeGroupPage(source, from);
 					if (b != null) {
 						int width = b.pageWidth(local);
 						if (width >= 0 && write(target, position, b.data, b.offset(local), width)) {
@@ -3951,6 +3977,45 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return true;
 		}
 
+		// Only a full literal reduction certifies new page-local facts. A partial
+		// adjustment or missing record must leave the corresponding coverage open.
+		private boolean rebuild(PageCursor cursor, LmdbLexicalRuns.Builder runs) throws IOException {
+			boolean literal = (rebuildGroupMasks || runs != null)
+					&& cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads();
+			if (!literal) {
+				return LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words)
+						&& write(target, position, words, 0);
+			}
+			var masks = rebuildGroupMasks ? writableGroupMasks() : null;
+			worker.collectFundedGroupFeatures(masks);
+			worker.collectRuns(runs);
+			try {
+				if (!LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words)
+						|| !write(target, position, words, 0)) {
+					return false;
+				}
+				if (words[1] != 0 && words[5] != -1) {
+					if (masks != null) {
+						masks.add(target.group(position), target.local(position), worker.groupFeatures());
+					}
+					if (runs != null) {
+						var entry = runs.finish();
+						if (entry != null) {
+							try {
+								attachRuns(target, position, entry);
+							} finally {
+								entry.charge.close();
+							}
+						}
+					}
+				}
+				return true;
+			} finally {
+				worker.collectRuns(null);
+				worker.collectFundedGroupFeatures(null);
+			}
+		}
+
 		void fill(int oldEnd, int end) {
 			// A weight change cannot supply the facts missing from a lagging fold.
 			// Leave an already unknown page to completion instead of reading it synchronously.
@@ -3967,7 +4032,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				var old = before == null ? null : before.pageCursor(oldPosition, oldEnd);
 				PageCursor split = null;
 				PageCursor paired = null;
-				try {
+				try (var runs = rebuildRuns == null ? null : new LmdbLexicalRuns.Builder(rebuildRuns)) {
 					while (cursor.advance() && !worker.unavailable()) {
 						Arrays.fill(words, 0L);
 						boolean reduced = false;
@@ -3995,6 +4060,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 								}
 							} else if (!worker.stopped() && adjustPage(old, cursor)) {
 								copyMasks(original, oldPosition, position, 1);
+								includeGroupPage(original, oldPosition);
 								if (write(target, position, words, 0)) {
 									copiedPages++;
 								}
@@ -4018,8 +4084,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 							}
 							Arrays.fill(words, 0L);
 						}
-						if ((reduced || LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words))
-								&& write(target, position, words, 0)) {
+						if (reduced ? write(target, position, words, 0) : rebuild(cursor, runs)) {
 							rebuiltPages++;
 						}
 						position++;
