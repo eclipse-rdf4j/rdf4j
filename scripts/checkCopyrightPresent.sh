@@ -1,242 +1,181 @@
 #!/bin/bash
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "${script_dir}/.." && pwd)"
-rewrite_headers=false
+# Keep this entry point self-contained for source-only review trees.
+set -eu
+repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+exec python3 - "$repo_root" "$@" <<'PY'
+import argparse
+import os
+from functools import lru_cache
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
 
-for arg in "$@"; do
-  if [ "$arg" = "--rewrite-header" ]; then
-    rewrite_headers=true
-  fi
-done
-
-filesWithOutCopyright=()
-filesWithOutSPDX=()
-filesWithInvalidHeader=()
-filesWithAdunaYearAfter2020=()
-expectedHeader=(
-  "/*******************************************************************************"
-  "__YEAR__"
-  " *"
-  " * All rights reserved. This program and the accompanying materials"
-  " * are made available under the terms of the Eclipse Distribution License v1.0"
-  " * which accompanies this distribution, and is available at"
-  " * http://www.eclipse.org/org/documents/edl-v10.php."
-  " *"
-  " * SPDX-License-Identifier: BSD-3-Clause"
-  " *******************************************************************************/"
+ROOT = Path(sys.argv[1])
+SPDX = b"SPDX-License-Identifier: BSD-3-Clause"
+HEADER = (
+    b"/" + b"*" * 79,
+    None,  # Keep the original year and attribution.
+    b" *",
+    b" * All rights reserved. This program and the accompanying materials",
+    b" * are made available under the terms of the Eclipse Distribution License v1.0",
+    b" * which accompanies this distribution, and is available at",
+    b" * http://www.eclipse.org/org/documents/edl-v10.php.",
+    b" *",
+    b" * " + SPDX,
+    b" " + b"*" * 79 + b"/",
 )
+YEAR = re.compile(rb"\s*\* Copyright \(c\) ([0-9]{4}) Eclipse RDF4J contributors(, Aduna, and others)?\.")
+EXCLUDED = {".git", ".mvnf", "target", "logs"}
+JAVACC = ("core", "queryparser", "sparql", "JavaCC")
 
-count_asterisks() {
-  local line="$1"
-  local only
-  only="${line//[^*]/}"
-  printf '%s' "${#only}"
-}
 
-line_matches_expected() {
-  local expected="$1"
-  local actual="$2"
-  local expected_count
-  local len
-  local i
-  local candidate
-  local prev
-  local curr
+def excluded(part):
+    return part in EXCLUDED or part == ".m2_repo" or part.startswith(".m2_repo_")
 
-  if [ "$expected" = "$actual" ]; then
+
+def candidates():
+    if (ROOT / ".git").exists():
+        # Include new sources, honor ignore rules and never descend into ignored workspaces.
+        names = subprocess.check_output(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.java"],
+            cwd=ROOT,
+        )
+        for name in names.split(b"\0"):
+            if name:
+                yield Path(os.fsdecode(name))
+    else:
+        # Source archives and isolated review trees have no Git index.
+        def fail(error):
+            raise error
+
+        for directory, dirs, files in os.walk(ROOT, onerror=fail):
+            parent = Path(directory).relative_to(ROOT)
+            if not source_directory(parent):
+                dirs[:] = [d for d in dirs if not excluded(d) and (parent / d).parts != JAVACC]
+            for name in files:
+                if name.endswith(".java"):
+                    yield parent / name
+
+
+@lru_cache(maxsize=4096)
+def source_directory(directory):
+    parts = directory.parts
+    if parts[:len(JAVACC)] == JAVACC or "src" not in parts:
+        return False
+    for index, part in enumerate(parts):
+        if part == "src" and (ROOT.joinpath(*parts[:index]) / "pom.xml").is_file():
+            return True
+        if excluded(part):
+            return False
+    return False
+
+
+def eligible(relative):
+    return (relative.suffix == ".java" and relative.name != "package-info.java"
+            and source_directory(relative.parent))
+
+
+def sources(files):
+    if files:
+        # Resolve arguments against the caller's directory without enumerating the checkout.
+        for name in files:
+            path = Path(os.path.abspath(name))
+            if not eligible(path.relative_to(ROOT)) or not path.is_file() or path.resolve() != path:
+                raise ValueError(f"expected a regular Java source in a Maven module: {name}")
+            yield path
+        return
+
+    for relative in candidates():
+        if not eligible(relative):
+            continue
+        path = ROOT / relative
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue  # Git still lists unstaged deletions.
+        if stat.S_ISREG(mode):
+            yield path
+
+
+def matches(expected, actual):
+    if expected == actual:
+        return True
+    # Historical border lines may have one extra or missing asterisk.
+    return expected.count(b"*") > 10 and actual in (
+        expected.replace(b"*", b"", 1), expected.replace(b"*", b"**", 1)
+    )
+
+
+def replace_header(path, original, year, body):
+    updated = b"\n".join(year if line is None else line for line in HEADER) + b"\n" + body
+    if path.resolve() != path:
+        raise ValueError(f"cannot repair a symlinked path: {path}")
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    name = Path(temp.name)
+    try:
+        with temp:
+            temp.write(updated)
+            os.fchmod(temp.fileno(), stat.S_IMODE(path.stat().st_mode))
+        if path.read_bytes() != original:
+            raise ValueError(f"file changed during header repair: {path}")
+        os.replace(name, path)
+    finally:
+        if name.exists():
+            name.unlink()
+    return updated
+
+
+def check(path, rewrite, errors):
+    data = path.read_bytes()
+    if b"Generated By:" not in data:
+        parts = data.split(b"\n", 10)
+        lines = [line.rstrip(b"\r") for line in parts[:10]]
+        complete = len(parts) == 11
+        year = YEAR.fullmatch(lines[1]) if complete else None
+        count = sum(matches(expected, line) for expected, line in zip(HEADER, lines) if expected is not None)
+        if rewrite and complete and 4 <= count < 9:
+            data = replace_header(path, data, lines[1], parts[10])
+            count = 9
+        if year and year[2] and int(year[1]) > 2020:
+            errors["Aduna header year must be 2020 or earlier"].append(path)
+        if not year or count < 9:
+            reason = "Invalid copyright header" if b"Copyright" in data else "Missing copyright"
+            errors[reason].append(path)
+    if SPDX not in data:
+        errors["Missing SPDX line in"].append(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="checkCopyrightPresent.sh",
+                                     description="Check specific Java files or all Maven sources.")
+    parser.add_argument("--rewrite-header", action="store_true")
+    parser.add_argument("files", nargs="*")
+    args = parser.parse_args(sys.argv[2:])
+    errors = {reason: [] for reason in ("Missing copyright", "Invalid copyright header",
+                                        "Aduna header year must be 2020 or earlier", "Missing SPDX line in")}
+    try:
+        files = sorted(set(sources(args.files)))
+        for path in files:
+            check(path, args.rewrite_header, errors)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+    status = 0
+    for reason, paths in errors.items():
+        for path in paths:
+            print(f"{reason}: {path}")
+            status = status or (2 if reason == "Missing SPDX line in" else 1)
+    if status:
+        if not args.rewrite_header:
+            print("Tip: rerun with --rewrite-header to auto-fix headers when possible.")
+        return status
+    print(f"Checked {len(files)} Java files.")
+    print("All files have valid copyright headers and SPDX lines.")
     return 0
-  fi
-
-  expected_count="$(count_asterisks "$expected")"
-  if [ "$expected_count" -le 10 ]; then
-    return 1
-  fi
-
-  len=${#expected}
-  for ((i=0; i<len; i++)); do
-    if [ "${expected:i:1}" = "*" ]; then
-      candidate="${expected:0:i}${expected:i+1}"
-      if [ "$candidate" = "$actual" ]; then
-        return 0
-      fi
-    fi
-  done
-
-  for ((i=0; i<=len; i++)); do
-    prev=""
-    curr=""
-    if [ "$i" -gt 0 ]; then
-      prev="${expected:i-1:1}"
-    fi
-    curr="${expected:i:1}"
-    if [ "$prev" = "*" ] || [ "$curr" = "*" ]; then
-      candidate="${expected:0:i}*${expected:i}"
-      if [ "$candidate" = "$actual" ]; then
-        return 0
-      fi
-    fi
-  done
-  return 1
-}
-
-rewrite_header() {
-  local file="$1"
-  local year_line="$2"
-  local tmp_file
-  local mode
-  mode=$(stat -f %Lp "$file" 2>/dev/null || stat -c %a "$file")
-  tmp_file="$(mktemp)"
-  {
-    echo "${expectedHeader[0]}"
-    echo "$year_line"
-    echo "${expectedHeader[2]}"
-    echo "${expectedHeader[3]}"
-    echo "${expectedHeader[4]}"
-    echo "${expectedHeader[5]}"
-    echo "${expectedHeader[6]}"
-    echo "${expectedHeader[7]}"
-    echo "${expectedHeader[8]}"
-    echo "${expectedHeader[9]}"
-    tail -n +11 "$file"
-  } > "$tmp_file"
-  if [ -n "$mode" ]; then
-    chmod "$mode" "$tmp_file"
-  fi
-  mv "$tmp_file" "$file"
-}
-
-read_header_lines() {
-  local file="$1"
-  header_lines=()
-  while IFS= read -r line; do
-    line="${line%$'\r'}"
-    header_lines+=("$line")
-  done < <(head -n 10 "$file")
-}
 
 
-while IFS= read -r -d '' i; do
-  if [[ "$i" == "${repo_root}/core/queryparser/sparql/JavaCC/"* ]]; then
-    continue
-  fi
-
-  echo "$i"
-  # only look in non test files but make sure src/main exists.
-  # and not in package-info
-  dir="${i/pom.xml/}src/"
-  if [ -d "$dir" ]; then
-    while IFS= read -r -d '' c; do
-      read_header_lines "$c"
-
-      generated=false
-      if grep -q 'Generated By:' "$c"; then
-        generated=true
-      fi
-
-      if [ "$generated" = false ]; then
-        has_copyright=false
-        if [ ${#header_lines[@]} -ge 2 ] && [[ "${header_lines[1]}" == *Copyright* ]]; then
-          has_copyright=true
-        elif grep -q "Copyright" "$c"; then
-          has_copyright=true
-        fi
-
-        if [ ${#header_lines[@]} -lt 10 ]; then
-          if [ "$has_copyright" = true ]; then
-            filesWithInvalidHeader+=("$c")
-          else
-            filesWithOutCopyright+=("$c")
-          fi
-        else
-          match_count=0
-          has_valid_year_line=false
-          aduna_year=""
-
-          if [[ "${header_lines[1]}" =~ ^[[:space:]]*\*\ Copyright\ \(c\)\ ([0-9]{4})\ Eclipse\ RDF4J\ contributors\.$ ]]; then
-            has_valid_year_line=true
-          elif [[ "${header_lines[1]}" =~ ^[[:space:]]*\*\ Copyright\ \(c\)\ ([0-9]{4})\ Eclipse\ RDF4J\ contributors,\ Aduna,\ and\ others\.$ ]]; then
-            has_valid_year_line=true
-            aduna_year="${BASH_REMATCH[1]}"
-          fi
-
-          for idx in 0 2 3 4 5 6 7 8 9; do
-            if line_matches_expected "${expectedHeader[$idx]}" "${header_lines[$idx]}"; then
-              match_count=$((match_count + 1))
-            fi
-          done
-
-          if [ "$rewrite_headers" = true ] && [ "$match_count" -ge 4 ] && [ "$match_count" -lt 9 ]; then
-            rewrite_header "$c" "${header_lines[1]}"
-            read_header_lines "$c"
-            match_count=0
-            has_valid_year_line=false
-            aduna_year=""
-            if [[ "${header_lines[1]}" =~ ^[[:space:]]*\*\ Copyright\ \(c\)\ ([0-9]{4})\ Eclipse\ RDF4J\ contributors\.$ ]]; then
-              has_valid_year_line=true
-            elif [[ "${header_lines[1]}" =~ ^[[:space:]]*\*\ Copyright\ \(c\)\ ([0-9]{4})\ Eclipse\ RDF4J\ contributors,\ Aduna,\ and\ others\.$ ]]; then
-              has_valid_year_line=true
-              aduna_year="${BASH_REMATCH[1]}"
-            fi
-            for idx in 0 2 3 4 5 6 7 8 9; do
-              if line_matches_expected "${expectedHeader[$idx]}" "${header_lines[$idx]}"; then
-                match_count=$((match_count + 1))
-              fi
-            done
-          fi
-
-          if [ -n "$aduna_year" ] && [ "$aduna_year" -gt 2020 ]; then
-            filesWithAdunaYearAfter2020+=("$c")
-          fi
-
-          if [ "$has_valid_year_line" = false ]; then
-            if [ "$has_copyright" = true ]; then
-              filesWithInvalidHeader+=("$c")
-            else
-              filesWithOutCopyright+=("$c")
-            fi
-          elif [ "$match_count" -lt 9 ]; then
-            filesWithInvalidHeader+=("$c")
-          fi
-        fi
-      fi
-
-      has_spdx=false
-      if [ ${#header_lines[@]} -ge 9 ] && [[ "${header_lines[8]}" == *"SPDX-License-Identifier: BSD-3-Clause"* ]]; then
-        has_spdx=true
-      elif grep -q 'SPDX-License-Identifier: BSD-3-Clause' "$c"; then
-        has_spdx=true
-      fi
-
-      if [ "$has_spdx" = false ]; then
-        filesWithOutSPDX+=("$c")
-      fi
-    done < <(find "${dir}" -name "*.java" -not -name "package-info.java" -print0)
-  fi
-done < <(find "${repo_root}" -type d -name target -prune -o -type f -name "pom.xml" -print0)
-
-for f in "${filesWithOutCopyright[@]}"; do
-  echo "Missing copyright: $f"
-done
-for f in "${filesWithInvalidHeader[@]}"; do
-  echo "Invalid copyright header: $f"
-done
-for f in "${filesWithAdunaYearAfter2020[@]}"; do
-  echo "Aduna header year must be 2020 or earlier: $f"
-done
-for f in "${filesWithOutSPDX[@]}"; do
-  echo "Missing SPDX line in: $f"
-done
-if [ ${#filesWithOutCopyright[@]} -ne 0 ] || [ ${#filesWithInvalidHeader[@]} -ne 0 ] || [ ${#filesWithAdunaYearAfter2020[@]} -ne 0 ]; then
-  if [ "$rewrite_headers" = false ]; then
-    echo "Tip: rerun with --rewrite-header to auto-fix headers when possible."
-  fi
-  exit 1
-fi
-if [ ${#filesWithOutSPDX[@]} -ne 0 ]; then
-  if [ "$rewrite_headers" = false ]; then
-    echo "Tip: rerun with --rewrite-header to auto-fix headers when possible."
-  fi
-  exit 2
-fi
-
-echo "All files have valid copyright headers and SPDX lines."
+sys.exit(main())
+PY
