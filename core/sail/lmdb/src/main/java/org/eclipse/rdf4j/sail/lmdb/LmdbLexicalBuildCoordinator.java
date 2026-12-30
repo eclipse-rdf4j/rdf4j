@@ -1171,8 +1171,15 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 		boolean advance(LmdbLexicalAccumulator source) throws IOException {
 			var cursor = chunk.cursor;
-			boolean accepted = source != null ? accumulator.acceptSharedIri(key, source)
-					: iri ? accumulator.acceptIri(key) : acceptLiteral(accumulator, key, cursor.rootQuadCount(row));
+			boolean accepted;
+			if (iri) {
+				accepted = source == null ? accumulator.acceptIri(key) : accumulator.acceptSharedIri(key, source);
+			} else {
+				long weight = cursor.rootQuadCount(row);
+				accepted = source == null || LmdbCompactLiteralPostings.inlineException(key)
+						? acceptLiteral(accumulator, key, weight)
+						: accumulator.acceptSharedLiteral(key, weight, source);
+			}
 			row++;
 			if (accepted && row < cursor.roots()) {
 				key = cursor.rootAt(row);
@@ -1314,10 +1321,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				while (count > 0 && !stop) {
 					var lane = heap[0];
 					long key = lane.key;
-					boolean share = lane.iri && source != null && key == previous;
+					boolean share = source != null && key == previous;
 					boolean more = lane.advance(share ? source : null);
 					if (!share) {
-						source = lane.iri ? lane.accumulator : null;
+						source = lane.accumulator;
 						previous = key;
 					}
 					if (!more) {

@@ -52,6 +52,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private long dictionaryReads, inlineReads, repeats, sharedIriRows;
 	private boolean unavailable, missingRecord;
 	private long lastId;
+	private LmdbLexicalAccumulator sharedLiteral;
 	private boolean iri;
 	// The leading namespaceUnits in current remain intact while reading consecutive local names.
 	private long namespaceId;
@@ -597,6 +598,21 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 	}
 
+	// Equal sparse heads on one pinned reader may borrow decoded text. Each lane still validates
+	// its own record header and copies its run bytes inside its own reader callback.
+	boolean acceptSharedLiteral(long id, long weight, LmdbLexicalAccumulator source) throws IOException {
+		if (source.reader != reader || source.lastId != id || source.iri || source.candidateOnly
+				|| source.units > MAX_UNITS || source.unavailable || !ValueIds.isLiteralReference(id)) {
+			return accept(id, weight);
+		}
+		sharedLiteral = source;
+		try {
+			return accept(id, weight);
+		} finally {
+			sharedLiteral = null;
+		}
+	}
+
 	boolean accept(long id, long weight) throws IOException {
 		runWeight = weight;
 		boolean compact = weight > 0 && characters != null && characters.hasCompactPostings();
@@ -1018,7 +1034,37 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	/** Same scalar and overlong checks as NativeLexicalOps, with decoder state preserved across overlay chunks. */
 	private boolean scan(long address, int size, ValueStoreRecordVisitor.Record record, long packed) {
-		return scan(address, size, record, packed, 0);
+		var source = sharedLiteral;
+		if (source == null || candidateOnly) {
+			return scan(address, size, record, packed, 0);
+		}
+		if (size >= scratch.length && stopped()) {
+			return false;
+		}
+		if (runs != null) {
+			runs.append(address, size, record, packed, runWeight);
+		}
+		// Keep a private copy for continuations after the source lane advances. Copy only
+		// touched prefix words, including those which must be cleared from our previous row.
+		units = source.units;
+		points = source.points;
+		prefix = source.prefix;
+		if (units > current.length) {
+			grow();
+		}
+		System.arraycopy(source.current, 0, current, 0, units);
+		termBands = source.termBands;
+		long words = touchedHashWords | source.touchedHashWords;
+		touchedHashWords = source.touchedHashWords;
+		if (words != 0) {
+			System.arraycopy(source.termBins, 0, termBins, 0, termBins.length);
+			System.arraycopy(source.termPrefixes, 0, termPrefixes, 0, 4);
+			for (; words != 0; words &= words - 1) {
+				int at = 4 + Long.numberOfTrailingZeros(words);
+				termPrefixes[at] = source.termPrefixes[at];
+			}
+		}
+		return true;
 	}
 
 	private void grow() {
