@@ -69,6 +69,7 @@ public class SnapshotSailStore implements SailStore {
 		inferredAutoFlush = SailBranches.rootBranch(inferredBacking, modelFactory,
 				snapshotAcquisition,
 				(level, observe) -> datasetInSnapshot(true, level, observe), this::retainSerializableHistory);
+		SailBranches.publishInOrder(explicitAutoFlush, inferredAutoFlush);
 	}
 
 	/**

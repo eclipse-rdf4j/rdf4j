@@ -916,7 +916,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					explicitOnlyBranch = transactionExplicitRoot.fork(this);
 					inferredOnlyBranch = transactionInferredRoot.fork(this);
 				}
-				includeInferredBranch = SailBranches.union(inferredOnlyBranch, explicitOnlyBranch);
+				includeInferredBranch = SailBranches.transactionUnion(explicitOnlyBranch, inferredOnlyBranch);
 			} catch (RuntimeException | Error failure) {
 				SourceClosingSailDataset.closeAfterFailure(failure, explicitOnlyBranch, inferredOnlyBranch);
 				explicitOnlyBranch = null;
