@@ -90,7 +90,7 @@ class LmdbCorrelatedNeedleTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "refused", "cancelled", "missing", "rows", "reversed" })
+	@ValueSource(strings = { "refused", "cancelled", "missing", "rows", "reversed", "needleGroup", "needleOverflow" })
 	void joinedCountPreservesFallbackAndReleasesItsReservation(String mode) throws Exception {
 		checkRequestWeight(65, mode);
 	}
@@ -190,6 +190,20 @@ class LmdbCorrelatedNeedleTest {
 				assertThatThrownBy(() -> LmdbNativeLexicalPageBounds.joinedCount(join, aggregates, row))
 						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else if (mode.equals("needleGroup") || mode.equals("needleOverflow")) {
+				var groups = mock(NativeGroupTable.class);
+				boolean risk = mode.equals("needleOverflow");
+				when(labels.quadCount()).thenReturn(risk ? Long.MAX_VALUE / 64 : 5L);
+				assertThat(LmdbNativeLexicalCandidates.NeedleValues.countGroups(join, row, new int[] { 2 }, groups))
+						.isEqualTo(!risk);
+				if (risk) {
+					verify(labels, never()).size(anyLong());
+					verify(groups, never()).add(any(), anyLong());
+				} else {
+					verify(groups).add(row, 195L);
+				}
+				verify(labels).close();
+				verify(postings).close();
 			} else if (overflow) {
 				var groups = mock(NativeGroupTable.class);
 				assertThat(LmdbNativeLexicalCandidates.NeedleValues.countGroups(join, row, new int[] { 3 }, groups))
@@ -709,6 +723,10 @@ class LmdbCorrelatedNeedleTest {
 			String needle = "SELECT ?needle (COUNT(*) AS ?n)" + body + " GROUP BY ?needle";
 			var byRequest = check(actual, generic, request, 3);
 			var byNeedle = check(actual, generic, needle, 2);
+			// 65 occurrences cannot fit the request bitmap. The two needle groups need only weights.
+			var repeatedGroups = check(actual, generic, needle.replace("urn:search", "urn:repeated"), 2);
+			assertWork(repeatedGroups, 2, 4);
+			assertThat(repeatedGroups).containsPattern("predicatePostingCountsActual=1\\b");
 			assertThat(check(actual, generic, "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s", 3))
 					.doesNotContain("predicatePostingCountsActual=");
 			assertThat(check(actual, generic, "SELECT ?o (COUNT(*) AS ?n)" + body + " GROUP BY ?o", 2))

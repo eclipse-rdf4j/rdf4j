@@ -2649,6 +2649,7 @@ final class LmdbNativeLexicalCandidates {
 				keys |= 1L << slot;
 			}
 			int capacity = 0;
+			boolean byNeedle = false;
 			for (var child : join.children) {
 				if (child instanceof ValuesPlan values && values.bindsAllSlotsEveryRow
 						&& (values.producedMask & keys) == keys) {
@@ -2663,11 +2664,12 @@ final class LmdbNativeLexicalCandidates {
 				if (search == null) {
 					return false;
 				}
-				// The RHS identifies the request edge independently of join order. Opening the cursor
-				// checks disjoint bindings and caps stored occurrences (including contexts) at one word.
+				// Only needle groups can discard the request IDs. Preserve every context through
+				// the incoming degree, even when the occurrences would overflow the request bitmap.
 				var requests = left.o.slot == search.slot ? left : right;
 				if (requests.o.slot == search.slot && (requests.producedMask() & keys) == keys) {
-					capacity = Long.SIZE;
+					byNeedle = groups.length == 1 && groups[0] == search.slot;
+					capacity = byNeedle ? MAX_REPEATED_TERMS : Long.SIZE;
 				}
 			}
 			if (capacity == 0 || capacity > (Integer.MAX_VALUE - 8) / (groups.length + 1)) {
@@ -2676,22 +2678,36 @@ final class LmdbNativeLexicalCandidates {
 			// Stage at most one combined weight per request row. Release the posting reservation before
 			// the normal group table claims its own arena and canonicalizes the RDF terms.
 			int width = groups.length + 1;
-			long bytes = 128L + (termCapacity(capacity) + (long) capacity * width) * Long.BYTES;
+			int terms = byNeedle ? capacity : termCapacity(capacity);
+			long bytes = 128L + (terms + (long) capacity * width) * Long.BYTES;
 			try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 				if (memory == null) {
 					return false;
 				}
 				long[] rows;
 				int end;
-				try (var cursor = open(join, row, Output.GROUPS)) {
+				try (var cursor = open(join, row, byNeedle ? Output.COUNT : Output.GROUPS)) {
 					if (cursor == null) {
 						return false;
 					}
 					// Selected rows can each match several edges, even though their staged weights
 					// each occupy just one row. Bound the aggregate by the expanded multiplicity.
 					long quads = cursor.view.quadCount();
-					int occurrences = cursor.selectedRows == null ? capacity : cursor.selectedRows.total;
-					if (quads < 0 || quads > Long.MAX_VALUE / occurrences) {
+					long occurrences = cursor.selectedRows == null ? capacity : cursor.selectedRows.total;
+					if (byNeedle) {
+						if (!cursor.weightedRequests || cursor.slot != groups[0] || cursor.size > capacity) {
+							return false;
+						}
+						occurrences = 0;
+						for (int i = 0; i < cursor.size; i++) {
+							long copies = cursor.copies(i);
+							if (copies <= 0 || copies > Long.MAX_VALUE - occurrences) {
+								return false;
+							}
+							occurrences += copies;
+						}
+					}
+					if (quads < 0 || occurrences <= 0 || quads > Long.MAX_VALUE / occurrences) {
 						return false;
 					}
 					rows = new long[capacity * width];
@@ -2727,6 +2743,12 @@ final class LmdbNativeLexicalCandidates {
 			int end = 0;
 			for (int term = 0; term < size; term++) {
 				if (weights[term] == 0) {
+					continue;
+				}
+				if (weightedRequests) {
+					// Group by the original RDF term even when search normalizes its spelling.
+					rows[end++] = terms[term];
+					rows[end++] = Math.multiplyExact(weights[term], copies(term));
 					continue;
 				}
 				for (long token = firstOccurrence(term); token != 0; token = nextOccurrence(token)) {
