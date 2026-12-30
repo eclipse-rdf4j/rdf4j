@@ -132,11 +132,12 @@ for (const [name, answer, says] of /** @type {[string, any, RegExp][]} */ ([
 
 test('a query the server itself stops says that it took too long', async ({ page }) => {
     await queue(page, { kind: 'query', query: 'SELECT ?s ?p ?o WHERE { ?s ?p ?o . ?a ?b ?c . ?d ?e ?f . ?g ?h ?i . FILTER(STR(?a) = CONCAT(STR(?i), STR(?f), "x")) }' });
-    await page.route(QUERIES, (route) => {
+    await page.route(QUERIES, async (route) => {
         if (route.request().method() !== 'POST') return route.fallback();
         const url = new URL(route.request().url());
         url.searchParams.set('query-timeout', '1');
-        return route.continue({ url: url.href });
+        // Firefox loses a request that goes on to another address: it is sent from here, and answered as the server does.
+        return route.fulfill({ response: await route.fetch({ url: url.href }) });
     });
     const explorer = await openGraph(page);
     const problem = problemOf(explorer);
@@ -337,4 +338,182 @@ test('a layout that breaks is said so and can be tried again', async ({ page }) 
     await problem.getByRole('button', { name: 'Try again' }).click();
     await expect(explorer.locator('.status-text')).toHaveText(/^Organized/, { timeout: 15000 });
     await expect(problem).toHaveCount(0);
+});
+
+/** A statement that is nowhere in the repository, as the result of a query: only this addition can bring it. */
+const ONLY_ADDED = { kind: 'query', query: `CONSTRUCT { <${EX}zed> <${EX}knows> <${EX}zod> } WHERE {}` };
+const TIMEOUT = { status: 408, contentType: 'text/plain', body: 'Query evaluation took too long.' };
+
+/** Files cannot be made while `window.breakExport` is set. */
+async function breakableExports(page) {
+    await page.addInitScript(() => {
+        const original = URL.createObjectURL;
+        URL.createObjectURL = (source) => {
+            if (window['breakExport']) throw new Error('No room for the file.');
+            return original.call(URL, source);
+        };
+    });
+}
+
+async function downloadSvg(explorer) {
+    await explorer.locator('summary[aria-label="Open workspace tools"]').click();
+    await explorer.getByRole('button', { name: 'Download SVG image' }).click();
+}
+
+test('a layout of the selected nodes that breaks is tried again for them alone', async ({ page }) => {
+    await slowLayouts(page, 0);
+    await queue(page, { kind: 'query', query: `CONSTRUCT WHERE { ?s <${EX}knows> ?o }` });
+    await queue(page, { kind: 'query', query: `CONSTRUCT WHERE { ?s <${EX}worksFor> ?o }` });
+    const explorer = await openGraph(page);
+    await expect(explorer.locator('.graph-stats')).toHaveText('3 nodes · 2 links', { timeout: 20000 });
+    await page.waitForTimeout(1500); // the layout settles
+    await node(explorer, 'Bob').click({ modifiers: ['ControlOrMeta'] });
+    await node(explorer, 'Acme').click({ modifiers: ['ControlOrMeta'] });
+    const placeOfAlice = () => node(explorer, 'Alice').getAttribute('transform');
+    const before = await placeOfAlice();
+    await page.evaluate(() => { window['breakLayout'] = true; });
+    await explorer.getByText('Layout', { exact: true }).click();
+    await expect(explorer.getByText('Applies to the 2 selected nodes')).toBeVisible();
+    await explorer.getByRole('button', { name: /^Hierarchy/ }).click();
+    const problem = problemOf(explorer);
+    await expect(problem).toContainText('The layout could not be completed');
+    // What is selected when it is tried again does not matter: it is the same layout.
+    await page.evaluate(() => { window['breakLayout'] = false; });
+    await problem.getByRole('button', { name: 'Try again' }).click();
+    await expect(problem).toHaveCount(0);
+    await expect(explorer.locator('.status-text')).toHaveText(/^(Organized|Arranged) .*(selected|2 nodes)/, { timeout: 15000 });
+    await page.waitForTimeout(1000);
+    expect(await placeOfAlice(), 'a node outside the selection stays').toBe(before);
+});
+
+test('an error that can be tried again is not replaced by one about saving, which is said after it', async ({ page }) => {
+    await page.addInitScript(() => {
+        const refuse = () => { throw new DOMException('full', 'QuotaExceededError'); };
+        IDBObjectStore.prototype.put = refuse;
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key, value) {
+            return key.toLowerCase().includes('workspace') ? refuse() : setItem.call(this, key, value);
+        };
+    });
+    await queue(page, { kind: 'resource', term: `<${EX}alice>` });
+    await queue(page, ONLY_ADDED);
+    await page.route(QUERIES, (route) => decodeURIComponent(route.request().postData() ?? '').includes('zed')
+        ? route.fulfill(TIMEOUT) : route.fallback());
+    const explorer = await openGraph(page);
+    const problem = problemOf(explorer);
+    await expect(explorer.locator('.status-text')).toContainText('cannot save the graph', { timeout: 20000 });
+    await expect(problem).toContainText('Adding failed');
+    await expect(problem.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await problem.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(problem).toContainText('cannot save the graph');
+    await problem.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(problem).toHaveCount(0);
+});
+
+for (const how of ['by what the status offers', 'by the next request that is answered']) {
+    test(`additions that a lost connection held back are added ${how}`, async ({ page }) => {
+        await queue(page, ONLY_ADDED);
+        const failing = failWith('connectionrefused');
+        await page.route(QUERIES, failing);
+        const explorer = await openGraph(page);
+        await problemOf(explorer).getByRole('button', { name: 'Dismiss' }).click();
+        await expect(explorer.locator('.status-text')).toHaveText('What was added to the graph still waits.');
+        await page.unroute(QUERIES, failing);
+        if (how.includes('status')) await explorer.getByRole('button', { name: 'Add it now' }).click();
+        else await explorer.getByRole('button', { name: 'Load 100 statements' }).click();
+        await expect(node(explorer, 'zed')).toBeAttached({ timeout: 20000 });
+        await expect(explorer.getByRole('button', { name: 'Add it now' })).toHaveCount(0);
+    });
+}
+
+test('additions the user stopped waiting for can be added after all', async ({ page }) => {
+    await queue(page, ONLY_ADDED);
+    const silent = (route) => route.request().method() === 'POST' ? undefined : route.fallback();
+    await page.route(QUERIES, silent);
+    const explorer = await openGraph(page);
+    await explorer.locator('.graph-waiting').getByRole('button', { name: 'Stop' }).click({ timeout: 15000 });
+    await expect(explorer.locator('.status-text')).toHaveText('Stopped waiting for the repository. What was added to the graph still waits.');
+    await page.unroute(QUERIES, silent);
+    await explorer.getByRole('button', { name: 'Add it now' }).click();
+    await expect(node(explorer, 'zed')).toBeAttached({ timeout: 20000 });
+});
+
+test('an addition that succeeds is not said to have failed because something else did', async ({ page }) => {
+    await breakableExports(page);
+    await queue(page, { kind: 'resource', term: `<${EX}alice>` });
+    const explorer = await openGraph(page);
+    await expect(node(explorer, 'Bob')).toBeAttached({ timeout: 20000 });
+    await page.waitForTimeout(1000); // the layout settles
+    await page.evaluate(() => { window['breakExport'] = true; });
+    let release = () => {};
+    const held = new Promise((done) => { release = () => done(undefined); });
+    await page.route(QUERIES, async (route) => {
+        if (decodeURIComponent(route.request().postData() ?? '').includes('zed')) await held;
+        await route.fallback();
+    });
+    // Another tab adds something.
+    const other = await page.context().newPage();
+    await queue(other, ONLY_ADDED);
+    await expect(explorer.locator('.status-text')).toHaveText('Running the query…');
+    await downloadSvg(explorer);
+    await expect(problemOf(explorer)).toContainText('The image could not be created');
+    release();
+    await expect(node(explorer, 'zed')).toBeAttached({ timeout: 20000 });
+    await page.waitForTimeout(500);
+    await expect(problemOf(explorer)).not.toContainText('Adding failed');
+});
+
+test('the error about an image goes once the image is made', async ({ page }) => {
+    await breakableExports(page);
+    await queue(page, { kind: 'resource', term: `<${EX}alice>` });
+    const explorer = await openGraph(page);
+    await expect(node(explorer, 'Bob')).toBeAttached({ timeout: 20000 });
+    await page.waitForTimeout(1000); // the layout settles
+    await page.evaluate(() => { window['breakExport'] = true; });
+    await downloadSvg(explorer);
+    const problem = problemOf(explorer);
+    await expect(problem).toContainText('The image could not be created');
+    await page.evaluate(() => { window['breakExport'] = false; });
+    const [file] = await Promise.all([page.waitForEvent('download'), problem.getByRole('button', { name: 'Try again' }).click()]);
+    expect(file.suggestedFilename()).toMatch(/\.svg$/);
+    await expect(problem).toHaveCount(0);
+});
+
+for (const [why, answer] of /** @type {[string, any][]} */ ([['the connection is lost', 'connectionrefused'], ['it takes too long', TIMEOUT]])) {
+    test(`the graph is still opened at the node that was asked for when adding it works the second time, after ${why}`, async ({ page }) => {
+        await queue(page, { kind: 'resource', term: `<${EX}acme>` });
+        const failing = failWith(answer);
+        await page.route(QUERIES, failing);
+        await page.goto(`${repositoryPageUrl(REPOSITORY_ID, 'graph')}?focus=${encodeURIComponent(`<${EX}acme>`)}`);
+        await waitForRoute(page, 'graph');
+        const explorer = page.locator('.graph-explorer');
+        await expect(problemOf(explorer)).toContainText('Adding failed');
+        await page.waitForTimeout(800); // longer than the page waits before it goes to the node
+        await page.unroute(QUERIES, failing);
+        await problemOf(explorer).getByRole('button', { name: 'Try again' }).click();
+        await expect(explorer.locator('.node-details h3')).toHaveText('Acme', { timeout: 20000 });
+        await expect(page).toHaveURL(/\/graph$/);
+        // The router is told as well: it opens the page at this address when the user comes back to the repository.
+        expect(await page.evaluate(() => window['workbench'].router.current().url)).toMatch(/\/graph$/);
+    });
+}
+
+test('the keyboard goes back to where it was when an error is closed', async ({ page }) => {
+    await queue(page, { kind: 'resource', term: `<${EX}alice>` });
+    const explorer = await openGraph(page);
+    await expect(node(explorer, 'Bob')).toBeAttached({ timeout: 20000 });
+    await page.waitForTimeout(1000); // the layout settles
+    await page.route(QUERIES, async (route) => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        await new Promise((done) => setTimeout(done, 1000));
+        await route.abort('connectionrefused');
+    });
+    await node(explorer, 'Bob').dblclick();
+    const zoom = explorer.locator('.zoom-controls button').first();
+    await zoom.focus();
+    const again = problemOf(explorer).getByRole('button', { name: 'Try again' });
+    await expect(again).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(problemOf(explorer)).toHaveCount(0);
+    await expect(zoom).toBeFocused();
 });
