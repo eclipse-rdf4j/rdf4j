@@ -12,13 +12,16 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.File;
 import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -51,7 +54,12 @@ class LmdbFactorizedLexicalFenceTest {
 			}
 			for (int i = 0; i < 2; i++) {
 				c.add(subject, vf.createIRI("urn:tag"), vf.createIRI("urn:t" + i));
+				c.add(subject, vf.createIRI("urn:alternate"), vf.createIRI("urn:t" + i));
 			}
+			var other = vf.createIRI("urn:other");
+			c.add(other, label, vf.createLiteral("ford-4923", "en"));
+			c.add(other, vf.createIRI("urn:alternate"), vf.createIRI("urn:t2"));
+			c.add(other, vf.createIRI("urn:alternate"), vf.createIRI("urn:t3"));
 			c.commit();
 		} finally {
 			writer.shutDown();
@@ -65,6 +73,7 @@ class LmdbFactorizedLexicalFenceTest {
 			var direct = store.getBackingStore().directAdjacencyStore();
 			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
 			direct.applierStateForTest().base().awaitLexicalForTest();
+			long initialBytes = LmdbQueryMemoryManager.process().usedBytes();
 			String where = """
 					WHERE {
 					  ?s <urn:tag> ?t . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'ford'))
@@ -80,6 +89,7 @@ class LmdbFactorizedLexicalFenceTest {
 					expected.add(List.of(vf.createIRI("urn:t" + t), vf.createLiteral("ford-" + i, "en")));
 				}
 			}
+			var alternateExpected = new HashSet<>(expected);
 			try (var rows = query.evaluate()) {
 				while (rows.hasNext()) {
 					var row = rows.next();
@@ -90,9 +100,54 @@ class LmdbFactorizedLexicalFenceTest {
 			var plan = query.explain(Explanation.Level.Telemetry);
 			assertThat(plan.toJson()).contains("strategy: factorizedRows");
 			var root = plan.toGenericPlanNode();
-			assertThat(MappedPostingFixture.work(root, "nativeRowTermDomainEvaluationsActual")).isBetween(77L, 154L);
+			assertThat(MappedPostingFixture.work(root, "nativeRowTermDomainEvaluationsActual")).isEqualTo(77L);
 			assertThat(MappedPostingFixture.work(root, "lexicalPostingFiltersActual")).isOne();
-			assertThat(MappedPostingFixture.work(root, "lexicalPostingRejectsActual")).isGreaterThanOrEqualTo(65459L);
+			assertThat(MappedPostingFixture.work(root, "lexicalPostingRejectsActual")).isEqualTo(65459L);
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
+
+			// Cancel at the boundary between identical probe keys, before consuming the second tag.
+			try (var rows = query.evaluate()) {
+				for (int i = 0; i < 77; i++) {
+					rows.next();
+				}
+				assertThat(CooperativeCancellation.forward(rows)).isTrue();
+				assertThrows(QueryInterruptedException.class, rows::next);
+			}
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
+
+			// One more row than either tag can supply. LIMIT may select a different execution strategy.
+			var slice = (SailTupleQuery) c.prepareTupleQuery("SELECT ?t ?o " + where + " LIMIT 78");
+			slice.setIncludeInferred(false);
+			slice.setLmdbResultCacheRequested(false);
+			var available = new HashSet<>(alternateExpected);
+			try (var rows = slice.evaluate()) {
+				for (int i = 0; i < 78; i++) {
+					var row = rows.next();
+					assertThat(available.remove(List.of(row.getValue("t"), row.getValue("o")))).as("%s", row).isTrue();
+				}
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
+
+			// The next subject shares just one label. Never replay the other 76 on either of its tags.
+			var alternate = (SailTupleQuery) c.prepareTupleQuery(
+					"SELECT ?t ?o " + where.replace("urn:tag", "urn:alternate"));
+			alternate.setIncludeInferred(false);
+			alternate.setLmdbResultCacheRequested(false);
+			for (int t = 2; t < 4; t++) {
+				alternateExpected.add(List.of(vf.createIRI("urn:t" + t), vf.createLiteral("ford-4923", "en")));
+			}
+			try (var rows = alternate.evaluate()) {
+				while (rows.hasNext()) {
+					var row = rows.next();
+					assertThat(alternateExpected.remove(List.of(row.getValue("t"), row.getValue("o"))))
+							.as("%s", row)
+							.isTrue();
+				}
+			}
+			assertThat(alternateExpected).isEmpty();
+			assertThat(alternate.explain(Explanation.Level.Telemetry).toJson()).contains("strategy: factorizedRows");
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
 
 			// Removing the label column changes enumeration to multiplicity. Each tag must still appear
 			// once for every verified label, including the second tag with the same subject.
@@ -126,6 +181,7 @@ class LmdbFactorizedLexicalFenceTest {
 			var limited = grouped.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(MappedPostingFixture.work(limited, "nativeRowTermDomainEvaluationsActual")).isBetween(77L, 220L);
 			assertThat(MappedPostingFixture.work(limited, "lexicalPostingBatchSkipsActual")).isGreaterThan(65000L);
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
 		} finally {
 			reader.shutDown();
 		}

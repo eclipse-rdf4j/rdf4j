@@ -1569,6 +1569,7 @@ final class LmdbNativeFactorizedRows {
 		NativeLmdbQuerySource.NativeProbe probe;
 		private PatternCursor probeCursor;
 		long[] enumScratch;
+		private TailResult previousPostingResult;
 		long enumScratchReservedValues;
 		LongHashSet enumRefusedKeyHashes;
 		long[] enumRefusedClock;
@@ -1696,10 +1697,20 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		TailResult result(RowState row, LmdbNativeFactorizedRows owner) throws IOException {
+			TailResult previous = previousPostingResult;
+			previousPostingResult = null;
 			if (pattern != null && !Term.boundConstantsAgree(pattern, row)) {
 				// The prefix bound a slot this pattern probes through a bound-entry constant; the probe cannot
 				// observe that disagreement, so the row-at-a-time bind() rejection is reproduced here.
 				return TailResult.EMPTY;
+			}
+			// The preceding enumeration has drained before this branch is probed again. Its verified
+			// values are still in our scratch until we collect a different key. Compare the complete
+			// dependency key before refilling it, without retaining another copy of the adjacency.
+			if (previous != null && row.slots[keySlots[0]] == probeKey.ids[0]) {
+				row.cancellation.check();
+				previousPostingResult = previous;
+				return previous;
 			}
 			probeKey.refill(row.slots, keySlots);
 			long enumKeyHash = role == ROLE_ENUM ? enumKeyHash() : 0L;
@@ -1714,6 +1725,8 @@ final class LmdbNativeFactorizedRows {
 				TailResult result = collectEnum(row, owner.quadBuffer, memoized == TailResult.SEEN_ONCE);
 				if (result == TailResult.REFUSED) {
 					rememberEnumRefusal(enumKeyHash);
+				} else if (postingFilter != null && keySlots.length == 1 && result.values == enumScratch) {
+					previousPostingResult = result;
 				}
 				return result;
 			}
@@ -2138,6 +2151,7 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		private void dropEnumScratch() {
+			previousPostingResult = null;
 			long reserved = enumScratchReservedValues;
 			enumScratch = null;
 			enumScratchReservedValues = 0L;
