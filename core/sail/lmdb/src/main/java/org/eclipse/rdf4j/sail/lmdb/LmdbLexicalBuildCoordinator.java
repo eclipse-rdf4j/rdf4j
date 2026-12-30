@@ -2139,16 +2139,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				target[offset + WORDS - 1] = (resources ? 0L : Long.MIN_VALUE)
 						| (iris << 32) | cursor.quads();
 			} else {
-				acc.collectPageWinners();
-				acc.write(target, offset);
-				// The low half is zero only for literals. The high half carries the group byte,
-				// seven absent bands (bits 10..16) and the adaptive page mask (bits 17..28).
-				target[offset + WORDS
-						- 1] = (long) (acc.absentBands() | acc.scalarSlices() | acc.pageSlices() << 17) << 32;
+				writeLiteralPage(acc, target, offset);
 			}
 		} else if (!missing) {
 			target[offset + 5] = -1;
 		}
+	}
+
+	static void writeLiteralPage(LmdbLexicalAccumulator acc, long[] target, int offset) {
+		acc.collectPageWinners();
+		acc.write(target, offset);
+		// The low half is zero only for literals. The high half carries the group byte,
+		// seven absent bands (bits 10..16) and the adaptive page mask (bits 17..28).
+		target[offset + WORDS - 1] = (long) (acc.absentBands() | acc.scalarSlices() | acc.pageSlices() << 17) << 32;
 	}
 
 	private void reduce(LmdbLexicalAccumulator acc) throws IOException {

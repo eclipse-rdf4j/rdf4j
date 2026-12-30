@@ -3493,32 +3493,49 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
+		private enum Gap {
+			UNPROVEN,
+			ADJUSTED,
+			FIRST_PAGE_READY
+		}
+
 		// Rewritten gaps are bounded by identical physical ranges. Compare their logical roots,
 		// combining each contiguous stretch of continuation fragments before applying a delta.
-		private boolean adjustGap(int oldEnd, int end) throws IOException {
+		private Gap adjustGap(int oldEnd, int end, PageCursor first) throws IOException {
 			var left = new Roots(before.pageCursor(oldPosition, oldEnd));
 			var right = new Roots(domain.pageCursor(position, end));
+			int row = 0;
+			worker.reset();
 			while (left.ready && right.ready) {
 				long key = left.key();
 				if (worker.stopped() || key != right.key()) {
-					return false;
+					return Gap.UNPROVEN;
 				}
 				long delta = right.take(key) - left.take(key);
 				if (worker.stopped()) {
-					return false;
+					return Gap.UNPROVEN;
 				}
 				if (delta != 0) {
 					if (!worker.reweightPredicate(key, delta, target.languages, target.characters)) {
-						return false;
+						return Gap.UNPROVEN;
 					}
 					reweightedRoots++;
 				}
+				// Reuse the just-decoded term for page facts. A continuation contributes only
+				// its local weight. Leave a partial page to the ordinary reducer.
+				if (row >= 0 && row < first.roots()) {
+					row = delta != 0 && worker.accept(key, first.rootQuadCount(row)) ? row + 1 : -1;
+				}
 			}
 			if (left.ready || right.ready) {
-				return false;
+				return Gap.UNPROVEN;
 			}
 			retainGapMasks(oldEnd, end);
-			return true;
+			if (row == first.roots() && !worker.hasUnprovenLiterals()) {
+				LmdbLexicalBuildCoordinator.writeLiteralPage(worker, words, 0);
+				return Gap.FIRST_PAGE_READY;
+			}
+			return Gap.ADJUSTED;
 		}
 
 		// The gap has exactly the same ordered terms, but their physical cuts can differ.
@@ -3638,6 +3655,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				try {
 					while (cursor.advance() && !worker.unavailable()) {
 						Arrays.fill(words, 0L);
+						boolean reduced = false;
 						if (paired != null) {
 							oldPosition++;
 							split = paired.advance() ? paired : null;
@@ -3647,7 +3665,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 							if (!hasOld || oldEnd - oldPosition != end - position
 									|| old.roots() != cursor.roots() || old.firstRoot() != cursor.firstRoot()
 									|| old.lastRoot() != cursor.lastRoot()) {
-								if (!adjustGap(oldEnd, end)) {
+								var gap = adjustGap(oldEnd, end, cursor);
+								reduced = gap == Gap.FIRST_PAGE_READY;
+								if (gap == Gap.UNPROVEN) {
 									discardAdjustment();
 								} else if (hasOld && oldEnd - oldPosition == end - position) {
 									// The logical deltas are complete. A boundary can move between
@@ -3672,7 +3692,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 							}
 							old = null;
 						}
-						if (split != null && split.roots() == cursor.roots() + 1) {
+						if (!reduced && split != null && split.roots() == cursor.roots() + 1) {
 							if (reuseBoundary(split, cursor)) {
 								if (write(target, position, words, 0)) {
 									copiedPages++;
@@ -3683,7 +3703,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 							}
 							Arrays.fill(words, 0L);
 						}
-						if (LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words)
+						if ((reduced || LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words))
 								&& write(target, position, words, 0)) {
 							rebuiltPages++;
 						}
