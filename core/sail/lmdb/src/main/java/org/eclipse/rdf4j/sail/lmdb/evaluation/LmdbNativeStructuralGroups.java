@@ -39,7 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.Grou
 record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStructuralCount producer,
 		Bridge bridge, LmdbNativeIntegerPairCount pairs, double work, LmdbNativeCostQuote quote) {
 
-	private record Bridge(long predicate, boolean outgoing) {
+	private record Bridge(long predicate, boolean outgoing, FilterPlan labels) {
 	}
 
 	static LmdbNativeWeightedTopK.Result tryWeightedTopK(NativeGroupIteration owner, RowState row) throws IOException {
@@ -174,8 +174,19 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 				return null;
 			}
 			var roots = LmdbNativeStructuralPlan.tryCreateRoot(subtree, root, row);
-			return roots == null ? null
-					: prepare(roots, new Bridge(edge.p.constant, edge.s.slot == root), row, aggregates);
+			if (roots == null) {
+				return null;
+			}
+			FilterPlan labels = null;
+			if (requiredRoot < 0 && edge.s.slot == root && rest.length == 1 && aggregates.length == 1
+					&& aggregates[0].isWildcardCount() && !aggregates[0].distinct) {
+				if (filters.length == 1 && rest[0] instanceof PatternPlan pattern) {
+					labels = new FilterPlan(pattern, filters[0].filter, filters[0].mask);
+				} else if (filters.length == 0 && rest[0] instanceof FilterPlan filter) {
+					labels = filter;
+				}
+			}
+			return prepare(roots, new Bridge(edge.p.constant, edge.s.slot == root, labels), row, aggregates);
 		}
 		return null;
 	}
@@ -367,7 +378,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			}
 		}
 		try (var table = NativeGroupTable.boundedPrefix(owner.groupSlots, channels, owner.aggContext, row)) {
-			boolean complete = producer.executeGroups(row, new Projection(row, runs) {
+			var projection = new Projection(row, runs) {
 				@Override
 				void add(long root, long group, long weight, BigInteger wide) {
 					int mark = row.mark();
@@ -380,8 +391,84 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 						row.rollback(mark);
 					}
 				}
-			});
+			};
+			boolean complete = projectPostings(owner, row, projection) || producer.executeGroups(row, projection);
 			return complete ? table.results(owner, metrics) : null;
+		}
+	}
+
+	// The bridge consumes ascending unsigned roots. Stage one subject per matching quad, including
+	// repeated contexts, before advancing the bridge at all. A declined trial can still use the scan.
+	private boolean projectPostings(NativeGroupIteration owner, RowState row, Projection projection)
+			throws IOException {
+		var input = bridge.labels;
+		if (input == null || owner.havingCondition != null || owner.rankedOutput != null
+				|| row.remainingDemand().bounded() || !input.filter.capabilities().replaySafe()) {
+			return false;
+		}
+		var pattern = LmdbNativeLexicalPageBounds.countPattern(input, owner.aggregates, row);
+		if (pattern == null || pattern.s.slot != plan.rootSlot() || input.filterMask != (1L << pattern.o.slot)) {
+			return false;
+		}
+		int slot = pattern.o.slot;
+		long predicate = pattern.p.constant;
+		var anchors = LmdbNativeLexicalCandidates.anchors(input.filter, slot);
+		var metadata = anchors == null ? null : row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return false;
+		}
+		int limit = 4096;
+		var posting = anchors.choose(metadata, predicate, profile -> profile.maximumIds() <= limit);
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		if (posting == null || posting.subjectPrice() + prior.coefficient(Feature.OPEN)
+				+ posting.profile().maximumIds()
+						* prior.expected(NativeScalarCosts.additionalFilter(input.filter)) >= prior
+								.expected(producer.quote(1).startup())) {
+			return false;
+		}
+		// Include sort scratch. The joined reader independently checks both candidate count and
+		// total reverse fanout before evaluating a single residual on this pinned incoming plane.
+		long bytes = LmdbNativeLexicalCandidates.WORKSPACE_BYTES + 2L * limit * Long.BYTES + 64L;
+		try (var memory = owner.resultLedger().reserveIfAvailable(bytes)) {
+			if (memory == null) {
+				return false;
+			}
+			long[] subjects = new long[limit];
+			int size = 0;
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var labels = probe.adjacency(predicate, false)) {
+				if (labels == null) {
+					return false;
+				}
+				var candidates = LmdbNativeLexicalCandidates.resolveJoined(labels, posting.recipe(), row, memory,
+						limit, predicate, 0);
+				if (candidates == null) {
+					return false;
+				}
+				while (candidates.advance(labels, row, slot, input.filter)) {
+					if (candidates.weight() > limit - size) {
+						return false;
+					}
+					for (int i = 0; i < candidates.weight(); i++) {
+						row.cancellation.poll(size);
+						subjects[size++] = labels.neighborAt(candidates.handle(), i) ^ Long.MIN_VALUE;
+					}
+				}
+			}
+			row.cancellation.check();
+			Arrays.sort(subjects, 0, size);
+			int groups = 0;
+			for (int start = 0; start < size;) {
+				int end = start + 1;
+				while (end < size && subjects[end] == subjects[start]) {
+					row.cancellation.poll(end++);
+				}
+				projection.accept(subjects[start] ^ Long.MIN_VALUE, end - start, null);
+				groups++;
+				start = end;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingSubjectsActual", groups);
+			return true;
 		}
 	}
 
