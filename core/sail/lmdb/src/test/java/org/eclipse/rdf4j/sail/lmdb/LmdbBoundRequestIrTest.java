@@ -18,9 +18,12 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
@@ -154,7 +157,7 @@ class LmdbBoundRequestIrTest {
 						assertThat(work(root, "lexicalPostingFiltersActual")).isPositive();
 					}
 					verifyWork(root, expected, query == limit);
-					if (expected.equals("irKernel") || expected.equals("irKernelInterpreted")) {
+					if (expected.startsWith("irKernel")) {
 						long rejected = work(root, "lexicalPostingRejectsActual");
 						if (query == limit) {
 							assertThat(rejected).isZero();
@@ -163,9 +166,51 @@ class LmdbBoundRequestIrTest {
 							assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(route).isLessThan(200L);
 							assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isPositive();
 						}
+						if (query == full && expected.contains("Parallel")) {
+							if (size == 167) {
+								assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isEqualTo(4L);
+								verifyRefusal(query, truth, route);
+							} else {
+								assertThat(rejected).as(route).isGreaterThan(190_000L);
+								// Closing with a broad request still outstanding must release the worker screens.
+								var closed = new CountDownLatch(4);
+								try (var scope = QueryExecutionContext.activateReplaySafepoint(() -> {
+								}, () -> () -> closed::countDown);
+										var result = query.evaluate()) {
+									assertThat(truth).contains(result.next());
+								}
+								assertThat(closed.await(5, TimeUnit.SECONDS)).as(route).isTrue();
+							}
+							assertThat(LmdbQueryMemoryManager.process().usedBytes()).as(route).isEqualTo(before);
+						}
 					}
 				}
 			}
+		}
+	}
+
+	private static void verifyRefusal(SailTupleQuery query, List<BindingSet> truth, String route) {
+		var memory = LmdbQueryMemoryManager.process();
+		var pressure = new ArrayList<LmdbQueryMemoryManager.QueryLedger>();
+		try {
+			// Leave room for worker hooks but less than the optional six 4096-entry long buffers.
+			long remaining = memory.maxBytes() - memory.usedBytes() - (192L << 10);
+			while (remaining > 0) {
+				var ledger = memory.openQuery();
+				pressure.add(ledger);
+				long bytes = Math.min(remaining, memory.perQueryMaxBytes());
+				assertThat(ledger.reserveIfAvailable(bytes)).isNotNull();
+				remaining -= bytes;
+			}
+			try (var rows = query.evaluate()) {
+				assertThat(QueryResults.asList(rows)).as(route).containsExactlyInAnyOrderElementsOf(truth);
+			}
+			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			verifyWork(root, route, false);
+			assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isZero();
+			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(route).isEqualTo(4L * 65_536);
+		} finally {
+			pressure.forEach(LmdbQueryMemoryManager.QueryLedger::close);
 		}
 	}
 

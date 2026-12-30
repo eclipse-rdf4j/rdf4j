@@ -1126,6 +1126,11 @@ final class LmdbNativeParallelKernelRows {
 							forkedHooks != null ? forkedHooks : bindings.filterHooks,
 							forkedBinds != null ? forkedBinds : bindings.bindHooks)
 					: null;
+			// Only an ordinary worker runs this exact pipeline. Composed arms can change slot provenance.
+			if (hooks != null && composedQueue == null && ranking == null
+					&& unrestrictedRows(consumerRow, (Emit) lowered.kernel.terminal)) {
+				hooks.bindNeedle(lowered.kernel, bindings, domains, views, workerRow);
+			}
 			if (hooks != null && lowered.kernel.terminal.mods.orderKeys != null
 					&& lowered.kernel.terminal.mods.valueOrder) {
 				hooks.orderComparatorStrict(lowered.strictOrderCompare);
