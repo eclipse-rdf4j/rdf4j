@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -22,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CancellationException;
 import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -36,6 +38,81 @@ class LmdbHybridDirectoryTest {
 	private static final int START = 100;
 	private static final int ROOTS = 3 * GROUP + 3;
 	private static final String FEATURE = "hel";
+
+	@Test
+	void cancelledRefillMustNotOpenAnotherPageOrLeaveCharges() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var base = fragment(START, 2048);
+				var hel = LmdbHybridDirectory.create(account, scope(base, 0), FEATURE, new int[0],
+						new Hits(0, 0, 1024));
+				var met = LmdbHybridDirectory.create(account, scope(base, 0), "met", null)) {
+			long retained = account.totalChargedBytes();
+			var target = scope(base, 0);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			assertNull(hel.open(target, FEATURE, met, "met", null));
+			assertEquals(retained, account.totalChargedBytes());
+			account.clearRefusalForTest();
+			boolean[] cancelled = { false };
+			try (var cursor = hel.open(target, FEATURE, met, "met", () -> {
+				if (cancelled[0]) {
+					throw new CancellationException();
+				}
+			})) {
+				assertNotNull(cursor);
+				assertTrue(account.totalChargedBytes() > retained);
+				assertEquals(1, cursor.read(new long[1], null));
+				cancelled[0] = true;
+				assertThrows(CancellationException.class, () -> cursor.read(new long[1], null));
+				assertEquals(1, cursor.pageBinds());
+			}
+			assertEquals(retained, account.totalChargedBytes());
+			try (var cursor = hel.open(target, FEATURE, met, "met", null)) {
+				met.close();
+				assertThrows(IllegalStateException.class, () -> cursor.read(new long[1], null));
+				assertEquals(0, cursor.pageBinds());
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void intersectBeforePageAccessAndResumeInsideSharedHoles() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var base = fragment(START, ROOTS);
+				var hel = LmdbHybridDirectory.createWithPageGaps(account, scope(base, 0), FEATURE,
+						new int[] { 3, 62, 63, 64, 65, 192 }, new Hits(0, 2, 3, 4096, 65535), new Hits(2, 5));
+				var met = LmdbHybridDirectory.createWithPageGaps(account, scope(base, 0), "met",
+						new int[] { 4, 62, 63, 64, 65, 192 }, new Hits(0, 1, 2, 3073), new Hits(2, 7))) {
+			long retained = account.totalChargedBytes();
+			var target = scope(base, 0);
+			assertNull(hel.open(target, FEATURE, met, "elm", null));
+			try (var cursor = hel.open(target, FEATURE, met, "met", null)) {
+				assertNotNull(cursor, "bounded joint stream");
+				assertEquals(0, cursor.pageBinds());
+				var first = new long[1];
+				assertEquals(1, cursor.read(first, null));
+				assertEquals(id(START + 2), first[0]);
+				assertEquals(1, cursor.pageBinds());
+				long[] ids = new long[5000];
+				long[] refs = new long[ids.length];
+				int seen = 0;
+				for (int n : new int[] { 4096, 5, 0, 0 }) {
+					assertEquals(n, cursor.read(ids, refs));
+					for (int i = 0; i < n; i++, seen++) {
+						int ordinal = seen == 0 ? 3073
+								: seen == 1 ? 4096
+										: seen < 4098 ? 62 * 1024 + seen - 2 : 3 * GROUP + seen - 4098;
+						assertEquals(id(START + ordinal), ids[i]);
+						assertEquals(base.findLocalReference(0, PLANE_INCOMING_EXPLICIT, ids[i]), refs[i]);
+					}
+				}
+				assertEquals(8, cursor.pageBinds(), "disjoint page 128 is never opened");
+				assertEquals(0, cursor.referenceLookups());
+			}
+			assertEquals(retained, account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
 
 	@Test
 	void soleDriverExpandsOnlyTheUncoveredHeadPages() {

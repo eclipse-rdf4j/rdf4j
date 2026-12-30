@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LEXICAL_GROUP_PAGES;
 
+import java.util.Arrays;
 import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -25,6 +26,7 @@ final class LmdbHybridDirectory implements AutoCloseable {
 	record Hits(int group, int... slots) {
 	}
 
+	private final LmdbAdjacencyMemoryAccount account;
 	private final Scope origin;
 	private final int feature;
 	private final Charge charge;
@@ -61,7 +63,7 @@ final class LmdbHybridDirectory implements AutoCloseable {
 			return null;
 		}
 		try {
-			return new LmdbHybridDirectory(scope, feature, unknown, pageGaps, hits, count, charge);
+			return new LmdbHybridDirectory(account, scope, feature, unknown, pageGaps, hits, count, charge);
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
@@ -72,8 +74,10 @@ final class LmdbHybridDirectory implements AutoCloseable {
 		return (32L + payload + 15L) & ~15L;
 	}
 
-	private LmdbHybridDirectory(Scope scope, String key, int[] gaps, boolean pageGaps, Hits[] hits, int count,
+	private LmdbHybridDirectory(LmdbAdjacencyMemoryAccount account, Scope scope, String key, int[] gaps,
+			boolean pageGaps, Hits[] hits, int count,
 			Charge charge) {
+		this.account = account;
 		origin = scope;
 		this.pageGaps = pageGaps && gaps != null;
 		this.charge = charge;
@@ -155,67 +159,227 @@ final class LmdbHybridDirectory implements AutoCloseable {
 		return Math.toIntExact(lower - first);
 	}
 
-	/** The caller pins the target. A declined scope requires fallback before emitting any candidate. */
-	boolean visit(Scope target, String key, LongConsumer candidate) {
+	Cursor open(Scope target, String key, LmdbHybridDirectory peer, String peerKey, Runnable checkpoint) {
+		if (!accepts(target, key) || peer != null && !peer.accepts(target, peerKey)) {
+			return null;
+		}
+		// Fixed cursor workspace, including the currently active group reader. The caller owns output arrays.
+		var scratch = account.tryChargeSearch(2048);
+		if (scratch == null) {
+			return null;
+		}
+		try {
+			return new Cursor(target, peer, checkpoint, scratch);
+		} catch (RuntimeException | Error failure) {
+			scratch.close();
+			throw failure;
+		}
+	}
+
+	private boolean accepts(Scope target, String key) {
 		if (closed) {
 			throw new IllegalStateException("Directory closed");
 		}
-		if (code(key) != feature || target.predicateOrdinal() != origin.predicateOrdinal()
-				|| target.plane() != origin.plane() || target.dictionary() != origin.dictionary()
-				|| target.revision() != origin.revision()) {
-			return false;
+		return key != null && code(key) == feature && target.predicateOrdinal() == origin.predicateOrdinal()
+				&& target.plane() == origin.plane() && target.dictionary() == origin.dictionary()
+				&& target.revision() == origin.revision()
+				&& (origin.equals(target) || sameShard(target.base()
+						.keyDomain(target.predicateOrdinal(),
+								target.plane()),
+						target.firstPage()));
+	}
+
+	boolean visit(Scope target, String key, LongConsumer candidate) {
+		try (var cursor = open(target, key, null, null, null)) {
+			if (cursor == null) {
+				return false;
+			}
+			while (cursor.advance()) {
+				candidate.accept(cursor.reader.id());
+			}
+			return true;
 		}
-		var domain = target.base().keyDomain(target.predicateOrdinal(), target.plane());
-		if (!origin.equals(target) && !sameShard(domain, target.firstPage())) {
-			return false;
-		}
-		int hit = 0;
-		int gap = 0;
-		int gapCount = unknown == null ? Math.ceilDiv(pages, LEXICAL_GROUP_PAGES) : unknown.length;
-		while (hit < groups.length || gap < gapCount) {
-			int recorded = hit < groups.length ? groups[hit] : Integer.MAX_VALUE;
-			int uncertain = gap < gapCount ? gapGroup(gap) : Integer.MAX_VALUE;
-			int group = Math.min(recorded, uncertain);
-			int start = group * LEXICAL_GROUP_PAGES;
-			var scope = new Scope(target.base(), target.predicateOrdinal(), target.plane(), target.dictionary(),
-					target.revision(), target.firstPage() + start);
-			try (var reader = LmdbPostingSlotReader.open(scope)) {
-				int pos = group == recorded ? offsets[hit] : 0;
-				int end = group == recorded ? offsets[hit + 1] : 0;
-				// Merge pages in slot order. Live heads subsume recorded hits on an unknown page.
-				while (gap < gapCount && gapGroup(gap) == group) {
-					int first = pageGaps ? unknown[gap] - start : 0;
-					int stop = pageGaps ? first + 1 : Math.min(LEXICAL_GROUP_PAGES, pages - start);
-					while (pos < end && Short.toUnsignedInt(slots[pos]) < (first << 10)) {
-						emit(reader, scope, Short.toUnsignedInt(slots[pos++]), candidate);
-					}
-					while (pos < end && Short.toUnsignedInt(slots[pos]) < (stop << 10)) {
-						pos++;
-					}
-					for (int page = first; page < stop; page++) {
-						int heads = domain.pageUniqueRows(scope.firstPage() + page);
-						for (int row = 0; row < heads; row++) {
-							emit(reader, scope, (page << 10) | row, candidate);
+	}
+
+	// A shard-relative coordinate is a group number followed by an unsigned 16-bit slot.
+	// Unknown ranges include padding until the final intersection checks actual page heads.
+	private final class Positions {
+		private int group;
+		private int pos;
+		private int gap;
+
+		long seek(long from) {
+			if (unknown == null) {
+				return from;
+			}
+			int shift = pageGaps ? 10 : 16;
+			int index = (int) (from >>> shift);
+			if (gap < unknown.length && unknown[gap] < index) {
+				gap = lowerBound(unknown, gap + 1, index);
+			}
+			long uncertain = gap == unknown.length ? Long.MAX_VALUE : Math.max(from, (long) unknown[gap] << shift);
+			if (uncertain == from) {
+				return from;
+			}
+			int wanted = (int) (from >>> 16);
+			if (group < groups.length && groups[group] < wanted) {
+				group = lowerBound(groups, group + 1, wanted);
+				pos = offsets[group];
+			}
+			if (group < groups.length && groups[group] == wanted) {
+				int slot = (int) from & 0xffff;
+				int end = offsets[group + 1];
+				if (Short.toUnsignedInt(slots[pos]) < slot) {
+					pos++;
+					if (pos < end && Short.toUnsignedInt(slots[pos]) < slot) {
+						int high = end;
+						while (pos < high) {
+							int mid = (pos + high) >>> 1;
+							if (Short.toUnsignedInt(slots[mid]) < slot) {
+								pos = mid + 1;
+							} else {
+								high = mid;
+							}
 						}
 					}
-					gap++;
 				}
-				while (pos < end) {
-					emit(reader, scope, Short.toUnsignedInt(slots[pos++]), candidate);
+				if (pos == end) {
+					group++;
 				}
-				if (group == recorded) {
-					hit++;
+			}
+			return group == groups.length ? uncertain
+					: Math.min(uncertain, ((long) groups[group] << 16) | Short.toUnsignedInt(slots[pos]));
+		}
+	}
+
+	private static int lowerBound(int[] values, int start, int key) {
+		int found = Arrays.binarySearch(values, start, values.length, key);
+		return found < 0 ? ~found : found;
+	}
+
+	final class Cursor implements AutoCloseable {
+		private final Scope target;
+		private final KeyDomain domain;
+		private final LmdbHybridDirectory peer;
+		private final Positions left = new Positions();
+		private final Positions right;
+		private final Runnable checkpoint;
+		private final Charge scratch;
+		private long next;
+		private int ticks;
+		private int page = -1;
+		private int heads;
+		private Scope scope;
+		private LmdbPostingSlotReader reader;
+		private long binds;
+		private long lookups;
+		private boolean released;
+
+		private Cursor(Scope target, LmdbHybridDirectory peer, Runnable checkpoint, Charge scratch) {
+			this.target = target;
+			this.peer = peer;
+			this.right = peer == null ? null : peer.new Positions();
+			this.checkpoint = checkpoint;
+			this.scratch = scratch;
+			domain = target.base().keyDomain(target.predicateOrdinal(), target.plane());
+			target.base().retain();
+		}
+
+		int read(long[] ids, long[] references) {
+			int limit = Math.min(ids.length, LmdbLexicalChanges.BATCH_SIZE);
+			if (limit == 0 || references == ids || references != null && references.length < limit) {
+				throw new IllegalArgumentException("Expected separate nonempty output buffers");
+			}
+			// A caller can pause between short batches. Poll again before touching the next page.
+			ticks = 0;
+			int count = 0;
+			while (count < limit && advance()) {
+				ids[count] = reader.id();
+				if (references != null) {
+					references[count] = reader.localReference();
+				}
+				count++;
+			}
+			return count;
+		}
+
+		private boolean advance() {
+			if (released || closed || peer != null && peer.closed) {
+				throw new IllegalStateException("Posting cursor or owner closed");
+			}
+			long end = (long) pages << 10;
+			while (next < end) {
+				if ((ticks++ & 255) == 0 && checkpoint != null) {
+					checkpoint.run();
+				}
+				long hit = left.seek(next);
+				if (hit >= end) {
+					next = end;
+					return false;
+				}
+				if (right != null) {
+					next = right.seek(hit);
+					if (next != hit) {
+						continue;
+					}
+				}
+				int at = (int) (hit >>> 10);
+				if (page != at) {
+					heads = domain.pageUniqueRows(target.firstPage() + at);
+					page = at;
+				}
+				if ((hit & 1023) >= heads) {
+					next = ((long) at + 1) << 10;
+					continue;
+				}
+				long start = target.firstPage() + (at & -LEXICAL_GROUP_PAGES);
+				if (reader == null || scope.firstPage() != start) {
+					releaseReader();
+					scope = new Scope(target.base(), target.predicateOrdinal(), target.plane(), target.dictionary(),
+							target.revision(), start);
+					reader = LmdbPostingSlotReader.open(scope);
+				}
+				if (!reader.resolve(scope, (int) hit & 0xffff)) {
+					throw new IllegalStateException("Previously verified head no longer available");
+				}
+				next = hit + 1;
+				return true;
+			}
+			return false;
+		}
+
+		long pageBinds() {
+			return binds + (reader == null ? 0 : reader.pageBinds());
+		}
+
+		long referenceLookups() {
+			return lookups + (reader == null ? 0 : reader.referenceLookups());
+		}
+
+		private void releaseReader() {
+			if (reader != null) {
+				binds += reader.pageBinds();
+				lookups += reader.referenceLookups();
+				reader.close();
+				reader = null;
+			}
+		}
+
+		@Override
+		public void close() {
+			if (!released) {
+				released = true;
+				try {
+					releaseReader();
+				} finally {
+					try {
+						target.base().close();
+					} finally {
+						scratch.close();
+					}
 				}
 			}
 		}
-		return true;
-	}
-
-	private int gapGroup(int index) {
-		if (unknown == null) {
-			return index;
-		}
-		return pageGaps ? unknown[index] / LEXICAL_GROUP_PAGES : unknown[index];
 	}
 
 	private boolean sameShard(KeyDomain domain, long first) {
@@ -231,13 +395,6 @@ final class LmdbHybridDirectory implements AutoCloseable {
 					}
 				});
 		return shared[0];
-	}
-
-	private static void emit(LmdbPostingSlotReader reader, Scope scope, int slot, LongConsumer candidate) {
-		if (!reader.resolve(scope, slot)) {
-			throw new IllegalStateException("Previously verified head no longer available");
-		}
-		candidate.accept(reader.id());
 	}
 
 	int entries() {
