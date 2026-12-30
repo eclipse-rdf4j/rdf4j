@@ -717,6 +717,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	boolean matchesDomain(KeyDomain domain, LmdbLexicalChanges changes) throws IOException {
+		return matchesDomain(domain, changes, null);
+	}
+
+	private boolean matchesDomain(KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks ranks)
+			throws IOException {
 		long keys = domain.keyCount();
 		if (!plausible(roots, ordinalMask, keys, changes)) {
 			return false;
@@ -727,39 +732,54 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				LmdbSnapshotCodec.checkCancelled();
 			}
 			long id = domain.keyAt(i);
-			if (changes != null) {
-				if (changes.contains(id)) {
-					continue;
+			// Merge the two unsigned streams during mandatory verification. A removed
+			// historical ID need not be in the live corrections after a large fold.
+			while (changes != null && at < roots && Long.compareUnsigned(ids[at], id) < 0) {
+				if ((at & 4095) == 0) {
+					LmdbSnapshotCodec.checkCancelled();
 				}
-				// Both domains are ordered. A skipped historical ID either had a
-				// correction or is absent from this snapshot. It cannot bypass
-				// visibility or justify rank-based counts on a corrected plane.
-				while (at < roots && Long.compareUnsigned(ids[at], id) < 0) {
-					if ((at & 4095) == 0) {
-						LmdbSnapshotCodec.checkCancelled();
-					}
-					at++;
+				if (ranks != null && !ranks.restoreEdit(ids[at], at, true)) {
+					return false;
 				}
+				at++;
 			}
-			if (at == roots || ids[at++] != id) {
+			if (at < roots && ids[at] == id) {
+				at++;
+			} else if (changes == null || !changes.contains(id) || ranks != null && !ranks.restoreEdit(id, at, false)) {
 				return false;
 			}
+		}
+		while (ranks != null && at < roots) {
+			if ((at & 255) == 0) {
+				LmdbSnapshotCodec.checkCancelled();
+			}
+			if (!ranks.restoreEdit(ids[at], at, true)) {
+				return false;
+			}
+			at++;
 		}
 		return changes != null || at == roots;
 	}
 
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes) throws IOException {
-		return readSnapshot(in, account, domain, changes, false);
+		return readSnapshot(in, account, domain, changes, null, -1);
+	}
+
+	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
+			KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks.Capture capture, int slot)
+			throws IOException {
+		return readSnapshot(in, account, domain, changes, false, capture, slot);
 	}
 
 	static LmdbCompactLiteralPostings readCorrectionSnapshot(LmdbSnapshotInput in,
 			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes) throws IOException {
-		return readSnapshot(in, account, null, changes, true);
+		return readSnapshot(in, account, null, changes, true, null, -1);
 	}
 
 	private static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
-			KeyDomain domain, LmdbLexicalChanges changes, boolean correction) throws IOException {
+			KeyDomain domain, LmdbLexicalChanges changes, boolean correction, LmdbFoldedPostingRanks.Capture capture,
+			int slot) throws IOException {
 		int ordinalMask = in.readInt();
 		int roots = in.readInt();
 		int events = in.readInt();
@@ -789,8 +809,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				restored.dictionaryBacked |= ValueIds.isLiteralReference(id);
 				restored.ids[restored.roots++] = id;
 			}
+			var ranks = capture == null || changes == null ? null
+					: capture.restore(slot, restored, domain.keyCount(), changes.exceptionCount());
 			LmdbSnapshotCodec
-					.check(restored.dictionaryBacked && (correction || restored.matchesDomain(domain, changes)));
+					.check(restored.dictionaryBacked && (correction || restored.matchesDomain(domain, changes, ranks)));
 			int previous = -1;
 			for (int i = 0; i < events; i++) {
 				if ((i & 4095) == 0) {

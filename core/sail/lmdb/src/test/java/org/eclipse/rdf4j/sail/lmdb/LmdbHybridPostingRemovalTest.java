@@ -15,7 +15,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.util.HashSet;
 import java.util.Random;
@@ -122,6 +125,9 @@ class LmdbHybridPostingRemovalTest {
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
+		var ids = new long[64];
+		var present = new boolean[ids.length];
+		long[] expectedKeys;
 		try (var writer = repo.getConnection()) {
 			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
 			var backing = store.getBackingStore();
@@ -134,9 +140,7 @@ class LmdbHybridPostingRemovalTest {
 			var owner = base.eager(ordinal, PLANE_INCOMING_EXPLICIT).characters.compactPostings();
 			assertThat(owner).isNotNull();
 			direct.eagerFoldingForTest(false);
-			var literals = new Literal[64];
-			var ids = new long[literals.length];
-			var present = new boolean[literals.length];
+			var literals = new Literal[ids.length];
 			var touched = new boolean[literals.length];
 			for (int i = 0; i < literals.length; i++) {
 				present[i] = i % 2 == 0;
@@ -168,6 +172,8 @@ class LmdbHybridPostingRemovalTest {
 				direct.consolidateNowForTest();
 				var folded = direct.publishedStateForTest().base();
 				folded.awaitLexicalForTest();
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
 				var plane = folded.eager(ordinal, PLANE_INCOMING_EXPLICIT);
 				assertThat(LmdbLexicalChanges.postings(plane).compactPostings()).isSameAs(owner);
 				var domain = folded.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
@@ -238,12 +244,53 @@ class LmdbHybridPostingRemovalTest {
 					residuals++;
 				}
 			}
+			var lastBase = direct.publishedStateForTest().base();
+			assertThat(lastBase.baseRevision()).isEqualTo(8);
+			var lastDomain = lastBase.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
+			expectedKeys = new long[Math.toIntExact(lastDomain.keyCount())];
+			for (int i = 0; i < expectedKeys.length; i++) {
+				expectedKeys[i] = lastDomain.keyAt(i);
+			}
 			assertThat(residuals).isEqualTo(27);
 			checkRows(writer, RDF.VALUE, true, residuals, REMOVED, SURVIVOR);
 		} finally {
 			repo.shutDown();
 		}
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		var reopened = new LmdbStore(directory,
+				MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
+		var restored = new SailRepository(reopened);
+		LmdbDirectAdjacencyStore reader;
+		try (var connection = restored.getConnection()) {
+			assertThat(reopened.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = reopened.getBackingStore();
+			reader = backing.directAdjacencyStore();
+			var base = reader.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertThat(reader.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
+			assertThat(base.baseRevision()).isZero();
+			long predicate = backing.valueStore().getId(RDF.VALUE);
+			var domain = base.keyDomain(base.bindPredicate(predicate), PLANE_INCOMING_EXPLICIT);
+			assertThat(domain.keyCount()).isEqualTo(expectedKeys.length);
+			try (var pin = reader.acquire(base.baseRevision());
+					var view = reader.adjacency(pin, predicate, false, true)) {
+				var lookup = LmdbLiteralPostingLookup.borrow(view);
+				assertThat(lookup).isNotNull();
+				for (int i = 0; i < ids.length; i++) {
+					assertThat(lookup.applyAsLong(ids[i]) != NativeAdjacency.NOT_FOUND).isEqualTo(present[i]);
+				}
+				for (int rank = 0; rank < expectedKeys.length; rank++) {
+					long id = domain.keyAt(rank);
+					assertThat(id).isEqualTo(expectedKeys[rank]);
+					assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
+				}
+			}
+			checkRows(connection, RDF.VALUE, true, 27, REMOVED, SURVIVOR);
+		} finally {
+			restored.shutDown();
+		}
+		assertThat(reader.memoryAccount().totalChargedBytes()).isZero();
 	}
 
 	@Test
@@ -297,6 +344,7 @@ class LmdbHybridPostingRemovalTest {
 	@ValueSource(ints = { 8192, 65535 })
 	void tombstoneKeepsBothOwnersOnReopen(int decoys, @TempDir File directory) throws Exception {
 		seed(directory, decoys);
+		long removed = 0;
 		var image = directory.toPath().resolve("adjacency.snapshot");
 		for (int open = 0; open < 3; open++) {
 			var store = new LmdbStore(directory,
@@ -321,7 +369,7 @@ class LmdbHybridPostingRemovalTest {
 					assertThat(source.hasCompactPostings()).isTrue();
 					assertThat(control.hasCompactPostings()).isTrue();
 					assertThat(source).isNotSameAs(control);
-					long removed = values.getId(REMOVED);
+					removed = values.getId(REMOVED);
 					assertThat(ValueIds.isLiteralReference(removed)).isTrue();
 					checkRows(writer, RDF.VALUE, true, REMOVED, SURVIVOR);
 					checkRows(writer, RDF.FIRST, true, CONTROL);
@@ -353,6 +401,33 @@ class LmdbHybridPostingRemovalTest {
 						}
 					}
 					assertThat(source.compactPostings().matchesDomain(domain, plane.changes)).isTrue();
+					var encoded = new ByteArrayOutputStream();
+					source.compactPostings().writeSnapshot(new LmdbSnapshotOutput(encoded, null));
+					byte[] data = encoded.toByteArray();
+					int slot = Math.toIntExact(changed * 4 + PLANE_INCOMING_EXPLICIT);
+					var tables = new LmdbAdjacencyMemoryAccount(1L << 20);
+					var postings = new LmdbAdjacencyMemoryAccount(64L << 20);
+					// Fail after verifying all the IDs but before the last posting entry.
+					try (var capture = new LmdbFoldedPostingRanks.Capture(folded, tables)) {
+						var input = new LmdbSnapshotInput(new ByteArrayInputStream(data, 0, data.length - 1), null);
+						assertThatThrownBy(() -> LmdbCompactLiteralPostings.readSnapshot(input, postings,
+								domain, plane.changes, capture, slot)).isInstanceOf(IOException.class);
+						assertThat(tables.totalChargedBytes()).isPositive();
+						assertThat(postings.totalChargedBytes()).isZero();
+					}
+					assertThat(tables.totalChargedBytes()).isZero();
+					// Refuse just the acceleration. All existing domain and entry validation must still run.
+					tables.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
+					try (var capture = new LmdbFoldedPostingRanks.Capture(folded, tables);
+							var restored = LmdbCompactLiteralPostings.readSnapshot(
+									new LmdbSnapshotInput(new ByteArrayInputStream(data), null), postings,
+									domain, plane.changes, capture, slot)) {
+						assertThat(tables.searchBudgetRefusals()).isOne();
+						assertThat(restored.candidates("helmet", true))
+								.containsExactly(source.compactPostings().candidates("helmet", true));
+					}
+					assertThat(tables.totalChargedBytes()).isZero();
+					assertThat(postings.totalChargedBytes()).isZero();
 					assertThat(source.compactPostings().matchesDomain(domain, null)).isFalse();
 					// Same size as the live domain, but unrelated IDs outside the correction.
 					assertThat(source.compactPostings()
@@ -365,6 +440,17 @@ class LmdbHybridPostingRemovalTest {
 				} else {
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 					assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
+					try (var pin = direct.acquire(base.baseRevision());
+							var view = direct.adjacency(pin, values.getId(RDF.VALUE), false, true)) {
+						var lookup = LmdbLiteralPostingLookup.borrow(view);
+						assertThat(lookup).as("restored compact ranks after removal").isNotNull();
+						assertThat(lookup.applyAsLong(removed)).isEqualTo(NativeAdjacency.NOT_FOUND);
+						var domain = base.keyDomain(changed, PLANE_INCOMING_EXPLICIT);
+						for (long rank = 0; rank < domain.keyCount(); rank++) {
+							long id = domain.keyAt(rank);
+							assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
+						}
+					}
 					checkRows(writer, RDF.VALUE, true, SURVIVOR);
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 					assertThat(control.hasCompactPostings()).isTrue();

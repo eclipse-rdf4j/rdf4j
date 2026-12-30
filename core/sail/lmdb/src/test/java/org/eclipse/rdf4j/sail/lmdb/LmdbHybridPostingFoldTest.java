@@ -85,6 +85,17 @@ class LmdbHybridPostingFoldTest {
 					String context = "reopen " + open + base.lexicalDiagnostics();
 					assertThat(owner).as(context).isNotNull();
 					assertThat(owner.hasCompactPostings()).as(context).isTrue();
+					try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+							var view = direct.adjacency(pin, predicate, false, true)) {
+						var lookup = LmdbLiteralPostingLookup.borrow(view);
+						assertThat(lookup).as("restored compact posting coordinates on open %s", open).isNotNull();
+						for (long rank : new long[] { 0, CUT - 3, CUT - 2, CUT - 1, CUT, CUT + 1, CUT + 2,
+								domain.keyCount() - 1 }) {
+							long id = domain.keyAt(rank);
+							assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
+						}
+						assertThat(lookup.applyAsLong(predicate)).isEqualTo(NativeAdjacency.NOT_FOUND);
+					}
 					checkRows(writer, context, true);
 				} else {
 					long revision = base.baseRevision();

@@ -88,6 +88,16 @@ final class LmdbFoldedPostingRanks {
 		shifts[used++] = shift;
 	}
 
+	// Untrusted input may exceed even the bound implied by the descriptor before
+	// the domain walk encounters the first missing uncorrected ID.
+	boolean restoreEdit(long id, int ordinal, boolean deleted) {
+		if (used == edited.length) {
+			return false;
+		}
+		add(id, ordinal, deleted, deleted);
+		return true;
+	}
+
 	// Both inputs contain only membership changes, sorted by unsigned ID. An ID in both
 	// must have returned to its original state. Newly inserted ranks already describe the
 	// destination. Older insertions move by the number of net new edits preceding them.
@@ -121,7 +131,10 @@ final class LmdbFoldedPostingRanks {
 		}
 	}
 
-	/** Private to one consolidation. Only transfer proofs after the matching summary has retained its owner. */
+	/**
+	 * Private to one consolidation or verified restore. Only transfer proofs after the matching summary has retained
+	 * its owner.
+	 */
 	static final class Capture implements AutoCloseable {
 		private record Entry(int slot, LmdbFoldedPostingRanks table, LmdbFoldedPostingRanks previous, Entry next) {
 		}
@@ -164,30 +177,49 @@ final class LmdbFoldedPostingRanks {
 					end++;
 				}
 				int count = end - index + (previous == null ? 0 : previous.used);
-				if (count > LmdbLexicalChanges.BATCH_SIZE || count > owner.rootCount()) {
-					return;
-				}
-				var reservation = account.tryChargeSearch(384L + 16L * count);
-				if (reservation == null) {
-					return;
-				}
-				try {
-					current = new LmdbFoldedPostingRanks(owner, reservation, count);
-					head = new Entry(slot, current, previous, head);
-				} catch (RuntimeException | Error failure) {
-					reservation.close();
-					throw failure;
-				}
+				current = reserve(slot, owner, previous, count);
 			}
 			if (current != null) {
 				current.add(source.rowAt(index), ordinal, present, source.tombstoneAt(index));
 			}
 		}
 
+		LmdbFoldedPostingRanks restore(int slot, LmdbCompactLiteralPostings owner, long keys, int exceptions) {
+			if (slot % 4 != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				return null;
+			}
+			// Each new key must be a correction. Deletions = old size + insertions - new size.
+			long bound = owner.rootCount() + 2L * exceptions - keys;
+			return bound < 0 || bound > LmdbLexicalChanges.BATCH_SIZE ? null : reserve(slot, owner, null, (int) bound);
+		}
+
+		private LmdbFoldedPostingRanks reserve(int slot, LmdbCompactLiteralPostings owner,
+				LmdbFoldedPostingRanks previous, int count) {
+			if (count > LmdbLexicalChanges.BATCH_SIZE || count > owner.rootCount()) {
+				return null;
+			}
+			var reservation = account.tryChargeSearch(384L + 16L * count);
+			if (reservation == null) {
+				return null;
+			}
+			try {
+				var table = new LmdbFoldedPostingRanks(owner, reservation, count);
+				head = new Entry(slot, table, previous, head);
+				return table;
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
+			}
+		}
+
 		void install(LmdbInMemoryAdjacencyIndex after) {
+			install(after, after.summaries());
+		}
+
+		void install(LmdbInMemoryAdjacencyIndex after, LmdbPageSummaries summaries) {
 			for (Entry entry = head; entry != null; entry = entry.next) {
 				int slot = entry.slot;
-				var plane = after.eager(slot / 4, slot % 4);
+				var plane = summaries == null ? null : summaries.plane(slot);
 				var table = entry.table;
 				if (entry.previous != null) {
 					table.compose(entry.previous);
@@ -195,7 +227,7 @@ final class LmdbFoldedPostingRanks {
 				if (plane != null && plane.changes != null && plane.foldedRanks == null
 						&& LmdbLexicalChanges.postings(plane).compactPostings() == table.owner
 						&& table.owner.rootCount() + table.shift == after.keyDomain(slot / 4, slot % 4).keyCount()) {
-					after.summaries().retainFoldedRanks(plane, table);
+					summaries.retainFoldedRanks(plane, table);
 				}
 			}
 		}

@@ -846,7 +846,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 		boolean typed = compactStamp != null;
 		long staging = typed ? 160L + 19L * planes.length : 32L + 8L * planes.length;
 		try (var charge = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS, staging);
-				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging)) {
+				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging);
+				var capture = new LmdbFoldedPostingRanks.Capture(base, account)) {
 			var pending = new LmdbTrigramIndex[planes.length];
 			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
 			var corrections = typed ? new LmdbCompactLiteralPostings[planes.length / 4] : null;
@@ -889,7 +890,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 						}
 						in.postings.readOptional(section -> {
 							compact[at] = LmdbCompactLiteralPostings.readSnapshot(section, account, domain,
-									plane.changes);
+									plane.changes, capture, at);
 							return true;
 						});
 						if (compact[slot] == null) {
@@ -1040,6 +1041,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					}
 				}
 				bytes = total;
+				capture.install(base, this);
 			} finally {
 				if (rankDirectory != null) {
 					rankDirectory.close();
