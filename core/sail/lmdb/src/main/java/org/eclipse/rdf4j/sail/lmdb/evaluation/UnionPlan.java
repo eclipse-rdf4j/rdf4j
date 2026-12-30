@@ -341,6 +341,7 @@ final class FilterCursor implements FactorizedRowCursor {
 	PatternPlan membershipLabels;
 	private MembershipFilter membership;
 	private Wildcard wildcard;
+	private JoinCursor postingJoin;
 	boolean closed;
 	long scalarFilterCalls;
 	// The probe deadline is cooperative: a low-selectivity filter can reject rows for arbitrarily long without the
@@ -373,6 +374,10 @@ final class FilterCursor implements FactorizedRowCursor {
 					}
 				} else if (MembershipFilter.ready(row, probePollTick)) {
 					membership = MembershipFilter.openJoined(membershipLabels, filter, row, probePollTick);
+					if (membership != null && arg instanceof JoinCursor join && join.patternRight == membershipLabels
+							&& join.replaySlots == null) {
+						postingJoin = join;
+					}
 					membershipLabels = null;
 				}
 			}
@@ -391,6 +396,9 @@ final class FilterCursor implements FactorizedRowCursor {
 					filter.recordPageOutcome(decision > 0, 1);
 					if (decision > 0) {
 						return true;
+					}
+					if (membership != null && postingJoin != null) {
+						membership.skipBufferedMisses(postingJoin);
 					}
 					continue;
 				}

@@ -106,6 +106,8 @@ class LmdbCompactIntersectionTest {
 			}
 			var joinedPlan = joined.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(work(joinedPlan, "lexicalPostingFiltersActual")).isOne();
+			assertThat(work(joinedPlan, "lexicalMembershipProbesActual")).isBetween(1L, 512L);
+			assertThat(work(joinedPlan, "lexicalPostingBatchSkipsActual")).isGreaterThan(29000L);
 			assertThat(work(joinedPlan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 65L);
 			for (boolean limited : new boolean[] { false, true }) {
 				var query = (SailTupleQuery) c.prepareTupleQuery(QUERY + (limited ? " LIMIT 1" : ""));

@@ -110,6 +110,22 @@ class LmdbFactorizedLexicalFenceTest {
 				}
 			}
 			assertThat(counts).containsExactly(77, 77);
+
+			// Sparse misses skipped before binding must keep the screen useful through
+			// the first cluster of possible matches and into the second tag.
+			var grouped = (SailTupleQuery) c.prepareTupleQuery(
+					"SELECT ?t (COUNT(*) AS ?n) " + where + " GROUP BY ?t LIMIT 1");
+			grouped.setIncludeInferred(false);
+			grouped.setLmdbResultCacheRequested(false);
+			try (var rows = grouped.evaluate()) {
+				var result = rows.next();
+				assertThat(result.getValue("t")).isIn(first, second);
+				assertThat(result.getValue("n").stringValue()).isEqualTo("77");
+				assertThat(rows.hasNext()).isFalse();
+			}
+			var limited = grouped.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(MappedPostingFixture.work(limited, "nativeRowTermDomainEvaluationsActual")).isBetween(77L, 220L);
+			assertThat(MappedPostingFixture.work(limited, "lexicalPostingBatchSkipsActual")).isGreaterThan(65000L);
 		} finally {
 			reader.shutDown();
 		}

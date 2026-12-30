@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLiteralPostingLookup;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
@@ -384,6 +385,31 @@ final class LmdbNativeLexicalCandidates {
 				return size;
 			} finally {
 				memory.release(bytes);
+			}
+		}
+
+		// Only the current, non-replayed producer may discard buffered quads. The first
+		// possible object still needs normal binding, context checks and residual evaluation.
+		void skipBufferedMisses(JoinCursor join) {
+			if (postingSize < 0 || !join.patternRightActive || join.patternBatchMemory == null
+					|| join.capturingReplay || join.rightMaterialized) {
+				return;
+			}
+			int start = join.patternBatchPosition;
+			int end = join.patternBatchRows;
+			long[] batch = join.patternBatchMemory.values();
+			int next = start;
+			while (next < end && outsidePosting(batch[(next << 2) + TripleIndex.OBJ_IDX], postingSize)) {
+				next++;
+			}
+			if (next > start) {
+				join.row.cursorCancellation().checkpointNow();
+				join.patternBatchPosition = next;
+				// Credit these rejections toward retirement without counting them as scalar probes.
+				// Otherwise the remaining probes disproportionately sample possible matches.
+				samples += next - start;
+				LmdbNativeExplain.addRuntimeMetric(join.row.telemetryTarget, "lexicalPostingBatchSkipsActual",
+						next - start);
 			}
 		}
 
