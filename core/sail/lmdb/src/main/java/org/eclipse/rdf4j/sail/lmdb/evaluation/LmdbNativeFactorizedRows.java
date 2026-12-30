@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -1549,7 +1550,10 @@ final class LmdbNativeFactorizedRows {
 		final boolean rejectNullContext;
 		private boolean checkedMembership;
 		private boolean checkedWideProbe;
-		private boolean boundNeedleProbe;
+		private int needleSlot = -1;
+		private long needleId;
+		private NativeLmdbQuerySource.SnapshotScope needleScope;
+		private Locale needleLocale;
 		private long driverRows = -1;
 		private int probesBeforeFilter;
 		private int joinedRows;
@@ -1642,14 +1646,28 @@ final class LmdbNativeFactorizedRows {
 							|| LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row) != null);
 		}
 
+		private static NativeLmdbQuerySource.SnapshotScope scope(RowState row) {
+			var metadata = row.source.accessMetadata();
+			return metadata == null ? null : metadata.scope();
+		}
+
 		private void openProbe(RowState row) throws IOException {
-			if (boundNeedleProbe) {
-				// The new prefix may supply a different needle, even for the same subject.
+			if (needleSlot >= 0) {
+				row.cancellation.check();
+				// This branch fixes the predicate and expression. A complete incoming posting
+				// screens any subject in the same snapshot, but never replaces its residual.
+				if (postingFilter != null && (row.boundMask() & (1L << needleSlot)) != 0
+						&& row.slots[needleSlot] == needleId && row.summaryCell(needleSlot) == null
+						&& needleLocale == Locale.getDefault() && needleScope != null && needleScope == scope(row)) {
+					return;
+				}
 				if (postingFilter != null) {
 					postingFilter.close();
 					postingFilter = null;
 				}
-				boundNeedleProbe = false;
+				needleScope = null;
+				needleLocale = null;
+				needleSlot = -1;
 				checkedWideProbe = false;
 			}
 			if (probe == null) {
@@ -1712,10 +1730,16 @@ final class LmdbNativeFactorizedRows {
 			var search = Long.bitCount(reads) == 2
 					? LmdbNativeLexicalCandidates.NeedleValues.searchPlan(filters[0], reads)
 					: null;
-			boundNeedleProbe = search != null;
+			// Remember even a declined dynamic probe so the next prefix may retry it.
+			needleSlot = search == null ? -1 : search.slot();
 			postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern, filters[0], row, rows,
 					search);
 			if (postingFilter != null) {
+				if (needleSlot >= 0) {
+					needleId = row.slots[needleSlot];
+					needleScope = scope(row);
+					needleLocale = Locale.getDefault();
+				}
 				probesBeforeFilter = 0;
 				postingOpened(row);
 			}
@@ -2223,6 +2247,8 @@ final class LmdbNativeFactorizedRows {
 			incoming = null;
 			failure = KernelRuntime.closeResource(postingFilter, failure);
 			postingFilter = null;
+			needleScope = null;
+			needleLocale = null;
 			failure = KernelRuntime.closeResource(coldMembership, failure);
 			coldMembership = null;
 			failure = KernelRuntime.closeResource(membershipMemory, failure);
