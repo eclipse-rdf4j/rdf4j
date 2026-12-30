@@ -58,6 +58,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -67,6 +68,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+import jdk.jfr.Event;
+import jdk.jfr.FlightRecorder;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
 
@@ -304,11 +307,13 @@ class LmdbNativeGroupedLengthFoldTest {
 	void firstPhaseRecordingCanOverlapNativeWarmup(@TempDir Path cold) throws Exception {
 		// A reused Surefire VM has already registered the event and cannot exercise cold registration.
 		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-		for (int i = 0; i < 6; i++) {
+		// Keep all six cold starts. The last, separate VM deliberately unregisters an optional memory event.
+		for (int i = 0; i < 7; i++) {
 			Path output = cold.resolve("child-" + i + ".txt");
 			var child = new ProcessBuilder(java, "-XX:ActiveProcessorCount=" + (i % 3 + 1), "-Xmx512m",
 					"--enable-native-access=ALL-UNNAMED", "-cp", System.getProperty("java.class.path"),
-					getClass().getName(), Files.createDirectory(cold.resolve("store-" + i)).toString())
+					getClass().getName(), Files.createDirectory(cold.resolve("store-" + i)).toString(),
+					i == 6 ? "unregistered-memory" : "cold")
 							.redirectErrorStream(true)
 							.redirectOutput(output.toFile())
 							.start();
@@ -324,15 +329,46 @@ class LmdbNativeGroupedLengthFoldTest {
 		}
 	}
 
-	static void main(String[] args) throws IOException {
+	static void main(String[] args) throws Exception {
+		if (args.length > 1 && "unregistered-memory".equals(args[1])) {
+			// The application controls JFR independently of the repository. This used to poison AggregateMemory
+			// before a query had even checked whether memory-usage observation was requested.
+			var usage = Class.forName(KernelRuntime.class.getName() + "$AggregateMemoryUsage").asSubclass(Event.class);
+			FlightRecorder.unregister(usage);
+		}
 		var fixture = new LmdbNativeGroupedLengthFoldTest();
 		fixture.directory = Path.of(args[0]);
 		fixture.setUp();
 		try {
 			fixture.reversibleEndpointLoadsAndProjectionAliasesUseTheSameFold();
+			fixture.lateRecordingObservesNativeDecisions();
 		} finally {
 			fixture.tearDown();
 		}
+	}
+
+	private void lateRecordingObservesNativeDecisions() throws IOException {
+		// In this fresh VM these diagnostics were disabled when the first native query ran.
+		String decision = "org.eclipse.rdf4j.lmdb.NativeStrategyDecision";
+		String aggregate = "org.eclipse.rdf4j.lmdb.NativeAggregateExecution";
+		Path trace = directory.resolve("late-decisions.jfr");
+		try (var connection = repository.getConnection(); var recording = new Recording()) {
+			String query = "SELECT ?bucket (COUNT(?s) AS ?n) WHERE { ?s <" + PREDICATE
+					+ "> ?bucket } GROUP BY ?bucket";
+			var expected = evaluate(connection, query, false);
+			assertThat(expected).hasSize(2);
+			assertThat(NativeStrategyDecisionEvent.enabled()).isFalse();
+			recording.enable(decision);
+			recording.enable(aggregate);
+			recording.start();
+			assertThat(NativeStrategyDecisionEvent.enabled()).isTrue();
+			assertThat(evaluate(connection, query, true)).containsExactlyInAnyOrderElementsOf(expected);
+			recording.stop();
+			assertThat(NativeStrategyDecisionEvent.enabled()).isFalse();
+			recording.dump(trace);
+		}
+		assertThat(RecordingFile.readAllEvents(trace)).extracting(event -> event.getEventType().getName())
+				.contains(decision, aggregate);
 	}
 
 	@Test

@@ -36,7 +36,6 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.Cont
 import jdk.jfr.Category;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
-import jdk.jfr.EventType;
 import jdk.jfr.Label;
 import jdk.jfr.Name;
 import jdk.jfr.StackTrace;
@@ -329,7 +328,8 @@ public final class KernelRuntime {
 	 */
 	@Experimental
 	public static final class AggregateMemory implements MemoryAccount, AutoCloseable {
-		private static final EventType USAGE = EventType.getEventType(AggregateMemoryUsage.class);
+		// Read-only enablement probe. Missing diagnostic metadata must not disable aggregate execution.
+		private static final AggregateMemoryUsage USAGE = new AggregateMemoryUsage();
 		private final LmdbQueryMemoryManager.QueryLedger ledger;
 		private final boolean completedResult;
 		private final String owner;
