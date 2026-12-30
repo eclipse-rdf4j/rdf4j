@@ -91,7 +91,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 		Reduction reduction = Reduction.COUNT;
 		if (sum) {
 			int slot = aggregates[0].slot;
-			if (left == right || slot != lower && slot != upper) {
+			if (slot != lower && slot != upper) {
 				return null;
 			}
 			reduction = slot == lower ? Reduction.SUM_LOWER : Reduction.SUM_UPPER;
@@ -148,6 +148,27 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 		return execute(row, null);
 	}
 
+	// Every occurrence of the tied value in [start,end) pairs with the same prefix
+	// or suffix. The product of the two lengths fits a long under the admission bound.
+	private void addTie(NativeExactIntegerSum sum, long valueId, long start, long end, long size) {
+		long partners = reduction == Reduction.SUM_UPPER ? (inclusive ? end : start)
+				: size - (inclusive ? start : end);
+		if (partners != 0) {
+			sum.addProduct(ValueIds.orderedIntegerValue(valueId), (end - start) * partners);
+		}
+	}
+
+	private static NativeExactIntegerSum emitGroup(GroupConsumer output, long key, long weight,
+			NativeExactIntegerSum sum) {
+		if (sum == null) {
+			output.accept(key, weight, null);
+			return null;
+		}
+		// The exact signed value replaces the weight, even for a zero sum.
+		output.accept(key, 0, sum.integer());
+		return new NativeExactIntegerSum();
+	}
+
 	BigInteger execute(RowState row, GroupConsumer output) throws IOException {
 		row.cancellation.check();
 		boolean self = left == right;
@@ -193,10 +214,16 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 							row.cancellation.poll(tick++);
 							long current = cursor.neighborAt(i);
 							if (ValueIds.compareOrderedIntegers(previous, current) != 0) {
+								if (sum != null) {
+									addTie(sum, previous, strictlySmaller, i, n);
+								}
 								strictlySmaller = i;
 							}
 							strict += strictlySmaller;
 							previous = current;
+						}
+						if (sum != null) {
+							addTie(sum, previous, strictlySmaller, n, n);
 						}
 						long weight = inclusive ? n * n - strict : strict;
 						groups++;
@@ -204,7 +231,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 						pairs += n * n;
 						count += weight;
 						if (output != null && weight != 0) {
-							output.accept(cursor.key(), weight, null);
+							sum = emitGroup(output, cursor.key(), weight, sum);
 						}
 						continue;
 					}
@@ -263,13 +290,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 					}
 					// A subject whose entire product fails the filter has no group.
 					if (output != null && count != before) {
-						if (sum == null) {
-							output.accept(cursor.key(), count - before, null);
-						} else {
-							// The exact signed value replaces the weight, even for a zero sum.
-							output.accept(cursor.key(), 0, sum.integer());
-							sum = new NativeExactIntegerSum();
-						}
+						sum = emitGroup(output, cursor.key(), count - before, sum);
 					}
 				}
 			}
