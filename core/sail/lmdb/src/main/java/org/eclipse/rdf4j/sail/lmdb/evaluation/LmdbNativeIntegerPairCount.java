@@ -22,9 +22,15 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.Grou
 
 /** A single ordered comparison between two independent object runs sharing the same subject. */
 record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long leftRows, long rightRows, long keys,
-		boolean sumLower) {
+		Reduction reduction) {
+	private enum Reduction {
+		COUNT,
+		SUM_LOWER,
+		SUM_UPPER
+	}
+
 	LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long leftRows, long rightRows, long keys) {
-		this(left, right, inclusive, leftRows, rightRows, keys, false);
+		this(left, right, inclusive, leftRows, rightRows, keys, Reduction.COUNT);
 	}
 
 	static LmdbNativeIntegerPairCount prepare(SlotPlan input, AggregateSpec[] aggregates, RowState row) {
@@ -82,8 +88,13 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 		}
 		long left = x.p.constant;
 		long right = y.p.constant;
-		if (sum && (aggregates[0].slot != lower || left == right)) {
-			return null;
+		Reduction reduction = Reduction.COUNT;
+		if (sum) {
+			int slot = aggregates[0].slot;
+			if (left == right || slot != lower && slot != upper) {
+				return null;
+			}
+			reduction = slot == lower ? Reduction.SUM_LOWER : Reduction.SUM_UPPER;
 		}
 		long keys = row.source.adjacencyKeyDomainCardinality(left, true).orElse(-1L);
 		long otherKeys = left == right ? keys : row.source.adjacencyKeyDomainCardinality(right, true).orElse(-1L);
@@ -102,7 +113,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			return null;
 		}
 		return new LmdbNativeIntegerPairCount(left, right, op == CompareOp.LE || op == CompareOp.GE,
-				leftRows, rightRows, keys, sum);
+				leftRows, rightRows, keys, reduction);
 	}
 
 	private static boolean eligible(PatternPlan edge) {
@@ -155,7 +166,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			}
 			// Both totals fit a signed int, so even the unfiltered cross product fits a signed long.
 			long count = 0;
-			var sum = sumLower ? new NativeExactIntegerSum() : null;
+			var sum = reduction == Reduction.COUNT ? null : new NativeExactIntegerSum();
 			long groups = 0;
 			long comparisons = 0;
 			long pairs = 0;
@@ -224,7 +235,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 						int cmp = ValueIds.compareOrderedIntegers(a, b);
 						if (cmp < 0 || inclusive && cmp == 0) {
 							count += m - j;
-							if (sum != null) {
+							if (reduction == Reduction.SUM_LOWER) {
 								sum.addProduct(ValueIds.orderedIntegerValue(a), m - j);
 							}
 							if (++i == n) {
@@ -232,10 +243,22 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 							}
 							a = cursor.neighborAt(i);
 						} else {
+							// Exactly the first i lower quads qualify for this upper value.
+							if (reduction == Reduction.SUM_UPPER && i != 0) {
+								sum.addProduct(ValueIds.orderedIntegerValue(b), i);
+							}
 							if (++j == m) {
 								break;
 							}
 							b = y.neighborAt(handle, j);
+						}
+					}
+					// Exhausting the lower run leaves a suffix that pairs with every lower quad.
+					if (reduction == Reduction.SUM_UPPER && j < m) {
+						sum.addProduct(ValueIds.orderedIntegerValue(b), n);
+						while (++j < m) {
+							row.cancellation.poll(tick++);
+							sum.addProduct(ValueIds.orderedIntegerValue(y.neighborAt(handle, j)), n);
 						}
 					}
 					// A subject whose entire product fails the filter has no group.

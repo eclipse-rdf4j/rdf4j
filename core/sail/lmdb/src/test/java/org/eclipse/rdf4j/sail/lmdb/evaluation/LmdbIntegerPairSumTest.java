@@ -66,20 +66,65 @@ class LmdbIntegerPairSumTest {
 			String strict = template.formatted("?x", "?x < ?y");
 			for (String test : List.of(strict, template.formatted("?x", "?y >= ?x"),
 					template.formatted("?y", "?y < ?x"))) {
-				var sum = check(actual, generic, test, true);
+				var sum = check(actual, generic, test, test.equals(strict) ? 34 : 33);
 				if (test.contains("?y < ?x")) {
 					assertThat(sum).isEqualTo(BigInteger.ZERO);
 				} else {
 					assertThat(sum).isGreaterThan(BigInteger.valueOf(Long.MAX_VALUE));
 				}
 			}
-			check(actual, generic, template.formatted("DISTINCT ?x", "?x < ?y"), false);
-			check(actual, generic, template.formatted("?y", "?x < ?y"), false);
+			check(actual, generic, template.formatted("DISTINCT ?x", "?x < ?y"), 0);
+			check(actual, generic, template.formatted("?y", "?x < ?y"), 34);
+			check(actual, generic, template.formatted("?x", "?y < ?x"), 33);
 			for (var con : List.of(actual, generic)) {
 				con.add(subject, left, vf.createLiteral("invalid"));
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			check(actual, generic, strict, false);
+			check(actual, generic, strict, 0);
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	void sumsUpperOperandOverTiedAndExhaustedRuns(@TempDir File directory) {
+		var vf = SimpleValueFactory.getInstance();
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = vf.createIRI("urn:left");
+		var right = vf.createIRI("urn:right");
+		var graph = vf.createIRI("urn:g");
+		var subject = vf.createIRI("urn:s");
+		long base = -(1L << 54);
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 32; i++) {
+					con.add(subject, left, vf.createLiteral(base + i));
+					con.add(subject, right, vf.createLiteral(base + i));
+					con.add(subject, right, vf.createLiteral(base + i), graph);
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String template = "SELECT (SUM(?y) AS ?n) WHERE { ?s <urn:left> ?x ; <urn:right> ?y FILTER (%s) }";
+			// Strict advances every upper occurrence, inclusive consumes all lower values at the final tie.
+			String strict = template.formatted("?y > ?x");
+			var sum = check(actual, generic, strict, 95);
+			assertThat(sum).isLessThan(BigInteger.valueOf(Long.MIN_VALUE));
+			check(actual, generic, template.formatted("?x <= ?y"), 94);
+			check(actual, generic, strict.replace("SUM(?y)", "SUM(DISTINCT ?y)"), 0);
+			for (var con : List.of(actual, generic)) {
+				con.add(subject, right, vf.createLiteral("invalid"));
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			check(actual, generic, strict, 0);
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
@@ -87,7 +132,7 @@ class LmdbIntegerPairSumTest {
 	}
 
 	private static BigInteger check(RepositoryConnection actual, RepositoryConnection generic, String text,
-			boolean merged) {
+			int comparisons) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 		query.setLmdbResultCacheRequested(false);
 		try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
@@ -95,10 +140,10 @@ class LmdbIntegerPairSumTest {
 			assertThat(expected).hasSize(1);
 			assertThat(QueryResults.asList(a)).as(text).isEqualTo(expected);
 			var plan = query.explain(Explanation.Level.Telemetry).toString();
-			if (merged) {
+			if (comparisons != 0) {
 				assertThat(plan).as(text)
 						.contains("strategy: structuralCount(serial)", "integerPairRunsActual=1",
-								"integerPairComparisonsActual=" + (text.contains("?x < ?y") ? 34 : 33));
+								"integerPairComparisonsActual=" + comparisons);
 			} else {
 				assertThat(plan).as(text).doesNotContain("integerPairRunsActual");
 			}
