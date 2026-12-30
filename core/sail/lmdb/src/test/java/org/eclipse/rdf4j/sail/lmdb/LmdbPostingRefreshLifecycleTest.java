@@ -16,6 +16,8 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbPostingSectionTest.config;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.foreign.Arena;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -45,6 +47,50 @@ class LmdbPostingRefreshLifecycleTest {
 	private enum Outcome {
 		BLOCK_REFERENCE,
 		INTERRUPT
+	}
+
+	@Test
+	void interruptedRefreshBetweenTwoReplacementsKeepsOriginalMappingAndBoundsFiles() throws Exception {
+		prepare();
+		var root = directory.toPath();
+		var primary = Pair.read(root, "adjacency.snapshot");
+		var original = Pair.read(root, POSTINGS);
+		var redo = root.resolve("adjacency.snapshot.redo");
+		long referenceBytes = Files.size(redo);
+		try (var arena = Arena.ofConfined(); var channel = FileChannel.open(root.resolve(POSTINGS))) {
+			var mapped = channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size(), arena);
+			var digest = LmdbSnapshotCodec.sha256();
+			digest.update(mapped.asByteBuffer());
+			byte[] pinned = digest.digest();
+			System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+			open(true);
+			var regular = Pair.read(root, POSTINGS);
+			assertThat(regular.body).isNotEqualTo(original.body);
+			assertThat(Pair.read(root, "adjacency.snapshot")).isEqualTo(primary);
+			assertReleased(root);
+
+			byte[] reference = Files.readAllBytes(redo);
+			refresh(1, Outcome.INTERRUPT);
+			assertThat(Pair.read(root, POSTINGS)).isEqualTo(regular);
+			assertThat(Files.readAllBytes(redo)).isEqualTo(reference);
+			System.setProperty(LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS, "true");
+			open(false);
+			System.setProperty(LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS, "false");
+
+			System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+			open(true);
+			var replacement = Pair.read(root, POSTINGS);
+			assertThat(replacement.body).isNotIn(original.body, regular.body);
+			assertThat(replacement.bytes).isEqualTo(original.bytes);
+			assertThat(Files.size(redo)).isEqualTo(referenceBytes);
+			assertThat(Pair.read(root, "adjacency.snapshot")).isEqualTo(primary);
+			assertReleased(root);
+			digest.update(mapped.asByteBuffer());
+			assertThat(digest.digest()).isEqualTo(pinned);
+			System.out.printf("pinned=%d original=%d regular=%d replacement=%d primary=%d redo=%d%n",
+					mapped.byteSize(), original.bytes, regular.bytes, replacement.bytes, primary.bytes, referenceBytes);
+		}
+		verifyTwoReopens();
 	}
 
 	@Test
