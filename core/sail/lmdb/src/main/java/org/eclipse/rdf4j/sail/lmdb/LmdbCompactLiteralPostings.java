@@ -698,6 +698,43 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return supportsDomain(keys) && roots == keys - exceptions && validWidth(ordinalMask, roots, keys);
 	}
 
+	// Historical ranks stay immutable. Only a correction can explain a missing
+	// or extra key. Corrected positives are resolved against the current view.
+	private static boolean plausible(int roots, int ordinalMask, long keys, int corrections) {
+		return supportsDomain(keys) && supportsDomain(roots) && Math.abs(keys - roots) <= corrections
+				&& validWidth(ordinalMask, roots, Math.min(keys + corrections,
+						LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1L));
+	}
+
+	boolean matchesDomain(KeyDomain domain, LmdbLexicalChanges changes) throws IOException {
+		long keys = domain.keyCount();
+		if (!plausible(roots, ordinalMask, keys, changes == null ? 0 : changes.exceptionCount())) {
+			return false;
+		}
+		int at = 0;
+		for (int i = 0; i < keys; i++) {
+			if ((i & 255) == 0) {
+				LmdbSnapshotCodec.checkCancelled();
+			}
+			long id = domain.keyAt(i);
+			if (changes != null) {
+				if (changes.contains(id)) {
+					continue;
+				}
+				while (at < roots && changes.contains(ids[at])) {
+					at++;
+				}
+			}
+			if (at == roots || ids[at++] != id) {
+				return false;
+			}
+		}
+		while (at < roots && changes != null && changes.contains(ids[at])) {
+			at++;
+		}
+		return at == roots;
+	}
+
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes) throws IOException {
 		long keys = domain.keyCount();
@@ -707,9 +744,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// A repair uses today's domain width. A retained owner can predate folded
 		// additions, which are outside its rank space. In either case
 		// the ordered IDs below must exactly cover the uncorrected live domain.
-		LmdbSnapshotCodec.check(supportsDomain(keys) && roots >= 2
-				&& roots == keys - (changes == null ? 0 : changes.exceptionCount())
-				&& validWidth(ordinalMask, roots, keys)
+		LmdbSnapshotCodec.check(plausible(roots, ordinalMask, keys, changes == null ? 0 : changes.exceptionCount())
 				&& events > 0 && events <= Integer.MAX_VALUE - 8L
 				&& events <= (long) roots * ((1L << 31) / (ordinalMask + 1)));
 		long size = allocationBytes(roots, events);
@@ -719,21 +754,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		LmdbSnapshotCodec.admit(restored != null);
 		try {
-			for (int i = 0; i < keys; i++) {
+			for (int i = 0; i < roots; i++) {
 				if ((i & 255) == 0) {
 					LmdbSnapshotCodec.checkCancelled();
 				}
-				long id = domain.keyAt(i);
-				if (changes != null && changes.contains(id)) {
-					continue;
-				}
-				int at = restored.roots;
-				LmdbSnapshotCodec.check(at < roots && supported(id)
-						&& (at == 0 || restored.ids[at - 1] < id) && id == in.readLong());
+				long id = in.readLong();
+				LmdbSnapshotCodec.check(supported(id) && (i == 0 || restored.ids[i - 1] < id));
 				restored.dictionaryBacked |= ValueIds.isLiteralReference(id);
 				restored.ids[restored.roots++] = id;
 			}
-			LmdbSnapshotCodec.check(restored.dictionaryBacked && restored.roots == roots);
+			LmdbSnapshotCodec.check(restored.dictionaryBacked && restored.matchesDomain(domain, changes));
 			int previous = -1;
 			for (int i = 0; i < events; i++) {
 				if ((i & 4095) == 0) {

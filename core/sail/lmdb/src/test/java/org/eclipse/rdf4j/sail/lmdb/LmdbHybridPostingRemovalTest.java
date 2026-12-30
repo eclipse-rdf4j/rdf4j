@@ -26,8 +26,9 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
@@ -43,11 +44,12 @@ class LmdbHybridPostingRemovalTest {
 	private static final Literal SURVIVOR = VF.createLiteral("helmet-kept", "en");
 	private static final Literal CONTROL = VF.createLiteral("helmet-control", "de");
 
-	@Test
-	void tombstoneInOneCompactOwnerCannotDisableUnrelatedOwnerOnReopen(@TempDir File directory) throws Exception {
-		seed(directory);
+	@ParameterizedTest
+	@ValueSource(ints = { 8192, 65535 })
+	void tombstoneKeepsBothOwnersOnReopen(int decoys, @TempDir File directory) throws Exception {
+		seed(directory, decoys);
 		var image = directory.toPath().resolve("adjacency.snapshot");
-		for (int open = 0; open < 2; open++) {
+		for (int open = 0; open < 3; open++) {
 			var store = new LmdbStore(directory,
 					MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
 			var repo = new SailRepository(store);
@@ -89,14 +91,22 @@ class LmdbHybridPostingRemovalTest {
 					assertThat(LmdbLexicalChanges.postings(plane)).isSameAs(source);
 					assertThat(LmdbLexicalChanges.postings(folded.eager(untouched, PLANE_INCOMING_EXPLICIT)))
 							.isSameAs(control);
-					checkRows(writer, RDF.VALUE, false, SURVIVOR);
+					var domain = folded.keyDomain(changed, PLANE_INCOMING_EXPLICIT);
+					assertThat(domain.keyCount()).isEqualTo(decoys + 1);
+					assertThat(source.compactPostings().matchesDomain(domain, plane.changes)).isTrue();
+					assertThat(source.compactPostings().matchesDomain(domain, null)).isFalse();
+					// Same size as the live domain, but unrelated IDs outside the correction.
+					assertThat(source.compactPostings()
+							.matchesDomain(
+									folded.keyDomain(untouched, PLANE_INCOMING_EXPLICIT), plane.changes)).isFalse();
+					checkRows(writer, RDF.VALUE, true, SURVIVOR);
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 					assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
 							.isTrue();
 				} else {
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 					assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
-					checkRows(writer, RDF.VALUE, false, SURVIVOR);
+					checkRows(writer, RDF.VALUE, true, SURVIVOR);
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 					assertThat(control.hasCompactPostings()).isTrue();
 				}
@@ -127,14 +137,14 @@ class LmdbHybridPostingRemovalTest {
 		}
 	}
 
-	private static void seed(File directory) {
+	private static void seed(File directory, int decoys) {
 		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
 		try (var writer = seed.getConnection()) {
 			writer.begin();
 			writer.add(RDF.LIST, RDF.VALUE, REMOVED);
 			writer.add(RDF.BAG, RDF.VALUE, SURVIVOR);
 			writer.add(RDF.BAG, RDF.FIRST, CONTROL);
-			for (int i = 0; i < 8192; i++) {
+			for (int i = 0; i < decoys; i++) {
 				writer.add(RDF.BAG, RDF.VALUE, VF.createLiteral("decoy-a-" + i, "en"));
 				writer.add(RDF.BAG, RDF.FIRST, VF.createLiteral("decoy-b-" + i, "de"));
 			}

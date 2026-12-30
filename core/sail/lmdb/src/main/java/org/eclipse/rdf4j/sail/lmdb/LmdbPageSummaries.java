@@ -219,13 +219,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		var lender = planes[source];
 		boolean shared = lender != null && LmdbLexicalChanges.postings(lender) == owner;
 		if (base == null || base.baseRevision() == 0 || !owner.hasCompactPostings()
-				|| shared && (lender.changes == null || canRestoreCompact(base, source, lender, owner))) {
+				|| shared && (lender.changes == null || canLendCompact(base, source, lender, owner))) {
 			return shared ? source : slot;
 		}
 		for (int i = source + 4; i < slot; i += 4) {
 			var sibling = planes[i];
 			if (sibling != null && LmdbLexicalChanges.postings(sibling) == owner
-					&& (sibling.changes == null || canRestoreCompact(base, i, sibling, owner))) {
+					&& (sibling.changes == null || canLendCompact(base, i, sibling, owner))) {
 				return i;
 			}
 		}
@@ -324,7 +324,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 					continue;
 				}
 				// Do not let a tombstone invalidate the other compact sections on restore.
-				if (owner.hasCompactPostings() && !canRestoreCompact(base, slot, p, owner)) {
+				if (owner.hasCompactPostings() && (p.known != p.pages
+						|| !owner.compactPostings().matchesDomain(base.keyDomain(slot / 4, slot % 4), p.changes))) {
 					omitted = true;
 					continue;
 				}
@@ -373,7 +374,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return omitted;
 	}
 
-	private static boolean canRestoreCompact(LmdbInMemoryAdjacencyIndex base, int slot, Plane plane,
+	private static boolean canLendCompact(LmdbInMemoryAdjacencyIndex base, int slot, Plane plane,
 			LmdbCharacterSummary owner) {
 		var domain = base.keyDomain(slot / 4, slot % 4);
 		return plane.known == plane.pages
@@ -848,13 +849,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 								&& LmdbCompactLiteralPostings.supportsDomain(domain.keyCount())
 								&& !owner.hasTrigrams() && !owner.hasCompactPostings() && !owner.needsPostings()
 								&& plane.known == plane.pages
-								&& (plane.changes == null ? plane.literals == plane.pages
-										: plane.changes.coversExceptions(domain,
-												base.csfBase().quadCount(slot / 4, slot % 4), true)));
+								&& (plane.changes != null || plane.literals == plane.pages));
 						byte[] saved = in.readNBytes(compactStamp.length);
 						if (!MessageDigest.isEqual(saved, compactStamp)) {
 							in.postings.skip();
-							stale[slot] = 1;
+							// Rebuilding needs a current weight proof. Historical rank
+							// coverage alone only certifies a candidate stream.
+							if (plane.changes == null || plane.changes.coversExceptions(domain,
+									base.csfBase().quadCount(slot / 4, slot % 4), true)) {
+								stale[slot] = 1;
+							}
 							last = slot;
 							continue;
 						}
