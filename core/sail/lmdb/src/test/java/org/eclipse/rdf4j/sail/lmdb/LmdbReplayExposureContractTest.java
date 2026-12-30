@@ -123,6 +123,16 @@ class LmdbReplayExposureContractTest {
 				.setBackgroundRawSamplingEnabled(false);
 	}
 
+	/**
+	 * Map growth counts every read view of the store that it invalidates. The start-up scan of the predicate domains
+	 * has such a view, so the count only speaks of the reads of a test once that scan has ended.
+	 */
+	private static void awaitStartup(LmdbStore store) {
+		LmdbGcTestMaintenance.awaitPostReady(store);
+		assertEquals(0L, store.getBackingStore().growthMetricsSnapshot().forcedInvalidatedViews(),
+				"no read view may be invalidated before the test reads");
+	}
+
 	private static void awaitPlanRefreshes(LmdbStore store) {
 		assertTrue(LmdbFrontierTestAccess.awaitPlanRefreshesIdle(store, 10, TimeUnit.SECONDS),
 				"a detached plan refresh is still running");
@@ -233,12 +243,15 @@ class LmdbReplayExposureContractTest {
 				.setValueDBSize(GROWTH_MAP_SIZE)
 				.setMapGrowthThreshold(GROWTH_THRESHOLD)
 				.setMapGrowthReadDrainTimeoutMillis(150)
-				.setReadOnlyReplayMaxRetries(0));
+				.setReadOnlyReplayMaxRetries(0)
+				// A background sample of the filter can read under a view of its own and call the function too.
+				.setBackgroundRawSamplingEnabled(false));
 		SailRepository repository = new SailRepository(store);
 		ExecutorService queryExecutor = Executors.newSingleThreadExecutor();
 		try {
 			registry.add(function);
 			repository.init();
+			awaitStartup(store);
 			try (RepositoryConnection seed = repository.getConnection()) {
 				seed.add(VF.createIRI(SUBJECT), VF.createIRI(PREDICATE), VF.createLiteral("seed"));
 			}
@@ -271,6 +284,7 @@ class LmdbReplayExposureContractTest {
 
 			Throwable failure = query.get(15, TimeUnit.SECONDS);
 			awaitTripleStoreGrowth(repository, tripleStore, initialMapSize, namespace);
+			assertOneForcedInvalidatedView(backingStore, before);
 			assertTrue(mapSize(tripleStore) > initialMapSize, "the concurrent writer must grow TripleStore");
 			assertNotNull(failure, "zero configured retries must fail instead of silently reopening the query");
 			assertTrue(hasMapResizeConflict(failure),
@@ -304,6 +318,7 @@ class LmdbReplayExposureContractTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try (RepositoryConnection reader = repository.getConnection()) {
+			awaitStartup(store);
 			reader.begin(IsolationLevels.SNAPSHOT);
 			TripleStore tripleStore = tripleStoreOf(store);
 			long initialMapSize = mapSize(tripleStore);
@@ -334,6 +349,7 @@ class LmdbReplayExposureContractTest {
 					((LmdbSailStore.MapResizeConflictException) conflict).kind());
 			reader.rollback();
 			awaitTripleStoreGrowth(repository, tripleStore, initialMapSize, namespace);
+			assertOneForcedInvalidatedView(backingStore, before);
 			assertTrue(mapSize(tripleStore) > initialMapSize,
 					"the writer must complete TripleStore map growth after the false result was exposed");
 		} finally {
@@ -354,6 +370,7 @@ class LmdbReplayExposureContractTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try (RepositoryConnection reader = repository.getConnection()) {
+			awaitStartup(store);
 			reader.begin(IsolationLevels.SNAPSHOT);
 			TripleStore tripleStore = tripleStoreOf(store);
 			long initialMapSize = mapSize(tripleStore);
@@ -378,6 +395,7 @@ class LmdbReplayExposureContractTest {
 					"the observed empty attempt must retain typed map-growth invalidation");
 			reader.rollback();
 			awaitTripleStoreGrowth(repository, tripleStore, initialMapSize, namespace);
+			assertOneForcedInvalidatedView(backingStore, before);
 			assertTrue(mapSize(tripleStore) > initialMapSize,
 					"the writer must complete TripleStore map growth after the empty result escaped");
 		} finally {
@@ -397,13 +415,16 @@ class LmdbReplayExposureContractTest {
 				.setValueDBSize(GROWTH_MAP_SIZE)
 				.setMapGrowthThreshold(GROWTH_THRESHOLD)
 				.setMapGrowthReadDrainTimeoutMillis(150)
-				.setReadOnlyReplayMaxRetries(1));
+				.setReadOnlyReplayMaxRetries(1)
+				// A background sample of the filter can read under a view of its own and call the function too.
+				.setBackgroundRawSamplingEnabled(false));
 		SailRepository repository = new SailRepository(store);
 		ExecutorService queryExecutor = Executors.newSingleThreadExecutor();
 		ExecutorService writerExecutor = Executors.newSingleThreadExecutor();
 		try {
 			registry.add(function);
 			repository.init();
+			awaitStartup(store);
 			try (RepositoryConnection seed = repository.getConnection()) {
 				seed.add(VF.createIRI(SUBJECT), VF.createIRI(PREDICATE), VF.createLiteral("seed"));
 			}
@@ -440,6 +461,8 @@ class LmdbReplayExposureContractTest {
 			assertTrue(function.awaitSecondInvocation(), "the configured single retry must reopen the query once");
 			long firstGrowthTripleMapSize = mapSize(tripleStore);
 			assertTrue(firstGrowthTripleMapSize > initialMapSize, "the first writer must grow TripleStore");
+			// The replay can have started a refresh of its plan, which reads under a view of its own.
+			awaitPlanRefreshes(store);
 			MapGrowthMetrics.Snapshot beforeSecondGrowth = backingStore.growthMetricsSnapshot();
 			Future<String> secondGrowth = writerExecutor.submit(
 					() -> publishGrowth(repository, firstGrowthTripleMapSize, "retry-cap-second", 10_000));
@@ -450,6 +473,7 @@ class LmdbReplayExposureContractTest {
 
 			Throwable failure = query.get(20, TimeUnit.SECONDS);
 			awaitTripleStoreGrowth(repository, tripleStore, firstGrowthTripleMapSize, secondNamespace);
+			assertOneForcedInvalidatedView(backingStore, beforeSecondGrowth);
 			assertTrue(mapSize(tripleStore) > firstGrowthTripleMapSize,
 					"the second writer must grow TripleStore while the replayed attempt is active");
 			assertNotNull(failure, "exceeding the retry cap must fail rather than return a later-snapshot result");
@@ -742,6 +766,12 @@ class LmdbReplayExposureContractTest {
 			}
 			Thread.onSpinWait();
 		}
+		assertOneForcedInvalidatedView(backingStore, before);
+	}
+
+	private static void assertOneForcedInvalidatedView(LmdbSailStore backingStore, MapGrowthMetrics.Snapshot before) {
+		assertEquals(before.forcedInvalidatedViews() + 1, backingStore.growthMetricsSnapshot().forcedInvalidatedViews(),
+				"map growth must invalidate the read view of the exhausted attempt and no other");
 	}
 
 	private static TripleStore tripleStoreOf(LmdbStore store) throws ReflectiveOperationException {

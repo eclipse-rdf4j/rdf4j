@@ -61,6 +61,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.JoinDispatchTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
@@ -1560,8 +1561,12 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
-	void datasetConstructorClosesTxnWhenAdjacencyAcquireFails() throws IOException {
-		openPreferStore();
+	void datasetConstructorClosesTxnWhenAdjacencyAcquireFails() throws IOException, InterruptedException {
+		// The comparison below counts every reader of the store. The Frontier statistics open readers of their own, at
+		// the end of the start-up and again some time after a commit, so they are off.
+		openStore("spoc,posc", DirectAdjacencyMode.PREFER, null, null,
+				config -> new LmdbStore(dataDir, config.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)));
+		LmdbTestUtil.awaitBackgroundMaintenance(sail, 30L, TimeUnit.SECONDS);
 		RuntimeException acquireFailure = new IllegalStateException("synthetic adjacency acquisition failure");
 		TxnManager txnManager = backing.getTripleStore().getTxnManager();
 		int availableReadersBefore = txnManager.availableReadTxnSlots(1_024, 0);

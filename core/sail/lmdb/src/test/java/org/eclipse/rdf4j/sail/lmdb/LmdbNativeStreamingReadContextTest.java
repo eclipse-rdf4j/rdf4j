@@ -117,6 +117,9 @@ class LmdbNativeStreamingReadContextTest {
 		AtomicInteger releases = new AtomicInteger();
 		Set<Thread> workers = ConcurrentHashMap.newKeySet();
 		try {
+			repository.init();
+			// The start-up scan of the predicate domains has a read view that growth would invalidate and count too.
+			LmdbGcTestMaintenance.awaitPostReady(store);
 			List<String> expected = seed(repository, route.path());
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			long pathsBefore = LmdbNativeKernelIrTestAccess.pathEvaluations();
