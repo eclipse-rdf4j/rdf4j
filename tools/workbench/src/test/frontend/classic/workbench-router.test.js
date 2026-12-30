@@ -3058,3 +3058,16 @@ test('a repository the server does not find is forgotten for the user told so, n
     assert.equal(localStorage.getItem(tabsKey('ada')), null, 'the user told so forgets it');
     assert.equal(localStorage.getItem(tabsKey('bob')), state, 'another user of this browser keeps theirs');
 });
+
+test('a page that takes a request out of its address is remembered without it', async () => {
+    const harness = loadRouterWithWorkspaces(loadRouter({ href: repo('repo-1', 'types') + '?focus=x' }));
+    harness.session.model = harness.model('types');
+    harness.start();
+    harness.router.replaceUrl(repo('repo-1', 'types'));
+    assert.equal(harness.router.current().url, repo('repo-1', 'types'));
+    harness.workbench.app.loadModel = async () => harness.model('types');
+    const workspace = harness.workbench.workspace;
+    await harness.router.navigate(repo('repo-2', 'types'), { repositorySwitch: true });
+    const saved = workspace.readWorkspace(workspace.scopeOf('sha256:abc:session-1', '', 'repo-1'));
+    assert.equal(saved.pages.types.url, '/workbench/repositories/repo-1/types');
+});
