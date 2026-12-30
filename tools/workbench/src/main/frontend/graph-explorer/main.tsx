@@ -150,7 +150,11 @@ export function mount(outlet: HTMLElement, ctx?: GraphRouteContext): GraphExplor
   const focus = focusRequest(String(ctx?.url ?? view?.location.href ?? document.baseURI));
   const focusTaken = () => {
     const asked = view && focusRequest(view.location.href);
-    if (asked) view.history.replaceState(view.history.state, "", asked.url);
+    if (!asked) return;
+    // The router remembers the page by its address, and opens it there again.
+    const router = (view as { workbench?: { router?: { isRunning(): boolean; replaceUrl(url: string): void } } }).workbench?.router;
+    if (router?.isRunning()) router.replaceUrl(asked.url);
+    else view.history.replaceState(view.history.state, "", asked.url);
   };
   const renderExplorer = (identity: string) => root.render(
     <GraphExplorerApp key={identity} basePath={basePath} repositoryId={repositoryId!} serverIdentity={identity} serverUser={serverUser} limits={limits}

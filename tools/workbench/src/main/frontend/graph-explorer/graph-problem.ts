@@ -21,6 +21,8 @@ export type GraphProblem = {
   status: string;
   retry?: () => void;
   retryLabel?: string;
+  /** Another problem that came up meanwhile: said once this one is dismissed. */
+  next?: GraphProblem;
 };
 
 export function problemOf(title: string, error: unknown): Pick<GraphProblem, "title" | "message" | "status"> {
