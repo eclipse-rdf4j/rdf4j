@@ -178,6 +178,7 @@ final class LmdbGroupMasks implements AutoCloseable {
 					}
 				}
 			}
+			LmdbSnapshotCodec.checkCancelled();
 			return masks;
 		} catch (IOException | RuntimeException | Error failure) {
 			if (masks != null) {

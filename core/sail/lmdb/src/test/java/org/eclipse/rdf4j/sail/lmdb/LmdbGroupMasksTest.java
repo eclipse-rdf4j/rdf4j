@@ -24,6 +24,7 @@ import static org.mockito.Mockito.when;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -73,6 +74,32 @@ class LmdbGroupMasksTest {
 			assertThat(folded.excludes(0, 1, DATATYPE, 1)).isFalse();
 			assertThat(folded.excludes(0, 1, SUFFIX, 1)).isFalse();
 			assertThat(folded.excludes(1, 1, LANGUAGE, 1)).isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void interruptionAtFinalCoverageWordRefundsAllFields() throws IOException {
+		byte[] image;
+		try (var masks = LmdbGroupMasks.create(account, 2)) {
+			image = encode(masks);
+		}
+		var stream = new ByteArrayInputStream(image) {
+			@Override
+			public int read(byte[] buffer, int offset, int length) {
+				int count = super.read(buffer, offset, length);
+				if (available() == 0) {
+					Thread.currentThread().interrupt();
+				}
+				return count;
+			}
+		};
+		try (var in = new LmdbSnapshotInput(stream, null)) {
+			assertThatIOException().isThrownBy(() -> LmdbGroupMasks.readSnapshot(in, account, 65, null).close())
+					.isInstanceOf(InterruptedIOException.class);
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+		} finally {
+			Thread.interrupted();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
