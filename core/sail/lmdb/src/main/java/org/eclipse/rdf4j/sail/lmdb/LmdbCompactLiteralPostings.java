@@ -1143,11 +1143,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {
+		return profile(needle, lower, LmdbLexicalChanges.BATCH_SIZE);
+	}
+
+	LexicalPostingProfile profile(String needle, boolean lower, int available) {
 		var probe = probe(needle, lower);
 		if (probe == null) {
 			return null;
 		}
-		return probe.streaming() ? new LexicalPostingProfile(probe.size, probe.size, 0, 0, probe.searches, false)
+		return probe.size > available ? new LexicalPostingProfile(probe.size, probe.size, 0, 0, probe.searches, false)
 				: new LexicalPostingProfile(probe.size, 0, (long) probe.size + probe.peerSize, 0, probe.searches);
 	}
 
@@ -1271,6 +1275,28 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (probe == null || probe.streaming()) {
 			return null;
 		}
+		return candidates(probe);
+	}
+
+	record CorrectionHits(long[] ids, ToIntFunction<long[]> stream) {
+		static final CorrectionHits EMPTY = new CorrectionHits(new long[0], null);
+	}
+
+	// Reserve room for all unindexed IDs. Large lists use the caller's batch buffer.
+	// Their ordinals are local to this correction index, never the base's root ranks.
+	CorrectionHits corrections(String needle, boolean lower, int available, Runnable checkpoint) {
+		var probe = probe(needle, lower);
+		if (probe == null) {
+			return null;
+		}
+		if (probe.size <= available) {
+			return new CorrectionHits(candidates(probe), null);
+		}
+		return new CorrectionHits(CorrectionHits.EMPTY.ids(), LmdbPostingTelemetry.observe("Compact",
+				new RankedBatches(probe, checkpoint, false)));
+	}
+
+	private long[] candidates(Probe probe) {
 		long[] result = new long[probe.size];
 		if (probe.peerSize != 0) {
 			int count = new RankedBatches(probe, null, false).applyAsInt(result);

@@ -22,6 +22,7 @@ import java.util.function.ToIntFunction;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowConsumer;
+import org.eclipse.rdf4j.sail.lmdb.LmdbCompactLiteralPostings.CorrectionHits;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
@@ -613,17 +614,23 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		if (source.correctionIndex != null) {
 			long residuals = corrections - source.correctionIndex.rootCount();
-			var tail = source.correctionIndex.profile(needle, lower);
-			if (tail != null && tail.maximumIds() <= BATCH_SIZE - residuals) {
+			var tail = residuals < 0 || residuals > BATCH_SIZE ? null
+					: source.correctionIndex.profile(needle, lower, BATCH_SIZE - (int) residuals);
+			if (tail != null) {
 				long bound = tail.maximumIds() + residuals;
-				long sort = residuals == 0 ? 0 : bound * (Long.SIZE - Long.numberOfLeadingZeros(bound));
+				boolean streamed = bound > BATCH_SIZE;
+				long sorted = streamed ? residuals : bound;
+				long sort = overlayRows == 0 ? 0 : sorted * (Long.SIZE - Long.numberOfLeadingZeros(sorted));
 				// Even two array-backed lists need a batch read to reconcile corrections
 				// and suppress stale base hits. Zero would advertise a direct array.
 				long reads = Math.max(1L, base.minimumReads() + tail.minimumReads());
 				long checks = membershipSteps(base.maximumIds(), previous, ordered);
 				if (overlayRows != 0) {
 					// Live keys are merged with the selected tail, independently of the sealed set.
-					checks += membershipSteps(base.maximumIds(), bound, ordered);
+					checks += membershipSteps(base.maximumIds(), sorted, ordered);
+					if (streamed) {
+						checks += membershipSteps(tail.maximumIds(), residuals, true);
+					}
 				}
 				return new LexicalPostingProfile(base.maximumIds() + bound,
 						reads, base.smallListEntries() + tail.smallListEntries(),
@@ -1017,7 +1024,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// Never filter live keys through an older index. Even a previously indexed
 	// miss can be recycled into a match. The immutable directory bounds the
 	// union, and historical readers include only versions visible at their pin.
-	private static long[] indexedCorrections(Plane source, Incoming incoming, String needle, boolean lower,
+	private static CorrectionHits indexedCorrections(Plane source, Incoming incoming, String needle, boolean lower,
 			Runnable checkpoint) {
 		if (source.correctionIndex == null) {
 			return null;
@@ -1026,26 +1033,27 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				: incoming.versions == 0 ? incoming.rows.latestRowCount() : incoming.versions;
 		int indexed = source.correctionIndex.rootCount();
 		int suffix = source.changes.exceptionCount() - indexed;
-		if (rows > BATCH_SIZE - suffix) {
+		if (suffix < 0 || rows > BATCH_SIZE - suffix) {
 			return null;
 		}
-		long[] hits = source.correctionIndex.candidates(needle, lower);
-		if (hits == null || hits.length > BATCH_SIZE - rows - suffix) {
+		var selection = source.correctionIndex.corrections(needle, lower, BATCH_SIZE - rows - suffix, checkpoint);
+		if (selection == null) {
 			return null;
 		}
+		long[] hits = selection.ids();
 		if (rows == 0 && suffix == 0) {
-			return hits;
+			return selection;
 		}
 		long[] union = Arrays.copyOf(hits, hits.length + rows + suffix);
 		for (int i = 0; i < suffix; i++) {
 			union[hits.length + i] = source.changes.keyAt(indexed + i);
 		}
 		if (rows == 0) {
-			return union;
+			return new CorrectionHits(union, selection.stream());
 		}
 		int[] count = { hits.length + suffix };
 		incoming.forEach(checkpoint, (generation, index, row) -> union[count[0]++] = generation.rowKeyAt(row));
-		return distinct(union, count[0]);
+		return new CorrectionHits(distinct(union, count[0]), selection.stream());
 	}
 
 	// On overflow, only the latest incoming row for each key can supersede a previous
@@ -1129,12 +1137,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (first == null && batches == null) {
 			return null;
 		}
-		// A bounded indexed union already includes every live key. Only count
-		// and stage a separate tail if that selection was unavailable.
+		// A selected correction stream stages the suffix and all live keys separately.
+		// Size the fallback directory only when no selection was available.
 		// Still suppress the deleted base hits. A live overlay can reintroduce any of these IDs.
 		boolean deletionsOnly = rows == null && source.foldedRanks != null
 				&& source.foldedRanks.onlyDeletedCorrections();
-		long[] selected = deletionsOnly ? NO_EDITS : indexedCorrections(source, incoming, needle, lower, checkpoint);
+		var selection = deletionsOnly ? CorrectionHits.EMPTY
+				: indexedCorrections(source, incoming, needle, lower, checkpoint);
+		long[] selected = selection == null ? null : selection.ids();
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		int capacity = incoming == null || selected != null ? previous : capacity(source, incoming, checkpoint);
 		// A historical generation prefix can repeat keys and cannot consult the
@@ -1165,6 +1175,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			private long[] single = first;
 			private int sealedAt;
 			private int changedAt;
+			private ToIntFunction<long[]> corrections = selection == null ? null : selection.stream();
+			private int correctionAt;
 
 			private boolean superseded(long id) {
 				if (sealed != 0) {
@@ -1197,7 +1209,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			int read(long[] ids, long[] ranks, LmdbCompactLiteralPostings owner) {
 				carried = false;
 				while (sealedOffset < sealed || stream && liveOffset < capacity - previous || offset < changed.length
-						|| single != null || batches != null) {
+						|| corrections != null || single != null || batches != null) {
 					if (checkpoint != null) {
 						checkpoint.run();
 					} else if (Thread.currentThread().isInterrupted()) {
@@ -1230,6 +1242,32 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						System.arraycopy(changed, offset, ids, 0, n);
 						offset += n;
 						return n;
+					}
+					if (corrections != null) {
+						int n = corrections.applyAsInt(ids);
+						if (n < 0) {
+							return n;
+						}
+						if (n == 0) {
+							corrections = null;
+							continue;
+						}
+						// The suffix is disjoint from the indexed prefix. Only live edits
+						// can duplicate a hit, including at the start of another batch.
+						if (rows == null || changed.length == 0) {
+							return n;
+						}
+						int kept = 0;
+						for (int i = 0; i < n; i++) {
+							correctionAt = advance(changed, correctionAt, ids[i]);
+							if (correctionAt == changed.length || changed[correctionAt] != ids[i]) {
+								ids[kept++] = ids[i];
+							}
+						}
+						if (kept > 0) {
+							return kept;
+						}
+						continue;
 					}
 					long[] input = single == null ? ids : single;
 					int n = single == null ? batches.applyAsInt(ids) : single.length;

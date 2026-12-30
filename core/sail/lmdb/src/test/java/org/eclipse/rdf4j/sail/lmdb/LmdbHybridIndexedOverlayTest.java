@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -28,10 +29,13 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -341,6 +345,103 @@ class LmdbHybridIndexedOverlayTest {
 				assertThat(next.rootCount()).isEqualTo(SEALED);
 				assertThat(next.candidates(NEEDLE, true)).containsExactly(id(SEALED));
 				check(plane, null, 0, id(SEALED), id(SEALED + 1), id(SEALED + 2), id(SEALED + 3));
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "4097,0", "4097,1", "4096,1" })
+	void selectiveCorrectionsCrossTheBatchBoundary(int matches, int suffix) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var pages = LmdbPageSummaries.create(1, account);
+				var original = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH)) {
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(pages.install(INCOMING, 1, 0, header, 0)).isTrue();
+			var plane = pages.plane(INCOMING);
+			int roots = 12_000;
+			original.enableTrigrams(account);
+			original.add(id(roots), NEEDLE.toCharArray(), 6, 6, 1);
+			original.add(id(roots + 2), NEEDLE.toCharArray(), 6, 6, 1);
+			plane.correctionIndex = LmdbCompactLiteralPostings.create(account, roots);
+			var bytes = new ByteArrayOutputStream();
+			try (var out = new DataOutputStream(bytes)) {
+				out.writeInt(roots + suffix);
+				for (int i = 1; i <= roots; i++) {
+					out.writeLong(id(i));
+					String value = i <= matches ? NEEDLE : "ordinary";
+					assertThat(plane.correctionIndex.add(id(i), value.toCharArray(), value.length())).isTrue();
+				}
+				if (suffix != 0) {
+					out.writeLong(id(roots + 1));
+				}
+			}
+			assertThat(plane.correctionIndex.seal()).isTrue();
+			try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+				plane.changes = LmdbLexicalChanges.readSnapshot(in, account, original, roots + suffix + 2);
+			}
+			var rows = mock(LmdbAdjacencyOverlaySet.class);
+			when(rows.generationCount()).thenReturn(2);
+			when(rows.latestRowCount()).thenReturn(4);
+			var changes = incoming(matches, roots, roots + 3);
+			when(rows.generation(0)).thenReturn(changes);
+			for (int visible = 0; visible <= 1; visible++) {
+				var overlay = visible == 0 ? null : rows;
+				var stream = LmdbLexicalChanges.batches(plane, overlay, visible, PREDICATE, NEEDLE, true, null, null);
+				var batch = new long[LmdbLexicalChanges.BATCH_SIZE];
+				var seen = new HashSet<Long>();
+				for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+					assertThat(n).isBetween(1, batch.length);
+					for (int i = 0; i < n; i++) {
+						assertThat(seen.add(batch[i])).isTrue();
+					}
+				}
+				int expected = matches + suffix + 1 + 2 * visible;
+				assertThat(seen.size()).as("visible generations %s", visible).isEqualTo(expected);
+				for (int i = 1; i <= matches; i++) {
+					assertThat(seen).contains(id(i));
+				}
+				assertThat(seen).contains(id(roots + 2));
+				assertThat(seen.contains(id(roots + 1))).isEqualTo(suffix != 0);
+				assertThat(seen.contains(id(roots))).isEqualTo(visible != 0);
+				assertThat(seen.contains(id(roots + 3))).isEqualTo(visible != 0);
+				var price = LmdbLexicalChanges.profile(plane, overlay, visible, PREDICATE, NEEDLE, true);
+				assertThat(price.maximumIds()).isBetween((long) expected, expected + 2L);
+				var basePrice = original.profile(NEEDLE, true, true);
+				assertThat(price.minimumReads()).isEqualTo(basePrice.minimumReads() + matches);
+				assertThat(price.smallListEntries()).isEqualTo(basePrice.smallListEntries());
+				if (visible == 0) {
+					assertThat(price.sortUnits()).isEqualTo(basePrice.sortUnits());
+				}
+			}
+			verify(rows, never()).generation(1);
+			if (suffix == 0) {
+				var probe = new LexicalPostingProbe() {
+					int polls;
+
+					@Override
+					public int preferredBatchSize() {
+						return 3;
+					}
+
+					@Override
+					public void skippedWindow(boolean saturated, boolean refused) {
+						throw new AssertionError();
+					}
+
+					@Override
+					public void run() {
+						if (++polls == 2) {
+							throw new CancellationException();
+						}
+					}
+				};
+				var limited = LmdbLexicalChanges.batches(plane, null, PREDICATE, NEEDLE, true, probe);
+				var output = new long[LmdbLexicalChanges.BATCH_SIZE];
+				assertThatThrownBy(() -> limited.applyAsInt(output)).isInstanceOf(CancellationException.class);
+				assertThat(limited.applyAsInt(output)).isEqualTo(3);
+				assertThat(output).startsWith(id(1), id(2), id(3));
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
