@@ -343,7 +343,7 @@ class LmdbHybridPostingRemovalTest {
 
 	@ParameterizedTest
 	@CsvSource({ "8192,1,0,0", "16384,2048,0,0", "16384,4096,0,0", "16384,1536,512,0",
-			"16384,1536,0,512", "16384,1536,1,511", "65535,1,0,0" })
+			"16384,1536,0,512", "16384,1536,1,511", "16384,512,0,512", "16384,512,1,511", "65535,1,0,0" })
 	void tombstoneKeepsBothOwnersOnReopen(int decoys, int deletions, int insertions, int misses,
 			@TempDir File directory)
 			throws Exception {

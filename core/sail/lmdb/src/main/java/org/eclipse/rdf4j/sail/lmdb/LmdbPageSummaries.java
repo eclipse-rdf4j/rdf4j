@@ -3182,9 +3182,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
 						&& !prefix.preservesRowKeys(next.baseRevision(), direction, predicate);
 				boolean incoming = worker != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
-				boolean small = incoming && !initial && source.changes == null && growth != 0
+				// Equal root counts can hide a replacement. Skip correction capture only when
+				// the generation proves that the original keys survived.
+				boolean small = incoming && !initial && source.changes == null
 						&& source.characters != null && source.characters.hasCompactPostings()
 						&& prefix.generationCount() == 1
+						&& !prefix.preservesRowKeys(next.baseRevision(), direction, predicate)
 						&& LmdbCompactLiteralPostings.offerFirstBatch(
 								Math.min(prefix.latestRowCount(), LmdbLexicalChanges.BATCH_SIZE), growth);
 				if (incoming && (initial || refresh || small)) {
@@ -3215,6 +3218,20 @@ final class LmdbPageSummaries implements AutoCloseable {
 				});
 			}
 			merger.fill(source == null ? 0 : source.pages, target.pages);
+			if (prepared && source.changes == null && merger.before != null && !worker.unavailable()
+					&& !worker.stopped()) {
+				// Without transition evidence we may have speculated on a weight-only edit.
+				// Successful page reconciliation proves that no correction is needed.
+				if (target.correctionIndex != null) {
+					worker.captureCorrections(null);
+					target.discardCorrectionIndex();
+				}
+				if (target.changes != null) {
+					target.changes.close();
+					target.changes = null;
+				}
+				prepared = false;
+			}
 			if (target.correctionIndex != null) {
 				worker.captureCorrections(null);
 				if (!worker.unavailable() && !worker.stopped()
