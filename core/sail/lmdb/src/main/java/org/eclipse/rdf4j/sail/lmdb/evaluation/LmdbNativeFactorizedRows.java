@@ -1549,6 +1549,7 @@ final class LmdbNativeFactorizedRows {
 		final boolean rejectNullContext;
 		private boolean checkedMembership;
 		private boolean checkedWideProbe;
+		private boolean boundNeedleProbe;
 		private long driverRows = -1;
 		private int probesBeforeFilter;
 		private int joinedRows;
@@ -1642,6 +1643,15 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		private void openProbe(RowState row) throws IOException {
+			if (boundNeedleProbe) {
+				// The new prefix may supply a different needle, even for the same subject.
+				if (postingFilter != null) {
+					postingFilter.close();
+					postingFilter = null;
+				}
+				boundNeedleProbe = false;
+				checkedWideProbe = false;
+			}
 			if (probe == null) {
 				probe = row.source.newProbe(row.cursorCancellation());
 				// Sequential tail scans close each iterator before the next probe resets this wrapper.
@@ -1698,7 +1708,13 @@ final class LmdbNativeFactorizedRows {
 			if (coldMembership != null || postingFilter != null || !freshObjectFilter()) {
 				return;
 			}
-			postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern, filters[0], row, rows);
+			long reads = filters[0].batchReadMask();
+			var search = Long.bitCount(reads) == 2
+					? LmdbNativeLexicalCandidates.NeedleValues.searchPlan(filters[0], reads)
+					: null;
+			boundNeedleProbe = search != null;
+			postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern, filters[0], row, rows,
+					search);
 			if (postingFilter != null) {
 				probesBeforeFilter = 0;
 				postingOpened(row);

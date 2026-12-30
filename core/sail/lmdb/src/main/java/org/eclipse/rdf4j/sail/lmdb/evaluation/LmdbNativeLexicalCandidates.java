@@ -720,7 +720,12 @@ final class LmdbNativeLexicalCandidates {
 			if (metadata == null || metadata.scope() == null) {
 				return null;
 			}
-			var posting = JoinedPosting.choose(anchors(filter, slot), metadata, predicate, filter, slot, row);
+			return observedRows(predicate, filter, slot, row, probes, metadata, anchors(filter, slot));
+		}
+
+		private static long[] observedRows(long predicate, NativeBooleanFilter filter, int slot, RowState row,
+				int probes, AccessMetadata metadata, Anchors choices) throws IOException {
+			var posting = JoinedPosting.choose(choices, metadata, predicate, filter, slot, row);
 			double residual = LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.INTERPRETED_ROW)
 					+ LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
 			return sharedCost(posting, probes, probes, residual, false) < probes * residual
@@ -911,10 +916,44 @@ final class LmdbNativeLexicalCandidates {
 			return open(pattern, filter, row, null, choices, probes);
 		}
 
+		// A full tail batch shares the bound request term. Only reject absent IDs, leaving
+		// every possible match to the original expression with both operands bound.
+		private static long[] boundNeedleRows(PatternPlan pattern, NativeBooleanFilter filter, RowState row, int rows,
+				NeedleValues.Search search) throws IOException {
+			if (!Start.reorderable(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)
+					|| row.hashedExpressionDomains) {
+				return null;
+			}
+			long mask = filter.batchReadMask();
+			var metadata = row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null || search.slot == pattern.o.slot
+					|| mask != ((1L << search.slot) | (1L << pattern.o.slot))
+					|| (row.boundMask() & (1L << search.slot)) == 0 || row.summaryCell(search.slot) != null) {
+				return null;
+			}
+			long term = row.slots[search.slot];
+			var codec = row.source.nativeValueCodec();
+			String label = term > 0 && codec != null ? codec.storedNeedle(term) : null;
+			if (label == null) {
+				return null;
+			}
+			var recipe = postingRecipe(search.input, search.lowerNeedle ? label.toLowerCase() : label, search.plan,
+					pattern.o.slot);
+			return recipe == null || search.lowerNeedle && recipe.mode() != CaseMode.LOWER ? null
+					: observedRows(pattern.p.constant, filter, pattern.o.slot, row, rows, metadata,
+							new Anchors(recipe));
+		}
+
 		// A full factorized tail batch can pay for a bounded intersection even when neither gram alone
 		// makes a useful screen. Collect the complete ID set before rejecting any outgoing object.
 		static PostingFilter openFactorized(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
 				int rows) throws IOException {
+			return openFactorized(pattern, filter, row, rows, null);
+		}
+
+		// Only callers resetting the filter at every rebind may supply a bound request term.
+		static PostingFilter openFactorized(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				int rows, NeedleValues.Search boundNeedle) throws IOException {
 			if (row.remainingDemand().bounded() || !LmdbNativeValueRunExtrema.unrestricted(pattern)
 					|| !filter.capabilities().replaySafe() || !LmdbAdjacencyAggregatePlan.enabled()) {
 				return null;
@@ -926,7 +965,9 @@ final class LmdbNativeLexicalCandidates {
 			}
 			boolean retained = false;
 			try {
-				long[] ids = mandatoryRows(pattern.p.constant, filter, pattern.o.slot, row, rows);
+				long[] ids = boundNeedle != null
+						? boundNeedleRows(pattern, filter, row, rows, boundNeedle)
+						: mandatoryRows(pattern.p.constant, filter, pattern.o.slot, row, rows);
 				if (ids == null) {
 					return null;
 				}
@@ -2016,12 +2057,12 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 
-		private record Search(NativeScalarPlan plan, ValueExpr input, int slot, boolean lowerNeedle) {
+		record Search(NativeScalarPlan plan, ValueExpr input, int slot, boolean lowerNeedle) {
 		}
 
 		// Only a mandatory search can drive both inputs. Keep the entire original
 		// filter for verification while the needle and the candidate are bound.
-		private static Search searchPlan(NativeBooleanFilter filter, long mask) {
+		static Search searchPlan(NativeBooleanFilter filter, long mask) {
 			var inspected = LmdbNativeStructuralPlan.inspect(filter);
 			if (inspected instanceof FragmentTruthFilter fragment) {
 				inspected = fragment.exactFilter();
