@@ -23,9 +23,15 @@ _HERE = Path(__file__).resolve().parent
 _UNICODE_POSTINGS = 'rdf4j.lmdb.adjacency.unicodePostings'
 sys.path.insert(0, str(_HERE.parents[5] / 'scripts'))
 try:
-    from lmdb_fixture import Seed, check_seed, fixture
+    from lmdb_fixture import Seed, _fixture, check_seed
 finally:
     sys.path.pop(0)
+
+
+def _disk_floor(plan):
+    floor = plan.get('diskFloorGiB', 256)
+    require(type(floor) is int and floor in (100, 256), 'diskFloorGiB must be 100 or 256')
+    return floor * seeds.GIB
 
 
 def _posting_options(plan):
@@ -38,7 +44,7 @@ def _posting_options(plan):
         required = dict(processors=16, heapMiB=16384, adjacencyMiB=92160,
                         preparePostingExtension=True, benchmarkMixedLexical=True, unicodePostings=True)
         allowed = {'jvmPreset', 'schema', 'jdk', 'jdkReleaseSha256', 'bootJar', 'bootSha256', 'storedStatements',
-                   'persistedValues', 'timeoutSeconds', 'allowPartialPostings'} | required.keys()
+                   'persistedValues', 'timeoutSeconds', 'allowPartialPostings', 'diskFloorGiB'} | required.keys()
         require(plan.keys() <= allowed and all(type(plan.get(k)) is type(v) and plan[k] == v
                                                for k, v in required.items()), 'incompatible 521n profile')
     require(type(plan.get('benchmarkMixedLexical', False)) is bool, 'benchmarkMixedLexical must be a JSON boolean')
@@ -306,6 +312,7 @@ def verify(args, sample, loader):
     require(all(type(plan[k]) is int and plan[k] > 0 for k in
                 ('storedStatements', 'persistedValues', 'heapMiB', 'adjacencyMiB', 'timeoutSeconds')),
             'missing qualification limit or count')
+    floor = _disk_floor(plan)
     jvm_options = _jvm_options(plan)
     processors = plan.get('processors', 2)
     require(type(processors) is int and processors > 0, 'positive processor count required')
@@ -350,7 +357,7 @@ def verify(args, sample, loader):
     out = args.new_trial
     require(args.cache.resolve(strict=True) == args.cache and out.parent.resolve(strict=True) == out.parent
             and samples.disjoint(args.cache, out), 'independent output directory required')
-    require(shutil.disk_usage(out.parent).free > 256 * seeds.GIB, 'disk headroom')
+    require(shutil.disk_usage(out.parent).free > floor, 'disk headroom')
     out.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=out, prefix='reader-') as tmp:
         folder = Path(tmp)
@@ -370,10 +377,10 @@ def verify(args, sample, loader):
         sessions, extra = {}, {}
         if 'jvmPreset' in plan:
             extra.update(jvmPreset=plan['jvmPreset'], jvmOptions=jvm_options)
-        with fixture(args.cache, out, seed) as arm:
+        with _fixture(args.cache, out, seed, floor=floor) as arm:
             receipt = arm.root / (seed.dose + '-load') / 'seed.json'
             validation = _validation(receipt, runtime, preparation.pop('compileNs'))
-            validation.update(preparation)
+            validation.update(preparation, diskFloorGiB=floor // seeds.GIB)
             for mode in ('build', 'restore'):
                 prep = out / 'prepare.log' if extend and mode == 'restore' else None
                 proof = arm.run(command, out / (mode + '.log'), mode=mode, runtime=runtime,

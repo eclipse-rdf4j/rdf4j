@@ -48,6 +48,7 @@ class SampleJvmTest(unittest.TestCase):
             self.assertEqual(1, args.count('{snapshot}'))
             self.assertFalse(any('.snapshot.requireRestore' in x or '.snapshot.enabled=' in x for x in args))
             self.assertEqual(expected, hashlib.sha256(('\n'.join(args) + '\n').encode()).hexdigest())
+            self.assertEqual(args, verify._jvm_options(dict(self.plan, allowPartialPostings=partial, diskFloorGiB=100)))
 
     def test_unspecified_preset_keeps_exact_old_arguments(self):
         prefix = ['-Xmx4096m', '-XX:ActiveProcessorCount=2', '--enable-native-access=ALL-UNNAMED']

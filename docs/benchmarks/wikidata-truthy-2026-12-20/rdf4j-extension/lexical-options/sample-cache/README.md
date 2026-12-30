@@ -104,8 +104,12 @@ is attempted for repositories. Monitor free space throughout subsequent writes s
 The optional qualification mode of [prepare.py](prepare.py) uses the
 [fixture helper](../../../../../../scripts/lmdb_fixture.md). Run it from this directory
 in a full source checkout. Ordinary sample preparation and CI keep their existing defaults.
-The qualifying process needs local `lsof` access, more than 256 GiB free on the APFS
-volume and an independently pinned JDK 25 or later. No server or HTTP port is involved.
+The qualifying process needs local `lsof` access and an independently pinned JDK 25 or later.
+By default the APFS volume must have more than 256 GiB free. For an approved disposable
+`--verify-adjacency` run, set `"diskFloorGiB": 100` in the profile to require more than
+100 GiB instead. Only the integers 100 and 256 are accepted. Equality fails at preflight,
+around cloning and during supervised opens. The receipt records `validation.diskFloorGiB`.
+No server or HTTP port is involved.
 
 Select an approved RDF4J server boot JAR with mandatory checkpoint restore support. Use a
 trusted JSON profile outside the candidate cache. This example shows the reference 1% counts.
