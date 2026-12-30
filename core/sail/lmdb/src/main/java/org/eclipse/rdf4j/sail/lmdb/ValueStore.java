@@ -14183,6 +14183,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		});
 	}
 
+	/** True when durable retirement records exist (possibly only superseded ones). */
 	boolean hasRetiredIds() {
 		return retiredIdStore.hasPending();
 	}
@@ -17661,8 +17662,6 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return null;
 		});
 	}
-
-	/** True when durable retirement records exist (possibly only superseded ones). */
 
 	private boolean hasPositiveRefCount(MemoryStack stack, long txn, long id) throws IOException {
 		stack.push();

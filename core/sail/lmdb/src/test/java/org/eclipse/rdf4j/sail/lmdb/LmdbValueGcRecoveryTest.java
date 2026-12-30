@@ -529,14 +529,16 @@ public class LmdbValueGcRecoveryTest {
 			@TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.NEVER) File diagnosticDir) throws Exception {
 		CountDownLatch rootEntered = new CountDownLatch(1);
 		CountDownLatch releaseRoot = new CountDownLatch(1);
-		CountDownLatch temporaryEmpty = new CountDownLatch(1);
-		CountDownLatch releaseEmpty = new CountDownLatch(1);
+		CountDownLatch batchDeleted = new CountDownLatch(1);
+		CountDownLatch releaseDeleted = new CountDownLatch(1);
 		CountDownLatch frontierCommitted = new CountDownLatch(1);
 		CountDownLatch releaseCommit = new CountDownLatch(1);
 		AtomicReference<Thread> worker = new AtomicReference<>();
 		AtomicBoolean arm = new AtomicBoolean();
 		AtomicBoolean observed = new AtomicBoolean();
 		AtomicBoolean committedGate = new AtomicBoolean();
+		AtomicReference<Thread> explicitRecovery = new AtomicReference<>();
+		AtomicReference<Throwable> drainerFailure = new AtomicReference<>();
 		LmdbStore store = new LmdbStore(diagnosticDir,
 				new LmdbStoreConfig("spoc,posc,ospc").setAsyncValueCleanupBatchSize(1)) {
 			@Override
@@ -559,10 +561,16 @@ public class LmdbValueGcRecoveryTest {
 							void removeRetiredIds(RetiredValueIdStore.DrainBatch batch) throws IOException {
 								super.removeRetiredIds(batch);
 								if (arm.get() && Thread.currentThread() == worker.get() && hasActualFrontier
-										&& !hasRetiredIds() && observed.compareAndSet(false, true)) {
-									temporaryEmpty.countDown();
-									awaitDiagnosticGate(releaseEmpty);
+										&& observed.compareAndSet(false, true)) {
+									batchDeleted.countDown();
+									awaitDiagnosticGate(releaseDeleted);
 								}
+							}
+
+							@Override
+							RetirementOperation beginRetirementOperation(Runnable cancelWait) throws IOException {
+								explicitRecovery.set(Thread.currentThread());
+								return super.beginRetirementOperation(cancelWait);
 							}
 
 							@Override
@@ -581,6 +589,13 @@ public class LmdbValueGcRecoveryTest {
 			store.shutDown();
 			LmdbTestUtil.deleteDir(diagnosticDir);
 		})) {
+			Thread drainer = new Thread(() -> {
+				try {
+					LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
+				} catch (Throwable failure) {
+					drainerFailure.set(failure);
+				}
+			}, "retirement-frontier-drainer");
 			try {
 				store.init();
 				ValueStore values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
@@ -618,19 +633,25 @@ public class LmdbValueGcRecoveryTest {
 					assertThat(rootEntered.await(5, TimeUnit.SECONDS)).isTrue();
 				}
 				releaseRoot.countDown();
-				assertThat(temporaryEmpty.await(5, TimeUnit.SECONDS)).isTrue();
+				assertThat(batchDeleted.await(5, TimeUnit.SECONDS)).isTrue();
 				assertThat(store.getBackingStore().asyncValueCleanupCoordinator().awaitEmpty(5, TimeUnit.SECONDS))
 						.isTrue();
 				assertThat(values.hasRetiredIds())
-						.as("writer-local counter is temporarily empty before frontier record")
-						.isFalse();
-				LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
-				releaseEmpty.countDown();
+						.as("the coordinator is empty, but the durable queue is not before the open transaction commits")
+						.isTrue();
+				drainer.start();
+				awaitWriterLeaseWait(explicitRecovery, drainer);
+				assertThat(drainer.isAlive()).as("a drain must wait for the transaction that owns the queue").isTrue();
+				releaseDeleted.countDown();
 				assertThat(frontierCommitted.await(5, TimeUnit.SECONDS)).isTrue();
 				assertThat(values.hasRetiredIds())
-						.as("a real idle transaction can publish its dependency frontier after the unowned empty observation")
+						.as("a real idle transaction publishes its dependency frontier after the unowned observation")
 						.isTrue();
+				assertThat(drainer.isAlive()).as("the owner of the publication has not left it yet").isTrue();
 				releaseCommit.countDown();
+				drainer.join(TimeUnit.SECONDS.toMillis(10));
+				assertThat(drainer.isAlive()).as("the drain must finish once the owner has left").isFalse();
+				assertThat(drainerFailure.get()).isNull();
 				store.getBackingStore().stopAsyncValueCleanupForShutdown();
 				LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
 				assertThat(values.hasRetiredIds()).as("the owned finite backlog must be completely drained").isFalse();
@@ -639,9 +660,29 @@ public class LmdbValueGcRecoveryTest {
 				assertThat(values.getId(keeper)).isNotEqualTo(LmdbValue.UNKNOWN_ID);
 			} finally {
 				releaseRoot.countDown();
-				releaseEmpty.countDown();
+				releaseDeleted.countDown();
 				releaseCommit.countDown();
+				drainer.join(TimeUnit.SECONDS.toMillis(10));
 			}
+		}
+	}
+
+	/** Returns when the explicit recovery that the given drainer runs waits for the owner of the publication. */
+	private static void awaitWriterLeaseWait(AtomicReference<Thread> explicitRecovery, Thread drainer) {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+		while (true) {
+			Thread recovery = explicitRecovery.get();
+			if (recovery != null) {
+				for (StackTraceElement frame : recovery.getStackTrace()) {
+					if (frame.getClassName().equals(LmdbSailStore.class.getName())
+							&& frame.getMethodName().equals("acquireWriterLease")) {
+						return;
+					}
+				}
+			}
+			assertThat(drainer.isAlive()).as("the drain must not return while the queue has an owner").isTrue();
+			assertThat(System.nanoTime()).as("the explicit recovery must wait for the owner").isLessThan(deadline);
+			Thread.onSpinWait();
 		}
 	}
 

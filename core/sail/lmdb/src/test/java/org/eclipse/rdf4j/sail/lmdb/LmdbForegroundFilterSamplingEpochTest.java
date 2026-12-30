@@ -1177,9 +1177,12 @@ class LmdbForegroundFilterSamplingEpochTest {
 			var pending = sail.valueStore().pollRetiredIds(Long.MAX_VALUE, 64);
 			assertNotNull(pending, "automatic maintenance must preserve the native retirement records");
 			assertTrue(pending.ids.contains(subjectId), "the unprovably-unused owner must remain durable");
-			LmdbGcTestMaintenance.drainRetirements(backing);
+			String beforeRecovery = LmdbGcTestMaintenance.describeRetirements(backing);
+			int recoveryRounds = LmdbGcTestMaintenance.drainRetirements(backing);
+			String afterRecovery = LmdbGcTestMaintenance.describeRetirements(backing);
 			assertEquals(LmdbValue.UNKNOWN_ID, sail.valueStore().getId(subject),
-					"explicit exhaustive recovery must reclaim the released, unused owner");
+					() -> "explicit exhaustive recovery must reclaim the released, unused owner; recovery rounds="
+							+ recoveryRounds + ", before=" + beforeRecovery + ", after=" + afterRecovery);
 			assertFalse(sail.valueStore().hasRetiredIds(), "explicit recovery must finish this finite durable backlog");
 			assertEquals(objectId, sail.valueStore().getId(object), "a shared live child must retain its mapping");
 			try (SailRepositoryConnection connection = repository.getConnection()) {

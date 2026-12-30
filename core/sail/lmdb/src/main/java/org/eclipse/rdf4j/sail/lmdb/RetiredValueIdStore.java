@@ -73,8 +73,9 @@ import org.lwjgl.util.lmdb.MDBVal;
  * reader horizon — but each drained candidate is still re-checked for liveness against the current TripleStore, so a
  * lost or stale record can only delay reclamation, never trigger it early.
  * <p>
- * All methods must be called by the single writer (the connection flush path or store open/recovery); there is no
- * internal synchronization.
+ * The methods that change the tables must be called by the single writer (the connection flush path or store
+ * open/recovery); there is no internal synchronization. {@link #hasPending()} reads only the volatile counts and may be
+ * asked by any thread.
  */
 final class RetiredValueIdStore {
 
@@ -166,10 +167,11 @@ final class RetiredValueIdStore {
 	private int metaDbi;
 	private long bootEpoch;
 	/**
-	 * Number of entries in {@code retired_ids_seq} (including superseded ones); maintained by the single writer and
-	 * initialized from {@code mdb_stat} at open. Only used as an O(1) "nothing to drain" fast path.
+	 * Number of committed entries in {@code retired_ids_seq} (including superseded ones); maintained by the single
+	 * writer and initialized from {@code mdb_stat} at open. Only used as an O(1) "nothing to drain" fast path.
 	 */
 	private volatile long pendingCount;
+	/** What the open writer added to that number (or, when negative, removed from it) and has not committed. */
 	private volatile long pendingChangeCount;
 	private volatile boolean nativeDeleteMetricsEnabled;
 	private volatile long nativeDeleteAttempts;
@@ -433,8 +435,16 @@ final class RetiredValueIdStore {
 		return bootEpoch;
 	}
 
+	/**
+	 * Whether the committed queue holds a record or the open writer has added one. Any thread may ask, so the removals
+	 * of the open writer do not count: a drain deletes its batch before it records again what it could not reclaim, and
+	 * until its commit every other transaction still finds the deleted records.
+	 * <p>
+	 * The change is read first because {@link #transactionCommitted()} raises the count before it clears the change: a
+	 * record that is just being committed is seen in one of the two.
+	 */
 	boolean hasPending() {
-		return pendingCount + pendingChangeCount > 0;
+		return pendingChangeCount > 0 || pendingCount > 0;
 	}
 
 	/** An already-unused ID cannot be recycled while replay has installed another current retirement for it. */
@@ -531,7 +541,7 @@ final class RetiredValueIdStore {
 	 */
 	DrainBatch pollDrainable(MemoryStack stack, long txn, long maxRevisionInclusive, int maxIds) throws IOException {
 		DrainBatch batch = new DrainBatch();
-		if (pendingCount + pendingChangeCount <= 0 || maxIds <= 0) {
+		if (!hasPending() || maxIds <= 0) {
 			return batch;
 		}
 		MDBVal keyVal = MDBVal.calloc(stack);
