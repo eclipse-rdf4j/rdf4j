@@ -1413,9 +1413,8 @@ final class ExistsFilter implements NativeBooleanFilter {
 			try (NativeExecutionContext invocation = executionContext(input);
 					SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource
 							.attachEvaluation(input.source)) {
-				if (!LmdbNativeAggregateCompiler.initializeRow(input, input.base, input.source, input.layout)) {
-					return false;
-				}
+				NativeRowSeeder.seedRow(input.slots, input.layout, input.base, (SyntheticValueSource) input.source);
+				input.recomputeBoundMask();
 				return existsInScope(input, state);
 			} finally {
 				input.closeDecodedInputs();

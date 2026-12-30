@@ -218,8 +218,11 @@ final class NativeRootPipeline {
 		QueryEvaluationContext argumentContext = bodyContext(projection, context);
 		BoundaryArgument argument = substitutedOperand ? null
 				: new BoundaryArgument(projection.getArg(), view, argumentContext, scopedKeys, strategy);
-		UnaryOperator<QueryEvaluationStep> project = input -> new NativeBindingSetProjectionStep(input, projection,
-				context);
+		NativeSubstitutedTerms terms = substitutedEntry
+				? substitutedTerms(projection, view, argumentContext)
+				: null;
+		UnaryOperator<QueryEvaluationStep> project = input -> new NativeBindingSetProjectionStep(
+				terms == null ? input : terms.around(input), projection, context);
 		// Null while the ordinary operators below the projection are not prepared: a sealed plan may run for good.
 		QueryEvaluationStep child = substitutedOperand
 				? substitutedArgument(projection, view, argumentContext, scopedKeys)
@@ -307,6 +310,18 @@ final class NativeRootPipeline {
 					: new EvaluationScopedSubtree(shareable ? null : descriptor, shared, ordinary, context,
 							argument.getClass().getSimpleName(), null, null, exposedNames);
 		});
+	}
+
+	/** The argument with the terms of one row, for rows of which the argument would lose a term as input. */
+	private static NativeSubstitutedTerms substitutedTerms(Projection projection,
+			LmdbNativeEvaluationStrategy ordinary, QueryEvaluationContext context) {
+		// The argument's own descriptor has reported the blank-node labels.
+		return NativeSubstitutedTerms.of(projection, () -> GenericSubplanDescriptor.createWhole(projection, ordinary),
+				ordinary, context, (copy, scoped) -> {
+					TupleExpr argument = ((Projection) copy).getArg();
+					return new EvaluationScopedSubtree(null, ordinary.precompileRuntimeSubtree(argument, scoped),
+							ordinary, scoped, argument.getClass().getSimpleName(), null, null);
+				});
 	}
 
 	/** A disabled modifier pipeline must decline a fusion it cannot implement, then use its semantic native child. */

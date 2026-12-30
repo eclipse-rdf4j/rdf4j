@@ -1085,9 +1085,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	}
 
 	private QueryEvaluationStep prepareGeneric(QueryEvaluationContext prepared) {
-		return substitutedEntry && NativeSubstitutedRowStep.containsSubSelect(originalExpr)
+		QueryEvaluationStep shared = substitutedEntry && NativeSubstitutedRowStep.containsSubSelect(originalExpr)
 				? NativeSubstitutedRowStep.of(genericFallbackDescriptor, strategy, prepared)
 				: genericFallbackDescriptor.genericPrecompile(strategy, prepared);
+		NativeSubstitutedTerms terms = substitutedEntry
+				? NativeSubstitutedTerms.of(originalExpr, () -> genericFallbackDescriptor, strategy, context,
+						strategy.genericOnlyView()::precompileRuntimeSubtree)
+				: null;
+		return terms == null ? shared : terms.around(shared);
 	}
 
 	synchronized QueryEvaluationStep genericStep() {
