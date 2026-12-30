@@ -1466,8 +1466,11 @@ public final class QueryAlgebraBindingAnalysis {
 			if (!child.possibleOutputsKnown) {
 				return OutputFacts.unknown(input);
 			}
+			// A sub-query of a condition is evaluated with the outer row, so an operator above this projection reads
+			// the names of that row even if no projection encloses the condition.
 			return project(child, projection.getProjectionElemList(), input,
-					TupleExprs.projectionIncludesParentBindings(projection));
+					TupleExprs.projectionIncludesParentBindings(projection)
+							|| FilterBindingScope.isPartOfSubQuery(projection));
 		}
 		if (expression instanceof MultiProjection multiProjection) {
 			return multiProjectionFacts(multiProjection, input);

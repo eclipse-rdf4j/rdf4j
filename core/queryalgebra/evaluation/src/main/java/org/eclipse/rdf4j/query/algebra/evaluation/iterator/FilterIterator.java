@@ -54,8 +54,10 @@ import org.eclipse.rdf4j.query.algebra.IsLiteral;
 import org.eclipse.rdf4j.query.algebra.IsTriple;
 import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.MultiProjection;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
@@ -72,12 +74,14 @@ import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.BindingSetQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
@@ -576,22 +580,68 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		if (!requiresPerProbeExistsSubstitution(subQuery)) {
 			return compiled::evaluate;
 		}
+		boolean restoresProjectionScope = !context.hasEnclosingProjection()
+				&& ProjectionIterator.hasEnclosingProjection(subQuery, context) && hasExposedPathProjection(subQuery);
 		String[] observed = substitutionObservers(subQuery);
 		if (observed == null) {
 			return bindings -> evaluateSubstitutedExists(subQuery, strategy,
-					QueryEvaluationContext.withSubstitutionBindings(context, bindings), bindings);
+					substitutionContext(context, bindings, restoresProjectionScope), bindings);
 		}
 		return bindings -> {
 			for (String name : observed) {
 				if (bindings.hasBinding(name)) {
 					return evaluateSubstitutedExists(subQuery, strategy,
-							QueryEvaluationContext.withSubstitutionBindings(context, bindings), bindings);
+							substitutionContext(context, bindings, restoresProjectionScope), bindings);
 				}
 			}
 			// No filter of the body reads a name this row supplies, so substituting the row changes nothing a
 			// correlated evaluation of the prepared body does not already do.
 			return compiled.evaluate(bindings);
 		};
+	}
+
+	/**
+	 * The substituted body is a copy without the operators around the EXISTS. The projection that the parser writes
+	 * into a path {@code X?} copies its input row only below another projection, so the context has to tell it that the
+	 * copy came from below one. Otherwise an OPTIONAL in the body returns the path ends without its left row.
+	 */
+	private static QueryEvaluationContext substitutionContext(QueryEvaluationContext context, BindingSet bindings,
+			boolean restoresProjectionScope) {
+		QueryEvaluationContext substituted = QueryEvaluationContext.withSubstitutionBindings(context, bindings);
+		return restoresProjectionScope
+				? new BindingSetQueryEvaluationContext(substituted, substituted.getSubstitutionBindingNames(), true)
+				: substituted;
+	}
+
+	/**
+	 * Whether the projection of a path {@code X?} has no other projection above it in the body. The zero-length arm
+	 * identifies it: the scope of the outer query is observable, so a body that holds no such path keeps the scope of
+	 * its copy. ProjectionRemovalOptimizer keeps the enclosing projection for every projection found here.
+	 */
+	private static boolean hasExposedPathProjection(TupleExpr body) {
+		boolean[] inProjection = { false };
+		boolean[] found = { false };
+		body.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(false) {
+			@Override
+			public void meet(Projection projection) {
+				if (!projection.isSubquery() && !inProjection[0]) {
+					inProjection[0] = true;
+					super.meet(projection);
+					inProjection[0] = false;
+				}
+			}
+
+			@Override
+			public void meet(MultiProjection projection) {
+				// encloses everything below it
+			}
+
+			@Override
+			public void meet(ZeroLengthPath path) {
+				found[0] |= inProjection[0];
+			}
+		});
+		return found[0];
 	}
 
 	/**
