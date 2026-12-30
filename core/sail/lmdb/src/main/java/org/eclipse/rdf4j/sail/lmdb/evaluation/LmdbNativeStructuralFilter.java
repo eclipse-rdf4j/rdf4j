@@ -12,11 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.LangMatches;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Str;
@@ -195,20 +197,53 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		private static final long BYTES = 192; // Cursor state, compiled group probe and bounded suffix.
 		private final GroupField field;
 		private final String value;
+		private final Predicate<String> range;
 		private NativeAdjacency owner;
 		private NativeAdjacency.GroupProbe probe;
 
-		private GroupExclusion(GroupField field, String value) {
+		private GroupExclusion(GroupField field, String value, Predicate<String> range) {
 			this.field = field;
 			this.value = value;
+			this.range = range;
 		}
 
 		int gap(NativeAdjacency view, long page, int limit) {
 			if (owner != view) {
-				probe = view.groupProbe(field, value);
+				probe = range == null ? view.groupProbe(field, value) : rangeProbe(view);
 				owner = view;
 			}
 			return probe == null ? 0 : probe.gap(page, limit);
+		}
+
+		// A range is not an exact tag. Expand it only against this view's complete histogram.
+		// LANGMATCHES ignores ASCII casing, including case-only changes by the LANG policy.
+		private NativeAdjacency.GroupProbe rangeProbe(NativeAdjacency view) {
+			class Matches {
+				final NativeAdjacency.GroupProbe[] tags = new NativeAdjacency.GroupProbe[MaskTree.MAX_LEAVES];
+				int count;
+
+				void accept(String tag, long weight) {
+					if (weight < 0) {
+						count = -1;
+					} else if (count >= 0 && weight > 0 && range.test(tag)) {
+						var next = count == tags.length ? null : view.groupProbe(GroupField.LANGUAGE, tag);
+						if (next == null) {
+							count = -1;
+							return;
+						}
+						tags[count++] = next;
+					}
+				}
+
+				int gap(long page, int limit) {
+					for (int i = 0; i < count && limit > 0; i++) {
+						limit = Math.min(limit, tags[i].gap(page, limit));
+					}
+					return limit;
+				}
+			}
+			var matches = new Matches();
+			return view.visitLanguageCounts(matches::accept) && matches.count > 0 ? matches::gap : null;
 		}
 
 		static GroupExclusion compile(NativeScalarPlan plan, int slot, ValueExpr expression, NativeLexicalOps op,
@@ -218,6 +253,12 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 					return reserve(memory, GroupField.PREFIX, op.startsNeedle());
 				}
 				return reserve(memory, GroupField.SUFFIX, op.rawSuffix());
+			}
+			if (expression instanceof LangMatches) {
+				var range = LmdbNativePagePredicate.languages(expression, plan.frozenSlotResolver(), slot);
+				return range != null && memory.tryGrowIfAvailable(BYTES * (1 + MaskTree.MAX_LEAVES))
+						? new GroupExclusion(GroupField.LANGUAGE, null, range)
+						: null;
 			}
 			if (!(expression instanceof Compare)) {
 				return null;
@@ -232,7 +273,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 
 		private static GroupExclusion reserve(Reservation memory, GroupField field, String value) {
-			return value != null && memory.tryGrowIfAvailable(BYTES) ? new GroupExclusion(field, value) : null;
+			return value != null && memory.tryGrowIfAvailable(BYTES) ? new GroupExclusion(field, value, null) : null;
 		}
 	}
 
