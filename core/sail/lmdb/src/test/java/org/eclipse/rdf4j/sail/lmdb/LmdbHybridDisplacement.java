@@ -34,6 +34,10 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 	interface Candidates {
 		boolean possible(int page, int row);
 
+		default int nextKnown(int page) {
+			return -1;
+		}
+
 		default int next(int page, int first, int end) {
 			while (first < end && !possible(page, first)) {
 				first++;
@@ -52,6 +56,11 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 		return new Candidates() {
 			private int page = -1;
 			private int hit;
+
+			@Override
+			public int nextKnown(int source) {
+				return source == page ? hit : -1;
+			}
 
 			@Override
 			public boolean possible(int page, int row) {
@@ -194,11 +203,13 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 	}
 
 	/** Candidate callbacks include uncertain positions. Output is strictly ordered by destination head. */
-	void emit(Candidates original, Candidates additions, Output output) {
+	int emit(Candidates original, Candidates additions, Output output) {
 		if (closed) {
 			throw new IllegalStateException("Closed translation");
 		}
+		int inspected = 0;
 		for (int at = 0; at < used; at += WIDTH) {
+			inspected++;
 			int old = spans[at];
 			int page = spans[at + 2];
 			Candidates candidates = old < 0 ? additions : original;
@@ -216,7 +227,35 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 				output.accept(page, spans[at + 3] + hit - start);
 				first = hit + 1;
 			}
+			if (old < 0 || used - at <= 8 * WIDTH) {
+				continue;
+			}
+			// Only speculate when both streams have a substantial empty interval.
+			// A cached hit in a deleted row is a conservative stopping point.
+			int oldHit = original.nextKnown(old);
+			int newHit = additions.nextKnown(page);
+			if (oldHit - end < 64 || newHit - spans[at + 3] - spans[at + 4] < 64) {
+				continue;
+			}
+			// A later survivor bounds both the source and destination of every
+			// intervening run. Stay on the two pages with certified lookahead.
+			int from = at;
+			for (int step = 8 * WIDTH; step < used - from; step *= 2) {
+				int probe = from + step;
+				inspected++;
+				if (spans[probe] < 0 && used - probe > WIDTH) {
+					probe += WIDTH;
+					inspected++;
+				}
+				if (spans[probe] != old || spans[probe + 2] != page
+						|| spans[probe + 1] + spans[probe + 4] > oldHit
+						|| spans[probe + 3] + spans[probe + 4] > newHit) {
+					break;
+				}
+				at = probe;
+			}
 		}
+		return inspected;
 	}
 
 	@Override

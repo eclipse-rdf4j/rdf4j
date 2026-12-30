@@ -366,6 +366,57 @@ class LmdbHybridDisplacementTest {
 	}
 
 	@Test
+	void skippingStopsForDeletedHitsAndUnknownReplacements() {
+		int[] original = IntStream.range(0, 4096).map(i -> i * 2).toArray();
+		var destination = IntStream.builder();
+		var edits = new ArrayList<Edit>();
+		var prior = new BitSet();
+		var corrections = new BitSet();
+		var expected = IntStream.builder();
+		int rank = 0;
+		for (int i = 0; i < original.length; i++) {
+			if (i % 251 == 0) {
+				prior.set(i);
+			}
+			if (i % 8 == 1) {
+				edits.add(new Edit(i, Kind.DELETE));
+				continue;
+			}
+			if (i % 8 == 4) {
+				edits.add(new Edit(i, Kind.INSERT));
+				destination.add(original[i] - 1);
+				if (i % 512 == 4) {
+					corrections.set(rank);
+					expected.add(rank);
+				}
+				rank++;
+			}
+			destination.add(original[i]);
+			if (i % 8 == 6) {
+				edits.add(new Edit(i, Kind.UNCERTAIN));
+				if (i % 512 == 510) {
+					corrections.set(rank);
+					expected.add(rank);
+				}
+			} else if (prior.get(i)) {
+				expected.add(rank);
+			}
+			rank++;
+		}
+		try (var before = build(original, -1, original.length);
+				var after = build(destination.build().toArray(), -1, rank);
+				var plan = create(before, after, 4096, edits.toArray(Edit[]::new))) {
+			var result = IntStream.builder();
+			int inspected = plan.emit(LmdbHybridDisplacement.lookAhead((p, r) -> prior.get(p * 1024 + r)),
+					LmdbHybridDisplacement.lookAhead((p, r) -> corrections.get(p * 1024 + r)),
+					(p, r) -> result.add(p * 1024 + r));
+			assertArrayEquals(expected.build().toArray(), result.build().toArray());
+			assertTrue(inspected < plan.runs() + plan.corrections());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void translatedAndRewrittenSlicesMatchRebuiltMemberships() {
 		int size = 65_536;
 		int[] keys = IntStream.range(0, size).toArray();
@@ -428,10 +479,17 @@ class LmdbHybridDisplacementTest {
 				}
 			});
 			var output = IntStream.builder();
-			plan.emit(LmdbHybridDisplacement.lookAhead(translated), LmdbHybridDisplacement.lookAhead(additions),
+			int inspected = plan.emit(LmdbHybridDisplacement.lookAhead(translated),
+					LmdbHybridDisplacement.lookAhead(additions),
 					(page, row) -> output.add(page * 1024 + row));
 			int[] rewritten = output.build().toArray();
 			assertArrayEquals(rebuilt, rewritten);
+			if (scattered && plan.corrections() == 6_553 && stride == 997) {
+				assertTrue(inspected < 4096, "Sparse search inspected " + inspected + " translation records");
+			} else if (scattered && plan.corrections() == 6_553) {
+				assertTrue(inspected <= plan.runs() + plan.corrections(),
+						"Nonselective search inspected " + inspected + " translation records");
+			}
 			assertTrue(translated.seeks <= prior.length + 64, "Repeated positioning across survivor runs");
 			assertTrue(additions.seeks <= corrections.cardinality() + 64, "Repeated positioning across edit runs");
 			long pinned = account.totalChargedBytes();
@@ -447,9 +505,9 @@ class LmdbHybridDisplacementTest {
 				assertArrayEquals(rebuilt, result.build().toArray());
 				assertEquals(decodes, CsfFragmentTestSupport.decodes());
 				if (Boolean.getBoolean("rdf4j.test.reportDisplacement")) {
-					System.out.printf("HP5,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d%n", scattered, plan.corrections(),
+					System.out.printf("HP5,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d%n", scattered, plan.corrections(),
 							stride, prior.length, corrections.cardinality(), rewritten.length, translated.seeks,
-							additions.seeks, direct.seeks, planBytes, account.totalChargedBytes() - pinned);
+							additions.seeks, direct.seeks, planBytes, account.totalChargedBytes() - pinned, inspected);
 				}
 			}
 		}
