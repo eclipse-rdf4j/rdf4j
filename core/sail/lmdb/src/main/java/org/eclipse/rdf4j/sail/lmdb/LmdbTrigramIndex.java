@@ -1305,7 +1305,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					if (peer != null) {
 						var owner = longer.belongsTo(mixedRegions) ? mixedRegions : this.anchors;
 						return LmdbPostingTelemetry.observe(start == 0 ? "Prefix" : "Suffix",
-								complement(source, peer, checkpoint, owner));
+								complement(source, peer, checkpoint, owner, true));
 					}
 				}
 				return source;
@@ -1346,12 +1346,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			var mixed = cheaperMixedIntersection(needle, large, selected, checkpoint);
 			if (mixed != null) {
 				var source = LmdbPostingTelemetry.profileChoice(mixed.selection().open(visible));
-				// The mixed window may only constrain a prefix. Keep the shortest folded
-				// posting as a witness when it has a single certified unsigned order.
+				// The mixed window may only constrain a prefix. Seek an ordered
+				// folded peer or scan a bounded disordered peer once.
 				var peer = large[0];
-				return source != null && peer.older == null && peer.ordered()
-						? complement(source, peer, checkpoint, mixedRegions)
-						: source;
+				return source == null ? null
+						: complement(source, peer, checkpoint, mixedRegions,
+								peer.older == null && peer.ordered());
 			}
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
@@ -1388,7 +1388,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Walk backwards within each increasing stretch so the existing descending
 	// cursor can serve all its IDs. Compact from the end to preserve source order.
 	private ToIntFunction<long[]> complement(ToIntFunction<long[]> source, Posting peer, Runnable checkpoint,
-			LmdbLexicalAnchors owner) {
+			LmdbLexicalAnchors owner, boolean ordered) {
 		var probe = new Frames();
 		ToIntFunction<long[]> intersection = ids -> {
 			// A callback may close the view during a fully rejected batch. Keep both
@@ -1399,6 +1399,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					int count = source.applyAsInt(ids);
 					if (count <= 0) {
 						return count;
+					}
+					if (!ordered) {
+						// A short source batch must never restart the peer scan. Further
+						// batches remain safe supersets for the residual filter.
+						if (probe.segment != null) {
+							return count;
+						}
+						int kept = filterUnorderedPeer(ids, count, probe, peer, checkpoint);
+						if (kept != 0) {
+							return kept;
+						}
+						continue;
 					}
 					int end = count;
 					long previous = 0;
@@ -1453,6 +1465,38 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				return driver.visitDriver(visitor);
 			}
 		};
+	}
+
+	private static int filterUnorderedPeer(long[] ids, int count, Frames probe, Posting peer, Runnable checkpoint) {
+		probe.reset(peer);
+		if (count > POSTING_LIMIT) {
+			return count;
+		}
+		for (int i = 1; i < count; i++) {
+			if (ids[i - 1] >= ids[i]) {
+				return count;
+			}
+		}
+		long[] hits = new long[(count + 63) >>> 6];
+		for (; probe.remaining > 0; probe.advance()) {
+			for (int i = 0; i < probe.size; i++) {
+				if ((i & 255) == 0) {
+					if (checkpoint != null) {
+						checkpoint.run();
+					} else if (Thread.currentThread().isInterrupted()) {
+						return -1;
+					}
+				}
+				hit(ids, count, probe.id(i), hits);
+			}
+		}
+		int kept = 0;
+		for (int i = 0; i < count; i++) {
+			if ((hits[i >>> 6] & (1L << i)) != 0) {
+				ids[kept++] = ids[i];
+			}
+		}
+		return kept;
 	}
 
 	// Keep pricing, advisory estimates and actual opening on the same necessary window.
@@ -1838,12 +1882,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			var mixed = cheaperMixedIntersection(needle, large, selected, null);
 			if (mixed != null) {
 				var price = mixed.profile();
-				// Price the tail order check without reading IDs during planning.
-				return driver.older != null ? price
-						: new LexicalPostingProfile(price.maximumIds(), price.minimumReads(), price.smallListEntries(),
-								price.sortUnits(), price.searchSteps() + driver.size
-										+ complementarySteps(price.maximumIds(), driver),
-								price.independentDriver());
+				// Include a possible single peer scan without reading IDs to determine order.
+				long steps = Math.max(complementarySteps(price.maximumIds(), driver),
+						driver.entries() * (long) searchDepth((int) price.maximumIds()));
+				return new LexicalPostingProfile(price.maximumIds(), price.minimumReads(), price.smallListEntries(),
+						price.sortUnits(), price.searchSteps() + driver.size + steps, price.independentDriver());
 			}
 		}
 		return folded;

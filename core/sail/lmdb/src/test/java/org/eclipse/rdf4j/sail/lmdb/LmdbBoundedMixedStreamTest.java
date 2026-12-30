@@ -56,8 +56,10 @@ class LmdbBoundedMixedStreamTest {
 			var expected = new ArrayList<String>();
 			db.begin();
 			for (int i = 0; i < 262144; i++) {
-				String prefix = i < 10 ? "Tromsø" : i == 10 ? "other msø" : i < 1817 ? "Troms"
-						: i < 40_000 ? "Tro msx" : i < 80_000 ? "rom" : "other";
+				String prefix = i < 10 ? "Tromsø"
+						: i == 10 ? "other msø"
+								: i < 1817 ? "Troms"
+										: i < 40_000 ? "Tro msx" : i < 80_000 ? "rom" : "other";
 				var label = vf.createLiteral(prefix + "-" + i, "en");
 				db.add(subject, RDFS.LABEL, label);
 				if (i < 10) {

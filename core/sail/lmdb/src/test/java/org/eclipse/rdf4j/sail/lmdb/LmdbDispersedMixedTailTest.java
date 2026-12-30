@@ -30,6 +30,16 @@ class LmdbDispersedMixedTailTest {
 	@Test
 	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
 	void mixedPrefixRetainsSelectiveFoldedEvidence() {
+		checkMixedPrefix(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void mixedPrefixRetainsUnorderedFoldedEvidence() {
+		checkMixedPrefix(true);
+	}
+
+	private static void checkMixedPrefix(boolean unordered) {
 		var account = new LmdbAdjacencyMemoryAccount(192L << 20);
 		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 500_000)) {
 			int ordinal = 0;
@@ -38,9 +48,12 @@ class LmdbDispersedMixedTailTest {
 			for (int g = 0; g < grams.length; g++) {
 				for (int i = 0; i < sizes[g] - 205; i++) {
 					// Include the leading separator so the wildcard *ca list also exceeds one batch.
-					addPrefix(index, ++ordinal, "x-" + grams[g] + " only " + i);
+					ordinal++;
+					addPrefix(index, unordered ? ((ordinal - 1) ^ 1) + 1 : ordinal, "x-" + grams[g] + " only " + i);
 				}
 			}
+			// Leave the unpaired final ordinal outside the following match range.
+			ordinal++;
 			var hits = new HashSet<Long>();
 			for (int i = 0; i < 86; i++) {
 				hits.add(addPrefix(index, ++ordinal, "β-catenin " + i));
