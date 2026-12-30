@@ -38,6 +38,7 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 	private final NativeTripleTermSource tripleSource;
 	private final Runnable validateStatementTerm;
 	private final QueryEvaluationContext context;
+	private final TripleTermBindings fixedBindings;
 	/** A variable used for two components matches only triple terms in which these are equal. */
 	private final boolean predicateIsSubject;
 	private final boolean objectIsSubject;
@@ -54,13 +55,16 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 				? source.statementObjectTermValidator()
 				: null;
 		this.context = context;
+		this.fixedBindings = TripleTermBindings.prepare(context, tripleSource, subjVar, predVar, objVar, extVar);
 		this.predicateIsSubject = isSameVariable(predVar, subjVar);
 		this.objectIsSubject = isSameVariable(objVar, subjVar);
 		this.objectIsPredicate = isSameVariable(objVar, predVar);
 	}
 
 	private static boolean isSameVariable(Var one, Var other) {
-		return one.getName() != null && one.getName().equals(other.getName());
+		// A syntactic constant is local to its position, even when its synthetic name collides.
+		return !one.isConstant() && !other.isConstant() && one.getName() != null
+				&& one.getName().equals(other.getName());
 	}
 
 	QueryEvaluationStep withStatementObject(StatementPatternQueryEvaluationStep scan, StatementPattern statement) {
@@ -78,7 +82,12 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		return evaluate(bindings, false);
 	}
 
-	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, boolean witnessed) {
+	private CloseableIteration<BindingSet> evaluate(BindingSet input, boolean witnessed) {
+		BindingSet bindings = fixedBindings.merge(input, context);
+		if (bindings == null) {
+			validateSkippedLookup(input);
+			return EMPTY_ITERATION;
+		}
 		final Value subjValue = StrictEvaluationStrategy.getVarValue(subjVar, bindings);
 		final Value predValue = StrictEvaluationStrategy.getVarValue(predVar, bindings);
 		final Value objValue = StrictEvaluationStrategy.getVarValue(objVar, bindings);
@@ -87,12 +96,10 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		// Evaluates a TripleRef or a ReifiedTripleRef. extVar stands for the triple term itself. The rdf:reifies
 		// statement that links a reifier to the triple term is a separate statement pattern, so no reifier is
 		// looked up here. Nothing can match if extVar is already bound to a value that is not a triple term.
-		if (extValue != null && !(extValue instanceof TripleTerm) && !(extValue instanceof Resource)) {
-			return EMPTY_ITERATION;
-		}
-
-		// Another pattern can bind a value, such as a literal, that no triple term has as subject or predicate.
-		if (subjValue != null && !(subjValue instanceof Resource) || predValue != null && !(predValue instanceof IRI)) {
+		if (!validRoles(subjValue, predValue, extValue)) {
+			if (bindings != input) {
+				validateSkippedLookup(input);
+			}
 			return EMPTY_ITERATION;
 		}
 
@@ -142,6 +149,21 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 
 	}
 
+	private static boolean validRoles(Value subject, Value predicate, Value expression) {
+		return (subject == null || subject instanceof Resource) && (predicate == null || predicate instanceof IRI)
+				&& (expression == null || expression instanceof Resource || expression instanceof TripleTerm);
+	}
+
+	private void validateSkippedLookup(BindingSet input) {
+		// Fixed bindings may reject a row before the term cursor (or a witnessed statement's validator) opens.
+		// Preserve the original dictionary-snapshot check for inputs that would have reached that read.
+		if (validateStatementTerm != null && validRoles(StrictEvaluationStrategy.getVarValue(subjVar, input),
+				StrictEvaluationStrategy.getVarValue(predVar, input),
+				StrictEvaluationStrategy.getVarValue(extVar, input))) {
+			validateStatementTerm.run();
+		}
+	}
+
 	private boolean matchesComponents(TripleTerm term, Value subject, Value predicate, Value object) {
 		return (subject == null || subject.equals(term.getSubject()))
 				&& (predicate == null || predicate.equals(term.getPredicate()))
@@ -157,14 +179,14 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		if (subject == null) {
 			result.addBinding(subjVar.getName(), term.getSubject());
 		}
-		// A value on a Var constrains that occurrence without adding a binding to the row.
-		if (predicate == null && (!predicateIsSubject || subject != null)) {
+		// Do not bind a repeated variable twice.
+		if (predicate == null && !predicateIsSubject) {
 			result.addBinding(predVar.getName(), term.getPredicate());
 		}
-		if (object == null && (!objectIsSubject || subject != null) && (!objectIsPredicate || predicate != null)) {
+		if (object == null && !objectIsSubject && !objectIsPredicate) {
 			result.addBinding(objVar.getName(), term.getObject());
 		}
-		if (expression == null) {
+		if (extVar != null && expression == null) {
 			result.addBinding(extVar.getName(), term);
 		}
 		return result;

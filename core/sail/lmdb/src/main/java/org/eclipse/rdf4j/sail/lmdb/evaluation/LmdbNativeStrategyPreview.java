@@ -129,6 +129,8 @@ final class LmdbNativeStrategyPreview {
 			inspect(extension.arg, demand);
 		} else if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			inspect(entry.arg, demand);
+		} else if (plan instanceof JoinedOperandPlan joined) {
+			inspect(joined.arg, demand);
 		} else if (plan instanceof MergeOrderedJoinPlan merge) {
 			inspect(merge.join);
 		} else if (plan instanceof DrainGuardPlan guard) {

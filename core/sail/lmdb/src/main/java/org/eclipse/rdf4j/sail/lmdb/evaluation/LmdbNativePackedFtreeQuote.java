@@ -61,25 +61,21 @@ final class LmdbNativePackedFtreeQuote {
 		LmdbNativeWork.RowBounds rootBounds = plan.constants.length == 0 ? roots.bounds
 				: new LmdbNativeWork.RowBounds(0D, roots.bounds.high());
 		boolean rootsPossible = rootBounds.high() > 0D;
-		double[] lanes = new double[plan.nodes.length];
 		LmdbNativeCostVector rootConstruction = roots.eager ? LmdbNativeCostVector.zero()
 				: plan.constants.length == 0 ? roots.access : withoutFloor(roots.access);
 		LmdbNativeCostVector rootWork = rootConstruction
 				.plus(LmdbNativeCostVectors.boundedRows(Feature.BATCH_ROW, roots.count, rootBounds))
 				.plus(checks(plan, plan.root, roots.count, rootsPossible, row))
 				.plus(unaryChecks(plan.root, roots.count, roots.coveredPattern, row, boundMask, rootsPossible));
-		// a value-set filter on the root keeps one lane per accepted value
-		double rootLanes = Math.min(roots.count, acceptedValues(plan.root, roots.count));
-		lanes[plan.root.ordinal] = rootLanes;
 		long summarySlots = site == Site.AGGREGATE && LmdbNativePackedFtree.borrowedFactorsEnabled()
 				&& source.supportsBorrowedFactorCounts() ? plan.variableMask & ~demandedMask
 						: 0L;
-		LmdbNativeCostVector total = expand(plan, plan.root, rootLanes, lanes, LmdbNativeCostVector.zero(), row,
-				boundMask,
-				rootsPossible, summarySlots);
+		double[] lanes = new double[plan.nodes.length];
+		LmdbNativeCostVector total = lanes(plan, row, roots, rootsPossible, summarySlots, lanes);
 		if (total == null) {
 			return null;
 		}
+		double rootLanes = lanes[plan.root.ordinal];
 		double packed = 0D;
 		for (double count : lanes) {
 			packed += count;
@@ -125,6 +121,62 @@ final class LmdbNativePackedFtreeQuote {
 		return new LmdbNativeCostQuote(startup.plus(LmdbNativeCostVector.bounds(Feature.OPEN, minimumChunks, chunks,
 				maximumChunks)),
 				rootWork.plus(total), outputRows, false, false);
+	}
+
+	/**
+	 * Fills {@code lanes} with the expected value count at every node and returns the expansion work, or null when a
+	 * fan-out is unknown.
+	 */
+	private static LmdbNativeCostVector lanes(LmdbNativePackedFtree.Plan plan, RowState row, Roots roots,
+			boolean rootsPossible, long summarySlots, double[] lanes) {
+		// a value-set filter on the root keeps one lane per accepted value
+		double rootLanes = Math.min(roots.count, acceptedValues(plan.root, roots.count));
+		lanes[plan.root.ordinal] = rootLanes;
+		return expand(plan, plan.root, rootLanes, lanes, LmdbNativeCostVector.zero(), row, row.boundMask(),
+				rootsPossible, summarySlots);
+	}
+
+	/**
+	 * Expected number of distinct tuples projected on the root and the demanded nodes; hidden children only add weight.
+	 * {@code NaN} when the plan has no usable statistics.
+	 */
+	static double projectedFactors(LmdbNativePackedFtree.Plan plan, RowState row, long demandedMask) {
+		if (row.source == null) {
+			return Double.NaN;
+		}
+		Roots roots = roots(plan, row, row.boundMask());
+		if (roots == null) {
+			return Double.NaN;
+		}
+		double[] lanes = new double[plan.nodes.length];
+		if (lanes(plan, row, roots, roots.bounds.high() > 0D, 0L, lanes) == null) {
+			return Double.NaN;
+		}
+		boolean[] kept = new boolean[plan.nodes.length];
+		keep(plan.root, demandedMask, kept);
+		return lanes[plan.root.ordinal] * perParent(plan.root, lanes, kept);
+	}
+
+	/** Marks nodes that are demanded or have a demanded descendant; the root is always kept. */
+	private static boolean keep(NodePlan node, long demandedMask, boolean[] kept) {
+		boolean keep = node.parent == null || (demandedMask & (1L << node.slot)) != 0L;
+		for (NodePlan child : node.children) {
+			keep |= keep(child, demandedMask, kept);
+		}
+		kept[node.ordinal] = keep;
+		return keep;
+	}
+
+	private static double perParent(NodePlan node, double[] lanes, boolean[] kept) {
+		double product = 1D;
+		for (NodePlan child : node.children) {
+			if (kept[child.ordinal] && lanes[node.ordinal] > 0D) {
+				product *= lanes[child.ordinal] / lanes[node.ordinal] * perParent(child, lanes, kept);
+			} else if (kept[child.ordinal]) {
+				return 0D;
+			}
+		}
+		return product;
 	}
 
 	private record Roots(double count, LmdbNativeWork.RowBounds bounds, LmdbNativeCostVector access, boolean eager,

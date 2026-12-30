@@ -55,6 +55,52 @@ class ParallelStagerTest {
 	@TempDir
 	Path temporaryDirectory;
 
+	@Test
+	void chargesVocabularyCachesPerWorkerAndDistinctFastFormatBeforeAdmittingParallelStaging() throws IOException {
+		int workers = 4;
+		int blockBytes = 256;
+		List<RDFFormat> one = List.of(RDFFormat.NTRIPLES);
+		List<RDFFormat> repeated = List.of(RDFFormat.NTRIPLES, RDFFormat.NTRIPLES);
+		List<RDFFormat> mixed = List.of(RDFFormat.NTRIPLES, RDFFormat.NQUADS);
+		long singleLease = emptyInputPeak("single", one, workers, blockBytes);
+		assertThat(emptyInputPeak("repeated", repeated, workers, blockBytes)).isEqualTo(singleLease);
+		assertThat(emptyInputPeak("mixed", mixed, workers, blockBytes) - singleLease)
+				.isEqualTo(workers * FastNTriplesParser.TERM_CACHE_MEMORY_BYTES);
+
+		int heldBlocks = BulkTaskScheduler.maximumOutstandingTaskCount(workers) + 1;
+		int boundary = Math.toIntExact(blockBytes + (MEMORY_BYTES - singleLease) / heldBlocks);
+		LmdbBulkLoader loader = resourceTestLoader(temporaryDirectory.resolve("admission"), workers, boundary);
+		assertThat(ParallelStager.applicable(loader, one)).isTrue();
+		assertThat(ParallelStager.applicable(loader, repeated)).isTrue();
+		assertThat(ParallelStager.applicable(loader, mixed)).isFalse();
+		assertThat(ParallelStager.applicable(loader, List.of(RDFFormat.NTRIPLES, RDFFormat.TURTLE))).isFalse();
+		assertThat(ParallelStager.applicable(loader, List.of(RDFFormat.RDFXML))).isFalse();
+	}
+
+	private long emptyInputPeak(String name, List<RDFFormat> formats, int workers, int blockBytes) throws IOException {
+		Path target = temporaryDirectory.resolve(name);
+		LmdbBulkLoader loader = resourceTestLoader(target, workers, blockBytes);
+		try (BulkLoadWorkspace workspace = BulkLoadWorkspace.open(target, null, ProgressListener.NONE, PARTITIONS,
+				workers, BulkCompression.FASTEST);
+				BulkTaskScheduler scheduler = new BulkTaskScheduler(workers, MEMORY_BYTES, 64)) {
+			workspace.startPhase(BulkLoadPhase.STAGE_INPUTS);
+			ParallelStager.stage(loader, workspace, scheduler, formats.stream().map(f -> input("", f, -1)).toList());
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+			assertThat(scheduler.reservedFileDescriptors()).isZero();
+			return scheduler.peakReservedMemoryBytes();
+		}
+	}
+
+	private static LmdbBulkLoader resourceTestLoader(Path target, int workers, int blockBytes) {
+		return LmdbBulkLoader.builder(target, new LmdbStoreConfig())
+				.workers(workers)
+				.partitionCount(PARTITIONS)
+				.memoryBudgetBytes(MEMORY_BYTES)
+				.maxOpenFiles(64)
+				.stagingBlockBytes(blockBytes)
+				.build();
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { 32, 63, 64, 65, 127, 128, 257 })
 	void preservesCanonicalRecordsAcrossShortReadsAndEveryLineEnding(int blockBytes) throws Exception {

@@ -191,11 +191,13 @@ export function NavigatorPanel({
 
 export type LoadHistoryPanelProps = {
   batches: readonly LoadBatch[];
+  /** Takes the statements of a load that are not in the repository out of the graph again. */
+  onRemove?: (batchId: string) => void;
   onClose: () => void;
 };
 
 /** Load history: every query and expansion that added statements, newest first. */
-export function LoadHistoryPanel({ batches, onClose }: LoadHistoryPanelProps) {
+export function LoadHistoryPanel({ batches, onRemove, onClose }: LoadHistoryPanelProps) {
   return (
     <aside
       className="filter-sidebar workbench-sidebar"
@@ -223,14 +225,14 @@ export function LoadHistoryPanel({ batches, onClose }: LoadHistoryPanelProps) {
             <summary>
               <span
                 className={`completeness-dot${
-                  batch.complete ? " is-complete" : ""
+                  batch.complete && !batch.local ? " is-complete" : ""
                 }`}
               />
               <div>
                 <strong>{batch.label}</strong>
                 <small>
-                  {batch.tripleCount} {batch.tripleCount === 1 ? "statement" : "statements"} ·{" "}
-                  {batch.complete ? "complete" : "limit reached, more may exist"}
+                  {`${batch.tripleCount.toLocaleString()} ${batch.tripleCount === 1 ? "statement" : "statements"} · ${
+                    batch.local ? "not in the repository" : batch.complete ? "complete" : "limit reached, more may exist"}`}
                 </small>
               </div>
             </summary>
@@ -249,6 +251,13 @@ export function LoadHistoryPanel({ batches, onClose }: LoadHistoryPanelProps) {
               </div>
             </dl>
             <pre>{batch.query}</pre>
+            {batch.local && onRemove ? (
+              <div className="provenance-actions">
+                <button type="button" className="workbench-action workbench-action--ghost" onClick={() => onRemove(batch.id)}>
+                  Remove from the graph
+                </button>
+              </div>
+            ) : null}
           </details>
         ))}
       </div>

@@ -42,7 +42,8 @@ type Options = {
   hasContent: () => boolean;
   busy: boolean;
   ready: boolean;
-  notify: (message: string) => void;
+  /** `failed` when the message says that something went wrong. */
+  notify: (message: string, failed?: boolean) => void;
   /** The visible toolbar trigger, including browsers that do not focus a clicked menu item. */
   returnFocusTarget?: () => HTMLElement | null;
 };
@@ -263,7 +264,7 @@ export function useWorkspaceLibrary(options: Options) {
     } catch (failure) {
       const message = errorMessage(failure);
       if (dialogRef.current) setError(message);
-      else latest.current.notify(message);
+      else latest.current.notify(message, true);
     }
   };
 

@@ -29,7 +29,8 @@ export type DataViewsProps = {
   selectedCount: number;
   nodeById: ReadonlyMap<string, GraphNode>;
   batchById: ReadonlyMap<string, LoadBatch>;
-  onUseVisualQuery: () => void;
+  /** The Query page with the query that the filters amount to in the editor. */
+  queryPageHref: string;
   onShowInGraph: (nodeId: string) => void;
   onSelectNodes: (nodeIds: string[]) => void;
 };
@@ -68,7 +69,7 @@ export function DataViews({
   selectedCount,
   nodeById,
   batchById,
-  onUseVisualQuery,
+  queryPageHref,
   onShowInGraph,
   onSelectNodes,
 }: DataViewsProps) {
@@ -194,15 +195,14 @@ export function DataViews({
               placeholder="Search triples"
             />
           )}
-          <button
+          <a
             className="workbench-action workbench-action--secondary"
-            type="button"
-            title="Open the query that matches the current filters in the query editor"
-            onClick={onUseVisualQuery}
+            href={queryPageHref}
+            title="Open the query that matches the current filters on the Query page"
           >
             <Icon name="query" />
             Open as query
-          </button>
+          </a>
         </div>
       </header>
 

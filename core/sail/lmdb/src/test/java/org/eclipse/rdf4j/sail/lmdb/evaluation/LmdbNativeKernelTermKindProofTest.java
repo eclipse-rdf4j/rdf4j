@@ -13,15 +13,18 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -29,14 +32,23 @@ import static org.mockito.Mockito.when;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
@@ -51,6 +63,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NodePredicates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.WildcardAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
@@ -68,6 +82,96 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeKernelTermKindProofTest {
 	private static final long LITERAL_BITS = ValueIds.createId(ValueIds.T_LITERAL, 42L);
 	private static final long IRI_BITS = ValueIds.createId(ValueIds.T_URI, 43L);
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void datatypeRejectionNeverTouchesRootOrNeighborPayload(boolean generated, boolean root) throws Exception {
+		var column = root ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR;
+		var page = mock(AdjacencyPageCursor.class, invocation -> {
+			throw new AssertionError("unexpected page read " + invocation.getMethod());
+		});
+		doReturn(true, false).when(page).advance();
+		doReturn(true).when(page).supportsContextAccess();
+		doReturn(1 << ValueIds.TERM_KIND_LITERAL).when(page).headerTermKindMask(column);
+		doReturn(ValueIds.coreDatatypeTag(CoreDatatype.XSD.STRING)).when(page).headerLiteralDatatypeTag(column);
+		doNothing().when(page).close();
+		NativeAdjacency source = adjacency(IRI_BITS);
+		doReturn(page).when(source).openPageCursor();
+		// Compare in both operand orders. Only the second hook argument is the datatype input.
+		var datatype = new Datatype(Var.of("o"));
+		var constant = new ValueConstant(XSD.STRING);
+		var expression = root ? new Compare(datatype, constant, Compare.CompareOp.NE)
+				: new Compare(constant, datatype, Compare.CompareOp.NE);
+		var plan = NativeScalarPlan.create(expression, name -> 3, NativeScalarPlan.ResultKind.BOOLEAN, false,
+				0L, false, false);
+		var proof = plan.termKindProof(new int[] { 1, 3 });
+		var args = new Operand[] { Operand.col(root ? 1 : 0), Operand.col(root ? 0 : 1) };
+		assertEquals(0, run(generated, List.of(new EnumerateAdjKeys(0, 0, 1),
+				new FilterValue(0, args, true, proof)), source, mock(KernelHooks.class)));
+		verify(page).headerLiteralDatatypeTag(column);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void mixedDatatypeIdsBypassValueFilters(boolean generated) throws Exception {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		var store = mock(ValueStore.class);
+		when(store.getFormat()).thenReturn(format);
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.idSpace()).thenReturn(store);
+		when(source.nativeValueCodec()).thenReturn(new LmdbNativeValueCodec(store));
+		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
+		var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[0],
+				new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+				new LmdbNativeKernelBindings.FilterHook[0], new int[0], List.of());
+		var hooks = spy(new LmdbNativeKernelHooks(row, bindings));
+		long tagged = ValueIds.createCoreLiteralReferenceId(20L, CoreDatatype.RDF.LANGSTRING);
+		long inline = ValueIds.createId(ValueIds.T_SHORTSTRING, 1);
+		try {
+			var expression = new Compare(new ValueConstant(XSD.STRING), new Datatype(Var.of("o")),
+					Compare.CompareOp.NE);
+			var proof = NativeScalarPlan.create(expression, name -> 0, NativeScalarPlan.ResultKind.BOOLEAN, false,
+					0L, false, false).termKindProof(new int[] { 0 });
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, proof);
+			List<Node> nodes = List.of(new EnumerateAdjKeys(0, 0, 1), filter);
+			doReturn(true).when(hooks).testFilter(0, tagged, -1L, -1L);
+			doReturn(false).when(hooks).testFilter(0, inline, -1L, -1L);
+			doReturn(true).when(hooks).testFilter(0, LITERAL_BITS, -1L, -1L);
+			assertEquals(1, run(generated, nodes, adjacency(tagged), hooks));
+			assertEquals(0, run(generated, nodes, adjacency(inline), hooks));
+			assertEquals(1, run(generated, nodes, adjacency(LITERAL_BITS), hooks));
+			verify(hooks).testFilter(0, LITERAL_BITS, -1L, -1L);
+			verify(hooks, never()).testFilter(0, tagged, -1L, -1L);
+			verify(hooks, never()).testFilter(0, inline, -1L, -1L);
+		} finally {
+			hooks.closeFilters();
+			row.closeDecodedInputs();
+		}
+	}
+
+	@Test
+	void datatypeFactsPreserveUnknownsAndErrorsUnderNegation() {
+		int tag = ValueIds.coreDatatypeTag(CoreDatatype.XSD.STRING);
+		var eq = KernelTermKindProof.forDatatype(0, tag);
+		var ne = KernelTermKindProof.not(eq);
+		assertNotEquals(eq.canonicalKey(), ne.canonicalKey());
+		assertNotEquals(eq.canonicalKey(),
+				KernelTermKindProof.forDatatype(0, ValueIds.coreDatatypeTag(CoreDatatype.XSD.INT)).canonicalKey());
+		assertEquals(KernelTermKindProof.ERROR_BIT, ne.evaluate(i -> 1 << ValueIds.TERM_KIND_IRI));
+		assertEquals(KernelTermKindProof.ALL_OUTCOMES, ne.evaluate(i -> KernelTermKindProof.ALL_TERM_KINDS));
+		var page = mock(AdjacencyPageCursor.class, CALLS_REAL_METHODS);
+		var reader = ne.pageReader(new int[] { LmdbNativeProducerSchedule.FIBER });
+		when(page.headerTermKindMask(TermKindColumn.NEIGHBOR)).thenReturn(1 << ValueIds.TERM_KIND_LITERAL);
+		assertEquals(KernelTermKindProof.TRUE_BIT | KernelTermKindProof.FALSE_BIT, reader.evaluate(IRI_BITS, page));
+		verify(page, never()).firstNeighbor();
+		verify(page, never()).firstRow();
+		when(page.headerLiteralDatatypeTag(TermKindColumn.NEIGHBOR)).thenReturn(tag,
+				ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING));
+		assertEquals(KernelTermKindProof.FALSE_BIT, reader.evaluate(IRI_BITS, page));
+		assertEquals(KernelTermKindProof.TRUE_BIT, reader.evaluate(IRI_BITS, page));
+		when(page.headerTermKindMask(TermKindColumn.NEIGHBOR)).thenReturn(AdjacencyPageCursor.ALL_TERM_KINDS);
+		assertEquals(KernelTermKindProof.ALL_OUTCOMES, reader.evaluate(IRI_BITS, page));
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

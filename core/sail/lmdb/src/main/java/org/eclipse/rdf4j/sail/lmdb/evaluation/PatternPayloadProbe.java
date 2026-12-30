@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 @Experimental
@@ -36,6 +37,9 @@ final class PatternPayloadProbe {
 	final NativeBooleanFilter filter;
 	final Term[] terms;
 	final int[] varyingIdx;
+	private final int minProbes = LmdbRuntimeProperties.active().leftJoinHashMinProbes();
+	/** Constants that also bind a slot. No stored row carries them, so the cursor binds them itself. */
+	private final Term[] boundConstants;
 	final boolean rejectNullContext;
 	final long[] batch = new long[FILL_ROWS * 4];
 
@@ -59,6 +63,7 @@ final class PatternPayloadProbe {
 		this.filter = filter;
 		this.terms = new Term[] { pattern.s, pattern.p, pattern.o, pattern.c };
 		this.varyingIdx = varyingIdx;
+		this.boundConstants = Arrays.stream(terms).filter(term -> term.bindConstant).toArray(Term[]::new);
 		this.rejectNullContext = pattern.rejectsNullContextAtBind();
 	}
 
@@ -73,7 +78,7 @@ final class PatternPayloadProbe {
 	}
 
 	static PatternPayloadProbe tryCreate(SlotPlan right) {
-		if (!Boolean.parseBoolean(System.getProperty(LEFTJOIN_HASH_ENABLED, "true"))) {
+		if (!LmdbRuntimeProperties.active().leftJoinHashEnabled()) {
 			return null;
 		}
 		PatternPlan pattern;
@@ -110,6 +115,9 @@ final class PatternPayloadProbe {
 		if (disabled) {
 			return null;
 		}
+		if (!pattern.boundConstantsAgree(row)) {
+			return PayloadCursor.miss(row);
+		}
 		int boundIdx = boundIdx(row);
 		if (boundIdx < 0) {
 			return null;
@@ -118,7 +126,6 @@ final class PatternPayloadProbe {
 			probes++;
 			if (!buildImmediately) {
 				long estimatedRows = normalizedEstimate(pattern.staticEstimate);
-				int minProbes = Integer.getInteger(LEFTJOIN_HASH_MIN_PROBES, 1024);
 				if (probes < minProbes || probes * (long) SEEK_COST_KEYS + cumulativeMatched < estimatedRows) {
 					return null;
 				}
@@ -133,7 +140,7 @@ final class PatternPayloadProbe {
 		}
 		long key = terms[boundIdx].lookup(row.slots);
 		if (matches.rowsActive()) {
-			return new PayloadCursor(row, matches, matches.head(key), payloadSlots, filter);
+			return new PayloadCursor(row, matches, matches.head(key), payloadSlots, boundConstants, filter);
 		}
 		return matches.contains(key) ? null : PayloadCursor.miss(row);
 	}
@@ -172,8 +179,8 @@ final class PatternPayloadProbe {
 		KeyedMatches store = new KeyedMatches(1,
 				(int) Math.min(Math.max(16L, normalizedEstimate(pattern.staticEstimate)), 1L << 20));
 		store.initRows(payloadCount);
-		long maxRows = Long.getLong(LEFTJOIN_HASH_MAX_ROWS, 1_000_000L);
-		long maxKeys = Long.getLong(MEMBERSHIP_MAX_SIZE, 4_000_000L);
+		long maxRows = row.properties().leftJoinHashMaxRows();
+		long maxKeys = row.properties().membershipMaxSize();
 		try (PatternCursor cursor = pattern.openRawUnbinding(row, 1L << terms[keyIdx].slot, probe(row))) {
 			int rows;
 			while ((rows = cursor.fill(batch, FILL_ROWS)) > 0) {
@@ -225,23 +232,25 @@ final class PayloadCursor implements RowCursor {
 	final RowState row;
 	final KeyedMatches payloads;
 	final int[] payloadSlots;
+	private final Term[] boundConstants;
 	final NativeBooleanFilter filter;
 	int nextEntry;
 	int activeMark = -1;
 	boolean matched;
 	boolean nullEmitted;
 
-	PayloadCursor(RowState row, KeyedMatches payloads, int head, int[] payloadSlots,
+	PayloadCursor(RowState row, KeyedMatches payloads, int head, int[] payloadSlots, Term[] boundConstants,
 			NativeBooleanFilter filter) {
 		this.row = row;
 		this.payloads = payloads;
 		this.nextEntry = head;
 		this.payloadSlots = payloadSlots;
+		this.boundConstants = boundConstants;
 		this.filter = filter;
 	}
 
 	static PayloadCursor miss(RowState row) {
-		return new PayloadCursor(row, null, 0, new int[0], null);
+		return new PayloadCursor(row, null, 0, new int[0], new Term[0], null);
 	}
 
 	@Override
@@ -268,6 +277,11 @@ final class PayloadCursor implements RowCursor {
 	boolean bind(int entry) {
 		for (int i = 0; i < payloadSlots.length; i++) {
 			if (!row.bind(payloadSlots[i], payloads.payload(entry, i))) {
+				return false;
+			}
+		}
+		for (Term term : boundConstants) {
+			if (!row.bindOrCheckTerm(term.slot, term.constant)) {
 				return false;
 			}
 		}

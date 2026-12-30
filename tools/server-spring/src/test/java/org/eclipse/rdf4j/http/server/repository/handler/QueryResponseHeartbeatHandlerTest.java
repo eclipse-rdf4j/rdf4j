@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -35,8 +36,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.common.lang.FileFormat;
+import org.eclipse.rdf4j.common.lang.service.FileFormatServiceRegistry;
 import org.eclipse.rdf4j.http.client.QueryRequestContext;
 import org.eclipse.rdf4j.http.protocol.Protocol;
+import org.eclipse.rdf4j.http.server.ClientHTTPException;
 import org.eclipse.rdf4j.http.server.ServerHTTPException;
 import org.eclipse.rdf4j.http.server.repository.QueryResultView;
 import org.eclipse.rdf4j.http.server.repository.resolver.RepositoryResolver;
@@ -49,6 +53,7 @@ import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriterRegistry;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.http.HTTPRepository;
 import org.junit.jupiter.api.Assumptions;
@@ -128,6 +133,62 @@ class QueryResponseHeartbeatHandlerTest {
 			render(modelAndView, request, response);
 			assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_OK);
 			assertThat(response.getContentAsString()).startsWith("{").contains("urn:row").doesNotContain("\0");
+		} finally {
+			handler.shutdown();
+		}
+	}
+
+	@Test
+	void heartbeatNegotiatesTheResultFormatOnlyOnce() throws Exception {
+		RepositoryResolver resolver = mock(RepositoryResolver.class);
+		MockHttpServletRequest request = newQueryRequest();
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		mockQueryResult(resolver, request, singleRowResult());
+		var registry = spy(new TupleQueryResultWriterRegistry());
+		DefaultQueryRequestHandler handler = new DefaultQueryRequestHandler(resolver) {
+			@Override
+			protected TupleQueryResultWriterRegistry getResultWriterFor(Query query) {
+				return registry;
+			}
+		};
+
+		try {
+			ModelAndView model = handler.handleQueryRequest(request, RequestMethod.POST, response);
+			assertThat(model.getModel()).containsKey(QueryResultView.RESPONSE_HEARTBEAT_KEY);
+			render(model, request, response);
+			assertThat(response.getHeader("Vary")).contains("Accept");
+			assertThat(response.getContentAsString().stripLeading()).startsWith("{").contains("urn:row");
+			verify(registry).getFileFormatForMIMEType("application/sparql-results+json");
+		} finally {
+			handler.shutdown();
+		}
+	}
+
+	@Test
+	void modelHookNegotiatesSeparatelyForAnotherResponse() throws Exception {
+		RepositoryResolver resolver = mock(RepositoryResolver.class);
+		MockHttpServletRequest request = newQueryRequest();
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		MockHttpServletResponse other = new MockHttpServletResponse();
+		mockQueryResult(resolver, request, singleRowResult());
+		DefaultQueryRequestHandler handler = new DefaultQueryRequestHandler(resolver) {
+			@Override
+			protected ModelAndView getModelAndView(HttpServletRequest req, HttpServletResponse res, boolean headersOnly,
+					RepositoryConnection connection, View view, Object result,
+					FileFormatServiceRegistry<? extends FileFormat, ?> registry) throws ClientHTTPException {
+				var model = super.getModelAndView(req, res, headersOnly, connection, view, result, registry);
+				var alternate = super.getModelAndView(req, other, headersOnly, connection, view, result, registry);
+				return model.addObject("alternateFactory", alternate.getModel().get(QueryResultView.FACTORY_KEY));
+			}
+		};
+
+		try {
+			ModelAndView model = handler.handleQueryRequest(request, RequestMethod.POST, response);
+			render(model, request, response);
+			assertThat(model.getModel().get("alternateFactory"))
+					.isSameAs(model.getModel().get(QueryResultView.FACTORY_KEY));
+			assertThat(other.getHeader("Vary")).isEqualTo("Accept");
+			assertThat(response.getContentAsString()).contains("urn:row");
 		} finally {
 			handler.shutdown();
 		}

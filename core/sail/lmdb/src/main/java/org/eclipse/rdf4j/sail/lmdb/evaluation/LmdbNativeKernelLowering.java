@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.safeResourceId;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -29,8 +30,6 @@ import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
-import org.eclipse.rdf4j.model.Literal;
-import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -38,8 +37,12 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
@@ -159,7 +162,7 @@ final class LmdbNativeKernelLowering {
 	static final String SCAN_SOURCES_PROPERTY = "rdf4j.lmdb.janinoCodegen.scanSources";
 
 	static boolean scanSourcesEnabled() {
-		return Boolean.parseBoolean(System.getProperty(SCAN_SOURCES_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoScanSources();
 	}
 
 	/**
@@ -186,7 +189,7 @@ final class LmdbNativeKernelLowering {
 	static final String UNION_SOURCES_PROPERTY = "rdf4j.lmdb.janinoCodegen.unionSources";
 
 	static boolean unionSourcesEnabled() {
-		return Boolean.parseBoolean(System.getProperty(UNION_SOURCES_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoUnionSources();
 	}
 
 	/**
@@ -198,7 +201,7 @@ final class LmdbNativeKernelLowering {
 	static final String PLAN_BRIDGE_PROPERTY = "rdf4j.lmdb.janinoCodegen.planBridge";
 
 	static boolean planBridgeEnabled() {
-		return Boolean.parseBoolean(System.getProperty(PLAN_BRIDGE_PROPERTY, "false"));
+		return LmdbRuntimeProperties.active().janinoPlanBridge();
 	}
 
 	/**
@@ -209,7 +212,7 @@ final class LmdbNativeKernelLowering {
 	static final String DISTINCT_NUMERIC_PROPERTY = "rdf4j.lmdb.janinoCodegen.distinctNumericAggregates";
 
 	static boolean distinctNumericAggregatesEnabled() {
-		return Boolean.parseBoolean(System.getProperty(DISTINCT_NUMERIC_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoDistinctNumericAggregates();
 	}
 
 	/**
@@ -222,7 +225,7 @@ final class LmdbNativeKernelLowering {
 	static final String HAVING_SINK_PROPERTY = "rdf4j.lmdb.irAggregate.having.enabled";
 
 	static boolean havingSinkEnabled() {
-		return Boolean.parseBoolean(System.getProperty(HAVING_SINK_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().irAggregateHavingEnabled();
 	}
 
 	/** HAVING guards sunk into an aggregate kernel terminal (M7 witness). */
@@ -237,7 +240,7 @@ final class LmdbNativeKernelLowering {
 	static final String BIND_HOOK_PROPERTY = "rdf4j.lmdb.janinoCodegen.bindHooks";
 
 	static boolean bindHooksEnabled() {
-		return Boolean.parseBoolean(System.getProperty(BIND_HOOK_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoBindHooks();
 	}
 
 	/** Computed BIND copies lowered through the bind-hook seam (M7 witness; constant folds do not count). */
@@ -252,7 +255,7 @@ final class LmdbNativeKernelLowering {
 	static final String CONTEXT_COLUMNS_PROPERTY = "rdf4j.lmdb.janinoCodegen.contextColumns";
 
 	static boolean contextColumnsEnabled() {
-		return Boolean.parseBoolean(System.getProperty(CONTEXT_COLUMNS_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoContextColumns();
 	}
 
 	/** Context-bearing producers lowered against adjacency views (M7 witness). */
@@ -269,7 +272,7 @@ final class LmdbNativeKernelLowering {
 	static final String OUTPUT_MODS_PROPERTY = "rdf4j.lmdb.janinoCodegen.outputMods";
 
 	static boolean outputModsEnabled() {
-		return Boolean.parseBoolean(System.getProperty(OUTPUT_MODS_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoOutputMods();
 	}
 
 	/** Row kernels whose terminal took the consumer's ORDER/LIMIT/OFFSET mods (M7 witness). */
@@ -285,7 +288,7 @@ final class LmdbNativeKernelLowering {
 	static final String HASH_JOIN_PROPERTY = "rdf4j.lmdb.janinoCodegen.hashJoin";
 
 	static boolean hashJoinKernelEnabled() {
-		return Boolean.parseBoolean(System.getProperty(HASH_JOIN_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoHashJoin();
 	}
 
 	/**
@@ -391,7 +394,7 @@ final class LmdbNativeKernelLowering {
 	static final String WCOJ_KERNEL_PROPERTY = "rdf4j.lmdb.janinoCodegen.wcoj";
 
 	static boolean wcojKernelEnabled() {
-		return Boolean.parseBoolean(System.getProperty(WCOJ_KERNEL_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoWcoj();
 	}
 
 	/** Simple-cycle cores lowered through the kernel Intersect seam (M9 witness). */
@@ -406,7 +409,7 @@ final class LmdbNativeKernelLowering {
 	static final String ROW_EXISTS_PROPERTY = "rdf4j.lmdb.janinoCodegen.rowExists";
 
 	static boolean rowExistsEnabled() {
-		return Boolean.parseBoolean(System.getProperty(ROW_EXISTS_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoRowExists();
 	}
 
 	/** Row-rung sticky EXISTS filters lowered to in-kernel witnesses (M10 witness). */
@@ -427,7 +430,7 @@ final class LmdbNativeKernelLowering {
 	static final String AGG_RESIDUAL_PROPERTY = "rdf4j.lmdb.janinoCodegen.aggResidual";
 
 	static boolean aggResidualEnabled() {
-		return Boolean.parseBoolean(System.getProperty(AGG_RESIDUAL_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoAggResidual();
 	}
 
 	/** Aggregate-rung filters kept in-kernel through the residual tier (M10 witness). */
@@ -442,14 +445,14 @@ final class LmdbNativeKernelLowering {
 	static final String MIXED_BINDING_PROPERTY = "rdf4j.lmdb.janinoCodegen.mixedBinding";
 
 	static boolean mixedBindingEnabled() {
-		return Boolean.parseBoolean(System.getProperty(MIXED_BINDING_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoMixedBinding();
 	}
 
 	/** Kill switch for the distinct dead-value demotion (keys-only {@code EnumerateAdjKeys} under DISTINCT). */
 	static final String DISTINCT_DEAD_VALUE_DEMOTION_PROPERTY = "rdf4j.lmdb.janinoCodegen.distinctDeadValueDemotion";
 
 	static boolean distinctDeadValueDemotionEnabled() {
-		return Boolean.parseBoolean(System.getProperty(DISTINCT_DEAD_VALUE_DEMOTION_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoDistinctDeadValueDemotion();
 	}
 
 	/** Patterns lowered as scans because exactly their predicate's views were unavailable (M10 witness). */
@@ -624,9 +627,9 @@ final class LmdbNativeKernelLowering {
 		}
 		// OPTIONAL chains nest left-deep: LeftJoin(LeftJoin(core, r1), r2) applies r1 then r2 — peel arms in
 		// application order, along with any FilterPlan wrappers (group-level filters over the optional vars),
-		// which degrade through the ordinary three tiers (plan 22, M3).
-		List<SlotPlan> optionalArms = new ArrayList<>(0);
-		List<MaskedFilter> outerFilters = new ArrayList<>(0);
+		// which degrade through the ordinary three tiers (plan 22, M3). A filter keeps its place between the arms:
+		// one that r1's group owns must not see a value that only r2 supplies.
+		ArrayDeque<ChainStep> steps = new ArrayDeque<>(0);
 		SlotPlan core = arg;
 		while (SlotPlan.encounterOrderReplaySafe(arg)) {
 			if (core instanceof LeftJoinPlan) {
@@ -650,18 +653,22 @@ final class LmdbNativeKernelLowering {
 					// list. Leave the complete subtree for Builder.lowerJoinOperand.
 					break;
 				}
-				optionalArms.add(0, leftJoin.right);
+				steps.addFirst(new ChainStep(leftJoin.right, null));
 				core = leftJoin.left;
 			} else if (core instanceof FilterPlan) {
 				FilterPlan filterPlan = (FilterPlan) core;
-				outerFilters.add(new MaskedFilter(filterPlan.filter, filterPlan.filterMask));
+				steps.addFirst(new ChainStep(null, new MaskedFilter(filterPlan.filter, filterPlan.filterMask)));
 				core = filterPlan.arg;
 			} else {
 				break;
 			}
 		}
-		return lowerRowCore(arg, core, optionalArms, outerFilters, row, declineTarget, preferScans, scanPredicates,
-				scanVariablePredicates, suppressHash, schedule, accesses);
+		return lowerRowCore(arg, core, steps, row, declineTarget, preferScans, scanPredicates, scanVariablePredicates,
+				suppressHash, schedule, accesses);
+	}
+
+	/** One operator above the core of a root OPTIONAL chain: an OPTIONAL arm or a group filter, never both. */
+	private record ChainStep(SlotPlan optionalArm, MaskedFilter filter) {
 	}
 
 	/**
@@ -691,11 +698,6 @@ final class LmdbNativeKernelLowering {
 			outerFilters.add(new MaskedFilter(filterPlan.filter, filterPlan.filterMask));
 			core = filterPlan.arg;
 		}
-		if (core instanceof LeftJoinPlan) {
-			// v1 boundary: OPTIONAL introduces maybe-null key columns whose grouping story is not yet proven.
-			declineDistinct(declineTarget, "distinct-sink:optional");
-			return null;
-		}
 		long retained = 0L;
 		for (int slot : distinctSlots) {
 			if (slot >= 0 && slot < 64) {
@@ -710,7 +712,12 @@ final class LmdbNativeKernelLowering {
 		builder.preferScans = preferScans;
 		builder.scanPredicates = scanPredicates;
 		builder.scanVariablePredicates = scanVariablePredicates;
-		builder.distinctRetainedMask = retained;
+		// Only prune a complete flat join. A nested arm can produce a slot needed by a later sibling,
+		// an OPTIONAL condition, or an enclosing filter even if it is absent from the final key.
+		if (core instanceof MultiJoinPlan join && outerFilters.isEmpty()
+				&& Arrays.stream(join.children).allMatch(child -> child instanceof PatternPlan)) {
+			builder.distinctRetainedMask = retained;
+		}
 		List<MaskedFilter> coreFilters = new ArrayList<>(0);
 		if (!builder.lowerJoinOperand(core, coreFilters, row)) {
 			declineDistinct(declineTarget, builder.reason);
@@ -842,7 +849,7 @@ final class LmdbNativeKernelLowering {
 	 * {@code PATH_IR_KERNEL} would double-count in the decline census. Debug visibility only.
 	 */
 	private static void declineQuiet(String reason) {
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[ir-lowering] quiet decline: " + reason);
 		}
 	}
@@ -878,13 +885,13 @@ final class LmdbNativeKernelLowering {
 			return null;
 		}
 		List<LmdbNativeKernelIr.Node> pipeline = new ArrayList<>(lowered.kernel.pipeline);
-		for (LmdbNativeKernelIr.Node node : pipeline) {
-			if (node instanceof LmdbNativeKernelIr.LeftProbe || node instanceof LmdbNativeKernelIr.LeftGroup
-					|| node instanceof LmdbNativeKernelIr.Union || node instanceof LmdbNativeKernelIr.PathExpand) {
-				declineDistinct(declineTarget, "distinct-sink:node:" + node.getClass().getSimpleName());
-				return null;
-			}
-		}
+		// A branch can restart its key stream or leave a projected slot UNKNOWN. Use the full tuple
+		// deduplicator across all arms. No prefix or local uniqueness proof crosses this boundary.
+		boolean branched = pipeline.stream()
+				.anyMatch(node -> node instanceof LmdbNativeKernelIr.LeftProbe
+						|| node instanceof LmdbNativeKernelIr.LeftGroup || node instanceof LmdbNativeKernelIr.Union
+						|| node instanceof LmdbNativeKernelIr.LexicalFrameLeftJoin
+						|| node instanceof LmdbNativeKernelIr.PathExpand);
 		for (int i = 0; i < pipeline.size(); i++) {
 			if (pipeline.get(i) instanceof LmdbNativeKernelIr.ProbeClose) {
 				LmdbNativeKernelIr.ProbeClose close = (LmdbNativeKernelIr.ProbeClose) pipeline.get(i);
@@ -928,7 +935,7 @@ final class LmdbNativeKernelLowering {
 		// bound view that guarantees non-empty runs — a zero-run key would otherwise become a phantom witness, which
 		// the rebuilt AdjacencyRequest enforces at bind time via keysImplyNonEmptyRuns().
 		LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests = bindings.adjacencies;
-		if (distinctDeadValueDemotionEnabled()) {
+		if (!branched && distinctDeadValueDemotionEnabled()) {
 			for (int i = 0; i < pipeline.size(); i++) {
 				if (!(pipeline.get(i) instanceof LmdbNativeKernelIr.EnumerateAdjKeys)) {
 					continue;
@@ -966,7 +973,7 @@ final class LmdbNativeKernelLowering {
 		// themselves. Non-looping nodes (guards, Exists, semi ProbeClose, single-row seeds, alias copies) do not
 		// affect grouping.
 		List<Integer> aligned = new ArrayList<>();
-		boolean chain = true;
+		boolean chain = !branched;
 		for (LmdbNativeKernelIr.Node node : pipeline) {
 			int[] loopCols;
 			boolean[] uniqueCols;
@@ -1343,7 +1350,7 @@ final class LmdbNativeKernelLowering {
 			AggregateSpec[] aggregates) {
 		if (row.encounterOrderRequired || groupSlots.length == 0 || aggregates.length == 0
 				|| !LmdbNativeFactorRows.enabled()
-				|| "false".equals(System.getProperty("rdf4j.lmdb.janinoCodegen.weightedComputedGroups", "true"))
+				|| !LmdbRuntimeProperties.active().janinoWeightedComputedGroups()
 				|| !LmdbWildcardPredicateBatch.weightedProjectionCandidate(arg)
 				|| !NativeGroupIteration.containsComputedValueCopy(arg)) {
 			return false;
@@ -1546,19 +1553,7 @@ final class LmdbNativeKernelLowering {
 	}
 
 	private static Long exactIntegerConstant(ValueExpr expr) {
-		if (!(expr instanceof ValueConstant) || !(((ValueConstant) expr).getValue() instanceof Literal)) {
-			return null;
-		}
-		Literal literal = (Literal) ((ValueConstant) expr).getValue();
-		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (datatype == null || !datatype.isIntegerDatatype()) {
-			return null;
-		}
-		try {
-			return literal.integerValue().longValueExact();
-		} catch (ArithmeticException | IllegalArgumentException ignored) {
-			return null;
-		}
+		return expr instanceof ValueConstant ? LmdbNativeScalarExpressionCompiler.exactLongIntegerConstant(expr) : null;
 	}
 
 	private static Compare.CompareOp reverseCompare(Compare.CompareOp op) {
@@ -1637,8 +1632,8 @@ final class LmdbNativeKernelLowering {
 		// lowering for workload-specific verification. Filter order is unchanged.
 		// A failed speculative lowering is discarded, not partly committed to the fallback builder.
 		if (countsOnly && arg instanceof FilterPlan
-				&& Boolean.getBoolean(LmdbNativeKernelIr.FACTOR_GUARD_PEELING_PROPERTY)
-				&& !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_PLAN_PROPERTY))) {
+				&& LmdbRuntimeProperties.active().janinoFactorGuardPeeling()
+				&& LmdbRuntimeProperties.active().janinoFactorPlans()) {
 			List<FilterPlan> filters = new ArrayList<>();
 			SlotPlan core = arg;
 			long demanded = requiredMask;
@@ -1707,10 +1702,10 @@ final class LmdbNativeKernelLowering {
 	 * Filters keep this rung's three-tier treatment (id, hook, then residual re-applied by the row cursor) rather than
 	 * the aggregate rung's strict one, so a filter still never causes a decline here.
 	 */
-	private static Lowered lowerRowCore(SlotPlan original, SlotPlan core, List<SlotPlan> optionalArms,
-			List<MaskedFilter> outerFilters, RowState row, TupleExpr declineTarget, boolean preferScans,
-			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash,
-			LmdbNativeHashJoin.KernelSchedule schedule, AccessAssignment accesses) {
+	private static Lowered lowerRowCore(SlotPlan original, SlotPlan core, ArrayDeque<ChainStep> steps, RowState row,
+			TupleExpr declineTarget, boolean preferScans, java.util.Set<Long> scanPredicates,
+			boolean scanVariablePredicates, boolean suppressHash, LmdbNativeHashJoin.KernelSchedule schedule,
+			AccessAssignment accesses) {
 		Builder builder = new Builder(row, "");
 		builder.accesses = accesses;
 		builder.preferScans = preferScans;
@@ -1725,16 +1720,26 @@ final class LmdbNativeKernelLowering {
 		if (builder.joinOperands == 0) {
 			return rowDeclineOrBridge(original, row, declineTarget, "no-children");
 		}
-		for (SlotPlan arm : optionalArms) {
-			if (!builder.lowerOptionalArm(arm)) {
-				return rowDeclineOrBridge(original, row, declineTarget, builder.reason);
-			}
-		}
 		for (MaskedFilter masked : coreFilters) {
 			builder.lowerFilter(masked);
 		}
-		for (MaskedFilter masked : outerFilters) {
-			builder.lowerFilter(masked);
+		long residualReads = 0L;
+		for (ChainStep step : steps) {
+			if (step.optionalArm != null) {
+				if ((residualReads & step.optionalArm.producedMask()) != 0L) {
+					// A residual filter runs on the finished row, where this arm may have bound what it reads.
+					return rowDeclineOrBridge(original, row, declineTarget, "residual-filter-before-optional");
+				}
+				if (!builder.lowerOptionalArm(step.optionalArm)) {
+					return rowDeclineOrBridge(original, row, declineTarget, builder.reason);
+				}
+				continue;
+			}
+			int residuals = builder.residualFilters.size();
+			builder.lowerFilter(step.filter);
+			if (builder.residualFilters.size() > residuals) {
+				residualReads |= step.filter.mask & ~builder.availableBindings();
+			}
 		}
 		Lowered lowered = builder.build();
 		if (lowered == null) {
@@ -1824,7 +1829,7 @@ final class LmdbNativeKernelLowering {
 	}
 
 	private static void decline(TupleExpr declineTarget, String reason) {
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[ir-lowering] decline: " + reason);
 		}
 		LmdbNativeAttemptMetrics.recordDecline(declineTarget, LmdbNativeAttemptMetrics.PATH_IR_KERNEL, reason);
@@ -1840,8 +1845,10 @@ final class LmdbNativeKernelLowering {
 		final RowState row;
 		private AccessAssignment accesses = AccessAssignment.EMPTY;
 		final long entryMask;
-		/** Entry/outer slots hidden while a lexical-frame OPTIONAL lowers both arms. */
+		/** Outer values hidden while a lexical-frame OPTIONAL lowers both arms, until an arm binds the slot itself. */
 		long hiddenSlotMask;
+		/** Outer slots outside the scope of the EXISTS being lowered, whether or not they have a column. */
+		private long witnessHiddenSlotMask;
 		/**
 		 * Prefix for decline reasons raised in code both rungs share ({@code "agg:"} for the aggregate rung, empty for
 		 * the row rung), so the census attributes a decline to the rung that actually raised it. Reasons raised only on
@@ -1879,9 +1886,13 @@ final class LmdbNativeKernelLowering {
 		final List<LmdbNativeKernelBindings.DomainRequest> keyDomains = new ArrayList<>();
 		final List<LmdbNativeKernelBindings.PlanRequest> planRequests = new ArrayList<>();
 
+		private long visibleEntryMask() {
+			return entryMask & ~hiddenSlotMask & ~witnessHiddenSlotMask;
+		}
+
 		private boolean slotFresh(int slot) {
 			return slot >= 0 && slot < slotColumn.length
-					&& ((entryMask & ~hiddenSlotMask) >>> slot & 1L) == 0L
+					&& (visibleEntryMask() >>> slot & 1L) == 0L
 					&& slotColumn[slot] < 0;
 		}
 
@@ -1926,9 +1937,10 @@ final class LmdbNativeKernelLowering {
 
 		/**
 		 * Restores every binding produced by a physical constant-slot pattern immediately after that producer. A live
-		 * column is checked before being overwritten; an entry or nullable column is materialized into the same native
-		 * column contract used by entry compatibility lowering. The UNKNOWN value accepted by FilterEntryCompatible is
-		 * intentional: a fresh or NULL-extended slot becomes the requested constant on a matching producer row.
+		 * column that always has a value is only checked; an entry or nullable column is materialized into the same
+		 * native column contract used by entry compatibility lowering. The UNKNOWN value accepted by
+		 * FilterEntryCompatible is intentional: a fresh or NULL-extended slot becomes the requested constant on a
+		 * matching producer row.
 		 */
 		private boolean appendPhysicalBindings(PhysicalPattern physical, boolean assured) {
 			for (int i = 0; i < physical.constantSlots.length; i++) {
@@ -1938,6 +1950,17 @@ final class LmdbNativeKernelLowering {
 					return false;
 				}
 				Operand existing = slotOperand(slot);
+				int constant = constantIndex(physical.constantIds[i]);
+				if (assured) {
+					assuredMask |= 1L << slot;
+				}
+				if (existing != null && existing.kind == Operand.COL && !operandMaybeNull(existing)) {
+					// The variable always has a value here, so the pattern can only test it. Writing the equal constant
+					// back would make an enclosing UNION or OPTIONAL arm look like the producer of the caller's column.
+					currentDepthNodes()
+							.add(new LmdbNativeKernelIr.FilterCompareId(false, existing, Operand.constant(constant)));
+					continue;
+				}
 				int column = slotColumn[slot];
 				if (column < 0) {
 					column = newColumn(slot);
@@ -1945,12 +1968,8 @@ final class LmdbNativeKernelLowering {
 				if (existing != null && (existing.kind != Operand.COL || existing.index != column)) {
 					currentDepthNodes().add(new LmdbNativeKernelIr.BindAlias(existing, column));
 				}
-				int constant = constantIndex(physical.constantIds[i]);
 				currentDepthNodes().add(new LmdbNativeKernelIr.FilterEntryCompatible(Operand.col(column), constant));
 				currentDepthNodes().add(new LmdbNativeKernelIr.BindAlias(Operand.constant(constant), column));
-				if (assured) {
-					assuredMask |= 1L << slot;
-				}
 			}
 			return true;
 		}
@@ -1970,20 +1989,20 @@ final class LmdbNativeKernelLowering {
 					reason = reasonPrefix + "witness-constant-slot-nullable";
 					return false;
 				}
+				int constant = constantIndex(physical.constantIds[i]);
+				if (existing != null && !operandMaybeNull(existing)) {
+					// An outer value is read-only for the witness, and a value from an earlier witness pattern belongs
+					// to that pattern. Compatibility with either is an equality predicate, not a bind.
+					pipeline.add(new LmdbNativeKernelIr.FilterCompareId(false, existing, Operand.constant(constant)));
+					continue;
+				}
 				if (existing == null) {
 					int column = scratchColumn();
 					witnessCols.put(slot, column);
 					existing = Operand.col(column);
 				}
-				int constant = constantIndex(physical.constantIds[i]);
-				if (witnessCols.containsKey(slot)) {
-					pipeline.add(new LmdbNativeKernelIr.FilterEntryCompatible(existing, constant));
-					pipeline.add(new LmdbNativeKernelIr.BindAlias(Operand.constant(constant), existing.index));
-				} else {
-					// An outer value is read-only for the witness. Its compatibility is an equality predicate, not a
-					// bind.
-					pipeline.add(new LmdbNativeKernelIr.FilterCompareId(false, existing, Operand.constant(constant)));
-				}
+				pipeline.add(new LmdbNativeKernelIr.FilterEntryCompatible(existing, constant));
+				pipeline.add(new LmdbNativeKernelIr.BindAlias(Operand.constant(constant), existing.index));
 			}
 			return true;
 		}
@@ -2070,7 +2089,7 @@ final class LmdbNativeKernelLowering {
 			// An entry binding normally lives outside the mutable kernel columns. If this OPTIONAL arm can write the
 			// same variable (constant-slot patterns do this after checking compatibility), materialize the caller value
 			// before entering the arm so LeftGroup can restore it when the arm has no surviving row.
-			long entryBindingsWrittenByArm = arm.producedMask() & entryMask & ~hiddenSlotMask;
+			long entryBindingsWrittenByArm = arm.producedMask() & visibleEntryMask();
 			while (entryBindingsWrittenByArm != 0L) {
 				int slot = Long.numberOfTrailingZeros(entryBindingsWrittenByArm);
 				entryBindingsWrittenByArm &= entryBindingsWrittenByArm - 1L;
@@ -2084,6 +2103,8 @@ final class LmdbNativeKernelLowering {
 				}
 			}
 			int[] columnsBefore = slotColumn.clone();
+			int[] depthsBefore = slotColumnDepth.clone();
+			long nullableBefore = optionalColMask;
 			long assuredBefore = assuredMask;
 			// Give the arm a lexical depth even when its first operation is only a guard over an outer column. This
 			// makes that guard harvestable instead of letting it escape beside the outer producer.
@@ -2113,9 +2134,9 @@ final class LmdbNativeKernelLowering {
 			for (int slot = 0; slot < slotColumn.length; slot++) {
 				if (columnsBefore[slot] < 0 && slotColumn[slot] >= 0) {
 					optionalColMask |= 1L << slotColumn[slot];
-					slotColumnDepth[slot] = homeDepth;
 				}
 			}
+			publishHarvestedDepths(columnsBefore, depthsBefore, nullableBefore, homeDepth);
 			assuredMask = assuredBefore;
 			BitSet inheritedColumns = new BitSet();
 			for (int column : columnsBefore) {
@@ -2126,6 +2147,50 @@ final class LmdbNativeKernelLowering {
 			LeftGroup group = leftGroupWithFrame(armNodes, inheritedColumns);
 			nodesPerDepth.get(homeDepth).add(traceOptional(arm, -1, group));
 			return true;
+		}
+
+		/**
+		 * Moves every slot that a harvested arm touched to a depth that still exists. A container hands its caller's
+		 * columns back, so a column that already had a value keeps the depth of its own producer; one that could be
+		 * unbound may have received its value from the arm, which makes the container its last producer.
+		 */
+		private void publishHarvestedDepths(int[] columnsBefore, int[] depthsBefore, long nullableBefore,
+				int homeDepth) {
+			for (int slot = 0; slot < slotColumn.length; slot++) {
+				if (slotColumn[slot] < 0 || slotColumnDepth[slot] <= homeDepth) {
+					continue;
+				}
+				boolean inheritedValue = columnsBefore[slot] >= 0
+						&& (nullableBefore >>> columnsBefore[slot] & 1L) == 0L;
+				slotColumnDepth[slot] = inheritedValue ? depthsBefore[slot] : homeDepth;
+			}
+		}
+
+		/**
+		 * UNION and lexical OPTIONAL clear every column their arms report as produced, so an arm may only test a column
+		 * of its caller, except for those the container restores itself. A slot bound at entry is always read from the
+		 * entry row, never from its column.
+		 */
+		private boolean keepsInheritedColumns(List<Node> arm, int[] columnsBefore, int[] restoredColumns) {
+			BitSet written = producedColumns(arm);
+			for (int column : restoredColumns) {
+				written.clear(column);
+			}
+			for (int slot = 0; slot < columnsBefore.length; slot++) {
+				if (columnsBefore[slot] >= 0 && written.get(columnsBefore[slot])
+						&& (visibleEntryMask() >>> slot & 1L) == 0L) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private static BitSet producedColumns(List<Node> nodes) {
+			BitSet columns = new BitSet();
+			for (Node node : nodes) {
+				node.produced(columns);
+			}
+			return columns;
 		}
 
 		private LeftGroup traceOptional(SlotPlan arm, int adjacency, LeftGroup group) {
@@ -2149,8 +2214,18 @@ final class LmdbNativeKernelLowering {
 		private boolean lowerLexicalFrameLeftJoin(LeftJoinPlan leftJoin, List<MaskedFilter> enclosingFilters,
 				RowState row) {
 			int[] candidateSlots = leftJoin.lexicalProblemSlots;
+			for (int slot : candidateSlots) {
+				Operand saved = slotOperand(slot);
+				if (saved != null && operandMaybeNull(saved)) {
+					// Only rows that arrive with a value hide it; on the others the OPTIONAL itself binds the variable.
+					// The container restores the caller's columns unconditionally, so that per-row choice stays with
+					// the native cursor.
+					return lowerNativeOperator(leftJoin);
+				}
+			}
 			int[] activeSlots = new int[candidateSlots.length];
 			int[] problemCols = new int[candidateSlots.length];
+			List<Node> entryCopies = new ArrayList<>(0);
 			int active = 0;
 			for (int slot : candidateSlots) {
 				Operand saved = slotOperand(slot);
@@ -2161,10 +2236,11 @@ final class LmdbNativeKernelLowering {
 				if (saved.kind == Operand.COL) {
 					column = saved.index;
 				} else {
-					// Entry operands are immutable. Materialize once into a column the lexical container can save,
-					// clear and restore just like a value produced by an enclosing pipeline.
+					// Entry operands are immutable. Materialize into a column the lexical container can save, clear and
+					// restore just like a value produced by an enclosing pipeline. The copy stays directly before the
+					// container: an enclosing UNION clears this column before each arm if another arm writes it.
 					column = newColumn(slot);
-					entryDepthFilters.add(new LmdbNativeKernelIr.BindAlias(saved, column));
+					entryCopies.add(new LmdbNativeKernelIr.BindAlias(saved, column));
 				}
 				activeSlots[active] = slot;
 				problemCols[active] = column;
@@ -2180,6 +2256,7 @@ final class LmdbNativeKernelLowering {
 			int branchBase = nodesPerDepth.size();
 			int[] columnsBefore = slotColumn.clone();
 			int[] depthsBefore = slotColumnDepth.clone();
+			long nullableBefore = optionalColMask;
 			long assuredBefore = assuredMask;
 			long previousHidden = hiddenSlotMask;
 			java.util.Map<Integer, Integer> previousPins = new java.util.HashMap<>(pinnedColumns);
@@ -2194,6 +2271,7 @@ final class LmdbNativeKernelLowering {
 					slotColumn[slot] = -1;
 					slotColumnDepth[slot] = -1;
 				}
+				assuredMask &= ~mask(activeSlots);
 
 				openDepth();
 				int leftMark = nodesPerDepth.size() - 1;
@@ -2215,6 +2293,7 @@ final class LmdbNativeKernelLowering {
 					reason = reasonPrefix + "lexical-left-empty";
 					return false;
 				}
+				publishHarvestedDepths(columnsBefore, depthsBefore, nullableBefore, homeDepth);
 				long assuredAfterLeft = assuredMask;
 				int[] columnsAfterLeft = slotColumn.clone();
 
@@ -2244,18 +2323,22 @@ final class LmdbNativeKernelLowering {
 					return false;
 				}
 
+				assert keepsInheritedColumns(leftNodes, columnsBefore, problemCols)
+						&& keepsInheritedColumns(rightNodes, columnsBefore, problemCols)
+						: "lexical OPTIONAL writes an outer column it does not restore";
 				for (int slot = 0; slot < slotColumn.length; slot++) {
 					if (columnsAfterLeft[slot] < 0 && slotColumn[slot] >= 0) {
 						optionalColMask |= 1L << slotColumn[slot];
-						slotColumnDepth[slot] = homeDepth;
 					}
 				}
+				publishHarvestedDepths(columnsBefore, depthsBefore, nullableBefore, homeDepth);
 				for (int i = 0; i < active; i++) {
 					int slot = activeSlots[i];
 					slotColumn[slot] = problemCols[i];
 					slotColumnDepth[slot] = depthsBefore[slot];
 				}
 				assuredMask = assuredAfterLeft | (assuredBefore & mask(activeSlots));
+				nodesPerDepth.get(homeDepth).addAll(entryCopies);
 				nodesPerDepth.get(homeDepth)
 						.add(new LmdbNativeKernelIr.LexicalFrameLeftJoin(leftNodes, rightNodes, problemCols));
 				completed = true;
@@ -2475,7 +2558,40 @@ final class LmdbNativeKernelLowering {
 			return wildcardRequests.size() - 1;
 		}
 
-		private LmdbNativeKernelBindings withVariablePredicateRequests(LmdbNativeKernelBindings bindings) {
+		private void restrictPredicates(List<Node> nodes, LmdbNativeKernelBindings bindings, int[] references) {
+			for (int i = 0; i < nodes.size(); i++) {
+				Node node = nodes.get(i);
+				if (node instanceof LmdbNativeKernelIr.EnumerateWildcard scan && references[scan.view] == 1) {
+					restrictPredicates(nodes, i, scan.view, scan.predicateCol, bindings);
+				} else if (node instanceof LmdbNativeKernelIr.EnumeratePredicates scan && scan.wildcard
+						&& references[scan.view] == 1) {
+					restrictPredicates(nodes, i, scan.view, scan.predicateCol, bindings);
+				} else if (node instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan && scan.wildcard
+						&& scan.runtimePredicate.kind == Operand.COL && references[scan.adjacency] == 1) {
+					restrictPredicates(nodes, i, scan.adjacency, scan.runtimePredicate.index, bindings);
+				}
+				for (var child : childRegions(node)) {
+					restrictPredicates(child, bindings, references);
+				}
+			}
+		}
+
+		private void restrictPredicates(List<Node> nodes, int producer, int view, int column,
+				LmdbNativeKernelBindings bindings) {
+			var domain = LmdbNativePredicateDomain.leading(nodes, producer + 1, column, bindings, row.source);
+			if (domain != LmdbNativePredicateDomain.ALL) {
+				var request = wildcardRequests.get(view);
+				wildcardRequests.set(view, new LmdbNativeKernelBindings.WildcardRequest(request.bySubject(), domain));
+			}
+		}
+
+		private LmdbNativeKernelBindings withVariablePredicateRequests(LmdbNativeKernelBindings bindings,
+				Kernel kernel) {
+			if (!wildcardRequests.isEmpty()) {
+				int[] references = new int[wildcardRequests.size()];
+				countOrientationViews(kernel.pipeline, new int[adjacencies.size()], references);
+				restrictPredicates(kernel.pipeline, bindings, references);
+			}
 			return bindings.withVariablePredicateRequests(
 					nodePredicateRequests.toArray(new LmdbNativeKernelBindings.NodePredicateRequest[0]),
 					dynamicRequests.toArray(new LmdbNativeKernelBindings.DynamicRequest[0]),
@@ -2506,10 +2622,10 @@ final class LmdbNativeKernelLowering {
 			if (slot < 0 || slot >= slotColumn.length) {
 				return null;
 			}
-			if ((hiddenSlotMask >>> slot & 1L) == 1L) {
+			if ((witnessHiddenSlotMask >>> slot & 1L) == 1L) {
 				return null;
 			}
-			if ((entryMask >>> slot & 1L) == 1L) {
+			if ((visibleEntryMask() >>> slot & 1L) == 1L) {
 				int index = entrySlotIds.indexOf(slot);
 				if (index < 0) {
 					entrySlotIds.add(slot);
@@ -2858,9 +2974,6 @@ final class LmdbNativeKernelLowering {
 		long availableBindings() {
 			long available = 0L;
 			for (int slot = 0; slot < slotColumn.length; slot++) {
-				if (((hiddenSlotMask >>> slot) & 1L) != 0L) {
-					continue;
-				}
 				if (((entryMask >>> slot) & 1L) == 0L && ((assuredMask >>> slot) & 1L) == 0L
 						&& slotColumn[slot] < 0) {
 					continue;
@@ -3005,6 +3118,8 @@ final class LmdbNativeKernelLowering {
 			int[] columnsBefore = slotColumn.clone();
 			int[] depthsBefore = slotColumnDepth.clone();
 			long assuredBefore = assuredMask;
+			long nullableBefore = optionalColMask;
+			long completedByAny = 0L;
 			long assuredInEveryBranch = -1L;
 			long producedByAny = 0L;
 			long producedByEvery = -1L;
@@ -3039,12 +3154,17 @@ final class LmdbNativeKernelLowering {
 					reason = reasonPrefix + "union-empty-branch";
 					return false;
 				}
+				assert keepsInheritedColumns(branch, columnsBefore, new int[0]) : "UNION branch writes an outer column";
 				branches.add(branch);
 				long branchProduced = 0L;
 				for (int slot = 0; slot < slotColumn.length; slot++) {
 					if (columnsBefore[slot] < 0 && slotColumn[slot] >= 0) {
 						branchProduced |= 1L << slot;
 						pinnedColumns.put(slot, slotColumn[slot]);
+					} else if (columnsBefore[slot] >= 0 && slotColumnDepth[slot] > homeDepth
+							&& (nullableBefore >>> columnsBefore[slot] & 1L) != 0L) {
+						// This branch binds a variable that an earlier OPTIONAL may have left unbound.
+						completedByAny |= 1L << slot;
 					}
 				}
 				producedByAny |= branchProduced;
@@ -3056,6 +3176,9 @@ final class LmdbNativeKernelLowering {
 			System.arraycopy(columnsBefore, 0, slotColumn, 0, slotColumn.length);
 			System.arraycopy(depthsBefore, 0, slotColumnDepth, 0, slotColumnDepth.length);
 			for (int slot = 0; slot < slotColumn.length; slot++) {
+				if ((completedByAny >>> slot & 1L) != 0L) {
+					slotColumnDepth[slot] = homeDepth;
+				}
 				if ((producedByAny >>> slot & 1L) == 0L) {
 					continue;
 				}
@@ -3646,6 +3769,11 @@ final class LmdbNativeKernelLowering {
 			// rows (gap-analysis B16).
 			if ((subject != null && operandMaybeNull(subject)) || (object != null && operandMaybeNull(object))) {
 				reason = reasonPrefix + "path-endpoint-maybe-null";
+				return false;
+			}
+			if (path.identity != null && (subject != null || object != null)) {
+				// PathExpand emits a known start without testing whether it is a node of the graph.
+				reason = reasonPrefix + "path-endpoint-graph-node";
 				return false;
 			}
 			if (subject != null && object == null && path.objSlot >= 0 && slotFresh(path.objSlot)) {
@@ -4313,7 +4441,8 @@ final class LmdbNativeKernelLowering {
 			if (lowerHookFilter(masked)) {
 				return;
 			}
-			if (lowerRowWitness(masked)) {
+			if (lowerRowWitness(masked) || masked.mask >= 0 && Long.bitCount(masked.mask) > MAX_HOOK_ARGS
+					&& lowerKernelResidual(masked)) {
 				return;
 			}
 			residualFilters.add(masked);
@@ -5378,12 +5507,12 @@ final class LmdbNativeKernelLowering {
 			}
 			if (filter instanceof ExistsFilter) {
 				ExistsFilter exists = (ExistsFilter) filter;
-				long previousHidden = hiddenSlotMask;
+				long previousHidden = witnessHiddenSlotMask;
 				try {
 					if (exists.retainedBindingNames != null) {
 						for (int slot = 0; slot < row.layout.slotNames().length; slot++) {
 							if (!exists.retainedBindingNames.contains(row.layout.slotName(slot))) {
-								hiddenSlotMask |= 1L << slot;
+								witnessHiddenSlotMask |= 1L << slot;
 							}
 						}
 					}
@@ -5394,7 +5523,7 @@ final class LmdbNativeKernelLowering {
 					}
 					return placeWitness(negated, pipeline, witnessCols);
 				} finally {
-					hiddenSlotMask = previousHidden;
+					witnessHiddenSlotMask = previousHidden;
 				}
 			}
 			if (filter instanceof BooleanCombinationFilter) {
@@ -5567,6 +5696,8 @@ final class LmdbNativeKernelLowering {
 			int outerDepth = witnessCols.outerDepth;
 			long assuredLocalInEveryBranch = -1L;
 			boolean nullableOuterCorrelation = witnessCols.nullableOuterCorrelation;
+			BitSet inheritedColumns = new BitSet();
+			witnessCols.values().forEach(inheritedColumns::set);
 			for (SlotPlan arm : new SlotPlan[] { union.left, union.right }) {
 				WitnessColumns branchColumns = new WitnessColumns(witnessCols);
 				List<Node> branch = new ArrayList<>();
@@ -5574,6 +5705,11 @@ final class LmdbNativeKernelLowering {
 					if (reason == null) {
 						reason = "agg:witness-union-empty-branch";
 					}
+					return false;
+				}
+				if (producedColumns(branch).intersects(inheritedColumns)) {
+					// Union clears every column its branches write, also one that an earlier witness pattern owns.
+					reason = "agg:witness-union-branch-writes-enclosing-column";
 					return false;
 				}
 				outerDepth = Math.max(outerDepth, branchColumns.outerDepth);
@@ -6577,7 +6713,12 @@ final class LmdbNativeKernelLowering {
 								: -1;
 				pipeline = orientReusableProducers(pipeline, columnCount, unionKey,
 						LmdbNativeWeightedPipeline.plainCounts(terminal));
-				pipeline = orientObjectExtrema(pipeline, terminal);
+				pipeline = orientObjectAggregates(pipeline, terminal);
+				// The orientation heuristic needs to see which operand has reusable scalar work. Only after that
+				// decision can we move a terminal-only expression into its SUM and remove the intermediate columns.
+				if (!bindHooks.isEmpty()) {
+					fuseLexicalSums(pipeline, groupCols, outputs);
+				}
 			}
 			Kernel semanticKernel = new Kernel(columnCount, pipeline, terminal);
 			List<Node> sipPipeline = new ArrayList<>(semanticKernel.pipeline);
@@ -6589,8 +6730,10 @@ final class LmdbNativeKernelLowering {
 				var aggregate = (LmdbNativeKernelIr.Aggregate) kernel.terminal;
 				for (int i = 0; i < outs.length; i++) {
 					if (aggregate.outputs[i].kind == LmdbNativeKernelIr.AGG_SUM) {
-						int producer = booleanIntegerBind(kernel, aggregate.outputs[i].col);
-						if (producer >= 0) {
+						var input = aggregate.outputs[i].lexicalInput;
+						int producer = input == null ? booleanIntegerBind(kernel, aggregate.outputs[i].col)
+								: input.bindId();
+						if (producer >= 0 && bindHooks.get(producer).booleanIntegerIds() != null) {
 							outs[i] = new LmdbNativeKernelBindings.AggOut(outs[i].spec, outs[i].encoding, producer);
 						}
 					}
@@ -6614,7 +6757,93 @@ final class LmdbNativeKernelLowering {
 					planRequests.toArray(new LmdbNativeKernelBindings.PlanRequest[0]),
 					new LmdbNativeKernelBindings.KernelGroupLayout(groupSlots.clone(), outs), hooksRequired,
 					distinctExpected, kernelResiduals.toArray(new MaskedFilter[0]));
-			return new Lowered(kernel, withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots())));
+			return new Lowered(kernel,
+					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel));
+		}
+
+		/**
+		 * Fold a pure unary BIND and its exact aliases only in a straight-line suffix. The scan/projection schedule
+		 * then sees the source column as the SUM input and supplies its multiplicity directly. Other aggregates, group
+		 * keys and any use outside this suffix must continue to see RDF IDs. In particular row reducers can replace the
+		 * worker terminal with an ordered input stream, so their caller excludes this rewrite.
+		 */
+		private void fuseLexicalSums(List<Node> pipeline, int[] groups, AggregateOutput[] outputs) {
+			for (int i = pipeline.size() - 1; i >= 0; i--) {
+				Node node = pipeline.get(i);
+				if (node instanceof BindAlias) {
+					continue;
+				}
+				if (!(node instanceof BindHook bind)) {
+					break;
+				}
+				var binding = bindHooks.get(bind.bindId);
+				if (binding.normalizesNullableInput()) {
+					continue;
+				}
+				if (bind.effectful || !binding.registerInput) {
+					break;
+				}
+				var recipe = binding.lexicalInteger();
+				if (recipe == null || bind.args.length != 1 || bind.args[0].kind != Operand.COL
+						|| binding.argSlots[0] != recipe.slot()
+						|| binding.scalarPlan().dependencyMask() != (1L << recipe.slot())) {
+					continue;
+				}
+				int source = bind.args[0].index;
+				BitSet aliases = lexicalAliases(pipeline, i, source, bind.dstCol);
+				if (aliases == null || !consumedOnlyBySums(aliases, groups, outputs)) {
+					continue;
+				}
+				var input = new LmdbNativeKernelIr.LexicalInput(bind.bindId, recipe.kind());
+				for (int channel = 0; channel < outputs.length; channel++) {
+					if (outputs[channel].col >= 0 && aliases.get(outputs[channel].col)) {
+						outputs[channel] = AggregateOutput.lexicalSum(source, input);
+					}
+				}
+				for (int j = pipeline.size() - 1; j >= i; j--) {
+					Node step = pipeline.get(j);
+					if (aliases.get(step instanceof BindAlias alias ? alias.dstCol : ((BindHook) step).dstCol)) {
+						pipeline.remove(j);
+					}
+				}
+			}
+		}
+
+		private BitSet lexicalAliases(List<Node> pipeline, int index, int source, int target) {
+			BitSet aliases = new BitSet();
+			aliases.set(target);
+			for (int i = index + 1; i < pipeline.size(); i++) {
+				Node step = pipeline.get(i);
+				int dest = step instanceof BindAlias alias ? alias.dstCol : ((BindHook) step).dstCol;
+				if (dest == source || aliases.get(dest)) {
+					return null;
+				}
+				if (Kernel.readsColumns(step, aliases)) {
+					if (step instanceof BindHook hook && !bindHooks.get(hook.bindId).normalizesNullableInput()) {
+						return null;
+					}
+					aliases.set(dest);
+				}
+			}
+			return aliases;
+		}
+
+		private static boolean consumedOnlyBySums(BitSet aliases, int[] groups, AggregateOutput[] outputs) {
+			for (int group : groups) {
+				if (aliases.get(group)) {
+					return false;
+				}
+			}
+			boolean used = false;
+			for (AggregateOutput output : outputs) {
+				if (output.col >= 0 && aliases.get(output.col)) {
+					if (output.kind != LmdbNativeKernelIr.AGG_SUM || output.lexicalInput != null) {
+						return false;
+					}
+					used = true;
+				}
+			}
+			return used;
 		}
 
 		/** Follow exact aliases in the final program. Any other write must have its own producer proof. */
@@ -6664,11 +6893,10 @@ final class LmdbNativeKernelLowering {
 		}
 
 		/** A simple global extrema can compare each object key once when the incoming plane is covered. */
-		private List<Node> orientObjectExtrema(List<Node> pipeline, LmdbNativeKernelIr.Aggregate aggregate) {
+		private List<Node> orientObjectAggregates(List<Node> pipeline, LmdbNativeKernelIr.Aggregate aggregate) {
 			if (aggregate.groupCols.length != 0 || pipeline.size() != 1 || row.source == null
 					|| !(pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys)
-					|| keys.wildcard || keys.sipDriven || keys.valueCol < 0 || keys.ctxActive()
-					|| !LmdbNativeParallelKernelAggregate.enabled() || !LmdbNativeParallelPipelines.enabled()) {
+					|| keys.wildcard || keys.sipDriven || keys.valueCol < 0 || keys.ctxActive()) {
 				return pipeline;
 			}
 			var request = adjacencies.get(keys.adjacency);
@@ -6676,22 +6904,40 @@ final class LmdbNativeKernelLowering {
 				return pipeline;
 			}
 			boolean objectExtrema = false;
+			boolean numeric = false;
 			for (var output : aggregate.outputs) {
 				if ((output.kind == LmdbNativeKernelIr.AGG_MIN_ID || output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
 						&& output.col == keys.valueCol) {
 					objectExtrema = true;
+				} else if ((output.kind == LmdbNativeKernelIr.AGG_SUM || output.kind == LmdbNativeKernelIr.AGG_AVG)
+						&& output.col == keys.valueCol) {
+					numeric = true;
 				} else if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR) {
 					return pipeline;
 				}
 			}
-			if (!objectExtrema) {
+			if (!objectExtrema && !numeric || objectExtrema && (!LmdbNativeParallelKernelAggregate.enabled()
+					|| !LmdbNativeParallelPipelines.enabled())) {
 				return pipeline;
 			}
 			long incoming = row.source.adjacencyKeyDomainCardinality(request.predicate, false).orElse(-1L);
-			if (!LmdbNativeParallelKernelAggregate.dictionaryRangeSplitWorthwhile(incoming,
-					LmdbNativeParallelPipelines.configuredThreads())
-					|| incoming > row.source.adjacencyKeyDomainCardinality(request.predicate, true).orElse(-1L)) {
+			if (incoming <= 0 || objectExtrema && !LmdbNativeParallelKernelAggregate.dictionaryRangeSplitWorthwhile(
+					incoming, LmdbNativeParallelPipelines.configuredThreads())) {
 				return pipeline;
+			}
+			long outgoing = row.source.adjacencyKeyDomainCardinality(request.predicate, true).orElse(-1L);
+			if (incoming > outgoing) {
+				return pipeline;
+			}
+			if (numeric) {
+				// A degree is the exact multiplicity of this object across subjects and graphs.
+				// Require exact integer arithmetic before regrouping, since floating sums depend on order.
+				long unbound = NativeLmdbQuerySource.UNKNOWN_ID;
+				if (incoming == outgoing || accesses.standaloneBySubject() != null || request.requirement != null
+						|| row.source.orderedIntegerDomain(unbound, request.predicate, unbound, unbound,
+								TripleIndex.OBJ_IDX) == null) {
+					return pipeline;
+				}
 			}
 			adjacencies.set(keys.adjacency, new LmdbNativeKernelBindings.AdjacencyRequest(request.predicate, false,
 					request.needsKeyEnum, request.needsNonEmptyKeys));
@@ -6774,9 +7020,19 @@ final class LmdbNativeKernelLowering {
 			for (int position = 0; position < nodes.size(); position++) {
 				Node node = nodes.get(position);
 				Node replacement = node;
-				if (nodes.size() == 1 && preferGroupedNeighbor(node, unionKey)
-						|| weightedCount && LmdbNativeWeightedPipeline.preferNeighborRoot(nodes, position)
-						|| LmdbNativeProducerSchedule.preferNeighborRoot(nodes, position, columns)) {
+				boolean reverse;
+				if (accesses.standaloneBySubject() != null
+						&& node instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys) {
+					reverse = keys.bySubject != accesses.standaloneBySubject();
+				} else if (accesses.standaloneBySubject() != null
+						&& node instanceof LmdbNativeKernelIr.EnumerateWildcard enumeration) {
+					reverse = enumeration.bySubject != accesses.standaloneBySubject();
+				} else {
+					reverse = nodes.size() == 1 && preferGroupedNeighbor(node, unionKey)
+							|| weightedCount && LmdbNativeWeightedPipeline.preferNeighborRoot(nodes, position)
+							|| LmdbNativeProducerSchedule.preferNeighborRoot(nodes, position, columns);
+				}
+				if (reverse) {
 					if (node instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && !keys.sipDriven) {
 						if (keys.wildcard && wildcard[keys.adjacency] == 1) {
 							wildcardRequests.set(keys.adjacency,
@@ -6873,7 +7129,8 @@ final class LmdbNativeKernelLowering {
 					scanSites.toArray(new LmdbNativeKernelBindings.ScanSite[0]),
 					planRequests.toArray(new LmdbNativeKernelBindings.PlanRequest[0]), null, false, 16,
 					kernelResiduals.toArray(new MaskedFilter[0]));
-			return new Lowered(kernel, withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots())));
+			return new Lowered(kernel,
+					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel));
 		}
 
 		private int[] emittedEngineSlots() {

@@ -12,25 +12,34 @@
 package org.eclipse.rdf4j.sail.lmdb.bulk;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Method;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.sail.lmdb.LmdbNativeBulkStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -82,6 +91,164 @@ class StatementIndexBulkRecordsTest {
 	}
 
 	@Test
+	void skipsContextSortForOneGraphAcrossDuplicateSpills() throws Exception {
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("single-graph"));
+		Path path = workspace.resolve("id-quads.bin");
+		BulkCompression compression = BulkCompression.FASTEST;
+		MessageDigest digest = BulkArtifactIntegrity.newDigest();
+		try (DataOutputStream output = BulkLz4.output(path, compression.codecFor(BulkArtifact.ID_QUADS), null,
+				digest)) {
+			for (long ordinal = 0; ordinal < 8; ordinal++) {
+				output.writeLong(ordinal);
+				output.writeLong(ordinal % 2 + 1);
+				output.writeLong(3L);
+				output.writeLong(4L);
+				output.writeLong(5L);
+			}
+		}
+		ResolvedIdQuadSpool spool = ResolvedIdQuadSpool.restore(workspace, 8L, Files.size(path), compression,
+				BulkArtifactIntegrity.finish(digest));
+		try (StatementIndexBulkRecords records = StatementIndexBulkRecords.build(spool, workspace, "cspo,spoc",
+				128L, 8, compression, () -> false)) {
+			assertThat(records.runs()).hasSize(2);
+			assertThat(workspace.resolve("contexts-sorted.bin")).doesNotExist();
+		}
+	}
+
+	@Test
+	void defersTheFinalMergeOfSingleGraphStatementRuns() throws Exception {
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("deferred-merge"));
+		Path path = workspace.resolve("id-quads.bin");
+		MessageDigest digest = BulkArtifactIntegrity.newDigest();
+		long statements = 10_000L;
+		try (DataOutputStream output = BulkLz4.output(path, BulkCodec.NONE, null, digest)) {
+			for (long ordinal = 0; ordinal < statements; ordinal++) {
+				output.writeLong(ordinal);
+				output.writeLong(17L - ordinal % 17L);
+				output.writeLong(2L);
+				output.writeLong(3L);
+				output.writeLong(0L);
+			}
+		}
+		ResolvedIdQuadSpool spool = ResolvedIdQuadSpool.restore(workspace, statements, Files.size(path),
+				BulkCompression.NONE, BulkArtifactIntegrity.finish(digest));
+		long budget = 512L * 1024L;
+		try (BulkTaskScheduler scheduler = new BulkTaskScheduler(2, budget, 8);
+				StatementIndexBulkRecords records = StatementIndexBulkRecords.build(spool, workspace, "spoc",
+						budget, 8, BulkCompression.NONE, () -> false, scheduler)) {
+			assertThat(records.runs()).hasSize(1);
+			assertThat(workspace.resolve("index-spoc-sorted.bin")).doesNotExist();
+			try (var files = Files.list(workspace)) {
+				assertThat(files.filter(file -> !file.equals(path)).count()).isGreaterThan(1L);
+			}
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+			assertThat(scheduler.reservedFileDescriptors()).isZero();
+		}
+		try (var files = Files.list(workspace)) {
+			assertThat(files).containsExactly(path);
+		}
+	}
+
+	private static ByteArrayInputStream mergeInput() {
+		return new ByteArrayInputStream("""
+				<urn:b> <urn:p> <urn:x> <urn:g> .
+				<urn:a> <urn:p> <urn:y> <urn:g> .
+				<urn:b> <urn:p> <urn:x> <urn:g> .
+				""".repeat(2_000).getBytes(StandardCharsets.UTF_8));
+	}
+
+	private static LmdbBulkLoader.Builder mergeLoader(Path target) {
+		return LmdbBulkLoader.builder(target, new LmdbStoreConfig("spoc,posc"))
+				.partitionCount(2)
+				.workers(2)
+				.maxOpenFiles(6)
+				.memoryBudgetBytes(512L * 1024L)
+				.compression(BulkCompression.NONE)
+				.writeTransactionRecords(1);
+	}
+
+	private static Path deferredRun(Path workspace) throws IOException {
+		try (var files = Files.walk(workspace)) {
+			List<Path> runs = files.filter(file -> file.getFileName().toString().startsWith("index-spoc-")).toList();
+			assertThat(runs).as("SPOC needs at least two deferred runs at append").hasSizeGreaterThan(1);
+			return runs.getFirst();
+		}
+	}
+
+	@Test
+	void cancellationAtAppendPrecedesOpeningTheDeferredRuns() throws Exception {
+		Path target = temporaryDirectory.resolve("cancel-merge");
+		Path workspace = BulkLoadWorkspace.controlDirectory(target);
+		AtomicBoolean cancelled = new AtomicBoolean();
+		LmdbBulkLoader loader = mergeLoader(target)
+				.cancellationSignal(cancelled::get)
+				.progressListener(snapshot -> {
+					var event = snapshot.indexEvent();
+					if (event != null && event.family() == ProgressSnapshot.IndexFamily.STATEMENT
+							&& event.stage() == ProgressSnapshot.IndexStage.APPEND && !event.complete()
+							&& cancelled.compareAndSet(false, true)) {
+						try {
+							// Opening the run after cancellation would now fail with NoSuchFileException.
+							Files.delete(deferredRun(workspace));
+						} catch (IOException failure) {
+							throw new AssertionError(failure);
+						}
+					}
+				})
+				.build();
+		assertThatThrownBy(() -> loader.load(mergeInput(), "urn:merge:", RDFFormat.NQUADS))
+				.isInstanceOf(CancellationException.class);
+		assertThat(workspace.resolve("id-quads.bin")).isRegularFile();
+	}
+
+	@Test
+	void rejectsCorruptMergeInputAndResumesFromTheIntactSpool() throws Exception {
+		Path target = temporaryDirectory.resolve("resumable-merge");
+		Path workspace = BulkLoadWorkspace.controlDirectory(target);
+		AtomicReference<Path> abandoned = new AtomicReference<>();
+		AtomicBoolean checkedRetry = new AtomicBoolean();
+		LmdbBulkLoader loader = mergeLoader(target)
+				.progressListener(snapshot -> {
+					var event = snapshot.indexEvent();
+					if (event == null || event.family() != ProgressSnapshot.IndexFamily.STATEMENT || event.complete()) {
+						return;
+					}
+					if (event.stage() == ProgressSnapshot.IndexStage.SCAN && abandoned.get() != null) {
+						assertThat(abandoned.get()).as("old merge runs before retry scan").doesNotExist();
+						checkedRetry.set(true);
+					}
+					if (event.stage() == ProgressSnapshot.IndexStage.APPEND && abandoned.get() == null) {
+						try {
+							Path run = deferredRun(workspace);
+							abandoned.set(run.resolveSibling("index-spoc-pass-0-1821462399874632.bin"));
+							try (var file = FileChannel.open(run, StandardOpenOption.WRITE)) {
+								// Remove a whole tuple to leave a decodable, sorted stream with the wrong digest.
+								file.truncate(file.size() - 4L * Long.BYTES);
+							}
+						} catch (IOException failure) {
+							throw new AssertionError(failure);
+						}
+					}
+				})
+				.build();
+		assertThatThrownBy(() -> loader.load(mergeInput(), "urn:merge:", RDFFormat.NQUADS))
+				.isInstanceOf(IOException.class)
+				.hasMessageContaining("integrity mismatch");
+		assertThat(workspace.resolve("id-quads.bin")).isRegularFile();
+		try (var files = Files.walk(workspace)) {
+			assertThat(files).noneMatch(file -> file.getFileName().toString().startsWith("index-"));
+		}
+		// Model a process exit before close() could remove a randomly named merge pass.
+		Files.createDirectories(abandoned.get().getParent());
+		Files.write(abandoned.get(), new byte[32]);
+		LmdbBulkLoader.Result result = loader.resume();
+		assertThat(checkedRetry).isTrue();
+		assertThat(result.parsedStatements()).isEqualTo(6_000L);
+		assertThat(result.storedStatements()).isEqualTo(2L);
+		assertThat(workspace).doesNotExist();
+	}
+
+	@Test
 	void finishesIndependentConfiguredIndexesConcurrently() throws Exception {
 		Path workspace = Files.createDirectory(temporaryDirectory.resolve("parallel-index-staging"));
 		BulkCompression compression = BulkCompression.FASTEST;
@@ -110,6 +277,7 @@ class StatementIndexBulkRecordsTest {
 						memoryBudgetBytes, maxOpenFiles, compression, overlapProbe, scheduler)) {
 					assertThat(records.runs()).extracting(StatementIndexBulkRecords.IndexRun::specification)
 							.containsExactly("spoc", "posc");
+					assertThat(workspace.resolve("contexts-sorted.bin")).doesNotExist();
 					assertThat(scheduler.peakActiveTasks()).isEqualTo(2);
 					assertThat(scheduler.reservedMemoryBytes()).isZero();
 					assertThat(scheduler.reservedFileDescriptors()).isZero();

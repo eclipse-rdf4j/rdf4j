@@ -1870,9 +1870,9 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		boolean optionalPatternInGroup = false;
 		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
 			if (optionalPatternInGroup) {
-				// building the LeftJoin and resetting the graphPattern.
-				TupleExpr te = graphPattern.buildTupleExpr();
-				graphPattern = new GraphPattern(parentGP);
+				// Finish the left join, but keep group filters until all patterns have been translated.
+				TupleExpr te = graphPattern.buildOptionalTE(graphPattern.buildJoinFromRequiredTEs());
+				graphPattern.clearRequiredTEs();
 				graphPattern.addRequiredTE(te);
 				optionalPatternInGroup = false;
 			}
@@ -1964,6 +1964,11 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		graphPattern = parentGP;
 		graphPattern.addOptionalTE(optional, optionalConstraints);
 
+		if (node.jjtGetParent() instanceof ASTOptionalGraphPattern) {
+			// Later siblings join this LeftJoin; group FILTERs remain conditions of the enclosing OPTIONAL.
+			graphPattern.finishNestedOptional();
+		}
+
 		return null;
 	}
 
@@ -2022,13 +2027,13 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	public Object visit(ASTMinusGraphPattern node, Object data) throws VisitorException {
 		GraphPattern parentGP = graphPattern;
 
-		TupleExpr leftArg = graphPattern.buildTupleExpr();
+		TupleExpr leftArg = parentGP.buildOptionalTE(parentGP.buildJoinFromRequiredTEs());
 
 		graphPattern = new GraphPattern(parentGP);
 		node.jjtGetChild(0).jjtAccept(this, null);
 		TupleExpr rightArg = graphPattern.buildTupleExpr();
 
-		parentGP = new GraphPattern();
+		parentGP.clearRequiredTEs();
 		parentGP.addRequiredTE(new Difference(leftArg, rightArg));
 		graphPattern = parentGP;
 

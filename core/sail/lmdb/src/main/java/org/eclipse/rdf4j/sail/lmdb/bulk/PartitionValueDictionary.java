@@ -31,6 +31,7 @@ final class PartitionValueDictionary {
 	static final int INDEX_MAGIC = 0x4c4d4449;
 	static final int INDEX_VERSION = 1;
 	static final int INDEX_HEADER_BYTES = 16;
+	private static final int DATA_HEADER_BYTES = Long.BYTES * 2 + Integer.BYTES * 2;
 	static final int INDEX_SLOT_BYTES = 16;
 	static final ValueLayout.OfInt INT_BIG_ENDIAN = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
 	static final ValueLayout.OfLong LONG_BIG_ENDIAN = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
@@ -39,12 +40,35 @@ final class PartitionValueDictionary {
 	private final int partitionCount;
 	private final long persistedValues;
 	private final long inlineValues;
+	private final long[] allocationEnds;
+	private final long maximumKeyBytes;
 
-	PartitionValueDictionary(Path directory, int partitionCount, long persistedValues, long inlineValues) {
+	PartitionValueDictionary(Path directory, int partitionCount, long persistedValues, long inlineValues,
+			long[] allocationEnds) {
+		// Restored workspaces have no recorded maximum. Keep the separate scans in that case.
+		this(directory, partitionCount, persistedValues, inlineValues, allocationEnds, -1L);
+	}
+
+	PartitionValueDictionary(Path directory, int partitionCount, long persistedValues, long inlineValues,
+			long[] allocationEnds, long maximumKeyBytes) {
+		this.maximumKeyBytes = maximumKeyBytes;
 		this.directory = directory;
 		this.partitionCount = partitionCount;
 		this.persistedValues = persistedValues;
 		this.inlineValues = inlineValues;
+		this.allocationEnds = allocationEnds.clone();
+	}
+
+	boolean largestEntryFits(long availableBytes) {
+		return maximumKeyBytes >= 0L && retainedEntryBytes(maximumKeyBytes) <= availableBytes;
+	}
+
+	private static long retainedEntryBytes(long keyLength) {
+		return Math.addExact(Math.multiplyExact(keyLength, 4L), ENTRY_RETAINED_OVERHEAD_BYTES);
+	}
+
+	long[] allocationEnds() {
+		return allocationEnds.clone();
 	}
 
 	long persistedValues() {
@@ -57,6 +81,48 @@ final class PartitionValueDictionary {
 
 	int partitionCount() {
 		return partitionCount;
+	}
+
+	/**
+	 * Coordinator-local admission for one resolution pass. Count each mapping pair once, independently of worker
+	 * scratch space. Keep half the explicit cache allowance for sequential reads and dirty output. A partition larger
+	 * than the allowance must still make progress, but runs alone without extra lookup workers.
+	 */
+	final class Admission {
+		private final long cacheBytes = Long.getLong("rdf4j.lmdb.bulk.dictionaryCacheBytes", 0L);
+		private final long limit = cacheBytes / 2;
+		private long activeBytes;
+		private int candidate = -1;
+		private long candidateBytes;
+
+		boolean canOpen(int partition) throws IOException {
+			if (cacheBytes <= 0 || activeBytes == 0) {
+				return true;
+			}
+			// The same pending partition can be polled after every chunk completion. Files are immutable here.
+			if (candidate != partition) {
+				candidateBytes = Math.addExact(Files.size(dataPath(directory, partition)),
+						Files.size(indexPath(directory, partition)));
+				candidate = partition;
+			}
+			return candidateBytes <= limit - activeBytes;
+		}
+
+		void opened(PartitionReader reader) {
+			if (cacheBytes > 0) {
+				activeBytes = Math.addExact(activeBytes, reader.mappedBytes());
+			}
+		}
+
+		void released(PartitionReader reader) {
+			if (cacheBytes > 0) {
+				activeBytes -= reader.mappedBytes();
+			}
+		}
+
+		boolean fits() {
+			return cacheBytes > 0 && activeBytes <= limit;
+		}
 	}
 
 	PartitionReader openPartition(int partition) throws IOException {
@@ -145,8 +211,7 @@ final class PartitionValueDictionary {
 							if (keyLength < 0 || keyLength > PartitionReader.MAX_KEY_BYTES) {
 								throw new IOException("Invalid partition dictionary key length: " + keyLength);
 							}
-							long retainedBytes = Math.addExact(Math.multiplyExact((long) keyLength, 4L),
-									ENTRY_RETAINED_OVERHEAD_BYTES);
+							long retainedBytes = retainedEntryBytes(keyLength);
 							BulkTaskScheduler.ResourceLease entryLease = scheduler.reserveAdditionalBlocking(lease,
 									Math.addExact(lease.memoryBytes(), retainedBytes), lease.fileDescriptors(), true);
 							try (BulkTaskScheduler.ResourceScope entryMemory = scheduler.claimResourceLeaseMemory(
@@ -167,6 +232,11 @@ final class PartitionValueDictionary {
 		}
 	}
 
+	// DataOutputStream.size() saturates at Integer.MAX_VALUE even for a valid multi-gigabyte partition.
+	static long nextDataOffset(long offset, int keyLength) {
+		return Math.addExact(offset, DATA_HEADER_BYTES + (long) keyLength);
+	}
+
 	static Path dataPath(Path directory, int partition) {
 		return directory.resolve(String.format(java.util.Locale.ROOT, "dictionary-%05d.bin", partition));
 	}
@@ -177,7 +247,6 @@ final class PartitionValueDictionary {
 
 	static final class PartitionReader implements AutoCloseable {
 
-		private static final int DATA_HEADER_BYTES = Long.BYTES * 2 + Integer.BYTES * 2;
 		private static final int MAX_KEY_BYTES = 1024 * 1024 * 1024;
 
 		private final Arena arena;
@@ -234,6 +303,10 @@ final class PartitionValueDictionary {
 				return bytes == 0L ? MemorySegment.NULL
 						: channel.map(FileChannel.MapMode.READ_ONLY, 0L, bytes, arena);
 			}
+		}
+
+		long mappedBytes() {
+			return Math.addExact(data.byteSize(), index.byteSize());
 		}
 
 		long lookup(byte[] canonicalKey) throws IOException {

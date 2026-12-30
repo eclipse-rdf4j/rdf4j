@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * A closed interval of estimated work, used to compare execution strategies without pretending to a precision the
@@ -246,7 +247,7 @@ record LmdbNativeWork(double low, double high) {
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
-			return rowsOnlyChain(ordered.order, ordered.order.length, row, boundMask);
+			return rowsOnlyChain(ordered, row, boundMask);
 		}
 
 		// The dedicated channel first: it uses NaN for unknown, so it can distinguish "no idea" from "very many".
@@ -461,7 +462,8 @@ record LmdbNativeWork(double low, double high) {
 
 	private static ExpectedEstimate expectedOrderedJoin(MultiJoinPlan.OrderedPlan ordered, RowState row,
 			long boundMask) {
-		ExpectedChain chain = expectedChain(ordered.order, ordered.order.length, row, boundMask);
+		ExpectedChain chain = expectedChain(ordered.order, ordered.order.length, row, boundMask,
+				ordered.firstEdgeUnfiltered());
 		double expected = chain.estimatedWork();
 		for (int depth : ordered.filterDepth) {
 			int prefixLength = Math.max(0, Math.min(ordered.order.length, depth + 1));
@@ -496,6 +498,11 @@ record LmdbNativeWork(double low, double high) {
 			var exact = LmdbNativeKeyedSelectivity.estimate(left, right, row, boundMask);
 			if (exact != null) {
 				rows = leftJoin ? exact.leftRows() : exact.innerRows();
+			} else if (!leftJoin) {
+				double product = LmdbNativeAdjacencyOverlap.expectedProduct(left, right, row, boundMask);
+				if (Double.isFinite(product)) {
+					rows = product;
+				}
 			}
 		}
 		double rightWork = rightRow == row ? rightEstimate.work()
@@ -592,24 +599,36 @@ record LmdbNativeWork(double low, double high) {
 	 * without an execution-specific proof.
 	 */
 	static Chain chain(SlotPlan[] children, int length, RowState row, long boundMask) {
-		ExpectedChain expected = expectedChain(children, length, row, boundMask);
+		ExpectedChain expected = expectedChain(children, length, row, boundMask, true);
 		LmdbNativeWork work = chainHard(children, length, row, boundMask);
 		return new Chain(work, expected.rows(), expected.boundMask(), expected.estimatedWork());
 	}
 
-	private static double rowsOnlyChain(SlotPlan[] children, int length, RowState row, long boundMask) {
+	// Only the first two edges have an unrestricted producer. A third probe must be charged for every prefix row.
+	static double prefixProduct(SlotPlan[] children, int depth, RowState row, long boundMask) {
+		return depth == 1 ? LmdbNativeAdjacencyOverlap.expectedProduct(children[0], children[1], row, boundMask)
+				: Double.NaN;
+	}
+
+	private static double rowsOnlyChain(MultiJoinPlan.OrderedPlan ordered, RowState row, long boundMask) {
+		SlotPlan[] children = ordered.order;
+		int length = children.length;
+		boolean unfiltered = ordered.firstEdgeUnfiltered();
 		double rows = 1D;
 		long mask = boundMask;
 		for (int i = 0; i < length; i++) {
 			double childRows = rowsOut(children[i], row, mask)
 					* LmdbNativeFanOutFacts.chainHitProbability(children, i, children[i], row, boundMask, mask);
-			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
+			double product = unfiltered ? prefixProduct(children, i, row, boundMask) : Double.NaN;
+			rows = Double.isFinite(product) ? product
+					: Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
 			mask |= children[i].producedMask();
 		}
 		return rows;
 	}
 
-	private static ExpectedChain expectedChain(SlotPlan[] children, int length, RowState row, long boundMask) {
+	private static ExpectedChain expectedChain(SlotPlan[] children, int length, RowState row, long boundMask,
+			boolean unfiltered) {
 		double rows = 1D;
 		double estimatedWork = 0D;
 		double estimatedRows = 1D;
@@ -621,8 +640,10 @@ record LmdbNativeWork(double low, double high) {
 			double childRows = estimate.rows()
 					* LmdbNativeFanOutFacts.chainHitProbability(children, i, children[i], row, boundMask, mask);
 			estimatedWork = addExpected(estimatedWork, estimate.work());
-			estimatedRows = multiplyExpected(estimatedRows, childRows);
-			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
+			double product = unfiltered ? prefixProduct(children, i, row, boundMask) : Double.NaN;
+			rows = Double.isFinite(product) ? product
+					: Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
+			estimatedRows = Double.isFinite(product) ? product : multiplyExpected(estimatedRows, childRows);
 			rowsAtDepth[i] = rows;
 			mask |= child.producedMask();
 		}
@@ -909,16 +930,7 @@ record LmdbNativeWork(double low, double high) {
 	 * Scheduling intercept used by parallel proposals, configurable for machine calibration and deterministic tests.
 	 */
 	static double parallelStartupCost() {
-		String configured = System.getProperty(PARALLEL_STARTUP_COST_PROPERTY);
-		if (configured == null) {
-			return PARALLEL_STARTUP_COST;
-		}
-		try {
-			double parsed = Double.parseDouble(configured);
-			return Double.isFinite(parsed) && parsed >= 0D ? parsed : PARALLEL_STARTUP_COST;
-		} catch (NumberFormatException ignored) {
-			return PARALLEL_STARTUP_COST;
-		}
+		return LmdbRuntimeProperties.active().parallelStartupWork();
 	}
 
 	/** Serial factorization scans each physical leg once across its prefix keys instead of enumerating the product. */

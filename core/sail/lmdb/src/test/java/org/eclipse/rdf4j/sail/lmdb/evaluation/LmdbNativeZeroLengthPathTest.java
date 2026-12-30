@@ -16,6 +16,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -29,6 +31,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * M-F1: standalone ZeroLengthPath ({@code p?} paths) compiles natively. Bound side = identity bind (no store
@@ -201,5 +205,90 @@ public class LmdbNativeZeroLengthPathTest {
 	public void zeroOrOnePathBoundSubjectKeepsIdentityUnderDataset() {
 		assertSameAsGenericAndNative(
 				"SELECT ?o FROM NAMED <" + EX + "g1> WHERE { <" + EX + "a> <" + EX + "p>? ?o }");
+	}
+
+	/**
+	 * A zero-length path from a variable matches only nodes of the graph. A term that is bound by something else than
+	 * the query text is such a variable too: here :nowhere is unknown, :ghost is only in the dictionary and :p is only
+	 * a predicate.
+	 */
+	@ParameterizedTest(name = "{0}")
+	@CsvSource(delimiter = '|', value = {
+			"?x :p* ?y FILTER(?x = :nowhere)                    | ''",
+			"?x :p* ?y FILTER(?x = :ghost)                      | ''",
+			"?x :p* ?y FILTER(?x = :p)                          | ''",
+			"?x :p* ?y FILTER(?y = :nowhere)                    | ''",
+			"?x :p* ?y FILTER(?y = :p)                          | ''",
+			"?x :p* ?y FILTER(?x = :p && ?y = :p)               | ''",
+			"?x :p* ?y FILTER(?x = :b)                          | x=b y=b",
+			"?x (:p/:p)* ?y FILTER(?x = :p)                     | ''",
+			"?x (:p/:p)* ?y FILTER(?y = :nowhere)               | ''",
+			"VALUES ?x { :p :nowhere :a } ?x :p* ?y             | x=a y=a, x=a y=b",
+			"VALUES ?y { :p :nowhere :b } ?x :p* ?y             | x=a y=b, x=b y=b, x=n y=b",
+			"VALUES ?x { :p :nowhere :n } ?x (:p/:p)* ?y        | x=n y=b, x=n y=n",
+			"BIND(:p AS ?x) ?x :p* ?y                           | ''",
+			":a :p ?z OPTIONAL { ?x :p* ?y FILTER(?x = :p) }    | z=b",
+			"VALUES ?x { :a :b :nowhere } :a :p ?x . ?x :p* ?y  | x=b y=b",
+	})
+	void zeroLengthPathFromAVariableNeedsAGraphNode(String pattern, String expected) throws Exception {
+		assertRows(pattern, expected);
+	}
+
+	/** A term written in the path itself needs no statement, even when nothing in the store mentions it. */
+	@ParameterizedTest(name = "{0}")
+	@CsvSource(delimiter = '|', value = {
+			":nowhere :p* :nowhere                                                      | -",
+			":nowhere :p* :nowhere . ?x :q ?y                                           | x=b y=leaf, x=n y=two",
+			":nowhere :p+ :nowhere                                                      | ''",
+			":nowhere :p* ?y                                                            | y=nowhere",
+			"?x :p* :nowhere                                                            | x=nowhere",
+			":p :p* ?y                                                                  | y=p",
+			":nowhere :p* ?x FILTER(?x = :nowhere)                                      | x=nowhere",
+			":nowhere :p* ?x FILTER(?x IN (:nowhere, :a))                               | x=nowhere",
+			":nowhere :p* ?x VALUES ?t { :nowhere :b } FILTER(?x = ?t)                  | t=nowhere x=nowhere",
+	})
+	void zeroLengthPathFromAConstantNeedsNoGraphNode(String pattern, String expected) throws Exception {
+		assertRows(pattern, expected);
+	}
+
+	/** A term the store does not know cannot be the start of an edge. */
+	@ParameterizedTest(name = "{0}")
+	@CsvSource(delimiter = '|', value = {
+			"VALUES ?x { :a :nowhere :n } ?x :p+ ?y | x=a y=b, x=n y=a, x=n y=b",
+			"VALUES ?y { :b :nowhere } ?x :p+ ?y    | x=a y=b, x=n y=b",
+			"?x :q? :nowhere . ?x :p+ ?y            | ''",
+			"?x :q? :nowhere . ?y :p+ ?x            | ''",
+	})
+	void pathFromAnUnknownTermHasNoEdges(String pattern, String expected) throws Exception {
+		assertRows(pattern, expected);
+	}
+
+	private void assertRows(String pattern, String expected) throws Exception {
+		List<String> rows = expected.isEmpty() ? List.of() : List.of(expected.replace("-", "").split(", ", -1));
+		String query = "PREFIX : <" + EX + "> SELECT * { " + pattern + " }";
+		for (boolean adjacency : new boolean[] { false, true }) {
+			repository.shutDown();
+			LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
+					.setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(adjacency));
+			repository = new SailRepository(store);
+			repository.init();
+			if (adjacency) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			}
+			assertThat(rows(query).stream().map(LmdbNativeZeroLengthPathTest::render))
+					.as("adjacency=%s", adjacency)
+					.containsExactlyInAnyOrderElementsOf(rows);
+		}
+	}
+
+	private static String render(BindingSet row) {
+		return row.getBindingNames()
+				.stream()
+				.filter(row::hasBinding)
+				.sorted()
+				.map(name -> name + "=" + (row.getValue(name) instanceof IRI iri ? iri.getLocalName()
+						: row.getValue(name).stringValue()))
+				.collect(Collectors.joining(" "));
 	}
 }

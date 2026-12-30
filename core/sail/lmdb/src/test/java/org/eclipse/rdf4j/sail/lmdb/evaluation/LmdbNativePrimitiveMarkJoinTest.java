@@ -26,10 +26,13 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -41,6 +44,32 @@ class LmdbNativePrimitiveMarkJoinTest {
 	private static final long PREDICATE = 7L;
 	private static final long OBJECT = 17L;
 	private static final long NAMED_CONTEXT = 9L;
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void scalarPatternFilterDoesNotCaptureUnusedFactorSettings() throws Exception {
+		String key = "rdf4j.lmdb.factor.transport.enabled";
+		String previous = System.getProperty(key);
+		var input = new PatternPlan(Term.slot(0), Term.constant(PREDICATE), Term.constant(OBJECT),
+				Term.constant(NULL_CONTEXT_ID), ContextConstraint.UNRESTRICTED, false, 1);
+		var filter = new FilterPlan(input, candidate -> true, 1L);
+		var state = row(new TrackingMembershipSource(new long[0][]), 1);
+		try (var scope = LmdbRuntimeProperties.forEvaluation().activateNative()) {
+			System.setProperty(key, "false");
+			assertThat(filter.openFactors(state)).isNull();
+			var knownReads = new FilterPlan(input, new ValueSetFilter(state.source, 0, new long[] { 1L }), 1L);
+			assertThat(knownReads.groupedReadMask()).isEqualTo(1L);
+			assertThat(knownReads.openFactors(state)).isNull();
+			System.setProperty(key, "true");
+			assertThat(LmdbNativeFactorRows.enabled()).isTrue();
+		} finally {
+			if (previous == null) {
+				System.clearProperty(key);
+			} else {
+				System.setProperty(key, previous);
+			}
+		}
+	}
 
 	@AfterEach
 	void clearProperties() {

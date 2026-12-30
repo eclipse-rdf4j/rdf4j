@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -46,12 +47,84 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class ValueStoreHashCacheTest {
 
 	private static final ValueLayout.OfInt HASH_LAYOUT = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
 
 	private ValueStore valueStore;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void gcRejectsHashCacheButKeepsStoreUsable(boolean async, @TempDir File dataDir) throws Exception {
+		var config = new LmdbStoreConfig().setValueHashCacheEnabled(true).setAsyncValueCleanup(async);
+		Logger logger = (Logger) LoggerFactory.getLogger(ValueStore.class);
+		var appender = new ListAppender<ILoggingEvent>();
+		appender.start();
+		logger.addAppender(appender);
+		try {
+			valueStore = createValueStore(dataDir, config);
+			IRI iri = Values.iri("urn:hash:gc-enabled");
+			long id = storeValue(iri);
+			assertEquals(iri.hashCode(), valueStore.getLazyValue(id).hashCode());
+			assertTrue("The caller's requested configuration is preserved", config.getValueHashCacheEnabled());
+			assertFalse(valueStore.valueHashCacheEnabled);
+			assertEquals(0, valueStore.getStoredHash(id));
+			assertFalse(hashFile(dataDir).exists());
+			assertThat(appender.list).anySatisfy(event -> {
+				assertThat(event.getLevel()).isEqualTo(Level.ERROR);
+				assertThat(event.getFormattedMessage()).contains("valueHashCacheEnabled", "valueEvictionInterval");
+			});
+		} finally {
+			logger.detachAppender(appender);
+			appender.stop();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(longs = { 60_000, 0 })
+	void distinctAfterRollbackUsesReplacementHash(long evictionInterval, @TempDir File dataDir) {
+		var config = new LmdbStoreConfig().setValueHashCacheEnabled(true)
+				.setValueEvictionInterval(evictionInterval)
+				.setValueDBSize(256L << 20)
+				.setTripleDBSize(256L << 20);
+		var repository = new SailRepository(new LmdbStore(dataDir, config));
+		IRI subject = Values.iri("urn:test:s");
+		IRI predicate = Values.iri("urn:test:p");
+		IRI kept = Values.iri("urn:test:keep");
+		IRI replacement = Values.iri("urn:test:replacement");
+		try (var connection = repository.getConnection()) {
+			connection.add(subject, predicate, kept);
+			connection.begin(IsolationLevels.NONE);
+			// Cross the 65,536 pending-hash limit while staying below the NONE byte checkpoint.
+			for (int i = 0; i < 70_000; i++) {
+				connection.add(subject, predicate, Values.iri("urn:test:abort" + i));
+			}
+			connection.rollback();
+			assertThat(connection.size()).isEqualTo(1);
+			connection.begin(IsolationLevels.NONE);
+			connection.add(subject, predicate, replacement);
+			connection.commit();
+
+			try (var rows = connection.prepareTupleQuery("""
+					SELECT DISTINCT ?o WHERE {
+						{ ?s ?p ?o } UNION { VALUES ?o { <urn:test:replacement> } }
+					}
+					""").evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o")).toList())
+						.containsExactlyInAnyOrder(kept, replacement);
+			}
+			assertEquals(evictionInterval <= 0, hashFile(dataDir).exists());
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	static List<Literal> inlinedLiterals() {
 		return List.of(Values.literal("5", CoreDatatype.XSD.INTEGER), Values.literal("-7", CoreDatatype.XSD.INT),
@@ -107,6 +180,43 @@ class ValueStoreHashCacheTest {
 	}
 
 	@Test
+	void committedHashesRemainCorrectBeyondPendingLimit(@TempDir File dataDir) throws Exception {
+		valueStore = createValueStore(dataDir, hashCacheEnabledConfig().setValueDBSize(256L << 20));
+		IRI first = Values.iri("urn:test:first");
+		IRI last = Values.iri("urn:test:last");
+		valueStore.startTransaction(true);
+		long firstId = valueStore.storeValue(first);
+		for (int i = 0; i < 65_536; i++) {
+			valueStore.storeValue(Values.iri("urn:test:commit" + i));
+		}
+		long lastId = valueStore.storeValue(last);
+		valueStore.commit();
+
+		valueStore.clearCaches();
+		assertEquals(first.hashCode(), valueStore.getStoredHash(firstId));
+		assertEquals(last.hashCode(), valueStore.getLazyValue(lastId).hashCode());
+		assertEquals(last.hashCode(), valueStore.getStoredHash(lastId));
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void gcDeletesExistingHashCache(boolean requested, @TempDir File dataDir) throws Exception {
+		valueStore = createValueStore(dataDir, hashCacheEnabledConfig());
+		IRI iri = Values.iri("urn:hash:before-gc");
+		long id = storeValue(iri);
+		valueStore.close();
+		valueStore = null;
+		assertTrue(hashFile(dataDir).exists());
+		assertTrue(integrityFile(dataDir).exists());
+
+		valueStore = createValueStore(dataDir, new LmdbStoreConfig().setValueHashCacheEnabled(requested));
+		assertFalse(valueStore.valueHashCacheEnabled);
+		assertFalse(integrityFile(dataDir).exists());
+		assertFalse(hashFile(dataDir).exists());
+		assertEquals(iri, valueStore.getValue(id));
+	}
+
+	@Test
 	void defaultConfigShouldNotPersistHashCache(@TempDir File dataDir) throws Exception {
 		valueStore = createValueStore(dataDir, new LmdbStoreConfig());
 
@@ -130,7 +240,7 @@ class ValueStoreHashCacheTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void hashLookupAcrossCacheAndStoreClear(boolean enabled, @TempDir File dataDir) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig().setValueHashCacheEnabled(enabled);
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueEvictionInterval(-1).setValueHashCacheEnabled(enabled);
 		valueStore = createValueStore(dataDir, config);
 		IRI iri = Values.iri("urn:hash:clear-lookup");
 		int hash = iri.hashCode();
@@ -156,7 +266,7 @@ class ValueStoreHashCacheTest {
 	}
 
 	@Test
-	void configAloneShouldEnableHashCache(@TempDir File dataDir) throws Exception {
+	void enablesRequestedHashCacheWithGcDisabled(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = hashCacheEnabledConfig();
 		valueStore = createValueStore(dataDir, config);
 
@@ -318,7 +428,7 @@ class ValueStoreHashCacheTest {
 	}
 
 	private LmdbStoreConfig hashCacheEnabledConfig() {
-		return new LmdbStoreConfig().setValueHashCacheEnabled(true);
+		return new LmdbStoreConfig().setValueEvictionInterval(0).setValueHashCacheEnabled(true);
 	}
 
 	private File hashFile(File dataDir) {

@@ -2405,6 +2405,44 @@ test('Add RDF puts Advanced settings in the Upload row, right of Upload', () => 
     assert.doesNotMatch(ownerTag, /workbench-form-subgroup/, 'in the row it adds no subgroup space above itself');
 });
 
+const ADD_PARSER_OPTIONS = {
+    'accept-invalid-iris': 'Accept invalid IRIs',
+    'accept-invalid-rdfxml': 'Accept invalid RDF/XML names and attributes',
+    'skip-invalid-lines': 'Skip invalid N-Triples and N-Quads lines',
+    'keep-blank-node-ids': 'Keep blank node IDs'
+};
+
+function addParserOption(markup, name) {
+    const input = markup.match(new RegExp('<input[^>]*name="?' + name + '"?[^>]*>'));
+    assert.ok(input, name + ' is a field of the Add form');
+    return input[0];
+}
+
+test('Add offers the parser options under Advanced settings, all off at first', () => {
+    const workbench = loadWorkbench();
+    const markup = flattenTemplateMarkup(workbench.views.pageTemplate({ viewId: 'add', metadata: {}, vars: [], rows: [] },
+        { basePath: '/workbench', repositoryId: 'repo-1', workbench: {} }, fakeRuntime()));
+    const advanced = markup.indexOf('id="add-import-settings"');
+    for (const [name, label] of Object.entries(ADD_PARSER_OPTIONS)) {
+        const input = addParserOption(markup, name);
+        assert.ok(markup.indexOf(input) > advanced, name + ' is one of the advanced settings');
+        assert.match(input, /type="checkbox"/);
+        assert.match(input, /value="true"/);
+        assert.match(input, /\?checked=false/);
+        assert.ok(markup.includes(label), label);
+    }
+});
+
+test('Add keeps the parser options of an upload that was refused', () => {
+    const workbench = loadWorkbench();
+    const markup = flattenTemplateMarkup(workbench.views.pageTemplate({
+        viewId: 'add', metadata: {}, vars: ['error-message', 'accept-invalid-iris', 'keep-blank-node-ids'],
+        rows: [['Broken', null, null], [null, 'true', null]], rowCount: 2
+    }, { basePath: '/workbench', repositoryId: 'repo-1', workbench: {} }, fakeRuntime()));
+    assert.match(addParserOption(markup, 'accept-invalid-iris'), /\?checked=true/);
+    assert.match(addParserOption(markup, 'keep-blank-node-ids'), /\?checked=false/);
+});
+
 test('Add lists approved server files as a separate selectable source', () => {
     const workbench = loadWorkbench();
     const model = {
@@ -2638,8 +2676,9 @@ test('Types and Named Graphs offer Add to graph only for IRIs a SPARQL query can
     ]) {
         const workbench = loadWorkbench();
         const queued = [];
+        // Every control adds through addAndTell, which also says what was added and offers the way to the graph.
         workbench.graphAdditions = {
-            add: (graph, entry) => queued.push({ graph, entry }),
+            addAndTell: (graph, entry, what) => queued.push({ graph, entry, what }),
             graphUrl: () => '/workbench/repositories/repo-1/graph'
         };
         const context = { basePath: '/workbench', repositoryId: 'repo-1', serverIdentity: 'sha256:server', workbench: {} };
@@ -2653,8 +2692,11 @@ test('Types and Named Graphs offer Add to graph only for IRIs a SPARQL query can
         assert.equal(handlers.length, safe.length, `${viewId}: one control per safe IRI`);
         safe.forEach((value, index) => {
             const want = expected(value);
-            const { entry } = queued[index];
+            const { entry, what } = queued[index];
             assert.equal(entry.kind, want.kind, `${viewId}: ${JSON.stringify(entry)}`);
+            assert.match(what, want.kind === 'node' ? /\S/ : /^up to 200 statements from \S/,
+                `${viewId}: the notice names what was added, not "Add … to the graph": ${what}`);
+            assert.doesNotMatch(what, /^Add | to the graph$/, `${viewId}: ${what}`);
             if (want.kind === 'node') {
                 assert.deepEqual({ ...entry }, want, `${viewId}: the class alone, without its instances`);
             } else {
@@ -2664,6 +2706,28 @@ test('Types and Named Graphs offer Add to graph only for IRIs a SPARQL query can
         });
         assert.deepEqual(queued.map(({ graph }) => graph.serverIdentity), safe.map(() => 'sha256:server'));
     }
+});
+
+// Types are listed again in count order, in the same elements: the mark belongs to the type and not to its row.
+test('a type that was added opens the graph at it on the second click, wherever it is listed', () => {
+    const workbench = loadWorkbench();
+    const queued = [];
+    const opened = [];
+    workbench.graphAdditions = {
+        addAndTell: (graph, entry) => queued.push(entry.term),
+        open: (graph, entry) => opened.push(entry.term),
+        graphUrl: () => ''
+    };
+    const context = { basePath: '/workbench', repositoryId: 'repo-1', serverIdentity: 'sha256:server', workbench: {} };
+    const row = (value) => [{ kind: 'iri', value }, { kind: 'literal', value: '3' }];
+    const model = { viewId: 'types', vars: ['type', 'count'], rows: [row('urn:A'), row('urn:B')], metadata: {} };
+    const handlers = () => addToGraphHandlers(workbench.views.pageTemplate(model, context, fakeRuntime()));
+    handlers()[0]({});
+    assert.deepEqual([queued, opened], [['<urn:A>'], []]);
+    model.rows = [row('urn:B'), row('urn:A')];
+    handlers()[1]({});
+    handlers()[0]({});
+    assert.deepEqual([queued, opened], [['<urn:A>', '<urn:B>'], ['<urn:A>']]);
 });
 
 test('Types and Named Graphs offer no Add to graph without a server identity', () => {

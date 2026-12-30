@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.io.ByteSink;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -53,6 +54,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.AbstractQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
@@ -63,7 +65,8 @@ import org.eclipse.rdf4j.rio.RioSetting;
  *
  * @author Arjohn Kampman
  */
-public class BinaryQueryResultWriter extends AbstractQueryResultWriter implements TupleQueryResultWriter, ByteSink {
+public class BinaryQueryResultWriter extends AbstractQueryResultWriter implements TupleQueryResultWriter, ByteSink,
+		WriterBindingSet.Sink {
 
 	private static final int STRING_BUFFER_SIZE = 4096;
 	private static final String[] EMPTY_BINDING_NAMES = new String[0];
@@ -195,6 +198,12 @@ public class BinaryQueryResultWriter extends AbstractQueryResultWriter implement
 	}
 
 	@Override
+	@InternalUseOnly
+	public final boolean acceptsWriterRows() {
+		return getClass() == BinaryQueryResultWriter.class;
+	}
+
+	@Override
 	protected void handleSolutionImpl(BindingSet bindingSet) throws TupleQueryResultHandlerException {
 		if (!tupleVariablesFound) {
 			throw new IllegalStateException("Must call startQueryResult before handleSolution");
@@ -209,7 +218,9 @@ public class BinaryQueryResultWriter extends AbstractQueryResultWriter implement
 				boolean beginBatch = batchRows && bindingNames.length > 1;
 				int markerCount = 0;
 				for (int column = 0; column < bindingNames.length; column++) {
-					Value value = bindingSet.getValue(bindingNames[column]);
+					Value value = bindingSet instanceof WriterBindingSet view
+							? view.valueAt(column, bindingNames[column])
+							: bindingSet.getValue(bindingNames[column]);
 					Value previous = previousValues[column];
 
 					if (value == null) {

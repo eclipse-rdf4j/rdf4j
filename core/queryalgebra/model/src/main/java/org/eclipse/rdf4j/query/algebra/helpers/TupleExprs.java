@@ -15,6 +15,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -199,7 +200,7 @@ public class TupleExprs {
 				}
 				if (projection.isSubquery()) {
 					Set<String> projected = projection.getBindingNames();
-					for (String name : VarNameCollector.process(projection.getArg())) {
+					for (String name : variableNames(projection.getArg())) {
 						if (injectedNames.contains(name) && !projected.contains(name)) {
 							observes[0] = true;
 							return;
@@ -210,6 +211,24 @@ public class TupleExprs {
 			}
 		});
 		return observes[0];
+	}
+
+	/**
+	 * The variables of {@code body}, including one that a filter of the body has fixed to a single value: a pattern
+	 * still joins on it. A value from the query's initial bindings is the same everywhere, so it needs no protection.
+	 */
+	private static Set<String> variableNames(TupleExpr body) {
+		Set<String> names = new HashSet<>(VarNameCollector.process(body));
+		body.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(true) {
+			@Override
+			public void meet(Var var) {
+				if (var.hasValue() && !var.isConstant() && !var.isAnonymous() && !var.hasApiInputOrigin()
+						&& var.getParentNode() instanceof TupleExpr) {
+					names.add(var.getName());
+				}
+			}
+		});
+		return names;
 	}
 
 	/**

@@ -41,7 +41,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.Cont
 @Experimental
 @InternalUseOnly
 public final class KernelAdjacencyCursor implements AutoCloseable {
-	private static final int BATCH_SIZE = 256;
+	private static final int BATCH_SIZE = KernelRuntime.SCAN_BATCH_ROWS;
 	private static final int ARRAY_HEADER_BYTES = 16;
 	static final long MIN_REUSABLE_BATCH_BYTES = reusableBatchBytes(1, 5);
 
@@ -70,6 +70,16 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	private long[] multiplicities;
 	private final long[] contextNeighbors;
 	private long[] contexts;
+
+	private KernelHooks.PageProgram pageProgram;
+	private int pageDecision;
+	private boolean reducePage;
+	private long pageOrdinal;
+
+	void bindPageProgram(KernelHooks.PageProgram pageProgram, boolean reduce) {
+		this.pageProgram = pageProgram;
+		this.reducePage = reduce;
+	}
 
 	private int pageRow = -1;
 	private int pageRows;
@@ -149,6 +159,12 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	private void allocateFiberBatch() {
 		multiplicities = new long[bufferCapacity];
 		neighbors = new long[bufferCapacity];
+	}
+
+	KernelProjectionCursor.WildcardPage wildcardPage(long predicate) {
+		return pages == null ? null
+				: new KernelProjectionCursor.WildcardPage(predicate, pages, roots, rootQuadCounts, neighbors,
+						multiplicities, contextNeighbors, contexts);
 	}
 
 	private static long reusableBatchBytes(int capacity, int lanes) {
@@ -531,10 +547,44 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			pageRows = 0;
 			pageRootBatchFrom = -1;
 			pageRootBatchSize = 0;
-			while (pages.advance()) {
+			while (true) {
+				if (pageProgram != null) {
+					if (pageOrdinal != 0L) {
+						pageProgram.finishPage();
+					}
+					int consumed = pageProgram.tryAdvanceShard(pages, reducePage);
+					if (consumed != 0) {
+						checkCancelled();
+						pageOrdinal += Math.abs(consumed);
+						if (consumed < 0) {
+							continue;
+						}
+						pageDecision = 1;
+						pageRow = 0;
+						pageRows = 1;
+						root = pages.firstRow();
+						rootQuads = pages.quadCount();
+						rootReady = true;
+						return true;
+					}
+				}
+				if (!pages.advance()) {
+					return false;
+				}
 				checkCancelled();
-				if (pageAccept != null && !pageAccept.test(pages)) {
+				pageDecision = pageProgram == null ? 0 : pageProgram.decision(pageOrdinal++, pages);
+				if (pageAccept != null && !pageAccept.test(pages) || pageDecision < 0) {
 					continue;
+				}
+				long weight = -1;
+				if (reducePage && pageDecision == 0 && pageProgram != null) {
+					weight = pageProgram.reducedWeight(pageOrdinal - 1, pages);
+					if (weight == 0) {
+						continue;
+					}
+					if (weight > 0) {
+						pageDecision = 1;
+					}
 				}
 				pageRows = pages.rowCount();
 				if (pageRows < 0) {
@@ -544,10 +594,18 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 					pageRow = 0;
 					pageRootBatchFrom = -1;
 					pageRootBatchSize = 0;
+					if (pageDecision > 0 && reducePage) {
+						// A single witness is sufficient for the proven aggregate. No downstream consumer
+						// can inspect its neighbors or graph, and its weight includes all matching quads.
+						pageRows = 1;
+						root = pages.firstRow();
+						rootQuads = weight > 0 ? weight : pages.quadCount();
+						rootReady = true;
+						return true;
+					}
 					return exposePageRoot();
 				}
 			}
-			return false;
 		}
 	}
 
@@ -828,6 +886,15 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	public long rootId() {
 		checkRoot();
 		return root;
+	}
+
+	/** True only for the first pure root test installed by the current projection site. */
+	public boolean wholePageMatches() {
+		return pageDecision > 0;
+	}
+
+	boolean pageRejected() {
+		return pageDecision < 0;
 	}
 
 	/** Returns the exact physical quad count represented by the current root fragment. */

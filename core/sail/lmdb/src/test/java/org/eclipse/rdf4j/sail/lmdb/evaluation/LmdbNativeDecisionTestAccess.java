@@ -17,6 +17,7 @@ import java.util.Collections;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 
 /**
  * Test access to the selector's decision records as they are made, for harnesses outside this package that need the
@@ -67,18 +68,25 @@ public final class LmdbNativeDecisionTestAccess {
 		return names;
 	}
 
-	/** Starts capturing every decision into {@code sink} until the returned handle is closed. */
+	/** Starts capturing every application query decision into {@code sink} until the returned handle is closed. */
 	public static AutoCloseable capture(List<Captured> sink) {
 		List<Captured> synchronizedSink = Collections.synchronizedList(sink);
-		LmdbNativeDispatchLoop.observeDecisions((record, label) -> synchronizedSink.addAll(candidates(record, label)));
+		LmdbNativeDispatchLoop.observeDecisions((record, label) -> {
+			if (!AdjacencyEngagementTestAccess.isQueryWarmupThread()) {
+				synchronizedSink.addAll(candidates(record, label));
+			}
+		});
 		return () -> LmdbNativeDispatchLoop.observeDecisions(null);
 	}
 
 	/** Captures record boundaries instead of flattening independently selected occurrences together. */
 	public static AutoCloseable captureGroups(List<CapturedDecision> sink) {
 		List<CapturedDecision> synchronizedSink = Collections.synchronizedList(sink);
-		LmdbNativeDispatchLoop.observeDecisions((record, label) -> synchronizedSink.add(
-				new CapturedDecision(record.point().name(), label, candidates(record, label))));
+		LmdbNativeDispatchLoop.observeDecisions((record, label) -> {
+			if (!AdjacencyEngagementTestAccess.isQueryWarmupThread()) {
+				synchronizedSink.add(new CapturedDecision(record.point().name(), label, candidates(record, label)));
+			}
+		});
 		return () -> LmdbNativeDispatchLoop.observeDecisions(null);
 	}
 
@@ -86,6 +94,9 @@ public final class LmdbNativeDecisionTestAccess {
 	public static AutoCloseable captureSelections(List<Selected> sink) {
 		List<Selected> synchronizedSink = Collections.synchronizedList(sink);
 		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+			if (AdjacencyEngagementTestAccess.isQueryWarmupThread()) {
+				return;
+			}
 			Captured quote = candidates(record, label).stream()
 					.filter(entry -> entry.id().equals(id))
 					.findFirst()

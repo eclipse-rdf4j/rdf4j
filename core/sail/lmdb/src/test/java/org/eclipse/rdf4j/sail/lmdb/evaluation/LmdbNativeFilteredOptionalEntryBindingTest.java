@@ -166,6 +166,25 @@ public class LmdbNativeFilteredOptionalEntryBindingTest {
 				.isEqualTo(generic);
 	}
 
+	/**
+	 * VALUES in the optional arm rebinds the mandatory {@code ?x}. The filter outside the arm must still be placed
+	 * where {@code ?x} was bound, not at the depth of the finished arm.
+	 */
+	@Test
+	public void filterAfterOptionalValuesOnMandatoryVariableMatchesInterpreted() {
+		String optional = "?x ?p ?g . OPTIONAL { VALUES (?x ?z) { (<http://example.com/s1> \"zero\")"
+				+ " (<http://example.com/s2> \"one\") } }"
+				+ " FILTER(?x = <http://example.com/s3> || ?p = <http://example.com/b> || ?g = 10 || ?z = \"zero\")";
+		String joined = "?x ?p ?g . OPTIONAL { VALUES ?x { <http://example.com/s1> } ?x <http://example.com/b> ?z }"
+				+ " FILTER(?x != ?z || ?p != ?g)";
+		for (String query : List.of("SELECT * WHERE { " + optional + " }", "SELECT * WHERE { " + joined + " }",
+				"SELECT (COUNT(*) AS ?c) WHERE { " + optional + " }")) {
+			List<String> generic = genericRows(query, null, null);
+			assertThat(generic).as(query).isNotEmpty();
+			assertThat(rows(query, null, null)).as(query).containsExactlyInAnyOrderElementsOf(generic);
+		}
+	}
+
 	/** Control: without any entry binding the filtered OPTIONAL stays in parity (s2 alone passes the filter). */
 	@Test
 	public void withoutEntryBindingFilteredOptionalStaysInParity() {

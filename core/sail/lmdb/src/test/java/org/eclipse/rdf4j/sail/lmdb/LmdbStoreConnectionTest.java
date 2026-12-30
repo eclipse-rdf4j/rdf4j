@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -165,6 +166,24 @@ public class LmdbStoreConnectionTest extends RepositoryConnectionTest {
 		assertEquals(1000, Iterations.asList(testCon2.getStatements(null, null, null, false, context2)).size());
 
 		testCon2.close();
+	}
+
+	@ParameterizedTest
+	@MethodSource("parameters")
+	public void overlappingResultsRemainIndependentAfterAnotherResultCloses(IsolationLevel level) {
+		setupTest(level);
+		testCon.add(bob, RDF.TYPE, FOAF.PERSON);
+		testCon.add(alice, RDF.TYPE, FOAF.PERSON);
+		var query = testCon.prepareTupleQuery("SELECT ?person WHERE { ?person a ?type } ORDER BY ?person");
+		try (var first = query.evaluate(); var second = query.evaluate(); var third = query.evaluate()) {
+			var firstRow = first.next();
+			assertEquals(firstRow, second.next());
+			second.close();
+			assertEquals(firstRow, third.next());
+			assertEquals(first.next(), third.next());
+			assertFalse(first.hasNext());
+			assertFalse(third.hasNext());
+		}
 	}
 
 	@ParameterizedTest

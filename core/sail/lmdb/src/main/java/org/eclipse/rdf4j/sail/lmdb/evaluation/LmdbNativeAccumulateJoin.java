@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * Accumulate–semijoin–probe provider for correlated entries into native fragments (ExecPlan
@@ -68,7 +69,7 @@ final class LmdbNativeAccumulateJoin implements BatchCorrelatedJoinProvider {
 	}
 
 	static boolean enabled() {
-		return Boolean.getBoolean(ENABLED_PROPERTY);
+		return LmdbRuntimeProperties.active().nativeAccumulateJoinEnabled();
 	}
 
 	static void resetMetrics() {

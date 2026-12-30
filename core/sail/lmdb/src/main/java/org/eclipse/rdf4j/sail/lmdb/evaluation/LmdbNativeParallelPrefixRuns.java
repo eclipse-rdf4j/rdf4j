@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * Parallel partitioned execution of prefix-run group plans. The scan is tiled into more ranges than workers
@@ -85,7 +86,7 @@ final class LmdbNativeParallelPrefixRuns {
 				return null;
 			}
 		}
-		long threshold = Long.getLong(PARALLEL_MIN_ESTIMATE_PROPERTY, DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0 && !(Double.isFinite(it.prefixPattern.staticEstimate)
 				&& it.prefixPattern.staticEstimate >= threshold)) {
 			return null;

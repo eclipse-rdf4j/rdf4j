@@ -45,6 +45,11 @@ public final class NativeQuerySourceAccess {
 				.setAdmissionObserverForTest(observer == null ? null : transaction -> observer.run());
 	}
 
+	/** The number of open read transactions on the statement environment. */
+	public static int activeStatementReaders(LmdbStore sail) {
+		return sail.getBackingStore().getTripleStore().getTxnManager().activeOrdinaryReaderSnapshotForTest().size();
+	}
+
 	/** Opens a dataset over the inferred source for tests that exercise both native statement planes. */
 	public static SailDataset openInferredDataset(LmdbStore sail) {
 		return sail.getBackingStore().getInferredSailSource().dataset(IsolationLevels.NONE);

@@ -116,27 +116,20 @@ final class CsfPageData {
 			return source.contexts[contextFrom + index];
 		}
 
+		/** Read-only encoder input, valid until the current synchronous emit returns. */
 		CsfPageData materialize() {
-			CsfPageData copy = new CsfPageData();
-			for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
-				int firstFiber = rowFiberStart(rowIndex);
-				int fibers = rowFiberCount(rowIndex);
-				int firstContext = fiberContextStart(firstFiber);
-				int quads = rowQuadCount(rowIndex);
-				long[] neighbors = new long[fibers];
-				int[] contextStarts = new int[fibers];
-				int[] contextCounts = new int[fibers];
-				long[] contexts = new long[quads];
-				for (int fiberIndex = 0; fiberIndex < fibers; fiberIndex++) {
-					neighbors[fiberIndex] = neighbor(firstFiber + fiberIndex);
-					contextStarts[fiberIndex] = fiberContextStart(firstFiber + fiberIndex) - firstContext;
-					contextCounts[fiberIndex] = fiberContextCount(firstFiber + fiberIndex);
-				}
-				for (int contextIndex = 0; contextIndex < quads; contextIndex++) {
-					contexts[contextIndex] = context(firstContext + contextIndex);
-				}
-				copy.appendRow(row(rowIndex), neighbors, contextStarts, contextCounts, contexts, fibers, quads);
+			if (rowFrom == 0 && rowCount == source.rowCount && quadCount == source.quadCount) {
+				return source;
 			}
+			if (rowCount == 1 && quadCount != source.rowQuadCounts[rowFrom]) {
+				int first = fiberFrom - source.rowFiberStarts[rowFrom];
+				int last = fiberFrom + fiberCount - 1;
+				return source.rowSlice(rowFrom, first, first + fiberCount,
+						contextFrom - source.fiberContextStarts[fiberFrom],
+						contextFrom + quadCount - source.fiberContextStarts[last]);
+			}
+			CsfPageData copy = new CsfPageData();
+			copy.appendRowsFrom(source, rowFrom, rowFrom + rowCount);
 			return copy;
 		}
 

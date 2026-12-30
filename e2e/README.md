@@ -30,8 +30,8 @@ Run against the Docker/Tomcat image:
 
 The default runtime is `spring-boot`, so `./run.sh` keeps the original local behavior.
 
-CI sets `E2E_SHARDS=2` to run two Playwright processes within each existing browser/runtime job. Each spec stays on one
-worker, preserving its shared repository and setup/teardown lifecycle. Linux Firefox and WebKit processes get separate
+CI sets `E2E_SHARDS=2` to run two Playwright processes within each existing browser/runtime job. Within each phase,
+a spec stays on one worker with its shared repository and setup/teardown hooks. Linux Firefox and WebKit processes get separate
 Xvfb displays so focus, scrolling and clipboard state cannot leak between them. Both processes finish even if one fails.
 An isolated phase then runs tests tagged `@performance` with their existing timing budgets, plus the complete
 `workbench-round3-server`, `workbench-destructive-actions`, `workbench-live-route-parity`, and
@@ -39,7 +39,9 @@ An isolated phase then runs tests tagged `@performance` with their existing timi
 repository configuration and must not overlap another spec's repository teardown. The phase uses one worker after both
 functional shards finish, also preventing competing browser work from distorting performance assertions.
 Firefox also runs the graph canvas compositing, explorer consistency and zoom renderer specs in this phase
-so their WebGL contexts do not compete with a second browser process.
+so their WebGL contexts do not compete with a second browser process. On Docker/Tomcat, only WebKit runs the two
+`@tomcat-webkit-isolated` graph workflows (label reordering and saved-view restoration) in this phase. Their real
+pointer actions keep their original deadlines; other tests in those files still run on the functional shards.
 All results are merged into `playwright-report/` and a JSON summary
 beside the raw blob reports. Any test or report-merge failure fails the job, as does an entirely empty test selection.
 Explicit `--grep` or `--grep-invert` selections passed to `run-playwright.js` use one process so those filters retain
@@ -72,4 +74,15 @@ To verify both the Spring Boot runner and the regular WAR deployment in Docker:
 
 ```bash
 ./run-http-compression.sh
+```
+
+## OpenTelemetry agent in the Docker image
+
+The Docker images bundle an OpenTelemetry Java agent, which their entrypoint attaches when `OTEL_EXPORTER_OTLP_ENDPOINT`
+is set. The specs run without it, so `./run.sh docker-tomcat` first starts the image with the agent attached and checks
+that RDF4J Server and Workbench answer. To run that check alone against an image you have built (`docker/build.sh`):
+
+```bash
+./run-docker-opentelemetry-agent.sh
+APP_SERVER=jetty ./run-docker-opentelemetry-agent.sh
 ```

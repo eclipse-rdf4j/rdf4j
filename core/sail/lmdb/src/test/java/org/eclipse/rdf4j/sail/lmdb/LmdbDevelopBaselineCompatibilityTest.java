@@ -295,7 +295,7 @@ class LmdbDevelopBaselineCompatibilityTest {
 			repository.shutDown();
 		}
 		Properties properties = loadProperties(storeDirectory.resolve("store.properties"));
-		assertEquals("8", properties.getProperty("version"));
+		assertEquals("10", properties.getProperty("version"));
 		assertEquals("core-v1", properties.getProperty("literal-reference-encoding"));
 		assertTrue(Files.exists(storeDirectory.resolve("lmdbrdf.ver")));
 		Map<String, String> before = snapshotStoreBytes(storeDirectory);

@@ -84,7 +84,7 @@ final class LmdbNativeMergeJoin {
 		}
 		Candidate candidate = tryPlanOrdered(plan.join, row, plan.keySeqSlots, false);
 		return candidate == null ? null
-				: costQuote(plan.join, candidate, row, NativeBatch.rowsForDemand(row.remainingDemand()));
+				: costQuote(plan.join, candidate, row, NativeBatch.rowsForDemand(row));
 	}
 
 	private static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, Candidate candidate, RowState row, int capacity) {
@@ -255,7 +255,7 @@ final class LmdbNativeMergeJoin {
 	 * probed under several order signatures.
 	 */
 	private static Admission admit(MultiJoinPlan plan, RowState row, boolean record) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
+		if (!row.properties().mergeJoinEnabled()) {
 			return rejectAdmission(row, "disabled", record);
 		}
 		if (plan.children.length != 2) {
@@ -293,7 +293,7 @@ final class LmdbNativeMergeJoin {
 			// fixed multi-context scans concatenate or merge per-context ranges: context-major, not key-major
 			return rejectAdmission(row, "multi-context", record);
 		}
-		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+		long minimumRows = row.properties().mergeJoinMinRows();
 		if (left.staticEstimate < minimumRows || right.staticEstimate < minimumRows) {
 			return rejectAdmission(row, "below-min-rows", record);
 		}
@@ -317,7 +317,7 @@ final class LmdbNativeMergeJoin {
 				admission.left.estimateForBoundMask(row.boundMask(), row.source),
 				admission.right.estimateForBoundMask(row.boundMask(), row.source));
 		return new Candidate(admission.keyMask, leftSide.keySeqSlots, leftSide, rightSide,
-				Integer.getInteger(MAX_RUN_ROWS_PROPERTY, DEFAULT_MAX_RUN_ROWS), estCost);
+				row.properties().mergeJoinMaxRunRows(), estCost);
 	}
 
 	/**
@@ -1088,7 +1088,7 @@ final class MergeOrderedRowCursor implements RowCursor {
 	MergeOrderedRowCursor(BatchCursor delegate, RowState row) {
 		this.delegate = delegate;
 		this.row = row;
-		this.batch = new NativeBatch(row.slots.length, NativeBatch.rowsForDemand(row.remainingDemand()));
+		this.batch = new NativeBatch(row.slots.length, NativeBatch.rowsForDemand(row));
 	}
 
 	@Override
