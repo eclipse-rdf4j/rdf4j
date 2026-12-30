@@ -61,6 +61,28 @@ class LmdbPostingCoordinatesTest {
 	}
 
 	@Test
+	void headReferencesRejectForeignOwnersWithoutOpeningPayloads() {
+		try (var index = fixture(1025, true); var other = fixture(1025, true)) {
+			var domain = index.keyDomain(1, INCOMING);
+			var refs = new LmdbPostingHeadReferences(index, domain);
+			var foreign = new LmdbPostingHeadReferences(other, domain);
+			var pages = domain.pageCursor();
+			int heads = 0;
+			while (pages.advance()) {
+				int rows = domain.pageUniqueRows(domain.pageOfCursor(pages));
+				assertThrows(IllegalArgumentException.class, () -> foreign.localReference(pages, 0));
+				assertThrows(IllegalArgumentException.class, () -> refs.localReference(pages, rows));
+				for (int row = 0; row < rows; row++) {
+					assertEquals(index.findLocalReference(1, INCOMING, object(heads++)),
+							refs.localReference(pages, row));
+				}
+				assertEquals(0, pages.payloadOpens());
+			}
+			assertEquals(1025, heads);
+		}
+	}
+
+	@Test
 	void oneHeadOwnsAllContinuationPairsAndGapsAreNotPostings() {
 		try (var index = fixture(1025, true)) {
 			var domain = index.keyDomain(1, INCOMING);

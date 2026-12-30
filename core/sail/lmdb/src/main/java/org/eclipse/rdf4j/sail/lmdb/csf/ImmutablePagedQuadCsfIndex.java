@@ -6615,16 +6615,27 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		/** Bound page in this domain, even when the scan started in a clipped window. */
 		@InternalUseOnly
 		public long pageOfCursor(PageCursor cursor) {
+			int global = boundPage(cursor);
+			return global < 0 ? -1 : global - pageStart(owner.partitionStart(partition));
+		}
+
+		// Consume the current page's resident directory entry. Do not decode the partition's first
+		// key to discover its origin or locate the shard again for each posting hit.
+		long headReference(ImmutablePagedQuadCsfIndex expected, PageCursor cursor, int row) {
+			int global = boundPage(cursor);
+			if (expected != owner || global < 0 || row < 0 || row >= cursor.current.pageUniqueRows(cursor.page)) {
+				throw new IllegalArgumentException("Expected a head in the pinned domain");
+			}
+			return packLocalReference(global, row);
+		}
+
+		private int boundPage(PageCursor cursor) {
 			owner.ensureOpen();
-			if (cursor.owner != owner || !cursor.ready) {
+			if (cursor.owner != owner || cursor.partition != partition || !cursor.ready
+					|| cursor.shardIndex >= cursor.shardEnd || cursor.current != owner.shardAt(cursor.shardIndex)) {
 				return -1;
 			}
-			int first = owner.partitionStart(partition);
-			int shard = cursor.shardIndex;
-			return shard >= first && shard < first + owner.partitionSize(partition)
-					&& cursor.current == owner.shardAt(shard)
-							? pageStart(shard) - pageStart(first) + cursor.page
-							: -1;
+			return owner.firstPage(cursor.shardIndex) + cursor.page;
 		}
 
 		/** Same coordinate as findPageRow for a run resolved in this domain, or -1 outside the partition. */

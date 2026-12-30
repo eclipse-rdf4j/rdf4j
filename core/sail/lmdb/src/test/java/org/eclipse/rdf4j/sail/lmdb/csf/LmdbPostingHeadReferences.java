@@ -17,23 +17,14 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
 /** Test-only bridge to the CSF reference encoding. The calling reader holds the index pin. */
 public final class LmdbPostingHeadReferences {
 	private final KeyDomain domain;
-	private final int origin;
+	private final ImmutablePagedQuadCsfIndex base;
 
 	public LmdbPostingHeadReferences(ImmutablePagedQuadCsfIndex base, KeyDomain domain) {
 		this.domain = domain;
-		// Resolve the partition origin once, even for a clipped posting group. No key or rank search.
-		var first = domain.cursor();
-		if (!first.advance()) {
-			throw new IllegalArgumentException("Empty posting domain");
-		}
-		origin = Math.toIntExact(ImmutablePagedQuadCsfIndex.rootPageToken(base.packHandle(first.localReference())) - 1);
+		this.base = base;
 	}
 
 	public long localReference(PageCursor cursor, int row) {
-		long page = domain.pageOfCursor(cursor);
-		if (page < 0 || row < 0 || row >= domain.pageUniqueRows(page)) {
-			throw new IllegalArgumentException("Expected an incoming head in the pinned domain");
-		}
-		return ImmutablePagedQuadCsfIndex.packLocalReference(Math.addExact(origin, Math.toIntExact(page)), row);
+		return domain.headReference(base, cursor, row);
 	}
 }

@@ -15,6 +15,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.util.List;
 
@@ -38,6 +42,22 @@ class LmdbPostingSlotReaderTest {
 			assertEquals(1, reader.pageBinds());
 			assertEquals(expected.localReference(), reader.lookupReference());
 			assertEquals(1, reader.referenceLookups());
+		}
+	}
+
+	@Test
+	void clippedGroupUsesOnlyItsBoundPageForAllHeadReferences() {
+		try (var base = fixture(65539, false)) {
+			var domain = spy(base.keyDomain(1, INCOMING));
+			var page = domain.pageCursor(64, 65);
+			assertTrue(page.advance());
+			var refs = new LmdbPostingHeadReferences(base, domain);
+			for (int row = 0; row < 3; row++) {
+				assertEquals(base.findLocalReference(1, INCOMING, object(65536 + row)), refs.localReference(page, row));
+			}
+			verify(domain, never()).cursor();
+			verify(domain, never()).pageUniqueRows(anyLong());
+			verify(domain, never()).ordinalReferences();
 		}
 	}
 
