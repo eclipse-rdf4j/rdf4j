@@ -194,11 +194,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					&& (base == null || base.baseRevision() == 0 || !postings.hasTrigrams())) {
 				out.writeInt(-1);
 			} else {
-				int source = plane.postingOrigin();
-				if (source < 0 || source >= slot || planes[source] == null
-						|| LmdbLexicalChanges.postings(planes[source]) != postings) {
-					source = slot;
-				}
+				int source = snapshotPostingOrigin(slot, postings, base);
 				out.writeInt(source);
 				if (source == slot) {
 					postings.writeSnapshot(out, plane.changes != null && plane.mixedWeightsProven);
@@ -209,6 +205,31 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 			}
 		}
+	}
+
+	// Use the same representative in the primary and its compact companion. A
+	// folded lender can retain an old index for live queries but no longer have
+	// the ordered domain required to restore it. Rebind unchanged borrowers to
+	// the first intact sibling, without modifying any pinned plane.
+	private int snapshotPostingOrigin(int slot, LmdbCharacterSummary owner, LmdbInMemoryAdjacencyIndex base) {
+		int source = planes[slot].postingOrigin();
+		if (source < 0 || source >= slot) {
+			return slot;
+		}
+		var lender = planes[source];
+		boolean shared = lender != null && LmdbLexicalChanges.postings(lender) == owner;
+		if (base == null || base.baseRevision() == 0 || !owner.hasCompactPostings()
+				|| shared && (lender.changes == null || canRestoreCompact(base, source, lender, owner))) {
+			return shared ? source : slot;
+		}
+		for (int i = source + 4; i < slot; i += 4) {
+			var sibling = planes[i];
+			if (sibling != null && LmdbLexicalChanges.postings(sibling) == owner
+					&& (sibling.changes == null || canRestoreCompact(base, i, sibling, owner))) {
+				return i;
+			}
+		}
+		return slot;
 	}
 
 	// Store one replacement per physical index, including when the borrowers have different page cuts.
@@ -242,7 +263,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	boolean hasCompactPostings() {
 		for (int slot = 0; slot < planes.length; slot++) {
-			if (postingOwner(slot) && LmdbLexicalChanges.postings(planes[slot]).hasCompactPostings()) {
+			var owner = planes[slot] == null ? null : LmdbLexicalChanges.postings(planes[slot]);
+			if (owner != null && owner.hasCompactPostings()) {
 				return true;
 			}
 		}
@@ -270,13 +292,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// Both kinds are omitted from a fresh primary. Derived mixed owners have no additive
 	// character proof, so only their posting payload belongs in the typed companion.
 	boolean needsFreshCompanion() {
+		if (hasCompactPostings()) {
+			return true;
+		}
 		for (int slot = 0; slot < planes.length; slot++) {
-			if (postingOwner(slot)) {
+			if (replaced == null && postingOwner(slot)) {
 				var plane = planes[slot];
-				var owner = LmdbLexicalChanges.postings(plane);
-				if (owner.hasCompactPostings()
-						|| replaced == null && plane.changes != null && plane.changes.derived()
-								&& owner.hasTrigrams()) {
+				if (plane.changes != null && plane.changes.derived()
+						&& LmdbLexicalChanges.postings(plane).hasTrigrams()) {
 					return true;
 				}
 			}
@@ -291,10 +314,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 		for (int slot = 0; slot < planes.length; slot++) {
 			LmdbSnapshotCodec.checkCancelled();
 			var p = planes[slot];
-			if (!postingOwner(slot)) {
+			var owner = p == null ? null : LmdbLexicalChanges.postings(p);
+			if (owner == null || snapshotPostingOrigin(slot, owner, base) != slot) {
 				continue;
 			}
-			var owner = LmdbLexicalChanges.postings(p);
 			if (base.baseRevision() != 0 && p.changes != null) {
 				// Folded mixed owners and their corrections already live in the primary.
 				if (p.changes.derived()) {
