@@ -22,6 +22,14 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 /** Physical base postings consumed by one explanation, before visibility corrections and exact filtering. */
 final class LmdbPostingTelemetry {
 	private final Map<String, Counts> families = new HashMap<>();
+	private long carriedRanks;
+	private long editSearches;
+
+	// Only searches translating already ranked survivors. Correction rows use independent ID lookups.
+	synchronized void translated(int count, int searches) {
+		carriedRanks += count;
+		editSearches += searches;
+	}
 
 	static ToIntFunction<long[]> observe(String family, ToIntFunction<long[]> source) {
 		return observe(family, source, null);
@@ -69,6 +77,10 @@ final class LmdbPostingTelemetry {
 	}
 
 	synchronized void report(TupleExpr target) {
+		if (carriedRanks > 0) {
+			target.setLongMetricActual("lexicalFoldedCarriedRanksActual", carriedRanks);
+			target.setLongMetricActual("lexicalFoldedEditSearchesActual", editSearches);
+		}
 		families.forEach((family, counts) -> counts.report(target, "lexical" + family + "Posting"));
 	}
 

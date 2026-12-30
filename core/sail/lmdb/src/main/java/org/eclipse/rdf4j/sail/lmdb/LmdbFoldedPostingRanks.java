@@ -57,15 +57,11 @@ final class LmdbFoldedPostingRanks {
 	}
 
 	long rank(long id) {
-		return rank(id, -1);
-	}
-
-	private long rank(long id, int carried) {
 		int at = Arrays.binarySearch(edited, 0, used, id ^ Long.MIN_VALUE);
 		if (at >= 0) {
 			return ranks[at];
 		}
-		int original = carried >= 0 ? carried : owner.rootRank(id);
+		int original = owner.rootRank(id);
 		return original < 0 ? -1 : original + (at == -1 ? 0 : shifts[-at - 2]);
 	}
 
@@ -73,6 +69,7 @@ final class LmdbFoldedPostingRanks {
 	// correspond to the original posting list. Never expose the original lane resolver.
 	ResolvedLexicalBatches resolve(ToIntFunction<long[]> source, Runnable checkBinding,
 			LongUnaryOperator handle, Runnable checkpoint) {
+		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 		return new ResolvedLexicalBatches() {
 			@Override
 			public int applyAsInt(long[] ids) {
@@ -87,12 +84,37 @@ final class LmdbFoldedPostingRanks {
 				int count = corrected == null ? source.applyAsInt(ids) : corrected.read(ids, handles, owner);
 				boolean carried = corrected != null && corrected.carried;
 				checkBinding.run();
+				int at = 0;
+				int searches = 0;
 				for (int i = 0; i < count; i++) {
 					if (checkpoint != null && i > 0 && (i & 255) == 0) {
 						checkpoint.run();
 						checkBinding.run();
 					}
-					handles[i] = handle.applyAsLong(rank(ids[i], carried ? (int) handles[i] : -1));
+					if (!carried) {
+						handles[i] = handle.applyAsLong(rank(ids[i]));
+						continue;
+					}
+					// Keep the first edit at or above this unsigned ID. Most adjacent hits
+					// share a displacement. Seek over sparse gaps and reset on a sign crossing.
+					long key = ids[i] ^ Long.MIN_VALUE;
+					if (at > 0 && edited[at - 1] >= key) {
+						at = 0;
+					}
+					if (at < used && edited[at] < key) {
+						at++;
+						if (at < used && edited[at] < key) {
+							int found = Arrays.binarySearch(edited, at + 1, used, key);
+							at = found < 0 ? ~found : found;
+							searches++;
+						}
+					}
+					long rank = at < used && edited[at] == key ? ranks[at]
+							: handles[i] + (at == 0 ? 0 : shifts[at - 1]);
+					handles[i] = handle.applyAsLong(rank);
+				}
+				if (carried && count > 0 && telemetry != null) {
+					telemetry.translated(count, searches);
 				}
 				return count;
 			}

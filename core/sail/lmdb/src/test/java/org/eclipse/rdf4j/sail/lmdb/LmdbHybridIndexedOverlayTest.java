@@ -28,6 +28,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.junit.jupiter.api.Test;
@@ -46,7 +47,9 @@ class LmdbHybridIndexedOverlayTest {
 	@CsvSource({ "hel,9", "helmet,9", "hel,4096", "helmet,4096", "hel,4097", "helmet,4097" })
 	void foldedSurvivorsKeepTheirOriginalRanksAfterCompaction(String needle, int matches) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
-		try (var pages = LmdbPageSummaries.create(1, account);
+		var telemetry = new LmdbPostingTelemetry();
+		try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail();
+				var pages = LmdbPageSummaries.create(1, account);
 				var original = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
 				var capture = new LmdbFoldedPostingRanks.Capture(null, account)) {
 			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
@@ -91,6 +94,55 @@ class LmdbHybridIndexedOverlayTest {
 			}
 			assertThat(expected).isEqualTo(matches);
 			verify(owner, never()).rootRank(anyLong());
+			var report = new SingletonSet();
+			report.setRuntimeTelemetryEnabled(true);
+			telemetry.report(report);
+			assertThat(report.getLongMetricActual("lexicalFoldedCarriedRanksActual")).isEqualTo(matches - 1);
+			assertThat(report.getLongMetricActual("lexicalFoldedEditSearchesActual")).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void carriedRanksSeekAcrossEditsAndRestartAtUnsignedWrap() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var telemetry = new LmdbPostingTelemetry();
+		try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail();
+				var capture = new LmdbFoldedPostingRanks.Capture(null, account)) {
+			var owner = mock(LmdbCompactLiteralPostings.class);
+			when(owner.rootCount()).thenReturn(16);
+			// Twelve positive IDs followed by four high-bit IDs, ten units apart in CSF order.
+			long high = Long.MIN_VALUE;
+			var table = capture.restore(INCOMING, owner, 14, 2);
+			assertThat(table.restoreEdit(20, 1, true)).isTrue();
+			assertThat(table.restoreEdit(35, 3, false)).isTrue();
+			assertThat(table.restoreEdit(50, 4, true)).isTrue();
+			assertThat(table.restoreEdit(70, 6, true)).isTrue();
+			assertThat(table.restoreEdit(high + 5, 12, false)).isTrue();
+			assertThat(table.restoreEdit(high + 20, 13, true)).isTrue();
+			// Signed posting order puts the high IDs first. Preserve exact tombstones too.
+			long[] keys = { high + 10, high + 20, high + 40, 10, 20, 30, 70, 100, 120 };
+			long[] original = { 12, 13, 15, 0, 1, 2, 6, 9, 11 };
+			var batch = new LmdbLexicalChanges.CorrectedBatches() {
+				@Override
+				int read(long[] ids, long[] ranks, LmdbCompactLiteralPostings expected) {
+					assertThat(expected).isSameAs(owner);
+					System.arraycopy(keys, 0, ids, 0, keys.length);
+					System.arraycopy(original, 0, ranks, 0, keys.length);
+					carried = true;
+					return keys.length;
+				}
+			};
+			var stream = table.resolve(batch, () -> {
+			}, rank -> rank, null);
+			var handles = new long[LmdbLexicalChanges.BATCH_SIZE];
+			assertThat(stream.readResolved(new long[handles.length], handles)).isEqualTo(keys.length);
+			assertThat(handles).startsWith(11, -1, 13, 0, -1, 1, -1, 7, 9);
+			verify(owner, never()).rootRank(anyLong());
+			var report = new SingletonSet();
+			report.setRuntimeTelemetryEnabled(true);
+			telemetry.report(report);
+			assertThat(report.getLongMetricActual("lexicalFoldedEditSearchesActual")).isEqualTo(2);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
