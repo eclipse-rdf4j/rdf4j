@@ -440,7 +440,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	// Latest rows are ordered by key, not predicate. For a large overlay use generation metadata
 	// only if both the number of directories and ALL versions in touching directories are small.
-	// Count the entire touching generation, even unrelated planes, deletions and superseded rows.
+	// Charge all rows visited, including unrelated interior rows, deletions and superseded versions.
 	private static Incoming incoming(LmdbAdjacencyOverlaySet rows, long predicate) {
 		return incoming(rows, predicate, rows.generationCount());
 	}
@@ -457,12 +457,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			int versions = 0;
 			for (int i = 0; i < generations; i++) {
 				var generation = rows.generation(i);
-				if (generation.hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
-					if (generation.rowCount() > limit - versions) {
+				var range = generation.incomingRows(predicate);
+				if (range != null || generation.hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
+					long visits = range == null ? generation.rowCount() : range.visits();
+					if (visits > limit - versions) {
 						versions = 0;
 						break;
 					}
-					versions += (int) generation.rowCount();
+					versions += (int) visits;
 				}
 			}
 			if (versions > 0) {
@@ -492,10 +494,13 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 			for (int i = 0; i < generations; i++) {
 				var generation = rows.generation(i);
-				if (!generation.hasRows(plane, predicate)) {
+				var range = generation.incomingRows(predicate);
+				if (range == null && !generation.hasRows(plane, predicate)) {
 					continue;
 				}
-				for (int row = 0; row < generation.rowCount(); row++) {
+				long visits = range == null ? generation.rowCount() : range.visits();
+				for (int index = 0; index < visits; index++) {
+					int row = range == null ? index : range.rowAt(index);
 					if (checkpoint != null) {
 						checkpoint.run();
 					}

@@ -58,6 +58,42 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 	}
 
 	@Test
+	void incomingBoundsIncludeTombstonesAndEveryInteriorReplacement() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var rows = new ArrayList<Row>();
+		for (int i = 0; i < 512; i++) {
+			long key = Long.MAX_VALUE - 255 + i;
+			long predicate = switch (i) {
+			case 0, 511 -> Long.MIN_VALUE;
+			case 1, 256, 510 -> 2;
+			case 3 -> 3;
+			case 4 -> 4;
+			default -> 5;
+			};
+			rows.add(new Row(key, i == 4 ? LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT : incoming,
+					predicate, i == 256 || i == 511 ? 1L : 0L));
+		}
+		try (var fixture = new GenerationFixture(rows)) {
+			var generation = fixture.generation;
+			var pair = generation.incomingRows(Long.MIN_VALUE);
+			assertThat(pair.visits()).isEqualTo(2);
+			assertThat(pair.rowAt(0)).isZero();
+			assertThat(pair.rowAt(1)).isEqualTo(511);
+			var span = generation.incomingRows(2);
+			assertThat(span.visits()).isEqualTo(510);
+			for (int i = 0; i < span.visits(); i++) {
+				assertThat(span.rowAt(i)).isEqualTo(i + 1);
+			}
+			assertThat(generation.incomingRows(3).visits()).isOne();
+			assertThat(generation.incomingRows(3).rowAt(0)).isEqualTo(3);
+			assertThat(generation.incomingRows(4)).isNull();
+			assertThat(generation.incomingRows(6)).isNull();
+			assertThat(generation.metadataBytes())
+					.isLessThan(LmdbAdjacencyDeltaGeneration.modeledJavaBytes(rows.size()));
+		}
+	}
+
+	@Test
 	void integerBoundsIgnoreTombstonesAndRejectInteriorExceptions() {
 		long low = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS - 11);
 		long other = ValueIds.createId(ValueIds.T_URI, ValueIds.ORDERED_BIAS);

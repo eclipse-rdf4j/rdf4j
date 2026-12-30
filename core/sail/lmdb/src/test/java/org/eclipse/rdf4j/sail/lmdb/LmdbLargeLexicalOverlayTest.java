@@ -54,15 +54,26 @@ class LmdbLargeLexicalOverlayTest {
 	@ValueSource(booleans = { false, true })
 	void streamLiveAndSealedCorrectionsAcrossBatchBoundary(boolean overflow, @TempDir File directory)
 			throws Exception {
-		verifyOverlay(overflow, false, directory);
+		verifyOverlay(overflow, Writes.LABEL_ONLY, directory);
 	}
 
 	@Test
 	void unrelatedWritesPreserveSelectiveCorrectionIndex(@TempDir File directory) throws Exception {
-		verifyOverlay(true, true, directory);
+		verifyOverlay(true, Writes.SEPARATE, directory);
 	}
 
-	private static void verifyOverlay(boolean overflow, boolean unrelated, File directory) throws Exception {
+	@Test
+	void mixedCommitPreservesSelectiveCorrectionIndex(@TempDir File directory) throws Exception {
+		verifyOverlay(true, Writes.MIXED, directory);
+	}
+
+	private enum Writes {
+		LABEL_ONLY,
+		SEPARATE,
+		MIXED
+	}
+
+	private static void verifyOverlay(boolean overflow, Writes writes, File directory) throws Exception {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
@@ -144,24 +155,27 @@ class LmdbLargeLexicalOverlayTest {
 						// Replace one label in the final commit. Its two incoming rows and
 						// one outgoing row fill the remaining three directory slots.
 						long revision = start + 2;
-						if (unrelated) {
+						writer.begin();
+						if (writes != Writes.LABEL_ONLY) {
 							var other = VF.createIRI("urn:other");
-							writer.begin();
 							for (int i = 0; i < LIMIT - 4; i++) {
 								writer.add(ITEM, other, VF.createLiteral("other-" + i));
 							}
-							writer.commit();
-							step(direct, revision++);
+							if (writes == Writes.SEPARATE) {
+								writer.commit();
+								step(direct, revision++);
+								writer.begin();
+							}
 						}
-						writer.begin();
 						writer.remove(ITEM, LABEL, EXTRA);
 						writer.add(ITEM, LABEL, LAST);
 						writer.commit();
 						step(direct, revision);
 						var state = direct.publishedStateForTest();
 						assertThat(state.baseRevision()).isEqualTo(start + 1);
-						assertThat(state.overlays().latestRowCount()).isEqualTo(unrelated ? LIMIT : 3);
-						checkIndexedCorrections(writer, direct, predicate, baseBound, 3);
+						assertThat(state.overlays().latestRowCount())
+								.isEqualTo(writes == Writes.LABEL_ONLY ? 3 : LIMIT);
+						checkIndexedCorrections(writer, direct, predicate, baseBound, writes == Writes.MIXED ? 2 : 3);
 						check(writer, direct, predicate, Stage.SEALED_AND_LIVE, BASE, LAST);
 						var pinned = old.lexicalCandidateBatches("helmet", false, null);
 						assertThat(pinned.applyAsInt(batch)).isOne();
