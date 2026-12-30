@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -36,7 +37,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
-@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
+@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
@@ -64,26 +65,36 @@ class LmdbParallelPostingJoinTest {
 			} finally {
 				seed.shutDown();
 			}
-			var store = new LmdbStore(dir, MappedPostingFixture.config(true)
-					.setDirectAdjacencyBuildOnStart(true)
-					.setInlineLiterals(false));
-			var repo = new SailRepository(store);
-			try (var c = repo.getConnection()) {
-				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
-				var direct = store.getBackingStore().directAdjacencyStore();
-				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
-				direct.applierStateForTest().base().awaitLexicalForTest();
-				var query = reference.prepareTupleQuery(QUERY);
-				query.setIncludeInferred(false);
-				List<BindingSet> expected;
-				try (var rows = query.evaluate()) {
-					expected = QueryResults.asList(rows);
+			var query = reference.prepareTupleQuery(QUERY);
+			query.setIncludeInferred(false);
+			List<BindingSet> expected;
+			try (var rows = query.evaluate()) {
+				expected = QueryResults.asList(rows);
+			}
+			assertThat(expected).hasSize(154);
+			for (boolean restore : new boolean[] { false, true }) {
+				var store = new LmdbStore(dir, MappedPostingFixture.config(true)
+						.setDirectAdjacencyBuildOnStart(true)
+						.setInlineLiterals(false));
+				var repo = new SailRepository(store);
+				try (var c = repo.getConnection()) {
+					assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+					var direct = store.getBackingStore().directAdjacencyStore();
+					assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+					direct.applierStateForTest().base().awaitLexicalForTest();
+					if (restore) {
+						assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+						assertThat(direct.publishedStateForTest().base().lexicalDiagnostics()).contains("lexical=restored");
+					} else {
+						var image = dir.toPath().resolve("adjacency.snapshot");
+						assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS))
+								.isTrue();
+					}
+					assertAll(() -> check(c, expected, "irKernelParallel", "Generated"),
+							() -> check(c, expected, "irKernelParallelInterpreted", "Interpreted"));
+				} finally {
+					repo.shutDown();
 				}
-				assertThat(expected).hasSize(154);
-				assertAll(() -> check(c, expected, "irKernelParallel", "Generated"),
-						() -> check(c, expected, "irKernelParallelInterpreted", "Interpreted"));
-			} finally {
-				repo.shutDown();
 			}
 		} finally {
 			oracle.shutDown();
