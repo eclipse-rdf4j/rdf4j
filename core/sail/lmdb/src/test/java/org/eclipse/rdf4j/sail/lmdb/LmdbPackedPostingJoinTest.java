@@ -19,6 +19,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -47,7 +48,47 @@ class LmdbPackedPostingJoinTest {
 		verifyGroups(dir, true);
 	}
 
-	private static void verifyGroups(File dir, boolean secondSubject) throws Exception {
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void pinnedGroupsKeepTheirScreenAcrossCorrections(@TempDir File dir) throws Exception {
+		var store = seed(dir, false);
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection(); var old = repo.getConnection()) {
+			awaitBase(store);
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			long revision = direct.publishedStateForTest().baseRevision();
+			old.begin(IsolationLevels.SNAPSHOT);
+			checkBoth(old, 77, 77, new Work(77, 1, 65459));
+
+			var vf = writer.getValueFactory();
+			var subject = vf.createIRI("urn:subject");
+			var label = vf.createIRI("urn:label");
+			writer.begin();
+			writer.remove(subject, label, vf.createLiteral("ford-4923", "en"));
+			writer.add(subject, label, vf.createLiteral("ford-added", "en"));
+			writer.add(subject, label, vf.createLiteral("ford-added", "fr"));
+			writer.add(subject, label, vf.createLiteral("for-separated-ord", "en"));
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision);
+			// Both new matches and the separated-gram decoy must survive the stale base postings.
+			var corrected = new Work(79, 1, 65459);
+			checkBoth(writer, 78, 78, corrected);
+			direct.consolidateNowForTest();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision + 1);
+			checkBoth(writer, 78, 78, corrected);
+			checkBoth(old, 77, 77, new Work(77, 1, 65459));
+			old.rollback();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static LmdbStore seed(File dir, boolean secondSubject) throws Exception {
 		var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false).setInlineLiterals(false)));
 		try (var c = seed.getConnection()) {
 			var vf = c.getValueFactory();
@@ -77,23 +118,38 @@ class LmdbPackedPostingJoinTest {
 		} finally {
 			seed.shutDown();
 		}
-		var store = new LmdbStore(dir, MappedPostingFixture.config(true)
+		return new LmdbStore(dir, MappedPostingFixture.config(true)
 				.setDirectAdjacencyBuildOnStart(true)
 				.setInlineLiterals(false));
+	}
+
+	private static void awaitBase(LmdbStore store) throws Exception {
+		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		var direct = store.getBackingStore().directAdjacencyStore();
+		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		direct.applierStateForTest().base().awaitLexicalForTest();
+	}
+
+	private static void verifyGroups(File dir, boolean secondSubject) throws Exception {
+		var store = seed(dir, secondSubject);
 		var repo = new SailRepository(store);
 		try (var c = repo.getConnection()) {
-			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
-			var direct = store.getBackingStore().directAdjacencyStore();
-			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
-			direct.applierStateForTest().base().awaitLexicalForTest();
-			assertAll(() -> check(c, "irAggregate", "Generated", secondSubject),
-					() -> check(c, "irAggregateInterpreted", "Interpreted", secondSubject));
+			awaitBase(store);
+			checkBoth(c, secondSubject ? 78 : 77, 77, secondSubject ? new Work(79, 1, 65458) : new Work(77, 1, 65459));
 		} finally {
 			repo.shutDown();
 		}
 	}
 
-	private static void check(RepositoryConnection c, String route, String tier, boolean secondSubject)
+	private record Work(long evaluations, long screens, long rejects) {
+	}
+
+	private static void checkBoth(RepositoryConnection c, int red, int blue, Work expected) {
+		assertAll(() -> check(c, "irAggregate", "Generated", red, blue, expected),
+				() -> check(c, "irAggregateInterpreted", "Interpreted", red, blue, expected));
+	}
+
+	private static void check(RepositoryConnection c, String route, String tier, int red, int blue, Work expected)
 			throws Exception {
 		var query = (SailTupleQuery) c.prepareTupleQuery("""
 				SELECT ?t (COUNT(*) AS ?n) WHERE {
@@ -110,16 +166,15 @@ class LmdbPackedPostingJoinTest {
 			assertThat(rows.stream()
 					.map(r -> r.getValue("t").stringValue() + "=" + r.getValue("n").stringValue())
 					.toList()).as(route)
-							.containsExactlyInAnyOrder(secondSubject ? "urn:red=78" : "urn:red=77",
-									"urn:blue=77");
+							.containsExactlyInAnyOrder("urn:red=" + red, "urn:blue=" + blue);
 		}
 		assertThat(selected).as(route).anyMatch(s -> s.point().equals("GROUP") && s.id().equals(route));
 		var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 		assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as(route).isPositive();
-		assertThat(work(root, "nativeIrAggregateInputRowsActual")).as(route).isEqualTo(secondSubject ? 155 : 154);
-		assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(route).isEqualTo(secondSubject ? 79 : 77);
-		assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isOne();
-		assertThat(work(root, "lexicalPostingRejectsActual")).as(route).isEqualTo(secondSubject ? 65458 : 65459);
+		assertThat(work(root, "nativeIrAggregateInputRowsActual")).as(route).isEqualTo(red + blue);
+		var actual = new Work(work(root, "nativeRowTermDomainEvaluationsActual"),
+				work(root, "lexicalPostingFiltersActual"), work(root, "lexicalPostingRejectsActual"));
+		assertThat(actual).as(route).isEqualTo(expected);
 	}
 }
