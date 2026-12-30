@@ -382,6 +382,9 @@ final class FilterCursor implements FactorizedRowCursor {
 				}
 			}
 			if (membership != null && (wildcard == null || row.slots[wildcard.predicateSlot] == wildcard.predicate)) {
+				if (probePollTick == JoinedPosting.SAMPLE && postingJoin != null && joinedPosting == null) {
+					membership.screenBufferedJoin(postingJoin, filter);
+				}
 				int decision = membership.decision(row);
 				if (wildcard == null ? membership.unproductive()
 						: wildcard.scatter.retire(row.slots[wildcard.objectSlot], decision < 0)

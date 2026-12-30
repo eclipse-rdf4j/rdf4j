@@ -354,12 +354,30 @@ final class LmdbNativeLexicalCandidates {
 			return decision(row, row.slots[slot]);
 		}
 
+		// A tiny driver can still produce a wide batch of labels. Price the small posting
+		// against the work already buffered, without reading another page for an estimate.
+		void screenBufferedJoin(JoinCursor join, NativeBooleanFilter filter) {
+			if (!exclusionsOnly || postingAttempted || join.patternBatchRows - join.patternBatchPosition < SAMPLE
+					|| join.row.hashedExpressionDomains || !Start.reorderable(join.row)) {
+				return;
+			}
+			if (loadTinyPosting(join.row, join.patternRight.p.constant, filter) >= 0) {
+				samples = 0;
+				misses = 0;
+				productiveExclusions = true;
+			}
+		}
+
 		// A whole sample can lie in one possible shard. Reuse only an untouched memo,
 		// and never retry a refusal if the wildcard batch asks about the same predicate.
 		int tinyPosting(RowState row, long predicate, NativeBooleanFilter filter) {
 			if (postingAttempted || previous != 0) {
 				return postingSize;
 			}
+			return loadTinyPosting(row, predicate, filter);
+		}
+
+		private int loadTinyPosting(RowState row, long predicate, NativeBooleanFilter filter) {
 			postingAttempted = true;
 			var choices = anchors(filter, slot);
 			var metadata = choices == null ? null : row.source.accessMetadata();
@@ -381,6 +399,10 @@ final class LmdbNativeLexicalCandidates {
 				return -1;
 			}
 			try {
+				// Keep previous decisions on pricing or memory refusal. Only now can a buffered
+				// join repurpose its memo. A successful list owns the prefix up to its size.
+				previous = 0;
+				memoSize = 0;
 				// A corrected list can yield changes before the base. Only EOF authorizes
 				// rejection. Clear a partial prefix before falling back to ordinary memo probes.
 				int size = posting.append(view, row, memo, 0, streamed ? new long[LIMIT] : null);

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -81,6 +82,47 @@ class LmdbJoinedPostingSeekTest {
 			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
 			direct.applierStateForTest().base().awaitLexicalForTest();
 			long initialBytes = LmdbQueryMemoryManager.process().usedBytes();
+			if (!shared) {
+				var all = (SailTupleQuery) c.prepareTupleQuery("""
+						SELECT ?t ?o WHERE {
+						  ?s <urn:tag> ?t . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'ford'))
+						}
+						""");
+				all.setIncludeInferred(false);
+				all.setLmdbResultCacheRequested(false);
+				all.setForcedLmdbExecutionStrategy("nestedLoop");
+				var expected = new ArrayList<String>();
+				for (int i = 4923; i < 5000; i++) {
+					expected.add("urn:t0|ford-" + i);
+					expected.add("urn:t1|ford-" + i);
+				}
+				try (var rows = all.evaluate()) {
+					assertThat(rows.stream()
+							.map(row -> row.getValue("t") + "|" + row.getValue("o").stringValue())
+							.toList()).containsExactlyInAnyOrderElementsOf(expected);
+				}
+				var explained = all.explain(Explanation.Level.Telemetry);
+				assertThat(explained.toJson()).contains("strategy: nestedLoop");
+				var root = explained.toGenericPlanNode();
+				assertThat(MappedPostingFixture.work(root, "nativeRowTermDomainEvaluationsActual"))
+						.isBetween(1L, 217L);
+				assertThat(MappedPostingFixture.work(root, "lexicalPostingFiltersActual")).isOne();
+				assertThat(MappedPostingFixture.work(root, "lexicalPostingBatchSkipsActual")).isPositive();
+				var broad = (SailTupleQuery) c.prepareTupleQuery("""
+						SELECT ?t ?o WHERE {
+						  ?s <urn:tag> ?t . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'ord'))
+						}
+						""");
+				broad.setIncludeInferred(false);
+				broad.setLmdbResultCacheRequested(false);
+				broad.setForcedLmdbExecutionStrategy("nestedLoop");
+				try (var rows = broad.evaluate()) {
+					assertThat(rows.stream().count()).isEqualTo(12000);
+				}
+				var fallback = broad.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(MappedPostingFixture.work(fallback, "lexicalPostingFiltersActual")).isZero();
+				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
+			}
 			var query = (SailTupleQuery) c.prepareTupleQuery("""
 					SELECT ?t ?o WHERE {
 					  ?s <urn:tag> ?t . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'ford'))
