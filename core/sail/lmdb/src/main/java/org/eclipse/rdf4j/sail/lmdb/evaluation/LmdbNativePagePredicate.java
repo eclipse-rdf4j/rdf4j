@@ -55,6 +55,19 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		this(requiresLexicalBounds, test, null);
 	}
 
+	String groupMetric() {
+		return switch (test) {
+		case Language ignored -> "lexicalGroupLanguageSkippedPagesActual";
+		case DatatypeEquality ignored -> "lexicalGroupDatatypeSkippedPagesActual";
+		case Endpoint edge -> edge.field() == GroupField.PREFIX ? "lexicalGroupPrefixSkippedPagesActual"
+				: "lexicalGroupSuffixSkippedPagesActual";
+		case Combined both when both.languageUnion() -> "lexicalGroupLanguageSkippedPagesActual";
+		case Combined both -> both.and() ? "lexicalGroupIntersectionSkippedPagesActual"
+				: "lexicalGroupUnionSkippedPagesActual";
+		default -> null;
+		};
+	}
+
 	interface Test {
 		int evaluate(long[] bounds, AdjacencyPageCursor page);
 
@@ -96,13 +109,22 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			if (a == null || b == null) {
 				return and ? (a == null ? b : a) : null;
 			}
-			return (page, limit) -> {
-				int x = a.gap(page, limit);
-				if (and ? x == limit : x == 0) {
-					return x;
+			return new GroupProbe() {
+				@Override
+				public int gap(long page, int limit) {
+					int x = a.gap(page, limit);
+					if (and ? x == limit : x == 0) {
+						return x;
+					}
+					int y = b.gap(page, limit);
+					return and ? Math.max(x, y) : Math.min(x, y);
 				}
-				int y = b.gap(page, limit);
-				return and ? Math.max(x, y) : Math.min(x, y);
+
+				@Override
+				public boolean excludesPage(AdjacencyPageCursor cursor) {
+					return and ? a.excludesPage(cursor) || b.excludesPage(cursor)
+							: a.excludesPage(cursor) && b.excludesPage(cursor);
+				}
 			};
 		}
 	}

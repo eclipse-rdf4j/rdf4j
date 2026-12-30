@@ -611,8 +611,9 @@ final class LmdbNativeParallelKernelRows {
 						.reserve(threads * KernelProjectionCursor.bufferBytes(retained), null);
 				if (workerMemory == null) {
 					pageWindows = false;
-					ranges = LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(false),
-							queryViews[rootAdjacency]);
+					// Sibling snapshots are already open. Use uniform key windows so fallback cannot
+					// fail or observe cancellation in a second directory traversal before handoff.
+					ranges = LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(false));
 				}
 			}
 			if (hashBytes > 0L && shared == null) {

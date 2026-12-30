@@ -833,7 +833,8 @@ final class LmdbNativeLexicalPageBounds {
 				}
 				// A containment posting cannot prove a prefix. Compare its candidate lookups
 				// with one bounds check per page before opening a potentially broad stream.
-				boolean comparePrefix = union == null && recipe != null && predicate != null && operation != null
+				boolean comparePrefix = !distinct && union == null && recipe != null && predicate != null
+						&& operation != null
 						&& operation.startsNeedle() != null
 						&& broadPrefix(row, pattern.p.constant, operation.startsNeedle(), view);
 				// Outgoing pages lack literal bounds and compound resource tests always return
@@ -944,6 +945,7 @@ final class LmdbNativeLexicalPageBounds {
 					if (operation != null) {
 						program.scan(operation, input.filter);
 					}
+					boolean skipPages = operation != null || program.hasGroupExclusion();
 					long ordinal = 0, total = 0;
 					long languagePages = 0;
 					long[] tags = predicate.test() instanceof LmdbNativePagePredicate.Language ? new long[12] : null;
@@ -951,7 +953,7 @@ final class LmdbNativeLexicalPageBounds {
 					long nextGroup = 0;
 					while (true) {
 						row.cancellation.check();
-						if (operation != null) {
+						if (skipPages) {
 							int consumed = program.tryAdvanceShard(pages, false, ordinal);
 							if (consumed < 0) {
 								ordinal -= consumed;
@@ -1083,7 +1085,8 @@ final class LmdbNativeLexicalPageBounds {
 	// changes cost, never correctness. Every actual page still has to pass its own proof.
 	private static boolean worthReducing(NativeAdjacency view, LmdbNativePagePredicate predicate,
 			LmdbNativeValueCodec codec, boolean sampleLiterals) {
-		if (!predicate.requiresLexicalBounds()) {
+		var group = sampleLiterals ? predicate.test().groupProbe(view) : null;
+		if (!predicate.requiresLexicalBounds() && group == null) {
 			return false;
 		}
 		long n = view.pageCount();
@@ -1129,7 +1132,7 @@ final class LmdbNativeLexicalPageBounds {
 			return false;
 		}
 		long covered = view.lexicalPageCount();
-		if (covered >= 0 && covered < n - n / 4) {
+		if (group == null && covered >= 0 && covered < n - n / 4) {
 			return false;
 		}
 		int resolved = 0;
@@ -1137,9 +1140,12 @@ final class LmdbNativeLexicalPageBounds {
 		for (int i = 0; i < samples; i++) {
 			long page = samplePage(n, samples, i);
 			bounds[6] = 0;
-			if (predicate.test() instanceof LmdbNativePagePredicate.Language language
-					? view.readLexicalBounds(page, bounds) && language.weight(bounds) >= 0
-					: predicate.decide(view, page, null, bounds) != 0) {
+			// A complete group miss costs no per-page bounds read. Only execution may
+			// discard the page, after checking the same proof at its actual cursor.
+			if (group != null && group.gap(page, 1) > 0
+					|| (predicate.test() instanceof LmdbNativePagePredicate.Language language
+							? view.readLexicalBounds(page, bounds) && language.weight(bounds) >= 0
+							: predicate.decide(view, page, null, bounds) != 0)) {
 				if (++resolved >= required) {
 					return true;
 				}

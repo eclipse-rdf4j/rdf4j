@@ -1235,14 +1235,9 @@ final class LmdbNativeLexicalCandidates {
 		private final SharedPosting shared;
 		private int ordinal = -1;
 		private PageCandidates candidates;
-		private LmdbNativePagePredicate.Test groupTest;
+		private final LmdbNativePagePredicate groupPredicate;
 		private NativeAdjacency.GroupProbe groupProbe;
-
-		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, LmdbNativePagePredicate.Test groupTest,
-				RowState row) {
-			this(wildcard, (Anchors) null, row, null, null);
-			this.groupTest = groupTest;
-		}
+		private long groupSkippedPages;
 
 		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Recipe recipe, RowState row,
 				KernelRuntime.MemoryAccount memory) {
@@ -1256,6 +1251,12 @@ final class LmdbNativeLexicalCandidates {
 
 		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Anchors choices, RowState row,
 				KernelRuntime.MemoryAccount memory, SharedPosting shared) {
+			this(wildcard, choices, row, memory, shared, null);
+		}
+
+		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Anchors choices, RowState row,
+				KernelRuntime.MemoryAccount memory, SharedPosting shared, LmdbNativePagePredicate groupPredicate) {
+			this.groupPredicate = groupPredicate;
 			this.shared = shared;
 			this.wildcard = wildcard;
 			this.literalProbe = choices == null ? null : choices.literalProbe();
@@ -1303,8 +1304,8 @@ final class LmdbNativeLexicalCandidates {
 				release();
 				ordinal = current;
 				var view = wildcard.lexicalPlane();
-				if (groupTest != null && view != null) {
-					groupProbe = groupTest.groupProbe(view);
+				if (groupPredicate != null && view != null) {
+					groupProbe = groupPredicate.test().groupProbe(view);
 				}
 				var metadata = row.source.accessMetadata();
 				if (choices != null && view != null && metadata != null) {
@@ -1324,7 +1325,7 @@ final class LmdbNativeLexicalCandidates {
 				}
 			}
 			if (groupProbe != null && count <= EMPTY_ROWS.length * Long.SIZE && groupProbe.excludesPage(page)) {
-				skippedPages++;
+				groupSkippedPages++;
 				return EMPTY_ROWS;
 			}
 			// Retain the selected posting. Only pages with possible survivors need another check.
@@ -1366,10 +1367,12 @@ final class LmdbNativeLexicalCandidates {
 				folded = null;
 				memory.release(NativeFoldedProbe.BYTES);
 			}
-			String metric = groupTest == null ? "lexicalPrefixPagesSkippedActual"
-					: groupTest instanceof LmdbNativePagePredicate.Language ? "lexicalGroupLanguageSkippedPagesActual"
-							: "lexicalGroupDatatypeSkippedPagesActual";
-			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, metric, skippedPages);
+			if (groupPredicate != null) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, groupPredicate.groupMetric(),
+						groupSkippedPages);
+				groupSkippedPages = 0;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPrefixPagesSkippedActual", skippedPages);
 			skippedPages = 0;
 		}
 	}

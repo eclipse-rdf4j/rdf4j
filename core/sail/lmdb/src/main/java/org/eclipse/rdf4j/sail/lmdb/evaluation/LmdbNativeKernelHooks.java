@@ -1166,17 +1166,15 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		var choices = LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]);
-		if (choices == null && hook.folded == null) {
-			var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
-			if (predicate == null || !(predicate.test() instanceof LmdbNativePagePredicate.Language
-					|| predicate.test() instanceof LmdbNativePagePredicate.DatatypeEquality)) {
-				return null;
-			}
-			return new LmdbNativeLexicalCandidates.WildcardCandidates(view, predicate.test(), scratch);
+		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
+		boolean grouped = predicate != null && predicate.groupMetric() != null;
+		if (!grouped && choices == null && hook.folded == null) {
+			return null;
 		}
-		var program = new LmdbNativeLexicalCandidates.WildcardCandidates(view, choices, scratch, memory, sharedPosting);
-		return program.bindFolded(hook.source.filter, hook.argSlots[0], hook.folded) || choices != null ? program
-				: null;
+		var program = new LmdbNativeLexicalCandidates.WildcardCandidates(view, choices, scratch, memory, sharedPosting,
+				grouped ? predicate : null);
+		boolean folded = program.bindFolded(hook.source.filter, hook.argSlots[0], hook.folded);
+		return folded || choices != null || grouped ? program : null;
 	}
 
 	@Override

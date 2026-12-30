@@ -94,6 +94,11 @@ class LmdbPageGroupMaskTest {
 					var subject = vf.createIRI("urn:s:" + id);
 					String tag = block == DECOY_BATCHES ? hitTag : i % 2 == 0 ? "en" : "it";
 					String text = block == DECOY_BATCHES ? "abcd" + id + "abcd" : "abce" + id + "abcd-abcc";
+					// Straddle the prefix on each page. Every decoy contains the infix, and
+					// neither the extrema nor the ordinary posting can rule these pages out.
+					if (field.equals("Prefix") && block < DECOY_BATCHES && i % 2 == 0) {
+						text = "abcc" + id + "abcd-abcc";
+					}
 					var value = switch (field) {
 					case "Union" -> block == DECOY_BATCHES && i % 2 == 0
 							? vf.createLiteral(text)
@@ -146,7 +151,7 @@ class LmdbPageGroupMaskTest {
 				long shard = domain.shardStartPage(firstHit);
 				long skipped = shard + ((firstHit - shard) / 64) * 64;
 				assertThat(skipped).isGreaterThanOrEqualTo(64L);
-				if (field.equals("Union")) {
+				if (field.equals("Union") || field.equals("Prefix")) {
 					var count = (SailTupleQuery) connection.prepareTupleQuery(
 							"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(" + condition + ") }");
 					count.setLmdbResultCacheRequested(false);
@@ -156,8 +161,13 @@ class LmdbPageGroupMaskTest {
 						assertThat(result.hasNext()).isFalse();
 					}
 					var plan = count.explain(Explanation.Level.Telemetry).toGenericPlanNode();
-					assertThat(MappedPostingFixture.work(plan, "lexicalGroupUnionSkippedPagesActual"))
+					assertThat(MappedPostingFixture.work(plan, "lexicalGroup" + field + "SkippedPagesActual"))
 							.isEqualTo(skipped);
+					if (field.equals("Prefix")) {
+						assertThat(MappedPostingFixture.work(plan, "lexicalCountPagesActual"))
+								.as("prefer group exclusions over the broad infix posting")
+								.isEqualTo(domain.pageCount());
+					}
 				}
 				long remainingRoots = (DECOY_BATCHES + 1) * 1024L;
 				for (long page = 0; page < skipped; page++) {

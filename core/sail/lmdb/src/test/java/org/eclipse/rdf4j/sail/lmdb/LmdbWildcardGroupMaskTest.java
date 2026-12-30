@@ -86,11 +86,20 @@ class LmdbWildcardGroupMaskTest {
 					var plane = direct.adjacency(pin, ids.getId(FIRST), false, true)) {
 				assertThat(plane.groupProbe(GroupField.LANGUAGE, "fr").gap(0, 8)).isEqualTo(8);
 				assertThat(plane.groupProbe(GroupField.DATATYPE, XSD.STRING.stringValue()).gap(0, 8)).isEqualTo(8);
+				assertThat(plane.groupProbe(GroupField.PREFIX, "abcd").gap(0, 8)).isEqualTo(8);
+				assertThat(plane.groupProbe(GroupField.SUFFIX, "abcd").gap(0, 8)).isEqualTo(8);
 			}
 			var checks = new SoftAssertions();
 			for (String route : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
-				check(db, checks, route, true);
-				check(db, checks, route, false);
+				String language = "LANG(?o) = 'fr'";
+				String datatype = "DATATYPE(?o) = <" + XSD.STRING + ">";
+				check(db, checks, route, "Language", language);
+				check(db, checks, route, "Datatype", datatype);
+				check(db, checks, route, "Prefix", "STRSTARTS(STR(?o), 'abcd')");
+				check(db, checks, route, "Suffix", "STRENDS(STR(?o), 'abcd')");
+				check(db, checks, route, "Union", language + " || " + datatype);
+				// A rejection from only one branch must never exclude the other branch's witnesses.
+				check(db, checks, route, "Union", language + " || DATATYPE(?o) = <urn:absent>", true);
 			}
 			checks.assertAll();
 		} finally {
@@ -103,7 +112,7 @@ class LmdbWildcardGroupMaskTest {
 		for (int i = 0; i < count; i++) {
 			var subject = VF.createIRI("urn:item:" + i);
 			// Untagged custom datatypes leave the physical datatype header inconclusive.
-			var decoy = VF.createLiteral(predicate.getLocalName() + "-long-" + i, DECOY);
+			var decoy = VF.createLiteral("abce-" + predicate.getLocalName() + "-abcd-" + i + "-abcc", DECOY);
 			db.add(subject, predicate, decoy);
 			// Make the incoming orientation strictly cheaper than a subject-root scan.
 			if (i % 16 == 0) {
@@ -114,7 +123,7 @@ class LmdbWildcardGroupMaskTest {
 	}
 
 	private static Literal hit(IRI predicate, boolean language) {
-		String text = predicate.getLocalName() + "-matching-label";
+		String text = "abcd-" + predicate.getLocalName() + "-matching-label-abcd";
 		return language ? VF.createLiteral(text, "fr") : VF.createLiteral(text);
 	}
 
@@ -125,27 +134,41 @@ class LmdbWildcardGroupMaskTest {
 		db.commit();
 	}
 
-	private static void check(RepositoryConnection db, SoftAssertions checks, String route, boolean language) {
-		String filter = language ? "LANG(?o) = 'fr'" : "DATATYPE(?o) = <" + XSD.STRING + ">";
+	private static void check(RepositoryConnection db, SoftAssertions checks, String route, String field,
+			String filter) {
+		check(db, checks, route, field, filter, field.equals("Language"));
+	}
+
+	private static void check(RepositoryConnection db, SoftAssertions checks, String route, String field, String filter,
+			boolean languageOnly) {
 		var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(" + filter + ") }");
 		query.setLmdbResultCacheRequested(false);
 		query.setForcedLmdbExecutionStrategy(route);
 		var trace = query.explain(Explanation.Level.Telemetry);
 		var root = trace.toGenericPlanNode();
 		try (var rows = query.evaluate()) {
-			assertThat(rows.stream().map(r -> List.of(r.getValue("s"), r.getValue("p"), r.getValue("o"))).toList())
-					.containsExactlyInAnyOrder(List.of(RDF.BAG, FIRST, hit(FIRST, language)),
-							List.of(RDF.BAG, SECOND, hit(SECOND, language)));
+			var actual = rows.stream().map(r -> List.of(r.getValue("s"), r.getValue("p"), r.getValue("o"))).toList();
+			if (languageOnly || field.equals("Datatype")) {
+				assertThat(actual).containsExactlyInAnyOrder(List.of(RDF.BAG, FIRST, hit(FIRST, languageOnly)),
+						List.of(RDF.BAG, SECOND, hit(SECOND, languageOnly)));
+			} else {
+				assertThat(actual).containsExactlyInAnyOrder(List.of(RDF.BAG, FIRST, hit(FIRST, true)),
+						List.of(RDF.BAG, SECOND, hit(SECOND, true)), List.of(RDF.BAG, FIRST, hit(FIRST, false)),
+						List.of(RDF.BAG, SECOND, hit(SECOND, false)));
+			}
 		}
 		String backend = route.equals("irKernelWildcard") ? "nativeIrFusedWildcardScansActual"
 				: "nativeIrInterpretedWildcardScansActual";
 		assertThat(work(root, backend)).as(route).isPositive();
-		String metric = language ? "lexicalGroupLanguageSkippedPagesActual" : "lexicalGroupDatatypeSkippedPagesActual";
+		String metric = "lexicalGroup" + field + "SkippedPagesActual";
+		checks.assertThat(work(root, "lexicalPrefixPagesSkippedActual"))
+				.as("%s %s scalar skips", route, filter)
+				.isZero();
 		checks.assertThat(work(root, metric)).as("%s %s absent pages %s", route, filter, trace).isEqualTo(64 + 72L);
 		checks.assertThat(work(root, "nativeIrRootsVisitedActual"))
 				.as("%s %s surviving roots", route, filter)
 				.isEqualTo(4 + 2 * 1024L);
-		if (language) {
+		if (field.equals("Language")) {
 			// The two XSD strings are rejected by the ID test before evaluating the language filter.
 			checks.assertThat(work(root, "nativeIrValueFilterEvaluationsActual"))
 					.as("%s %s callbacks", route, filter)

@@ -35,6 +35,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private String groupMetric;
 	private long groupSkipped;
 
+	boolean hasGroupExclusion() {
+		return groupGap != null;
+	}
+
 	private void requireGroup(NativeAdjacency.GroupField field, String value, String metric) {
 		requireGroup(view.groupProbe(field, value), metric);
 	}
@@ -723,19 +727,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (predicate != null) {
 			var probe = predicate.test().groupProbe(view);
 			if (probe != null) {
-				String metric = switch (predicate.test()) {
-				case LmdbNativePagePredicate.Language ignored -> "lexicalGroupLanguageSkippedPagesActual";
-				case LmdbNativePagePredicate.DatatypeEquality ignored -> "lexicalGroupDatatypeSkippedPagesActual";
-				case LmdbNativePagePredicate.Endpoint edge -> edge.field() == NativeAdjacency.GroupField.PREFIX
-						? "lexicalGroupPrefixSkippedPagesActual"
-						: "lexicalGroupSuffixSkippedPagesActual";
-				case LmdbNativePagePredicate.Combined both when both.languageUnion() ->
-					"lexicalGroupLanguageSkippedPagesActual";
-				case LmdbNativePagePredicate.Combined both -> both.and()
-						? "lexicalGroupIntersectionSkippedPagesActual"
-						: "lexicalGroupUnionSkippedPagesActual";
-				default -> throw new IllegalStateException("Unclassified group proof");
-				};
+				String metric = predicate.groupMetric();
+				if (metric == null) {
+					throw new IllegalStateException("Unclassified group proof");
+				}
 				requireGroup(probe, metric);
 			}
 		}
