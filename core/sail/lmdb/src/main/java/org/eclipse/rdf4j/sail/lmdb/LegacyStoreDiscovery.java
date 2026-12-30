@@ -103,10 +103,10 @@ final class LegacyStoreDiscovery {
 	 */
 	static final String UNSAVED_INDEXES_HELP = ". RDF4J 6.1 neither fills an index that is added to the list"
 			+ " of an existing store nor updates one that is no longer listed, and it does not record which index is"
-			+ " complete. The store was not changed. Copy it, and then open it once with only the indexes that were in"
-			+ " every list, from the first to the one that was last used (the default list is spoc,posc). This clears the"
-			+ " tables of all other indexes. After that, they can be listed again and are rebuilt. If no index was in every"
-			+ " list, export the statements with RDF4J 6.1, one index at a time";
+			+ " complete. The store was not changed. Keep the original offline. On separate copies, use RDF4J 6.1"
+			+ " and a known-good backup or the history of maintained indexes to verify the intended dataset."
+			+ " Export the verified data and import it into a new store. Selecting a shorter index list is not"
+			+ " proof of authority; do not union disagreeing indexes, since that can restore deleted statements.";
 
 	private LegacyStoreDiscovery() {
 	}
@@ -170,8 +170,13 @@ final class LegacyStoreDiscovery {
 				// update it when other indexes are configured later. So the saved list does not show what is current.
 				boolean unrecordedIndexes = legacy && !statementManifest;
 				Set<String> statementIndexes = statementManifest ? activeStatementIndexes : physicalStatementIndexes;
+				boolean legacyLayoutDropsIndexes = false;
 				if (unrecordedIndexes) {
-					statementIndexes = configuredIndexes(config.getTripleIndexes(), physicalStatementIndexes);
+					Set<String> requested = TripleIndex.parseIndexSpecList(config.getTripleIndexes());
+					statementIndexes = configuredIndexes(requested, physicalStatementIndexes);
+					// A mixed add/drop request initially uses all physical indexes as rebuild sources, but its
+					// eventual cleanup still removes the omitted tables.
+					legacyLayoutDropsIndexes = !requested.isEmpty() && !requested.containsAll(physicalStatementIndexes);
 				}
 				Set<String> activeTermIndexes = validateTermIndexManifest(stack, valuesTxn, valuesDatabases,
 						physicalTermIndexes);
@@ -182,9 +187,17 @@ final class LegacyStoreDiscovery {
 				}
 				validateKnownDatabases(valuesDatabases, triplesDatabases, physicalStatementIndexes, physicalTermIndexes,
 						properties, legacy, retirementQueue);
+				// A different first-open configuration is not evidence about 6.1's write history. Before
+				// scheduling removal, prove that the omitted physical tables contain the same complete quad set.
+				Set<String> indexesToCheck = legacyLayoutDropsIndexes ? physicalStatementIndexes : statementIndexes;
 				validateActiveIndexCounts(stack, valuesTxn, triplesTxn, valuesDatabases, triplesDatabases,
-						statementIndexes, termIndexes, unrecordedIndexes);
-				if (unrecordedIndexes && statementIndexes.size() > 1) {
+						indexesToCheck, termIndexes, unrecordedIndexes);
+				if (legacyLayoutDropsIndexes) {
+					for (boolean explicit : new boolean[] { false, true }) {
+						RecordVerifier.checkStatementIndexes(stack, triplesTxn, triplesDatabases, indexesToCheck,
+								explicit, null, UNSAVED_INDEXES_HELP);
+					}
+				} else if (unrecordedIndexes && statementIndexes.size() > 1) {
 					validateSameStatements(stack, triplesTxn, triplesDatabases, statementIndexes);
 				}
 				if (exhaustive) {
@@ -216,8 +229,8 @@ final class LegacyStoreDiscovery {
 					Set<String> cleared = new LinkedHashSet<>(physicalStatementIndexes);
 					cleared.removeAll(statementIndexes);
 					logger.warn(
-							"RDF4J 6.1 left tables of indexes that are not configured. The statements are read from the"
-									+ " configured indexes {}. The other tables are cleared: {}",
+							"Verified that the unconfigured RDF4J 6.1 statement indexes match the configured indexes {}."
+									+ " Clearing only the redundant tables: {}",
 							statementCounts(stack, triplesTxn, triplesDatabases, statementIndexes, false, true),
 							statementCounts(stack, triplesTxn, triplesDatabases, cleared, false, true));
 				}
@@ -495,8 +508,7 @@ final class LegacyStoreDiscovery {
 	 * no longer configured as it was. If one of the configured indexes has no table, 6.1 never ran with this list, and
 	 * nothing shows which tables are up to date. Then, and without a list, every table counts.
 	 */
-	private static Set<String> configuredIndexes(String list, Set<String> physical) {
-		Set<String> configured = TripleIndex.parseIndexSpecList(list);
+	private static Set<String> configuredIndexes(Set<String> configured, Set<String> physical) {
 		if (configured.isEmpty() || !physical.containsAll(configured)) {
 			return physical;
 		}
@@ -1421,22 +1433,39 @@ final class LegacyStoreDiscovery {
 				Map<String, Integer> databases, Set<String> indexes, long valuesTxn, int valuesMain,
 				int contextsDatabase,
 				int termCspoDatabase, int termSpocDatabase, boolean explicit) throws IOException {
+			checkStatementIndexes(stack, transaction, databases, indexes, explicit,
+					quad -> validateStatementQuad(stack, transaction, valuesTxn, valuesMain, contextsDatabase,
+							termCspoDatabase, termSpocDatabase, quad),
+					"");
+		}
+
+		@FunctionalInterface
+		private interface QuadCheck {
+			void verify(long[] quad) throws IOException;
+		}
+
+		/** Equal cardinalities plus exact membership of every source quad prove set equality. */
+		private static void checkStatementIndexes(MemoryStack stack, long transaction, Map<String, Integer> databases,
+				Set<String> indexes, boolean explicit, QuadCheck recordCheck, String recoveryHelp) throws IOException {
 			String base = indexes.iterator().next();
-			Map<String, ByteBuffer> scratchKeys = new HashMap<>();
-			Map<String, IndexKeyWriters.KeyWriter> writers = new HashMap<>();
+			record Target(String spec, int database, ByteBuffer key, IndexKeyWriters.KeyWriter writer) {
+			}
+			List<Target> targets = new ArrayList<>();
 			Map<String, Long> counts = new HashMap<>();
 			for (String spec : indexes) {
 				int database = databases.get(TripleIndex.nativeDatabaseName(spec, explicit));
 				MDBStat stat = MDBStat.malloc(stack);
 				E(mdb_stat(transaction, database, stat));
 				counts.put(spec, stat.ms_entries());
-				writers.put(spec, IndexKeyWriters.forFieldSeq(spec));
-				scratchKeys.put(spec, stack.malloc(TripleIndex.MAX_KEY_LENGTH));
+				if (!spec.equals(base)) {
+					targets.add(new Target(spec, database, stack.malloc(TripleIndex.MAX_KEY_LENGTH),
+							IndexKeyWriters.forFieldSeq(spec)));
+				}
 			}
 			long expectedCount = counts.get(base);
 			for (Map.Entry<String, Long> entry : counts.entrySet()) {
 				if (entry.getValue() != expectedCount) {
-					throw new IOException("Statement index entry counts disagree for " + entry.getKey());
+					throw new IOException("Statement index entry counts disagree for " + entry.getKey() + recoveryHelp);
 				}
 			}
 			int baseDatabase = databases.get(TripleIndex.nativeDatabaseName(base, explicit));
@@ -1454,21 +1483,21 @@ final class LegacyStoreDiscovery {
 					if (value.mv_size() != 0) {
 						throw new IOException("Unexpected statement index value payload");
 					}
-					validateStatementQuad(stack, transaction, valuesTxn, valuesMain, contextsDatabase, termCspoDatabase,
-							termSpocDatabase, quad);
-					for (String spec : indexes) {
-						ByteBuffer encoded = scratchKeys.get(spec);
+					if (recordCheck != null) {
+						recordCheck.verify(quad);
+					}
+					for (Target target : targets) {
+						ByteBuffer encoded = target.key();
 						encoded.clear();
-						writers.get(spec).write(encoded, quad[0], quad[1], quad[2], quad[3], false);
-						encoded.flip();
-						lookupKey.mv_data(encoded);
-						int target = databases.get(TripleIndex.nativeDatabaseName(spec, explicit));
-						int found = mdb_get(transaction, target, lookupKey, lookupValue);
+						target.writer().write(encoded, quad[0], quad[1], quad[2], quad[3], false);
+						lookupKey.mv_data(encoded.flip());
+						int found = mdb_get(transaction, target.database(), lookupKey, lookupValue);
 						if (found != MDB_SUCCESS) {
 							if (found != MDB_NOTFOUND) {
 								E(found);
 							}
-							throw new IOException("Statement indexes contain different quads");
+							throw new IOException("Statement indexes contain different quads: " + base + " and "
+									+ target.spec() + recoveryHelp);
 						}
 						if (lookupValue.mv_size() != 0) {
 							throw new IOException("Unexpected statement index value payload");
