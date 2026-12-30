@@ -368,6 +368,61 @@ class LmdbFoldedIntersectionTest {
 	}
 
 	@Test
+	void oversizedPeerFencesOrderedDriverBeforeAndAfterRestore(@TempDir Path dir) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = dir.resolve("ordered-fence");
+		var sampling = new LmdbTrigramIndex.Sampling(1024, LmdbLexicalAnchors.ALL);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.create(account, sampling, 113_778, alphabet, false);
+				var second = LmdbTrigramIndex.create(account, sampling, 113_778, alphabet, false)) {
+			var both = "ford".toCharArray();
+			var left = "for wor".toCharArray();
+			var right = "ord".toCharArray();
+			// Splice both postings at the signed boundary. Only the newer worker
+			// knows the last 36 matches. The mandatory "wor" peer is disjoint.
+			for (int i = -105_173; i < 8605; i++) {
+				var label = i < 0 ? left : i < 77 ? both : right;
+				var worker = i < 41 ? index : second;
+				worker.add(Long.MAX_VALUE - 40 + i, label, label.length, 1);
+			}
+			index.sealWorker();
+			second.sealWorker();
+			index.absorbWorker(second);
+			index.finishPublication();
+			checkPeerFence(index);
+			try (var file = Files.newOutputStream(payload); var out = new LmdbSnapshotOutput(descriptor, file)) {
+				index.writeSnapshot(out);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+			checkPeerFence(restored);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void checkPeerFence(LmdbTrigramIndex index) {
+		var seen = drain(index, "ford", Long.MAX_VALUE - 40);
+		assertEquals(77, seen.cardinality());
+		assertEquals(77, seen.nextClearBit(0));
+		assertEquals(77, index.profile("ford", true).maximumIds());
+		assertEquals(77, index.profile("ford", true).minimumReads());
+		assertEquals(0, index.profile("word", true).maximumIds());
+		assertTrue(drain(index, "word", Long.MAX_VALUE - 40).isEmpty());
+		assertEquals(8605, index.profile("ord", true).maximumIds());
+		var probe = new BoundedProbe(1);
+		var stream = index.candidateBatches("ford", true, probe);
+		assertEquals(77, stream.applyAsInt(new long[4096]));
+		assertEquals(1, probe.polls);
+		probe.cancelled = true;
+		assertThrows(CancellationException.class,
+				() -> index.candidateBatches("ford", true, probe).applyAsInt(new long[4096]));
+	}
+
+	@Test
 	void singleOrderedDriverAvoidsRecheckingNewerBatches() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var index = mixed(account, 105_250, Mixed.ORDERED)) {

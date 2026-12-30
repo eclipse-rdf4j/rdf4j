@@ -1788,7 +1788,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (selected.singlePass(large)) {
 			if (anchors == 1) {
 				// Price one tail order check independent of worker cuts and snapshot flattening.
-				return new LexicalPostingProfile(ids, ids, 0, 0, POSTING_LIMIT);
+				long steps = POSTING_LIMIT;
+				if (large[1] != null) {
+					ids = new Frames().resetDriver(driver, large[1]);
+					steps += driver.batches() + 2 + searchDepth(POSTING_LIMIT);
+				}
+				return new LexicalPostingProfile(ids, ids, 0, 0, steps);
 			}
 			for (int i = 0; i < anchors && !large[i].extended(); i++) {
 				probes += large[i].size;
@@ -1910,20 +1915,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				// Near neighbors favor a merge. For a sparse probe, find the
 				// last ID at or below target inside this one ordered frame.
 				if (--position > 0 && ++steps == LINEAR_SEEK_STEPS) {
-					int bound = page != null && first == 0 ? page.packedUpperBound(target, position) : -1;
-					if (bound >= 0) {
-						position = bound;
-					} else {
-						int lo = 0;
-						while (lo < position) {
-							int mid = (lo + position) >>> 1;
-							if (Long.compareUnsigned(id(mid), target) <= 0) {
-								lo = mid + 1;
-							} else {
-								position = mid;
-							}
-						}
-					}
+					position = upperBound(target, position);
 					steps = 0;
 				}
 				if (position == 0) {
@@ -1935,6 +1927,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return 0;
 		}
 
+		private int upperBound(long target, int limit) {
+			int bound = page != null && first == 0 ? page.packedUpperBound(target, limit) : -1;
+			if (bound >= 0) {
+				return bound;
+			}
+			int lo = 0;
+			while (lo < limit) {
+				int mid = (lo + limit) >>> 1;
+				if (Long.compareUnsigned(id(mid), target) <= 0) {
+					lo = mid + 1;
+				} else {
+					limit = mid;
+				}
+			}
+			return lo;
+		}
+
 		void reset(Posting list) {
 			position = 0;
 			segment = list;
@@ -1942,6 +1951,27 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			size = list.tailSize();
 			first = list.size - size;
 			remaining = list.batches();
+		}
+
+		// A complete extended peer can be too large to intersect. Its newest ID still
+		// fences a strictly ordered, bounded driver. Inspect at most MAX_BATCHES driver
+		// frames and binary search only the boundary frame, including across worker cuts.
+		long resetDriver(Posting list, Posting fence) {
+			reset(list);
+			if (fence == null) {
+				return list.entries();
+			}
+			long maximum = fence.id(fence.size - 1);
+			while (remaining > 0 && Long.compareUnsigned(id(0), maximum) > 0) {
+				advance();
+			}
+			if (remaining == 0) {
+				return 0;
+			}
+			if (Long.compareUnsigned(id(size - 1), maximum) > 0) {
+				size = upperBound(maximum, size);
+			}
+			return (remaining - 1L) * POSTING_LIMIT + size;
 		}
 
 		void advance() {
@@ -2010,6 +2040,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private final Runnable checkpoint;
 		private final long[] hits;
 		private final Frames[] peers;
+		private final Posting fence;
+		private final long driverEntries;
 		private final Frames driver = new Frames();
 		private final Frames probe = new Frames();
 		private boolean tail = true;
@@ -2022,8 +2054,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			optional = selected.optional();
 			maxTargets = selected.maxTargets(lists[0]);
 			this.checkpoint = checkpoint;
-			driver.reset(lists[0]);
-			if (selected.singlePass(lists)) {
+			boolean singlePass = selected.singlePass(lists);
+			fence = singlePass && count == 1 ? lists[1] : null;
+			driverEntries = driver.resetDriver(lists[0], fence);
+			if (singlePass) {
 				hits = null;
 				peers = new Frames[count - 1];
 				for (int i = 0; i < peers.length; i++) {
@@ -2119,13 +2153,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		@Override
 		public boolean visitDriver(LongConsumer visitor) {
 			var frames = new Frames();
-			frames.reset(lists[0]);
+			if (frames.resetDriver(lists[0], fence) == 0) {
+				return true;
+			}
 			frames.advance();
 			while (frames.remaining > 0) {
 				visit(frames, visitor);
 				frames.advance();
 			}
-			frames.reset(lists[0]);
+			frames.resetDriver(lists[0], fence);
 			visit(frames, visitor);
 			return true;
 		}
@@ -2142,7 +2178,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		@Override
 		public long minimumPostingReads() {
 			// Page proofs can skip the body of every complete frame.
-			return range != null ? 0 : peers != null ? lists[0].entries() : lists[0].minimumReads();
+			return range != null ? 0 : peers != null ? driverEntries : lists[0].minimumReads();
 		}
 
 		@Override
