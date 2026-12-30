@@ -90,8 +90,10 @@ class LmdbLateBoundMembershipTest {
 		query.setLmdbResultCacheRequested(false);
 		query.setForcedLmdbExecutionStrategy("nestedLoop");
 		try (var rows = query.evaluate()) {
-			var actual = rows.stream().map(r -> r.getValue("tag").stringValue() + "|" + r.getValue("t")
-					+ "|" + r.getValue("o").stringValue()).toList();
+			var actual = rows.stream()
+					.map(r -> r.getValue("tag").stringValue() + "|" + r.getValue("t")
+							+ "|" + r.getValue("o").stringValue())
+					.toList();
 			var a = "1|urn:a|abcd first";
 			var b = "1|urn:b|abcd first";
 			assertThat(actual).containsExactlyInAnyOrderElementsOf(List.of(a, a, a, a, b, b, b, b));
