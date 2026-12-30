@@ -18,6 +18,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -143,7 +144,7 @@ class LmdbBoundRequestIrTest {
 							assertThat(new HashSet<>(values)).hasSize(size).isEqualTo(new HashSet<>(truth));
 						}
 					}
-					var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					var root = telemetry(query, route);
 					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 					String expected = route.equals("auto") ? query == limit ? "nestedLoop" : "factorizedRows" : route;
 					assertThat(selected).as(route).anyMatch(s -> s.point().equals("ROW") && s.id().equals(expected));
@@ -168,7 +169,10 @@ class LmdbBoundRequestIrTest {
 						}
 						if (query == full && expected.contains("Parallel")) {
 							if (size == 167) {
-								assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isEqualTo(4L);
+								// A worker claiming both adjacent ford requests can reuse its screen.
+								long active = work(root, "nativeIrParallelWorkersWithNonZeroWorkActual");
+								assertThat(work(root, "lexicalPostingFiltersActual")).as(route)
+										.isBetween(Math.max(3L, active), 4L);
 								verifyRefusal(query, truth, route);
 							} else {
 								assertThat(rejected).as(route).isGreaterThan(190_000L);
@@ -189,6 +193,23 @@ class LmdbBoundRequestIrTest {
 		}
 	}
 
+	private static GenericPlanNode telemetry(SailTupleQuery query, String route) {
+		if (!route.contains("Parallel")) {
+			return query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		}
+		var admitted = ConcurrentHashMap.<Thread>newKeySet();
+		var closed = ConcurrentHashMap.<Thread>newKeySet();
+		try (var scope = QueryExecutionContext.activateWorkerAdmission(() -> () -> {
+			admitted.add(Thread.currentThread());
+			return () -> closed.add(Thread.currentThread());
+		})) {
+			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(admitted).as(route).hasSize(4);
+			assertThat(closed).as(route).isEqualTo(admitted);
+			return root;
+		}
+	}
+
 	private static void verifyRefusal(SailTupleQuery query, List<BindingSet> truth, String route) {
 		var memory = LmdbQueryMemoryManager.process();
 		var pressure = new ArrayList<LmdbQueryMemoryManager.QueryLedger>();
@@ -205,7 +226,7 @@ class LmdbBoundRequestIrTest {
 			try (var rows = query.evaluate()) {
 				assertThat(QueryResults.asList(rows)).as(route).containsExactlyInAnyOrderElementsOf(truth);
 			}
-			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			var root = telemetry(query, route);
 			verifyWork(root, route, false);
 			assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isZero();
 			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(route).isEqualTo(4L * 65_536);
@@ -238,10 +259,11 @@ class LmdbBoundRequestIrTest {
 			assertThat(calls + scans + probes + rejects).as(route).isPositive();
 		}
 		if (route.contains("Parallel")) {
-			if (limited) {
-				assertThat(workers).as(route).isBetween(1L, 4L);
-			} else {
-				assertThat(workers).as(route).isEqualTo(4);
+			// Ordinary requests share a work queue. All four workers start, but faster workers can claim
+			// multiple requests. LmdbParallelPostingJoinTest checks the fixed one-range-per-worker path.
+			assertThat(workers).as(route).isBetween(1L, 4L);
+			if (!limited) {
+				assertThat(calls).as(route).isEqualTo(product);
 			}
 		} else {
 			assertThat(workers).as(route).isZero();
