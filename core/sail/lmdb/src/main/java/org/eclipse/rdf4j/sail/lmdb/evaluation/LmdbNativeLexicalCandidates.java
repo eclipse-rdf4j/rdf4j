@@ -5337,9 +5337,11 @@ final class LmdbNativeLexicalCandidates {
 			int count, int limit, boolean joined, boolean boundedPage) {
 		// A late NOT_COVERED must decline the whole attempt before the first row or filter outcome escapes.
 		long[] handles = new long[count];
-		LongUnaryOperator ranked = count < 64 ? null : LmdbLiteralPostingLookup.borrow(view);
+		// Even a small array can waste every lookup after the first match under LIMIT.
+		boolean defer = boundedPage && !joined && count > 1;
+		LongUnaryOperator ranked = defer || count >= 64 ? LmdbLiteralPostingLookup.borrow(view) : null;
 		// Only a pinned, exact ordinal lookup can rule out late NOT_COVERED. Joins still preflight fanout.
-		boolean lazy = boundedPage && !joined && ranked != null;
+		boolean lazy = defer && ranked != null;
 		long remaining = limit;
 		int eager = lazy ? 0 : count;
 		for (int i = 0; i < eager; i++) {

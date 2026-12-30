@@ -47,7 +47,7 @@ class LmdbCompactIntersectionTest {
 				String prefix = switch (i) {
 				case 10001, 32767 -> "abcd";
 				case 20000 -> "abc-bcd";
-				default -> i >= 10000 ? "other" : (i & 1) == 0 ? "abc" : "bcd";
+				default -> i >= 30000 && i < 30063 ? "xyza" : i >= 10000 ? "other" : (i & 1) == 0 ? "abc" : "bcd";
 				};
 				c.add(subject, label, vf.createLiteral(prefix + "-" + i, "en"));
 			}
@@ -79,6 +79,16 @@ class LmdbCompactIntersectionTest {
 				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
 						&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
 			}
+			var bounded = (SailTupleQuery) c.prepareTupleQuery(QUERY.replace("abcd", "xyza") + " LIMIT 1");
+			bounded.setIncludeInferred(false);
+			bounded.setLmdbResultCacheRequested(false);
+			try (var result = bounded.evaluate()) {
+				assertThat(result.stream().map(row -> row.getValue("o").stringValue()).toList())
+						.containsExactly("xyza-30000");
+			}
+			var boundedPlan = bounded.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(boundedPlan, "lexicalCandidateIdsActual")).isEqualTo(63);
+			assertThat(work(boundedPlan, "lexicalResolvedHandlesActual")).isOne();
 			for (boolean limited : new boolean[] { false, true }) {
 				var query = (SailTupleQuery) c.prepareTupleQuery(QUERY + (limited ? " LIMIT 1" : ""));
 				query.setIncludeInferred(false);

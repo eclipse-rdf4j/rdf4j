@@ -702,12 +702,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	// Only the owner knows when its regular postings become available. Borrowers already
+	// Only the owner knows when its postings become available. Borrowers already
 	// share the character object and must not inspect another partition's endpoints.
 	private static void restoreLiteralRange(LmdbInMemoryAdjacencyIndex base, int slot, Plane proof,
 			LmdbCharacterSummary owner) {
 		if (slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && proof.changes == null
-				&& proof.known == proof.pages && proof.literals == proof.pages && owner.hasTrigrams()
+				&& proof.known == proof.pages && proof.literals == proof.pages
+				&& (owner.hasTrigrams() || owner.hasCompactPostings())
 				&& owner.literalRanks() == null && base.planeStatistics() != null) {
 			owner.restoreLiteralRange(base.keyDomain(slot / 4, slot % 4),
 					base.planeStatistics().restoredLiteralTag(slot / 4));
@@ -897,7 +898,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 					}
 					if (typed && compact[i] != null) {
 						plane.bytes += compact[i].bytes();
-						LmdbLexicalChanges.postings(plane).adoptCompact(compact[i]);
+						var owner = LmdbLexicalChanges.postings(plane);
+						owner.adoptCompact(compact[i]);
+						restoreLiteralRange(base, i, plane, owner);
 						compact[i] = null;
 					} else if (typed && stale[i] == 2 && !work.refusedCompact) {
 						LmdbLexicalChanges.postings(plane).requestRegularRepair();
