@@ -43,7 +43,8 @@ class LmdbPostingRefreshLifecycleTest {
 	File directory;
 
 	private enum Outcome {
-		BLOCK_REFERENCE, INTERRUPT
+		BLOCK_REFERENCE,
+		INTERRUPT
 	}
 
 	@Test
