@@ -17660,6 +17660,14 @@ class LmdbSailStore implements SailStore {
 			valueStore.reservePreparedValueCapacity(freshValueSession(), prepared);
 			long indexBytes = (TripleIndex.MAX_KEY_LENGTH + PREPARED_INDEX_ENTRY_OVERHEAD)
 					* (tripleStore.secondaryIndexCount() + 1L) * prepared.size();
+			AsyncDrainOperation started = completedAsyncDrain;
+			if (multiThreadingActive && (started == null || started.generation() != storeTxnGeneration)) {
+				// The asynchronous writer may still be starting. Without its native transaction the reservation would
+				// ask for a growth of its own, which a repeated commit already holds, or remap under the starting
+				// writer. The writer takes this operation only after its start, so this wait covers the start. A later
+				// prepared batch of the same transaction is not covered.
+				drainAsyncOperations();
+			}
 			tripleStore.reserveWriteCapacity(indexBytes);
 		}
 

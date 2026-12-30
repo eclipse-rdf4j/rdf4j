@@ -3288,7 +3288,7 @@ class LmdbSnapshotValueLifetimeTest {
 		return false;
 	}
 
-	private static boolean hasStackFrame(StackTraceElement[] stack, String className, String methodName) {
+	static boolean hasStackFrame(StackTraceElement[] stack, String className, String methodName) {
 		for (StackTraceElement frame : stack) {
 			if (className.equals(frame.getClassName()) && methodName.equals(frame.getMethodName())) {
 				return true;

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.lwjgl.util.lmdb.LMDB.MDB_MAP_FULL;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_abort;
@@ -26,7 +27,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
@@ -156,6 +160,62 @@ class LmdbReplayStableValueIdsTest {
 
 		CollectionLoad actual = loadCollections(actualDirectory, isolation, fault, failingTransaction);
 		assertTrue(actual.replays() > 0, "PREREQUISITE: the aborted attempt must have been repeated");
+		assertSameCollections(expected, actual);
+	}
+
+	/**
+	 * Two threads write a collection of this size: the committing thread hands the rows to a triple writer, which
+	 * begins its native transaction on its own thread. While the store repeats a commit it keeps the growth of the
+	 * failed attempt open. A writer that is still starting must not make the committing thread ask for a second growth,
+	 * which is refused.
+	 */
+	@Test
+	void aRepeatedCommitSurvivesATripleWriterThatStartsLate(@TempDir Path expectedDirectory,
+			@TempDir Path actualDirectory) throws Exception {
+		CollectionLoad expected = loadCollections(expectedDirectory, roomyMaps(), IsolationLevels.READ_COMMITTED,
+				Fault.NONE, 1, null);
+		WriterStartHold hold = new WriterStartHold(StartPoint.BEFORE_NATIVE_BEGIN);
+		CollectionLoad actual = loadCollections(actualDirectory, roomyMaps(), IsolationLevels.READ_COMMITTED,
+				Fault.COMMIT, 1, hold);
+
+		assertNotNull(hold.growthDuringHold, "PREREQUISITE: the triple writer of the repeat must have been held");
+		assertTrue(hold.growthDuringHold.contains("phase=EMERGENCY managed=true"),
+				() -> "PREREQUISITE: the repeat must run inside a managed growth: " + hold.growthDuringHold);
+		assertTrue(actual.replays() > 0, "PREREQUISITE: the aborted attempt must have been repeated");
+		assertSameCollections(expected, actual);
+	}
+
+	/**
+	 * Before the triple writer is even registered nothing tells the committing thread that a native transaction is
+	 * about to begin. Growing the map then would remap it under the starting writer, without the coordination that
+	 * every growth beside a writer needs.
+	 */
+	@Test
+	void theTripleMapDoesNotGrowBesideATripleWriterThatIsNotRegisteredYet(@TempDir Path expectedDirectory,
+			@TempDir Path actualDirectory) throws Exception {
+		CollectionLoad expected = loadCollections(expectedDirectory, roomyMaps(), IsolationLevels.READ_COMMITTED,
+				Fault.NONE, 1, null);
+		WriterStartHold hold = new WriterStartHold(StartPoint.BEFORE_REGISTRATION);
+		CollectionLoad actual = loadCollections(actualDirectory, roomyMaps(), IsolationLevels.READ_COMMITTED,
+				Fault.NONE, 1, hold);
+
+		assertNotNull(hold.growthDuringHold, "PREREQUISITE: the triple writer must have been held");
+		assertTrue(hold.fullMapDemanded.get(), "PREREQUISITE: the commit must have asked for a larger triple map");
+		assertEquals(0, hold.uncoordinatedGrowths.get(), "growths of the triple map without a growth attempt");
+		assertTrue(actual.replays() > 0, "the full map must have been grown by repeating the commit");
+		assertSameCollections(expected, actual);
+	}
+
+	/** Maps that no estimate of the collections fills, whatever the page size is: only the test asks for a growth. */
+	private static LmdbStoreConfig roomyMaps() {
+		return smallCommits().setValueDBSize(1L << 30);
+	}
+
+	private static LmdbStoreConfig smallCommits() {
+		return new LmdbStoreConfig("spoc,posc").setForceSync(false);
+	}
+
+	private static void assertSameCollections(CollectionLoad expected, CollectionLoad actual) {
 		assertAll(
 				() -> assertNone("wrong rows", actual.wrongRows()),
 				() -> assertNone("wrong rows after reopening", actual.wrongRowsAfterReopening()),
@@ -177,6 +237,12 @@ class LmdbReplayStableValueIdsTest {
 
 	private static CollectionLoad loadCollections(Path directory, IsolationLevel isolation, Fault fault,
 			int failingTransaction) throws Exception {
+		return loadCollections(directory, smallCommits(), isolation, fault, failingTransaction, null);
+	}
+
+	/** @param hold delays the triple writer of the failing transaction, or null */
+	private static CollectionLoad loadCollections(Path directory, LmdbStoreConfig config, IsolationLevel isolation,
+			Fault fault, int failingTransaction, WriterStartHold hold) throws Exception {
 		List<List<Statement>> collections = List.of(collection(0), collection(1), collection(2));
 		SailRepository memory = new SailRepository(new MemoryStore());
 		memory.init();
@@ -185,8 +251,7 @@ class LmdbReplayStableValueIdsTest {
 				expected.add(collection);
 			}
 
-			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(false);
-			FaultyStore store = new FaultyStore(directory.toFile(), config);
+			FaultyStore store = new FaultyStore(directory.toFile(), config, hold);
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 			Map<Value, Long> ids = new LinkedHashMap<>();
@@ -201,7 +266,11 @@ class LmdbReplayStableValueIdsTest {
 						}
 						connection.begin(isolation);
 						connection.add(collections.get(transaction));
-						connection.commit();
+						if (hold != null && transaction == failingTransaction) {
+							hold.commit(store, connection);
+						} else {
+							connection.commit();
+						}
 					}
 					assertEquals(Fault.NONE, store.values.get().armed,
 							"PREREQUISITE: the failure must have been injected");
@@ -467,8 +536,7 @@ class LmdbReplayStableValueIdsTest {
 		private final FaultyStore store;
 		private final boolean openView;
 		private final Fault fault;
-		private final AtomicReference<LmdbSailStore.ReadView> view = new AtomicReference<>();
-		private LmdbSailStore.ReadAttemptLease attempt;
+		private OpenView view;
 		private int transactions;
 
 		private LoadingConnection(SailRepository repository, RepositoryConnection delegate, FaultyStore store,
@@ -486,30 +554,15 @@ class LmdbReplayStableValueIdsTest {
 				store.values.get().arm(fault);
 			}
 			if (openView) {
-				LmdbSailStore backing = store.getBackingStore();
-				LmdbSailStore.MapGrowthObserver observer = (kind, token, deadline, attempts, views) -> {
-					releaseView();
-					return false;
-				};
-				attempt = backing.registerReadAttempt(new Object(), observer);
-				view.set(backing.createTransactionReadView(observer, attempt));
+				view = new OpenView(store.getBackingStore());
 			}
 			getDelegate().add(statements, contexts);
 		}
 
-		private void releaseView() {
-			LmdbSailStore.ReadView open = view.getAndSet(null);
-			if (open != null) {
-				open.close();
-			}
-		}
-
 		private void closeView() {
-			releaseView();
-			if (attempt != null) {
-				attempt.completeTransaction();
-				attempt.close();
-				attempt = null;
+			if (view != null) {
+				view.close();
+				view = null;
 			}
 		}
 
@@ -519,11 +572,183 @@ class LmdbReplayStableValueIdsTest {
 		}
 	}
 
+	/** A read view of another transaction, which gives way when a map growth asks for it. */
+	private static final class OpenView implements AutoCloseable {
+		private final AtomicReference<LmdbSailStore.ReadView> view = new AtomicReference<>();
+		private final LmdbSailStore.ReadAttemptLease attempt;
+
+		private OpenView(LmdbSailStore backing) {
+			LmdbSailStore.MapGrowthObserver observer = (kind, token, deadline, attempts, views) -> {
+				release();
+				return false;
+			};
+			attempt = backing.registerReadAttempt(new Object(), observer);
+			view.set(backing.createTransactionReadView(observer, attempt));
+		}
+
+		private void release() {
+			LmdbSailStore.ReadView open = view.getAndSet(null);
+			if (open != null) {
+				open.close();
+			}
+		}
+
+		@Override
+		public void close() {
+			release();
+			attempt.completeTransaction();
+			attempt.close();
+		}
+	}
+
+	/** Where the asynchronous triple writer waits while it starts. */
+	private enum StartPoint {
+		BEFORE_REGISTRATION,
+		BEFORE_NATIVE_BEGIN
+	}
+
+	/**
+	 * Holds the triple writer of one commit while it starts, until the committing thread has reserved its triple space
+	 * or waits for the writer. The start is the first one of the commit, or the first one after its injected failure.
+	 */
+	private static final class WriterStartHold {
+		private static final long LIMIT_SECONDS = 30;
+
+		private final StartPoint point;
+		private final Thread committer = Thread.currentThread();
+		private final CountDownLatch writerHeld = new CountDownLatch(1);
+		private final CountDownLatch spaceReserved = new CountDownLatch(1);
+		private final AtomicBoolean fullMapDemanded = new AtomicBoolean();
+		private final AtomicInteger uncoordinatedGrowths = new AtomicInteger();
+		private volatile LmdbSailStore backing;
+		private volatile boolean armed;
+		private volatile String growthDuringHold;
+
+		private WriterStartHold(StartPoint point) {
+			this.point = point;
+		}
+
+		private void commit(FaultyStore store, RepositoryConnection connection) {
+			backing = store.getBackingStore();
+			if (point == StartPoint.BEFORE_REGISTRATION) {
+				armed = true;
+				connection.commit();
+				return;
+			}
+			// The view makes the growth of the repeat a managed one. It reads no value, so the growth of the value map
+			// has no reader to wait for.
+			try (OpenView view = new OpenView(backing)) {
+				connection.commit();
+			}
+		}
+
+		private void failureInjected() {
+			armed = point == StartPoint.BEFORE_NATIVE_BEGIN;
+		}
+
+		/** Only the writer of a statement commit repeats a frozen input; background writers do not. */
+		private void writerStarts(StartPoint reached, TxnReplayPolicy.Decision decision) {
+			if (reached != point || !armed || !decision.frozenReplay || Thread.currentThread() == committer
+					|| writerHeld.getCount() == 0) {
+				return;
+			}
+			long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(LIMIT_SECONDS);
+			String growth;
+			do {
+				growth = backing.growthDiagnosticForTest();
+			} while (!growth.contains("Episode") && System.nanoTime() < limit);
+			growthDuringHold = growth;
+			writerHeld.countDown();
+			while (!await(spaceReserved, 1, TimeUnit.MILLISECONDS)
+					&& !LmdbSnapshotValueLifetimeTest.hasStackFrame(committer.getStackTrace(),
+							LmdbSailStore.class.getName(), "drainAsyncOperations")) {
+				if (System.nanoTime() > limit) {
+					throw new AssertionError("The committing thread neither reserved its space nor waited for the held "
+							+ "triple writer within " + LIMIT_SECONDS + " s");
+				}
+			}
+		}
+
+		/** The committing thread looks for the writer only once that is held, or has been. */
+		private long spaceRequested(TripleStore triples, long requiredBytes) {
+			if (!armed || Thread.currentThread() != committer) {
+				return requiredBytes;
+			}
+			assertTrue(await(writerHeld, LIMIT_SECONDS, TimeUnit.SECONDS), "the triple writer did not start");
+			if (point == StartPoint.BEFORE_REGISTRATION && fullMapDemanded.compareAndSet(false, true)) {
+				return triples.mapSizeBytes();
+			}
+			return requiredBytes;
+		}
+
+		private void spaceReserved() {
+			if (armed && Thread.currentThread() == committer) {
+				spaceReserved.countDown();
+			}
+		}
+
+		private static boolean await(CountDownLatch latch, long time, TimeUnit unit) {
+			try {
+				return latch.await(time, unit);
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new AssertionError(interrupted);
+			}
+		}
+	}
+
+	private static final class HeldTripleStore extends TripleStore {
+		private final WriterStartHold hold;
+
+		private HeldTripleStore(File directory, StoreProperties properties, LmdbStoreConfig config,
+				ValueStore valueStore, WriterStartHold hold) throws IOException, SailException {
+			super(directory, properties, config, valueStore);
+			this.hold = hold;
+		}
+
+		@Override
+		void startTransaction(TxnReplayPolicy.Decision decision, WriterTransaction transaction) throws IOException {
+			if (hold != null) {
+				hold.writerStarts(StartPoint.BEFORE_REGISTRATION, decision);
+			}
+			super.startTransaction(decision, transaction);
+		}
+
+		@Override
+		void reserveWriteCapacity(long requiredBytes) throws IOException {
+			if (hold == null) {
+				super.reserveWriteCapacity(requiredBytes);
+				return;
+			}
+			try {
+				super.reserveWriteCapacity(hold.spaceRequested(this, requiredBytes));
+			} finally {
+				hold.spaceReserved();
+			}
+		}
+
+		@Override
+		boolean growMapForEstimatedWrite(long estimatedWriteBytes, LmdbSailStore.MapGrowthAttempt growthAttempt)
+				throws IOException {
+			boolean grown = super.growMapForEstimatedWrite(estimatedWriteBytes, growthAttempt);
+			if (grown && growthAttempt == null && hold != null) {
+				hold.uncoordinatedGrowths.incrementAndGet();
+			}
+			return grown;
+		}
+	}
+
 	private static final class FaultyStore extends LmdbStore {
 		private final AtomicReference<FaultyValueStore> values = new AtomicReference<>();
+		private final WriterStartHold hold;
 
 		private FaultyStore(File directory, LmdbStoreConfig config) {
+			this(directory, config, null);
+		}
+
+		private FaultyStore(File directory, LmdbStoreConfig config, WriterStartHold hold) {
 			super(directory, config);
+			this.hold = hold;
 		}
 
 		@Override
@@ -531,22 +756,27 @@ class LmdbReplayStableValueIdsTest {
 				throws IOException, SailException {
 			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> {
-						FaultyValueStore created = new FaultyValueStore(valueDirectory, valueProperties, valueConfig);
+						FaultyValueStore created = new FaultyValueStore(valueDirectory, valueProperties, valueConfig,
+								hold);
 						values.set(created);
 						return created;
-					}, TripleStore::new);
+					}, hold == null ? TripleStore::new
+							: (tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new HeldTripleStore(
+									tripleDirectory, tripleProperties, tripleConfig, valueStore, hold));
 		}
 	}
 
 	/** Runs out of map space once, after an application writer has assigned IDs. */
 	private static final class FaultyValueStore extends ValueStore {
+		private final WriterStartHold hold;
 		private volatile Fault armed = Fault.NONE;
 		private volatile TxnReplayPolicy.Decision applicationDecision;
 		private volatile boolean assigned;
 
-		private FaultyValueStore(File directory, StoreProperties properties, LmdbStoreConfig config)
-				throws IOException {
+		private FaultyValueStore(File directory, StoreProperties properties, LmdbStoreConfig config,
+				WriterStartHold hold) throws IOException {
 			super(directory, properties, config);
+			this.hold = hold;
 		}
 
 		private void arm(Fault fault) {
@@ -558,6 +788,15 @@ class LmdbReplayStableValueIdsTest {
 		void setReplayDecision(TxnReplayPolicy.Decision decision) {
 			super.setReplayDecision(decision);
 			applicationDecision = decision;
+		}
+
+		/** The triple writer calls this after it is registered and before its native transaction begins. */
+		@Override
+		void setReplayDecision(TxnReplayPolicy.Decision decision, WriterTransaction transaction) throws IOException {
+			super.setReplayDecision(decision, transaction);
+			if (hold != null) {
+				hold.writerStarts(StartPoint.BEFORE_NATIVE_BEGIN, decision);
+			}
 		}
 
 		@Override
@@ -595,6 +834,9 @@ class LmdbReplayStableValueIdsTest {
 			if (armed == Fault.COMMIT && assigned) {
 				armed = Fault.NONE;
 				mdb_txn_abort(transaction);
+				if (hold != null) {
+					hold.failureInjected();
+				}
 				return MDB_MAP_FULL;
 			}
 			return super.commitWriteTransaction(transaction);
