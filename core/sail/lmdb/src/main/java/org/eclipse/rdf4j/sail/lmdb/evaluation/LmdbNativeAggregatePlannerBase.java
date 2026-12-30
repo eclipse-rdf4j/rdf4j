@@ -1772,6 +1772,13 @@ abstract class LmdbNativeAggregatePlannerBase {
 		}
 		Set<String> varNames = bindingAndExtensionNames(expr);
 		varNames.addAll(names);
+		expr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(BindingSetAssignment values) {
+				// An EXISTS in the island compares the column with the value of the row, though no variable names it.
+				varNames.addAll(values.getBindingNames());
+			}
+		});
 		return new GenericEvalPlan(GenericSubplanDescriptor.create(expr, strategy), expr.getClass().getSimpleName(),
 				outSlots,
 				outNames, varNames, strategy, context, serviceJoinOperand, entrySubstituted(expr));

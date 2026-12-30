@@ -19,17 +19,22 @@ import java.util.Map;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
@@ -94,16 +99,16 @@ final class LmdbNativeWideQueryDemotion {
 		if (operands.size() < 2) {
 			return null;
 		}
-		List<Set<String>> operandVars = new ArrayList<>(operands.size());
+		List<OperandNames> operandNames = new ArrayList<>(operands.size());
 		for (TupleExpr operand : operands) {
-			operandVars.add(new HashSet<>(VarNameCollector.process(operand)));
+			operandNames.add(OperandNames.of(operand));
 		}
 		// relief(i) = names only operand i mentions and nothing outside observes
 		List<Integer> byRelief = new ArrayList<>();
 		int[] relief = new int[operands.size()];
 		for (int i = 0; i < operands.size(); i++) {
-			Set<String> visible = visibleNames(i, operandVars, requiredOutside);
-			relief[i] = operandVars.get(i).size() - visible.size();
+			Set<String> visible = visibleNames(i, operandNames, requiredOutside);
+			relief[i] = operandNames.get(i).names().size() - visible.size();
 			if (relief[i] > 0) {
 				byRelief.add(i);
 			}
@@ -115,7 +120,7 @@ final class LmdbNativeWideQueryDemotion {
 		Map<TupleExpr, Set<String>> demoted = new IdentityHashMap<>();
 		int attempts = 0;
 		for (int index : byRelief) {
-			demoted.put(operands.get(index), visibleNames(index, operandVars, requiredOutside));
+			demoted.put(operands.get(index), visibleNames(index, operandNames, requiredOutside));
 			attempts++;
 			LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 			planner.rootEvaluationScoped = true;
@@ -131,7 +136,7 @@ final class LmdbNativeWideQueryDemotion {
 			}
 		}
 		for (int index : byRelief) {
-			demoted.put(operands.get(index), visibleNames(index, operandVars, requiredOutside));
+			demoted.put(operands.get(index), visibleNames(index, operandNames, requiredOutside));
 		}
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 		planner.rootEvaluationScoped = true;
@@ -143,15 +148,61 @@ final class LmdbNativeWideQueryDemotion {
 		return step;
 	}
 
-	private static Set<String> visibleNames(int index, List<Set<String>> operandVars, Set<String> requiredOutside) {
+	/**
+	 * The names an operand binds or reads. {@code complete} is false if an EXISTS in the operand can read names that
+	 * are not known here.
+	 */
+	private record OperandNames(Set<String> names, boolean complete) {
+
+		/**
+		 * A BIND target, a VALUES column and a projected name can have no {@code Var} of their own in the operand, and
+		 * a variable that an optimizer gave a value is still bound by its pattern.
+		 */
+		static OperandNames of(TupleExpr operand) {
+			Set<String> names = new HashSet<>();
+			operand.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(Var variable) {
+					if (!variable.hasValue() || !variable.isConstant()) {
+						names.add(variable.getName());
+					}
+				}
+
+				@Override
+				public void meet(BindingSetAssignment values) {
+					names.addAll(values.getBindingNames());
+				}
+
+				@Override
+				public void meet(ExtensionElem element) {
+					names.add(element.getName());
+					super.meet(element);
+				}
+
+				@Override
+				public void meet(ProjectionElem element) {
+					names.add(element.getProjectionAlias().orElse(element.getName()));
+					super.meet(element);
+				}
+			});
+			boolean complete = LmdbNativeAggregatePlannerBase.collectMentionedNames(operand, names);
+			return new OperandNames(names, complete);
+		}
+
+		boolean mayMention(String name) {
+			return !complete || names.contains(name);
+		}
+	}
+
+	private static Set<String> visibleNames(int index, List<OperandNames> operands, Set<String> requiredOutside) {
 		Set<String> visible = new HashSet<>();
-		for (String name : operandVars.get(index)) {
+		for (String name : operands.get(index).names()) {
 			if (requiredOutside.contains(name)) {
 				visible.add(name);
 				continue;
 			}
-			for (int j = 0; j < operandVars.size(); j++) {
-				if (j != index && operandVars.get(j).contains(name)) {
+			for (int j = 0; j < operands.size(); j++) {
+				if (j != index && operands.get(j).mayMention(name)) {
 					visible.add(name);
 					break;
 				}
