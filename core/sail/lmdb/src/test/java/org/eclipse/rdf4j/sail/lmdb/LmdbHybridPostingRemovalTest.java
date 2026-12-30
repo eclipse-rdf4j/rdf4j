@@ -470,7 +470,7 @@ class LmdbHybridPostingRemovalTest {
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 					assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
 					assertThat(values.getId(REMOVED)).isEqualTo(removed);
-					checkRows(writer, RDF.VALUE, false, expected);
+					checkRows(writer, RDF.VALUE, true, expected);
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 				} else {
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
@@ -500,8 +500,8 @@ class LmdbHybridPostingRemovalTest {
 						direct.consolidateNowForTest();
 						var next = direct.publishedStateForTest().base();
 						next.awaitLexicalForTest();
-						assertThat(next.eager(changed, PLANE_INCOMING_EXPLICIT).correctionIndex).isNull();
-						checkRows(writer, RDF.VALUE, false, expected);
+						assertThat(next.eager(changed, PLANE_INCOMING_EXPLICIT).correctionIndex).isNotNull();
+						checkRows(writer, RDF.VALUE, true, expected);
 						assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
 								.isTrue();
 					}

@@ -3174,10 +3174,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				// the dictionary. A missing page or an unsupported ID prevents sealing.
 				long growth = domain.keyCount() - before.keyCount();
 				boolean initial = source.changes == null && growth > LmdbLexicalChanges.BATCH_SIZE;
-				// Only large directories are compacted to live IDs. A small directory
-				// can contain tombstones that must never supply a reused ID's features.
+				// A single revision lets us distinguish unchanged correction IDs from
+				// reintroduced ones, including tombstones in a small directory.
 				boolean refresh = source.correctionIndex != null
-						&& source.correctionIndex.rootCount() > LmdbLexicalChanges.BATCH_SIZE
 						&& prefix.generationCount() == 1
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
 						&& !prefix.preservesRowKeys(next.baseRevision(), direction, predicate);
@@ -3196,7 +3195,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 					firstBatch = small && target.changes != null && LmdbCompactLiteralPostings
 							.offerFirstBatch(target.changes.exceptionCount(), growth);
 					if (target.changes != null
-							&& (firstBatch || target.changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE)
+							&& (firstBatch || refresh
+									|| target.changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE)
 							&& !target.changes.appendsTo(source.changes) && LmdbCompactLiteralPostings.canOffer(account,
 									target.changes.exceptionCount())) {
 						target.correctionIndex = LmdbCompactLiteralPostings.create(account,
@@ -3237,7 +3237,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (!worker.unavailable() && !worker.stopped()
 						&& (firstBatch ? target.correctionIndex.sealFirstBatch(target.changes, prefix, predicate)
 								: target.correctionIndex.sealCorrections(source.correctionIndex, target.changes,
-										account))) {
+										account, prefix, predicate))) {
 					target.bytes += target.correctionIndex.bytes();
 					bytes += target.correctionIndex.bytes();
 				} else {

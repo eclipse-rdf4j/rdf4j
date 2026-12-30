@@ -561,18 +561,18 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	boolean sealCorrections(LmdbCompactLiteralPostings prior, LmdbLexicalChanges changes,
-			LmdbAdjacencyMemoryAccount account) {
+			LmdbAdjacencyMemoryAccount account, LmdbAdjacencyOverlaySet prefix, long predicate) {
 		if (prior == null) {
 			return seal();
 		}
-		return completeCorrections(prior, changes, account) && seal(domainKeys - roots);
+		return completeCorrections(prior, changes, account, prefix, predicate) && seal(domainKeys - roots);
 	}
 
 	// A single dictionary revision preserves the identity of surviving roots.
 	// Prefer the freshly decoded rows. Fill holes only from the pinned index,
 	// translating its ranks into the new sorted exception set before sealing.
 	private boolean completeCorrections(LmdbCompactLiteralPostings prior, LmdbLexicalChanges changes,
-			LmdbAdjacencyMemoryAccount account) {
+			LmdbAdjacencyMemoryAccount account, LmdbAdjacencyOverlaySet prefix, long predicate) {
 		if (sealed || !prior.sealed || slab != null || domainKeys != changes.exceptionCount()
 				|| ids.length < domainKeys || ordinalMask < prior.ordinalMask) {
 			return false;
@@ -605,7 +605,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					if (fresh >= rank) {
 						return false;
 					}
-					if (old >= 0 && prior.ids[old] == id) {
+					// A prior small directory includes empty slots for deleted IDs.
+					// Never inherit those slots for a changed live ID without a fresh decode.
+					var edit = prior.roots <= LmdbLexicalChanges.BATCH_SIZE
+							? prefix.findLatest(id, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)
+							: null;
+					if (edit != null) {
+						if (!supported(id) || !edit.generation().tombstoneAt(edit.rowIndex())) {
+							return false;
+						}
+					} else if (old >= 0 && prior.ids[old] == id) {
 						ranks[roots + old--] = rank + 1;
 					} else {
 						// An unchanged append may never have been decoded. The cursor and

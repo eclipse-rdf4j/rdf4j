@@ -152,6 +152,37 @@ class LmdbHybridIndexedOverlayTest {
 	}
 
 	@Test
+	void changedCorrectionNeedsFreshFeaturesUnlessDeleted() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var changes = mock(LmdbLexicalChanges.class);
+		when(changes.exceptionCount()).thenReturn(4);
+		for (int i = 0; i < 4; i++) {
+			when(changes.keyAt(i)).thenReturn(id(i + 1));
+		}
+		var rows = mock(LmdbAdjacencyOverlaySet.class);
+		var delta = incoming(2);
+		when(rows.findLatest(id(2), INCOMING, PREDICATE))
+				.thenReturn(new LmdbAdjacencyOverlaySet.LatestRowNode(delta, 0, 0, null, null));
+		try (var prior = LmdbCompactLiteralPostings.create(account, 4)) {
+			for (int i = 1; i <= 3; i++) {
+				assertThat(prior.add(id(i), "abc".toCharArray(), 3)).isTrue();
+			}
+			assertThat(prior.add(id(4), "xyz".toCharArray(), 3)).isTrue();
+			assertThat(prior.seal()).isTrue();
+			try (var missing = LmdbCompactLiteralPostings.create(account, 4)) {
+				assertThat(missing.sealCorrections(prior, changes, account, rows, PREDICATE)).isFalse();
+			}
+			when(delta.tombstoneAt(0)).thenReturn(true);
+			try (var deleted = LmdbCompactLiteralPostings.create(account, 4)) {
+				assertThat(deleted.sealCorrections(prior, changes, account, rows, PREDICATE)).isTrue();
+				assertThat(deleted.candidates("abc", false)).containsExactly(id(1), id(3));
+			}
+			assertThat(prior.candidates("abc", false)).containsExactly(id(1), id(2), id(3));
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void replacementTranslatesSurvivorsAndPrefersFreshRowsWithoutMutatingPinnedPostings() {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		var refused = new LmdbAdjacencyMemoryAccount(1);
@@ -170,9 +201,10 @@ class LmdbHybridIndexedOverlayTest {
 			assertThat(prior.seal()).isTrue();
 			assertThat(next.add(id(2), "mno".toCharArray(), 3)).isTrue();
 			assertThat(next.add(id(5), "pqr".toCharArray(), 3)).isTrue();
-			assertThat(next.sealCorrections(prior, changes, refused)).isFalse();
+			var rows = mock(LmdbAdjacencyOverlaySet.class);
+			assertThat(next.sealCorrections(prior, changes, refused, rows, PREDICATE)).isFalse();
 			assertThat(refused.totalChargedBytes()).isZero();
-			assertThat(next.sealCorrections(prior, changes, account)).isTrue();
+			assertThat(next.sealCorrections(prior, changes, account, rows, PREDICATE)).isTrue();
 			assertThat(next.candidates("abc", false)).containsExactly(id(1));
 			assertThat(next.candidates("def", false)).isEmpty();
 			assertThat(next.candidates("ghi", false)).isEmpty();
@@ -304,7 +336,8 @@ class LmdbHybridIndexedOverlayTest {
 				var next = LmdbCompactLiteralPostings.create(account, SEALED + 2);
 				plane.correctionIndex = next;
 				assertThat(next.add(id(SEALED + 2), NEEDLE.toCharArray(), NEEDLE.length())).isTrue();
-				assertThat(next.sealCorrections(prior, plane.changes, account)).isTrue();
+				assertThat(next.sealCorrections(prior, plane.changes, account,
+						mock(LmdbAdjacencyOverlaySet.class), PREDICATE)).isTrue();
 				assertThat(next.rootCount()).isEqualTo(SEALED);
 				assertThat(next.candidates(NEEDLE, true)).containsExactly(id(SEALED));
 				check(plane, null, 0, id(SEALED), id(SEALED + 1), id(SEALED + 2), id(SEALED + 3));
