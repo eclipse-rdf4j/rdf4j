@@ -552,6 +552,9 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// a fully-rejecting filter spins over batches without returning; tick 0 forces a real deadline check
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
+			if (arg instanceof HashJoinBatchCursor hash && hash.verifiedProbe(filter)) {
+				return batch.selectedCount;
+			}
 			BatchCursor join = observedRows == 0 && labels != null ? activeJoin() : null;
 			boolean first = join != null;
 			observedRows += batch.selectedCount;
