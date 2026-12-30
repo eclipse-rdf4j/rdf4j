@@ -61,6 +61,23 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 			rows = Collections.unmodifiableList(captured);
 		}
 
+		/**
+		 * Select already-owned immutable rows by identity, preserving row order and multiplicity. Keep copying
+		 * arbitrary inputs: restrictBindingSets is also callable by other optimizers. Only references recovered
+		 * from this private source may be shared; the supplied list itself must never be retained.
+		 */
+		private PreparedRows(PreparedRows source, List<BindingSet> selected) {
+			List<BindingSet> captured = new ArrayList<>();
+			int next = 0;
+			for (BindingSet row : selected) {
+				while (next < source.size() && source.get(next) != row) {
+					next++;
+				}
+				captured.add(next < source.size() ? source.get(next++) : ListBindingSet.immutableCopyOf(row));
+			}
+			rows = Collections.unmodifiableList(captured);
+		}
+
 		@Override
 		public BindingSet get(int index) {
 			return rows.get(index);
@@ -176,6 +193,15 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 			for (BindingSet set : source) {
 				Set<String> rowNames = set.getBindingNames();
 				lookup.select(set);
+				// Re-analyzing a filtered prepared table should not allocate a set per row when every row
+				// binds the same columns. Prove this using only freshly derived facts and the current row.
+				if (restricted && source instanceof PreparedRows && !firstRow
+						&& guaranteedNames.size() == possibleNames.size()) {
+					if (bindsExactly(rowNames, possibleNames, lookup)) {
+						continue;
+					}
+					lookup.select(set);
+				}
 				allNames.addAll(rowNames);
 				Set<String> actualRowNames = new LinkedHashSet<>();
 				for (String name : rowNames) {
@@ -250,6 +276,18 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 		return (BindingSetAssignment) super.clone();
 	}
 
+	private static boolean bindsExactly(Set<String> rowNames, Set<String> possible, ColumnLookup lookup) {
+		if (rowNames.size() != possible.size()) {
+			return false;
+		}
+		for (String name : rowNames) {
+			if (!possible.contains(name) || lookup.getValue(name) == null) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	@Override
 	public Set<Var> getSupportedOrders(AvailableStatementOrder tripleSource) {
 		// Todo, we should consider if we should sort the bindings, and also if there is only one then we don't have to
@@ -321,7 +359,9 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 	@InternalUseOnly
 	public void restrictBindingSets(List<BindingSet> remainingRows) {
 		Set<String> names = getDeclaredBindingNames();
-		setBindingSets(snapshotBindingSets(remainingRows));
+		setBindingSets(bindingSets instanceof PreparedRows prepared
+				? new PreparedRows(prepared, remainingRows)
+				: snapshotBindingSets(remainingRows));
 		if (!bindingNamesExplicit) {
 			setDeclaredBindingNames(names);
 		}
