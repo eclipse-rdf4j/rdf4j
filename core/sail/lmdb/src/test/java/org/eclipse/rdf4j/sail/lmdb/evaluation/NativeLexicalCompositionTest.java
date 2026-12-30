@@ -58,14 +58,14 @@ final class NativeLexicalCompositionTest {
 	}
 
 	@Test
-	void lengthConsumesConcatenatedUtf16Range(@TempDir File directory) throws Exception {
+	void lengthConsumesConcatenatedCodePointRange(@TempDir File directory) throws Exception {
 		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
 			long id = store.insert(List.of(Values.literal("a😀bcdefghi")))[0];
 			var slice = new FunctionCall(FN.SUBSTRING.stringValue(), new Str(Var.of("o")),
 					new ValueConstant(Values.literal(2)), new ValueConstant(Values.literal(3)));
 			var concat = new FunctionCall(FN.CONCAT.stringValue(), text("<"), slice, text(">"));
 			var length = new FunctionCall(FN.STRING_LENGTH.stringValue(), concat);
-			var filter = probe.compile(new Compare(length, new ValueConstant(Values.literal(4)), Compare.CompareOp.EQ));
+			var filter = probe.compile(new Compare(length, new ValueConstant(Values.literal(5)), Compare.CompareOp.EQ));
 			store.clearCompressedValueOverlay();
 			probe.expectByteMatch(filter, id, true, false);
 		}
@@ -146,16 +146,16 @@ final class NativeLexicalCompositionTest {
 	}
 
 	@Test
-	void packedCompositionValidatesPaddingAndSurrogateBoundaries() {
+	void packedCompositionValidatesPaddingAndSlicesByCodePoint() {
 		long payload = 0x61f09f98806206L; // a😀b, six bytes
 		var slice = new FunctionCall(FN.SUBSTRING.stringValue(), Var.of("o"),
 				new ValueConstant(Values.literal(2)), new ValueConstant(Values.literal(2)));
 		var length = NativeLexicalPipeline.compile(slice, name -> 0, NativeLexicalOps.LENGTH).operation();
-		assertEquals(1, length.packed(payload));
+		assertEquals(2, length.packed(payload));
 		assertEquals(-1, length.packed(payload | 1L << 56));
-		var split = new FunctionCall(FN.SUBSTRING.stringValue(), Var.of("o"),
+		var suffix = new FunctionCall(FN.SUBSTRING.stringValue(), Var.of("o"),
 				new ValueConstant(Values.literal(3)));
-		assertEquals(-1, NativeLexicalPipeline.compile(split, name -> 0, NativeLexicalOps.LENGTH)
+		assertEquals(1, NativeLexicalPipeline.compile(suffix, name -> 0, NativeLexicalOps.LENGTH)
 				.operation()
 				.packed(payload));
 	}

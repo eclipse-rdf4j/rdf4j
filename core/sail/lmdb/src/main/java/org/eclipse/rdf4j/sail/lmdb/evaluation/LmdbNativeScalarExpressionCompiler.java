@@ -615,7 +615,7 @@ final class LmdbNativeScalarExpressionCompiler {
 			return null;
 		}
 		try {
-			return literal.intValue();
+			return QueryOperands.intValue(literal);
 		} catch (NumberFormatException e) {
 			return null;
 		}

@@ -92,6 +92,10 @@ class LmdbNativeLexicalSumTest {
 				new ValueConstant(VF.createLiteral(">")));
 		assertSum(directory, new FunctionCall(FN.STRING_LENGTH.stringValue(), concat), Input.STORED, 10,
 				"prefix#😀", "prefix#abc", "missing");
+		var slice = new FunctionCall(FN.SUBSTRING.stringValue(), Var.of("value"),
+				new ValueConstant(VF.createLiteral(2)), new ValueConstant(VF.createLiteral(Integer.MAX_VALUE)));
+		assertSum(directory, new FunctionCall(FN.STRING_LENGTH.stringValue(), slice), Input.STORED, 5,
+				"😀abcd", "xβ");
 	}
 
 	@Test

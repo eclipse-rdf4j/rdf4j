@@ -89,6 +89,14 @@ public final class QueryOperands {
 		}
 	}
 
+	public static int intValue(Literal literal) {
+		try {
+			return literal.intValue();
+		} catch (NumberFormatException e) {
+			return XMLDatatypeUtil.parseInt(withoutPadding(literal, e));
+		}
+	}
+
 	public static long longValue(Literal literal) {
 		try {
 			return literal.longValue();

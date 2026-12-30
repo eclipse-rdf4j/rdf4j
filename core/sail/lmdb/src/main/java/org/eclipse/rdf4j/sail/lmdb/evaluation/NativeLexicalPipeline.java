@@ -87,13 +87,16 @@ final class NativeLexicalPipeline {
 				Integer start = LmdbNativeScalarExpressionCompiler.exactIntConstant(args.get(1));
 				Integer width = args.size() == 3 ? LmdbNativeScalarExpressionCompiler.exactIntConstant(args.get(2))
 						: Integer.valueOf(Integer.MAX_VALUE);
-				if (start == null || width == null || start == Integer.MIN_VALUE) {
+				if (start == null || width == null) {
 					return null;
 				}
-				int end = args.size() == 2 ? Integer.MAX_VALUE : start - 1 + width;
-				int from = width <= 0 || end < 0 ? 0 : Math.max(0, start - 1);
-				int to = width <= 0 || end < 0 ? 0 : end;
-				stage = () -> new Slice(next.open(), from, to);
+				// XPath positions are one-based code points. Clip before the first point without narrowing
+				// the offset or overflowing start + width. A missing length consumes the entire suffix.
+				long offset = (long) start - 1;
+				int skip = (int) Math.max(0L, offset);
+				int take = args.size() == 2 ? Integer.MAX_VALUE
+						: Math.clamp(width + Math.min(0L, offset), 0, Integer.MAX_VALUE);
+				stage = () -> new Slice(next.open(), skip, take);
 			} else if (args.size() == 1 && (FN.LOWER_CASE.stringValue().equals(uri)
 					|| FN.UPPER_CASE.stringValue().equals(uri))) {
 				boolean lower = FN.LOWER_CASE.stringValue().equals(uri);
@@ -231,32 +234,28 @@ final class NativeLexicalPipeline {
 
 	private static final class Slice implements Sink {
 		private final Sink next;
-		private final int from;
-		private final int to;
-		private int offset;
-		private boolean split;
+		private int skip;
+		private int remaining;
 
-		Slice(Sink next, int from, int to) {
+		Slice(Sink next, int skip, int remaining) {
 			this.next = next;
-			this.from = from;
-			this.to = to;
+			this.skip = skip;
+			this.remaining = remaining;
 		}
 
 		@Override
 		public void accept(int point) {
-			int start = offset;
-			offset += Character.charCount(point);
-			if (start < from && offset > from || start < to && offset > to) {
-				split = true;
-			} else if (start >= from && offset <= to) {
+			if (skip > 0) {
+				skip--;
+			} else if (remaining > 0) {
+				remaining--;
 				next.accept(point);
 			}
 		}
 
 		@Override
 		public int finish() {
-			// The generic UTF-16 substring can produce an unpaired surrogate, or report an invalid start.
-			return split || offset < from ? -1 : next.finish();
+			return next.finish();
 		}
 	}
 

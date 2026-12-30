@@ -476,8 +476,14 @@ class LmdbNativeFilterFusionTest {
 		ValueExpr withinSummary = new Compare(integer(4), summaryLength, CompareOp.LT);
 		assertThat(truth(withinSummary, worker).evaluator.eval(summary)).isEqualTo(LmdbNativeTruth.TRUE);
 
-		assertPrimitiveTruth(region(FN.SUBSTRING, text("😀"), integer(2), integer(2)), worker, LABEL_ID,
+		assertPrimitiveTruth(region(FN.SUBSTRING, text("😀"), integer(2), integer(1)), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
+		assertPrimitiveTruth(region(FN.SUBSTRING, text("😀"),
+				new ValueConstant(VF.createLiteral(" +02 ", XSD.UNSIGNED_BYTE)),
+				new ValueConstant(VF.createLiteral(" 1 ", XSD.INTEGER))), worker, LABEL_ID, LmdbNativeTruth.TRUE);
+		assertPrimitiveTruth(region(FN.SUBSTRING, text("b\u0301"), integer(3)), worker, LABEL_ID,
+				LmdbNativeTruth.TRUE);
+		assertPrimitiveTruth(region(FN.SUBSTRING, text(""), integer(99)), worker, LABEL_ID, LmdbNativeTruth.TRUE);
 		assertPrimitiveTruth(region(FN.SUBSTRING, text("a"), integer(-1), integer(3)), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
 		assertPrimitiveTruth(region(FN.SUBSTRING, text(""), integer(99), integer(0)), worker, LABEL_ID,
@@ -485,7 +491,7 @@ class LmdbNativeFilterFusionTest {
 		assertPrimitiveTruth(region(FN.SUBSTRING, text("a😀b\u0301"), integer(1), integer(8)), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
 		assertPrimitiveTruth(new Not(region(FN.SUBSTRING, text(""), integer(99), integer(1))), worker, LABEL_ID,
-				LmdbNativeTruth.ERROR);
+				LmdbNativeTruth.FALSE);
 
 		when(codec.decode(LABEL_ID, ValuePosition.NONE)).thenReturn(decoded(VF.createLiteral("abc@@def@@")));
 		assertPrimitiveTruth(region(FN.SUBSTRING_BEFORE, text("abc"), text("@@")), worker, LABEL_ID,
@@ -520,6 +526,55 @@ class LmdbNativeFilterFusionTest {
 
 		assertPrimitiveTruth(predicate, worker, LABEL_ID, LmdbNativeTruth.TRUE);
 		assertThat(reads.get()).isPositive();
+	}
+
+	@Test
+	void substringBoundsHaveTheSameValueOrExpressionErrorAcrossEngines(@TempDir File directory) {
+		SailRepository repository = categoryRepository(directory);
+		try {
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				connection.add(VF.createIRI("urn:point"), VF.createIRI("urn:text"), VF.createLiteral("a😀bc"));
+			}
+			String prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+			String pattern = "?s <urn:text> ?text . ";
+			for (String invalid : List.of("\"4294967296\"^^xsd:int", "\"２\"^^xsd:integer", "\"128\"^^xsd:byte")) {
+				for (String bounds : List.of(invalid, invalid + ", 0", "1, " + invalid)) {
+					String expr = "SUBSTR(STR(?text), " + bounds + ")";
+					// Not any string, not even the empty string: expression errors leave a projection unbound
+					// and do not satisfy a negated equality in a FILTER.
+					assertThat(
+							parity(repository, prefix + "SELECT ?s (" + expr + " AS ?part) WHERE { " + pattern + "}"))
+									.singleElement()
+									.satisfies(row -> assertThat(row.hasBinding("part")).isFalse());
+					assertThat(parity(repository, prefix + "SELECT ?s WHERE { " + pattern + "FILTER(" + expr
+							+ " != \"never\") }")).isEmpty();
+				}
+			}
+			for (var example : List.of(List.of("2, 1", "😀"),
+					List.of("\" +02 \"^^xsd:unsignedByte, \" 2 \"^^xsd:integer", "😀b"),
+					List.of("2, 2147483647", "😀bc"),
+					List.of("-18446744073709551616, 18446744073709551619", "a😀"))) {
+				String expr = "SUBSTR(STR(?text), " + example.get(0) + ")";
+				assertThat(parity(repository, prefix + "SELECT ?s WHERE { " + pattern + "FILTER("
+						+ expr + " = \"" + example.get(1) + "\") }")).singleElement()
+								.satisfies(row -> assertThat(row.getValue("s")).isEqualTo(VF.createIRI("urn:point")));
+			}
+			// Nested native string predicates can read packed or borrowed code points without decoding a String.
+			for (String condition : List.of("CONTAINS(SUBSTR(STR(?text), 4, 1), 'c')",
+					"!CONTAINS(SUBSTR(STR(?text), 4, 1), 'b')",
+					"STRLEN(CONCAT('<', SUBSTR(STR(?text), 2, 3), '>')) = 5",
+					"STRENDS(SUBSTR(STR(?text), 2, 2147483647), 'c')",
+					"STRLEN(SUBSTR(STR(?text), 99)) = 0",
+					"STRSTARTS(SUBSTR(STR(?text), -1, 3), 'a')",
+					"STRLEN(SUBSTR(STR(?text), -2147483648, 2147483647)) = 0")) {
+				assertThat(parity(repository, prefix + "SELECT ?s WHERE { " + pattern + "FILTER(" + condition + ") }"))
+						.as(condition)
+						.singleElement()
+						.satisfies(row -> assertThat(row.getValue("s")).isEqualTo(VF.createIRI("urn:point")));
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 
 	@Test
