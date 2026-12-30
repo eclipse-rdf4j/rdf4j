@@ -144,6 +144,46 @@ class LmdbHybridDualSliceTest {
 		return ValueIds.createId(ValueIds.T_LITERAL, rank + 1);
 	}
 
+	@Test
+	void disjointNecessaryWindowsSkipPayload() {
+		int roots = GROUP + 128;
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(builder -> compactRows(builder, 0, GROUP), builder -> compactRows(builder, GROUP, roots)),
+				(nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+			char[] left = "for".toCharArray();
+			char[] right = "ord".toCharArray();
+			char[] other = "zzz".toCharArray();
+			char[] prefix = "bar".toCharArray();
+			char[] suffix = "arn".toCharArray();
+			char[] hit = "barn".toCharArray();
+			for (int i = 0; i < roots; i++) {
+				var term = i < 200 ? left
+						: i < 220 ? suffix
+								: i < GROUP ? other
+										: i == GROUP ? right : i == GROUP + 1 ? hit : prefix;
+				assertTrue(owner.add(compactId(i), term, term.length));
+			}
+			assertTrue(owner.seal());
+			owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
+			var excludes = owner.exclusions("ford", true);
+			assertNotNull(excludes);
+			assertTrue(excludes.test(compactId(0)));
+			assertTrue(excludes.test(compactId(GROUP)));
+			assertFalse(excludes.test(compactId(roots)));
+			assertEquals(0, owner.profile("ford", true).maximumIds());
+			assertArrayEquals(new long[0], owner.candidates("ford", true));
+			// The first arn slice was excluded by bar, but still occupies a directory slot.
+			var possible = owner.exclusions("barn", true);
+			assertNotNull(possible);
+			assertTrue(possible.test(compactId(200)));
+			assertFalse(possible.test(compactId(GROUP + 1)));
+			assertArrayEquals(new long[] { compactId(GROUP + 1) }, owner.candidates("barn", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private static Slice lookup(List<Extent> shards, Scope target, int feature) {
 		int lo = 0;
 		int hi = shards.size();

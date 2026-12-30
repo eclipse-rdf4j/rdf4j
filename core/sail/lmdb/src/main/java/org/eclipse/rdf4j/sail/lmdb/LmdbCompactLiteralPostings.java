@@ -170,18 +170,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (driver == null || driver.size == 0) {
 			return null;
 		}
-		int lo = 0;
-		int hi = features;
-		while (lo < hi) {
-			int mid = (lo + hi) >>> 1;
-			if ((int) packed[mid] < driver.start) {
-				lo = mid + 1;
-			} else {
-				hi = mid;
-			}
-		}
-		long bits = directory.presence[lo];
-		int first = directory.first[lo];
+		long bits = directory.presence[driver.feature];
+		int first = directory.first[driver.feature];
 		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 		return id -> {
 			int rank = Arrays.binarySearch(ids, 0, roots, id);
@@ -189,7 +179,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				return false;
 			}
 			long bit = 1L << directory.group(rank);
-			if ((bits & bit) == 0) {
+			if ((driver.groups & bit) == 0) {
 				if (telemetry != null) {
 					telemetry.emptyGroup();
 				}
@@ -1167,20 +1157,21 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 	}
 
-	private int lowerBound(long value) {
-		if (packed != null) {
-			int left = 0;
-			int right = features;
-			while (left < right) {
-				int mid = (left + right) >>> 1;
-				if ((packed[mid] >>> 32) < value) {
-					left = mid + 1;
-				} else {
-					right = mid;
-				}
+	private int featureLowerBound(long value) {
+		int left = 0;
+		int right = features;
+		while (left < right) {
+			int mid = (left + right) >>> 1;
+			if ((packed[mid] >>> 32) < value) {
+				left = mid + 1;
+			} else {
+				right = mid;
 			}
-			return left == features ? used : (int) packed[left];
 		}
+		return left;
+	}
+
+	private int lowerBound(long value) {
 		int lo = 0;
 		int hi = used;
 		while (lo < hi) {
@@ -1194,7 +1185,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return lo;
 	}
 
-	private record Probe(int start, int size, int peer, int peerSize, long searches) {
+	private record Probe(int start, int size, int peer, int peerSize, long searches, int feature, long groups) {
 		private boolean streaming() {
 			return size > LmdbLexicalChanges.BATCH_SIZE;
 		}
@@ -1214,6 +1205,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		var cursor = new LmdbUnicodeWindows();
 		int start = 0;
 		int size = roots;
+		int driverFeature = -1;
+		long groups = -1L;
 		int peer = 0;
 		int peerSize = roots;
 		int probes = 0;
@@ -1228,9 +1221,23 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			if (gram >= 0) {
 				probes++;
 				int first = key(gram);
-				int at = lowerBound(first);
-				int count = lowerBound((long) first + ordinalMask + 1) - at;
+				int feature = -1;
+				int at;
+				int count;
+				if (packed == null) {
+					at = lowerBound(first);
+					count = lowerBound((long) first + ordinalMask + 1) - at;
+				} else {
+					feature = featureLowerBound(first);
+					at = feature == features ? used : (int) packed[feature];
+					count = feature == features || (packed[feature] >>> 32) != first ? 0
+							: (feature + 1 == features ? used : (int) packed[feature + 1]) - at;
+					if (slices != null) {
+						groups &= count == 0 ? 0 : slices.presence[feature];
+					}
+				}
 				if (count < size) {
+					driverFeature = feature;
 					peer = start;
 					peerSize = size;
 					start = at;
@@ -1241,6 +1248,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					peerSize = count;
 				}
 			}
+		}
+		// A nonempty list alone cannot rescue a group missing another mandatory window.
+		// Keep the original driver coordinates for bound probes, including all preceding slices.
+		if (!single && groups == 0) {
+			return new Probe(0, 0, 0, 0, (long) probes * (Integer.SIZE - Integer.numberOfLeadingZeros(features)), -1,
+					0);
 		}
 		// Preserve the small-array path. Larger drivers must rule out at least half the indexed roots
 		// before paying for individual incoming lookups and residual verification.
@@ -1293,7 +1306,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			}
 			peerSize = 0;
 		}
-		return new Probe(start, size, peer, peerSize, searches);
+		return new Probe(start, size, peer, peerSize, searches, driverFeature, groups);
 	}
 
 	private int rankLowerBound(int from, int to, int rank) {
