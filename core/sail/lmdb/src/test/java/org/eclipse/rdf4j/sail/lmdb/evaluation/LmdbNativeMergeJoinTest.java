@@ -37,7 +37,6 @@ import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
-import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Parity and eligibility tests for the symmetric leapfrog merge join: results must equal the generic engine's bag
@@ -520,18 +519,20 @@ class LmdbNativeMergeJoinTest {
 	}
 
 	private String explain(String query) {
+		return explain(query, Explanation.Level.Optimized);
+	}
+
+	private String explain(String query, Explanation.Level level) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			return connection.prepareTupleQuery(query)
-					.explain(Explanation.Level.Optimized)
-					.toString();
+			return connection.prepareTupleQuery(query).explain(level).toString();
 		}
 	}
 
-	// The scenario needs the sparse pattern on the left. The default search may stop on a query this cheap before it
-	// has priced both orders, and then keeps the order it was seeded with, which statistics that have not yet seen
-	// the rows added below can turn around (about one run in four). The exact search prices both orders every time.
+	// The planner may put either pattern on the left: the merge costs about the same both ways, and no search mode
+	// fixes the order. The reader counts a buffer only when it has to keep the left run, so the expected count follows
+	// from the order. Two runs of the query can differ in their order, so the order and the counters are taken from one
+	// execution. LmdbNativeMultiJoinBatchMaterializationBoundsTest covers each order with a fixed plan.
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void skewedRunsBufferTheSmallerSideInsteadOfRescanning() {
 		System.setProperty(LmdbNativeHashJoin.ENABLED_PROPERTY, "false");
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -550,7 +551,21 @@ class LmdbNativeMergeJoinTest {
 
 		assertThat(rows(query)).isEqualTo(generic).hasSize(600);
 		assertThat(LmdbNativeMergeJoin.JOINS.get()).isOne();
-		assertThat(LmdbNativeMergeJoin.SMALLER_RUN_BUFFERS.get()).isPositive();
+		assertThat(LmdbNativeMergeJoin.SMALLER_RUN_BUFFERS.get()).isIn(0L, 20L);
+		assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).isZero();
+
+		resetCounters();
+		String executed = explain(query, Explanation.Level.Telemetry);
+		assertThat(executed).contains("  invocation[0]:\n").doesNotContain("  invocation[1]:\n");
+		// ?left is bound by ex:sparseKey and ?right by ex:key
+		boolean sparseFirst = executed.contains("    actualOrder:\n      0: Pattern(s=?left#");
+		if (!sparseFirst) {
+			assertThat(executed).contains("    actualOrder:\n      0: Pattern(s=?right#");
+		}
+		assertThat(LmdbNativeMergeJoin.JOINS.get()).isOne();
+		assertThat(LmdbNativeMergeJoin.SMALLER_RUN_BUFFERS.get())
+				.as("one left buffer for each of the 20 keys if the long runs are on the right, else none")
+				.isEqualTo(sparseFirst ? 20L : 0L);
 		assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).isZero();
 	}
 

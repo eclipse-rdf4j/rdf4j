@@ -165,6 +165,63 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 		}
 	}
 
+	/**
+	 * The reader keeps the run of the right operand if it fits the cap, and counts nothing. If that run overflows, it
+	 * keeps the run of the left operand instead and counts one buffer per key. Only if both overflow does it read the
+	 * right run again, once for every left row of the key after the first. The planner may choose either operand order,
+	 * so each order is fixed here.
+	 */
+	@ParameterizedTest(name = "cap {0}, short run on the left {1}: {2} left buffers, {3} rescans")
+	@CsvSource({
+			// The long run overflows and the short one fits, up to a cap of exactly its length.
+			"4,true,20,0", "3,true,20,0", "4,false,0,0", "3,false,0,0",
+			// Both runs fit.
+			"10,true,0,0", "10,false,0,0",
+			// Both runs overflow: 20 keys with two repeated left rows, or with nine.
+			"2,true,0,40", "2,false,0,180" })
+	void runBufferingFollowsTheOperandOrder(int cap, boolean shortRunOnTheLeft, int leftBuffers, int rescans)
+			throws Exception {
+		int keys = 20, shortRun = 3, longRun = 10;
+		CountingSource source = CountingSource.skewedRuns(keys, shortRun, longRun);
+		try (Fixture fixture = new Fixture(source, keys * shortRun, keys * longRun, true)) {
+			fixture.set(LmdbNativeMergeJoin.MAX_RUN_ROWS_PROPERTY, Integer.toString(cap));
+			MultiJoinPlan join = shortRunOnTheLeft ? fixture.join : fixture.tailFirst();
+			long joins = LmdbNativeMergeJoin.JOINS.get();
+			long buffers = LmdbNativeMergeJoin.SMALLER_RUN_BUFFERS.get();
+			long repeated = LmdbNativeMergeJoin.RUN_RESCANS.get();
+			List<List<Long>> rows = new ArrayList<>();
+			try (var proposal = LmdbNativeMergeJoin.propose(join, fixture.row, CAPACITY);
+					BatchCursor cursor = proposal.open()) {
+				NativeBatch batch = new NativeBatch(fixture.row.slots.length, CAPACITY);
+				while (cursor.fill(batch) > 0) {
+					for (int i = 0; i < batch.selectedCount; i++) {
+						int physicalRow = batch.selection[i];
+						rows.add(List.of(batch.get(0, physicalRow), batch.get(1, physicalRow),
+								batch.get(2, physicalRow)));
+					}
+				}
+			}
+
+			List<List<Long>> expected = new ArrayList<>();
+			for (long[] root : source.data) {
+				for (long[] tail : source.data) {
+					if (root[1] == ROOT && tail[1] == TAIL && root[2] == tail[0]) {
+						expected.add(List.of(root[0], root[2], tail[2]));
+					}
+				}
+			}
+			assertThat(rows).hasSize(keys * shortRun * longRun).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(LmdbNativeMergeJoin.JOINS.get() - joins).isOne();
+			assertThat(LmdbNativeMergeJoin.SMALLER_RUN_BUFFERS.get() - buffers).isEqualTo(leftBuffers);
+			assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get() - repeated).isEqualTo(rescans);
+			// Each input is read once, and a rescan reads one whole right run again.
+			assertThat(source.statementOpens).isEqualTo(2 + rescans);
+			assertThat(source.statementCloses).isEqualTo(source.statementOpens);
+			assertThat(source.rootRows).isEqualTo(keys * shortRun + (shortRunOnTheLeft ? 0 : rescans * shortRun));
+			assertThat(source.tailRows).isEqualTo(keys * longRun + (shortRunOnTheLeft ? rescans * longRun : 0));
+		}
+	}
+
 	@Test
 	void anInteriorBatchJoinComparesBothPhysicalImplementations() throws Exception {
 		try (Fixture fixture = new Fixture(ROOT_ROWS, true, true)) {
@@ -410,6 +467,10 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 		}
 
 		Fixture(double sample, boolean knownPopulation, boolean merge) {
+			this(new CountingSource(knownPopulation), sample, sample * FANOUT, merge);
+		}
+
+		Fixture(CountingSource source, double rootEstimate, double tailEstimate, boolean merge) {
 			variant = merge ? LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN : LmdbNativeAttemptMetrics.BATCH_HASH_JOIN;
 			set("rdf4j.lmdb.parallel.enabled", "false");
 			set("rdf4j.lmdb.packedFtree.enabled", "false");
@@ -424,15 +485,15 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 			set(NativeProjectedBindingSet.ENABLED_PROPERTY, "true");
 			set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "false");
 			set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "false");
-			source = new CountingSource(knownPopulation);
+			this.source = source;
 			evaluation = SyntheticValueSource.forEvaluation(source);
 			NativeSlotLayout layout = new NativeSlotLayout(Map.of("a", 0, "b", 1, "c", 2), null);
 			layout.freeze(List.of("a", "b", "c"));
 			row = new RowState(evaluation, layout, EmptyBindingSet.getInstance());
 			Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
 			row.recomputeBoundMask();
-			join = new MultiJoinPlan(new SlotPlan[] { pattern(0, ROOT, 1, sample),
-					pattern(1, TAIL, 2, sample * FANOUT) }, new MaskedFilter[0]);
+			join = new MultiJoinPlan(new SlotPlan[] { pattern(0, ROOT, 1, rootEstimate),
+					pattern(1, TAIL, 2, tailEstimate) }, new MaskedFilter[0]);
 		}
 
 		/**
@@ -480,6 +541,25 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 		final List<long[]> data = new ArrayList<>();
 		final boolean knownPopulation;
 		int statementOpens, statementCloses, rootRows, tailRows;
+
+		private CountingSource(List<long[]> data) {
+			this.knownPopulation = true;
+			this.data.addAll(data);
+		}
+
+		/** For every key, {@code rootRun} root rows that end in it and {@code tailRun} tail rows that start at it. */
+		static CountingSource skewedRuns(int keys, int rootRun, int tailRun) {
+			List<long[]> data = new ArrayList<>();
+			for (int key = 0; key < keys; key++) {
+				for (int i = 0; i < rootRun; i++) {
+					data.add(new long[] { 100L + key * rootRun + i, ROOT, 1_000L + key, 0L });
+				}
+				for (int i = 0; i < tailRun; i++) {
+					data.add(new long[] { 1_000L + key, TAIL, 2_000L + key * tailRun + i, 0L });
+				}
+			}
+			return new CountingSource(data);
+		}
 
 		CountingSource(boolean knownPopulation) {
 			this.knownPopulation = knownPopulation;
