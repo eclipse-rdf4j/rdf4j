@@ -18,8 +18,10 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.Test;
@@ -43,8 +45,29 @@ class LmdbShiftedPostingRepairTest {
 	private static final int PAGE = 1024;
 	private static final String HIT = "Жx 東京";
 
+	private enum Edit {
+		DELETE,
+		REWEIGHT,
+		REPLACE
+	}
+
 	@Test
 	void postingUpgradeRetainsShiftedMasksOnTwoCleanReopens(@TempDir File directory) throws Exception {
+		checkUpgrade(directory, Edit.DELETE);
+	}
+
+	@Test
+	void postingUpgradeReweightsOneLiveIdAcrossTwoCleanReopens(@TempDir File directory) throws Exception {
+		checkUpgrade(directory, Edit.REWEIGHT);
+	}
+
+	@Test
+	void postingUpgradeDropsDeletedIdsAndIndexesTheirReplacementsOnTwoCleanReopens(@TempDir File directory)
+			throws Exception {
+		checkUpgrade(directory, Edit.REPLACE);
+	}
+
+	private static void checkUpgrade(File directory, Edit edit) throws Exception {
 		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)));
 		try (var c = seed.getConnection()) {
 			var vf = c.getValueFactory();
@@ -59,7 +82,7 @@ class LmdbShiftedPostingRepairTest {
 			seed.shutDown();
 		}
 
-		foldAndSeal(directory);
+		foldAndSeal(directory, edit);
 		var root = directory.toPath();
 		var primary = root.resolve("adjacency.snapshot");
 		var descriptor = root.resolve("adjacency.snapshot.meta");
@@ -67,17 +90,19 @@ class LmdbShiftedPostingRepairTest {
 		var payload = LmdbSnapshotFileKey.read(primary);
 		var metadata = LmdbSnapshotFileKey.read(descriptor);
 		System.setProperty("rdf4j.lmdb.adjacency.unicodePostings", "true");
-		verify(directory, true);
+		verify(directory, edit, true);
 		var repaired = LmdbSnapshotFileKey.read(companion);
 		for (int reopen = 0; reopen < 2; reopen++) {
-			verify(directory, false);
+			verify(directory, edit, false);
 			assertThat(LmdbSnapshotFileKey.read(companion)).isEqualTo(repaired);
 			assertThat(LmdbSnapshotFileKey.read(primary)).isEqualTo(payload);
 			assertThat(LmdbSnapshotFileKey.read(descriptor)).isEqualTo(metadata);
 		}
 	}
 
-	private static void foldAndSeal(File directory) throws Exception {
+	private static final String REPLACEMENT = "Жx 東京 replacement";
+
+	private static void foldAndSeal(File directory, Edit edit) throws Exception {
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -102,12 +127,25 @@ class LmdbShiftedPostingRepairTest {
 				for (int i = PAGE; i < 2 * PAGE; i++) {
 					c.remove(RDF.BAG, RDF.VALUE, backing.valueStore().getValue(before.keyAt(i)));
 				}
+				var vf = c.getValueFactory();
+				var original = vf.createLiteral(HIT, "en");
+				if (edit == Edit.REWEIGHT) {
+					c.add(RDF.FIRST, RDF.VALUE, original);
+					c.add(RDF.REST, RDF.VALUE, original);
+				} else if (edit == Edit.REPLACE) {
+					// Replace two tail keys, keeping one match. The other new ID must leave the exception stream.
+					c.remove(RDF.LIST, RDF.VALUE, original);
+					c.remove(RDF.BAG, RDF.VALUE, backing.valueStore().getValue(before.keyAt(KEYS + PAGE - 2)));
+					c.add(RDF.REST, RDF.VALUE, vf.createLiteral(REPLACEMENT, "en"));
+					c.add(RDF.BAG, RDF.VALUE, vf.createLiteral("unrelated replacement", "en"));
+				}
 				c.commit();
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 				direct.consolidateNowForTest();
 				try (var folded = direct.acquire(cut + 1)) {
 					var after = folded.base().keyDomain(ordinal, IN);
 					assertThat(after.keyCount()).isEqualTo(KEYS);
+					assertThat(after.quadsBeforeKey(KEYS)).isEqualTo(edit == Edit.REWEIGHT ? KEYS + 2 : KEYS);
 					int[] shifted = { 0 };
 					after.forEachSharedPageRange(before, (from, to, count) -> {
 						if (from > 0) {
@@ -115,11 +153,11 @@ class LmdbShiftedPostingRepairTest {
 							shifted[0] += count;
 						}
 					});
-					assertThat(shifted[0]).isEqualTo(255);
+					assertThat(shifted[0]).isEqualTo(edit == Edit.DELETE ? 255 : 254);
 					var plane = folded.base().eager(ordinal, IN);
 					assertThat(plane.changes).isNotNull();
 					assertThat(LmdbLexicalChanges.postings(plane).hasTrigrams()).isTrue();
-					checkMasks(plane);
+					checkMasks(plane, edit);
 				}
 			}
 			assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
@@ -138,7 +176,7 @@ class LmdbShiftedPostingRepairTest {
 		}
 	}
 
-	private static void verify(File directory, boolean repair) throws Exception {
+	private static void verify(File directory, Edit edit, boolean repair) throws Exception {
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -155,23 +193,36 @@ class LmdbShiftedPostingRepairTest {
 			assertThat(diagnostics).doesNotContain("+replay");
 			long predicate = backing.valueStore().getId(RDF.VALUE);
 			var plane = base.eager(base.bindPredicate(predicate), IN);
-			checkMasks(plane);
-			var hit = c.getValueFactory().createLiteral(HIT, "en");
+			checkMasks(plane, edit);
+			var hit = c.getValueFactory().createLiteral(edit == Edit.REPLACE ? REPLACEMENT : HIT, "en");
 			String query = "SELECT ?s ?o WHERE { ?s <" + RDF.VALUE + "> ?o FILTER(CONTAINS(STR(?o), '東京')) }";
+			var subjects = new ArrayList<Value>();
 			try (var rows = c.prepareTupleQuery(query).evaluate()) {
-				var row = rows.next();
-				assertThat(row.getValue("s")).isEqualTo(RDF.LIST);
-				assertThat(row.getValue("o")).isEqualTo(hit);
+				while (rows.hasNext()) {
+					var row = rows.next();
+					subjects.add(row.getValue("s"));
+					assertThat(row.getValue("o")).isEqualTo(hit);
+				}
+			}
+			if (edit == Edit.REWEIGHT) {
+				assertThat(subjects).containsExactlyInAnyOrder(RDF.LIST, RDF.FIRST, RDF.REST);
+			} else {
+				assertThat(subjects).containsExactly(edit == Edit.REPLACE ? RDF.REST : RDF.LIST);
+			}
+			try (var rows = c.prepareTupleQuery(query.replace("SELECT ?s ?o", "SELECT (COUNT(*) AS ?n)"))
+					.evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo(Integer.toString(subjects.size()));
 				assertThat(rows.hasNext()).isFalse();
 			}
 			if (repair) {
 				var index = LmdbLexicalChanges.postings(plane);
 				assertThat(diagnostics).as("corrections=%s, trigrams=%s, pending=%s", plane.changes != null,
 						index != null && index.hasTrigrams(), index != null && index.needsPostings())
-						.contains("postingRepairKeys=" + KEYS + ",");
+						.contains("postingRepairKeys=" + KEYS + ",", "postingRepairReads=" + KEYS + ",");
 			} else {
 				assertThat(diagnostics).contains("lexical=restored").doesNotContain("postingRepairKeys=");
 			}
+			assertThat(plane.changes.exceptionCount()).isZero();
 			try (var pin = direct.acquire(state.appliedRevision());
 					var view = direct.adjacency(pin, predicate, false, true)) {
 				var stream = view.lexicalCandidateBatches("東京", false, null);
@@ -192,12 +243,15 @@ class LmdbShiftedPostingRepairTest {
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
-	private static void checkMasks(LmdbPageSummaries.Plane plane) {
+	private static void checkMasks(LmdbPageSummaries.Plane plane, Edit edit) {
 		assertThat(plane.pages).isEqualTo(256);
 		assertThat(plane.known).isEqualTo(256);
 		assertThat(plane.literals).isEqualTo(256);
 		for (int page = 0; page < plane.pages; page++) {
-			assertThat(plane.prefixGap(page, '߆', 1)).as("absent scalar %s", page).isOne();
+			// A rewritten tail has no inherited negative certificate.
+			if (edit == Edit.DELETE || page < 255) {
+				assertThat(plane.prefixGap(page, '߆', 1)).as("absent scalar %s", page).isOne();
+			}
 			assertThat(plane.pairGap(page, 'Ж', 'x', 1)).as("pair %s", page).isEqualTo(page == 255 ? 0 : 1);
 		}
 	}
