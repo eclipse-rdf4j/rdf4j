@@ -46,11 +46,38 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 		void accept(int page, int row);
 	}
 
+	// Only for slot directories that can search through page padding without
+	// reading a root. Keep independent forward cursors for old and new slots.
+	static Candidates lookAhead(Candidates slots) {
+		return new Candidates() {
+			private int page = -1;
+			private int hit;
+
+			@Override
+			public boolean possible(int page, int row) {
+				return next(page, row, row + 1) == row;
+			}
+
+			@Override
+			public int next(int source, int first, int end) {
+				if (page != source || hit < first) {
+					page = source;
+					hit = slots.next(source, first, 1024);
+					if (hit < first || hit > 1024) {
+						throw new IllegalStateException("Candidate outside source page");
+					}
+				}
+				return Math.min(end, hit);
+			}
+		};
+	}
+
 	private static final int WIDTH = 5;
 	private final int[] spans;
 	private final Charge charge;
 	private int used;
 	private int corrections;
+	private int correctionRuns;
 	private boolean closed;
 
 	/** Null means retain ordinary fallback for the entire partition. Never expose a partial plan. */
@@ -139,8 +166,16 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 
 	// Never span either physical page boundary, even when a displacement happens to be constant across it.
 	private boolean append(Heads old, Heads current, int count) {
+		if (old == null && used > 0 && spans[used - WIDTH] == -1 && spans[used - 3] == current.page
+				&& spans[used - 2] + spans[used - 1] == current.row) {
+			spans[used - 1] += count;
+			return true;
+		}
 		if (used == spans.length) {
 			return false;
+		}
+		if (old == null) {
+			correctionRuns++;
 		}
 		spans[used++] = old == null ? -1 : old.page;
 		spans[used++] = old == null ? 0 : old.row;
@@ -151,7 +186,7 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 	}
 
 	int runs() {
-		return used / WIDTH - corrections;
+		return used / WIDTH - correctionRuns;
 	}
 
 	int corrections() {

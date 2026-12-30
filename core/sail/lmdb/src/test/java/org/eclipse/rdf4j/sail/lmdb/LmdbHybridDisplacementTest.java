@@ -350,6 +350,132 @@ class LmdbHybridDisplacementTest {
 	}
 
 	@Test
+	void clusteredCorrectionsFitOneRunPerDestinationPage() {
+		var edits = IntStream.range(0, 2048).mapToObj(i -> new Edit(1, Kind.INSERT)).toArray(Edit[]::new);
+		try (var before = build(new int[] { 0, 2049 }, -1, 2);
+				var after = build(IntStream.range(0, 2050).toArray(), -1, 2050);
+				var plan = create(before, after, 5, edits)) {
+			assertTrue(plan != null, "Two survivor runs and three correction pages must fit");
+			assertEquals(2, plan.runs());
+			assertEquals(2048, plan.corrections());
+			assertArrayEquals(new int[] { 0, 1, 1023, 1024, 2047, 2048, 2049 },
+					hits(plan, bits(0, 1), bits(1, 1023, 1024, 2047, 2048)));
+			assertNull(create(before, after, 4, edits));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void translatedAndRewrittenSlicesMatchRebuiltMemberships() {
+		int size = 65_536;
+		int[] keys = IntStream.range(0, size).toArray();
+		try (var after = build(keys, -1, size)) {
+			assertEquals(64, after.keyDomain(1, 1).pageCount());
+			for (int count : new int[] { 1, 32, 6_553 }) {
+				for (boolean scattered : new boolean[] { false, true }) {
+					var inserted = new BitSet();
+					var edits = new Edit[count];
+					for (int i = 0; i < count; i++) {
+						int rank = scattered ? 1 + i * size / count : 1 + i;
+						inserted.set(rank);
+						edits[i] = new Edit(rank - i, Kind.INSERT);
+					}
+					int[] original = IntStream.range(0, size).filter(i -> !inserted.get(i)).toArray();
+					try (var before = build(original, -1, original.length)) {
+						var domain = before.keyDomain(1, 1);
+						for (int page = 0; page < domain.pageCount(); page++) {
+							assertEquals(Math.min(1024, original.length - page * 1024), domain.pageUniqueRows(page));
+						}
+						int capacity = Math.toIntExact(before.keyDomain(1, 1).pageCount()
+								+ after.keyDomain(1, 1).pageCount()) + (scattered ? 2 * count : 2);
+						try (var plan = create(before, after, capacity, edits)) {
+							assertEquals(count, plan.corrections());
+							for (int stride : new int[] { 997, 32, 2 }) {
+								compareSlice(before, after, plan, original, inserted, stride, scattered);
+							}
+						}
+					}
+					assertEquals(0, account.totalChargedBytes());
+				}
+			}
+		}
+	}
+
+	// Synthetic membership is a function of immutable key identity. Rebuild directly
+	// from destination keys, independently of the edit stream and the old postings.
+	private void compareSlice(ImmutablePagedQuadCsfIndex before, ImmutablePagedQuadCsfIndex after,
+			LmdbHybridDisplacement plan, int[] original, BitSet inserted, int stride, boolean scattered) {
+		var source = new Scope(before, 1, 1, 7, 9, 0);
+		var target = new Scope(after, 1, 1, 7, 10, 0);
+		int[] prior = IntStream.range(0, original.length).filter(i -> original[i] % stride == 1).toArray();
+		var corrections = new BitSet();
+		inserted.stream().filter(i -> i % stride == 1).forEach(corrections::set);
+		int[] rebuilt = IntStream.range(0, 65_536).filter(i -> i % stride == 1).toArray();
+		long decodes = CsfFragmentTestSupport.decodes();
+		long planBytes = account.totalChargedBytes();
+		try (var directory = LmdbHybridDirectory.create(account, source, "hel", new int[0], new Hits(0, prior))) {
+			var translated = new SliceWork(LmdbHybridDirectory.survivors(source, "hel", directory));
+			var additions = new SliceWork(new LmdbHybridDisplacement.Candidates() {
+				@Override
+				public boolean possible(int page, int row) {
+					return corrections.get(page * 1024 + row);
+				}
+
+				@Override
+				public int next(int page, int first, int end) {
+					int hit = corrections.nextSetBit(page * 1024 + first);
+					return hit < 0 ? end : Math.min(end, hit - page * 1024);
+				}
+			});
+			var output = IntStream.builder();
+			plan.emit(LmdbHybridDisplacement.lookAhead(translated), LmdbHybridDisplacement.lookAhead(additions),
+					(page, row) -> output.add(page * 1024 + row));
+			int[] rewritten = output.build().toArray();
+			assertArrayEquals(rebuilt, rewritten);
+			assertTrue(translated.seeks <= prior.length + 64, "Repeated positioning across survivor runs");
+			assertTrue(additions.seeks <= corrections.cardinality() + 64, "Repeated positioning across edit runs");
+			long pinned = account.totalChargedBytes();
+			try (var eager = LmdbHybridDirectory.create(account, target, "hel", new int[0], new Hits(0, rewritten))) {
+				var direct = new SliceWork(LmdbHybridDirectory.survivors(target, "hel", eager));
+				var result = IntStream.builder();
+				for (int page = 0; page < 64; page++) {
+					int row = 0;
+					while (row < 1024 && (row = direct.next(page, row, 1024)) < 1024) {
+						result.add(page * 1024 + row++);
+					}
+				}
+				assertArrayEquals(rebuilt, result.build().toArray());
+				assertEquals(decodes, CsfFragmentTestSupport.decodes());
+				if (Boolean.getBoolean("rdf4j.test.reportDisplacement")) {
+					System.out.printf("HP5,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d%n", scattered, plan.corrections(),
+							stride, prior.length, corrections.cardinality(), rewritten.length, translated.seeks,
+							additions.seeks, direct.seeks, planBytes, account.totalChargedBytes() - pinned);
+				}
+			}
+		}
+	}
+
+	private static final class SliceWork implements LmdbHybridDisplacement.Candidates {
+		private final LmdbHybridDisplacement.Candidates source;
+		private int seeks;
+
+		SliceWork(LmdbHybridDisplacement.Candidates source) {
+			this.source = source;
+		}
+
+		@Override
+		public boolean possible(int page, int row) {
+			throw new AssertionError("Sequential head probe");
+		}
+
+		@Override
+		public int next(int page, int first, int end) {
+			seeks++;
+			return source.next(page, first, end);
+		}
+	}
+
+	@Test
 	void badOrderMissingEditAndPressureDoNotPublishAPartialTranslation() {
 		int[] keys = { 0, 1, 2 };
 		try (var before = build(keys, -1, 3); var after = build(keys, -1, 3)) {
