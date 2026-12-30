@@ -1101,9 +1101,11 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 	public CloseableIteration<BindingSet> evaluateService(FedXService service,
 			BindingSet bindings) throws QueryEvaluationException {
 
-		ParallelServiceExecutor pe = new ParallelServiceExecutor(service, this, bindings, federationContext);
+		SubstitutedServiceValues substituted = SubstitutedServiceValues.of(service, List.of(bindings));
+		ParallelServiceExecutor pe = new ParallelServiceExecutor(substituted.request(), this, bindings,
+				federationContext);
 		pe.run(); // non-blocking (blocking happens in the iterator)
-		return pe;
+		return substituted.compatibleRows(pe);
 	}
 
 	/**
@@ -2065,6 +2067,12 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 	 */
 	public CloseableIteration<BindingSet> evaluateService(FedXService service,
 			final List<BindingSet> bindings) throws QueryEvaluationException {
+
+		SubstitutedServiceValues substituted = SubstitutedServiceValues.of(service, bindings);
+		return substituted.compatibleRows(evaluateServiceRequest(substituted.request(), bindings));
+	}
+
+	private CloseableIteration<BindingSet> evaluateServiceRequest(FedXService service, List<BindingSet> bindings) {
 
 		Var serviceRef = service.getService().getServiceRef();
 		String serviceUri;
