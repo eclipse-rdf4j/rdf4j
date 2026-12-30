@@ -48,6 +48,71 @@ class LmdbCompactStreamingTest {
 	private static final String FILTER = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'msø')) }";
 
 	@Test
+	void limitSkipsProvenDeletedCorrectionsButKeepsNewMatches(@TempDir File dir) throws Exception {
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var c = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			var vf = c.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var subject = vf.createIRI("urn:subject");
+			c.begin();
+			for (int i = 0; i < 32768; i++) {
+				c.add(subject, label, vf.createLiteral((i < 8192 ? "Tromsø-" : "other-") + i, "no"));
+			}
+			c.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			c.begin();
+			for (int i = 0; i < 512; i++) {
+				c.remove(subject, label, vf.createLiteral("Tromsø-" + i, "no"));
+			}
+			c.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.consolidateNowForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			var query = (SailTupleQuery) c.prepareTupleQuery("SELECT ?o" + FILTER);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			var limited = (SailTupleQuery) c.prepareTupleQuery("SELECT ?o" + FILTER + " LIMIT 1");
+			limited.setIncludeInferred(false);
+			limited.setLmdbResultCacheRequested(false);
+			var plan = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(plan, "lexicalCompactPostingCursorsActual")).isOne();
+			assertThat(work(plan, "lexicalCandidateIdsActual")).isOne();
+			assertThat(work(plan, "lexicalResolvedHandlesActual")).isOne();
+			var expected = new HashSet<Value>();
+			for (int i = 512; i < 8192; i++) {
+				expected.add(vf.createLiteral("Tromsø-" + i, "no"));
+			}
+			for (int stage = 0; stage < 3; stage++) {
+				if (stage == 1) {
+					var restored = vf.createLiteral("Tromsø-0", "no");
+					c.add(subject, label, restored);
+					expected.add(restored);
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				} else if (stage == 2) {
+					direct.consolidateNowForTest();
+					direct.publishedStateForTest().base().awaitLexicalForTest();
+				}
+				try (var result = query.evaluate()) {
+					assertThat(result.stream().map(row -> row.getValue("o")))
+							.containsExactlyInAnyOrderElementsOf(expected);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void unboundedAggregatesReuseCompactHandles(@TempDir File dir) throws Exception {
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
 				.setDirectAdjacencyBuildOnStart(false)

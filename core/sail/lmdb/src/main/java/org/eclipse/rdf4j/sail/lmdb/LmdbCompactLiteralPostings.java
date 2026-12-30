@@ -1108,6 +1108,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		private int peerPosition;
 		private int batchStart;
 		private int position;
+		private int retrySize;
+
+		void retrySuppressedBatch(int size) {
+			// No candidate reached the residual. Keep the current request rather than growing it.
+			retrySize = size;
+		}
 
 		private RankedBatches(Probe probe, Runnable checkpoint, boolean keepRanks) {
 			this.probe = probe;
@@ -1140,7 +1146,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		public int applyAsInt(long[] output) {
 			int count = Math.min(probe.size - position, Math.min(output.length, LmdbLexicalChanges.BATCH_SIZE));
 			if (count > 0 && checkpoint instanceof LexicalPostingProbe demand) {
-				count = Math.min(count, Math.max(1, demand.preferredBatchSize()));
+				count = Math.min(count, retrySize > 0 ? retrySize : Math.max(1, demand.preferredBatchSize()));
+				retrySize = 0;
 			}
 			if (probe.peerSize != 0) {
 				return intersect(output, matchedRanks == null ? count : Math.min(count, matchedRanks.length));

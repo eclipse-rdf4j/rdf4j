@@ -28,6 +28,24 @@ final class LmdbFoldedPostingRanks {
 	private final int[] shifts;
 	private int used;
 	private int shift;
+	private boolean deletionsOnly;
+
+	boolean onlyDeletedCorrections() {
+		return deletionsOnly;
+	}
+
+	private boolean matchesDeletions(LmdbLexicalChanges changes) {
+		// Equal cardinality alone cannot rule out a live replacement or recycled identity.
+		if (used == 0 || shift != -used || changes.exceptionCount() != used) {
+			return false;
+		}
+		for (int i = 0; i < used; i++) {
+			if ((edited[i] ^ Long.MIN_VALUE) != changes.keyAt(i)) {
+				return false;
+			}
+		}
+		return true;
+	}
 
 	private LmdbFoldedPostingRanks(LmdbCompactLiteralPostings owner, LmdbAdjacencyMemoryAccount.Charge reservation,
 			int count) {
@@ -287,6 +305,7 @@ final class LmdbFoldedPostingRanks {
 				if (plane != null && plane.changes != null && plane.foldedRanks == null
 						&& LmdbLexicalChanges.postings(plane).compactPostings() == table.owner
 						&& table.owner.rootCount() + table.shift == after.keyDomain(slot / 4, slot % 4).keyCount()) {
+					table.deletionsOnly = table.matchesDeletions(plane.changes);
 					summaries.retainFoldedRanks(plane, table);
 				}
 			}

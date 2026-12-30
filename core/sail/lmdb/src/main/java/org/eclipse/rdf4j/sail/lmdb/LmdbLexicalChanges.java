@@ -606,6 +606,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return base;
 		}
 		boolean ordered = index.hasCompactPostings();
+		if (overlayRows == 0 && source.foldedRanks != null && source.foldedRanks.onlyDeletedCorrections()) {
+			return new LexicalPostingProfile(base.maximumIds(), Math.max(1L, base.minimumReads()),
+					base.smallListEntries(), base.sortUnits(),
+					base.searchSteps() + membershipSteps(base.maximumIds(), previous, ordered), false);
+		}
 		if (source.correctionIndex != null) {
 			long residuals = corrections - source.correctionIndex.rootCount();
 			var tail = source.correctionIndex.profile(needle, lower);
@@ -1126,7 +1131,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		// A bounded indexed union already includes every live key. Only count
 		// and stage a separate tail if that selection was unavailable.
-		long[] selected = indexedCorrections(source, incoming, needle, lower, checkpoint);
+		// Still suppress the deleted base hits. A live overlay can reintroduce any of these IDs.
+		boolean deletionsOnly = rows == null && source.foldedRanks != null
+				&& source.foldedRanks.onlyDeletedCorrections();
+		long[] selected = deletionsOnly ? NO_EDITS : indexedCorrections(source, incoming, needle, lower, checkpoint);
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		int capacity = incoming == null || selected != null ? previous : capacity(source, incoming, checkpoint);
 		// A historical generation prefix can repeat keys and cannot consult the
@@ -1252,6 +1260,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					}
 					if (used > 0) {
 						return used;
+					}
+					if (deletionsOnly && ranked != null) {
+						ranked.retrySuppressedBatch(n);
 					}
 				}
 				return 0;
