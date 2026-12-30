@@ -1042,6 +1042,7 @@ final class LmdbNativeKernelExecution {
 				if (domains.count() == 0) {
 					hooks.bindPostingSibling(lowered.kernel, views, row);
 				}
+				hooks.bindNeedle(lowered.kernel, lowered.bindings, domains, views, row);
 				// Only the serial aggregate owns this domain after the parallel attempt.
 				var restriction = hooks.restrictLexicalJoin(lowered.kernel, domains.count(), probe, row);
 				if (restriction != null) {
@@ -2258,6 +2259,7 @@ final class LmdbNativeKernelExecution {
 				domains = restriction.afterBinding(domains);
 			}
 			if (hooks != null) {
+				hooks.bindNeedle(lowered.kernel, lowered.bindings, domains, views, row);
 				if (domains.count() <= 1 && restriction == null) {
 					hooks.bindLabelPeer(lowered.kernel, views, row, domains.count());
 				}

@@ -94,7 +94,9 @@ class LmdbDynamicNeedleScreenTest {
 				check(writer, reference, "SELECT *" + body, false);
 				check(writer, reference, "SELECT (COUNT(*) AS ?n)" + body, true);
 				if (!extra) {
-					cancel(writer, "SELECT *" + body);
+					for (String route : List.of("factorizedRows", "irKernel", "irKernelInterpreted")) {
+						cancel(writer, "SELECT *" + body, route);
+					}
 					check(writer, reference, "SELECT *" + body.replace("urn:search", "urn:other"), false);
 				}
 			}
@@ -105,11 +107,11 @@ class LmdbDynamicNeedleScreenTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void cancel(RepositoryConnection writer, String text) {
+	private static void cancel(RepositoryConnection writer, String text, String route) {
 		var query = (SailTupleQuery) writer.prepareTupleQuery(text);
 		query.setIncludeInferred(false);
 		query.setLmdbResultCacheRequested(false);
-		query.setForcedLmdbExecutionStrategy("factorizedRows");
+		query.setForcedLmdbExecutionStrategy(route);
 		long baseline = LmdbQueryMemoryManager.process().usedBytes();
 		try (var rows = query.evaluate()) {
 			assertThat(rows.hasNext()).isTrue();
@@ -144,6 +146,18 @@ class LmdbDynamicNeedleScreenTest {
 				String selected = route.equals("auto") ? (count ? ir : "factorizedRows") : route;
 				assertThat(report.toString()).as(name).contains("strategy: " + selected);
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
+				if (selected.startsWith("ir")) {
+					long evaluated = work(root, "nativeRowTermDomainEvaluationsActual");
+					long rejected = work(root, "lexicalPostingRejectsActual");
+					assertThat(work(root, "lexicalPostingFiltersActual")).as(name).isPositive();
+					if (text.contains("urn:other")) {
+						assertThat(evaluated).as(name).isGreaterThanOrEqualTo(DECOYS);
+						assertThat(rejected).as(name).isGreaterThanOrEqualTo(DECOYS);
+					} else {
+						assertThat(evaluated).as(name).isLessThan(100);
+						assertThat(rejected).as(name).isGreaterThanOrEqualTo(4L * DECOYS);
+					}
+				}
 				if (selected.equals("factorizedRows") && text.contains("urn:other")) {
 					assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(name)
 							.isGreaterThanOrEqualTo(DECOYS);

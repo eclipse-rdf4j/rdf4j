@@ -920,27 +920,33 @@ final class LmdbNativeLexicalCandidates {
 		// every possible match to the original expression with both operands bound.
 		private static long[] boundNeedleRows(PatternPlan pattern, NativeBooleanFilter filter, RowState row, int rows,
 				NeedleValues.Search search) throws IOException {
+			return (row.boundMask() & (1L << search.slot)) == 0 ? null
+					: boundNeedleRows(pattern.p.constant, pattern.o.slot, filter, row, rows, search,
+							row.slots[search.slot]);
+		}
+
+		static long[] boundNeedleRows(long predicate, int slot, NativeBooleanFilter filter, RowState row, int rows,
+				NeedleValues.Search search, long term) throws IOException {
 			if (!Start.reorderable(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)
 					|| row.hashedExpressionDomains) {
 				return null;
 			}
 			long mask = filter.batchReadMask();
 			var metadata = row.source.accessMetadata();
-			if (metadata == null || metadata.scope() == null || search.slot == pattern.o.slot
-					|| mask != ((1L << search.slot) | (1L << pattern.o.slot))
-					|| (row.boundMask() & (1L << search.slot)) == 0 || row.summaryCell(search.slot) != null) {
+			if (metadata == null || metadata.scope() == null || search.slot == slot
+					|| mask != ((1L << search.slot) | (1L << slot))
+					|| row.summaryCell(search.slot) != null) {
 				return null;
 			}
-			long term = row.slots[search.slot];
 			var codec = row.source.nativeValueCodec();
 			String label = term > 0 && codec != null ? codec.storedNeedle(term) : null;
 			if (label == null) {
 				return null;
 			}
 			var recipe = postingRecipe(search.input, search.lowerNeedle ? label.toLowerCase() : label, search.plan,
-					pattern.o.slot);
+					slot);
 			return recipe == null || search.lowerNeedle && recipe.mode() != CaseMode.LOWER ? null
-					: observedRows(pattern.p.constant, filter, pattern.o.slot, row, rows, metadata,
+					: observedRows(predicate, filter, slot, row, rows, metadata,
 							new Anchors(recipe));
 		}
 
@@ -954,7 +960,9 @@ final class LmdbNativeLexicalCandidates {
 		// Only callers resetting the filter at every rebind may supply a bound request term.
 		static PostingFilter openFactorized(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
 				int rows, NeedleValues.Search boundNeedle) throws IOException {
-			if (row.remainingDemand().bounded() || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+			boolean eligible = boundNeedle == null ? LmdbNativeValueRunExtrema.unrestricted(pattern)
+					: LmdbNativeValueRunExtrema.unrestrictedObjects(pattern);
+			if (row.remainingDemand().bounded() || !eligible
 					|| !filter.capabilities().replaySafe() || !LmdbAdjacencyAggregatePlan.enabled()) {
 				return null;
 			}

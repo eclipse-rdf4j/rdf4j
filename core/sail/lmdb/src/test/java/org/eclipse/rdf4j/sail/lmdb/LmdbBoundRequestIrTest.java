@@ -144,7 +144,26 @@ class LmdbBoundRequestIrTest {
 					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 					String expected = route.equals("auto") ? query == limit ? "nestedLoop" : "factorizedRows" : route;
 					assertThat(selected).as(route).anyMatch(s -> s.point().equals("ROW") && s.id().equals(expected));
+					if (expected.equals("factorizedRows")) {
+						long rejected = work(root, "lexicalPostingRejectsActual");
+						long calls = work(root, "nativeRowTermDomainEvaluationsActual");
+						// The repeated ford request reuses the preceding verified enumeration.
+						// After the edit, filler needs its own scan and the other terms still prune.
+						assertThat(calls + rejected).isEqualTo((size == 167 ? 3L : 4L) * 65_536);
+						assertThat(calls).isLessThan(size == 167 ? 200L : 66_000L);
+						assertThat(work(root, "lexicalPostingFiltersActual")).isPositive();
+					}
 					verifyWork(root, expected, query == limit);
+					if (expected.equals("irKernel") || expected.equals("irKernelInterpreted")) {
+						long rejected = work(root, "lexicalPostingRejectsActual");
+						if (query == limit) {
+							assertThat(rejected).isZero();
+						} else if (size == 167) {
+							assertThat(rejected).as(route).isGreaterThan(260_000L);
+							assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(route).isLessThan(200L);
+							assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isPositive();
+						}
+					}
 				}
 			}
 		}
@@ -153,17 +172,25 @@ class LmdbBoundRequestIrTest {
 	private static void verifyWork(GenericPlanNode root, String route, boolean limited) {
 		long workers = work(root, "nativeIrParallelWorkersWithNonZeroWorkActual");
 		long scans = work(root, "lexicalCandidateScansActual");
-		long probes = work(root, "lexicalMembershipProbesActual");
+		long probes = work(root, "lexicalMembershipProbesActual") + work(root, "lexicalPostingProbesActual");
+		long rejects = work(root, "lexicalPostingRejectsActual");
+		long filters = work(root, "lexicalPostingFiltersActual");
+		if (route.startsWith("irKernel")) {
+			assertThat(rejects).as(route).isBetween(0L, probes);
+		}
+		if (rejects > 0) {
+			assertThat(filters).as(route).isPositive();
+		}
 		boolean ir = route.startsWith("irKernel");
 		long calls = work(root, ir ? "nativeIrValueFilterEvaluationsActual" : "nativeRowTermDomainEvaluationsActual");
 		// A scan-only execution must account for every request-label pair exactly once.
 		// Accept a future posting screen if it actually reports physical work.
 		long product = 4L * 65_536;
-		if (!limited && scans == 0 && probes == 0) {
+		if (!limited && scans == 0 && probes == 0 && filters == 0) {
 			assertThat(calls).as(route).isEqualTo(product);
 		} else {
 			assertThat(calls).as(route).isBetween(0L, product);
-			assertThat(calls + scans + probes).as(route).isPositive();
+			assertThat(calls + scans + probes + rejects).as(route).isPositive();
 		}
 		if (route.contains("Parallel")) {
 			if (limited) {

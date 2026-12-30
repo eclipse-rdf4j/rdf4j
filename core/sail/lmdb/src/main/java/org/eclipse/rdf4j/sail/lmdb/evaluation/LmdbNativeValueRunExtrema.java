@@ -61,9 +61,19 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 	}
 
 	static boolean unrestrictedExceptRange(PatternPlan pattern) {
+		return !pattern.s.isConstant() && objectDomain(pattern);
+	}
+
+	// A screen on already enumerated outgoing objects can use the entire predicate as
+	// a superset even when the original probe restricts the subject to a constant.
+	static boolean unrestrictedObjects(PatternPlan pattern) {
+		return pattern.range == null && objectDomain(pattern);
+	}
+
+	private static boolean objectDomain(PatternPlan pattern) {
 		if (pattern.namedContextScope || pattern.contexts.isFixed() || pattern.c.isConstant()
 				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0 || pattern.p.hasSlot()
-				|| pattern.s.isConstant() || pattern.o.isConstant() || !pattern.o.hasSlot()
+				|| pattern.o.isConstant() || !pattern.o.hasSlot()
 				|| pattern.hasRepeatedSlot()) {
 			return false;
 		}
