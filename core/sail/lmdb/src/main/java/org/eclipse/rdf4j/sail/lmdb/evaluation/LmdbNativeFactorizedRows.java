@@ -1569,7 +1569,7 @@ final class LmdbNativeFactorizedRows {
 		NativeLmdbQuerySource.NativeProbe probe;
 		private PatternCursor probeCursor;
 		long[] enumScratch;
-		private TailResult previousPostingResult;
+		private TailResult previousFilteredResult;
 		long enumScratchReservedValues;
 		LongHashSet enumRefusedKeyHashes;
 		long[] enumRefusedClock;
@@ -1697,8 +1697,8 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		TailResult result(RowState row, LmdbNativeFactorizedRows owner) throws IOException {
-			TailResult previous = previousPostingResult;
-			previousPostingResult = null;
+			TailResult previous = previousFilteredResult;
+			previousFilteredResult = null;
 			if (pattern != null && !Term.boundConstantsAgree(pattern, row)) {
 				// The prefix bound a slot this pattern probes through a bound-entry constant; the probe cannot
 				// observe that disagreement, so the row-at-a-time bind() rejection is reproduced here.
@@ -1709,7 +1709,7 @@ final class LmdbNativeFactorizedRows {
 			// dependency key before refilling it, without retaining another copy of the adjacency.
 			if (previous != null && row.slots[keySlots[0]] == probeKey.ids[0]) {
 				row.cancellation.check();
-				previousPostingResult = previous;
+				previousFilteredResult = previous;
 				return previous;
 			}
 			probeKey.refill(row.slots, keySlots);
@@ -1725,8 +1725,9 @@ final class LmdbNativeFactorizedRows {
 				TailResult result = collectEnum(row, owner.quadBuffer, memoized == TailResult.SEEN_ONCE);
 				if (result == TailResult.REFUSED) {
 					rememberEnumRefusal(enumKeyHash);
-				} else if (postingFilter != null && keySlots.length == 1 && result.values == enumScratch) {
-					previousPostingResult = result;
+				} else if (keySlots.length == 1 && result.values == enumScratch
+						&& (postingFilter != null || incoming != null && filters[0].capabilities().replaySafe())) {
+					previousFilteredResult = result;
 				}
 				return result;
 			}
@@ -2151,7 +2152,7 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		private void dropEnumScratch() {
-			previousPostingResult = null;
+			previousFilteredResult = null;
 			long reserved = enumScratchReservedValues;
 			enumScratch = null;
 			enumScratchReservedValues = 0L;

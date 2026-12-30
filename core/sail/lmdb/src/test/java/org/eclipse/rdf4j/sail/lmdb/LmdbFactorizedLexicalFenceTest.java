@@ -140,6 +140,7 @@ class LmdbFactorizedLexicalFenceTest {
 			for (int t = 2; t < 4; t++) {
 				alternateExpected.add(List.of(vf.createIRI("urn:t" + t), vf.createLiteral("ford-4923", "en")));
 			}
+			var learnedExpected = new HashSet<>(alternateExpected);
 			try (var rows = alternate.evaluate()) {
 				while (rows.hasNext()) {
 					var row = rows.next();
@@ -200,6 +201,33 @@ class LmdbFactorizedLexicalFenceTest {
 				assertThat(skips).isBetween(60000L, 62000L);
 			}
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
+
+			if (matchesFirst) {
+				var learn = (SailTupleQuery) c.prepareTupleQuery("""
+						SELECT ?s (COUNT(*) AS ?n) WHERE {
+						  ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'ford'))
+						} GROUP BY ?s
+						""");
+				learn.setIncludeInferred(false);
+				learn.setLmdbResultCacheRequested(false);
+				try (var rows = learn.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("n").stringValue()).toList())
+							.containsExactlyInAnyOrder("77", "1");
+				}
+				// Recheck the complete bag after learning, including a change of subject.
+				try (var rows = alternate.evaluate()) {
+					while (rows.hasNext()) {
+						var row = rows.next();
+						assertThat(learnedExpected.remove(List.of(row.getValue("t"), row.getValue("o")))).isTrue();
+					}
+				}
+				assertThat(learnedExpected).isEmpty();
+				var learned = query.explain(Explanation.Level.Telemetry);
+				assertThat(learned.toJson()).contains("strategy: factorizedRows");
+				assertThat(MappedPostingFixture.work(learned.toGenericPlanNode(),
+						"lexicalMembershipProbesActual")).isEqualTo(65536L);
+				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
+			}
 		} finally {
 			reader.shutDown();
 		}
