@@ -65,6 +65,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private volatile Runnable lexicalDone;
 	private volatile boolean lexicalActive;
 	private volatile String lexicalStatus = "unavailable";
+	// Set on the private replayed base before publication. Later page completion is a separate outcome.
+	private String lexicalReplay;
 	private long[][] lexicalBounds;
 
 	private IriPrefixPages[] iriPrefixes;
@@ -162,7 +164,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	void deferLexical(LmdbLexicalBuildCoordinator job) {
 		pendingLexical = job;
 		lexicalActive = true;
-		lexicalStatus = "pending";
+		lexicalStatus = completionStatus("pending");
 	}
 
 	/** Starts the pending job, if there is one. {@code done} runs once it has ended, whatever the outcome. */
@@ -170,7 +172,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		var job = pendingLexical;
 		if (job != null) {
 			lexicalDone = done;
-			lexicalStatus = "building";
+			lexicalStatus = completionStatus("building");
 			job.start(this);
 		}
 	}
@@ -198,12 +200,20 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 	}
 
+	private String completionStatus(String status) {
+		return lexicalReplay == null ? status : lexicalReplay + ", lexicalCompletion=" + status;
+	}
+
 	void lexicalFinished(String status) {
 		if (status.startsWith("restored")) {
 			// Count once on the private restored base, including the new geometry after suffix replay.
 			var table = summaries;
+			boolean replay = status.equals("restored+replay");
 			status = table == null ? "unavailable"
 					: status + ", lexicalPages=" + table.knownPages() + "/" + csfBase.pageCount();
+			lexicalReplay = replay && table != null ? status : null;
+		} else {
+			status = completionStatus(status);
 		}
 		lexicalStatus = status;
 		pendingLexical = null;
@@ -1393,6 +1403,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				next.summaries = summaries;
 				next.degreeSynopses = degreeSynopses;
 				next.retainedDegreeDirectory = retainedDegreeDirectory;
+				next.lexicalReplay = lexicalReplay;
 				next.lexicalStatus = lexicalStatus;
 				return next;
 			} finally {

@@ -90,6 +90,24 @@ class LmdbSnapshotFileLifecycleTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "ready", "partial", "cancelled" })
+	void lexicalCompletionRetainsReplayProvenance(String result, @TempDir Path root) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		try (var base = build(root, account)) {
+			base.beginSummaries(account);
+			base.lexicalFinished("restored+replay");
+			assertThat(base.lexicalDiagnostics()).contains("lexical=restored+replay");
+			var job = LmdbLexicalBuildCoordinator.completing(account, () -> result);
+			base.deferLexical(job);
+			base.startLexical(() -> {
+			});
+			job.awaitForTest();
+			assertThat(base.lexicalDiagnostics()).contains("lexical=restored+replay", "lexicalCompletion=" + result);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static void save(LmdbSnapshotFiles files, LmdbInMemoryAdjacencyIndex base, String role) throws IOException {
 		if (role.endsWith(".redo")) {
 			var event = ByteBuffer.allocate(LmdbSnapshotJournal.EVENT);
