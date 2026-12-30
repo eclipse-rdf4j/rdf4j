@@ -76,13 +76,13 @@ Normal reads pin LMDB transaction views and, where applicable, separate value-ov
 
 ## Compatibility layers
 
-There are several independently versioned or marked formats. Their shared numeric version does not make them one format:
+There are several independently versioned or marked formats. Each version applies only to its own layer.
 
 | Layer | Current marker | Meaning |
 | --- | --- | --- |
-| Store metadata | `LmdbStore.VERSION = 4` in `store.properties` | Persistent repository compatibility and startup migration. Version 4 adds a writer capability for tagged core-datatype literal references; upgrading an existing store's version marker does not retroactively enable that writer encoding. |
-| Writer capability flags | `numeric-id-encoding`, `literal-reference-encoding`, `inline-literals`, `canonical-language-tags` | Per-store rules for newly minted IDs or identities, independent of the top-level version. The inline-literal setting affects identity and cannot be switched at reopen. |
-| Compact CSF page | `CompactCsfPageFormat.VERSION = 4` | In-memory derived page representation. It is not a persistent LMDB schema or a repository migration marker. |
+| Store metadata | `LmdbStore.VERSION = 10` in `store.properties` | New stores use format 10. Existing format-2 stores retain their identities and writer rules. Versions 3–9 are unsupported. |
+| Writer capability flags | `numeric-id-encoding`, `literal-reference-encoding`, `inline-literals`, `canonical-language-tags`, `date-time-id-encoding` | Startup validates writer capabilities against the persistent format. The inline-literal setting affects identity and cannot be switched at reopen. |
+| Compact CSF page | `CompactCsfPageFormat.VERSION = 8` | In-memory derived page representation. It is not a persistent LMDB schema or a repository migration marker. |
 | Adjacency run | `LmdbAdjacencyRunCodec.PERSISTENT_COMPOSITE_VERSION = 2` | Version for run-graph encoding retained between in-memory generations. “Persistent” here does not mean that adjacency bytes are written into the repository files. |
 | Bulk promotion marker | `LmdbBulkLoadGeneration.VERSION = 2` | Durable import-workspace and target-promotion recovery metadata. This is independent of the repository's store version. |
 

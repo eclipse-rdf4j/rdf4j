@@ -19,4 +19,12 @@ public final class CsfAdaptiveMemoryTestAccess {
 	public static long refusals() {
 		return CsfAdaptiveMemory.refusals();
 	}
+
+	public static long rankCalculations(ImmutablePagedQuadCsfIndex.LookupCursor cursor) {
+		return cursor.rankCalculations();
+	}
+
+	public static long rankReuses(ImmutablePagedQuadCsfIndex.LookupCursor cursor) {
+		return cursor.rankReuses();
+	}
 }

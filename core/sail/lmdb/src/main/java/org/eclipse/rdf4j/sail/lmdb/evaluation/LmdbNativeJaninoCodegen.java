@@ -34,6 +34,7 @@ import java.util.function.Supplier;
 
 import org.codehaus.janino.SimpleCompiler;
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
@@ -72,6 +73,7 @@ final class LmdbNativeJaninoCodegen {
 	static final int DEFAULT_MAX_ENTRIES = 512;
 
 	static final AtomicLong COMPILATIONS = new AtomicLong();
+	private static final AtomicLong COMPILED_SOURCE_BYTES = new AtomicLong();
 	/** Compiles submitted but not yet finished; {@link #kernelsReady()} gates the cost model's regime key on it. */
 	static final AtomicLong PENDING_COMPILES = new AtomicLong();
 	static final AtomicLong COMPILE_FAILURES = new AtomicLong();
@@ -100,15 +102,15 @@ final class LmdbNativeJaninoCodegen {
 
 	static boolean enabled() {
 //		return true;
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().janinoEnabled();
 	}
 
 	static boolean synchronous() {
-		return Boolean.parseBoolean(System.getProperty(SYNCHRONOUS_PROPERTY, "false"));
+		return LmdbRuntimeProperties.active().janinoSynchronous();
 	}
 
 	static boolean failOnError() {
-		return Boolean.parseBoolean(System.getProperty(FAIL_ON_ERROR_PROPERTY, "false"));
+		return LmdbRuntimeProperties.active().janinoFailOnError();
 	}
 
 	/**
@@ -152,9 +154,29 @@ final class LmdbNativeJaninoCodegen {
 				: new KernelAttempt(interpreter.get(), attempt.declineReason(), interpreter);
 	}
 
+	/** A pending or failed entry also suppresses compilation. Do not promote this losing offer in the LRU. */
+	static boolean wouldCompile(String shapeKey, long observedRows) {
+		if (!enabled()
+				|| observedRows < LmdbRuntimeProperties.active().janinoThresholdRows()) {
+			return false;
+		}
+		synchronized (CACHE) {
+			return !CACHE.entries.containsKey(shapeKey);
+		}
+	}
+
+	/** Source size prior for a cold shape without generating code for any losing proposal. */
+	static LmdbNativeCostVector compilationWork() {
+		long compiled = COMPILATIONS.get();
+		return compiled == 0L ? LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.OPEN, 0D, 1D,
+				Double.POSITIVE_INFINITY)
+				: LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.GENERATED_SOURCE_BYTE_CACHE_MISS,
+						0D, (double) COMPILED_SOURCE_BYTES.get() / compiled, Double.POSITIVE_INFINITY);
+	}
+
 	private static KernelAttempt compiledAttempt(String shapeKey, String className, Supplier<String> sourceSupplier,
 			long observedRows, String route, boolean strict) {
-		long threshold = Long.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
+		long threshold = LmdbRuntimeProperties.active().janinoThresholdRows();
 		if (!enabled()) {
 			return new KernelAttempt(null, "FEATURE_DISABLED[" + ENABLED_PROPERTY + "=false,route=" + route + "]");
 		}
@@ -219,7 +241,7 @@ final class LmdbNativeJaninoCodegen {
 
 	/** Returns the exact gate/cache state that explains a null result from {@link #kernel}. */
 	static String declineReason(String shapeKey, long observedRows, String route) {
-		long threshold = Long.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
+		long threshold = LmdbRuntimeProperties.active().janinoThresholdRows();
 		if (!enabled()) {
 			return "FEATURE_DISABLED[" + ENABLED_PROPERTY + "=false,route=" + route + "]";
 		}
@@ -368,6 +390,8 @@ final class LmdbNativeJaninoCodegen {
 			entry.compileFailure = null;
 			entry.compileProblem = null;
 			entry.constructor = constructor;
+			// The generated Java source contains only ASCII syntax and identifiers.
+			COMPILED_SOURCE_BYTES.addAndGet(source.length());
 			COMPILATIONS.incrementAndGet();
 //				System.out.println("Janino kernel cache: " + CACHE_HITS.get() + " hits, " + CACHE_MISSES.get()
 //						+ " misses, "
@@ -415,8 +439,12 @@ final class LmdbNativeJaninoCodegen {
 	}
 
 	static int fill(JaninoKernel kernel, long[] rowBuffer, int maxRows, String route) {
+		return fill(kernel, rowBuffer, maxRows, route, 0);
+	}
+
+	static int fill(JaninoKernel kernel, long[] rowBuffer, int maxRows, String route, int skipBudget) {
 		try {
-			return kernel.fill(rowBuffer, maxRows);
+			return skipBudget > 0 ? kernel.fillOrSkip(rowBuffer, maxRows, skipBudget) : kernel.fill(rowBuffer, maxRows);
 		} catch (RuntimeException | Error problem) {
 			throwIfStrict("execution", route, problem);
 			throw problem;
@@ -522,6 +550,7 @@ final class LmdbNativeJaninoCodegen {
 				CACHE.entries.clear();
 			}
 			COMPILATIONS.set(0L);
+			COMPILED_SOURCE_BYTES.set(0L);
 			PENDING_COMPILES.set(0L);
 			COMPILE_FAILURES.set(0L);
 			COMPILE_NANOS.set(0L);

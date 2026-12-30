@@ -33,7 +33,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.PredicateStatus;
 
 /** A scalar instruction has no store or query identity. Its evaluator is kept in the worker binding only. */
 final class KernelScalar {
-	private static final int DIRECT_BYTECODE_BUDGET = 256;
+	static final int DIRECT_BYTECODE_BUDGET = 256;
 
 	private KernelScalar() {
 	}
@@ -50,14 +50,19 @@ final class KernelScalar {
 		void accept(boolean result);
 	}
 
-	record Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate, Direct direct, Outcome outcome) {
+	record Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate, Direct direct, Outcome outcome,
+			KernelFilterTree.BoundTree tree) {
+		Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate, Direct direct, Outcome outcome) {
+			this(operation, evaluate, direct, outcome, null);
+		}
+
 		Binding observe(Predicate<LmdbNativeSlotReader> wrapped, Outcome observer) {
 			// Ordinary evaluators already notify their owners. Only a closed fragment bypasses those wrappers.
-			Outcome combined = direct == null ? null : outcome == null ? observer : result -> {
+			Outcome combined = direct == null && tree == null ? null : outcome == null ? observer : result -> {
 				outcome.accept(result);
 				observer.accept(result);
 			};
-			return new Binding(operation, wrapped, direct, combined);
+			return new Binding(operation, wrapped, direct, combined, tree);
 		}
 	}
 
@@ -157,7 +162,9 @@ final class KernelScalar {
 		if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != filter.requiredMask()) {
 			return null;
 		}
-		return new Binding(plan.scalarOperation(), filter::accept, plan.directPredicate(), null);
+		Direct direct = plan.directPredicate();
+		return new Binding(plan.scalarOperation(), filter::accept, direct, null,
+				direct == null ? KernelFilterTree.compile(plan) : null);
 	}
 
 	static Operation operation(FunctionCall call) {

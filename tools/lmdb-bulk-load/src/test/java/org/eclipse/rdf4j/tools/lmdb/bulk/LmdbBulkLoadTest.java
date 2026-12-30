@@ -1137,6 +1137,37 @@ class LmdbBulkLoadTest {
 				.contains("stage=APPEND");
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 4 })
+	void reportsStatementStagesInConfiguredOrder(int workers) throws Exception {
+		Path input = temporaryDirectory.resolve("configured-progress.nt");
+		Files.writeString(input, "<urn:s> <urn:p> <urn:o> .\n");
+		ByteArrayOutputStream standardError = new ByteArrayOutputStream();
+		int exitCode = LmdbBulkLoad.run(new String[] {
+				"--store", temporaryDirectory.resolve("configured-progress-store").toString(),
+				"--input", input.toString(),
+				"--partitions", "4",
+				"--workers", Integer.toString(workers),
+				"--parser", "fast",
+				"--statement-indexes", "posc,spoc",
+				"--triple-term-indexes", "none",
+				"--progress", "plain"
+		}, new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()),
+				new PrintStream(standardError));
+
+		String output = standardError.toString(StandardCharsets.UTF_8);
+		assertThat(exitCode).as(output).isZero();
+		for (String index : List.of("POSC 1/2", "SPOC 2/2")) {
+			String event = "index-event=STATEMENT " + index + " stage=";
+			assertThat(output.lines()
+					.filter(line -> line.contains(event))
+					.map(line -> line.substring(line.indexOf(event) + event.length(), line.indexOf(" workers=")))
+					.toList()).as(index)
+							.containsExactly("SCAN complete=false", "MERGE complete=false",
+									"MERGE complete=true", "APPEND complete=false", "APPEND complete=true");
+		}
+	}
+
 	@Test
 	void reportsPhaseAndIndexFieldsInJsonProgress() throws Exception {
 		Path input = temporaryDirectory.resolve("json-indexed-progress.nt");
@@ -1148,6 +1179,7 @@ class LmdbBulkLoadTest {
 				"--store", temporaryDirectory.resolve("json-indexed-progress-store").toString(),
 				"--input", input.toString(),
 				"--partitions", "4",
+				"--workers", "4",
 				"--parser", "fast",
 				"--statement-indexes", "spoc,posc",
 				"--triple-term-indexes", "spoc,cspo",
@@ -1243,6 +1275,27 @@ class LmdbBulkLoadTest {
 	}
 
 	@Test
+	void throughputAllowsStatementCompressionOverride() throws Exception {
+		Path input = temporaryDirectory.resolve("input.nt");
+		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:object> .\n");
+		var output = new ByteArrayOutputStream();
+		var error = new ByteArrayOutputStream();
+		int exitCode = LmdbBulkLoad.run(new String[] {
+				"--store", temporaryDirectory.resolve("store").toString(),
+				"--input", input.toString(),
+				"--partitions", "4",
+				"--compression", "throughput",
+				"--compression-artifact", "statement-indexes=fast",
+				"--progress", "none"
+		}, new ByteArrayInputStream(new byte[0]), new PrintStream(output), new PrintStream(error));
+
+		assertThat(exitCode).as(error.toString(StandardCharsets.UTF_8)).isZero();
+		assertThat(output.toString(StandardCharsets.UTF_8))
+				.contains("stored=1")
+				.contains("compression=resolved-components=none ");
+	}
+
+	@Test
 	void acceptsUncompressedIntermediateFiles() throws Exception {
 		Path input = temporaryDirectory.resolve("input.nt");
 		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:object> .\n");
@@ -1265,6 +1318,24 @@ class LmdbBulkLoadTest {
 				.contains("compression=none");
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 4 })
+	void trustedParserUsesFastStaging(int workers) throws Exception {
+		Path input = temporaryDirectory.resolve("trusted.nt");
+		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:trusted|iri> .\n");
+		ByteArrayOutputStream output = new ByteArrayOutputStream();
+		ByteArrayOutputStream errors = new ByteArrayOutputStream();
+		int exitCode = LmdbBulkLoad.run(new String[] {
+				"--store", temporaryDirectory.resolve("store").toString(),
+				"--input", input.toString(), "--parser", "trusted",
+				"--workers", Integer.toString(workers), "--partitions", "4", "--progress", "none"
+		}, new ByteArrayInputStream(new byte[0]), new PrintStream(output), new PrintStream(errors));
+
+		assertThat(exitCode).as(errors.toString(StandardCharsets.UTF_8)).isZero();
+		assertThat(output.toString(StandardCharsets.UTF_8))
+				.contains("compression=resolved-components=none,statement-indexes=none,staged=none ");
+	}
+
 	@Test
 	void fastParserLoadsDefaultToUncompressedStaging() throws Exception {
 		Path input = temporaryDirectory.resolve("input.nt");
@@ -1282,11 +1353,12 @@ class LmdbBulkLoadTest {
 		assertThat(exitCode)
 				.as(standardError.toString(StandardCharsets.UTF_8))
 				.isZero();
-		assertThat(standardOutput.toString(StandardCharsets.UTF_8)).contains("compression=staged=none");
+		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
+				.contains("compression=resolved-components=none,statement-indexes=none,staged=none ");
 	}
 
 	@Test
-	void rioParserLoadsDefaultToFastestCompression() throws Exception {
+	void rioParserLoadsDefaultToThroughput() throws Exception {
 		Path input = temporaryDirectory.resolve("input.ttl");
 		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:object> .\n");
 
@@ -1302,7 +1374,8 @@ class LmdbBulkLoadTest {
 		assertThat(exitCode)
 				.as(standardError.toString(StandardCharsets.UTF_8))
 				.isZero();
-		assertThat(standardOutput.toString(StandardCharsets.UTF_8)).contains("compression=fastest");
+		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
+				.contains("compression=resolved-components=none,statement-indexes=none ");
 	}
 
 	/**
@@ -1413,7 +1486,8 @@ class LmdbBulkLoadTest {
 		assertThat(exitCode)
 				.as(standardError.toString(StandardCharsets.UTF_8))
 				.isZero();
-		assertThat(standardOutput.toString(StandardCharsets.UTF_8)).contains("compression=sorters=none");
+		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
+				.contains("compression=sorters=none,statement-indexes=none ");
 	}
 
 	@Test
@@ -1553,6 +1627,7 @@ class LmdbBulkLoadTest {
 		assertThat(exitCode).isZero();
 		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
 				.contains("--compression")
+				.contains("throughput")
 				.contains("--compression-runs")
 				.contains("--compression-staged")
 				.contains("--compression-artifact");
@@ -1612,11 +1687,12 @@ class LmdbBulkLoadTest {
 		for (BulkArtifact artifact : BulkArtifact.values()) {
 			assertThat(prompts).as("the walk must prompt for %s", artifact.key()).contains(artifact.key());
 		}
-		assertThat(standardOutput.toString(StandardCharsets.UTF_8)).contains("compression=id-quads=none");
+		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
+				.contains("compression=id-quads=none,resolved-components=none,statement-indexes=none ");
 	}
 
 	@Test
-	void interactiveSetupOffersCompressionAsATypedChoiceWithFastestFirst()
+	void interactiveSetupOffersCompressionAsATypedChoiceWithThroughputFirst()
 			throws Exception {
 		Path input = temporaryDirectory.resolve("input.nt");
 		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:object> .\n");
@@ -1644,6 +1720,7 @@ class LmdbBulkLoadTest {
 				.isZero();
 		String prompts = standardError.toString(StandardCharsets.UTF_8);
 		assertThat(prompts).contains("Intermediate-file compression");
+		assertThat(prompts.indexOf("throughput")).isGreaterThanOrEqualTo(0).isLessThan(prompts.indexOf("fastest"));
 		assertThat(prompts.indexOf("fastest"))
 				.as("fastest must be listed above none")
 				.isLessThan(prompts.indexOf("none"));
@@ -1652,11 +1729,11 @@ class LmdbBulkLoadTest {
 	}
 
 	@Test
-	void interactiveCompressionPromptTakesATypedAnswerAndDefaultsToFastestOnEnter() throws Exception {
+	void interactiveCompressionPromptUsesLoaderDefaultsOnEnter() throws Exception {
 		Path input = temporaryDirectory.resolve("input.nt");
 		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:object> .\n");
 		Path store = temporaryDirectory.resolve("store");
-		// The compression answer is left empty so plain Enter must pick the fastest codec. The answer before it is
+		// The compression answer is left empty so plain Enter must keep the loader default. The answer before it is
 		// rejected first, proving an unusable value re-prompts instead of aborting the setup.
 		String answers = String.join("\n",
 				"", "", "", "", "", "", "", "", "", "",
@@ -1680,11 +1757,13 @@ class LmdbBulkLoadTest {
 		String prompts = standardError.toString(StandardCharsets.UTF_8);
 		assertThat(prompts)
 				.as("the choices are listed plainly and typed, never driven with arrow keys")
-				.contains("Compression (fastest, none, a level 1-17, custom, or KEY=CODEC,...) [fastest]: ")
+				.contains(
+						"Compression (throughput, fastest, none, a level 1-17, custom, or KEY=CODEC,...) [throughput + automatic staging]: ")
 				.doesNotContain("Up/Down")
 				.doesNotContain("Selection [");
 		assertThat(prompts).contains("Not one of the listed options: turbo");
-		assertThat(standardOutput.toString(StandardCharsets.UTF_8)).contains("compression=fastest");
+		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
+				.contains("compression=resolved-components=none,statement-indexes=none,staged=none ");
 	}
 
 	/**

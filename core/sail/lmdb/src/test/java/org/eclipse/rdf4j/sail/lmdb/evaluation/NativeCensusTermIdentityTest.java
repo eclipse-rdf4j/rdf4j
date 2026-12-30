@@ -22,7 +22,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -246,7 +245,8 @@ class NativeCensusTermIdentityTest {
 					"the independent kind SUM counts both admitted IRI-object occurrences");
 			assertFalse(rows.hasNext());
 		}
-		verify(adjacency, times(2)).openPageCursor();
+		// Alias IDs rule out the metadata prepass. Only the RDF-term reduction opens the cursor.
+		verify(adjacency).openPageCursor();
 	}
 
 	private static Value term(Map<Long, Value> termsById, long id) {

@@ -90,6 +90,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 
 @Experimental
@@ -131,15 +132,14 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 */
 	boolean requiresExecutionContext;
 	/** Whether interior generic islands (M-A1b) may be compiled at decline points. Default on; kill switch. */
-	final boolean forceInteriorIslands = Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands");
+	final boolean forceInteriorIslands = LmdbRuntimeProperties.active().nativeQueryEngineForceInteriorIslands();
 	final boolean islandsEnabled = forceInteriorIslands
-			|| !"false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.islands.enabled"));
+			|| LmdbRuntimeProperties.active().islandsEnabled();
 	/**
 	 * Whether computed BINDs whose results are not inline-packable may compile on the row path as runtime-interned
 	 * values (store-canonical ids) instead of turning the enclosing subtree into a generic island.
 	 */
-	final boolean rowPathComputedInternEnabled = !"false"
-			.equalsIgnoreCase(System.getProperty("rdf4j.lmdb.computedIntern.rowPath.enabled"));
+	final boolean rowPathComputedInternEnabled = LmdbRuntimeProperties.active().computedInternRowPathEnabled();
 	/**
 	 * Bare-fragment and EXISTS compiles suppress islands: those routes serve the generic evaluator's own recursion,
 	 * where a generic island inside a native fragment inside a generic host adds indirection without coverage.
@@ -487,7 +487,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	Set<String> wellDesignedOptionalOnlyNames(TupleExpr root, Set<LeftJoin> excluded) {
-		if (!Boolean.parseBoolean(System.getProperty(LEFTJOIN_WELL_DESIGNED_CHECK, "true"))) {
+		if (!LmdbRuntimeProperties.active().leftJoinWellDesignedCheck()) {
 			return Set.of();
 		}
 		java.util.HashSet<String> allOptionalOnly = new java.util.HashSet<>();
@@ -1050,7 +1050,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * unsafe nested scope change, so roots containing one island every scope-change subtree.
 	 */
 	static boolean nativeLateralEnabled() {
-		return !"false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.nativeLateral.enabled"));
+		return LmdbRuntimeProperties.active().nativeLateralEnabled();
 	}
 
 	/**
@@ -1536,7 +1536,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * switch {@code rdf4j.lmdb.customAggregates.native.enabled}.
 	 */
 	AggregateSpec compileCustomAggregate(String name, org.eclipse.rdf4j.query.algebra.AggregateFunctionCall call) {
-		if ("false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.customAggregates.native.enabled"))) {
+		if (!LmdbRuntimeProperties.active().customAggregatesNativeEnabled()) {
 			return null;
 		}
 		java.util.List<ValueExpr> args = call.getArguments();
@@ -1677,7 +1677,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/** Whether {@code operand} can read a value that only {@code other} binds, so that it must not run first. */
-	static boolean dependsOn(TupleExpr operand, TupleExpr other) {
+	private static boolean dependsOn(TupleExpr operand, TupleExpr other) {
 		HashSet<String> reads = new HashSet<>();
 		collectOuterReads(operand, reads);
 		reads.removeAll(operand.getAssuredBindingNames());
@@ -1720,14 +1720,61 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/**
+	 * Whether a join has to run its left operand first. Patterns match the same rows in either order, but an expression
+	 * can tell them apart: the right operand may read a value that only the left one binds, and the left operand must
+	 * not see a value that only the right one binds.
+	 */
+	static boolean mustRunLeftFirst(Join join) {
+		return dependsOn(join.getRightArg(), join.getLeftArg())
+				|| readsUnboundName(join.getLeftArg(), join.getRightArg().getBindingNames());
+	}
+
+	/** Whether an expression within {@code operand} reads one of {@code names} where it can still be unbound. */
+	private static boolean readsUnboundName(TupleExpr operand, Set<String> names) {
+		HashSet<String> reads = new HashSet<>();
+		operand.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(true) {
+			@Override
+			public void meet(Filter filter) {
+				collect(VarNameCollector.process(filter.getCondition()), filter.getArg());
+				super.meet(filter);
+			}
+
+			@Override
+			public void meet(Extension extension) {
+				collect(extensionInputNames(extension), extension.getArg());
+				super.meet(extension);
+			}
+
+			@Override
+			public void meet(LeftJoin optional) {
+				if (optional.hasCondition()) {
+					collect(VarNameCollector.process(optional.getCondition()), optional.getLeftArg(),
+							optional.getRightArg());
+				}
+				super.meet(optional);
+			}
+
+			private void collect(Set<String> inputs, TupleExpr... binders) {
+				HashSet<String> unbound = new HashSet<>(inputs);
+				for (TupleExpr binder : binders) {
+					unbound.removeAll(binder.getAssuredBindingNames());
+				}
+				reads.addAll(unbound);
+			}
+		});
+		reads.retainAll(names);
+		return !reads.isEmpty();
+	}
+
+	/**
 	 * Joins a right operand compiled around a selective scan with the left one. The scan drives the join, unless the
-	 * right operand reads a value that only the left one binds. That operand must run second, and it must also be
-	 * compiled second, because a name has no slot before the operand that binds it was compiled.
+	 * left operand has to run first. The right one must then also be compiled second, because a name has no slot before
+	 * the operand that binds it was compiled.
 	 */
 	SlotPlan joinDrivenByRight(Join join, Set<String> observed, boolean duplicateInsensitive,
 			Supplier<SlotPlan> constrainedRight) {
 		Supplier<SlotPlan> compileLeft = () -> compileTuple(join.getLeftArg(), duplicateInsensitive);
-		if (dependsOn(join.getRightArg(), join.getLeftArg())) {
+		if (mustRunLeftFirst(join)) {
 			SlotPlan left = requiring(observed, compileLeft);
 			SlotPlan right = left == null ? null : requiring(observed, constrainedRight);
 			return right == null ? null : SlotPlan.join(left, right);
@@ -1908,7 +1955,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		requiresExecutionContext = true;
 		sawIsland = true;
 		LmdbNativeAggregateCompiler.ISLANDS_COMPILED.incrementAndGet();
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[native-island] " + expr.getClass().getSimpleName() + " " + expr);
 		}
 		Set<String> varNames = bindingAndExtensionNames(expr);

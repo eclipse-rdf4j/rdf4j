@@ -36,7 +36,9 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongPredicate;
@@ -46,6 +48,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
@@ -409,6 +412,154 @@ class LmdbNativeKernelIrEmitterTest {
 	// ------------------------------------------------------------------
 	// Filters
 	// ------------------------------------------------------------------
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void membershipCanBeReclaimedDuringConstruction(boolean separate) throws Exception {
+		int size = 100_000;
+		long[] constants = new Random(101).longs(size).toArray();
+		int[] positions = new int[size];
+		Arrays.setAll(positions, i -> i);
+		long budget = 8L * size + 192;
+		var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		try (var ledger = manager.openQuery();
+				var other = manager.openQuery();
+				var memory = KernelRuntime.AggregateMemory.forLedger(ledger)) {
+			var target = separate ? other : ledger;
+			var task = new FutureTask<LongPredicate>(() -> KernelRuntime.bindMembership(constants, positions, memory));
+			Thread.ofPlatform().start(task);
+			while (manager.usedBytes() == 0 && !task.isDone()) {
+				Thread.onSpinWait();
+			}
+			try (var claim = target.reserve(528, null)) {
+				var predicate = task.get();
+				assertNotNull(claim, "mandatory allocation must win even during index construction");
+				assertEquals(528, manager.usedBytes());
+				assertTrue(predicate.test(constants[0]));
+				assertFalse(predicate.test(0));
+			}
+		}
+		assertEquals(0, manager.usedBytes());
+	}
+
+	@Test
+	void manyResidualListsBindIndependently() throws Exception {
+		var pipeline = new ArrayList<LmdbNativeKernelIr.Node>();
+		pipeline.add(new EnumerateDomain(0, 0));
+		for (int i = 0; i < 12; i++) {
+			int[] indices = new int[1000];
+			for (int j = 0; j < indices.length; j++) {
+				indices[j] = (j + i) % 1000;
+			}
+			pipeline.add(new FilterInConstants(Operand.col(0), indices));
+		}
+		var ir = new Kernel(1, pipeline, emit(0));
+		var execution = KernelCompilationTestSupport.compile(ir);
+		assertNotNull(execution);
+		try {
+			for (int base : new int[] { 0, 2000 }) {
+				long[] constants = new long[1000];
+				Arrays.setAll(constants, i -> base + i);
+				execution.bind(context().constants(constants).domains(new long[] { 999, 2001, 1000 }).build());
+				long[] output = new long[1];
+				assertEquals(1, execution.fill(output, 1));
+				assertEquals(base == 0 ? 999 : 2001, output[0]);
+				assertEquals(0, execution.fill(output, 1));
+			}
+		} finally {
+			execution.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void residualIndexYieldsToMandatoryMemory(boolean compiled) throws Exception {
+		int[] indices = new int[1000];
+		long[] constants = new long[indices.length];
+		for (int i = 0; i < indices.length; i++) {
+			indices[i] = i;
+			constants[i] = ((long) (i + 1) << 7) | 2;
+		}
+		var filter = new FilterInConstants(Operand.col(0), indices);
+		var pipeline = List.<LmdbNativeKernelIr.Node>of(new EnumerateDomain(0, 0), filter);
+		var count = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+				OutputMods.none());
+		var ir = new Kernel(1, pipeline, count);
+		var input = context().domains(new long[] { 130, 130, 386, 131074 }).constants(constants).build();
+		for (long budget : new long[] { 8000, 8192, 16384 }) {
+			var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+			try (var ledger = manager.openQuery()) {
+				var execution = compiled ? KernelCompilationTestSupport.compile(ir)
+						: LmdbNativeKernelInterpreter.forAggregate(ir);
+				assertNotNull(execution);
+				try {
+					execution.bind(input.withMemoryLedger(ledger));
+					if (budget == 16384) {
+						assertTrue(ledger.usedBytes() >= 8016);
+					}
+					try (var downstream = ledger.reserve(budget - 4096, null)) {
+						assertNotNull(downstream);
+						long[] output = new long[1];
+						assertEquals(1, execution.fill(output, 1));
+						assertEquals(3, output[0]);
+						assertEquals(0, execution.fill(output, 1));
+					}
+				} finally {
+					execution.close();
+				}
+				assertEquals(0, ledger.usedBytes());
+				assertEquals(0, manager.usedBytes());
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void residualInUsesOnlyCurrentBindingsAndPreservesInputBags(boolean compiled) throws Exception {
+		int[] indices = new int[1000];
+		for (int i = 0; i < indices.length; i++) {
+			indices[i] = indices.length - i;
+		}
+		indices[999] = indices[0];
+		var filter = new FilterInConstants(Operand.col(0), indices, 1, "membership");
+		var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+		var execution = compiled ? KernelCompilationTestSupport.compile(ir) : LmdbNativeKernelInterpreter.forRows(ir);
+		assertNotNull(execution);
+		for (long budget : new long[] { 65536, 64 }) {
+			var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+			try (var ledger = manager.openQuery()) {
+				try {
+					for (long base : new long[] { 0, 2000 }) {
+						long[] constants = new long[1001];
+						for (int i = 0; i < constants.length; i++) {
+							constants[i] = ((base + i + 1) << 7) | 2;
+						}
+						long[] copy = constants.clone();
+						long[] input = { 386, 386, 130, 258, -1, 256386, 256386 };
+						long[] sip = new long[indices.length];
+						for (int i = 0; i < indices.length; i++) {
+							sip[i] = constants[indices[i]];
+						}
+						long[] original = sip.clone();
+						execution.bind(
+								context().domains(input, sip).constants(constants).build().withMemoryLedger(ledger));
+						long[] out = new long[1];
+						for (int i = 0; i < 2; i++) {
+							assertEquals(1, execution.fill(out, 1));
+							assertEquals(base == 0 ? 386L : 256386L, out[0]);
+						}
+						assertEquals(0, execution.fill(out, 1));
+						assertArrayEquals(copy, constants);
+						assertArrayEquals(original, sip);
+						assertEquals(budget == 64 ? 0 : 8016, ledger.usedBytes());
+					}
+				} finally {
+					execution.close();
+				}
+				assertEquals(0, ledger.usedBytes());
+			}
+		}
+	}
 
 	@Test
 	void filterIdPrimitivesGuardRows() throws Exception {

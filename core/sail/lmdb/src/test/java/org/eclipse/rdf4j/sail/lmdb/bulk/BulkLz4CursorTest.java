@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.SplittableRandom;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -30,6 +31,23 @@ class BulkLz4CursorTest {
 
 	@TempDir
 	Path temporaryDirectory;
+
+	@Test
+	void everyCompressedSelectionMatchesFastest() throws IOException {
+		byte[] payload = new byte[8192];
+		var source = new SplittableRandom(42);
+		for (int i = 0; i < payload.length; i++) {
+			payload[i] = (byte) source.nextInt(4);
+		}
+		byte[] fast = BulkLz4.frame(payload, payload.length,
+				BulkCompression.FASTEST.codecFor(BulkArtifact.STATEMENT_INDEXES));
+		assertThat(fast.length).isLessThan(payload.length);
+		for (int level = BulkCodec.MINIMUM_LEVEL; level <= BulkCodec.MAXIMUM_LEVEL; level++) {
+			byte[] actual = BulkLz4.frame(payload, payload.length, BulkCodec.level(level));
+			assertThat(Arrays.equals(actual, fast)).as("LZ4 level %s must match fastest", level).isTrue();
+		}
+		assertThat(BulkLz4.frame(payload, payload.length, BulkCodec.NONE)).isEqualTo(payload);
+	}
 
 	static List<BulkCodec> codecs() {
 		return List.of(BulkCodec.NONE, BulkCodec.FAST, BulkCodec.level(1), BulkCodec.level(9), BulkCodec.level(17));

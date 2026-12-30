@@ -179,9 +179,10 @@ public final class FragmentInterpreter {
 		}
 		FragmentCompareOp op = compare.op();
 		if (op == FragmentCompareOp.EQ || op == FragmentCompareOp.NE) {
-			if (left == right && !ValueIds.isDouble(left)) {
-				// Same non-double id: the same term, which SPARQL = accepts (RDFterm-equal). Doubles are excluded:
-				// a NaN id is self-unequal under numeric comparison.
+			if (left == right) {
+				if (!IdCapability.equalsItself(left)) {
+					return PredicateStatus.ESCAPE;
+				}
 				return op == FragmentCompareOp.EQ ? PredicateStatus.TRUE : PredicateStatus.FALSE;
 			}
 			if (IdCapability.IDENTITY_SAFE.test(left) && IdCapability.IDENTITY_SAFE.test(right)) {

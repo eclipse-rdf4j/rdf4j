@@ -17,6 +17,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -42,7 +43,7 @@ class TripleStorePoLivenessTest {
 		try (TripleStore store = new TripleStore(directory, new LmdbStoreConfig("spoc,posc"), null)) {
 			long first = ValueIds.createId(ValueIds.T_LITERAL, 501);
 			long middle = ValueIds.createId(ValueIds.T_URI, 502);
-			long last = ValueIds.createId(ValueIds.T_CORE_LITERAL, 503);
+			long last = ValueIds.createCoreLiteralReferenceId(503, CoreDatatype.XSD.STRING);
 			long absent = ValueIds.createId(ValueIds.T_LITERAL, 504);
 			store.startTransaction();
 			store.storeTriple(102, 2, first, 0, true);

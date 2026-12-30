@@ -19,6 +19,7 @@ import java.util.OptionalLong;
 import java.util.TreeSet;
 import java.util.function.BiFunction;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
@@ -35,7 +36,45 @@ final class LmdbNativeAdjacencyOverlap {
 	private LmdbNativeAdjacencyOverlap() {
 	}
 
-	static double exactPair(SlotPlan left, SlotPlan right, RowState row, long mask) {
+	/**
+	 * The first unconstrained edge samples its root in proportion to its degree. Only a second independent edge on that
+	 * same plane sees this distribution. A prior binding or a shared endpoint changes the population.
+	 */
+	static double edgeProduct(SlotPlan left, SlotPlan right, RowState row, long mask) {
+		if (!(left instanceof PatternPlan a) || !(right instanceof PatternPlan b)
+				|| a.p.constant != b.p.constant || !eligible(a) || !eligible(b)
+				|| (a.s.slot == b.s.slot) == (a.o.slot == b.o.slot)
+				|| ((a.producedMask() | b.producedMask()) & mask) != 0L
+				|| row == null || row.source == null || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+			return Double.NaN;
+		}
+		var metadata = row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return Double.NaN;
+		}
+		var stats = metadata.statistics(request(a, a.s.slot == b.s.slot ? a.s.slot : a.o.slot));
+		if (stats == null || stats.evidence() != AccessEvidence.SNAPSHOT_EXACT) {
+			return Double.NaN;
+		}
+		double fanout = stats.estimatedEdgeFanout().orElse(Double.NaN);
+		long rows = stats.rows().orElse(0);
+		return fanout >= 1 && fanout <= rows && matchesPopulation(a, rows) && matchesPopulation(b, rows)
+				? rows * fanout
+				: Double.NaN;
+	}
+
+	// Both products describe the complete quad planes. Do not replace a different input estimate with
+	// the full join, even if a second source of evidence (the optional synopsis) is available.
+	private static boolean matchesPopulation(PatternPlan pattern, long rows) {
+		return !Double.isFinite(pattern.staticEstimate) || pattern.staticEstimate == rows;
+	}
+
+	// Expected work only. A finite sample cannot certify absence or bound the number of results.
+	static double expectedProduct(SlotPlan left, SlotPlan right, RowState row, long mask) {
+		double product = edgeProduct(left, right, row, mask);
+		if (Double.isFinite(product)) {
+			return product;
+		}
 		if (!(left instanceof PatternPlan a) || !(right instanceof PatternPlan b) || row == null || row.source == null
 				|| !eligible(a) || !eligible(b) || ((a.producedMask() | b.producedMask()) & mask) != 0L) {
 			return Double.NaN;
@@ -50,15 +89,29 @@ final class LmdbNativeAdjacencyOverlap {
 		}
 		int key = Long.numberOfTrailingZeros(shared);
 		var first = metadata.degreeSynopsis(request(a, key));
-		if (first.isEmpty() || first.get().scope() != metadata.scope() || !row.source.hasCanonicalIds()) {
+		if (first.isEmpty() || first.get().scope() != metadata.scope()
+				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return Double.NaN;
 		}
 		var second = metadata.degreeSynopsis(request(b, key));
-		if (second.isEmpty()) {
+		if (second.isEmpty() || !matchesPopulation(a, first.get().rows())
+				|| !matchesPopulation(b, second.get().rows())) {
 			return Double.NaN;
 		}
 		var result = estimate(List.of(first.get(), second.get()), null);
-		return result != null && result.exact() ? result.expectedRows().orElseThrow() : Double.NaN;
+		if (result == null || result.expectedRows().isEmpty()) {
+			return Double.NaN;
+		}
+		double expected = result.expectedRows().getAsDouble();
+		if (result.exact()) {
+			return expected;
+		}
+		// Require independent sampled support beyond the heavy terms and relative standard error at most 1/8.
+		// Neither a handful of intersections nor a single dominant sampled weight should reorder a join.
+		return result.sampledMatches() >= 32 && expected > 0D
+				&& Math.sqrt(result.variance().orElse(Double.POSITIVE_INFINITY)) <= expected / 8D
+						? expected
+						: Double.NaN;
 	}
 
 	private static boolean eligible(PatternPlan pattern) {
@@ -100,21 +153,17 @@ final class LmdbNativeAdjacencyOverlap {
 			return new Estimate(0D, OptionalDouble.of(0D), 0D, OptionalDouble.of(0D), 0, true);
 		}
 		double exact = 0D;
-		boolean exactHeavy = probability < 1D;
-		if (exactHeavy) {
+		if (probability < 1D) {
 			for (long key : heavy) {
 				double weight = resolveHeavy(inputs, key, resolve);
 				if (Double.isNaN(weight)) {
-					exactHeavy = false;
-					break;
+					// An unresolved heavy counterpart invalidates the light-key variance estimate.
+					return new Estimate(0D, OptionalDouble.empty(), upper, OptionalDouble.empty(), 0, false);
 				}
 				exact = add(exact, weight);
 			}
-		}
-		if (!exactHeavy) {
-			// A pure probability sample still covers heavy entries we could not resolve independently.
+		} else {
 			heavy.clear();
-			exact = 0D;
 		}
 		double sum = 0D;
 		double variance = 0D;

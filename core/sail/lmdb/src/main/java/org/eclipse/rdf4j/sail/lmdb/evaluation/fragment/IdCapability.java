@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation.fragment;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 
 /**
@@ -36,10 +37,11 @@ public enum IdCapability {
 	INLINED,
 	/**
 	 * SPARQL {@code =}/{@code !=} is decidable from id identity alone: equal ids are the same term and unequal ids are
-	 * different, non-value-equal terms. Holds for URI, BNode, and triple references (canonical ids; matches the
-	 * engine's {@code safeResourceId}) — inline doubles are excluded because NaN ids are self-unequal and
-	 * {@code +0.0}/{@code -0.0} are value-equal under distinct encodings, and literals are excluded because distinct
-	 * encodings (or unknown datatypes) can still be value-equal.
+	 * different, non-value-equal terms. Holds for URI and BNode references (canonical ids; matches the engine's
+	 * {@code safeResourceId}) — inline doubles are excluded because NaN ids are self-unequal and
+	 * {@code +0.0}/{@code -0.0} are value-equal under distinct encodings, literals are excluded because distinct
+	 * encodings (or unknown datatypes) can still be value-equal, and triple terms are excluded because they compare the
+	 * values inside them.
 	 */
 	IDENTITY_SAFE;
 
@@ -68,7 +70,26 @@ public enum IdCapability {
 				return false;
 			}
 			int type = ValueIds.getIdType(id);
-			return type == ValueIds.T_URI || type == ValueIds.T_BNODE || type == ValueIds.T_TRIPLE;
+			return type == ValueIds.T_URI || type == ValueIds.T_BNODE;
 		}
+	}
+
+	/**
+	 * Whether the term of this id is known to be {@code =} to itself. Only a NaN is not, on its own or inside a triple
+	 * term, so this excludes both floating-point datatypes, triple terms, and literals whose id does not show the
+	 * datatype. Temporary ids are negative and carry no type at all.
+	 */
+	static boolean equalsItself(long id) {
+		if (id <= 0L || ValueIds.isDouble(id)) {
+			return false;
+		}
+		int type = ValueIds.getIdType(id);
+		if (type == ValueIds.T_CORE_LITERAL) {
+			CoreDatatype datatype = ValueIds.coreDatatypeOfCoreLiteral(id);
+			return datatype != CoreDatatype.NONE && datatype != CoreDatatype.XSD.FLOAT
+					&& datatype != CoreDatatype.XSD.DOUBLE;
+		}
+		return type == ValueIds.T_URI || type == ValueIds.T_BNODE
+				|| ValueIds.isInlined(id) && type != ValueIds.T_FLOAT;
 	}
 }

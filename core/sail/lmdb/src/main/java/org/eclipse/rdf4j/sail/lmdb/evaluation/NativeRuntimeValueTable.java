@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
@@ -888,10 +889,10 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 		}
 
 		static Budget configured(LmdbQueryMemoryManager.QueryLedger ledger) {
-			String property = System.getProperty(MAX_BYTES_PROPERTY);
+			Long property = LmdbRuntimeProperties.active().runtimeValuesMaxBytes();
 			long defaultLimit = ledger == null ? LmdbQueryMemoryManager.process().perQueryMaxBytes()
 					: ledger.maxBytes();
-			return new Budget(property == null ? defaultLimit : Long.parseLong(property), ledger);
+			return new Budget(property == null ? defaultLimit : property, ledger);
 		}
 
 		synchronized void reserve(long amount) {

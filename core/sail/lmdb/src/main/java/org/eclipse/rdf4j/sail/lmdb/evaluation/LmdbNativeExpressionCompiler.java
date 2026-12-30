@@ -69,13 +69,18 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonExists;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.ILike;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.Levenshtein;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeScalarExpressionCompiler.CompiledLength;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeScalarExpressionCompiler.StoredMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
@@ -97,7 +102,6 @@ public final class LmdbNativeExpressionCompiler {
 	private static final LmdbNativeTruth FALSE = LmdbNativeTruth.FALSE;
 	private static final LmdbNativeTruth ERROR = LmdbNativeTruth.ERROR;
 	private static final int NO_SLOT = -1;
-	private static final int NOT_LITERAL = -1;
 	private static final int LANGUAGE_TAG = ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING);
 	private static final int DIRECTIONAL_LANGUAGE_TAG = ValueIds.coreDatatypeTag(CoreDatatype.RDF.DIRLANGSTRING);
 
@@ -173,6 +177,9 @@ public final class LmdbNativeExpressionCompiler {
 			return null;
 		}
 		var compiler = new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare, assuredMask);
+		if (ownedExpression instanceof Regex regex) {
+			return compiler.finishCompilation(compiler.compileRegex(regex, scalarPlan));
+		}
 		var compiled = compiler.finishCompilation(compiler.compileTruth(ownedExpression, expr, declined));
 		return compiled == null ? null
 				: new LmdbNativeCompiledTruth(compiled.requiredMask, compiled.evaluator, scalarPlan,
@@ -228,7 +235,8 @@ public final class LmdbNativeExpressionCompiler {
 				0L, true, true, compileContext);
 		var compiled = compiler.finishCompilation(compiler.compileValue(ownedExpression));
 		return compiled == null ? null
-				: new LmdbNativeCompiledValue(compiled.requiredMask, compiled.evaluator, scalarPlan);
+				: new LmdbNativeCompiledValue(compiled.requiredMask, compiled.evaluator, scalarPlan,
+						NativeLexicalInteger.compile(scalarPlan, source, codec));
 	}
 
 	static LmdbNativeCompiledBoolean bindBoolean(NativeScalarPlan plan, NativeScalarPlan.WorkerContext context) {
@@ -239,7 +247,10 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return null;
 		}
-		var compiled = compiler.finishCompilation(compiler.compileTruth(plan.expression()));
+		var expression = plan.expression();
+		var compiled = compiler.finishCompilation(expression instanceof Regex regex && plan.preparedRegex() != null
+				? compiler.bindRegex(regex, plan.preparedRegex(), null)
+				: compiler.compileTruth(expression));
 		return compiled == null ? null : new LmdbNativeCompiledBoolean(compiled.requiredMask, compiled.evaluator, plan);
 	}
 
@@ -264,7 +275,8 @@ public final class LmdbNativeExpressionCompiler {
 		return value == null || !guaranteedInline(expression) ? null
 				: new LmdbNativeCompiledInlineId(value.requiredMask,
 						QueryEvaluationUtility.isRepeatableWithinPreparation(expression),
-						row -> codec.packInlineId(value.evaluator.eval(row)), plan);
+						row -> codec.packInlineId(value.evaluator.eval(row)), plan, null,
+						NativeLexicalInteger.compile(plan, source, codec));
 	}
 
 	private LmdbNativeCompiledInlineId compileBooleanInteger(ValueExpr expression, NativeScalarPlan plan) {
@@ -293,7 +305,8 @@ public final class LmdbNativeExpressionCompiler {
 				case TRUE -> one;
 				case FALSE -> zero;
 				case ERROR -> NativeLmdbQuerySource.UNKNOWN_ID;
-				}, plan, new LmdbNativeCompiledInlineId.BooleanIntegerIds(zero, one));
+				}, plan, new LmdbNativeCompiledInlineId.BooleanIntegerIds(zero, one),
+				NativeLexicalInteger.compile(plan, source, codec));
 	}
 
 	static LmdbNativeCompiledTruth bindTruth(NativeScalarPlan plan, NativeScalarPlan.WorkerContext context) {
@@ -319,7 +332,9 @@ public final class LmdbNativeExpressionCompiler {
 			return null;
 		}
 		var compiled = compiler.finishCompilation(compiler.compileValue(plan.expression()));
-		return compiled == null ? null : new LmdbNativeCompiledValue(compiled.requiredMask, compiled.evaluator, plan);
+		return compiled == null ? null
+				: new LmdbNativeCompiledValue(compiled.requiredMask, compiled.evaluator, plan,
+						NativeLexicalInteger.compile(plan, compiler.source, compiler.codec));
 	}
 
 	static LmdbNativeCompiledString bindString(NativeScalarPlan plan, NativeScalarPlan.WorkerContext context) {
@@ -372,7 +387,7 @@ public final class LmdbNativeExpressionCompiler {
 	}
 
 	private static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().nativeExpressionsEnabled();
 	}
 
 	static void recordCompiledFilter() {
@@ -515,7 +530,7 @@ public final class LmdbNativeExpressionCompiler {
 			return compileFunctionTruth((FunctionCall) expr);
 		}
 		if (expr instanceof Regex) {
-			return compileRegex((Regex) expr);
+			return compileRegex((Regex) expr, null);
 		}
 		if (expr instanceof IsURI || expr instanceof IsResource || expr instanceof IsLiteral || expr instanceof IsBNode
 				|| expr instanceof IsTriple || expr instanceof IsNumeric) {
@@ -659,7 +674,8 @@ public final class LmdbNativeExpressionCompiler {
 		Value constant = LmdbNativeScalarExpressionCompiler.constantOperand(
 				constantOnLeft ? compare.getLeftArg() : compare.getRightArg());
 		if (constant instanceof Literal literal && codec != null && source != null) {
-			StoredMetadata metadataSlot = storedMetadata(constantOnLeft ? compare.getRightArg() : compare.getLeftArg());
+			StoredMetadata metadataSlot = scalar
+					.storedMetadata(constantOnLeft ? compare.getRightArg() : compare.getLeftArg());
 			if (metadataSlot != null) {
 				var operand = LmdbNativeValueCodec.fromValue(literal);
 				var packed = metadataSlot.inlineLiterals() ? LmdbNativeInlineComparison.prepare(operand, op,
@@ -721,7 +737,7 @@ public final class LmdbNativeExpressionCompiler {
 
 	private LmdbNativeCompiledTruth compileDatatypeTest(Datatype datatype, IRI iri, boolean equal) {
 		int expectedTag = ValueIds.coreDatatypeTag(CoreDatatype.from(iri));
-		StoredMetadata metadata = expectedTag == 0 ? null : storedMetadata(datatype.getArg());
+		StoredMetadata metadata = scalar.storedMetadata(datatype.getArg());
 		if (metadata == null) {
 			return null;
 		}
@@ -729,7 +745,7 @@ public final class LmdbNativeExpressionCompiler {
 		String expectedIri = iri.stringValue();
 		return truth(input.requiredMask, row -> {
 			int tag = metadata.tag(row);
-			if (tag == NOT_LITERAL) {
+			if (tag == StoredMetadata.NOT_LITERAL) {
 				return ERROR;
 			}
 			if (tag != 0) {
@@ -756,14 +772,14 @@ public final class LmdbNativeExpressionCompiler {
 	/** {@code whenPresent} is null when language presence alone cannot decide the test. */
 	private LmdbNativeCompiledTruth compileStoredLanguageTest(ValueExpr input, long requiredMask,
 			LmdbNativeTruth whenPresent, boolean requireLiteral, LmdbNativeTruthEvaluator fallback) {
-		StoredMetadata metadata = whenPresent == null ? null : storedMetadata(input);
+		StoredMetadata metadata = whenPresent == null ? null : scalar.storedMetadata(input);
 		if (metadata == null) {
 			return truth(requiredMask, fallback);
 		}
 		LmdbNativeTruth whenAbsent = whenPresent == TRUE ? FALSE : TRUE;
 		return truth(requiredMask, row -> {
 			int tag = metadata.tag(row);
-			if (tag == NOT_LITERAL) {
+			if (tag == StoredMetadata.NOT_LITERAL) {
 				// For hasLANG, decoding preserves errors from unbound inputs and disabled triple terms.
 				return requireLiteral ? ERROR : fallback.eval(row);
 			}
@@ -785,43 +801,6 @@ public final class LmdbNativeExpressionCompiler {
 		return tag == null ? ERROR : test.test(tag) ? TRUE : FALSE;
 	}
 
-	private StoredMetadata storedMetadata(ValueExpr input) {
-		if (!(input instanceof Var variable) || variable.hasValue()) {
-			return null;
-		}
-		int slot = slots.slot(variable.getName());
-		ValueStore store = slot == NO_SLOT ? null : codec.storeForSource(source);
-		if (store == null) {
-			return null;
-		}
-		LmdbStoreFormat format = store.getFormat();
-		return new StoredMetadata(slot, store, format.usesCoreDatatypeLiteralReferences(), format.inlinesLiterals());
-	}
-
-	private record StoredMetadata(int slot, ValueStore store, boolean taggedReferences, boolean inlineLiterals) {
-		int tag(LmdbNativeSlotReader row) {
-			long id = row.id(slot);
-			if (!IdCapability.BOUND.test(id)) {
-				return NOT_LITERAL;
-			}
-			NativeTermAuthority authority = row.termAuthority();
-			if (authority != null && (!(authority instanceof LmdbNativeTermAuthority lmdb) || !lmdb.ownsStoreIds(store)
-					|| authority.kind(id) != NativeIdKind.STORE)) {
-				return 0;
-			}
-			return switch (ValueIds.termKind(id)) {
-			case ValueIds.TERM_KIND_IRI, ValueIds.TERM_KIND_BNODE, ValueIds.TERM_KIND_TRIPLE -> NOT_LITERAL;
-			case ValueIds.TERM_KIND_LITERAL -> {
-				boolean encoded = ValueIds.isCoreLiteralReference(id)
-						? taggedReferences && ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.NONE
-						: inlineLiterals && ValueIds.isInlined(id);
-				yield encoded ? ValueIds.encodedCoreDatatypeTag(id) : 0;
-			}
-			default -> 0;
-			};
-		}
-	}
-
 	private LmdbNativeCompiledTruth compileStringComparison(Compare comparison) {
 		ValueExpr constant;
 		FunctionCall call;
@@ -836,8 +815,12 @@ public final class LmdbNativeExpressionCompiler {
 		} else {
 			return null;
 		}
-		if (LmdbNativeFunctionLibrary.entry(call) == null) {
+		var entry = LmdbNativeFunctionLibrary.entry(call);
+		if (entry == null) {
 			return null;
+		}
+		if (entry.implementationClass == Levenshtein.class && call.getArgs().size() == 2) {
+			return compileDistanceComparison(call, constant, operator);
 		}
 		if (FN.STRING_LENGTH.stringValue().equals(call.getURI())) {
 			return compileLengthComparison(call, constant, operator);
@@ -845,6 +828,29 @@ public final class LmdbNativeExpressionCompiler {
 		return operator == CompareOp.EQ || operator == CompareOp.NE
 				? compileRegionComparison(call, constant, operator == CompareOp.EQ)
 				: null;
+	}
+
+	private LmdbNativeCompiledTruth compileDistanceComparison(FunctionCall call, ValueExpr constant,
+			CompareOp operator) {
+		BigInteger limit = LmdbNativeScalarExpressionCompiler.exactIntegerConstant(constant);
+		if (limit == null || limit.signum() < 0 || limit.bitLength() > 30) {
+			return null;
+		}
+		var left = compileValue(call.getArgs().getFirst());
+		var right = compileValue(call.getArgs().getLast());
+		if (left == null || right == null) {
+			return null;
+		}
+		int threshold = limit.intValue();
+		return truth(left.requiredMask | right.requiredMask, row -> {
+			var a = left.evaluator.eval(row);
+			var b = right.evaluator.eval(row);
+			if (!a.stringLiteral() || !b.stringLiteral()) {
+				return ERROR;
+			}
+			int distance = LmdbNativeExtensionScalars.distance(a.label(), b.label(), threshold);
+			return orderingTruth(Integer.compare(distance, threshold), operator);
+		});
 	}
 
 	private LmdbNativeCompiledTruth compileLengthComparison(FunctionCall call, ValueExpr constant, CompareOp operator) {
@@ -995,8 +1001,17 @@ public final class LmdbNativeExpressionCompiler {
 	}
 
 	private LmdbNativeCompiledTruth compileFunctionTruth(FunctionCall call) {
-		if (LmdbNativeFunctionLibrary.entry(call) == null) {
+		var entry = LmdbNativeFunctionLibrary.entry(call);
+		if (entry == null) {
 			return null;
+		}
+		if (entry.implementationClass == ILike.class || entry.implementationClass == JsonExists.class) {
+			var value = scalar.compileValue(call);
+			return value == null ? null : truth(value.requiredMask, row -> {
+				var decoded = value.evaluator.eval(row);
+				Boolean result = decoded.error() ? null : decoded.booleanValue();
+				return result == null ? ERROR : result ? TRUE : FALSE;
+			});
 		}
 		String uri = call.getURI();
 		if (FN.CONTAINS.stringValue().equals(uri)) {
@@ -1034,7 +1049,14 @@ public final class LmdbNativeExpressionCompiler {
 		if (left == null || right == null) {
 			return null;
 		}
+		var dynamic = NativeLexicalPipeline.Dynamic.compile(leftExpression, args.get(1), slots, predicate);
 		return truth(left.requiredMask | right.requiredMask, row -> {
+			if (dynamic != null) {
+				int match = dynamic.evaluate(row, codec);
+				if (match >= 0) {
+					return match == 1 ? TRUE : FALSE;
+				}
+			}
 			LmdbNativeValueCodec.DecodedValue l = left.evaluator.eval(row);
 			LmdbNativeValueCodec.DecodedValue r = right.evaluator.eval(row);
 			if (!l.stringLiteral() || !r.stringLiteral()
@@ -1047,33 +1069,12 @@ public final class LmdbNativeExpressionCompiler {
 
 	private LmdbNativeCompiledTruth compileStoredStringPredicate(ValueExpr input, LmdbNativeCompiledString text,
 			Kind predicate, String needle, LmdbNativeCompiledTruth decoded) {
-		ValueExpr operand = input;
-		CaseMode caseMode = CaseMode.NONE;
-		if (operand instanceof FunctionCall transform) {
-			if (transform.getArgs().size() != 1 || LmdbNativeFunctionLibrary.entry(transform) == null) {
-				return decoded;
-			}
-			if (FN.LOWER_CASE.stringValue().equals(transform.getURI())) {
-				caseMode = CaseMode.LOWER;
-			} else if (FN.UPPER_CASE.stringValue().equals(transform.getURI())) {
-				caseMode = CaseMode.UPPER;
-			} else {
-				return decoded;
-			}
-			operand = transform.getArgs().getFirst();
-		}
-		boolean lexical = operand instanceof Str;
-		ValueExpr leaf = lexical ? ((Str) operand).getArg() : operand;
-		if (!(leaf instanceof Var variable) || variable.hasValue()) {
+		StoredString stored = storedString(input, slots, predicate, needle);
+		if (stored == null || stored.recipe() == null && stored.operation() == null) {
 			return decoded;
 		}
-		int slot = slots.slot(variable.getName());
-		var store = slot == NO_SLOT ? null : codec.storeForSource(source);
+		var store = codec.storeForSource(source);
 		if (store == null || store.getFormat().isLegacy()) {
-			return decoded;
-		}
-		LmdbNativeStringMatcher.Recipe recipe = LmdbNativeStringMatcher.compile(needle, predicate, caseMode);
-		if (recipe == null) {
 			return decoded;
 		}
 		return truth(text.requiredMask, row -> {
@@ -1081,13 +1082,81 @@ public final class LmdbNativeExpressionCompiler {
 			if (text.invocationShared()) {
 				return decoded.evaluator.eval(row);
 			}
-			return switch (codec.matchStoredLiteral(row, slot, lexical, recipe)) {
+			long id = row.id(stored.slot());
+			var operation = stored.operationFor(id);
+			if (operation != null) {
+				int match = codec.lexical(row, stored.slot(), id, stored.lexical(), operation);
+				return match < 0 ? decoded.evaluator.eval(row) : match == 1 ? TRUE : FALSE;
+			}
+			return switch (codec.matchStoredLiteral(row, stored.slot(), stored.lexical(), stored.recipe())) {
 			case TRUE -> TRUE;
 			case FALSE -> FALSE;
 			case ERROR -> ERROR;
 			case DECLINE -> decoded.evaluator.eval(row);
 			};
 		});
+	}
+
+	/** Shared recognition for the ordinary evaluator and generated direct-ID filters. */
+	record StoredString(int slot, boolean lexical, LmdbNativeStringMatcher.Recipe recipe, NativeLexicalOps operation) {
+		NativeLexicalOps operationFor(long id) {
+			return recipe == null || lexical && !ValueIds.isDouble(id) && ValueIds.getIdType(id) == ValueIds.T_URI
+					? operation
+					: null;
+		}
+	}
+
+	static StoredString storedRegex(Regex regex, LmdbNativeSlotResolver slots) {
+		return composedString(regex.getArg(), slots, NativeLexicalInteger.regexOperation(regex));
+	}
+
+	private static StoredString composedString(ValueExpr input, LmdbNativeSlotResolver slots, NativeLexicalOps op) {
+		var compiled = NativeLexicalPipeline.compile(input, slots, op);
+		return compiled == null ? null : new StoredString(compiled.slot(), compiled.str(), null, compiled.operation());
+	}
+
+	static StoredString storedString(ValueExpr input, LmdbNativeSlotResolver slots, Kind predicate, String needle) {
+		var direct = directString(input, slots, predicate, needle);
+		if (direct != null && !direct.lexical()) {
+			return direct;
+		}
+		var composed = composedString(input, slots, switch (predicate) {
+		case STARTS_WITH -> NativeLexicalOps.starts(needle);
+		case ENDS_WITH -> NativeLexicalOps.ends(needle);
+		case CONTAINS -> NativeLexicalOps.contains(needle);
+		});
+		if (direct == null || composed == null) {
+			return direct == null ? composed : direct;
+		}
+		// Preserve the existing prepared literal matcher and use the streaming operation for split IRIs.
+		return new StoredString(direct.slot(), true, direct.recipe(), composed.operation());
+	}
+
+	private static StoredString directString(ValueExpr input, LmdbNativeSlotResolver slots, Kind predicate,
+			String needle) {
+		ValueExpr operand = input;
+		CaseMode caseMode = CaseMode.NONE;
+		if (operand instanceof FunctionCall transform) {
+			if (transform.getArgs().size() != 1 || LmdbNativeFunctionLibrary.entry(transform) == null) {
+				return null;
+			}
+			if (FN.LOWER_CASE.stringValue().equals(transform.getURI())) {
+				caseMode = CaseMode.LOWER;
+			} else if (FN.UPPER_CASE.stringValue().equals(transform.getURI())) {
+				caseMode = CaseMode.UPPER;
+			} else {
+				return null;
+			}
+			operand = transform.getArgs().getFirst();
+		}
+		boolean lexical = operand instanceof Str;
+		ValueExpr leaf = lexical ? ((Str) operand).getArg() : operand;
+		if (!(leaf instanceof Var variable) || variable.hasValue()) {
+			return null;
+		}
+		int slot = slots.slot(variable.getName());
+		return slot < 0 ? null
+				: new StoredString(slot, lexical, LmdbNativeStringMatcher.compile(needle, predicate, caseMode), null);
 	}
 
 	private static LmdbNativeTruth testStringPredicate(Kind predicate, String value, String needle) {
@@ -1099,7 +1168,7 @@ public final class LmdbNativeExpressionCompiler {
 		return matches ? TRUE : FALSE;
 	}
 
-	private LmdbNativeCompiledTruth compileRegex(Regex regex) {
+	private LmdbNativeCompiledTruth compileRegex(Regex regex, NativeScalarPlan plan) {
 		String patternText = constantString(regex.getPatternArg());
 		String flagsText = regex.getFlagsArg() == null ? "" : constantString(regex.getFlagsArg());
 		if (patternText == null || flagsText == null) {
@@ -1107,26 +1176,41 @@ public final class LmdbNativeExpressionCompiler {
 		}
 		Integer flags = regexFlags(flagsText);
 		if (flags == null) {
-			return invalidRegex(regex);
+			return invalidRegex(regex, plan);
 		}
 		Pattern pattern;
 		try {
 			pattern = Pattern.compile(patternText, flags);
 		} catch (PatternSyntaxException e) {
-			return invalidRegex(regex);
+			return invalidRegex(regex, plan);
 		}
-		LmdbNativeCompiledString text = compileString(regex.getArg());
-		return text == null ? null : truth(text.requiredMask, row -> {
-			String value = text.evaluator.eval(row);
-			return value == null ? ERROR : pattern.matcher(value).find() ? TRUE : FALSE;
-		});
+		return bindRegex(regex, pattern, plan == null ? null : plan.withPreparedRegex(pattern));
 	}
 
-	private LmdbNativeCompiledTruth invalidRegex(Regex regex) {
+	private LmdbNativeCompiledTruth bindRegex(Regex regex, Pattern pattern, NativeScalarPlan plan) {
+		LmdbNativeCompiledString text = compileString(regex.getArg());
+		if (text == null) {
+			return null;
+		}
+		var lexical = NativeLexicalInteger.bind(regex.getArg(), slots, source, codec,
+				NativeLexicalInteger.regexOperation(regex));
+		return new LmdbNativeCompiledTruth(text.requiredMask, row -> {
+			if (lexical != null && !text.invocationShared()) {
+				int match = lexical.evaluate(row, row.id(lexical.slot()));
+				if (match >= 0) {
+					return match == 1 ? TRUE : FALSE;
+				}
+			}
+			String value = text.evaluator.eval(row);
+			return value == null ? ERROR : pattern.matcher(value).find() ? TRUE : FALSE;
+		}, plan);
+	}
+
+	private LmdbNativeCompiledTruth invalidRegex(Regex regex, NativeScalarPlan plan) {
 		// Keep the original eligibility and dependency mask. A static error never consumes its input text.
 		LmdbNativeCompiledString input = invocationCompiler == null ? compileString(regex.getArg())
 				: invocationCompiler.probe(() -> compileString(regex.getArg()));
-		return input == null ? null : truth(input.requiredMask, row -> ERROR);
+		return input == null ? null : new LmdbNativeCompiledTruth(input.requiredMask, row -> ERROR, plan);
 	}
 
 	/** Mirrors the generic flag parsing exactly; {@code null} marks an unknown flag (a SPARQL type error). */
@@ -1176,7 +1260,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (expr instanceof IsNumeric && decodedForNumeric == null) {
 			return null;
 		}
-		StoredMetadata metadata = expr instanceof IsNumeric ? storedMetadata(arg) : null;
+		StoredMetadata metadata = expr instanceof IsNumeric ? scalar.storedMetadata(arg) : null;
 		boolean validatedInline = metadata != null && metadata.inlineLiterals()
 				&& metadata.store().getFormat().getVersion() == LmdbStoreFormat.CURRENT_VERSION;
 		return truth(1L << slot, row -> {
@@ -1227,7 +1311,7 @@ public final class LmdbNativeExpressionCompiler {
 				// A reference tag identifies the datatype only. Its lexical form and derived range still
 				// need validation. Only store-owned modern inline IDs certify both at insertion.
 				int tag = metadata == null ? 0 : metadata.tag(row);
-				if (tag == NOT_LITERAL) {
+				if (tag == StoredMetadata.NOT_LITERAL) {
 					return FALSE;
 				}
 				if (tag != 0 && ValueIds.isInlined(id)) {

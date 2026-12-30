@@ -151,7 +151,7 @@ class LmdbNativeRegretFoafProtocolContractTest {
 	void unknownSelectionIsRejectedBeforeCreatingARepository() {
 		System.setProperty(PREFIX + "queries", "notAQuery");
 		try (MockedConstruction<SailRepository> repositories = mockConstruction(SailRepository.class)) {
-			assertThatThrownBy(() -> new LmdbNativeStrategyRegretHarnessTest().measureEveryAdmittedStrategy())
+			assertThatThrownBy(() -> new LmdbNativeStrategyRegretHarnessTest().measureEveryAdmittedStrategy(dataDir))
 					.isInstanceOf(IllegalArgumentException.class)
 					.hasMessageContaining("Unknown regret query");
 			assertThat(repositories.constructed()).isEmpty();
@@ -206,7 +206,7 @@ class LmdbNativeRegretFoafProtocolContractTest {
 		System.setProperty(PREFIX + "winnerControl", "true");
 		System.setProperty(PREFIX + "output", dataDir.resolve("invalid-control.tsv").toString());
 		try (MockedConstruction<SailRepository> repositories = mockConstruction(SailRepository.class)) {
-			assertThatThrownBy(() -> new LmdbNativeStrategyRegretHarnessTest().measureEveryAdmittedStrategy())
+			assertThatThrownBy(() -> new LmdbNativeStrategyRegretHarnessTest().measureEveryAdmittedStrategy(dataDir))
 					.isInstanceOf(IllegalArgumentException.class)
 					.hasMessageContaining("interleaved");
 			assertThat(repositories.constructed()).isEmpty();
@@ -326,7 +326,7 @@ class LmdbNativeRegretFoafProtocolContractTest {
 			harness.when(() -> LmdbNativeRegretHarness.measureWinnerControl(any(), anyString(), anyLong(), anyInt(),
 					anyInt())).thenThrow(new QueryEvaluationException("synthetic control failure"));
 
-			assertThatThrownBy(() -> new LmdbNativeStrategyRegretHarnessTest().measureEveryAdmittedStrategy())
+			assertThatThrownBy(() -> new LmdbNativeStrategyRegretHarnessTest().measureEveryAdmittedStrategy(dataDir))
 					.isInstanceOf(QueryEvaluationException.class)
 					.hasMessageContaining("synthetic control failure");
 			original.forEach((key, value) -> assertThat(System.getProperty(key)).as(key).isEqualTo(value));

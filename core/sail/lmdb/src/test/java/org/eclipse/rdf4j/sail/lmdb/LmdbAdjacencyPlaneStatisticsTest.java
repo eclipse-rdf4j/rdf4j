@@ -14,9 +14,45 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlaneStatistics.NodeProfile;
 import org.junit.jupiter.api.Test;
 
 class LmdbAdjacencyPlaneStatisticsTest {
+
+	@Test
+	void nodeProfilesAreSharedWithinOneSnapshotAndFollowPlaneUpdates() {
+		int outgoing = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var base = LmdbAdjacencyPlaneStatistics.base(new long[] { uri(1) }, new long[] { 8, 8, 4, 4 },
+				new long[] { 2, 4, 1, 2 });
+		NodeProfile original = base.predicateDomain().nodeProfile(outgoing);
+		assertThat(original).isEqualTo(new NodeProfile(4D, 1D));
+		assertThat(base.predicateDomain().nodeProfile(incoming)).isEqualTo(new NodeProfile(2D, 1D));
+
+		var delta = new LmdbAdjacencyPlaneStatistics.UpdateBuilder();
+		delta.add(uri(1), outgoing, -8, -2);
+		delta.add(uri(1), incoming, -8, -4);
+		delta.add(uri(2), outgoing, 6, 3);
+		delta.add(uri(2), incoming, 6, 1);
+		var updated = base.with(delta.build());
+		var domain = updated.predicateDomain();
+		assertThat(domain.nodeProfile(outgoing)).isEqualTo(new NodeProfile(2D, 1D));
+		assertThat(domain.nodeProfile(incoming)).isEqualTo(new NodeProfile(6D, 1D));
+		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED)).isEqualTo(new NodeProfile(4D, 1D));
+		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED)).isEqualTo(new NodeProfile(2D, 1D));
+		assertThat(updated.predicateDomain().nodeProfile(outgoing)).isSameAs(domain.nodeProfile(outgoing));
+		assertThat(base.predicateDomain().nodeProfile(outgoing)).isSameAs(original);
+	}
+
+	@Test
+	void emptyPlaneAndInconsistentCountersRemainDistinct() {
+		var base = LmdbAdjacencyPlaneStatistics.base(new long[] { uri(1) }, new long[] { 1, 1, 0, 0 },
+				new long[] { 0, 1, 0, 0 });
+		var domain = base.predicateDomain();
+		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT)).isNull();
+		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)).isEqualTo(new NodeProfile(1D, 1D));
+		assertThat(domain.nodeProfile(LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED)).isEqualTo(new NodeProfile(0D, 0D));
+	}
 
 	@Test
 	void oneHundredFiftyThousandUpdatesUseBoundedExactSummaryLevels() {

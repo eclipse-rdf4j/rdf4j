@@ -13,7 +13,6 @@
 package org.eclipse.rdf4j.sail.lmdb.bulk;
 
 import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -52,13 +51,29 @@ final class CanonicalTermCodec {
 	}
 
 	static byte[] encode(Value value) {
-		ByteArrayOutputStream bytes = new ByteArrayOutputStream(128);
-		try (DataOutputStream output = new DataOutputStream(bytes)) {
-			writeValue(output, value, 0);
-		} catch (IOException e) {
-			throw new IllegalStateException("Unexpected failure while encoding an in-memory RDF value", e);
+		return switch (value) {
+		case IRI iri -> encodeIri(iri.stringValue());
+		case BNode bNode -> taggedUtf8(BNODE_TAG, bNode.getID());
+		case Literal literal -> {
+			byte[] label = literal.getLabel().getBytes(StandardCharsets.UTF_8);
+			byte[] datatype = literal.getDatatype().stringValue().getBytes(StandardCharsets.UTF_8);
+			byte[] language = literal.getLanguage()
+					.map(tag -> tag.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8))
+					.orElse(null);
+			Literal.BaseDirection direction = literal.getBaseDirection();
+			yield encodeLiteral(label, 0, label.length, datatype, 0, datatype.length, language, 0,
+					language == null ? 0 : language.length,
+					direction == Literal.BaseDirection.LTR ? 1 : direction == Literal.BaseDirection.RTL ? 2 : 0);
 		}
-		return bytes.toByteArray();
+		case TripleTerm triple -> {
+			// Accumulate nested terms once, avoiding repeated copies of the entire subtree at each level.
+			ByteArrayOutputStream bytes = new ByteArrayOutputStream(128);
+			writeValue(bytes, triple, 0);
+			yield bytes.toByteArray();
+		}
+		case null -> throw new IllegalArgumentException("RDF value must not be null");
+		default -> throw new IllegalArgumentException("Unsupported RDF value type: " + value.getClass().getName());
+		};
 	}
 
 	static Value decode(byte[] canonicalBytes) {
@@ -78,14 +93,16 @@ final class CanonicalTermCodec {
 	}
 
 	static byte[] encodeNamespace(String namespace) {
-		ByteArrayOutputStream bytes = new ByteArrayOutputStream(namespace.length() + 5);
-		try (DataOutputStream output = new DataOutputStream(bytes)) {
-			output.writeByte(NAMESPACE_TAG);
-			writeUtf8(output, namespace);
-		} catch (IOException e) {
-			throw new IllegalStateException("Unexpected failure while encoding an in-memory namespace", e);
-		}
-		return bytes.toByteArray();
+		return taggedUtf8(NAMESPACE_TAG, namespace);
+	}
+
+	static byte[] encodeIri(String iri) {
+		return taggedUtf8(IRI_TAG, iri);
+	}
+
+	private static byte[] taggedUtf8(byte tag, String lexical) {
+		byte[] bytes = lexical.getBytes(StandardCharsets.UTF_8);
+		return taggedBytes(tag, bytes, 0, bytes.length);
 	}
 
 	static byte[] encodeIri(byte[] utf8, int offset, int length) {
@@ -143,6 +160,31 @@ final class CanonicalTermCodec {
 		return encoded;
 	}
 
+	// Keep canonical identity as the tie-breaker, including datatype, language and direction.
+	static int compareForDictionary(byte[] left, byte[] right) {
+		if (left.length != 0 && right.length != 0 && left[0] == LITERAL_TAG && right[0] == LITERAL_TAG) {
+			int comparison = Integer.compareUnsigned(literalPrefix(left), literalPrefix(right));
+			if (comparison != 0) {
+				return comparison;
+			}
+		}
+		return Arrays.compareUnsigned(left, right);
+	}
+
+	static int literalPrefix(byte[] key) {
+		// Leave malformed records to the decoder, which reports the dictionary error.
+		if (key.length < 1 + 2 * Integer.BYTES) {
+			return 0;
+		}
+		int length = lexicalLength(key);
+		if (length == 0) {
+			return 0;
+		}
+		// Even short labels have a four-byte datatype length after them. Mask those bytes out.
+		int prefix = readInt(key, 1 + Integer.BYTES);
+		return length >= Integer.BYTES ? prefix : prefix & (-1 << ((Integer.BYTES - length) * Byte.SIZE));
+	}
+
 	static int lexicalLength(byte[] canonicalBytes) {
 		if (canonicalBytes.length < 1 + Integer.BYTES) {
 			throw new IllegalArgumentException("Truncated canonical RDF value");
@@ -196,39 +238,17 @@ final class CanonicalTermCodec {
 		return hash;
 	}
 
-	private static void writeValue(DataOutputStream output, Value value, int depth) throws IOException {
-		if (value == null) {
-			throw new IllegalArgumentException("RDF value must not be null");
-		}
+	private static void writeValue(ByteArrayOutputStream output, Value value, int depth) {
 		if (depth > MAX_TRIPLE_TERM_DEPTH) {
 			throw new IllegalArgumentException("RDF-star term nesting exceeds " + MAX_TRIPLE_TERM_DEPTH);
 		}
-		switch (value) {
-		case IRI iri -> {
-			output.writeByte(IRI_TAG);
-			writeUtf8(output, iri.stringValue());
-		}
-		case BNode bNode -> {
-			output.writeByte(BNODE_TAG);
-			writeUtf8(output, bNode.getID());
-		}
-		case Literal literal -> {
-			output.writeByte(LITERAL_TAG);
-			writeUtf8(output, literal.getLabel());
-			writeUtf8(output, literal.getDatatype().stringValue());
-			writeNullableUtf8(output,
-					literal.getLanguage().map(language -> language.toLowerCase(Locale.ROOT)).orElse(null));
-			Literal.BaseDirection direction = literal.getBaseDirection();
-			output.writeByte(direction == Literal.BaseDirection.LTR ? 1
-					: direction == Literal.BaseDirection.RTL ? 2 : 0);
-		}
-		case TripleTerm tripleTerm -> {
-			output.writeByte(TRIPLE_TERM_TAG);
-			writeValue(output, tripleTerm.getSubject(), depth + 1);
-			writeValue(output, tripleTerm.getPredicate(), depth + 1);
-			writeValue(output, tripleTerm.getObject(), depth + 1);
-		}
-		default -> throw new IllegalArgumentException("Unsupported RDF value type: " + value.getClass().getName());
+		if (value instanceof TripleTerm triple) {
+			output.write(TRIPLE_TERM_TAG);
+			writeValue(output, triple.getSubject(), depth + 1);
+			writeValue(output, triple.getPredicate(), depth + 1);
+			writeValue(output, triple.getObject(), depth + 1);
+		} else {
+			output.writeBytes(encode(value));
 		}
 	}
 
@@ -276,20 +296,6 @@ final class CanonicalTermCodec {
 			throw cursor.malformed("Literal base direction requires a language tag");
 		}
 		return valueFactory.createLiteral(label, datatype);
-	}
-
-	private static void writeUtf8(DataOutputStream output, String value) throws IOException {
-		byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
-		output.writeInt(utf8.length);
-		output.write(utf8);
-	}
-
-	private static void writeNullableUtf8(DataOutputStream output, String value) throws IOException {
-		if (value == null) {
-			output.writeInt(-1);
-		} else {
-			writeUtf8(output, value);
-		}
 	}
 
 	private static byte[] taggedBytes(byte tag, byte[] source, int offset, int length) {

@@ -934,9 +934,16 @@ final class LmdbNativeParallelAggregation {
 					: new LmdbNativeExchange.MorselCursor(queue, root, row, failure);
 			FactorizedTail.MemoBudget prefixBudget = tail != null ? tail.memoBudget
 					: new FactorizedTail.MemoBudget(FactorizedTail.MEMO_BYPASSES, metrics);
-			NativeGroupTable table = tail != null && tail.groupsByTail()
-					? NativeGroupTable.tailGrouped(it.aggregates, ctx, it.hashDistinctChannels)
-					: NativeGroupTable.createParallel(it.groupSlots, it.aggregates, ctx, it.hashDistinctChannels, true);
+			NativeGroupTable table;
+			if (tail == null) {
+				table = NativeGroupTable.createParallel(it.groupSlots, it.aggregates, ctx, it.hashDistinctChannels,
+						true);
+			} else if (tail.groupsByTail()) {
+				table = NativeGroupTable.tailGrouped(it.aggregates, ctx, it.hashDistinctChannels);
+			} else {
+				table = NativeGroupTable.createParallelFactorized(it.groupSlots, it.aggregates, ctx,
+						it.hashDistinctChannels);
+			}
 			RowCursor prefix = LmdbNativeChunkPipeline.externalRootCandidateEnabled()
 					? LmdbNativeChunkPipeline.tryOpenPrefixFrom(plan, derived, chainLength, row, leftmost, prefixBudget)
 					: null;
