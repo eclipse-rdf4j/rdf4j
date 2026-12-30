@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.math.BigInteger;
 import java.util.Objects;
+import java.util.function.IntToLongFunction;
 import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 
@@ -231,6 +232,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 		private final ToIntFunction<long[]> source;
 		private final LmdbCompactLiteralPostings.RankedBatches ranks;
 		private final LmdbLiteralRanks corrections;
+		private int lanes;
 
 		ResolvedPostingRuns(ToIntFunction<long[]> source, LmdbCompactLiteralPostings.RankedBatches ranks,
 				LmdbLiteralRanks corrections) {
@@ -242,7 +244,23 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 		@Override
 		public int applyAsInt(long[] ids) {
 			checkOpen();
-			return source.applyAsInt(ids);
+			lanes = 0;
+			lanes = source.applyAsInt(ids);
+			return lanes;
+		}
+
+		@Override
+		public IntToLongFunction borrowLaneLookup() {
+			checkOpen();
+			// Only compact streams carry ranks aligned with the current batch. The
+			// immutable decoded lookup numbers handles from one, independently of page cuts.
+			if (ranks == null) {
+				return null;
+			}
+			return lane -> {
+				checkOpen();
+				return ranks.rank(Objects.checkIndex(lane, lanes)) + 1L;
+			};
 		}
 
 		@Override

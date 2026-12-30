@@ -95,6 +95,20 @@ class LmdbDecodedCompactRanksTest {
 				assertThat(view).isInstanceOf(LmdbDecodedNativeAdjacency.class);
 				checkPositions(view, positions);
 				checkLanguage(connection);
+				var limited = (SailTupleQuery) connection.prepareTupleQuery(
+						"SELECT ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'msø')) } LIMIT 1");
+				limited.setForcedLmdbExecutionStrategy("nestedLoop");
+				limited.setLmdbResultCacheRequested(false);
+				try (var result = limited.evaluate()) {
+					assertThat(result.stream().map(row -> row.getValue("o").stringValue())).singleElement()
+							.asString()
+							.startsWith("Tromsø-");
+				}
+				var explanation = limited.explain(Explanation.Level.Telemetry);
+				assertThat(explanation.toString()).contains("LEXICAL_CANDIDATES");
+				assertThat(explanation.toGenericPlanNode().getLongMetricActual("lexicalResolvedHandlesActual"))
+						.as("LIMIT consumes just the first decoded rank")
+						.isOne();
 				var warm = spy((LmdbDecodedNativeAdjacency) view);
 				checkResolved(warm, view);
 				var telemetry = new LmdbPostingTelemetry();
@@ -143,7 +157,11 @@ class LmdbDecodedCompactRanksTest {
 				}
 				verify(warm, never()).find(anyLong());
 				var stream = (ResolvedLexicalBatches) warm.lexicalCandidateBatches("msø", false, null);
+				var borrowed = stream.borrowLaneLookup();
+				assertThat(borrowed).isNotNull();
+				assertThat(stream.applyAsInt(new long[4096])).isPositive();
 				warm.close();
+				assertThatThrownBy(() -> borrowed.applyAsLong(0)).isInstanceOf(IllegalStateException.class);
 				assertThatThrownBy(() -> warm.lexicalPositionOfRun(1)).isInstanceOf(IllegalStateException.class);
 				assertThatThrownBy(() -> stream.readResolved(new long[1], new long[1]))
 						.isInstanceOf(IllegalStateException.class);
@@ -221,15 +239,21 @@ class LmdbDecodedCompactRanksTest {
 		var resolved = (ResolvedLexicalBatches) stream;
 		long[] ids = new long[4096];
 		long[] handles = new long[4096];
+		var lazy = resolved.borrowLaneLookup();
+		assertThat(lazy).isNotNull();
+		assertThatThrownBy(() -> lazy.applyAsLong(0)).isInstanceOf(IndexOutOfBoundsException.class);
 		assertThat(priced.applyAsInt(ids)).isOne();
+		assertThat(lazy.applyAsLong(0)).isEqualTo(oracle.find(ids[0]));
 		long previous = oracle.find(ids[0]);
 		long weight = oracle.size(previous);
 		demand.size = Integer.MAX_VALUE;
 		for (int expected : new int[] { 4096, 2, 0 }) {
 			assertThat(resolved.readResolved(ids, handles)).isEqualTo(expected);
 			assertThat(resolved.mergedHandles()).isZero();
+			assertThatThrownBy(() -> lazy.applyAsLong(expected)).isInstanceOf(IndexOutOfBoundsException.class);
 			for (int i = 0; i < expected; i++) {
 				long token = handles[i];
+				assertThat(lazy.applyAsLong(i)).isEqualTo(token);
 				assertThat(token).isGreaterThan(previous).isEqualTo(oracle.find(ids[i]));
 				assertThat(oracle.keyAt(token - 1)).isEqualTo(ids[i]);
 				weight += oracle.size(token);
