@@ -657,7 +657,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		private final int rows;
 		private final LmdbNativeLexicalCandidates.NeedleValues.Search search;
 		private long last = UNKNOWN;
-		private int attempts;
+		private int unproductiveBudget = 64;
+		private long rejectsAtOpen;
 		private long[] ids;
 		private long probes;
 		private long rejects;
@@ -695,15 +696,21 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		private void rebind(long needle) {
 			last = needle;
 			if (ids != null) {
+				// Charge short or ineffective runs against the setup budget. A completed
+				// run that saved a full batch of evaluations pays for its own opening.
+				if (rejects - rejectsAtOpen >= 256) {
+					unproductiveBudget++;
+				}
 				long bytes = arrayBytes(ids.length, Long.BYTES);
 				ids = null;
 				memory.release(bytes);
 			}
 			long workspace = LmdbNativeLexicalCandidates.Union.BYTES;
-			if (attempts >= 64 || !memory.tryGrowIfAvailable(workspace)) {
+			if (unproductiveBudget == 0 || !memory.tryGrowIfAvailable(workspace)) {
 				return;
 			}
-			attempts++;
+			unproductiveBudget--;
+			rejectsAtOpen = rejects;
 			long retained = 0;
 			try {
 				scratch.cursorCancellation().checkpointNow();

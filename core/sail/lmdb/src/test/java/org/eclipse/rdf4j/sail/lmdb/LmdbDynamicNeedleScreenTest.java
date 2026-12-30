@@ -107,6 +107,75 @@ class LmdbDynamicNeedleScreenTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void sustainedSearchesKeepScreeningAfterManyRebindings(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory,
+				MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		int requests = 68;
+		try (var reference = oracle.getConnection(); var writer = repo.getConnection()) {
+			for (var db : List.of(reference, writer)) {
+				db.begin();
+				for (int i = 0; i < 2 * DECOYS; i++) {
+					db.add(SUBJECT, LABEL, VF.createLiteral("decoy-" + i, "en"));
+				}
+				for (int i = 0; i < requests; i++) {
+					String needle = "ford" + (char) ('a' + i / 26) + (char) ('a' + i % 26);
+					db.add(SUBJECT, SEARCH, VF.createLiteral(needle));
+					db.add(SUBJECT, LABEL, VF.createLiteral(needle, "en"));
+					var tiny = VF.createIRI("urn:tiny:" + i);
+					db.add(tiny, OTHER, VF.createLiteral(needle));
+					db.add(tiny, LABEL, VF.createLiteral(needle, "en"));
+				}
+				db.commit();
+			}
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			String text = "SELECT * WHERE { ?s <urn:search> ?needle . ?s <urn:label> ?o . "
+					+ "FILTER(CONTAINS(LCASE(STR(?o)), ?needle)) }";
+			var expected = reference.prepareTupleQuery(text);
+			expected.setIncludeInferred(false);
+			try (var rows = expected.evaluate()) {
+				var truth = QueryResults.asList(rows);
+				assertThat(truth).hasSize(requests);
+				for (String route : List.of("irKernel", "irKernelInterpreted", "factorizedRows")) {
+					long baseline = LmdbQueryMemoryManager.process().usedBytes();
+					var actual = (SailTupleQuery) writer.prepareTupleQuery(text);
+					actual.setIncludeInferred(false);
+					actual.setLmdbResultCacheRequested(false);
+					actual.setForcedLmdbExecutionStrategy(route);
+					try (var results = actual.evaluate()) {
+						assertThat(QueryResults.asList(results)).as(route).containsExactlyInAnyOrderElementsOf(truth);
+					}
+					var root = actual.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
+					assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isEqualTo(requests);
+					assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(route).isLessThan(DECOYS);
+				}
+				// The same predicate's mean degree looks large, but every requested subject
+				// has just one label. These screens cannot pay for more openings.
+				for (String route : List.of("irKernel", "irKernelInterpreted")) {
+					var actual = (SailTupleQuery) writer.prepareTupleQuery(text.replace("urn:search", "urn:other"));
+					actual.setIncludeInferred(false);
+					actual.setLmdbResultCacheRequested(false);
+					actual.setForcedLmdbExecutionStrategy(route);
+					try (var results = actual.evaluate()) {
+						assertThat(QueryResults.asList(results)).hasSize(requests);
+					}
+					var root = actual.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isLessThanOrEqualTo(64);
+					assertThat(work(root, "lexicalPostingRejectsActual")).as(route).isZero();
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private static void cancel(RepositoryConnection writer, String text, String route) {
 		var query = (SailTupleQuery) writer.prepareTupleQuery(text);
 		query.setIncludeInferred(false);
