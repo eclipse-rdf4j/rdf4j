@@ -40,6 +40,41 @@ class LmdbHybridIndexedOverlayTest {
 	private static final String NEEDLE = "helmet";
 
 	@Test
+	void replacementTranslatesSurvivorsAndPrefersFreshRowsWithoutMutatingPinnedPostings() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var refused = new LmdbAdjacencyMemoryAccount(1);
+		var changes = mock(LmdbLexicalChanges.class);
+		when(changes.exceptionCount()).thenReturn(4);
+		when(changes.keyAt(0)).thenReturn(id(1));
+		when(changes.keyAt(1)).thenReturn(id(2));
+		when(changes.keyAt(2)).thenReturn(id(5));
+		when(changes.keyAt(3)).thenReturn(id(7));
+		try (var prior = LmdbCompactLiteralPostings.create(account, 4);
+				var next = LmdbCompactLiteralPostings.create(account, 4)) {
+			assertThat(prior.add(id(1), "abc".toCharArray(), 3)).isTrue();
+			assertThat(prior.add(id(3), "def".toCharArray(), 3)).isTrue();
+			assertThat(prior.add(id(5), "ghi".toCharArray(), 3)).isTrue();
+			assertThat(prior.add(id(7), "jkl".toCharArray(), 3)).isTrue();
+			assertThat(prior.seal()).isTrue();
+			assertThat(next.add(id(2), "mno".toCharArray(), 3)).isTrue();
+			assertThat(next.add(id(5), "pqr".toCharArray(), 3)).isTrue();
+			assertThat(next.completeCorrections(prior, changes, refused)).isFalse();
+			assertThat(refused.totalChargedBytes()).isZero();
+			assertThat(next.completeCorrections(prior, changes, account)).isTrue();
+			assertThat(next.seal()).isTrue();
+			assertThat(next.candidates("abc", false)).containsExactly(id(1));
+			assertThat(next.candidates("def", false)).isEmpty();
+			assertThat(next.candidates("ghi", false)).isEmpty();
+			assertThat(next.candidates("jkl", false)).containsExactly(id(7));
+			assertThat(next.candidates("mno", false)).containsExactly(id(2));
+			assertThat(next.candidates("pqr", false)).containsExactly(id(5));
+			assertThat(prior.candidates("ghi", false)).containsExactly(id(5));
+			assertThat(prior.candidates("def", false)).containsExactly(id(3));
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void historicalReplacementsOverrideIndexedMissesWithoutScanningEveryCorrection() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		try (var pages = LmdbPageSummaries.create(1, account);

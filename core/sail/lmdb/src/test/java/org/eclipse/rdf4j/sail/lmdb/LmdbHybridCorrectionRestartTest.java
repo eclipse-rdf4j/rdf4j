@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -52,7 +53,16 @@ class LmdbHybridCorrectionRestartTest {
 
 	@Test
 	void largeCorrectionIndexSurvivesTwoCleanReopens(@TempDir File directory) throws Exception {
-		seed(directory);
+		checkReopens(directory, false);
+	}
+
+	@Test
+	void joinedRequestsUseCorrectionsAcrossTwoCleanReopens(@TempDir File directory) throws Exception {
+		checkReopens(directory, true);
+	}
+
+	private static void checkReopens(File directory, boolean joined) throws Exception {
+		seed(directory, joined);
 		var image = directory.toPath().resolve("adjacency.snapshot");
 		for (int open = 0; open < 3; open++) {
 			var store = new LmdbStore(directory,
@@ -108,13 +118,20 @@ class LmdbHybridCorrectionRestartTest {
 				checkRows(writer, phase, List.of(SURVIVOR, LAST));
 				checkRows(writer, phase + " union", List.of(SURVIVOR, LAST),
 						"CONTAINS(STR(?o), 'survivor') || CONTAINS(STR(?o), 'helmet-new')");
-				for (String route : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
-					checkWildcard(writer, phase, route);
+				if (joined) {
+					checkJoinedRequests(writer, phase, LAST, 3);
+				} else {
+					for (String route : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
+						checkWildcard(writer, phase, route);
+					}
+					checkValues(writer, phase);
+					checkNeedles(writer, phase);
 				}
-				checkValues(writer, phase);
-				checkNeedles(writer, phase);
 				assertThat(plane.correctionIndex).as(phase).isNotNull();
 				assertThat(owner.hasCompactPostings()).as(phase).isTrue();
+				if (joined && open == 2) {
+					checkReplacement(repo, writer, direct);
+				}
 			} finally {
 				repo.shutDown();
 			}
@@ -218,10 +235,83 @@ class LmdbHybridCorrectionRestartTest {
 		}
 	}
 
-	private static void seed(File directory) {
+	private static void checkReplacement(SailRepository repo, RepositoryConnection writer,
+			LmdbDirectAdjacencyStore direct) throws Exception {
+		var replacement = VF.createLiteral("Helmet-replacement", "no");
+		direct.eagerFoldingForTest(false);
+		long revision = direct.publishedStateForTest().baseRevision();
+		try (var reader = repo.getConnection()) {
+			reader.begin(IsolationLevels.SNAPSHOT);
+			assertThat(reader.hasStatement(RDF.LIST, RDF.VALUE, LAST, false)).isTrue();
+			writer.begin();
+			writer.remove(RDF.LIST, RDF.VALUE, LAST);
+			writer.add(RDF.LIST, RDF.VALUE, replacement);
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision);
+			// At most two touched IDs per term. The old hit already belongs to the helmet list.
+			checkJoinedRequests(writer, "overlay", replacement, 8);
+			checkJoinedRequests(reader, "pinned before fold", LAST, 3);
+			direct.consolidateNowForTest();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision + 1);
+			checkJoinedRequests(writer, "refolded", replacement, 8);
+			checkJoinedRequests(reader, "pinned after fold", LAST, 3);
+			reader.rollback();
+		}
+	}
+
+	private static void checkJoinedRequests(RepositoryConnection writer, String phase, Literal latest, int ceiling) {
+		String where = " WHERE { ?request <urn:search> ?needle . ?s <" + RDF.VALUE
+				+ "> ?o FILTER(CONTAINS(LCASE(STR(?o)), ?needle)) }";
+		var select = (SailTupleQuery) writer.prepareTupleQuery("SELECT ?request ?needle ?s ?o" + where);
+		var count = (SailTupleQuery) writer.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
+		var grouped = (SailTupleQuery) writer.prepareTupleQuery("SELECT ?request (COUNT(*) AS ?n)" + where
+				+ " GROUP BY ?request");
+		var queries = List.of(select, count, grouped);
+		for (var query : queries) {
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+		}
+		var helmet = VF.createLiteral("helmet");
+		try (var rows = select.evaluate()) {
+			assertThat(rows.stream()
+					.map(r -> List.of(r.getValue("request"), r.getValue("needle"),
+							r.getValue("s"), r.getValue("o")))
+					.toList()).containsExactlyInAnyOrder(
+							List.of(RDF.BAG, helmet, RDF.BAG, SURVIVOR), List.of(RDF.BAG, helmet, RDF.LIST, latest),
+							List.of(RDF.SEQ, helmet, RDF.BAG, SURVIVOR), List.of(RDF.SEQ, helmet, RDF.LIST, latest),
+							List.of(RDF.LIST, VF.createLiteral("survivor"), RDF.BAG, SURVIVOR));
+		}
+		try (var rows = count.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo("5");
+			assertThat(rows.hasNext()).isFalse();
+		}
+		try (var rows = grouped.evaluate()) {
+			assertThat(rows.stream()
+					.map(r -> List.of(r.getValue("request").stringValue(), r.getValue("n").stringValue()))
+					.toList()).containsExactlyInAnyOrder(List.of(RDF.BAG.stringValue(), "2"),
+							List.of(RDF.SEQ.stringValue(), "2"), List.of(RDF.LIST.stringValue(), "1"));
+		}
+		for (var query : queries) {
+			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(root, "lexicalCandidateScansActual"))
+					.as("%s joined query %s", phase, queries.indexOf(query))
+					.isEqualTo(3);
+			assertThat(work(root, "lexicalCandidateIdsActual")).as(phase).isBetween(3L, (long) ceiling);
+		}
+	}
+
+	private static void seed(File directory, boolean joined) {
 		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
 		try (var writer = seed.getConnection()) {
 			writer.begin();
+			if (joined) {
+				var search = VF.createIRI("urn:search");
+				writer.add(RDF.BAG, search, VF.createLiteral("helmet"));
+				writer.add(RDF.SEQ, search, VF.createLiteral("helmet"));
+				writer.add(RDF.LIST, search, VF.createLiteral("survivor"));
+				writer.add(RDF.ALT, search, VF.createLiteral("zzz"));
+			}
 			writer.add(RDF.BAG, RDF.VALUE, SURVIVOR);
 			writer.add(RDF.LIST, RDF.TYPE, SURVIVOR);
 			for (int i = 1; i < STABLE; i++) {

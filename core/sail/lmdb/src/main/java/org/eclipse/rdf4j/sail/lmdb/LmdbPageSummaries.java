@@ -3171,13 +3171,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 				// A fold worker exists only for a pinned head dictionary. Capture large
 				// insertions as the ordinary page reducer decodes them, never by rereading
 				// the dictionary. A missing page or an unsupported ID prevents sealing.
+				boolean initial = source.changes == null
+						&& domain.keyCount() - before.keyCount() > LmdbLexicalChanges.BATCH_SIZE;
+				boolean refresh = source.correctionIndex != null && prefix.generationCount() == 1
+						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
+						&& !prefix.preservesRowKeys(next.baseRevision(), direction, predicate);
 				if (worker != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-						&& source.changes == null
-						&& domain.keyCount() - before.keyCount() > LmdbLexicalChanges.BATCH_SIZE) {
+						&& (initial || refresh)) {
 					prepared = true;
 					target.changes = LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
-					if (target.changes != null && LmdbCompactLiteralPostings.canOffer(account,
-							target.changes.exceptionCount())) {
+					if (target.changes != null && target.changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE
+							&& !target.changes.appendsTo(source.changes) && LmdbCompactLiteralPostings.canOffer(account,
+									target.changes.exceptionCount())) {
 						target.correctionIndex = LmdbCompactLiteralPostings.create(account,
 								target.changes.exceptionCount());
 						if (target.correctionIndex != null) {
@@ -3199,7 +3204,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 			merger.fill(source == null ? 0 : source.pages, target.pages);
 			if (target.correctionIndex != null) {
 				worker.captureCorrections(null);
-				if (!worker.unavailable() && !worker.stopped() && target.correctionIndex.seal()) {
+				if (!worker.unavailable() && !worker.stopped()
+						&& (source.correctionIndex == null || target.correctionIndex.completeCorrections(
+								source.correctionIndex, target.changes, account))
+						&& target.correctionIndex.seal()) {
 					target.bytes += target.correctionIndex.bytes();
 					bytes += target.correctionIndex.bytes();
 				} else {

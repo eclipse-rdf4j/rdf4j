@@ -508,6 +508,78 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 	}
 
+	// A single dictionary revision preserves the identity of surviving roots.
+	// Prefer the freshly decoded rows. Fill holes only from the pinned index,
+	// translating its ranks into the new sorted exception set before sealing.
+	boolean completeCorrections(LmdbCompactLiteralPostings prior, LmdbLexicalChanges changes,
+			LmdbAdjacencyMemoryAccount account) {
+		if (sealed || !prior.sealed || slab != null || domainKeys != changes.exceptionCount()
+				|| ids.length < domainKeys || ordinalMask < prior.ordinalMask) {
+			return false;
+		}
+		try (var scratch = account.tryChargeSearch(32L + (long) (roots + prior.roots) * Integer.BYTES)) {
+			if (scratch == null) {
+				return false;
+			}
+			int[] ranks = new int[roots + prior.roots];
+			int fresh = roots - 1;
+			int old = prior.roots - 1;
+			for (int rank = domainKeys - 1; rank >= 0; rank--) {
+				if ((rank & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+					return false;
+				}
+				long id = changes.keyAt(rank);
+				if (rank + 1 < domainKeys && ids[rank + 1] <= id) {
+					return false;
+				}
+				if (fresh >= 0 && ids[fresh] > id) {
+					return false;
+				}
+				if (fresh >= 0 && ids[fresh] == id) {
+					ranks[fresh--] = rank;
+				} else {
+					while (old >= 0 && prior.ids[old] > id) {
+						old--;
+					}
+					if (old < 0 || prior.ids[old] != id || fresh >= rank) {
+						return false;
+					}
+					ranks[roots + old--] = rank + 1;
+					dictionaryBacked |= ValueIds.isLiteralReference(id);
+				}
+				ids[rank] = id;
+			}
+			if (fresh >= 0) {
+				return false;
+			}
+			for (int i = 0; i < used; i++) {
+				if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+					return false;
+				}
+				entries[i] = (entries[i] & ~ordinalMask) | ranks[entries[i] & ordinalMask];
+			}
+			int group = 0;
+			for (int i = 0; i < prior.used; i++) {
+				if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+					return false;
+				}
+				if (prior.packed != null && group + 1 < prior.features && (int) prior.packed[group + 1] == i) {
+					group++;
+				}
+				int mapped = ranks[roots + prior.rankAt(i)];
+				if (mapped != 0) {
+					if (used == entries.length && !grow()) {
+						return false;
+					}
+					int feature = prior.packed == null ? prior.entries[i] : (int) (prior.packed[group] >>> 32);
+					entries[used++] = (feature & ~ordinalMask) | (mapped - 1);
+				}
+			}
+			roots = domainKeys;
+			return true;
+		}
+	}
+
 	boolean seal() {
 		return seal(0);
 	}
