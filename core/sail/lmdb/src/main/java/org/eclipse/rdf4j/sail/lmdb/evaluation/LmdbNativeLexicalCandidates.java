@@ -3800,7 +3800,11 @@ final class LmdbNativeLexicalCandidates {
 				}
 				profile = metadata == null ? null : metadata.lexicalPostings(predicate, recipe.needle(), lower);
 			}
-			if (demand.bounded() && (!smallPosting(profile) || !Union.valid(profile))) {
+			// PageCandidates can also drain a priced region stream into one batch. Require
+			// traversal work as well as a result ceiling before comparing full scans below.
+			if (demand.bounded() && (!Union.valid(profile) || profile.maximumIds() > LIMIT
+					|| profile.minimumReads() > 0 && (profile.searchSteps() == 0 || profile.smallListEntries() != 0
+							|| profile.sortUnits() != 0))) {
 				return null;
 			}
 			var setup = LmdbNativeCostVector.builder();
