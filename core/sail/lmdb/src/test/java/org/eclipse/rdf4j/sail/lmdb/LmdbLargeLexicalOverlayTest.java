@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -53,6 +54,15 @@ class LmdbLargeLexicalOverlayTest {
 	@ValueSource(booleans = { false, true })
 	void streamLiveAndSealedCorrectionsAcrossBatchBoundary(boolean overflow, @TempDir File directory)
 			throws Exception {
+		verifyOverlay(overflow, false, directory);
+	}
+
+	@Test
+	void unrelatedWritesPreserveSelectiveCorrectionIndex(@TempDir File directory) throws Exception {
+		verifyOverlay(true, true, directory);
+	}
+
+	private static void verifyOverlay(boolean overflow, boolean unrelated, File directory) throws Exception {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
@@ -116,7 +126,7 @@ class LmdbLargeLexicalOverlayTest {
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 1);
 				check(writer, direct, predicate, Stage.SEALED, BASE, EXTRA);
-				checkIndexedCorrections(writer, direct, predicate, baseBound, false);
+				checkIndexedCorrections(writer, direct, predicate, baseBound, 0);
 				try (var pin = direct.acquire(start + 1); var old = direct.adjacency(pin, predicate, false, true)) {
 					long extra = backing.valueStore().getId(EXTRA);
 					boolean[] stop = { false };
@@ -131,11 +141,27 @@ class LmdbLargeLexicalOverlayTest {
 					assertThatThrownBy(() -> cursor.applyAsInt(batch)).isInstanceOf(CancellationException.class);
 					direct.pauseApplierForTest(true);
 					try {
+						// Replace one label in the final commit. Its two incoming rows and
+						// one outgoing row fill the remaining three directory slots.
+						long revision = start + 2;
+						if (unrelated) {
+							var other = VF.createIRI("urn:other");
+							writer.begin();
+							for (int i = 0; i < LIMIT - 4; i++) {
+								writer.add(ITEM, other, VF.createLiteral("other-" + i));
+							}
+							writer.commit();
+							step(direct, revision++);
+						}
 						writer.begin();
 						writer.remove(ITEM, LABEL, EXTRA);
 						writer.add(ITEM, LABEL, LAST);
 						writer.commit();
-						step(direct, start + 2);
+						step(direct, revision);
+						var state = direct.publishedStateForTest();
+						assertThat(state.baseRevision()).isEqualTo(start + 1);
+						assertThat(state.overlays().latestRowCount()).isEqualTo(unrelated ? LIMIT : 3);
+						checkIndexedCorrections(writer, direct, predicate, baseBound, 3);
 						check(writer, direct, predicate, Stage.SEALED_AND_LIVE, BASE, LAST);
 						var pinned = old.lexicalCandidateBatches("helmet", false, null);
 						assertThat(pinned.applyAsInt(batch)).isOne();
@@ -143,7 +169,6 @@ class LmdbLargeLexicalOverlayTest {
 						assertThat(pinned.applyAsInt(batch)).isOne();
 						assertThat(batch[0]).isEqualTo(backing.valueStore().getId(BASE));
 						assertThat(pinned.applyAsInt(batch)).isZero();
-						checkIndexedCorrections(writer, direct, predicate, baseBound, true);
 						assertThat(old.size(old.find(extra))).isOne();
 						stop[0] = false;
 						assertThat(cursor.applyAsInt(batch)).isOne();
@@ -163,7 +188,8 @@ class LmdbLargeLexicalOverlayTest {
 	}
 
 	private static void checkIndexedCorrections(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
-			long predicate, long baseBound, boolean edited) {
+			long predicate, long baseBound, int relevant) {
+		boolean edited = relevant > 0;
 		var query = (SailTupleQuery) writer.prepareTupleQuery(
 				"SELECT ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'helmet')) }");
 		query.setIncludeInferred(false);
@@ -181,9 +207,8 @@ class LmdbLargeLexicalOverlayTest {
 		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
 			var price = direct.lexicalPostings(pin, predicate, true, "helmet", false);
 			assertThat(price).isNotNull();
-			long overlay = edited ? direct.publishedStateForTest().overlays().latestRowCount() : 0;
-			assertThat(price.maximumIds()).as("base plus one correction and the live directory")
-					.isEqualTo(baseBound + 1 + overlay);
+			assertThat(price.maximumIds()).as("base plus one correction and relevant versions")
+					.isEqualTo(baseBound + 1 + relevant);
 		}
 	}
 

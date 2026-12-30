@@ -448,12 +448,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	private static Incoming incoming(LmdbAdjacencyOverlaySet rows, long predicate, int generations) {
 		boolean historical = generations < rows.generationCount();
 		int total = rows.latestRowCount();
-		if ((historical || total > BATCH_SIZE) && generations <= SINGLE_PASS) {
+		// Even one directory batch may consist almost entirely of other predicates.
+		// For this optional shortcut, budget a predicate lookup per generation
+		// and a latest-row lookup per version against one sequential directory walk.
+		boolean optional = !historical && total <= BATCH_SIZE;
+		int limit = optional ? total / Integer.SIZE - generations : SINGLE_PASS;
+		if (generations <= SINGLE_PASS && (!optional || total > SINGLE_PASS && limit > 0)) {
 			int versions = 0;
 			for (int i = 0; i < generations; i++) {
 				var generation = rows.generation(i);
 				if (generation.hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
-					if (generation.rowCount() > SINGLE_PASS - versions) {
+					if (generation.rowCount() > limit - versions) {
 						versions = 0;
 						break;
 					}
@@ -518,8 +523,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	static LexicalPostingProfile profile(Plane source, LmdbAdjacencyOverlaySet rows, int generations, long predicate,
 			String needle, boolean lower) {
-		if (rows == null || generations == rows.generationCount() && rows.latestRowCount() <= BATCH_SIZE) {
-			return profile(source, rows == null ? 0 : rows.latestRowCount(), needle, lower);
+		if (rows == null) {
+			return profile(source, 0, needle, lower);
 		}
 		var incoming = incoming(rows, predicate, generations);
 		if (incoming == null) {

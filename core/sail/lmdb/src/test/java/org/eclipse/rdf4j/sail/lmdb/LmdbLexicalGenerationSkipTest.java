@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowNode;
@@ -174,16 +175,28 @@ class LmdbLexicalGenerationSkipTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "false")
 	void latestAvlTombstoneReplacesOnePriorCorrection() {
-		checkLatestReplacement();
+		checkLatestReplacement(10_000);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "true")
 	void latestRadixTombstoneReplacesOnePriorCorrection() {
-		checkLatestReplacement();
+		checkLatestReplacement(10_000);
 	}
 
-	private static void checkLatestReplacement() {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "false")
+	void singleBatchAvlSkipsUnrelatedRows() {
+		checkLatestReplacement(4094);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "true")
+	void singleBatchRadixSkipsUnrelatedRows() {
+		checkLatestReplacement(4094);
+	}
+
+	private static void checkLatestReplacement(int unrelated) {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		try (var arena = new LmdbAdjacencyArena(4096);
 				var catalog = LmdbAdjacencyArenaCatalog.of(arena);
@@ -206,10 +219,9 @@ class LmdbLexicalGenerationSkipTest {
 			var latest = incoming(1, 4097);
 			when(latest.revision()).thenReturn(4L);
 			when(latest.tombstoneAt(0)).thenReturn(true);
-			var rows = overlays(arena, old, tombstones(account, catalog, 3, PREDICATE + 1, 10_000), latest);
+			var rows = overlays(arena, old, tombstones(account, catalog, 3, PREDICATE + 1, unrelated), latest);
 			try {
-				assertThat(rows.latestRowCount()).isEqualTo(10_002);
-				checkPrice(source, rows);
+				assertThat(rows.latestRowCount()).isEqualTo(unrelated + 2);
 				// Only the first generation is visible. The later replacement
 				// must not suppress key 1 or supply a second 4097.
 				var price = LmdbLexicalChanges.profile(pinned, rows, 1, PREDICATE, "helmet", true);
@@ -227,12 +239,16 @@ class LmdbLexicalGenerationSkipTest {
 				current.changes = LmdbLexicalChanges.fold(pinned, rows, PREDICATE, account);
 				assertThat(current.changes).isNotNull();
 				var ids = new long[4096];
-				for (var cursor : List.of(LmdbLexicalChanges.batches(pinned, rows, PREDICATE, "helmet", true, null),
+				var polls = new AtomicInteger();
+				for (var cursor : List.of(
+						LmdbLexicalChanges.batches(pinned, rows, PREDICATE, "helmet", true, polls::incrementAndGet),
 						LmdbLexicalChanges.batches(current, null, PREDICATE, "helmet", true, null))) {
 					assertThat(cursor.applyAsInt(ids)).isEqualTo(4096);
 					assertThat(ids).doesNotContain(id(1)).contains(id(4097)).doesNotHaveDuplicates();
 					assertThat(cursor.applyAsInt(ids)).isZero();
 				}
+				assertThat(polls.get()).as("bounded correction traversal").isBetween(1, 64);
+				checkPrice(source, rows);
 				var original = LmdbLexicalChanges.batches(pinned, null, PREDICATE, "helmet", true, null);
 				assertThat(original.applyAsInt(ids)).isEqualTo(4096);
 				assertThat(ids).contains(id(1)).doesNotContain(id(4097));
@@ -263,6 +279,7 @@ class LmdbLexicalGenerationSkipTest {
 			var profile = store.lexicalPostings(head, PREDICATE, true, "helmet", true);
 			assertThat(profile).isNotNull()
 					.isEqualTo(LmdbLexicalChanges.profile(source, rows, PREDICATE, "helmet", true));
+			assertThat(profile.maximumIds()).as("base hit plus four relevant versions").isEqualTo(5);
 			// A generation straddling the cutoff cannot be split safely.
 			when(rows.generation(2).firstRevision()).thenReturn(3L);
 			assertThat(store.lexicalPostings(historical, PREDICATE, true, "helmet", true)).isNull();
