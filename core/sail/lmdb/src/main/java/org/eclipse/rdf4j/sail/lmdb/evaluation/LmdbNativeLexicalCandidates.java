@@ -1746,7 +1746,7 @@ final class LmdbNativeLexicalCandidates {
 	private boolean checkedBatch;
 	private long languageKey;
 	private NativeAdjacency.GroupProbe languageGroup;
-	private NativeAdjacency.GroupProbe endpointGroup;
+	private EndpointProof endpoint;
 	private int[] literalProbe;
 	private NativeFoldedProbe foldedProbe;
 	private int size;
@@ -5903,8 +5903,6 @@ final class LmdbNativeLexicalCandidates {
 	// cursor, once per positive run, before any subject or language rejection. This is not a page scan.
 	private static final class ProbeWork {
 		long roots;
-		String endpointMetric;
-		long endpointRejects;
 		long unlocated;
 		long streamFinds;
 		long verified;
@@ -5939,8 +5937,14 @@ final class LmdbNativeLexicalCandidates {
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbePageRunsActual", probes.pageRuns);
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbePageTransitionsActual", probes.transitions);
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbeValuesVerifiedActual", probes.verified);
-			if (probes.endpointMetric != null) {
-				LmdbNativeExplain.addObservedMetric(target, probes.endpointMetric, probes.endpointRejects);
+			if (endpoint != null) {
+				boolean prefix = endpoint.edge.field() == NativeAdjacency.GroupField.PREFIX;
+				if (endpoint.group != null) {
+					LmdbNativeExplain.addObservedMetric(target, prefix ? "lexicalGroupPrefixRejectedRootsActual"
+							: "lexicalGroupSuffixRejectedRootsActual", endpoint.groupRejects);
+				}
+				LmdbNativeExplain.addObservedMetric(target, prefix ? "lexicalPagePrefixRejectedRootsActual"
+						: "lexicalPageSuffixRejectedRootsActual", endpoint.pageRejects);
 			}
 		}
 	}
@@ -5954,6 +5958,40 @@ final class LmdbNativeLexicalCandidates {
 		return advance(view, row, slot, filter, subjectCheck, requiredObject, 1);
 	}
 
+	// Posting order may revisit a page. Cache only the last decision on this pinned cursor.
+	private static final class EndpointProof {
+		final LmdbNativePagePredicate.Endpoint edge;
+		final NativeAdjacency.GroupProbe group;
+		private final long[] bounds = new long[12];
+		private long previous = -1;
+		private boolean groupMiss;
+		private boolean pageMiss;
+		long groupRejects;
+		long pageRejects;
+
+		EndpointProof(NativeAdjacency view, LmdbNativePagePredicate.Endpoint edge) {
+			this.edge = edge;
+			group = edge.groupProbe(view);
+		}
+
+		boolean excludes(NativeAdjacency view, long page) {
+			if (page != previous) {
+				previous = page;
+				groupMiss = group != null && group.gap(page, 1) > 0;
+				// Some providers supply only the basic five words. Do not inherit a previous
+				// page's character-mask certificate. A positive bound never replaces FILTER.
+				bounds[6] = 0;
+				pageMiss = !groupMiss && view.readLexicalBounds(page, bounds) && edge.evaluate(bounds, null) < 0;
+			}
+			if (groupMiss) {
+				groupRejects++;
+			} else if (pageMiss) {
+				pageRejects++;
+			}
+			return groupMiss || pageMiss;
+		}
+	}
+
 	// The posting recipe is a containment test even for STRSTARTS and STRENDS. Recover the
 	// necessary edge from the exact filter once per cursor, never from a chosen posting or OR arm.
 	private void bindEndpoint(NativeAdjacency view, int slot, NativeBooleanFilter filter) {
@@ -5965,12 +6003,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 		var predicate = LmdbNativePagePredicate.compile(call, plan.frozenSlotResolver(), slot);
 		if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Endpoint edge) {
-			endpointGroup = edge.groupProbe(view);
-			if (endpointGroup != null && probes != null) {
-				probes.endpointMetric = edge.field() == NativeAdjacency.GroupField.PREFIX
-						? "lexicalGroupPrefixRejectedRootsActual"
-						: "lexicalGroupSuffixRejectedRootsActual";
-			}
+			endpoint = new EndpointProof(view, edge);
 		}
 	}
 
@@ -6068,7 +6101,7 @@ final class LmdbNativeLexicalCandidates {
 			if (probes != null) {
 				probes.visit(view.rootPageToken(handles[index]));
 			}
-			long position = languageKey != 0 || languageGroup != null || endpointGroup != null
+			long position = languageKey != 0 || languageGroup != null || endpoint != null
 					|| foldedProbe != null || literalProbe != null
 							? view.lexicalPositionOfRun(handles[index])
 							: -1L;
@@ -6079,10 +6112,7 @@ final class LmdbNativeLexicalCandidates {
 					continue;
 				}
 			}
-			boolean endpointMiss = endpointGroup != null && position >= 0 && endpointGroup.gap(position >>> 32, 1) > 0;
-			if (endpointMiss && probes != null) {
-				probes.endpointRejects++;
-			}
+			boolean endpointMiss = endpoint != null && position >= 0 && endpoint.excludes(view, position >>> 32);
 			boolean excluded = endpointMiss || excludesPosition(view, position);
 			boolean languageMiss = false;
 			if (!excluded && (languageKey != 0 || languageGroup != null)) {

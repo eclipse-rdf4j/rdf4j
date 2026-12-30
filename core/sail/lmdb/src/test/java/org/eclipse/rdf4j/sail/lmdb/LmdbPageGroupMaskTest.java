@@ -38,6 +38,12 @@ class LmdbPageGroupMaskTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void regionalLanguageRejectsMixedGroupButKeepsShortTail(@TempDir File dir) throws Exception {
+		check(dir, "Language", "LANG(?o) = 'fr-ca'", "fr-ca", false);
+	}
+
+	@Test
 	void datatypeRejectsMixedGroupButKeepsShortTail(@TempDir File dir) throws Exception {
 		check(dir, "Datatype", "DATATYPE(?o) = <http://www.w3.org/2001/XMLSchema#string>");
 	}
@@ -57,7 +63,18 @@ class LmdbPageGroupMaskTest {
 		check(dir, "Union", "LANG(?o) = 'fr' || DATATYPE(?o) = <http://www.w3.org/2001/XMLSchema#string>");
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void repeatedRegionalLanguageRootsUseBothKernelTiers(@TempDir File dir) throws Exception {
+		check(dir, "Language", "LANG(?o) = 'fr-ca'", "fr-ca", true);
+	}
+
 	private static void check(File dir, String field, String condition) throws Exception {
+		check(dir, field, condition, "fr", false);
+	}
+
+	private static void check(File dir, String field, String condition, String hitTag, boolean repeated)
+			throws Exception {
 		var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
 		var expected = new HashSet<IRI>();
 		try (var connection = seed.getConnection()) {
@@ -69,7 +86,7 @@ class LmdbPageGroupMaskTest {
 				for (int i = 0; i < 1024; i++) {
 					int id = block * 1024 + i;
 					var subject = vf.createIRI("urn:s:" + id);
-					String tag = block == DECOY_BATCHES ? "fr" : i % 2 == 0 ? "en" : "it";
+					String tag = block == DECOY_BATCHES ? hitTag : i % 2 == 0 ? "en" : "it";
 					String text = block == DECOY_BATCHES ? "abcd" + id + "abcd" : "abce" + id + "abcd-abcc";
 					var value = switch (field) {
 					case "Union" -> block == DECOY_BATCHES && i % 2 == 0
@@ -80,6 +97,13 @@ class LmdbPageGroupMaskTest {
 					default -> vf.createLiteral(text);
 					};
 					connection.add(subject, label, value);
+					if (repeated && i % 16 == 0) {
+						var other = vf.createIRI("urn:other:" + id);
+						connection.add(other, label, value);
+						if (block == DECOY_BATCHES) {
+							expected.add(other);
+						}
+					}
 					if (block == DECOY_BATCHES) {
 						expected.add(subject);
 					}
@@ -108,19 +132,6 @@ class LmdbPageGroupMaskTest {
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 					assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
 				}
-				var query = (SailTupleQuery) connection.prepareTupleQuery(
-						"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(" + condition + ") }");
-				query.setLmdbResultCacheRequested(false);
-				if (field.equals("Union")) {
-					query.setForcedLmdbExecutionStrategy("batch");
-				}
-				try (var rows = query.evaluate()) {
-					assertThat(rows.stream().map(row -> (IRI) row.getValue("s")))
-							.containsExactlyInAnyOrderElementsOf(expected);
-				}
-				var execution = query.explain(Explanation.Level.Telemetry);
-				assertThat(execution.toString()).contains("direction=object-to-subject");
-				var metrics = execution.toGenericPlanNode();
 				// Parallel range cuts can leave short shards. Calculate the exact number of
 				// skippable pages from CSF boundaries independently of lexical metadata.
 				var domain = base.keyDomain(base.bindPredicate(store.getBackingStore().valueStore().getId(label)),
@@ -129,8 +140,36 @@ class LmdbPageGroupMaskTest {
 				long shard = domain.shardStartPage(firstHit);
 				long skipped = shard + ((firstHit - shard) / 64) * 64;
 				assertThat(skipped).isGreaterThanOrEqualTo(64L);
-				assertThat(metrics.getLongMetricActual("lexicalGroup" + field + "SkippedPagesActual"))
-						.isEqualTo(skipped);
+				long remainingRoots = (DECOY_BATCHES + 1) * 1024L;
+				for (long page = 0; page < skipped; page++) {
+					remainingRoots -= domain.pageUniqueRows(page);
+				}
+				String[] strategies = repeated ? new String[] { null, "irKernelInterpreted", "irKernel" }
+						: new String[] { null };
+				for (String strategy : strategies) {
+					var query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(" + condition + ") }");
+					query.setLmdbResultCacheRequested(false);
+					if (strategy != null) {
+						query.setForcedLmdbExecutionStrategy(strategy);
+					} else if (field.equals("Union")) {
+						query.setForcedLmdbExecutionStrategy("batch");
+					}
+					try (var rows = query.evaluate()) {
+						assertThat(rows.stream().map(row -> (IRI) row.getValue("s")))
+								.containsExactlyInAnyOrderElementsOf(expected);
+					}
+					var execution = query.explain(Explanation.Level.Telemetry);
+					assertThat(execution.toString()).contains("direction=object-to-subject");
+					var metrics = execution.toGenericPlanNode();
+					assertThat(metrics.getLongMetricActual("lexicalGroup" + field + "SkippedPagesActual"))
+							.isEqualTo(skipped);
+					if (strategy != null) {
+						assertThat(metrics.getStringMetricActual("nativeExecutionPath")).isEqualTo(strategy);
+						assertThat(metrics.getLongMetricActual("nativeIrValueFilterEvaluationsActual"))
+								.isBetween(1024L, remainingRoots);
+					}
+				}
 			} finally {
 				repo.shutDown();
 			}

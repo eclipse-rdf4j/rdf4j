@@ -493,7 +493,8 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			String tag = languageTag(cmp, slots, slot);
 			if (tag != null) {
 				int code = Language.codeOf(tag);
-				return code < 0 ? null : new LmdbNativePagePredicate(true, new Language(code, tag));
+				// The group mask covers full tags. Only two-letter codes have page weights.
+				return new LmdbNativePagePredicate(code >= 0, new Language(code, tag));
 			}
 			if (literal.getCoreDatatype() == CoreDatatype.XSD.STRING && input(operand, slots, slot)) {
 				return string(cmp.getOperator(), left, literal.getLabel());

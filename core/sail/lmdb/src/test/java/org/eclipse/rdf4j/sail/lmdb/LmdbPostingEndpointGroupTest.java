@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,6 +24,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -35,6 +37,104 @@ class LmdbPostingEndpointGroupTest {
 	private static final String START = "abcd-start-only";
 	private static final String END = "only-ends-abcd";
 	private static final String UPPER = "ABCD-uppercase-ABCD";
+
+	@Test
+	void automaticPostingRejectsInfixPagesWithinMatchingGroups(@TempDir File dir) throws Exception {
+		var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
+		var expected = new ArrayList<String>();
+		try (var c = seed.getConnection()) {
+			var vf = c.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			for (int block = 0; block < 80; block++) {
+				c.begin();
+				for (int i = 0; i < 1024; i++) {
+					int id = block * 1024 + i;
+					boolean hit = block % 4 == 0 && i == 0;
+					// Every full group contains real hits. One decoy page in four shares the
+					// final character, so the suffix test must still verify its candidates.
+					String middle = i % 32 == 0 ? "-Dros-tion-" : "-else-";
+					String text = hit ? "Dros-" + id + "-tion"
+							: "Later-" + id + middle + (block % 4 == 2 ? "n" : "x");
+					var subject = vf.createIRI("urn:s:" + id);
+					c.add(subject, label, vf.createLiteral(text, "en"));
+					if (hit) {
+						expected.add(subject + " " + text);
+					}
+				}
+				c.commit();
+			}
+		} finally {
+			seed.shutDown();
+		}
+		for (boolean restored : List.of(false, true)) {
+			var store = new LmdbStore(dir, MappedPostingFixture.config(true));
+			var repo = new SailRepository(store);
+			try (var c = repo.getConnection()) {
+				var base = awaitBase(store, dir, restored);
+				long predicate = store.getBackingStore().valueStore().getId(c.getValueFactory().createIRI("urn:label"));
+				var domain = base.keyDomain(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				for (String edge : List.of("Prefix", "Suffix")) {
+					String filter = edge.equals("Prefix") ? "STRSTARTS(STR(?o),'Dros')" : "STRENDS(STR(?o),'tion')";
+					var query = (SailTupleQuery) c.prepareTupleQuery(
+							"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(" + filter + ") }");
+					query.setLmdbResultCacheRequested(false);
+					try (var rows = query.evaluate()) {
+						assertThat(rows.stream().map(r -> r.getValue("s") + " " + r.getValue("o").stringValue()))
+								.as(filter)
+								.containsExactlyInAnyOrderElementsOf(expected);
+					}
+					var execution = query.explain(Explanation.Level.Telemetry);
+					assertThat(execution.toString()).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+					var metrics = execution.toGenericPlanNode();
+					long roots = metrics.getLongMetricActual("lexicalProbeRootsActual");
+					long verified = metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual");
+					long groups = metrics.getLongMetricActual("lexicalGroup" + edge + "RejectedRootsActual");
+					assertThat(roots).isGreaterThanOrEqualTo(2048L);
+					assertThat(verified).as(filter).isBetween((long) expected.size(), roots - groups - 512);
+					assertThat(verified).as(filter)
+							.isEqualTo(expectedVerifications(domain,
+									store.getBackingStore().valueStore(), edge.equals("Suffix")));
+					assertThat(metrics.getLongMetricActual("lexicalPage" + edge + "RejectedRootsActual"))
+							.isEqualTo(roots - groups - verified);
+				}
+			} finally {
+				repo.shutDown();
+			}
+		}
+	}
+
+	// Count candidates independently, using the actual CSF cuts and decoded terms. Neither
+	// dictionary insertion order nor a transaction boundary determines a physical page.
+	private static long expectedVerifications(KeyDomain domain, ValueStore values, boolean suffix) throws IOException {
+		long total = 0;
+		int pending = 0;
+		boolean groupHit = false;
+		int ordinal = 0;
+		for (long page = 0; page < domain.pageCount(); page++) {
+			if ((page - domain.shardStartPage(page)) % 64 == 0) {
+				if (groupHit) {
+					total += pending;
+				}
+				groupHit = false;
+				pending = 0;
+			}
+			int end = ordinal + domain.pageUniqueRows(page);
+			int candidates = 0;
+			boolean possible = false;
+			while (ordinal < end) {
+				String text = values.getValue(domain.keyAt(ordinal++)).stringValue();
+				groupHit |= suffix ? text.endsWith("tion") : text.startsWith("Dros");
+				possible |= suffix ? text.endsWith("n") : text.startsWith("D");
+				if (text.contains(suffix ? "tion" : "Dros")) {
+					candidates++;
+				}
+			}
+			if (possible) {
+				pending += candidates;
+			}
+		}
+		return groupHit ? total + pending : total;
+	}
 
 	@Test
 	void infixCandidatesAreRejectedBeforeVerificationOnFreshAndRestoredGroups(@TempDir File dir) throws Exception {
@@ -66,18 +166,7 @@ class LmdbPostingEndpointGroupTest {
 			var store = new LmdbStore(dir, MappedPostingFixture.config(true));
 			var repo = new SailRepository(store);
 			try (var c = repo.getConnection()) {
-				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
-				var direct = store.getBackingStore().directAdjacencyStore();
-				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
-				var base = direct.publishedStateForTest().base();
-				base.awaitLexicalForTest();
-				var image = dir.toPath().resolve("adjacency.snapshot");
-				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
-						&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
-				if (restored) {
-					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
-					assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
-				}
+				awaitBase(store, dir, restored);
 				for (boolean prefix : List.of(true, false)) {
 					String function = prefix ? "STRSTARTS" : "STRENDS";
 					String only = prefix ? START : END;
@@ -88,9 +177,11 @@ class LmdbPostingEndpointGroupTest {
 					long verified = metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual");
 					assertThat(roots).isGreaterThan(4096);
 					assertThat(verified).as(function).isBetween(2L, roots - 4096);
-					String metric = prefix ? "lexicalGroupPrefixRejectedRootsActual"
-							: "lexicalGroupSuffixRejectedRootsActual";
-					assertThat(metrics.getLongMetricActual(metric)).isEqualTo(roots - verified);
+					String edge = prefix ? "Prefix" : "Suffix";
+					long groups = metrics.getLongMetricActual("lexicalGroup" + edge + "RejectedRootsActual");
+					long pages = metrics.getLongMetricActual("lexicalPage" + edge + "RejectedRootsActual");
+					assertThat(groups).isGreaterThanOrEqualTo(4096L);
+					assertThat(groups + pages).isEqualTo(roots - verified);
 					check(c, function + "(LCASE(STR(?o)), 'abcd')", only, UPPER);
 				}
 				var anchored = check(c, "REGEX(STR(?o), '^abcd')", START);
@@ -99,10 +190,39 @@ class LmdbPostingEndpointGroupTest {
 						.isGreaterThanOrEqualTo(4096L);
 				check(c, "REGEX(STR(?o), '^abcd', 'i')", START, UPPER);
 				check(c, "STRSTARTS(STR(?o), 'abcd') || STRENDS(STR(?o), 'ABCD')", START, UPPER);
+				if (restored) {
+					// The old page proof cannot reject mixed values introduced after the checkpoint.
+					var vf = c.getValueFactory();
+					var s = vf.createIRI("urn:s");
+					var p = vf.createIRI("urn:label");
+					c.begin();
+					c.add(s, p, vf.createIRI("abcd:iri-abcd"));
+					c.add(s, p, vf.createLiteral("abcd-typed-abcd", vf.createIRI("urn:custom")));
+					c.add(s, p, vf.createBNode());
+					c.commit();
+					check(c, "STRSTARTS(STR(?o), 'abcd')", START, "abcd:iri-abcd", "abcd-typed-abcd");
+					check(c, "STRENDS(STR(?o), 'abcd')", END, "abcd:iri-abcd", "abcd-typed-abcd");
+				}
 			} finally {
 				repo.shutDown();
 			}
 		}
+	}
+
+	private static LmdbInMemoryAdjacencyIndex awaitBase(LmdbStore store, File dir, boolean restored) throws Exception {
+		assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+		var direct = store.getBackingStore().directAdjacencyStore();
+		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		var base = direct.publishedStateForTest().base();
+		base.awaitLexicalForTest();
+		var image = dir.toPath().resolve("adjacency.snapshot");
+		assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
+				&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
+		if (restored) {
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
+		}
+		return base;
 	}
 
 	private static Explanation check(RepositoryConnection c, String condition, String... extra) {

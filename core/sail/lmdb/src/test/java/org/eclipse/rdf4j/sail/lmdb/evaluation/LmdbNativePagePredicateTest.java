@@ -252,8 +252,12 @@ class LmdbNativePagePredicateTest {
 		assertThat(language.weight(bounds)).isNegative();
 		bounds[11] = 1027L << 32 | 4096;
 		assertThat(language.weight(bounds)).isEqualTo(4);
-		assertThat(compile(new Compare(new Lang(Var.of("v")), new ValueConstant(Values.literal("en-US")),
-				CompareOp.EQ))).isNull();
+		var regional = compile(new Compare(new Lang(Var.of("v")), new ValueConstant(Values.literal("en-US")),
+				CompareOp.EQ));
+		assertThat(regional.requiresLexicalBounds()).isFalse();
+		assertThat(regional.test().evaluate(bounds, null)).isZero();
+		assertThat(((LmdbNativePagePredicate.Language) regional.test()).weight(bounds)).isNegative();
+		assertThat(LmdbNativePagePredicate.Language.membershipKey("en-US", null)).isZero();
 	}
 
 	@Test
