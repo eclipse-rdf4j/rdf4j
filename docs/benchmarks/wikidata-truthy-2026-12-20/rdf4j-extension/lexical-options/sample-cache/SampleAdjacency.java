@@ -77,8 +77,10 @@ final class SampleAdjacency {
 			}
 			answered = System.nanoTime();
 			if (!restore) {
-				// Structural publication can precede the independent lexical and image writers.
+				// The primary descriptor can appear before the posting companion finishes.
 				while (!Files.isRegularFile(db.resolve("adjacency.snapshot.meta"))
+						|| direct.applierStateForTest().base().lexicalActiveForTest()
+						|| !direct.checkpointIdleForTest()
 						|| direct.snapshotMetrics().buildCounterBytes != 0) {
 					if (Thread.interrupted() || System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(timeout)) {
 						throw new IllegalStateException("Writer did not finish");
