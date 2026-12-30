@@ -22,6 +22,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -254,9 +255,13 @@ abstract class LmdbNativeAggregatePlannerBase {
 		}
 		final boolean[] unsafe = { false };
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			private boolean mentionsGuarded(ValueExpr expression) {
+				return !Collections.disjoint(NativeObservedNames.of(expression).names(), guarded);
+			}
+
 			@Override
 			public void meet(Filter node) {
-				if (!java.util.Collections.disjoint(VarNameCollector.process(node.getCondition()), guarded)) {
+				if (mentionsGuarded(node.getCondition())) {
 					unsafe[0] = true;
 				}
 				super.meet(node);
@@ -264,8 +269,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 
 			@Override
 			public void meet(ExtensionElem node) {
-				if (guarded.contains(node.getName())
-						|| !java.util.Collections.disjoint(VarNameCollector.process(node.getExpr()), guarded)) {
+				if (guarded.contains(node.getName()) || mentionsGuarded(node.getExpr())) {
 					unsafe[0] = true;
 				}
 				super.meet(node);
@@ -273,8 +277,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 
 			@Override
 			public void meet(LeftJoin node) {
-				if (node.getCondition() != null && !java.util.Collections
-						.disjoint(VarNameCollector.process(node.getCondition()), guarded)) {
+				if (node.getCondition() != null && mentionsGuarded(node.getCondition())) {
 					unsafe[0] = true;
 				}
 				if (!java.util.Collections.disjoint(node.getRightArg().getBindingNames(), guarded)) {
@@ -501,16 +504,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 	Set<LeftJoin> nonWellDesignedLeftJoins(TupleExpr root) {
 		java.util.Set<LeftJoin> violators = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 		for (LeftJoin leftJoin : candidateLeftJoins(root)) {
-			Set<String> optionalOnly = leftJoinOptionalOnlyNames(leftJoin);
-			if (optionalOnly.isEmpty()) {
-				continue;
-			}
-			Set<String> outside = bindingNamesOutside(root, leftJoin);
-			for (String name : optionalOnly) {
-				if (outside.contains(name)) {
-					violators.add(leftJoin);
-					break;
-				}
+			if (bindsOptionalNameOutside(root, leftJoin, leftJoinOptionalOnlyNames(leftJoin))) {
+				violators.add(leftJoin);
 			}
 		}
 		return violators;
@@ -529,14 +524,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 				continue;
 			}
 			Set<String> optionalOnly = leftJoinOptionalOnlyNames(leftJoin);
-			if (optionalOnly.isEmpty()) {
-				continue;
-			}
-			Set<String> outside = bindingNamesOutside(root, leftJoin);
-			for (String name : optionalOnly) {
-				if (outside.contains(name)) {
-					return null;
-				}
+			if (bindsOptionalNameOutside(root, leftJoin, optionalOnly)) {
+				return null;
 			}
 			allOptionalOnly.addAll(optionalOnly);
 		}
@@ -551,7 +540,9 @@ abstract class LmdbNativeAggregatePlannerBase {
 			public void meet(Filter node) {
 				if (node.getArg() instanceof LeftJoin) {
 					LeftJoin leftJoin = (LeftJoin) node.getArg();
-					Set<String> rightOnly = leftJoinOptionalOnlyNames(leftJoin);
+					// Only a name that the right operand can bind tells a match from a miss.
+					Set<String> rightOnly = NativeObservedNames.of(leftJoin.getRightArg()).names();
+					rightOnly.removeAll(leftJoin.getLeftArg().getBindingNames());
 					NativeExpressionFacts facts = NativeExpressionFacts.of(node.getCondition(),
 							plainAliases(leftJoin.getRightArg()));
 					boolean joinConditionRepeatable = !leftJoin.hasCondition()
@@ -577,14 +568,41 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return leftJoins;
 	}
 
+	/**
+	 * The names that the right operand or the condition mentions and the left operand cannot bind. A name of the
+	 * condition counts too if it is only the column of a VALUES in an EXISTS, where no variable names it.
+	 */
 	static Set<String> leftJoinOptionalOnlyNames(LeftJoin leftJoin) {
-		Set<String> rightNames = bindingAndExtensionNames(leftJoin.getRightArg());
+		Set<String> optionalOnly = bindingAndExtensionNames(leftJoin.getRightArg());
 		if (leftJoin.hasCondition()) {
-			rightNames.addAll(VarNameCollector.process(leftJoin.getCondition()));
+			optionalOnly.addAll(NativeObservedNames.readFromRow(leftJoin.getCondition()));
 		}
-		java.util.HashSet<String> optionalOnly = new java.util.HashSet<>(rightNames);
 		optionalOnly.removeAll(leftJoin.getLeftArg().getBindingNames());
 		return optionalOnly;
+	}
+
+	/**
+	 * The other names that the right operand declares and the left operand cannot bind, such as the columns of a
+	 * VALUES. No variable names them, so the value that a caller binds to one of them is not put in the place of a
+	 * variable either. The left row stays when the VALUES has no row with that value, as in the ordinary evaluator.
+	 * Hence these names are kept apart from {@link #leftJoinOptionalOnlyNames}, which names what a caller's row may not
+	 * show.
+	 */
+	static Set<String> leftJoinDeclaredOnlyNames(LeftJoin leftJoin) {
+		Set<String> declared = NativeObservedNames.of(leftJoin.getRightArg()).names();
+		declared.removeAll(leftJoinOptionalOnlyNames(leftJoin));
+		declared.removeAll(leftJoin.getLeftArg().getBindingNames());
+		return declared;
+	}
+
+	/** Whether another part of the tree binds a name that this OPTIONAL has to hide from its operands. */
+	private static boolean bindsOptionalNameOutside(TupleExpr root, LeftJoin leftJoin, Set<String> optionalOnly) {
+		if (!optionalOnly.isEmpty()
+				&& !Collections.disjoint(bindingNamesOutside(root, leftJoin, true), optionalOnly)) {
+			return true;
+		}
+		Set<String> declared = leftJoinDeclaredOnlyNames(leftJoin);
+		return !declared.isEmpty() && !Collections.disjoint(bindingNamesOutside(root, leftJoin, false), declared);
 	}
 
 	static Set<String> bindingAndExtensionNames(TupleExpr expression) {
@@ -613,7 +631,11 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return aliases;
 	}
 
-	static Set<String> bindingNamesOutside(TupleExpr root, QueryModelNode excluded) {
+	/**
+	 * The names that the tree binds outside {@code excluded}. A variable that an optimizer gave a value is still bound
+	 * by its pattern, and {@code valued} tells whether such a name counts.
+	 */
+	private static Set<String> bindingNamesOutside(TupleExpr root, QueryModelNode excluded, boolean valued) {
 		java.util.HashSet<String> names = new java.util.HashSet<>();
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -627,8 +649,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 			@Override
 			public void meet(StatementPattern node) {
 				for (Var var : node.getVarList()) {
-					// A variable that an optimizer gave a value is still bound by the pattern.
-					if (!var.hasValue() || !var.isConstant()) {
+					if (!var.hasValue() || valued && !var.isConstant()) {
 						names.add(var.getName());
 					}
 				}
@@ -1770,15 +1791,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 			System.err.println("[native-island] " + expr.getClass().getSimpleName() + " " + expr);
 		}
-		Set<String> varNames = bindingAndExtensionNames(expr);
+		Set<String> varNames = NativeObservedNames.of(expr).names();
 		varNames.addAll(names);
-		expr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(BindingSetAssignment values) {
-				// An EXISTS in the island compares the column with the value of the row, though no variable names it.
-				varNames.addAll(values.getBindingNames());
-			}
-		});
 		return new GenericEvalPlan(GenericSubplanDescriptor.create(expr, strategy), expr.getClass().getSimpleName(),
 				outSlots,
 				outNames, varNames, strategy, context, serviceJoinOperand, entrySubstituted(expr));

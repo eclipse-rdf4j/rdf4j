@@ -51,6 +51,7 @@ import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
@@ -358,7 +359,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 
 		static NativeHavingStep pure(QueryEvaluationStep arg, ValueExpr condition, Predicate<BindingSet> predicate) {
-			return new NativeHavingStep(arg, null, condition, Set.copyOf(VarNameCollector.process(condition)),
+			// A native row gives the condition these names only, unlike the complete row of the ordinary route.
+			return new NativeHavingStep(arg, null, condition, Set.copyOf(NativeObservedNames.of(condition).names()),
 					predicate, NativeRootPipeline.rankedScalarInputs(condition));
 		}
 
@@ -2850,7 +2852,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			ValueExpr condition = leftJoin.getCondition();
 			NativeBooleanFilter filter = null;
 			long conditionMask = 0L;
-			if (condition != null) {
+			ConditionBindingScope conditionScope = lexicalFrame ? hiddenFrameScope(leftJoin) : null;
+			if (conditionScope != null) {
+				filter = compileProjectedCondition(condition, conditionScope);
+				conditionMask = -1L;
+			} else if (condition != null) {
 				filter = compileBoolean(condition,
 						SlotPlan.assuredMask(left) | SlotPlan.assuredMask(right));
 				if (filter == null) {
@@ -3254,12 +3260,26 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return 0L;
 	}
 
-	private int[] optionalProblemSlots(LeftJoin leftJoin) {
-		LinkedHashSet<String> problemNames = new LinkedHashSet<>(VarNameCollector.process(leftJoin.getRightArg()));
-		if (leftJoin.hasCondition()) {
-			problemNames.addAll(VarNameCollector.process(leftJoin.getCondition()));
+	/**
+	 * The names that the condition of an OPTIONAL may see, if it mentions another one, and null if it does not. The row
+	 * can hold a value of such a name from a sibling, and only the rows of the two operands are in the condition's
+	 * scope. In an EXISTS the row is substituted, so there the condition sees all of it.
+	 */
+	private ConditionBindingScope hiddenFrameScope(LeftJoin leftJoin) {
+		if (!leftJoin.hasCondition() || compilingLexicalExistsWitness || entrySubstituted(leftJoin)) {
+			return null;
 		}
-		problemNames.removeAll(leftJoin.getLeftArg().getBindingNames());
+		Set<String> visible = new HashSet<>(leftJoin.getBindingNames());
+		visible.addAll(BindingScopeAnalysis.lateralSubstitutedNames(leftJoin));
+		visible.addAll(lateralFrameInputNames);
+		visible.addAll(inheritedLateralFrameInputNames);
+		return visible.containsAll(NativeObservedNames.of(leftJoin.getCondition()).names()) ? null
+				: ConditionBindingScope.retain(visible);
+	}
+
+	private int[] optionalProblemSlots(LeftJoin leftJoin) {
+		Set<String> problemNames = new LinkedHashSet<>(leftJoinOptionalOnlyNames(leftJoin));
+		problemNames.addAll(leftJoinDeclaredOnlyNames(leftJoin));
 		long mask = 0L;
 		for (String name : problemNames) {
 			mask |= 1L << slot(name);

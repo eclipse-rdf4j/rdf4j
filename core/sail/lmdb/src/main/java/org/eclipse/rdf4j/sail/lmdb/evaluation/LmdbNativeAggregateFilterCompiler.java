@@ -738,12 +738,16 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 
 	/** A pinned condition projection cannot be represented by raw slot reads or fragment-local correlation. */
 	NativeBooleanFilter compileProjectedFilter(Filter filter) {
-		ConditionBindingScope bindingScope = FilterBindingScope.resolve(filter);
-		NativeBooleanFilter nativeProjection = compileProjectedBoolean(filter.getCondition(), bindingScope);
+		return compileProjectedCondition(filter.getCondition(), FilterBindingScope.resolve(filter));
+	}
+
+	/** Compiles a condition that sees only the names of {@code bindingScope}, whatever else the row holds. */
+	NativeBooleanFilter compileProjectedCondition(ValueExpr condition, ConditionBindingScope bindingScope) {
+		NativeBooleanFilter nativeProjection = compileProjectedBoolean(condition, bindingScope);
 		if (nativeProjection != null) {
 			return nativeProjection;
 		}
-		GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(filter.getCondition(), strategy);
+		GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(condition, strategy);
 		LmdbNativeEvaluationStrategy compilingStrategy = strategy;
 		QueryEvaluationContext compileContext = context;
 		ValueExpr pinned = descriptor.pinnedExpr();
