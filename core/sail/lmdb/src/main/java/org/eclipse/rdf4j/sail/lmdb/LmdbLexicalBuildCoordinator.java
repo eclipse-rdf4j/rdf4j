@@ -1160,9 +1160,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			key = input.cursor.rootAt(0);
 			iri = input.cursor.kindQuads(true, ValueIds.TERM_KIND_IRI) != 0;
 			input.bind(accumulator, languages, iri);
-			accumulator.collectGroupFeatures(!iri && input.finalPage >= 0 && featurePlan(input.slot) != null
-					? accumulator.groupFeatures()
-					: null);
+			var features = !iri && input.finalPage >= 0 ? featurePlan(input.slot) : null;
+			accumulator.collectFundedGroupFeatures(features == null ? null : features.masks);
 			accumulator.collectPairs(
 					!iri && input.finalPage >= 0 && groups(input.slot) != null && groups(input.slot).pairs != null);
 			accumulator.reset();
@@ -1938,7 +1937,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					boolean iri = iris > 0 || resources;
 					chunk.bind(acc, languages, iri);
 					var features = !iri && chunk.finalPage >= 0 ? featurePlan(chunk.slot) : null;
-					acc.collectGroupFeatures(features == null ? null : acc.groupFeatures());
+					acc.collectFundedGroupFeatures(features == null ? null : features.masks);
 					acc.collectPairs(!iri && chunk.finalPage >= 0 && groups(chunk.slot) != null
 							&& groups(chunk.slot).pairs != null);
 					acc.deferAsciiGrams(account);

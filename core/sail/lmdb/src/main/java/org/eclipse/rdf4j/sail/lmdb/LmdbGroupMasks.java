@@ -87,6 +87,10 @@ final class LmdbGroupMasks implements AutoCloseable {
 		return bytes;
 	}
 
+	boolean hasDatatype() {
+		return fields[LmdbGroupFeatures.DATATYPE] != null;
+	}
+
 	// The authenticated plane supplies the geometry. A short shard changes the meaning of all later groups
 	// even when both the page count and group count stay the same.
 	private static int groupCount(int pages, int[] starts) throws IOException {

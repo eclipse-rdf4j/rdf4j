@@ -128,8 +128,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private LmdbCharacterSummary characters;
 	private LmdbGroupFeatures groupScratch;
 	private LmdbGroupFeatures groupFeatures;
+	private boolean datatypeFunded;
 	private boolean incompletePage;
 	private boolean allowTyped;
+	private boolean allowDatatypeOnly;
+	private boolean datatypeOnlyPage;
 	private boolean candidateOnly;
 
 	void collectCharacters(LmdbCharacterSummary characters) {
@@ -148,6 +151,16 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	void collectGroupFeatures(LmdbGroupFeatures features) {
 		groupFeatures = features;
+		datatypeFunded = features != null;
+	}
+
+	void collectFundedGroupFeatures(LmdbGroupMasks masks) {
+		groupFeatures = masks == null ? null : groupFeatures();
+		datatypeFunded = masks != null && masks.hasDatatype();
+	}
+
+	private boolean needsDatatype() {
+		return datatypeFunded && (groupFeatures.unknown & (1 << LmdbGroupFeatures.DATATYPE)) == 0;
 	}
 
 	void collectLanguages(LmdbLanguageHistogram languages) {
@@ -196,6 +209,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	void reset() {
 		incompletePage = false;
+		datatypeOnlyPage = false;
 		if (groupFeatures != null) {
 			groupFeatures.reset();
 		}
@@ -322,6 +336,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	private boolean prepare(long id, boolean asIri, boolean typedCandidates) throws IOException {
+		return prepare(id, asIri, typedCandidates, false);
+	}
+
+	private boolean prepare(long id, boolean asIri, boolean typedCandidates, boolean datatypeOnly) throws IOException {
 		if (!beginRow()) {
 			return false;
 		}
@@ -341,6 +359,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			lastId = 0;
 			iri = asIri;
 			allowTyped = typedCandidates;
+			allowDatatypeOnly = datatypeOnly;
 			candidateOnly = false;
 			datatypeReference = 0;
 			customDatatypeBit = -1;
@@ -350,7 +369,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			if (!(iri ? loadDictionary(id) : load(id))) {
 				return false;
 			}
-			lastId = id;
+			// A header-only read must never satisfy a later request for the lexical form.
+			lastId = datatypeOnly && datatypeOnlyPage ? 0 : id;
 		}
 		return true;
 	}
@@ -496,6 +516,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	private void recordGroupFeatures() {
 		groupFeatures.language(tag, languageTagLength());
+		recordGroupDatatype();
+		groupFeatures.endpoints(current, units);
+	}
+
+	private void recordGroupDatatype() {
 		CoreDatatype type = datatype;
 		if (language) {
 			type = directional ? CoreDatatype.RDF.DIRLANGSTRING : CoreDatatype.RDF.LANGSTRING;
@@ -507,7 +532,6 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		} else {
 			groupFeatures.datatype(type.getIri().stringValue());
 		}
-		groupFeatures.endpoints(current, units);
 	}
 
 	// Never join the last scalar of one literal with the first of another. Both mask families
@@ -569,9 +593,16 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	boolean accept(long id, long weight) throws IOException {
 		runWeight = weight;
-		if (weight < 0 || !prepare(id, false, weight > 0 && characters != null && characters.hasCompactPostings())) {
+		boolean compact = weight > 0 && characters != null && characters.hasCompactPostings();
+		if (weight < 0 || !prepare(id, false, compact, weight > 0 && !compact && needsDatatype())) {
 			unknownGroupFeatures();
 			return false;
+		}
+		if (datatypeOnlyPage) {
+			// Stop feeding ordinary statistics and postings where the string pass would have stopped.
+			// Only complete datatype evidence may survive. Abandon the walk if the cache refused it.
+			recordGroupDatatype();
+			return (groupFeatures.unknown & (1 << LmdbGroupFeatures.DATATYPE)) == 0;
 		}
 		if (groupFeatures != null) {
 			recordGroupFeatures();
@@ -852,7 +883,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return record.kind() == ValueStoreRecordView.Kind.LITERAL
 				&& eligible(record.referenceId(), record.direction(), record.languageByteLength())
 				&& readTag(0, record.languageByteLength(), record)
-				&& scan(0, record.lexicalByteLength(), record, 0);
+				&& (allowDatatypeOnly && datatypeOnlyPage || scan(0, record.lexicalByteLength(), record, 0));
 	}
 
 	@Override
@@ -898,7 +929,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		offset += tag;
-		return scan(address + offset, length - offset, null, 0);
+		return allowDatatypeOnly && datatypeOnlyPage || scan(address + offset, length - offset, null, 0);
 	}
 
 	private boolean readIri(long namespace, long address, int size, ValueStoreRecordVisitor.Record record)
@@ -956,9 +987,19 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		if (datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.NONE && reference == 0) {
 			return true;
 		}
-		candidateOnly = allowTyped && datatype != CoreDatatype.RDF.LANGSTRING
+		if (allowDatatypeOnly && !datatypeOnlyPage && datatype == CoreDatatype.NONE) {
+			// The reference was validated above. Its IRI is resolved under this same dictionary lease.
+			datatypeOnlyPage = true;
+			incompletePage = true;
+			groupFeatures.unknown |= (1 << LmdbGroupFeatures.LANGUAGE) | (1 << LmdbGroupFeatures.PREFIX)
+					| (1 << LmdbGroupFeatures.SUFFIX);
+			if (runs != null) {
+				runs.decline();
+			}
+		}
+		candidateOnly = (allowTyped || allowDatatypeOnly && datatypeOnlyPage) && datatype != CoreDatatype.RDF.LANGSTRING
 				&& datatype != CoreDatatype.RDF.DIRLANGSTRING;
-		if (candidateOnly && datatype == CoreDatatype.NONE && groupFeatures != null) {
+		if (candidateOnly && datatype == CoreDatatype.NONE && needsDatatype()) {
 			datatypeReference = reference;
 		}
 		return candidateOnly;

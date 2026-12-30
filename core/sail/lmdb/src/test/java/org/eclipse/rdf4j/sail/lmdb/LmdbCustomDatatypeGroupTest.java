@@ -19,14 +19,18 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.GroupField;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -42,33 +46,138 @@ class LmdbCustomDatatypeGroupTest {
 	private static final IRI TARGET = Values.iri("urn:target:type");
 	private static final Literal HIT = Values.literal("same lexical form", TARGET);
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void unavailableDatatypeFieldNeedsNoReferenceLookup(boolean compact, @TempDir File dir) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var store = new ValueStore(dir, StoreProperties.forDictionary(dir), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try {
+			store.startTransaction(true);
+			long custom = store.storeValue(HIT);
+			long second = store.storeValue(store.createLiteral("another value", TARGET));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var acc = snapshot.openWorker(() -> false);
+					var chars = LmdbCharacterSummary.create(account,
+							LmdbAdjacencyMemoryAccount.MemoryKind.BUILD_COUNTERS)) {
+				if (compact) {
+					chars.enableCompact(account, 64);
+					assertThat(chars.hasCompactPostings()).isTrue();
+				}
+				acc.collectCharacters(chars);
+				var page = acc.groupFeatures();
+				acc.collectGroupFeatures(page);
+				acc.reset();
+				page.datatype(null);
+				assertThat(acc.accept(custom, 1)).isEqualTo(compact);
+				var limited = new LmdbAdjacencyMemoryAccount(1024);
+				try (var masks = LmdbGroupMasks.create(limited, 8)) {
+					assertThat(masks.hasDatatype()).isFalse();
+					acc.collectFundedGroupFeatures(masks);
+					acc.reset();
+					assertThat(acc.accept(second, 1)).isEqualTo(compact);
+				}
+				assertThat(limited.totalChargedBytes()).isZero();
+				var work = new ValueStore.LexicalScanWork();
+				acc.addScanWorkTo(work);
+				assertThat(work.datatypeReads).isZero();
+				try (var masks = LmdbGroupMasks.create(account, 8)) {
+					assertThat(masks.hasDatatype()).isTrue();
+					acc.collectFundedGroupFeatures(masks);
+					acc.reset();
+					assertThat(acc.accept(custom, 1)).isTrue();
+					acc.addScanWorkTo(work);
+					assertThat(work.datatypeReads).isOne();
+				}
+			}
+		} finally {
+			store.close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void continuationAfterDatatypeOnlyPageReloadsTheLiteral(@TempDir File dir) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var store = new ValueStore(dir, StoreProperties.forDictionary(dir), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		try {
+			store.startTransaction(true);
+			long custom = store.storeValue(HIT);
+			String text = "next page starts here";
+			long plain = store.storeValue(store.createLiteral(text));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var acc = snapshot.openWorker(() -> false)) {
+				var page = acc.groupFeatures();
+				acc.collectGroupFeatures(page);
+				acc.reset();
+				assertThat(acc.accept(custom, 1)).isTrue();
+				assertThat(acc.accept(plain, 1)).isTrue();
+				assertThat(acc.hasUnprovenLiterals()).isTrue();
+				var expected = new LmdbGroupFeatures();
+				expected.datatype(TARGET.stringValue());
+				expected.datatype(CoreDatatype.XSD.STRING.getIri().stringValue());
+				assertThat(page.bits).containsExactly(expected.bits);
+				assertThat(page.unknown).isEqualTo((1 << LmdbGroupFeatures.LANGUAGE)
+						| (1 << LmdbGroupFeatures.PREFIX) | (1 << LmdbGroupFeatures.SUFFIX));
+
+				acc.reset();
+				assertThat(acc.accept(plain, 2)).isTrue();
+				assertThat(acc.hasUnprovenLiterals()).isFalse();
+				assertThat(acc.dictionaryReads()).isEqualTo(3);
+				expected.reset();
+				expected.datatype(CoreDatatype.XSD.STRING.getIri().stringValue());
+				expected.language(null, 0);
+				expected.endpoints(text.toCharArray(), text.length());
+				assertThat(page.unknown).isZero();
+				assertThat(page.bits).containsExactly(expected.bits);
+			}
+		} finally {
+			store.close();
+		}
+	}
+
 	@Test
 	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
 	void compactCustomTypesPruneBeforeAndAfterRestore(@TempDir File dir) throws Exception {
-		exercise(dir, true);
+		exercise(dir, true, false);
 	}
 
 	@Test
 	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
-	void uncollectedTypesRequireExactFallback(@TempDir File dir) throws Exception {
-		exercise(dir, false);
+	void noncompactCustomTypesPruneBeforeAndAfterRestore(@TempDir File dir) throws Exception {
+		exercise(dir, false, false);
 	}
 
-	private static void exercise(File dir, boolean compact) throws Exception {
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void exhaustedDatatypeCacheRequiresExactFallback(@TempDir File dir) throws Exception {
+		exercise(dir, false, true);
+	}
+
+	private static void exercise(File dir, boolean compact, boolean overflow) throws Exception {
 		var repo = new SailRepository(
 				new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(false)));
-		var decoy = Values.iri("urn:decoy:type");
-		assertThat(LmdbGroupFeatures.datatypeBit(decoy.stringValue()))
-				.isNotEqualTo(LmdbGroupFeatures.datatypeBit(TARGET.stringValue()));
+		// Exceed the worker's 16-reference cache without relying on a fingerprint collision.
+		var types = new IRI[overflow ? 17 : 1];
+		for (int i = 0, n = 0; i < types.length; n++) {
+			var type = Values.iri("urn:decoy:" + n + ":type");
+			if (LmdbGroupFeatures.datatypeBit(type.stringValue()) != LmdbGroupFeatures
+					.datatypeBit(TARGET.stringValue())) {
+				types[i++] = type;
+			}
+		}
 		try (var db = repo.getConnection()) {
 			var vf = db.getValueFactory();
 			db.begin();
 			for (int i = 0; i < DECOYS; i++) {
-				db.add(vf.createIRI("urn:s:" + i), LABEL, vf.createLiteral("decoy-" + i, decoy));
+				db.add(vf.createIRI("urn:s:" + i), LABEL, vf.createLiteral("decoy-" + i, types[i % types.length]));
 			}
 			db.commit();
 			db.begin();
-			db.add(ITEM, LABEL, vf.createLiteral(HIT.getLabel(), decoy));
+			db.add(ITEM, LABEL, vf.createLiteral(HIT.getLabel(), types[0]));
 			db.add(ITEM, LABEL, HIT);
 			db.add(ITEM, LABEL, HIT, vf.createIRI("urn:g"));
 			db.add(OTHER, LABEL, HIT);
@@ -76,11 +185,11 @@ class LmdbCustomDatatypeGroupTest {
 		} finally {
 			repo.shutDown();
 		}
-		check(dir, compact, false);
-		check(dir, compact, true);
+		check(dir, compact, overflow, false);
+		check(dir, compact, overflow, true);
 	}
 
-	private static void check(File dir, boolean compact, boolean restored) throws Exception {
+	private static void check(File dir, boolean compact, boolean overflow, boolean restored) throws Exception {
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
 		var repo = new SailRepository(store);
 		LmdbAdjacencyMemoryAccount account;
@@ -104,6 +213,8 @@ class LmdbCustomDatatypeGroupTest {
 			assertThat(ValueIds.isLiteralReference(ids.getId(HIT))).isTrue();
 			long ordinal = base.bindPredicate(ids.getId(LABEL));
 			var plane = base.eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertThat(plane.literals).as("custom datatypes cannot certify string pages").isZero();
+			assertThat(plane.languages).isNull();
 			var postings = LmdbLexicalChanges.postings(plane);
 			if (compact) {
 				assertThat(postings.compactPostings().rootCount()).isEqualTo(DECOYS + 2);
@@ -125,10 +236,10 @@ class LmdbCustomDatatypeGroupTest {
 				var probe = incoming.groupProbe(GroupField.DATATYPE, TARGET.stringValue());
 				int gap = probe == null ? 0 : probe.gap(0, 64);
 				assertThat(gap).as("custom type gap, compact=%s restored=%s", compact, restored)
-						.isEqualTo(compact ? 64 : 0);
+						.isEqualTo(overflow ? 0 : 64);
 			}
 			var skipped = plan.toGenericPlanNode().getLongMetricActual("lexicalGroupDatatypeSkippedPagesActual");
-			if (compact) {
+			if (!overflow) {
 				assertThat(plan.toString()).contains("PAGE_FILTER[direction=object-to-subject]");
 				assertThat(skipped).as("custom negative group, restored=%s", restored).isGreaterThanOrEqualTo(64L);
 			} else {
