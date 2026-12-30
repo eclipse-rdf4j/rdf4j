@@ -84,14 +84,22 @@ class LmdbParallelPostingJoinTest {
 					direct.applierStateForTest().base().awaitLexicalForTest();
 					if (restore) {
 						assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
-						assertThat(direct.publishedStateForTest().base().lexicalDiagnostics()).contains("lexical=restored");
+						assertThat(direct.publishedStateForTest().base().lexicalDiagnostics())
+								.contains("lexical=restored");
 					} else {
 						var image = dir.toPath().resolve("adjacency.snapshot");
-						assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS))
-								.isTrue();
+						assertThat(
+								ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS))
+										.isTrue();
 					}
 					assertAll(() -> check(c, expected, "irKernelParallel", "Generated"),
 							() -> check(c, expected, "irKernelParallelInterpreted", "Interpreted"));
+					assertAll(() -> shortList(c, reference, "aaa", 1, 126),
+							() -> shortList(c, reference, "ddd", 1, 237),
+							() -> shortList(c, reference, "zzz", 1, 1),
+							() -> shortList(c, reference, "bbb", 7, 7),
+							() -> shortList(c, reference, "ccc", 8, 8),
+							() -> shortList(c, reference, "qzxzqx", 0, 0));
 				} finally {
 					repo.shutDown();
 				}
@@ -112,12 +120,41 @@ class LmdbParallelPostingJoinTest {
 				c.begin();
 			}
 			String prefix = i < 4923 ? "ord" : i < 5000 ? "ford" : i < 56000 ? "for" : i < 57000 ? "ord" : "filler";
+			if (i >= 60000 && i < 60018) {
+				prefix = i == 60000 ? "aaa" : i < 60008 ? "bbb" : i < 60016 ? "ccc" : i == 60016 ? "ddd" : "zzz";
+			}
 			c.add(subject, label, vf.createLiteral(prefix + "-" + i, "en"));
 		}
 		for (int i = 0; i < 2; i++) {
 			c.add(subject, vf.createIRI("urn:tag"), vf.createIRI("urn:t" + i));
 		}
 		c.commit();
+	}
+
+	private static void shortList(RepositoryConnection connection, RepositoryConnection reference, String needle,
+			int count, int candidates) throws Exception {
+		String text = QUERY.replace("ford", needle);
+		var oracle = reference.prepareTupleQuery(text);
+		oracle.setIncludeInferred(false);
+		List<BindingSet> expected;
+		try (var rows = oracle.evaluate()) {
+			expected = QueryResults.asList(rows);
+		}
+		assertThat(expected).hasSize(2 * count);
+		for (String route : List.of("irKernelParallel", "irKernelParallelInterpreted")) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(text);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			query.setForcedLmdbExecutionStrategy(route);
+			long before = LmdbQueryMemoryManager.process().usedBytes();
+			try (var rows = query.evaluate()) {
+				assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+			}
+			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+			assertThat(work(root, "nativeIrRootsVisitedActual")).as(route + " " + needle).isEqualTo(candidates);
+			assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).isEqualTo(candidates);
+		}
 	}
 
 	private static void check(RepositoryConnection connection, List<BindingSet> expected, String route, String tier)

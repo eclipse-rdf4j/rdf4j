@@ -552,10 +552,22 @@ final class LmdbNativeParallelKernelRows {
 					if (!pageWindows && view != null && shared == null && subquery == null
 							&& unrestrictedRows(row, emit)
 							&& !bindings.adjacencies[rootAdjacency].bySubject) {
-						shared = LmdbNativeKernelHooks.sharedIncomingKeys(lowered, rootAdjacency, view, row, threads,
-								hashBytes);
+						shared = LmdbNativeKernelHooks.sharedIncomingKeys(lowered, rootAdjacency, view, row, hashBytes);
 						if (shared != null) {
 							rootKeys = shared.length();
+							// Only the fully consumed and visibility-checked list can prove emptiness.
+							if (rootKeys == 0) {
+								reservation.close();
+								return new MaterializedKernelRowCursor(row, bindings.columnEngineSlots, new long[0], 0,
+										0);
+							}
+							if (rootKeys < threads) {
+								int retained = reservation.limitTo(shared.length());
+								if (hashBytesPerWorker > 0) {
+									shared.release(hashBytesPerWorker * (threads - retained));
+								}
+								threads = retained;
+							}
 							// Physical prefix counts do not describe the selected root sequence.
 							view = null;
 						}

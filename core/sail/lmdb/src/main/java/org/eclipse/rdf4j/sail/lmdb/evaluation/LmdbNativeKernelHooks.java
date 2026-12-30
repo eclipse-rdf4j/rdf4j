@@ -1057,7 +1057,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	// Split a selective mandatory incoming posting by candidate rank, even when all hits
 	// occupy a single physical page. Workers still evaluate the filter and every join.
 	static SharedDomain sharedIncomingKeys(LmdbNativeKernelLowering.Lowered lowered, int adjacency,
-			NativeLmdbQuerySource.NativeAdjacency view, RowState row, int workers, long hashBytes) {
+			NativeLmdbQuerySource.NativeAdjacency view, RowState row, long hashBytes) {
 		var root = LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline);
 		var schedule = root == null ? null : lowered.kernel.producerSchedules.forNode(root);
 		var filter = schedule == null ? null : schedule.incomingFilter(lowered.kernel);
@@ -1087,7 +1087,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				return null;
 			}
 			owner.length = candidates.visibleKeys(view, row);
-			if (owner.length < 2L * workers) {
+			if (owner.length < 0) {
 				return null;
 			}
 			owner.keys = candidates.keys();
