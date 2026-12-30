@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -447,6 +448,61 @@ class LmdbHybridIndexedOverlayTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "0,false", "4097,false", "4097,true" })
+	void largeLiveDirectoryPreservesSelectiveCorrections(int relevant, boolean allMatch) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var pages = LmdbPageSummaries.create(1, account);
+				var original = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH)) {
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(pages.install(INCOMING, 1, 0, header, 0)).isTrue();
+			var plane = pages.plane(INCOMING);
+			original.enableTrigrams(account);
+			original.add(id(4), NEEDLE.toCharArray(), 6, 6, 1);
+			original.add(id(3 * SEALED), NEEDLE.toCharArray(), 6, 6, 1);
+			seal(plane, original, account, 1, allMatch);
+			var delta = incoming();
+			when(delta.rowCount()).thenReturn((long) SEALED);
+			when(delta.rowPredicateAt(anyInt())).thenReturn(relevant == 0 ? PREDICATE + 2 : PREDICATE);
+			when(delta.rowKeyAt(anyInt())).thenAnswer(call -> id(SEALED + call.<Integer>getArgument(0)));
+			var rows = mock(LmdbAdjacencyOverlaySet.class);
+			when(rows.generationCount()).thenReturn(1);
+			when(rows.generation(0)).thenReturn(delta);
+			when(rows.latestRowCount()).thenReturn(SEALED);
+			if (relevant != 0) {
+				when(rows.findLatest(id(SEALED), INCOMING, PREDICATE))
+						.thenReturn(new LmdbAdjacencyOverlaySet.LatestRowNode(delta, 0, 0, null, null));
+			}
+			doAnswer(call -> {
+				LmdbAdjacencyOverlaySet.LatestRowConsumer consumer = call.getArgument(0);
+				for (int i = 0; i < SEALED; i++) {
+					consumer.accept(delta, 0, i);
+				}
+				return null;
+			}).when(rows).forEachLatestRow(any());
+			var stream = LmdbLexicalChanges.batches(plane, rows, PREDICATE, NEEDLE, true, null);
+			assertThat(stream).isNotNull();
+			var batch = new long[LmdbLexicalChanges.BATCH_SIZE];
+			var actual = new HashSet<Long>();
+			for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+				assertThat(n).isPositive();
+				for (int i = 0; i < n; i++) {
+					assertThat(batch[i]).isGreaterThanOrEqualTo(id(allMatch ? 1 : SEALED));
+					assertThat(actual.add(batch[i])).isTrue();
+				}
+			}
+			assertThat(actual.remove(id(3 * SEALED))).isTrue();
+			for (int i = allMatch ? 1 - SEALED : 0; i < Math.max(2, relevant); i++) {
+				assertThat(actual.remove(id(SEALED + i))).isTrue();
+			}
+			assertThat(actual).isEmpty();
+			var price = LmdbLexicalChanges.profile(plane, rows, PREDICATE, NEEDLE, true);
+			assertThat(price.maximumIds()).isBetween((long) relevant + 1, (allMatch ? 2L : 1L) * SEALED + 4L);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	void historicalReplacementsOverrideIndexedMissesWithoutScanningEveryCorrection() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
@@ -519,6 +575,11 @@ class LmdbHybridIndexedOverlayTest {
 
 	private static void seal(Plane plane, LmdbCharacterSummary original, LmdbAdjacencyMemoryAccount account, int suffix)
 			throws IOException {
+		seal(plane, original, account, suffix, false);
+	}
+
+	private static void seal(Plane plane, LmdbCharacterSummary original, LmdbAdjacencyMemoryAccount account, int suffix,
+			boolean allMatch) throws IOException {
 		plane.correctionIndex = LmdbCompactLiteralPostings.create(account, SEALED);
 		assertThat(plane.correctionIndex).isNotNull();
 		var bytes = new ByteArrayOutputStream();
@@ -526,7 +587,7 @@ class LmdbHybridIndexedOverlayTest {
 			out.writeInt(SEALED + suffix);
 			for (int i = 1; i <= SEALED; i++) {
 				out.writeLong(id(i));
-				String text = i == SEALED ? NEEDLE : "ordinary-" + i;
+				String text = allMatch || i == SEALED ? NEEDLE : "ordinary-" + i;
 				assertThat(plane.correctionIndex.add(id(i), text.toCharArray(), text.length())).isTrue();
 			}
 			for (int i = 1; i <= suffix; i++) {

@@ -614,18 +614,30 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		if (source.correctionIndex != null) {
 			long residuals = corrections - source.correctionIndex.rootCount();
-			var tail = residuals < 0 || residuals > BATCH_SIZE ? null
-					: source.correctionIndex.profile(needle, lower, BATCH_SIZE - (int) residuals);
+			boolean directory = incoming == null && overlayRows > 0 && residuals > BATCH_SIZE;
+			long staged = directory ? residuals - overlayRows : residuals;
+			var tail = staged < 0 || staged > BATCH_SIZE ? null
+					: source.correctionIndex.profile(needle, lower, BATCH_SIZE - (int) staged);
 			if (tail != null) {
 				long bound = tail.maximumIds() + residuals;
 				boolean streamed = bound > BATCH_SIZE;
 				long sorted = streamed ? residuals : bound;
-				long sort = overlayRows == 0 ? 0 : sorted * (Long.SIZE - Long.numberOfLeadingZeros(sorted));
+				long sort = overlayRows == 0 || directory ? 0
+						: sorted * (Long.SIZE - Long.numberOfLeadingZeros(sorted));
 				// Even two array-backed lists need a batch read to reconcile corrections
 				// and suppress stale base hits. Zero would advertise a direct array.
 				long reads = Math.max(1L, base.minimumReads() + tail.minimumReads());
 				long checks = membershipSteps(base.maximumIds(), previous, ordered);
-				if (overlayRows != 0) {
+				if (directory) {
+					// At most two directory walks. Check staged keys on each walk and probe
+					// the latest directory for base hits and streamed corrections.
+					boolean streamedTail = tail.maximumIds() + staged > BATCH_SIZE;
+					long probes = base.maximumIds() + (streamedTail ? tail.maximumIds() : 0);
+					long entries = streamedTail ? staged : staged + tail.maximumIds();
+					int passes = overlayRows > BATCH_SIZE ? 2 : 1;
+					checks += probes * Integer.SIZE
+							+ passes * (overlayRows + membershipSteps(overlayRows, entries, false));
+				} else if (overlayRows != 0) {
 					// Live keys are merged with the selected tail, independently of the sealed set.
 					checks += membershipSteps(base.maximumIds(), sorted, ordered);
 					if (streamed) {
@@ -1142,8 +1154,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// Still suppress the deleted base hits. A live overlay can reintroduce any of these IDs.
 		boolean deletionsOnly = rows == null && source.foldedRanks != null
 				&& source.foldedRanks.onlyDeletedCorrections();
+		// The latest directory has unique keys and can be walked separately. A pinned
+		// generation prefix can repeat keys and must stay in the bounded sorted union.
+		boolean separateDirectory = incoming != null && incoming.versions == 0 && source.correctionIndex != null
+				&& source.changes.exceptionCount() - source.correctionIndex.rootCount() > BATCH_SIZE
+						- rows.latestRowCount();
 		var selection = deletionsOnly ? CorrectionHits.EMPTY
-				: indexedCorrections(source, incoming, needle, lower, checkpoint);
+				: indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint);
+		boolean directory = separateDirectory && selection != null;
 		long[] selected = selection == null ? null : selection.ids();
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		int capacity = incoming == null || selected != null ? previous : capacity(source, incoming, checkpoint);
@@ -1161,7 +1179,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			merged = collect(source, incoming, capacity, checkpoint);
 		}
 		int sealed = merged == null ? previous : 0;
-		boolean stream = merged == null && capacity - previous > BATCH_SIZE;
+		int liveLimit = directory ? rows.latestRowCount() : capacity - previous;
+		boolean stream = directory || merged == null && liveLimit > BATCH_SIZE;
 		// Keep the complete sealed set for suppressing stale base hits.
 		long[] changed = selected != null ? selected
 				: merged != null ? merged
@@ -1220,13 +1239,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						sealedOffset += n;
 						return n;
 					}
-					if (stream && liveOffset < capacity - previous) {
+					if (stream && liveOffset < liveLimit) {
 						// forEach visits one latest row per key. The immutable directory
 						// has at most two batches, so resuming needs at most one rewalk.
 						int[] position = { 0 };
 						incoming.forEach(checkpoint, (generation, generationIndex, row) -> {
 							long key = generation.rowKeyAt(row);
-							if (sealed == 0 || !source.changes.contains(key)) {
+							if (directory ? Arrays.binarySearch(changed, key) < 0
+									: sealed == 0 || !source.changes.contains(key)) {
 								int slot = position[0]++ - liveOffset;
 								if (slot >= 0 && slot < BATCH_SIZE) {
 									ids[slot] = key;
@@ -1234,8 +1254,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 							}
 						});
 						int n = Math.min(BATCH_SIZE, position[0] - liveOffset);
-						liveOffset += n;
-						return n;
+						liveOffset = liveOffset + n == position[0] ? liveLimit : liveOffset + n;
+						if (n > 0) {
+							return n;
+						}
+						continue;
 					}
 					if (offset < changed.length) {
 						int n = Math.min(BATCH_SIZE, changed.length - offset);
@@ -1254,11 +1277,18 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						}
 						// The suffix is disjoint from the indexed prefix. Only live edits
 						// can duplicate a hit, including at the start of another batch.
-						if (rows == null || changed.length == 0) {
+						if (rows == null || !directory && changed.length == 0) {
 							return n;
 						}
 						int kept = 0;
 						for (int i = 0; i < n; i++) {
+							if (directory) {
+								if (rows.findLatest(ids[i], LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT,
+										predicate) == null) {
+									ids[kept++] = ids[i];
+								}
+								continue;
+							}
 							correctionAt = advance(changed, correctionAt, ids[i]);
 							if (correctionAt == changed.length || changed[correctionAt] != ids[i]) {
 								ids[kept++] = ids[i];
