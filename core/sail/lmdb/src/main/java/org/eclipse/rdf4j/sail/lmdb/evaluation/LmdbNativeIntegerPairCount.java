@@ -77,9 +77,16 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 		long otherKeys = left == right ? keys : row.source.adjacencyKeyDomainCardinality(right, true).orElse(-1L);
 		long leftRows = row.source.exactPredicateCount(left).orElse(-1L);
 		long rightRows = left == right ? leftRows : row.source.exactPredicateCount(right).orElse(-1L);
-		// Leave narrow runs to ordinary producers. Recheck the physical totals before using the product bound.
-		if (keys <= 0 || otherKeys <= 0 || leftRows > Integer.MAX_VALUE || rightRows > Integer.MAX_VALUE
-				|| leftRows / keys <= 8 || rightRows / otherKeys <= 8) {
+		if (keys <= 0 || otherKeys <= 0 || leftRows <= 0 || rightRows <= 0
+				|| leftRows > Integer.MAX_VALUE || rightRows > Integer.MAX_VALUE) {
+			return null;
+		}
+		// Estimate pairs per merge step from whole average degrees. Keep the 9-by-9 threshold
+		// (81 pairs / 18 steps) while admitting asymmetric runs with at least the same ratio.
+		// Twice the product fits a signed long under the row limits above.
+		long n = leftRows / keys;
+		long m = rightRows / otherKeys;
+		if (n == 0 || m == 0 || 2 * n * m < 9 * (n + m)) {
 			return null;
 		}
 		return new LmdbNativeIntegerPairCount(left, right, op == CompareOp.LE || op == CompareOp.GE,
