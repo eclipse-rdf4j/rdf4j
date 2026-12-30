@@ -516,6 +516,50 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 	}
 
+	// The small correction directory retains deletions to suppress historical posting hits.
+	// Keep its exact ordinal space. Only a proven tombstone can have an empty slot without
+	// decoding a live value. Raw events are still in root order before seal sorts them.
+	boolean sealFirstBatch(LmdbLexicalChanges changes, LmdbAdjacencyOverlaySet prefix, long predicate) {
+		if (sealed || roots < MIN_AUTOMATIC_KEYS || domainKeys != changes.exceptionCount()
+				|| domainKeys > LmdbLexicalChanges.BATCH_SIZE || ids.length < domainKeys) {
+			return false;
+		}
+		if (roots == domainKeys) {
+			return seal();
+		}
+		if (slab != null && !moveToHeap(used)) {
+			return false;
+		}
+		int fresh = roots - 1;
+		int event = used - 1;
+		for (int rank = domainKeys - 1; rank >= 0; rank--) {
+			long id = changes.keyAt(rank);
+			if (fresh >= 0 && ids[fresh] == id) {
+				while (event >= 0 && (entries[event] & ordinalMask) == fresh) {
+					if ((event & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+						return false;
+					}
+					entries[event] = (entries[event] & ~ordinalMask) | rank;
+					event--;
+				}
+				fresh--;
+			} else {
+				var row = prefix.findLatest(id, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate);
+				if (fresh >= rank || !supported(id) || row == null || !row.generation().tombstoneAt(row.rowIndex())) {
+					return false;
+				}
+			}
+			ids[rank] = id;
+		}
+		roots = domainKeys;
+		return fresh < 0 && event < 0 && seal();
+	}
+
+	static boolean offerFirstBatch(long touched, long growth) {
+		// Every lost root consumes a touched row. Avoid building a directory for a deletion-only fold.
+		return touched <= LmdbLexicalChanges.BATCH_SIZE && touched + Math.min(0L, growth) >= MIN_AUTOMATIC_KEYS;
+	}
+
 	boolean sealCorrections(LmdbCompactLiteralPostings prior, LmdbLexicalChanges changes,
 			LmdbAdjacencyMemoryAccount account) {
 		if (prior == null) {
@@ -892,7 +936,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// additions, which are outside its rank space. In either case
 		// the ordered IDs below must cover every uncorrected live key.
 		boolean valid = correction
-				? supportsDomain(roots) && roots > LmdbLexicalChanges.BATCH_SIZE
+				? supportsDomain(roots) && (roots > LmdbLexicalChanges.BATCH_SIZE || roots == changes.exceptionCount())
 						&& roots <= changes.exceptionCount()
 						&& validWidth(ordinalMask, roots, LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1)
 				: plausible(roots, ordinalMask, domain.keyCount(), changes);

@@ -3151,6 +3151,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
 			boolean prepared = false;
+			boolean firstBatch = false;
 			if (source != null) {
 				var before = previous.keyDomain(ordinal, direction);
 				// Only a pinned head dictionary and one non-coalesced revision can certify that a
@@ -3168,19 +3169,31 @@ final class LmdbPageSummaries implements AutoCloseable {
 						target.languages = source.languages.copyForFold(account);
 					}
 				}
-				// A fold worker exists only for a pinned head dictionary. Capture large
+				// A fold worker exists only for a pinned head dictionary. Capture
 				// insertions as the ordinary page reducer decodes them, never by rereading
 				// the dictionary. A missing page or an unsupported ID prevents sealing.
-				boolean initial = source.changes == null
-						&& domain.keyCount() - before.keyCount() > LmdbLexicalChanges.BATCH_SIZE;
-				boolean refresh = source.correctionIndex != null && prefix.generationCount() == 1
+				long growth = domain.keyCount() - before.keyCount();
+				boolean initial = source.changes == null && growth > LmdbLexicalChanges.BATCH_SIZE;
+				// Only large directories are compacted to live IDs. A small directory
+				// can contain tombstones that must never supply a reused ID's features.
+				boolean refresh = source.correctionIndex != null
+						&& source.correctionIndex.rootCount() > LmdbLexicalChanges.BATCH_SIZE
+						&& prefix.generationCount() == 1
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
 						&& !prefix.preservesRowKeys(next.baseRevision(), direction, predicate);
-				if (worker != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-						&& (initial || refresh)) {
+				boolean incoming = worker != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+				boolean small = incoming && !initial && source.changes == null && growth != 0
+						&& source.characters != null && source.characters.hasCompactPostings()
+						&& prefix.generationCount() == 1
+						&& LmdbCompactLiteralPostings.offerFirstBatch(
+								Math.min(prefix.latestRowCount(), LmdbLexicalChanges.BATCH_SIZE), growth);
+				if (incoming && (initial || refresh || small)) {
 					prepared = true;
 					target.changes = LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
-					if (target.changes != null && target.changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE
+					firstBatch = small && target.changes != null && LmdbCompactLiteralPostings
+							.offerFirstBatch(target.changes.exceptionCount(), growth);
+					if (target.changes != null
+							&& (firstBatch || target.changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE)
 							&& !target.changes.appendsTo(source.changes) && LmdbCompactLiteralPostings.canOffer(account,
 									target.changes.exceptionCount())) {
 						target.correctionIndex = LmdbCompactLiteralPostings.create(account,
@@ -3205,7 +3218,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (target.correctionIndex != null) {
 				worker.captureCorrections(null);
 				if (!worker.unavailable() && !worker.stopped()
-						&& target.correctionIndex.sealCorrections(source.correctionIndex, target.changes, account)) {
+						&& (firstBatch ? target.correctionIndex.sealFirstBatch(target.changes, prefix, predicate)
+								: target.correctionIndex.sealCorrections(source.correctionIndex, target.changes,
+										account))) {
 					target.bytes += target.correctionIndex.bytes();
 					bytes += target.correctionIndex.bytes();
 				} else {

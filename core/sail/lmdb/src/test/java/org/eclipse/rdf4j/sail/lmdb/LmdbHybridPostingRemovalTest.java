@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
@@ -341,10 +342,12 @@ class LmdbHybridPostingRemovalTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "8192,1,0", "16384,2048,0", "16384,4096,0", "16384,1536,512", "65535,1,0" })
-	void tombstoneKeepsBothOwnersOnReopen(int decoys, int deletions, int insertions, @TempDir File directory)
+	@CsvSource({ "8192,1,0,0", "16384,2048,0,0", "16384,4096,0,0", "16384,1536,512,0",
+			"16384,1536,0,512", "16384,1536,1,511", "65535,1,0,0" })
+	void tombstoneKeepsBothOwnersOnReopen(int decoys, int deletions, int insertions, int misses,
+			@TempDir File directory)
 			throws Exception {
-		seed(directory, decoys);
+		seed(directory, decoys, 0, misses > 0);
 		var expected = new Literal[insertions + 1];
 		expected[0] = SURVIVOR;
 		for (int i = 1; i < expected.length; i++) {
@@ -352,7 +355,8 @@ class LmdbHybridPostingRemovalTest {
 		}
 		long removed = 0;
 		var image = directory.toPath().resolve("adjacency.snapshot");
-		for (int open = 0; open < 3; open++) {
+		int opens = misses > 0 ? 4 : 3;
+		for (int open = 0; open < opens; open++) {
 			var store = new LmdbStore(directory,
 					MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
 			var repo = new SailRepository(store);
@@ -390,6 +394,9 @@ class LmdbHybridPostingRemovalTest {
 					for (int i = 1; i < expected.length; i++) {
 						writer.add(RDF.BAG, RDF.VALUE, expected[i]);
 					}
+					for (int i = 0; i < misses; i++) {
+						writer.add(RDF.BAG, RDF.VALUE, VF.createLiteral("new-decoy-" + i, "en"));
+					}
 					writer.commit();
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					direct.consolidateNowForTest();
@@ -399,11 +406,19 @@ class LmdbHybridPostingRemovalTest {
 					var plane = folded.eager(changed, PLANE_INCOMING_EXPLICIT);
 					assertThat(plane.changes).isNotNull();
 					assertThat(plane.changes.contains(removed)).isTrue();
+					if (misses > 0) {
+						assertThat(plane.correctionIndex).isNotNull();
+						assertThat(plane.correctionIndex.rootCount()).isEqualTo(plane.changes.exceptionCount());
+						if (Boolean.getBoolean("rdf4j.test.reportDisplacement")) {
+							System.out.printf("HP5-tail,%d,%d,%d,%d,%d%n", deletions, insertions, misses,
+									folded.summaries().incomingFoldReads, plane.correctionIndex.bytes());
+						}
+					}
 					assertThat(LmdbLexicalChanges.postings(plane)).isSameAs(source);
 					assertThat(LmdbLexicalChanges.postings(folded.eager(untouched, PLANE_INCOMING_EXPLICIT)))
 							.isSameAs(control);
 					var domain = folded.keyDomain(changed, PLANE_INCOMING_EXPLICIT);
-					assertThat(domain.keyCount()).isEqualTo(decoys + 2 - deletions + insertions);
+					assertThat(domain.keyCount()).isEqualTo(decoys + 2 - deletions + insertions + misses);
 					try (var pin = direct.acquire(folded.baseRevision());
 							var view = direct.adjacency(pin, values.getId(RDF.VALUE), false, true)) {
 						var lookup = LmdbLiteralPostingLookup.borrow(view);
@@ -451,6 +466,12 @@ class LmdbHybridPostingRemovalTest {
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 					assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
 							.isTrue();
+				} else if (open == 3) {
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
+					assertThat(values.getId(REMOVED)).isEqualTo(removed);
+					checkRows(writer, RDF.VALUE, false, expected);
+					checkRows(writer, RDF.FIRST, true, CONTROL);
 				} else {
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 					assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
@@ -468,6 +489,22 @@ class LmdbHybridPostingRemovalTest {
 					checkRows(writer, RDF.VALUE, true, expected);
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 					assertThat(control.hasCompactPostings()).isTrue();
+					if (open == 2 && misses > 0) {
+						direct.eagerFoldingForTest(false);
+						writer.add(RDF.LIST, RDF.VALUE, REMOVED);
+						assertThat(values.getId(REMOVED)).isEqualTo(removed);
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						expected = Arrays.copyOf(expected, expected.length + 1);
+						expected[expected.length - 1] = REMOVED;
+						checkRows(writer, RDF.VALUE, true, expected);
+						direct.consolidateNowForTest();
+						var next = direct.publishedStateForTest().base();
+						next.awaitLexicalForTest();
+						assertThat(next.eager(changed, PLANE_INCOMING_EXPLICIT).correctionIndex).isNull();
+						checkRows(writer, RDF.VALUE, false, expected);
+						assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+								.isTrue();
+					}
 				}
 			} finally {
 				repo.shutDown();
@@ -507,10 +544,17 @@ class LmdbHybridPostingRemovalTest {
 	}
 
 	private static void seed(File directory, int decoys, int matches) {
+		seed(directory, decoys, matches, false);
+	}
+
+	private static void seed(File directory, int decoys, int matches, boolean keepIdentity) {
 		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
 		try (var writer = seed.getConnection()) {
 			writer.begin();
 			writer.add(RDF.LIST, RDF.VALUE, REMOVED);
+			if (keepIdentity) {
+				writer.add(RDF.LIST, RDF.REST, REMOVED);
+			}
 			writer.add(RDF.BAG, RDF.VALUE, SURVIVOR);
 			writer.add(RDF.BAG, RDF.FIRST, CONTROL);
 			for (int i = 0; i < matches; i++) {
