@@ -29,10 +29,10 @@ class LmdbPostingSlotReaderTest {
 
 	@Test
 	void headReferenceUsesThePositionedPageWithoutAnotherLookup() {
-		try (var base = fixture(1025, false); var reader = LmdbPostingSlotReader.open(scope(base, 1))) {
+		try (var base = fixture(1025, false); var reader = LmdbPostingSlotReader.open(scope(base, 0))) {
 			var expected = base.keyDomain(1, INCOMING).cursor(1024, 1025);
 			assertTrue(expected.advance());
-			assertTrue(reader.resolve(scope(base, 1), 0));
+			assertTrue(reader.resolve(scope(base, 0), 1024));
 			assertEquals(expected.localReference(), reader.localReference());
 			assertEquals(0, reader.referenceLookups());
 			assertEquals(1, reader.pageBinds());
