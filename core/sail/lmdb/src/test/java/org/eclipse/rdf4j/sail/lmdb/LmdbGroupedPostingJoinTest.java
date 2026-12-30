@@ -58,6 +58,16 @@ class LmdbGroupedPostingJoinTest {
 		check(directory, 0, true);
 	}
 
+	@Test
+	void probesSparseBridgeOncePerVerifiedSubject(@TempDir File directory) throws Exception {
+		check(directory, 2, true);
+	}
+
+	@Test
+	void repeatedLabelContextsDoNotForceBridgeTraversal(@TempDir File directory) throws Exception {
+		check(directory, 1100, true);
+	}
+
 	private static void check(File directory, int contexts) throws Exception {
 		check(directory, contexts, false);
 	}
@@ -131,7 +141,12 @@ class LmdbGroupedPostingJoinTest {
 				assertThat(work(plan, "groupedPostingSubjectsActual")).isEqualTo(contexts == 0 ? 2 : 3);
 				assertThat(work(plan, "lexicalCandidateIdsActual")).isBetween(77L, 4096L);
 				if (spread) {
+					assertThat(work(plan, "groupedPostingBridgeProbesActual")).isEqualTo(contexts == 0 ? 2 : 3);
+					assertThat(work(plan, "groupedPostingBridgeAdvancesActual")).isZero();
 					assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isBetween(77L, 4096L);
+				} else {
+					assertThat(work(plan, "groupedPostingBridgeProbesActual")).isZero();
+					assertThat(work(plan, "groupedPostingBridgeAdvancesActual")).isPositive();
 				}
 			}
 		} finally {

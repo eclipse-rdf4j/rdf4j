@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Expr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.GroupConsumer;
@@ -367,14 +368,14 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 						return owner.groupSlots.length == 1 ? projectWide(owner, row, runs, edges.quadCount(), bound)
 								: null;
 					}
-					return projectBounded(owner, row, metrics, runs);
+					return projectBounded(owner, row, metrics, runs, edges);
 				}
 			}
 		}
 	}
 
 	private List<BindingSet> projectBounded(NativeGroupIteration owner, RowState row, LmdbNativeAttemptMetrics metrics,
-			KeyRunCursor runs) throws IOException {
+			KeyRunCursor runs, NativeAdjacency edges) throws IOException {
 		// COUNT of any assured slot sees every solution. The subtree no longer exposes its private slots.
 		var channels = owner.aggregates.clone();
 		for (int i = 0; i < channels.length; i++) {
@@ -397,7 +398,8 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 					}
 				}
 			};
-			boolean complete = projectPostings(owner, row, projection) || producer.executeGroups(row, projection);
+			boolean complete = projectPostings(owner, row, projection, edges)
+					|| producer.executeGroups(row, projection);
 			return complete ? table.results(owner, metrics) : null;
 		}
 	}
@@ -454,14 +456,15 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		if (prior.expected(costs.build()) >= prior.expected(producer.quote(1).startup())) {
 			return this;
 		}
-		// The ordered bridge may walk every key but only expands matching subjects.
+		// Predict subject lookups from fanout. The staged list supplies the actual width before projection.
 		long keys = row.source.adjacencyKeyDomainCardinality(bridge.predicate, true).orElse(-1);
 		if (keys < 0) {
 			return this;
 		}
 		double rows = Math.min(keys, subjects) * row.source.meanFanOut(bridge.predicate, true).orElse(1D);
+		boolean sparse = preferProbes(subjects, keys);
 		var expected = costs.add(Feature.OPEN, 1)
-				.add(Feature.BATCH_ROW, keys)
+				.add(sparse ? Feature.ADJACENCY_PROBE : Feature.BATCH_ROW, sparse ? subjects : keys)
 				.add(Feature.GROUP_UPDATE, rows)
 				.build();
 		// Refusal can still pay for a complete scan. No estimate is a cardinality proof.
@@ -473,13 +476,39 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		}
 		var selected = new Bridge(bridge.predicate, bridge.outgoing, input,
 				new SubjectPosting(predicate, slot, posting));
-		return new LmdbNativeStructuralGroups(plan, producer, selected, null, keys + rows + subjects + ids,
+		return new LmdbNativeStructuralGroups(plan, producer, selected, null,
+				(sparse ? subjects : keys) + rows + subjects + ids,
 				new LmdbNativeCostQuote(bounded.build(), LmdbNativeCostVector.zero(), Double.NaN, false, true));
+	}
+
+	private static boolean preferProbes(double subjects, long keys) {
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		return subjects * prior.coefficient(Feature.ADJACENCY_PROBE) < keys * prior.coefficient(Feature.SCANNED_ROW);
+	}
+
+	// Repeated graph bindings contribute weight but need only one bridge lookup.
+	// Avoid the distinct pass when even the upper bound wins or a single probe loses.
+	private static boolean preferProbes(long[] sorted, int size, long keys, RowState row) {
+		if (preferProbes(size, keys)) {
+			return true;
+		}
+		if (!preferProbes(1, keys)) {
+			return false;
+		}
+		int distinct = 1;
+		for (int i = 1; i < size; i++) {
+			row.cancellation.poll(i);
+			if (sorted[i] != sorted[i - 1] && !preferProbes(++distinct, keys)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	// The bridge consumes ascending unsigned roots. Stage one subject per matching quad, including
 	// repeated contexts, before advancing the bridge at all. A declined trial can still use the scan.
-	private boolean projectPostings(NativeGroupIteration owner, RowState row, Projection projection)
+	private boolean projectPostings(NativeGroupIteration owner, RowState row, Projection projection,
+			NativeAdjacency edges)
 			throws IOException {
 		var selected = bridge.subjects;
 		if (selected == null) {
@@ -521,16 +550,30 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			}
 			row.cancellation.check();
 			Arrays.sort(subjects, 0, size);
+			boolean sparse = preferProbes(subjects, size, edges.keyCount(), row);
+			int probes = 0;
 			int groups = 0;
 			for (int start = 0; start < size;) {
 				int end = start + 1;
 				while (end < size && subjects[end] == subjects[start]) {
 					row.cancellation.poll(end++);
 				}
-				projection.accept(subjects[start] ^ Long.MIN_VALUE, end - start, null);
+				long key = subjects[start] ^ Long.MIN_VALUE;
+				if (sparse) {
+					probes++;
+					// An uncovered key starts the ordered suffix at this subject. Earlier
+					// subjects have already been projected and must never be replayed.
+					sparse = projection.probe(edges, key, end - start);
+				}
+				if (!sparse) {
+					projection.accept(key, end - start, null);
+				}
 				groups++;
 				start = end;
 			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingBridgeProbesActual", probes);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingBridgeAdvancesActual",
+					projection.advances);
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingSubjectsActual", groups);
 			return true;
 		}
@@ -540,6 +583,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		private final RowState row;
 		private final KeyRunCursor runs;
 		private long current;
+		private long advances;
 		private int tick;
 
 		private Projection(RowState row, KeyRunCursor runs) {
@@ -547,11 +591,26 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			this.runs = runs;
 		}
 
+		final boolean probe(NativeAdjacency edges, long key, long weight) {
+			poll();
+			long handle = edges.find(key);
+			if (handle <= 0) {
+				return handle == NativeAdjacency.NOT_FOUND;
+			}
+			long size = edges.size(handle);
+			for (long i = 0; i < size; i++) {
+				poll();
+				add(key, edges.neighborAt(handle, i), weight, null);
+			}
+			return true;
+		}
+
 		@Override
 		public final void accept(long key, long weight, BigInteger wide) {
 			while (Long.compareUnsigned(current, key) < 0) {
 				poll();
 				current = runs.nextKey();
+				advances++;
 			}
 			if (current == key) {
 				long size = runs.runSize();
