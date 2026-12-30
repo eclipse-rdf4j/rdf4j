@@ -1678,15 +1678,61 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	// Defer a visibility walk until the other directories have had a chance to
 	// offer a complete stream. Select and report each window exactly once.
+	private record GroupPeer(LmdbLexicalAnchors owner, int key, long steps) {
+	}
+
 	final class Selection {
+		private final GroupPeer peer;
 		private final int[] keys;
 		private final Runnable checkpoint;
 		private final VisibleRange visible;
 
 		private Selection(int[] keys, Runnable checkpoint, VisibleRange visible) {
+			this(keys, checkpoint, visible, null);
+		}
+
+		private Selection(int[] keys, Runnable checkpoint, VisibleRange visible, GroupPeer peer) {
+			this.peer = peer;
 			this.keys = keys;
 			this.checkpoint = checkpoint;
 			this.visible = visible;
+		}
+
+		Selection refineWith(Selection mixed, long ids, int limit) {
+			if (runs != null || partialLast(keys) || checkpoint instanceof LexicalPostingProbe demand
+					&& demand.boundedDemand() && demand.preferredBatchSize() < ids) {
+				return this;
+			}
+			var extra = mixed.groupPeer(Math.min(ids, groups.size()), limit);
+			return extra == null ? this : new Selection(keys, checkpoint, visible, extra);
+		}
+
+		private GroupPeer groupPeer(long visits, int limit) {
+			if (!unicode() || runs != null || partialLast(keys)) {
+				return null;
+			}
+			// The combined profile can be tighter than any individual window.
+			// Price complete keys separately using the directory or bounded small-owner walk.
+			int selected = 0;
+			LexicalPostingProfile price = null;
+			for (int key : keys) {
+				var candidate = regionProfile(new int[] { key });
+				if (candidate != null && candidate.maximumIds() <= limit
+						&& (price == null || candidate.maximumIds() < price.maximumIds())) {
+					selected = key;
+					price = candidate;
+				}
+			}
+			if (price == null) {
+				return null;
+			}
+			long lookup = Integer.SIZE - Integer.numberOfLeadingZeros(groups.size());
+			long steps = price.searchSteps() + price.minimumReads() + visits * (lookup + (MASK + 1) / Long.SIZE);
+			return new GroupPeer(LmdbLexicalAnchors.this, selected, steps);
+		}
+
+		LmdbLexicalAnchors groupPeerOwner() {
+			return peer == null ? null : peer.owner;
 		}
 
 		boolean belongsTo(LmdbLexicalAnchors owner) {
@@ -1706,7 +1752,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			// populationBytes restores packing savings. Allow at least one head per nonempty group.
 			long segments = Math.max(groups.size(), Math.ceilDiv(populationBytes() - TRACKING_BYTES,
 					(long) CAPACITY * Integer.BYTES));
-			return new LexicalSegmentEstimate(events, segments * keys.length);
+			return new LexicalSegmentEstimate(events, segments * keys.length + (peer == null ? 0 : peer.steps));
 		}
 
 		LexicalPostingProfile profile() {
@@ -1716,7 +1762,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		LexicalPostingProfile correctedProfile() {
 			// Large correction streams need a ceiling for the combined work. Count actual
 			// segment entries within the same bounded walk used for Unicode alternatives.
-			return runs == null && !needsRepair() ? regionProfile(keys) : profile();
+			var price = runs == null && !needsRepair() ? regionProfile(keys) : profile();
+			return peer == null || price == null ? price
+					: new LexicalPostingProfile(price.maximumIds(), price.minimumReads(), price.smallListEntries(),
+							price.sortUnits(), price.searchSteps() + peer.steps, price.independentDriver());
 		}
 
 		// Price a segmented longer anchor only when an actual Unicode alternative exists.
@@ -1779,12 +1828,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		ToIntFunction<long[]> open(VisibleRange proof) {
 			if (!needsRepair()) {
 				var packed = packedChoice(keys, Long.MAX_VALUE);
-				return packed == null ? matches(keys, checkpoint, null, proof)
+				return packed == null ? matches(keys, checkpoint, null, proof, peer)
 						: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint, unicodeRange(proof)));
 			}
 			// Finish before returning a cursor so a failed visit never restarts partial output.
 			var repair = new Repair();
-			return repair.collect(visible) ? matches(keys, checkpoint, repair, null) : null;
+			return repair.collect(visible) ? matches(keys, checkpoint, repair, null, null) : null;
 		}
 	}
 
@@ -2276,7 +2325,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private ToIntFunction<long[]> matches(int[] keys, Runnable checkpoint, Repair repair,
-			VisibleRange visible) {
+			VisibleRange visible, GroupPeer peer) {
 		// The ordinal in a packed position is local to its block. With several runs or
 		// residual groups we must union their witnesses for each key before intersecting.
 		if (runs != null && runs.next == null && groups.isEmpty() && !partialLast(keys)) {
@@ -2286,7 +2335,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		var witnesses = runs == null ? null : LmdbPostingTelemetry.mixedWitnesses();
 		var range = runs == null && !partialLast(keys) ? unicodeRange(visible) : null;
 		return LmdbPostingTelemetry.observe(runs == null ? "Segment" : "Mixed",
-				new Matches(groups.entrySet().iterator(), keys, checkpoint, witnesses, repair, range), witnesses);
+				new Matches(groups.entrySet().iterator(), keys, checkpoint, witnesses, repair, range, peer), witnesses);
 	}
 
 	// Only a single fully transposed run partitions IDs into disjoint blocks. Frequency
@@ -3691,6 +3740,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private final class Matches extends PinnedMatches {
+		private final GroupPeer peer;
 		private final Witnesses witnesses;
 		private final Iterator<Map.Entry<Long, Segment>> groups;
 		private final Probe[] probes;
@@ -3705,8 +3755,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private long base;
 
 		Matches(Iterator<Map.Entry<Long, Segment>> groups, int[] keys, Runnable checkpoint, Witnesses witnesses,
-				Repair repair, LmdbTrigramIndex.FrameRange range) {
+				Repair repair, LmdbTrigramIndex.FrameRange range, GroupPeer peer) {
 			super(checkpoint);
+			this.peer = peer;
 			this.range = range;
 			this.repair = repair;
 			this.witnesses = witnesses;
@@ -3719,11 +3770,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 			this.keys = keys;
 			partialIndex = partialLast(keys) ? keys.length - 1 : -1;
-			other = keys.length > 1 ? new long[bits.length] : null;
+			other = keys.length > 1 || peer != null ? new long[bits.length] : null;
 		}
 
 		@Override
 		int readBatch(long[] ids) {
+			if (peer == null) {
+				return readGroups(ids);
+			}
+			try (var pin = peer.owner.retain()) {
+				return readGroups(ids);
+			}
+		}
+
+		private int readGroups(long[] ids) {
 			// A buffered tail can be returned without visiting another segment or probe.
 			if (word < bits.length && !proceed()) {
 				return -1;
@@ -3814,6 +3874,21 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						if (word == bits.length) {
 							break;
 						}
+					}
+					if (peer != null && word < bits.length) {
+						// Both owners use the same typed group base and offset. Union every
+						// segment before removing any driver candidates.
+						for (var part = peer.owner.groups.get(base); part != null; part = part.next) {
+							if (!proceed()) {
+								return -1;
+							}
+							part.collect(peer.key, other, null);
+						}
+						for (int j = 0; j < bits.length; j++) {
+							bits[j] &= other[j];
+							other[j] = 0;
+						}
+						skipEmptyWords();
 					}
 				} else {
 					skipEmptyWords();

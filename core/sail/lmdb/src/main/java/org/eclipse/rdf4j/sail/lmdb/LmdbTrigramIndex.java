@@ -1292,7 +1292,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			// Match profile() before considering an unpriced repair. The caller can
 			// reserve a hard ID ceiling from a complete region or digit posting.
 			var longer = selectLonger(needle, checkpoint, anchors == 0 ? visible : null,
-					anchors > 0 && large[0].extended());
+					anchors > 0 && large[0].extended(), selected.mixed());
 			if (longer != null && !longer.needsRepair()) {
 				var source = longer.open(visible);
 				// selectLonger replaces the initial choice only when a mixed profile wins.
@@ -1305,7 +1305,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					if (peer != null) {
 						var owner = longer.belongsTo(mixedRegions) ? mixedRegions : this.anchors;
 						return LmdbPostingTelemetry.observe(start == 0 ? "Prefix" : "Suffix",
-								complement(source, peer, checkpoint, owner, true));
+								complement(source, peer, checkpoint, owner, longer.groupPeerOwner(), true));
 					}
 				}
 				return source;
@@ -1313,7 +1313,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (anchors > 0) {
 				var window = cheaperWindow(needle, large[0], checkpoint);
 				if (window != null) {
-					return LmdbPostingTelemetry.profileChoice(window.selection().open(visible));
+					var source = LmdbPostingTelemetry.profileChoice(window.selection().open(visible));
+					return source != null && mixedPeerSteps(selected, large[0], window.profile()) > 0
+							? complement(source, large[0], checkpoint, mixedRegions, null, true)
+							: source;
 				}
 			}
 			var mixed = anchors == 0 && mixedRegions != null ? mixedRegions.select(needle, checkpoint, visible) : null;
@@ -1356,7 +1359,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						&& demand.preferredBatchSize() < mixed.profile().maximumIds()) {
 					return source;
 				}
-				return source == null ? null : complement(source, peer, checkpoint, mixedRegions, ordered);
+				return source == null ? null : complement(source, peer, checkpoint, mixedRegions, null, ordered);
 			}
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
@@ -1393,13 +1396,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Walk backwards within each increasing stretch so the existing descending
 	// cursor can serve all its IDs. Compact from the end to preserve source order.
 	private ToIntFunction<long[]> complement(ToIntFunction<long[]> source, Posting peer, Runnable checkpoint,
-			LmdbLexicalAnchors owner, boolean ordered) {
+			LmdbLexicalAnchors owner, LmdbLexicalAnchors groupPeer, boolean ordered) {
 		var probe = new Frames();
 		ToIntFunction<long[]> intersection = ids -> {
-			// A callback may close the view during a fully rejected batch. Keep both
+			// A callback may close the view during a fully rejected batch. Keep all
 			// inputs alive across retries, then release them before returning to the caller.
 			peer.charge.retain();
-			try (var pin = owner.retain()) {
+			try (var pin = owner.retain(); var extra = groupPeer == null ? null : groupPeer.retain()) {
 				while (true) {
 					int count = source.applyAsInt(ids);
 					if (count <= 0) {
@@ -1507,7 +1510,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Keep pricing, advisory estimates and actual opening on the same necessary window.
 	// A complete punctuation or script transition can reject most of a common word.
 	private LmdbLexicalAnchors.Selection selectLonger(String needle, Runnable checkpoint, VisibleRange visible,
-			boolean extended) {
+			boolean extended, boolean mixedNeedle) {
 		var longer = anchors.select(needle, checkpoint, visible);
 		if (longer == null || longer.needsRepair() || mixedRegions == null || !mixedRegions.unicode()) {
 			return longer;
@@ -1519,7 +1522,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		var current = longer.comparisonEstimate();
 		if (current != null && price.maximumIds() >= current.expectedIds()) {
-			return longer;
+			return extended && mixedNeedle && current.expectedIds() > 0 && price.maximumIds() <= POSTING_LIMIT
+					? longer.refineWith(mixed, current.expectedIds(), POSTING_LIMIT)
+					: longer;
 		}
 		// A lone longer window also pays for the opposite folded posting at open.
 		// Charge its seeks for selection only. They cannot certify a smaller result.
@@ -1589,6 +1594,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		var folded = foldedProfile(lists, selected);
 		return mixedRegions.cheaperWindow(needle, checkpoint, POSTING_LIMIT + 1L, folded.minimumReads(),
 				folded.searchSteps() + folded.sortUnits());
+	}
+
+	// A selective Unicode window may cover just the non-ASCII edge. Probe the
+	// shortest complete ordered folded list when a batch of seeks costs less
+	// than reading that list. Keep the original ID ceiling for reservations.
+	private static long mixedPeerSteps(Selected selected, Posting peer, LexicalPostingProfile price) {
+		// An inline-sized residual is cheaper to check directly than opening another mapped list.
+		if (!selected.mixed() || !peer.extended() || price.maximumIds() <= LIMIT
+				|| price.maximumIds() > POSTING_LIMIT) {
+			return 0;
+		}
+		long steps = complementarySteps(price.maximumIds(), peer);
+		return steps < peer.entries() ? steps : 0;
 	}
 
 	private LmdbLexicalAnchors.PricedWindow cheaperWindow(String needle, Posting driver, Runnable checkpoint) {
@@ -1783,11 +1801,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		var lists = new Posting[4];
-		int count = sealedAnchors(needle, lists).count();
+		var selected = sealedAnchors(needle, lists);
+		int count = selected.count();
 		if (count >= 2 && !lists[0].extended()) {
 			return null;
 		}
-		var longer = selectLonger(needle, null, null, count > 0 && lists[0].extended());
+		var longer = selectLonger(needle, null, null, count > 0 && lists[0].extended(), selected.mixed());
 		var estimate = longer == null ? null : longer.estimate();
 		if (estimate == null || count == 0 || !lists[0].extended()) {
 			return estimate;
@@ -1848,7 +1867,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		var selected = sealedAnchors(needle, large);
 		int anchors = selected.count();
 		if (anchors < 2 || large[0].extended()) {
-			var longer = selectLonger(needle, null, null, anchors > 0 && large[0].extended());
+			var longer = selectLonger(needle, null, null, anchors > 0 && large[0].extended(), selected.mixed());
 			if (longer != null) {
 				var price = priceSegments ? longer.correctedProfile() : longer.profile();
 				if (price == null || anchors == 0 || !large[0].extended()) {
@@ -1871,7 +1890,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (anchors == 1 || driver.extended()) {
 			var window = cheaperWindow(needle, driver, null);
 			if (window != null) {
-				return window.profile();
+				var price = window.profile();
+				long extra = mixedPeerSteps(selected, driver, price);
+				return extra == 0 ? price
+						: new LexicalPostingProfile(price.maximumIds(), price.minimumReads(), price.smallListEntries(),
+								price.sortUnits(), price.searchSteps() + extra, price.independentDriver());
 			}
 		}
 		var packed = anchors > 1 ? cheaperPacked(needle, large, selected, null) : null;
