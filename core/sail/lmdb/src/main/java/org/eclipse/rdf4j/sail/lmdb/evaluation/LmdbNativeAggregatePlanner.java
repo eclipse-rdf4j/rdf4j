@@ -1284,6 +1284,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		Count count = (Count) countElem.getOperator();
 		String literalVarName = null;
 		boolean sawIsLiteralGuard = false;
+		boolean groupsByDatatype = false;
 		TupleExpr node = outer.getArg();
 		while (node instanceof Extension || node instanceof Filter) {
 			if (node instanceof Extension) {
@@ -1297,6 +1298,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						return null;
 					}
 					literalVarName = argName;
+					groupsByDatatype = true;
 				}
 				node = ((Extension) node).getArg();
 			} else {
@@ -1314,7 +1316,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				node = filter.getArg();
 			}
 		}
-		if (literalVarName == null || !sawIsLiteralGuard || !(node instanceof StatementPattern)) {
+		if (!groupsByDatatype || !sawIsLiteralGuard || !(node instanceof StatementPattern)) {
 			return null;
 		}
 		StatementPattern pattern = (StatementPattern) node;
@@ -1810,8 +1812,74 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		// records the binding produced by a successful path solution.
 		int subjSlot = first.subjTerm.slot >= 0 ? first.subjTerm.slot : slot(alp.getSubjectVar().getName());
 		int objSlot = first.objTerm.slot >= 0 ? first.objTerm.slot : slot(alp.getObjectVar().getName());
+		ZeroLengthPathPlan identity = null;
+		if (needsGraphNodeTest(alp)) {
+			long[] contexts = pathEnumerationContexts(alp.getContextVar());
+			if (contexts == DECLINED_CONTEXTS) {
+				return null;
+			}
+			identity = graphNodeTest(alp, subjSlot, objSlot, contexts);
+		}
 		return new PathPlan(first.pattern, steps, subjSlot, first.subjTerm.constant, objSlot,
-				first.objTerm.constant, alp.getMinLength() == 0L);
+				first.objTerm.constant, alp.getMinLength() == 0L, identity);
+	}
+
+	private ZeroLengthPathPlan graphNodeTest(ArbitraryLengthPath path, int subjSlot, int objSlot, long[] contexts) {
+		Set<String> substituted = context.getSubstitutionBindingNames();
+		return new ZeroLengthPathPlan(subjSlot, UNKNOWN, objSlot, UNKNOWN, contexts, false,
+				substituted.contains(path.getSubjectVar().getName()),
+				substituted.contains(path.getObjectVar().getName()));
+	}
+
+	/**
+	 * Whether a bound endpoint of a {@code *} path may be a term outside the graph. A query constant relates to itself
+	 * in any case, and a value that a pattern of the same graph matched as a subject or an object is a node of it.
+	 */
+	private static boolean needsGraphNodeTest(ArbitraryLengthPath path) {
+		if (path.getMinLength() > 0L || path.getSubjectVar().isConstant() || path.getObjectVar().isConstant()) {
+			return false;
+		}
+		QueryModelNode child = path;
+		QueryModelNode parent = child.getParentNode();
+		while (parent instanceof Join || parent instanceof LeftJoin || parent instanceof Union
+				|| parent instanceof Filter || parent instanceof Extension) {
+			if (parent instanceof Join join) {
+				if (matchesEndpointAsNode(join.getLeftArg() == child ? join.getRightArg() : join.getLeftArg(), path)) {
+					return false;
+				}
+			} else if (parent instanceof LeftJoin optional && optional.getRightArg() == child) {
+				// A row the optional side should not have would replace the unextended one, so look no further up.
+				return !matchesEndpointAsNode(optional.getLeftArg(), path);
+			}
+			child = parent;
+			parent = child.getParentNode();
+		}
+		return true;
+	}
+
+	/** Whether every row of {@code expr} binds an endpoint of the path to a subject or an object of the same graph. */
+	private static boolean matchesEndpointAsNode(TupleExpr expr, ArbitraryLengthPath path) {
+		if (expr instanceof StatementPattern pattern) {
+			return sameGraph(pattern.getContextVar(), path.getContextVar())
+					&& (endpointPosition(pattern, path.getSubjectVar()) >= 0
+							|| endpointPosition(pattern, path.getObjectVar()) >= 0);
+		}
+		if (expr instanceof Join join) {
+			return matchesEndpointAsNode(join.getLeftArg(), path) || matchesEndpointAsNode(join.getRightArg(), path);
+		}
+		if (expr instanceof LeftJoin optional) {
+			return matchesEndpointAsNode(optional.getLeftArg(), path);
+		}
+		return (expr instanceof Filter || expr instanceof Extension)
+				&& matchesEndpointAsNode(((UnaryTupleOperator) expr).getArg(), path);
+	}
+
+	private static boolean sameGraph(Var left, Var right) {
+		if (left == null || right == null) {
+			return left == right;
+		}
+		return left.hasValue() ? left.getValue().equals(right.getValue())
+				: !right.hasValue() && left.getName().equals(right.getName());
 	}
 
 	private boolean compilePathAlternatives(TupleExpr expression, Var subjVar, Var objVar,
@@ -3648,7 +3716,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return null;
 		}
 		return new GeneralPathPlan(step, stepSubjSlot, stepObjSlot, (int) subj[0], subj[1], (int) obj[0], obj[1],
-				alp.getMinLength(), enumerationContexts, contextSlot, contextConst);
+				alp.getMinLength(), enumerationContexts, contextSlot, contextConst,
+				needsGraphNodeTest(alp)
+						? graphNodeTest(alp, (int) subj[0], (int) obj[0], enumerationContexts)
+						: null);
 	}
 
 	/** Conservative upper bound: false proves every successful path step must consume a statement. */

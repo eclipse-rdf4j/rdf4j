@@ -70,21 +70,23 @@ final class GeneralPathPlan implements SlotPlan {
 	final int ctxSlot;
 	/** Fixed value of a named graph variable, or {@link #UNKNOWN} when it is not value-constrained. */
 	final long ctxConst;
+	/** Tests whether a bound endpoint is a node of the graph, or {@code null} when it needs no test. */
+	final ZeroLengthPathPlan identity;
 	private final long producedMask;
 
 	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
 			long objConst, long minLength, long[] ctxIds) {
-		this(step, stepSubjSlot, stepObjSlot, subjSlot, subjConst, objSlot, objConst, minLength, ctxIds, -1, UNKNOWN);
+		this(step, stepSubjSlot, stepObjSlot, subjSlot, subjConst, objSlot, objConst, minLength, ctxIds, -1);
 	}
 
 	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
 			long objConst, long minLength, long[] ctxIds, int ctxSlot) {
 		this(step, stepSubjSlot, stepObjSlot, subjSlot, subjConst, objSlot, objConst, minLength, ctxIds, ctxSlot,
-				UNKNOWN);
+				UNKNOWN, null);
 	}
 
 	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
-			long objConst, long minLength, long[] ctxIds, int ctxSlot, long ctxConst) {
+			long objConst, long minLength, long[] ctxIds, int ctxSlot, long ctxConst, ZeroLengthPathPlan identity) {
 		this.step = step;
 		this.stepSubjSlot = stepSubjSlot;
 		this.stepObjSlot = stepObjSlot;
@@ -96,6 +98,7 @@ final class GeneralPathPlan implements SlotPlan {
 		this.ctxIds = ctxIds;
 		this.ctxSlot = ctxSlot;
 		this.ctxConst = ctxConst;
+		this.identity = identity;
 		long mask = 0L;
 		if (subjSlot >= 0) {
 			mask |= 1L << subjSlot;
@@ -281,19 +284,18 @@ final class GeneralPathEvaluation {
 		if (subj != UNKNOWN) {
 			LongHashSet reached = reachableFrom(subj, true);
 			if (obj != UNKNOWN) {
-				boolean identity = plan.minLength == 0L && ZeroLengthPathPlan.sameTerm(row, subj,
-						row.positionMask(plan.subjSlot), obj, row.positionMask(plan.objSlot));
-				if (identity || reached.contains(obj)) {
+				if (reached.contains(obj) || ZeroLengthPathPlan.sameTerm(row, subj, row.positionMask(plan.subjSlot),
+						obj, row.positionMask(plan.objSlot)) && admitsIdentity(true, true, subj)) {
 					addPair(subj, obj);
 				}
 			} else {
-				if (plan.minLength == 0L) {
+				if (admitsIdentity(true, false, subj)) {
 					addPair(subj, subj);
 				}
 				emitReached(subj, reached, true);
 			}
 		} else if (obj != UNKNOWN) {
-			if (plan.minLength == 0L) {
+			if (admitsIdentity(false, true, obj)) {
 				addPair(obj, obj);
 			}
 			emitReached(obj, reachableFrom(obj, false), false);
@@ -301,6 +303,12 @@ final class GeneralPathEvaluation {
 			evaluateBothFree();
 		}
 		return Arrays.copyOf(pairs, pairCount * 2);
+	}
+
+	/** Whether the bound endpoint {@code node} relates to itself through zero steps. */
+	private boolean admitsIdentity(boolean subjectBound, boolean objectBound, long node) throws IOException {
+		return plan.minLength == 0L && (plan.identity == null
+				|| plan.identity.admitsIdentity(row, subjectBound, objectBound, node, identityContexts()));
 	}
 
 	private void emitReached(long origin, LongHashSet reached, boolean forward) {

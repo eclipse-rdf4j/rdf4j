@@ -120,8 +120,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 				return EmptyCursor.INSTANCE;
 			}
 			long identity = subj != UNKNOWN ? subj : obj;
-			boolean requiresMembership = requiresNodeMembership(subj != UNKNOWN, obj != UNKNOWN);
-			if (requiresMembership && !isGraphNode(row, identity)) {
+			if (!admitsIdentity(row, subj != UNKNOWN, obj != UNKNOWN, identity, ctxIds)) {
 				return EmptyCursor.INSTANCE;
 			}
 			return new ZeroLengthIdentityCursor(row, subjSlot, subj != UNKNOWN ? subj : identity,
@@ -144,8 +143,16 @@ final class ZeroLengthPathPlan implements SlotPlan {
 		return new ZeroLengthNodeCursor(row, this, canonicalNodes);
 	}
 
-	/** Ordinary Join bindings restrict a variable domain; they do not turn variables into query constants. */
-	private boolean isGraphNode(RowState row, long identity) throws IOException {
+	/**
+	 * Whether a bound endpoint relates to itself. Ordinary Join bindings restrict a variable domain; they do not turn
+	 * variables into query constants, so the term must also occur as a node in {@code contexts}.
+	 */
+	boolean admitsIdentity(RowState row, boolean subjectBound, boolean objectBound, long identity, long[] contexts)
+			throws IOException {
+		return !requiresNodeMembership(subjectBound, objectBound) || isGraphNode(row, identity, contexts);
+	}
+
+	private boolean isGraphNode(RowState row, long identity, long[] ctxIds) throws IOException {
 		row.cancellation.check();
 		if (ctxIds != null && ctxIds.length == 0) {
 			return false;

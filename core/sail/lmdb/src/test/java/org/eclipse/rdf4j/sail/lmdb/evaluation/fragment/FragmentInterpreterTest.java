@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.fragment;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode.Argument;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode.Arithmetic;
@@ -47,6 +48,10 @@ class FragmentInterpreterTest {
 
 	private static long literal(long n) {
 		return ValueIds.createId(ValueIds.T_LITERAL, n);
+	}
+
+	private static long coreLiteral(long n, CoreDatatype datatype) {
+		return ValueIds.createCoreLiteralReferenceId(n, datatype);
 	}
 
 	private static PredicateStatus test(FragmentIR ir, long a0) {
@@ -107,9 +112,29 @@ class FragmentInterpreterTest {
 	void rawIdEqualityIsIdentityAware() {
 		FragmentIR eq = FragmentIR.predicate(new Compare(FragmentCompareOp.EQ, new Argument(0), new Argument(1)));
 		FragmentIR ne = FragmentIR.predicate(new Compare(FragmentCompareOp.NE, new Argument(0), new Argument(1)));
-		// same id: same term -> decidable for every kind
-		assertThat(FragmentInterpreter.testPredicate(eq, literal(4), literal(4), UNBOUND, FragmentBinding.EMPTY))
-				.isEqualTo(PredicateStatus.TRUE);
+		// same id: same term, which equals itself unless it holds NaN
+		for (long id : new long[] { uri(4), ValueIds.createId(ValueIds.T_BNODE, 4), orderedInt(4),
+				ValueIds.createId(ValueIds.T_DECIMAL, 4), coreLiteral(4, CoreDatatype.XSD.STRING),
+				coreLiteral(4, CoreDatatype.RDF.LANGSTRING) }) {
+			assertThat(FragmentInterpreter.testPredicate(eq, id, id, UNBOUND, FragmentBinding.EMPTY))
+					.isEqualTo(PredicateStatus.TRUE);
+			assertThat(FragmentInterpreter.testPredicate(ne, id, id, UNBOUND, FragmentBinding.EMPTY))
+					.isEqualTo(PredicateStatus.FALSE);
+		}
+		// a float can be NaN, and an untagged literal does not show its datatype -> ESCAPE
+		for (long id : new long[] { 5L, ValueIds.createId(ValueIds.T_FLOAT, 4), literal(4),
+				coreLiteral(4, CoreDatatype.XSD.FLOAT), coreLiteral(4, CoreDatatype.XSD.DOUBLE) }) {
+			assertThat(FragmentInterpreter.testPredicate(eq, id, id, UNBOUND, FragmentBinding.EMPTY))
+					.isEqualTo(PredicateStatus.ESCAPE);
+			assertThat(FragmentInterpreter.testPredicate(ne, id, id, UNBOUND, FragmentBinding.EMPTY))
+					.isEqualTo(PredicateStatus.ESCAPE);
+		}
+		// triple terms compare the values inside them -> ESCAPE for the same and for different ids
+		for (long other : new long[] { 4, 5 }) {
+			assertThat(FragmentInterpreter.testPredicate(eq, ValueIds.createId(ValueIds.T_TRIPLE, 4),
+					ValueIds.createId(ValueIds.T_TRIPLE, other), UNBOUND, FragmentBinding.EMPTY))
+							.isEqualTo(PredicateStatus.ESCAPE);
+		}
 		// different URIs: identity-safe -> decidable
 		assertThat(FragmentInterpreter.testPredicate(eq, uri(1), uri(2), UNBOUND, FragmentBinding.EMPTY))
 				.isEqualTo(PredicateStatus.FALSE);
@@ -260,6 +285,7 @@ class FragmentInterpreterTest {
 	void identitySafeCoversUrisAndBnodesOnly() {
 		assertThat(IdCapability.IDENTITY_SAFE.test(uri(1))).isTrue();
 		assertThat(IdCapability.IDENTITY_SAFE.test(ValueIds.createId(ValueIds.T_BNODE, 3))).isTrue();
+		assertThat(IdCapability.IDENTITY_SAFE.test(ValueIds.createId(ValueIds.T_TRIPLE, 3))).isFalse();
 		assertThat(IdCapability.IDENTITY_SAFE.test(1L)).isFalse(); // inline double (NaN/-0.0 hazards)
 		assertThat(IdCapability.IDENTITY_SAFE.test(literal(1))).isFalse();
 		assertThat(IdCapability.IDENTITY_SAFE.test(orderedInt(1))).isFalse();

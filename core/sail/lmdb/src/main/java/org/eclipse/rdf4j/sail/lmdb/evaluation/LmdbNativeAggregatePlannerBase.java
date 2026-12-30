@@ -1677,7 +1677,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/** Whether {@code operand} can read a value that only {@code other} binds, so that it must not run first. */
-	static boolean dependsOn(TupleExpr operand, TupleExpr other) {
+	private static boolean dependsOn(TupleExpr operand, TupleExpr other) {
 		HashSet<String> reads = new HashSet<>();
 		collectOuterReads(operand, reads);
 		reads.removeAll(operand.getAssuredBindingNames());
@@ -1720,14 +1720,61 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/**
+	 * Whether a join has to run its left operand first. Patterns match the same rows in either order, but an expression
+	 * can tell them apart: the right operand may read a value that only the left one binds, and the left operand must
+	 * not see a value that only the right one binds.
+	 */
+	static boolean mustRunLeftFirst(Join join) {
+		return dependsOn(join.getRightArg(), join.getLeftArg())
+				|| readsUnboundName(join.getLeftArg(), join.getRightArg().getBindingNames());
+	}
+
+	/** Whether an expression within {@code operand} reads one of {@code names} where it can still be unbound. */
+	private static boolean readsUnboundName(TupleExpr operand, Set<String> names) {
+		HashSet<String> reads = new HashSet<>();
+		operand.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(true) {
+			@Override
+			public void meet(Filter filter) {
+				collect(VarNameCollector.process(filter.getCondition()), filter.getArg());
+				super.meet(filter);
+			}
+
+			@Override
+			public void meet(Extension extension) {
+				collect(extensionInputNames(extension), extension.getArg());
+				super.meet(extension);
+			}
+
+			@Override
+			public void meet(LeftJoin optional) {
+				if (optional.hasCondition()) {
+					collect(VarNameCollector.process(optional.getCondition()), optional.getLeftArg(),
+							optional.getRightArg());
+				}
+				super.meet(optional);
+			}
+
+			private void collect(Set<String> inputs, TupleExpr... binders) {
+				HashSet<String> unbound = new HashSet<>(inputs);
+				for (TupleExpr binder : binders) {
+					unbound.removeAll(binder.getAssuredBindingNames());
+				}
+				reads.addAll(unbound);
+			}
+		});
+		reads.retainAll(names);
+		return !reads.isEmpty();
+	}
+
+	/**
 	 * Joins a right operand compiled around a selective scan with the left one. The scan drives the join, unless the
-	 * right operand reads a value that only the left one binds. That operand must run second, and it must also be
-	 * compiled second, because a name has no slot before the operand that binds it was compiled.
+	 * left operand has to run first. The right one must then also be compiled second, because a name has no slot before
+	 * the operand that binds it was compiled.
 	 */
 	SlotPlan joinDrivenByRight(Join join, Set<String> observed, boolean duplicateInsensitive,
 			Supplier<SlotPlan> constrainedRight) {
 		Supplier<SlotPlan> compileLeft = () -> compileTuple(join.getLeftArg(), duplicateInsensitive);
-		if (dependsOn(join.getRightArg(), join.getLeftArg())) {
+		if (mustRunLeftFirst(join)) {
 			SlotPlan left = requiring(observed, compileLeft);
 			SlotPlan right = left == null ? null : requiring(observed, constrainedRight);
 			return right == null ? null : SlotPlan.join(left, right);

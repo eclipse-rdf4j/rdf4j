@@ -4368,6 +4368,11 @@ final class LmdbNativeKernelEmitter {
 				endCursorScope(body, indent, "closeProjection" + siteId + "(cursorFailure);");
 				return;
 			}
+			if (booleanMode && continuationMethod == null && !"return true;".equals(continuation)) {
+				// The terminal of a UNION arm is a conditional witness. The scan has to stay open until it succeeds.
+				continuationMethod = "ppContinue" + siteId;
+				methods.add(wrapMethod(continuationMethod, next(continuation, indent), true, false));
+			}
 			body.append(indent)
 					.append("while (ppCursor")
 					.append(siteId)
