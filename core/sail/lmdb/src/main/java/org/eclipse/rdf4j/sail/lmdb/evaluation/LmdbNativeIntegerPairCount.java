@@ -21,7 +21,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.GroupConsumer;
 
 /** A single ordered comparison between two independent object runs sharing the same subject. */
-record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long leftRows, long rightRows, long keys) {
+record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long leftRows, long rightRows, long keys,
+		boolean sumLower) {
+	LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long leftRows, long rightRows, long keys) {
+		this(left, right, inclusive, leftRows, rightRows, keys, false);
+	}
+
 	static LmdbNativeIntegerPairCount prepare(SlotPlan input, AggregateSpec[] aggregates, RowState row) {
 		return prepare(input, aggregates, row, -1);
 	}
@@ -35,14 +40,18 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		// Both patterns are mandatory. Every surviving pair binds their shared subject and both
-		// objects, so non-distinct counts on them have the same weight as COUNT(*).
-		// CountOutput renders one distinct subject for each nonempty subject group.
-		for (var spec : aggregates) {
-			boolean bound = spec.slot == a.s.slot || spec.slot == a.o.slot || spec.slot == b.o.slot;
-			if (spec.kind != AggKind.COUNT || !bound && !spec.isWildcardCount()
-					|| spec.distinct && (group < 0 || spec.slot != group)) {
-				return null;
+		boolean sum = group < 0 && aggregates[0].kind == AggKind.SUM && !aggregates[0].distinct
+				&& aggregates[0].resultDemand == NativeAggregateResultDemand.FULL_VALUE;
+		if (!sum) {
+			// Both patterns are mandatory. Every surviving pair binds their shared subject and both
+			// objects, so non-distinct counts on them have the same weight as COUNT(*).
+			// CountOutput renders one distinct subject for each nonempty subject group.
+			for (var spec : aggregates) {
+				boolean bound = spec.slot == a.s.slot || spec.slot == a.o.slot || spec.slot == b.o.slot;
+				if (spec.kind != AggKind.COUNT || !bound && !spec.isWildcardCount()
+						|| spec.distinct && (group < 0 || spec.slot != group)) {
+					return null;
+				}
 			}
 		}
 		var filter = LmdbNativeStructuralPlan.inspect(join.filters[0].filter);
@@ -73,6 +82,9 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 		}
 		long left = x.p.constant;
 		long right = y.p.constant;
+		if (sum && (aggregates[0].slot != lower || left == right)) {
+			return null;
+		}
 		long keys = row.source.adjacencyKeyDomainCardinality(left, true).orElse(-1L);
 		long otherKeys = left == right ? keys : row.source.adjacencyKeyDomainCardinality(right, true).orElse(-1L);
 		long leftRows = row.source.exactPredicateCount(left).orElse(-1L);
@@ -90,7 +102,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			return null;
 		}
 		return new LmdbNativeIntegerPairCount(left, right, op == CompareOp.LE || op == CompareOp.GE,
-				leftRows, rightRows, keys);
+				leftRows, rightRows, keys, sum);
 	}
 
 	private static boolean eligible(PatternPlan edge) {
@@ -143,6 +155,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			}
 			// Both totals fit a signed int, so even the unfiltered cross product fits a signed long.
 			long count = 0;
+			var sum = sumLower ? new NativeExactIntegerSum() : null;
 			long groups = 0;
 			long comparisons = 0;
 			long pairs = 0;
@@ -211,6 +224,9 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 						int cmp = ValueIds.compareOrderedIntegers(a, b);
 						if (cmp < 0 || inclusive && cmp == 0) {
 							count += m - j;
+							if (sum != null) {
+								sum.addProduct(ValueIds.orderedIntegerValue(a), m - j);
+							}
 							if (++i == n) {
 								break;
 							}
@@ -237,7 +253,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairRunsActual", groups);
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairComparisonsActual", comparisons);
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairsAvoidedActual", pairs - comparisons);
-			return BigInteger.valueOf(count);
+			return sum == null ? BigInteger.valueOf(count) : sum.integer();
 		}
 	}
 }
