@@ -364,7 +364,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return count;
 	}
 
-	private long keyAt(int position) {
+	long keyAt(int position) {
 		if (prefix == null) {
 			return keys[position];
 		}
@@ -556,12 +556,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (base == null || corrections == 0) {
 			return base;
 		}
-		if (overlayRows == 0 && source.correctionIndex != null) {
+		if (source.correctionIndex != null) {
+			long residuals = corrections - source.correctionIndex.rootCount();
 			var tail = source.correctionIndex.profile(needle, lower);
-			if (tail != null && tail.maximumIds() <= BATCH_SIZE) {
-				return new LexicalPostingProfile(base.maximumIds() + tail.maximumIds(),
+			if (tail != null && tail.maximumIds() <= BATCH_SIZE - residuals) {
+				long bound = tail.maximumIds() + residuals;
+				long sort = residuals == 0 ? 0 : bound * (Long.SIZE - Long.numberOfLeadingZeros(bound));
+				return new LexicalPostingProfile(base.maximumIds() + bound,
 						base.minimumReads() + tail.minimumReads(), base.smallListEntries() + tail.smallListEntries(),
-						base.sortUnits() + tail.sortUnits(), base.searchSteps() + tail.searchSteps()
+						base.sortUnits() + tail.sortUnits() + sort, base.searchSteps() + tail.searchSteps() + residuals
 								+ base.maximumIds() * (Integer.SIZE - Integer.numberOfLeadingZeros(previous)),
 						false);
 			}
@@ -842,6 +845,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	// The prefix is already visibility-checked. Keep it immutable across small ordered appends.
 	// Any deletion or interleaving key takes the full domain reconciliation above.
+	boolean appendsTo(LmdbLexicalChanges prior) {
+		return prior != null && this != prior && prefix != null
+				&& prefix == (prior.prefix == null ? prior : prior.prefix);
+	}
+
 	private static boolean canAppend(LmdbLexicalChanges prefix, Incoming incoming) {
 		long last = prefix.keys[prefix.keys.length - 1];
 		boolean[] ordered = { true };
@@ -919,6 +927,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			System.arraycopy(source.changes.keys, 0, changed, 0, source.changes.exceptionCount());
 		}
 		int count = appendIncoming(source, incoming, changed, checkpoint, skip) - skip;
+		return distinct(changed, count);
+	}
+
+	private static long[] distinct(long[] changed, int count) {
 		Arrays.sort(changed, 0, count);
 		int used = 0;
 		for (int i = 0; i < count; i++) {
@@ -927,6 +939,40 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 		}
 		return used == changed.length ? changed : Arrays.copyOf(changed, used);
+	}
+
+	// Never filter live keys through an older index. Even a previously indexed
+	// miss can be recycled into a match. The immutable directory bounds the
+	// union, and historical readers include only versions visible at their pin.
+	private static long[] indexedCorrections(Plane source, Incoming incoming, String needle, boolean lower,
+			Runnable checkpoint) {
+		if (source.correctionIndex == null) {
+			return null;
+		}
+		int rows = incoming == null ? 0
+				: incoming.versions == 0 ? incoming.rows.latestRowCount() : incoming.versions;
+		int indexed = source.correctionIndex.rootCount();
+		int suffix = source.changes.exceptionCount() - indexed;
+		if (rows > BATCH_SIZE - suffix) {
+			return null;
+		}
+		long[] hits = source.correctionIndex.candidates(needle, lower);
+		if (hits == null || hits.length > BATCH_SIZE - rows - suffix) {
+			return null;
+		}
+		if (rows == 0 && suffix == 0) {
+			return hits;
+		}
+		long[] union = Arrays.copyOf(hits, hits.length + rows + suffix);
+		for (int i = 0; i < suffix; i++) {
+			union[hits.length + i] = source.changes.keyAt(indexed + i);
+		}
+		if (rows == 0) {
+			return union;
+		}
+		int[] count = { hits.length + suffix };
+		incoming.forEach(checkpoint, (generation, index, row) -> union[count[0]++] = generation.rowKeyAt(row));
+		return distinct(union, count[0]);
 	}
 
 	// On overflow, only the latest incoming row for each key can supersede a previous
@@ -1011,11 +1057,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		int sealed = merged == null ? previous : 0;
 		boolean stream = merged == null && capacity - previous > BATCH_SIZE;
-		// Keep the complete sealed set for deduplication. An edit may reuse a
-		// sealed ID with a new meaning, so only filter a clean plane.
-		long[] selected = rows == null && source.correctionIndex != null
-				? source.correctionIndex.candidates(needle, lower)
-				: null;
+		// Keep the complete sealed set for suppressing stale base hits.
+		long[] selected = indexedCorrections(source, incoming, needle, lower, checkpoint);
 		long[] changed = selected != null ? selected
 				: merged != null ? merged
 						: rows == null || stream ? NO_EDITS

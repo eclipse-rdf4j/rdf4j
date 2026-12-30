@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.ShardResult;
  */
 final class LmdbPageSummaries implements AutoCloseable {
 	// Negative tags cannot alias owner slots. A rank table follows all mandatory posting allocations.
+	private static final int CORRECTION_TABLE_V1 = 0xC04E0001;
 	private static final int RANK_TABLE_V1 = 0xD24B0001;
 	private static final int GROUP = LEXICAL_GROUP_PAGES;
 	private static final int BASIC_WORDS = 6;
@@ -263,6 +264,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	boolean hasCompactPostings() {
 		for (int slot = 0; slot < planes.length; slot++) {
+			if (planes[slot] != null && planes[slot].correctionIndex != null) {
+				return true;
+			}
 			var owner = planes[slot] == null ? null : LmdbLexicalChanges.postings(planes[slot]);
 			if (owner != null && owner.hasCompactPostings()) {
 				return true;
@@ -356,6 +360,26 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			owner.writeRecovered(out, p.changes != null && p.mixedWeightsProven);
 			any = true;
+		}
+		// Correction ranks address the ordered exception prefix, independently of the base owner.
+		if (compactStamp != null) {
+			boolean started = false;
+			for (int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT; slot < planes.length; slot += 4) {
+				var plane = planes[slot];
+				if (plane == null || plane.correctionIndex == null) {
+					continue;
+				}
+				LmdbSnapshotCodec.checkCancelled();
+				LmdbSnapshotCodec.check(plane.changes != null);
+				if (!started) {
+					out.writeInt(CORRECTION_TABLE_V1);
+					started = true;
+				}
+				out.writeInt(slot);
+				out.write(compactStamp);
+				out.postings.write(plane.correctionIndex::writeSnapshot);
+				any = true;
+			}
 		}
 		// The same owner may have both a repaired trigram section and a rank map. Keep
 		// independent slot order and authenticate both against the same immutable parent.
@@ -820,11 +844,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 	void readRecovered(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base, LmdbSnapshotFiles.Work work,
 			byte[] compactStamp) throws IOException {
 		boolean typed = compactStamp != null;
-		long staging = typed ? 128L + 17L * planes.length : 32L + 8L * planes.length;
+		long staging = typed ? 160L + 19L * planes.length : 32L + 8L * planes.length;
 		try (var charge = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS, staging);
 				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging)) {
 			var pending = new LmdbTrigramIndex[planes.length];
 			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
+			var corrections = typed ? new LmdbCompactLiteralPostings[planes.length / 4] : null;
 			LmdbLiteralRanks[] ranks = null;
 			Charge rankDirectory = null;
 			var stale = typed ? new byte[planes.length] : null;
@@ -890,6 +915,36 @@ final class LmdbPageSummaries implements AutoCloseable {
 					total += size;
 					last = slot;
 				}
+				if (typed && next == CORRECTION_TABLE_V1) {
+					work.compactSection = true;
+					last = -1;
+					for (next = in.readInt(); next >= 0; next = in.readInt()) {
+						LmdbSnapshotCodec.checkCancelled();
+						LmdbSnapshotCodec.check(next > last && next < planes.length
+								&& next % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+						int slot = next;
+						last = slot;
+						var plane = planes[slot];
+						LmdbSnapshotCodec
+								.check(plane != null && plane.changes != null && plane.correctionIndex == null);
+						byte[] saved = in.readNBytes(compactStamp.length);
+						if (!MessageDigest.isEqual(saved, compactStamp) || pending[slot] != null) {
+							in.postings.skip();
+							continue;
+						}
+						in.postings.readOptional(section -> {
+							corrections[slot / 4] = LmdbCompactLiteralPostings.readCorrectionSnapshot(section, account,
+									plane.changes);
+							return true;
+						});
+						var correction = corrections[slot / 4];
+						if (correction == null) {
+							work.refusedCompact = true;
+						} else {
+							total = Math.addExact(total, correction.bytes());
+						}
+					}
+				}
 				if (typed && next == RANK_TABLE_V1) {
 					// Only incoming explicit slots have rank data. A reader without room for the
 					// optional directory still verifies every frame and installs the posting owners.
@@ -950,6 +1005,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 							plane.bytes += compact[source].bytes();
 						}
 					}
+					if (typed && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && corrections[i / 4] != null) {
+						plane.correctionIndex = corrections[i / 4];
+						plane.bytes += plane.correctionIndex.bytes();
+						corrections[i / 4] = null;
+					}
 					if (ranks != null && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && ranks[i / 4] != null) {
 						plane.bytes += ranks[i / 4].bytes();
 						plane.characters.adoptLiteralRanks(ranks[i / 4]);
@@ -992,6 +1052,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 					}
 				}
 				if (typed) {
+					for (var correction : corrections) {
+						if (correction != null) {
+							correction.close();
+						}
+					}
 					for (var recovered : compact) {
 						if (recovered != null) {
 							recovered.close();
@@ -3157,6 +3222,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 									: LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
 				}
 				if (target.changes != null) {
+					// Only the append path proves that the indexed IDs were untouched.
+					if (source.correctionIndex != null && target.changes.appendsTo(source.changes)
+							&& prefix.generationCount() == 1
+							&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()) {
+						target.correctionIndex = source.correctionIndex.retain();
+						target.bytes += target.correctionIndex.bytes();
+						bytes += target.correctionIndex.bytes();
+					}
 					target.characterSource = source.postingOrigin();
 					target.bytes += target.changes.bytes();
 					bytes += target.changes.bytes() - sharedCharacterBytes(slot, target);

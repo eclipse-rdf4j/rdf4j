@@ -62,7 +62,7 @@ final class LmdbSnapshotFiles {
 	private static final int POSTING_VERSION = 4;
 	private static final int UNICODE_POSTING_VERSION = 5;
 	// A typed repair companion. Primary descriptors retain the existing ordinary posting ABI.
-	private static final int COMPACT_COMPANION_VERSION = 0x434d5002;
+	private static final int COMPACT_COMPANION_VERSION = 0x434d5003;
 	static final int HEADER = 16 << 10;
 
 	// Independent binary markers identify files the repository may replace, even across format changes.

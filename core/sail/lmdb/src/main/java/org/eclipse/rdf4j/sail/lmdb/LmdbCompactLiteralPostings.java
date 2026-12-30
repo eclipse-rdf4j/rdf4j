@@ -746,15 +746,27 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes) throws IOException {
-		long keys = domain.keyCount();
+		return readSnapshot(in, account, domain, changes, false);
+	}
+
+	static LmdbCompactLiteralPostings readCorrectionSnapshot(LmdbSnapshotInput in,
+			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes) throws IOException {
+		return readSnapshot(in, account, null, changes, true);
+	}
+
+	private static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
+			KeyDomain domain, LmdbLexicalChanges changes, boolean correction) throws IOException {
 		int ordinalMask = in.readInt();
 		int roots = in.readInt();
 		int events = in.readInt();
 		// A repair uses today's domain width. A retained owner can predate folded
 		// additions, which are outside its rank space. In either case
 		// the ordered IDs below must cover every uncorrected live key.
-		LmdbSnapshotCodec.check(plausible(roots, ordinalMask, keys, changes)
-				&& events > 0 && events <= Integer.MAX_VALUE - 8L
+		boolean valid = correction
+				? supportsDomain(roots) && roots > LmdbLexicalChanges.BATCH_SIZE
+						&& roots <= changes.exceptionCount() && ordinalMask == mask(roots)
+				: plausible(roots, ordinalMask, domain.keyCount(), changes);
+		LmdbSnapshotCodec.check(valid && events > 0 && events <= Integer.MAX_VALUE - 8L
 				&& events <= (long) roots * ((1L << 31) / (ordinalMask + 1)));
 		long size = allocationBytes(roots, events);
 		LmdbCompactLiteralPostings restored;
@@ -768,11 +780,13 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					LmdbSnapshotCodec.checkCancelled();
 				}
 				long id = in.readLong();
-				LmdbSnapshotCodec.check(supported(id) && (i == 0 || restored.ids[i - 1] < id));
+				LmdbSnapshotCodec.check(supported(id) && (i == 0 || restored.ids[i - 1] < id)
+						&& (!correction || changes.keyAt(i) == id));
 				restored.dictionaryBacked |= ValueIds.isLiteralReference(id);
 				restored.ids[restored.roots++] = id;
 			}
-			LmdbSnapshotCodec.check(restored.dictionaryBacked && restored.matchesDomain(domain, changes));
+			LmdbSnapshotCodec
+					.check(restored.dictionaryBacked && (correction || restored.matchesDomain(domain, changes)));
 			int previous = -1;
 			for (int i = 0; i < events; i++) {
 				if ((i & 4095) == 0) {

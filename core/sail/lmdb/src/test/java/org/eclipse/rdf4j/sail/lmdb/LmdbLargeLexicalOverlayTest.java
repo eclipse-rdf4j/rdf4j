@@ -46,7 +46,7 @@ class LmdbLargeLexicalOverlayTest {
 	private static final IRI ITEM = VF.createIRI("urn:item");
 	private static final Literal BASE = VF.createLiteral("東京 helmet", "ja");
 	private static final Literal EXTRA = VF.createLiteral("東京駅 helmet", "ja");
-	private static final Literal LAST = VF.createLiteral("東京湾", "ja");
+	private static final Literal LAST = VF.createLiteral("東京湾 helmet", "ja");
 	private static final int LIMIT = LmdbLexicalChanges.BATCH_SIZE;
 
 	@ParameterizedTest
@@ -116,7 +116,7 @@ class LmdbLargeLexicalOverlayTest {
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 1);
 				check(writer, direct, predicate, Stage.SEALED, BASE, EXTRA);
-				checkIndexedCorrections(writer, direct, predicate, baseBound);
+				checkIndexedCorrections(writer, direct, predicate, baseBound, false);
 				try (var pin = direct.acquire(start + 1); var old = direct.adjacency(pin, predicate, false, true)) {
 					long extra = backing.valueStore().getId(EXTRA);
 					boolean[] stop = { false };
@@ -143,10 +143,7 @@ class LmdbLargeLexicalOverlayTest {
 						assertThat(pinned.applyAsInt(batch)).isOne();
 						assertThat(batch[0]).isEqualTo(backing.valueStore().getId(BASE));
 						assertThat(pinned.applyAsInt(batch)).isZero();
-						try (var head = direct.acquire(start + 2)) {
-							assertThat(direct.lexicalPostings(head, predicate, true, "helmet", false).maximumIds())
-									.isGreaterThan(LIMIT);
-						}
+						checkIndexedCorrections(writer, direct, predicate, baseBound, true);
 						assertThat(old.size(old.find(extra))).isOne();
 						stop[0] = false;
 						assertThat(cursor.applyAsInt(batch)).isOne();
@@ -166,23 +163,27 @@ class LmdbLargeLexicalOverlayTest {
 	}
 
 	private static void checkIndexedCorrections(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
-			long predicate, long baseBound) {
+			long predicate, long baseBound, boolean edited) {
 		var query = (SailTupleQuery) writer.prepareTupleQuery(
 				"SELECT ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'helmet')) }");
 		query.setIncludeInferred(false);
 		query.setLmdbResultCacheRequested(false);
 		try (var result = query.evaluate()) {
-			assertThat(result.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(BASE, EXTRA);
+			assertThat(result.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(BASE,
+					edited ? LAST : EXTRA);
 		}
 		var explanation = query.explain(Explanation.Level.Telemetry);
 		assertThat(explanation.toString()).contains("LEXICAL_CANDIDATES");
 		var metrics = explanation.toGenericPlanNode();
-		assertThat(metrics.getLongMetricActual("lexicalCandidateIdsActual")).as("base and folded hit").isEqualTo(2);
+		assertThat(metrics.getLongMetricActual("lexicalCandidateIdsActual")).as("base and folded hit plus new ID")
+				.isEqualTo(edited ? 3 : 2);
 		assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(2);
 		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
 			var price = direct.lexicalPostings(pin, predicate, true, "helmet", false);
 			assertThat(price).isNotNull();
-			assertThat(price.maximumIds()).as("original upper bound plus one correction").isEqualTo(baseBound + 1);
+			long overlay = edited ? direct.publishedStateForTest().overlays().latestRowCount() : 0;
+			assertThat(price.maximumIds()).as("base plus one correction and the live directory")
+					.isEqualTo(baseBound + 1 + overlay);
 		}
 	}
 
