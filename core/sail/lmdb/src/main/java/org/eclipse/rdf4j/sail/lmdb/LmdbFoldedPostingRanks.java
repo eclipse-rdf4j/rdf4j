@@ -250,12 +250,27 @@ final class LmdbFoldedPostingRanks {
 			}
 		}
 
-		LmdbFoldedPostingRanks restore(int slot, LmdbCompactLiteralPostings owner, long keys, int exceptions) {
+		LmdbFoldedPostingRanks restore(int slot, LmdbCompactLiteralPostings owner, long keys,
+				LmdbLexicalChanges changes) throws IOException {
 			if (slot % 4 != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 				return null;
 			}
 			// Each new key must be a correction. Deletions = old size + insertions - new size.
+			int exceptions = changes.exceptionCount();
 			long bound = owner.rootCount() + 2L * exceptions - keys;
+			int limit = Math.min(owner.rootCount(), LmdbLexicalChanges.BATCH_SIZE);
+			if (bound > limit && exceptions <= LmdbLexicalChanges.BATCH_SIZE && owner.rootCount() - keys <= limit) {
+				// A correction already in the original directory cannot be an insertion. Tighten
+				// only a refused bound, using resident IDs before the mandatory domain check.
+				for (int i = 0; i < exceptions; i++) {
+					if ((i & 255) == 0) {
+						LmdbSnapshotCodec.checkCancelled();
+					}
+					if (owner.rootRank(changes.keyAt(i)) >= 0) {
+						bound -= 2;
+					}
+				}
+			}
 			return bound < 0 || bound > LmdbLexicalChanges.BATCH_SIZE ? null : reserve(slot, owner, null, (int) bound);
 		}
 
@@ -264,7 +279,7 @@ final class LmdbFoldedPostingRanks {
 			// A shared owner proves the original ID sequence only. The borrower's
 			// corrections and page boundaries belong to its own incoming domain.
 			var domain = before.keyDomain(slot / 4, slot % 4);
-			var table = restore(slot, owner, domain.keyCount(), changes.exceptionCount());
+			var table = restore(slot, owner, domain.keyCount(), changes);
 			if (table != null && !owner.matchesDomain(domain, changes, table)) {
 				head = head.next;
 				table.close();

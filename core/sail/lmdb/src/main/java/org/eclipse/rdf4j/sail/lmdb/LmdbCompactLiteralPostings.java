@@ -916,7 +916,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				restored.ids[restored.roots++] = id;
 			}
 			var ranks = capture == null || changes == null ? null
-					: capture.restore(slot, restored, domain.keyCount(), changes.exceptionCount());
+					: capture.restore(slot, restored, domain.keyCount(), changes);
 			LmdbSnapshotCodec
 					.check(restored.dictionaryBacked && (correction || restored.matchesDomain(domain, changes, ranks)));
 			int previous = -1;

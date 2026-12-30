@@ -37,7 +37,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
@@ -341,9 +341,15 @@ class LmdbHybridPostingRemovalTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 8192, 65535 })
-	void tombstoneKeepsBothOwnersOnReopen(int decoys, @TempDir File directory) throws Exception {
+	@CsvSource({ "8192,1,0", "16384,2048,0", "16384,4096,0", "16384,1536,512", "65535,1,0" })
+	void tombstoneKeepsBothOwnersOnReopen(int decoys, int deletions, int insertions, @TempDir File directory)
+			throws Exception {
 		seed(directory, decoys);
+		var expected = new Literal[insertions + 1];
+		expected[0] = SURVIVOR;
+		for (int i = 1; i < expected.length; i++) {
+			expected[i] = VF.createLiteral("helmet-inserted-" + i, "en");
+		}
 		long removed = 0;
 		var image = directory.toPath().resolve("adjacency.snapshot");
 		for (int open = 0; open < 3; open++) {
@@ -375,8 +381,16 @@ class LmdbHybridPostingRemovalTest {
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 					long revision = base.baseRevision();
 					direct.eagerFoldingForTest(false);
-					// One removal fills half the 66-byte journal, forcing a new image at the fold.
+					// Even one removal fills half the 66-byte journal, forcing a new image at the fold.
+					writer.begin();
 					writer.remove(RDF.LIST, RDF.VALUE, REMOVED);
+					for (int i = 1; i < deletions; i++) {
+						writer.remove(RDF.BAG, RDF.VALUE, VF.createLiteral("decoy-a-" + i, "en"));
+					}
+					for (int i = 1; i < expected.length; i++) {
+						writer.add(RDF.BAG, RDF.VALUE, expected[i]);
+					}
+					writer.commit();
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					direct.consolidateNowForTest();
 					var folded = direct.publishedStateForTest().base();
@@ -389,7 +403,7 @@ class LmdbHybridPostingRemovalTest {
 					assertThat(LmdbLexicalChanges.postings(folded.eager(untouched, PLANE_INCOMING_EXPLICIT)))
 							.isSameAs(control);
 					var domain = folded.keyDomain(changed, PLANE_INCOMING_EXPLICIT);
-					assertThat(domain.keyCount()).isEqualTo(decoys + 1);
+					assertThat(domain.keyCount()).isEqualTo(decoys + 2 - deletions + insertions);
 					try (var pin = direct.acquire(folded.baseRevision());
 							var view = direct.adjacency(pin, values.getId(RDF.VALUE), false, true)) {
 						var lookup = LmdbLiteralPostingLookup.borrow(view);
@@ -433,7 +447,7 @@ class LmdbHybridPostingRemovalTest {
 					assertThat(source.compactPostings()
 							.matchesDomain(
 									folded.keyDomain(untouched, PLANE_INCOMING_EXPLICIT), plane.changes)).isFalse();
-					checkRows(writer, RDF.VALUE, true, SURVIVOR);
+					checkRows(writer, RDF.VALUE, true, expected);
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 					assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
 							.isTrue();
@@ -451,7 +465,7 @@ class LmdbHybridPostingRemovalTest {
 							assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
 						}
 					}
-					checkRows(writer, RDF.VALUE, true, SURVIVOR);
+					checkRows(writer, RDF.VALUE, true, expected);
 					checkRows(writer, RDF.FIRST, true, CONTROL);
 					assertThat(control.hasCompactPostings()).isTrue();
 				}

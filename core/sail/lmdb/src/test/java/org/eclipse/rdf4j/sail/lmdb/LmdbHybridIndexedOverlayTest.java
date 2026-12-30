@@ -73,7 +73,7 @@ class LmdbHybridIndexedOverlayTest {
 			try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
 				plane.changes = spy(LmdbLexicalChanges.readSnapshot(in, account, original));
 			}
-			var table = capture.restore(INCOMING, owner, 2 * SEALED - 1, 0);
+			var table = capture.restore(INCOMING, owner, 2 * SEALED - 1, plane.changes);
 			assertThat(table.restoreEdit(id(4), 3, true)).isTrue();
 			var batches = LmdbLexicalChanges.batches(plane, null, PREDICATE, needle, true, null, null);
 			assertThat(batches).isNotNull();
@@ -106,7 +106,7 @@ class LmdbHybridIndexedOverlayTest {
 	}
 
 	@Test
-	void carriedRanksSeekAcrossEditsAndRestartAtUnsignedWrap() {
+	void carriedRanksSeekAcrossEditsAndRestartAtUnsignedWrap() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		var telemetry = new LmdbPostingTelemetry();
 		try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail();
@@ -115,7 +115,9 @@ class LmdbHybridIndexedOverlayTest {
 			when(owner.rootCount()).thenReturn(16);
 			// Twelve positive IDs followed by four high-bit IDs, ten units apart in CSF order.
 			long high = Long.MIN_VALUE;
-			var table = capture.restore(INCOMING, owner, 14, 2);
+			var corrections = mock(LmdbLexicalChanges.class);
+			when(corrections.exceptionCount()).thenReturn(2);
+			var table = capture.restore(INCOMING, owner, 14, corrections);
 			assertThat(table.restoreEdit(20, 1, true)).isTrue();
 			assertThat(table.restoreEdit(35, 3, false)).isTrue();
 			assertThat(table.restoreEdit(50, 4, true)).isTrue();
