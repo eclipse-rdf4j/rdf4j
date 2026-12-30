@@ -247,6 +247,10 @@ class Trial(unittest.TestCase):
             archive.writestr('BOOT-INF/lib/rdf4j-sail-lmdb-1.jar', binary.getvalue())
         with self.assertRaisesRegex(ValueError, 'unicodePostings'):
             _extract(boot, self.root, require_unicode_option=True)
+        other = self.root / 'native'
+        other.mkdir()
+        with self.assertRaisesRegex(ValueError, 'nativeLexicalPostings'):
+            _extract(boot, other, require_native_option=True)
 
     def test_reject_old_reader_and_incomplete_restore(self):
         from verify_adjacency import _coverage, _extract

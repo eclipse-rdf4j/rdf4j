@@ -21,6 +21,7 @@ from truthy_samples import require
 
 _HERE = Path(__file__).resolve().parent
 _UNICODE_POSTINGS = 'rdf4j.lmdb.adjacency.unicodePostings'
+_NATIVE_POSTINGS = 'rdf4j.lmdb.adjacency.nativeLexicalPostings'
 sys.path.insert(0, str(_HERE.parents[5] / 'scripts'))
 try:
     from lmdb_fixture import Seed, _fixture, check_seed
@@ -54,6 +55,10 @@ def _posting_options(plan):
     require(type(partial) is bool and (not partial or extend),
             'allowPartialPostings requires a JSON boolean and explicit posting preparation')
     options = ['-Drdf4j.lmdb.adjacency.lexicalCoverage=true'] if extend else []
+    if 'nativeLexicalPostings' in plan:
+        native = plan['nativeLexicalPostings']
+        require(type(native) is bool, 'nativeLexicalPostings must be a JSON boolean')
+        options.append(f'-D{_NATIVE_POSTINGS}={str(native).lower()}')
     if 'unicodePostings' not in plan:
         return options
     value = plan['unicodePostings']
@@ -90,7 +95,8 @@ def _check_521n_release(release):
             and len(modules) == 1 and 'jdk.incubator.vector' in modules[0].split(), '521n requires JDK 27 with Vector')
 
 
-def _extract(boot, folder, *, require_unicode_option=False, mixed=False, replacement=None, runtime=None):
+def _extract(boot, folder, *, require_unicode_option=False, require_native_option=False,
+             mixed=False, replacement=None, runtime=None):
     # Unpack only the independently pinned reader's library jars. No server process is started.
     # Bind each pin to bytes from the archive, before any workspace checks can run.
     expected = {}
@@ -123,6 +129,10 @@ def _extract(boot, folder, *, require_unicode_option=False, mixed=False, replace
             owner = 'org/eclipse/rdf4j/sail/lmdb/LmdbTrigramIndex.class'
             require(owner in module.namelist() and _UNICODE_POSTINGS.encode() in module.read(owner),
                     'reader lacks unicodePostings support')
+        if require_native_option:
+            owner = 'org/eclipse/rdf4j/sail/lmdb/LmdbLexicalAnchors.class'
+            require(owner in module.namelist() and _NATIVE_POSTINGS.encode() in module.read(owner),
+                    'reader lacks nativeLexicalPostings support')
     require(all(seeds.sha(p) == digest for p, digest in expected.items()), 'classpath changed during extraction')
     if runtime is not None:
         require(all(seeds.sha(p) == digest for p, digest in runtime.items()), 'reader changed during extraction')
@@ -362,6 +372,7 @@ def verify(args, sample, loader):
     with tempfile.TemporaryDirectory(dir=out, prefix='reader-') as tmp:
         folder = Path(tmp)
         jars = _extract(boot, folder, require_unicode_option=extend or 'unicodePostings' in plan, mixed=mixed,
+                        require_native_option='nativeLexicalPostings' in plan,
                         replacement=replacement, runtime=runtime)
         cp = os.pathsep.join(map(str, [folder, *jars]))
         compiled, preparation = _compile_probes(folder, jdk, jars, probes, runtime, args.cache)
@@ -408,6 +419,8 @@ def verify(args, sample, loader):
             validation['opens'] = arm.validation
     if replacement is not None:
         extra['verifiedLmdb'] = reader_proof
+    if 'nativeLexicalPostings' in plan:
+        extra['nativeLexicalPostings'] = plan['nativeLexicalPostings']
     seeds.emit(out / 'checkpoint.json', dict(dose=args.dose, manifest=seed.manifest_sha256,
                reader=reader, statements=seed.stored, restoredPages=pages, hashes=hashes,
                processors=processors, sessions=sessions, observedRestores=len(sessions) - 1, lastSealVerified=False,

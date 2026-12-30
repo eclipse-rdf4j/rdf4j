@@ -164,6 +164,11 @@ The receipt's `unicodePostings` records the request (`null` for the default). Th
 not guarantee admission of a particular predicate. Check the image hashes and restore log for
 evidence of an actual posting companion.
 
+For ordinary profiles, set `"nativeLexicalPostings": true` or `false` to select posting
+placement independently of heap size and Unicode indexing. The runner checks the pinned
+reader for the property and records explicit requests in `checkpoint.json`. Omit the key
+to keep the reader default. The historical `521n` preset keeps its fixed arguments.
+
 The command validates the selected native manifest using the published sample digest and
 record count. The loader identity, seed manifest SHA-256, stored count and value count come
 from the independently verified capture. No gzip is regenerated. For `ten` supply its own

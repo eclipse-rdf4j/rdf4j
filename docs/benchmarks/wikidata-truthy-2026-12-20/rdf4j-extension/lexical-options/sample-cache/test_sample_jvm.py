@@ -15,6 +15,21 @@ import verify_adjacency as verify
 
 
 class SampleJvmTest(unittest.TestCase):
+    def test_native_postings_are_independent_of_legacy_preset(self):
+        plan = dict(heapMiB=32768, processors=16, preparePostingExtension=True, unicodePostings=True)
+        flag = '-Drdf4j.lmdb.adjacency.nativeLexicalPostings='
+        original = verify._jvm_options(plan)
+        self.assertFalse(any(arg.startswith(flag) for arg in original))
+        for value in (True, False):
+            actual = verify._jvm_options(dict(plan, nativeLexicalPostings=value))
+            self.assertEqual(actual.count(flag + str(value).lower()), 1)
+            self.assertEqual([arg for arg in actual if not arg.startswith(flag)], original)
+        for value in (1, None, 'true', ['false']):
+            with self.assertRaisesRegex(ValueError, 'nativeLexicalPostings'):
+                verify._jvm_options(dict(plan, nativeLexicalPostings=value))
+        with self.assertRaisesRegex(ValueError, '521n'):
+            verify._jvm_options(dict(self.plan, nativeLexicalPostings=False))
+
     def setUp(self):
         self.plan = dict(jvmPreset='521n', processors=16, heapMiB=16384, adjacencyMiB=92160,
                          unicodePostings=True, preparePostingExtension=True, benchmarkMixedLexical=True)
