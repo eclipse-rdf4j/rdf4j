@@ -20,6 +20,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.net.ParsedIRI;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -27,6 +28,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.util.URIUtil;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
@@ -169,6 +171,20 @@ public class SPARQLUpdateDataBlockParser extends TriGParser {
 			throw new RDFParseException(failure.getMessage(), failure);
 		} finally {
 			clear();
+		}
+	}
+
+	/** Bind a relative namespace to its declaration base before it is copied into another DATA block. */
+	String resolveDataNamespace(String namespace, ParsedIRI declarationBase) {
+		try {
+			// Leave absolute spellings for the DATA parser to validate: resolving them can repair bad escapes.
+			if (URIUtil.isAbsoluteIri(namespace)) {
+				return namespace;
+			}
+			setBaseURI(declarationBase);
+			return createDataIRI(namespace).stringValue();
+		} catch (IllegalArgumentException | RDFParseException e) {
+			throw new MalformedQueryException(e.getMessage(), e);
 		}
 	}
 
