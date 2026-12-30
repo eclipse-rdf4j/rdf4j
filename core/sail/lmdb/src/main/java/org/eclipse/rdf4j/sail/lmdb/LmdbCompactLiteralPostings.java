@@ -17,6 +17,7 @@ import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
+import java.util.function.LongPredicate;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -520,6 +521,19 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	// Keep its exact ordinal space. Only a proven tombstone can have an empty slot without
 	// decoding a live value. Raw events are still in root order before seal sorts them.
 	boolean sealFirstBatch(LmdbLexicalChanges changes, LmdbAdjacencyOverlaySet prefix, long predicate) {
+		return sealFirstBatch(changes, id -> {
+			var row = prefix.findLatest(id, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate);
+			return row != null && row.generation().tombstoneAt(row.rowIndex());
+		});
+	}
+
+	// The deleting revision may already have been folded. Only the pinned incoming
+	// domain can certify an empty slot when rebuilding from a later revision.
+	boolean sealRecoveredBatch(LmdbLexicalChanges changes, KeyDomain domain) {
+		return sealFirstBatch(changes, id -> !domain.contains(id));
+	}
+
+	private boolean sealFirstBatch(LmdbLexicalChanges changes, LongPredicate deleted) {
 		if (sealed || roots < MIN_AUTOMATIC_KEYS || domainKeys != changes.exceptionCount()
 				|| domainKeys > LmdbLexicalChanges.BATCH_SIZE || ids.length < domainKeys) {
 			return false;
@@ -543,11 +557,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					event--;
 				}
 				fresh--;
-			} else {
-				var row = prefix.findLatest(id, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate);
-				if (fresh >= rank || !supported(id) || row == null || !row.generation().tombstoneAt(row.rowIndex())) {
-					return false;
-				}
+			} else if (fresh >= rank || !supported(id) || !deleted.test(id)) {
+				return false;
 			}
 			ids[rank] = id;
 		}

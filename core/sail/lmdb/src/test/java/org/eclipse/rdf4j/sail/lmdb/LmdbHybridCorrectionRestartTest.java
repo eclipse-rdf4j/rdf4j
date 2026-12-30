@@ -69,6 +69,12 @@ class LmdbHybridCorrectionRestartTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "6468")
+	void laggingMixedFoldKeepsTombstoneAndIndexesLiveCorrections(@TempDir File directory) throws Exception {
+		checkReopens(directory, false, 97, true, 1);
+	}
+
+	@Test
 	void joinedRequestsUseCorrectionsAcrossTwoCleanReopens(@TempDir File directory) throws Exception {
 		checkReopens(directory, true, ADDITIONS);
 	}
@@ -85,6 +91,11 @@ class LmdbHybridCorrectionRestartTest {
 	}
 
 	private static void checkReopens(File directory, boolean joined, int additions, boolean partial) throws Exception {
+		checkReopens(directory, joined, additions, partial, 0);
+	}
+
+	private static void checkReopens(File directory, boolean joined, int additions, boolean partial, int removed)
+			throws Exception {
 		seed(directory, joined);
 		var image = directory.toPath().resolve("adjacency.snapshot");
 		// An explicit commit cap must fit within one percent of the adjacency allowance.
@@ -113,6 +124,9 @@ class LmdbHybridCorrectionRestartTest {
 					direct.eagerFoldingForTest(false);
 					// Each fixture reaches half its journal limit and forces a new image.
 					writer.begin();
+					for (int i = 1; i <= removed; i++) {
+						writer.remove(RDF.BAG, RDF.VALUE, VF.createLiteral("stable-" + i, "en"));
+					}
 					for (int i = 1; i < additions; i++) {
 						writer.add(RDF.LIST, RDF.VALUE, VF.createLiteral("pending-" + i, "fr"));
 					}
@@ -147,12 +161,17 @@ class LmdbHybridCorrectionRestartTest {
 				var current = direct.publishedStateForTest().base();
 				int exceptions = open == 3 && additions > ADDITIONS ? additions - 1 : additions;
 				assertThat(current.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT).keyCount())
-						.isEqualTo(STABLE + exceptions);
+						.isEqualTo(STABLE + exceptions - removed);
 				var plane = current.eager(ordinal, PLANE_INCOMING_EXPLICIT);
 				String phase = open == 0 ? "folded" : "reopen " + open;
 				assertThat(direct.memoryAccount().searchHeapRefusals()).as(phase).isZero();
 				assertThat(direct.memoryAccount().searchBudgetRefusals()).as(phase).isZero();
-				assertThat(plane.changes.exceptionCount()).as(phase).isEqualTo(exceptions);
+				assertThat(plane.changes.exceptionCount()).as(phase).isEqualTo(exceptions + removed);
+				for (int i = 1; i <= removed; i++) {
+					var deleted = VF.createLiteral("stable-" + i, "en");
+					assertThat(plane.changes.contains(values.getId(deleted))).as(phase).isTrue();
+					assertThat(writer.hasStatement(RDF.BAG, RDF.VALUE, deleted, false)).isFalse();
+				}
 				var latest = open == 3 ? REPLACEMENT : LAST;
 				assertThat(plane.changes.contains(values.getId(latest))).as(phase).isTrue();
 				if (open == 3) {

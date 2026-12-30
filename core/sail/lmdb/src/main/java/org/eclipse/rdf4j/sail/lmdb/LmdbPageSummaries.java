@@ -3337,8 +3337,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// can survive a later weight-only fold without any of those literals being decoded.
 	private void recoverCorrections(Plane target, KeyDomain domain, LmdbLexicalAccumulator worker) {
 		int count = target.changes.exceptionCount();
+		boolean small = count <= LmdbLexicalChanges.BATCH_SIZE;
 		if (worker.unavailable() || worker.stopped()
-				|| (count <= LmdbLexicalChanges.BATCH_SIZE && !LmdbCompactLiteralPostings.offerFirstBatch(count, 0))
+				|| (small && !LmdbCompactLiteralPostings.offerFirstBatch(count, 0))
 				|| !LmdbCompactLiteralPostings.canOffer(account, count)) {
 			return;
 		}
@@ -3349,11 +3350,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 		try {
 			for (int rank = 0; rank < count; rank++) {
 				long id = target.changes.keyAt(rank);
-				if (worker.stopped() || !domain.contains(id) || worker.collectCompact(id, index) < 0) {
+				if (worker.stopped()) {
+					return;
+				}
+				if (!domain.contains(id)) {
+					if (small) {
+						continue;
+					}
+					return;
+				}
+				if (worker.collectCompact(id, index) < 0) {
 					return;
 				}
 			}
-			if (!worker.unavailable() && !worker.stopped() && index.seal()) {
+			if (!worker.unavailable() && !worker.stopped()
+					&& (small ? index.sealRecoveredBatch(target.changes, domain) : index.seal())) {
 				target.correctionIndex = index;
 				target.bytes += index.bytes();
 				bytes += index.bytes();
