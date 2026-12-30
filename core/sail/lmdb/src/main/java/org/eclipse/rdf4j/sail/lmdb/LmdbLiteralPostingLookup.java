@@ -24,7 +24,10 @@ public final class LmdbLiteralPostingLookup {
 
 	/** Borrow for one candidate array while the predicate binding is pinned. Null requires ordinary lookup. */
 	public static LongUnaryOperator borrow(NativeAdjacency view) {
-		return view instanceof LmdbDirectNativeAdjacency direct ? direct.literalPostingLookup() : null;
+		if (view instanceof LmdbDirectNativeAdjacency direct) {
+			return direct.literalPostingLookup();
+		}
+		return view instanceof LmdbDecodedNativeAdjacency decoded ? decoded.literalPostingLookup() : null;
 	}
 
 	/** Admission hint for a single folded mask on a pinned peer. Never certifies a match or a miss. */

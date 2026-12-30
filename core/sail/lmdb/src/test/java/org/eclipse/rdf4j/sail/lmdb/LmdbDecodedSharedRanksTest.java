@@ -129,6 +129,7 @@ class LmdbDecodedSharedRanksTest {
 				try (var pin = direct.acquire(revision); var view = direct.adjacency(pin, predicate, false, true)) {
 					assertInstanceOf(LmdbDecodedNativeAdjacency.class, view);
 					if (!gapped) {
+						assertNull(LmdbLiteralPostingLookup.borrow(view));
 						var plain = view.lexicalCandidateBatches("qzx", true, null);
 						assertInstanceOf(LexicalPostingBatches.class, plain);
 						assertFalse(plain instanceof ResolvedLexicalBatches);
@@ -162,8 +163,23 @@ class LmdbDecodedSharedRanksTest {
 					try (var result = query.evaluate()) {
 						assertEquals(4098, result.stream().count());
 					}
+					var limited = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <" + iri
+							+ "> ?o FILTER(CONTAINS(STR(?o),'qzx')) } LIMIT 1");
+					limited.setIncludeInferred(false);
+					limited.setLmdbResultCacheRequested(false);
+					var prefix = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertEquals(1, work(prefix, "lexicalCandidateScansActual"));
+					assertEquals(1, work(prefix, "lexicalResolvedHandlesActual"), "one shared rank under LIMIT");
+					var mapper = LmdbLiteralPostingLookup.borrow(view);
+					assertNotNull(mapper);
+					assertEquals(NativeAdjacency.NOT_FOUND,
+							mapper.applyAsLong(values.getId(vf.createLiteral("gap-13", "fr"))));
+					for (long hit : hits.keySet()) {
+						assertEquals(view.find(hit), mapper.applyAsLong(hit));
+					}
 					var stream = (ResolvedLexicalBatches) view.lexicalCandidateBatches("helmet", true, null);
 					view.close();
+					assertThrows(IllegalStateException.class, () -> mapper.applyAsLong(sorted[0]));
 					assertThrows(IllegalStateException.class, () -> stream.readResolved(new long[1], new long[1]));
 				}
 			}

@@ -15,6 +15,7 @@ import java.math.BigInteger;
 import java.util.Objects;
 import java.util.function.IntToLongFunction;
 import java.util.function.LongConsumer;
+import java.util.function.LongUnaryOperator;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -188,15 +189,35 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 			}
 		}
 		// Borrow only a complete immutable proof. The ordinary decoded mapper already handles affine keys.
-		var corrections = summary == null || summary.changes != null || summary.characters == null
-				? null
-				: summary.characters.literalRanks();
+		var corrections = literalRanks(summary);
 		if (corrections == null) {
 			return batches;
 		}
 		return batches instanceof LexicalPostingBatches postings
 				? new DecodedPostingRuns(postings, null, corrections)
 				: new ResolvedPostingRuns(batches, null, corrections);
+	}
+
+	private static LmdbLiteralRanks literalRanks(LmdbPageSummaries.Plane summary) {
+		return summary == null || summary.changes != null || summary.characters == null
+				? null
+				: summary.characters.literalRanks();
+	}
+
+	LongUnaryOperator literalPostingLookup() {
+		checkOpen();
+		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base == null) {
+			return null;
+		}
+		var ranks = literalRanks(lexicalPlane());
+		if (ranks == null) {
+			return null;
+		}
+		return id -> {
+			checkOpen();
+			long rank = ranks.rank(id);
+			return rank < 0 ? NOT_FOUND : rank + 1;
+		};
 	}
 
 	private void checkOpen() {
