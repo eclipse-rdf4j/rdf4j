@@ -157,14 +157,15 @@ class LmdbBoundPostingEarlyStopTest {
 		}
 		assertThat(scans).as(name).isOne();
 		assertThat(ids).as(name).isOne();
-		// Scalar witnesses switch after the missed prefix. Only batch screens report rejected rows.
+		// The absent witness exhausts both repeated runs. A late hit needs the first run and the decoys.
+		long misses = DECOYS + (hit ? occurrences : 2L * occurrences);
 		if (shape.equals("exists") || anti) {
+			// The first 64 misses reach the filter. Only the subsequent posting rejections count.
 			assertThat(evaluations).as(name).isEqualTo(hit ? 65 : 64);
+			assertThat(rejects).as(name).isEqualTo(misses - 64);
 			return;
 		}
-		// The absent witness exhausts both repeated runs. A late hit needs the first run and
-		// the intervening decoys, then at most one batch of matching contexts.
-		long misses = DECOYS + (hit ? occurrences : 2L * occurrences);
+		// A batch screen can start later and process one batch of matching contexts.
 		long prefix = misses - rejects;
 		assertThat(prefix).as(name).isBetween(64L, 128L);
 		assertThat(evaluations - prefix).as(name).isBetween(hit ? 1L : 0L, hit ? 64L : 0L);

@@ -3645,6 +3645,7 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 	int probePollTick;
 	private FilterPlan direct;
 	private LmdbBoundPosting posting;
+	private long postingRejects;
 
 	NativeExistsPatternCursor(Plan plan, RowState row) {
 		this.patterns = plan.patterns;
@@ -3724,7 +3725,11 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 					posting = LmdbBoundPosting.forWitness(direct, row);
 					direct = null;
 				}
-				if ((posting != null && posting.rejects(row)) || !filtersAccept(depth)) {
+				if (posting != null && posting.rejects(row)) {
+					postingRejects++;
+					continue;
+				}
+				if (!filtersAccept(depth)) {
 					continue;
 				}
 				if (depth == patterns.length - 1) {
@@ -3787,6 +3792,9 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 			} catch (RuntimeException | Error problem) {
 				failure = appendFailure(failure, problem);
 			}
+		}
+		if (postingRejects > 0) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", postingRejects);
 		}
 		if (failure instanceof RuntimeException runtimeException) {
 			throw runtimeException;
