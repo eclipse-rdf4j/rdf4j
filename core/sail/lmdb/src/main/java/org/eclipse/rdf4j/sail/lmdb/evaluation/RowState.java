@@ -113,6 +113,12 @@ final class RowState implements LmdbNativeSlotReader {
 	 * this mask to distinguish inherited bindings from physical bindings produced by their own left operand.
 	 */
 	long lexicalInputMask;
+	/**
+	 * The slots that the row around the innermost EXISTS had bound when its body was entered; none outside an EXISTS.
+	 * EXISTS puts the value of such a slot in the place of the variable, so it is a term of the query there. A slot
+	 * that the body binds is a variable. Unlike {@link #lexicalInputMask}, no other scope adds to this mask.
+	 */
+	long entryTermMask;
 	/** Nesting depth of explicit correlated scope frames such as EXISTS and LATERAL. */
 	int lexicalScopeDepth;
 	/** The currently active direct-LATERAL RHS occurrence, if one is being opened or advanced. */
@@ -186,6 +192,7 @@ final class RowState implements LmdbNativeSlotReader {
 		}
 		this.baseBindingMask = baseMask;
 		this.lexicalInputMask = baseMask;
+		this.entryTermMask = baseMask == 0L ? 0L : NativeEntryBindings.entryTermMask(source, layout, baseMask);
 		this.view = new RowBindingSetView(source, layout, base, slots, false, this);
 		this.exactValuesMetrics = exactValuesMetrics;
 		this.cancellation = cancellation;
@@ -230,6 +237,7 @@ final class RowState implements LmdbNativeSlotReader {
 		this.trailSize = original.trailSize;
 		this.boundMask = original.boundMask;
 		this.lexicalInputMask = inputMask;
+		this.entryTermMask = original.entryTermMask;
 		this.lexicalScopeDepth = lexicalDepth;
 		this.lateralOccurrence = original.lateralOccurrence;
 		this.logicalSolutionIdentity = original.logicalSolutionIdentity;
@@ -536,6 +544,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.probeWorkObserver = probeWorkObserver;
 		copy.directLmdbSweep = directLmdbSweep;
 		copy.lexicalInputMask = lexicalInputMask;
+		copy.entryTermMask = entryTermMask;
 		copy.lexicalScopeDepth = lexicalScopeDepth;
 		copy.lateralOccurrence = lateralOccurrence;
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
@@ -571,9 +580,13 @@ final class RowState implements LmdbNativeSlotReader {
 		}
 	}
 
-	/** A semantic witness entry owns its current mapping and replay caches, retaining this row's execution identity. */
-	RowState invocationInput() {
-		BindingSet input = NativeEntryBindings.snapshot(view);
+	/**
+	 * A semantic witness entry owns its current mapping and replay caches, retaining this row's execution identity.
+	 *
+	 * @param substituted whether an EXISTS substitutes this row into the witness, which makes its values terms there
+	 */
+	RowState invocationInput(boolean substituted) {
+		BindingSet input = substituted ? NativeEntryBindings.substitutedRow(view) : NativeEntryBindings.snapshot(view);
 		SyntheticValueSource invocation = SyntheticValueSource.forInvocation(source, input);
 		RowState copy = new RowState(invocation, layout, input, telemetryTarget, exactValuesMetrics, cancellation);
 		copy.inheritDecodedInputAccounting(this);
@@ -628,6 +641,7 @@ final class RowState implements LmdbNativeSlotReader {
 		scalarFilterTelemetryEnabled = parent.scalarFilterTelemetryEnabled;
 		scalarFilterAttempt = parent.scalarFilterAttempt;
 		lexicalInputMask = parent.lexicalInputMask & boundMask;
+		entryTermMask = parent.entryTermMask & boundMask;
 		lexicalScopeDepth = parent.lexicalScopeDepth;
 		logicalSolutionIdentity = parent.logicalSolutionIdentity;
 		encounterOrderRequired = parent.encounterOrderRequired;
@@ -831,12 +845,12 @@ final class RowState implements LmdbNativeSlotReader {
 	 * MINUS, packed pipelines, {@link #replaceSlot(int, long)} callers) write slots without a trail entry, so an
 	 * attempt that a probe deadline stops inside its consumer loop leaves bindings the trail mark alone cannot undo.
 	 */
-	record AttemptStart(int trailMark, long lexicalInputMask, int lexicalScopeDepth, long[] slots,
+	record AttemptStart(int trailMark, long lexicalInputMask, long entryTermMask, int lexicalScopeDepth, long[] slots,
 			NativeResultCell[] summaryCells, NativeScalarFilterAttempt scalarFilterAttempt) {
 	}
 
 	AttemptStart attemptStart() {
-		return new AttemptStart(trailSize, lexicalInputMask, lexicalScopeDepth, slots.clone(),
+		return new AttemptStart(trailSize, lexicalInputMask, entryTermMask, lexicalScopeDepth, slots.clone(),
 				summaryCells == null ? null : summaryCells.clone(), scalarFilterAttempt);
 	}
 
@@ -847,6 +861,7 @@ final class RowState implements LmdbNativeSlotReader {
 	void restore(AttemptStart start) {
 		rollback(start.trailMark());
 		lexicalInputMask = start.lexicalInputMask();
+		entryTermMask = start.entryTermMask();
 		lexicalScopeDepth = start.lexicalScopeDepth();
 		scalarFilterAttempt = start.scalarFilterAttempt();
 		boolean changed = false;

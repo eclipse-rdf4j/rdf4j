@@ -743,6 +743,7 @@ final class LmdbNativePackedMorsels {
 		System.arraycopy(parent.slots, 0, row.slots, 0, row.slots.length);
 		row.recomputeBoundMask();
 		row.lexicalInputMask = parent.lexicalInputMask;
+		row.entryTermMask = parent.entryTermMask;
 		row.lexicalScopeDepth = parent.lexicalScopeDepth;
 		row.logicalSolutionIdentity = parent.logicalSolutionIdentity;
 		row.parallelOwnership = RowState.ParallelOwnership.OUTER_PIPELINE;

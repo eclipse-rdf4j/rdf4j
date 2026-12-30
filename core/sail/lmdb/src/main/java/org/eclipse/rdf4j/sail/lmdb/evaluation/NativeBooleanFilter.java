@@ -1170,6 +1170,12 @@ final class ExistsFilter implements NativeBooleanFilter {
 	/** Null retains the caller's complete row; otherwise this witness owns an exact projected native input frame. */
 	final Set<String> retainedBindingNames;
 	/**
+	 * Whether this is an EXISTS of the query, which puts the values of its row in the place of the variables of the
+	 * body ({@link RowState#entryTermMask}). A test that the compiler makes from joins or an OPTIONAL only joins that
+	 * row.
+	 */
+	private final boolean substitutesRow;
+	/**
 	 * When the subplan's outcome depends only on the current values of a known slot set (see {@link #memoReadMask}),
 	 * the per-row existence probe is memoized on those values instead of reopening the whole subplan cursor tree per
 	 * row. The memo and all adaptive probes belong to {@link NativeExecutionContext}, because this compiled filter may
@@ -1182,17 +1188,29 @@ final class ExistsFilter implements NativeBooleanFilter {
 	}
 
 	ExistsFilter(SlotPlan subPlan, Set<String> retainedBindingNames) {
-		this(subPlan, retainedBindingNames, null);
+		this(subPlan, retainedBindingNames, true, null);
 	}
 
-	private ExistsFilter(SlotPlan subPlan, Set<String> retainedBindingNames, NativeWorkerPlanBinder workerBinding) {
+	private ExistsFilter(SlotPlan subPlan, Set<String> retainedBindingNames, boolean substitutesRow,
+			NativeWorkerPlanBinder workerBinding) {
 		this.subPlan = subPlan;
+		this.substitutesRow = substitutesRow;
 		this.retainedBindingNames = retainedBindingNames == null ? null : Set.copyOf(retainedBindingNames);
 		this.workerBinding = workerBinding;
 		this.existsPlan = NativeExistsPatternCursor.plan(subPlan);
 		this.finiteWitnessInputs = subPlan instanceof MultiJoinPlan join ? join.finiteWitnessInputs() : 0L;
 		long readMask = memoReadMask(subPlan);
 		this.memoSlots = readMask < 0L ? null : slotsOf(readMask);
+	}
+
+	/** Whether a row of the plan joins the current row, for a query that has no EXISTS here. */
+	static ExistsFilter joins(SlotPlan plan) {
+		return new ExistsFilter(plan, null, false, null);
+	}
+
+	/** The same test with another copy of its body. */
+	ExistsFilter withBody(SlotPlan body) {
+		return new ExistsFilter(body, retainedBindingNames, substitutesRow, null);
 	}
 
 	@Override
@@ -1214,7 +1232,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 		}
 		NativeWorkerPlanBinder binder = new NativeWorkerPlanBinder(context);
 		try {
-			return new ExistsFilter(binder.bind(subPlan), retainedBindingNames, binder);
+			return new ExistsFilter(binder.bind(subPlan), retainedBindingNames, substitutesRow, binder);
 		} catch (IOException failure) {
 			SailException problem = new SailException(failure);
 			binder.abort(problem);
@@ -1391,7 +1409,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 		if (memoSlots == null) {
 			// Hidden entry reads (notably independent SELECT operands) need an immutable witness entry. Proven
 			// row-local probes below keep their existing current-slot path and allocation shape.
-			RowState input = row.invocationInput();
+			RowState input = row.invocationInput(substitutesRow);
 			try (NativeExecutionContext invocation = executionContext(input);
 					SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource
 							.attachEvaluation(input.source)) {
@@ -1414,6 +1432,10 @@ final class ExistsFilter implements NativeBooleanFilter {
 
 	private boolean existsInScope(RowState row, State state) {
 		long previousLexicalInput = row.enterLexicalScope(row.boundMask());
+		long previousEntryTerms = row.entryTermMask;
+		if (substitutesRow) {
+			row.entryTermMask = row.boundMask();
+		}
 		try {
 			if (existsPlan != null) {
 				try (NativeExistsPatternCursor cursor = new NativeExistsPatternCursor(existsPlan, row)) {
@@ -1435,6 +1457,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 		} catch (IOException e) {
 			throw new SailException(e);
 		} finally {
+			row.entryTermMask = previousEntryTerms;
 			row.restoreLexicalScope(previousLexicalInput);
 		}
 	}

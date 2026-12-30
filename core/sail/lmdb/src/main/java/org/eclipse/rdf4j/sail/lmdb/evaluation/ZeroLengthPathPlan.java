@@ -26,17 +26,18 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /**
  * M-F1: native standalone {@code ZeroLengthPath}. A query-term constant or true substitution permits store-free
- * identity; an ordinary runtime-bound variable must also occur as a subject or object in the active graph scope. With
- * both endpoints bound, identity additionally requires that the two ids denote the same RDF term (id equality, else
- * materialized {@link Value#equals}); both-free enumerates the distinct nodes occurring as subject or object of a
- * statement in the active graph scope — never the whole dictionary — deduplicating by <em>term</em>. The
- * default-enabled native-ID producer uses exact retained node domains, or ID-only statement dedup, only when the stored
- * dictionary proves that IDs uniquely identify RDF terms. Legacy dictionaries and explicit disable retain ID pre-dedup
- * followed by a Value set, so legacy spellings of one langString term yield one node. Consumer-visible rows remain
- * ordinary native ID rows; no surrounding aggregate, projection or join shape is recognized. Unbound graph variables
- * are declined at compile time (recorded: the generic arm's node-level dedup binds the graph from the first statement
- * mentioning the node, which the per-(graph, node) spec reading contradicts — the native engine abstains from codifying
- * either).
+ * identity, and so does a value that the row around an EXISTS supplies ({@link RowState#entryTermMask}, and
+ * {@link PathEnds} for the exception); an ordinary runtime-bound variable must also occur as a subject or object in the
+ * active graph scope. With both endpoints bound, identity additionally requires that the two ids denote the same RDF
+ * term (id equality, else materialized {@link Value#equals}); both-free enumerates the distinct nodes occurring as
+ * subject or object of a statement in the active graph scope — never the whole dictionary — deduplicating by
+ * <em>term</em>. The default-enabled native-ID producer uses exact retained node domains, or ID-only statement dedup,
+ * only when the stored dictionary proves that IDs uniquely identify RDF terms. Legacy dictionaries and explicit disable
+ * retain ID pre-dedup followed by a Value set, so legacy spellings of one langString term yield one node.
+ * Consumer-visible rows remain ordinary native ID rows; no surrounding aggregate, projection or join shape is
+ * recognized. Unbound graph variables are declined at compile time (recorded: the generic arm's node-level dedup binds
+ * the graph from the first statement mentioning the node, which the per-(graph, node) spec reading contradicts — the
+ * native engine abstains from codifying either).
  */
 @Experimental
 final class ZeroLengthPathPlan implements SlotPlan {
@@ -62,9 +63,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	 */
 	final long[] ctxIds;
 	private final long producedMask;
-	private final boolean constantEndpoint;
-	private final boolean subjectSubstitution;
-	private final boolean objectSubstitution;
+	private final PathEnds ends;
 	private final boolean rejectExplicitNullEndpoints;
 
 	ZeroLengthPathPlan(int subjSlot, long subjConst, int objSlot, long objConst, long[] ctxIds) {
@@ -80,9 +79,13 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	ZeroLengthPathPlan(int subjSlot, long subjConst, int objSlot, long objConst, long[] ctxIds,
 			boolean constantEndpoint, boolean subjectSubstitution, boolean objectSubstitution,
 			boolean rejectExplicitNullEndpoints) {
-		this.constantEndpoint = constantEndpoint;
-		this.subjectSubstitution = subjectSubstitution;
-		this.objectSubstitution = objectSubstitution;
+		this(subjSlot, subjConst, objSlot, objConst, ctxIds,
+				PathEnds.of(constantEndpoint, subjectSubstitution, objectSubstitution), rejectExplicitNullEndpoints);
+	}
+
+	ZeroLengthPathPlan(int subjSlot, long subjConst, int objSlot, long objConst, long[] ctxIds, PathEnds ends,
+			boolean rejectExplicitNullEndpoints) {
+		this.ends = ends;
 		this.rejectExplicitNullEndpoints = rejectExplicitNullEndpoints;
 		this.subjSlot = subjSlot;
 		this.subjConst = subjConst;
@@ -148,8 +151,15 @@ final class ZeroLengthPathPlan implements SlotPlan {
 
 	/** The same rule for a path whose graph is known only once it is opened; {@code contexts} is as {@link #ctxIds}. */
 	boolean allowsIdentity(RowState row, long subject, long object, long[] contexts) throws IOException {
-		return !requiresNodeMembership(subject != UNKNOWN, object != UNKNOWN)
+		boolean subjectEntry = subject != UNKNOWN && isEntryTerm(row, subjSlot);
+		boolean objectEntry = object != UNKNOWN && isEntryTerm(row, objSlot);
+		return ends.matchThemselves(subject != UNKNOWN, object != UNKNOWN, subjectEntry, objectEntry)
 				|| isGraphNode(row, subject != UNKNOWN ? subject : object, contexts);
+	}
+
+	/** Whether the slot holds a value that an EXISTS around the path has put in the place of the variable. */
+	private boolean isEntryTerm(RowState row, int slot) {
+		return ends.inExistsBody() && slot >= 0 && (row.entryTermMask & 1L << slot) != 0L;
 	}
 
 	/** Ordinary Join bindings restrict a variable domain; they do not turn variables into query constants. */
@@ -271,9 +281,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	}
 
 	boolean requiresNodeMembership(boolean subjectBound, boolean objectBound) {
-		return !constantEndpoint
-				&& !(subjectSubstitution && subjectBound)
-				&& !(objectSubstitution && objectBound);
+		return !ends.matchThemselves(subjectBound, objectBound, false, false);
 	}
 
 	private boolean boundEndpoint(long boundMask) {
@@ -285,6 +293,50 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	@Override
 	public long producedMask() {
 		return producedMask;
+	}
+}
+
+/**
+ * What the algebra says about the two ends of a path. It decides whether a bound end matches itself in zero steps
+ * because it is a term of the query, or only as a node of the searched graph. The rule is that of the ordinary
+ * evaluator ({@code ZeroLengthPathIteration} and {@code PathIteration.evaluateZeroLength}): a written constant and a
+ * substituted value are terms. EXISTS substitutes the row around it into its body, but in a {@code *} path between two
+ * named variables that both have a value, such a term must be a node of the graph if the other end has its value from
+ * the body itself.
+ *
+ * @param constant           whether an end is written as a term
+ * @param subjectSubstituted whether the evaluation context names the subject as a substitution
+ * @param objectSubstituted  the same for the object
+ * @param subjectCorrelated  whether the context has the subject from the row around an EXISTS
+ * @param objectCorrelated   the same for the object
+ * @param inExistsBody       whether the row around a native EXISTS can supply the ends ({@link RowState#entryTermMask})
+ * @param namedClosure       whether the path is a {@code *} path between two named variables
+ */
+@Experimental
+record PathEnds(boolean constant, boolean subjectSubstituted, boolean objectSubstituted, boolean subjectCorrelated,
+		boolean objectCorrelated, boolean inExistsBody, boolean namedClosure) {
+
+	/** The ends of a path outside an EXISTS. */
+	static PathEnds of(boolean constant, boolean subjectSubstituted, boolean objectSubstituted) {
+		return new PathEnds(constant, subjectSubstituted, objectSubstituted, false, false, false, false);
+	}
+
+	/**
+	 * Whether a bound end, or two equal ones, match without a look at the graph.
+	 *
+	 * @param subjectEntry whether the row around a native EXISTS has bound the subject
+	 * @param objectEntry  the same for the object
+	 */
+	boolean matchThemselves(boolean subjectBound, boolean objectBound, boolean subjectEntry, boolean objectEntry) {
+		if (constant) {
+			return true;
+		}
+		boolean subjectTerm = subjectBound && (subjectSubstituted || subjectEntry);
+		boolean objectTerm = objectBound && (objectSubstituted || objectEntry);
+		if (namedClosure && subjectBound && objectBound && subjectTerm != objectTerm) {
+			return subjectTerm ? !subjectCorrelated && !subjectEntry : !objectCorrelated && !objectEntry;
+		}
+		return subjectTerm || objectTerm;
 	}
 }
 

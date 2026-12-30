@@ -47,7 +47,6 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -188,55 +187,119 @@ class LmdbNativeGeneralPathIdentityMembershipTest {
 	}
 
 	/**
-	 * The outer row supplies an end of the path here, so that end is a term and the graph does not have to hold it. The
-	 * memory store loses that term in some of the bodies.
+	 * The outer row supplies the start of the path here, so that start is a term and the graph does not have to hold
+	 * it. It is no term where the body gives the other end a value of its own: every optimizer puts the constant of an
+	 * equality into the path before it runs. A list of constants can be checked before or after the path, see
+	 * {@link #theWrittenOrderDecidesForAListOfTheOtherEnd}.
 	 */
 	@ParameterizedTest
 	@ValueSource(strings = { "(ex:p/ex:q)*", "(ex:p*/ex:q*)*" })
-	void anEndOfTheOuterRowStaysATermOfACompoundPath(String path, TestReporter reporter) {
+	void anEndOfTheOuterRowMatchesItselfWhereItDoesInTheMemoryStore(String path) {
 		SoftAssertions softly = new SoftAssertions();
 		String rows = "VALUES ?a { ex:absent ex:a ex:other } ";
 		String start = "?a " + path + " ?b";
 		for (String body : List.of(start, "GRAPH ex:g1 { " + start + " }", "GRAPH ?g { " + start + " }")) {
-			assertNativeCount(softly, reporter, rows + "FILTER EXISTS { " + body + " }", 3);
-			assertNativeCount(softly, reporter, rows + "FILTER NOT EXISTS { " + body + " }", 0);
+			assertExistsCounts(softly, rows, "EXISTS { " + body + " }", 3, 0);
 		}
-		for (String condition : List.of("?b = ex:absent", "sameTerm(?b, ex:absent)", "?b IN (ex:absent, ex:unknown)")) {
+		for (String condition : List.of("?b = ex:absent", "sameTerm(?b, ex:absent)")) {
 			String body = "EXISTS { " + start + " FILTER(" + condition + ") }";
-			assertNativeCount(softly, reporter, rows + "FILTER " + body, 1);
-			assertNativeCount(softly, reporter, rows + "FILTER NOT " + body, 2);
-			assertNativeCount(softly, reporter, "ex:absent ex:p* ?a FILTER " + body, 1);
+			assertExistsCounts(softly, rows, body, 0, 3);
+			assertExistsCounts(softly, "ex:absent ex:p* ?a ", body, 0, 1);
 		}
 		String onEnd = start + " FILTER(?b = ex:absent)";
-		assertNativeCount(softly, reporter, rows + "FILTER EXISTS { GRAPH ex:g1 { " + onEnd + " } }", 1);
-		assertNativeCount(softly, reporter, rows + "FILTER NOT EXISTS { GRAPH ex:g1 { " + onEnd + " } }", 2);
-		String counted = "EXISTS { SELECT ?a (COUNT(*) AS ?paths) { " + onEnd + " } GROUP BY ?a }";
-		assertNativeCount(softly, reporter, rows + "FILTER " + counted, 1);
-		assertNativeCount(softly, reporter, rows + "FILTER NOT " + counted, 2);
-		assertNativeCount(softly, reporter, "VALUES ?a { ex:other } FILTER EXISTS { ?a ex:p ?c . GRAPH ex:g1 { "
-				+ start + " FILTER(?b = ex:other) } }", 1);
+		assertExistsCounts(softly, rows, "EXISTS { GRAPH ex:g1 { " + onEnd + " } }", 0, 3);
+		assertExistsCounts(softly, rows, "EXISTS { SELECT ?a (COUNT(*) AS ?paths) { " + onEnd + " } GROUP BY ?a }", 0,
+				3);
+		assertExistsCounts(softly, "VALUES ?a { ex:other } ",
+				"EXISTS { ?a ex:p ?c . GRAPH ex:g1 { " + start + " FILTER(?b = ex:other) } }", 0, 1);
 		softly.assertAll();
 	}
 
-	/** A value that the outer row leaves unbound, or that the body binds itself, is no term of the path. */
+	private void assertExistsCounts(SoftAssertions softly, String outer, String exists, int found, int notFound) {
+		softly.check(() -> assertCount(outer + "FILTER " + exists, found));
+		softly.check(() -> assertCount(outer + "FILTER NOT " + exists, notFound));
+	}
+
+	/**
+	 * A list of constants for the other end of the path. A {@code *} path lets the start of the outer row match itself
+	 * while the other end is open, but not when that end already has a value from the body. So the ordinary evaluator
+	 * gives one answer if it checks the list after the path, and another one if it joins the path with the values of
+	 * the list. Without an optimizer every body runs in the order in which it is written.
+	 */
 	@ParameterizedTest
 	@CsvSource(delimiter = '|', value = {
-			"VALUES (?row ?a) { (1 ex:a) (2 UNDEF) } "
-					+ "FILTER EXISTS { GRAPH ex:g1 { ?a ex:p* ex:absent . ?a ex:q* ?b } }",
-			"VALUES (?a ?b) { (ex:absent UNDEF) } FILTER EXISTS { GRAPH ex:g1 { ?a ex:p* ?b . ?b ex:q* ?c } }" })
-	void aValueTheOuterRowDoesNotSupplyIsNoTermOfASimplePath(String pattern, TestReporter reporter) {
+			"?a (ex:p/ex:q)* ?b FILTER(?b IN (ex:absent, ex:unknown)) | 1",
+			"VALUES ?b { ex:absent ex:unknown } ?a (ex:p/ex:q)* ?b | 0",
+			"?a (ex:p*/ex:q*)* ?b FILTER(?b IN (ex:absent, ex:unknown)) | 1",
+			"VALUES ?b { ex:absent ex:unknown } ?a (ex:p*/ex:q*)* ?b | 0" })
+	void theWrittenOrderDecidesForAListOfTheOtherEnd(String body, int found) {
+		store.getEvaluationStrategyFactory().setOptimizerPipeline(List::of);
+		((MemoryStore) memory.getSail()).getEvaluationStrategyFactory().setOptimizerPipeline(List::of);
 		SoftAssertions softly = new SoftAssertions();
-		assertNativeCount(softly, reporter, pattern, 0);
+		String exists = "EXISTS { " + body + " }";
+		assertEveryEngine(softly, "VALUES ?a { ex:absent ex:a ex:other } FILTER " + exists, found);
+		assertEveryEngine(softly, "VALUES ?a { ex:absent ex:a ex:other } FILTER NOT " + exists, 3 - found);
+		assertEveryEngine(softly, "ex:absent ex:p* ?a FILTER " + exists, found);
+		assertEveryEngine(softly, "ex:absent ex:p* ?a FILTER NOT " + exists, 1 - found);
 		softly.assertAll();
 	}
 
 	/**
+	 * The same list with the optimizer of each store. LMDB prices the join with the values of the list beside the
+	 * filter (the finite-filter-values rule), with statistics that it also gathers in the background. Either plan can
+	 * win, also for one query on one store, so that the answers of both written orders are right, and no other. The
+	 * memory store has no such rule and always checks the list after the path.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "(ex:p/ex:q)*", "(ex:p*/ex:q*)*" })
+	void theOptimizerChoosesWhenAListOfTheOtherEndIsChecked(String path) {
+		SoftAssertions softly = new SoftAssertions();
+		String exists = "EXISTS { ?a " + path + " ?b FILTER(?b IN (ex:absent, ex:unknown)) }";
+		String rows = "VALUES ?a { ex:absent ex:a ex:other } ";
+		assertEitherOrder(softly, rows + "FILTER " + exists, 1, 0);
+		assertEitherOrder(softly, rows + "FILTER NOT " + exists, 2, 3);
+		assertEitherOrder(softly, "ex:absent ex:p* ?a FILTER " + exists, 1, 0);
+		assertEitherOrder(softly, "ex:absent ex:p* ?a FILTER NOT " + exists, 0, 1);
+		softly.assertAll();
+	}
+
+	private void assertEveryEngine(SoftAssertions softly, String pattern, int count) {
+		String query = countQuery(pattern);
+		softly.assertThat(rows(memory, query)).as("memory store: %s", pattern).isEqualTo(countRows(count));
+		setNative("false");
+		softly.assertThat(rows(query)).as("ordinary evaluator: %s", pattern).isEqualTo(countRows(count));
+		setNative("true");
+		softly.assertThat(rows(query)).as("native engine: %s", pattern).isEqualTo(countRows(count));
+	}
+
+	private void assertEitherOrder(SoftAssertions softly, String pattern, int pathFirst, int valuesFirst) {
+		String query = countQuery(pattern);
+		softly.assertThat(rows(memory, query)).as("memory store: %s", pattern).isEqualTo(countRows(pathFirst));
+		List<List<String>> answers = List.of(countRows(pathFirst), countRows(valuesFirst));
+		setNative("false");
+		softly.assertThat(answers).as("ordinary evaluator: %s", pattern).contains(rows(query));
+		setNative("true");
+		softly.assertThat(answers).as("native engine: %s", pattern).contains(rows(query));
+	}
+
+	/** A value that the outer row leaves unbound, or that the body binds itself, is no term of the path. */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"VALUES (?row ?a) { (1 ex:a) (2 UNDEF) } "
+					+ "FILTER EXISTS { GRAPH ex:g1 { ?a ex:p* ex:absent . ?a ex:q* ?b } }",
+			"VALUES (?a ?b) { (ex:absent UNDEF) } FILTER EXISTS { GRAPH ex:g1 { ?a ex:p* ?b . ?b ex:q* ?c } }" })
+	void aValueTheOuterRowDoesNotSupplyIsNoTermOfASimplePath(String pattern) {
+		assertCount(pattern, 0);
+	}
+
+	/**
 	 * A plan inside an EXISTS body is made from copies that no longer have the EXISTS among their parents. The value of
-	 * the outer row stays a term there, and the value of a join does not become one.
+	 * the outer row stays a term there, and a value that is bound when the plan opens does not become one. A path of at
+	 * least one step finds no first step from such a term, as in the ordinary evaluator.
 	 */
 	@ParameterizedTest
 	@CsvSource({ "0, 0", "0, 1", "1, 0" })
-	void onlyAnEndInAnExistsBodyMatchesItselfOutsideTheGraph(long outerLength, long innerLength) throws Exception {
+	void onlyAValueThatEntersAnExistsMatchesItselfOutsideTheGraph(long outerLength, long innerLength) throws Exception {
 		ValueFactory vf = repository.getValueFactory();
 		for (boolean inExists : new boolean[] { true, false }) {
 			for (boolean copied : new boolean[] { true, false }) {
@@ -263,7 +326,15 @@ class LmdbNativeGeneralPathIdentityMembershipTest {
 					assertThat(idRows(planner, plan, new int[] { planner.slot("a"), planner.slot("b") },
 							new long[] { outside, LmdbNativeAggregateCompiler.UNKNOWN }, true))
 									.as("in EXISTS: %s, copied: %s", inExists, copied)
-									.isEqualTo(inExists ? List.of(List.of(outside, outside)) : List.of());
+									.isEmpty();
+					RowState entry = new RowState(planner.source, planner.layout, EmptyBindingSet.getInstance());
+					assertThat(NativeRowSeeder.seed(entry.slots, entry.layout, EmptyBindingSet.getInstance(),
+							entry.source)).isTrue();
+					entry.recomputeBoundMask();
+					assertThat(entry.bind(planner.slot("a"), outside)).isTrue();
+					assertThat(new ExistsFilter(plan).accept(entry))
+							.as("entering an EXISTS, in EXISTS: %s, copied: %s", inExists, copied)
+							.isEqualTo(inExists && outerLength == 0L);
 				}
 			}
 		}
@@ -281,26 +352,22 @@ class LmdbNativeGeneralPathIdentityMembershipTest {
 				(NativeLmdbQuerySource) dataset);
 	}
 
-	private void assertNativeCount(SoftAssertions softly, TestReporter reporter, String pattern, int count) {
-		String query = "PREFIX ex: <" + EX + ">\nSELECT (COUNT(*) AS ?n) WHERE { " + pattern + " }";
-		List<String> expected = List.of("{n=\"" + count + "\"^^<" + XSD.INTEGER + ">}");
-		List<String> ordinary = rows(memory, query);
-		if (!ordinary.equals(expected)) {
-			reporter.publishEntry("memory store differs", pattern + " -> " + ordinary + ", right is " + count);
-		}
-		setNative("true");
-		softly.check(() -> assertThat(rows(query)).as("native engine: %s", pattern).isEqualTo(expected));
-	}
-
 	private void assertCount(String pattern, Integer count) {
-		String query = "PREFIX ex: <" + EX + ">\nSELECT (COUNT(*) AS ?n) WHERE { " + pattern + " }";
+		String query = countQuery(pattern);
 		List<String> expected = rows(memory, query);
 		if (count != null) {
-			assertThat(expected).as("memory store: %s", pattern)
-					.containsExactly("{n=\"" + count + "\"^^<" + XSD.INTEGER + ">}");
+			assertThat(expected).as("memory store: %s", pattern).isEqualTo(countRows(count));
 		}
 		setNative("true");
 		assertThat(rows(query)).as("native engine: %s", pattern).isEqualTo(expected);
+	}
+
+	private static String countQuery(String pattern) {
+		return "PREFIX ex: <" + EX + ">\nSELECT (COUNT(*) AS ?n) WHERE { " + pattern + " }";
+	}
+
+	private static List<String> countRows(int count) {
+		return List.of("{n=\"" + count + "\"^^<" + XSD.INTEGER + ">}");
 	}
 
 	/**

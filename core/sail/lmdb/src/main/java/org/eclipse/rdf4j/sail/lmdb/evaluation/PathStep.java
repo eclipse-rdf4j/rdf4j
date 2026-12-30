@@ -149,12 +149,11 @@ final class PathPlan implements SlotPlan {
 	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
 			boolean zeroLength, ArbitraryLengthPath explainTarget) {
 		this(scope, steps, subjSlot, subjConst, objSlot, objConst, zeroLength, explainTarget,
-				subjConst != UNKNOWN || objConst != UNKNOWN, false, false);
+				PathEnds.of(subjConst != UNKNOWN || objConst != UNKNOWN, false, false));
 	}
 
 	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
-			boolean zeroLength, ArbitraryLengthPath explainTarget, boolean constantEndpoint,
-			boolean subjectSubstitution, boolean objectSubstitution) {
+			boolean zeroLength, ArbitraryLengthPath explainTarget, PathEnds ends) {
 		if (steps.length == 0) {
 			throw new IllegalArgumentException("native path requires at least one step");
 		}
@@ -168,8 +167,7 @@ final class PathPlan implements SlotPlan {
 		this.objConst = objConst;
 		this.zeroLength = zeroLength;
 		this.identity = zeroLength ? new ZeroLengthPathPlan(subjSlot, subjConst, objSlot, objConst,
-				ctx.isConstant() ? new long[] { ctx.constant } : contexts.ids,
-				constantEndpoint, subjectSubstitution, objectSubstitution, true) : null;
+				ctx.isConstant() ? new long[] { ctx.constant } : contexts.ids, ends, true) : null;
 		this.explainTarget = explainTarget;
 		PackedPhysicalStrategy selected = explainTarget == null ? null : PackedPhysicalStrategy.selected(explainTarget);
 		this.selectedTraversal = selected != null && "lmdb".equals(selected.provider())

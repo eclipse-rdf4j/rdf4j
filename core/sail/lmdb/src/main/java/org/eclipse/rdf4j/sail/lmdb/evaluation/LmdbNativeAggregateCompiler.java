@@ -521,7 +521,9 @@ final class LmdbNativeAggregateCompiler {
 		if (!NativeContextSelection.supports(expr, context)) {
 			return new CompileResult(null, LmdbNativeExplain.KIND_ROW, false, false);
 		}
-		LmdbNativeAggregatePlanner compiler = new LmdbNativeAggregatePlanner(context, strategy, source);
+		// Parts that the planner leaves to ordinary operators are detached from the sub-select around them.
+		QueryEvaluationContext bodyContext = NativeRootPipeline.bodyContext(expr, context);
+		LmdbNativeAggregatePlanner compiler = new LmdbNativeAggregatePlanner(bodyContext, strategy, source);
 		// Root-host compiles (one evaluate() = one query evaluation) may prepare generic bridges per evaluation;
 		// interior compiles must not — their steps evaluate once per outer input mapping (M-A1a).
 		compiler.rootEvaluationScoped = rootEvaluation;
@@ -575,7 +577,7 @@ final class LmdbNativeAggregateCompiler {
 			if (step == null && NativeRootPipeline.enabled()) {
 				// Modifier stacks are peeled before the ordinary row compiler: an aggregate projection beneath
 				// ORDER/SLICE must reach the aggregate entry point, not be mistaken for computed BIND expressions.
-				var pipeline = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation,
+				var pipeline = NativeRootPipeline.tryCompile(expr, bodyContext, strategy, source, rootEvaluation,
 						substitutedEntry);
 				if (pipeline != null) {
 					step = pipeline.step();

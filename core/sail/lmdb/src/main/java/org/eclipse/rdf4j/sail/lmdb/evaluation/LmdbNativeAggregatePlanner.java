@@ -34,10 +34,12 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -1717,9 +1719,25 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		int objSlot = first.objTerm.slot >= 0 ? first.objTerm.slot : slot(alp.getObjectVar().getName());
 		return new PathPlan(first.pattern, steps, subjSlot, first.subjTerm.constant, objSlot,
 				first.objTerm.constant, alp.getMinLength() == 0L, alp,
-				alp.getSubjectVar().isConstant() || alp.getObjectVar().isConstant(),
-				context.getSubstitutionBindingNames().contains(alp.getSubjectVar().getName()),
-				context.getSubstitutionBindingNames().contains(alp.getObjectVar().getName()));
+				pathEnds(alp, alp.getSubjectVar(), alp.getObjectVar()));
+	}
+
+	/** What the algebra and the evaluation context say about the ends of a path. */
+	private PathEnds pathEnds(TupleExpr path, Var subject, Var object) {
+		return new PathEnds(subject.isConstant() || object.isConstant(), isSubstituted(subject, path),
+				isSubstituted(object, path), isCorrelated(subject), isCorrelated(object),
+				compilingLexicalExistsWitness || GeneralPathPlan.inExistsBody(path),
+				path instanceof ArbitraryLengthPath && !subject.isAnonymous() && !object.isAnonymous());
+	}
+
+	/** Whether the context gives this path end the value of a substitution. An ordinary EXISTS names its whole row. */
+	private boolean isSubstituted(Var end, TupleExpr path) {
+		return context.getSubstitutionBindingNames().contains(end.getName())
+				&& !(isCorrelated(end) && GeneralPathPlan.isHiddenBySubSelect(end.getName(), path));
+	}
+
+	private boolean isCorrelated(Var end) {
+		return context.getCorrelatedPathBindingNames().contains(end.getName());
 	}
 
 	private boolean compilePathAlternatives(TupleExpr expression, Var subjVar, Var objVar,
@@ -3593,11 +3611,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (obj == null) {
 			return null;
 		}
+		if (namesNoGraph(zeroLength.getContextVar())) {
+			return SlotPlan.empty();
+		}
 		return new ZeroLengthPathPlan((int) subj[0], subj[1], (int) obj[0], obj[1], enumerationContexts,
-				subject.isConstant() || object.isConstant(),
-				context.getSubstitutionBindingNames().contains(subject.getName()),
-				context.getSubstitutionBindingNames().contains(object.getName()),
-				zeroLength.rejectsExplicitNullEndpoints());
+				pathEnds(zeroLength, subject, object), zeroLength.rejectsExplicitNullEndpoints());
 	}
 
 	/** Sentinel: an unbound graph variable declines the whole plan (never a valid context list). */
@@ -3605,12 +3623,12 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 
 	/**
 	 * The graph scope of a path's zero-length node enumeration: {@code null} for every context, else the exact context
-	 * ids to probe (possibly none — identity binds are store-free and still emit). Mirrors the generic
-	 * {@code ZeroLengthPathIteration}, which enumerates through a statement pattern scoped {@code NAMED_CONTEXTS}
-	 * exactly when a context var is present, so the query dataset (FROM / FROM NAMED) restricts the enumeration the
-	 * same way it restricts that pattern; a constant graph outside the dataset's scope enumerates nothing. Returns
-	 * {@link #DECLINED_CONTEXTS} for an unbound graph variable (recorded decline) and for an absent constant graph
-	 * keeps the empty-enumeration behavior.
+	 * ids to probe (possibly none: a default graph without statements, in which a term still matches itself, unlike
+	 * under a GRAPH that {@link #namesNoGraph selects no graph}). Mirrors the generic {@code ZeroLengthPathIteration},
+	 * which enumerates through a statement pattern scoped {@code NAMED_CONTEXTS} exactly when a context var is present,
+	 * so the query dataset (FROM / FROM NAMED) restricts the enumeration the same way it restricts that pattern; a
+	 * constant graph outside the dataset's scope enumerates nothing. Returns {@link #DECLINED_CONTEXTS} for an unbound
+	 * graph variable (recorded decline) and for an absent constant graph keeps the empty-enumeration behavior.
 	 */
 	private long[] pathEnumerationContexts(Var contextVar) {
 		ContextConstraint constraint = compileContextConstraint(
@@ -3628,6 +3646,24 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return new long[0];
 		}
 		return new long[] { ctxConst };
+	}
+
+	/**
+	 * Whether a written GRAPH name is no graph name of the dataset. Such a GRAPH has no solutions at all, not even the
+	 * zero-length match of a term (SPARQL 1.1, 18.5). A graph that the query names in FROM NAMED exists without
+	 * statements.
+	 */
+	private boolean namesNoGraph(Var contextVar) {
+		if (contextVar == null || !contextVar.hasValue()) {
+			return false;
+		}
+		Dataset dataset = context.getDataset();
+		if (dataset != null && contextVar.getValue() instanceof Resource name
+				&& dataset.getNamedGraphResources().contains(name)) {
+			return false;
+		}
+		long id = idOf(contextVar.getValue(), ValuePosition.CONTEXT);
+		return id == UNKNOWN || !compileContextConstraint(StatementPattern.Scope.NAMED_CONTEXTS, dataset).contains(id);
 	}
 
 	/** One endpoint as {slot, constant-id}; named fixed variables retain both so the result row binds their name. */
@@ -3674,7 +3710,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (termInput && pathStepMayBeNullable(alp.getPathExpression())) {
 			return null;
 		}
-		if (contextVar != null && contextVar.hasValue()
+		if (namesNoGraph(contextVar) || contextVar != null && contextVar.hasValue()
 				&& idOf(contextVar.getValue(), ValuePosition.CONTEXT) == UNKNOWN) {
 			return SlotPlan.empty();
 		}
@@ -3722,11 +3758,6 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		String stepSubjName = "#pathStart" + pathScope;
 		String stepObjName = "#pathEnd" + pathScope;
 		TupleExpr stepExpr = alp.getPathExpression().clone();
-		boolean inExistsBody = compilingLexicalExistsWitness || entrySubstituted(alp)
-				|| GeneralPathPlan.inExistsBody(alp);
-		if (inExistsBody) {
-			GeneralPathPlan.markInExistsBody(stepExpr);
-		}
 		PathIteration.replaceExpansionEndpoints(stepExpr, alp.getSubjectVar(), Var.of(stepSubjName, true),
 				alp.getObjectVar(), Var.of(stepObjName, true));
 		int stepSubjSlot = slot(stepSubjName);
@@ -3736,11 +3767,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (step == null || step instanceof GenericEvalPlan) {
 			return null;
 		}
-		ZeroLengthPathPlan identity = alp.getMinLength() > 0L || inExistsBody ? null
+		ZeroLengthPathPlan identity = alp.getMinLength() > 0L ? null
 				: new ZeroLengthPathPlan((int) subj[0], subj[1], (int) obj[0], obj[1], enumerationContexts,
-						alp.getSubjectVar().isConstant() || alp.getObjectVar().isConstant(),
-						context.getSubstitutionBindingNames().contains(subjName),
-						context.getSubstitutionBindingNames().contains(objName));
+						pathEnds(alp, alp.getSubjectVar(), alp.getObjectVar()), false);
 		return new GeneralPathPlan(step, stepSubjSlot, stepObjSlot, (int) subj[0], subj[1], (int) obj[0], obj[1],
 				alp.getMinLength(), enumerationContexts, contextSlot, contextConst, identity);
 	}

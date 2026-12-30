@@ -198,7 +198,8 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 					queryExecutionPolicy, null, parent.filterParent);
 		}
 		NativeExecutionContext invocation = new NativeExecutionContext(queryExecutionPolicy, entry);
-		invocation.initializeQueryBase(bindings);
+		invocation.initializeQueryBase(parent == null || parent.context == null ? bindings
+				: NativeEntryBindings.nestedFrame(parent.context.entryFrame(), bindings));
 		return new SyntheticValueSource(delegate, catalog, invocation);
 	}
 

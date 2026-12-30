@@ -15,6 +15,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -94,10 +95,39 @@ final class SubplanMarkProbe {
 	 * bound non-base memo slots key the table, unbound ones stay existentially quantified in the sweep.
 	 */
 	static SubplanMarkProbe tryCreateExists(SlotPlan subPlan, int[] memoSlots) {
-		if (!enabled() || memoSlots == null || memoSlots.length == 0 || subPlan instanceof PatternPlan) {
+		if (!enabled() || memoSlots == null || memoSlots.length == 0 || subPlan instanceof PatternPlan
+				|| matchesTermInZeroSteps(subPlan)) {
 			return null;
 		}
 		return new SubplanMarkProbe(subPlan, memoSlots, false);
+	}
+
+	/**
+	 * Whether a path of the plan can match a term of the outer row that no graph holds. The sweep leaves the keys
+	 * unbound, and a path between variables finds only nodes of the graph.
+	 */
+	private static boolean matchesTermInZeroSteps(SlotPlan plan) {
+		return switch (plan) {
+		case PatternPlan pattern -> false;
+		case MultiValuePatternPlan pattern -> false;
+		case ValuesPlan values -> false;
+		case SingletonPlan singleton -> false;
+		case EmptyPlan empty -> false;
+		case PathPlan path -> path.zeroLength;
+		case MultiJoinPlan join -> Arrays.stream(join.children).anyMatch(SubplanMarkProbe::matchesTermInZeroSteps);
+		case JoinPlan join -> matchesTermInZeroSteps(join.left) || matchesTermInZeroSteps(join.right);
+		case LeftJoinPlan join -> matchesTermInZeroSteps(join.left) || matchesTermInZeroSteps(join.right);
+		case MinusPlan minus -> matchesTermInZeroSteps(minus.left) || matchesTermInZeroSteps(minus.right);
+		case UnionPlan union -> matchesTermInZeroSteps(union.left) || matchesTermInZeroSteps(union.right);
+		case FilterPlan filter -> matchesTermInZeroSteps(filter.arg);
+		case ExtensionPlan extension -> matchesTermInZeroSteps(extension.arg);
+		case NativeAliasJoinPlan join -> matchesTermInZeroSteps(join.original);
+		case NativeAliasJoinMemoPlan join -> matchesTermInZeroSteps(join.original);
+		case NativeValuesFoldPlan fold -> matchesTermInZeroSteps(fold.folded) || matchesTermInZeroSteps(fold.original);
+		case LmdbNativePackedMorsels.Leaf leaf -> matchesTermInZeroSteps(leaf.template);
+		// What another plan contains is not known here. The sweep is optional, and the probe of each row is exact.
+		default -> true;
+		};
 	}
 
 	/**

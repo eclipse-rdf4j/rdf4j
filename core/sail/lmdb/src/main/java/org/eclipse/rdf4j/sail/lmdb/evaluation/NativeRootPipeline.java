@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -52,15 +53,19 @@ import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
@@ -210,12 +215,14 @@ final class NativeRootPipeline {
 		boolean substitutedOperand = substitutedEntry
 				&& NativeSubstitutedRowStep.containsSubSelect(projection.getArg());
 		LmdbNativeEvaluationStrategy view = strategy.exactOriginView(source);
+		QueryEvaluationContext argumentContext = bodyContext(projection, context);
 		BoundaryArgument argument = substitutedOperand ? null
-				: new BoundaryArgument(projection.getArg(), view, context, scopedKeys, strategy);
+				: new BoundaryArgument(projection.getArg(), view, argumentContext, scopedKeys, strategy);
 		UnaryOperator<QueryEvaluationStep> project = input -> new NativeBindingSetProjectionStep(input, projection,
 				context);
 		// Null while the ordinary operators below the projection are not prepared: a sealed plan may run for good.
-		QueryEvaluationStep child = substitutedOperand ? substitutedArgument(projection, view, context, scopedKeys)
+		QueryEvaluationStep child = substitutedOperand
+				? substitutedArgument(projection, view, argumentContext, scopedKeys)
 				: argument.deferrable() ? null : argument.prepare();
 		QueryEvaluationStep result = null;
 		// An ORDER BY over projected variables directly above the projection, with the slice above it, can run
@@ -260,6 +267,34 @@ final class NativeRootPipeline {
 			result = wrappers.isEmpty() ? projected : compose(projected, wrappers, keys, strategy, source, context);
 		}
 		return new ProjectionBoundary(result, expression, invocationSource(source, strategy, context), strategy);
+	}
+
+	/**
+	 * The context for the body of an expression with a projection at its root. A name that a sub-select does not
+	 * project is a variable of its own there, so an EXISTS around it has put no value in its place. The ordinary
+	 * projection does the same for its argument.
+	 */
+	static QueryEvaluationContext bodyContext(TupleExpr expression, QueryEvaluationContext context) {
+		Set<String> substituted = context.getSubstitutionBindingNames();
+		if (substituted.isEmpty()) {
+			return context;
+		}
+		TupleExpr node = expression instanceof QueryRoot root ? root.getArg() : expression;
+		while (node instanceof Slice || node instanceof Order || node instanceof Distinct || node instanceof Reduced) {
+			node = ((UnaryTupleOperator) node).getArg();
+		}
+		if (!(node instanceof Projection projection)) {
+			return context;
+		}
+		QueryBindingSet visible = new QueryBindingSet();
+		for (ProjectionElem element : projection.getProjectionElemList().getElements()) {
+			if (substituted.contains(element.getName())) {
+				// Only the names are read: any value marks the name as substituted.
+				visible.setBinding(element.getName(), BooleanLiteral.TRUE);
+			}
+		}
+		return visible.size() == substituted.size() ? context
+				: QueryEvaluationContext.withSubstitutionBindings(context, visible);
 	}
 
 	private static QueryEvaluationStep substitutedArgument(org.eclipse.rdf4j.query.algebra.Projection projection,

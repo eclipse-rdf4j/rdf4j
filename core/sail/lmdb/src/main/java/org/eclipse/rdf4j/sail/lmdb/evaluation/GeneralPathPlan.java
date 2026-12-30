@@ -22,8 +22,11 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
+import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
@@ -41,9 +44,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  * Semantics mirror the generic PathIteration: endpoint pairs are deduplicated (walk semantics — cycles emit the
  * identity pair at length ≥ 1); {@code minLength = m} seeds the reachable set with the endpoints of exact-{@code m}
  * walks (level-set composition) and then expands by plain reachability, which covers every walk of length ≥ m; with
- * {@code minLength = 0} the identity pair of a bound endpoint follows the rule of {@link ZeroLengthPathPlan} (see
- * {@link #identity} for the exception), and that of two free endpoints comes from the scoped statement-node enumeration
- * — never the whole dictionary. An unbound graph variable is searched one graph at a time.
+ * {@code minLength = 0} the identity pair of a bound endpoint follows the rule of {@link ZeroLengthPathPlan}, and that
+ * of two free endpoints comes from the scoped statement-node enumeration — never the whole dictionary. An unbound graph
+ * variable is searched one graph at a time.
  *
  * <p>
  * Evaluation follows the consumer: a row is handed out when the search finds it, and a consumer that stops ends the
@@ -64,20 +67,59 @@ final class GeneralPathPlan implements SlotPlan {
 	/** Metadata of a path in an EXISTS body, for a copy that no longer has the EXISTS among its parents. */
 	private static final Object IN_EXISTS_BODY = new Object();
 
-	/** Whether the path is in an EXISTS body, where the row around the EXISTS can supply an end of it. */
-	static boolean inExistsBody(ArbitraryLengthPath path) {
-		return path.getQueryModelMetadata(IN_EXISTS_BODY) != null || BindingScopeAnalysis.isPartOfSubQuery(path);
+	/**
+	 * Whether the path is in an EXISTS body, where the row around the EXISTS can supply an end of it. A path in the
+	 * step of a closure is not: whoever evaluates the closure decides where a step starts.
+	 */
+	static boolean inExistsBody(TupleExpr path) {
+		for (QueryModelNode node = path.getParentNode(); node != null; node = node.getParentNode()) {
+			if (node instanceof ArbitraryLengthPath) {
+				return false;
+			}
+			if (node instanceof SubQueryValueOperator) {
+				return true;
+			}
+		}
+		return path.getQueryModelMetadata(IN_EXISTS_BODY) != null;
 	}
 
-	/** Records on every path of a detached copy, or of an operand about to be copied, that it is in an EXISTS body. */
+	/**
+	 * Whether a sub-select in the EXISTS body around the path does not project the name. The name is then a variable of
+	 * that sub-select, into which EXISTS does not put a value of the row around it.
+	 */
+	static boolean isHiddenBySubSelect(String name, TupleExpr path) {
+		for (QueryModelNode node = path.getParentNode(); node != null
+				&& !(node instanceof SubQueryValueOperator); node = node.getParentNode()) {
+			if (node instanceof Projection projection && projection.getProjectionElemList()
+					.getElements()
+					.stream()
+					.noneMatch(element -> name.equals(element.getName()))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Records on every path of a detached copy, or of an operand about to be copied, that it is in an EXISTS body. The
+	 * step of a closure stays unmarked, as in {@link #inExistsBody}.
+	 */
 	static void markInExistsBody(TupleExpr operand) {
 		operand.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(ArbitraryLengthPath path) {
+				mark(path);
+			}
+
+			@Override
+			public void meet(ZeroLengthPath path) {
+				mark(path);
+			}
+
+			private void mark(TupleExpr path) {
 				if (path.getQueryModelMetadata(IN_EXISTS_BODY) == null) {
 					path.setQueryModelMetadata(IN_EXISTS_BODY, Boolean.TRUE);
 				}
-				super.meet(path);
 			}
 		});
 	}
@@ -100,10 +142,8 @@ final class GeneralPathPlan implements SlotPlan {
 	/** Fixed value of a named graph variable, or {@link #UNKNOWN} when it is not value-constrained. */
 	final long ctxConst;
 	/**
-	 * Which bound endpoints match themselves in zero steps: a term of the query, or a node of the searched graph. It is
-	 * {@code null} for a path of at least one step, and for a path in an EXISTS body. There the row around the EXISTS
-	 * can supply an endpoint, which then stands for a term, and this plan cannot tell such a value from one that the
-	 * body binds. A bound endpoint in an EXISTS body therefore matches itself without a look at the graph.
+	 * Which bound endpoints match themselves in zero steps: a term of the query, or a node of the searched graph;
+	 * {@code null} for a path of at least one step.
 	 */
 	final ZeroLengthPathPlan identity;
 	private final long producedMask;
@@ -529,8 +569,13 @@ final class GeneralPathEvaluation implements AutoCloseable {
 
 	/** Whether the bound endpoint, or two equal ones, match in zero steps. */
 	private boolean matchesItself() throws IOException {
-		return plan.minLength == 0L && (plan.identity == null
-				|| plan.identity.allowsIdentity(row, subj, obj, identityContexts()));
+		if (plan.minLength > 0L) {
+			return false;
+		}
+		long[] contexts = identityContexts();
+		// Not even a term matches itself in a graph that the dataset of the query does not name.
+		return (plan.ctxSlot < 0 || contexts == null || contexts.length > 0)
+				&& plan.identity.allowsIdentity(row, subj, obj, contexts);
 	}
 
 	/** The next node the search finds. A {@code *} path has already paired its origin with itself. */
@@ -605,7 +650,7 @@ final class GeneralPathEvaluation implements AutoCloseable {
 			long bound = row.slots[plan.ctxSlot];
 			if (bound != UNKNOWN) {
 				// The variable can hold a graph that the dataset of the query leaves out.
-				return plan.identity == null || plan.ctxIds == null
+				return plan.ctxIds == null
 						|| Arrays.stream(plan.ctxIds).anyMatch(id -> id == bound) ? new long[] { bound } : new long[0];
 			}
 		}

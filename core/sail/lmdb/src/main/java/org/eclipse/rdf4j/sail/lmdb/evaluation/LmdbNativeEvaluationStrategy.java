@@ -76,6 +76,7 @@ import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
@@ -983,6 +984,24 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	}
 
 	@Override
+	protected QueryEvaluationStep prepare(ArbitraryLengthPath path, QueryEvaluationContext context) {
+		if (path.getMinLength() > 0L || !GeneralPathPlan.inExistsBody(path)) {
+			return super.prepare(path, context);
+		}
+		return NativeExistsPathStep.prepare(path, path.getSubjectVar(), path.getObjectVar(), context,
+				scoped -> super.prepare(path, scoped));
+	}
+
+	@Override
+	protected QueryEvaluationStep prepare(ZeroLengthPath path, QueryEvaluationContext context) {
+		if (!GeneralPathPlan.inExistsBody(path)) {
+			return super.prepare(path, context);
+		}
+		return NativeExistsPathStep.prepare(path, path.getSubjectVar(), path.getObjectVar(), context,
+				scoped -> super.prepare(path, scoped));
+	}
+
+	@Override
 	protected QueryEvaluationStep prepare(Join join, QueryEvaluationContext context) {
 		NativeUniformValuesJoin.Hint hint = !requireExactOrigins && nativeEnabled && nativeSource != null
 				&& !forceRootGeneric
@@ -1036,7 +1055,8 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	private QueryEvaluationStep precompileNative(TupleExpr expr, QueryEvaluationContext context,
 			boolean finalTupleResult) {
 		if (expr.getParentNode() instanceof SubQueryValueOperator
-				|| expr instanceof ArbitraryLengthPath path && GeneralPathPlan.inExistsBody(path)) {
+				|| (expr instanceof ArbitraryLengthPath || expr instanceof ZeroLengthPath)
+						&& GeneralPathPlan.inExistsBody(expr)) {
 			// The ordinary operators evaluate copies of their operands, such as the step of a path, without parents.
 			GeneralPathPlan.markInExistsBody(expr);
 		}

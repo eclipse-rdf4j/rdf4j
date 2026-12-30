@@ -190,6 +190,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.scratch.inheritDecodedInputAccounting(liveRow);
 			this.scratch.runtimePlan = liveRow.runtimePlan;
 			this.scratch.lexicalInputMask = liveRow.lexicalInputMask;
+			this.scratch.entryTermMask = liveRow.entryTermMask;
 			this.scratch.lexicalScopeDepth = liveRow.lexicalScopeDepth;
 			this.scratch.encounterOrderRequired = liveRow.encounterOrderRequired;
 			System.arraycopy(liveRow.slots, 0, scratch.slots, 0, liveRow.slots.length);

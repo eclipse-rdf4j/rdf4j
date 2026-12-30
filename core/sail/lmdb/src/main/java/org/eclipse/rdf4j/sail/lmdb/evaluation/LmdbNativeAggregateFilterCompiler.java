@@ -172,7 +172,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		Set<String> rightOnly = rightOnlyBindingNames(leftJoin);
-		if (rightOnly.isEmpty() || !nullRejects(filter.getCondition(), rightOnly)) {
+		if (rightOnly.isEmpty() || !nullRejects(filter.getCondition(), rightOnly)
+				|| outerRowMayBind(rightOnly, filter)) {
 			return null;
 		}
 		TupleExpr leftArg = leftJoin.getLeftArg();
@@ -433,6 +434,18 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		return mask;
 	}
 
+	/**
+	 * Whether the row around an EXISTS can bind one of the names, which the node in its body leaves unbound. The slots
+	 * of an enclosing native plan show which names it has. An ordinary EXISTS does not tell them in every case.
+	 */
+	private boolean outerRowMayBind(Set<String> names, TupleExpr node) {
+		if (compilingLexicalExistsWitness) {
+			return names.stream()
+					.anyMatch(name -> existingSlot(name) >= 0 || context.getSubstitutionBindingNames().contains(name));
+		}
+		return entrySubstituted(node);
+	}
+
 	SlotPlan compileFactorizedLeftJoinFilter(Filter filter, boolean duplicateInsensitive) {
 		if (!duplicateInsensitive || !(filter.getArg() instanceof LeftJoin)
 				|| !isNativeRepeatable(filter.getCondition())) {
@@ -445,7 +458,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		Set<String> rightNames = rightOnlyBindingNames(leftJoin);
 		if (rightNames.isEmpty() || !Collections.disjoint(rightNames, requiredAggregateNames)
-				|| !nullRejects(filter.getCondition(), rightNames)) {
+				|| !nullRejects(filter.getCondition(), rightNames) || outerRowMayBind(rightNames, filter)) {
 			return null;
 		}
 		SlotPlan left = compileTuple(leftJoin.getLeftArg(), true);
@@ -456,7 +469,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		return SlotPlan.filter(left,
-				new ExistsFilter(SlotPlan.filter(right, condition, placeableFilterMask(filter.getCondition()))));
+				ExistsFilter.joins(SlotPlan.filter(right, condition, placeableFilterMask(filter.getCondition()))));
 	}
 
 	Set<String> rightOnlyBindingNames(LeftJoin leftJoin) {
@@ -820,6 +833,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			// The operands of this witness share one row, so a nested group would see what its sibling has bound.
 			return null;
 		}
+		GeneralPathPlan.markInExistsBody(exists.getSubQuery());
 		boolean previous = compilingLexicalExistsWitness;
 		compilingLexicalExistsWitness = true;
 		try {

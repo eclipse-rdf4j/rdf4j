@@ -193,8 +193,8 @@ final class LmdbNativeDistinctOptionalWitnesses {
 			List<SlotPlan> patterns = entry.getValue();
 			SlotPlan witness = patterns.size() == 1 ? patterns.getFirst()
 					: new MultiJoinPlan(patterns.toArray(SlotPlan[]::new), new MaskedFilter[0]);
-			filters.add(MultiJoinPlan.compiledFilter(new ExistsFilter(witness), componentSlots[entry.getKey()] & spine,
-					producers.size() - 1));
+			filters.add(MultiJoinPlan.compiledFilter(ExistsFilter.joins(witness),
+					componentSlots[entry.getKey()] & spine, producers.size() - 1));
 		}
 		return new MultiJoinPlan(producers.toArray(SlotPlan[]::new), filters.toArray(MaskedFilter[]::new));
 	}

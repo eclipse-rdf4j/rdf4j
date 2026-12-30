@@ -327,7 +327,7 @@ final class NativeFilterLease {
 					recording.adaptive, recording.origin, this);
 			attempt = recorder;
 		} else if (original instanceof ExistsFilter exists) {
-			attempt = new ExistsFilter(borrow(exists.subPlan), exists.retainedBindingNames);
+			attempt = exists.withBody(borrow(exists.subPlan));
 		} else {
 			attempt = original;
 		}

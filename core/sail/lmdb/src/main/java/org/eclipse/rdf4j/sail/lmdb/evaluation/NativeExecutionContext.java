@@ -1231,7 +1231,7 @@ final class NativeExecutionContext implements AutoCloseable {
 		this.valueResolutionCacheEnabled = parent.valueResolutionCacheEnabled;
 		this.memoryOnlyRuntimeValues = false;
 		this.runtimeValueLedger = null;
-		this.queryBase = NativeEntryBindings.snapshot(input);
+		this.queryBase = NativeEntryBindings.nestedFrame(parent.entryFrame(), input);
 	}
 
 	/** One cached frame per exact projection and entry-frame owner, with isolated binding-dependent operator caches. */
@@ -1287,6 +1287,11 @@ final class NativeExecutionContext implements AutoCloseable {
 			throw new IllegalStateException("query base requested before evaluation initialization");
 		}
 		return base;
+	}
+
+	/** The query base, or null before it is known. */
+	BindingSet entryFrame() {
+		return queryFrameOwner == this ? queryBase : queryFrameOwner.entryFrame();
 	}
 
 	/**

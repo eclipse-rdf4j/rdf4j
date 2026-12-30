@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
@@ -291,7 +292,8 @@ final class NativeGraphFusion {
 		if (logical instanceof Filter original && physical instanceof Filter copied) {
 			FilterBindingScope.preserve(copied, FilterBindingScope.resolve(original));
 		}
-		if (logical instanceof ArbitraryLengthPath original && physical instanceof ArbitraryLengthPath copied
+		if ((logical instanceof ArbitraryLengthPath || logical instanceof ZeroLengthPath)
+				&& logical instanceof TupleExpr original && physical instanceof TupleExpr copied
 				&& GeneralPathPlan.inExistsBody(original)) {
 			GeneralPathPlan.markInExistsBody(copied);
 		}

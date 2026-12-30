@@ -349,6 +349,13 @@ final class RowBindingSetView extends AbstractBindingSet implements Serializable
 		return slot >= 0 ? slots[slot] : UNKNOWN;
 	}
 
+	/** Whether an EXISTS puts the value of this name in the place of the variable, as far as this view knows. */
+	boolean holdsEntryTerm(String name) {
+		int slot = slot(name);
+		return slot >= 0 && slots[slot] != UNKNOWN ? row != null && (row.entryTermMask & 1L << slot) != 0L
+				: base instanceof NativeEntryBindings entry && entry.isEntryTerm(name);
+	}
+
 	void slotBound() {
 		if (!stable) {
 			boundSlotCount++;

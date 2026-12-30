@@ -2619,6 +2619,7 @@ final class LmdbNativeLeapfrogJoin {
 					workerRow.memoryScope = consumerRow.memoryScope;
 					workerRow.parallelOwnership = RowState.ParallelOwnership.OUTER_PIPELINE;
 					workerRow.lexicalInputMask = consumerRow.lexicalInputMask;
+					workerRow.entryTermMask = consumerRow.entryTermMask;
 					workerRow.lexicalScopeDepth = consumerRow.lexicalScopeDepth;
 					workerRow.logicalSolutionIdentity = consumerRow.logicalSolutionIdentity;
 					for (int i = 0; i < entrySlots.length; i++) {

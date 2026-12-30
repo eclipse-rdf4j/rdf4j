@@ -2692,6 +2692,7 @@ final class LmdbWildcardPredicateBatch {
 			System.arraycopy(row.slots, 0, workerRow.slots, 0, row.slots.length);
 			workerRow.recomputeBoundMask();
 			workerRow.lexicalInputMask = row.lexicalInputMask;
+			workerRow.entryTermMask = row.entryTermMask;
 			workerRow.lexicalScopeDepth = row.lexicalScopeDepth;
 			workerRow.logicalSolutionIdentity = row.logicalSolutionIdentity;
 			workerRow.encounterOrderRequired = row.encounterOrderRequired;
@@ -2715,6 +2716,7 @@ final class LmdbWildcardPredicateBatch {
 			System.arraycopy(row.slots, 0, workerRow.slots, 0, row.slots.length);
 			workerRow.recomputeBoundMask();
 			workerRow.lexicalInputMask = row.lexicalInputMask;
+			workerRow.entryTermMask = row.entryTermMask;
 			workerRow.lexicalScopeDepth = row.lexicalScopeDepth;
 			workerRow.logicalSolutionIdentity = row.logicalSolutionIdentity;
 			workerRow.encounterOrderRequired = row.encounterOrderRequired;
@@ -6743,7 +6745,7 @@ final class LmdbWildcardPredicateBatch {
 			PRESENCE
 		}
 
-		private static final Round STOP = new Round(null, null, 0, 0, 0, null, null, 0L, 0, 0L, false, 0);
+		private static final Round STOP = new Round(null, null, 0, 0, 0, null, null, 0L, 0L, 0, 0L, false, 0);
 
 		private final Shape shape;
 		private final boolean bySubject;
@@ -7229,7 +7231,7 @@ final class LmdbWildcardPredicateBatch {
 			throwFailure(terminalFailure.get());
 			System.arraycopy(parentRow.slots, 0, coordinatorSlots, 0, coordinatorSlots.length);
 			Round round = new Round(operation, nodes, nodeCount, predicateFrom, predicateCount, retiredPredicates,
-					coordinatorSlots, parentRow.lexicalInputMask, parentRow.lexicalScopeDepth,
+					coordinatorSlots, parentRow.lexicalInputMask, parentRow.entryTermMask, parentRow.lexicalScopeDepth,
 					parentRow.logicalSolutionIdentity, parentRow.encounterOrderRequired, groupOffsets, inputRows,
 					physicalNodeCount, constraintBatch, payloadGeneration, workers.length);
 			if (operation == Operation.PAYLOAD && payloadRound != null
@@ -7567,6 +7569,7 @@ final class LmdbWildcardPredicateBatch {
 				System.arraycopy(round.rowSlots, 0, workerRow.slots, 0, workerRow.slots.length);
 				workerRow.recomputeBoundMask();
 				workerRow.lexicalInputMask = round.lexicalInputMask;
+				workerRow.entryTermMask = round.entryTermMask;
 				workerRow.lexicalScopeDepth = round.lexicalScopeDepth;
 				workerRow.logicalSolutionIdentity = round.logicalSolutionIdentity;
 				workerRow.encounterOrderRequired = round.encounterOrderRequired;
@@ -7986,6 +7989,7 @@ final class LmdbWildcardPredicateBatch {
 			final long[] retiredPredicates;
 			final long[] rowSlots;
 			final long lexicalInputMask;
+			final long entryTermMask;
 			final int lexicalScopeDepth;
 			final long logicalSolutionIdentity;
 			final boolean encounterOrderRequired;
@@ -7999,18 +8003,20 @@ final class LmdbWildcardPredicateBatch {
 			final CountDownLatch done;
 
 			Round(Operation operation, long[] nodes, int nodeCount, int predicateFrom, int predicateCount,
-					long[] retiredPredicates, long[] rowSlots, long lexicalInputMask, int lexicalScopeDepth,
-					long logicalSolutionIdentity, boolean encounterOrderRequired, int workers) {
+					long[] retiredPredicates, long[] rowSlots, long lexicalInputMask, long entryTermMask,
+					int lexicalScopeDepth, long logicalSolutionIdentity, boolean encounterOrderRequired, int workers) {
 				this(operation, nodes, nodeCount, predicateFrom, predicateCount, retiredPredicates, rowSlots,
-						lexicalInputMask, lexicalScopeDepth, logicalSolutionIdentity, encounterOrderRequired, null,
+						lexicalInputMask, entryTermMask, lexicalScopeDepth, logicalSolutionIdentity,
+						encounterOrderRequired, null,
 						null, 0,
 						null, 0L, workers);
 			}
 
 			Round(Operation operation, long[] nodes, int nodeCount, int predicateFrom, int predicateCount,
-					long[] retiredPredicates, long[] rowSlots, long lexicalInputMask, int lexicalScopeDepth,
-					long logicalSolutionIdentity, boolean encounterOrderRequired, int[] groupOffsets, int[] inputRows,
-					int physicalNodeCount, NativeBatch constraintBatch, long payloadGeneration, int workers) {
+					long[] retiredPredicates, long[] rowSlots, long lexicalInputMask, long entryTermMask,
+					int lexicalScopeDepth, long logicalSolutionIdentity, boolean encounterOrderRequired,
+					int[] groupOffsets, int[] inputRows, int physicalNodeCount, NativeBatch constraintBatch,
+					long payloadGeneration, int workers) {
 				this.operation = operation;
 				this.nodes = nodes;
 				this.nodeCount = nodeCount;
@@ -8019,6 +8025,7 @@ final class LmdbWildcardPredicateBatch {
 				this.retiredPredicates = retiredPredicates;
 				this.rowSlots = rowSlots;
 				this.lexicalInputMask = lexicalInputMask;
+				this.entryTermMask = entryTermMask;
 				this.lexicalScopeDepth = lexicalScopeDepth;
 				this.logicalSolutionIdentity = logicalSolutionIdentity;
 				this.encounterOrderRequired = encounterOrderRequired;
