@@ -30,4 +30,4 @@ export function problemOf(title: string, error: unknown): Pick<GraphProblem, "ti
 
 /** Whether the request got no answer from the repository, so that nothing speaks against asking again unchanged. */
 export const repositoryUnreached = (error: unknown) =>
-  error instanceof QueryFailure && [0, 429, 502, 503, 504].includes(error.status);
+  error instanceof QueryFailure && !error.queryTimedOut && [0, 429, 502, 503, 504].includes(error.status);

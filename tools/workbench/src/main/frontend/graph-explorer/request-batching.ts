@@ -12,10 +12,13 @@
 export class QueryFailure extends Error {
   status: number;
   retryAfterMs: number;
-  constructor(message: string, status = 0, retryAfterMs = 0) {
+  /** A query time limit, not a gateway that failed to answer. Includes older Workbench 408 responses. */
+  readonly queryTimedOut: boolean;
+  constructor(message: string, status = 0, retryAfterMs = 0, queryTimedOut = status === 408) {
     super(message);
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.queryTimedOut = queryTimedOut;
   }
 }
 export type BatchReply<T> = {

@@ -163,7 +163,7 @@ test("a bound request that took too long is asked again for fewer nodes, and lat
     if (!bindings) return { results: { bindings: [] } };
     queries.push(bindings.resource);
     // The pattern takes its time for each resource: two of them are more than one request gets.
-    if (bindings.resource.length > 1) throw new QueryFailure("Metadata query timed out.", 408);
+    if (bindings.resource.length > 1) throw new QueryFailure("Metadata query timed out.", 504, 0, true);
     const rows = [{ resource: iri(bindings.resource[0].slice(1, -1)), label: literal(`label of ${bindings.resource[0].slice(EX.length + 1, -1)}`) }];
     return { results: { bindings: rows } };
   }, "default", false, "label-rules", [], compile([{ type: PERSON, query: "?resource ex:alias ?label" }]));
