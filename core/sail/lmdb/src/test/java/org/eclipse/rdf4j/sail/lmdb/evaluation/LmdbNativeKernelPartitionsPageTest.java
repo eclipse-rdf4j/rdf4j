@@ -55,6 +55,32 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeKernelPartitionsPageTest {
 
 	@Test
+	void postingWindowHonorsCancellationDuringALongRun() {
+		var source = mock(NativeAdjacency.class);
+		when(source.supportsKeyEnumeration()).thenReturn(true);
+		when(source.find(9)).thenReturn(11L);
+		when(source.size(11)).thenReturn(80_001L);
+		var window = new LmdbNativeKernelPartitions.KeyWindowView(source, 0, 2, new long[] { 7, 9 });
+		boolean[] cancelled = { false };
+		try (var cursor = window.openKeyRunCursor(1, 2, () -> {
+			if (cancelled[0]) {
+				throw KernelQueryCancelledException.INSTANCE;
+			}
+		})) {
+			assertTrue(cursor.advance());
+			assertEquals(9, cursor.key());
+			assertEquals(80_001, cursor.runSize());
+			cancelled[0] = true;
+			assertThrows(KernelQueryCancelledException.class, () -> cursor.copyNeighbors(4096, 32, new long[32], 0));
+			assertThrows(KernelQueryCancelledException.class, () -> {
+				for (int i = 1; i <= 1024; i++) {
+					cursor.neighborAt(i);
+				}
+			});
+		}
+	}
+
+	@Test
 	void postingWindowsSeekWithinUnsignedCandidateRanksButProbeTheWholePlane() {
 		var source = mock(NativeAdjacency.class);
 		when(source.supportsKeyEnumeration()).thenReturn(true);

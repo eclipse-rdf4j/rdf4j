@@ -1155,6 +1155,8 @@ final class LmdbNativeKernelPartitions {
 	static final class KeyWindowView implements NativeLmdbQuerySource.NativeAdjacency {
 		private final NativeLmdbQuerySource.NativeAdjacency delegate;
 		private final long[] keys;
+		private final Runnable cancellationPoll;
+		private int scalarReads;
 		private final long from;
 		private final long to;
 
@@ -1163,10 +1165,29 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		KeyWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long from, long to, long[] keys) {
+			this(delegate, from, to, keys, null);
+		}
+
+		private KeyWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long from, long to, long[] keys,
+				Runnable cancellationPoll) {
+			this.cancellationPoll = cancellationPoll;
 			this.keys = keys;
 			this.delegate = delegate;
 			this.from = from;
 			this.to = to;
+		}
+
+		// Only a clipped posting cursor has a private poll. Physical cursors receive it directly.
+		private void pollScalar() {
+			if (cancellationPoll != null && (scalarReads++ & 255) == 0) {
+				cancellationPoll.run();
+			}
+		}
+
+		private void pollBatch() {
+			if (cancellationPoll != null) {
+				cancellationPoll.run();
+			}
 		}
 
 		@Override
@@ -1181,22 +1202,26 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public void contextSpan(long runHandle, long fromOffset, ContextSpan target) {
+			pollBatch();
 			delegate.contextSpan(runHandle, fromOffset, target);
 		}
 
 		@Override
 		public long neighborInContextSpan(long runHandle, long offset) {
+			pollScalar();
 			return delegate.neighborInContextSpan(runHandle, offset);
 		}
 
 		@Override
 		public long contextInContextSpan(long runHandle, long offset) {
+			pollScalar();
 			return delegate.contextInContextSpan(runHandle, offset);
 		}
 
 		@Override
 		public int copyContextSpan(long runHandle, long fromOffset, int length, long[] neighbors, int neighborOffset,
 				long[] contexts, int contextOffset) {
+			pollBatch();
 			return delegate.copyContextSpan(runHandle, fromOffset, length, neighbors, neighborOffset, contexts,
 					contextOffset);
 		}
@@ -1208,21 +1233,25 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public long neighborAt(long runHandle, long runOffset) {
+			pollScalar();
 			return delegate.neighborAt(runHandle, runOffset);
 		}
 
 		@Override
 		public long contextAt(long runHandle, long runOffset) {
+			pollScalar();
 			return delegate.contextAt(runHandle, runOffset);
 		}
 
 		@Override
 		public int copyNeighbors(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			pollBatch();
 			return delegate.copyNeighbors(runHandle, runOffset, length, target, targetOffset);
 		}
 
 		@Override
 		public int copyContexts(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			pollBatch();
 			return delegate.copyContexts(runHandle, runOffset, length, target, targetOffset);
 		}
 
@@ -1248,6 +1277,7 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public long keyAt(long keyOrdinal) {
+			pollScalar();
 			return keys == null ? delegate.keyAt(from + keyOrdinal) : keys[Math.toIntExact(from + keyOrdinal)];
 		}
 
@@ -1284,7 +1314,8 @@ final class LmdbNativeKernelPartitions {
 						"invalid key window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
 			}
 			if (keys != null) {
-				return new KeyWindowView(delegate, from + fromOrdinal, from + toOrdinal, keys).openKeyRunCursor();
+				return new KeyWindowView(delegate, from + fromOrdinal, from + toOrdinal, keys, cancellationPoll)
+						.openKeyRunCursor();
 			}
 			return cancellationPoll == null ? delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal)
 					: delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal, cancellationPoll);
