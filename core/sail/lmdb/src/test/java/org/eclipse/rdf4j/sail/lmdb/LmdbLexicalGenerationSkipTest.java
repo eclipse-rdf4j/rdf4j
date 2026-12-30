@@ -210,6 +210,19 @@ class LmdbLexicalGenerationSkipTest {
 			try {
 				assertThat(rows.latestRowCount()).isEqualTo(10_002);
 				checkPrice(source, rows);
+				// Only the first generation is visible. The later replacement
+				// must not suppress key 1 or supply a second 4097.
+				var price = LmdbLexicalChanges.profile(pinned, rows, 1, PREDICATE, "helmet", true);
+				assertThat(price).isNotNull();
+				assertThat(price.maximumIds()).isGreaterThanOrEqualTo(4097);
+				var historical = LmdbLexicalChanges.batches(pinned, rows, 1, PREDICATE, "helmet", true, null, null);
+				assertThat(historical).isNotNull();
+				var batch = new long[4096];
+				assertThat(historical.applyAsInt(batch)).isEqualTo(4096);
+				assertThat(batch).contains(id(1)).doesNotContain(id(4097)).doesNotHaveDuplicates();
+				assertThat(historical.applyAsInt(batch)).isOne();
+				assertThat(batch[0]).isEqualTo(id(4097));
+				assertThat(historical.applyAsInt(batch)).isZero();
 				var current = install(pages, INCOMING + 8);
 				current.changes = LmdbLexicalChanges.fold(pinned, rows, PREDICATE, account);
 				assertThat(current.changes).isNotNull();

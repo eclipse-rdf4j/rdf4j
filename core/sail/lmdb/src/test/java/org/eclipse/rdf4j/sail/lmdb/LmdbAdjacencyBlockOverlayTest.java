@@ -204,13 +204,12 @@ class LmdbAdjacencyBlockOverlayTest {
 			var first = table.plane(plane + 4);
 			first.changes = LmdbLexicalChanges.fold(source, initial, 130, account);
 			assertThat(first.changes).isNotNull();
-			// Metadata does not scan for overlapping keys. It can price exactly one correction
-			// batch and leaves larger directories to the runtime stream below.
+			// The upper bound includes every directory entry, even overlapping keys.
 			var profile = LmdbLexicalChanges.profile(first, 2047, "helmet", true);
 			assertThat(profile.maximumIds()).isEqualTo(4097);
 			assertThat(profile.minimumReads()).isEqualTo(2049);
 			assertThat(profile.independentDriver()).isFalse();
-			assertThat(LmdbLexicalChanges.profile(first, 2048, "helmet", true)).isNull();
+			assertThat(LmdbLexicalChanges.profile(first, 2048, "helmet", true).maximumIds()).isEqualTo(4098);
 			var next = table.plane(plane + 8);
 			long before = account.totalChargedBytes();
 			next.changes = LmdbLexicalChanges.fold(first, overlapping, 130, account);
@@ -229,7 +228,13 @@ class LmdbAdjacencyBlockOverlayTest {
 				throw new CancellationException();
 			})).isInstanceOf(CancellationException.class);
 			assertThat(LmdbLexicalChanges.fold(next, extra, 130, account)).isNull();
-			assertThat(LmdbLexicalChanges.batches(next, extra, 130, "helmet", true, null)).isNull();
+			var tail = LmdbLexicalChanges.batches(next, extra, 130, "helmet", true, null);
+			long[] batch = new long[4096];
+			assertThat(tail.applyAsInt(batch)).isEqualTo(4096);
+			assertThat(batch).doesNotHaveDuplicates();
+			assertThat(tail.applyAsInt(batch)).isOne();
+			assertThat(batch[0]).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, 4097));
+			assertThat(tail.applyAsInt(batch)).isZero();
 			// Keep only the final ID array and its metadata charged after the temporary collection buffer dies.
 			long payload = 4096L * Long.BYTES;
 			assertThat(account.totalChargedBytes() - before).isBetween(payload, payload + 512);
@@ -284,7 +289,11 @@ class LmdbAdjacencyBlockOverlayTest {
 			// These 4095 keys are disjoint from the two retained IDs.
 			var tooManyKeys = incomingRange(2, 100, 4095);
 			try {
-				assertThat(LmdbLexicalChanges.batches(folded, tooManyKeys, 130, "helmet", true, null)).isNull();
+				var tail = LmdbLexicalChanges.batches(folded, tooManyKeys, 130, "helmet", true, null);
+				assertThat(tail.applyAsInt(ids)).isEqualTo(2);
+				assertThat(ids).startsWith(first, second);
+				assertThat(tail.applyAsInt(ids)).isEqualTo(4095);
+				assertThat(tail.applyAsInt(ids)).isZero();
 				assertThat(LmdbLexicalChanges.fold(folded, tooManyKeys, 130, account)).isNull();
 			} finally {
 				tooManyKeys.release();

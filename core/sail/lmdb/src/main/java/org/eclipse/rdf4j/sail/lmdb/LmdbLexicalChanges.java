@@ -522,8 +522,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return profile(source, rows == null ? 0 : rows.latestRowCount(), needle, lower);
 		}
 		var incoming = incoming(rows, predicate, generations);
-		if (incoming == null || incoming.versions == 0) {
+		if (incoming == null) {
 			return null;
+		}
+		if (incoming.versions == 0) {
+			return profile(source, rows.latestRowCount(), needle, lower);
 		}
 		var profile = profile(source, incoming.versions, needle, lower);
 		if (profile == null) {
@@ -544,9 +547,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower) {
 		var index = postings(source);
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
-		boolean separate = previous > BATCH_SIZE;
-		int available = separate ? BATCH_SIZE : BATCH_SIZE - previous;
-		if (index == null || overlayRows > available) {
+		boolean separate = previous > BATCH_SIZE - overlayRows;
+		if (index == null || overlayRows > DIRECTORY_LIMIT) {
 			return null;
 		}
 		var base = separate ? index.profile(needle, lower, true) : index.profile(needle, lower);
@@ -560,6 +562,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// A sealed correction set stays in place. Count both membership checks on each
 		// posting and the two passes that exclude sealed IDs from the live edit batch.
 		long extra = separate && overlayRows != 0 ? (base.maximumIds() + 2L * overlayRows) * depth : 0;
+		if (overlayRows > BATCH_SIZE) {
+			// At most two directory batches, plus admission and base membership checks.
+			extra += 4L * overlayRows + base.maximumIds() * Integer.SIZE;
+		}
 		return new LexicalPostingProfile(base.maximumIds() + corrections,
 				base.minimumReads() + Math.max(previous, 1), base.smallListEntries(),
 				base.sortUnits() + (long) overlayRows * depth,
@@ -971,13 +977,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		var incoming = rows == null ? null : incoming(rows, predicate, generations);
 		int capacity = rows == null ? 0 : incoming == null ? -1 : capacity(source, incoming, checkpoint);
-		// Overflow compaction relies on latest-only tombstones. A historical prefix can contain
-		// several versions of the same key, so only use the bounded sort-and-deduplicate path.
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
-		// A single batch can still compact tombstones in place. Larger sealed corrections
-		// already have independent storage and must not consume the live scratch allowance.
-		int sealed = rows == null || previous > BATCH_SIZE ? previous : 0;
-		if (capacity < 0 || capacity - sealed > BATCH_SIZE && (sealed != 0 || incoming.historical())) {
+		if (capacity < 0) {
+			return null;
+		}
+		// A historical generation prefix can repeat keys and cannot consult the
+		// latest directory. Only sort its bounded visible tail on overflow.
+		boolean historical = incoming != null && incoming.historical();
+		if (historical && capacity - previous > BATCH_SIZE) {
 			return null;
 		}
 		long[] first = index.candidates(needle, lower);
@@ -987,21 +994,24 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		// Each sealed exception is still checked against the pinned visible revision. Reusing
 		// its ID is safe even for a replacement or tombstone. Only stage new distinct IDs.
-		long[] changed = rows == null ? NO_EDITS
-				: sealed != 0
-						? collectSorted(source, incoming, capacity, checkpoint, sealed)
-						: collect(source, incoming, capacity, checkpoint);
-		if (changed == null) {
-			return null;
+		long[] merged = null;
+		if (rows != null && previous <= BATCH_SIZE && (!historical || capacity <= BATCH_SIZE)) {
+			// The latest revision may still fit after compacting tombstones.
+			merged = collect(source, incoming, capacity, checkpoint);
 		}
+		int sealed = merged == null ? previous : 0;
+		boolean stream = merged == null && capacity - previous > BATCH_SIZE;
+		long[] changed = merged != null ? merged
+				: rows == null || stream ? NO_EDITS : collectSorted(source, incoming, capacity, checkpoint, previous);
 		return new ToIntFunction<>() {
 			private int sealedOffset;
+			private int liveOffset;
 			private int offset;
 			private long[] single = first;
 
 			@Override
 			public int applyAsInt(long[] ids) {
-				while (sealedOffset < sealed || offset < changed.length
+				while (sealedOffset < sealed || stream && liveOffset < capacity - previous || offset < changed.length
 						|| single != null || batches != null) {
 					if (checkpoint != null) {
 						checkpoint.run();
@@ -1011,6 +1021,23 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					if (sealedOffset < sealed) {
 						int n = source.changes.copyBatch(sealedOffset, ids);
 						sealedOffset += n;
+						return n;
+					}
+					if (stream && liveOffset < capacity - previous) {
+						// forEach visits one latest row per key. The immutable directory
+						// has at most two batches, so resuming needs at most one rewalk.
+						int[] position = { 0 };
+						incoming.forEach(checkpoint, (generation, generationIndex, row) -> {
+							long key = generation.rowKeyAt(row);
+							if (sealed == 0 || !source.changes.contains(key)) {
+								int slot = position[0]++ - liveOffset;
+								if (slot >= 0 && slot < BATCH_SIZE) {
+									ids[slot] = key;
+								}
+							}
+						});
+						int n = Math.min(BATCH_SIZE, position[0] - liveOffset);
+						liveOffset += n;
 						return n;
 					}
 					if (offset < changed.length) {
@@ -1025,7 +1052,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					if (n <= 0) {
 						return n;
 					}
-					if (sealed == 0 && changed.length == 0) {
+					if (!stream && sealed == 0 && changed.length == 0) {
 						if (input != ids) {
 							System.arraycopy(input, 0, ids, 0, n);
 						}
@@ -1036,7 +1063,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						if (sealed != 0 && source.changes.contains(input[i])) {
 							continue;
 						}
-						if (Arrays.binarySearch(changed, input[i]) < 0) {
+						if (stream ? rows.findLatest(input[i], LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT,
+								predicate) == null : Arrays.binarySearch(changed, input[i]) < 0) {
 							ids[used++] = input[i];
 						}
 					}

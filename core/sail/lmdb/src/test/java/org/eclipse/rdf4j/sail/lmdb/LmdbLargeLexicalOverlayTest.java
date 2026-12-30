@@ -51,7 +51,7 @@ class LmdbLargeLexicalOverlayTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void liveOverflowDeclinesUntilSealedThenStreamsWithNewEdits(boolean overflow, @TempDir File directory)
+	void streamLiveAndSealedCorrectionsAcrossBatchBoundary(boolean overflow, @TempDir File directory)
 			throws Exception {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
@@ -97,7 +97,18 @@ class LmdbLargeLexicalOverlayTest {
 			} finally {
 				direct.pauseApplierForTest(false);
 			}
-			if (overflow) {
+			if (!overflow) {
+				direct.consolidateNowForTest();
+				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 1);
+				direct.pauseApplierForTest(true);
+				try {
+					writer.add(ITEM, LABEL, LAST);
+					step(direct, start + 2);
+					check(writer, direct, predicate, Stage.SEALED_LIMIT_AND_LIVE, BASE, LAST);
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
+			} else {
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 1);
 				check(writer, direct, predicate, Stage.SEALED, BASE, EXTRA);
@@ -146,7 +157,8 @@ class LmdbLargeLexicalOverlayTest {
 
 	private enum Stage {
 		LIVE_LIMIT(LIMIT + 1),
-		LIVE_OVERFLOW(-1),
+		LIVE_OVERFLOW(LIMIT + 2),
+		SEALED_LIMIT_AND_LIVE(LIMIT + 2),
 		SEALED(LIMIT + 2),
 		SEALED_AND_LIVE(LIMIT + 3);
 
@@ -194,10 +206,7 @@ class LmdbLargeLexicalOverlayTest {
 			var seen = new HashSet<Long>();
 			if (stage == Stage.LIVE_OVERFLOW) {
 				assertThat(state.overlays().latestRowCount()).isEqualTo(LIMIT + 2);
-				assertThat(price).isNull();
-				assertThat(stream).isNull();
-				assertThat(posting).isFalse();
-				return;
+				assertThat(stream).as(stage.name()).isNotNull();
 			}
 			assertThat(stream).isNotNull();
 			int visible = 0;
@@ -218,11 +227,9 @@ class LmdbLargeLexicalOverlayTest {
 			if (stage == Stage.LIVE_LIMIT) {
 				// The outgoing row also contributes to the conservative directory bound.
 				assertThat(state.overlays().latestRowCount()).isEqualTo(LIMIT + 1);
-				assertThat(price).isNull();
-			} else {
-				assertThat(price).isNotNull();
-				assertThat(price.maximumIds()).isBetween((long) stage.candidates, stage.candidates + 2L);
 			}
+			assertThat(price).as(stage.name()).isNotNull();
+			assertThat(price.maximumIds()).isBetween((long) stage.candidates, stage.candidates + 2L);
 			assertThat(posting).as(stage.name()).isTrue();
 			assertThat(metrics.getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo(stage.candidates);
 			assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(visible);
