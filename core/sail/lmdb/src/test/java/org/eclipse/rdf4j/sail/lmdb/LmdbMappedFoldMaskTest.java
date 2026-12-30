@@ -28,6 +28,8 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
@@ -37,31 +39,62 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 class LmdbMappedFoldMaskTest {
 	private static final int IN = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
-	private static final int ROWS = 65 * 1024;
 	private static final String HIT = "Жx";
 
 	@Test
 	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "8")
 	void retainedShardsPruneAfterFoldAndTwoCleanReopens(@TempDir File directory) throws Exception {
-		checkReopens(directory, false);
+		checkReopens(directory, Edit.WEIGHT, Prefixes.TIED);
 	}
 
 	@Test
 	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "512")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
 	void splitContinuationsKeepMaskProofsAcrossTwoCleanReopens(@TempDir File directory) throws Exception {
-		checkReopens(directory, true);
+		checkReopens(directory, Edit.SPLIT, Prefixes.TIED);
 	}
 
-	private static void checkReopens(File directory, boolean split) throws Exception {
+	@ParameterizedTest
+	@EnumSource(Prefixes.class)
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "1")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void deletingInteriorShardShiftsRetainedMasksAcrossTwoCleanReopens(Prefixes prefixes,
+			@TempDir File directory) throws Exception {
+		checkReopens(directory, Edit.DELETE, prefixes);
+	}
+
+	private enum Prefixes {
+		TIED,
+		DISTINCT,
+		LATE_MINIMUM,
+		REMOVED_OVERFLOW,
+		REMOVED_MINIMUM
+	}
+
+	private enum Edit {
+		WEIGHT,
+		SPLIT,
+		DELETE
+	}
+
+	private static void checkReopens(File directory, Edit edit, Prefixes prefixes) throws Exception {
+		boolean split = edit == Edit.SPLIT;
+		int pages = prefixes == Prefixes.LATE_MINIMUM || prefixes == Prefixes.REMOVED_OVERFLOW ? 67 : 65;
+		int hitIndex = edit == Edit.DELETE ? pages * 1024 - 1 : 0;
 		long budget = split ? 4L << 30 : 256L << 20;
 		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)
 				.setDirectAdjacencyMaxBytes(budget)));
 		try (var c = seed.getConnection()) {
 			var vf = c.getValueFactory();
 			c.begin();
-			for (int i = 0; i < ROWS; i++) {
-				c.add(vf.createIRI("urn:s:" + i), RDF.VALUE, vf.createLiteral(i == 0 ? HIT : "label " + i));
+			for (int i = 0; i < pages * 1024; i++) {
+				String label = switch (prefixes) {
+				case DISTINCT -> (char) (0x500 + i / 1024) + " label " + i;
+				case LATE_MINIMUM -> i == hitIndex - 1 ? "label !" : "label " + i;
+				case REMOVED_MINIMUM, REMOVED_OVERFLOW -> i == 1024 ? "label !" : "label " + i;
+				case TIED -> "label " + i;
+				};
+				c.add(vf.createIRI("urn:s:" + i), RDF.VALUE, vf.createLiteral(i == hitIndex ? HIT : label));
 			}
 			c.commit();
 		} finally {
@@ -70,6 +103,7 @@ class LmdbMappedFoldMaskTest {
 
 		var image = directory.toPath().resolve("adjacency.snapshot");
 		var retained = new BitSet();
+		long foldReads = -1;
 		Object refreshed = null;
 		for (int open = 0; open < 4; open++) {
 			var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(budget));
@@ -95,15 +129,36 @@ class LmdbMappedFoldMaskTest {
 						long ordinal = base.bindPredicate(predicate);
 						long hitId = backing.valueStore().getId(c.getValueFactory().createLiteral(HIT));
 						var domain = base.keyDomain(ordinal, IN);
-						assertThat(domain.pageCount()).isGreaterThan(64);
+						if (edit == Edit.DELETE) {
+							assertThat(domain.pageCount()).isEqualTo(open == 1 ? pages : pages - 1);
+							if (prefixes == Prefixes.REMOVED_OVERFLOW && open > 1) {
+								// The surviving ties exceed the comparison buffer. A prefix cannot certify the minimum.
+								assertThat(base.eager(ordinal, IN).min).isZero();
+							} else if (prefixes != Prefixes.TIED && prefixes != Prefixes.DISTINCT) {
+								var expected = c.getValueFactory()
+										.createLiteral(
+												open == 1 || prefixes == Prefixes.LATE_MINIMUM ? "label !" : "label 0");
+								assertThat(base.eager(ordinal, IN).min).as("minimum at open %s", open)
+										.isEqualTo(backing.valueStore().getId(expected));
+							}
+						} else {
+							assertThat(domain.pageCount()).isGreaterThan(64);
+						}
 						if (open == 1) {
 							var first = identity(image);
-							// Two 33-byte additions cross the refresh threshold without changing the root set.
 							direct.eagerFoldingForTest(false);
 							c.begin();
 							var hit = c.getValueFactory().createLiteral(HIT);
-							c.add(RDF.BAG, RDF.VALUE, hit);
-							c.add(RDF.LIST, RDF.VALUE, hit);
+							if (edit == Edit.DELETE) {
+								// Delete exactly shard 1 in physical key order, leaving the first and last intact.
+								for (int i = 1024; i < 2048; i++) {
+									c.remove(null, RDF.VALUE, backing.valueStore().getValue(domain.keyAt(i)));
+								}
+							} else {
+								// Two 33-byte additions cross the refresh threshold without changing the root set.
+								c.add(RDF.BAG, RDF.VALUE, hit);
+								c.add(RDF.LIST, RDF.VALUE, hit);
+							}
 							if (split) {
 								for (int i = 0; i < 80_000; i++) {
 									c.add(c.getValueFactory().createIRI("urn:extra:" + i), RDF.VALUE, hit);
@@ -115,7 +170,13 @@ class LmdbMappedFoldMaskTest {
 							try (var live = direct.acquire(cut + 1)) {
 								assertThat(live.base().baseRevision()).isEqualTo(cut + 1);
 								var current = live.base().keyDomain(ordinal, IN);
-								if (split) {
+								if (edit == Edit.DELETE) {
+									checkShift(domain, current);
+									foldReads = live.base().summaries().incomingFoldReads;
+									checkShiftedMasks(base.eager(ordinal, IN), domain, hitId, pages, "pin");
+									checkShiftedMasks(live.base().eager(ordinal, IN), current, hitId, pages - 1,
+											"fold");
+								} else if (split) {
 									assertThat(current.pageCount()).isGreaterThan(domain.pageCount());
 									checkSplitMasks(base.eager(ordinal, IN), domain, hitId, "pin");
 									checkSplitMasks(live.base().eager(ordinal, IN), current, hitId, "fold");
@@ -130,20 +191,51 @@ class LmdbMappedFoldMaskTest {
 							refreshed = identity(image);
 						} else {
 							assertThat(identity(image)).isEqualTo(refreshed);
-							if (split) {
+							if (edit == Edit.DELETE) {
+								checkShiftedMasks(base.eager(ordinal, IN), domain, hitId, pages - 1,
+										"reopen " + (open - 1));
+							} else if (split) {
 								checkSplitMasks(base.eager(ordinal, IN), domain, hitId, "reopen " + (open - 1));
 							} else {
 								checkMasks(base.eager(ordinal, IN), retained, "reopen " + (open - 1));
 							}
 						}
 					}
-					checkResults(c, split);
+					checkResults(c, edit, hitIndex);
 					assertThat(direct.snapshotMetrics().pass3SourceVisits).as("open %s", open).isZero();
 				}
 			} finally {
 				repo.shutDown();
 			}
 			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		}
+		if (edit == Edit.DELETE && prefixes != Prefixes.REMOVED_MINIMUM) {
+			assertThat(foldReads).as("retained incoming dictionary reads, prefixes %s", prefixes).isZero();
+		}
+	}
+
+	private static void checkShift(KeyDomain before, KeyDomain after) {
+		var shared = new BitSet();
+		after.forEachSharedPageRange(before, (from, to, count) -> {
+			for (int i = 0; i < count; i++) {
+				assertThat(from + i).isEqualTo(to + i == 0 ? 0 : to + i + 1);
+				shared.set(to + i);
+			}
+		});
+		assertThat(shared.cardinality()).isEqualTo(after.pageCount());
+	}
+
+	private static void checkShiftedMasks(LmdbPageSummaries.Plane plane, KeyDomain domain, long hitId, int pages,
+			String phase) {
+		assertThat(domain.pageCount()).as(phase).isEqualTo(pages);
+		assertThat(domain.keyCount()).as(phase).isEqualTo(pages * 1024L);
+		assertThat(domain.firstPageEndingAtOrAfter(hitId)).as(phase).isEqualTo(pages - 1);
+		for (int page = 0; page < pages; page++) {
+			assertThat(domain.shardStartPage(page)).as(phase).isEqualTo(page);
+			assertThat(plane.prefixGap(page, '߆', 1)).as("%s absent %s", phase, page).isOne();
+			int skip = page == pages - 1 ? 0 : 1;
+			assertThat(plane.prefixGap(page, 'Ж', 1)).as("%s scalar %s", phase, page).isEqualTo(skip);
+			assertThat(plane.pairGap(page, 'Ж', 'x', 1)).as("%s pair %s", phase, page).isEqualTo(skip);
 		}
 	}
 
@@ -183,7 +275,7 @@ class LmdbMappedFoldMaskTest {
 		}
 	}
 
-	private static void checkResults(RepositoryConnection c, boolean split) {
+	private static void checkResults(RepositoryConnection c, Edit edit, int hitIndex) {
 		var subjects = new ArrayList<String>();
 		String pattern = "{ ?s <" + RDF.VALUE + "> ?o FILTER(CONTAINS(STR(?o), ";
 		try (var rows = c.prepareTupleQuery("SELECT ?s ?o " + pattern + "\"Жx\")) }").evaluate()) {
@@ -194,10 +286,14 @@ class LmdbMappedFoldMaskTest {
 			}
 		}
 		var expected = new ArrayList<String>();
-		expected.add("urn:s:0");
-		expected.add(RDF.BAG.stringValue());
-		expected.add(RDF.LIST.stringValue());
-		if (split) {
+		expected.add("urn:s:" + hitIndex);
+		if (edit == Edit.DELETE) {
+			assertThat(c.size()).isEqualTo(hitIndex + 1 - 1024);
+		} else {
+			expected.add(RDF.BAG.stringValue());
+			expected.add(RDF.LIST.stringValue());
+		}
+		if (edit == Edit.SPLIT) {
 			for (int i = 0; i < 80_000; i++) {
 				expected.add("urn:extra:" + i);
 			}

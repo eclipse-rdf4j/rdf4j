@@ -2493,12 +2493,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		// Only called on an unpublished incoming plane with a dictionary pinned at the fold head.
 		void repairExtrema(LmdbLexicalAccumulator worker, long[] scratch) {
+			repairExtrema(worker, scratch, null);
+		}
+
+		private void repairExtrema(LmdbLexicalAccumulator worker, long[] scratch, Plane retained) {
 			if (min != 0 || literals != pages || worker.unavailable()) {
 				return;
 			}
 			try {
-				long low = endpoint(0, worker, scratch);
-				long high = low == 0 ? 0 : endpoint(1, worker, scratch);
+				long low = endpoint(0, worker, scratch, retained == null ? 0 : retained.min);
+				long high = low == 0 ? 0 : endpoint(1, worker, scratch, retained == null ? 0 : retained.max);
 				if (high != 0) {
 					min = low;
 					max = high;
@@ -2508,7 +2512,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
-		private long endpoint(int side, LmdbLexicalAccumulator worker, long[] scratch) throws IOException {
+		private long endpoint(int side, LmdbLexicalAccumulator worker, long[] scratch, long winner) throws IOException {
 			long best = side == 0 ? -1L : 0L;
 			for (Block block : blocks) {
 				if (worker.stopped()) {
@@ -2528,6 +2532,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 			}
 			int candidates = 0;
+			boolean overflow = false;
 			for (Block block : blocks) {
 				if (worker.stopped()) {
 					return 0;
@@ -2543,14 +2548,26 @@ final class LmdbPageSummaries implements AutoCloseable {
 						return 0;
 					}
 					long id = block.data[at + side];
+					// A surviving exact winner still wins over any subset of the original pages.
+					if (winner != 0 && id == winner) {
+						return winner;
+					}
 					if (candidates > 0 && scratch[candidates - 1] == id) {
 						continue;
 					}
 					if (candidates == scratch.length) {
-						return 0;
+						if (winner == 0) {
+							return 0;
+						}
+						// Only the previous winner can settle a tie beyond the scratch limit.
+						overflow = true;
+						continue;
 					}
 					scratch[candidates++] = id;
 				}
+			}
+			if (overflow) {
+				return 0;
 			}
 			if (candidates <= 1) {
 				return candidates == 0 ? 0 : scratch[0];
@@ -3018,7 +3035,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 						bytes += target.languages.bytes();
 					}
 				}
-				target.repairExtrema(worker, endpoints);
+				target.repairExtrema(worker, endpoints, merger.retainedPages == target.pages ? source : null);
 				incomingFoldReads += worker.dictionaryReads() - reads;
 			}
 			bytes -= sharedMaskBytes(slot, target);
@@ -3269,6 +3286,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final long[] words;
 		private int position;
 		private int oldPosition;
+		private int retainedPages;
 		private KeyDomain before;
 		private Plane original;
 
@@ -3369,6 +3387,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		void copy(Plane source, int from, int to, int count) {
 			fill(from, to);
 			copyMasks(source, from, to, count);
+			retainedPages += count;
 			oldPosition = from + count;
 			if (source.runs != null) {
 				for (int i = 0; i < count; i++) {
