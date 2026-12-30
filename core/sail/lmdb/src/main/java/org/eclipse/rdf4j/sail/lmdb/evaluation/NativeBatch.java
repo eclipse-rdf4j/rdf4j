@@ -508,6 +508,16 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	private LmdbNativeLexicalCandidates.MembershipFilter membership;
 	private LmdbNativeLexicalCandidates.MembershipFilter exclusions;
 	private FilterCursor.Wildcard wildcard;
+	private FilterPlan direct;
+	private LmdbBoundPosting bound;
+
+	static FilterBatchCursor direct(BatchCursor arg, FilterPlan plan, RowState row, long reads) {
+		var cursor = new FilterBatchCursor(arg, plan.filter, row, reads);
+		if (plan.arg instanceof PatternPlan pattern && pattern.s.isConstant()) {
+			cursor.direct = plan;
+		}
+		return cursor;
+	}
 
 	static FilterBatchCursor wildcard(BatchCursor arg, NativeBooleanFilter filter, RowState row, PatternPlan pattern) {
 		var cursor = new FilterBatchCursor(arg, filter, row, 1L << pattern.o.slot);
@@ -623,6 +633,16 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			if ((arg instanceof HashJoinBatchCursor hash && hash.verifiedProbe(filter))
 					|| (arg instanceof MergeJoinBatchCursor merge && merge.verifiedProbe(filter))) {
 				return batch.selectedCount;
+			}
+			if (direct != null) {
+				bound = LmdbBoundPosting.open(direct, row, null, 0);
+				direct = null;
+			}
+			if (bound != null) {
+				bound.screen(batch, row);
+				if (batch.selectedCount == 0) {
+					continue;
+				}
 			}
 			BatchCursor join = observedRows == 0 && labels != null ? activeJoin() : null;
 			boolean first = join != null;
@@ -746,6 +766,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			failure = KernelRuntime.closeResource(membership, failure);
 			failure = KernelRuntime.closeResource(exclusions, failure);
 			failure = KernelRuntime.closeResource(posting, failure);
+			failure = KernelRuntime.closeResource(bound, failure);
 		}
 		if (failure instanceof RuntimeException runtimeException) {
 			throw runtimeException;

@@ -788,6 +788,7 @@ final class LmdbNativeKernelExecution {
 		// lowered IR through LmdbNativeKernelInterpreter. Only when BOTH tiers are off does the route decline.
 		NativeLmdbQuerySource.NativeProbe probe = null;
 		LmdbNativeKernelScanner scanner = null;
+		LmdbBoundPosting bound = null;
 		JaninoKernel kernel = null;
 		LmdbNativeKernelHooks hooks = null;
 		NativeLmdbQuerySource.NativeAdjacency[] views = null;
@@ -977,6 +978,12 @@ final class LmdbNativeKernelExecution {
 			}
 			LmdbNativeKernelBindings.BoundDomains domains = lowered.bindings.bindDomains(probe, row, route,
 					lowered.trace);
+			if (arg instanceof FilterPlan filter && domains.count() == 1) {
+				bound = LmdbBoundPosting.open(filter, row, lowered.bindings.keyDomains[0], domains.length(0));
+				if (bound != null) {
+					domains = bound.screen(domains, row);
+				}
+			}
 			if (!orderedInputsAvailable(lowered, views, domains)) {
 				if (row.runtimePlan != null) {
 					row.runtimePlan
@@ -1188,6 +1195,7 @@ final class LmdbNativeKernelExecution {
 			} catch (RuntimeException | Error problem) {
 				failure = addFailure(failure, problem);
 			}
+			failure = KernelRuntime.closeResource(bound, failure);
 			failure = LmdbNativeKernelBindings.closeAdjacencies(views, failure);
 			try {
 				if (probe != null) {

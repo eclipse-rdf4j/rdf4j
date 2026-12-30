@@ -271,7 +271,7 @@ final class FilterPlan implements SlotPlan {
 			return new RowBatchCursor(new FilterCursor(input, filter, row), row);
 		}
 		BatchCursor batch = arg.openBatch(row, capacity);
-		return batch == null ? null : new FilterBatchCursor(batch, filter, row, reads);
+		return batch == null ? null : FilterBatchCursor.direct(batch, this, row, reads);
 	}
 
 	@Override
