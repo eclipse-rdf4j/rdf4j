@@ -39,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.CRC32;
 
@@ -198,17 +199,32 @@ class LmdbStatsLoggingTest {
 	@ParameterizedTest
 	@EnumSource(value = IsolationLevels.class, names = { "NONE", "READ_COMMITTED", "SNAPSHOT_READ", "SNAPSHOT",
 			"SERIALIZABLE" })
-	void logsWritesAcrossIsolationLevels(IsolationLevels isolation) {
+	void logsWritesAcrossIsolationLevels(IsolationLevels isolation) throws Exception {
 		LmdbStore store = new LmdbStore(dataDir, config());
 		store.init();
+		try {
+			// The start-up scan of the predicate domains pins a snapshot too, but only for as long as it runs.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+			assertThat(store.getBackingStore().getTripleStore().getTxnManager().minPinnedSnapshotRevision())
+					.as("no reader is pinned before the snapshot reader")
+					.isEqualTo(Long.MAX_VALUE);
+			assertWritesAreLogged(store, isolation);
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	private void assertWritesAreLogged(LmdbStore store, IsolationLevels isolation) {
 		try (NotifyingSailConnection snapshotReader = store.getConnection();
 				LmdbStoreConnection connection = (LmdbStoreConnection) store.getConnection()) {
 			// Keep cleanup behind a real reader while comparing exact foreground-native logging boundaries.
 			// Async cleanup remains enabled and can resume after this scoped snapshot closes.
 			snapshotReader.begin(IsolationLevels.SNAPSHOT);
 			assertThat(snapshotReader.hasStatement(null, null, null, true)).isFalse();
-			assertThat(store.getBackingStore().getTripleStore().getTxnManager().minPinnedSnapshotRevision())
-					.isNotEqualTo(Long.MAX_VALUE);
+			TripleStore triples = store.getBackingStore().getTripleStore();
+			assertThat(triples.getTxnManager().minPinnedSnapshotRevision())
+					.as("the snapshot reader pins the current revision")
+					.isEqualTo(triples.getDataRevision());
 			LmdbStats before = store.getLmdbStats();
 			connection.begin(isolation);
 			connection.addStatement(RDF.TYPE, RDF.TYPE, RDF.PROPERTY, RDFS.RESOURCE);
@@ -241,8 +257,6 @@ class LmdbStatsLoggingTest {
 			connection.prepare();
 			connection.commit();
 			assertThat(snapshots(Level.TRACE)).isEmpty();
-		} finally {
-			store.shutDown();
 		}
 	}
 
