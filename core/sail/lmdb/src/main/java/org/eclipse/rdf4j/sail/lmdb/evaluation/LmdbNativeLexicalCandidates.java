@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.function.IntToLongFunction;
 import java.util.function.LongBinaryOperator;
+import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
@@ -192,6 +193,7 @@ final class LmdbNativeLexicalCandidates {
 		private int memoSize;
 		private int postingSize = -1;
 		private boolean postingAttempted;
+		private LongPredicate exclusions;
 		private long previous;
 		private int outcome;
 
@@ -334,6 +336,18 @@ final class LmdbNativeLexicalCandidates {
 							return membership;
 						}
 					} else {
+						if (exclusionsOnly && capacity == 0 && !row.remainingDemand().bounded()
+								&& !row.hashedExpressionDomains && Start.reorderable(row)) {
+							var choices = anchors(filter, slot);
+							if (choices != null && choices.size == 1 && !Start.junction(filter, true)) {
+								var recipe = choices.options[0];
+								if (recipe.kind() == Kind.CONTAINS && recipe.supportsDefaultLocale()) {
+									membership.exclusions = LmdbLiteralPostingLookup.exclusions(view,
+											recipe.needle(), recipe.mode() == CaseMode.LOWER);
+									membership.postingAttempted = membership.exclusions != null;
+								}
+							}
+						}
 						// A bounded scalar join has already observed more than SAMPLE rows, even for LIMIT 1.
 						// A complete learned decision and the separate batch screen retain their own policy.
 						if (exclusionsOnly && capacity == 0 && row.remainingDemand().bounded()
@@ -478,7 +492,8 @@ final class LmdbNativeLexicalCandidates {
 					outcome = memo[index] < 0 ? -1 : exclusionsOnly ? 0 : 1;
 					return outcome;
 				}
-				int result = index >= 0 ? mask.probe(view, id) : outsidePosting(id, postingSize) ? -1 : 0;
+				int result = exclusions != null && exclusions.test(id) ? -1
+						: index >= 0 ? mask.probe(view, id) : outsidePosting(id, postingSize) ? -1 : 0;
 				if (exclusionsOnly && result > 0) {
 					// A partially learned subtree never authorizes acceptance on the cold path.
 					result = 0;

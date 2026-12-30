@@ -2628,6 +2628,23 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (table != null && deferred && primaryDigitKeys() > MIN_POSTING_KEYS && LmdbTrigramIndex.digitsEnabled()) {
 			trigramIndexes += completeDeferredDigits(base, table, predicateCount);
 		}
+		// Optional navigation must not displace another predicate's primary coverage.
+		if (table != null && Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess")) {
+			int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			for (int p = 0; p < predicateCount; p++) {
+				var domain = table.plane(p * 4 + incoming);
+				if (domain != null && domain.changes == null && !domain.sharesCharacters()
+						&& domain.characters != null && domain.characters.hasCompactPostings()
+						&& domain.characters.covers(base.csfBase().quadCount(p, incoming))) {
+					var compact = domain.characters.compactPostings();
+					long before = compact.bytes();
+					compact.indexGroups(base.keyDomain(p, incoming));
+					long growth = compact.bytes() - before;
+					domain.bytes += growth;
+					table.bytes += growth;
+				}
+			}
+		}
 		for (int i = 0; i < planes.length; i++) {
 			Plane plane = planes[i];
 			if (plane.pairs >= 1000000 || logger.isDebugEnabled()) {

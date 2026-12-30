@@ -23,6 +23,31 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 final class LmdbPostingTelemetry {
 	private final Map<String, Counts> families = new HashMap<>();
 	private long carriedRanks;
+	private long dualOwner;
+	private int dualOffset;
+	private int dualSize;
+	private long dualEnumerated;
+	private long dualBoundReads;
+	private long dualEmptyGroups;
+
+	// Diagnostic identity only. Never retain a payload or use this token to establish correctness.
+	synchronized void slice(long[] owner, int start, int end, int enumerated) {
+		if (dualOwner == 0) {
+			dualOwner = 1L + Integer.toUnsignedLong(System.identityHashCode(owner));
+			dualOffset = start;
+			dualSize = end - start;
+		}
+		if (enumerated > 0) {
+			dualEnumerated += enumerated;
+		} else {
+			dualBoundReads++;
+		}
+	}
+
+	synchronized void emptyGroup() {
+		dualEmptyGroups++;
+	}
+
 	private long editSearches;
 
 	// Only searches translating already ranked survivors. Correction rows use independent ID lookups.
@@ -77,6 +102,14 @@ final class LmdbPostingTelemetry {
 	}
 
 	synchronized void report(TupleExpr target) {
+		if (dualOwner != 0 || dualEmptyGroups > 0) {
+			target.setLongMetricActual("lexicalDualOwnerActual", dualOwner);
+			target.setLongMetricActual("lexicalDualOffsetActual", dualOffset);
+			target.setLongMetricActual("lexicalDualSizeActual", dualSize);
+			target.setLongMetricActual("lexicalDualEnumeratedActual", dualEnumerated);
+			target.setLongMetricActual("lexicalDualBoundReadsActual", dualBoundReads);
+			target.setLongMetricActual("lexicalDualEmptyGroupsActual", dualEmptyGroups);
+		}
 		if (carriedRanks > 0) {
 			target.setLongMetricActual("lexicalFoldedCarriedRanksActual", carriedRanks);
 			target.setLongMetricActual("lexicalFoldedEditSearchesActual", editSearches);

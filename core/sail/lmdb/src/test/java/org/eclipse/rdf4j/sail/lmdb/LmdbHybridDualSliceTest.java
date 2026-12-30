@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -87,6 +88,62 @@ class LmdbHybridDualSliceTest {
 		}
 	}
 
+	@Test
+	void compactDirectoryChargesOnlyNavigationAndRefundsRefusals() {
+		int roots = GROUP + 128;
+		long limit = 128L << 20;
+		var account = new LmdbAdjacencyMemoryAccount(limit);
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(builder -> compactRows(builder, 0, GROUP), builder -> compactRows(builder, GROUP, roots)),
+				(nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			char[] rare = "xyz".toCharArray();
+			char[] common = "abc".toCharArray();
+			for (int i = 0; i < roots; i++) {
+				assertTrue(owner.add(compactId(i), i % 32 == 0 ? rare : common, 3));
+			}
+			assertTrue(owner.seal());
+			long retained = account.totalChargedBytes();
+			var expected = owner.candidates("xyz", false);
+			assertEquals(roots / 32, expected.length);
+			try (var pressure = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA,
+					limit - retained - 192)) {
+				assertNotNull(pressure);
+				long before = account.totalChargedBytes();
+				owner.indexGroups(keys);
+				assertEquals(before, account.totalChargedBytes());
+				assertTrue(owner.exclusions("xyz", false) == null);
+				assertArrayEquals(expected, owner.candidates("xyz", false));
+			}
+			owner.indexGroups(keys);
+			long indexed = account.totalChargedBytes();
+			assertTrue(indexed > retained && indexed - retained < 512);
+			assertArrayEquals(expected, owner.candidates("xyz", false));
+			var excludes = owner.exclusions("xyz", false);
+			assertNotNull(excludes);
+			for (int i = 0; i < roots; i++) {
+				assertEquals(i % 32 != 0, excludes.test(compactId(i)));
+			}
+			assertFalse(excludes.test(compactId(roots)));
+			owner.indexGroups(keys);
+			assertEquals(indexed, account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void compactRows(Builder builder, int first, int limit) {
+		for (int i = first; i < limit; i++) {
+			builder.beginRow(0, PLANE_INCOMING_EXPLICIT, compactId(i));
+			builder.pair(subject(i, 0), 0);
+			builder.endRow();
+		}
+	}
+
+	private static long compactId(int rank) {
+		return ValueIds.createId(ValueIds.T_LITERAL, rank + 1);
+	}
+
 	private static Slice lookup(List<Extent> shards, Scope target, int feature) {
 		int lo = 0;
 		int hi = shards.size();
@@ -124,7 +181,8 @@ class LmdbHybridDualSliceTest {
 					var refs = new long[ids.length];
 					int index = f;
 					int[] expected = IntStream.range(0, heads)
-							.filter(i -> possible(index, i, heads) && truth(1, i, heads)).toArray();
+							.filter(i -> possible(index, i, heads) && truth(1, i, heads))
+							.toArray();
 					int seen = 0;
 					int n;
 					while ((n = cursor.read(ids, refs)) > 0) {
@@ -210,8 +268,10 @@ class LmdbHybridDualSliceTest {
 	}
 
 	private static int[] positions(int f, int heads) {
-		return IntStream.range(0, heads).filter(i -> truth(f, i, heads) && !gap(f, i))
-				.map(i -> address(i, heads)).toArray();
+		return IntStream.range(0, heads)
+				.filter(i -> truth(f, i, heads) && !gap(f, i))
+				.map(i -> address(i, heads))
+				.toArray();
 	}
 
 	private record Slice(short[] extent, int offsetBytes, int lengthBytes, boolean gap) {

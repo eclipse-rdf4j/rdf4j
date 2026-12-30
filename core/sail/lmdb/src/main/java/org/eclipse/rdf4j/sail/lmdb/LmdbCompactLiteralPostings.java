@@ -67,6 +67,144 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private int roots;
 	private int used;
 	private boolean sealed;
+	private Slices slices;
+
+	// The offsets point into the existing feature-major packed ranks. Bound probes use
+	// the owner's rank space even when another plane shares its IDs with different page cuts.
+	private record Slices(int[] ranks, long[] presence, int[] first, int[] offsets) {
+		int group(int rank) {
+			int low = 0;
+			int high = ranks.length - 1;
+			while (low + 1 < high) {
+				int mid = (low + high) >>> 1;
+				if (ranks[mid] <= rank) {
+					low = mid;
+				} else {
+					high = mid;
+				}
+			}
+			return low;
+		}
+	}
+
+	void indexGroups(KeyDomain keys) {
+		if (!sealed || packed == null || slices != null || keys.keyCount() != roots) {
+			return;
+		}
+		int groups = LmdbLexicalShardGroups.groupCount(keys);
+		if (groups < 1 || groups > Long.SIZE) {
+			return;
+		}
+		long before = charge.bytes();
+		if (!charge.tryGrowSearchHeap(160L + 4L * groups + 12L * features)) {
+			return;
+		}
+		try {
+			int[] ranks = new int[groups + 1];
+			LmdbLexicalShardGroups.fillGroupOffsets(keys, ranks);
+			int heads = 0;
+			int page = 0;
+			for (int g = 1; g <= groups; g++) {
+				while (page < ranks[g]) {
+					heads += keys.pageUniqueRows(page++);
+				}
+				ranks[g] = heads;
+			}
+			if (heads != roots) {
+				return;
+			}
+			long[] presence = new long[features];
+			int[] first = new int[features + 1];
+			// Seek to the next group's first head instead of decoding all intervening ranks.
+			for (int f = 0; f < features; f++) {
+				if ((f & 255) == 0 && Thread.currentThread().isInterrupted()) {
+					return;
+				}
+				int end = f + 1 == features ? used : (int) packed[f + 1];
+				int group = 0;
+				int at = (int) packed[f];
+				while (at < end) {
+					int rank = rankAt(at);
+					while (rank >= ranks[group + 1]) {
+						group++;
+					}
+					presence[f] |= 1L << group;
+					at = group + 1 == groups ? end : rankLowerBound(at + 1, end, ranks[group + 1]);
+				}
+				first[f + 1] = first[f] + Long.bitCount(presence[f]);
+			}
+			int count = first[features];
+			if (!charge.tryGrowSearchHeap(4L * (count + 1L))) {
+				return;
+			}
+			int[] offsets = new int[count + 1];
+			for (int f = 0; f < features; f++) {
+				if ((f & 255) == 0 && Thread.currentThread().isInterrupted()) {
+					return;
+				}
+				int end = f + 1 == features ? used : (int) packed[f + 1];
+				int slice = first[f];
+				int at = (int) packed[f];
+				offsets[slice++] = at;
+				long bits = presence[f];
+				while ((bits &= bits - 1) != 0) {
+					at = rankLowerBound(at + 1, end, ranks[Long.numberOfTrailingZeros(bits)]);
+					offsets[slice++] = at;
+				}
+			}
+			offsets[count] = used;
+			slices = new Slices(ranks, presence, first, offsets);
+		} finally {
+			if (slices == null) {
+				charge.adjustTo(before);
+			}
+		}
+	}
+
+	LongPredicate exclusions(String needle, boolean lower) {
+		var directory = slices;
+		if (directory == null) {
+			return null;
+		}
+		var driver = probe(needle, lower, true);
+		if (driver == null || driver.size == 0) {
+			return null;
+		}
+		int lo = 0;
+		int hi = features;
+		while (lo < hi) {
+			int mid = (lo + hi) >>> 1;
+			if ((int) packed[mid] < driver.start) {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		long bits = directory.presence[lo];
+		int first = directory.first[lo];
+		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
+		return id -> {
+			int rank = Arrays.binarySearch(ids, 0, roots, id);
+			if (rank < 0) {
+				return false;
+			}
+			long bit = 1L << directory.group(rank);
+			if ((bits & bit) == 0) {
+				if (telemetry != null) {
+					telemetry.emptyGroup();
+				}
+				return true;
+			}
+			int slice = first + Long.bitCount(bits & (bit - 1));
+			int end = directory.offsets[slice + 1];
+			if (telemetry != null) {
+				telemetry.slice(packed, directory.offsets[slice], end, 0);
+			}
+			int at = rankLowerBound(directory.offsets[slice], end, rank);
+			return at == end || rankAt(at) != rank;
+		};
+	}
+
 	private boolean dictionaryBacked;
 	private String failure;
 
@@ -792,6 +930,30 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private void copyIds(int start, long[] target, int out, int count) {
+		if (slices == null || count == 0) {
+			copyRange(start, target, out, count);
+			return;
+		}
+		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
+		int[] offsets = slices.offsets;
+		int slice = Arrays.binarySearch(offsets, start);
+		if (slice < 0) {
+			slice = -slice - 2;
+		}
+		while (count > 0) {
+			int take = Math.min(count, offsets[slice + 1] - start);
+			if (telemetry != null) {
+				telemetry.slice(packed, offsets[slice], offsets[slice + 1], take);
+			}
+			copyRange(start, target, out, take);
+			count -= take;
+			out += take;
+			start += take;
+			slice++;
+		}
+	}
+
+	private void copyRange(int start, long[] target, int out, int count) {
 		int end = out + count;
 		if (packed == null) {
 			while (out < end) {
@@ -1039,6 +1201,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private Probe probe(String needle, boolean lower) {
+		return probe(needle, lower, false);
+	}
+
+	private Probe probe(String needle, boolean lower, boolean single) {
 		if (!sealed || lower && switch (Locale.getDefault().getLanguage()) {
 		case "tr", "az", "lt" -> true;
 		default -> false;
@@ -1082,7 +1248,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return null;
 		}
 		long searches = 2L * probes * (Integer.SIZE - Integer.numberOfLeadingZeros(used));
-		if (peerSize == roots) {
+		if (single || peerSize == roots) {
 			peerSize = 0;
 		} else if (peerSize > 8L * size) {
 			// A full merge would cost too much. Both lists use the same sorted owner ranks,
