@@ -5478,8 +5478,9 @@ final class LmdbNativeLexicalCandidates {
 				}
 				either = null;
 			}
-			boolean bounded = joinMemory == null && start != null && start.probe() == Probe.NONE
-					&& row.remainingDemand().bounded();
+			// A page filter can open a posting directly without a priced Start (e.g. forced nested loop).
+			boolean bounded = joinMemory == null && row.remainingDemand().bounded()
+					&& (start == null ? pageMemory != null : start.probe() == Probe.NONE);
 			// Reserve the query callback and bound range only on a mandatory scan.
 			// Share the existing workspace's mask with the per-run fallback.
 			boolean frames = pageMemory != null && start != null && start.probe() == Probe.NONE

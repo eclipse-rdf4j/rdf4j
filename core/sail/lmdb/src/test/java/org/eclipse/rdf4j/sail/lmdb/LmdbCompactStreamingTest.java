@@ -87,6 +87,11 @@ class LmdbCompactStreamingTest {
 			assertThat(work(plan, "lexicalCompactPostingCursorsActual")).isOne();
 			assertThat(work(plan, "lexicalCandidateIdsActual")).isOne();
 			assertThat(work(plan, "lexicalResolvedHandlesActual")).isOne();
+			limited.setForcedLmdbExecutionStrategy("nestedLoop");
+			var forced = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(forced, "lexicalCompactPostingCursorsActual")).isOne();
+			assertThat(work(forced, "lexicalCandidateIdsActual")).isOne();
+			assertThat(work(forced, "lexicalResolvedHandlesActual")).isOne();
 			var expected = new HashSet<Value>();
 			for (int i = 512; i < 8192; i++) {
 				expected.add(vf.createLiteral("Tromsø-" + i, "no"));
