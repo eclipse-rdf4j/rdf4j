@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -85,12 +86,7 @@ class LmdbCompactExistenceTest {
 			var before = expected(reference, false);
 			check(old, before);
 			checkScopedAnti(old, reference, before.get(ANTI));
-			for (var target : List.of(writer, reference)) {
-				target.begin();
-				target.remove(A, LABEL, HIT);
-				target.add(B, LABEL, VF.createLiteral("qzx-new", "fr"));
-				target.commit();
-			}
+			moveWitness(writer, reference);
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(base.baseRevision());
 			var after = expected(reference, true);
@@ -156,6 +152,76 @@ class LmdbCompactExistenceTest {
 			assertThat(work(fallback, "lexicalPostingFiltersActual")).isZero();
 		} finally {
 			repo.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	void mappedWitnessesSurviveCommittedCorrections(@TempDir File directory) throws Exception {
+		var initial = new SailRepository(new LmdbStore(directory,
+				LmdbPostingSectionTest.config(false).setInlineLiterals(false)));
+		var oracle = new SailRepository(new MemoryStore());
+		try (var reference = oracle.getConnection()) {
+			try (var writer = initial.getConnection()) {
+				seed(writer);
+			} finally {
+				initial.shutDown();
+			}
+			seed(reference);
+			var image = directory.toPath().resolve("adjacency.snapshot");
+			Object primary = null;
+			for (var phase : Phase.values()) {
+				var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
+						.setInlineLiterals(false)
+						.setAsyncValueCleanup(false));
+				var repo = new SailRepository(store);
+				LmdbAdjacencyMemoryAccount account;
+				try (var reader = repo.getConnection()) {
+					assertThat(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS)).isTrue();
+					var direct = store.getBackingStore().directAdjacencyStore();
+					account = direct.memoryAccount();
+					direct.eagerFoldingForTest(false);
+					assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+					var base = direct.publishedStateForTest().base();
+					base.awaitLexicalForTest();
+					if (phase == Phase.BUILD) {
+						assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
+								&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
+						primary = LmdbSnapshotFileKey.read(image);
+					} else {
+						assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(primary);
+						assertThat(direct.snapshotMetrics().pass3SourceVisits).as("phase %s", phase).isZero();
+						assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
+						check(reader, expected(reference, phase == Phase.REOPEN_EDITED));
+						if (phase == Phase.RESTORE_AND_EDIT) {
+							moveWitness(reader, reference);
+							assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+							assertThat(direct.publishedStateForTest().base()).isSameAs(base);
+							check(reader, expected(reference, true));
+						}
+					}
+				} finally {
+					repo.shutDown();
+				}
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	private enum Phase {
+		BUILD,
+		RESTORE_AND_EDIT,
+		REOPEN_EDITED
+	}
+
+	private static void moveWitness(RepositoryConnection writer, RepositoryConnection reference) {
+		for (var target : List.of(writer, reference)) {
+			target.begin();
+			target.remove(A, LABEL, HIT);
+			target.add(B, LABEL, VF.createLiteral("qzx-new", "fr"));
+			target.commit();
 		}
 	}
 
