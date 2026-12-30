@@ -13,6 +13,12 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -27,9 +33,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourcePlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourceProvider;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourceView;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.junit.jupiter.api.Test;
 
@@ -81,6 +91,215 @@ class ScopeJoinOrderingStampTest {
 		assertThat(ScopeJoinOrdering.prefersRestrictedRight(fixture.join)).isFalse();
 	}
 
+	/** 60 rows that find 1000 of 10000 rows each read 60060, reading them once reads 10001. */
+	@Test
+	void doesNotStampWhenEveryKeyHasManyRows() {
+		assertThat(keyed(60, 10_000, 10).stamp()).isFalse();
+		assertThat(keyed(60, 10_000, Double.NaN).stamp()).as("without a count of the keys").isTrue();
+	}
+
+	/** 150 rows that find 2 of 10000 rows each read 450. By the square root they would read 15150. */
+	@Test
+	void stampsWhenEveryKeyHasFewRows() {
+		assertThat(keyed(150, 10_000, 5_000).stamp()).isTrue();
+		assertThat(keyed(150, 10_000, Double.NaN).stamp()).as("without a count of the keys").isFalse();
+	}
+
+	@Test
+	void theRowsPerKeyMoveTheBorderBetweenProbingAndReadingOnce() {
+		// 1000 rows per key: 9 * 1001 < 10001 < 10 * 1001
+		assertThat(keyed(9, 10_000, 10).stamp()).isTrue();
+		assertThat(keyed(10, 10_000, 10).stamp()).isFalse();
+		// the square root, 100 rows per key: 99 * 101 < 10001 < 100 * 101
+		assertThat(keyed(99, 10_000, Double.NaN).stamp()).isTrue();
+		assertThat(keyed(100, 10_000, Double.NaN).stamp()).isFalse();
+	}
+
+	/** One row per key is also what an estimator answers that knows nothing about the keys. */
+	@Test
+	void aRowPerKeyIsNoEvidence() {
+		assertThat(keyed(99, 10_000, 10_000).stamp()).isTrue();
+		assertThat(keyed(100, 10_000, 10_000).stamp()).isFalse();
+	}
+
+	/** The estimate for a bound key is then all rows, and the count of the keys tells whether one key has them all. */
+	@Test
+	void theCountOfTheKeysIsUsedWhenBindingThemSelectsNothing() {
+		assertThat(renamed(60, 10_000, 10).stamp()).isFalse();
+		assertThat(renamed(60, 10_000, 1).stamp()).isFalse();
+		assertThat(renamed(150, 10_000, 5_000).stamp()).isTrue();
+		assertThat(renamed(60, 10_000, 10_000).stamp()).as("every row counted as a key").isTrue();
+	}
+
+	/** The evaluator would decline the probe by its own guess, and the join would have lost its native evaluation. */
+	@Test
+	void doesNotStampWhatTheEvaluatorDeclines() {
+		assertThat(keyed(200, 10_000, 5_000).stamp()).isTrue();
+		assertThat(keyed(201, 10_000, 5_000).stamp()).isFalse();
+	}
+
+	@Test
+	void theRowsPerKeyAreTheRowsAfterTheJoin() {
+		assertThat(joinedRows(keyed(9, 10_000, 10))).isEqualTo(9_000);
+		assertThat(joinedRows(keyed(9, 10_000, Double.NaN))).isEqualTo(900);
+	}
+
+	/**
+	 * 30 rows find 1000 of 10000 rows each. The evaluator guesses 100 and would look them up, which reads 30000 rows,
+	 * so it must follow the count of the planner.
+	 */
+	@Test
+	void theEvaluatorReadsOnceWhereTheKeysAreCounted() {
+		assertThat(evaluatedBy(30, 10_000, Double.NaN)).as("without a count of the keys")
+				.isEqualTo("RestrictionBindJoinIteration");
+		assertThat(evaluatedBy(30, 10_000, 5_000)).as("two rows per key").isEqualTo("RestrictionBindJoinIteration");
+		assertThat(evaluatedBy(30, 10_000, 10)).as("1000 rows per key").isEqualTo("HashJoinIteration");
+	}
+
+	@Test
+	void theEvaluatorSaysThatTheCountedKeysMadeItReadOnce() {
+		assertThat(readOnceReason(evaluated(30, 10_000, 10))).as("1000 rows per key").isEqualTo("counted-rows-per-key");
+		assertThat(readOnceReason(evaluated(30, 10_000, 5_000))).as("two rows per key").isNull();
+		assertThat(readOnceReason(evaluated(30, 10_000, Double.NaN))).as("without a count of the keys").isNull();
+	}
+
+	/** This runs for every execution of a query, and one estimate of a sub-select can read stored rows. */
+	@Test
+	void theStatisticsAreAskedOnceForTheRowsOfAKey() {
+		assertThat(askedToStamp(keyed(30, 10_000, 5_000))).as("probes").containsExactly(Set.of("s"));
+		assertThat(askedToStamp(keyed(60, 10_000, 10))).as("reads once").containsExactly(Set.of("s"));
+		assertThat(askedToStamp(keyed(150, 10_000, 5_000))).as("more than the root").containsExactly(Set.of("s"));
+		assertThat(askedToStamp(renamed(30, 10_000, 5_000))).as("the rows of a key, then the keys")
+				.containsExactly(Set.of("s"), Set.of());
+		assertThat(askedToStamp(keyed(201, 10_000, 5_000))).as("more rows than the evaluator accepts").isEmpty();
+	}
+
+	@Test
+	void theStatisticsAreAskedOnceForTheRowsOfAKeyOfABuiltJoin() {
+		Fixture fixture = keyed(30, 10_000, 5_000);
+		build(fixture);
+
+		assertThat(fixture.asked()).containsExactly(Set.of("s"));
+	}
+
+	@Test
+	void aBuiltJoinIsReadOnceWhereTheKeysAreCounted() {
+		Join manyRowsPerKey = build(keyed(60, 10_000, 10));
+		assertThat(ScopeJoinOrdering.readsRightOnce(manyRowsPerKey)).isTrue();
+		assertThat(ScopeJoinOrdering.prefersRestrictedRight(manyRowsPerKey)).isFalse();
+
+		Join fewRowsPerKey = build(keyed(60, 10_000, 5_000));
+		assertThat(ScopeJoinOrdering.readsRightOnce(fewRowsPerKey)).isFalse();
+		assertThat(ScopeJoinOrdering.prefersRestrictedRight(fewRowsPerKey)).isTrue();
+
+		assertThat(ScopeJoinOrdering.readsRightOnce(build(keyed(60, 10_000, Double.NaN))))
+				.as("without a count of the keys")
+				.isFalse();
+	}
+
+	/** Every row on the left of the outer join evaluates the inner join, and would read the sub-select in full. */
+	@Test
+	void aJoinThatIsEvaluatedForEveryOuterRowIsNotMarkedToBeReadOnce() {
+		Fixture nested = nested(60, 10_000, 10);
+		assertThat(nested.analysis.contextAt(nested.join).visibleNames())
+				.as("COVERAGE_PREREQUISITE: the outer row is visible")
+				.contains("outer");
+
+		assertThat(nested.stamp()).as("it keeps the probes of the square root").isTrue();
+		assertThat(ScopeJoinOrdering.readsRightOnce(nested.join)).isFalse();
+
+		Join built = build(nested(60, 10_000, 10));
+		assertThat(ScopeJoinOrdering.readsRightOnce(built)).isFalse();
+		assertThat(ScopeJoinOrdering.prefersRestrictedRight(built)).isTrue();
+	}
+
+	/** The bindings of the query are visible everywhere, but do not repeat a join. */
+	@Test
+	void theBindingsOfTheQueryDoNotKeepAJoinFromBeingReadOnce() {
+		Fixture fixture = keyed(60, 10_000, 10);
+		var bindings = new MapBindingSet();
+		bindings.addBinding("parameter", SimpleValueFactory.getInstance().createIRI("urn:value"));
+		TupleExpr root = (TupleExpr) fixture.join.getParentNode();
+		while (root.getParentNode() instanceof TupleExpr parent) {
+			root = parent;
+		}
+
+		assertThat(ScopeJoinOrdering.stampPlannedEdge(fixture.join,
+				QueryAlgebraBindingAnalysis.withBindingValues(root, bindings), fixture.statistics)).isFalse();
+		assertThat(ScopeJoinOrdering.readsRightOnce(fixture.join)).isTrue();
+	}
+
+	private static List<Set<String>> askedToStamp(Fixture fixture) {
+		fixture.stamp();
+		return fixture.asked();
+	}
+
+	/** ?outer urn:e ?y joined with (?s urn:driver ?x joined with the sub-select). */
+	private static Fixture nested(double leftRows, double rightRows, double keys) {
+		TupleExpr root = parse("?outer <urn:e> ?y . ?s <urn:driver> ?x "
+				+ "{ SELECT DISTINCT ?s ?hidden WHERE { ?s <urn:p> ?hidden } }");
+		Join outer = firstJoin(root);
+		Join patterns = (Join) outer.getLeftArg();
+		Join inner = new Join(patterns.getRightArg(), outer.getRightArg());
+		outer.setLeftArg(patterns.getLeftArg());
+		outer.setRightArg(inner);
+		var source = new RestrictedSource();
+		new ScopeChangeOptimizer(new DefaultEvaluationStrategy(source, null), source).optimize(root, null,
+				EmptyBindingSet.getInstance());
+		return new Fixture(inner, QueryAlgebraBindingAnalysis.withBindingValues(root, EmptyBindingSet.getInstance()),
+				new KeyCountingStatistics(inner, leftRows, rightRows, keys, true));
+	}
+
+	private static String readOnceReason(Join join) {
+		return join.getStringMetricPlanned("scopeRestrictionReadOnce");
+	}
+
+	private static String evaluatedBy(double leftRows, double rightRows, double keys) {
+		return evaluated(leftRows, rightRows, keys).getAlgorithmName();
+	}
+
+	private static Join evaluated(double leftRows, double rightRows, double keys) {
+		TupleExpr root = parse("?s <urn:driver> ?x { SELECT DISTINCT ?s ?hidden WHERE { ?s <urn:p> ?hidden } }");
+		Join join = firstJoin(root);
+		var source = new PreparingSource();
+		var statistics = new KeyCountingStatistics(join, leftRows, rightRows, keys, true);
+		var strategy = new DefaultEvaluationStrategy(source, null, null, 0, statistics);
+		new ScopeChangeOptimizer(strategy, source).optimize(root, null, EmptyBindingSet.getInstance());
+
+		ScopeJoinOrdering.stampPlannedEdge(join,
+				QueryAlgebraBindingAnalysis.withBindingValues(root, EmptyBindingSet.getInstance()), statistics);
+		strategy.precompile(root);
+
+		return join;
+	}
+
+	private static double joinedRows(Fixture fixture) {
+		return build(fixture).getResultSizeEstimate();
+	}
+
+	/** Replaces the join in its query, because a sub-select takes keys only as a part of the query. */
+	private static Join build(Fixture fixture) {
+		Join original = fixture.join;
+		Join built = ScopeJoinOrdering.build(original, List.of(original.getLeftArg(), original.getRightArg()),
+				fixture.analysis, fixture.statistics);
+		original.replaceWith(built);
+		return built;
+	}
+
+	private static Fixture keyed(double leftRows, double rightRows, double keys) {
+		return counted(leftRows, rightRows, keys, true);
+	}
+
+	private static Fixture renamed(double leftRows, double rightRows, double keys) {
+		return counted(leftRows, rightRows, keys, false);
+	}
+
+	private static Fixture counted(double leftRows, double rightRows, double keys, boolean selects) {
+		Fixture fixture = fixture(DRIVER + " { SELECT DISTINCT ?s WHERE { ?s <urn:p> ?hidden } }", leftRows, rightRows);
+		return new Fixture(fixture.join, fixture.analysis,
+				new KeyCountingStatistics(fixture.join, leftRows, rightRows, keys, selects));
+	}
+
 	@Test
 	void stampingRewritesNothing() {
 		Fixture fixture = fixture(DRIVER + " { SELECT DISTINCT ?s WHERE { ?s <urn:p> ?hidden } }", 2, 128);
@@ -98,8 +317,22 @@ class ScopeJoinOrderingStampTest {
 	}
 
 	private static Fixture fixture(String body, double leftRows, double rightRows) {
-		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, "SELECT * WHERE { " + body + " }", null)
+		TupleExpr root = parse(body);
+		Join join = firstJoin(root);
+		var source = new RestrictedSource();
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		new ScopeChangeOptimizer(strategy, source).optimize(root, null, EmptyBindingSet.getInstance());
+		var statistics = new FixedStatistics(join.getLeftArg(), leftRows, join.getRightArg(), rightRows);
+		return new Fixture(join, QueryAlgebraBindingAnalysis.withBindingValues(root, EmptyBindingSet.getInstance()),
+				statistics);
+	}
+
+	private static TupleExpr parse(String body) {
+		return QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, "SELECT * WHERE { " + body + " }", null)
 				.getTupleExpr();
+	}
+
+	private static Join firstJoin(TupleExpr root) {
 		Join[] found = new Join[1];
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -110,22 +343,53 @@ class ScopeJoinOrderingStampTest {
 				super.meet(join);
 			}
 		});
-		var source = new RestrictedSource();
-		var strategy = new DefaultEvaluationStrategy(source, null);
-		new ScopeChangeOptimizer(strategy, source).optimize(root, null, EmptyBindingSet.getInstance());
-		Join join = found[0];
-		var statistics = new FixedStatistics(join.getLeftArg(), leftRows, join.getRightArg(), rightRows);
-		return new Fixture(join, QueryAlgebraBindingAnalysis.withBindingValues(root, EmptyBindingSet.getInstance()),
-				statistics);
+		return found[0];
 	}
 
 	private record Fixture(Join join, QueryAlgebraBindingAnalysis analysis, EvaluationStatistics statistics) {
 		boolean stamp() {
 			return ScopeJoinOrdering.stampPlannedEdge(join, analysis, statistics);
 		}
+
+		/** The names that were bound in each question for the rows of the right operand. */
+		List<Set<String>> asked() {
+			return ((KeyCountingStatistics) statistics).asked;
+		}
 	}
 
-	private static final class FixedStatistics extends EvaluationStatistics {
+	/** Knows the distinct values of the key of the right operand, or not when they are NaN. */
+	private static final class KeyCountingStatistics extends FixedStatistics implements JoinFactorCostModel {
+		private final TupleExpr right;
+		private final double rows;
+		private final double keys;
+		private final boolean selects;
+		private final List<Set<String>> asked = new ArrayList<>();
+
+		private KeyCountingStatistics(Join join, double leftRows, double rows, double keys, boolean selects) {
+			super(join.getLeftArg(), leftRows, join.getRightArg(), rows);
+			this.right = join.getRightArg();
+			this.rows = rows;
+			this.keys = keys;
+			this.selects = selects;
+		}
+
+		@Override
+		public Optional<FactorCostEstimate> estimateFactorCost(TupleExpr factor, Set<String> currentlyBoundVars) {
+			assertThat(factor).isSameAs(right);
+			asked.add(Set.copyOf(currentlyBoundVars));
+			if (Double.isNaN(keys)) {
+				return Optional.empty();
+			}
+			if (!currentlyBoundVars.isEmpty()) {
+				assertThat(currentlyBoundVars).containsExactly("s");
+				return Optional.of(new FactorCostEstimate(rows, selects ? rows / keys : rows));
+			}
+			return Optional.of(new FactorCostEstimate(rows, rows).withBag(
+					BagEstimate.heuristic(rows, "test").withVariable("s", VariableEstimate.bound(rows, keys))));
+		}
+	}
+
+	private static class FixedStatistics extends EvaluationStatistics {
 		private final TupleExpr left;
 		private final double leftRows;
 		private final TupleExpr right;
@@ -144,7 +408,7 @@ class ScopeJoinOrderingStampTest {
 		}
 	}
 
-	private static final class RestrictedSource extends EmptyTripleSource
+	private static class RestrictedSource extends EmptyTripleSource
 			implements StatementRestrictionSourceProvider {
 		@Override
 		public TripleSource scopeJoinOrderingOwner() {
@@ -155,6 +419,16 @@ class ScopeJoinOrderingStampTest {
 		public StatementRestrictionSourcePlan prepareStatementRestriction(StatementPattern pattern,
 				QueryEvaluationContext context, RestrictionLayout scope) {
 			throw new AssertionError("publishing planner access must not prepare a source read");
+		}
+	}
+
+	/** Lets the evaluator prepare lookups, as a store does. */
+	private static final class PreparingSource extends RestrictedSource {
+		@Override
+		public StatementRestrictionSourcePlan prepareStatementRestriction(StatementPattern pattern,
+				QueryEvaluationContext context, RestrictionLayout scope) {
+			var view = new StatementRestrictionSourceView(this, new Object());
+			return owner -> view;
 		}
 	}
 }

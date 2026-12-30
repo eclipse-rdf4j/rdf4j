@@ -1174,14 +1174,19 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 				@Override
 				public void meet(Join join) {
 					TupleExpr receiver = join.getRightArg();
+					boolean readsOnce = ScopeJoinOrdering.readsRightOnce(join);
 					// Keep the existing native GRAPH and keyed-subquery routes eligible to compile.
-					if (!(receiver instanceof Graph) && ScopeJoinOrdering.prefersRestrictedRight(join)
+					if (!(receiver instanceof Graph) && (readsOnce || ScopeJoinOrdering.prefersRestrictedRight(join))
 							&& !Collections.disjoint(ScopeChangeOptimizer.restrictionSeekNames(receiver, strategy),
 									join.getLeftArg().getBindingNames())
 							&& !LmdbNativeAggregatePlanner.mayCompileKeyedSubqueryJoin(join)) {
 						// Prevent a native claim from swallowing the join or the prepared restriction on its right.
 						// The driver and siblings of these ancestor nodes can still claim native execution.
-						receiver.visit(receiverVisitor);
+						// A receiver that is read once can too. Only its join is kept, because a native join of
+						// a sub-select passes over all its rows for every row of the driver.
+						if (!readsOnce) {
+							receiver.visit(receiverVisitor);
+						}
 						for (QueryModelNode node = join; node != null; node = node.getParentNode()) {
 							if ((node instanceof TupleExpr tuple && !ancestors.add(tuple)) || node == root) {
 								break;

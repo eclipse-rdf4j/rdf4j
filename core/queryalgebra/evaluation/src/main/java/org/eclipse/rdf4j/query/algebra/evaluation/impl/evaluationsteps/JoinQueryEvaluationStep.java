@@ -375,6 +375,11 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 		if (!rightDiscardable) {
 			return null;
 		}
+		if (scopeRegion && !requireGraph && originallyIndependent && ScopeJoinOrdering.readsRightOnce(join)) {
+			// The planner counted the rows per key. The cost of a probe guesses them here and would choose the probes.
+			join.setStringMetricPlanned("scopeRestrictionReadOnce", "counted-rows-per-key");
+			return null;
+		}
 		TupleExpr left = join.getLeftArg();
 		TupleExpr right = join.getRightArg();
 		Set<String> rightKeys = ScopeChangeOptimizer.restrictionSeekNames(right, strategy);

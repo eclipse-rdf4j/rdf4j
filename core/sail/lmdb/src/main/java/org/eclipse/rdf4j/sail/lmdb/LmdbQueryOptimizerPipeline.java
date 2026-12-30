@@ -53,6 +53,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ParentReferenceCheck
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryModelNormalizerOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.RegexAsStringFunctionOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.SameTermFilterOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
@@ -211,7 +213,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.RESTRICTIONS_ONLY).optimize(planned,
 					dataset, bindings);
 			if (scopeEdgeStampEnabled() && strategy instanceof LmdbNativeEvaluationStrategy) {
-				stampScopeEdges(planned, bindings);
+				stampScopeEdges(planned, dataset, bindings);
 			}
 		}
 		return planned;
@@ -224,17 +226,35 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 
 	/**
 	 * The packed planner builds no restriction edges, so the native claim would swallow a join whose right operand
-	 * takes a pushed key. Stamp the edge where the engine's work formulas prefer probes; the tree is not rewritten.
+	 * takes a pushed key. Stamp the edge where the engine's work formulas prefer probes, or where the count of the keys
+	 * asks for one read of that operand instead; the tree is not rewritten. The estimates are asked for as in planning,
+	 * because the statistics count the keys of a pattern only for such a read. They are remembered until the last edge
+	 * is stamped: this runs for every execution, and one operand is asked for its rows and for the rows of its keys.
 	 */
-	private void stampScopeEdges(TupleExpr planned, BindingSet bindings) {
-		var analysis = QueryAlgebraBindingAnalysis.withBindingValues(planned, bindings);
+	private void stampScopeEdges(TupleExpr planned, Dataset dataset, BindingSet bindings) {
+		List<Join> candidates = new ArrayList<>();
 		planned.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(Join join) {
-				ScopeJoinOrdering.stampPlannedEdge(join, analysis, evaluationStatistics);
+				if (!ScopeChangeOptimizer.restrictionSeekNames(join.getRightArg(), strategy).isEmpty()) {
+					candidates.add(join);
+				}
 				super.meet(join);
 			}
 		});
+		if (candidates.isEmpty()) {
+			return;
+		}
+		var analysis = QueryAlgebraBindingAnalysis.withBindingValues(planned, bindings);
+		try (TripleStore.PlanningReadPin ignored = pinPlanningReads();
+				LmdbEstimatorRuntime.PlanningReadScope population = runtime == null ? NO_PLANNING_READ_SCOPE
+						: runtime.beginFrontierReadScope(tripleSource, dataset);
+				QueryOptimizationScope answers = runtime == null ? QueryOptimizationScopeProvider.NO_OP_SCOPE
+						: runtime.beginScope()) {
+			for (Join join : candidates) {
+				ScopeJoinOrdering.stampPlannedEdge(join, analysis, evaluationStatistics);
+			}
+		}
 	}
 
 	private TupleExpr optimizePlanned(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {

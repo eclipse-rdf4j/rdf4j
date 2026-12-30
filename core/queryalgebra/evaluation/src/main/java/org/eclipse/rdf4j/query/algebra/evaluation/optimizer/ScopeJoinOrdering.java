@@ -14,9 +14,11 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -29,17 +31,32 @@ import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionModifierRules;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.FactorCostEstimate;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.QuerySafetySnapshot;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.OutputFacts;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.ReadOnlyContext;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
 /** Prices the option to select compatible original outputs with keys from an earlier join prefix. */
 @InternalUseOnly
 public final class ScopeJoinOrdering {
 	private static final Object PLANNED_EDGE = new Object();
+
+	/** How the right operand of a planned edge is read. */
+	private enum RightAccess {
+		/** Once for every row on the left, with its keys. */
+		PROBES,
+		/** Once in full, and joined by a table. */
+		ONCE,
+		/** The keys do not decide it. */
+		UNPLANNED
+	}
+
 	private final QuerySafetySnapshot safety;
 	private final boolean emptyRootInput;
 
@@ -100,7 +117,7 @@ public final class ScopeJoinOrdering {
 					|| names.isEmpty() && RestrictionCompiler.repeatableOperandGuard(operand) == null) {
 				return List.of();
 			}
-			remaining.add(costed(operand, facts, names, rows));
+			remaining.add(costed(operand, facts, names, rows, statistics));
 		}
 
 		Set<String> entry = input.guaranteedNames();
@@ -141,13 +158,14 @@ public final class ScopeJoinOrdering {
 	public static Join build(Join original, List<TupleExpr> order, QueryAlgebraBindingAnalysis bindings,
 			EvaluationStatistics statistics) {
 		var input = bindings.contextAt(original);
+		boolean evaluatedOnce = isEvaluatedOnce(input, bindings);
 		Set<String> entry = input.guaranteedNames();
 		List<Operand> operands = new ArrayList<>(order.size());
 		for (TupleExpr expression : order) {
 			// Query the original frames before any operand is reparented to the new region.
 			var facts = bindings.outputFacts(expression, input);
 			operands.add(costed(expression, facts, ScopeChangeOptimizer.restrictionSeekNames(expression),
-					statistics.getCardinality(expression)));
+					statistics.getCardinality(expression), statistics));
 		}
 		Operand seed = operands.getFirst();
 		TupleExpr left = seed.expression();
@@ -157,13 +175,10 @@ public final class ScopeJoinOrdering {
 		for (int i = 1; i < operands.size(); i++) {
 			Operand right = operands.get(i);
 			var edge = new Join(left, right.expression());
-			Set<String> keys = Set.of();
-			if (right.prefersProbe(prefix, prefixRows) && hasNewKey(right.seeks(), prefix, entry)) {
-				keys = new HashSet<>(right.seeks());
-				keys.retainAll(prefix);
-				keys.removeAll(entry);
-			}
-			edge.setQueryModelMetadata(PLANNED_EDGE, new PlannedEdge(edge, left, right.expression(), keys));
+			RightAccess access = rightAccess(right, prefix, prefixRows, entry, evaluatedOnce);
+			edge.setQueryModelMetadata(PLANNED_EDGE, new PlannedEdge(edge, left, right.expression(),
+					access == RightAccess.PROBES ? newKeys(right.seeks(), prefix, entry) : Set.of(),
+					access == RightAccess.ONCE));
 			prefixRows = estimatePrefixRows(prefix, prefixRows, right);
 			if (Double.isFinite(prefixRows)) {
 				edge.setResultSizeEstimate(prefixRows);
@@ -177,7 +192,9 @@ public final class ScopeJoinOrdering {
 	/**
 	 * Stamps the planned edge of {@link #build} on an existing join without changing its operands, when its right
 	 * operand publishes seek names the left operand binds and the shared work formulas (independent 1 + rows against
-	 * prefixRows * (1 + sqrt(rows))) prefer probes. Returns whether the edge was stamped.
+	 * prefixRows * (1 + rows per key)) prefer probes. The rows per key are the ones of the statistics, or sqrt(rows)
+	 * where these do not know them. Where only the counted rows per key speak against probes, the edge is stamped to
+	 * read the right operand once instead, see {@link #readsRightOnce}. Returns whether the edge prefers probes.
 	 */
 	@InternalUseOnly
 	public static boolean stampPlannedEdge(Join join, QueryAlgebraBindingAnalysis bindings,
@@ -199,18 +216,65 @@ public final class ScopeJoinOrdering {
 		if (!Double.isFinite(leftRows) || leftRows < 0 || !Double.isFinite(rightRows) || rightRows < 0) {
 			return false;
 		}
-		Operand left = costed(leftArg, bindings.outputFacts(leftArg, input), Set.of(), leftRows);
-		Operand right = costed(rightArg, bindings.outputFacts(rightArg, input), seeks, rightRows);
+		Operand left = costed(leftArg, bindings.outputFacts(leftArg, input), Set.of(), leftRows, statistics);
+		Operand right = costed(rightArg, bindings.outputFacts(rightArg, input), seeks, rightRows, statistics);
 		Set<String> prefix = new HashSet<>(entry);
 		prefix.addAll(left.assured());
-		if (!right.prefersProbe(prefix, left.rows()) || !hasNewKey(right.seeks(), prefix, entry)) {
+		if (!evaluatorAcceptsProbes(left.rows(), right.rows())) {
+			// The square root asks for no probes here either, so the keys need not be counted.
 			return false;
 		}
-		Set<String> keys = new HashSet<>(right.seeks());
+		RightAccess access = rightAccess(right, prefix, left.rows(), entry, isEvaluatedOnce(input, bindings));
+		if (access == RightAccess.UNPLANNED) {
+			return false;
+		}
+		boolean probes = access == RightAccess.PROBES;
+		join.setQueryModelMetadata(PLANNED_EDGE, new PlannedEdge(join, leftArg, rightArg,
+				probes ? newKeys(right.seeks(), prefix, entry) : Set.of(), !probes));
+		return probes;
+	}
+
+	/**
+	 * The evaluator prices the probes of a stamped edge once more, by the square root of the rows and against reading
+	 * the right operand into a table: leftRows * (1 + sqrt(rightRows)) <= 2 * rightRows + leftRows. An edge that it
+	 * declines must not be stamped, because the stamp alone already keeps the join from the engine that reads the
+	 * operand once.
+	 */
+	private static boolean evaluatorAcceptsProbes(double leftRows, double rightRows) {
+		return leftRows <= 2 * Math.sqrt(rightRows);
+	}
+
+	/**
+	 * Where the square root of the rows asks for probes and the counted rows per key do not, the join has few left rows
+	 * for the size of its right operand. An engine that repeats the rows of the right operand for every left row would
+	 * visit more rows than the probes find, so the edge must be read once into, or against, a table. A join that is
+	 * itself evaluated for every row of an outer one would read the operand as often, and keeps the probes.
+	 */
+	private static RightAccess rightAccess(Operand right, Set<String> prefix, double prefixRows, Set<String> entry,
+			boolean evaluatedOnce) {
+		if (!hasNewKey(right.seeks(), prefix, entry)) {
+			return RightAccess.UNPLANNED;
+		}
+		if (right.prefersProbe(prefix, prefixRows)) {
+			return RightAccess.PROBES;
+		}
+		if (!right.prefersProbeByGuess(prefixRows)
+				|| !TupleExprs.requiresIndependentEvaluation(right.expression())) {
+			return RightAccess.UNPLANNED;
+		}
+		return evaluatedOnce ? RightAccess.ONCE : RightAccess.PROBES;
+	}
+
+	/** Whether no operator around the join hands it rows of its own. The bindings of the query are the same always. */
+	private static boolean isEvaluatedOnce(ReadOnlyContext input, QueryAlgebraBindingAnalysis bindings) {
+		return input.bindingDomainKnown() && bindings.rootContext().visibleNames().containsAll(input.visibleNames());
+	}
+
+	private static Set<String> newKeys(Set<String> seeks, Set<String> prefix, Set<String> entry) {
+		Set<String> keys = new HashSet<>(seeks);
 		keys.retainAll(prefix);
 		keys.removeAll(entry);
-		join.setQueryModelMetadata(PLANNED_EDGE, new PlannedEdge(join, leftArg, rightArg, keys));
-		return true;
+		return keys;
 	}
 
 	/** Reversing this edge could replay an earlier restricted prefix or undo its supplier order. */
@@ -230,12 +294,23 @@ public final class ScopeJoinOrdering {
 								key -> edge.seeks().contains(key) && join.getLeftArg().getBindingNames().contains(key));
 	}
 
+	/**
+	 * The current edge was costed to read its independent right side once and to join it by a table: neither probes nor
+	 * a repetition of the right side for every left row.
+	 */
+	@InternalUseOnly
+	public static boolean readsRightOnce(Join join) {
+		PlannedEdge edge = currentEdge(join);
+		return edge != null && edge.readsOnce();
+	}
+
 	private static PlannedEdge currentEdge(Join join) {
 		return join.getQueryModelMetadata(PLANNED_EDGE) instanceof PlannedEdge edge && edge.owner().get() == join
 				&& edge.left().get() == join.getLeftArg() && edge.right().get() == join.getRightArg() ? edge : null;
 	}
 
-	private static Operand costed(TupleExpr expression, OutputFacts facts, Set<String> seeks, double rows) {
+	private static Operand costed(TupleExpr expression, OutputFacts facts, Set<String> seeks, double rows,
+			EvaluationStatistics statistics) {
 		Set<String> assured = facts.guaranteedOutputsKnown() ? facts.guaranteedOutputs() : Set.of();
 		// Rows missing the key still match a bound driver by compatibility. Do not credit a speculative reduction
 		// in those rows or scans. The physical plan can still use partial seeks when its cost model supports them.
@@ -244,7 +319,8 @@ public final class ScopeJoinOrdering {
 			assuredSeeks = new HashSet<>(seeks);
 			assuredSeeks.retainAll(assured);
 		}
-		return new Operand(expression, facts.possibleOutputs(), assured, assuredSeeks, Math.max(1, rows));
+		return new Operand(expression, facts.possibleOutputs(), assured, assuredSeeks, Math.max(1, rows), statistics,
+				new HashMap<>());
 	}
 
 	private static boolean hasNewKey(Set<String> seeks, Set<String> prefix, Set<String> entry) {
@@ -257,10 +333,10 @@ public final class ScopeJoinOrdering {
 	}
 
 	private static double estimatePrefixRows(Set<String> prefix, double prefixRows, Operand next) {
-		// Use the same per-key selectivity approximation as the uncached restriction cost. Without a shared
-		// assured key, price the next operand as a cross product.
+		// Use the same rows per key as the work of the probes. Without a shared assured key, price the next operand
+		// as a cross product.
 		return prefixRows * (next.prefersProbe(prefix, prefixRows) || !Collections.disjoint(prefix, next.assured())
-				? Math.sqrt(next.rows())
+				? next.rowsPerKey(prefix)
 				: next.rows());
 	}
 
@@ -309,36 +385,82 @@ public final class ScopeJoinOrdering {
 		for (Operand receiver : operands) {
 			if (receiver != supplier && !Collections.disjoint(supplier.assured(), receiver.seeks())
 					&& Collections.disjoint(entry, receiver.seeks())) {
-				savings = Math.max(savings, receiver.independentWork() - receiver.probeWork(supplier.rows()));
+				savings = Math.max(savings, receiver.independentWork()
+						- receiver.probeWork(supplier.assured(), supplier.rows()));
 			}
 		}
 		return savings;
 	}
 
 	private record Operand(TupleExpr expression, Set<String> outputs, Set<String> assured, Set<String> seeks,
-			double rows) {
+			double rows, EvaluationStatistics statistics, Map<Set<String>, Double> countedRowsPerKey) {
 		private double independentWork() {
 			return 1 + rows;
 		}
 
-		private double probeWork(double prefixRows) {
-			return prefixRows * (1 + Math.sqrt(rows));
+		private double probeWork(Set<String> bound, double prefixRows) {
+			return prefixRows * (1 + rowsPerKey(bound));
+		}
+
+		/**
+		 * The rows that one probe finds when it binds the seek names among the given names. The statistics are asked
+		 * once for each set of keys, because an estimate of a whole sub-select is not cheap.
+		 */
+		private double rowsPerKey(Set<String> bound) {
+			if (!(statistics instanceof JoinFactorCostModel model) || Collections.disjoint(bound, seeks)) {
+				return Math.sqrt(rows);
+			}
+			Set<String> keys = new HashSet<>(seeks);
+			keys.retainAll(bound);
+			return countedRowsPerKey.computeIfAbsent(keys, names -> countRowsPerKey(model, names));
+		}
+
+		private double countRowsPerKey(JoinFactorCostModel model, Set<String> keys) {
+			double found = model.estimateFactorCost(expression, keys)
+					.map(FactorCostEstimate::getOutputRows)
+					.orElse(Double.NaN);
+			if (found >= rows) {
+				// One key has all rows, or the estimate had no use for the keys.
+				found = rows / distinctKeys(model, keys);
+			}
+			// A model that knows nothing about the keys counts every row as a key of its own.
+			return found > 1 ? Math.min(found, rows) : Math.sqrt(rows);
+		}
+
+		/** The distinct values of the key that has most of them, or NaN when no key has fewer values than rows. */
+		private double distinctKeys(JoinFactorCostModel model, Set<String> keys) {
+			BagEstimate all = model.estimateFactorCost(expression, Set.of())
+					.flatMap(FactorCostEstimate::getBagEstimate)
+					.orElse(null);
+			double distinct = Double.NaN;
+			for (String key : all == null ? Set.<String>of() : keys) {
+				VariableEstimate values = all.variable(key);
+				if (values.distinctRows() > 0 && values.distinctRows() < values.boundRows()
+						&& !(values.distinctRows() <= distinct)) {
+					distinct = values.distinctRows();
+				}
+			}
+			return distinct;
 		}
 
 		private double work(Set<String> prefix, double prefixRows) {
 			return Collections.disjoint(prefix, seeks) ? independentWork()
-					: Math.min(independentWork(), probeWork(prefixRows));
+					: Math.min(independentWork(), probeWork(prefix, prefixRows));
 		}
 
 		private boolean prefersProbe(Set<String> prefix, double prefixRows) {
 			return work(prefix, prefixRows) < independentWork();
 		}
+
+		private boolean prefersProbeByGuess(double prefixRows) {
+			return prefixRows * (1 + Math.sqrt(rows)) < independentWork();
+		}
 	}
 
 	private record PlannedEdge(WeakReference<Join> owner, WeakReference<TupleExpr> left, WeakReference<TupleExpr> right,
-			Set<String> seeks) {
-		private PlannedEdge(Join owner, TupleExpr left, TupleExpr right, Set<String> seeks) {
-			this(new WeakReference<>(owner), new WeakReference<>(left), new WeakReference<>(right), seeks);
+			Set<String> seeks, boolean readsOnce) {
+		private PlannedEdge(Join owner, TupleExpr left, TupleExpr right, Set<String> seeks, boolean readsOnce) {
+			this(new WeakReference<>(owner), new WeakReference<>(left), new WeakReference<>(right), seeks, readsOnce);
 		}
 	}
 }

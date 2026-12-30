@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -38,10 +39,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * What a query with a LATERAL reads, for the choices that use the estimated rows of the LATERAL: whether a sub-select
- * after it is read once in full or once per row, and how an EXISTS with a LATERAL is evaluated.
+ * after it is read once in full or once per row, and how an EXISTS with a LATERAL is evaluated. The choice for the
+ * sub-select also depends on how many of its rows have the same subject, which is tested after other small inputs too.
  */
 class LmdbLateralPlanWorkTest {
 
@@ -52,11 +55,19 @@ class LmdbLateralPlanWorkTest {
 	private static final int SUBJECTS = 10;
 	private static final int BIG_ROWS = 40_000;
 	private static final int FAT_ROWS = 10_000;
+	private static final int PAIR_ROWS = 10_000;
+	private static final int ONE_ROWS = 5_000;
+	private static final int DRIVER_ROWS = 120;
+	private static final int DRIVER_SUBJECTS = 40;
+	private static final int WIDE_ROWS = 20_000;
 
 	private static final String CORRELATED = "?s ex:p ?x LATERAL { ?s ex:q ?y } ";
 	private static final String INDEPENDENT = "?s ex:p ?x LATERAL { ?t ex:other ?y } ";
 	private static final String FILTERED = "?s ex:p ?x LATERAL { ?t ex:other ?y FILTER(?y IN (ex:a, ex:b)) } ";
 	private static final String EXISTS = "FILTER EXISTS { ?a ex:b ?o LATERAL { ?o ex:r ?z } }";
+
+	private static final String MANY_PER_SUBJECT = "{ SELECT DISTINCT ?s ?f { ?s ex:fat ?f } }";
+	private static final String TWO_PER_SUBJECT = "{ SELECT DISTINCT ?s ?f { ?s ex:pair ?f } }";
 
 	/** The queries, each with the rows it has by construction. */
 	private static final Map<String, Case> CASES = new TreeMap<>(Map.ofEntries(
@@ -71,6 +82,27 @@ class LmdbLateralPlanWorkTest {
 			Map.entry("filtered to one value, then many rows per subject",
 					new Case("?s ex:p ?x LATERAL { ?t ex:other ?y FILTER(?y = ex:a) } "
 							+ "{ SELECT DISTINCT ?s ?f { ?s ex:fat ?f } }", 60_000)),
+			Map.entry("independent, then two rows per subject", new Case(INDEPENDENT + TWO_PER_SUBJECT, 300)),
+			Map.entry("30 rows, then two rows per subject", new Case("?s ex:p ?x " + TWO_PER_SUBJECT, 60)),
+			Map.entry("30 rows, then many rows per subject", new Case("?s ex:p ?x " + MANY_PER_SUBJECT, 30_000)),
+			Map.entry("two rows, then many rows per subject", new Case("?s ex:sel ?v " + MANY_PER_SUBJECT, 2_000)),
+			Map.entry("three values, then many rows per subject",
+					new Case("VALUES ?s { ex:s0 ex:s1 ex:s2 } " + MANY_PER_SUBJECT, 3_000)),
+			Map.entry("ten values, then many rows per subject",
+					new Case("VALUES ?s { ex:s0 ex:s1 ex:s2 ex:s3 ex:s4 ex:s5 ex:s6 ex:s7 ex:s8 ex:s9 } "
+							+ MANY_PER_SUBJECT, 10_000)),
+			Map.entry("120 rows of 40 subjects, then many rows per subject",
+					new Case("?s ex:driver ?x { SELECT DISTINCT ?s ?f { ?s ex:wide ?f } }", 60_000)),
+			Map.entry("30 rows, then all rows of one subject",
+					new Case("?s ex:p ?x { SELECT DISTINCT ?s ?f { ?s ex:one ?f } }", 15_000)),
+			Map.entry("30 rows, then many rows per renamed subject",
+					new Case("?s ex:p ?x { SELECT DISTINCT (?t AS ?s) ?f { ?t ex:fat ?f } }", 30_000)),
+			Map.entry("30 rows, then a row per renamed subject",
+					new Case("?s ex:p ?x { SELECT DISTINCT (?t AS ?s) ?b { ?t ex:big ?b } }", 30)),
+			Map.entry("30 rows, then a count of many rows per subject",
+					new Case("?s ex:p ?x { SELECT ?s (COUNT(?f) AS ?n) { ?s ex:fat ?f } GROUP BY ?s }", 30)),
+			Map.entry("30 rows, then a count of two rows per subject",
+					new Case("?s ex:p ?x { SELECT ?s (COUNT(?f) AS ?n) { ?s ex:pair ?f } GROUP BY ?s }", 30)),
 			Map.entry("exists for few rows", new Case("?i ex:of ?o " + EXISTS, 10)),
 			Map.entry("exists for many rows", new Case("?i ex:ofMany ?o " + EXISTS, 10)),
 			Map.entry("exists for one of many rows", new Case("?i ex:ofMany ?o " + EXISTS, " LIMIT 1", 1)),
@@ -113,14 +145,68 @@ class LmdbLateralPlanWorkTest {
 	}
 
 	/**
-	 * Every row of the LATERAL finds 1000 rows of the sub-select. Whether it is read once in full or once per row, the
-	 * rows that are read are at most the 60000 rows of the result and one tenth more.
+	 * Every row of the LATERAL finds 1000 of the 10000 rows of the sub-select, so that 60 rows find 60000: it is read
+	 * once in full. The rest are the rows on the left, 30 of ex:p and at most the 5 of ex:other.
 	 */
-	@Test
-	void aSubSelectWithManyRowsPerSubjectReadsNoMoreThanItsResult() throws Exception {
-		Work work = execute("filtered to one value, then many rows per subject", FrontierEstimatorMode.OFF, true);
+	@ParameterizedTest
+	@EnumSource(value = FrontierEstimatorMode.class, names = { "OFF", "AUTHORITATIVE" })
+	void aSubSelectWithManyRowsPerSubjectReadsNoMoreThanItsResult(FrontierEstimatorMode mode) throws Exception {
+		assertReadsAtMost("filtered to one value, then many rows per subject", mode, FAT_ROWS + 35);
+	}
 
-		assertTrue(work.read() > 0 && work.read() <= 66_000, work::toString);
+	/**
+	 * The rows of the sub-select, or the ones that the rows on the left find in it when these are fewer. A lookup reads
+	 * one row more than it finds. After a plain pattern the search of a store without statistics starts with the
+	 * sub-select, so these shapes are only here for the store that has them. The rows that are read once are joined by
+	 * a table: 120 rows that each pass over 20000 retained rows would visit 2.4 million.
+	 */
+	@ParameterizedTest(name = "frontier {0}: {1}")
+	@CsvSource(delimiter = '|', value = {
+			"OFF           | sub-select with many rows per subject    | 10100",
+			"AUTHORITATIVE | sub-select with many rows per subject    | 10100",
+			"AUTHORITATIVE | 30 rows, then many rows per subject      | 10035",
+			"OFF           | 30 rows, then many rows per renamed subject | 10035",
+			"AUTHORITATIVE | 120 rows of 40 subjects, then many rows per subject | 20125",
+			"OFF           | ten values, then many rows per subject   | 10035",
+			"AUTHORITATIVE | ten values, then many rows per subject   | 10035",
+			"AUTHORITATIVE | two rows, then many rows per subject     | 2035",
+			"OFF           | three values, then many rows per subject | 3035",
+			"AUTHORITATIVE | three values, then many rows per subject | 3035",
+			"AUTHORITATIVE | 30 rows, then two rows per subject       | 100",
+			"OFF           | independent, then two rows per subject   | 450",
+			"AUTHORITATIVE | independent, then two rows per subject   | 450" })
+	void theRowsPerSubjectDecideHowASubSelectIsRead(FrontierEstimatorMode mode, String name, long limit)
+			throws Exception {
+		assertReadsAtMost(name, mode, limit);
+	}
+
+	/** The plan names the reason where the sub-select is read once because of its rows per subject, and only there. */
+	@Test
+	void aSubSelectThatIsReadOnceForItsRowsPerSubjectSaysSo() throws Exception {
+		withStore(FrontierEstimatorMode.AUTHORITATIVE, true, connection -> {
+			GenericPlanNode readOnce = explained(connection, "30 rows, then many rows per subject");
+			GenericPlanNode probed = explained(connection, "30 rows, then two rows per subject");
+
+			assertAll(
+					() -> assertEquals("counted-rows-per-key", planned(readOnce, "scopeRestrictionReadOnce"),
+							readOnce::toString),
+					() -> assertNull(planned(probed, "scopeRestrictionReadOnce"), probed::toString),
+					() -> assertEquals("right", receiver(probed), probed::toString));
+			return null;
+		});
+	}
+
+	private static GenericPlanNode explained(SailRepositoryConnection connection, String name) {
+		return connection.prepareTupleQuery(CASES.get(name).query())
+				.explain(Explanation.Level.Telemetry)
+				.toGenericPlanNode();
+	}
+
+	private void assertReadsAtMost(String name, FrontierEstimatorMode mode, long limit) throws Exception {
+		Work work = execute(name, mode, true);
+
+		assertTrue(work.read() > 0 && work.read() <= limit, () -> "at most " + limit + " expected, " + work);
+		assertTrue(work.passes() <= 1, () -> "the retained rows are passed over once, " + work);
 	}
 
 	private static void assertReadPerRow(Work work) {
@@ -136,7 +222,8 @@ class LmdbLateralPlanWorkTest {
 
 			GenericPlanNode root = executed.toGenericPlanNode();
 			return new Work(Math.max(sum(root, "scanned"), nativeRowsRead(executed.toString())),
-					sum(root, "lookups"), sum(root, "built"), receiver(root), executed.toString());
+					sum(root, "lookups"), sum(root, "built"), sum(root, "passes"), receiver(root),
+					executed.toString());
 		});
 	}
 
@@ -175,6 +262,7 @@ class LmdbLateralPlanWorkTest {
 		Long value = switch (kind) {
 		case "scanned" -> node.getType().startsWith("StatementPattern") ? node.getSourceRowsScannedActual() : null;
 		case "lookups" -> node.getLongMetricActual("indexLookupCountActual");
+		case "passes" -> node.getLongMetricActual("nativeIrPlanRowsOpensActual");
 		default -> node.getLongMetricActual("actualCostHashBuildRows");
 		};
 		long rows = value == null ? 0L : Math.max(0L, value);
@@ -186,11 +274,16 @@ class LmdbLateralPlanWorkTest {
 
 	/** The side of the join that gets the rows of the other side one by one, or null when both are read in full. */
 	private static String receiver(GenericPlanNode node) {
-		String receiver = node.getStringMetricPlanned("scopeRestrictionReceiver");
+		return planned(node, "scopeRestrictionReceiver");
+	}
+
+	/** The first value of a planned metric in the plan, or null. */
+	private static String planned(GenericPlanNode node, String metric) {
+		String value = node.getStringMetricPlanned(metric);
 		for (GenericPlanNode child : children(node)) {
-			receiver = receiver == null ? receiver(child) : receiver;
+			value = value == null ? planned(child, metric) : value;
 		}
-		return receiver;
+		return value;
 	}
 
 	private static List<GenericPlanNode> children(GenericPlanNode node) {
@@ -198,10 +291,11 @@ class LmdbLateralPlanWorkTest {
 	}
 
 	/**
-	 * Ten subjects with 3 rows of ex:p and of ex:q each and 1000 rows of ex:fat, two of them with a row of ex:sel;
-	 * 40000 subjects with a row of ex:big, the ten among them; a row of ex:h for 40000 objects, the 30 of ex:q among
-	 * them; ten objects with 30 rows of ex:b and 3 rows of ex:r each, which 10 of the 30 rows of ex:of and 10 of the
-	 * 3000 rows of ex:ofMany have.
+	 * Ten subjects with 3 rows of ex:p and of ex:q each and 1000 rows of ex:fat, two of them with a row of ex:sel; 5000
+	 * subjects with two rows of ex:pair, the ten among them; one of the ten with all 5000 rows of ex:one; 40000
+	 * subjects with a row of ex:big, the ten among them; 40 subjects with 3 rows of ex:driver and 500 rows of ex:wide
+	 * each; a row of ex:h for 40000 objects, the 30 of ex:q among them; ten objects with 30 rows of ex:b and 3 rows of
+	 * ex:r each, which 10 of the 30 rows of ex:of and 10 of the 3000 rows of ex:ofMany have.
 	 */
 	private static void load(SailRepositoryConnection connection) {
 		connection.begin();
@@ -227,6 +321,18 @@ class LmdbLateralPlanWorkTest {
 		for (int row = 0; row < FAT_ROWS; row++) {
 			connection.add(node("s" + row % SUBJECTS), node("fat"), node("f" + row));
 		}
+		for (int row = 0; row < PAIR_ROWS; row++) {
+			connection.add(node("s" + row / 2), node("pair"), node("g" + row));
+		}
+		for (int row = 0; row < ONE_ROWS; row++) {
+			connection.add(node("s0"), node("one"), node("h" + row));
+		}
+		for (int row = 0; row < DRIVER_ROWS; row++) {
+			connection.add(node("s" + row % DRIVER_SUBJECTS), node("driver"), node("d" + row));
+		}
+		for (int row = 0; row < WIDE_ROWS; row++) {
+			connection.add(node("s" + row % DRIVER_SUBJECTS), node("wide"), node("e" + row));
+		}
 		connection.add(node("s0"), node("sel"), node("v"));
 		connection.add(node("s1"), node("sel"), node("v"));
 		connection.commit();
@@ -248,12 +354,13 @@ class LmdbLateralPlanWorkTest {
 		}
 	}
 
-	private record Work(long read, long lookups, long built, String receiver, String plan) {
+	/** The passes are how often a native join went through the rows of a sub-select from the start. */
+	private record Work(long read, long lookups, long built, long passes, String receiver, String plan) {
 
 		@Override
 		public String toString() {
-			return read + " rows were read by " + lookups + " lookups and " + built + " rows were put into a table:\n"
-					+ plan;
+			return read + " rows were read by " + lookups + " lookups and " + built + " rows were put into a table, "
+					+ passes + " passes over a sub-select:\n" + plan;
 		}
 	}
 }
