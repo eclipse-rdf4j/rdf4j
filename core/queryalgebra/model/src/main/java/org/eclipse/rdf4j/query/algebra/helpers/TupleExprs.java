@@ -425,6 +425,16 @@ public class TupleExprs {
 		if (expression instanceof Group) {
 			return expression.getBindingNames();
 		}
+		if (expression instanceof Graph graph) {
+			Set<String> child = locallyProducedNames(graph.getArg());
+			if (child == null || graph.getGraphName().isConstant()) {
+				return child;
+			}
+			// GRAPH ?g writes the name of each graph into the rows of its body.
+			Set<String> names = new HashSet<>(child);
+			names.add(graph.getGraphName().getName());
+			return names;
+		}
 		if (expression instanceof UnaryTupleOperator unary) {
 			return locallyProducedNames(unary.getArg());
 		}
