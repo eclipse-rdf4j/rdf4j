@@ -105,7 +105,16 @@ public class FedXRepository extends SailRepository {
 		} catch (FedXException e) {
 			throw new SailException(e);
 		}
-		super.shutDownInternal();
+		// Let the interruption skip connection grace periods, but retain the caller's signal even if a
+		// member or connection close consumes it.
+		boolean interrupted = Thread.currentThread().isInterrupted();
+		try {
+			super.shutDownInternal();
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
 	}
 
 	@Override

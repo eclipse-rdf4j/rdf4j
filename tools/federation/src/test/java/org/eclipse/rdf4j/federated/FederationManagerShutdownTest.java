@@ -12,12 +12,15 @@
 package org.eclipse.rdf4j.federated;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -27,12 +30,24 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
+import org.eclipse.rdf4j.federated.endpoint.EndpointFactory;
 import org.eclipse.rdf4j.federated.evaluation.concurrent.ParallelExecutor;
 import org.eclipse.rdf4j.federated.evaluation.concurrent.ParallelTaskBase;
 import org.eclipse.rdf4j.federated.repository.FedXRepository;
 import org.eclipse.rdf4j.federated.structures.QueryInfo;
+import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.RepositoryException;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.eclipse.rdf4j.sail.nativerdf.NativeStore;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class FederationManagerShutdownTest {
 
@@ -60,12 +75,222 @@ class FederationManagerShutdownTest {
 	}
 
 	@Test
-	void shutdownCompletesAndRestoresInterruptArrivingDuringSchedulerWait() throws Exception {
+	void pendingInterruptDoesNotPreventNativeMembersFromClosing(@TempDir Path dir) throws Exception {
+		var firstDir = dir.resolve("first");
+		var secondDir = dir.resolve("second");
+		var first = new SailRepository(new NativeStore(firstDir.toFile()));
+		var second = new SailRepository(new NativeStore(secondDir.toFile()));
+		var repository = FedXFactory.newFederation()
+				.withMembers(List.of(
+						EndpointFactory.loadEndpoint("first", first), EndpointFactory.loadEndpoint("second", second)))
+				.create();
 		boolean wasInterrupted = Thread.interrupted();
-		FedXRepository repository = FedXFactory.newFederation().withMembers(List.of()).create();
+		try {
+			repository.init();
+			writeMarker(first, "first");
+			writeMarker(second, "second");
+			Thread.currentThread().interrupt();
+			try {
+				assertDoesNotThrow(repository::shutDown);
+				assertTrue(Thread.currentThread().isInterrupted());
+			} finally {
+				Thread.interrupted();
+			}
+			assertFalse(first.isInitialized());
+			assertFalse(second.isInitialized());
+			assertReopensWithMarker(firstDir, "first");
+			assertReopensWithMarker(secondDir, "second");
+		} finally {
+			try {
+				if (repository.isInitialized()) {
+					repository.shutDown();
+				}
+			} finally {
+				if (wasInterrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void pendingInterruptSkipsSingleConnectionGrace(boolean infiniteGrace, boolean federationConnectionOpen,
+			@TempDir Path dir) throws Exception {
+		var firstDir = dir.resolve("first");
+		var secondDir = dir.resolve("second");
+		var firstStore = new NativeStore(firstDir.toFile());
+		var secondStore = new NativeStore(secondDir.toFile());
+		var first = new SailRepository(firstStore);
+		var second = new SailRepository(secondStore);
+		var repository = FedXFactory.newFederation()
+				.withMembers(List.of(
+						EndpointFactory.loadEndpoint("first", first), EndpointFactory.loadEndpoint("second", second)))
+				.create();
+		if (infiniteGrace) {
+			((FedX) repository.getSail()).setConnectionTimeOut(0);
+			firstStore.setConnectionTimeOut(0);
+		}
+		repository.init();
+		writeMarker(first, "first");
+		writeMarker(second, "second");
+		try (RepositoryConnection open = federationConnectionOpen ? repository.getConnection()
+				: first.getConnection()) {
+			boolean restored = shutdownWithPendingInterrupt(repository, open);
+			assertFalse(first.isInitialized());
+			assertFalse(second.isInitialized());
+			assertReopensWithMarker(firstDir, "first");
+			assertReopensWithMarker(secondDir, "second");
+			assertTrue(restored, "restore the caller's interrupt only after member shutdown");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void interruptedFederationGraceDoesNotReinterruptOtherMembers(boolean infiniteGrace, @TempDir Path dir)
+			throws Exception {
+		var seenInterrupt = new AtomicReference<Boolean>();
+		var observe = new AtomicBoolean();
+		var custom = new SailRepository(new MemoryStore()) {
+			@Override
+			protected void shutDownInternal() throws RepositoryException {
+				if (observe.get()) {
+					seenInterrupt.set(Thread.currentThread().isInterrupted());
+				}
+				super.shutDownInternal();
+			}
+		};
+		var nativeDir = dir.resolve("native");
+		var lmdbDir = dir.resolve("lmdb");
+		var nativeMember = new SailRepository(new NativeStore(nativeDir.toFile()));
+		var lmdbMember = new SailRepository(new LmdbStore(lmdbDir.toFile()));
+		var repository = FedXFactory.newFederation()
+				.withMembers(List.of(
+						EndpointFactory.loadEndpoint("native", nativeMember),
+						EndpointFactory.loadEndpoint("lmdb", lmdbMember),
+						EndpointFactory.loadEndpoint("custom", custom)))
+				.create();
+		if (infiniteGrace) {
+			((FedX) repository.getSail()).setConnectionTimeOut(0);
+		}
+		repository.init();
+		writeMarker(nativeMember, "native");
+		writeMarker(lmdbMember, "lmdb");
+		observe.set(true);
+		try (var open = repository.getConnection()) {
+			boolean restored = shutdownWithPendingInterrupt(repository, open);
+			assertFalse(nativeMember.isInitialized());
+			assertFalse(lmdbMember.isInitialized());
+			assertFalse(custom.isInitialized());
+			assertEquals(Boolean.FALSE, seenInterrupt.get(), "outer grace consumes the bit before member cleanup");
+			assertReopensWithMarker(nativeDir, "native");
+			assertReopensWithMarker(new SailRepository(new LmdbStore(lmdbDir.toFile())), "lmdb");
+			assertTrue(restored, "restore the caller's interrupt only after member shutdown");
+		}
+	}
+
+	private static boolean shutdownWithPendingInterrupt(FedXRepository repository, RepositoryConnection open)
+			throws InterruptedException {
+		var failure = new AtomicReference<Throwable>();
+		var interrupted = new AtomicBoolean();
+		var finished = new CountDownLatch(1);
+		var thread = new Thread(() -> {
+			Thread.currentThread().interrupt();
+			try {
+				repository.shutDown();
+			} catch (Throwable e) {
+				failure.set(e);
+			} finally {
+				interrupted.set(Thread.currentThread().isInterrupted());
+				finished.countDown();
+			}
+		});
+		thread.setDaemon(true);
+		thread.start();
+		try {
+			assertTrue(finished.await(5, TimeUnit.SECONDS), "the interrupt must skip the open connection's grace");
+			assertNull(failure.get(), "shutdown must close members normally");
+			return interrupted.get();
+		} finally {
+			if (thread.isAlive()) {
+				open.close();
+				thread.interrupt();
+				thread.join(TimeUnit.SECONDS.toMillis(5));
+			}
+		}
+	}
+
+	@Test
+	void realMemberFailureStillPropagatesAndOtherMembersClose(@TempDir Path dir) throws Exception {
+		var failOnShutdown = new AtomicBoolean();
+		var failing = new SailRepository(new MemoryStore()) {
+			@Override
+			protected void shutDownInternal() throws RepositoryException {
+				super.shutDownInternal();
+				if (failOnShutdown.getAndSet(false)) {
+					throw new RepositoryException("member shutdown failed");
+				}
+			}
+		};
+		var member = new SailRepository(new NativeStore(dir.toFile()));
+		var repository = FedXFactory.newFederation()
+				.withMembers(List.of(
+						EndpointFactory.loadEndpoint("failing", failing),
+						EndpointFactory.loadEndpoint("native", member)))
+				.create();
+		boolean wasInterrupted = Thread.interrupted();
+		try {
+			repository.init();
+			writeMarker(member, "surviving");
+			failOnShutdown.set(true);
+			Thread.currentThread().interrupt();
+			try {
+				assertThrows(RepositoryException.class, repository::shutDown);
+				assertTrue(Thread.currentThread().isInterrupted());
+			} finally {
+				Thread.interrupted();
+			}
+			assertFalse(member.isInitialized());
+			assertReopensWithMarker(dir, "surviving");
+		} finally {
+			if (wasInterrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private static void writeMarker(SailRepository repository, String marker) {
+		try (var connection = repository.getConnection()) {
+			connection.add(Values.iri("urn:test:subject"), Values.iri("urn:test:predicate"), Values.literal(marker));
+		}
+	}
+
+	private static void assertReopensWithMarker(Path dir, String marker) {
+		assertReopensWithMarker(new SailRepository(new NativeStore(dir.toFile())), marker);
+	}
+
+	private static void assertReopensWithMarker(SailRepository reopened, String marker) {
+		try {
+			try (var connection = reopened.getConnection()) {
+				assertTrue(connection.hasStatement(Values.iri("urn:test:subject"), Values.iri("urn:test:predicate"),
+						Values.literal(marker), false));
+			}
+		} finally {
+			reopened.shutDown();
+		}
+	}
+
+	@Test
+	void shutdownCompletesAndRestoresInterruptArrivingDuringSchedulerWait(@TempDir Path dir) throws Exception {
+		boolean wasInterrupted = Thread.interrupted();
+		var member = new SailRepository(new NativeStore(dir.toFile()));
+		FedXRepository repository = FedXFactory.newFederation()
+				.withMembers(List.of(EndpointFactory.loadEndpoint("native", member)))
+				.create();
 
 		try {
 			repository.init();
+			writeMarker(member, "scheduler");
 			ParallelExecutor<BindingSet> control = mock(ParallelExecutor.class);
 			when(control.isFinished()).thenReturn(false);
 			when(control.getQueryInfo()).thenReturn(mock(QueryInfo.class));
@@ -106,6 +331,8 @@ class FederationManagerShutdownTest {
 				assertFalse(shutdownThread.isAlive(), "shutdown should finish after the worker is aborted");
 				assertNull(shutdownFailure.get(), "shutdown should not propagate an interruption from a scheduler");
 				assertTrue(shutdownInterrupted.get(), "shutdown should restore the caller's interrupt status");
+				assertFalse(member.isInitialized());
+				assertReopensWithMarker(dir, "scheduler");
 			} finally {
 				if (shutdownThread.isAlive()) {
 					shutdownThread.interrupt();
