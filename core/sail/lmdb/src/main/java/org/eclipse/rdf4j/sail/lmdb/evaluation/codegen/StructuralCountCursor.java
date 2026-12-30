@@ -46,7 +46,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public int limit;
 	public boolean unit;
 	/** Exact total for all lanes of a complete page, or -1 if the consumer must sum the requested lanes. */
-	public long batchTotal = -1L;
+	long batchTotal = -1L;
 
 	/**
 	 * Optional page cursor observations for one input in one claimed key range. Row totals cover copyRootCounts only. A

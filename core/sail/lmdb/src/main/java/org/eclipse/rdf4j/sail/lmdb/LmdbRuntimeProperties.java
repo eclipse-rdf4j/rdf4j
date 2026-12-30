@@ -28,7 +28,7 @@ import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 public final class LmdbRuntimeProperties implements QueryExecutionContext.WorkerScope {
 	private static final boolean HOT_COUNTERS_ENABLED = !"false"
 			.equalsIgnoreCase(System.getProperty("rdf4j.lmdb.hotCounters"));
-	public static final String TRIPLE_TERMS = "rdf4j.lmdb.nativeTripleTerms.enabled";
+	private static final String TRIPLE_TERMS = "rdf4j.lmdb.nativeTripleTerms.enabled";
 	private static final Object ABSENT = new Object();
 	private static final ThreadLocal<Binding> CURRENT = new ThreadLocal<>();
 	private static final QueryExecutionContext.Activation UNCHANGED = () -> {

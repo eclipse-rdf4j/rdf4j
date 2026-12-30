@@ -7279,8 +7279,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		/** Physical degrees include only the quads on this page, even for a continued row. */
-		@InternalUseOnly
-		public int minRowDegree() {
+		int minRowDegree() {
 			ensurePageReady();
 			return current.summaryInt(page, CsfShard.MIN_ROW_DEGREE);
 		}
