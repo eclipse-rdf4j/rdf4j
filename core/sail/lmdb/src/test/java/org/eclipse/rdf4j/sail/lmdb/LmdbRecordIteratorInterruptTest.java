@@ -218,11 +218,83 @@ class LmdbRecordIteratorInterruptTest {
 
 			try (LmdbContextIdIterator contexts = store.getContexts(txn)) {
 				interruptedBehindTheWriter(contexts::next).assertReported();
-				interruptedBehindTheWriter(contexts::close).assertReported();
 
 				assertThat(contexts.next()).as("no context was lost").containsExactly(1L);
 				assertThat(contexts.next()).isNull();
 			}
+		}
+	}
+
+	/**
+	 * The result above a context cursor closes it only once, so an interrupt must not keep the cursor open. Another
+	 * thread than the one that opened the cursor asks for the exclusive barrier.
+	 */
+	@ParameterizedTest(name = "closed by its owner: {0}, readers deactivated: {1}")
+	@CsvSource({ "true, false", "true, true", "false, false", "false, true" })
+	void interruptedCloseReleasesAContextCursorBesideTheWriter(boolean byOwner, boolean deactivated)
+			throws Exception {
+		TxnManager manager = store.getTxnManager();
+		StampedLongAdderLockManager barrier = manager.lockManager();
+		try (Txn txn = manager.createReadTxnUntracked();
+				ExecutorService closer = Executors.newSingleThreadExecutor()) {
+			LmdbContextIdIterator contexts = byOwner
+					? closer.submit(() -> store.getContexts(txn)).get(10, TimeUnit.SECONDS)
+					: store.getContexts(txn);
+			try {
+				assertThat(contexts.next()).containsExactly(1L);
+
+				Interruption close;
+				long writer = barrier.writeLock();
+				try {
+					if (deactivated) {
+						manager.deactivate();
+					}
+					close = closer.submit(() -> {
+						Thread.currentThread().interrupt();
+						Throwable failure = catchThrowable(contexts::close);
+						return new Interruption(failure, Thread.interrupted());
+					}).get(10, TimeUnit.SECONDS);
+				} finally {
+					try {
+						if (deactivated) {
+							manager.activate();
+						}
+					} finally {
+						barrier.unlockWrite(writer);
+					}
+				}
+
+				assertThat(close.failure()).as("the cursor is released beside the writer").isNull();
+				assertThat(close.interrupted()).as("the caller still finds its interrupt").isTrue();
+				assertThat(contexts.next()).as("the cursor is closed").isNull();
+			} finally {
+				contexts.close();
+			}
+			assertThat(barrier.isReaderActive()).as("no read barrier is left behind").isFalse();
+			assertThat(barrier.isWriterActive()).as("no write barrier is left behind").isFalse();
+			try (LmdbContextIdIterator again = store.getContexts(txn)) {
+				assertThat(again.next()).as("the transaction outlives its cursor").containsExactly(1L);
+			}
+		}
+	}
+
+	/**
+	 * The store itself opens context cursors only on read transactions. A cursor of a write transaction is in the
+	 * writer's own list of cursors, so its release still needs the barrier and is asked for again.
+	 */
+	@Test
+	void interruptedCloseOfAWriteTransactionContextCursorCanBeRepeated() throws Exception {
+		store.startTransaction();
+		try {
+			LmdbContextIdIterator contexts = store.getContexts(store.getTxnManager().createTxn(store.writeTxn));
+
+			interruptedBehindTheWriter(contexts::close).assertReported();
+
+			assertThat(contexts.next()).as("the cursor is still open").containsExactly(1L);
+			contexts.close();
+			assertThat(contexts.next()).isNull();
+		} finally {
+			store.rollback();
 		}
 	}
 

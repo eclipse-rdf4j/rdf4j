@@ -139,6 +139,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailSource;
@@ -7488,7 +7489,9 @@ class TripleStore implements Closeable {
 		try {
 			readStamp = lockManager.readLock();
 		} catch (InterruptedException e) {
-			throw new SailException(e);
+			// The caller is inside the barrier already, but a writer that waits for it keeps this second read out.
+			Thread.currentThread().interrupt();
+			throw new InterruptedSailException("Interrupted while dividing an index range", e);
 		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long txn = txnRef.get();
@@ -7596,7 +7599,9 @@ class TripleStore implements Closeable {
 		try {
 			readStamp = lockManager.readLock();
 		} catch (InterruptedException e) {
-			throw new SailException(e);
+			// The caller is inside the barrier already, but a writer that waits for it keeps this second read out.
+			Thread.currentThread().interrupt();
+			throw new InterruptedSailException("Interrupted while dividing an index range", e);
 		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long txn = txnRef.get();

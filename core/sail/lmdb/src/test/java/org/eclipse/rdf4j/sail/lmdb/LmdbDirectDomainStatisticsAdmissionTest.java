@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
@@ -38,6 +39,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -288,6 +290,34 @@ class LmdbDirectDomainStatisticsAdmissionTest {
 		}
 	}
 
+	@Test
+	void storageFailureThatCoincidesWithAnInterruptStaysAStorageFailure(
+			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
+		FailingDictionaryStore store = new FailingDictionaryStore(directory);
+		try (Fixture fixture = new Fixture(store)) {
+			fixture.initialize();
+			assertEquals(Optional.of(RdfTermDomain.IRI), fixture.source.getKnownRdfTermDomain(P));
+			TxnManager triples = store.getBackingStore().getTripleStore().getTxnManager();
+			int permits = triples.availableOrdinaryPermits();
+			IOException storageFailure = new IOException("injected storage failure");
+			store.admissionFailure.set(storageFailure);
+			try {
+				SailException failure = assertThrows(SailException.class,
+						() -> fixture.source.getKnownRdfTermDomain(P));
+
+				assertTrue(Thread.interrupted(), "the caller still finds its interrupt");
+				assertEquals(SailException.class, failure.getClass(), "the interrupt only coincided with the failure");
+				assertEquals("Unable to admit a paired domain observation", failure.getMessage());
+				assertSame(storageFailure, failure.getCause());
+			} finally {
+				Thread.interrupted();
+				store.admissionFailure.remove();
+			}
+			assertEquals(permits, triples.availableOrdinaryPermits(), "the statement reservation is returned");
+			assertEquals(Optional.of(RdfTermDomain.IRI), fixture.source.getKnownRdfTermDomain(P));
+		}
+	}
+
 	private static AtomicInteger observeCurrentThreadAdmissions(TripleStore triples, ValueStore values) {
 		Thread owner = Thread.currentThread();
 		AtomicInteger admissions = new AtomicInteger();
@@ -302,6 +332,33 @@ class LmdbDirectDomainStatisticsAdmissionTest {
 		return admissions;
 	}
 
+	/** Once, on the thread that asked for it: an interrupt arrives just before the dictionary storage fails. */
+	private static final class FailingDictionaryStore extends LmdbStore {
+		private final ThreadLocal<IOException> admissionFailure = new ThreadLocal<>();
+
+		private FailingDictionaryStore(Path directory) {
+			super(directory.toFile(), Fixture.config());
+		}
+
+		@Override
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(dataDir, properties, config,
+					(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties, valueConfig) {
+						@Override
+						ReadSnapshotReservation tryReserveReadSnapshot() throws IOException {
+							IOException failure = admissionFailure.get();
+							if (failure != null) {
+								admissionFailure.remove();
+								Thread.currentThread().interrupt();
+								throw failure;
+							}
+							return super.tryReserveReadSnapshot();
+						}
+					}, TripleStore::new);
+		}
+	}
+
 	private static final class Fixture implements AutoCloseable {
 		private final ExecutorService pool = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
 		private final LmdbStore store;
@@ -309,11 +366,19 @@ class LmdbDirectDomainStatisticsAdmissionTest {
 		private LmdbEstimatorRuntime runtime;
 
 		private Fixture(Path directory) {
-			store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc").setInlineLiterals(false)
+			this(new LmdbStore(directory.toFile(), config()));
+		}
+
+		private Fixture(LmdbStore store) {
+			this.store = store;
+		}
+
+		private static LmdbStoreConfig config() {
+			return new LmdbStoreConfig("spoc,posc").setInlineLiterals(false)
 					.setSketchEstimatorEnabled(false)
 					.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 					.setPredicateGuaranteeIndexEnabled(true)
-					.setPredicateGuaranteeIndexAutoRebuild(true));
+					.setPredicateGuaranteeIndexAutoRebuild(true);
 		}
 
 		private void initialize() throws Exception {

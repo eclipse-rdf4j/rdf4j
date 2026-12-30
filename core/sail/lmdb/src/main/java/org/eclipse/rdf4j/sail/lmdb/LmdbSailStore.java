@@ -13354,7 +13354,8 @@ class LmdbSailStore implements SailStore {
 		try {
 			return tryOpenDomainReadView(version, triples, values, lease, true).view();
 		} catch (IOException failure) {
-			if (Thread.currentThread().isInterrupted()) {
+			// A storage failure that only coincides with an interrupt stays a storage failure.
+			if (Thread.currentThread().isInterrupted() && LmdbStoreConnection.causedByInterrupt(failure)) {
 				throw new InterruptedSailException("Interrupted while admitting a paired domain observation", failure);
 			}
 			throw new SailException("Unable to admit a paired domain observation", failure);
@@ -23619,7 +23620,7 @@ class LmdbSailStore implements SailStore {
 				return nativeSourceLock.readLock();
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-				throw new SailException(e);
+				throw new InterruptedSailException(e);
 			}
 		}
 

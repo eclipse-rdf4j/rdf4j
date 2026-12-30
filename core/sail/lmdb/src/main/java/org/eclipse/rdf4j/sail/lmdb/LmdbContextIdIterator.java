@@ -81,7 +81,7 @@ class LmdbContextIdIterator implements Closeable {
 		}
 		long openedCursor = 0;
 		try {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				txnRef.ensureSnapshotValid();
 				this.txnRefVersion = txnRef.version();
 				this.txn = txnRef.get();
@@ -113,7 +113,7 @@ class LmdbContextIdIterator implements Closeable {
 			throw new InterruptedSailException("Interrupted while reading a context cursor", e);
 		}
 		try {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				if (closed) {
 					return null;
 				}
@@ -194,20 +194,10 @@ class LmdbContextIdIterator implements Closeable {
 
 	private void closeInternal(boolean maybeCalledAsync, boolean currentThreadHasReadLock) {
 		if (!closed) {
-			long lockStamp = 0L;
-			boolean locked = false;
 			boolean writeLocked = maybeCalledAsync && ownerThread != Thread.currentThread();
-			if (!currentThreadHasReadLock) {
-				try {
-					lockStamp = writeLocked ? txnLockManager.writeLock() : txnLockManager.readLock();
-					locked = true;
-				} catch (InterruptedException e) {
-					Thread.currentThread().interrupt();
-					throw new InterruptedSailException(e);
-				}
-			}
+			long lockStamp = currentThreadHasReadLock ? 0L : lockForRelease(writeLocked);
 			try {
-				synchronized (txnRef) {
+				synchronized (txnRef.nativeReadMonitor()) {
 					if (!closed) {
 						try {
 							mdb_cursor_close(cursor);
@@ -218,7 +208,7 @@ class LmdbContextIdIterator implements Closeable {
 					}
 				}
 			} finally {
-				if (locked) {
+				if (lockStamp != 0L) {
 					if (writeLocked) {
 						txnLockManager.unlockWrite(lockStamp);
 					} else {
@@ -226,6 +216,25 @@ class LmdbContextIdIterator implements Closeable {
 					}
 				}
 			}
+		}
+	}
+
+	/**
+	 * The barrier for a release of this cursor, or 0 when an interrupt ended the wait for it. As in
+	 * {@link LmdbRecordIterator}, the release then goes on under the transaction's monitor alone: this cursor's reads
+	 * and every change of a read transaction run under that monitor, and LMDB lets a cursor of a read transaction be
+	 * closed before or after that transaction ends. The result above closes its cursor only once, so a refused release
+	 * would be a leak. A cursor of a write transaction is in the writer's own list and still needs the barrier.
+	 */
+	private long lockForRelease(boolean exclusive) {
+		try {
+			return exclusive ? txnLockManager.writeLock() : txnLockManager.readLock();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			if (!txnRef.isReadOnly()) {
+				throw new InterruptedSailException(e);
+			}
+			return 0L;
 		}
 	}
 

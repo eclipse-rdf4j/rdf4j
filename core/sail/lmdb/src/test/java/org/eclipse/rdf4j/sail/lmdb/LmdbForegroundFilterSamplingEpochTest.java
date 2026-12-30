@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -27,6 +28,7 @@ import java.lang.ref.Reference;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -77,6 +79,7 @@ import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.StreamingPreflightBranchFactory;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
 import org.junit.jupiter.api.Test;
@@ -1956,7 +1959,8 @@ class LmdbForegroundFilterSamplingEpochTest {
 	@ValueSource(booleans = { false, true })
 	void samplingLimitEndsAWaitOfTheRecordCursorWithoutASample(boolean borrowedView) throws Exception {
 		withSamplingStore(samplingConfig(SHORT_SAMPLING_MILLIS, true, false, 0L), (sail, pause, stats, filter) -> {
-			CursorSample sample = sampleBehindTheWriter(sail, pause, stats, filter, borrowedView);
+			CursorSample sample = sampleBehindTheWriter(sail, pause, stats, filter, borrowedView, () -> {
+			});
 
 			assertNull(sample.failure(), () -> "An optional sample must not fail the estimate: " + sample.failure());
 			assertEquals(-1.0d, sample.estimate().passRatio(), 0.0d,
@@ -1967,12 +1971,39 @@ class LmdbForegroundFilterSamplingEpochTest {
 		});
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void callerInterruptDuringAWaitOfTheRecordCursorPropagates(boolean borrowedView) throws Exception {
+		withSamplingStore(samplingConfig(), (sail, pause, stats, filter) -> {
+			AtomicInteger waits = new AtomicInteger();
+			// The caller's own time limit or cancellation arrives long before the sampling limit.
+			CursorSample sample = sampleBehindTheWriter(sail, pause, stats, filter, borrowedView, () -> {
+				assertTrue(sail.tripleStore().getTxnManager().lockManager().isWriterActive(),
+						"The next read of the cursor must have to wait");
+				waits.incrementAndGet();
+				Thread.currentThread().interrupt();
+			});
+
+			assertEquals(1, waits.get(), "The interrupt must arrive at the cursor's second read");
+			InterruptedSailException failure = assertInstanceOf(InterruptedSailException.class, sample.failure());
+			assertInstanceOf(InterruptedException.class, failure.getCause());
+			assertTrue(Arrays.stream(failure.getStackTrace())
+					.anyMatch(frame -> frame.getClassName().equals(LmdbRecordIterator.class.getName())
+							&& frame.getMethodName().equals("next")),
+					"The cursor's own wait must have found the interrupt");
+			assertTrue(sample.interrupted(), "The caller must still find its interrupt");
+			assertEquals(0L, sample.cuts(), "The sampling limit has cut nothing");
+			assertAllReaderPermitsReturned(sail);
+		});
+	}
+
 	private record CursorSample(PatternFilterSampleEstimate estimate, Throwable failure, boolean interrupted,
 			long cuts) {
 	}
 
 	private static CursorSample sampleBehindTheWriter(ProbeLmdbStore sail, SamplingPause pause,
-			LmdbFilterSelectivityStats stats, Filter filter, boolean borrowedView) throws Exception {
+			LmdbFilterSelectivityStats stats, Filter filter, boolean borrowedView, Runnable beforeWait)
+			throws Exception {
 		LmdbSailStore backing = sail.getBackingStore();
 		StampedLongAdderLockManager barrier = sail.tripleStore().getTxnManager().lockManager();
 		AtomicLong writer = new AtomicLong();
@@ -1991,6 +2022,8 @@ class LmdbForegroundFilterSamplingEpochTest {
 				pause.afterCursorRow.set(() -> {
 					writer.set(CompletableFuture.supplyAsync(() -> holdBarrier(barrier)).join());
 					waited.set(true);
+					// Past the sampler's own deadline check, so that only the cursor's wait can find it.
+					pause.beforeCursorRead.set(beforeWait);
 				});
 				if (!borrowedView) {
 					pause.beforeCursorClose.set(endWriter);
@@ -2047,6 +2080,56 @@ class LmdbForegroundFilterSamplingEpochTest {
 			Thread.interrupted();
 			repository.shutDown();
 			LmdbTestUtil.deleteDir(dataDirectory.toFile());
+		}
+	}
+
+	/** The close of a dataset holds its native source until the snapshots are released, here behind a writer. */
+	@Test
+	void interruptedReadBesideTheCloseOfItsDatasetKeepsItsType() throws Exception {
+		withSamplingStore(samplingConfig(), (sail, pause, stats, filter) -> {
+			StampedLongAdderLockManager barrier = sail.tripleStore().getTxnManager().lockManager();
+			SailDataset dataset = sail.getBackingStore()
+					.getExplicitSailSource()
+					.dataset(IsolationLevels.SNAPSHOT_READ);
+			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+			assertNotNull(source.indexName(-1L, -1L, -1L, -1L));
+			CompletableFuture<Void> closed = new CompletableFuture<>();
+			long writer = barrier.writeLock();
+			try {
+				Thread closer = Thread.ofPlatform().daemon().name("dataset-closer").start(() -> {
+					try {
+						dataset.close();
+						closed.complete(null);
+					} catch (Throwable failure) {
+						closed.completeExceptionally(failure);
+					}
+				});
+				awaitNativeSnapshotClose(closer);
+
+				Thread.currentThread().interrupt();
+				SailException failure = assertThrows(SailException.class,
+						() -> source.indexName(-1L, -1L, -1L, -1L));
+
+				assertTrue(Thread.interrupted(), "The caller must still find its interrupt");
+				assertEquals(InterruptedSailException.class, failure.getClass());
+				assertEquals(InterruptedException.class, failure.getCause().getClass());
+			} finally {
+				Thread.interrupted();
+				barrier.unlockWrite(writer);
+			}
+			closed.get(10, TimeUnit.SECONDS);
+			assertAllReaderPermitsReturned(sail);
+		});
+	}
+
+	/** The closer holds the native source exclusively from before this method until the writer has ended. */
+	private static void awaitNativeSnapshotClose(Thread closer) {
+		long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+		while (List.of(closer.getStackTrace())
+				.stream()
+				.noneMatch(frame -> frame.getMethodName().equals("closeNativeSnapshots"))) {
+			assertTrue(System.nanoTime() - limit < 0L, "The close must reach the native snapshots");
+			Thread.onSpinWait();
 		}
 	}
 
@@ -2225,6 +2308,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 		private final ThreadLocal<Runnable> beforeReaderAdmissionWait = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> afterNativeCommit = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> afterCursorRow = new ThreadLocal<>();
+		private final ThreadLocal<Runnable> beforeCursorRead = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> beforeCursorClose = new ThreadLocal<>();
 		private final Map<Long, String> resolvedValues = new ConcurrentHashMap<>();
 		private final CountDownLatch rowRead = new CountDownLatch(1);
@@ -2442,6 +2526,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 			return new RecordIterator() {
 				@Override
 				public long[] next() {
+					SamplingPause.runOnce(pause.beforeCursorRead);
 					long[] row = delegate.next();
 					if (row != null) {
 						pause.pauseAfterRead(row);
