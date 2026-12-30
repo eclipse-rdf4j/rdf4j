@@ -17,6 +17,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 
@@ -114,6 +116,144 @@ class LmdbPostingCoordinatesTest {
 			assertEquals(17 + middle, Group.capture(scope, 66).rank((short) 0));
 			assertThrows(IllegalArgumentException.class, () -> Group.capture(scope, 64));
 			check(index, 18 + middle, false);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 4090, 65530, 66530 })
+	void solePartialFeatureStreamsUnknownHeadsAcrossRefills(int gap) {
+		int count = 70_000;
+		try (var base = CsfFragmentTestSupport.buildFragments(2, List.of(
+				builder -> rows(builder, 0, 17),
+				builder -> rows(builder, 17, 66_577),
+				builder -> rows(builder, 66_577, 68_000),
+				builder -> rows(builder, 68_000, count)), (nativeBytes, javaBytes) -> () -> {
+				})) {
+			var scope = new Scope(base, 1, 1);
+			var capture = new Capture(scope);
+			var slices = new ArrayList<Slice>();
+			short[] scratch = new short[GROUP * ROWS];
+			var stored = new BitSet();
+			stored.set(0, 4090);
+			stored.set(gap + 9); // Covered by both a worker and the uncertain extent.
+			stored.set(count - 1);
+			while (capture.page < capture.domain.pageCount()) {
+				var group = capture.next();
+				var slice = Slice.build(group, stored, gap, gap + ROWS, scratch);
+				if (slice != null) {
+					slices.add(slice);
+				}
+			}
+			var walk = capture.domain.cursor();
+			var ordinal = capture.domain.ordinalReferences();
+			var cursor = new SliceCursor(slices);
+			long[] output = new long[4096];
+			int used = 0;
+			int size = 0;
+			int seen = 0;
+			for (int i = 0; i < count; i++) {
+				assertTrue(walk.advance());
+				if (!stored.get(i) && (i < gap || i >= gap + ROWS)) {
+					continue;
+				}
+				if (used == size) {
+					size = cursor.read(scope, output);
+					assertEquals(seen == 0 ? 4096 : 1019, size);
+					used = 0;
+				}
+				assertEquals(walk.localReference(), output[used]);
+				assertEquals(ordinal.applyAsLong(i), output[used++]);
+				seen++;
+			}
+			assertEquals(5115, seen);
+			assertEquals(size, used);
+			assertEquals(0, cursor.read(scope, output));
+			assertEquals(0, cursor.read(scope, output));
+		}
+	}
+
+	@Test
+	void unknownOnlySliceSkipsContinuationPagesAndResumesOneHeadAtATime() {
+		try (var base = fixture(1025, true)) {
+			var scope = new Scope(base, 1, 1);
+			var domain = base.keyDomain(1, INCOMING);
+			assertTrue(domain.pageAtKeyOrdinal(65) > domain.pageAtKeyOrdinal(64) + 1);
+			var slice = Slice.build(Group.capture(scope, 0), new BitSet(), 63, 66, new short[0]);
+			var cursor = new SliceCursor(List.of(slice));
+			var expected = domain.cursor(63, 66);
+			var output = new long[1];
+			var row = new RowCursor();
+			for (int rank = 63; rank < 66; rank++) {
+				assertTrue(expected.advance());
+				assertEquals(1, cursor.read(scope, output));
+				assertEquals(expected.localReference(), output[0]);
+				base.resolve(output[0], row);
+				assertEquals(rank == 64 ? WIDE : 1, row.edgeCount());
+			}
+			assertFalse(expected.advance());
+			assertEquals(0, cursor.read(scope, output));
+		}
+	}
+
+	// One feature. Only nonempty groups have entries. Holes are represented by rank intervals.
+	private record Slice(Group group, short[] slots, int gapStart, int gapEnd) {
+		static Slice build(Group group, BitSet stored, int start, int end, short[] scratch) {
+			int n = 0;
+			for (int p = 0; p < group.heads.length; p++) {
+				int first = Math.toIntExact(group.prefixes[p]);
+				int limit = first + group.heads[p];
+				for (int i = stored.nextSetBit(first); i >= 0 && i < limit; i = stored.nextSetBit(i + 1)) {
+					scratch[n++] = slot(p, i - first);
+				}
+			}
+			int last = group.heads.length - 1;
+			int from = Math.max(start, Math.toIntExact(group.prefixes[0]));
+			int to = Math.min(end, Math.toIntExact(group.prefixes[last] + group.heads[last]));
+			return n == 0 && from >= to ? null : new Slice(group, Arrays.copyOf(scratch, n), from, to);
+		}
+	}
+
+	private static final class SliceCursor {
+		private final List<Slice> slices;
+		private int index;
+		private int offset;
+		private int unknown = -1;
+		private int page;
+
+		SliceCursor(List<Slice> slices) {
+			this.slices = slices;
+		}
+
+		int read(Scope scope, long[] output) {
+			int n = 0;
+			while (index < slices.size() && n < output.length) {
+				var slice = slices.get(index);
+				if (unknown < 0) {
+					unknown = slice.gapStart;
+					page = 0;
+				}
+				var group = slice.group;
+				long known = offset < slice.slots.length ? group.rank(slice.slots[offset]) : Long.MAX_VALUE;
+				if (unknown < slice.gapEnd && unknown <= known) {
+					// A gap covers distinct heads, never padding or continuation-only pages.
+					while (unknown >= group.prefixes[page] + group.heads[page]) {
+						page++;
+					}
+					short position = slot(page, Math.toIntExact(unknown - group.prefixes[page]));
+					output[n++] = group.reference(scope, position);
+					if (known == unknown) {
+						offset++;
+					}
+					unknown++;
+				} else if (offset < slice.slots.length) {
+					output[n++] = group.reference(scope, slice.slots[offset++]);
+				} else {
+					index++;
+					offset = 0;
+					unknown = -1;
+				}
+			}
+			return n;
 		}
 	}
 
