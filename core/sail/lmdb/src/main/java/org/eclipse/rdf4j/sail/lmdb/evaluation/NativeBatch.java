@@ -186,6 +186,74 @@ interface BatchCursor extends AutoCloseable {
 	void close();
 }
 
+/** Exact residual for a fresh object before a hash chain or merge run multiplies the row. */
+final class JoinedObjectPosting implements AutoCloseable {
+	private static final int WINDOW = 4096;
+	private final NativeBooleanFilter filter;
+	private final RowState row;
+	private final int slot;
+	private final LmdbNativeLexicalCandidates.PostingFilter posting;
+	private long probes;
+	private long rejects;
+
+	private JoinedObjectPosting(NativeBooleanFilter filter, RowState row, int slot,
+			LmdbNativeLexicalCandidates.PostingFilter posting) {
+		this.filter = filter;
+		this.row = row;
+		this.slot = slot;
+		this.posting = posting;
+	}
+
+	static boolean eligible(MaskedFilter condition) {
+		var proof = condition.filter.capabilities();
+		return proof.replaySafe() && proof.correlationReads() == condition.mask && !proof.requiresCompleteReads();
+	}
+
+	static JoinedObjectPosting open(PatternPlan probe, NativeBooleanFilter filter, RowState row, int observed)
+			throws IOException {
+		if (observed < WINDOW || row.directLmdbSweep) {
+			return null;
+		}
+		var posting = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(probe, filter, row, WINDOW);
+		if (posting == null) {
+			return null;
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+		return new JoinedObjectPosting(filter, row, probe.o.slot, posting);
+	}
+
+	boolean verifies(NativeBooleanFilter condition) {
+		return filter == condition;
+	}
+
+	boolean accept(long id) {
+		LmdbNativeProbeDeadline.poll((int) probes++);
+		if (id > 0 && posting.rejects(id)) {
+			rejects++;
+			filter.recordPageOutcome(false, 1);
+			return false;
+		}
+		// The consumer may leave its last output in the fresh slot between fill calls.
+		long previous = row.replaceSlot(slot, id);
+		try {
+			return filter.accept(row);
+		} finally {
+			row.replaceSlot(slot, previous);
+		}
+	}
+
+	@Override
+	public void close() {
+		posting.close();
+		if (probes > 0) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingProbesActual", probes);
+		}
+		if (rejects > 0) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", rejects);
+		}
+	}
+}
+
 /** A batch row may represent several identical logical solution rows. */
 @Experimental
 interface WeightedBatchCursor extends BatchCursor {
@@ -552,7 +620,8 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// a fully-rejecting filter spins over batches without returning; tick 0 forces a real deadline check
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
-			if (arg instanceof HashJoinBatchCursor hash && hash.verifiedProbe(filter)) {
+			if ((arg instanceof HashJoinBatchCursor hash && hash.verifiedProbe(filter))
+					|| (arg instanceof MergeJoinBatchCursor merge && merge.verifiedProbe(filter))) {
 				return batch.selectedCount;
 			}
 			BatchCursor join = observedRows == 0 && labels != null ? activeJoin() : null;

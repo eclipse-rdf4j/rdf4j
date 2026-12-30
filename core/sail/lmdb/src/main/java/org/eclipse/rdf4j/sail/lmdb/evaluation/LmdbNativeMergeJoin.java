@@ -515,7 +515,17 @@ final class LmdbNativeMergeJoin {
 		}
 
 		BatchCursor open(MultiJoinPlan plan, RowState row) {
-			BatchCursor cursor = new MergeJoinBatchCursor(row, keyMask, keySeqSlots, left, right, maxRunRows);
+			var cursor = new MergeJoinBatchCursor(row, keyMask, keySeqSlots, left, right, maxRunRows);
+			if (plan.filters.length == 1 && right.plan.o.hasSlot() && !row.encounterOrderRequired
+					&& !row.hashedExpressionDomains && !row.remainingDemand().bounded()
+					&& LmdbNativeStructuralPlan.cleanInput(row)) {
+				var condition = plan.filters[0];
+				if (condition.mask == (1L << right.plan.o.slot) && (condition.mask & keyMask) == 0
+						&& condition.filter.batchReadMask() == condition.mask
+						&& JoinedObjectPosting.eligible(condition)) {
+					cursor.probeFilter = condition.filter;
+				}
+			}
 			return FilterBatchCursor.wrapSharedKey(cursor, plan.filters, row, keyMask, left.plan, right.plan);
 		}
 	}
@@ -559,6 +569,12 @@ final class MergeJoinBatchCursor implements BatchCursor {
 	private final LmdbNativeMergeJoin.Side right;
 	private final int maxRunRows;
 	private LmdbNativeLexicalCandidates.PostingFilter posting;
+	NativeBooleanFilter probeFilter;
+	private JoinedObjectPosting probePosting;
+
+	boolean verifiedProbe(NativeBooleanFilter filter) {
+		return probePosting != null && probePosting.verifies(filter);
+	}
 
 	private long[] seed;
 	private long[] scratch;
@@ -753,6 +769,12 @@ final class MergeJoinBatchCursor implements BatchCursor {
 			runKey[i] = right.keyAt(i);
 		}
 		bufferRightRun();
+		// Only the first equal key can transfer the filter before any rows are emitted.
+		// Price the buffered prefix, never the unknown size of a streamed tail.
+		if (probeFilter != null) {
+			probePosting = JoinedObjectPosting.open(right.plan, probeFilter, row, runCount);
+			probeFilter = null;
+		}
 		if (runOverflow && posting != null && runKey[0] > 0 && posting.rejects(runKey[0])) {
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMergeRejectedRunsActual", 1);
 			// Leave right pending on this key. The ordinary catch-up can seek over its tail
@@ -880,6 +902,9 @@ final class MergeJoinBatchCursor implements BatchCursor {
 					draining = false;
 					break;
 				}
+				if (probePosting != null && !probePosting.accept(currentRightQuad[TripleIndex.OBJ_IDX])) {
+					continue;
+				}
 				currentRightValid = true;
 				leftReplayIndex = 0;
 			}
@@ -992,6 +1017,12 @@ final class MergeJoinBatchCursor implements BatchCursor {
 
 	private boolean emit(NativeBatch output, int outputRow, long[] leftQuads, int leftOffset, long[] rightQuads,
 			int rightOffset) {
+		// Subsequent keys can change buffering mode. Only LEFT_BUFFERED has already
+		// checked this right row once before replaying the left run.
+		if (probePosting != null && drainMode != LEFT_BUFFERED
+				&& !probePosting.accept(rightQuads[rightOffset + TripleIndex.OBJ_IDX])) {
+			return false;
+		}
 		System.arraycopy(seed, 0, scratch, 0, scratch.length);
 		if (HashJoinBatchCursor.bind(left.plan, leftQuads, leftOffset, scratch)
 				&& HashJoinBatchCursor.bind(right.plan, rightQuads, rightOffset, scratch)) {
@@ -1029,6 +1060,7 @@ final class MergeJoinBatchCursor implements BatchCursor {
 			closed = true;
 			draining = false;
 			Throwable failure = KernelRuntime.closeResource(rescan, null);
+			failure = KernelRuntime.closeResource(probePosting, failure);
 			rescan = null;
 			failure = KernelRuntime.closeResource(probe, failure);
 			probe = null;

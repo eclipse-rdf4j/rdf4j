@@ -77,7 +77,8 @@ class LmdbHashMergePostingJoinTest {
 		HASH,
 		FALLBACK,
 		RESUME,
-		MERGE
+		MERGE,
+		MERGE_RESUME
 	}
 
 	@Test
@@ -102,7 +103,18 @@ class LmdbHashMergePostingJoinTest {
 		verify(dir, null, Shape.MERGE);
 	}
 
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "4096")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootScan.enabled", value = "false")
+	void resumedMergeStillScreensAfterSwitchingBufferedSides(@TempDir File dir) throws Exception {
+		verify(dir, null, Shape.MERGE_RESUME);
+	}
+
 	private static void verify(File dir, String decline, Shape shape) throws Exception {
+		boolean merge = shape == Shape.MERGE || shape == Shape.MERGE_RESUME;
+		boolean resume = shape == Shape.RESUME || shape == Shape.MERGE_RESUME;
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -110,7 +122,7 @@ class LmdbHashMergePostingJoinTest {
 				.setDirectAdjacencyBuildOnStart(false)
 				.setInlineLiterals(false)
 				.setDirectAdjacencyMaxBytes(256L << 20);
-		if (shape == Shape.MERGE) {
+		if (merge) {
 			config.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.SELECTED)
 					.setDirectAdjacencyPredicates(List.of(Values.iri("urn:tag"), Values.iri("urn:label")));
 		}
@@ -119,7 +131,11 @@ class LmdbHashMergePostingJoinTest {
 		var oracle = new SailRepository(new MemoryStore());
 		try (var c = repository.getConnection(); var reference = oracle.getConnection()) {
 			for (var target : List.of(c, reference)) {
-				seed(target, shape == Shape.RESUME);
+				seed(target, resume);
+				if (shape == Shape.MERGE_RESUME) {
+					// The second key fits on the right. Its miss must still be rejected for both tags.
+					target.add(Values.iri("urn:second"), Values.iri("urn:label"), Values.literal("filler-63000", "en"));
+				}
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			var query = (SailTupleQuery) c.prepareTupleQuery(QUERY);
@@ -132,20 +148,27 @@ class LmdbHashMergePostingJoinTest {
 			long refusals = LmdbNativeHashJoin.CAP_FALLBACKS.get();
 			long probes = LmdbNativeHashJoin.PROBE_BATCHES.get();
 			long joins = LmdbNativeMergeJoin.JOINS.get();
+			long smallerRuns = LmdbNativeMergeJoin.SMALLER_RUN_BUFFERS.get();
 			long batches = LmdbNativeMergeJoin.BATCHES.get();
 			long before = LmdbQueryMemoryManager.process().usedBytes();
 			try (var expected = reference.prepareTupleQuery(QUERY).evaluate();
 					var choices = LmdbNativeDecisionTestAccess.capture(decisions);
 					var hook = LmdbNativeDecisionTestAccess.captureSelections(selected);
 					var actual = query.evaluate()) {
-				assertThat(QueryResults.asList(actual)).hasSize(shape == Shape.RESUME ? 61 * 77 + 2 : 154)
+				assertThat(QueryResults.asList(actual)).hasSize(resume ? 61 * 77 + 2 : 154)
 						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
 			}
 			assertThat(selected).anyMatch(s -> s.point().equals("ROW") && s.id().equals("batch"));
-			if (shape == Shape.MERGE) {
+			if (merge) {
 				assertThat(LmdbNativeMergeJoin.JOINS.get()).isGreaterThan(joins);
-				assertThat(LmdbNativeMergeJoin.BATCHES.get()).isGreaterThan(batches);
+				assertThat(LmdbNativeMergeJoin.SMALLER_RUN_BUFFERS.get()).isEqualTo(smallerRuns + 1);
+				assertThat(LmdbNativeMergeJoin.BATCHES.get()).isGreaterThan(batches + (resume ? 1 : 0));
 				assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(builds);
+				var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(metric(root, "nativeRowTermDomainEvaluationsActual")).isEqualTo(resume ? 80 : 77);
+				assertThat(metric(root, "lexicalPostingFiltersActual")).isEqualTo(1);
+				assertThat(metric(root, "lexicalPostingProbesActual")).isEqualTo(resume ? 65540 : 65536);
+				assertThat(metric(root, "lexicalPostingRejectsActual")).isEqualTo(resume ? 65460 : 65459);
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 				return;
 			}

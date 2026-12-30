@@ -891,12 +891,8 @@ final class LmdbNativeHashJoin {
 			if (labels.o.slot != Long.numberOfTrailingZeros(candidate.mask)) {
 				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
 			}
-			if (labels == probe && plan.filters.length == 1) {
-				var proof = candidate.filter.capabilities();
-				if (proof.replaySafe() && proof.correlationReads() == candidate.mask
-						&& !proof.requiresCompleteReads()) {
-					hash.probeFilter = candidate.filter;
-				}
+			if (labels == probe && plan.filters.length == 1 && JoinedObjectPosting.eligible(candidate)) {
+				hash.probeFilter = candidate.filter;
 			}
 			for (var condition : plan.filters) {
 				cursor = new FilterBatchCursor(cursor, condition.filter, row, condition.mask,
@@ -929,9 +925,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 	private LmdbDirectAddressJoin direct;
 	private LmdbNativeLexicalCandidates.PostingFilter posting;
 	NativeBooleanFilter probeFilter;
-	private LmdbNativeLexicalCandidates.PostingFilter probePosting;
-	private long postingProbes;
-	private long rejectedProbes;
+	private JoinedObjectPosting probePosting;
 	private int rejectedChains;
 	BatchCursor probeCursor;
 	NativeBatch probeBatch;
@@ -1106,35 +1100,19 @@ final class HashJoinBatchCursor implements BatchCursor {
 	// batch filter in charge throughout. Never check a chain continuation a second time.
 	private boolean acceptProbe() throws IOException {
 		if (probePosting == null) {
-			if (probeCount >= 4096 && table.next[currentPayload] >= 0 && !row.directLmdbSweep) {
-				probePosting = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(probe, probeFilter, row, 4096);
+			if (table.next[currentPayload] >= 0) {
+				probePosting = JoinedObjectPosting.open(probe, probeFilter, row, probeCount);
 			}
 			if (probePosting == null) {
 				probeFilter = null;
 				return true;
 			}
-			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 		}
-		int slot = probe.o.slot;
-		long id = probeBatch.get(slot, currentProbeRow);
-		LmdbNativeProbeDeadline.poll((int) postingProbes++);
-		if (id > 0 && probePosting.rejects(id)) {
-			rejectedProbes++;
-			probeFilter.recordPageOutcome(false, 1);
-			return false;
-		}
-		// The slot is fresh at join entry, but the consumer may leave its last output in it
-		// when resuming a chain. Evaluate only the new probe and restore the caller's row.
-		long previous = row.replaceSlot(slot, id);
-		try {
-			return probeFilter.accept(row);
-		} finally {
-			row.replaceSlot(slot, previous);
-		}
+		return probePosting.accept(probeBatch.get(probe.o.slot, currentProbeRow));
 	}
 
 	boolean verifiedProbe(NativeBooleanFilter filter) {
-		return probePosting != null && probeFilter == filter;
+		return probePosting != null && probePosting.verifies(filter);
 	}
 
 	/** Copies of the current probe row still owed by the counted-chain mode. */
@@ -1527,12 +1505,6 @@ final class HashJoinBatchCursor implements BatchCursor {
 		}
 		try (var screen = probePosting) {
 			releaseLedger();
-			if (postingProbes > 0) {
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingProbesActual", postingProbes);
-			}
-			if (rejectedProbes > 0) {
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", rejectedProbes);
-			}
 		} catch (RuntimeException | Error problem) {
 			if (failure == null)
 				failure = problem;
