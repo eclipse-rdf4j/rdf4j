@@ -28,9 +28,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -38,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.BindingSetSnapshots;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -55,6 +58,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -275,15 +280,12 @@ class LmdbCorrelatedNeedleTest {
 				.setDirectAdjacencyMaxBytes(256L << 20));
 		var repository = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
-		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
-			for (var c : List.of(actual, generic)) {
+		try (var actual = repository.getConnection(); var memory = oracle.getConnection()) {
+			for (var c : List.of(actual, memory)) {
 				var vf = c.getValueFactory();
 				var large = vf.createIRI("urn:large");
 				c.begin();
-				// Qualify only the large plane for the production 262144-key posting threshold.
-				for (int i = 0; i < 262144; i++) {
-					c.add(vf.createIRI("urn:s" + (i % 4096)), large, vf.createLiteral(i + "ordinary", "en"));
-				}
+				NeedlePostingFixture.addOrdinaryLabels(c, large);
 				for (var p : List.of(large, vf.createIRI("urn:tiny"))) {
 					var shared = vf.createLiteral("Helmet Quartz", "en");
 					c.add(vf.createIRI("urn:a"), p, shared);
@@ -296,6 +298,7 @@ class LmdbCorrelatedNeedleTest {
 				c.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var generic = new Oracle(memory, new ConcurrentHashMap<>());
 			String body = " WHERE { VALUES ?needle { 'helm' 'quar' 'helm' } ?s <urn:large> ?o "
 					+ "FILTER(CONTAINS(LCASE(STR(?o)), ?needle)) }";
 			String tiny = body.replace("urn:large", "urn:tiny");
@@ -641,11 +644,17 @@ class LmdbCorrelatedNeedleTest {
 		}
 	}
 
-	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
+	private static List<Arguments> inlineModes() {
+		// Only LMDB's inline encoding varies. Share immutable oracle rows within this parameterized run.
+		var answers = new ConcurrentHashMap<String, List<BindingSet>>();
+		return List.of(Arguments.of(false, answers), Arguments.of(true, answers));
+	}
+
+	@ParameterizedTest(name = "[{index}] {0}")
+	@MethodSource("inlineModes")
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void sharesPostingsAcrossJoinedNeedles(boolean inline, @TempDir File dir) {
+	void sharesPostingsAcrossJoinedNeedles(boolean inline, Map<String, List<BindingSet>> answers, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setInlineLiterals(inline)
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -653,15 +662,12 @@ class LmdbCorrelatedNeedleTest {
 				.setDirectAdjacencyMaxBytes(256L << 20));
 		var repository = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
-		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
-			for (var c : List.of(actual, generic)) {
+		try (var actual = repository.getConnection(); var memory = oracle.getConnection()) {
+			for (var c : List.of(actual, memory)) {
 				var vf = c.getValueFactory();
 				var large = vf.createIRI("urn:large");
 				c.begin();
-				// Qualify only the large plane for the production 262144-key posting threshold.
-				for (int i = 0; i < 262144; i++) {
-					c.add(vf.createIRI("urn:s" + (i % 4096)), large, vf.createLiteral(i + "ordinary", "en"));
-				}
+				NeedlePostingFixture.addOrdinaryLabels(c, large);
 				var shared = vf.createLiteral("Helmet Quartz", "en");
 				c.add(vf.createIRI("urn:a"), large, shared);
 				c.add(vf.createIRI("urn:b"), large, shared);
@@ -695,6 +701,7 @@ class LmdbCorrelatedNeedleTest {
 				c.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var generic = new Oracle(memory, answers);
 			String body = " WHERE { ?request <urn:search> ?needle . ?s <urn:large> ?o "
 					+ "FILTER(CONTAINS(LCASE(STR(?o)), ?needle)) }";
 			String rows = "SELECT ?request ?needle ?s ?o";
@@ -745,11 +752,21 @@ class LmdbCorrelatedNeedleTest {
 		}
 	}
 
-	private static String check(RepositoryConnection actual, RepositoryConnection generic, String query, int expected) {
+	private record Oracle(RepositoryConnection memory, Map<String, List<BindingSet>> answers) {
+		List<BindingSet> rows(String query) {
+			return answers.computeIfAbsent(query, text -> {
+				try (var result = memory.prepareTupleQuery(text).evaluate()) {
+					return QueryResults.asList(result).stream().map(BindingSetSnapshots::copyOf).toList();
+				}
+			});
+		}
+	}
+
+	private static String check(RepositoryConnection actual, Oracle generic, String query, int expected) {
 		var prepared = actual.prepareTupleQuery(query);
-		try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(query).evaluate()) {
+		try (var a = prepared.evaluate()) {
 			var rows = QueryResults.asList(a);
-			assertThat(rows).as(query).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			assertThat(rows).as(query).containsExactlyInAnyOrderElementsOf(generic.rows(query));
 			if (query.startsWith("SELECT (COUNT")) {
 				assertThat(rows).singleElement()
 						.satisfies(row -> assertThat(row.getValue("n").stringValue())

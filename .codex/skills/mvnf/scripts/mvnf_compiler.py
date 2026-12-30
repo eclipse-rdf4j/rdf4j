@@ -14,7 +14,8 @@ from maven_workspace import (
 
 
 def prepare_test_outputs(
-    repo_root: Path, module: str, module_build: Path, *, tests_changed: bool, ordinary_target: bool = False
+    repo_root: Path, module: str, module_build: Path, *, tests_changed: bool, ordinary_target: bool = False,
+    focused: bool = False,
 ) -> None:
     """Force fresh test compilation after edits, including deletions and backdated files."""
     if not tests_changed:
@@ -38,7 +39,7 @@ def prepare_test_outputs(
     # Drop stale resources, JMH outputs and test annotation sources together. Leave
     # production outputs intact and let Maven run both normal compiler checks.
     outputs = (
-        build / "test-classes",
+        build / ("test-classes-focus" if focused else "test-classes"),
         build / "generated-test-sources/test-annotations",
         build / "maven-status/maven-compiler-plugin/testCompile",
     )

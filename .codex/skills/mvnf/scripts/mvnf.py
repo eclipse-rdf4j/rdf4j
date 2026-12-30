@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -18,6 +19,8 @@ from pathlib import Path
 from typing import Callable
 
 import mvnf_lmdb
+import mvnf_runtime
+from mvnf_dependencies import prerequisite_compile_flags
 from mvnf_install import BuildChoice, choose_build, maven_environment, verify_install
 from maven_workspace import (
     MavenWorkspaceError,
@@ -40,6 +43,7 @@ from maven_workspace import (
     validate_inherited_maven_arguments,
     validate_maven_version,
     validate_project_maven_config,
+    validate_internal_profiles,
     validate_reused_workspace_trees,
     validate_threads,
     validate_workspace_owned_path,
@@ -259,6 +263,7 @@ def _run(
     stream_filter: Callable[[str], bool] | None = None,
     tail_on_success: bool = False,
     registration: RunRegistration | None = None,
+    quick_launcher: bool = False,
 ) -> tuple[int, list[str]]:
     print(f"\n$ {_quote_cmd(cmd)}")
     print(f"[mvnf] Log: {log_path.relative_to(cwd).as_posix()}")
@@ -270,11 +275,14 @@ def _run(
     with log_path.open("w", encoding="utf-8", errors="replace") as log_file:
         if registration is None:
             raise RuntimeError("A registered Maven run is required before starting a child process")
+        environment = maven_environment()
+        if quick_launcher and mvnf_runtime.quick_launcher(environment):
+            print("[mvnf] Direct Maven launcher uses TieredStopAtLevel=1.")
         with tracked_maven_process(
             registration,
             cmd,
             cwd=str(cwd),
-            env=maven_environment(),
+            env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -416,6 +424,39 @@ def _clip(value: str, limit: int = 220) -> str:
     return compact[: limit - 3] + "..."
 
 
+def _batch_selector(items: list[str]) -> str:
+    if len(items) < 2 or any(not re.fullmatch(r"[A-Za-z_]\w*(?:#[A-Za-z_]\w*)?", x) for x in items):
+        raise MavenWorkspaceError("--batch needs at least two simple Class or Class#method selectors")
+    return ",".join(dict.fromkeys(items))
+
+
+# Surefire can append parameter types to a JUnit method, e.g. test(File).
+# Accept a numeric JUnit invocation index only after a complete signature.
+_TYPE_NAME = r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*(?:\[\])*(?:\.\.\.)?"
+_METHOD_SIGNATURE = re.compile(
+    rf"([A-Za-z_]\w*)\((?:{_TYPE_NAME}(?:,\s*{_TYPE_NAME})*)?\)(?:\[[1-9]\d*\])?"
+)
+
+
+def _check_batch(build: Path, items: list[str]) -> None:
+    # Surefire accepts a misspelled selector if any other selector matches.
+    missing = set(items)
+    try:
+        for report in (build / "surefire-reports").glob("TEST-*.xml"):
+            for case in ET.parse(report).iter("testcase"):
+                if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+                    continue
+                name = case.get("classname", "").rsplit(".", 1)[-1]
+                missing.discard(name)
+                method = case.get("name", "")
+                signature = _METHOD_SIGNATURE.fullmatch(method)
+                missing.discard(name + "#" + (signature[1] if signature else method))
+    except (OSError, ET.ParseError) as exc:
+        raise MavenWorkspaceError(f"Cannot verify batch reports: {exc}") from exc
+    if missing:
+        raise MavenWorkspaceError("No passing testcase for " + ", ".join(sorted(missing)))
+
+
 def _test_suites(root: ET.Element) -> list[ET.Element]:
     if _local_name(root.tag) == "testsuite":
         return [root]
@@ -525,6 +566,10 @@ def main() -> int:
         "--module",
         help="Force the module path when target is a test class/method (useful if duplicates exist).",
     )
+    parser.add_argument("--focus", action="store_true", help="Try isolated compilation for named LMDB unit tests.")
+    parser.add_argument("--auto-forks", action="store_true", help="Use one fork for small named LMDB unit batches.")
+    parser.add_argument("--batch", nargs="+", metavar="TEST",
+                        help="Run simple unit selectors together and require a passing case for each.")
     parser.add_argument("--it", action="store_true", help="Run via Failsafe (-Dit.test) instead of Surefire (-Dtest).")
     parser.add_argument("--clean", action="store_true", help="Force a full clean root install before verification.")
     parser.add_argument("--no-offline", action="store_true", help="Disable Maven offline mode (-o).")
@@ -582,6 +627,11 @@ def main() -> int:
             validate_forwarded_arguments(mvn_cmd[1:], workspace_mode=True, test_runner=True)
         offline_flag = [] if args.no_offline else ["-o"]
         module_dir = _resolve_module_dir(repo_root, args.target.strip())
+        runtime = []
+        if workspace_id and not (args.it or args.clean or args.no_offline or args.mvn):
+            if ((module_dir and module_dir == repo_root / "core/sail/lmdb")
+                    or args.module == "core/sail/lmdb"):
+                passthrough_args, runtime = mvnf_runtime.split_options(passthrough_args)
         if args.module is None and module_dir is not None:
             _TargetScope(repo_root).require_local(module_dir)
             module = module_dir.relative_to(repo_root).as_posix()
@@ -596,6 +646,19 @@ def main() -> int:
         else:
             module, test_selector = _infer_module_and_selector(repo_root, args.target.strip(), args.module)
 
+        if module == "core/sail/lmdb" and test_selector and workspace_id and not (
+                args.it or args.clean or args.no_offline or args.mvn or runtime):
+            passthrough_args, runtime = mvnf_runtime.split_options(passthrough_args)
+        if args.batch:
+            if (args.it or args.module or args.mvn or module_dir is None or test_selector or passthrough_args
+                    or workspace_id is None or args.no_offline):
+                raise MavenWorkspaceError("--batch requires an offline named module with no other test arguments")
+            test_selector = _batch_selector(args.batch)
+
+        if (args.focus or args.auto_forks) and (
+                module != "core/sail/lmdb" or not test_selector or not workspace_id or args.it or args.clean
+                or args.no_offline or args.mvn or passthrough_args):
+            raise MavenWorkspaceError("--focus and --auto-forks require named offline LMDB unit selectors")
         workspace_paths: WorkspacePaths | None = None
         module_build_directory: Path | None = None
         if workspace_id is not None:
@@ -665,6 +728,7 @@ def main() -> int:
                     raise MavenWorkspaceError(f"Could not read Maven version log {version_log}: {exc}") from exc
             if workspace_paths is not None:
                 validate_maven_version(version_output)
+                validate_internal_profiles(repo_root, version_output)
                 write_run_metadata(
                     workspace_paths,
                     runner="mvnf",
@@ -675,6 +739,16 @@ def main() -> int:
                 version_log.unlink(missing_ok=True)
                 module_build_directory = validate_workspace_owned_path(repo_root / module / "target", repo_root)
             if reusable:
+                if runtime or args.focus or args.auto_forks:
+                    pinned = test_selector and not passthrough_args and mvnf_lmdb.lifecycle(
+                        repo_root, module, verify_cmd, version_output, named=True)
+                    if runtime and not (pinned and mvnf_runtime.independent(repo_root, version_output, runtime)):
+                        verify_cmd[-1:-1] = runtime
+                        passthrough_args.extend(runtime)
+                        runtime = []
+                    if (pinned and (args.auto_forks or args.focus) and mvnf_runtime.single_fork(test_selector)
+                            and mvnf_runtime.independent(repo_root, version_output, ["-DforkCount=1"])):
+                        runtime.append("-DforkCount=1")
                 choice = choose_build(
                     repo_root, workspace_paths, module, module_build_directory,
                     install_cmd, verify_cmd, version_output, clean=args.clean, admission=admission,
@@ -682,6 +756,14 @@ def main() -> int:
                 print(f"[mvnf] Install decision: {choice.reason}")
 
             if workspace_paths is not None and choice.install:
+                if choice.pristine and choice.install_flags and not args.mvn:
+                    from mvnf_preflight import seed
+                    try:
+                        count = seed(repo_root, workspace_paths.repository)
+                        if count:
+                            print(f"[mvnf] Preflight copied {count} verified release files.")
+                    except (OSError, ValueError, TypeError, KeyError, MavenWorkspaceError) as exc:
+                        print(f"[mvnf] Release seed unavailable ({exc}). Continuing with normal resolution.")
                 prepare_reactor_tmp_directories(repo_root, workspace_paths)
 
             if _delete_module_test_artifacts(
@@ -696,6 +778,8 @@ def main() -> int:
 
             if choice.install:
                 flags = ["clean"] if choice.clean else list(choice.install_flags)
+                if flags and not choice.clean:
+                    flags.extend(prerequisite_compile_flags(repo_root, module))
                 rc, _ = _run(
                     install_cmd[:-2] + flags + install_cmd[-2:],
                     repo_root,
@@ -736,17 +820,41 @@ def main() -> int:
             if direct:
                 print(f"[mvnf] Running fresh {profile.artifact} setup and Surefire. "
                       f"Reusing verify from {choice.direct_verified}.")
+            partial = None
+            if args.focus and not direct and profile and not choice.clean:
+                import mvnf_focus
+                partial = mvnf_focus.arguments(repo_root, test_selector.split(","))
+                if partial:
+                    from mvnf_compiler import prepare_test_outputs
+                    prepare_test_outputs(repo_root, module, module_build_directory, tests_changed=True, focused=True)
+                    print("[mvnf] Isolated LMDB test compilation. Ordinary verification still required.")
+                else:
+                    print("[mvnf] Focus selection uncertain. Running ordinary verification.")
             goals = profile.goals if direct else (*choice.verify_flags, "verify")
             rc, _ = _run(
-                verify_cmd[:-1] + list(goals),
+                verify_cmd[:-1] + runtime + (partial or []) + list(goals),
                 repo_root,
                 args.tail,
                 log_paths[1],
                 args.stream,
                 tail_on_success=args.tail_on_success,
                 registration=registration,
+                quick_launcher=direct and named and module == "core/sail/lmdb",
             )
+            if rc == 1 and partial:
+                output = log_paths[1].read_text(encoding="utf-8", errors="replace")
+                if ("--- surefire:" not in output and "COMPILATION ERROR" in output
+                        and "maven-compiler-plugin:" in output and ":testCompile " in output):
+                    print("[mvnf] Focus compilation incomplete. Retrying ordinary verification.")
+                    log_paths[1].rename(log_paths[1].with_name("focus-compile.log"))
+                    partial = None
+                    prepare_test_outputs(repo_root, module, module_build_directory, tests_changed=True)
+                    rc, _ = _run(verify_cmd[:-1] + runtime + list(goals), repo_root, args.tail,
+                                 log_paths[1], args.stream, tail_on_success=args.tail_on_success,
+                                 registration=registration)
             if rc == 0:
+                if args.batch or partial:
+                    _check_batch(module_build_directory, args.batch or test_selector.split(","))
                 executed = None
                 if reusable:
                     run_id = workspace_paths.run_id if workspace_paths else registration.run_id
@@ -754,7 +862,7 @@ def main() -> int:
                         try:
                             executed = mvnf_lmdb.verified_tests(
                                 log_paths[1], module_build_directory, profile, selector=test_selector,
-                                direct=direct, named=named,
+                                direct=direct, named=named, focused=bool(partial),
                             )
                         except mvnf_lmdb.EmptySelection:
                             choice.direct_verified = ""
@@ -763,16 +871,16 @@ def main() -> int:
                                 install_cmd, verify_cmd, version_output, run_id, retry=True,
                             )
                             raise
-                    if direct and executed is None:
+                    if (direct or partial) and executed is None:
                         print(f"[mvnf] Could not verify fresh test setup and results. See {log_paths[1]}")
                         return 2
                     if not executed:
                         choice.direct_verified = ""
-                    elif not direct:
+                    elif not direct and not partial:
                         choice.direct_verified = run_id
                     verify_install(
                         choice, repo_root, workspace_paths, module, module_build_directory,
-                        install_cmd, verify_cmd, version_output, run_id,
+                        install_cmd, verify_cmd, version_output, run_id, retry=bool(partial),
                     )
                 if executed == 0:
                     print("\n[mvnf] All selected tests were skipped. A full verification is required next time.")
@@ -788,7 +896,7 @@ def main() -> int:
                     _delete_logs([log_paths[1]])
                 return 0
 
-            assertions = (reusable and rc == 1 and profile is not None and (direct or module == "core/sail/lmdb")
+            assertions = (reusable and not partial and rc == 1 and profile is not None and (direct or module == "core/sail/lmdb")
                           and mvnf_lmdb.verified_tests(log_paths[1], module_build_directory, profile,
                                                       selector=test_selector, direct=direct, named=named, failed=True,
                                                       require_clean=choice.verify_flags == ("clean",)))

@@ -38,6 +38,9 @@
 		<profile>
 			<!-- build jmh benchmark jar files in package phase -->
 			<id>benchmarks</id>
+			<properties>
+				<rdf4j.mvnf.skipTestCompile>false</rdf4j.mvnf.skipTestCompile>
+			</properties>
 			<build>
 				<plugins>
 					<plugin>

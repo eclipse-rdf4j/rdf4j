@@ -31,6 +31,18 @@ def _vector_module_option(options: ET.Element) -> bool:
             and options[0].text == "--add-modules=jdk.incubator.vector" and not (options[0].tail or "").strip())
 
 
+def isolated_lmdb_tests(model: ET.Element) -> bool:
+    """Allow only the ordinary output and the explicit, separate LMDB unit-test profile."""
+    profiles = model.findall("profiles/profile")
+    return (model.findtext("artifactId") == "rdf4j-sail-lmdb"
+            and model.findtext("build/testOutputDirectory") == "${project.build.directory}/${rdf4j.lmdb.testOutput}"
+            and [p.text for p in model.iter("rdf4j.lmdb.testOutput")] == ["test-classes", "test-classes-focus"]
+            and model.findtext("properties/rdf4j.lmdb.testOutput") == "test-classes"
+            and len(profiles) == 1 and profiles[0].findtext("id") == "rdf4j-lmdb-units"
+            and profiles[0].find("activation") is None
+            and profiles[0].findtext("properties/rdf4j.lmdb.testOutput") == "test-classes-focus")
+
+
 def read_reusable_model(pom: Path) -> ET.Element:
     """Check inputs for both planning and receipts, even after a full install.
 
@@ -50,9 +62,12 @@ def read_reusable_model(pom: Path) -> ET.Element:
             or model.find("profiles/profile/properties/maven.compiler.executable") is not None):
         raise OSError(f"External Java compiler in {pom}")
     for build in model.iter("build"):
-        if any(build.find(name) is not None for name in (
-            "sourceDirectory", "testSourceDirectory", "scriptSourceDirectory", "outputDirectory",
-            "testOutputDirectory", "filters/filter",
+        custom_test_output = build.find("testOutputDirectory") is not None and not (
+            build is model.find("build") and pom.parts[-4:] == ("core", "sail", "lmdb", "pom.xml")
+            and isolated_lmdb_tests(model)
+        )
+        if custom_test_output or any(build.find(name) is not None for name in (
+            "sourceDirectory", "testSourceDirectory", "scriptSourceDirectory", "outputDirectory", "filters/filter",
         )):
             raise OSError(f"Custom source or output configuration in {pom}")
 
@@ -182,6 +197,7 @@ def _project_edges(
 def _select(
     root: Path, module: str, changed: frozenset[str] | None, *, unconditional: bool = False,
     installed: frozenset[str] = frozenset(), test_jars: set[ProjectGav] | None = None,
+    prerequisites: dict[ProjectGav, ET.Element] | None = None,
 ) -> tuple[str, ...]:
     projects = reactor_projects(root)
     by_path = {p.module_dir.relative_to(root).as_posix(): p for p in projects}
@@ -235,6 +251,9 @@ def _select(
         profiles.update(project_profiles)
         pending.extend(predecessors[key])
 
+    if prerequisites is not None:
+        prerequisites.update((by_path[key], poms[key]) for key in predecessors if key != module)
+
     consumers: dict[str, set[str]] = {key: set() for key in predecessors}
     for key, dependencies in predecessors.items():
         for dependency in dependencies:
@@ -275,6 +294,73 @@ def _flags(
 def initial_install_flags(repo_root: Path, module: str) -> tuple[str, ...] | None:
     """Install the whole predecessor closure on a cold workspace. Leave the selected module to verify."""
     return _flags(repo_root, module, None)
+
+
+def prerequisite_compile_flags(repo_root: Path, module: str) -> tuple[str, ...]:
+    """Only trim the quick prerequisite build. Check even dormant profile edges before using -am."""
+    prerequisites: dict[ProjectGav, ET.Element] = {}
+    fixtures: set[ProjectGav] = set()
+    try:
+        root = repo_root.resolve()
+        _select(root, module, None, prerequisites=prerequisites, test_jars=fixtures)
+    except (MavenWorkspaceError, OSError, ValueError, ET.ParseError, RecursionError):
+        return ()
+
+    # The compiler profile is inherited. New attachments and plugins may need local
+    # test bytecode even when no other module declares a test-jar dependency.
+    enabled = False
+    for project, pom in prerequisites.items():
+        if pom.findtext("packaging", "jar").strip() not in {"pom", "jar"}:
+            return ()
+        keep = pom.findtext(_SKIP_COMPILE) == "false"
+        if project in fixtures and not keep:
+            return ()
+        parent = project.module_dir == root
+        for model in [pom, *pom.findall("profiles/profile")]:
+            if model.findtext("id") == "mvnf-prerequisites":
+                if not parent or model.findtext(_SKIP_COMPILE) != "true":
+                    return ()
+                enabled = True
+            elif model.findtext(_SKIP_COMPILE) not in (None, "false"):
+                return ()
+            if not _known_test_consumers(model, parent, keep):
+                return ()
+    return ("-Pmvnf-prerequisites",) if enabled else ()
+
+
+_SKIP_COMPILE = "properties/rdf4j.mvnf.skipTestCompile"
+
+# Inherited executions audited for this reactor, including the parent's opt-in profiles.
+_PARENT_GOALS = {
+    ("maven-dependency-plugin", "copy"), ("maven-source-plugin", "jar-no-fork"),
+    ("maven-javadoc-plugin", "jar"), ("maven-javadoc-plugin", "aggregate-no-fork"),
+    ("maven-gpg-plugin", "sign"), ("jacoco-maven-plugin", "prepare-agent"), ("jacoco-maven-plugin", "report"),
+    ("spotless-maven-plugin", "apply"), ("spotless-maven-plugin", "check"),
+    ("properties-maven-plugin", "write-project-properties"),
+    ("maven-failsafe-plugin", "integration-test"), ("maven-failsafe-plugin", "verify"),
+    ("japicmp-maven-plugin", "cmp"), ("maven-enforcer-plugin", "enforce"),
+}
+
+
+def _known_test_consumers(model: ET.Element, parent: bool, keep: bool) -> bool:
+    for plugin in model.findall("build/plugins/plugin") + model.findall("build/pluginManagement/plugins/plugin"):
+        for node in plugin.findall(".//configuration//*"):
+            if any(token in (node.text or "") for token in ("testOutputDirectory", "test-classes", "testClasspath")):
+                return False
+        for goal in plugin.findall("executions/execution/goals/goal"):
+            name = plugin.findtext("artifactId"), (goal.text or "").strip()
+            if parent and name in _PARENT_GOALS:
+                continue
+            if parent and name == ("exec-maven-plugin", "exec") and model.findtext("id") == "dependency-updates":
+                continue
+            if name == ("maven-jar-plugin", "test-jar") and keep:
+                continue
+            if name == ("maven-assembly-plugin", "single") and model.findtext(_SKIP_COMPILE) == "false":
+                continue  # The core benchmarks profile packages test classes.
+            if name == ("maven-shade-plugin", "shade") and plugin.find(".//shadeTestJar") is None:
+                continue
+            return False
+    return True
 
 
 def selective_install_flags(repo_root: Path, module: str, changed: frozenset[str]) -> tuple[str, ...] | None:

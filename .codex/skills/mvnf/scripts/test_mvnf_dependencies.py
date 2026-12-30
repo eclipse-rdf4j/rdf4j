@@ -10,6 +10,7 @@ from mvnf_dependencies import (
     covers_prerequisites,
     guaranteed_prerequisites,
     initial_install_flags,
+    prerequisite_compile_flags,
     read_reusable_model,
     required_test_jars,
     selective_install_flags,
@@ -51,6 +52,50 @@ class SelectiveInstallTest(unittest.TestCase):
 
     def flags(self, *changes: str):
         return selective_install_flags(self.root, "target", frozenset(changes))
+
+    def compiler_profile(self):
+        self.project(".", "root", """
+            <packaging>pom</packaging>
+            <modules><module>unrelated</module><module>api</module>
+              <module>bridge</module><module>target</module></modules>
+            <profiles><profile><id>mvnf-prerequisites</id><properties>
+              <rdf4j.mvnf.skipTestCompile>true</rdf4j.mvnf.skipTestCompile>
+            </properties></profile></profiles>""")
+
+    def test_quick_compile_requires_explicit_producer_opt_out(self):
+        self.assertEqual((), prerequisite_compile_flags(self.root, "target"))
+        self.compiler_profile()
+        self.assertEqual(("-Pmvnf-prerequisites",), prerequisite_compile_flags(self.root, "target"))
+        attachment = """<build><plugins><plugin><artifactId>maven-jar-plugin</artifactId>
+          <executions><execution><goals><goal>test-jar</goal></goals></execution></executions>
+          </plugin></plugins></build>"""
+        self.project("api", "api", attachment)
+        self.assertEqual((), prerequisite_compile_flags(self.root, "target"))
+        keep = "<properties><rdf4j.mvnf.skipTestCompile>false</rdf4j.mvnf.skipTestCompile></properties>"
+        for kind in ("<type>test-jar</type>", "<classifier>tests</classifier>"):
+            with self.subTest(kind=kind):
+                self.project("bridge", "bridge", self.dependencies("api").replace("</dependency>", kind + "</dependency>"))
+                self.project("api", "api")
+                self.assertEqual((), prerequisite_compile_flags(self.root, "target"))
+                self.project("api", "api", keep + attachment)
+                self.assertEqual(("-Pmvnf-prerequisites",), prerequisite_compile_flags(self.root, "target"))
+
+    def test_quick_compile_checks_plugins_across_profile_edges_but_excludes_target(self):
+        self.compiler_profile()
+        for configuration in ("<executions><execution><goals><goal>run</goal></goals></execution></executions>",
+                              "<configuration><file>${project.build.testOutputDirectory}</file></configuration>"):
+            with self.subTest(configuration=configuration):
+                plugin = ("<build><plugins><plugin><artifactId>maven-antrun-plugin</artifactId>"
+                          + configuration + "</plugin></plugins></build>")
+                self.project("target", "target", self.dependencies("bridge") + plugin)
+                self.project("unrelated", "unrelated", plugin)
+                self.assertEqual(("-Pmvnf-prerequisites",), prerequisite_compile_flags(self.root, "target"))
+                self.project("target", "target", self.dependencies("bridge")
+                             + "<profiles><profile><id>optional</id>" + self.dependencies("unrelated")
+                             + "</profile></profiles>")
+                self.assertIn("-am", initial_install_flags(self.root, "target"))
+                self.assertEqual((), prerequisite_compile_flags(self.root, "target"))
+        self.assertEqual((), prerequisite_compile_flags(self.root, "missing"))
 
     def test_switch_and_shared_install_require_the_actual_test_jar(self):
         attached = self.dependencies("api").replace("</dependency>", "<type>test-jar</type></dependency>")

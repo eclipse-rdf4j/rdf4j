@@ -262,6 +262,21 @@ elif args[-1] == "verify":
         self.assertFalse((self.root / ".mvnf/shared-installs-v1").exists())
         self.assert_prerequisite_retry()
 
+    def test_concurrent_visible_target_edit_only_retains_independent_dependencies(self):
+        self.maven.write_text(self.maven.read_text() + """
+    if Path("once").exists():
+        Path("core/first/src/main/java/Change.java").write_text("changed")
+        Path("once").unlink()
+""")
+        path = self.root / "core/first/src/main/java/Change.java"
+        path.parent.mkdir(parents=True)
+        path.write_text("before")
+        (self.root / "once").touch()
+        self.invoke(standard=True)
+        self.assertEqual("changed", path.read_text())
+        self.assertFalse((self.root / ".mvnf/shared-installs-v1").exists())
+        self.assert_prerequisite_retry()
+
     def test_concurrent_target_or_dependency_edits_never_certify_prerequisites(self):
         self.maven.write_text(self.maven.read_text() + """
     edit = Path("edit")

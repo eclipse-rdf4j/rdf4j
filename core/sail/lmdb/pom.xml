@@ -13,6 +13,7 @@
 		<forkCount>2</forkCount>
 		<rdf4j.lmdb.test.maxHeap>4G</rdf4j.lmdb.test.maxHeap>
 		<maven.test.skip>false</maven.test.skip>
+		<rdf4j.lmdb.testOutput>test-classes</rdf4j.lmdb.testOutput>
 	</properties>
 	<dependencies>
 		<dependency>
@@ -271,7 +272,38 @@
 			<scope>test</scope>
 		</dependency>
 	</dependencies>
+	<profiles>
+		<!-- Unit-test iteration only. Ordinary verification and benchmark packaging keep the
+		     JMH processor and never read these partial test classes. -->
+		<profile>
+			<id>rdf4j-lmdb-units</id>
+			<properties>
+				<rdf4j.lmdb.testOutput>test-classes-focus</rdf4j.lmdb.testOutput>
+				<rdf4j.lmdb.testIncludes>**/*.java</rdf4j.lmdb.testIncludes>
+			</properties>
+			<build>
+				<plugins>
+					<plugin>
+						<artifactId>maven-compiler-plugin</artifactId>
+						<executions>
+							<execution>
+								<id>default-testCompile</id>
+								<configuration>
+									<!-- JMH is the sole processor on this execution's processor path. -->
+									<proc>none</proc>
+									<testIncludes>
+										<testInclude>${rdf4j.lmdb.testIncludes}</testInclude>
+									</testIncludes>
+								</configuration>
+							</execution>
+						</executions>
+					</plugin>
+				</plugins>
+			</build>
+		</profile>
+	</profiles>
 	<build>
+		<testOutputDirectory>${project.build.directory}/${rdf4j.lmdb.testOutput}</testOutputDirectory>
 		<plugins>
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>

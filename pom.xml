@@ -350,6 +350,30 @@
 			</build>
 		</profile>
 		<profile>
+			<!-- Only mvnf's prerequisite install. Keep test resources and attached test JARs. -->
+			<id>mvnf-prerequisites</id>
+			<properties>
+				<rdf4j.mvnf.skipTestCompile>true</rdf4j.mvnf.skipTestCompile>
+			</properties>
+			<build>
+				<pluginManagement>
+					<plugins>
+						<plugin>
+							<artifactId>maven-compiler-plugin</artifactId>
+							<executions>
+								<execution>
+									<id>default-testCompile</id>
+									<configuration>
+										<skip>${rdf4j.mvnf.skipTestCompile}</skip>
+									</configuration>
+								</execution>
+							</executions>
+						</plugin>
+					</plugins>
+				</pluginManagement>
+			</build>
+		</profile>
+		<profile>
 			<id>quick</id>
 			<properties>
 				<skipTests>true</skipTests>

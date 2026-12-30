@@ -54,10 +54,13 @@ OWNED_PROPERTIES = frozenset(
         "rdf4j.test.tmpDirectory",
         "java.io.tmpdir",
         "formatter.skip",
+        "rdf4j.mvnf.skipTestCompile",
+        "rdf4j.lmdb.testOutput",
+        "rdf4j.lmdb.testIncludes",
     }
 )
 
-OWNED_PROFILES = frozenset({"workspace-build-root"})
+OWNED_PROFILES = frozenset({"workspace-build-root", "mvnf-prerequisites", "rdf4j-lmdb-units"})
 
 MUTATING_LIFECYCLE_GOALS = frozenset(
     {
@@ -376,7 +379,7 @@ def validate_forwarded_arguments(
                 owned_profile = sorted(owned_profiles)[0]
                 raise MavenWorkspaceError(
                     f"Workspace mode owns Maven profile `{owned_profile}`; "
-                    "remove explicit activation or deactivation and let rdf4j.build.root activate it"
+                    "remove explicit activation or deactivation and let the runner select it"
                 )
             if any(any(token in profile for token in ("release", "deploy", "format")) for profile in profiles):
                 raise MavenWorkspaceError(
@@ -413,6 +416,36 @@ def validate_inherited_maven_arguments(
         )
     except MavenWorkspaceError as exc:
         raise MavenWorkspaceError(f"Unsafe inherited MAVEN_ARGS: {exc}") from exc
+
+
+def validate_internal_profiles(root: Path, version: str) -> None:
+    """A normal workspace must never inherit partial outputs from a startup override."""
+    profiles = OWNED_PROFILES - {"workspace-build-root"}
+    keys = {"rdf4j.lmdb.testOutput", "rdf4j.lmdb.testIncludes", "rdf4j.mvnf.skipTestCompile"}
+    settings = [Path.home() / ".m2/settings.xml"]
+    settings.extend(Path(line[12:]) / "conf/settings.xml" for line in version.splitlines()
+                    if line.startswith("Maven home: "))
+    try:
+        config = root / ".mvn/jvm.config"
+        jvm = [os.environ.get(k, "") for k in ("MAVEN_OPTS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")]
+        if config.exists():
+            jvm.append(config.read_text(encoding="utf-8"))
+        if any("-D" + key in arg for key in keys for arg in jvm):
+            raise MavenWorkspaceError("Remove inherited mvnf compiler properties from JVM options")
+        for path in settings:
+            if not path.exists():
+                continue
+            try:
+                settings_model = ET.parse(path)
+            except ET.ParseError:
+                # Receipt validation declines a malformed model. Let Maven diagnose it on the clean path.
+                continue
+            for node in settings_model.iter():
+                name = node.tag.rsplit("}", 1)[-1]
+                if name in keys or (name in ("activeProfile", "id") and (node.text or "").strip() in profiles):
+                    raise MavenWorkspaceError(f"Reserved mvnf compiler setting in {path}")
+    except (OSError, UnicodeError) as exc:
+        raise MavenWorkspaceError(f"Cannot check workspace compiler settings: {exc}") from exc
 
 
 def validate_project_maven_config(

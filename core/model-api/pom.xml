@@ -9,6 +9,9 @@
 	<artifactId>rdf4j-model-api</artifactId>
 	<name>RDF4J: Model API</name>
 	<description>RDF model interfaces.</description>
+	<properties>
+		<rdf4j.mvnf.skipTestCompile>false</rdf4j.mvnf.skipTestCompile>
+	</properties>
 	<dependencies>
 		<dependency>
 			<groupId>${project.groupId}</groupId>

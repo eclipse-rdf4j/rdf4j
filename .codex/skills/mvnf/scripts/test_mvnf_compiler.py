@@ -49,6 +49,15 @@ class PrepareTestOutputsTest(unittest.TestCase):
         for name in self.retained:
             self.assertTrue((self.build / name).is_file(), name)
 
+    def test_focused_cleanup_leaves_ordinary_bytecode_untouched(self):
+        partial = self.build / "test-classes-focus/Stale.class"
+        partial.parent.mkdir()
+        partial.touch()
+        prepare_test_outputs(self.root, "module", self.build, tests_changed=True, focused=True)
+        self.assertFalse(partial.exists())
+        self.assertTrue((self.build / "test-classes/DeletedTest.class").exists())
+        self.assertFalse((self.build / self.generated[-1]).exists())
+
     def test_refuses_mismatched_or_unowned_directory(self) -> None:
         for path in (self.build.with_name("2"), self.root / "module/target", self.root.parent):
             with self.subTest(path=path), self.assertRaises(MavenWorkspaceError):

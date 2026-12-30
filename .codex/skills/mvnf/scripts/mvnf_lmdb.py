@@ -174,10 +174,11 @@ class EmptySelection(MavenWorkspaceError):
 
 
 def verified_tests(log: Path, build: Path, profile: Lifecycle, *, selector: str, direct: bool, named: bool,
-                   failed: bool = False, require_clean: bool = False) -> int | None:
+                   failed: bool = False, require_clean: bool = False,
+                   focused: bool = False) -> int | None:
     """Validate the requested outcome and return executed tests, or None if the evidence is incomplete."""
     try:
-        if not (build / "test-classes").is_dir():
+        if not (build / ("test-classes-focus" if focused else "test-classes")).is_dir():
             return None
         if named and not any((build / "test-agents").glob("mockito-core-*.jar")):
             return None

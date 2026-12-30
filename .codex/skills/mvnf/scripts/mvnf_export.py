@@ -44,6 +44,9 @@ def _invocation(logs: Path, workspace: str) -> tuple[str, str]:
 
     _require(option("--workspace", workspace) == workspace and option("--module", _MODULE) == _MODULE)
     threads = ws.validate_threads(option("--threads", "1"))
+    if args[:2] == [_MODULE, "--batch"] and len(args) >= 4:
+        from mvnf import _batch_selector
+        return threads, _batch_selector(args[2:])
     if args[:2] == [_MODULE, "--"] and len(args) == 4:
         skip, tests = sorted(args[2:])
         _require(skip in ("-DskipITs", "-DskipITs=true") and tests.startswith("-Dtest=") and tests[7:])

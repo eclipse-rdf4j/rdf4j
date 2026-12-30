@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -288,9 +289,7 @@ class LmdbJoinedNeedlePayloadTest {
 				var b = vf.createIRI("urn:b");
 				var shared = vf.createLiteral("Helmet Quartz", "en");
 				c.begin();
-				for (int i = 0; i < 262144; i++) {
-					c.add(vf.createIRI("urn:s" + (i % 4096)), label, vf.createLiteral(i + "ordinary", "en"));
-				}
+				NeedlePostingFixture.addOrdinaryLabels(c, label);
 				c.add(a, label, shared);
 				c.add(a, label, shared, graph);
 				c.add(b, label, shared);
@@ -514,16 +513,18 @@ class LmdbJoinedNeedlePayloadTest {
 		var select = actual.prepareTupleQuery("SELECT *" + where);
 		var count = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
 		long before = NativeExpressionDomain.EVALUATIONS.get();
+		int oracleCount;
 		try (var a = select.evaluate(); var b = generic.prepareTupleQuery("SELECT *" + where).evaluate()) {
-			assertThat(QueryResults.asList(a)).as(patterns)
-					.hasSize(expected)
-					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			var rows = QueryResults.asList(a);
+			var oracle = QueryResults.asList(b);
+			assertThat(rows).as(patterns).hasSize(expected).containsExactlyInAnyOrderElementsOf(oracle);
+			// The ungrouped COUNT(*) covers exactly this bag, including duplicate and partially bound rows.
+			oracleCount = oracle.size();
 		}
 		long middle = NativeExpressionDomain.EVALUATIONS.get();
-		try (var a = count.evaluate();
-				var b = generic.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where).evaluate()) {
+		try (var a = count.evaluate()) {
 			assertThat(QueryResults.asList(a)).as(patterns)
-					.containsExactlyElementsOf(QueryResults.asList(b))
+					.containsExactly(new ListBindingSet(List.of("n"), Values.literal(BigInteger.valueOf(oracleCount))))
 					.singleElement()
 					.satisfies(row -> assertThat(row.getValue("n").stringValue())
 							.isEqualTo(Integer.toString(expected)));

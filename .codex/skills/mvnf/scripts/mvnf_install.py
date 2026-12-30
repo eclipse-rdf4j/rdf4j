@@ -178,7 +178,9 @@ def _check_activation_inputs(model: ET.Element, path: Path, project: str | None 
         }:
             raise OSError(f"Unverified file activation in {path}")
     for name in model.findall(".//activation/property/name"):
-        if (name.text or "").strip().lstrip("!") in {"test", "it.test", "rdf4j.test.tmpRoot"}:
+        if (name.text or "").strip().lstrip("!") in {
+                "test", "it.test", "rdf4j.test.tmpRoot", "rdf4j.lmdb.testIncludes", "rdf4j.lmdb.testOutput",
+                "rdf4j.mvnf.skipTestCompile"}:
             raise OSError(f"Selector-dependent activation in {path}")
 
 
@@ -340,7 +342,8 @@ def _context(root: Path, module: str, install: list[str], verify: list[str], ver
         files.extend(home / n for n in jdk_files)
         profiles.append((str(home), (home / "legal/jdk.incubator.vector").exists()))
     for name in ("mvnf.py", "maven_workspace.py", "mvnf_install.py", "mvnf_compiler.py",
-                 "mvnf_dependencies.py", "mvnf_shared.py", "mvnf_lmdb.py"):
+                 "mvnf_dependencies.py", "mvnf_shared.py", "mvnf_lmdb.py", "mvnf_preflight.py",
+                 "mvnf_focus.py", "mvnf_runtime.py"):
         files.append(Path(__file__).with_name(name))
     inputs = [(str(p), _stamp(p)) for p in files if p.exists() or p.is_symlink()]
     # A named run reads the base repository and writes its own head. An ordinary
@@ -886,12 +889,18 @@ def verify_install(choice: BuildChoice, root: Path, paths: WorkspacePaths | None
             changed = frozenset(name for name in before.keys() | keys.keys() if before.get(name) != keys.get(name))
             # A resource or class added and removed during install leaves no
             # file stamp. Only tolerate directory changes explained by visible
-            # edits to projects independently proven unrelated below.
+            # edits that cannot affect the installed dependency closure.
             parents = {str(parent) for name in changed for parent in (root / name).parents}
             unseen = any(prior_dirs.get(d) != directories.get(d)
                          for d in (prior_dirs.keys() | directories.keys()) - parents)
+            # The normal offline prerequisite install excludes the selected module.
+            # A visible Java edit there can invalidate its entire target without
+            # invalidating upstream JARs. Reverted edits remain ambiguous.
+            local = (name for name in changed if name.startswith(module + "/"))
+            java = (module + "/src/main/java/", module + "/src/test/java/")
             if (unseen or not changed or not _independent_install(choice, root, paths, module, verify, retry)
-                    or any(name.startswith(module + "/") for name in changed)
+                    or any(verify[:1] != ["mvn"] or not name.startswith(java) or not name.endswith(".java")
+                           or choice.sources.get(name) == sources.get(name) for name in local)
                     or selective_install_flags(root, module, changed) != ()):
                 print("[mvnf] Build inputs changed during this run. No install receipt saved.")
                 return
