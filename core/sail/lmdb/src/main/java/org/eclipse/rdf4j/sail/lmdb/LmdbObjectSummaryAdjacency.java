@@ -366,9 +366,24 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		case PREFIX -> LmdbGroupFeatures.PREFIX;
 		case SUFFIX -> LmdbGroupFeatures.SUFFIX;
 		};
-		return (page, limit) -> {
-			long physical = physicalPage(page, limit);
-			return physical < 0 || physical >= facts.pages ? 0 : facts.featureGap((int) physical, limit, index, bit);
+		return new GroupProbe() {
+			@Override
+			public int gap(long page, int limit) {
+				long physical = physicalPage(page, limit);
+				return physical < 0 || physical >= facts.pages ? 0
+						: facts.featureGap((int) physical, limit, index, bit);
+			}
+
+			@Override
+			public boolean excludesPage(AdjacencyPageCursor cursor) {
+				var keys = maskKeys();
+				if (keys == null || !(cursor instanceof LmdbDirectNativeAdjacency.DirectPageCursor direct)) {
+					return false;
+				}
+				// A whole base page is already physical. Partial and replacement pages require the residual.
+				long page = direct.lexicalPage(LmdbObjectSummaryAdjacency.this, keys);
+				return page >= 0 && page < facts.pages && facts.featureGap((int) page, 1, index, bit) > 0;
+			}
 		};
 	}
 

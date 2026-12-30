@@ -1167,7 +1167,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		var choices = LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]);
 		if (choices == null && hook.folded == null) {
-			return null;
+			var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
+			if (predicate == null || !(predicate.test() instanceof LmdbNativePagePredicate.Language
+					|| predicate.test() instanceof LmdbNativePagePredicate.DatatypeEquality)) {
+				return null;
+			}
+			return new LmdbNativeLexicalCandidates.WildcardCandidates(view, predicate.test(), scratch);
 		}
 		var program = new LmdbNativeLexicalCandidates.WildcardCandidates(view, choices, scratch, memory, sharedPosting);
 		return program.bindFolded(hook.source.filter, hook.argSlots[0], hook.folded) || choices != null ? program

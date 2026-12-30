@@ -1755,6 +1755,12 @@ public interface NativeLmdbQuerySource {
 		@FunctionalInterface
 		interface GroupProbe {
 			int gap(long page, int limit);
+
+			/** Wildcard windows need the positioned page. A local ordinal cannot certify its plane coordinates. */
+			@InternalUseOnly
+			default boolean excludesPage(AdjacencyPageCursor cursor) {
+				return false;
+			}
 		}
 
 		/** Compile one necessary condition against this pinned incoming view. Missing proofs keep the page. */

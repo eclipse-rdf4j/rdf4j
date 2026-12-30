@@ -1649,7 +1649,7 @@ final class LmdbNativeFactorizedRows {
 					}
 					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.open(pattern, filters[0], row);
 					if (postingFilter != null) {
-						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+						postingOpened(row);
 					} else {
 						// Leave the learned and posting routes first choice. Only a sustained
 						// run of actual probes can justify a second, independent incoming cursor.
@@ -1694,7 +1694,21 @@ final class LmdbNativeFactorizedRows {
 			postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern, filters[0], row, rows);
 			if (postingFilter != null) {
 				probesBeforeFilter = 0;
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+				postingOpened(row);
+			}
+		}
+
+		private void postingOpened(RowState row) throws IOException {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+			// A gram hit can be an infix. Probe the endpoint only for survivors, using the
+			// original single-slot filter. Leave learned membership and bounded demand alone.
+			if (membership != null || row.remainingDemand().bounded()) {
+				return;
+			}
+			var filter = LmdbNativeStructuralFilter.incomingFilter(pattern, filters[0], row);
+			var op = filter == null ? null : filter.pageOperation();
+			if (op != null && (op.startsNeedle() != null || op.rawSuffix() != null)) {
+				coldMembership = MembershipFilter.openExclusions(pattern.p.constant, pattern.o.slot, filters[0], row);
 			}
 		}
 
