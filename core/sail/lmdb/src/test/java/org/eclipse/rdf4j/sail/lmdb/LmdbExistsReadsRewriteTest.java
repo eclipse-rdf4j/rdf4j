@@ -208,6 +208,9 @@ class LmdbExistsReadsRewriteTest {
 	/** ?k comes from a VALUES and one pattern, and the counted ?s also from the other patterns. */
 	private static List<Expected> countsOfAFiniteMembership() {
 		String body = "VALUES ?k { ex:one ex:seven } ?s ?p ?k . ?s ex:uses ?p . ?s ex:num ?x FILTER ";
+		// The sub-select does not get the ?k beside it, so a filter that reads ?k and ?x stays above the join.
+		String above = "VALUES ?k { ex:one ex:seven } ?s ?p ?k . ?s ex:uses ?p . "
+				+ "{ SELECT ?s ?x { ?s ex:num ?x } } FILTER ";
 		return Stream.of(
 				Map.entry(body + "EXISTS { VALUES (?k ?x) { (ex:seven ex:n1) } }", 1),
 				Map.entry(body + "NOT EXISTS { VALUES (?k ?x) { (ex:one ex:n1) } }", 1),
@@ -215,20 +218,39 @@ class LmdbExistsReadsRewriteTest {
 				Map.entry(body + "EXISTS { ?s ex:num ?x VALUES ?k { ex:seven } }", 1),
 				Map.entry(body + "EXISTS { SELECT DISTINCT ?k ?x { VALUES (?k ?x) { (ex:seven ex:n1) } } }", 1),
 				Map.entry(body + "EXISTS { VALUES ?k { ex:seven } }", 1),
+				Map.entry(above + "EXISTS { VALUES (?k ?x) { (ex:seven ex:n1) } }", 1),
+				Map.entry(above + "NOT EXISTS { VALUES (?k ?x) { (ex:one ex:n1) } }", 1),
+				Map.entry(above + "EXISTS { VALUES ?x { ex:n1 } }", 2),
 				Map.entry(body + "EXISTS { VALUES ?x { ex:n1 } }", 2))
 				.map(count -> new Expected("SELECT (COUNT(DISTINCT ?s) AS ?n) { " + count.getKey() + " }",
 						"n=" + count.getValue()))
 				.toList();
 	}
 
-	/** The EXISTS names ?n, the count of the sub-select. A nested group does not have its value. */
+	/** The EXISTS names ?n, a column of the sub-select. A nested group does not have its value. */
 	private static List<Expected> groupsOverACountingSubSelect() {
 		String sub = "{ SELECT ?c (COUNT(?i) AS ?n) { ?i ex:type ?c } GROUP BY ?c } ";
 		String rest = "?s ex:type ?c . ";
 		String select = "SELECT ?c ?n ?o (COUNT(*) AS ?m) { ";
 		String group = " } GROUP BY ?c ?n ?o";
 		String two = "EXISTS { VALUES ?n { 2 } }";
+		// These columns are known to have a value, so a filter that reads one can stand on the last pattern.
+		String text = "{ SELECT ?c (STR(?c) AS ?n) { ?i ex:type ?c FILTER(isIRI(?c)) } GROUP BY ?c } ";
+		String constant = "{ SELECT ?c ('one' AS ?n) { ?i ex:type ?c } GROUP BY ?c } ";
+		String textOfA = "EXISTS { VALUES (?n ?o) { ('" + NS + "A' ex:v) } }";
 		return List.of(
+				new Expected(select + text + rest + "?s ex:val ?o FILTER NOT " + textOfA + group, "c=B m=1 n=B o=v"),
+				new Expected(select + text + rest + "?s ex:val ?o FILTER(" + textOfA + " || ?o = ex:none)" + group,
+						"c=A m=2 n=A o=v"),
+				new Expected(select + constant + rest
+						+ "?s ex:val ?o FILTER NOT EXISTS { VALUES (?n ?o) { ('two' ex:v) } }" + group,
+						"c=A m=2 n=one o=v", "c=B m=1 n=one o=v"),
+				new Expected("SELECT ?c ?n (SUM(IF(" + two + ", 1, 0)) AS ?m) { " + sub + rest + "} GROUP BY ?c ?n",
+						"c=A m=2 n=2", "c=B m=0 n=1"),
+				new Expected("SELECT ?c ?n (SUM(IF(EXISTS { VALUES ?s { ex:t1 } }, 1, 0)) AS ?m) { " + sub + rest
+						+ "} GROUP BY ?c ?n", "c=A m=1 n=2", "c=B m=0 n=1"),
+				new Expected(select + sub + rest + "OPTIONAL { ?s ex:val ?o FILTER " + two + " }" + group,
+						"c=A m=2 n=2 o=v", "c=B m=1 n=1"),
 				new Expected(select + sub + rest + "?s ex:val ?o FILTER " + two + group, "c=A m=2 n=2 o=v"),
 				new Expected(select + sub + rest + "?s ex:val ?o FILTER NOT " + two + group, "c=B m=1 n=1 o=v"),
 				new Expected(select + sub + rest + "?s ex:val ?o FILTER EXISTS { VALUES (?n ?o) { (2 ex:v) } }"

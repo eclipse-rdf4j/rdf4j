@@ -51,7 +51,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.RewriteSafe
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
-import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
  * Applies catalog idempotence rewrites only where SPARQL bag multiplicity is already irrelevant.
@@ -266,8 +265,13 @@ final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 				return tupleExpr;
 			}
 			if (tupleExpr instanceof Filter filter) {
+				Set<String> reads = LmdbJoinPlanSupport.expressionReads(filter.getCondition());
+				if (reads == null) {
+					// An EXISTS here can read the variable that the rewrite would drop.
+					return tupleExpr;
+				}
 				Set<String> requiredBindings = new LinkedHashSet<>(enclosingFilterBindings);
-				requiredBindings.addAll(VarNameCollector.process(filter.getCondition()));
+				requiredBindings.addAll(reads);
 				TupleExpr rewrittenArg = rewriteFiniteMembershipAsSemiFilter(filter.getArg(), duplicateKeyVars,
 						requiredBindings);
 				if (rewrittenArg != filter.getArg()) {

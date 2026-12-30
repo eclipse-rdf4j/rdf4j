@@ -44,9 +44,16 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /** The rewrites that the LMDB pipeline makes before the plan search, where an EXISTS names a variable without a Var. */
 class LmdbExistsReadsOptimizerTest {
+	/** The sub-select does not get the ?k beside it, so a filter that reads ?k and ?x stays above the join. */
+	private static final String MEMBERSHIP_BELOW_A_FILTER = "SELECT (COUNT(DISTINCT ?s) AS ?n) { "
+			+ "VALUES ?k { ex:one ex:seven } ?s ?p ?k . ?s ex:uses ?p . { SELECT ?s ?x { ?s ex:num ?x } } FILTER ";
 	private static final String MEMBERSHIP = "SELECT (COUNT(DISTINCT ?s) AS ?n) { VALUES ?k { ex:one ex:seven } "
 			+ "?s ?p ?k . ?s ex:uses ?p . ?s ex:num ?x FILTER ";
 	private static final String COUNTED = "{ SELECT ?c (COUNT(?i) AS ?n) { ?i ex:type ?c } GROUP BY ?c } ";
+	/** STR of an IRI always has a value. */
+	private static final String TEXT = "{ SELECT ?c (STR(?c) AS ?n) { ?i ex:type ?c FILTER(isIRI(?c)) } "
+			+ "GROUP BY ?c } ";
+	private static final String CONSTANT = "{ SELECT ?c ('one' AS ?n) { ?i ex:type ?c } GROUP BY ?c } ";
 
 	@ParameterizedTest
 	@ValueSource(strings = {
@@ -64,6 +71,23 @@ class LmdbExistsReadsOptimizerTest {
 			"(?x != ex:n2)" })
 	void aMembershipBecomesAnExistsIfNothingReadsItsVariable(String condition) {
 		QueryRoot root = optimizeBeforeSearch(MEMBERSHIP + condition + " }", false);
+		assertThat(membershipIsAnExists(root)).as(root::toString).isTrue();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"EXISTS { VALUES (?k ?x) { (ex:seven ex:n1) } }",
+			"NOT EXISTS { VALUES (?k ?x) { (ex:one ex:n1) } }",
+			"EXISTS { SELECT DISTINCT ?k ?x { VALUES (?k ?x) { (ex:seven ex:n1) } } }" })
+	void aMembershipStaysAJoinIfAnExistsAboveTheJoinReadsItsVariable(String condition) {
+		QueryRoot root = optimizeBeforeSearch(MEMBERSHIP_BELOW_A_FILTER + condition + " }", false);
+		assertThat(membershipIsAnExists(root)).as(root::toString).isFalse();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "EXISTS { VALUES ?x { ex:n1 } }", "EXISTS { VALUES (?x ?s) { (ex:n1 ex:a) } }" })
+	void aMembershipBecomesAnExistsIfTheFilterAboveTheJoinDoesNotReadItsVariable(String condition) {
+		QueryRoot root = optimizeBeforeSearch(MEMBERSHIP_BELOW_A_FILTER + condition + " }", false);
 		assertThat(membershipIsAnExists(root)).as(root::toString).isTrue();
 	}
 
@@ -106,8 +130,54 @@ class LmdbExistsReadsOptimizerTest {
 		assertThat(groupIsBelowTheJoin(root)).as(root::toString).isTrue();
 	}
 
+	/** ?n is known to have a value, so the filter moves to the last pattern and gets ?n from the other side. */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"NOT EXISTS { VALUES (?n ?o) { ('urn:exists-reads:A' ex:v) } }",
+			"(EXISTS { VALUES (?n ?o) { ('urn:exists-reads:A' ex:v) } } || ?o = ex:none)" })
+	void aGroupStaysAboveTheColumnThatAnExistsOnAnotherOperandReads(String condition) {
+		for (String sub : List.of(TEXT, CONSTANT)) {
+			QueryRoot root = optimizeBeforeSearch(grouped(sub, "?s ex:val ?o FILTER " + condition), true);
+			assertThat(all(root, Filter.class)).as(root::toString)
+					.anyMatch(filter -> filter.getRequiredInputBindingNames().contains("n"));
+			assertThat(groupIsBelowTheJoin(root)).as(root::toString).isFalse();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "NOT EXISTS { VALUES (?x ?o) { ('urn:exists-reads:A' ex:v) } }", "(?o != ex:none)" })
+	void aGroupGoesBelowTheJoinIfNothingReadsTheColumn(String condition) {
+		for (String sub : List.of(TEXT, CONSTANT)) {
+			QueryRoot root = optimizeBeforeSearch(grouped(sub, "?s ex:val ?o FILTER " + condition), true);
+			assertThat(groupIsBelowTheJoin(root)).as(root::toString).isTrue();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "EXISTS { VALUES ?n { 2 } }", "EXISTS { ?s ex:val ?o VALUES ?n { 2 } }",
+			"EXISTS { SELECT DISTINCT ?n { VALUES ?n { 2 } } }" })
+	void aGroupStaysAboveTheCountThatAnExistsInAnAggregateReads(String exists) {
+		QueryRoot root = optimizeBeforeSearch(summed(exists), true);
+		assertThat(groupIsBelowTheJoin(root)).as(root::toString).isFalse();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "EXISTS { VALUES ?s { ex:t1 } }", "EXISTS { ?s ex:val ?o }", "(?s = ex:t1)" })
+	void aGroupGoesBelowTheJoinIfItsAggregateDoesNotReadTheCount(String condition) {
+		QueryRoot root = optimizeBeforeSearch(summed(condition), true);
+		assertThat(groupIsBelowTheJoin(root)).as(root::toString).isTrue();
+	}
+
+	private static String summed(String condition) {
+		return "SELECT ?c ?n (SUM(IF(" + condition + ", 1, 0)) AS ?m) { " + COUNTED + "?s ex:type ?c } GROUP BY ?c ?n";
+	}
+
 	private static String grouped(String rest) {
-		return "SELECT ?c ?n ?o (COUNT(*) AS ?m) { " + COUNTED + "?s ex:type ?c . " + rest + " } GROUP BY ?c ?n ?o";
+		return grouped(COUNTED, rest);
+	}
+
+	private static String grouped(String sub, String rest) {
+		return "SELECT ?c ?n ?o (COUNT(*) AS ?m) { " + sub + "?s ex:type ?c . " + rest + " } GROUP BY ?c ?n ?o";
 	}
 
 	private static boolean groupIsBelowTheJoin(QueryRoot root) {
