@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
+import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
@@ -89,6 +90,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private SharedRows sharedRows;
 	private long optionalPredicate;
 	private boolean mandatoryLabel;
+	private boolean negatedWitness;
 	private int optionalRows;
 	private MembershipFilter.Scatter optionalScatter;
 	private MembershipFilter sharedExclusions;
@@ -432,23 +434,29 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		if (domainCount == 1 && kernel.pipeline.size() == 2
-				&& kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateDomain domain
-				&& kernel.pipeline.get(1) instanceof LmdbNativeKernelIr.LeftGroup group) {
-			bindOptionalFilter(kernel, domain, group, row);
-			return null;
+				&& kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateDomain domain) {
+			if (kernel.pipeline.get(1) instanceof LmdbNativeKernelIr.LeftGroup group) {
+				bindInnerFilter(kernel, domain, group.arm, row);
+				return null;
+			}
+			if (kernel.pipeline.get(1) instanceof LmdbNativeKernelIr.Exists witness && witness.negated) {
+				bindInnerFilter(kernel, domain, witness.pipeline, row);
+				negatedWitness = optionalPredicate > 0;
+				return null;
+			}
 		}
 		return restrictLexicalJoin(kernel, domainCount, probe, row, adjacencyRequests, filters, memory);
 	}
 
-	// The exclusion belongs to the inner filter alone. Restricting the driving domain would
-	// lose every subject whose OPTIONAL has no surviving label.
-	private void bindOptionalFilter(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelIr.EnumerateDomain domain,
-			LmdbNativeKernelIr.LeftGroup group, RowState row) {
-		if (!(kernel.terminal instanceof LmdbNativeKernelIr.Emit) || group.arm.size() != 2
-				|| !(group.arm.getFirst() instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()
+	// Restrict only the inner FILTER. Both OPTIONAL and a negated witness must
+	// preserve the driving row when no compatible label passes the expression.
+	private void bindInnerFilter(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelIr.EnumerateDomain domain,
+			List<LmdbNativeKernelIr.Node> arm, RowState row) {
+		if (!(kernel.terminal instanceof LmdbNativeKernelIr.Emit) || arm.size() != 2
+				|| !(arm.getFirst() instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()
 				|| probe.key.kind != LmdbNativeKernelIr.Operand.COL || probe.key.index != domain.col
 				|| probe.valueCol == domain.col || !adjacencyRequests[probe.adjacency].bySubject
-				|| !(group.arm.get(1) instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| !(arm.get(1) instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
 				|| filter.args[0].index != probe.valueCol || row.hashedExpressionDomains
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
@@ -499,6 +507,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					hook.source.filter, scratch);
 			if (sharedExclusions != null && scratch.remainingDemand().bounded()) {
 				optionalScatter = new MembershipFilter.Scatter();
+			} else if (sharedExclusions != null && negatedWitness) {
+				sharedExclusions.tinyPosting(scratch, predicate, hook.source.filter);
 			}
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
