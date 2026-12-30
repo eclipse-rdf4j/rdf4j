@@ -188,6 +188,10 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 				return ranks.covers(summary, keys.keyCount()) ? new DecodedPostingRuns(postings, ranks, null) : batches;
 			}
 		}
+		if (summary != null && summary.foldedRanks != null && !(batches instanceof LexicalPostingBatches)) {
+			return summary.foldedRanks.resolve(batches, this::checkOpen, rank -> rank < 0 ? NOT_FOUND : rank + 1,
+					checkpoint);
+		}
 		// Borrow only a complete immutable proof. The ordinary decoded mapper already handles affine keys.
 		var corrections = literalRanks(summary);
 		if (corrections == null) {

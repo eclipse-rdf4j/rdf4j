@@ -234,10 +234,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			var handles = domain.ordinalReferences();
 			long bound = predicate;
 			return id -> {
-				ensureOpen();
-				if (!baseOnly || baseKeys != domain || predicate != bound) {
-					throw new IllegalStateException("Posting lookup used after predicate rebind");
-				}
+				checkPostingBinding(domain, bound);
 				return postingHandle(handles, ranks.rank(id));
 			};
 		}
@@ -266,6 +263,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		};
 	}
 
+	private void checkPostingBinding(ImmutablePagedQuadCsfIndex.KeyDomain domain, long bound) {
+		ensureOpen();
+		if (!baseOnly || baseKeys != domain || predicate != bound) {
+			throw new IllegalStateException("Posting lookup used after predicate rebind");
+		}
+	}
+
 	private static long contiguousRank(long id, long first, int shift, long count) {
 		long delta = id - first;
 		long rank = delta >>> shift;
@@ -290,6 +294,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			}
 			// A segmented anchor can resolve each ID independently even without an ordered driver or cost.
 			var summary = lexicalPlane();
+			if (summary != null && summary.foldedRanks != null) {
+				var domain = baseKeys;
+				long bound = predicate;
+				var handles = domain.ordinalReferences();
+				return summary.foldedRanks.resolve(batches, () -> checkPostingBinding(domain, bound),
+						rank -> postingHandle(handles, rank), checkpoint);
+			}
 			if (summary != null && summary.changes == null && summary.characters != null
 					&& (summary.characters.literalRanks() != null || summary.characters.contiguousLiteralBase(
 							baseKeys.keyCount(), baseCsf.quadCount(basePredicateOrdinal, plane)) != 0)) {

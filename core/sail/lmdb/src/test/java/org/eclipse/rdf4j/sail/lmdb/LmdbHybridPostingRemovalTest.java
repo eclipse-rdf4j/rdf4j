@@ -12,10 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.util.HashSet;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -27,6 +30,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ResolvedLexicalBatches;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -45,6 +49,202 @@ class LmdbHybridPostingRemovalTest {
 	private static final Literal REMOVED = VF.createLiteral("helmet-withdrawn", "fr");
 	private static final Literal SURVIVOR = VF.createLiteral("helmet-kept", "en");
 	private static final Literal CONTROL = VF.createLiteral("helmet-control", "de");
+
+	@Test
+	void successiveMembershipFoldsTranslateSurvivorsAndCancelInverseEdits(@TempDir File directory) throws Exception {
+		seed(directory, 8192);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long predicate = backing.valueStore().getId(RDF.VALUE);
+			long removed = backing.valueStore().getId(REMOVED);
+			long inserted = backing.valueStore().getId(CONTROL);
+			long ordinal = base.bindPredicate(predicate);
+			var owner = base.eager(ordinal, PLANE_INCOMING_EXPLICIT).characters.compactPostings();
+			assertThat(owner).isNotNull();
+			direct.eagerFoldingForTest(false);
+			writer.begin();
+			writer.add(RDF.LIST, RDF.VALUE, CONTROL);
+			// Keep the dictionary identity live while this value leaves the tested predicate.
+			writer.add(RDF.LIST, RDF.REST, REMOVED);
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.consolidateNowForTest();
+			try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision());
+					var old = direct.adjacency(pin, predicate, false, true)) {
+				var pinned = LmdbLiteralPostingLookup.borrow(old);
+				assertThat(pinned).isNotNull();
+				for (int round = 0; round < 3; round++) {
+					switch (round) {
+					case 0 -> writer.remove(RDF.LIST, RDF.VALUE, REMOVED);
+					case 1 -> writer.remove(RDF.LIST, RDF.VALUE, CONTROL);
+					case 2 -> writer.add(RDF.LIST, RDF.VALUE, REMOVED);
+					}
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					direct.consolidateNowForTest();
+					var folded = direct.publishedStateForTest().base();
+					folded.awaitLexicalForTest();
+					var plane = folded.eager(ordinal, PLANE_INCOMING_EXPLICIT);
+					assertThat(LmdbLexicalChanges.postings(plane).compactPostings()).isSameAs(owner);
+					var domain = folded.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
+					try (var current = direct.acquire(folded.baseRevision());
+							var view = direct.adjacency(current, predicate, false, true)) {
+						var lookup = LmdbLiteralPostingLookup.borrow(view);
+						assertThat(lookup).as("composed rank table after edit %s", round).isNotNull();
+						assertThat(lookup.applyAsLong(removed)).isEqualTo(view.find(removed));
+						assertThat(lookup.applyAsLong(inserted)).isEqualTo(view.find(inserted));
+						for (long rank = 0; rank < domain.keyCount(); rank++) {
+							long id = domain.keyAt(rank);
+							assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
+						}
+					}
+					assertThat(pinned.applyAsLong(removed)).isEqualTo(old.find(removed));
+					assertThat(pinned.applyAsLong(inserted)).isEqualTo(old.find(inserted));
+				}
+				checkRows(writer, RDF.VALUE, true, REMOVED, SURVIVOR);
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void interleavedMembershipChangesMatchVisibleHandlesAfterEveryFold(@TempDir File directory) throws Exception {
+		seed(directory, 8192, 5000);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long predicate = backing.valueStore().getId(RDF.VALUE);
+			long ordinal = base.bindPredicate(predicate);
+			var owner = base.eager(ordinal, PLANE_INCOMING_EXPLICIT).characters.compactPostings();
+			assertThat(owner).isNotNull();
+			direct.eagerFoldingForTest(false);
+			var literals = new Literal[64];
+			var ids = new long[literals.length];
+			var present = new boolean[literals.length];
+			var touched = new boolean[literals.length];
+			for (int i = 0; i < literals.length; i++) {
+				present[i] = i % 2 == 0;
+				literals[i] = VF.createLiteral((present[i] ? "decoy-a-" : "decoy-b-") + i * 117,
+						present[i] ? "en" : "de");
+				ids[i] = backing.valueStore().getId(literals[i]);
+				assertThat(ids[i]).isPositive();
+			}
+			var random = new Random(6662);
+			for (int round = 0; round < 8; round++) {
+				writer.begin();
+				for (int i = 0; i < literals.length; i++) {
+					if (round == 0 && present[i]) {
+						writer.add(RDF.LIST, RDF.REST, literals[i]);
+					}
+					if (!random.nextBoolean()) {
+						continue;
+					}
+					if (present[i]) {
+						writer.remove(RDF.BAG, RDF.VALUE, literals[i]);
+					} else {
+						writer.add(RDF.BAG, RDF.VALUE, literals[i]);
+					}
+					touched[i] = true;
+					present[i] = !present[i];
+				}
+				writer.commit();
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				direct.consolidateNowForTest();
+				var folded = direct.publishedStateForTest().base();
+				folded.awaitLexicalForTest();
+				var plane = folded.eager(ordinal, PLANE_INCOMING_EXPLICIT);
+				assertThat(LmdbLexicalChanges.postings(plane).compactPostings()).isSameAs(owner);
+				var domain = folded.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
+				if (round == 7) {
+					long first = domain.keyAt(0);
+					long last = domain.keyAt(domain.keyCount() - 1);
+					for (int lifetime = 0; lifetime < 2; lifetime++) {
+						try (var pin = direct.acquire(folded.baseRevision());
+								var cold = direct.adjacency(pin, predicate, false, true)) {
+							for (int probe = 0; probe < 65536; probe++) {
+								assertThat(cold.find((probe & 1) == 0 ? first : last)).isPositive();
+							}
+						}
+					}
+					direct.awaitAdaptiveAccelerationForTest();
+				}
+				ResolvedLexicalBatches stream;
+				try (var pin = direct.acquire(folded.baseRevision());
+						var view = direct.adjacency(pin, predicate, false, true)) {
+					if (round == 7) {
+						assertThat(view).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+					}
+					var lookup = LmdbLiteralPostingLookup.borrow(view);
+					assertThat(lookup).as("round %s", round).isNotNull();
+					var batches = view.lexicalCandidateBatches("tundra", false, null);
+					assertThat(batches).isInstanceOf(ResolvedLexicalBatches.class);
+					stream = (ResolvedLexicalBatches) batches;
+					var seen = new HashSet<Long>();
+					long[] candidates = new long[4096];
+					long[] handles = new long[4096];
+					int visible = 0;
+					for (int n; (n = stream.readResolved(candidates, handles)) > 0;) {
+						assertThat(stream.hasResolvedHandles()).isTrue();
+						assertThat(stream.mergedHandles()).isZero();
+						for (int lane = 0; lane < n; lane++) {
+							assertThat(seen.add(candidates[lane])).isTrue();
+							assertThat(handles[lane]).isEqualTo(view.find(candidates[lane]));
+							if (handles[lane] != NativeAdjacency.NOT_FOUND) {
+								visible++;
+							}
+						}
+					}
+					int expectedVisible = 5000;
+					for (int i = 0; i < ids.length; i++) {
+						if (touched[i] && present[i]) {
+							expectedVisible++;
+						}
+					}
+					assertThat(visible).isEqualTo(expectedVisible);
+					for (int i = 0; i < ids.length; i++) {
+						long handle = lookup.applyAsLong(ids[i]);
+						assertThat(handle != NativeAdjacency.NOT_FOUND).isEqualTo(present[i]);
+						assertThat(handle).isEqualTo(view.find(ids[i]));
+					}
+					for (long rank = 0; rank < domain.keyCount(); rank++) {
+						long id = domain.keyAt(rank);
+						assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
+					}
+				}
+				assertThatThrownBy(() -> stream.readResolved(new long[4096], new long[4096]))
+						.isInstanceOf(IllegalStateException.class);
+			}
+			// The base contributes two hits. Every visible touched key is an unindexed
+			// correction and needs residual verification, even after inverse edits.
+			int residuals = 0;
+			for (int i = 0; i < ids.length; i++) {
+				if (touched[i] && present[i]) {
+					residuals++;
+				}
+			}
+			assertThat(residuals).isEqualTo(27);
+			checkRows(writer, RDF.VALUE, true, residuals, REMOVED, SURVIVOR);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void refusedSearchAllocationLeavesExactFoldAndPinnedReader(@TempDir File directory) throws Exception {
@@ -178,6 +378,11 @@ class LmdbHybridPostingRemovalTest {
 
 	private static void checkRows(RepositoryConnection writer, IRI predicate, boolean requirePosting,
 			Literal... expected) {
+		checkRows(writer, predicate, requirePosting, 0, expected);
+	}
+
+	private static void checkRows(RepositoryConnection writer, IRI predicate, boolean requirePosting, int residuals,
+			Literal... expected) {
 		var query = (SailTupleQuery) writer.prepareTupleQuery(
 				"SELECT ?o WHERE { ?s <" + predicate + "> ?o FILTER(CONTAINS(STR(?o), 'helmet')) }");
 		query.setIncludeInferred(false);
@@ -191,18 +396,26 @@ class LmdbHybridPostingRemovalTest {
 			assertThat(execution.toString()).as(predicate.stringValue())
 					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
 			var metrics = execution.toGenericPlanNode();
-			assertThat(metrics.getLongMetricActual("lexicalProbeRootsActual")).isEqualTo(expected.length);
-			assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(expected.length);
+			assertThat(metrics.getLongMetricActual("lexicalProbeRootsActual")).isEqualTo(expected.length + residuals);
+			assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual"))
+					.isEqualTo(expected.length + residuals);
 		}
 	}
 
 	private static void seed(File directory, int decoys) {
+		seed(directory, decoys, 0);
+	}
+
+	private static void seed(File directory, int decoys, int matches) {
 		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
 		try (var writer = seed.getConnection()) {
 			writer.begin();
 			writer.add(RDF.LIST, RDF.VALUE, REMOVED);
 			writer.add(RDF.BAG, RDF.VALUE, SURVIVOR);
 			writer.add(RDF.BAG, RDF.FIRST, CONTROL);
+			for (int i = 0; i < matches; i++) {
+				writer.add(RDF.BAG, RDF.VALUE, VF.createLiteral("tundra-" + i));
+			}
 			for (int i = 0; i < decoys; i++) {
 				writer.add(RDF.BAG, RDF.VALUE, VF.createLiteral("decoy-a-" + i, "en"));
 				writer.add(RDF.BAG, RDF.FIRST, VF.createLiteral("decoy-b-" + i, "de"));

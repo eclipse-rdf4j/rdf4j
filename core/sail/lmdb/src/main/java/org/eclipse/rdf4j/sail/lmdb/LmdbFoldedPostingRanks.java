@@ -12,8 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
+import java.util.function.LongUnaryOperator;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RowUpdateSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ResolvedLexicalBatches;
 
 /** One immutable displacement table over a retained compact posting owner. Never a lexical truth proof. */
 final class LmdbFoldedPostingRanks {
@@ -43,6 +46,33 @@ final class LmdbFoldedPostingRanks {
 		return original < 0 ? -1 : original + (at == -1 ? 0 : shifts[-at - 2]);
 	}
 
+	// Corrections and unchanged IDs share one lookup, but the output lanes no longer
+	// correspond to the original posting list. Never expose the original lane resolver.
+	ResolvedLexicalBatches resolve(ToIntFunction<long[]> source, Runnable checkBinding,
+			LongUnaryOperator handle, Runnable checkpoint) {
+		return new ResolvedLexicalBatches() {
+			@Override
+			public int applyAsInt(long[] ids) {
+				checkBinding.run();
+				return source.applyAsInt(ids);
+			}
+
+			@Override
+			public int readResolved(long[] ids, long[] handles) {
+				int count = applyAsInt(ids);
+				checkBinding.run();
+				for (int i = 0; i < count; i++) {
+					if (checkpoint != null && i > 0 && (i & 255) == 0) {
+						checkpoint.run();
+						checkBinding.run();
+					}
+					handles[i] = handle.applyAsLong(rank(ids[i]));
+				}
+				return count;
+			}
+		};
+	}
+
 	void close() {
 		charge.close();
 	}
@@ -58,9 +88,42 @@ final class LmdbFoldedPostingRanks {
 		shifts[used++] = shift;
 	}
 
+	// Both inputs contain only membership changes, sorted by unsigned ID. An ID in both
+	// must have returned to its original state. Newly inserted ranks already describe the
+	// destination. Older insertions move by the number of net new edits preceding them.
+	private void compose(LmdbFoldedPostingRanks previous) {
+		int next = previous.used;
+		int end = next + used;
+		System.arraycopy(edited, 0, edited, next, used);
+		System.arraycopy(ranks, 0, ranks, next, used);
+		int delta = 0;
+		int prior = 0;
+		used = 0;
+		shift = 0;
+		while (prior < previous.used || next < end) {
+			if (next == end || prior < previous.used && previous.edited[prior] < edited[next]) {
+				int rank = previous.ranks[prior];
+				edited[used] = previous.edited[prior++];
+				ranks[used] = rank < 0 ? -1 : rank + delta;
+			} else {
+				long id = edited[next];
+				int rank = ranks[next++];
+				delta += rank < 0 ? -1 : 1;
+				if (prior < previous.used && previous.edited[prior] == id) {
+					prior++;
+					continue;
+				}
+				edited[used] = id;
+				ranks[used] = rank;
+			}
+			shift += ranks[used] < 0 ? -1 : 1;
+			shifts[used++] = shift;
+		}
+	}
+
 	/** Private to one consolidation. Only transfer proofs after the matching summary has retained its owner. */
 	static final class Capture implements AutoCloseable {
-		private record Entry(int slot, LmdbFoldedPostingRanks table, Entry next) {
+		private record Entry(int slot, LmdbFoldedPostingRanks table, LmdbFoldedPostingRanks previous, Entry next) {
 		}
 
 		private final LmdbInMemoryAdjacencyIndex before;
@@ -83,11 +146,16 @@ final class LmdbFoldedPostingRanks {
 				partition = slot;
 				current = null;
 				var plane = before.eager(slot / 4, slot % 4);
-				if (plane == null || plane.changes != null || plane.characters == null) {
+				if (plane == null || plane.changes != null && plane.foldedRanks == null) {
 					return;
 				}
-				var owner = plane.characters.compactPostings();
-				if (owner == null || owner.rootCount() != before.keyDomain(slot / 4, slot % 4).keyCount()) {
+				var facts = LmdbLexicalChanges.postings(plane);
+				var owner = facts == null ? null : facts.compactPostings();
+				var previous = plane.foldedRanks;
+				if (owner == null || previous != null && previous.owner != owner
+						|| owner.rootCount() + (previous == null ? 0 : previous.shift) != before
+								.keyDomain(slot / 4, slot % 4)
+								.keyCount()) {
 					return;
 				}
 				int end = index + 1;
@@ -95,7 +163,7 @@ final class LmdbFoldedPostingRanks {
 						&& source.partitionAt(end) == slot) {
 					end++;
 				}
-				int count = end - index;
+				int count = end - index + (previous == null ? 0 : previous.used);
 				if (count > LmdbLexicalChanges.BATCH_SIZE || count > owner.rootCount()) {
 					return;
 				}
@@ -105,7 +173,7 @@ final class LmdbFoldedPostingRanks {
 				}
 				try {
 					current = new LmdbFoldedPostingRanks(owner, reservation, count);
-					head = new Entry(slot, current, head);
+					head = new Entry(slot, current, previous, head);
 				} catch (RuntimeException | Error failure) {
 					reservation.close();
 					throw failure;
@@ -121,6 +189,9 @@ final class LmdbFoldedPostingRanks {
 				int slot = entry.slot;
 				var plane = after.eager(slot / 4, slot % 4);
 				var table = entry.table;
+				if (entry.previous != null) {
+					table.compose(entry.previous);
+				}
 				if (plane != null && plane.changes != null && plane.foldedRanks == null
 						&& LmdbLexicalChanges.postings(plane).compactPostings() == table.owner
 						&& table.owner.rootCount() + table.shift == after.keyDomain(slot / 4, slot % 4).keyCount()) {
