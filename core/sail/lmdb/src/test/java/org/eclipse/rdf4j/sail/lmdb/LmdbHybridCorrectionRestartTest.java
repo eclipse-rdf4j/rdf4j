@@ -50,6 +50,7 @@ class LmdbHybridCorrectionRestartTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final Literal SURVIVOR = VF.createLiteral("helmet-survivor", "en");
 	private static final Literal LAST = VF.createLiteral("helmet-new", "fr");
+	private static final Literal REPLACEMENT = VF.createLiteral("Helmet-replacement", "no");
 
 	@Test
 	void largeCorrectionIndexSurvivesTwoCleanReopens(@TempDir File directory) throws Exception {
@@ -64,7 +65,8 @@ class LmdbHybridCorrectionRestartTest {
 	private static void checkReopens(File directory, boolean joined) throws Exception {
 		seed(directory, joined);
 		var image = directory.toPath().resolve("adjacency.snapshot");
-		for (int open = 0; open < 3; open++) {
+		int opens = joined ? 4 : 3;
+		for (int open = 0; open < opens; open++) {
 			var store = new LmdbStore(directory,
 					MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
 			var repo = new SailRepository(store);
@@ -114,12 +116,19 @@ class LmdbHybridCorrectionRestartTest {
 				assertThat(direct.memoryAccount().searchHeapRefusals()).as(phase).isZero();
 				assertThat(direct.memoryAccount().searchBudgetRefusals()).as(phase).isZero();
 				assertThat(plane.changes.exceptionCount()).as(phase).isEqualTo(ADDITIONS);
-				assertThat(plane.changes.contains(values.getId(LAST))).as(phase).isTrue();
-				checkRows(writer, phase, List.of(SURVIVOR, LAST));
-				checkRows(writer, phase + " union", List.of(SURVIVOR, LAST),
-						"CONTAINS(STR(?o), 'survivor') || CONTAINS(STR(?o), 'helmet-new')");
+				var latest = open == 3 ? REPLACEMENT : LAST;
+				assertThat(plane.changes.contains(values.getId(latest))).as(phase).isTrue();
+				if (open == 3) {
+					assertThat(writer.hasStatement(RDF.LIST, RDF.VALUE, LAST, false)).isFalse();
+					checkRows(writer, phase, List.of(SURVIVOR, REPLACEMENT),
+							"CONTAINS(LCASE(STR(?o)), 'helmet')");
+				} else {
+					checkRows(writer, phase, List.of(SURVIVOR, LAST));
+					checkRows(writer, phase + " union", List.of(SURVIVOR, LAST),
+							"CONTAINS(STR(?o), 'survivor') || CONTAINS(STR(?o), 'helmet-new')");
+				}
 				if (joined) {
-					checkJoinedRequests(writer, phase, LAST, 3);
+					checkJoinedRequests(writer, phase, latest, 3);
 				} else {
 					for (String route : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
 						checkWildcard(writer, phase, route);
@@ -237,7 +246,6 @@ class LmdbHybridCorrectionRestartTest {
 
 	private static void checkReplacement(SailRepository repo, RepositoryConnection writer,
 			LmdbDirectAdjacencyStore direct) throws Exception {
-		var replacement = VF.createLiteral("Helmet-replacement", "no");
 		direct.eagerFoldingForTest(false);
 		long revision = direct.publishedStateForTest().baseRevision();
 		try (var reader = repo.getConnection()) {
@@ -245,17 +253,22 @@ class LmdbHybridCorrectionRestartTest {
 			assertThat(reader.hasStatement(RDF.LIST, RDF.VALUE, LAST, false)).isTrue();
 			writer.begin();
 			writer.remove(RDF.LIST, RDF.VALUE, LAST);
-			writer.add(RDF.LIST, RDF.VALUE, replacement);
+			writer.add(RDF.LIST, RDF.VALUE, REPLACEMENT);
+			// Force a new checkpoint, rather than replaying the replacement on the next open.
+			for (int i = 1; i <= ADDITIONS - 2; i++) {
+				writer.add(RDF.SEQ, RDF.TYPE, VF.createLiteral("pending-" + i, "fr"));
+			}
 			writer.commit();
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision);
 			// At most two touched IDs per term. The old hit already belongs to the helmet list.
-			checkJoinedRequests(writer, "overlay", replacement, 8);
+			checkJoinedRequests(writer, "overlay", REPLACEMENT, 8);
 			checkJoinedRequests(reader, "pinned before fold", LAST, 3);
 			direct.consolidateNowForTest();
 			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision + 1);
-			checkJoinedRequests(writer, "refolded", replacement, 8);
+			checkJoinedRequests(writer, "refolded", REPLACEMENT, 3);
 			checkJoinedRequests(reader, "pinned after fold", LAST, 3);
+			assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS)).isTrue();
 			reader.rollback();
 		}
 	}
@@ -267,7 +280,9 @@ class LmdbHybridCorrectionRestartTest {
 		var count = (SailTupleQuery) writer.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
 		var grouped = (SailTupleQuery) writer.prepareTupleQuery("SELECT ?request (COUNT(*) AS ?n)" + where
 				+ " GROUP BY ?request");
-		var queries = List.of(select, count, grouped);
+		var distinct = (SailTupleQuery) writer.prepareTupleQuery("SELECT DISTINCT ?o" + where
+				+ " ORDER BY STR(?o) OFFSET 1 LIMIT 1");
+		var queries = List.of(select, count, grouped, distinct);
 		for (var query : queries) {
 			query.setIncludeInferred(false);
 			query.setLmdbResultCacheRequested(false);
@@ -291,6 +306,10 @@ class LmdbHybridCorrectionRestartTest {
 					.map(r -> List.of(r.getValue("request").stringValue(), r.getValue("n").stringValue()))
 					.toList()).containsExactlyInAnyOrder(List.of(RDF.BAG.stringValue(), "2"),
 							List.of(RDF.SEQ.stringValue(), "2"), List.of(RDF.LIST.stringValue(), "1"));
+		}
+		try (var rows = distinct.evaluate()) {
+			assertThat(rows.next().getValue("o")).isEqualTo(SURVIVOR);
+			assertThat(rows.hasNext()).isFalse();
 		}
 		for (var query : queries) {
 			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
