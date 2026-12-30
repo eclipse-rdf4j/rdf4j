@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -24,6 +25,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -92,10 +94,10 @@ class LmdbLatePostingChainTest {
 			String flags = "?s <urn:flag> ?f . ";
 			String shared = "?s <urn:second> ?o . ";
 			String labels = "?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'ford'))";
-			check(writer, reference, tags + flags + labels, 12, false);
-			check(writer, reference, tags + flags + "OPTIONAL { " + labels + " }", 13, true);
-			check(writer, reference, tags + shared + labels, 4, true);
-			check(writer, reference, tags + flags + shared + labels, 8, false);
+			check(writer, reference, tags + flags + labels, 12, "factorizedRows");
+			check(writer, reference, tags + flags + "OPTIONAL { " + labels + " }", 13, "irKernel");
+			check(writer, reference, tags + shared + labels, 4, "irKernel");
+			check(writer, reference, tags + flags + shared + labels, 8, "packedFtree(serial)");
 			// An outer binding must survive when the optional edge exists but the inner filter rejects it.
 			String nullable = "SELECT ?s ?o ?owner WHERE { " + tags + flags
 					+ "OPTIONAL { ?owner <urn:label> ?o FILTER(CONTAINS(STR(?o),'ford')) } }";
@@ -120,7 +122,7 @@ class LmdbLatePostingChainTest {
 	}
 
 	private static void check(RepositoryConnection writer, RepositoryConnection reference, String body,
-			int size, boolean automaticIr) {
+			int size, String automatic) throws Exception {
 		String text = "SELECT ?s ?t ?f ?o WHERE { " + body + " }";
 		var expected = reference.prepareTupleQuery(text);
 		expected.setIncludeInferred(false);
@@ -136,13 +138,25 @@ class LmdbLatePostingChainTest {
 					actual.setForcedLmdbExecutionStrategy(route);
 				}
 				String name = route + " " + body;
-				try (var rows = actual.evaluate()) {
+				var selected = new ArrayList<LmdbNativeDecisionTestAccess.Selected>();
+				try (var capture = LmdbNativeDecisionTestAccess.captureSelections(selected);
+						var rows = actual.evaluate()) {
 					assertThat(QueryResults.asList(rows)).as(name).containsExactlyInAnyOrderElementsOf(truth);
 				}
 				var report = actual.explain(Explanation.Level.Telemetry);
 				var root = report.toGenericPlanNode();
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).as(name).isEqualTo(before);
-				if (route.equals("auto") && !automaticIr) {
+				if (route.equals("auto") && !automatic.equals("irKernel")) {
+					assertThat(selected).as(name).anyMatch(s -> s.point().equals("ROW") && s.id().equals(automatic));
+					assertThat(work(root, "lexicalPostingFiltersActual")).as(name).isOne();
+					if (automatic.equals("factorizedRows")) {
+						assertThat(work(root, "lexicalPostingRejectsActual")).as(name).isEqualTo(DECOYS + 1);
+						assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(name).isEqualTo(3);
+					} else {
+						// The first 256 joint keys fund the screen. Two true matches survive it.
+						assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(name).isEqualTo(258);
+						assertThat(work(root, "lexicalPostingRejectsActual")).as(name).isEqualTo(DECOYS - 256);
+					}
 					continue;
 				}
 				String tier = route.endsWith("Interpreted") ? "Interpreted" : "Generated";

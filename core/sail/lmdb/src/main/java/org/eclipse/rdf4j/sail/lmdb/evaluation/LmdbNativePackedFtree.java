@@ -4326,6 +4326,10 @@ final class LmdbNativePackedFtree {
 					return 0;
 				}
 			}
+			// A large primary run can intersect a peer in very few IDs. Only price a posting
+			// after observing a full batch of distinct joint candidates for this parent.
+			final int sample = 256;
+			int remaining = primary.checkedPosting || node.filters.length != 1 ? -1 : sample;
 			int accepted = 0;
 			while (true) {
 				long target = runs[0].value;
@@ -4353,6 +4357,9 @@ final class LmdbNativePackedFtree {
 				long weight = 1L;
 				for (int i = 0; i < runCount; i++) {
 					weight = FactorizedTail.multiplyCounts(weight, runs[i].multiplicity);
+				}
+				if (remaining >= 0 && remaining-- == 0) {
+					primary.checkPosting(node, row, sample);
 				}
 				if (appendCandidate(chunk, node, parentLane, target, weight, unary)) {
 					accepted++;
@@ -5524,19 +5531,23 @@ final class LmdbNativePackedFtree {
 		// pinned predicate, so it survives parent changes. Every survivor still runs the filter.
 		private long bindPrimary(long parent, NodePlan node, RowState row) throws IOException {
 			long size = bind(parent);
-			if (size >= RUN_COPY_WINDOW && !checkedPosting) {
-				checkedPosting = true;
-				if (bySubject && pattern.o.slot == node.slot && node.directFilter == null
-						&& node.filters.length == 1 && node.filters[0].mask == (1L << node.slot)
-						&& node.constraintEdges.length == 0 && node.unary.length == 0 && node.witnesses.length == 0) {
-					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern,
-							node.filters[0].filter, row, RUN_COPY_WINDOW);
-					if (postingFilter != null) {
-						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
-					}
-				}
+			if (size >= RUN_COPY_WINDOW && !checkedPosting && node.constraintEdges.length == 0) {
+				checkPosting(node, row, RUN_COPY_WINDOW);
 			}
 			return size;
+		}
+
+		private void checkPosting(NodePlan node, RowState row, int probes) throws IOException {
+			checkedPosting = true;
+			if (bySubject && pattern.o.slot == node.slot && node.directFilter == null
+					&& node.filters.length == 1 && node.filters[0].mask == (1L << node.slot)
+					&& node.unary.length == 0 && node.witnesses.length == 0) {
+				postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern,
+						node.filters[0].filter, row, probes);
+				if (postingFilter != null) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+				}
+			}
 		}
 
 		void contextSpan(long offset, long size, ContextSpan target) {
