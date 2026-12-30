@@ -24,10 +24,86 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbGroupedPostingJoinTest {
+	@Test
+	void groupsBothTagsWithSelectiveAndBroadNestedLoops(@TempDir File directory) throws Exception {
+		var seed = new SailRepository(new LmdbStore(directory, config(false)));
+		try (var c = seed.getConnection()) {
+			var vf = c.getValueFactory();
+			var subject = vf.createIRI("urn:subject");
+			var label = vf.createIRI("urn:label");
+			c.begin();
+			for (int i = 0; i < 65536; i++) {
+				if (i == 4923 || i == 5000 || i == 56000 || i == 57000) {
+					c.commit();
+					c.begin();
+				}
+				String prefix = i < 4923 ? "ord" : i < 5000 ? "ford" : i < 56000 ? "for" : i < 57000 ? "ord" : "filler";
+				c.add(subject, label, vf.createLiteral(prefix + "-" + i, "en"));
+			}
+			c.add(subject, vf.createIRI("urn:tag"), vf.createIRI("urn:t0"));
+			c.add(subject, vf.createIRI("urn:tag"), vf.createIRI("urn:t1"));
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.applierStateForTest().base().awaitLexicalForTest();
+			long initial = LmdbQueryMemoryManager.process().usedBytes();
+			for (boolean broad : new boolean[] { false, true }) {
+				for (boolean forced : new boolean[] { false, true }) {
+					var query = (SailTupleQuery) c.prepareTupleQuery("""
+							SELECT ?t (COUNT(*) AS ?n) WHERE {
+							  ?s <urn:tag> ?t . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'%s'))
+							} GROUP BY ?t
+							""".formatted(broad ? "ord" : "ford"));
+					query.setIncludeInferred(false);
+					query.setLmdbResultCacheRequested(false);
+					if (forced) {
+						query.setForcedLmdbExecutionStrategy("nestedLoop");
+					}
+					var selected = new ArrayList<LmdbNativeDecisionTestAccess.Selected>();
+					int expected = broad ? 6000 : 77;
+					try (var capture = LmdbNativeDecisionTestAccess.captureSelections(selected);
+							var rows = query.evaluate()) {
+						assertThat(rows.stream()
+								.map(r -> r.getValue("t").stringValue() + "=" + r.getValue("n").stringValue())
+								.toList()).containsExactlyInAnyOrder("urn:t0=" + expected, "urn:t1=" + expected);
+					}
+					assertThat(selected).anyMatch(s -> s.point().equals("GROUP")
+							&& s.id().equals(forced ? "nestedLoop" : "structuralCount(serial)"));
+					var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					long evaluations = work(plan, "nativeRowTermDomainEvaluationsActual");
+					if (broad) {
+						assertThat(work(plan, "lexicalPostingFiltersActual")).isZero();
+						assertThat(evaluations + work(plan, "structuralCountPageNeighborsActual"))
+								.isGreaterThanOrEqualTo(expected);
+					} else if (forced) {
+						assertThat(evaluations).isBetween(1L, 217L);
+						assertThat(work(plan, "lexicalPostingFiltersActual")).isOne();
+						assertThat(work(plan, "lexicalPostingBatchSkipsActual")).isPositive();
+					} else {
+						assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(77);
+						assertThat(work(plan, "groupedPostingSubjectsActual")).isOne();
+						assertThat(evaluations).isEqualTo(77);
+					}
+					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initial);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	private static LmdbStoreConfig config(boolean enabled) {
 		return new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setInlineLiterals(false)
