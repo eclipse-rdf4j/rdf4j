@@ -718,6 +718,8 @@ class LmdbAdjacencySnapshotTest {
 			throws Exception {
 		create(directory);
 		var reference = LmdbSnapshotRedoProof.capture(directory.toPath());
+		var postings = directory.toPath().resolve("adjacency.snapshot.postings");
+		byte[] original = Files.readAllBytes(postings);
 		var first = fileIdentity(image(directory));
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
@@ -738,20 +740,28 @@ class LmdbAdjacencySnapshotTest {
 				direct.awaitCommitCleanupForTest();
 				direct.consolidateNowForTest();
 				assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
-				assertThat(ApplierStepping.awaitCondition(() -> !first.equals(fileIdentity(image(directory))), 10,
+				assertThat(ApplierStepping.awaitCondition(
+						() -> direct.checkpointIdleForTest() && !first.equals(fileIdentity(image(directory))), 10,
 						TimeUnit.SECONDS)).as("full refresh after reaching half the replay budget").isTrue();
 				assertThat(mapped.findLocalReference(ordinal, 1, oldObject)).isEqualTo(pinned);
 				try (var fresh = direct.acquire(backing.getTripleStore().getDataRevision())) {
 					assertThat(fresh.base().csfBase().findLocalReference(ordinal, 1, oldObject)).isZero();
 				}
 				assertSum(c, 8397655);
+				// The old clean reference remains in place until shutdown seals the new parent.
+				reference.assertUnchanged();
+				assertThat(Files.readAllBytes(postings)).isEqualTo(original);
 			}
 		} finally {
 			repo.shutDown();
 		}
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
-		reference.assertUnchanged();
+		// The unchanged posting payload now has metadata bound to the refreshed primary.
+		var refreshed = LmdbSnapshotRedoProof.capture(directory.toPath());
+		assertThat(refreshed.identity()).isNotNull().isNotEqualTo(reference.identity());
+		assertThat(refreshed.contents()).isNotEqualTo(reference.contents());
 		verifyOpen(directory, config(true), true, 12291, 8397655);
+		refreshed.assertUnchanged();
 	}
 
 	@Test
