@@ -127,7 +127,7 @@ class LmdbOwningTestStoreMetadataTest {
 			ValueStore unexpected = new ValueStore(directory.resolve("values").toFile(), persistedProperties, config());
 			unexpected.close();
 		}).isInstanceOf(IOException.class)
-				.hasMessage("Missing native ValueStore generation for existing LmdbStore format 8");
+				.hasMessage("Missing native ValueStore generation for existing LmdbStore format 10");
 		assertThat(LmdbCompatibilityFixtures.snapshot(directory)).isEqualTo(before);
 	}
 
@@ -183,7 +183,7 @@ class LmdbOwningTestStoreMetadataTest {
 	}
 
 	private static void assertCapabilities(LmdbStoreFormat format) {
-		assertThat(format.getVersion()).isEqualTo(8);
+		assertThat(format.getVersion()).isEqualTo(10);
 		assertThat(format.usesCanonicalIriEncoding()).isTrue();
 		assertThat(format.inlinesLiterals()).isFalse();
 		assertThat(format.usesOrderedNumericIds()).isTrue();

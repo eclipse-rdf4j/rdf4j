@@ -543,7 +543,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 	private RowCursor open(RowState row, NativeFilterLease filters) throws IOException {
 		if (singlePassRoot && LmdbNativeProbeDeadline.currentOrNull() == null) {
-			return new NativeSubqueryCursor(this, row, openSinglePass(row, null, filters), null);
+			return new NativeSubqueryCursor(this, row, openSinglePass(row, null, filters), null, false);
 		}
 		NativeLazyResultReplay state;
 		boolean ownsState = false;
@@ -574,12 +574,24 @@ final class NativeSubqueryPlan implements SlotPlan {
 			}
 		}
 		state.includeFeedback(filters == null ? NativeFilterLease.parentOf(row) : filters);
-		return new NativeSubqueryCursor(this, row, state.cursor(row.cancellation), ownsState ? state : null);
+		return new NativeSubqueryCursor(this, row, state.cursor(row.cancellation), state, ownsState);
 	}
 
 	/** Whether this boundary's solutions depend on the entry base only, never on the current outer row. */
 	boolean independentOfOuterRow() {
 		return frameInputSlots.length == 0 && privateGraphParameters.length == 0 && lateralStepFactory == null;
+	}
+
+	/** Keep the selected reader and its joins intact. Only the terminal projection is unobserved. */
+	boolean isUnorderedPatternSlice() {
+		if (!independentOfOuterRow() || !(step instanceof NativeRowsStep rows) || rows.distinct || rows.snapshotRows
+				|| rows.orderSlots.length != 0 || rows.limit < 0 || rows.optionalOnlyNames.length != 0) {
+			return false;
+		}
+		return rows.arg instanceof PatternPlan
+				|| rows.arg instanceof MultiJoinPlan join && join.filters.length == 0 && join.children.length == 2
+						&& join.children[0] instanceof PatternPlan left && join.children[1] instanceof PatternPlan right
+						&& (left.producedMask() & right.producedMask()) != 0;
 	}
 
 	/** Visible output variable names, parallel to {@link #outSlots()}. */
@@ -640,13 +652,13 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 	/** Adapt a producer with one owner to the same slot and binding checks as a shared reader. */
 	RowCursor openSinglePassRows(RowState row) {
-		return new NativeSubqueryCursor(this, row, openSinglePass(row, null), null);
+		return new NativeSubqueryCursor(this, row, openSinglePass(row, null), null, false);
 	}
 
 	RowCursor openSinglePassRowsWithParallelInput(RowState row) {
 		NativeExecutionContext owner = executionContext(row);
 		return new NativeSubqueryCursor(this, row,
-				openScoped(row, frameBindings(row, owner.queryBase()), null, null, null, true, null), null);
+				openScoped(row, frameBindings(row, owner.queryBase()), null, null, null, true, null), null, false);
 	}
 
 	private NativeLazyResultReplay frameFreeState(RowState row) {
@@ -929,21 +941,39 @@ final class NativeSubqueryPlan implements SlotPlan {
 		private final NativeSubqueryPlan plan;
 		private final RowState row;
 		private final NativeResultCursor solutions;
-		private final NativeLazyResultReplay ownedState;
+		private final NativeLazyResultReplay state;
+		private final boolean ownsState;
+		/** Finds the solutions that join with the row, once an earlier row has read all of them. */
+		private RowCursor keyed;
+		private boolean started;
 		private int activeMark = -1;
 
 		private NativeSubqueryCursor(NativeSubqueryPlan plan, RowState row, NativeResultCursor solutions,
-				NativeLazyResultReplay ownedState) {
+				NativeLazyResultReplay state, boolean ownsState) {
 			this.plan = plan;
 			this.row = row;
 			this.solutions = solutions;
-			this.ownedState = ownedState;
+			this.state = state;
+			this.ownsState = ownsState;
 		}
 
 		@Override
-		public boolean next() {
+		public boolean next() throws IOException {
 			release();
 			row.cancellation.check();
+			if (!started) {
+				started = true;
+				if (state != null && !ownsState
+						&& (row.boundMask() & plan.producedMask & ~plan.frameInputMask()) != 0L) {
+					NativeKeyedRows rows = state.keyedRows(plan, row);
+					keyed = rows == null ? null : rows.open(row);
+				}
+			}
+			if (keyed != null) {
+				boolean found = keyed.next();
+				row.cancellation.check();
+				return found;
+			}
 			NativeResultRow solution;
 			while ((solution = solutions.next()) != null) {
 				row.cancellation.check();
@@ -981,13 +1011,16 @@ final class NativeSubqueryPlan implements SlotPlan {
 		@Override
 		public void close() {
 			try {
+				if (keyed != null) {
+					keyed.close();
+				}
 				release();
 			} finally {
 				try {
 					solutions.close();
 				} finally {
-					if (ownedState != null) {
-						ownedState.close();
+					if (ownsState) {
+						state.close();
 					}
 				}
 			}

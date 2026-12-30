@@ -17,6 +17,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode.Argument;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode.BooleanAnd;
@@ -65,6 +66,9 @@ class FragmentPrimitivesTest {
 		ids.add(ValueIds.createId(ValueIds.T_LITERAL, 9));
 		ids.add(ValueIds.createId(ValueIds.T_INTEGER, 55)); // legacy zigzag integer: inline but not ordered
 		ids.add(ValueIds.createId(ValueIds.T_DECIMAL, 91));
+		ids.add(ValueIds.createId(ValueIds.T_FLOAT, 91));
+		ids.add(ValueIds.createCoreLiteralReferenceId(7, CoreDatatype.XSD.STRING));
+		ids.add(ValueIds.createCoreLiteralReferenceId(7, CoreDatatype.XSD.FLOAT));
 		ids.add(ValueIds.createId(ValueIds.T_DATE, 2023L | 5L << 13 | 14L << 17));
 		ids.add(ValueIds.createId(ValueIds.T_FLOAT, 5));
 		for (int typeBits : new int[] { 0, 1, 2, 4, 6, 8, 72 }) {

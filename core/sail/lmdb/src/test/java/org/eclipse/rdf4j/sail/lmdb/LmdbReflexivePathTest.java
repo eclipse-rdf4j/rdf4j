@@ -294,39 +294,28 @@ class LmdbReflexivePathTest {
 		var generic = new SailRepository(lmdb(dataDir.resolve("generic"), false));
 		var nativeEngine = new SailRepository(lmdb(dataDir.resolve("native"), true));
 		try {
-			// Every store applies the request value to a join fed by VALUES: with ?s supplied as :a, only the VALUES
-			// row for :a joins (the shared evaluation refuses a pattern whose caller-supplied variable conflicts with
-			// the row). No difference from MemoryStore is pinned any more: every case must agree with it.
-			String missing = "urn:ref:missing";
-			Map<String, List<String>> lmdbDifferences = Map.of();
-			Set<String> pinnedDifferencesSeen = new HashSet<>();
+			// Every store applies a value supplied for ?s to a join fed by VALUES: only the VALUES rows with that value
+			// join. Every combination of a query and a supplied value has to agree with the MemoryStore on both
+			// engines.
 			List<String> mismatches = new ArrayList<>();
 			for (String select : selects) {
-				for (Value supplied : new Value[] { null, source.a, source.lit, source.vf.createIRI(missing) }) {
+				for (Value supplied : new Value[] { null, source.a, source.lit,
+						source.vf.createIRI("urn:ref:missing") }) {
 					List<String> expected = rows(memory, select, supplied);
 					if (supplied == null && !select.contains("NOT EXISTS")) {
 						assertTrue(expected.size() > 0, select);
 					}
 					String key = select + " | ?s=" + supplied;
-					List<String> pinned = lmdbDifferences.get(key);
-					for (var engine : new Object[][] { { "generic", generic }, { "native", nativeEngine } }) {
-						List<String> actual = rows((SailRepository) engine[1], select, supplied);
-						if (pinned == null) {
-							if (!expected.equals(actual)) {
-								mismatches.add(engine[0] + " | " + key + "\n  memory: " + expected + "\n  lmdb:   "
-										+ actual);
-							}
-						} else {
-							pinnedDifferencesSeen.add(key);
-							if (!pinned.equals(actual) || pinned.equals(expected)) {
-								mismatches.add(engine[0] + ", pinned difference | " + key + "\n  memory: " + expected
-										+ "\n  pinned: " + pinned + "\n  lmdb:   " + actual);
-							}
-						}
+					List<String> actual = rows(generic, select, supplied);
+					if (!expected.equals(actual)) {
+						mismatches.add("generic | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
+					}
+					actual = rows(nativeEngine, select, supplied);
+					if (!expected.equals(actual)) {
+						mismatches.add("native | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
 					}
 				}
 			}
-			assertEquals(lmdbDifferences.keySet(), pinnedDifferencesSeen);
 			assertEquals(List.of(), mismatches);
 		} finally {
 			memory.shutDown();
@@ -342,7 +331,6 @@ class LmdbReflexivePathTest {
 	 */
 	@Test
 	void everyPipelineAgreesWithTheMemoryStore(@TempDir Path dataDir) {
-		String valuesBeforeOptionalStar = "SELECT ?s WHERE { VALUES ?s { :a :missing } OPTIONAL { ?s :p* ?s FILTER(isIRI(?s)) } }";
 		List<String> selects = List.of(
 				"SELECT ?s WHERE { ?s :p* ?s }",
 				"SELECT DISTINCT ?s WHERE { ?s :p* ?s }",
@@ -364,7 +352,7 @@ class LmdbReflexivePathTest {
 				"SELECT ?s WHERE { ?s :p* ?s FILTER(?s != :b) }",
 				"SELECT ?s ?x WHERE { ?x :q ?s OPTIONAL { ?s :p* ?s FILTER(isLiteral(?s)) } }",
 				"SELECT ?s WHERE { BIND(:a AS ?s) ?s :p* ?s }",
-				valuesBeforeOptionalStar);
+				"SELECT ?s WHERE { VALUES ?s { :a :missing } OPTIONAL { ?s :p* ?s FILTER(isIRI(?s)) } }");
 		// The same star path written with two query variables. ReflexiveStarPathOptimizer never touches it.
 		String namedEndpoints = "SELECT ?s WHERE { VALUES ?s { :a :missing } ?s :p* ?o FILTER sameTerm(?s, ?o) }";
 		var memory = new SailRepository(new MemoryStore());
@@ -401,7 +389,8 @@ class LmdbReflexivePathTest {
 			}
 			assertEquals(List.of(), mismatches);
 
-			// With distinct endpoint variables, the physical path still has to handle a store-absent seed.
+			// The control. With two query variables there is nothing for the rewrite to recognise, and the star path
+			// stays in every plan. It then starts from :missing, a term the store has no id for.
 			List<String> expected = rows(memory, namedEndpoints, null);
 			assertEquals(List.of("{s=urn:ref:a}"), expected);
 			for (Map.Entry<String, SailRepository> store : stores.entrySet()) {

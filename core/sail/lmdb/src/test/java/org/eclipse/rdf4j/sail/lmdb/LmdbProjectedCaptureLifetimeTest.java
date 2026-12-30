@@ -14,10 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -61,6 +63,42 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbProjectedCaptureLifetimeTest {
 	private static final String PLANNER_MODE = "rdf4j.optimizer.lmdb.cascades.mode";
 	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
+
+	@ParameterizedTest
+	@ValueSource(strings = { "empty", "namespace", "datatype", "language" })
+	void compactOutputRejectsTruncatedDictionaryRecords(String field, @TempDir Path directory) throws IOException {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true).setValueCacheSize(0);
+		var store = new ObservedStore(directory.toFile(), config);
+		var repository = new SailRepository(store);
+		var vf = SimpleValueFactory.getInstance();
+		Value object = field.equals("namespace") ? vf.createIRI("urn:capture:object")
+				: vf.createLiteral("dictionary payload");
+		long id;
+		try (var connection = repository.getConnection()) {
+			connection.add(vf.createIRI("urn:capture:subject"), vf.createIRI("urn:capture:property"), object);
+			id = store.values.getId(object);
+		} finally {
+			repository.shutDown();
+		}
+
+		byte[] truncated = switch (field) {
+		case "empty" -> new byte[0];
+		case "namespace" -> new byte[] { ValueStoreRecordCodec.URI_VALUE, (byte) 255 };
+		case "datatype" -> new byte[] { ValueStoreRecordCodec.LITERAL_VALUE, (byte) 255 };
+		case "language" -> new byte[] { ValueStoreRecordCodec.LITERAL_VALUE, 0 };
+		default -> throw new AssertionError(field);
+		};
+		LmdbCompatibilityFixtures.nativePut(directory, null, LmdbCompatibilityFixtures.idKey(id), truncated);
+		var reopened = new SailRepository(new LmdbStore(directory.toFile(), config));
+		try (var connection = reopened.getConnection();
+				var rows = connection.prepareTupleQuery("SELECT ?o WHERE { ?s <urn:capture:property> ?o }")
+						.evaluate()) {
+			((Utf8BindingSet.Source) rows).enableUtf8Results();
+			assertThrows(BufferUnderflowException.class, rows::next);
+		} finally {
+			reopened.shutDown();
+		}
+	}
 
 	/**
 	 * The default search stops on the clock after a few milliseconds for so short a query. How many alternatives it
@@ -107,6 +145,8 @@ class LmdbProjectedCaptureLifetimeTest {
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 20, TimeUnit.SECONDS);
 			store.values.recordReader = Thread.currentThread();
 			store.values.watchedId = store.values.getId(object);
+			// Exercise lexical index reads of the watched ID before measuring synchronous UTF-8 capture.
+			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
 			for (int attempt = 0; attempt < 2; attempt++) {
 				try (var rows = query.evaluate()) {
 					((Utf8BindingSet.Source) rows).enableUtf8Results();

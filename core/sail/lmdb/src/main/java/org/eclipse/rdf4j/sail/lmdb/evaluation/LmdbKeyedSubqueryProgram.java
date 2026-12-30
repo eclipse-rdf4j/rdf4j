@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbSubqueryKeyShapes;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 
@@ -42,7 +43,7 @@ public record LmdbKeyedSubqueryProgram(String key, List<String> outputs, String 
 	}
 
 	public static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.keyedSubqueryJoin.enabled"));
+		return LmdbRuntimeProperties.active().keyedSubqueryJoinEnabled();
 	}
 
 	static int settings() {

@@ -77,6 +77,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.NativeExecutionObservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregatePlanner.NativeHavingStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -105,7 +106,7 @@ final class NativeRootPipeline {
 	}
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_FLAG));
+		return LmdbRuntimeProperties.active().rootPipelineEnabled();
 	}
 
 	record Compiled(QueryEvaluationStep step, Set<ExtensionElem> semanticAssignments) {
@@ -113,7 +114,7 @@ final class NativeRootPipeline {
 
 	static Compiled tryCompile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped,
-			boolean substitutedEntry) {
+			Set<String> inheritedRowNames, boolean substitutedEntry) {
 		TupleExpr node = expr;
 		if (node instanceof QueryRoot) {
 			node = ((QueryRoot) node).getArg();
@@ -142,6 +143,7 @@ final class NativeRootPipeline {
 
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 		planner.rootEvaluationScoped = rootEvaluationScoped;
+		planner.inheritedRowNames = inheritedRowNames;
 		planner.substitutedEntry = substitutedEntry;
 		planner.terminalResultGroup = rootEvaluationScoped ? LmdbNativeAggregateCompiler.terminalResultGroup(expr)
 				: null;

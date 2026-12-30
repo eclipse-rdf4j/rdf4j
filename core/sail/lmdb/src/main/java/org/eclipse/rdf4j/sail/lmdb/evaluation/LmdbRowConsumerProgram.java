@@ -140,7 +140,7 @@ public record LmdbRowConsumerProgram(List<String> columns, double rows, String e
 		// The compiler's existing lexical OPTIONAL proof visits the enclosing expression for each optional boundary.
 		return optional == 0L || work.test(nodes * (2L + 3L * optional))
 				&& memory.test(1024L + nodes * 128L)
-				&& LmdbNativeAggregatePlannerBase.wellDesignedOptionalOnlyNames(input) != null;
+				&& LmdbNativeAggregatePlannerBase.optionalsWellDesigned(input);
 	}
 
 	public double modeledNanos() {

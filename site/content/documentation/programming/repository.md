@@ -699,6 +699,8 @@ try (RepositoryConnection con = repo.getConnection()){
 }
 ```
 
+If the query has a `VALUES` clause for the variable, only the rows with the bound value or `UNDEF` match. With `?p` bound to `:c`, `VALUES ?p { :a :b }` gives no rows, so a query that requires it returns nothing and an update changes nothing.
+
 The values with which you perform the `setBinding` operation of course do not necessarily have to come from a previous query result (as they do in the above example). As also shown in [The RDF Model API documentation](/documentation/programming/model/#creating-new-building-blocks-the-values-and-statements-factory-methods), you can create your own value objects. You can use this functionality to, for example, query for a particular keyword that is given by user input:
 
 ```java
@@ -723,6 +725,8 @@ keywordQuery.setBinding("keyword", literal(keyword));
 // We then evaluate the prepared query and can process the result:
 TupleQueryResult keywordQueryResult = keywordQuery.evaluate();
 ```
+
+A `SPARQLRepository` sends the binding to the endpoint as part of the query or update text. A query that also has a `VALUES` clause for the variable throws an `UnsupportedOperationException` if the clause lists `UNDEF` or any value other than the bound one. In an update, do not bind a variable that is also in a `VALUES` clause: the value replaces the variable there too, and the text is no longer valid SPARQL.
 
 #### Selecting GRAPH algebra for extension compatibility
 

@@ -108,6 +108,50 @@ import org.junit.jupiter.api.Test;
 public class SPARQLParserTest {
 
 	@Test
+	void queryRewritesFollowParsedSyntaxAcrossServiceBoundaries() throws ParseException {
+		var plain = SyntaxTreeBuilder.parseQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s ?p \"[] SELECT *\" }");
+		var syntax = BNodeReferenceProcessor.inspectQuery(plain, QueryParseOptions.DEFAULT);
+		assertFalse(syntax.stringEscapes);
+		assertFalse(syntax.wildcardProjection);
+		assertFalse(syntax.anonymousVariables);
+
+		var service = SyntaxTreeBuilder.parseQuery(
+				"SELECT ?s WHERE { SERVICE <urn:remote> { SELECT * WHERE { ?s ?p [ <urn:q> \"x\\ty\" ] } } }");
+		syntax = BNodeReferenceProcessor.inspectQuery(service, QueryParseOptions.DEFAULT);
+		assertTrue(syntax.stringEscapes);
+		assertTrue(syntax.wildcardProjection);
+		assertTrue(syntax.anonymousVariables);
+
+		var describe = SyntaxTreeBuilder.parseQuery("DESCRIBE * WHERE { ?s ?p ?o }");
+		assertTrue(BNodeReferenceProcessor.inspectQuery(describe, QueryParseOptions.DEFAULT).wildcardProjection);
+	}
+
+	@Test
+	void nestedWildcardWithAnonymousNodesAndStringEscapes() {
+		var parser = new SPARQLParser();
+		String body = " WHERE { [ <urn:p> (?item \"line\\nnext\") ] <urn:q> ?other }";
+		var query = parser.parseQuery("SELECT ?item ?other WHERE { { SELECT *" + body + " } }", null);
+		var outer = (Projection) ((QueryRoot) query.getTupleExpr()).getArg();
+		var inner = (Projection) outer.getArg();
+		assertThat(inner.getBindingNames()).containsExactly("item", "other");
+		var patterns = StatementPatternCollector.process(inner);
+		assertThat(patterns).hasSize(6);
+		// The property list shares a subject, and the two collection cells have distinct anonymous subjects.
+		var head = patterns.get(0).getSubjectVar();
+		var tail = patterns.get(2).getSubjectVar();
+		var subject = patterns.get(4).getSubjectVar();
+		assertThat(List.of(head, tail, subject)).allMatch(Var::isAnonymous).doesNotHaveDuplicates();
+		assertEquals("item", patterns.get(0).getObjectVar().getName());
+		assertEquals(head, patterns.get(1).getSubjectVar());
+		assertEquals(tail, patterns.get(1).getObjectVar());
+		assertEquals(Values.literal("line\nnext"), patterns.get(2).getObjectVar().getValue());
+		assertEquals(tail, patterns.get(3).getSubjectVar());
+		assertEquals(head, patterns.get(4).getObjectVar());
+		assertEquals(subject, patterns.get(5).getSubjectVar());
+		assertEquals("other", patterns.get(5).getObjectVar().getName());
+	}
+
+	@Test
 	public void signedAdditiveTermRetainsMultiplicativePrecedence() {
 		SPARQLParser parser = new SPARQLParser();
 		for (List<String> expressions : List.of(

@@ -454,6 +454,7 @@ final class AggContext {
 	final BindingSet rowInput;
 	private NativeBGPOrigin.ProjectionFrame rowProjection;
 	private NativeRowProvenance rowProvenance;
+	final boolean lazyProjection = NativeProjectedBindingSet.enabled();
 	final NativeTermAuthority termAuthority;
 	final NativeCancellationToken cancellation;
 	final ValueComparator comparator;

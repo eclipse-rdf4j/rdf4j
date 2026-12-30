@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -91,17 +92,17 @@ final class LmdbNativeFactorizedRows {
 	static final AtomicLong CACHE_BACKED_MEMO_SKIPS = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsEnabled();
 	}
 
 	/** Separately benchmarkable migration step: batched fills + per-key quad memo for the flat prefix depths. */
 	static boolean chunkedPrefixEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.chunkedPrefix.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsChunkedPrefixEnabled();
 	}
 
 	/** Kill switch for the keys-only fan-out root (the depth-0 twin of {@code ROLE_EXISTS}). */
 	static boolean keysOnlyRootEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.keysOnlyRoot.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsKeysOnlyRootEnabled();
 	}
 
 	static final int BATCH_ROWS = 1024;
@@ -315,7 +316,7 @@ final class LmdbNativeFactorizedRows {
 
 		LmdbNativeCostVector cost(RowState row, long emitCap, double outputs, boolean sealed, boolean heap) {
 			var vector = LmdbNativeCostVectors.orderedFactorized(order.order, prefixLength, roles, Double.NaN, row,
-					row.boundMask(), emitCap, outputs, heap);
+					row.boundMask(), emitCap, outputs, heap, order.firstEdgeUnfiltered());
 			double emitted = emitCap == Long.MAX_VALUE ? outputs : Math.min(emitCap, outputs);
 			var extra = LmdbNativeCostVector.builder()
 					.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 0d, emitted,
@@ -325,7 +326,7 @@ final class LmdbNativeFactorizedRows {
 				// the eligible tail runs once per prefix to establish that minimum, then sort surviving expansions.
 				// Unbounded sorting needs the complete expanded tie ordering without the minimum search.
 				var facts = LmdbNativeFanOutFacts.forFactorized(order.order, order.order.length, prefixLength, row,
-						row.boundMask(), Double.NaN);
+						row.boundMask(), Double.NaN, order.firstEdgeUnfiltered());
 				double ties = 0d;
 				if (heap) {
 					for (int branch = 0; branch < roles.length; branch++) {
@@ -489,7 +490,7 @@ final class LmdbNativeFactorizedRows {
 			}
 		}
 		PrefixDepth[] prefixDepths = null;
-		if (chunkedPrefixEnabled() && allPrefixDepthsArePatterns) {
+		if (row.properties().factorizedRowsChunkedPrefixEnabled() && allPrefixDepthsArePatterns) {
 			prefixDepths = new PrefixDepth[flatCount];
 			for (int d = 0; d < flatCount; d++) {
 				ArrayList<NativeBooleanFilter> depthFilters = new ArrayList<>();
@@ -513,7 +514,7 @@ final class LmdbNativeFactorizedRows {
 		for (TailBranch branch : branches) {
 			branch.memoBudget = result.memoBudget;
 		}
-		if (distinct && keysOnlyRootEnabled()) {
+		if (distinct && row.properties().factorizedRowsKeysOnlyRootEnabled()) {
 			result.keysOnlyRoot = detectKeysOnlyRoot(order, split, flatCount, outputMask, requiredPrefixMask, filters,
 					filterDepth);
 		}
@@ -540,7 +541,8 @@ final class LmdbNativeFactorizedRows {
 				|| root.rejectsNullContextAtBind()) {
 			return null;
 		}
-		if (!root.s.hasSlot() || !root.o.hasSlot()) {
+		// A slot fixed to a constant still filters the edges, which a key enumeration never reads.
+		if (!root.s.hasSlot() || !root.o.hasSlot() || root.s.isConstant() || root.o.isConstant()) {
 			return null;
 		}
 		long fresh = split.fresh[0];
@@ -614,6 +616,9 @@ final class LmdbNativeFactorizedRows {
 		 * key-enumerable view that guarantees non-empty runs — the caller then falls back to the ordinary prefix.
 		 */
 		RowCursor open(RowState row) throws IOException {
+			if (!Term.boundConstantsAgree(pattern, row)) {
+				return EmptyCursor.INSTANCE;
+			}
 			long predicate = pattern.p.lookup(row.slots);
 			NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation());
 			boolean transferred = false;
@@ -632,7 +637,7 @@ final class LmdbNativeFactorizedRows {
 					return null;
 				}
 				transferred = true;
-				return new KeysOnlyRootCursor(row, liveSlot, depth0Filters, probe, view, keys);
+				return new KeysOnlyRootCursor(row, pattern.p, liveSlot, depth0Filters, probe, view, keys);
 			} finally {
 				if (!transferred) {
 					probe.close();
@@ -647,6 +652,9 @@ final class LmdbNativeFactorizedRows {
 
 		private final RowState row;
 		private final int liveSlot;
+		private final long previousLive;
+		/** The fixed predicate binding this cursor owns, or -1 if absent or already supplied by its caller. */
+		private final int predicateSlot;
 		private final NativeBooleanFilter[] filters;
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final NativeLmdbQuerySource.NativeAdjacency view;
@@ -656,7 +664,7 @@ final class LmdbNativeFactorizedRows {
 		private int index;
 		private boolean closed;
 
-		KeysOnlyRootCursor(RowState row, int liveSlot, NativeBooleanFilter[] filters,
+		KeysOnlyRootCursor(RowState row, Term predicate, int liveSlot, NativeBooleanFilter[] filters,
 				NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.NativeAdjacency view,
 				NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor keys) {
 			this.row = row;
@@ -665,13 +673,18 @@ final class LmdbNativeFactorizedRows {
 			this.probe = probe;
 			this.view = view;
 			this.keys = keys;
+			this.previousLive = row.slots[liveSlot];
+			this.predicateSlot = predicate.hasSlot() && row.slots[predicate.slot] == UNKNOWN ? predicate.slot : -1;
+			if (predicateSlot >= 0) {
+				row.replaceSlot(predicateSlot, predicate.constant);
+			}
 		}
 
 		@Override
 		public boolean next() throws IOException {
 			while (!closed) {
 				while (index < filled) {
-					row.slots[liveSlot] = buffer[index++];
+					row.replaceSlot(liveSlot, buffer[index++]);
 					boolean accepted = true;
 					for (NativeBooleanFilter filter : filters) {
 						if (!filter.accept(row)) {
@@ -686,6 +699,7 @@ final class LmdbNativeFactorizedRows {
 				filled = keys.fillKeys(buffer, 0, KEY_CHUNK);
 				index = 0;
 				if (filled == 0) {
+					close();
 					return false;
 				}
 			}
@@ -698,6 +712,10 @@ final class LmdbNativeFactorizedRows {
 				return;
 			}
 			closed = true;
+			row.replaceSlot(liveSlot, previousLive);
+			if (predicateSlot >= 0) {
+				row.replaceSlot(predicateSlot, UNKNOWN);
+			}
 			try {
 				keys.close();
 			} catch (Exception ignored) {
@@ -865,14 +883,15 @@ final class LmdbNativeFactorizedRows {
 	/** COUNT changes logical multiplicity, not the number of RDF BindingSets the row consumer constructs. */
 	LmdbNativeCostVectors.FactorizedRowsProfile physicalProfile(RowState row) {
 		return LmdbNativeCostVectors.factorizedRowsProfile(derived.order, flatCount, branchRoles(),
-				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask());
+				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
+				derived.firstEdgeUnfiltered());
 	}
 
 	/** The ordered consumer's quote: the access, a packed and sorted prefix row each, the emitted rows expanded. */
 	LmdbNativeCostVector orderedCostVector(RowState row, long emitCap, double outputRows) {
 		return LmdbNativeCostVectors.orderedFactorized(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				emitCap, outputRows);
+				emitCap, outputRows, emitCap != Long.MAX_VALUE, derived.firstEdgeUnfiltered());
 	}
 
 	private LmdbNativeCostVectors.BranchRole[] branchRoles() {
@@ -1199,7 +1218,7 @@ final class LmdbNativeFactorizedRows {
 				long[] values = owner.enumResults[k].values;
 				int base = owner.odometer[k] * branch.valueSlots.length;
 				for (int j = 0; j < branch.valueSlots.length; j++) {
-					row.slots[branch.valueSlots[j]] = values[base + j];
+					row.replaceSlot(branch.valueSlots[j], values[base + j]);
 				}
 			}
 		}
@@ -1207,7 +1226,7 @@ final class LmdbNativeFactorizedRows {
 		private void clearEnumSlots() {
 			for (int k = 0; k < enumCount; k++) {
 				for (int slot : owner.enumBranches[k].valueSlots) {
-					row.slots[slot] = UNKNOWN;
+					row.replaceSlot(slot, UNKNOWN);
 				}
 				owner.enumResults[k] = null;
 				owner.enumBranches[k] = null;

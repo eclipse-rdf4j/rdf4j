@@ -217,6 +217,9 @@ final class LmdbNativeInteriorPlans {
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return contains(entry.arg, seen);
 		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return contains(joined.arg, seen);
+		}
 		if (plan instanceof RowDistinctPlan distinct) {
 			return contains(distinct.arg, seen);
 		}
@@ -316,6 +319,10 @@ final class LmdbNativeInteriorPlans {
 			return arg == entry.arg ? plan
 					: new EntryBindingCompatibilityPlan(arg, entry.slots, entry.ids, entry.restoredMask);
 		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			SlotPlan arg = resolve(joined.arg, false, resolution);
+			return arg == joined.arg ? plan : joined.withArg(arg);
+		}
 		if (plan instanceof RowDistinctPlan distinct) {
 			SlotPlan arg = resolve(distinct.arg, false, resolution);
 			return arg == distinct.arg ? plan : new RowDistinctPlan(arg, distinct.slots);
@@ -335,7 +342,7 @@ final class LmdbNativeInteriorPlans {
 			SlotPlan left = resolve(optional.left, false, resolution);
 			SlotPlan right = resolve(optional.right, false, resolution);
 			return left == optional.left && right == optional.right ? plan
-					: optional.withChildren(left, right);
+					: optional.withArms(left, right);
 		}
 		if (plan instanceof OptionalConditionCheckPlan check) {
 			SlotPlan left = resolve(check.left, false, resolution);

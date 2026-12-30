@@ -25,6 +25,7 @@ import java.util.function.Predicate;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -352,8 +353,9 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 		} else if (previous == active) {
 			return EvaluationScope.UNCHANGED;
 		}
+		var settings = active.context.properties.activate();
 		cell[0] = active;
-		return new EvaluationScope(cell, previous, true);
+		return new EvaluationScope(cell, previous, settings);
 	}
 
 	/** The exact already-attached invocation facade, or null; never creates or substitutes an owner. */
@@ -367,25 +369,27 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	static final class EvaluationScope implements AutoCloseable {
-		private static final EvaluationScope UNCHANGED = new EvaluationScope(null, null, false);
+		private static final EvaluationScope UNCHANGED = new EvaluationScope(null, null, null);
 
 		private final SyntheticValueSource[] cell;
 		private final SyntheticValueSource previous;
-		private final boolean changed;
+		private final QueryExecutionContext.Activation settings;
 
-		private EvaluationScope(SyntheticValueSource[] cell, SyntheticValueSource previous, boolean changed) {
+		private EvaluationScope(SyntheticValueSource[] cell, SyntheticValueSource previous,
+				QueryExecutionContext.Activation settings) {
 			this.cell = cell;
 			this.previous = previous;
-			this.changed = changed;
+			this.settings = settings;
 		}
 
 		@Override
 		public void close() {
-			if (!changed) {
+			if (this == UNCHANGED) {
 				return;
 			}
 			// The scope closes on the thread that opened it: its cell is that thread's.
 			cell[0] = previous;
+			settings.close();
 		}
 	}
 
@@ -1137,6 +1141,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	@Override
 	public AccessStatistics statistics(StorageRequest request) {
 		return requestUsesBackingIds(request) ? backingAccessMetadata().statistics(request) : AccessStatistics.UNKNOWN;
+	}
+
+	@Override
+	public OptionalLong exactDegreeSquareSum(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().exactDegreeSquareSum(request)
+				: OptionalLong.empty();
 	}
 
 	@Override

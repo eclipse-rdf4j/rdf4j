@@ -66,6 +66,15 @@ interface NativeBooleanFilter {
 	default void incompleteInput() {
 	}
 
+	/** Evaluate one proven invariant predicate, preserving the number of underlying rows for feedback. */
+	default boolean acceptRun(RowState row, long rows) {
+		return accept(row);
+	}
+
+	/** Preserve optimizer feedback when an exact page proof replaces the individual filter calls. */
+	default void recordPageOutcome(boolean accepted, long rows) {
+	}
+
 	/** Null keeps the full row protocol, including any unrecognized decorator. */
 	default KernelScalar.Binding scalarBinding() {
 		return null;
@@ -197,6 +206,16 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public boolean accept(RowState row) {
 		return delegate.accept(row);
+	}
+
+	@Override
+	public boolean acceptRun(RowState row, long rows) {
+		return delegate.acceptRun(row, rows);
+	}
+
+	@Override
+	public void recordPageOutcome(boolean accepted, long rows) {
+		delegate.recordPageOutcome(accepted, rows);
 	}
 
 	@Override
@@ -445,6 +464,18 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	@Override
+	public boolean acceptRun(RowState row, long rows) {
+		row.noteUnqualifiedFilter(this);
+		return delegate.acceptRun(row, rows);
+	}
+
+	@Override
+	public void recordPageOutcome(boolean accepted, long rows) {
+		// Only an opened invocation owns counts. This template has no evaluation that a decision could belong to.
+		delegate.recordPageOutcome(accepted, rows);
+	}
+
+	@Override
 	public KernelScalar.Binding scalarBinding() {
 		var binding = delegate.scalarBinding();
 		// A kernel lowers from this template but runs its opened invocation, which records the decisions. The outcome
@@ -651,6 +682,16 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public boolean accept(RowState row) {
 		return delegate.accept(row);
+	}
+
+	@Override
+	public boolean acceptRun(RowState row, long rows) {
+		return delegate.acceptRun(row, rows);
+	}
+
+	@Override
+	public void recordPageOutcome(boolean accepted, long rows) {
+		delegate.recordPageOutcome(accepted, rows);
 	}
 
 	@Override
@@ -2081,6 +2122,11 @@ final class BooleanCombinationFilter implements NativeBooleanFilter {
 		this.left = left;
 		this.right = right;
 		this.conjunction = conjunction;
+	}
+
+	@Override
+	public KernelScalar.Binding scalarBinding() {
+		return KernelFilterTree.bind(this);
 	}
 
 	@Override

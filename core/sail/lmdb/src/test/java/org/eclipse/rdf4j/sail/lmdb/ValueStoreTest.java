@@ -30,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.system.MemoryUtil.NULL;
+import static org.lwjgl.system.MemoryUtil.memByteBuffer;
 import static org.lwjgl.util.lmdb.LMDB.MDB_BAD_TXN;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CREATE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CURRENT;
@@ -126,7 +127,6 @@ import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
-import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -190,7 +190,7 @@ public class ValueStoreTest {
 	}
 
 	private LmdbStoreConfig hashCacheEnabledConfig() {
-		return new LmdbStoreConfig().setValueHashCacheEnabled(true);
+		return new LmdbStoreConfig().setValueEvictionInterval(0).setValueHashCacheEnabled(true);
 	}
 
 	private ValueStore createLegacyFormat2ValueStore(File directory) throws Exception {
@@ -430,6 +430,153 @@ public class ValueStoreTest {
 			assertSame(countingValueStore.getRevision(), lazySecond.getValueStoreRevision());
 		} finally {
 			countingValueStore.close();
+		}
+	}
+
+	@Test
+	public void orderedWorkerReadsAvoidRepeatedKeySeeks() throws Exception {
+		var config = new LmdbStoreConfig();
+		var store = new CountingValueStore(new File(dataDir, "ordered-worker"), config);
+		try (var triples = new TripleStore(new File(dataDir, "ordered-triples"), config, store)) {
+			long[] ids = new long[2304];
+			byte[][] expected = new byte[ids.length][];
+			ValueStore.ValueDataReader<byte[]> copy = (address, length) -> {
+				byte[] bytes = new byte[length];
+				memByteBuffer(address, length).get(bytes);
+				return bytes;
+			};
+			store.startTransaction(true);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral("ordered dictionary scan label number " + i));
+			}
+			store.commit();
+			for (int i = 0; i < ids.length; i++) {
+				expected[i] = store.withData(ids[i], copy);
+				assertNotNull(expected[i]);
+			}
+			assertFalse(store.tryReadDictionaryBatch(ids, 32, (address, length) -> true));
+			try (var pinned = triples.getTxnManager().reserveReadTxn(false);
+					var txn = pinned.startPinned(triples::getDataRevision);
+					var reservation = store.reserveReadSnapshot();
+					var snapshot = reservation.start(txn);
+					var reader = snapshot.openWorkerDictionaryReader()) {
+				assertNotNull(reader);
+				AtomicInteger visits = new AtomicInteger();
+				assertFalse(store.tryReadDictionaryBatch(ids, 33, (address, length) -> {
+					visits.incrementAndGet();
+					return true;
+				}));
+				assertEquals(0, visits.get());
+				IOException stopped = new IOException("stop dictionary batch");
+				assertSame(stopped, assertThrows(IOException.class,
+						() -> store.tryReadDictionaryBatch(ids, 32, (address, length) -> {
+							if (visits.incrementAndGet() == 17) {
+								throw stopped;
+							}
+							return true;
+						})));
+				assertEquals(17, visits.get());
+				visits.set(0);
+				assertFalse(store.tryReadDictionaryBatch(ids, 32, (address, length) -> visits.incrementAndGet() < 9));
+				assertEquals(9, visits.get());
+				visits.set(0);
+				assertTrue(store.tryReadDictionaryBatch(ids, 32, (address, length) -> {
+					assertArrayEquals(expected[visits.getAndIncrement()], copy.read(address, length));
+					return true;
+				}));
+				assertEquals(32, visits.get());
+				store.encodedKeys = 0;
+				for (int i = 0; i < ids.length; i++) {
+					assertArrayEquals(expected[i], store.withData(ids[i], copy));
+				}
+				assertTrue("Dense scan encoded " + store.encodedKeys + " seek keys",
+						store.encodedKeys < ids.length / 4);
+				for (int i : new int[] { 2, 2, 3, 100, 105, 108, 109, 110, 1701, 0, 1 }) {
+					assertArrayEquals(expected[i], store.withData(ids[i], copy));
+				}
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	public void readAheadReachesDefaultStatementBatch() throws Exception {
+		CountingValueStore store = new CountingValueStore(new File(dataDir, "default-batch-probes"),
+				new LmdbStoreConfig());
+		try {
+			Value[] terms = new Value[LmdbStoreConfig.BULK_OPERATION_SIZE];
+			long[] ids = new long[terms.length];
+			for (int batch = 0; batch < 2; batch++) {
+				for (int i = 0; i < terms.length; i++) {
+					terms[i] = store
+							.createLiteral("a distinct dictionary-backed title for publication " + batch + "-" + i);
+				}
+				store.startTransaction(true);
+				store.storeValues(terms, ids, terms.length);
+				store.commit();
+			}
+			if (Runtime.getRuntime().availableProcessors() > 1) {
+				assertTrue("expected probes for a default batch", store.backgroundProbes.get() > 0);
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	public void batchHashReadAheadPreservesDuplicatesAndCollisions() throws Exception {
+		CountingValueStore store = new CountingValueStore(new File(dataDir, "batch-hash-read-ahead"),
+				new LmdbStoreConfig());
+		try {
+			Value[] values = new Value[8192];
+			long[] ids = new long[values.length];
+			for (int i = 0; i < values.length; i++) {
+				values[i] = store.createLiteral("dictionary hash probe for batch " + i);
+			}
+			store.startTransaction(true);
+			store.storeValues(values, ids, values.length);
+			store.commit();
+			store.clearCaches();
+			for (int i = 0; i < values.length; i++) {
+				values[i] = store.createLiteral("another long dictionary term for batch " + i);
+			}
+			values[0] = store.createLiteral("plumless--fresh-collision-value");
+			values[1] = store.createLiteral("buckeroo--fresh-collision-value");
+			values[2] = store.createLiteral("plumless--fresh-collision-value");
+			long existing = ids[3];
+			values[3] = store.createLiteral("dictionary hash probe for batch 3");
+			store.backgroundProbes.set(0);
+			store.startTransaction(true);
+			store.storeValues(values, ids, values.length);
+			store.commit();
+			assertEquals(existing, ids[3]);
+			assertEquals(ids[0], ids[2]);
+			assertNotEquals(ids[0], ids[1]);
+			store.clearCaches();
+			for (int i = 0; i < values.length; i++) {
+				assertEquals(ids[i],
+						store.getId(SimpleValueFactory.getInstance().createLiteral(values[i].stringValue())));
+				assertEquals(values[i], store.getValue(ids[i]));
+			}
+			if (Runtime.getRuntime().availableProcessors() > 1) {
+				assertTrue("expected independent hash probes", store.backgroundProbes.get() > 0);
+				for (int i = 0; i < values.length; i++) {
+					values[i] = store.createLiteral("rollback after dictionary probe failure " + i);
+				}
+				store.failProbe = true;
+				store.startTransaction(true);
+				assertThrows(IllegalStateException.class, () -> store.storeValues(values, ids, values.length));
+				store.rollback();
+				store.failProbe = false;
+				assertEquals(LmdbValue.UNKNOWN_ID, store.getId(values[0]));
+				store.startTransaction(true);
+				store.storeValues(values, ids, values.length);
+				store.commit();
+				assertEquals(values[0], store.getValue(ids[0]));
+			}
+		} finally {
+			store.close();
 		}
 	}
 
@@ -1127,11 +1274,16 @@ public class ValueStoreTest {
 		valueStore.startTransaction(true);
 		firstId = valueStore.storeValue(first);
 		valueStore.commit();
-		valueStore.getLazyValue(firstId).hashCode();
+		assertEquals(firstHash, valueStore.getLazyValue(firstId).hashCode());
+		assertEquals(firstHash, valueStore.getStoredHash(firstId));
+		var gcConfig = new LmdbStoreConfig().setValueHashCacheEnabled(true);
+		reopenValueStore(gcConfig);
+		assertFalse(valueStore.valueHashCacheEnabled);
+		assertEquals(0, valueStore.getStoredHash(firstId));
 		valueStore.startTransaction(true);
 		valueStore.gcIds(Collections.singleton(firstId), new HashSet<>());
 		valueStore.commit();
-		reopenValueStore(hashCacheEnabledConfig());
+		reopenValueStore(gcConfig);
 		reclaimUnusedAfterExplicitMaintenance();
 		LmdbBNode second = valueStore.createBNode("hash-second");
 		int secondHash = second.hashCode();
@@ -1156,7 +1308,8 @@ public class ValueStoreTest {
 	@Test
 	public void testStaleBNodeHashCodeIgnoresReusedIdAfterClear() throws Exception {
 		valueStore.close();
-		valueStore = createValueStore(hashCacheEnabledConfig().setAsyncValueCleanup(false));
+		valueStore = createValueStore(new LmdbStoreConfig().setValueHashCacheEnabled(true).setAsyncValueCleanup(false));
+		assertFalse(valueStore.valueHashCacheEnabled);
 		LmdbBNode first = valueStore.createBNode("hash-first");
 		int firstHash = first.hashCode();
 		long firstId;
@@ -1275,26 +1428,36 @@ public class ValueStoreTest {
 	@Test
 	public void testNextIdCorrectlyIncrements() throws Exception {
 		valueStore.startTransaction(true);
-		long lastId = 0;
+		long lastIri = 0;
 		for (int i = 0; i < 10; i++) {
-			lastId = valueStore.storeValue(Values.iri("some:iri" + i));
+			lastIri = valueStore.storeValue(Values.iri("some:iri" + i));
 		}
 		valueStore.commit();
+
 		valueStore.close();
 		valueStore = createValueStore();
-		long id = valueStore.storeValue(Values.iri("some:new"));
-		// value of the next ID should be one greater than the last ID stored before closing the store
-		assertEquals(ValueIds.getValue(lastId) + 1, ValueIds.getValue(id));
-		lastId = id;
-		id = valueStore.storeValue(SimpleValueFactory.getInstance()
-				.createTripleTerm(Values.iri("some:new"), Values.iri("some:new1"), Values.iri("some:new2")));
-		assertEquals(ValueIds.getValue(lastId) + 3, ValueIds.getValue(id));
-		lastId = id;
+
+		IRI subject = Values.iri("some:new");
+		long subjectOrdinal = ValueIds.referenceOrdinal(valueStore.storeValue(subject));
+		assertEquals(ValueIds.referenceOrdinal(lastIri) + 1, subjectOrdinal);
+
+		// Two new child IRIs advance the IRI sequence. The triple term starts its own sequence.
+		IRI predicate = Values.iri("some:new1");
+		IRI object = Values.iri("some:new2");
+		TripleTerm triple = Values.tripleTerm(subject, predicate, object);
+		long tripleId = valueStore.storeValue(triple);
+		assertEquals(subjectOrdinal + 1, ValueIds.referenceOrdinal(valueStore.getId(predicate)));
+		assertEquals(subjectOrdinal + 2, ValueIds.referenceOrdinal(valueStore.getId(object)));
+		assertEquals(1L, ValueIds.referenceOrdinal(tripleId));
+
 		valueStore.close();
 		valueStore = createValueStore();
-		id = valueStore.storeValue(Values.iri("some:new3"));
-		// value of the next ID should be one greater than the last ID stored before closing the store
-		assertEquals(ValueIds.getValue(lastId) + 1, ValueIds.getValue(id));
+
+		assertEquals(tripleId, valueStore.getId(triple));
+		long nextIri = valueStore.storeValue(Values.iri("some:new3"));
+		assertEquals(subjectOrdinal + 3, ValueIds.referenceOrdinal(nextIri));
+		long nextTriple = valueStore.storeValue(Values.tripleTerm(object, predicate, subject));
+		assertEquals(2L, ValueIds.referenceOrdinal(nextTriple));
 	}
 
 	private long storeValueAndReopen(Value value, LmdbStoreConfig config) throws Exception {
@@ -1344,6 +1507,28 @@ public class ValueStoreTest {
 	private static final class CountingValueStore extends ValueStore {
 
 		private int readTransactionCount;
+
+		private int encodedKeys;
+		private final Thread caller = Thread.currentThread();
+		private final AtomicInteger backgroundProbes = new AtomicInteger();
+		private volatile boolean failProbe;
+
+		@Override
+		int probeBatchHash(long txn, int database, MDBVal key, MDBVal value) {
+			if (Thread.currentThread() != caller) {
+				backgroundProbes.incrementAndGet();
+				if (failProbe) {
+					throw new IllegalStateException("injected dictionary probe failure");
+				}
+			}
+			return mdb_get(txn, database, key, value);
+		}
+
+		@Override
+		protected ByteBuffer id2data(ByteBuffer buffer, long id) {
+			encodedKeys++;
+			return super.id2data(buffer, id);
+		}
 
 		private int batchCursorOpenCount;
 
@@ -3457,7 +3642,8 @@ public class ValueStoreTest {
 	@Test
 	public void testLateValueCompletionDoesNotRestoreRetiredCacheAssociation() throws Exception {
 		valueStore.close();
-		valueStore = createValueStore(hashCacheEnabledConfig().setAsyncValueCleanup(false));
+		valueStore = createValueStore(new LmdbStoreConfig().setValueHashCacheEnabled(true).setAsyncValueCleanup(false));
+		assertFalse(valueStore.valueHashCacheEnabled);
 		long id = storeBNodes("late-completion-original")[0];
 		LmdbValue original = valueStore.getLazyValue(id);
 		RevisionCollection collected = trackRevisionCollection(original);
@@ -3526,10 +3712,10 @@ public class ValueStoreTest {
 		assertNotEquals("The real values must have distinct hash codes", originalHash, replacementHash);
 		assertNotEquals(0, originalHash);
 		assertNotEquals(0, replacementHash);
-		long id = storeBNodes("hash-association-original")[0];
-		LmdbValue ready = valueStore.getLazyValue(id);
-		RevisionCollection collected = trackRevisionCollection(ready);
-		ready.init();
+		// With GC off a rolled-back allocation can still be reassigned to another value.
+		valueStore.startTransaction(true);
+		LmdbBNode ready = valueStore.createBNode("hash-association-original");
+		long id = valueStore.storeValue(ready);
 		assertEquals(originalHash, ready.hashCode());
 		if ("storeHash".equals(hashOperation)) {
 			valueStore.clearStoredHash(id);
@@ -3542,11 +3728,9 @@ public class ValueStoreTest {
 				hashThread.set(Thread.currentThread());
 				return ready.hashCode();
 			});
-			assertTrue("Hash access must capture the current, real dictionary revision before reclamation",
+			assertTrue("Hash access must capture the current, real dictionary revision before rollback",
 					revisionCaptured.await(5, TimeUnit.SECONDS));
-			retireValues(Set.of(id));
-			awaitReclamationEligibility(collected);
-			evictRetiredValues();
+			valueStore.rollback();
 			assertEquals("The replacement must physically reuse the original compound ID", id,
 					storeBNodes("hash-association-replacement")[0]);
 			releaseHashAccess.countDown();
@@ -6448,7 +6632,10 @@ public class ValueStoreTest {
 			LmdbStore.verifyStoreOffline(ownerDirectory, config);
 			inspectNativeStore(dictionaryDirectory, (stack, txn) -> {
 				assertActiveNativeOwner(stack, txn, id, reverse, termQuad);
-				MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(ValueStoreRecordCodec.idKey(id)));
+				// The current format keys free IDs by their reference family.
+				byte[] freeKey = ValueStoreRecordCodec.idKey(id);
+				freeKey[0] = (byte) (ValueIds.getIdType(id) + 1);
+				MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(freeKey));
 				assertEquals("An obsolete hint cannot make an active owner reusable", MDB_NOTFOUND,
 						mdb_get(txn, openDatabaseWithTxn(txn, "free_ids", 0), key, MDBVal.calloc(stack)));
 				return null;
@@ -6564,6 +6751,7 @@ public class ValueStoreTest {
 		}
 	}
 
+	@Test
 	public void testCoreDatatypeCounterSurvivesTermIndexInitialization() throws Exception {
 		valueStore.close();
 		LmdbStoreConfig config = new LmdbStoreConfig().setInlineLiterals(false);

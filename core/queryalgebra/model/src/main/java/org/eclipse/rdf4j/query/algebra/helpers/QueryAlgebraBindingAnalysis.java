@@ -1692,7 +1692,7 @@ public final class QueryAlgebraBindingAnalysis {
 				if (inputValue != null) {
 					fixed.put(name, inputValue);
 				}
-			} else if (!column.varying && (!input.maybeBoundNames.contains(name)
+			} else if (!column.varying && !assignment.isRestricted() && (!input.maybeBoundNames.contains(name)
 					|| inputValue != null && sameExactValue(inputValue, column.firstValue))) {
 				fixed.put(name, column.firstValue);
 			}

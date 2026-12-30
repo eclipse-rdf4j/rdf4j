@@ -1,15 +1,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { classicCompilerOptions } = require('./workbench-scripts.js');
+const { temporaryScriptDirectory, classicCompilerOptions } = require('./workbench-scripts.js');
 
 const { createQueryBrowserHarness } = require('./query-browser-harness.js');
 
 function compileQuerySource() {
-    const outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-query-source-contract-'));
+    const outputDirectory = temporaryScriptDirectory('rdf4j-query-source-contract-');
     const outputPath = path.join(outputDirectory, 'query.js');
     const sharedTypePath = path.join(outputDirectory, 'query-stream-fullscreen.d.ts');
     const sourcePath = path.resolve(__dirname,

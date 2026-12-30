@@ -234,19 +234,14 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		if (exactValues == null) {
 			return null;
 		}
-		OptimizerExactDomain optimizerDomain = optimizerExactDomain(exactValues);
+		OptimizerExactDomain optimizerDomain = optimizerExactDomain(exactValues, join);
 		ConstantFilter domain = optimizerDomain == null ? null : optimizerDomain.filter;
 		if (domain == null) {
 			return null;
 		}
 		if (domain.ids.length == 0) {
-			// No constant has a store id. That excludes every row only when a statement supplies the variable: the
-			// query itself can produce such a term, and the ordinary join then compares it with the constants.
-			// Inside EXISTS any variable can hold a term of the outer row, so all of them count as substituted there.
-			boolean insideExists = entrySubstituted(join);
-			return StoredTermBindings.suppliesEverySolution(join, domain.variable,
-					name -> insideExists || context.getSubstitutionBindingNames().contains(name)) ? SlotPlan.empty()
-							: null;
+			// No constant has a store id, and a statement supplies the variable.
+			return SlotPlan.empty();
 		}
 
 		if (!duplicateInsensitive && optimizerDomain.repeatedRows()) {
@@ -426,11 +421,12 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		return left != null ? left : firstOptimizerExactValuesLeaf(join.getRightArg());
 	}
 
-	private OptimizerExactDomain optimizerExactDomain(BindingSetAssignment values) {
+	private OptimizerExactDomain optimizerExactDomain(BindingSetAssignment values, Join join) {
 		String variable = values.getBindingNames().iterator().next();
 		ArrayList<Long> ids = new ArrayList<>();
 		ArrayList<Value> queryValues = new ArrayList<>();
 		int logicalProbeCount = 0;
+		boolean suppliedByStatement = false;
 		for (BindingSet row : values.getBindingSets()) {
 			Value value = row.getValue(variable);
 			if (value == null) {
@@ -438,9 +434,14 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			}
 			long id = idOf(value, layout.positionMask(variable));
 			if (id == UNKNOWN) {
+				suppliedByStatement = suppliedByStatement || suppliedByStatement(join, variable);
+				if (!suppliedByStatement) {
+					// A zero-length path can still relate this value to itself, and the query itself can produce such a
+					// term. The ordinary join then compares it with the constants.
+					return null;
+				}
 				// A dictionary value absent from the current snapshot cannot match a statement. Dropping it is
-				// equivalent to the optimizer-produced VALUES join as long as a statement supplies the variable, which
-				// the caller checks, and keeps mixed present/missing domains useful.
+				// equivalent to the optimizer-produced VALUES join and keeps mixed present/missing domains useful.
 				// It never reaches the physical probe stage, so it is not a probe in the telemetry either.
 				continue;
 			}
@@ -454,6 +455,14 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		}
 		ConstantFilter distinct = uniqueConstantFilter(variable, ids, queryValues);
 		return new OptimizerExactDomain(distinct, logicalProbeCount, distinct.ids.length < ids.size());
+	}
+
+	/** Whether every row of the join takes the variable from a statement. */
+	private boolean suppliedByStatement(Join join, String variable) {
+		// Inside EXISTS any variable can hold a term of the outer row, so all of them count as substituted there.
+		boolean insideExists = entrySubstituted(join);
+		return StoredTermBindings.suppliesEverySolution(join, variable,
+				name -> insideExists || context.getSubstitutionBindingNames().contains(name));
 	}
 
 	private DomainDrivenPlan compileJoinTreeWithoutExactValues(TupleExpr expr,
@@ -477,8 +486,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 				if (left == null || right == null) {
 					return null;
 				}
-				if (right.driven && !left.driven && !dependsOn(join.getRightArg(), join.getLeftArg())
-						&& !mustRunBefore(join.getLeftArg(), join.getRightArg())) {
+				if (right.driven && !left.driven && !mustRunLeftFirst(join)) {
 					return new DomainDrivenPlan(SlotPlan.join(right.plan, left.plan), true);
 				}
 				return new DomainDrivenPlan(SlotPlan.join(left.plan, right.plan), left.driven || right.driven);
@@ -740,8 +748,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (left == null || right == null) {
 				return null;
 			}
-			if (right.driven() && !left.driven() && !dependsOn(join.getRightArg(), join.getLeftArg())
-					&& !mustRunBefore(join.getLeftArg(), join.getRightArg())) {
+			if (right.driven() && !left.driven() && !mustRunLeftFirst(join)) {
 				// the exact domain is the selective producer; inner joins commute, so lead with it
 				return new DomainDrivenPlan(SlotPlan.join(right.plan(), left.plan()), true);
 			}

@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
@@ -122,7 +123,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 				return EmptyCursor.INSTANCE;
 			}
 			long identity = subj != UNKNOWN ? subj : obj;
-			if (!allowsIdentity(row, subj, obj)) {
+			if (!admitsIdentity(row, subj != UNKNOWN, obj != UNKNOWN, identity, ctxIds)) {
 				return EmptyCursor.INSTANCE;
 			}
 			return new ZeroLengthIdentityCursor(row, subjSlot, subj != UNKNOWN ? subj : identity,
@@ -131,7 +132,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 		if (ctxIds != null && ctxIds.length == 0) {
 			return EmptyCursor.INSTANCE;
 		}
-		boolean canonicalNodes = Boolean.parseBoolean(System.getProperty(NODE_IDS_ENABLED, "true"))
+		boolean canonicalNodes = LmdbRuntimeProperties.active().nativeZeroLengthNodeIdsEnabled()
 				&& canonicalStoredNodes(row.source);
 		if (canonicalNodes && ctxIds == null && !row.encounterOrderRequired) {
 			RowCursor domains = ZeroLengthNodeDomainCursor.tryOpen(row, this);
@@ -145,16 +146,16 @@ final class ZeroLengthPathPlan implements SlotPlan {
 		return new ZeroLengthNodeCursor(row, this, canonicalNodes);
 	}
 
-	boolean allowsIdentity(RowState row, long subject, long object) throws IOException {
-		return allowsIdentity(row, subject, object, ctxIds);
-	}
-
-	/** The same rule for a path whose graph is known only once it is opened; {@code contexts} is as {@link #ctxIds}. */
-	boolean allowsIdentity(RowState row, long subject, long object, long[] contexts) throws IOException {
-		boolean subjectEntry = subject != UNKNOWN && isEntryTerm(row, subjSlot);
-		boolean objectEntry = object != UNKNOWN && isEntryTerm(row, objSlot);
-		return ends.matchThemselves(subject != UNKNOWN, object != UNKNOWN, subjectEntry, objectEntry)
-				|| isGraphNode(row, subject != UNKNOWN ? subject : object, contexts);
+	/**
+	 * Whether a bound endpoint relates to itself. Ordinary Join bindings restrict a variable domain; they do not turn
+	 * variables into query constants, so the term must also occur as a node in {@code contexts}, which is as
+	 * {@link #ctxIds}: a path can learn its graph only when it is opened. A value that an EXISTS around the path has
+	 * put in the place of the variable follows the rule of {@link PathEnds}.
+	 */
+	boolean admitsIdentity(RowState row, boolean subjectBound, boolean objectBound, long identity, long[] contexts)
+			throws IOException {
+		return ends.matchThemselves(subjectBound, objectBound, subjectBound && isEntryTerm(row, subjSlot),
+				objectBound && isEntryTerm(row, objSlot)) || isGraphNode(row, identity, contexts);
 	}
 
 	/** Whether the slot holds a value that an EXISTS around the path has put in the place of the variable. */
@@ -162,7 +163,6 @@ final class ZeroLengthPathPlan implements SlotPlan {
 		return ends.inExistsBody() && slot >= 0 && (row.entryTermMask & 1L << slot) != 0L;
 	}
 
-	/** Ordinary Join bindings restrict a variable domain; they do not turn variables into query constants. */
 	private boolean isGraphNode(RowState row, long identity, long[] contexts) throws IOException {
 		row.cancellation.check();
 		if (contexts != null && contexts.length == 0) {
@@ -304,7 +304,8 @@ final class ZeroLengthPathPlan implements SlotPlan {
  * named variables that both have a value, such a term must be a node of the graph if the other end has its value from
  * the body itself.
  *
- * @param constant           whether an end is written as a term
+ * @param constant           whether an end is written as a term, or needs no test because a pattern of the same graph
+ *                           binds it to a node
  * @param subjectSubstituted whether the evaluation context names the subject as a substitution
  * @param objectSubstituted  the same for the object
  * @param subjectCorrelated  whether the context has the subject from the row around an EXISTS

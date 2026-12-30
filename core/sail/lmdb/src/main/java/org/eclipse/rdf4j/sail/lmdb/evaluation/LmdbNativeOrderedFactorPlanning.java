@@ -85,7 +85,7 @@ record LmdbNativeOrderedFactorPlanning(String identity, LmdbNativeCostQuote ordi
 	private static double retainedRows(LmdbNativeFactorizedRows.OrderedShape split, RowState row, long capacity,
 			double rows) {
 		var facts = LmdbNativeFanOutFacts.forFactorized(split.order().order, split.order().order.length,
-				split.prefixLength(), row, row.boundMask(), Double.NaN);
+				split.prefixLength(), row, row.boundMask(), Double.NaN, split.order().firstEdgeUnfiltered());
 		double prefix = facts.priceable() ? facts.prefixRowsAfterPrefix() : rows;
 		return Math.min(prefix, capacity);
 	}
@@ -93,7 +93,7 @@ record LmdbNativeOrderedFactorPlanning(String identity, LmdbNativeCostQuote ordi
 	private static double retainedBytes(LmdbNativeFactorizedRows.OrderedShape split, RowState row, long capacity,
 			double rows) {
 		var facts = LmdbNativeFanOutFacts.forFactorized(split.order().order, split.order().order.length,
-				split.prefixLength(), row, row.boundMask(), Double.NaN);
+				split.prefixLength(), row, row.boundMask(), Double.NaN, split.order().firstEdgeUnfiltered());
 		long prefixMask = 0L;
 		for (int i = 0; i < split.prefixLength(); i++) {
 			prefixMask |= split.order().order[i].producedMask();

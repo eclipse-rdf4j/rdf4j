@@ -200,7 +200,7 @@ test('row-store cleanup rejection does not mask the original repository read fai
 test('a repository list the server could not give forgets nothing this browser keeps', async () => {
     const opened = (loaded) => {
         const forgotten = [];
-        loaded.wb.workspace.forgetMissingRepositories = (...args) => forgotten.push(args);
+        loaded.wb.workspace.retireMissingRepositories = (...args) => forgotten.push(args);
         const shell = switcher();
         const app = node('div', { 'data-workbench-server-identity': 'sha256:abc:session' });
         const byId = shell.document.getElementById;

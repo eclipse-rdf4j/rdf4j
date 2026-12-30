@@ -174,7 +174,9 @@ final class NativeAggregateCostQuotes {
 		proposal.observeAggregateOpening(NativeAggregateExecutionEvent.describe(owner, displayTag, actual));
 		// The placeholder's missing proof is supplied by the complete physical quote here. An existing
 		// missing proof such as an unquoted mapped origin still belongs to the recipe.
-		PhysicalQuote quoted = physicalQuote(proposal.tag, legacy, actual, inferred == null);
+		NativePhysicalWorkQuote producer = proposal.producerWork();
+		PhysicalQuote quoted = producer == null ? physicalQuote(proposal.tag, legacy, actual, inferred == null)
+				: new PhysicalQuote(producer, null);
 		NativePhysicalWorkQuote physical = quoted == null ? null : quoted.estimate();
 		NativePhysicalWorkQuote partial = quoted == null ? null : quoted.partial();
 		if (partial != null) {
@@ -190,7 +192,7 @@ final class NativeAggregateCostQuotes {
 		if (representation != null && estimate == null) {
 			estimate = proposal.directTimingQuote();
 		}
-		if (partial == null && (physical != null || representation != null)) {
+		if (producer == null && partial == null && (physical != null || representation != null)) {
 			if (!estimate.workEvidence().isComplete() && proposal.costQuote() != null
 					&& proposal.costQuote().hasExpectedWork()) {
 				// The aggregate extends the executable's profile with reduction and output work. This
@@ -324,6 +326,20 @@ final class NativeAggregateCostQuotes {
 		}
 	}
 
+	private boolean scalarNumericInput(PatternPlan pattern) {
+		if (owner.groupSlots.length != 0 || owner.aggregates.length == 0 || row.boundMask() != 0
+				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
+			return false;
+		}
+		for (var aggregate : owner.aggregates) {
+			if (aggregate.distinct || aggregate.slot != pattern.o.slot
+					|| aggregate.kind != AggKind.SUM && aggregate.kind != AggKind.AVG) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private PhysicalQuote physicalQuote(String strategy, NativePhysicalWorkQuote legacy,
 			NativeAggregatePhysicalPlan actual, boolean legacyIsDirectTimingPlaceholder) {
 		if (legacy == null) {
@@ -390,13 +406,21 @@ final class NativeAggregateCostQuotes {
 				producerWork == null ? Double.NaN : producerWork.retainedRows(),
 				producerWork != null && producerWork.outputProof() != null
 						&& producerWork.outputProof().primitiveLengthTransfer(),
-				groupWorkspaceEstimate());
+				producerWork != null && producerWork.weightedLengthPages(), groupWorkspaceEstimate());
 		double reducerRows = rows;
 		boolean selectedReducer = actual != null && producerWork == null && owner.groupProgram != null
 				&& owner.groupProgram.acceptsScan(actual, owner, row);
 		if (selectedReducer) {
 			reducerRows = Math.clamp(owner.groupProgram.inputRows(), description.lowRows, description.highRows);
 			outputExpected = Math.clamp(owner.groupProgram.groupRows(), outputLow, outputHigh);
+		}
+		if (LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(strategy) && actual != null
+				&& actual.producer() == null && actual.input() instanceof PatternPlan pattern
+				&& scalarNumericInput(pattern)) {
+			// The pattern quote pays for scanning IDs. evaluateSequential also advances a cursor
+			// and binds each input before updating the table, even for inline numbers. Charge
+			// this once per row, just as a kernel charges its producer loop once per entry.
+			coordinated.add(INTERPRETED_ROW, description.lowRows, reducerRows, description.highRows);
 		}
 		reducer.addTo(coordinated, reducerRows, description.lowRows, description.highRows, minimum, outputLow,
 				outputExpected);
@@ -494,17 +518,20 @@ final class NativeAggregateCostQuotes {
 	/**
 	 * Reducer-owned operations, independent of the cursor or compressed producer that supplies the rows.
 	 *
-	 * @param primitiveTransfer the producer hands the reducer primitive lengths, so no aggregate value is decoded
-	 * @param workspaceBytes    the group memory the reducer can claim; a detached forecast uses the configured maximum
+	 * @param primitiveTransfer   the producer hands the reducer primitive lengths, so no aggregate value is decoded
+	 * @param weightedLengthPages the page quote proves a primitive weighted contribution, so no value decode is
+	 *                            expected; the scalar fallback can still decode when page access is unavailable
+	 * @param workspaceBytes      the group memory the reducer can claim; a detached forecast uses the configured
+	 *                            maximum
 	 */
 	record ReducerWork(AggregateSpec[] aggregates, int groupKeys, int distinctChannels, boolean retainedGroups,
 			long recordBytes, NativeAggregatePhysicalPlan.Retention retention, double retainedLimit,
-			boolean primitiveTransfer, long workspaceBytes) {
+			boolean primitiveTransfer, boolean weightedLengthPages, long workspaceBytes) {
 
 		ReducerWork(AggregateSpec[] aggregates, int groupKeys, int distinctChannels, boolean retainedGroups,
 				long recordBytes, NativeAggregatePhysicalPlan.Retention retention, double retainedLimit) {
 			this(aggregates, groupKeys, distinctChannels, retainedGroups, recordBytes, retention, retainedLimit, false,
-					NativeCountGroupStore.configuredMaxBytes());
+					false, NativeCountGroupStore.configuredMaxBytes());
 		}
 
 		void addTo(LmdbNativeCostVector.Builder total, double rows, double low, double high,
@@ -585,7 +612,7 @@ final class NativeAggregateCostQuotes {
 					}
 				}
 			}
-			total.add(DECODED_ROW, 0D, multiply(rows, valueReads),
+			total.add(DECODED_ROW, 0D, weightedLengthPages ? 0D : multiply(rows, valueReads),
 					LmdbNativeCostVector.upperMultiply(high, valueReads));
 			total.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, groupKeys == 0 ? 1D : high);
 		}

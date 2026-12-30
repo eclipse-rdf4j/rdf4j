@@ -142,11 +142,11 @@ public final class NativeCountGroupStore implements AutoCloseable {
 	}
 
 	public static boolean enabled() {
-		return !"false".equals(System.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().janinoBoundedGroups();
 	}
 
 	public static long configuredMaxBytes() {
-		return LmdbRuntimeProperties.longProperty(MAX_BYTES_PROPERTY, Long.MAX_VALUE, 4096L, Long.MAX_VALUE);
+		return LmdbRuntimeProperties.active().nativeGroupMaxBytes();
 	}
 
 	/** The original grouping IDs and count-argument IDs are copied only when a new arena record is needed. */

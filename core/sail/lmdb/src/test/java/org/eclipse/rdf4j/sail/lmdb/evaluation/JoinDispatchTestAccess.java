@@ -33,6 +33,22 @@ public final class JoinDispatchTestAccess {
 		return LmdbNativeLeapfrogJoin.PARALLEL_RUNS.get();
 	}
 
+	public static long parallelKernelRowRuns() {
+		return LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+	}
+
+	public static long parallelPipelineRowRuns() {
+		return LmdbNativeParallelPipelines.PARALLEL_ROW_RUNS.get();
+	}
+
+	public static long rangePartitionedPipelineRuns() {
+		return LmdbNativeParallelPipelines.RANGE_PARTITION_RUNS.get();
+	}
+
+	public static long parallelPackedRowRuns() {
+		return LmdbNativePackedMorsels.ROW_RUNS.get();
+	}
+
 	public static long leapfrogAdjacencyFrontiers() {
 		return LmdbNativeLeapfrogJoin.FRONTIERS_ADJACENCY.get();
 	}

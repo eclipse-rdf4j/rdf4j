@@ -54,6 +54,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
@@ -250,11 +251,10 @@ public class LmdbNativeKernelAggregateTest {
 			+ "  FILTER NOT EXISTS { ?a ex:knows ?c . ?c ex:label ?l . FILTER(?l = ?bad) } }";
 
 	private final Map<String, String> savedProperties = new TreeMap<>();
-	private File dataDir;
 	private SailRepository repository;
 
 	@BeforeAll
-	public void setUp() throws Exception {
+	public void setUp(@TempDir File dataDir) {
 		save(NATIVE_FLAG, "true");
 		save(WCOJ_FLAG, "false");
 		save("rdf4j.lmdb.prefixRun.enabled", "false");
@@ -272,7 +272,6 @@ public class LmdbNativeKernelAggregateTest {
 		save("rdf4j.lmdb.janinoCodegen.debug", "true");
 		save(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, "target/kernel-dump");
 
-		dataDir = Files.createTempDirectory("rdf4j-ir-aggregate").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true);
@@ -429,12 +428,9 @@ public class LmdbNativeKernelAggregateTest {
 	}
 
 	@AfterAll
-	public void tearDown() throws Exception {
+	public void tearDown() {
 		if (repository != null) {
 			repository.shutDown();
-		}
-		if (dataDir != null) {
-			FileUtils.deleteDirectory(dataDir);
 		}
 		for (Map.Entry<String, String> entry : savedProperties.entrySet()) {
 			if (entry.getValue() == null) {
@@ -719,6 +715,14 @@ public class LmdbNativeKernelAggregateTest {
 		assertTrue(KernelExecutionTestAccess.aggOpened() > 0L, "aggregate rung never engaged for reversed HAVING");
 		assertTrue(KernelExecutionTestAccess.havingSinks() > 0L, "reversed HAVING guard was not sunk");
 		assertEquals(expected, rows(HAVING_REVERSED_QUERY));
+	}
+
+	@Test
+	public void invalidIntegerHavingDoesNotBecomeAnExactKernelGuard() {
+		String query = HAVING_GROUPED_QUERY.replace("> 1", "> \"-1\"^^<" + XSD.UNSIGNED_BYTE + ">");
+		assertTrue(genericRows(query).isEmpty(), "ill-typed HAVING must reject every group");
+		assertAggregateExecutor(List.of(), query);
+		assertEquals(0L, KernelExecutionTestAccess.havingSinks());
 	}
 
 	@Test

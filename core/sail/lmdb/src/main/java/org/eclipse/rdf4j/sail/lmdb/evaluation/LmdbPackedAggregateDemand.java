@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorProjectionLayout;
 
 /** Projection requests and the reducer channels updated by each request to a packed producer. */
@@ -59,7 +60,7 @@ final class LmdbPackedAggregateDemand {
 	}
 
 	static boolean marginalsEnabled() {
-		return !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY));
+		return LmdbRuntimeProperties.active().janinoFactorMarginals();
 	}
 
 	static boolean supportsMarginals(AggregateSpec[] specs) {

@@ -95,7 +95,9 @@ import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LangDir;
+import org.eclipse.rdf4j.query.algebra.LangMatches;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.Load;
 import org.eclipse.rdf4j.query.algebra.LocalName;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
@@ -115,6 +117,7 @@ import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.Sample;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -1417,31 +1420,35 @@ public class SpinParser {
 				patternTypes.put(r, Iterations.asSet(TripleSources.getObjectURIs(r, RDF.TYPE, store)));
 			}
 
-			// A filter applies to its whole group, wherever it is listed. In an OPTIONAL it is the condition of the
-			// left join, which can read the variables of the left side.
-			TupleExpr patterns = new SingletonSet();
-			tupleNode = patterns;
+			// A filter applies to its whole group, wherever it is listed.
+			List<Resource> filters = new ArrayList<>();
 			for (Iterator<Map.Entry<Resource, Set<IRI>>> iter = patternTypes.entrySet().iterator(); iter.hasNext();) {
 				Map.Entry<Resource, Set<IRI>> entry = iter.next();
 				if (entry.getValue().contains(SP.FILTER_CLASS)) {
-					ValueExpr condition = visitFilter(entry.getKey());
-					if (optionalConditions != null) {
-						optionalConditions.add(condition);
-					} else {
-						tupleNode = new Filter(tupleNode, condition);
-					}
+					filters.add(entry.getKey());
 					iter.remove();
 				}
 			}
-			QueryRoot groupRoot = new QueryRoot(tupleNode);
 
-			// Every other element extends what is listed before it, below the filters.
-			tupleNode = patterns;
+			// Every other element extends what is listed before it.
+			tupleNode = new SingletonSet();
+			QueryRoot groupRoot = new QueryRoot(tupleNode);
 			for (Map.Entry<Resource, Set<IRI>> entry : patternTypes.entrySet()) {
 				if (entry.getValue().contains(SP.BIND_CLASS)) {
 					visitBind(entry.getKey());
 				} else {
 					visitPattern(entry.getKey(), entry.getValue(), tupleNode);
+				}
+			}
+
+			for (Resource filter : filters) {
+				Value expr = TripleSources.singleValue(filter, SP.EXPRESSION_PROPERTY, store);
+				ValueExpr condition = visitExpression(expr);
+				if (optionalConditions != null) {
+					// It is the condition of the left join, which can read the variables of the left side.
+					optionalConditions.add(condition);
+				} else {
+					groupRoot.setArg(new Filter(groupRoot.getArg(), condition));
 				}
 			}
 
@@ -1671,10 +1678,6 @@ public class SpinParser {
 			}
 		}
 
-		private ValueExpr visitFilter(Resource r) throws RDF4JException {
-			return visitExpression(TripleSources.singleValue(r, SP.EXPRESSION_PROPERTY, store));
-		}
-
 		private void visitBind(Resource r) throws RDF4JException {
 			Value expr = TripleSources.singleValue(r, SP.EXPRESSION_PROPERTY, store);
 			ValueExpr valueExpr = visitExpression(expr);
@@ -1761,6 +1764,14 @@ public class SpinParser {
 							String.format("Invalid number of arguments for function: %s", func));
 				}
 				expr = new MathExpr(args.get(0), args.get(1), mathOp);
+			} else if (SpinWellKnownFunctions.SAME_TERM.equals(func)
+					|| SpinWellKnownFunctions.LANG_MATCHES.equals(func)) {
+				List<ValueExpr> args = getArgs(r, func, SP.ARG1_PROPERTY, SP.ARG2_PROPERTY);
+				if (args.size() != 2) {
+					throw new MalformedSpinException("Invalid number of arguments for function: " + func);
+				}
+				expr = SpinWellKnownFunctions.SAME_TERM.equals(func) ? new SameTerm(args.get(0), args.get(1))
+						: new LangMatches(args.get(0), args.get(1));
 			} else if (SP.AND.equals(func)) {
 				List<ValueExpr> args = getArgs(r, func, SP.ARG1_PROPERTY, SP.ARG2_PROPERTY);
 				if (args.size() != 2) {
@@ -1858,6 +1869,18 @@ public class SpinParser {
 							String.format("Invalid number of arguments for function: %s", func));
 				}
 				expr = new If(args.get(0), args.get(1), args.get(2));
+			} else if (SpinWellKnownFunctions.IN.equals(func)) {
+				List<ValueExpr> args = getArgs(r, func);
+				expr = switch (args.size()) {
+				case 0 -> throw new MalformedSpinException("Missing left operand for IN");
+				case 1 -> new ValueConstant(BooleanLiteral.FALSE);
+				case 2 -> new Compare(args.get(0), args.get(1), CompareOp.EQ);
+				default -> {
+					ListMemberOperator in = new ListMemberOperator();
+					in.setArguments(args);
+					yield in;
+				}
+				};
 			} else if (SP.COALESCE.equals(func)) {
 				List<ValueExpr> args = getArgs(r, func);
 				expr = new Coalesce(args);
@@ -2031,26 +2054,23 @@ public class SpinParser {
 			} else {
 				args = parseArguments(func, store).keySet();
 			}
-			Map<IRI, ValueExpr> argBindings = new HashMap<>();
-			if (!args.isEmpty()) {
-				for (IRI arg : args) {
-					Value value = TripleSources.singleValue(r, arg, store);
-					if (value != null) {
-						ValueExpr argValue = visitExpression(value);
-						argBindings.put(arg, argValue);
+			if (args.isEmpty()) {
+				List<ValueExpr> values = new ArrayList<>();
+				for (int i = 1;; i++) {
+					Value value = TripleSources.singleValue(r, toArgProperty(i), store);
+					if (value == null) {
+						return values;
 					}
+					values.add(visitExpression(value));
 				}
-			} else {
-				Value value;
-				int i = 1;
-				do {
-					IRI arg = toArgProperty(i++);
-					value = TripleSources.singleValue(r, arg, store);
-					if (value != null) {
-						ValueExpr argValue = visitExpression(value);
-						argBindings.put(arg, argValue);
-					}
-				} while (value != null);
+			}
+
+			Map<IRI, ValueExpr> argBindings = new HashMap<>();
+			for (IRI arg : args) {
+				Value value = TripleSources.singleValue(r, arg, store);
+				if (value != null) {
+					argBindings.put(arg, visitExpression(value));
+				}
 			}
 
 			List<ValueExpr> argValues = new ArrayList<>(argBindings.size());

@@ -38,16 +38,19 @@ import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime.LongIntMap;
 
 /**
  * Native evaluation of {@code ArbitraryLengthPath} (SPARQL {@code +} and {@code *} over constant-predicate
  * alternatives) as breadth-first reachability over 64-bit LMDB value ids: each breadth level is a sorted, deduplicated
- * primitive frontier, while previously discovered ids live in log-structured sorted runs. No RDF value is materialized
- * during traversal. The evaluation mode is chosen per {@code open(RowState)} from endpoint boundness: forward BFS
- * (start known), backward BFS (target known), existence (both known, early exit), or all-pairs (both free: one BFS per
+ * primitive frontier, while discovered ids live in typed bitmaps and sparse runs. No RDF value is materialized during
+ * traversal. The evaluation mode is chosen per {@code open(RowState)} from endpoint boundness: forward BFS (start
+ * known), backward BFS (target known), existence (both known, early exit), or all-pairs (both free: one BFS per
  * distinct step-subject). A zero-length path ({@code *}) additionally relates the bound endpoint to itself; the
  * all-pairs zero-length case additionally relates every distinct subject or object id in the dataset to itself,
  * mirroring the generic ZeroLengthPathIteration.
@@ -90,7 +93,7 @@ final class PathPlan implements SlotPlan {
 	static final AtomicLong CURSOR_EXPANSIONS = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.nativePath.enabled"));
+		return LmdbRuntimeProperties.active().nativePathEnabled();
 	}
 
 	static final String MEMO_ENABLED_PROPERTY = "rdf4j.lmdb.nativePath.memo.enabled";
@@ -112,11 +115,11 @@ final class PathPlan implements SlotPlan {
 	}
 
 	static boolean adjacencySeedsEnabled() {
-		return Boolean.parseBoolean(System.getProperty(ADJACENCY_SEEDS_ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().nativePathAdjacencySeedsEnabled();
 	}
 
 	static boolean bidirectionalEnabled() {
-		return Boolean.parseBoolean(System.getProperty(BIDIRECTIONAL_ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().nativePathBidirectionalEnabled();
 	}
 
 	final PathStep[] steps;
@@ -129,6 +132,7 @@ final class PathPlan implements SlotPlan {
 	final int objSlot;
 	final long objConst;
 	final boolean zeroLength;
+	/** Tests whether a bound endpoint is a node of the graph; {@code null} for a path of at least one step. */
 	final ZeroLengthPathPlan identity;
 	final ArbitraryLengthPath explainTarget;
 	final PackedPhysicalStrategy selectedTraversal;
@@ -349,6 +353,11 @@ final class PathPlan implements SlotPlan {
 		return PatternCursor.single(probe.open(subj, predId, obj, context));
 	}
 
+	/** Whether the bound endpoint {@code node} relates to itself through zero steps. */
+	boolean admitsIdentity(RowState row, boolean subjectBound, boolean objectBound, long node) throws IOException {
+		return zeroLength && identity.admitsIdentity(row, subjectBound, objectBound, node, identity.ctxIds);
+	}
+
 	boolean acceptsContext(long contextId) {
 		if (namedContextScope && contextId == NULL_CONTEXT_ID) {
 			return false;
@@ -459,10 +468,10 @@ final class PathTargetDecision {
 	}
 
 	static PathTargetDecision tryCreate(SlotPlan left, SlotPlan right, RowState row) throws IOException {
-		if (!Boolean.parseBoolean(System.getProperty(PathPlan.TARGETS_ENABLED_PROPERTY, "true"))) {
+		if (!row.properties().nativePathTargetsEnabled()) {
 			return null;
 		}
-		long configured = Long.getLong(PathPlan.TARGETS_MAX_VALUES_PROPERTY, PathTargetSet.DEFAULT_MAX_VALUES);
+		long configured = row.properties().nativePathTargetsMaxValues();
 		long bounded = Math.max(0L, Math.min(configured, FactorizedTail.MEMO_MAX_STORED_VALUES));
 		if (bounded == 0L) {
 			return null;
@@ -775,11 +784,10 @@ final class PathResultMemo {
 	}
 
 	static PathResultMemo tryCreate(PathPlan plan, RowState row) {
-		if (!Boolean.parseBoolean(System.getProperty(PathPlan.MEMO_ENABLED_PROPERTY, "true"))) {
+		if (!row.properties().nativePathMemoEnabled()) {
 			return null;
 		}
-		long configured = Long.getLong(PathPlan.MEMO_MAX_VALUES_PROPERTY,
-				FactorizedTail.MEMO_MAX_STORED_VALUES);
+		long configured = row.properties().nativePathMemoMaxValues();
 		long maxStoredValues = Math.max(0L, Math.min(configured, FactorizedTail.MEMO_MAX_STORED_VALUES));
 		return new PathResultMemo(plan, row, maxStoredValues);
 	}
@@ -934,7 +942,7 @@ final class PathResultMemo {
 }
 
 /**
- * Sparse discovered-id set for path traversal. Every breadth level arrives as one sorted distinct run. Runs sharing the
+ * Every breadth level arrives as one sorted distinct run. Dense ranges move to typed bitmaps. Sparse runs sharing the
  * same logarithmic size tier are merged like an LSM binary carry, so membership needs at most one binary search per
  * occupied tier and a deep single-child hierarchy does not repeatedly copy the full discovered prefix. Runs stay apart
  * when no memory is free to merge them, and so does the latest one: it is also the frontier of the next level.
@@ -943,12 +951,151 @@ final class PathResultMemo {
 final class PathDiscoveredRuns {
 	/** Twice the number of size tiers: as many runs again can stay apart before a merge has to get its memory. */
 	private static final int MAX_RUNS = 2 * Integer.SIZE;
+	private static final int BLOCK_BITS = 12;
+	private static final int SLOT_MASK = (1 << BLOCK_BITS) - 1;
+	// A bitmap costs 64 longs. Require twice that many IDs to also cover directory overhead.
+	private static final int DENSE_MIN = 128;
+	private static final int BITMAP_WORDS = 1 << (BLOCK_BITS - 6);
+	/** The ids one bitmap is charged as: its words and its share of the directory. */
+	private static final int BITMAP_CHARGE = BITMAP_WORDS + 8;
+	private final boolean denseEnabled;
+
+	PathDiscoveredRuns() {
+		this(LmdbRuntimeProperties.active().adjacencyPathBitmaps());
+	}
+
+	PathDiscoveredRuns(boolean denseEnabled) {
+		this.denseEnabled = denseEnabled;
+	}
 
 	private long[][] tiers = new long[8][];
 	private long[] latest;
+	private LongIntMap blocks;
+	private long[][] words;
+	private int[] counts;
+
+	// Six datatype bits separate the ordinals of core literals. They are too far apart for a bitmap.
+	private static boolean addressable(long id) {
+		return id > 0 && ValueIds.isReference(id) && !ValueIds.isCoreLiteralReference(id);
+	}
+
+	private static int family(long id) {
+		return (int) id & 127;
+	}
+
+	private static long block(long id) {
+		return (ValueIds.referenceOrdinal(id) >>> BLOCK_BITS << 7) | family(id);
+	}
+
+	private static int slot(long id) {
+		return (int) ValueIds.referenceOrdinal(id) & SLOT_MASK;
+	}
+
+	/**
+	 * Moves the dense ranges of a run to bitmaps and gives back the ids that stay a run. A bitmap is smaller than the
+	 * ids it takes over, but the run exists until all of them are moved, so bitmaps are made in free memory only, and
+	 * only when the array of the remaining ids has its memory as well: without it the run would stay beside them.
+	 */
+	private long[] storeDenseRanges(long[] run, PathTraversalMemory memory) {
+		if (!memory.reserveIfAvailable(run.length)) {
+			return run;
+		}
+		int stored = 0;
+		// Group by the upper bits of the sorted raw IDs first. Each group spans at most one block per family.
+		for (int start = 0; start < run.length;) {
+			long group = run[start] >>> (7 + BLOCK_BITS);
+			int end = start + 1;
+			while (end < run.length && run[end] >>> (7 + BLOCK_BITS) == group) {
+				end++;
+			}
+			if (end - start >= DENSE_MIN) {
+				stored += storeDenseRange(run, start, end, memory);
+			}
+			start = end;
+		}
+		if (stored == 0) {
+			memory.release(run.length);
+			return run;
+		}
+		long[] sparse = new long[run.length - stored];
+		int size = 0;
+		for (long id : run) {
+			if (!inBitmap(id)) {
+				sparse[size++] = id;
+			}
+		}
+		// The advance gives back more than the remaining ids need, so only another query can have taken it meanwhile.
+		memory.release(run.length);
+		if (!memory.reserveIfAvailable(sparse.length)) {
+			return run;
+		}
+		memory.release(run.length);
+		return sparse;
+	}
+
+	/** The number of ids that are in a bitmap now. */
+	private int storeDenseRange(long[] run, int start, int end, PathTraversalMemory memory) {
+		if (counts == null) {
+			counts = new int[128];
+		} else {
+			Arrays.fill(counts, 0);
+		}
+		for (int i = start; i < end; i++) {
+			if (addressable(run[i])) {
+				counts[family(run[i])]++;
+			}
+		}
+		int stored = 0;
+		for (int i = start; i < end; i++) {
+			long id = run[i];
+			if (!addressable(id) || counts[family(id)] < DENSE_MIN) {
+				continue;
+			}
+			int index = bitmap(block(id), memory);
+			if (index < 0) {
+				// The whole family of this group has the same block, so all of it stays in the run.
+				counts[family(id)] = 0;
+				continue;
+			}
+			int slot = slot(id);
+			words[index][slot >>> 6] |= 1L << slot;
+			stored++;
+		}
+		return stored;
+	}
+
+	/** The index of the bitmap of a block, or -1 when there is none and no memory is free for one. */
+	private int bitmap(long block, PathTraversalMemory memory) {
+		int index = blocks == null ? -1 : blocks.get(block);
+		if (index >= 0) {
+			return index;
+		}
+		if (!memory.reserveIfAvailable(BITMAP_CHARGE)) {
+			return -1;
+		}
+		if (blocks == null) {
+			blocks = new LongIntMap(4);
+			words = new long[4][];
+		}
+		index = blocks.getOrInsert(block);
+		if (index == words.length) {
+			words = Arrays.copyOf(words, words.length * 2);
+		}
+		words[index] = new long[BITMAP_WORDS];
+		return index;
+	}
+
+	private boolean inBitmap(long id) {
+		if (blocks == null || !addressable(id)) {
+			return false;
+		}
+		int index = blocks.get(block(id));
+		int slot = slot(id);
+		return index >= 0 && (words[index][slot >>> 6] & (1L << slot)) != 0L;
+	}
 
 	boolean contains(long id) {
-		if (latest != null && LmdbNativeChunkPipeline.unsignedContains(latest, id)) {
+		if (inBitmap(id) || latest != null && LmdbNativeChunkPipeline.unsignedContains(latest, id)) {
 			return true;
 		}
 		for (long[] run : tiers) {
@@ -968,7 +1115,10 @@ final class PathDiscoveredRuns {
 			return;
 		}
 		if (latest != null) {
-			addToTiers(latest, memory);
+			long[] sparse = denseEnabled && latest.length >= DENSE_MIN ? storeDenseRanges(latest, memory) : latest;
+			if (sparse.length > 0) {
+				addToTiers(sparse, memory);
+			}
 		}
 		latest = run;
 	}
@@ -1011,7 +1161,7 @@ final class PathDiscoveredRuns {
 		return -1;
 	}
 
-	/** Gives back all runs; the set is not used afterwards. */
+	/** Gives back all runs and bitmaps; the set is not used afterwards. */
 	void release(PathTraversalMemory memory) {
 		if (latest != null) {
 			memory.release(latest.length);
@@ -1020,6 +1170,9 @@ final class PathDiscoveredRuns {
 			if (run != null) {
 				memory.release(run.length);
 			}
+		}
+		for (int i = 0; words != null && i < words.length && words[i] != null; i++) {
+			memory.release(BITMAP_CHARGE);
 		}
 	}
 
@@ -1309,7 +1462,10 @@ final class PathParallelExpansion implements AutoCloseable {
 	}
 
 	// Keys are portable between same-snapshot readers. Run handles and cursors are not.
-	record Slice(int step, int from, int to, long firstOffset, long lastLimit) {
+	record Slice(int step, int from, int to, long firstOffset, long lastLimit, Object handleSpace, long[] handles) {
+		Slice(int step, int from, int to, long firstOffset, long lastLimit) {
+			this(step, from, to, firstOffset, lastLimit, null, null);
+		}
 	}
 
 	ParallelLevel expand(long[] frontier, PathDiscoveredRuns discovered, List<Slice> slices) throws IOException {
@@ -1656,12 +1812,21 @@ final class PathParallelExpansion implements AutoCloseable {
 					boolean withContexts = !plan.acceptsAllContexts();
 					ContextSpan span = new ContextSpan();
 					int handleOffset = 3 * PathPlan.BATCH_ROWS;
+					long[] planned = slice.handleSpace != null && slice.handleSpace == cached.runHandleSpace()
+							? slice.handles
+							: null;
 					for (int keyBase = from; keyBase < to;) {
 						cursorCancellation.checkpointNow();
 						int keys = Math.min(PathPlan.BATCH_ROWS, to - keyBase);
-						cached.findBatch(task.frontier, keyBase, keys, buffer, handleOffset);
+						if (planned == null) {
+							cached.findBatch(task.frontier, keyBase, keys, buffer, handleOffset);
+						}
 						for (int keyIndex = 0; keyIndex < keys; keyIndex++) {
-							long run = buffer[handleOffset + keyIndex];
+							long run = planned == null ? buffer[handleOffset + keyIndex] : planned[keyBase + keyIndex];
+							if (run == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
+								// No slice is published yet. Replay this level once on the owning reader.
+								return null;
+							}
 							if (run <= 0L) {
 								continue;
 							}
@@ -1771,7 +1936,7 @@ final class PathParallelExpansion implements AutoCloseable {
 /**
  * The BFS cursor behind {@link PathPlan}. Emission dedup ({@code discovered}) is separate from initial frontier
  * admission: for {@code +}, the start node enters the first frontier without being marked discovered, so a cycle back
- * to the start emits the (start,start) pair exactly once, at the cost of at most one redundant re-expansion.
+ * to the start emits the (start,start) pair exactly once, without expanding that node twice.
  */
 @Experimental
 final class PathCursor implements RowCursor {
@@ -1799,9 +1964,15 @@ final class PathCursor implements RowCursor {
 	final boolean[] frontierAdjacencyReported;
 	PathParallelExpansion parallelExpansion;
 	static final long[] EMPTY_FRONTIER = new long[0];
+	private static final long[] REPLAY_FIRST_FRONTIER = new long[0];
+	int directProbeRetained;
 
 	private final PathTraversalMemory memory;
+	/** What was planned for the level that is being expanded, otherwise {@code null}. */
+	private PlannedFrontier plannedFrontier;
 	PathDiscoveredRuns discovered;
+	/** The node the search starts from. A positive-length path can find it again after it was expanded. */
+	private long expandedStart;
 	/** The start node, or the latest of the discovered runs, which is charged there. */
 	long[] frontier = EMPTY_FRONTIER;
 	long[] nextLevel = new long[PathTraversalMemory.UNCHARGED_IDS];
@@ -1851,7 +2022,7 @@ final class PathCursor implements RowCursor {
 	long bidirectionalSearches;
 	long bidirectionalForwardExpansions;
 	long bidirectionalBackwardExpansions;
-	boolean bidirectionalMeet;
+	private int bidirectionalMeetStep = -1;
 	boolean closed;
 
 	PathCursor(PathPlan plan, RowState row, long start, long target) {
@@ -1867,7 +2038,7 @@ final class PathCursor implements RowCursor {
 			NativeLmdbQuerySource.NativeProbe probe, PathResultMemo memo, PathTargetSet targets) {
 		this.plan = plan;
 		this.row = row;
-		this.memory = new PathTraversalMemory(row, this::giveUpHandedOutRows);
+		this.memory = new PathTraversalMemory(row, this::giveUpOptional);
 		this.startId = start;
 		this.targetId = target;
 		this.probe = probe;
@@ -1930,7 +2101,7 @@ final class PathCursor implements RowCursor {
 			return false;
 		}
 		if (!existenceFound) {
-			if (plan.zeroLength && startId == targetId && plan.identity.allowsIdentity(row, startId, targetId)) {
+			if (startId == targetId && plan.admitsIdentity(row, true, true, startId)) {
 				existenceFound = true;
 				recordTraversal("identity", null);
 			} else {
@@ -1996,7 +2167,8 @@ final class PathCursor implements RowCursor {
 
 		NativeLmdbQuerySource.NativeAdjacency[] forward = new NativeLmdbQuerySource.NativeAdjacency[plan.steps.length];
 		NativeLmdbQuerySource.NativeAdjacency[] backwardViews = null;
-		try {
+		// An ordinary search can follow this one. It gets the memory back.
+		try (PathTraversalMemory searchMemory = new PathTraversalMemory(row)) {
 			String[] forwardReasons = new String[plan.steps.length];
 			boolean forwardComplete = true;
 			for (int i = 0; i < plan.steps.length; i++) {
@@ -2017,7 +2189,17 @@ final class PathCursor implements RowCursor {
 				return BIDIRECTIONAL_UNAVAILABLE;
 			}
 
-			int directHitStep = directForwardHitStep(forward);
+			// The direct check is also the first forward expansion. Keep only a bounded number
+			// of distinct destinations until we know that a full search is necessary.
+			PathNodeSet forwardSeen = new PathNodeSet(searchMemory);
+			forwardSeen.add(startId);
+			long[] forwardFrontier = expandBidirectionalLevel(new long[] { startId }, forwardSeen, null, searchMemory,
+					forward, false);
+			directProbeRetained = forwardSeen.size() - 1;
+			if (forwardFrontier == null) {
+				return BIDIRECTIONAL_UNAVAILABLE;
+			}
+			int directHitStep = bidirectionalMeetStep;
 			if (directHitStep >= 0) {
 				bidirectionalDirectHits++;
 				for (int i = 0; i < plan.steps.length; i++) {
@@ -2069,22 +2251,27 @@ final class PathCursor implements RowCursor {
 			}
 
 			bidirectionalSearches++;
-			PathNodeSet forwardSeen = new PathNodeSet(memory);
-			PathNodeSet backwardSeen = new PathNodeSet(memory);
-			forwardSeen.add(startId);
+			if (forwardFrontier == REPLAY_FIRST_FRONTIER) {
+				forwardSeen.clear();
+				forwardSeen.add(startId);
+				forwardFrontier = new long[] { startId };
+			}
+			PathNodeSet backwardSeen = new PathNodeSet(searchMemory);
 			backwardSeen.add(targetId);
-			long[] forwardFrontier = { startId };
 			long[] backwardFrontier = { targetId };
 			while (forwardFrontier.length > 0 && backwardFrontier.length > 0) {
 				boolean expandForward = forwardFrontier.length <= backwardFrontier.length;
 				if (expandForward) {
-					forwardFrontier = expandBidirectionalLevel(forwardFrontier, forwardSeen, backwardSeen, forward,
-							false);
+					forwardFrontier = expandBidirectionalLevel(forwardFrontier, forwardSeen, backwardSeen,
+							searchMemory, forward, false);
 				} else {
 					backwardFrontier = expandBidirectionalLevel(backwardFrontier, backwardSeen, forwardSeen,
-							backwardViews, true);
+							searchMemory, backwardViews, true);
 				}
-				if (bidirectionalMeet) {
+				if (forwardFrontier == null || backwardFrontier == null) {
+					return BIDIRECTIONAL_UNAVAILABLE;
+				}
+				if (bidirectionalMeetStep >= 0) {
 					return BIDIRECTIONAL_FOUND;
 				}
 			}
@@ -2098,43 +2285,12 @@ final class PathCursor implements RowCursor {
 		}
 	}
 
-	private int directForwardHitStep(NativeLmdbQuerySource.NativeAdjacency[] forward) {
-		frontierLevels++;
-		csrFrontierLevels++;
-		expansions++;
-		maximumFrontierWidth = Math.max(maximumFrontierWidth, 1L);
-		for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
-			PathPlan.ADJACENCY_EXPANSIONS.incrementAndGet();
-			NativeLmdbQuerySource.NativeAdjacency view = forward[stepIndex];
-			long run = view.find(startId);
-			if (run <= 0L) {
-				continue;
-			}
-			long runSize = view.size(run);
-			boolean withContexts = !plan.acceptsAllContexts();
-			ContextSpan span = new ContextSpan();
-			for (long offset = 0L; offset < runSize;) {
-				int batch = (int) Math.min(PathPlan.BATCH_ROWS, runSize - offset);
-				int copied = PathPlan.copyRunBatch(view, run, offset, batch, buffer, plan, span);
-				if (copied <= 0) {
-					break;
-				}
-				for (int i = 0; i < copied; i++) {
-					if (buffer[i] == targetId
-							&& (!withContexts || span.hasCommonContext()
-									|| plan.acceptsContext(buffer[PathPlan.BATCH_ROWS + i]))) {
-						return stepIndex;
-					}
-				}
-				offset = span.end();
-			}
-		}
-		return -1;
-	}
-
-	/** The next level, in place of {@code current}, whose memory is given back. */
+	/**
+	 * The next level, in place of {@code current}, whose memory is given back. The first hop tests the target directly,
+	 * before opening reverse views. Null means incomplete coverage.
+	 */
 	private long[] expandBidirectionalLevel(long[] current, PathNodeSet ownSeen, PathNodeSet oppositeSeen,
-			NativeLmdbQuerySource.NativeAdjacency[] views, boolean searchBackward) {
+			PathTraversalMemory searchMemory, NativeLmdbQuerySource.NativeAdjacency[] views, boolean searchBackward) {
 		frontierLevels++;
 		csrFrontierLevels++;
 		expansions += current.length;
@@ -2145,9 +2301,10 @@ final class PathCursor implements RowCursor {
 			bidirectionalForwardExpansions += current.length;
 		}
 		int capacity = Math.max(16, current.length);
-		memory.reserve(capacity);
+		searchMemory.reserve(capacity);
 		long[] next = new long[capacity];
 		int nextSize = 0;
+		boolean replay = false;
 		int handleOffset = 3 * PathPlan.BATCH_ROWS;
 		for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
 			PathPlan.ADJACENCY_EXPANSIONS.addAndGet(current.length);
@@ -2159,6 +2316,13 @@ final class PathCursor implements RowCursor {
 				view.findBatch(current, keyBase, keys, buffer, handleOffset);
 				for (int keyIndex = 0; keyIndex < keys; keyIndex++) {
 					long run = buffer[handleOffset + keyIndex];
+					if (run == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
+						// No result has been emitted. Restart from the seed on the store, without
+						// reopening the same incomplete view in the ordinary existence traversal.
+						Arrays.fill(adjacencyChecked, true);
+						Arrays.fill(adjacencyReasons, "BIDIRECTIONAL_KEY_NOT_COVERED");
+						return null;
+					}
 					if (run <= 0L) {
 						continue;
 					}
@@ -2175,15 +2339,26 @@ final class PathCursor implements RowCursor {
 								continue;
 							}
 							long far = buffer[i];
+							if (oppositeSeen == null) {
+								if (far == targetId) {
+									bidirectionalMeetStep = stepIndex;
+									return EMPTY_FRONTIER;
+								}
+								if (nextSize == PathPlan.BATCH_ROWS) {
+									// Once a distinct destination spills, only check for a direct hit.
+									replay = replay || !ownSeen.contains(far);
+									continue;
+								}
+							}
 							if (!ownSeen.add(far)) {
 								continue;
 							}
-							if (oppositeSeen.contains(far)) {
-								bidirectionalMeet = true;
+							if (oppositeSeen != null && oppositeSeen.contains(far)) {
+								bidirectionalMeetStep = stepIndex;
 								return EMPTY_FRONTIER;
 							}
 							if (nextSize == next.length) {
-								next = memory.doubled(next);
+								next = searchMemory.doubled(next);
 							}
 							next[nextSize++] = far;
 						}
@@ -2193,10 +2368,15 @@ final class PathCursor implements RowCursor {
 				keyBase += keys;
 			}
 		}
-		memory.reserve(nextSize);
+		if (replay) {
+			searchMemory.release(next.length);
+			searchMemory.release(current.length);
+			return REPLAY_FIRST_FRONTIER;
+		}
+		searchMemory.reserve(nextSize);
 		long[] level = nextSize == 0 ? EMPTY_FRONTIER : Arrays.copyOf(next, nextSize);
-		memory.release(next.length);
-		memory.release(current.length);
+		searchMemory.release(next.length);
+		searchMemory.release(current.length);
 		return level;
 	}
 
@@ -2245,7 +2425,7 @@ final class PathCursor implements RowCursor {
 			if (memo != null) {
 				memo.recordTraversal();
 			}
-			startBfs(source, plan.zeroLength && plan.identity.allowsIdentity(row, startId, targetId));
+			startBfs(source, plan.admitsIdentity(row, mode == MODE_FORWARD, mode == MODE_BACKWARD, source));
 		}
 		while (true) {
 			while (pendingHead >= pendingSize) {
@@ -2536,8 +2716,10 @@ final class PathCursor implements RowCursor {
 		if (discovered != null) {
 			discovered.release(memory);
 		}
+		expandedStart = source;
 		discovered = new PathDiscoveredRuns();
-		frontier = new long[] { source };
+		// A temporary id stands for a term the store does not hold, so no statement leads away from it.
+		frontier = source < 0L ? EMPTY_FRONTIER : new long[] { source };
 		nextLevelSize = 0;
 		pendingHead = 0;
 		pendingSize = 0;
@@ -2578,58 +2760,94 @@ final class PathCursor implements RowCursor {
 		nextLevelSize = 0;
 		frontierLevels++;
 		maximumFrontierWidth = Math.max(maximumFrontierWidth, currentLevel.length);
-		long[] next;
-		List<PathParallelExpansion.Slice> slices = planFrontier(currentLevel);
-		PathParallelExpansion parallel = slices.size() >= 2 ? parallelExpansion(slices.size()) : null;
-		var level = parallel == null ? null : parallel.expand(currentLevel, discovered, slices);
-		if (level != null) {
+		PathParallelExpansion.ParallelLevel level;
+		try (var planned = new PlannedFrontier(currentLevel)) {
+			plannedFrontier = planned;
+			List<PathParallelExpansion.Slice> slices = planFrontier(currentLevel, planned);
+			PathParallelExpansion parallel = slices.size() >= 2 ? parallelExpansion(slices.size()) : null;
+			level = parallel == null ? null : parallel.expand(planned.keys, discovered, slices);
 			expansions += currentLevel.length;
-			parallelFrontierLevels++;
-			parallelWorkers = Math.max(parallelWorkers, Math.min(parallel.workerCount(), slices.size()));
-			if (level.csr) {
+			if (level != null) {
+				parallelFrontierLevels++;
+				parallelWorkers = Math.max(parallelWorkers, Math.min(parallel.workerCount(), slices.size()));
+				if (level.csr) {
+					csrFrontierLevels++;
+				}
+			} else if (expandSerialLevel(planned)) {
 				csrFrontierLevels++;
 			}
-			next = level.ids;
+		} finally {
+			plannedFrontier = null;
+		}
+		// The planned arrays are given back before the level gets its memory.
+		long[] next;
+		if (level != null) {
 			// The workers made this level in memory of their own; only its result is charged, when it is there.
+			next = level.ids;
 			memory.reserve(next.length);
 		} else {
-			expansions += currentLevel.length;
-			if (expandSerialLevel(currentLevel)) {
-				csrFrontierLevels++;
-			}
 			next = finishNextLevel();
 		}
-		discovered.addSortedDistinct(next, memory);
 		for (long found : next) {
 			if (targets == null || targets.contains(found)) {
 				pushPending(found);
 				foundTarget();
 			}
 		}
+		// The rows have their memory now, so that a copy of the level cannot take it.
+		long[] unexpanded = withoutExpandedStart(next);
+		if (unexpanded != next) {
+			discovered.addSortedDistinct(new long[] { expandedStart }, memory);
+		}
+		discovered.addSortedDistinct(unexpanded, memory);
+		if (unexpanded != next) {
+			memory.release(next.length);
+		}
 		if (!targetCutoffReached) {
-			frontier = next;
+			frontier = unexpanded;
 		}
 		return true;
 	}
 
-	boolean expandSerialLevel(long[] currentLevel) throws IOException {
+	/**
+	 * The level without the start node, which is found here for the first time but needs no second expansion. The level
+	 * itself when it does not hold that node, or when no memory is free for a copy: the repeated expansion finds
+	 * nothing new.
+	 */
+	private long[] withoutExpandedStart(long[] level) {
+		int start = 0;
+		while (start < level.length && level[start] != expandedStart) {
+			start++;
+		}
+		if (start == level.length || !memory.reserveIfAvailable(level.length - 1)) {
+			return level;
+		}
+		long[] others = Arrays.copyOf(level, level.length - 1);
+		System.arraycopy(level, start + 1, others, start, others.length - start);
+		return others;
+	}
+
+	private boolean expandSerialLevel(PlannedFrontier planned) throws IOException {
 		boolean allCsr = true;
 		for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
 			PathStep step = plan.steps[stepIndex];
 			NativeLmdbQuerySource.NativeAdjacency cached = frontierAdjacency(stepIndex);
 			if (cached == null) {
 				allCsr = false;
-				expandProbeLevel(currentLevel, step);
+				expandProbeLevel(planned.keys, step);
 			} else {
-				expandCachedLevel(currentLevel, cached);
+				boolean reusesHandles = planned.handlesFor(stepIndex) != null;
+				allCsr &= expandCachedLevel(planned, stepIndex, cached, step);
+				if (reusesHandles && planned.handlesFor(stepIndex) == null) {
+					// The handles were given up on the way. Ids that are found again are dropped with the repetitions.
+					allCsr &= expandCachedLevel(planned, stepIndex, cached, step);
+				}
 			}
 		}
 		return allCsr;
 	}
 
 	void expandProbeLevel(long[] currentLevel, PathStep step) throws IOException {
-		int nearPos = step.nearPos(backward);
-		int farPos = step.farPos(backward);
 		try (PathFrontierSweep sweep = PathFrontierSweep.tryOpen(plan, row.source, step, backward,
 				row.cursorCancellation())) {
 			if (sweep != null
@@ -2640,36 +2858,60 @@ final class PathCursor implements RowCursor {
 		}
 		PathPlan.CURSOR_EXPANSIONS.addAndGet(currentLevel.length);
 		for (long near : currentLevel) {
-			try (PatternCursor cursor = plan.openStep(row.source, probe(), near, nearPos, step.predicate)) {
-				int rows;
-				while ((rows = cursor.fill(buffer, PathPlan.BATCH_ROWS)) > 0) {
-					for (int i = 0; i < rows; i++) {
-						int base = i * 4;
-						if (!plan.acceptsContext(buffer[base + TripleIndex.CONTEXT_IDX])) {
-							continue;
-						}
-						long far = buffer[base + farPos];
-						if (!discovered.contains(far)) {
-							pushNextLevel(far);
-						}
+			expandProbeKey(near, step, PathPlan.BATCH_ROWS);
+		}
+	}
+
+	private void expandProbeKey(long near, PathStep step, int batchRows) throws IOException {
+		int farPos = step.farPos(backward);
+		try (PatternCursor cursor = plan.openStep(row.source, probe(), near, step.nearPos(backward), step.predicate)) {
+			int rows;
+			while ((rows = cursor.fill(buffer, batchRows)) > 0) {
+				for (int i = 0; i < rows; i++) {
+					int base = i * 4;
+					if (!plan.acceptsContext(buffer[base + TripleIndex.CONTEXT_IDX])) {
+						continue;
+					}
+					long far = buffer[base + farPos];
+					if (!discovered.contains(far)) {
+						pushNextLevel(far);
 					}
 				}
 			}
 		}
 	}
 
-	void expandCachedLevel(long[] currentLevel, NativeLmdbQuerySource.NativeAdjacency cached) {
-		PathPlan.ADJACENCY_EXPANSIONS.addAndGet(currentLevel.length);
+	/** Stops early when the planned handles it reads are given up; the step is then to be expanded without them. */
+	private boolean expandCachedLevel(PlannedFrontier planned, int stepIndex,
+			NativeLmdbQuerySource.NativeAdjacency cached, PathStep step) throws IOException {
+		long[] currentLevel = planned.keys;
+		int count = planned.count;
+		long[] handles = planned.handlesFor(stepIndex);
+		boolean allCsr = true;
+		PathPlan.ADJACENCY_EXPANSIONS.addAndGet(count);
 		boolean withContexts = !plan.acceptsAllContexts();
 		ContextSpan span = new ContextSpan();
 		// The fourth quarter of the existing quad scratch is otherwise unused by copyRunBatch. Reuse it for a bounded
 		// key-to-run batch so a whole frontier amortizes partition/page routing without another heap allocation.
 		int handleOffset = 3 * PathPlan.BATCH_ROWS;
-		for (int keyBase = 0; keyBase < currentLevel.length;) {
-			int keys = Math.min(PathPlan.BATCH_ROWS, currentLevel.length - keyBase);
-			cached.findBatch(currentLevel, keyBase, keys, buffer, handleOffset);
+		for (int keyBase = 0; keyBase < count;) {
+			int keys = Math.min(PathPlan.BATCH_ROWS, count - keyBase);
+			if (handles == null) {
+				cached.findBatch(currentLevel, keyBase, keys, buffer, handleOffset);
+			}
 			for (int keyIndex = 0; keyIndex < keys; keyIndex++) {
-				long run = buffer[handleOffset + keyIndex];
+				if (handles != null && planned.handlesFor(stepIndex) == null) {
+					return allCsr;
+				}
+				long run = handles == null ? buffer[handleOffset + keyIndex] : handles[keyBase + keyIndex];
+				if (run == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
+					// Keep the remaining handles in the fourth quarter intact while reading visible quads.
+					row.cursorCancellation().checkpointNow();
+					allCsr = false;
+					PathPlan.CURSOR_EXPANSIONS.incrementAndGet();
+					expandProbeKey(currentLevel[keyBase + keyIndex], step, handleOffset / 4);
+					continue;
+				}
 				if (run <= 0L) {
 					continue;
 				}
@@ -2695,6 +2937,7 @@ final class PathCursor implements RowCursor {
 			}
 			keyBase += keys;
 		}
+		return allCsr;
 	}
 
 	/** The collected ids that are new, sorted, in an admitted array of their own. */
@@ -2790,11 +3033,65 @@ final class PathCursor implements RowCursor {
 						UNKNOWN, step.predicate, UNKNOWN, UNKNOWN);
 	}
 
+	/** Only the owning cursor may consume handles. Workers receive a selection of same-snapshot keys. */
+	private static final class PlannedFrontier implements AutoCloseable {
+		private final long[] level;
+		private Reservation scratch;
+		private long[] handles;
+		private long[][] alternatives;
+		private long[] keys;
+		private int count;
+
+		private long[] handlesFor(int step) {
+			return alternatives == null ? handles : alternatives[step];
+		}
+
+		// Preserve serial key order. An uncached step or a declined optional allocation
+		// leaves just that step on the ordinary scan or batched lookup path.
+		private long[] retainAlternative(int step, int steps) {
+			long bytes = 16L + (long) Long.BYTES * keys.length;
+			if (alternatives == null) {
+				bytes += 16L + (long) Long.BYTES * steps;
+			}
+			if (!scratch.tryGrowIfAvailable(bytes)) {
+				return null;
+			}
+			if (alternatives == null) {
+				alternatives = new long[steps][];
+			}
+			return alternatives[step] = new long[keys.length];
+		}
+
+		private PlannedFrontier(long[] level) {
+			this.level = level;
+			this.keys = level;
+			this.count = level.length;
+		}
+
+		/** Gives back the planned arrays. The level is expanded with lookups of its own from here on. */
+		private void giveUp() {
+			if (scratch != null) {
+				keys = level;
+				count = level.length;
+				handles = null;
+				alternatives = null;
+				scratch.close();
+				scratch = null;
+			}
+		}
+
+		@Override
+		public void close() {
+			giveUp();
+		}
+	}
+
 	/**
 	 * Divide each step by incident edges. Only large runs can be shared across claims. The discovery set stays
 	 * immutable until the whole breadth level has completed, including all parts of a split run.
 	 */
-	private List<PathParallelExpansion.Slice> planFrontier(long[] keys) throws IOException {
+	private List<PathParallelExpansion.Slice> planFrontier(long[] keys, PlannedFrontier planned)
+			throws IOException {
 		if (mode == MODE_EXISTENCE || !LmdbNativeParallelPipelines.enabled()) {
 			return List.of();
 		}
@@ -2803,80 +3100,104 @@ final class PathCursor implements RowCursor {
 		if (workers < 2) {
 			return List.of();
 		}
-		int minimum = Math.max(2, Integer.getInteger(PathPlan.FRONTIER_PARALLEL_MIN_PROPERTY,
-				PathPlan.DEFAULT_FRONTIER_PARALLEL_MIN));
+		int minimum = Math.max(2, row.properties().nativePathFrontierParallelMin());
 		int target = workers * LmdbNativeParallelPipelines.rangePartitionFactor();
 		List<PathParallelExpansion.Slice> slices = new ArrayList<>();
 		long[] prefix = null;
 		long largest = keys.length;
 		var cancellation = row.cursorCancellation();
-		Reservation scratch = null;
-		try {
-			for (int step = 0; step < plan.steps.length; step++) {
-				var view = frontierAdjacency(step);
-				if (view == null) {
-					int count = Math.min(keys.length, target);
-					for (int i = 0; i < count; i++) {
-						slices.add(new PathParallelExpansion.Slice(step, (int) ((long) i * keys.length / count),
-								(int) ((long) (i + 1) * keys.length / count), 0L, Long.MAX_VALUE));
-					}
-					continue;
+		boolean single = plan.steps.length == 1;
+		for (int step = 0; step < plan.steps.length; step++) {
+			var view = frontierAdjacency(step);
+			if (view == null) {
+				int count = Math.min(keys.length, target);
+				for (int i = 0; i < count; i++) {
+					slices.add(new PathParallelExpansion.Slice(step, (int) ((long) i * keys.length / count),
+							(int) ((long) (i + 1) * keys.length / count), 0L, Long.MAX_VALUE));
 				}
-				if (prefix == null) {
-					// Optional scheduling scratch must not evict any active query state.
-					scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
-							.reserveIfAvailable(16L + (long) Long.BYTES * keys.length);
-					if (scratch == null) {
-						return List.of();
-					}
-					prefix = new long[keys.length];
+				continue;
+			}
+			if (prefix == null) {
+				// Optional scheduling scratch must not evict any active query state.
+				long bytes = 16L + (long) Long.BYTES * keys.length;
+				planned.scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(single ? 2 * bytes : bytes);
+				if (planned.scratch == null) {
+					return List.of();
 				}
-				long total = 0L;
-				for (int base = 0; base < keys.length;) {
-					cancellation.checkpointNow();
-					int count = Math.min(PathPlan.BATCH_ROWS, keys.length - base);
-					view.findBatch(keys, base, count, buffer, 0);
-					for (int i = 0; i < count; i++) {
-						long degree = buffer[i] > 0L ? view.size(buffer[i]) : 0L;
-						total = Math.addExact(total, Math.max(1L, degree));
-						prefix[base + i] = total;
-					}
-					base += count;
-				}
-				largest = Math.max(largest, total);
-				long grain = Math.ceilDiv(total, target);
-				int first = 0;
-				long offset = 0L;
-				for (int i = 0; i < prefix.length; i++) {
-					if (i % PathPlan.BATCH_ROWS == 0) {
-						cancellation.checkpointNow();
-					}
-					long start = i == 0 ? 0L : prefix[i - 1];
-					long degree = prefix[i] - start;
-					long sliceStart = (first == 0 ? 0L : prefix[first - 1]) + offset;
-					if (degree > PathPlan.BATCH_ROWS) {
-						long share = Math.max(grain, PathPlan.BATCH_ROWS);
-						while (prefix[i] - sliceStart > share) {
-							long end = sliceStart + share - start;
-							slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, end));
-							first = i;
-							offset = end;
-							sliceStart += share;
-						}
-					}
-					if (prefix[i] - sliceStart >= grain || i == prefix.length - 1) {
-						slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, Long.MAX_VALUE));
-						first = i + 1;
-						offset = 0L;
-					}
+				prefix = new long[keys.length];
+				if (single) {
+					planned.handles = new long[keys.length];
 				}
 			}
-			return largest >= minimum ? slices : List.of();
-		} finally {
-			if (scratch != null) {
-				scratch.close();
+			long[] retained = single ? planned.handles : planned.retainAlternative(step, plan.steps.length);
+			long total = 0L;
+			int selected = 0;
+			for (int base = 0; base < keys.length;) {
+				cancellation.checkpointNow();
+				int count = Math.min(PathPlan.BATCH_ROWS, keys.length - base);
+				long[] runs = retained != null ? retained : buffer;
+				int at = retained != null ? base : 0;
+				view.findBatch(keys, base, count, runs, at);
+				for (int i = 0; i < count; i++) {
+					long handle = runs[at + i];
+					if (single && handle == NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND) {
+						continue;
+					}
+					long degree = handle > 0L ? view.size(handle) : 0L;
+					total = Math.addExact(total, Math.max(1L, degree));
+					prefix[selected++] = total;
+				}
+				base += count;
+			}
+			if (single && total < minimum) {
+				return List.of();
+			}
+			largest = Math.max(largest, total);
+			Object handleSpace = retained == null ? null : view.runHandleSpace();
+			long grain = Math.ceilDiv(total, target);
+			int first = 0;
+			long offset = 0L;
+			for (int i = 0; i < selected; i++) {
+				if (i % PathPlan.BATCH_ROWS == 0) {
+					cancellation.checkpointNow();
+				}
+				long start = i == 0 ? 0L : prefix[i - 1];
+				long degree = prefix[i] - start;
+				long sliceStart = (first == 0 ? 0L : prefix[first - 1]) + offset;
+				if (degree > PathPlan.BATCH_ROWS) {
+					long share = Math.max(grain, PathPlan.BATCH_ROWS);
+					while (prefix[i] - sliceStart > share) {
+						long end = sliceStart + share - start;
+						slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, end, handleSpace,
+								retained));
+						first = i;
+						offset = end;
+						sliceStart += share;
+					}
+				}
+				if (prefix[i] - sliceStart >= grain || i == selected - 1) {
+					slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, Long.MAX_VALUE, handleSpace,
+							retained));
+					first = i + 1;
+					offset = 0L;
+				}
+			}
+			if (single && selected < keys.length) {
+				// Scheduling is finished. Repurpose the charged prefix array without touching the discovery run.
+				int out = 0;
+				for (int i = 0; i < keys.length; i++) {
+					if (planned.handles[i] != NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND) {
+						// Keep serial fallback aligned if opening the workers subsequently declines.
+						planned.handles[out] = planned.handles[i];
+						prefix[out++] = keys[i];
+					}
+				}
+				planned.keys = prefix;
+				planned.count = out;
 			}
 		}
+		return largest >= minimum ? slices : List.of();
 	}
 
 	PathParallelExpansion parallelExpansion(int frontierWidth) throws IOException {
@@ -2951,6 +3272,14 @@ final class PathCursor implements RowCursor {
 			grown = memory.doubled(pending);
 		}
 		pending = grown;
+	}
+
+	/** Gives back what only saves work: rows that are out already, and the lookups planned for this level. */
+	private void giveUpOptional() {
+		giveUpHandedOutRows();
+		if (plannedFrontier != null) {
+			plannedFrontier.giveUp();
+		}
 	}
 
 	/** Gives back the array of the pending rows when all of them are out. */

@@ -232,7 +232,7 @@ class LmdbNativeExistsBoundaryRowTest {
 			QueryEvaluationStep step = strategy.withValuePositions(NativeValuePositionAnalysis.analyze(root),
 					() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(body,
 							new QueryEvaluationContext.Minimal(null), strategy, (NativeLmdbQuerySource) dataset,
-							Set.of("s", "y"), Set.of(), true));
+							Set.of("s", "y"), Set.of(), Set.of(), true));
 			assertThat(step).isNotNull();
 			int count = 0;
 			try (var solutions = step.evaluate(row)) {

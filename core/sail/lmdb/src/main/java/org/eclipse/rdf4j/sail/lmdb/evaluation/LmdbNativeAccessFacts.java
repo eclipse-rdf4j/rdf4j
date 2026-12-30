@@ -256,6 +256,10 @@ final class LmdbNativeAccessFacts {
 
 	/** A concrete storage request has already been resolved against the pinned index generation. */
 	Quote quoteWithPrefix(int physicalMask, Integer pinnedPrefix) {
+		return quoteWithPrefix(physicalMask, pinnedPrefix, -1L);
+	}
+
+	Quote quoteWithPrefix(int physicalMask, Integer pinnedPrefix, long pinnedDegree) {
 		int mask = physicalMask | constantMask();
 		boolean directLmdb = forcesLmdbCursor(mask);
 		int scans = pattern.contexts.isFixed() && (mask & CONTEXT) == 0 ? pattern.contexts.ids.length : 1;
@@ -263,8 +267,9 @@ final class LmdbNativeAccessFacts {
 			mask |= CONTEXT;
 		}
 		int prefix = pinnedPrefix != null ? pinnedPrefix : pattern.pricedPrefix(mask, source, encounterOrder);
-		double retainedVisits = retainedVisits(mask, prefix);
-		double rows = Double.isFinite(retainedVisits) && retainedVisits >= 0d ? retainedVisits : rows(mask);
+		// The degree of a pinned run and the visits of a retained lookup are counts; anything else is an estimate.
+		double knownRows = pinnedDegree >= 0 ? pinnedDegree : retainedVisits(mask, prefix);
+		double rows = Double.isFinite(knownRows) && knownRows >= 0d ? knownRows : rows(mask);
 		long features = LmdbIndexAccessFeatures.of(mask, prefix);
 		double seek = LmdbNativeWork.SEEK * profile.sources() * scans;
 		double entries = (double) profile.entries() * scans;
@@ -301,7 +306,7 @@ final class LmdbNativeAccessFacts {
 			if (residualFields == 0 && pattern.range == null) {
 				// the prefix covers every bound field: a direct lookup that visits exactly the matching rows; the
 				// seek is certain, the matches are an estimate that may turn out empty
-				if (!(retainedVisits >= 0d) && pattern.relationLimitsLookup(slotMask(mask), source)) {
+				if (!(knownRows >= 0d) && pattern.relationLimitsLookup(slotMask(mask), source)) {
 					// without a fan-out statistic the matches are a fixed guess; they are part of the relation
 					rows = Math.min(rows, Math.max(0D, pattern.staticEstimate) * scans);
 				}

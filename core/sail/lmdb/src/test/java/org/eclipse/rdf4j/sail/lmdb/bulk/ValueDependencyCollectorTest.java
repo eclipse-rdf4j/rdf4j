@@ -41,6 +41,52 @@ class ValueDependencyCollectorTest {
 	Path temporaryDirectory;
 
 	@Test
+	void adaptiveFanOutKeepsCompressedWritersWithinTheDescriptorBudget() throws Exception {
+		long budget = 32L * 1024 * 1024;
+		int partitions = 4;
+		var config = new LmdbStoreConfig("spoc").setInlineLiterals(false);
+		var compression = BulkCompression.FASTEST;
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:dependency:predicate");
+		var subject = vf.createIRI("urn:dependency:subject");
+		var input = Files.createDirectory(temporaryDirectory.resolve("staged"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(input, config, partitions, 8, budget, compression)) {
+			for (int i = 0; i < 1024; i++) {
+				var datatype = vf.createIRI("urn:dependency:" + i + ":type");
+				stager.writeStatement(vf.createStatement(subject, predicate, vf.createLiteral("label", datatype)));
+			}
+			staged = stager.stagedInput();
+		}
+
+		List<String> expected = null;
+		for (int descriptors : new int[] { 2, 3, 5 }) {
+			try (var scheduler = new BulkTaskScheduler(1, budget, descriptors)) {
+				var workspace = Files.createDirectory(temporaryDirectory.resolve("fan-out-" + descriptors));
+				var fanOutPeak = new AtomicInteger(-1);
+				var dependencies = ValueDependencyCollector.collect(staged, workspace, partitions, descriptors,
+						budget, LmdbStoreFormat.forNewStore(config), compression, () -> {
+							if (fanOutPeak.get() >= 0) {
+								fanOutPeak.accumulateAndGet(scheduler.openFileHandles(), Math::max);
+							}
+							return false;
+						}, scheduler, new PartitionConcurrencyController(System::nanoTime), runs -> fanOutPeak.set(0));
+				var entries = dependencyEntries(dependencies, partitions);
+				if (expected == null) {
+					expected = entries;
+					assertThat(entries).hasSizeGreaterThanOrEqualTo(1024);
+				}
+				assertThat(entries).containsExactlyElementsOf(expected);
+				assertThat(fanOutPeak.get()).as("chunk reader plus reusable bucket writers").isEqualTo(descriptors);
+				assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(budget);
+				assertThat(scheduler.openFileHandles()).isZero();
+				assertThat(scheduler.reservedFileDescriptors()).isZero();
+				assertThat(scheduler.reservedMemoryBytes()).isZero();
+			}
+		}
+	}
+
+	@Test
 	void adaptiveDependencyChunksOverlapAndPreserveFinalDictionaryClosure() throws Exception {
 		long memoryBudgetBytes = 4L * 1024L * 1024L;
 		int partitionCount = 4;

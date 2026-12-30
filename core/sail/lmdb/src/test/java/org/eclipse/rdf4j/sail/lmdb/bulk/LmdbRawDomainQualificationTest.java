@@ -336,11 +336,13 @@ class LmdbRawDomainQualificationTest {
 				IOException stop = new IOException(
 						"test stops after every raw stream and before canonical preparation");
 				assertSame(stop, assertThrows(IOException.class, () -> NativeStoreWriter.write(target, config,
-						LmdbStoreFormat.forNewStore(config), values, spool, staged, MEMORY, FILES, 2, Long.MAX_VALUE,
+						LmdbStoreFormat.forNewStore(config), values, new StatementCheckpoint(spool, null), staged,
+						MEMORY, FILES, 2, Long.MAX_VALUE,
 						BulkCompression.NONE, () -> false, scheduler, () -> {
 							System.out.println("QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION");
 							throw stop;
-						})));
+						}, BulkCapacityPolicy.defaultHeadroom(), BulkCapacityPolicy.defaultHeadroom(), 0L, null,
+						dictionary.allocationEnds())));
 				return;
 			}
 			try (var statements = StatementIndexBulkRecords.build(spool, workspace, config.getTripleIndexes(),

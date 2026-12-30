@@ -183,16 +183,12 @@ final class LmdbNativeCostVector implements Serializable {
 		if (!Double.isFinite(consumptionFraction) || consumptionFraction < 0.0 || consumptionFraction > 1.0) {
 			throw new IllegalArgumentException("consumptionFraction must be in [0,1]: " + consumptionFraction);
 		}
-		double[] resultLow = new double[FEATURES.length];
 		double[] resultExpected = new double[FEATURES.length];
-		double[] resultHigh = new double[FEATURES.length];
 		for (int i = 0; i < FEATURES.length; i++) {
-			resultLow[i] = startup.low[i];
 			resultExpected[i] = interpolate(startup.expected[i], total.expected[i], consumptionFraction);
-			resultHigh[i] = total.high[i];
 		}
-		validate(resultLow, resultExpected, resultHigh);
-		return new LmdbNativeCostVector(resultLow, resultExpected, resultHigh);
+		validate(startup.low, resultExpected, total.high);
+		return new LmdbNativeCostVector(startup.low, resultExpected, total.high);
 	}
 
 	double dotExpected(double[] coefficients) {
@@ -390,7 +386,18 @@ final class LmdbNativeCostVector implements Serializable {
 		private double[] low = new double[FEATURES.length];
 		private double[] expected = new double[FEATURES.length];
 		private double[] high = new double[FEATURES.length];
+
 		private LmdbNativeCostVector snapshot;
+
+		// Most builders publish once. Detach only when a caller extends a previously published estimate.
+		private void prepareForWrite() {
+			if (snapshot != null) {
+				low = low.clone();
+				expected = expected.clone();
+				high = high.clone();
+				snapshot = null;
+			}
+		}
 
 		Builder add(Feature feature, double count) {
 			return add(feature, count, count, count);
@@ -401,7 +408,7 @@ final class LmdbNativeCostVector implements Serializable {
 			if (!validCounts(lower, expectedCount, upper)) {
 				throw new IllegalArgumentException("invalid bounds " + lower + "/" + expectedCount + "/" + upper);
 			}
-			prepareMutation();
+			prepareForWrite();
 			int index = feature.ordinal();
 			low[index] = saturatedAdd(low[index], lower);
 			expected[index] = saturatedAdd(expected[index], lower == upper ? lower : expectedCount);
@@ -411,7 +418,7 @@ final class LmdbNativeCostVector implements Serializable {
 
 		Builder add(LmdbNativeCostVector vector) {
 			Objects.requireNonNull(vector, "vector");
-			prepareMutation();
+			prepareForWrite();
 			for (Feature feature : FEATURES) {
 				int index = feature.ordinal();
 				low[index] = saturatedAdd(low[index], vector.low[index]);
@@ -422,29 +429,16 @@ final class LmdbNativeCostVector implements Serializable {
 		}
 
 		LmdbNativeCostVector build() {
-			if (snapshot == null) {
-				boolean zero = true;
-				for (double value : high) {
-					zero &= value == 0.0;
-				}
-				snapshot = zero ? ZERO : new LmdbNativeCostVector(low, expected, high);
-			}
-			return snapshot;
-		}
-
-		private void prepareMutation() {
 			if (snapshot != null) {
-				if (snapshot != ZERO) {
-					// Publish only after every copy succeeds: the previous vector always keeps its owned arrays.
-					double[] mutableLow = low.clone();
-					double[] mutableExpected = expected.clone();
-					double[] mutableHigh = high.clone();
-					low = mutableLow;
-					expected = mutableExpected;
-					high = mutableHigh;
-				}
-				snapshot = null;
+				return snapshot;
 			}
+			for (double value : high) {
+				if (value != 0.0) {
+					snapshot = new LmdbNativeCostVector(low, expected, high);
+					return snapshot;
+				}
+			}
+			return ZERO;
 		}
 	}
 }

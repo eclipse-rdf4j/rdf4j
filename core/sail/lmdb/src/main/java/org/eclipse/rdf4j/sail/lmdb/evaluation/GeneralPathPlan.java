@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -58,7 +59,7 @@ final class GeneralPathPlan implements SlotPlan {
 	static final String ENABLED_PROPERTY = "rdf4j.lmdb.generalPath.enabled";
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().generalPathEnabled();
 	}
 
 	/** Test observability: opens served by this plan. */
@@ -142,15 +143,15 @@ final class GeneralPathPlan implements SlotPlan {
 	/** Fixed value of a named graph variable, or {@link #UNKNOWN} when it is not value-constrained. */
 	final long ctxConst;
 	/**
-	 * Which bound endpoints match themselves in zero steps: a term of the query, or a node of the searched graph;
-	 * {@code null} for a path of at least one step.
+	 * Tests whether a bound endpoint matches itself in zero steps, as a term of the query or as a node of the searched
+	 * graph; {@code null} when it needs no test, as for a path of at least one step.
 	 */
 	final ZeroLengthPathPlan identity;
 	private final long producedMask;
 
 	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
 			long objConst, long minLength, long[] ctxIds) {
-		this(step, stepSubjSlot, stepObjSlot, subjSlot, subjConst, objSlot, objConst, minLength, ctxIds, -1, UNKNOWN);
+		this(step, stepSubjSlot, stepObjSlot, subjSlot, subjConst, objSlot, objConst, minLength, ctxIds, -1);
 	}
 
 	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
@@ -169,7 +170,6 @@ final class GeneralPathPlan implements SlotPlan {
 
 	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
 			long objConst, long minLength, long[] ctxIds, int ctxSlot, long ctxConst, ZeroLengthPathPlan identity) {
-		this.identity = identity;
 		this.step = step;
 		this.stepSubjSlot = stepSubjSlot;
 		this.stepObjSlot = stepObjSlot;
@@ -181,6 +181,7 @@ final class GeneralPathPlan implements SlotPlan {
 		this.ctxIds = ctxIds;
 		this.ctxSlot = ctxSlot;
 		this.ctxConst = ctxConst;
+		this.identity = identity;
 		long mask = 0L;
 		if (subjSlot >= 0) {
 			mask |= 1L << subjSlot;
@@ -575,7 +576,8 @@ final class GeneralPathEvaluation implements AutoCloseable {
 		long[] contexts = identityContexts();
 		// Not even a term matches itself in a graph that the dataset of the query does not name.
 		return (plan.ctxSlot < 0 || contexts == null || contexts.length > 0)
-				&& plan.identity.allowsIdentity(row, subj, obj, contexts);
+				&& (plan.identity == null || plan.identity.admitsIdentity(row, subj != UNKNOWN, obj != UNKNOWN,
+						subj != UNKNOWN ? subj : obj, contexts));
 	}
 
 	/** The next node the search finds. A {@code *} path has already paired its origin with itself. */

@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostQuote.ChunkedWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
@@ -65,15 +66,15 @@ final class LmdbNativeMergeJoin {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().mergeJoinEnabled();
 	}
 
 	static long minimumRows() {
-		return Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+		return LmdbRuntimeProperties.active().mergeJoinMinRows();
 	}
 
 	static int maximumRunRows() {
-		return Math.max(1, Integer.getInteger(MAX_RUN_ROWS_PROPERTY, DEFAULT_MAX_RUN_ROWS));
+		return Math.max(1, LmdbRuntimeProperties.active().mergeJoinMaxRunRows());
 	}
 
 	static BatchCursor tryOpen(MultiJoinPlan plan, RowState row, int capacity) {
@@ -108,7 +109,7 @@ final class LmdbNativeMergeJoin {
 		}
 		Candidate candidate = tryPlanOrdered(plan.join, row, plan.keySeqSlots, false);
 		return candidate == null ? null
-				: costQuote(plan.join, candidate, row, NativeBatch.rowsForDemand(row.remainingDemand()));
+				: costQuote(plan.join, candidate, row, NativeBatch.rowsForDemand(row));
 	}
 
 	/** Estimated rows of both inputs and of the join, and the mean rows one key has on each side. */
@@ -381,7 +382,7 @@ final class LmdbNativeMergeJoin {
 	 * probed under several order signatures.
 	 */
 	private static Admission admit(MultiJoinPlan plan, RowState row, boolean record) {
-		if (!enabled()) {
+		if (!row.properties().mergeJoinEnabled()) {
 			return rejectAdmission(row, "disabled", record);
 		}
 		if (plan.children.length != 2) {
@@ -421,7 +422,7 @@ final class LmdbNativeMergeJoin {
 			// fixed multi-context scans concatenate or merge per-context ranges: context-major, not key-major
 			return rejectAdmission(row, "multi-context", record);
 		}
-		long minimumRows = minimumRows();
+		long minimumRows = row.properties().mergeJoinMinRows();
 		if (left.staticEstimate < minimumRows || right.staticEstimate < minimumRows) {
 			return rejectAdmission(row, "below-min-rows", record);
 		}
@@ -445,7 +446,7 @@ final class LmdbNativeMergeJoin {
 				admission.left.estimateForBoundMask(row.boundMask(), row.source),
 				admission.right.estimateForBoundMask(row.boundMask(), row.source));
 		return new Candidate(admission.keyMask, leftSide.keySeqSlots, leftSide, rightSide,
-				maximumRunRows(), estCost);
+				Math.max(1, row.properties().mergeJoinMaxRunRows()), estCost);
 	}
 
 	/**
@@ -1216,7 +1217,7 @@ final class MergeOrderedRowCursor implements RowCursor {
 	MergeOrderedRowCursor(BatchCursor delegate, RowState row) {
 		this.delegate = delegate;
 		this.row = row;
-		this.batch = new NativeBatch(row.slots.length, NativeBatch.rowsForDemand(row.remainingDemand()));
+		this.batch = new NativeBatch(row.slots.length, NativeBatch.rowsForDemand(row));
 	}
 
 	@Override

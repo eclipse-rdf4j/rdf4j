@@ -41,6 +41,8 @@ final class PatternPlan implements SlotPlan {
 	final String indexName;
 	final LmdbKeyRange range;
 	final long producedMask;
+	/** Whether some term is a constant that also binds a slot, so an occupied slot can contradict the pattern. */
+	private final boolean bindsConstant;
 	final double staticEstimate;
 	final NativeLmdbQuerySource.IndexAccessProfile accessProfile;
 	/** Exact source that compiled these stored operands; null for unowned/manual patterns. */
@@ -152,6 +154,7 @@ final class PatternPlan implements SlotPlan {
 			mask |= 1L << c.slot;
 		}
 		this.producedMask = mask;
+		this.bindsConstant = s.bindConstant || p.bindConstant || o.bindConstant || c.bindConstant;
 		this.population = population;
 		// A run counts all contexts. A graph, repeated field, field read from the entry row, range or second constant
 		// can still filter it. A fixed value that keeps an earlier binding of its name filters nothing.
@@ -187,6 +190,14 @@ final class PatternPlan implements SlotPlan {
 	PatternPlan withOrder(StatementOrder order, String selectedIndex) {
 		return new PatternPlan(s, p, o, c, contexts, namedContextScope, order, selectedIndex, range, staticEstimate,
 				accessProfile, population, accessSource, selectedAccess);
+	}
+
+	/**
+	 * Whether the constants that also bind a slot agree with what the row already holds there. The physical access uses
+	 * the constant and never sees the slot, so every path that answers without {@link #bind} must ask this first.
+	 */
+	boolean boundConstantsAgree(RowState row) {
+		return !bindsConstant || Term.boundConstantsAgree(this, row);
 	}
 
 	@Override
@@ -228,6 +239,9 @@ final class PatternPlan implements SlotPlan {
 	/** Selected-graph scalar access. Physical operands are private and do not seed result slots. */
 	PatternCursor openRawRestricted(RowState row, NativeLmdbQuerySource.NativeProbe probe, PatternCursor reusable,
 			NativeRestrictionFrame restrictions) throws IOException {
+		if (!boundConstantsAgree(row)) {
+			return PatternCursor.empty();
+		}
 		long subj = s.lookup(row.slots);
 		long pred = p.lookup(row.slots);
 		long obj = o.lookup(row.slots);
@@ -290,7 +304,7 @@ final class PatternPlan implements SlotPlan {
 
 	private PatternCursor openRaw(RowState row, NativeLmdbQuerySource.NativeProbe probe, boolean existenceOnly,
 			PatternCursor reusable) throws IOException {
-		if (contexts.isEmpty()) {
+		if (contexts.isEmpty() || !boundConstantsAgree(row)) {
 			return PatternCursor.empty();
 		}
 		long subj = s.lookup(row.slots);
@@ -330,7 +344,8 @@ final class PatternPlan implements SlotPlan {
 	 * derive identical ids from their identically seeded rows.
 	 */
 	long[] partitionableScanQuad(RowState row) {
-		if (row.encounterOrderRequired || statementOrder != null || range != null || contexts.isEmpty()) {
+		if (row.encounterOrderRequired || statementOrder != null || range != null || contexts.isEmpty()
+				|| !boundConstantsAgree(row)) {
 			return null;
 		}
 		long subj = s.lookup(row.slots);

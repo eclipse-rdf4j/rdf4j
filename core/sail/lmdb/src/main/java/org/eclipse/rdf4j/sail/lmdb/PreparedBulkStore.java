@@ -328,7 +328,7 @@ final class PreparedBulkStore {
 		// both; native-only capture records the requested policies and lets normal bounded reservations honor them.
 		return snapshot.properties.equals(propertiesFingerprint(properties))
 				&& snapshot.growthThreshold == config.getMapGrowthThreshold()
-				&& snapshot.hashCache == config.getValueHashCacheEnabled()
+				&& snapshot.hashCache == config.useValueHashCache()
 				&& config.getValueDBSize() <= snapshot.values.mapSize
 				&& config.getTripleDBSize() <= snapshot.triples.mapSize
 				&& compatibleIndexes(config.getTripleIndexes(), properties.getTripleIndexes(), Set.of())
@@ -415,7 +415,7 @@ final class PreparedBulkStore {
 					| hasEntries(stack, valuesTxn, "retired_ids_seq");
 			// free_ids is a legitimate reusable pool and carries no outstanding reclamation obligation.
 			Snapshot snapshot = new Snapshot(values, triples, propertiesFingerprint(properties),
-					config.getMapGrowthThreshold(), config.getValueHashCacheEnabled(), pendingUnused, pendingRetired);
+					config.getMapGrowthThreshold(), config.useValueHashCache(), pendingUnused, pendingRetired);
 			// Use the same pinned triple transaction as CLEAN/catalog validation. This is metadata-only: the probe
 			// decodes degradation rows using the real rebuild traversal and never opens a writer or scans statements.
 			TripleStore.RdfTermDomainStartup domainStartup = TripleStore.rdfTermDomainStartup(properties,

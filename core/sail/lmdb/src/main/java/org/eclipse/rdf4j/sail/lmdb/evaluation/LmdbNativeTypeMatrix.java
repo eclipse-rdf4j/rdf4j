@@ -46,6 +46,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -707,8 +708,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	private List<BindingSet> tryParallelSidewaysTypeMorselAdjacencyScan(LongHashSet acceptedPredicates,
 			long[] predicateCatalog, long acceptedRoots, boolean reverse,
 			LmdbAdjacencyOptimizationTelemetry optimization) throws IOException {
-		long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0L && acceptedRoots < threshold) {
 			return null;
 		}
@@ -1264,8 +1264,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	private List<BindingSet> tryParallelPageMorselAdjacencyScan(NativeLmdbQuerySource.NativeProbe probe,
 			LongHashSet acceptedPredicates, long[] predicateCatalog, long acceptedRoots,
 			LmdbAdjacencyOptimizationTelemetry optimization) throws IOException {
-		long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0L && acceptedRoots < threshold) {
 			return null;
 		}
@@ -1575,8 +1574,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	private List<BindingSet> tryParallelPlaneMorselAdjacencyScan(LongHashSet acceptedPredicates,
 			long[] predicateCatalog, long[] planeRootCounts, long acceptedRoots,
 			LmdbAdjacencyOptimizationTelemetry optimization) throws IOException {
-		long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0L && acceptedRoots < threshold) {
 			return null;
 		}
@@ -2424,7 +2422,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				}
 				long subject = typeRoots.key();
 				subjectIds[size] = subject;
-				int idType = ValueIds.getIdType(subject);
+				int idType = ValueIds.physicalType(subject);
 				if (size == 0) {
 					uniformSubjectIdType = idType;
 					minimumSubjectValue = ValueIds.getValue(subject);
@@ -2482,7 +2480,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 
 		private int interpolatedLowerBound(long subject, int fromIndex) {
-			if (uniformSubjectIdType < 0 || ValueIds.getIdType(subject) != uniformSubjectIdType
+			if (uniformSubjectIdType < 0 || ValueIds.physicalType(subject) != uniformSubjectIdType
 					|| minimumSubjectValue < 0L || maximumSubjectValue < minimumSubjectValue) {
 				return -1;
 			}
@@ -2844,7 +2842,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 
 		private void appendDirectEdge(long sourceType, long sourceAndEdgeMultiplicity, long target) {
-			int idType = ValueIds.getIdType(target);
+			int idType = ValueIds.physicalType(target);
 			if (uniformTargetIdType == EMPTY_TARGET_ID_TYPE) {
 				uniformTargetIdType = idType;
 			} else if (uniformTargetIdType != idType) {
@@ -2881,7 +2879,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 						&& termKind != ValueIds.TERM_KIND_TRIPLE) {
 					continue;
 				}
-				int idType = ValueIds.getIdType(targetIds[i]);
+				int idType = ValueIds.physicalType(targetIds[i]);
 				if (uniformTargetIdType == EMPTY_TARGET_ID_TYPE) {
 					uniformTargetIdType = idType;
 				} else if (uniformTargetIdType != idType) {
@@ -4386,8 +4384,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 
 	/** Parallel co-scan with subject-aligned boundaries, or null to fall back to the sequential scan. */
 	private Map<GroupKey, long[]> tryParallelScan(LongHashSet acceptedPredicates) throws IOException {
-		long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0) {
 			double estimate = source.estimate(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN);
 			if (!(Double.isFinite(estimate) && estimate >= threshold)) {

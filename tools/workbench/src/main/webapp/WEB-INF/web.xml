@@ -187,6 +187,11 @@
 			<param-value>150000</param-value>
 		</init-param>
 		<init-param>
+			<!-- longest text (characters) "Add to graph" on the Graph page may send to be read as RDF -->
+			<param-name>graph-max-document-length</param-name>
+			<param-value>1000000</param-value>
+		</init-param>
+		<init-param>
 			<param-name>/query</param-name>
 			<param-value>org.eclipse.rdf4j.workbench.commands.QueryServlet</param-value>
 		</init-param>
@@ -231,6 +236,16 @@
 	<servlet-mapping>
 		<servlet-name>fallback-namespaces</servlet-name>
 		<url-pattern>/fallback-namespaces</url-pattern>
+	</servlet-mapping>
+	<!-- The label profiles of workbench.properties (graph.label-profiles): the rules by which the Graph page names
+		resources, the same for every repository. -->
+	<servlet>
+		<servlet-name>label-profiles</servlet-name>
+		<servlet-class>org.eclipse.rdf4j.workbench.proxy.config.WorkbenchLabelProfilesServlet</servlet-class>
+	</servlet>
+	<servlet-mapping>
+		<servlet-name>label-profiles</servlet-name>
+		<url-pattern>/label-profiles</url-pattern>
 	</servlet-mapping>
 	<!-- Browsers load module scripts only with a JavaScript type; containers such as Tomcat do not map .mjs. -->
 	<mime-mapping>

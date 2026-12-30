@@ -1,0 +1,106 @@
+query	category	previous_rdf4j_ms	deployed_rdf4j_ms	fluree_ms	previous_over_deployed	fluree_over_deployed	deployed_minus_fluree_ms	timed_requests	pageins	read_MiB	resident_GiB
+strbefore	String / REGEX	196061.454	145639.018	9006.098	1.3462	0.0618	136632.92	2	7144910.5	114557.56	48.13
+regex-3-fixed	String / REGEX	87477.806	97762.18	29816.242	0.8948	0.305	67945.938	3	7144272	114505.01	43.79
+strends	String / REGEX	87954.714	97548.969	7852.358	0.9016	0.0805	89696.611	3	6771300	108846.74	45.2
+strafter	String / REGEX	87908.944	97489.107	9053.778	0.9017	0.0929	88435.329	3	7144927	114506.48	46.81
+regex-3-contains	String / REGEX	84763.988	95177.981	8516.006	0.8906	0.0895	86661.975	3	7144661	114486.15	43.83
+regex-3	String / REGEX	84877.422	93806.821	32101.167	0.9048	0.3422	61705.654	3	7142373	114583.25	44.78
+numeric-abs	Numeric functions	22724.09	21569.986	1212.312	1.0535	0.0562	20357.674	3	0	0.03	49.99
+numeric-greater	Numeric functions	11141.305	10998.397	0.955	1.013	0.0001	10997.442	3	0	0.03	50.19
+filter-language-en	FILTER	34045.698	7140.854	2866.495	4.7677	0.4014	4274.359	3	0	0.02	39.76
+multicolumn-join-large	JOIN	6928.723	5666.763	20396.394	1.2227	3.5993	-14729.631	3	0	0.0	47.55
+date-year	Date functions	5349.208	5278.81	3788.998	1.0133	0.7178	1489.812	3	0	0.06	42.07
+result-size-xlarge	Result size / export	5253.129	4909.648	4513.097	1.07	0.9192	396.551	3	0	0.03	45.23
+numeric-filter-bin-search-seventy-thirty	Numeric functions	3259.243	2706.101	1.364	1.2044	0.0005	2704.737	3	0	0.0	50.19
+numeric-filter-bin-search-fifty-fifty	Numeric functions	4060.794	2501.247	1.445	1.6235	0.0006	2499.802	3	0	0.0	50.19
+numeric-filter-bin-search-ninetyfive-five	Numeric functions	2704.924	2477.833	1.457	1.0916	0.0006	2476.376	3	0	0.0	50.19
+numeric-ceil	Numeric functions	1769.725	2396.747	1.009	0.7384	0.0004	2395.738	3	0	0.0	49.74
+numeric-round	Numeric functions	1847.941	1864.13	0.986	0.9913	0.0005	1863.144	3	0	0.0	50.09
+numeric-floor	Numeric functions	1887.61	1808.67	0.885	1.0436	0.0005	1807.785	3	0	0.0	50.19
+numeric-add	Numeric functions	985.742	998.862	0.98	0.9869	0.001	997.882	3	0	0.0	49.74
+date-month	Date functions	753.595	921.462	3721.536	0.8178	4.0387	-2800.074	3	0	0.06	42.06
+date-day	Date functions	762.952	810.895	3742.942	0.9409	4.6158	-2932.047	3	0	0.02	42.01
+minus-join-2-large-large-with-large-result	MINUS	132.319	708.626	633.601	0.1867	0.8941	75.025	3	0	0.0	40.98
+regex-prefix-3	String / REGEX	560.548	473.304	63.655	1.1843	0.1345	409.649	3	0	0.0	43.55
+result-size-large	Result size / export	2244.366	471.112	493.299	4.764	1.0471	-22.187	3	1	0.02	42.66
+optional-join-large-large	OPTIONAL	389.209	416.992	813.412	0.9334	1.9507	-396.42	3	0	0.0	50.09
+exists-join-3-chain-2	EXISTS	316.751	388.542	20157.273	0.8152	51.8793	-19768.731	3	0	0.0	41.72
+exists-join-3-chain-1	EXISTS	345.573	364.158	16039.731	0.949	44.0461	-15675.573	3	0	0.0	41.76
+exists-join-3-star-2	EXISTS	324.781	346.71	1342.175	0.9368	3.8712	-995.465	3	0	0.06	41.5
+optional-join-3-star-2	OPTIONAL	299.137	305.593	1756.791	0.9789	5.7488	-1451.198	3	0	0.0	50.07
+minus-join-3-star-2	MINUS	338.141	298.688	1350.294	1.1321	4.5208	-1051.606	3	0	0.0	40.98
+minus-join-3-chain-2	MINUS	324.207	291.0	20276.104	1.1141	69.6773	-19985.104	3	0	0.0	40.98
+minus-join-3-chain-1	MINUS	344.386	288.932	17271.233	1.1919	59.7761	-16982.301	3	0	0.0	40.98
+optional-join-3-chain-1	OPTIONAL	288.043	288.274	25439.982	0.9992	88.2493	-25151.708	3	0	0.0	50.09
+join-3-chain-largest-sum-of-join-sizes	JOIN	353.813	287.903	23975.667	1.2289	83.2769	-23687.764	3	0	0.0	40.97
+exists-join-large-large	EXISTS	232.97	287.366	756.637	0.8107	2.633	-469.271	3	0	0.0	40.69
+exists-join-3-star-1	EXISTS	195.767	221.262	11827.942	0.8848	53.4567	-11606.68	3	0	0.0	41.66
+join-3-star-largest-sum-of-join-sizes	JOIN	232.186	215.017	1820.566	1.0798	8.4671	-1605.549	3	0	0.0	40.97
+union-constraint-from-star	UNION	200.934	207.735	1812.954	0.9673	8.7272	-1605.219	3	0	0.0	46.07
+optional-join-3-chain-2	OPTIONAL	201.852	205.042	26900.553	0.9844	131.1953	-26695.511	3	0	0.0	50.09
+minus-join-3-star-1	MINUS	196.64	202.448	11827.563	0.9713	58.4227	-11625.115	3	0	0.0	40.98
+optional-join-3-star-1	OPTIONAL	204.588	200.85	1708.872	1.0186	8.5082	-1508.022	3	0	0.0	50.09
+group-by-count-object-low-multiplicity	GROUP BY / aggregate	170.896	189.765	2896.45	0.9006	15.2634	-2706.685	3	0	0.0	40.95
+number-of-blank-nodes	Dataset statistics	161.252	178.535	1.298	0.9032	0.0073	177.237	3	0	0.0	50.99
+number-of-literals	Dataset statistics	175.971	177.88	9487.062	0.9893	53.3341	-9309.182	3	0	0.0	51.03
+join-2-large-large	JOIN	168.451	169.686	782.147	0.9927	4.6094	-612.461	3	0	0.0	40.76
+exists-join-2-large-large-with-large-result	EXISTS	128.777	168.239	625.416	0.7654	3.7174	-457.177	3	0	0.0	42.19
+group-by-implicit-string-max	GROUP BY / aggregate	29886.332	153.859	89.566	194.2449	0.5821	64.293	3	215	0.06	40.84
+union-constraint-large-join	UNION	144.206	147.636	863.623	0.9768	5.8497	-715.987	3	0	0.0	46.06
+group-by-implicit-string-min	GROUP BY / aggregate	29495.597	135.717	89.732	217.3316	0.6612	45.985	3	1	0.0	40.55
+join-2-largest-result	JOIN	150.346	135.181	373.857	1.1122	2.7656	-238.676	3	0	0.0	40.97
+optional-join-2-large-large-with-large-result	OPTIONAL	127.508	128.397	642.824	0.9931	5.0065	-514.427	3	0	0.0	50.09
+union-constraint-small-join	UNION	108.411	111.162	328.732	0.9753	2.9572	-217.57	3	0	0.0	46.26
+join-2-large-large-with-large-result	JOIN	99.975	105.171	652.884	0.9506	6.2078	-547.713	3	0	0.0	40.55
+regex-prefix-1	String / REGEX	28.054	82.333	636.328	0.3407	7.7287	-553.995	3	0	0.0	44.23
+multicolumn-join-small	JOIN	72.794	80.454	3426.808	0.9048	42.5934	-3346.354	3	0	0.0	47.7
+exists-join-2-large-large-with-small-join-result-2	EXISTS	43.69	70.941	53.466	0.6159	0.7537	17.475	3	0	0.0	42.25
+minus-join-large-large	MINUS	61.945	70.045	751.148	0.8844	10.7238	-681.103	3	0	0.0	40.95
+filter-many-results	FILTER	50.16	65.723	1706.567	0.7632	25.9661	-1640.844	3	0	0.0	39.75
+join-xlarge-star-on-small-predicates	JOIN	84.943	61.082	1.945	1.3906	0.0318	59.137	3	0	0.0	40.98
+result-size-medium	Result size / export	90.261	58.046	96.102	1.555	1.6556	-38.056	3	0	0.0	42.82
+exists-join-2-large-large-with-small-join-result-1	EXISTS	37.22	56.75	50.823	0.6559	0.8956	5.927	3	0	0.0	42.25
+strstarts	String / REGEX	7.882	56.359	136.703	0.1399	2.4256	-80.344	3	1	0.02	44.75
+optional-join-2-large-large-with-small-join-result-2	OPTIONAL	44.107	54.777	67.749	0.8052	1.2368	-12.972	3	0	0.0	50.09
+join-2-large-large-with-small-result	JOIN	36.335	51.075	60.756	0.7114	1.1895	-9.681	3	0	0.0	40.55
+minus-join-2-large-large-with-small-join-result-2	MINUS	39.12	44.96	53.163	0.8701	1.1825	-8.203	3	0	0.0	40.98
+minus-join-2-large-large-with-small-join-result-1	MINUS	33.851	39.262	51.851	0.8622	1.3206	-12.589	3	0	0.0	40.98
+optional-join-2-large-large-with-small-join-result-1	OPTIONAL	35.727	36.356	106.278	0.9827	2.9233	-69.922	3	0	0.0	50.09
+group-by-complex-aggregate	GROUP BY / aggregate	22.232	33.572	18084.83	0.6622	538.6879	-18051.258	3	0	0.0	39.76
+distinct-count-object-wrong-sort-order	GROUP BY / aggregate	9.594	30.088	14526.916	0.3189	482.8143	-14496.828	3	0	0.0	42.11
+number-of-predicates	Dataset statistics	9.576	28.688	1.044	0.3338	0.0364	27.644	3	0	0.0	51.03
+numeric-baseline	Numeric functions	7948.168	25.145	0.908	316.0934	0.0361	24.237	3	0	0.0	49.74
+transitive-path-plus	Transitive paths	23.555	22.244	4235.799	1.0589	190.4243	-4213.555	3	0	0.0	45.73
+transitive-path-large-join-and-plus	Transitive paths	18.202	21.549	773.59	0.8447	35.8991	-752.041	3	0	0.0	45.73
+regex-prefix-2	String / REGEX	19.0	19.782	131.521	0.9605	6.6485	-111.739	3	0	0.0	44.18
+group-by-count-object-high-multiplicity	GROUP BY / aggregate	3.245	14.45	0.935	0.2246	0.0647	13.515	3	0	0.0	39.76
+group-by-implicit-numeric-avg	GROUP BY / aggregate	9329.78	13.662	0.878	682.9	0.0643	12.784	3	0	0.0	40.95
+distinct-count-object-low-multiplicity	GROUP BY / aggregate	5.125	13.599	1.61	0.3769	0.1184	11.989	3	0	0.0	42.08
+group-by-count-object-wrong-sort-order	GROUP BY / aggregate	7.062	13.323	18235.759	0.5301	1368.7427	-18222.436	3	0	0.0	40.95
+group-by-implicit-string-baseline	GROUP BY / aggregate	2.059	12.923	1.19	0.1593	0.0921	11.733	3	0	0.0	40.95
+distinct-count-object-high-multiplicity	GROUP BY / aggregate	5.124	12.006	0.908	0.4268	0.0756	11.098	3	0	0.0	42.07
+group-by-string-groupconcat	GROUP BY / aggregate	6.117	11.983	1829.192	0.5105	152.6489	-1817.209	3	0	0.0	40.55
+transitive-path-small-join-and-plus	Transitive paths	57.195	11.789	6.25	4.8516	0.5302	5.539	3	1	0.0	45.73
+number-of-objects	Dataset statistics	6.471	11.606	10.093	0.5576	0.8696	1.513	3	0	0.0	51.03
+group-by-implicit-numeric-sum	GROUP BY / aggregate	9313.953	10.626	0.843	876.5248	0.0793	9.783	3	0	0.0	40.95
+filter-few-results	FILTER	7.363	10.331	1652.17	0.7127	159.9235	-1641.839	3	0	0.0	40.66
+group-by-implicit-numeric-min	GROUP BY / aggregate	4.628	10.259	1.463	0.4511	0.1426	8.796	3	0	0.0	40.95
+join-xlarge-chain-on-small-predicates	JOIN	6.678	9.95	1.399	0.6712	0.1406	8.551	3	0	0.0	40.98
+group-by-implicit-numeric-max	GROUP BY / aggregate	5.329	9.93	1.692	0.5367	0.1704	8.238	3	0	0.0	40.95
+join-2-small-large	JOIN	3.735	9.882	5.703	0.378	0.5771	4.179	3	0	0.0	40.97
+minus-join-small-large	MINUS	2.354	9.289	5.363	0.2534	0.5773	3.926	3	0	0.0	40.81
+number-of-subjects	Dataset statistics	5.398	8.675	5.101	0.6222	0.588	3.574	3	0	0.0	51.03
+group-by-implicit-numeric-baseline	GROUP BY / aggregate	2.722	8.618	1.016	0.3159	0.1179	7.602	3	0	0.0	40.95
+join-2-large-small	JOIN	3.094	8.032	5.814	0.3852	0.7239	2.218	3	0	0.0	40.76
+union-constraint-filter-restrictive	UNION	7.247	7.04	29833.51	1.0294	4237.7145	-29826.47	3	0	0.0	45.73
+exists-join-small-large	EXISTS	3.919	4.943	5.389	0.7928	1.0902	-0.446	3	0	0.0	40.69
+exists-join-large-small	EXISTS	4.264	4.711	4.292	0.9051	0.9111	0.419	3	0	0.0	40.69
+transitive-path-plus-fixed-subject	Transitive paths	3.994	4.59	1.827	0.8702	0.398	2.763	3	0	0.0	45.74
+optional-join-large-small	OPTIONAL	2.57	3.583	1.259	0.7173	0.3514	2.324	3	0	0.0	50.09
+optional-join-small-large	OPTIONAL	2.477	3.49	5.618	0.7097	1.6097	-2.128	3	0	0.0	50.09
+number-of-triples	Dataset statistics	2.16	3.182	1.252	0.6788	0.3935	1.93	3	0	0.0	51.03
+union-no-constraint	UNION	2.034	2.714	1.226	0.7494	0.4517	1.488	3	0	0.0	46.25
+result-size-small	Result size / export	2.985	2.68	7.667	1.1138	2.8608	-4.987	3	0	0.0	42.84
+minus-join-large-small	MINUS	2.804	2.549	5.589	1.1	2.1926	-3.04	3	0	0.0	40.82
+strlen	String / REGEX	2.417	2.259	7728.969	1.0699	3421.4117	-7726.71	3	0	0.0	44.32
+result-size-tiny	Result size / export	2.337	2.11	7.296	1.1076	3.4578	-5.186	3	0	0.0	42.85

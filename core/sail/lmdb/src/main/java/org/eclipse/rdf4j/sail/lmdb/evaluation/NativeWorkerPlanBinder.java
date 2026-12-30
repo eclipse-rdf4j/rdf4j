@@ -77,6 +77,9 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		if (input instanceof EntryBindingCompatibilityPlan entry) {
 			return canBind(entry.arg, facts);
 		}
+		if (input instanceof JoinedOperandPlan joined) {
+			return canBind(joined.arg, facts);
+		}
 		if (input instanceof ExtensionPlan extension) {
 			for (CopyBinding binding : extension.copies) {
 				if (!binding.encounterOrderReplaySafe || binding.semanticValue != null) {
@@ -194,6 +197,9 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		if (input instanceof EntryBindingCompatibilityPlan entry) {
 			return new EntryBindingCompatibilityPlan(bind(entry.arg), entry.slots, entry.ids, entry.restoredMask);
 		}
+		if (input instanceof JoinedOperandPlan joined) {
+			return joined.withArg(bind(joined.arg));
+		}
 		if (input instanceof NativeAliasJoinPlan alias) {
 			return alias.clonePlan(new JoinPlan(bind(alias.original.left), bind(alias.original.right), filters));
 		}
@@ -205,10 +211,8 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 			return new JoinPlan(bind(join.left), bind(join.right), filters);
 		}
 		if (input instanceof LeftJoinPlan optional) {
-			return new LeftJoinPlan(bind(optional.left), bind(optional.right), optional.lexicalSharedSlots,
-					optional.lexicalHashKeys, optional.lexicalProblemSlots,
-					optional.lexicalCondition == null ? null : bindFilter(optional.lexicalCondition),
-					optional.lexicalConditionMask);
+			return optional.withArms(bind(optional.left), bind(optional.right),
+					optional.lexicalCondition == null ? null : bindFilter(optional.lexicalCondition));
 		}
 		if (input instanceof UnionPlan union) {
 			return new UnionPlan(bind(union.left), bind(union.right));

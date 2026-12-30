@@ -218,6 +218,10 @@ final class FilterPlan implements SlotPlan {
 
 	@Override
 	public RowCursor open(RowState row) throws IOException {
+		var pages = LmdbNativePageFilterCursor.tryOpen(arg, filter, filterMask, row);
+		if (pages != null) {
+			return pages;
+		}
 		LmdbNativeFactorCursor grouped = openFactors(row);
 		if (grouped != null)
 			return LmdbNativeFactorRows.asRows(grouped, row);
@@ -249,6 +253,10 @@ final class FilterPlan implements SlotPlan {
 
 	@Override
 	public BatchCursor openBatch(RowState row, int capacity) throws IOException {
+		var pages = LmdbNativePageFilterCursor.tryOpen(arg, filter, filterMask, row);
+		if (pages != null) {
+			return pages;
+		}
 		long reads = groupedReadMask();
 		if (reads < 0L) {
 			RowCursor input = LmdbNativeFactorAlgebra.logical(LmdbNativeFactorAlgebra.openOrdered(arg, row), row);
@@ -855,9 +863,12 @@ final class MinusCursor implements FactorizedRowCursor {
 		if (boundComparisonMask() == 0L) {
 			return false;
 		}
+		// The right pattern may be all that is left of an OPTIONAL that can never match. It then leaves a shared
+		// variable of the left row unbound, which only the independent evaluation below can compare.
+		boolean assuredRight = (row.boundMask() & sharedMask & ~assuredRightMask) == 0L;
 		// A direct membership probe may correlate shared left values, but it must not see physical bindings from
 		// surrounding joins that the independently evaluated right operand does not own.
-		if (membershipProbe != null
+		if (membershipProbe != null && assuredRight
 				&& (row.boundMask() & ~(sharedMask | row.lexicalInputMask)) == 0L) {
 			int result = membershipProbe.test(row);
 			if (result >= 0) {
@@ -894,8 +905,7 @@ final class MinusCursor implements FactorizedRowCursor {
 				return matched;
 			}
 		}
-		boolean adjacencyEligible = adjacencyProbe != null
-				&& (row.boundMask() & sharedMask & ~assuredRightMask) == 0L;
+		boolean adjacencyEligible = adjacencyProbe != null && assuredRight;
 		if (memoSlots == null) {
 			if (adjacencyEligible) {
 				int served = adjacencyProbe.test(row, sharedMask | row.lexicalInputMask);

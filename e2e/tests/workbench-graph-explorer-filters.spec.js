@@ -12,6 +12,7 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const {
+    addQueryToGraph,
     deleteRepository,
     memoryRepositoryConfiguration,
     repositoryPageUrl,
@@ -142,10 +143,8 @@ test('filters offer values that are not loaded, and a write in another tab bring
         await page.goto(repositoryPageUrl(id, 'graph'));
         await waitForRoute(page, 'graph');
         const explorer = page.locator('.graph-explorer');
-        await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-        await explorer.locator('#sparql').fill('CONSTRUCT { ?person <http://www.w3.org/2000/01/rdf-schema#label> ?name } '
+        await addQueryToGraph(explorer, 'CONSTRUCT { ?person <http://www.w3.org/2000/01/rdf-schema#label> ?name } '
             + 'WHERE { ?person a <http://example.org/people/Person> ; <http://www.w3.org/2000/01/rdf-schema#label> ?name }');
-        await explorer.getByRole('button', { name: 'Run query', exact: true }).click();
         await expect(explorer.locator('.graph-node')).toHaveCount(5, { timeout: 30000 });
         await explorer.getByRole('button', { name: /Filter graph nodes/ }).click();
         const panel = explorer.locator('#graph-filter-sidebar');

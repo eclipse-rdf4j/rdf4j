@@ -13,7 +13,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation.fragment;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
-import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode.Argument;
@@ -50,9 +49,6 @@ public final class FragmentInterpreter {
 	private static final int VALUE = 0;
 	private static final int V_ERROR = 1;
 	private static final int V_ESCAPE = 2;
-
-	private static final int DOUBLE_TAG = ValueIds.coreDatatypeTag(CoreDatatype.XSD.DOUBLE);
-	private static final int FLOAT_TAG = ValueIds.coreDatatypeTag(CoreDatatype.XSD.FLOAT);
 
 	/** Evaluates a predicate fragment over up to three argument ids (unused trailing arguments are {@code -1}). */
 	public static PredicateStatus testPredicate(FragmentIR ir, long a0, long a1, long a2, FragmentBinding binding) {
@@ -157,20 +153,6 @@ public final class FragmentInterpreter {
 				: PredicateStatus.FALSE;
 	}
 
-	/**
-	 * Whether the id alone shows that its value equals itself. NaN does not, and the bits of an id that the query made
-	 * do not tell whether it is NaN. A stored triple term does, as in {@code QueryEvaluationUtil.compareEQ}: that
-	 * answers true for one and the same triple term object without a look at its parts. SPARQL 1.2 compares the parts,
-	 * so with a NaN in it the triple term would not equal itself. If that comparison changes, this one must too.
-	 */
-	static boolean equalsItself(long id) {
-		if (IdCapability.QUERY_TERM.test(id)) {
-			return false;
-		}
-		int datatype = ValueIds.encodedCoreDatatypeTag(id);
-		return datatype != DOUBLE_TAG && datatype != FLOAT_TAG;
-	}
-
 	private static PredicateStatus compareTruth(Compare compare, long a0, long a1, long a2, FragmentBinding binding) {
 		boolean leftNumeric = isNumericValued(compare.left());
 		boolean rightNumeric = isNumericValued(compare.right());
@@ -208,8 +190,10 @@ public final class FragmentInterpreter {
 		}
 		FragmentCompareOp op = compare.op();
 		if (op == FragmentCompareOp.EQ || op == FragmentCompareOp.NE) {
-			if (left == right && equalsItself(left)) {
-				// The same term, which SPARQL = accepts (RDFterm-equal) unless it can be NaN.
+			if (left == right) {
+				if (!IdCapability.equalsItself(left)) {
+					return PredicateStatus.ESCAPE;
+				}
 				return op == FragmentCompareOp.EQ ? PredicateStatus.TRUE : PredicateStatus.FALSE;
 			}
 			if (IdCapability.IDENTITY_SAFE.test(left) && IdCapability.IDENTITY_SAFE.test(right)) {

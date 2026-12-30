@@ -1,9 +1,10 @@
-# Temp to reduce image size
+# Temp to reduce image size. It starts from the same image as the final stage, whose JDK has all
+# that is needed here (jar), so no package is installed and no package mirror can fail the build.
 FROM tomcat:11.0-jdk25-temurin-noble AS base
 FROM base AS temp
 
-ARG OTEL_JAVAAGENT_VERSION=2.14.0
-ARG OTEL_JAVAAGENT_SHA256=16f8e28fa1ddcd56ed85bf633bd1d1fbc78ea7c4cc50e8c5726b2a319f5058c8
+ARG OTEL_JAVAAGENT_VERSION=2.34.0
+ARG OTEL_JAVAAGENT_SHA256=da44154cea128257779c8a782b9651fd7c0c6aa177cd3810f9a867ac8509555d
 
 COPY ignore/rdf4j.zip /tmp/rdf4j.zip
 
@@ -13,8 +14,14 @@ RUN jar xf /tmp/rdf4j.zip
 
 # bundle the OpenTelemetry Java agent so it is available offline at container startup;
 # activated conditionally by entrypoint-tomcat.sh, see there. The checksum is pinned to guard
-# against a corrupted/tampered download; update it together with OTEL_JAVAAGENT_VERSION, e.g.:
+# against a corrupted/tampered download: ADD fails the build when the file does not match it.
+# Update it together with OTEL_JAVAAGENT_VERSION, e.g.:
 #   curl -fsSL "https://repo1.maven.org/maven2/io/opentelemetry/javaagent/opentelemetry-javaagent/<version>/opentelemetry-javaagent-<version>.jar.sha256"
+# ADD stores a downloaded file with mode 600, owned by root; --chmod keeps the agent readable by
+# the user the server runs as.
+# The agent has to support the Java version of this image: one that is older than that Java attaches
+# and then fails every request with a NoSuchFieldError (2.21.0 is the first to support Java 25).
+# e2e/run-docker-opentelemetry-agent.sh checks the image with the agent attached.
 ADD --checksum=sha256:${OTEL_JAVAAGENT_SHA256} --chmod=0644 \
 	https://repo1.maven.org/maven2/io/opentelemetry/javaagent/opentelemetry-javaagent/${OTEL_JAVAAGENT_VERSION}/opentelemetry-javaagent-${OTEL_JAVAAGENT_VERSION}.jar \
 	/tmp/opentelemetry-javaagent.jar

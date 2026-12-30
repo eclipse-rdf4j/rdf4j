@@ -1870,13 +1870,10 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		boolean optionalPatternInGroup = false;
 		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
 			if (optionalPatternInGroup) {
-				// building the LeftJoin and resetting the graphPattern. The FILTERs seen so far apply to the whole
-				// group, so they also see the patterns that follow.
-				List<ValueExpr> groupConstraints = graphPattern.removeAllConstraints();
-				TupleExpr te = graphPattern.buildTupleExpr();
-				graphPattern = new GraphPattern(parentGP);
+				// Finish the left join, but keep group filters until all patterns have been translated.
+				TupleExpr te = graphPattern.buildOptionalTE(graphPattern.buildJoinFromRequiredTEs());
+				graphPattern.clearRequiredTEs();
 				graphPattern.addRequiredTE(te);
-				graphPattern.addConstraints(groupConstraints);
 				optionalPatternInGroup = false;
 			}
 
@@ -2030,19 +2027,16 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	public Object visit(ASTMinusGraphPattern node, Object data) throws VisitorException {
 		GraphPattern parentGP = graphPattern;
 
-		// A FILTER applies to its whole group, also when it is written before the MINUS. In an OPTIONAL it is the
-		// condition of the left join, which can read the variables of the left side.
-		List<ValueExpr> groupConstraints = graphPattern.removeAllConstraints();
-		TupleExpr leftArg = graphPattern.buildTupleExpr();
+		// The group keeps its filters and its active graph: a FILTER applies to the whole group, also when it is
+		// written before the MINUS, and in an OPTIONAL it is the condition of the left join.
+		TupleExpr leftArg = parentGP.buildOptionalTE(parentGP.buildJoinFromRequiredTEs());
 
 		graphPattern = new GraphPattern(parentGP);
 		node.jjtGetChild(0).jjtAccept(this, null);
 		TupleExpr rightArg = graphPattern.buildTupleExpr();
 
-		// The patterns after the MINUS still belong to the active graph.
-		parentGP = new GraphPattern(parentGP);
+		parentGP.clearRequiredTEs();
 		parentGP.addRequiredTE(new Difference(leftArg, rightArg));
-		parentGP.addConstraints(groupConstraints);
 		graphPattern = parentGP;
 
 		return null;

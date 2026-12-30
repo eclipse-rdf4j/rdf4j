@@ -128,6 +128,7 @@ class ValueStoreHashIdDomainContractTest {
 	@Test
 	void staleRevisionCannotReadOrReplaceTheNewGenerationHash(@TempDir File directory) throws Exception {
 		ValueStore values = new ValueStore(directory, new LmdbStoreConfig().setInlineLiterals(false)
+				.setValueEvictionInterval(0)
 				.setValueHashCacheEnabled(true));
 		try {
 			Literal oldTerm = VF.createLiteral("old generation dictionary term");
@@ -181,6 +182,7 @@ class ValueStoreHashIdDomainContractTest {
 		LmdbStoreConfig config() {
 			return new LmdbStoreConfig().setInlineLiterals(inline)
 					.setOrderedNumericIds(ordered)
+					.setValueEvictionInterval(0)
 					.setValueHashCacheEnabled(true);
 		}
 

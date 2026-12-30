@@ -128,6 +128,7 @@ test.afterAll(async () => {
 /**
  * `continuationHeld.held`: the stand-in has nothing beyond the loaded statements yet, as a server that has not stored the
  * rest of a list. `continuationHeld.fails`: it answers the question about the rest of a list with an error.
+ * `continuationHeld.expansion`: the statements it has beyond the loaded ones about the resource they are about.
  */
 async function openGraph(page, bindings = complete, continuationHeld = { held: false }) {
     test.skip(!baseUrl, 'build the Workbench front end first (npm run build in tools/workbench)');
@@ -145,6 +146,10 @@ async function openGraph(page, bindings = complete, continuationHeld = { held: f
             queries.push(query);
             if (query === DEFAULT_QUERY) {
                 body = results(['source', 'predicate', 'target'], bindings);
+            } else if (continuationHeld.expansion && /SELECT\s+(?:DISTINCT\s+)?\?selected\s+\?source\s+\?predicate\s+\?target\b/i.test(query)
+                    && query.includes(`<${continuationHeld.expansion[0].source.value}>`)) {
+                body = results(['selected', 'source', 'predicate', 'target'],
+                    continuationHeld.expansion.map(statement => ({ selected: statement.source, ...statement })));
             } else if (continuationHeld.fails && query.includes('<_:pending-tail>')) {
                 await route.fulfill({ status: 500, headers, contentType: 'text/plain', body: 'The repository is not available.' });
                 return;
@@ -249,7 +254,7 @@ test('layout switches carry the visible routes with their cards', async ({ page 
     const explorer = page.locator('.graph-explorer');
     await explorer.getByRole('button', { name: 'Show values and types as nodes' }).click();
     await explorer.getByRole('button', { name: 'Show all relation labels' }).click();
-    await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
+    await expect(explorer.locator('.edge.show-label')).toHaveCount(12);
     const arrange = async (name) => {
         await explorer.getByLabel('Choose graph layout').click();
         await explorer.getByRole('button', { name, exact: true }).click();
@@ -282,7 +287,7 @@ test('layout switches carry the visible routes with their cards', async ({ page 
         const positions = new Set(frames.map(frame => frame.cards));
         const description = previous + ' to ' + name;
         expect.soft(positions.size, description + ' moves through intermediate card positions').toBeGreaterThan(2);
-        expect.soft(frames.filter(frame => frame.paths.length !== 11 || frame.paths.includes(null)).length,
+        expect.soft(frames.filter(frame => frame.paths.length !== 12 || frame.paths.includes(null)).length,
             description + ' keeps every arrow visible').toBe(0);
         const stationaryChanges = frames.filter((frame, i) => i && frames[i - 1].cards === frame.cards &&
             frame.paths.some((path, j) => path !== frames[i - 1].paths[j]));
@@ -377,7 +382,7 @@ for (const motion of ['no-preference', 'reduce']) {
         const [ownerId, predicate, head] = entryLinks[0];
         const ownerCard = node(page, ownerId);
         const union = relation(page, ownerId, predicate, head);
-        await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
+        await expect(explorer.locator('.edge.show-label')).toHaveCount(12);
         const initial = await ownerCard.getAttribute('transform');
         const box = await ownerCard.boundingBox();
         const x = box.x + box.width / 2, y = box.y + box.height / 2;
@@ -432,7 +437,7 @@ for (const motion of ['no-preference', 'reduce']) {
             await page.clock.runFor(16);
             return canvas.getAttribute('data-layout-motion');
         }, { intervals: [0] }).toBeNull();
-        await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
+        await expect(explorer.locator('.edge.show-label')).toHaveCount(12);
         await expect(union.locator('path')).toBeVisible();
         await expect(ownerCard).not.toHaveAttribute('transform', displaced);
         await expect(explorer.locator('.canvas-wrap')).not.toHaveAttribute('data-layout-motion', '');
@@ -454,13 +459,14 @@ test('Organize network keeps the union and both row links clear with Values on',
     await values.click();
     await expect(values).toHaveAttribute('aria-pressed', 'true');
     await explorer.getByRole('button', { name: 'Show all relation labels' }).click();
-    await expect(explorer.locator('.edge')).toHaveCount(11);
+    await expect(explorer.locator('.edge')).toHaveCount(12);
     await explorer.getByLabel('Choose graph layout').click();
     await explorer.getByRole('button', { name: 'Organize network' }).click();
     await expect(explorer.getByText('Organized the network.')).toBeVisible();
-    await expect(explorer.locator('.graph-node')).toHaveCount(9);
+    // The owner's label is a value like any other: with Values on it is a node of its own.
+    await expect(explorer.locator('.graph-node')).toHaveCount(10);
     await expect(explorer.locator('.graph-node.pinned, .graph-node.is-pinned')).toHaveCount(0);
-    await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
+    await expect(explorer.locator('.edge.show-label')).toHaveCount(12);
     await expect(relation(page, '<_:union-owner>', RDF + 'type', publishes.value)).toBeVisible();
     const [source, predicate, target] = entryLinks[0];
     await expect(relation(page, source, predicate, target)).toHaveClass(/\bshow-label\b/);
@@ -714,14 +720,18 @@ test('a linked resource shared by two lists keeps its own node, and both directi
     expect(turtle.match(/rdf:first/g)).toHaveLength(4);
 });
 
-test('long lists bound the card and the optional overlay, and keep off-card RDF edges on their resources', async ({ page }) => {
+test('long lists bound the card and the optional overlay, and give an item with links of its own a row after a gap', async ({ page }) => {
     const books = Array.from({ length: 24 }, (_, i) => ['book' + i, 'Book ' + (i + 1), i === 23 ? 'Last author' : '']);
     await openGraph(page, readingOrder(books));
     const list = node(page, '<_:reading-1>');
-    await expect(list.locator('.collection-member')).toHaveCount(4);
-    await expect(list).toContainText('20 more in details');
-    await expect(node(page, EX + 'book23')).toHaveCount(1);
-    await expect(relation(page, EX + 'book23', EX + 'writtenBy', EX + 'book23-author')).not.toHaveClass(/collection-row-edge/);
+    await expect(list.locator('.collection-member')).toHaveCount(5);
+    await expect(list.locator('.collection-gap')).toHaveText('19 hidden');
+    await expect(list.locator('.collection-footer')).toHaveCount(0);
+    await expect(node(page, EX + 'book23')).toHaveCount(0);
+    await expect(page.locator('.collection-port[data-port-position="24"]')).toHaveCount(1);
+    // The divider is centred: as much line on the left of the dots as on the right of the count.
+    const lines = await list.locator('.collection-gap line').evaluateAll(all => all.map(line => line.getBoundingClientRect().width));
+    expect(Math.abs(lines[0] - lines[1])).toBeLessThan(2);
     const details = await inspect(page, '<_:reading-1>');
     await details.getByRole('button', { name: 'Show connections to items 5–8' }).click();
     await expect(page.locator('.edge.collection-membership')).toHaveCount(4);
@@ -730,13 +740,80 @@ test('long lists bound the card and the optional overlay, and keep off-card RDF 
     await details.locator('[data-member-position="1"]').press('End');
     await details.locator('[data-member-position="24"]').press('Enter');
     await expect(details).toContainText(EX + 'book23');
-    await expect(page.locator('.graph-node')).toHaveCount(4);
+    await expect(page.locator('.graph-node')).toHaveCount(3);
+});
+
+test('expanding an item the card does not show gives it a row between the rows around it', async ({ page }) => {
+    const books = Array.from({ length: 12 }, (_, i) => ['book' + i, 'Book ' + (i + 1), i === 8 ? 'Author 9' : '']);
+    const { pageErrors } = await openGraph(page, readingOrder(books),
+        { held: false, expansion: [binding(uri(EX + 'book6'), EX + 'writtenBy', uri(EX + 'late'))] });
+    const list = node(page, '<_:reading-1>');
+    const positions = () => list.locator('.collection-member').evaluateAll(rows => rows.map(item => item.getAttribute('data-collection-index')));
+    await expect(list.locator('.collection-gap')).toHaveText(['4 hidden']);
+    await expect(list.locator('.collection-footer')).toHaveText('3 more in details');
+    const details = await inspect(page, '<_:reading-1>');
+    await details.locator('[data-member-position="7"]').click();
+    await page.locator('.node-details').getByRole('button', { name: 'Expand' }).click();
+    await expect(node(page, EX + 'late')).toHaveCount(1);
+    await expect.poll(positions).toEqual(['1', '2', '3', '4', '7', '9']);
+    await expect(list.locator('.collection-gap')).toHaveText(['2 hidden', '1 hidden']);
+    await expect(node(page, EX + 'book6')).toHaveCount(0);
+    await expect(relation(page, EX + 'book6', EX + 'writtenBy', EX + 'late')).toHaveClass(/collection-row-edge/);
+    await expect(page.locator('.collection-port[data-port-position="7"]')).toHaveCount(1);
+    expect(pageErrors).toEqual([]);
+});
+
+test('a list card that grows with an expansion moves the card below it out of the way', async ({ page }) => {
+    const books = Array.from({ length: 12 }, (_, i) => ['book' + i, 'Book ' + (i + 1), i === 8 ? 'Author 9' : '']);
+    const { pageErrors } = await openGraph(page, readingOrder(books),
+        { held: false, expansion: [binding(uri(EX + 'book6'), EX + 'writtenBy', uri(EX + 'late'))] });
+    const list = node(page, '<_:reading-1>'), below = node(page, EX + 'book8-author');
+    await settledPath(relation(page, EX + 'book8', EX + 'writtenBy', EX + 'book8-author'));
+    // The outline of a card: WebKit counts the shadow in the box of the whole group.
+    const outline = (item) => item.locator('rect').first().boundingBox();
+    const from = await outline(below), over = await outline(list);
+    const x = Math.round(from.x + from.width / 2), y = Math.round(from.y + from.height / 2);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(Math.round(over.x + over.width / 2), Math.round(over.y + over.height + from.height / 2 + 8), { steps: 8 });
+    await page.mouse.up();
+    const gap = async () => {
+        const [top, bottom] = [await outline(list), await outline(below)];
+        return Math.max(bottom.y - top.y - top.height, bottom.x - top.x - top.width, top.x - bottom.x - bottom.width, top.y - bottom.y - bottom.height);
+    };
+    await expect.poll(gap).toBeLessThan(20);
+    const details = await inspect(page, '<_:reading-1>');
+    await details.locator('[data-member-position="7"]').click();
+    await page.locator('.node-details').getByRole('button', { name: 'Expand' }).click();
+    await expect(row(list, 7)).toHaveCount(1);
+    await expect.poll(gap).toBeGreaterThan(0);
+    expect(pageErrors).toEqual([]);
+});
+
+test('the class link of a further row is drawn from that row while its item is pointed at', async ({ page }) => {
+    const books = Array.from({ length: 9 }, (_, i) => ['book' + i, 'Book ' + (i + 1), '']);
+    const { pageErrors } = await openGraph(page, [...readingOrder(books),
+        ...books.map(([id]) => binding(uri(EX + id), RDF + 'type', uri(EX + 'Book')))]);
+    await page.getByRole('button', { name: 'Show values and types as nodes' }).click();
+    const list = node(page, '<_:reading-1>');
+    await expect(list.locator('.collection-member')).toHaveCount(9);
+    const typeLinks = page.locator(`.edge[data-edge-id*="${RDF}type"]`);
+    await expect(typeLinks).toHaveCount(4);
+    await expect(page.locator('.class-link')).toHaveCount(0);
+    await row(list, 7).hover();
+    await expect(page.locator('.class-link')).toHaveCount(1);
+    await expect(page.locator('.class-link title')).toContainText('Book 7');
+    await assertAtRow(page.locator('.class-links'), row(list, 7), false);
+    expect(pageErrors).toEqual([]);
 });
 
 test('paths use RDF endpoints for both a row relationship and a path through the hidden spine', async ({ page }) => {
     await openGraph(page);
+    // The details card a click opens lies over Project and takes clicks once it has arrived, so a Shift-click reaches
+    // Project only while the card arrives. Project joins the selection from the keyboard, whatever lies over it.
+    const addProject = () => node(page, EX + 'project').press('Shift+Enter');
     await row(card(page), 3).click();
-    await node(page, EX + 'project').click({ modifiers: ['Shift'] });
+    await addProject();
     await page.locator('summary[aria-label="Open workspace tools"]').click();
     await page.getByRole('button', { name: /Paths and groups/ }).click();
     await page.getByRole('button', { name: 'Find shortest path' }).click();
@@ -744,9 +821,11 @@ test('paths use RDF endpoints for both a row relationship and a path through the
     await expect(page.locator('.edge.is-on-path')).toHaveCount(1);
     await expect(card(page)).toHaveClass(/\bcollection\b/);
 
-    await page.getByRole('button', { name: /Clear the selection of 2 nodes/ }).click();
+    const clear = page.getByRole('button', { name: 'Clear selection of 2 nodes', exact: true });
+    await expect(clear).toHaveText('Clear selection');
+    await clear.click();
     await node(page, EX + 'owner').click();
-    await node(page, EX + 'project').click({ modifiers: ['Shift'] });
+    await addProject();
     await page.getByRole('button', { name: 'Find shortest path' }).click();
     await expect(card(page)).not.toHaveClass(/\bcollection\b/);
     await expect(relation(page, '<_:members-1>', RDF + 'first', EX + 'alice')).toHaveClass(/is-on-path/);
@@ -824,11 +903,11 @@ test('dragging one card of a list flow leaves the arrows of the other cards as t
 });
 
 async function drawListsAs(page, style) {
-    await page.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await page.getByRole('button', { name: 'Config', exact: true }).click();
     const panel = page.locator('.list-preferences');
     if (!(await panel.getByLabel('Draw lists as').isVisible())) await panel.locator('summary').click();
     await panel.getByLabel('Draw lists as').selectOption(style);
-    await page.getByRole('button', { name: 'Close query editor' }).click();
+    await page.getByRole('button', { name: 'Close config' }).click();
 }
 
 test('choosing another way to draw lists places the cards it adds, and Undo brings the first way back', async ({ page }) => {
@@ -849,7 +928,7 @@ test('choosing another way to draw lists places the cards it adds, and Undo brin
     // The way lists are drawn is part of the view: undoing the change draws them as before.
     await page.getByRole('button', { name: 'Undo the last graph change' }).click();
     await expect(page.locator('.graph-node')).toHaveCount(5);
-    await page.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await page.getByRole('button', { name: 'Config', exact: true }).click();
     await expect(page.locator('.list-preferences').getByLabel('Draw lists as')).toHaveValue('card');
     expect(pageErrors).toEqual([]);
 });

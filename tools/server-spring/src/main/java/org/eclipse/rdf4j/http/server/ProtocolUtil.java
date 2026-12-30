@@ -16,17 +16,23 @@ import static jakarta.servlet.http.HttpServletResponse.SC_BAD_REQUEST;
 import static jakarta.servlet.http.HttpServletResponse.SC_NOT_ACCEPTABLE;
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.iterator.LookAheadIterator;
 import org.eclipse.rdf4j.common.lang.FileFormat;
 import org.eclipse.rdf4j.common.lang.service.FileFormatServiceRegistry;
 import org.eclipse.rdf4j.common.webapp.util.HttpServerUtil;
 import org.eclipse.rdf4j.http.client.QueryLoggingContext;
+import org.eclipse.rdf4j.http.protocol.ParserSettingParameters;
 import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.http.protocol.error.ErrorInfo;
 import org.eclipse.rdf4j.http.protocol.error.ErrorType;
@@ -37,6 +43,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.repository.sail.SailQuery;
+import org.eclipse.rdf4j.rio.ParserConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -166,6 +173,16 @@ public class ProtocolUtil {
 		}
 	}
 
+	/** The Rio parser settings the request chooses for the data it carries; none is set when it chooses nothing. */
+	@InternalUseOnly
+	public static ParserConfig parseParserSettings(HttpServletRequest request) throws ClientHTTPException {
+		try {
+			return ParserSettingParameters.fromParameters(request.getParameterMap());
+		} catch (IllegalArgumentException e) {
+			throw new ClientHTTPException(SC_BAD_REQUEST, e.getMessage());
+		}
+	}
+
 	public static long parseLongParam(HttpServletRequest request, String paramName, long defaultValue)
 			throws ClientHTTPException {
 		String paramValue = request.getParameter(paramName);
@@ -208,16 +225,7 @@ public class ProtocolUtil {
 			// Find an acceptable MIME type based on the request headers
 			logAcceptableFormats(request);
 
-			Collection<String> mimeTypes = new LinkedHashSet<>(16);
-			// Prefer the default mime types, explicitly before non-default
-			for (FileFormat format : serviceRegistry.getKeys()) {
-				mimeTypes.add(format.getDefaultMIMEType());
-			}
-			for (FileFormat format : serviceRegistry.getKeys()) {
-				mimeTypes.addAll(format.getMIMETypes());
-			}
-
-			mimeType = HttpServerUtil.selectPreferredMIMEType(mimeTypes.iterator(), request);
+			mimeType = HttpServerUtil.selectPreferredMIMEType(mimeTypes(serviceRegistry.getKeys()), request);
 
 			response.setHeader("Vary", "Accept");
 		}
@@ -237,6 +245,40 @@ public class ProtocolUtil {
 			// No acceptable format was found, send 406 as required by RFC 2616
 			throw new ClientHTTPException(SC_NOT_ACCEPTABLE, "No acceptable file format found.");
 		}
+	}
+
+	// Offer every default before any alias. A sole exact match can stop before we open any alias lists.
+	private static Iterator<String> mimeTypes(Collection<? extends FileFormat> formats) {
+		return new LookAheadIterator<>() {
+			private final Set<String> seen = new HashSet<>();
+			private Iterator<? extends FileFormat> remaining = formats.iterator();
+			private Iterator<String> aliases;
+
+			@Override
+			protected String getNextElement() {
+				if (aliases == null) {
+					while (remaining.hasNext()) {
+						String type = remaining.next().getDefaultMIMEType();
+						if (seen.add(type)) {
+							return type;
+						}
+					}
+					remaining = formats.iterator();
+					aliases = Collections.emptyIterator();
+				}
+				while (aliases.hasNext() || remaining.hasNext()) {
+					if (!aliases.hasNext()) {
+						aliases = remaining.next().getMIMETypes().iterator();
+						continue;
+					}
+					String type = aliases.next();
+					if (seen.add(type)) {
+						return type;
+					}
+				}
+				return null;
+			}
+		};
 	}
 
 	/**

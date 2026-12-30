@@ -286,8 +286,15 @@ final class LmdbNativeExplain {
 	}
 
 	static void addRuntimeMetric(TupleExpr expr, String metricName, long delta) {
+		if (delta != 0L) {
+			addObservedMetric(expr, metricName, delta);
+		}
+	}
+
+	/** Publish a measured zero as well, so an absent observation cannot masquerade as a negative control. */
+	static void addObservedMetric(TupleExpr expr, String metricName, long delta) {
 		expr = logicalOrigin(expr);
-		if (expr == null || !expr.isRuntimeTelemetryEnabled() || delta == 0L) {
+		if (expr == null || !expr.isRuntimeTelemetryEnabled()) {
 			return;
 		}
 		addRuntimeMetricNode(expr, metricName, delta);
@@ -413,6 +420,19 @@ final class LmdbNativeExplain {
 		setStringRuntimeMetricNode(expr, metricName, value);
 		if (expr instanceof QueryRoot) {
 			setStringRuntimeMetricNode(((QueryRoot) expr).getArg(), metricName, value);
+		}
+	}
+
+	/** Distinct activations and worker partitions can take different routes for the same logical expression. */
+	static void recordWildcardRoute(TupleExpr expr, String route) {
+		expr = logicalOrigin(expr);
+		if (expr == null || !expr.isRuntimeTelemetryEnabled()) {
+			return;
+		}
+		synchronized (expr) {
+			String previous = expr.getStringMetricActual("nativeIrWildcardRouteActual");
+			setRuntimeMetric(expr, "nativeIrWildcardRouteActual",
+					previous == null || previous.equals(route) ? route : "mixed");
 		}
 	}
 
@@ -629,6 +649,10 @@ final class LmdbNativeExplain {
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return "EntryBindingCompatibility(mask=" + describeBoundMask(entry.restoredMask, slotNames) + ", arg="
 					+ describe(entry.arg, slotNames, boundMask & ~entry.restoredMask, description) + ")";
+		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return "JoinedOperand(hidden=" + describeSlots(joined.hiddenSlots, slotNames) + ", arg="
+					+ describe(joined.arg, slotNames, boundMask & ~NativeSlotOrder.mask(joined.hiddenSlots)) + ")";
 		}
 		if (plan instanceof ExtensionPlan) {
 			ExtensionPlan extension = (ExtensionPlan) plan;

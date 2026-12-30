@@ -302,7 +302,7 @@ final class LmdbLearnedFilterSelectivity {
 	}
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().learnedFilterSelectivityEnabled();
 	}
 
 	/** Rows a filter saw, split by whether they survived it. */

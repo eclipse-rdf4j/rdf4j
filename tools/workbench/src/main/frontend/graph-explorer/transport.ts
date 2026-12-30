@@ -23,6 +23,14 @@ export function graphEndpoint(basePath: string, repositoryId: string): string {
   return `${(basePath || "").replace(/\/+$/, "")}/repositories/${encodeURIComponent(repositoryId)}/graph`;
 }
 
+/**
+ * Where RDF is added to a repository: the Add RDF page's servlet (org.eclipse.rdf4j.workbench.commands.AddServlet).
+ * The explorer writes nothing anywhere else.
+ */
+export function addEndpoint(basePath: string, repositoryId: string): string {
+  return `${(basePath || "").replace(/\/+$/, "")}/repositories/${encodeURIComponent(repositoryId)}/add`;
+}
+
 /** The Workbench page model of the repository's namespaces (WorkbenchNamespaceMetadataServlet). */
 export function namespacesEndpoint(basePath: string, repositoryId: string): string {
   return `${(basePath || "").replace(/\/+$/, "")}/repositories/${encodeURIComponent(repositoryId)}/_internal/namespaces`;
@@ -76,6 +84,45 @@ export async function fetchNamespaces(basePath: string, repositoryId: string, si
   }
 }
 
+/**
+ * The deployment's fallback namespaces by prefix (WorkbenchFallbackNamespacesServlet; the query editor falls back on
+ * the same list): what a prefix means that the repository does not define. None when they cannot be fetched.
+ */
+export async function fetchFallbackNamespaces(basePath: string, signal?: AbortSignal): Promise<Record<string, string>> {
+  try {
+    const response = await fetch(`${(basePath || "").replace(/\/+$/, "")}/fallback-namespaces`, {
+      headers: { accept: "application/json" },
+      credentials: "same-origin",
+      signal,
+    });
+    if (!response.ok) return {};
+    const body: unknown = await response.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) return {};
+    return Object.fromEntries(
+      Object.entries(body).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1] !== ""),
+    );
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The label profiles of the deployment (workbench.properties, WorkbenchLabelProfilesServlet), as served: the caller
+ * checks them (parseLabelProfiles). None when they cannot be read: the page then names resources as it always did.
+ */
+export async function fetchLabelProfiles(basePath: string, signal?: AbortSignal): Promise<unknown> {
+  try {
+    const response = await fetch(`${(basePath || "").replace(/\/+$/, "")}/label-profiles`, {
+      headers: { accept: "application/json" },
+      credentials: "same-origin",
+      signal,
+    });
+    return response.ok ? await response.json() : [];
+  } catch {
+    return [];
+  }
+}
+
 /** The Workbench Query page with the editor prefilled (WorkbenchViewRegistry.requestsQueryPagePrefill). */
 export function queryPageUrl(basePath: string, repositoryId: string, query: string): string {
   return `${(basePath || "").replace(/\/+$/, "")}/repositories/${encodeURIComponent(repositoryId)}/query?query=${encodeURIComponent(query)}`;
@@ -86,18 +133,40 @@ export function explorePageUrl(basePath: string, repositoryId: string, resource:
   return `${(basePath || "").replace(/\/+$/, "")}/repositories/${encodeURIComponent(repositoryId)}/explore?resource=${encodeURIComponent(resource)}`;
 }
 
+const UNREACHABLE = "The Workbench could not be reached. Check your connection and that the server is running.";
+const UPLOAD_LOST = "The connection to the Workbench was lost, so it is not known whether the statements were uploaded. " +
+  "Look in the repository before you upload them again.";
+const NO_ANSWER = "The Workbench did not get an answer from the server. Try again in a moment.";
+
+/** fetch, with a lost connection said in our words: each browser has its own ("Failed to fetch", "Load failed"). */
+async function send(url: string, init: RequestInit, lost = UNREACHABLE): Promise<{ response: Response; body: string }> {
+  try {
+    const response = await fetch(url, init);
+    return { response, body: await response.text() };
+  } catch (error) {
+    if (init.signal?.aborted || (error as Error)?.name === "AbortError") throw error;
+    throw new QueryFailure(lost, 0);
+  }
+}
+
 const STATUS_MESSAGES: Record<number, string> = {
   400: "The repository rejected the query.",
+  401: "You are signed out of the server. Reload this page and sign in again.",
   403: "Query execution is disabled by the Workbench policy.",
   404: "The repository was not found.",
-  408: "The query took too long.",
+  408: "The query took too long and was stopped. Ask for less, or try again.",
   413: "The query is too long for the Workbench.",
+  500: "The repository could not run the query.",
+  502: NO_ANSWER,
   503: "The Workbench policy is invalid; the administrator must fix workbench.properties.",
+  504: NO_ANSWER,
 };
+/** Statuses whose message says it all: what the server adds repeats it. */
+const SAID_IN_FULL = [408, 502, 504];
 
 /** Direct/standalone mounts obtain the same authoritative identity as the normal page-model route. */
 export async function resolveServerIdentity(endpoint: string, signal?: AbortSignal): Promise<string> {
-  const response = await fetch(endpoint, {
+  const { response } = await send(endpoint, {
     headers: { accept: "application/vnd.rdf4j.workbench+ndjson" },
     credentials: "same-origin",
     cache: "no-store",
@@ -117,9 +186,19 @@ function csrfTokenFor(endpoint: string): string | null {
   return /^[0-9a-f]{64}$/.test(token) ? token : null;
 }
 
-export async function queryRepository(endpoint: string, query: string, signal?: AbortSignal, serverIdentity?: string): Promise<SparqlResponse> {
+/**
+ * Runs a query through the Workbench. With `bindings`, the query is evaluated once for each term a variable is bound
+ * to (an IRI in angle brackets) and the solutions follow one another: they travel in the address as the RDF4J protocol
+ * writes a binding, `$name=<iri>` (GraphServlet).
+ */
+export async function queryRepository(
+  endpoint: string, query: string, signal?: AbortSignal, serverIdentity?: string,
+  bindings?: Readonly<Record<string, readonly string[]>>,
+): Promise<SparqlResponse> {
   const csrfToken = csrfTokenFor(endpoint);
-  const response = await fetch(endpoint, {
+  const bound = String(new URLSearchParams(
+    Object.entries(bindings ?? {}).flatMap(([name, terms]) => terms.map((term) => [`$${name}`, term]))));
+  const { response, body } = await send(bound ? `${endpoint}${endpoint.includes("?") ? "&" : "?"}${bound}` : endpoint, {
     method: "POST",
     headers: {
       accept: "application/sparql-results+json",
@@ -130,12 +209,11 @@ export async function queryRepository(endpoint: string, query: string, signal?: 
     credentials: "same-origin",
     signal,
   });
-  const body = await response.text();
   if (!response.ok) {
     const detail = body.trim();
     const message = STATUS_MESSAGES[response.status] ?? `The Workbench returned HTTP ${response.status}.`;
     throw new QueryFailure(
-      detail && detail.length < 2000 && !detail.startsWith("<") ? `${message} ${detail}` : message,
+      detail && detail.length < 2000 && !detail.startsWith("<") && !SAID_IN_FULL.includes(response.status) ? `${message} ${detail}` : message,
       response.status,
       Number(response.headers.get("retry-after") ?? 0) * 1000,
     );
@@ -152,27 +230,106 @@ export async function queryRepository(endpoint: string, query: string, signal?: 
   }
 }
 
-/** A separate bounded statement count; unknown must keep repository search manual. */
-export async function fetchRepositorySize(endpoint: string, serverIdentity: string, signal?: AbortSignal): Promise<number | null> {
-  const controller = new AbortController();
-  const cancel = () => controller.abort();
-  signal?.addEventListener("abort", cancel, { once: true });
-  if (signal?.aborted) cancel();
-  const deadline = setTimeout(cancel, 5_000);
-  try {
-    const response = await fetch(`${endpoint}${endpoint.includes("?") ? "&" : "?"}search-size=true`, {
-      headers: { accept: "application/json" }, credentials: "same-origin", cache: "no-store", signal: controller.signal,
-    });
-    if (!response.ok || response.headers.get("X-Workbench-Server-Identity") !== serverIdentity) return null;
-    const body: unknown = await response.json();
-    if (!body || typeof body !== "object" || !("size" in body)) return null;
-    const size = body.size;
-    return typeof size === "number" && Number.isSafeInteger(size) && size >= 0 ? size : null;
-  } catch {
-    // Optional capability: a failed or cancelled probe cannot prevent searching the loaded graph.
-    return null;
-  } finally {
-    clearTimeout(deadline);
-    signal?.removeEventListener("abort", cancel);
+/** What a pasted text states: its statements as ?source ?predicate ?target rows, and the syntax it was read as. */
+export type RdfDocument = { bindings: SparqlResponse["results"]["bindings"]; format: string; truncated: boolean };
+
+/**
+ * Has the Workbench read text as RDF, whichever syntax it is in (GraphServlet, parse=document): "Add to graph" on the
+ * Graph page. The error of a text that is not RDF is the Workbench's own account of why.
+ */
+export async function readRdfDocument(endpoint: string, text: string, signal?: AbortSignal, serverIdentity?: string): Promise<RdfDocument> {
+  const csrfToken = csrfTokenFor(endpoint);
+  const { response, body } = await send(`${endpoint}${endpoint.includes("?") ? "&" : "?"}parse=document`, {
+    method: "POST",
+    headers: {
+      accept: "application/sparql-results+json",
+      "content-type": "text/plain; charset=utf-8",
+      ...(csrfToken ? { "X-RDF4J-CSRF-Token": csrfToken } : {}),
+    },
+    body: text,
+    credentials: "same-origin",
+    signal,
+  });
+  if (!response.ok) {
+    const detail = body.trim();
+    const explained = (response.status === 400 || response.status === 413) && detail && detail.length < 2000 && !detail.startsWith("<");
+    throw new QueryFailure(explained ? detail : `The Workbench returned HTTP ${response.status}.`, response.status);
   }
+  if (serverIdentity && response.headers.get("X-Workbench-Server-Identity") !== serverIdentity) {
+    throw new QueryFailure("The RDF4J server connection changed. Reload this page to reconnect.", 409);
+  }
+  let parsed: SparqlResponse & { "rdf4j:format"?: unknown };
+  try {
+    // The text's blank nodes are its own: none of them is a reference to a node of the repository.
+    parsed = parseSparqlResponse(body);
+  } catch {
+    throw new Error("The Workbench returned a response that was not SPARQL Results JSON.");
+  }
+  return {
+    bindings: parsed.results.bindings,
+    format: typeof parsed["rdf4j:format"] === "string" ? parsed["rdf4j:format"] : "RDF",
+    truncated: parsed["rdf4j:truncated"] === true,
+  };
+}
+
+/** Why the Add RDF servlet refused content: the error-message of the page model it answers with, if it is one. */
+function uploadRefusal(body: string): string | null {
+  let column = -1;
+  for (const line of body.split("\n")) {
+    if (!line.trim()) continue;
+    let record: { type?: unknown; values?: unknown };
+    try {
+      record = JSON.parse(line);
+    } catch {
+      return null;
+    }
+    if (record.type === "vars" && Array.isArray(record.values)) column = record.values.indexOf("error-message");
+    if (record.type === "rows" && Array.isArray(record.values) && column >= 0) {
+      const cell = (record.values[0] as unknown[] | undefined)?.[column] as { value?: unknown } | null | undefined;
+      return typeof cell?.value === "string" && cell.value.trim() ? cell.value.trim() : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Uploads statements (N-Quads) to the repository through the Add RDF page's servlet, in one transaction: the upload
+ * "Add to graph" offers for pasted RDF that the repository does not have. Resolves once the Workbench has acknowledged
+ * the write; otherwise the error says why nothing was written.
+ */
+export async function uploadRdf(endpoint: string, nquads: string, signal?: AbortSignal, serverIdentity?: string): Promise<void> {
+  const csrfToken = csrfTokenFor(endpoint);
+  const form = new FormData();
+  // The Workbench reads a multipart form's fields only up to its content part, so the content goes last.
+  form.append("Content-Type", "application/n-quads");
+  form.append("content", new Blob([nquads], { type: "application/n-quads" }), "add-to-graph.nq");
+  const { response, body } = await send(endpoint, {
+    method: "POST",
+    headers: {
+      accept: "application/vnd.rdf4j.workbench+ndjson",
+      ...(csrfToken ? { "X-RDF4J-CSRF-Token": csrfToken } : {}),
+    },
+    body: form,
+    credentials: "same-origin",
+    // The servlet acknowledges a write itself; a redirect comes from something else (a sign-in proxy) and is no success.
+    redirect: "manual",
+    signal,
+  }, UPLOAD_LOST);
+  if (response.type === "opaqueredirect") {
+    throw new QueryFailure("The Workbench did not confirm the upload: it answered with a redirect. Reload this page and try again.", 0);
+  }
+  if (response.ok && response.headers.get("X-Workbench-Write") === "done") {
+    if (serverIdentity && response.headers.get("X-Workbench-Server-Identity") !== serverIdentity) {
+      throw new QueryFailure("The statements were uploaded, but the RDF4J server connection changed. Reload this page to reconnect.", 409);
+    }
+    return;
+  }
+  const refusal = uploadRefusal(body);
+  throw new QueryFailure(
+    refusal ? `The repository did not take the statements: ${refusal}`
+      : response.status === 403 ? "This Workbench does not allow adding RDF to this repository."
+        : response.ok ? "The Workbench did not confirm the upload."
+          : `The Workbench returned HTTP ${response.status}.`,
+    response.status,
+  );
 }

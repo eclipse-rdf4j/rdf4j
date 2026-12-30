@@ -16,7 +16,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.lang.reflect.Method;
-import java.nio.file.Files;
 import java.util.List;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -32,9 +31,9 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
-import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class PageEstimatorPredicateCardinalityRegressionTest {
 
@@ -42,8 +41,7 @@ class PageEstimatorPredicateCardinalityRegressionTest {
 	private static final int FOLLOWS_TRIPLE_COUNT = 32;
 
 	@Test
-	void keepsNonZeroCardinalityForMultiBytePredicateIds() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-page-estimator-regression").toFile();
+	void keepsNonZeroCardinalityForMultiBytePredicateIds(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig().setPageCardinalityEstimator(true);
 		SailRepository repository = new SailRepository(new LmdbStore(dataDir, config));
 		IRI follows = SimpleValueFactory.getInstance().createIRI("urn:test:predicate:follows");
@@ -57,7 +55,6 @@ class PageEstimatorPredicateCardinalityRegressionTest {
 			assertTrue(followsCardinality > 0, "Expected non-zero follows cardinality with page estimator enabled");
 		} finally {
 			repository.shutDown();
-			LmdbTestUtil.deleteDir(dataDir);
 		}
 	}
 

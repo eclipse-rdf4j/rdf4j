@@ -50,6 +50,7 @@ final class FastNTriplesParser {
 	private static final byte[] RDF_DIRLANGSTRING = RDF.DIRLANGSTRING.stringValue().getBytes(StandardCharsets.UTF_8);
 
 	private final boolean parseQuads;
+	private final boolean trusted;
 	private final BooleanSupplier cancellationSignal;
 	private final IriCache predicates = new IriCache();
 	private final IriCache graphs = new IriCache();
@@ -69,6 +70,11 @@ final class FastNTriplesParser {
 	private byte[] blankNodeScope;
 
 	FastNTriplesParser(RDFFormat format, BooleanSupplier cancellationSignal) {
+		this(format, cancellationSignal, false);
+	}
+
+	FastNTriplesParser(RDFFormat format, BooleanSupplier cancellationSignal, boolean trusted) {
+		this.trusted = trusted;
 		if (!supports(format)) {
 			throw new IllegalArgumentException("Fast parser only supports N-Triples and N-Quads");
 		}
@@ -355,7 +361,8 @@ final class FastNTriplesParser {
 		}
 		// Full IRI validation also rejects every forbidden unescaped lexical byte. On malformed input, the scalar
 		// parser preserves the first lexical error and its original column, rather than reporting only the final '>'.
-		if (!FastRdfTermValidation.isAbsoluteIri(activeLine, start, end - start)) {
+		// Trusted input skips that validation. The scalar parser still finds a '<' where a '>' is missing.
+		if (trusted || !FastRdfTermValidation.isAbsoluteIri(activeLine, start, end - start)) {
 			return parseIriSlow(cursor, cache);
 		}
 		termEnd = end + 1;
@@ -401,8 +408,8 @@ final class FastNTriplesParser {
 			if (value == '\\') {
 				escaped = true;
 				i = validateUnicodeEscape(i);
-			} else if (value <= 0x20 || value == '<' || value == '"' || value == '{' || value == '}'
-					|| value == '|' || value == '^' || value == '`') {
+			} else if (value == '<' || !trusted && (value <= 0x20 || value == '"' || value == '{' || value == '}'
+					|| value == '|' || value == '^' || value == '`')) {
 				throw error("Invalid character in IRI", i);
 			}
 		}
@@ -410,7 +417,7 @@ final class FastNTriplesParser {
 	}
 
 	private void validateIri(byte[] bytes, int offset, int length, int errorColumn) {
-		if (!FastRdfTermValidation.isAbsoluteIri(bytes, offset, length)) {
+		if (!trusted && !FastRdfTermValidation.isAbsoluteIri(bytes, offset, length)) {
 			throw error("Invalid absolute IRI", errorColumn);
 		}
 	}
@@ -540,7 +547,9 @@ final class FastNTriplesParser {
 			if (languageEnd == languageStart) {
 				throw error("Expected language tag before base direction", lexicalStart);
 			}
-			validateLanguageTag(languageStart, languageEnd);
+			if (!trusted) {
+				validateLanguageTag(languageStart, languageEnd);
+			}
 			language = activeLine;
 			languageOffset = languageStart;
 			languageLength = languageEnd - languageStart;
@@ -595,7 +604,14 @@ final class FastNTriplesParser {
 			throw error("Expected Unicode escape sequence", cursor);
 		}
 		int digits = activeLine[cursor + 1] == 'u' ? 4 : 8;
-		unicodeCodePoint(cursor, digits);
+		// decodeIri checks each scalar while decoding. Always bound the escape before skipping its digits.
+		if (trusted) {
+			if (cursor + digits + 1 >= lineEnd) {
+				throw error("Incomplete Unicode escape sequence", cursor);
+			}
+		} else {
+			unicodeCodePoint(cursor, digits);
+		}
 		return cursor + digits + 1;
 	}
 
@@ -785,6 +801,9 @@ final class FastNTriplesParser {
 	}
 
 	private void validateUtf8(byte[] bytes, int offset, int length, int errorColumn) {
+		if (trusted) {
+			return;
+		}
 		int end = offset + length;
 		while ((offset = FastByteScan.skipAscii(bytes, offset, end)) < end) {
 			offset += (int) (utf8CodePoint(bytes, offset, end, errorColumn) & 7);

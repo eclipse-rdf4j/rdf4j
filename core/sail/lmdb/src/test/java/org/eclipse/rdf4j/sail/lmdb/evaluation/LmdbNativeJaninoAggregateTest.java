@@ -16,13 +16,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
-import org.apache.commons.io.FileUtils;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -42,6 +40,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Milestone-4 engagement + parity tests for the fused Janino aggregation kernel ({@link LmdbNativeJaninoAggregate}):
@@ -70,11 +69,10 @@ public class LmdbNativeJaninoAggregateTest {
 			+ "}\n";
 
 	private final Map<String, String> savedProperties = new TreeMap<>();
-	private File dataDir;
 	private SailRepository repository;
 
 	@BeforeAll
-	public void setUp() throws Exception {
+	public void setUp(@TempDir File dataDir) {
 		save(NATIVE_FLAG, "true");
 		save("rdf4j.lmdb.wcoj.enabled", "false");
 		save("rdf4j.lmdb.factorizedTail.enabled", "false");
@@ -82,7 +80,6 @@ public class LmdbNativeJaninoAggregateTest {
 		save(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true");
 		save(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0");
 
-		dataDir = Files.createTempDirectory("rdf4j-janino-aggregate").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true);
@@ -111,12 +108,9 @@ public class LmdbNativeJaninoAggregateTest {
 	}
 
 	@AfterAll
-	public void tearDown() throws Exception {
+	public void tearDown() {
 		if (repository != null) {
 			repository.shutDown();
-		}
-		if (dataDir != null) {
-			FileUtils.deleteDirectory(dataDir);
 		}
 		for (Map.Entry<String, String> entry : savedProperties.entrySet()) {
 			if (entry.getValue() == null) {

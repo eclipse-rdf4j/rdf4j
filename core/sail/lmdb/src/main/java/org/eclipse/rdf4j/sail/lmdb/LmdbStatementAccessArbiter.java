@@ -22,6 +22,8 @@ import java.util.function.BooleanSupplier;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 
 /** Fixed-size, two-arm statement-access arbitration with adjacency as the structural preference. */
 final class LmdbStatementAccessArbiter {
@@ -501,6 +503,11 @@ final class LmdbStatementAccessArbiter {
 		private long closedScanned = -1L;
 		private long closedMatched = -1L;
 		private long closedFiltered = -1L;
+
+		@Override
+		public void filterOutgoingPages(KernelTermKindProof.PageReader[] proofs, KernelWorkCounters counters) {
+			delegate.filterOutgoingPages(proofs, counters);
+		}
 
 		private void reset(RecordIterator delegate, Decision decision, long openNanos, double estimatedWork,
 				AdjacencyAccessObserver observer) {

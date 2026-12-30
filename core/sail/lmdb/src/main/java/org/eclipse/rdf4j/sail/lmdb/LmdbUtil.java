@@ -33,6 +33,7 @@ import java.lang.reflect.Field;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
+import java.util.Objects;
 
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.lwjgl.PointerBuffer;
@@ -157,15 +158,20 @@ final class LmdbUtil {
 	}
 
 	static void copyMemoryToByteArray(long sourceAddress, byte[] target, int length) {
+		copyMemoryToByteArray(sourceAddress, target, 0, length);
+	}
+
+	static void copyMemoryToByteArray(long sourceAddress, byte[] target, int offset, int length) {
+		Objects.checkFromIndexSize(offset, length, target.length);
 		if (length == 0) {
 			return;
 		}
 		sun.misc.Unsafe unsafe = UNSAFE;
 		if (unsafe != null && BYTE_ARRAY_BASE_OFFSET >= 0) {
-			unsafe.copyMemory(null, sourceAddress, target, BYTE_ARRAY_BASE_OFFSET, length);
+			unsafe.copyMemory(null, sourceAddress, target, BYTE_ARRAY_BASE_OFFSET + offset, length);
 		} else {
 			for (int i = 0; i < length; i++) {
-				target[i] = MemoryUtil.memGetByte(sourceAddress + i);
+				target[offset + i] = MemoryUtil.memGetByte(sourceAddress + i);
 			}
 		}
 	}

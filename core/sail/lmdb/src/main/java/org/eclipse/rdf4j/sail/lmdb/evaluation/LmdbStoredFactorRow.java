@@ -82,7 +82,7 @@ final class LmdbStoredFactorRow {
 			return null;
 		}
 		var facts = LmdbNativeFanOutFacts.forFactorized(order.order, children, shape.prefixLength(), row, 0L,
-				Double.NaN);
+				Double.NaN, order.firstEdgeUnfiltered());
 		if (!facts.priceable()) {
 			return null;
 		}

@@ -32,6 +32,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.commons.io.FileUtils;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -46,6 +47,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.select.DecisionRecorder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.select.ExplainPath;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 
 /**
@@ -60,6 +62,9 @@ import org.junit.jupiter.api.parallel.Isolated;
  */
 @Isolated
 class LmdbNativeGoldenDecisionsTest {
+
+	@TempDir
+	Path temporaryRoot;
 
 	static final String UPDATE_PROPERTY = "rdf4j.lmdb.goldenDecisions.update";
 	static final String FIXTURE_RESOURCE = "lmdb-native/golden-decisions.tsv";
@@ -238,7 +243,7 @@ class LmdbNativeGoldenDecisionsTest {
 
 	private List<String> captureConfiguration(String indexes, boolean adjacency)
 			throws IOException, InterruptedException {
-		Path dataDir = Files.createTempDirectory("rdf4j-lmdb-golden-decisions");
+		Path dataDir = Files.createTempDirectory(temporaryRoot, "rdf4j-lmdb-golden-decisions");
 		LmdbStoreConfig config = new LmdbStoreConfig(indexes)
 				.setForceSync(false)
 				.setNativeEvaluationEnabled(true)
@@ -249,9 +254,9 @@ class LmdbNativeGoldenDecisionsTest {
 		}
 		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
 		SailRepository repository = new SailRepository(store);
-		repository.init();
 		List<String> lines = new ArrayList<>();
 		try {
+			repository.init();
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				new FoafCliqueDataGenerator(PEOPLE_COUNT, CLIQUE_PERCENTAGE, MIN_CLIQUE_SIZE, MAX_CLIQUE_SIZE,
 						RANDOM_KNOWS_EDGES, SEED).populate(connection);
@@ -274,6 +279,9 @@ class LmdbNativeGoldenDecisionsTest {
 			for (Map.Entry<String, String> shape : SHAPE_QUERIES.entrySet()) {
 				lines.addAll(capture(repository, shape.getKey() + "\t" + prefix, shape.getValue()));
 			}
+			if (adjacency) {
+				checkGroupedCounts(repository);
+			}
 		} finally {
 			repository.shutDown();
 			FileUtils.deleteDirectory(dataDir.toFile());
@@ -286,6 +294,37 @@ class LmdbNativeGoldenDecisionsTest {
 				LmdbFrontierTestAccess.awaitPlanRefreshesIdle((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS))
 						.as("plan refreshes finished")
 						.isTrue();
+	}
+
+	private static List<BindingSet> results(SailRepositoryConnection connection, String query) {
+		try (var result = connection.prepareTupleQuery(query).evaluate()) {
+			return result.stream().toList();
+		}
+	}
+
+	private static void checkGroupedCounts(SailRepository repository) {
+		try (var connection = repository.getConnection()) {
+			for (String name : List.of("typeCount", "groupedFanOut", "interestJoin")) {
+				String query = SHAPE_QUERIES.get(name);
+				// Compare all groups because LIMIT can select different subjects with tied counts.
+				String all = query.replace(" LIMIT 5", "");
+				List<BindingSet> reference;
+				System.setProperty(NATIVE_FLAG, "false");
+				try {
+					reference = results(connection, all);
+				} finally {
+					System.setProperty(NATIVE_FLAG, "true");
+				}
+				assertThat(results(connection, all)).as(name).containsExactlyInAnyOrderElementsOf(reference);
+				if (!all.equals(query)) {
+					var top = results(connection, query);
+					assertThat(top).doesNotHaveDuplicates().isSubsetOf(reference);
+					assertThat(top).extracting(row -> row.getValue("friends"))
+							.containsExactlyElementsOf(
+									reference.stream().limit(5).map(row -> row.getValue("friends")).toList());
+				}
+			}
+		}
 	}
 
 	private static List<String> capture(SailRepository repository, String rowPrefix, String query) {

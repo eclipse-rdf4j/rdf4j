@@ -34,12 +34,15 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 
 /**
  * Plan 27 Milestone 6 through the complete {@link LmdbSailStore} stack: commits keep SNAPSHOT datasets exact across
@@ -189,6 +192,7 @@ class LmdbDirectAdjacencySnapshotTest {
 	}
 
 	@Test
+	@ClearSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY)
 	void completedPagedBuildExposesScaleProjectionAndExactMemoryKinds() {
 		openStore(null, null);
 
@@ -274,6 +278,9 @@ class LmdbDirectAdjacencySnapshotTest {
 				long s1 = dataset.idOf(S1);
 				long s2 = dataset.idOf(S2);
 				long p1 = dataset.idOf(P1);
+				assertThat(dataset.accessMetadata()
+						.exactDegreeSquareSum(
+								new StorageRequest(-1, p1, -1, -1, true, GraphScope.QUADS, null, null))).isEmpty();
 				long pendingBefore = direct.snapshotMetrics().fallbacks(FallbackReason.PENDING_ROW);
 				long hitsBefore = direct.snapshotMetrics().lookupHits;
 				// touched row: correct results through LMDB, pending fallback recorded
@@ -316,6 +323,10 @@ class LmdbDirectAdjacencySnapshotTest {
 		direct.awaitCommitCleanupForTest();
 		var source = dataset();
 		try {
+			assertThat(source.accessMetadata()
+					.exactDegreeSquareSum(
+							new StorageRequest(-1, source.idOf(P_NEW), -1, -1, true, GraphScope.QUADS, null, null)))
+									.isEmpty();
 			long graph = source.idOf(G2);
 			assertThat(graph).isPositive();
 			assertThat(collect(source.statements(-1, source.idOf(P_NEW), -1, graph))).hasSize(1);

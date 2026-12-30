@@ -21,6 +21,7 @@ import java.util.IdentityHashMap;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 
 @Experimental
 interface SlotPlan {
@@ -60,6 +61,7 @@ interface SlotPlan {
 		case NativeAliasJoinPlan alias -> mayReadDictionary(alias.original);
 		case NativeAliasJoinMemoPlan alias -> mayReadDictionary(alias.original);
 		case EntryBindingCompatibilityPlan entry -> mayReadDictionary(entry.arg);
+		case JoinedOperandPlan joined -> mayReadDictionary(joined.arg);
 		case RowDistinctPlan distinct -> mayReadDictionary(distinct.arg);
 		case LmdbNativePackedMorsels.Leaf leaf -> mayReadDictionary(leaf.template);
 		// Filters and unknown or nested evaluators may resolve stored values. Reader admission is lazy.
@@ -118,6 +120,9 @@ interface SlotPlan {
 		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return requiresPhysicalCells(entry.arg, facts);
+		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return requiresPhysicalCells(joined.arg);
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
 			return requiresPhysicalCells(distinct.arg, facts);
@@ -353,6 +358,9 @@ interface SlotPlan {
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return assuredMask(entry.arg, facts) | entry.restoredMask;
 		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return assuredMask(joined.arg);
+		}
 		if (plan instanceof JoinPlan) {
 			JoinPlan join = (JoinPlan) plan;
 			return assuredMask(join.left, facts) | assuredMask(join.right, facts);
@@ -447,6 +455,9 @@ interface SlotPlan {
 		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return encounterOrderReplaySafe(entry.arg, facts);
+		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return encounterOrderReplaySafe(joined.arg);
 		}
 		if (plan instanceof ExtensionPlan extension) {
 			if (!encounterOrderReplaySafe(extension.arg, facts)) {
@@ -700,6 +711,9 @@ interface SlotPlan {
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return discardable(entry.arg);
 		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return discardable(joined.arg);
+		}
 		return false;
 	}
 
@@ -746,10 +760,14 @@ interface SlotPlan {
 	}
 
 	static SlotPlan lexicalFrameLeftJoin(SlotPlan left, SlotPlan right, int[] problemSlots) {
+		return lexicalFrameLeftJoin(left, right, problemSlots, 0L);
+	}
+
+	static SlotPlan lexicalFrameLeftJoin(SlotPlan left, SlotPlan right, int[] problemSlots, long observedMask) {
 		if (left == EmptyPlan.INSTANCE) {
 			return EmptyPlan.INSTANCE;
 		}
-		return new LeftJoinPlan(left, right, null, false, problemSlots);
+		return new LeftJoinPlan(left, right, null, false, problemSlots, observedMask);
 	}
 
 	static SlotPlan union(SlotPlan left, SlotPlan right) {
@@ -823,6 +841,25 @@ interface SlotPlan {
 @Experimental
 interface RowCursor extends AutoCloseable {
 	boolean next() throws IOException;
+
+	/**
+	 * A lower bound on successful pulls from the current buffer without a refill, exhaustion check or callback.
+	 * Inspecting it must not advance the cursor. Each pull still performs its normal cancellation and failure checks.
+	 * Kernel cursors must be able to transfer these rows without the fused runtime attached, restoring it if a
+	 * cancellation requires cleanup.
+	 */
+	default int bufferedRows() {
+		return 0;
+	}
+
+	/**
+	 * Offer a reusable view of complete terminal pages to the iteration checking this cursor's query token. Once
+	 * accepted, the caller consumes only through this view and closes the cursor as usual. The cursor retains ownership
+	 * of the arrays and of its probe and worker checks.
+	 */
+	default TerminalPackedPage packedPage(NativeCancellationToken owner) {
+		return null;
+	}
 
 	/** Facts belong to this actual producer, not to a logical plan that another strategy may lower differently. */
 	default NativeExpressionDomainPolicy.Input expressionInput() {

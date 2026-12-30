@@ -174,10 +174,125 @@ namespace workbench {
             }
         }
 
-        /** The repository's Graph page. */
-        export function graphUrl(context: GraphContext): string {
+        /** The node an addition is about: the resource, or a statement's subject; '' for a query, which has many. */
+        function nodeOf(entry: GraphAddition): string {
+            return !valid(entry) || entry.kind === 'query' ? '' : entry.kind === 'statement' ? entry.subject : entry.term;
+        }
+
+        /** The repository's Graph page, opened at the node `added` is about (graph-explorer, focusRequest). */
+        export function graphUrl(context: GraphContext, added?: GraphAddition): string {
+            var node = added ? nodeOf(added) : '';
             return String(context.basePath || '').replace(/\/+$/, '') + '/repositories/'
-                + encodeURIComponent(String(context.repositoryId || '')) + '/graph';
+                + encodeURIComponent(String(context.repositoryId || '')) + '/graph'
+                + (node ? '?focus=' + encodeURIComponent(node) : '');
+        }
+
+        /**
+         * Follows the way to the Graph page, at the node `added` is about: the second click on an "Add to graph"
+         * button. The link it clicks is handled as any other of the page (workbench.router); as on a link, Ctrl or
+         * Cmd opens a new tab.
+         */
+        export function open(context: GraphContext, added: GraphAddition, event: any): void {
+            var url = graphUrl(context, added);
+            if (dismissNotice) {
+                // It offers the way that is being taken.
+                dismissNotice();
+                dismissNotice = null;
+            }
+            if (event && (event.ctrlKey || event.metaKey)) {
+                window.open(url, '_blank', 'noopener');
+                return;
+            }
+            var link = document.createElement('a');
+            link.setAttribute('href', url);
+            link.hidden = true;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+        }
+
+        /**
+         * Plays the short animation that answers an addition on its button (data-just-added). The attribute is taken
+         * off when it is over, so that a button that is shown again does not play it again. It is no class, which a
+         * page that draws the button again meanwhile (Explore, as its sections arrive) would write anew.
+         */
+        export function celebrate(button: any): void {
+            if (!button || typeof button.addEventListener !== 'function') {
+                return;
+            }
+            button.setAttribute('data-just-added', 'true');
+            var over = (event: any) => {
+                if (event.target === button) {
+                    button.removeAttribute('data-just-added');
+                    button.removeEventListener('animationend', over);
+                }
+            };
+            button.addEventListener('animationend', over);
+        }
+
+        /** The menu says when something waits for the Graph page (workbench.views): drawn again when that changes. */
+        function menuChanged(): void {
+            var views: any = (workbench as any).views;
+            if (views && typeof views.refreshShell === 'function') {
+                views.refreshShell();
+            }
+        }
+
+        /** Something was added on this page: the menu marks its Graph item, which answers as the button does. */
+        function tellMenu(): void {
+            menuChanged();
+            if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+                return;
+            }
+            var marks: any = document.querySelectorAll('.workbench-nav-news');
+            for (var index = 0; index < marks.length; index++) {
+                var item = marks[index].closest('a, button');
+                // The menu that is not shown (the sidebar on a phone) would play it when it is.
+                if (item && item.getClientRects().length) {
+                    celebrate(item);
+                }
+            }
+        }
+
+        // Another tab adds something, or takes what waits because its Graph page opened.
+        if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+            window.addEventListener('storage', (event: any) => {
+                if (event && (event.key === null || String(event.key).indexOf(STORAGE_PREFIX) === 0)) {
+                    menuChanged();
+                }
+            }, false);
+        }
+
+        interface Notices {
+            show(options: { message: string; actionLabel?: string; actionHref?: string }): any;
+        }
+
+        /** Closes the notice shown for the last addition. */
+        var dismissNotice: () => void = null;
+
+        /** What a notice says after an addition: what was added, and how much is waiting for the Graph page. */
+        export function notice(what: string, waiting: number): string {
+            return 'Added ' + what + ' to the graph.' + (waiting > 1 ? ' ' + waiting + ' additions are waiting there.' : '');
+        }
+
+        /**
+         * Queues additions as `add` does and, when they are queued, says so in a notice that offers the way to the
+         * Graph page (workbench.toast): every "Add to graph" on a Workbench page goes through here, so each confirms
+         * what it did and none leaves the user looking for the graph. `what` names what was added ("this resource and
+         * its neighbours"). The menu's Graph item pulses and keeps a dot until that page is opened. Returns how many
+         * additions are waiting, 0 when nothing could be queued.
+         */
+        export function addAndTell(context: GraphContext, entries: GraphAddition | GraphAddition[], what: string,
+                                   storage?: QueueStorage | null, notices?: Notices | null): number {
+            var waiting = add(context, entries, storage);
+            var toast: Notices = notices === undefined ? (workbench as any).toast : notices;
+            if (waiting > 0) {
+                tellMenu();
+            }
+            if (waiting > 0 && toast && typeof toast.show === 'function') {
+                dismissNotice = toast.show({ message: notice(what, waiting), actionLabel: 'Go to graph', actionHref: graphUrl(context) });
+            }
+            return waiting;
         }
 
         export var DATA_REVISION_PREFIX = 'rdf4j-workbench-data-revision:';

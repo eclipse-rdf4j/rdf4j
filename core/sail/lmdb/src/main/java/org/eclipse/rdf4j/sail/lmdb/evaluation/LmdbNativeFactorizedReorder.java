@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * Bounded local reorder for factorization payoff. Within one {@link MultiJoinPlan} join group it considers orders
@@ -51,7 +52,7 @@ final class LmdbNativeFactorizedReorder {
 	static final AtomicLong TAIL_REORDERS = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedReorder.enabled"));
+		return LmdbRuntimeProperties.active().factorizedReorderEnabled();
 	}
 
 	/** All examined adjacent-move states, including duplicate discoveries before deduplication. */

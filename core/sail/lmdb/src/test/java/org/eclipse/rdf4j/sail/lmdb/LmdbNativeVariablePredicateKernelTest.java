@@ -245,6 +245,7 @@ class LmdbNativeVariablePredicateKernelTest {
 							executed)
 					.contains("nativeExecutionPath=irAggregate")
 					.contains("source: IN_MEMORY_ADJACENCY")
+					.doesNotContain("reason: WILDCARD_ADJACENCY[")
 					.doesNotContain("strategy: NOT_ACTIVATED")
 					.doesNotContain("NOT_ATTEMPTED[no Janino activation point reached]");
 			assertThat(JaninoPipelineTestAccess.openedAny())
@@ -288,6 +289,7 @@ class LmdbNativeVariablePredicateKernelTest {
 				.as("the row-producing form must use the same mixed IR fallback%n%s", executed)
 				.contains("nativeExecutionPath=irKernel")
 				.contains("source: IN_MEMORY_ADJACENCY")
+				.doesNotContain("reason: WILDCARD_ADJACENCY[")
 				.doesNotContain("strategy: NOT_ACTIVATED")
 				.doesNotContain("NOT_ATTEMPTED[no Janino activation point reached]");
 		assertThat(JaninoPipelineTestAccess.openedAny()).isGreaterThan(rowCompiledBefore);
@@ -414,6 +416,7 @@ class LmdbNativeVariablePredicateKernelTest {
 		assertThat(executed)
 				.as("parallel eligibility must not bypass wildcard IR arbitration%n%s", executed)
 				.contains("nativeExecutionPath=irAggregateParallel")
+				.contains("reason: WILDCARD_ADJACENCY[")
 				.contains("strategy: irAggregateParallel")
 				.doesNotContain("strategy: NOT_ACTIVATED")
 				.doesNotContain("NOT_ATTEMPTED[no Janino activation point reached]");
@@ -432,6 +435,7 @@ class LmdbNativeVariablePredicateKernelTest {
 		assertThat(executed)
 				.as("the row-producing fused wildcard SIP shape must retain its parallel route%n%s", executed)
 				.contains("irKernelParallel")
+				.contains("reason: WILDCARD_ADJACENCY[")
 				.contains("strategy: irKernelParallel")
 				.doesNotContain("strategy: NOT_ACTIVATED");
 	}
@@ -505,6 +509,10 @@ class LmdbNativeVariablePredicateKernelTest {
 			assertThat(explain(conn, query, "irAggregateWildcardInterpreted", Explanation.Level.Executed))
 					.as("projection-free interpreter work must not train the compiled wildcard route")
 					.contains("nativeExecutionPath=irAggregateWildcardInterpreted");
+			assertThat(explain(conn, query, "irAggregateWildcardInterpreted", Explanation.Level.Telemetry))
+					.contains("    adjacencyAccess:\n      used: true\n")
+					.contains("reason: WILDCARD_ADJACENCY[direction=subject-to-object,operation=KERNEL]")
+					.contains("where: irAggregateWildcardInterpreted.wildcard[0]");
 		}
 	}
 

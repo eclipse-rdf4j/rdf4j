@@ -1259,7 +1259,7 @@ class ScopedServiceValuesTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void optionalUnionArmsReadEachLeftRowAndPreserveDuplicates(boolean readFirst) throws IOException {
+	void optionalUnionArmsDoNotReadTheLeftRowAndPreserveDuplicates(boolean readFirst) throws IOException {
 		try (var fixture = new QueryEndpointPair(); var client = fixture.client.getConnection()) {
 			String read = "{ { BIND(BOUND(?x) AS ?seen) } }";
 			String other = "{ BIND(99 AS ?seen) }";
@@ -1278,7 +1278,8 @@ class ScopedServiceValuesTest {
 			var actual = client.prepareTupleQuery(source.formatted(fixture.serviceUrl, "", union));
 			Literal needle = VF.createLiteral("needle");
 			actual.setBinding("x", needle);
-			var match = tuple(iri("match"), needle, VF.createLiteral(true));
+			// An arm is evaluated on its own, so ?x has no value there, also when the row outside it has one.
+			var match = tuple(iri("match"), needle, VF.createLiteral(false));
 			var miss = tuple(iri("other"), null, VF.createLiteral(false));
 			var matchedAlternative = tuple(iri("match"), needle, VF.createLiteral(BigInteger.valueOf(99)));
 			var missedAlternative = tuple(iri("other"), null, VF.createLiteral(BigInteger.valueOf(99)));

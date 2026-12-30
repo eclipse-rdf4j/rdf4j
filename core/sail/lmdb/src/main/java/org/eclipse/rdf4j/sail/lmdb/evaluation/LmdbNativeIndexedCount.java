@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /** Scalar row cardinality over one exact statement pattern, independent of its surrounding algebra. */
@@ -52,7 +53,7 @@ final class LmdbNativeIndexedCount {
 	static final String ENABLED_PROPERTY = "rdf4j.lmdb.indexedCount.enabled";
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().indexedCountEnabled();
 	}
 
 	/** Structural counterpart of the unrestricted predicate proof rechecked by {@link #prepare(RowState)}. */
@@ -268,7 +269,8 @@ final class LmdbNativeIndexedCount {
 		long predicate = pattern.p.lookup(row.slots);
 		long object = pattern.o.lookup(row.slots);
 		long context = pattern.c.lookup(row.slots);
-		if (subject != UNKNOWN || predicate <= 0L || object != UNKNOWN || context != UNKNOWN) {
+		if (subject != UNKNOWN || (predicate != UNKNOWN && predicate <= 0L) || object != UNKNOWN
+				|| context != UNKNOWN) {
 			return null;
 		}
 		NativeLmdbQuerySource.PreparedPredicateCount sourceCount = row.source.prepareExactPredicateCount(predicate);
@@ -299,7 +301,15 @@ final class LmdbNativeIndexedCount {
 			row.cancellation.check();
 			OptionalLong count = prepared.sourceCount.execute();
 			row.cancellation.check();
-			return count.isPresent() ? count.getAsLong() : null;
+			if (count.isPresent()) {
+				return count.getAsLong();
+			}
+			// The unrestricted proposal can be the sole candidate. If its metadata proof lapses,
+			// keep the source's ordinary exact count available on the same invocation.
+			if (prepared.predicate == UNKNOWN) {
+				return countFromSource(row);
+			}
+			return null;
 		}
 		return countFromSource(row);
 	}

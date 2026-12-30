@@ -38,7 +38,8 @@ const runtime = { html: (strings, ...values) => ({ strings: Array.from(strings),
 const viewContext = { basePath: '/workbench', repositoryId: 'native-test', serverIdentity: 'test-server', workbench: {} };
 const input = JSON.parse(process.argv[2]);
 const queued = [];
-context.workbench.graphAdditions = { add: (graph, entry) => queued.push(entry), graphUrl: () => '/graph' };
+// The controls add through addAndTell, which answers how many additions it queued (graphAdditions.ts).
+context.workbench.graphAdditions = { addAndTell: (graph, entry) => queued.push(entry), graphUrl: () => '/graph' };
 
 function visit(template, callback) {
     if (Array.isArray(template)) {

@@ -54,13 +54,18 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
+import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.Iterations;
@@ -1459,48 +1464,121 @@ public class LmdbSailStoreTest {
 		}
 	}
 
-	@Test
-	public void parallelNativeSourcesHoldTransactionReadLockUntilLastSiblingCloses() throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(30)
+	void parallelNativeSourceCloseWaitsForNativeBarrier(boolean interruptBeforeClose) throws Exception {
 		LmdbStore sail = (LmdbStore) ((SailRepository) repo).getSail();
 		LmdbSailStore backingStore = sail.getBackingStore();
-		TripleStore tripleStore = tripleStore(backingStore);
-		CountDownLatch writerAttempting = new CountDownLatch(1);
-		CountDownLatch writerAcquired = new CountDownLatch(1);
-		AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+		var barrier = backingStore.getTripleStore().getTxnManager().lockManager();
+		ExecutorService executor = Executors.newSingleThreadExecutor();
 		NativeLmdbQuerySource.ParallelSource[] siblings = null;
-		Thread writer = null;
-		try (SailDataset dataset = backingStore.getExplicitSailSource().dataset(IsolationLevels.NONE)) {
-			NativeLmdbQuerySource nativeSource = (NativeLmdbQuerySource) dataset;
-			siblings = nativeSource.openParallelSources(2);
-			assertTrue("Expected two real parallel snapshot sources", siblings != null && siblings.length == 2);
-			writer = Thread.startVirtualThread(() -> {
-				long writeStamp = 0L;
-				try {
-					writerAttempting.countDown();
-					writeStamp = tripleStore.getTxnManager().lockManager().writeLock();
-					writerAcquired.countDown();
-				} catch (Throwable t) {
-					writerFailure.set(t);
-				} finally {
-					if (writeStamp != 0L) {
-						tripleStore.getTxnManager().lockManager().unlockWrite(writeStamp);
+		try {
+			long subject;
+			long predicate;
+			long object;
+			try (SailDataset dataset = backingStore.getExplicitSailSource().dataset(IsolationLevels.NONE)) {
+				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+				subject = source.idOf(S1.getSubject());
+				predicate = source.idOf(S1.getPredicate());
+				object = source.idOf(S1.getObject());
+				siblings = source.openParallelSources(2);
+				assertTrue("Expected two real parallel snapshot sources", siblings != null && siblings.length == 2);
+			}
+			// Worker sources own their snapshot even after the parent dataset closes.
+			var first = siblings[0];
+			var second = siblings[1];
+			assertTrue(first.has(subject, predicate, object, -1L));
+			assertTrue(second.has(subject, predicate, object, -1L));
+
+			CountDownLatch closeStarted = new CountDownLatch(1);
+			AtomicReference<Thread> closerThread = new AtomicReference<>();
+			Future<Boolean> close;
+			boolean waitingForBarrier = false;
+			// Hold only the barrier; no map resize or shutdown is performed during the probe.
+			long writeStamp = barrier.writeLock();
+			try {
+				close = executor.submit(() -> {
+					closerThread.set(Thread.currentThread());
+					if (interruptBeforeClose) {
+						Thread.currentThread().interrupt();
+					}
+					closeStarted.countDown();
+					first.close();
+					return Thread.currentThread().isInterrupted();
+				});
+				assertTrue(closeStarted.await(10, TimeUnit.SECONDS));
+				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+				while (!waitingForBarrier && !close.isDone() && System.nanoTime() < deadline) {
+					for (StackTraceElement frame : closerThread.get().getStackTrace()) {
+						waitingForBarrier |= frame.getClassName().equals(StampedLongAdderLockManager.class.getName())
+								&& frame.getMethodName().equals("readLock");
+					}
+					if (!waitingForBarrier) {
+						Thread.sleep(1);
 					}
 				}
+				assertTrue("Sibling retirement must wait at the exclusive native barrier", waitingForBarrier);
+				assertThrows(TimeoutException.class, () -> close.get(100, TimeUnit.MILLISECONDS));
+			} finally {
+				barrier.unlockWrite(writeStamp);
+			}
+			assertEquals(interruptBeforeClose, close.get(10, TimeUnit.SECONDS).booleanValue());
+			assertTrue("The other sibling must retain its snapshot", second.has(subject, predicate, object, -1L));
+		} finally {
+			try {
+				LmdbTestUtil.shutdownExecutor(executor, 10, 10, true, "The closer must finish");
+			} finally {
+				if (siblings != null) {
+					for (NativeLmdbQuerySource.ParallelSource sibling : siblings) {
+						if (sibling != null) {
+							sibling.close();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	public void parallelNativeSourcesKeepTheirSnapshotWhileAWriterCommits() throws Exception {
+		LmdbStore sail = (LmdbStore) ((SailRepository) repo).getSail();
+		LmdbSailStore backingStore = sail.getBackingStore();
+		Statement committedLater = F.createStatement(S1.getSubject(), S1.getPredicate(), S2.getObject());
+		ExecutorService writer = Executors.newSingleThreadExecutor();
+		NativeLmdbQuerySource.ParallelSource[] siblings = null;
+
+		try (SailDataset dataset = backingStore.getExplicitSailSource().dataset(IsolationLevels.NONE)) {
+			NativeLmdbQuerySource nativeSource = (NativeLmdbQuerySource) dataset;
+			long subject = nativeSource.idOf(S1.getSubject());
+			long predicate = nativeSource.idOf(S1.getPredicate());
+			long oldObject = nativeSource.idOf(S1.getObject());
+			long newObject = nativeSource.idOf(S2.getObject());
+			siblings = nativeSource.openParallelSources(2);
+			assertTrue("Expected two real parallel snapshot sources", siblings != null && siblings.length == 2);
+			long snapshotId = siblings[0].snapshotId();
+
+			Future<?> commit = writer.submit(() -> {
+				try (RepositoryConnection connection = repo.getConnection()) {
+					connection.add(committedLater);
+				}
 			});
-			assertTrue(writerAttempting.await(1, TimeUnit.SECONDS));
-			assertFalse("The sibling set must retain the transaction read lock",
-					writerAcquired.await(100, TimeUnit.MILLISECONDS));
+			// Open siblings must not keep a writer waiting: whoever reads them may be the thread that commits.
+			commit.get(10, TimeUnit.SECONDS);
+
+			for (NativeLmdbQuerySource.ParallelSource sibling : siblings) {
+				assertEquals(snapshotId, sibling.snapshotId());
+				assertTrue("A sibling must keep the statements of its snapshot",
+						sibling.has(subject, predicate, oldObject, -1L));
+				assertFalse("A sibling must not see a later commit",
+						sibling.has(subject, predicate, newObject, -1L));
+			}
+
 			siblings[0].close();
 			siblings[0] = null;
-			assertFalse("Closing one sibling must not release the shared transaction read lock",
-					writerAcquired.await(100, TimeUnit.MILLISECONDS));
-			siblings[1].close();
-			siblings[1] = null;
-			assertTrue("Closing the last sibling must release the shared transaction read lock",
-					writerAcquired.await(1, TimeUnit.SECONDS));
-			writer.join(TimeUnit.SECONDS.toMillis(1));
-			assertFalse("The transaction writer must finish after the last sibling closes", writer.isAlive());
-			assertNull(writerFailure.get());
+			assertTrue("Closing one sibling must leave the other one usable",
+					siblings[1].has(subject, predicate, oldObject, -1L));
+			assertFalse(siblings[1].has(subject, predicate, newObject, -1L));
 		} finally {
 			if (siblings != null) {
 				for (NativeLmdbQuerySource.ParallelSource sibling : siblings) {
@@ -1509,10 +1587,10 @@ public class LmdbSailStoreTest {
 					}
 				}
 			}
-			if (writer != null && writer.isAlive()) {
-				writer.interrupt();
-				writer.join();
-			}
+			LmdbTestUtil.shutdownExecutor(writer, 10, 10, true, "the writer must finish once the siblings are closed");
+		}
+		try (RepositoryConnection connection = repo.getConnection()) {
+			assertTrue(connection.hasStatement(committedLater, false));
 		}
 	}
 

@@ -72,6 +72,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 
 @Experimental
@@ -168,11 +169,12 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		LeftJoin leftJoin = (LeftJoin) filter.getArg();
-		if (leftJoin.hasCondition() && !isNativeRepeatable(leftJoin.getCondition())) {
+		if (leftJoin.hasCondition() && (forcedIslandLeftJoins.contains(leftJoin)
+				|| !isNativeRepeatable(leftJoin.getCondition()))) {
 			return null;
 		}
 		Set<String> rightOnly = rightOnlyBindingNames(leftJoin);
-		if (rightOnly.isEmpty() || !nullRejects(filter.getCondition(), rightOnly)
+		if (rightOnly.isEmpty() || !nullRejects(filter.getCondition(), nullExtendedNames(leftJoin, rightOnly))
 				|| outerRowMayBind(rightOnly, filter)) {
 			return null;
 		}
@@ -458,7 +460,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		Set<String> rightNames = rightOnlyBindingNames(leftJoin);
 		if (rightNames.isEmpty() || !Collections.disjoint(rightNames, requiredAggregateNames)
-				|| !nullRejects(filter.getCondition(), rightNames) || outerRowMayBind(rightNames, filter)) {
+				|| !nullRejects(filter.getCondition(), nullExtendedNames(leftJoin, rightNames))
+				|| outerRowMayBind(rightNames, filter)) {
 			return null;
 		}
 		SlotPlan left = compileTuple(leftJoin.getLeftArg(), true);
@@ -585,10 +588,10 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 					return direct;
 				}
 				SlotPlan subPlan = compileExistsTuple(exists);
-				if (subPlan == null && Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+				if (subPlan == null && LmdbRuntimeProperties.active().janinoDebug()) {
 					System.err.println("[exists-compile] decline: sub-plan " + exists.getSubQuery().getSignature());
 				}
-				if (subPlan != null && Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+				if (subPlan != null && LmdbRuntimeProperties.active().janinoDebug()) {
 					System.err.println("[exists-compile] replay=" + SlotPlan.encounterOrderReplaySafe(subPlan)
 							+ " worker=" + NativeWorkerPlanBinder.canBind(subPlan) + " plan="
 							+ LmdbNativeExplain.describe(subPlan, slotNames.toArray(String[]::new), 0L));

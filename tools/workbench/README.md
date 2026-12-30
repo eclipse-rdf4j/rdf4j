@@ -127,9 +127,19 @@ Browser uploads may be up to 10 GiB a file: the servlet container spools every p
 parser reads it as a stream, so a multi-gigabyte `.nq` or `.nq.gz` upload needs disk space there, not heap. An upload over the limit is answered with HTTP 413 and the limit. Form fields other than the upload are
 limited to 1 MiB each.
 
+Under Advanced settings, the Add page can relax the checks on the data: accept invalid IRIs, accept invalid RDF/XML
+names and attributes, and skip invalid N-Triples and N-Quads lines. It can also keep the blank node IDs in the data
+instead of making new ones; such a blank node is the same node as one with that ID already in the repository. All are
+off at first. RDF4J Server parses the data, so it has to support them (protocol version 13, RDF4J 6.2.0); an upload that
+uses one is refused before any data is sent to an older server.
+
 Graph requests are capped at 5,000 result rows and 60 seconds by default, including when callers omit or disable
 their own limits. The `graph-max-result-rows`, `graph-max-query-timeout`, and `graph-max-query-length` servlet init
 parameters configure these ceilings; the query length defaults to 150,000 characters and cannot exceed one million.
+Text pasted into "Add to graph" on the Graph page is read as RDF by the same servlet (`POST …/graph?parse=document`);
+`graph-max-document-length` caps it (1,000,000 characters by default, at most 16 million), and it answers at most the
+row ceiling of statements. Nothing is fetched while reading it except the well-known JSON-LD contexts on Rio's
+whitelist (`org.eclipse.rdf4j.rio.jsonld_whitelist`, `org.eclipse.rdf4j.rio.jsonld_secure_mode`).
 JSONP is disabled by the default `org.eclipse.rdf4j.workbench.jsonp.enabled=false` application property.
 Keep it disabled on public deployments: enabling JSONP lets another origin load Workbench responses as scripts.
 
@@ -219,27 +229,121 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   `query-fixtures-current.test.mjs` (the generated SPARQL under `src/test/resources/graph-explorer-queries` is what the
   generators produce; refresh it with `npm run fixtures:queries`). `GraphExplorerQueryTest` runs those queries on a
   MemoryStore from Maven.
-- Find searches loaded nodes while typing. The separate **Search entire repository** action performs a label search.
-  For repositories above 100,000 explicit statements, or whose size is unknown, Enter never starts that label search
-  implicitly. Known smaller repositories retain Enter as a fallback when no loaded node matches. Exact absolute
-  IRIs (and repository blank-node references) still support direct lookup with Enter.
-  Focusing Find requests `graph?search-size=true`, a statement-only `RepositoryConnection.size()` probe with a
-  two-second server wait budget and bounded shared workers. Failure or timeout means unknown, not empty. Its
-  server-identity-checked result expires after 60 seconds and is invalidated by Workbench data revisions; it is not
-  requested on each keystroke. The size is a heuristic: inferred statements and writes outside Workbench can make
-  query-visible data larger, so the threshold does not guarantee a cheap search. Query inference semantics are unchanged.
+- Find searches loaded nodes while typing. The separate **Search entire repository** action looks the text up as a
+  label: `entitySearchQuery` asks for the label as a term (as typed, plain and in each label language), so the
+  repository answers from its index and only an exact label matches, capitals included. It never filters labels.
+  Enter starts the same lookup when no loaded node matches, whatever the repository's size: the lookup reads only the
+  statements that have the label, so Find neither asks for a statement count nor warns about large repositories.
+  Exact absolute IRIs (and repository blank-node references) are loaded as that resource instead.
 - `graph-canvas-scope.ts` decides what the Graph view draws: resources and the links between them, while literal
   values and `rdf:type` links stay in the data (details card, tables, cards, timeline, map) unless “Values” is pressed.
   The 300- and 50,000-node stress tests in the Tools menu exist only under `npm run dev`.
+- What the browser keeps per repository (query tabs, the page left, the stored graph, label profile choices, the
+  SPARQL Update draft) is managed by `classic/workbenchWorkspace.ts`. A repository that is deleted or gone from the
+  repository list is not erased but set aside under an archive id (`retireRepository`, kept 30 days), and
+  `copyRepositoryState` with `copyStoredGraphs` copies state from a repository or an archive to another repository.
+  The router (`workbenchRouter.ts`, `offerState` and `copyState`) shows the bar that offers the copy when a repository
+  is opened for the first time, and for "Copy state from…" in the repository switcher. Before state is replaced it
+  dispatches `rdf4j-workbench-state-replacing` on the window, and an open Graph page then stops saving
+  (`use-stored-workspace.ts`), so that it does not write its graph over the copy.
 - The graph is kept in IndexedDB per repository (`use-stored-workspace.ts`, `workspace-storage.ts`): restored when the
   page mounts, saved at most every 800 ms while it changes (not while it moves; less often for large graphs), on hide
   and on unmount. The page starts empty. `workspace-format.ts` is the compact stored form (format 2: tables for nodes,
   predicates, types and batches, an edge as four numbers; 11.5 MB for 50,000 nodes and 200,000 edges), which
   `workspace.ts` validates like the plain form; a record that cannot be read is kept aside under
   `<scope>:unreadable`.
+- Every "Add to graph" on the other pages adds through `graphAdditions.addAndTell`, which queues the addition and
+  shows a notice (`workbench.toast`) saying what was added, how many additions are waiting, and a "Go to graph" link.
 - "Add to graph" on the other pages goes through a `localStorage` queue
   (`rdf4j-workbench-graph-additions:<basePath>|<repositoryId>`): `classic/graphAdditions.ts` writes it,
   `graph-additions.ts` takes it when the Graph page mounts and on `storage` events from other tabs.
+- "Add to graph" on the Graph page itself (`add-dialog.tsx`; the toolbar's Add button, the `A` key, a paste outside a
+  text field, or a dropped file) is one text field for anything. It opens as one line with Add beside it, for one
+  resource or label. It opens up (a larger field, the file chooser, Cancel) when the text is more than that
+  (`needsRoom` in `add-input.ts`: a second line, several resources, RDF or a query), and stays so until it is closed.
+  Enter starts a new line, which is how the keyboard opens it up, and never adds (`enterKeyAction`): Add does, and
+  Ctrl/⌘+Enter (what is typed is read once the page has its prefixes, `prefixesReady`, so a name added at once is not
+  taken for a label). A click beside the dialog closes it and keeps the text. While one name or label is in the field the
+  dialog helps with it: `add-suggestions.ts` completes it from the defined prefixes and earlier additions (kept per
+  repository in `localStorage`, `rdf4j-workbench-graph-add-history:<scope>`; arrow keys and Enter pick, nothing is
+  queried; what is in the graph already is not suggested, Find searches that), and `add-preview.ts` says what the repository has for it once the text has
+  rested 300 ms: the first statements about a resource (`resourcePreviewQuery`, LIMIT 51) or the resources with
+  exactly the label (`labelMatchQuery`, LIMIT 6). Both are index lookups that `GraphExplorerQueryTest` holds to the
+  same plan rule as the label search. A label nothing has offers the same words in other capitals
+  (`labelCaseVariants`); each is looked up only when it is picked. The pin in the heading keeps the dialog open
+  after adding. Text that cannot be read as RDF selects the line the reader stopped at (`errorLine`, `lineRange`).
+  `add-input.ts` says what the text is: resources (an
+  IRI, a prefixed name, a list of them in any wrapping) are added with their links, a SELECT, CONSTRUCT or DESCRIBE
+  query is run, statements are a document, and anything else is looked up as an exact label (`entitySearchQuery`). A
+  document is
+  read by `GraphServlet` (`GraphDocumentReader`: Rio tries the syntaxes its first characters allow, with the
+  repository's, the configured and the fallback namespaces as undeclared prefixes), so every RDF syntax Rio parses
+  works. Before its statements are drawn the repository is asked which of them it has (`add-document.ts`,
+  `statementCheckQuery`: a `VALUES` lookup of whole statements, a hundred per query, held to the no-filter plan rule
+  by `GraphExplorerQueryTest`; a statement with a blank node of the text cannot be looked up and counts as missing).
+  Before that, the text's blank nodes are looked for in the repository by their IDs (`blank-matches.ts`:
+  `indexBlankNodes`, then `findNamesakes` with `presenceQuery`, a thousand IDs to a query, each an `EXISTS` on a row
+  that names its node; `GraphExplorerQueryTest` checks that plan too). Only where some ID is shared does the dialog
+  ask, before anything is added (`blank-node-matches.tsx`): a table with a pair to a row, the text's node and the
+  repository's node of that ID, every pair ticked, with Apply and Skip. The rows in view are the only ones asked
+  about (`pageDetails`: `glimpseQuery` for what the repository's nodes are, `checkStatements` for how many of the
+  text's statements about a node the repository has), fifty at a time, and a row that is pointed at shows both nodes
+  statement by statement (`compareNode`). The ticks are kept as "all but these" (`MatchChoice`), so a million pairs
+  cost what three do. Apply rewrites the ticked nodes as fixed references (`referTo`), and from there on the text is
+  handled as if it had written `<_:id>`; a statement about such a node is never uploaded (`toNQuads` refuses it,
+  since the Add RDF servlet gives every blank node a new ID).
+  The ones it has are drawn as stated, like a queued statement. Where some are missing the dialog then says what
+  it added and asks about the rest (`add-document-choices.tsx`): the statements are in view (up to ten listed, more
+  counted by property, `summarizeRest`), and two switches say where they go: shown on the graph, and, only together
+  with that, uploaded to the repository. With neither ticked they are left out. The upload asks a second time and
+  then posts the statements the repository lacks (`rowsToUpload`; what it has is not written again, into another
+  graph than the one it is in), as N-Quads with the graphs the text names, to the Add RDF servlet
+  (`uploadRdf` in `transport.ts`); the explorer has no other way to write. Where one graph is explored, a statement
+  the text puts in no graph goes to that graph, the one that was asked about. A value's language tag is asked about
+  in the ways data writes one (as the text has it, in lower case and in BCP 47's case) and uploaded as the text has
+  it. The upload is offered when the Graph servlet's
+  page data says `can-add` (a writable repository whose Add RDF page the policy allows) and the text was read
+  whole; a read-only repository (`writeable`) and a text that was cut say so beside the switch.
+  A deployment switches showing off and uploading on in `workbench.properties`
+  (`graph.feature.show-missing-statements.enabled`, on unless `false`;
+  `graph.feature.upload-missing-statements.enabled`, off unless `true`, because it writes to the repository and has
+  the limits the documentation lists under "Before you switch the upload on"; `WorkbenchPolicy.isGraphFeatureEnabled`).
+  The Graph servlet's page data carries both switches to the mount
+  (`data-show-missing-statements`, `data-upload-missing-statements`; `missingStatementSwitches` in `add-document.ts`
+  reads them, and takes the upload to be off where the page does not say), and `can-add` is false where the upload
+  is off.
+  Without showing, the question has one switch, which uploads and shows. With neither there is nothing to ask
+  (`canAnswer`): what the repository has is added and the line under the graph says what was left out
+  (`describeLeftOut`).
+  Statements that are shown without being uploaded are a load batch marked `local` (`local-statements.ts`). Both
+  renderers draw them dashed in the warning colour, and a node that only they hold likewise; a saved graph keeps the
+  mark. The line under the graph offers to remove them again, and so does the load's entry in Load history. A later
+  load from the repository that brings such a statement takes it over (`mergeTriples`, `adopt`): it is drawn as the
+  repository's from then on.
+- Label rules (`label-rules.ts`) name resources that one label predicate does not: a rule is for one class (or every
+  resource) and is a format (`{foaf:givenName} {foaf:familyName}[ ({ex:born})]`: parts without a value drop out, a
+  bracketed part needs all of its values) or a query (a SPARQL pattern that binds `?label` for `?resource`).
+  `RdfExplorer.resolveRules` reads what the rules need for the nodes whose classes are known. The parts of a format
+  come from `labelPartsQuery`, which starts from `VALUES ?resource`. A rule's own pattern is asked for each IRI on its
+  own with `?resource` bound to it (`boundLabelRuleQuery`; `GraphServlet` evaluates the query once per `$resource`
+  value of the request, at most a hundred of them, which share the time one query gets), so that a subquery that
+  aggregates starts from the resource as well; blank nodes, which a
+  binding cannot carry by their references, are named in the query (`labelRuleQuery`). `GraphExplorerQueryTest` holds
+  all three to starting from their resources. The first rule that yields a label wins over the usual label. A rule
+  one of whose requests failed says so in the panel; where the failure may pass (a timeout, a dropped connection) its
+  nodes are asked about again a few times, and where the repository refused the pattern they are not. The user's rules are kept in
+  `localStorage` for the Workbench, server and user they were written for (`userScope` in `repository-identity.ts`),
+  and apply to every repository of that server (`label-profiles.ts`, edited in `label-rules-panel.tsx`): a query rule
+  is asked with the credentials of whoever is signed in, so one user's rules are not another's. The panel's form adds a
+  rule or changes one (`label-rule-form.ts`: a rule is read into the form as it was written and saved in its place),
+  and suggests what can be typed (`rule-suggestions.ts`, `suggest-input.tsx`): classes (`classesQuery`, a bounded
+  read of the repository's `rdf:type` statements, asked for once and kept, with the classes of the resources on the
+  graph) and the predicates of a class's instances (`classPredicatesQuery`, a
+  bounded read, once per class). A deployment provides
+  rules as label profiles in `workbench.properties` (`graph.label-profiles`, `WorkbenchLabelProfiles.java`, served
+  at `/label-profiles`): on for the repositories it names (ids, or patterns such as `sales-*`, matched by
+  `profileIsOn`), and switched per repository in the same panel. The Spring
+  Boot runner registers that servlet itself (`Rdf4jServerWorkbenchApplication`), as it does every servlet of `web.xml`.
 - `link-counts.ts` and `linkCountQuery` give the "+N" badges (links in the repository minus loaded ones); Expand
   passes the loaded statements to `expandQuery`, which leaves them out with `MINUS { VALUES … }`.
 - `edge-hit.ts` picks the edge under a click or the mouse from the curves (no invisible hit paths);
@@ -262,9 +366,11 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   system; `node scripts/css-inventory.mjs --print` lists the current class inventory.
 - The Playwright specs `workbench-graph-explorer*.spec.js` in `e2e/tests` cover navigation, mount/unmount, the Query
   page hand-over and the light/dark appearance (`…-visual`), gestures (`…-interaction`), filters (`…-filters`), the
-  stored graph, "Add to graph", Find and the downloads (`…-store`), "+N" paging (`…-paging`), the Map (`…-map`),
+  stored graph, "Add to graph" from other pages, Find and the downloads (`…-store`), "+N" paging (`…-paging`), the Map (`…-map`),
   statement cards (`…-statements`) and features used together (`…-combinations`: reloads, other tabs, undo, RDF 1.2
-  data, selection-scoped views, dragging without lag).
+  data, selection-scoped views, dragging without lag). `workbench-graph-add.spec.js` covers the Graph page's own
+  "Add to graph" against a real repository, `workbench-graph-blank-matching.spec.js` the question about blank nodes
+  whose IDs the repository has, and `workbench-graph-label-rules.spec.js` label rules and profiles.
 
 ## Run the Workbench
 

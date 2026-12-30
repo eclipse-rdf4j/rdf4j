@@ -395,6 +395,8 @@
         .small-badge { display: inline-flex; padding: 5px 7px; margin-right: 7px; }
         .small-badge.omit { border-color: #a9c8ba; background: #f0f8f3; color: var(--green); }
         .flag-list { position: relative; display: flex; gap: 6px; flex-wrap: wrap; margin: 13px 0; }
+        #present-stage .flag-list { margin: 6px 0; row-gap: 4px; }
+        #present-stage .flag-list + .array-stack { gap: 6px; }
         .flag-help { position: relative; display: inline-flex; max-width: 100%; }
         .flag {
             padding: 6px 8px;
@@ -912,7 +914,7 @@
         /* A two-column panel grid with one column focused away would otherwise leave the kept
            panel stranded in a 45% gutter. */
         html[data-present="true"] .physical-grid:has(> [data-present-hidden]) { grid-template-columns: minmax(0, 1fr); }
-        /* Only a long field grid — in practice the 20-field page header — trades the reading
+        /* Only a long field grid — in practice the 12-field page header — trades the reading
            layout's two tall columns for four short ones. Widening a three-field grid the same way
            would just leave two empty cells. */
         html[data-present="true"] .field-grid:has(> :nth-child(9)) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -1151,7 +1153,7 @@
         </div>
         <div class="masthead-actions">
             <div class="status-badges" aria-label="Tutorial properties">
-                <span class="status-badge"><strong id="format-badge">v4</strong> format</span>
+                <span class="status-badge"><strong id="format-badge">v8</strong> format</span>
                 <span class="status-badge"><strong>6</strong> real pages</span>
                 <span class="status-badge"><strong>0</strong> network calls</span>
             </div>
@@ -1253,15 +1255,15 @@
         </footer>
     </div>
 
-    <!-- FIXTURE:COMPACT_CSF_PAGE_ENCODER_V4 -->
+    <!-- FIXTURE:COMPACT_CSF_PAGE_ENCODER_V8 -->
     <script id="csf-page-fixtures" type="text/plain">
-0:0|RlNDUAQAAAEAAgAAsAEAAAAAAAD/////BAAAAAUAAAAGAAAAAAAAAIIAAAAAAAAACAYAAAAAAACCAQAAAAAAAIIAAAAAAAAAAAAAAAAAAACgAAAAIgAAAMgAAAAeAAAA6AAAAB0AAAAIAQAAHQAAACgBAAAcAAAASAEAAB0AAABoAQAAIwAAAJABAAAcAAAAtnDJLQAAAAAAAAAAAAAAAAQAAAABAAAAEAAAACIAAAAACwQAggAAAAAAAAAAAAghDQsAAAAAAAAEAAAAAQAAABAAAAAeAAAAAAMEAAAAAAAAAAAA0AgAAAQAAAABAAAAEAAAAB0AAAAAAgQAAQAAAAAAAAACAAAABAAAAAEAAAAQAAAAHQAAAAUCBAABAAAAAAAAAAIAAAABAAAAAQAAABAAAAAcAAAAAAABAAABAAAAAAAAAAAAAAUAAAABAAAAEAAAAB0AAAAAAQUAAQAAAAAAAAABAAAABQAAAAEAAAAQAAAAIwAAAAALBQAAAAAAAAAAAAISEAAMK2gAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEAAAEAAAAAAAAAAAAA
-0:1|RlNDUAQAQAAAAgAAqAEAAAEAAAD/////AwAAAAUAAAAGAAAAAAAAAIIAAAAAAAAAggIAAAAAAACCAQAAAAAAAIIAAAAAAAAAAAAAAAAAAACgAAAAHgAAAMAAAAAeAAAA4AAAAB0AAAAAAQAAHQAAACABAAAfAAAAQAEAAB0AAABgAQAAIwAAAIgBAAAcAAAAtnDJLQAAAAAAAAAAAAAAAAMAAAABAAAAEAAAAB4AAAAFAwMAAQAAAAAAAAAQAQAAAwAAAAEAAAAQAAAAHgAAAAADAwAAAAAAAAAAABgBAAADAAAAAQAAABAAAAAdAAAAAAIDAAEAAAAAAAAABgAAAAMAAAABAAAAEAAAAB0AAAAFAgMAAQAAAAAAAAACAAAAAgAAAAEAAAAQAAAAHwAAAAAKAgACAQAAAAAAAIICAAAFAAAAAQAAABAAAAAdAAAAAAEFAAEAAAAAAAAACAAAAAUAAAABAAAAEAAAACMAAAAACwUAAAAAAAAAAAAAMKygBSQgAAAAAAABAAAAAQAAABAAAAAcAAAAAAABAAABAAAAAAAAAAAAAA==
-0:2|RlNDUAQAXgEAAQAA4AAAAAIAAAD/////AQAAAAEAAAABAAAAAAAAAIICAAAAAAAAggIAAAAAAACCAAAAAAAAAIIAAAAAAAAAAgIAAAAAAACgAAAAHAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtnDJLQAAAAAAAAAAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEAggIAAAAAAAAAAAAAAQAAAAEAAAAQAAAAHAAAAAAAAQCCAAAAAAAAAAAAAAA=
-0:3|RlNDUAQAXgEAAQAA4AAAAAMAAAD/////AQAAAAEAAAABAAAAAAAAAIIAAAAAAAAAggAAAAAAAACCAgAAAAAAAIICAAAAAAAAAgIAAAAAAACgAAAAHAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtnDJLQAAAAAAAAAAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEAggAAAAAAAAAAAAAAAQAAAAEAAAAQAAAAHAAAAAAAAQCCAgAAAAAAAAAAAAA=
-1:0|RlNDUAQAXgEAAQAA4AAAAAQAAAD/////AQAAAAEAAAABAAAAAAAAAIIBAAAAAAAAggEAAAAAAAAEBAAAAAAAAAQEAAAAAAAAggQAAAAAAACgAAAAHAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtnDJLQAAAAAAAAAAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEAggEAAAAAAAAAAAAAAQAAAAEAAAAQAAAAHAAAAAAAAQAEBAAAAAAAAAAAAAA=
-1:1|RlNDUAQAXgEAAQAA4AAAAAUAAAD/////AQAAAAEAAAABAAAAAAAAAAQEAAAAAAAABAQAAAAAAACCAQAAAAAAAIIBAAAAAAAAggQAAAAAAACgAAAAHAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtnDJLQAAAAAAAAAAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEABAQAAAAAAAAAAAAAAQAAAAEAAAAQAAAAHAAAAAAAAQCCAQAAAAAAAAAAAAA=
-scale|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
+0:0|CAAAAQQAAAAFAAAABgAAAAAAAAAAAAAARlNDUJLD9IEAAgAAUAEAAAAAAAAAAAAARgBqAIsAqwDMAOsADQE0AQQAAAABAAAAEAAAACIAAAAACwQAggAAAAAAAAAAAAghDQsAAAAAAAAEAAAAAQAAABAAAAAeAAAAAAMEAAAAAAAAAAAA0AgAAAQAAAABAAAAEAAAAB0AAAAAAgQAAQAAAAAAAAACAAAABAAAAAEAAAAQAAAAHQAAAAUCBAABAAAAAAAAAAIAAAABAAAAAQAAABAAAAAcAAAAAAABAAABAAAAAAAAAAAAAAUAAAABAAAAEAAAAB0AAAAAAQUAAQAAAAAAAAABAAAABQAAAAEAAAAQAAAAIwAAAAALBQAAAAAAAAAAAAISEAAMK2gAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEAAAEAAAAAAAAAAAAA
+0:1|CABAAAMAAAAFAAAABgAAAAAAAAAAAAAARlNDUJLD9IEAAgAASAEAAAAAAAAAAAAAQgBiAIMAowDBAOMABQEsAQMAAAABAAAAEAAAAB4AAAAFAwMAAQAAAAAAAAAQAQAAAwAAAAEAAAAQAAAAHgAAAAADAwAAAAAAAAAAABgBAAADAAAAAQAAABAAAAAdAAAAAAIDAAEAAAAAAAAABgAAAAMAAAABAAAAEAAAAB0AAAAFAgMAAQAAAAAAAAACAAAAAgAAAAEAAAAQAAAAHwAAAAAKAgACAQAAAAAAAIICAAAFAAAAAQAAABAAAAAdAAAAAAEFAAEAAAAAAAAACAAAAAUAAAABAAAAEAAAACMAAAAACwUAAAAAAAAAAAAAMKygBSQgAAAAAAABAAAAAQAAABAAAAAcAAAAAAABAAABAAAAAAAAAAAAAA==
+0:2|CABeQQEAAAABAAAAAQAAAAICAAAAAAAARlNDUJLD9IEAAQAAgAAAAAAAAAAAAAAARAAAAAAAZAAAAAAAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEAggIAAAAAAAAAAAAAAQAAAAEAAAAQAAAAHAAAAAAAAQCCAAAAAAAAAAAAAAA=
+0:3|CABeQQEAAAABAAAAAQAAAAICAAAAAAAARlNDUJLD9IEAAQAAgAAAAAAAAAAAAAAARAAAAAAAZAAAAAAAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEAggAAAAAAAAAAAAAAAQAAAAEAAAAQAAAAHAAAAAAAAQCCAgAAAAAAAAAAAAA=
+1:0|CABeQQEAAAABAAAAAQAAAIIEAAAAAAAARlNDUJLD9IEAAQAAgAAAAAAAAAAAAAAARAAAAAAAZAAAAAAAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEAggEAAAAAAAAAAAAAAQAAAAEAAAAQAAAAHAAAAAAAAQAEBAAAAAAAAAAAAAA=
+1:1|CABeQQEAAAABAAAAAQAAAIIEAAAAAAAARlNDUJLD9IEAAQAAgAAAAAAAAAAAAAAARAAAAAAAZAAAAAAAAAAAAAEAAAABAAAAEAAAABwAAAAAAAEABAQAAAAAAAAAAAAAAQAAAAEAAAAQAAAAHAAAAAAAAQCCAQAAAAAAAAAAAAA=
+scale|CABeQUECAABBAgAAQQIAAAAAAAAAAAAARlNDUJLD9IEABgAA8AUAADAFAAADAAAAQwAAAAAAuwIAAAAAAAAAAEECAAADAAAAGAAAACQBAAAwAgAAdQIAAAUIAAEBAAAAAAAAAAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8FCAABAQEAAAAAAAAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr/AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3+Dh4uPk5ebn6Onq6+zt7u/w8fLz9PX29/j5+vv8/f7/BQdBAAECAAAAAAAAgIBgQCgYDoiEYsFoOB6QiGRCqVgumIxmw+l4PqCQaEQqmU6olGrFarlesJhsRqvZbricbsfr+X5AAAAAQQIAAAMAAAAYAAAAJAEAADACAAB1AgAABQgAAUBCDwAAAAAAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/wUIAAFAQw8AAAAAAAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8FB0EAQEQPAAAAAACAgGBAKBgOiIRiwWg4HpCIZEKpWC6YjGbD6Xg+oJBoRCqZTqiUasVquV6wmGxGq9luuJxux+v5fkAAAAAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/AACBAYICgwOEBIUFhgaHB4gIiQmKCosLjAyNDY4Ojw+QEFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=
     </script>
 
     <script id="adjacency-core">
@@ -1286,13 +1288,18 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
             UNIFORM_ROW_TERM_KIND: 64,
             UNIFORM_ROW_LITERAL_DATATYPE: 128,
             UNIFORM_NEIGHBOR_TERM_KIND: 256,
-            UNIFORM_NEIGHBOR_LITERAL_DATATYPE: 512
+            UNIFORM_NEIGHBOR_LITERAL_DATATYPE: 512,
+            ROW_EXTREMA: 1024,
+            NEIGHBOR_EXTREMA: 2048,
+            FIBER_PLANES: 4096,
+            QUAD_PLANES: 8192,
+            UNIFORM_DEGREE: 16384
         });
         const FORMAT = Object.freeze({
             MAGIC: 0x50435346,
-            VERSION: 4,
-            HASH: 0x2dc970b6,
-            HEADER_BYTES: 160,
+            VERSION: 8,
+            HASH: 0x81f4c392,
+            HEADER_BYTES: 64,
             BLOCK_SIZE: 256,
             VECTOR_HEADER_BYTES: 8,
             BLOCK_HEADER_BYTES: 12,
@@ -1550,7 +1557,8 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
                 | (contextCountOne ? FLAGS.CONTEXT_COUNT_ONE : 0)
                 | (commonContext ? FLAGS.COMMON_CONTEXT : 0)
                 | (uniformRowTermKind ? FLAGS.UNIFORM_ROW_TERM_KIND : 0)
-                | (uniformNeighborTermKind ? FLAGS.UNIFORM_NEIGHBOR_TERM_KIND : 0);
+                | (uniformNeighborTermKind ? FLAGS.UNIFORM_NEIGHBOR_TERM_KIND : 0)
+                | (rowQuadCounts.every(count => count === rowQuadCounts[0]) ? FLAGS.UNIFORM_DEGREE : 0);
             return Object.freeze({
                 csr,
                 flags,
@@ -1780,7 +1788,11 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
                 const delta = mode === 2 || mode === 3;
                 const payloadAt = at + FORMAT.BLOCK_HEADER_BYTES;
                 const lanes = [];
-                let running = base;
+                const fullTag = typed && (base & (1n << 63n)) !== 0n;
+                const shift = fullTag ? 8n : 7n;
+                const tag = (BigInt(type) << 1n) | (fullTag ? (base >> 55n) & 0x80n : 0n);
+                const ordinal = fullTag ? BigInt.asUintN(56, base) : base;
+                let running = ordinal;
                 for (let lane = 0; lane < blockValueCount; lane++) {
                     const packedLane = delta ? lane - 1 : lane;
                     let residual = 0n;
@@ -1800,9 +1812,9 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
                             running += residual;
                         }
                     } else {
-                        running = base + residual;
+                        running = ordinal + residual;
                     }
-                    const value = typed ? (running << 7n) | (BigInt(type) << 1n) : running;
+                    const value = typed ? (running << shift) | tag : running;
                     const globalLane = blockIndex * FORMAT.BLOCK_SIZE + lane;
                     values.push(value);
                     lanes.push(Object.freeze({ globalLane, lane, residual, value, bitRange }));
@@ -1841,46 +1853,40 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
         }
 
         const SECTION_DESCRIPTORS = Object.freeze([
-            ["rowIds", 80],
-            ["rowFiberStarts", 88],
-            ["rowQuadCounts", 96],
-            ["firstNeighbors", 104],
-            ["neighborTails", 112],
-            ["contextCounts", 120],
-            ["firstContexts", 128],
-            ["contextTails", 136]
+            ["rowIds", 48],
+            ["rowFiberStarts", 50],
+            ["rowQuadCounts", 52],
+            ["firstNeighbors", 54],
+            ["neighborTails", 56],
+            ["contextCounts", 58],
+            ["firstContexts", 60],
+            ["contextTails", 62]
         ]);
 
         function decodePage(bytes) {
             const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             if (bytes.byteLength < FORMAT.HEADER_BYTES) {
-                throw new Error("CSF page is shorter than its 160-byte header");
+                throw new Error("CSF page is shorter than its 64-byte fixed header");
             }
             const u32 = (at) => view.getUint32(at, true);
-            const i32 = (at) => view.getInt32(at, true);
             const u16 = (at) => view.getUint16(at, true);
             const u64 = (at) => view.getBigUint64(at, true);
+            const flags = u16(2);
             const header = Object.freeze({
-                magic: u32(0),
-                version: u16(4),
-                flags: u16(6),
-                capacity: u32(8),
-                usedBytes: u32(12),
-                pageId: u32(16),
-                nextExtent: i32(20),
-                rowCount: u32(24),
-                fiberCount: u32(28),
-                quadCount: u32(32),
-                reserved: u32(36),
-                firstRow: u64(40),
-                lastRow: u64(48),
-                firstNeighbor: u64(56),
-                lastNeighbor: u64(64),
-                commonContext: u64(72),
-                formatHash: u32(144),
-                acceleratorOffset: u32(148),
-                acceleratorLength: u32(152),
-                acceleratorDescriptor: u32(156)
+                version: u16(0),
+                flags,
+                rowCount: u32(4),
+                fiberCount: u32(8),
+                quadCount: u32(12),
+                commonContext: u64(16),
+                magic: u32(24),
+                formatHash: u32(28),
+                capacity: u32(32),
+                usedBytes: u32(36),
+                acceleratorOffset: u32(40),
+                acceleratorLength: u32(40) ? u32(36) - u32(40) : 0,
+                acceleratorDescriptor: u32(44),
+                headerBytes: FORMAT.HEADER_BYTES
             });
             if (header.magic !== FORMAT.MAGIC || header.version !== FORMAT.VERSION || header.formatHash !== FORMAT.HASH) {
                 throw new Error(`fixture does not match CompactCsfPage format v${FORMAT.VERSION}`);
@@ -1888,12 +1894,28 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
             if (header.usedBytes !== bytes.byteLength || header.usedBytes > header.capacity) {
                 throw new Error("fixture usedBytes/capacity boundary is inconsistent");
             }
-            const sections = SECTION_DESCRIPTORS.map(([name, descriptorAt]) => {
-                const offset = u32(descriptorAt);
-                const length = u32(descriptorAt + 4);
+            if (flags & (FLAGS.FIBER_PLANES | FLAGS.QUAD_PLANES)) {
+                throw new Error("the tutorial decoder requires packed degree vectors");
+            }
+            // Read backwards so the next present section delimits the current padded vector.
+            let boundary = header.acceleratorOffset || header.usedBytes;
+            const sections = [...SECTION_DESCRIPTORS].reverse().map(([name, descriptorAt]) => {
+                const descriptor = u16(descriptorAt);
+                const offset = descriptor & ~7;
+                const padding = descriptor & 7;
+                const length = descriptor ? boundary - offset - padding : 0;
+                if (descriptor && (offset < header.headerBytes || length <= 0 || boundary > header.usedBytes)) {
+                    throw new Error(`invalid vector boundary for ${name}`);
+                }
                 const vector = offset ? decodeVector(bytes.subarray(offset, offset + length), offset) : null;
-                return Object.freeze({ name, descriptorAt, offset, length, end: offset + length, vector });
-            });
+                if (offset) {
+                    boundary = offset;
+                }
+                return Object.freeze({ name, descriptorAt, offset, padding, length, end: offset + length, vector });
+            }).reverse();
+            if (boundary !== FORMAT.HEADER_BYTES) {
+                throw new Error("the first vector must start at byte 64");
+            }
             return Object.freeze({ bytes, header, sections: Object.freeze(sections) });
         }
 
@@ -2199,13 +2221,13 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
             Object.freeze({
                 step: 7, eyebrow: "one real page",
                 title: "A page is a header, packed vectors, and slab slack",
-                lead: "Every region below is measured from the embedded fixture. Vectors start after byte 160 and align to eight-byte boundaries; the hatched tail is reserved slab the encoder never wrote.",
+                lead: "Every region below is measured from the embedded fixture. The first vector starts at byte 64, immediately after the decoder header. The hatched tail is unused slab space.",
                 keep: [".page-summary", ".page-map-shell"]
             }),
             Object.freeze({
                 step: 7, layout: "pair", eyebrow: "one real page",
-                title: "A 160-byte header and eight offset/length descriptors",
-                lead: "Fixed offsets, little-endian, no parsing: row and neighbour fences let a shard directory reject a page without decoding it, and a descriptor of length zero is a column this page omitted.",
+                title: "A 64-byte header holds eight vector descriptors",
+                lead: "The decoder reads counts, a common context and vector locations here. The shard keeps row and neighbor bounds, degree ranges, typed extrema and quad counts by term kind.",
                 keep: [".byte-inspector:has([data-header-field])", ".byte-inspector:has(.section-table)"]
             }),
             Object.freeze({
@@ -2296,7 +2318,7 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
             UNIFORM_ROW_TERM_KIND: Object.freeze({
                 bit: "0x0040",
                 set: "Every row key has one RDF term kind. Decode the first row to classify, bulk-count, or reject the page.",
-                clear: "Row term kinds are mixed, so a kind-sensitive row kernel scans row IDs."
+                clear: "Row term kinds are mixed. The shard counts quads for IRI, literal and blank node roots."
             }),
             UNIFORM_ROW_LITERAL_DATATYPE: Object.freeze({
                 bit: "0x0080",
@@ -2306,12 +2328,37 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
             UNIFORM_NEIGHBOR_TERM_KIND: Object.freeze({
                 bit: "0x0100",
                 set: "Every neighbor has one RDF term kind. Decode the first neighbor to classify, bulk-count, or reject the page.",
-                clear: "Neighbor term kinds are mixed, so a kind-sensitive fiber kernel scans neighbor IDs."
+                clear: "Neighbor term kinds are mixed. The shard counts IRI, literal and blank node quads, including repeated contexts."
             }),
             UNIFORM_NEIGHBOR_LITERAL_DATATYPE: Object.freeze({
                 bit: "0x0200",
                 set: "This page has at least one literal neighbor and every one of them carries the same datatype, so one classification describes them all.",
                 clear: "The page has no literal neighbors, their datatypes differ, or at least one datatype could not be resolved while the page was built."
+            }),
+            ROW_EXTREMA: Object.freeze({
+                bit: "0x0400",
+                set: "The shard’s minimum and maximum value IDs identify the winning roots in value order.",
+                clear: "This page has no typed value bounds for roots. The first and last row IDs still bound raw IDs."
+            }),
+            NEIGHBOR_EXTREMA: Object.freeze({
+                bit: "0x0800",
+                set: "The shard’s minimum and maximum value IDs identify the winning neighbors in value order.",
+                clear: "This page has no typed value bounds for neighbors. The raw neighbor bounds still cover every fiber."
+            }),
+            FIBER_PLANES: Object.freeze({
+                bit: "0x1000",
+                set: "Bit planes encode neighbor counts. Prefix checkpoints locate a row’s first fiber.",
+                clear: "A packed vector supplies fiber starts unless each row has just one neighbor."
+            }),
+            QUAD_PLANES: Object.freeze({
+                bit: "0x2000",
+                set: "Bit planes encode the quad count for each row, including repeated contexts.",
+                clear: "A packed vector supplies quad counts unless they equal neighbor counts."
+            }),
+            UNIFORM_DEGREE: Object.freeze({
+                bit: "0x4000",
+                set: "Every physical row has the same quad count. Divide quadCount by rowCount to recover it.",
+                clear: "Read each row’s degree separately. An integral average cannot prove equal row lengths."
             })
         });
         const VECTOR_FLAG_HELP = Object.freeze({
@@ -2363,7 +2410,7 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
             presentSlide: 0
         };
         let presenting = false;
-        /* Synthetic 600-row page embedded alongside the eight-statement pages purely to show a vector that really
+        /* Synthetic 577-row page embedded alongside the eight-statement pages purely to show a vector that really
            spans several 256-value blocks. It has no selected statement, so it is only offered in the vector lesson. */
         const SCALE_PAGE = pages.get("scale");
 
@@ -2970,7 +3017,7 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
         function vectorSourcePicker() {
             const options = [
                 ["partition", "this statement's page", `${current().page.header.rowCount} rows`],
-                ["scale", "600-row example page", `${SCALE_PAGE.header.rowCount} rows`]
+                ["scale", "577-row example page", `${SCALE_PAGE.header.rowCount} rows`]
             ];
             return `<div class="vector-source" aria-label="Which page to inspect">
                 ${options.map(([value, label, note]) => `<button type="button" data-action="vector-source"
@@ -3020,33 +3067,26 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
         function headerFields(page) {
             const h = page.header;
             const commonEnabled = (h.flags & core.FLAGS.COMMON_CONTEXT) !== 0;
-            return [
-                ["magic", `0x${h.magic.toString(16)}`, 0, 4],
-                ["version", h.version, 4, 2],
-                ["flags", `0x${h.flags.toString(16).padStart(4, "0")}`, 6, 2],
-                ["capacity", `${h.capacity} B`, 8, 4],
-                ["usedBytes", `${h.usedBytes} B`, 12, 4],
-                ["pageId", h.pageId, 16, 4],
-                ["nextExtent", h.nextExtent === -1 ? "none (-1)" : h.nextExtent, 20, 4],
-                ["rowCount", h.rowCount, 24, 4],
-                ["fiberCount", h.fiberCount, 28, 4],
-                ["quadCount", h.quadCount, 32, 4],
-                ["reserved", h.reserved, 36, 4],
-                ["firstRow", displayId(h.firstRow), 40, 8],
-                ["lastRow", displayId(h.lastRow), 48, 8],
-                ["firstNeighbor", displayId(h.firstNeighbor), 56, 8],
-                ["lastNeighbor", displayId(h.lastNeighbor), 64, 8],
-                ["commonContext", commonEnabled ? displayId(h.commonContext) : "not active", 72, 8],
-                ["formatHash", `0x${h.formatHash.toString(16)}`, 144, 4],
-                ["acceleratorOffset", h.acceleratorOffset, 148, 4],
-                ["acceleratorLength", h.acceleratorLength, 152, 4],
-                ["acceleratorDescriptor", h.acceleratorDescriptor, 156, 4]
+            const fields = [
+                ["version", h.version, 0, 2],
+                ["flags", `0x${h.flags.toString(16).padStart(4, "0")}`, 2, 2],
+                ["rowCount", h.rowCount, 4, 4],
+                ["fiberCount", h.fiberCount, 8, 4],
+                ["quadCount", h.quadCount, 12, 4],
+                ["commonContext", commonEnabled ? displayId(h.commonContext) : "not active", 16, 8],
+                ["magic", `0x${h.magic.toString(16)}`, 24, 4],
+                ["formatHash", `0x${h.formatHash.toString(16)}`, 28, 4],
+                ["capacity", `${h.capacity} B`, 32, 4],
+                ["usedBytes", `${h.usedBytes} B`, 36, 4],
+                ["acceleratorOffset", h.acceleratorOffset, 40, 4],
+                ["acceleratorDescriptor", h.acceleratorDescriptor, 44, 4]
             ];
+            return fields;
         }
 
         function renderHeader(page) {
             return `<div class="byte-inspector">
-                <div class="inspector-title"><h3>160-byte little-endian header</h3><span>offsets are decimal bytes</span></div>
+                <div class="inspector-title"><h3>${page.header.headerBytes}-byte little-endian header</h3><span>offsets are decimal bytes</span></div>
                 <div class="field-grid">${headerFields(page).map(([name, value, at, size]) => `
                     <div class="field" data-header-field="${name}">
                         <span class="field-name">${name}</span>
@@ -3058,17 +3098,21 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
 
         function renderSections(page, selectedSection) {
             return `<div class="byte-inspector">
-                <div class="inspector-title"><h3>Section descriptors</h3><span>eight offset/length pairs @80..143</span></div>
+                <div class="inspector-title"><h3>Section descriptors</h3><span>eight u16 fields @48..63</span></div>
                 <div class="table-wrap"><table class="section-table">
-                    <thead><tr><th>Vector</th><th>Descriptor</th><th>Offset</th><th>Length</th></tr></thead>
+                    <thead><tr><th>Vector</th><th>Descriptor</th><th>Offset</th><th>Pad</th><th>Length</th></tr></thead>
                     <tbody>${page.sections.map((section) => `
                         <tr class="${section.name === selectedSection ? "selected" : ""} ${section.offset ? "" : "omitted-section"}">
                             <td><button type="button" data-action="section" data-section="${section.name}" ${section.offset ? "" : "disabled"}>${section.name}</button></td>
                             <td class="mono">@${section.descriptorAt}</td>
                             <td class="mono">${section.offset || "—"}</td>
+                            <td class="mono">${section.offset ? section.padding : "—"}</td>
                             <td class="mono">${section.length || "omitted"}</td>
                         </tr>`).join("")}</tbody>
                 </table></div>
+                <p class="card-note">Zero omits the vector. Clear the low three bits to get the aligned offset.
+                    Those bits count trailing pad bytes. Subtract the offset and padding from the next vector’s
+                    start, or from the accelerator start or used byte count for the last vector.</p>
             </div>`;
         }
 
@@ -3151,12 +3195,12 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
                 </button>`).join("");
             return `<div class="page-map-shell">
                 <div class="page-map" aria-label="Physical page map">
-                    <div class="page-region header" style="left:0;width:${width(core.FORMAT.HEADER_BYTES)}%"><span class="page-region-label">header · 160 B</span></div>
+                    <div class="page-region header" style="left:0;width:${width(page.header.headerBytes)}%"><span class="page-region-label">header · ${page.header.headerBytes} B</span></div>
                     ${sections}
                     <div class="page-region slack" style="left:${left(page.header.usedBytes)}%;width:${width(page.header.capacity - page.header.usedBytes)}%"><span class="page-region-label">unread slack</span></div>
                 </div>
                 <div class="page-map-legend">
-                    <span>0..159 header</span><span>vectors align to 8-byte boundaries</span>
+                    <span>0..${page.header.headerBytes - 1} header</span><span>vectors align to 8-byte boundaries</span>
                     <span>used: 0..${page.header.usedBytes - 1}</span><span>slab: ${page.header.capacity} B</span>
                     <span>slack: ${page.header.usedBytes}..${page.header.capacity - 1} undefined</span>
                 </div>
@@ -3167,7 +3211,7 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
             if (at >= page.header.usedBytes) {
                 return "slack-byte";
             }
-            let classes = at < core.FORMAT.HEADER_BYTES ? "header-byte" : "";
+            let classes = at < page.header.headerBytes ? "header-byte" : "";
             const section = page.sections.find((candidate) => candidate.offset && at >= candidate.offset && at < candidate.end);
             if (section && section.name === selectedSection) {
                 classes += " section-byte";
@@ -3250,7 +3294,7 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
                     <li class="lookup-layer" data-layer="shard-directory">
                         <span class="lookup-step">02 · key-range shard</span>
                         <h4>Shard + page directory</h4>
-                        <p>Unsigned <span class="mono">firstRow</span> fences choose a shard, then a page. A shard holds at most 4,096 page addresses; each 32-byte entry points directly to native memory.</p>
+                        <p>Unsigned <span class="mono">firstRow</span> fences choose a shard, then a page. Each 32-byte entry points to native memory. Shard summaries keep degree ranges, neighbor bounds and quad counts by term kind.</p>
                         <div class="shard-visual" aria-hidden="true">
                             <div class="shard-fence"><span></span><span></span><span class="selected"></span><span></span><span></span></div>
                             <div class="directory-line"><span>firstRow fences</span><span>… page address →</span></div>
@@ -3260,9 +3304,9 @@ scale|RlNDUAQAXgEABgAA8AUAAAYAAAD/////WAIAAFgCAABYAgAAAAAAAIIAAAAAAAAAAiwBAAAAAA
                     <li class="lookup-layer" data-layer="compact-page">
                         <span class="lookup-step">03 · compact CSF page</span>
                         <h4>Row coordinate</h4>
-                        <p>The 160-byte header finds <span class="mono">rowIds</span>. Unsigned search returns a packed page/local-row reference; optional row radix data may live only in unused slab bytes.</p>
+                        <p>The descriptor at byte 48 locates <span class="mono">rowIds</span>. Unsigned search returns a packed page/local-row reference; optional row radix data follows the vectors inside the used byte range.</p>
                         <div class="page-mini" aria-label="Current fixture page: header, packed vectors, and slack">
-                            <span class="mini-header">160 B<br>header</span><span class="mini-vectors">packed vectors</span><span class="mini-slack">slack</span>
+                            <span class="mini-header">${page.header.headerBytes} B<br>header</span><span class="mini-vectors">packed vectors</span><span class="mini-slack">slack</span>
                         </div>
                         <span class="mini-caption">current exact page: ${page.header.usedBytes} used / ${page.header.capacity} B capacity</span>
                     </li>

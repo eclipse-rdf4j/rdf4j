@@ -417,6 +417,26 @@ public final class LmdbQueryMemoryManager {
 			}
 		}
 
+		/**
+		 * Admits optional cache bytes from free regular memory and makes them reclaimable in the same manager
+		 * operation. A completed-result owner is refused: its claim cannot be evicted.
+		 */
+		@InternalUseOnly
+		public boolean tryReserveCacheIfAvailable(long bytes, LongSupplier discard) {
+			if (bytes < 0L) {
+				throw new IllegalArgumentException("allocation size must not be negative");
+			}
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (closed || owner.closed || completedResult) {
+					return false;
+				}
+				if (reservation == null) {
+					reservation = owner.reserveIfAvailable(0L);
+				}
+				return reservation != null && reservation.tryGrowCacheIfAvailable(bytes, discard);
+			}
+		}
+
 		/** Registers optional state charged to the current claim; without a live claim there is nothing to evict. */
 		@InternalUseOnly
 		public void evictCacheOnPressure(LongSupplier discard) {
@@ -510,6 +530,18 @@ public final class LmdbQueryMemoryManager {
 				}
 				cacheEvictors.add(discard);
 				cacheOwners.add(this);
+			}
+		}
+
+		/** Admit optional cache bytes and make them reclaimable in the same manager operation. */
+		@InternalUseOnly
+		public boolean tryGrowCacheIfAvailable(long additionalBytes, LongSupplier discard) {
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (completedResult || !tryGrowIfAvailable(additionalBytes)) {
+					return false;
+				}
+				evictCacheOnPressure(discard);
+				return true;
 			}
 		}
 

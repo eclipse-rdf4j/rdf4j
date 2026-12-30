@@ -52,9 +52,10 @@ public final class LmdbBulkLoader {
 	static final long DEFAULT_WRITE_TRANSACTION_BYTES = 64L * MIB;
 	/**
 	 * Default for loads read entirely by the fast parser: its staging writes are on every worker's critical path, so
-	 * the staged inputs skip compression; everything else keeps the {@code fastest} codecs.
+	 * the staged inputs also skip compression.
 	 */
-	static final BulkCompression FAST_PARSER_STAGING_DEFAULT = BulkCompression.parse("staged=none");
+	private static final BulkCompression FAST_PARSER_STAGING_DEFAULT = BulkCompression.THROUGHPUT
+			.withStagedInputs(BulkCodec.NONE);
 
 	private final Path target;
 	private final LmdbStoreConfig config;
@@ -203,6 +204,10 @@ public final class LmdbBulkLoader {
 		return parserMode;
 	}
 
+	FastNTriplesParser fastParser(RDFFormat format) {
+		return new FastNTriplesParser(format, cancellationSignal, parserMode == ParserMode.TRUSTED);
+	}
+
 	long memoryBudgetBytes() {
 		return memoryBudgetBytes;
 	}
@@ -249,20 +254,16 @@ public final class LmdbBulkLoader {
 	}
 
 	/**
-	 * The codec requested for the loader's intermediate files, or {@link BulkCompression#FASTEST} when none was chosen.
-	 * A load without an explicit choice whose every input is read by the fast N-Triples/N-Quads parser stages its
-	 * inputs uncompressed instead (see {@link Builder#compression(BulkCompression)}). A resumed load keeps whatever its
-	 * workspace was created with, so this is a request rather than a guarantee.
+	 * The requested compression or the {@code throughput} default, which leaves resolved components and statement
+	 * indexes uncompressed. See {@link #compressionFor(List)} for the staging policy of a new load.
 	 */
 	public BulkCompression compression() {
-		return compression != null ? compression : BulkCompression.FASTEST;
+		return compression != null ? compression : BulkCompression.THROUGHPUT;
 	}
 
 	/**
-	 * The compression a new load of inputs in {@code formats} is created with: the explicit choice, otherwise
-	 * {@link BulkCompression#FASTEST} with uncompressed staged inputs ({@code staged=none}) when every input is read by
-	 * the fast N-Triples/N-Quads parser, otherwise {@code FASTEST}. Resuming an existing workspace keeps the
-	 * compression it recorded.
+	 * New loads use {@code throughput} unless explicitly configured. If all inputs use the fast N-Triples/N-Quads
+	 * parser, the default also leaves staged inputs uncompressed. Resumed loads keep the recorded selection.
 	 *
 	 * @param formats the formats of the inputs in load order
 	 * @return the compression a fresh workspace for those inputs uses
@@ -274,7 +275,7 @@ public final class LmdbBulkLoader {
 		}
 		boolean fastParserOnly = !formats.isEmpty() && parserMode != ParserMode.RIO
 				&& formats.stream().allMatch(FastNTriplesParser::supports);
-		return fastParserOnly ? FAST_PARSER_STAGING_DEFAULT : BulkCompression.FASTEST;
+		return fastParserOnly ? FAST_PARSER_STAGING_DEFAULT : BulkCompression.THROUGHPUT;
 	}
 
 	LmdbBulkLoadGeneration.PromotionHook publicationHook() {
@@ -293,7 +294,12 @@ public final class LmdbBulkLoader {
 	public enum ParserMode {
 		AUTO,
 		FAST,
-		RIO
+		RIO,
+		/**
+		 * Use the fast parser only for previously validated UTF-8 N-Triples or N-Quads. Skips UTF-8 rescans and lexical
+		 * IRI and language-tag checks. Malformed input can produce invalid stored terms.
+		 */
+		TRUSTED
 	}
 
 	/**
@@ -455,8 +461,8 @@ public final class LmdbBulkLoader {
 		/**
 		 * Selects the codecs for the loader's intermediate files, trading CPU against spill-disk volume. The run files
 		 * and the staged inputs each carry their own {@link BulkCodec} and can be set independently; see
-		 * {@link BulkCompression}. Without an explicit choice the loader uses {@link BulkCompression#FASTEST}, except
-		 * that a load whose every input is read by the fast N-Triples/N-Quads parser stages its inputs uncompressed
+		 * {@link BulkCompression}. Without an explicit choice the loader uses {@code throughput}, except that a load
+		 * whose every input is read by the fast N-Triples/N-Quads parser stages its inputs uncompressed
 		 * ({@code staged=none}). Resuming an existing workspace keeps the setting that workspace was created with.
 		 */
 		public Builder compression(BulkCompression compression) {
@@ -502,8 +508,8 @@ public final class LmdbBulkLoader {
 	}
 
 	static int defaultWorkerCount() {
-		int processors = Runtime.getRuntime().availableProcessors();
-		int workers = processors >= 4 ? processors - 1 : processors;
-		return Math.max(1, Math.min(32, workers));
+		// The coordinator waits for the workers during assembly and sorting. Resource admission limits
+		// simultaneous work independently when memory or file handles are scarce.
+		return Runtime.getRuntime().availableProcessors();
 	}
 }

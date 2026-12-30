@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorEnvironment;
@@ -32,7 +33,7 @@ final class LmdbNativeFactorRows {
 	}
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factor.transport.enabled"));
+		return LmdbRuntimeProperties.active().factorTransportEnabled();
 	}
 
 	static LmdbNativeFactorCursor filter(FilterPlan plan, RowState row) throws IOException {
@@ -48,10 +49,13 @@ final class LmdbNativeFactorRows {
 
 	private static LmdbNativeFactorCursor filter(FilterPlan plan, RowState row, long scalarDemand) throws IOException {
 		long reads = plan.groupedReadMask();
-		if (!enabled() || row.encounterOrderRequired || reads < 0L)
+		// A single pattern only opens scalar rows. Correlated filters can enter here once per outer row.
+		if (plan.arg instanceof PatternPlan || row.encounterOrderRequired || reads < 0L
+				|| !row.properties().factorTransportEnabled()) {
 			return null;
-		boolean retainSelection = !"false".equals(System.getProperty("rdf4j.lmdb.factor.selection.enabled"))
-				&& (reads & ~scalarDemand) != 0L;
+		}
+		boolean retainSelection = (reads & ~scalarDemand) != 0L
+				&& row.properties().factorSelectionEnabled();
 		LmdbNativeFactorCursor input = openDemanded(plan.arg, row, scalarDemand);
 		if (input == null)
 			return null;
@@ -74,7 +78,7 @@ final class LmdbNativeFactorRows {
 	}
 
 	static LmdbNativeFactorCursor join(JoinPlan plan, RowState row) throws IOException {
-		if (!enabled() || row.encounterOrderRequired)
+		if (!row.properties().factorTransportEnabled() || row.encounterOrderRequired)
 			return null;
 		RowCursor memoized = LmdbNativeSupportJoin.tryOpen(plan.left, plan.right, row, false);
 		if (memoized != null) {
@@ -96,7 +100,7 @@ final class LmdbNativeFactorRows {
 	}
 
 	static FactorizedRowCursor openProjected(SlotPlan plan, RowState row, int[] slots) throws IOException {
-		if (!enabled() || row.encounterOrderRequired)
+		if (!row.properties().factorTransportEnabled() || row.encounterOrderRequired)
 			return null;
 		long demanded = 0L;
 		for (int slot : slots) {

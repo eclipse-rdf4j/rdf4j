@@ -66,6 +66,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private boolean opened;
 	private boolean closed;
 	private NativePhysicalWorkQuote physicalQuote;
+	private LmdbNativeCostQuote elapsedQuote;
 	private NativeAggregatePhysicalPlan aggregatePhysicalPlan;
 	private NativeAggregatePhysicalPlan.ColdAnchor coldAnchor;
 	/**
@@ -110,6 +111,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			}
 		}, work, startupWork, estRows, mappedTag, this::close);
 		result.physicalQuote = physicalQuote;
+		result.elapsedQuote = elapsedQuote;
 		result.aggregatePhysicalPlan = aggregatePhysicalPlan;
 		result.coldAnchor = coldAnchor;
 		result.planningWork = planningWork;
@@ -186,6 +188,17 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		return this;
 	}
 
+	/** A source-bound producer may supply both its physical inventory and its own worker scaling. */
+	LmdbNativeStrategyProposal<T> withProducerWork(LmdbNativeCostQuote total, LmdbNativeCostQuote elapsed) {
+		withPhysicalQuote(new NativePhysicalWorkQuote(total, NativePhysicalWorkEvidence.complete()));
+		elapsedQuote = elapsed;
+		return this;
+	}
+
+	NativePhysicalWorkQuote producerWork() {
+		return elapsedQuote == null ? null : physicalQuote;
+	}
+
 	/**
 	 * Attaches a fallback feature-count quote for a proposal without an executable physical quote. A model with
 	 * expected work that follows an incomplete physical quote becomes the price; the missing proof still removes its
@@ -201,6 +214,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	void withPartialCostQuote(LmdbNativeCostQuote quote) {
 		physicalQuote = null;
 		modelsIncompleteWork = false;
+		elapsedQuote = null;
 		costQuote = quote;
 	}
 
@@ -711,6 +725,9 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	}
 
 	private static LmdbNativeCostQuote price(LmdbNativeStrategyProposal<?> proposal, NativePhysicalWorkQuote physical) {
+		if (proposal.elapsedQuote != null) {
+			return finishQuote(proposal, proposal.elapsedQuote, physical);
+		}
 		if (physical == null && proposal.costQuote() != null
 				|| proposal.modelsIncompleteWork && !proposal.completeSourceForecast) {
 			return finishQuote(proposal, proposal.costQuote(), physical);

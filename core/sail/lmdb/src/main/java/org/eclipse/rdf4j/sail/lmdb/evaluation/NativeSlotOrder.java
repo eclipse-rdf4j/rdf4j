@@ -516,7 +516,7 @@ final class LmdbNativeOrderPlanner {
 		}
 		if (plan instanceof LeftJoinPlan join) {
 			SlotPlan left = valueDomainsAsFilters(join.left);
-			return left == join.left ? plan : join.withChildren(left, join.right);
+			return left == join.left ? plan : join.withArms(left, join.right);
 		}
 		if (plan instanceof JoinPlan join) {
 			SlotPlan left = valueDomainsAsFilters(join.left);
@@ -899,7 +899,7 @@ final class LmdbNativeOrderPlanner {
 			LeftJoinPlan join = (LeftJoinPlan) plan;
 			NativeOrderedPlan left = best(join.left, requested, row, groupDrivers);
 			return new NativeOrderedPlan(
-					join.withChildren(left.plan, join.right),
+					join.withArms(left.plan, join.right),
 					expansionOrder(left.order, left.plan, join.right.producedMask()));
 		}
 		if (plan instanceof MinusPlan) {

@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
@@ -116,7 +117,11 @@ final class LmdbAdjacencyRunCodec {
 	 * bytes into the final arena without decoding and re-encoding the input row.
 	 */
 	static Encoder preparingEncoder(ContextCatalog contexts) {
-		return new Encoder(contexts, null, null, null, new PreparedRunBuilder());
+		return preparingEncoder(contexts, 16);
+	}
+
+	static Encoder preparingEncoder(ContextCatalog contexts, int expectedPairs) {
+		return new Encoder(contexts, null, null, null, new PreparedRunBuilder(), expectedPairs);
 	}
 
 	/**
@@ -148,7 +153,7 @@ final class LmdbAdjacencyRunCodec {
 		/**
 		 * Facts about the whole source that a merge needs when it writes a singleton node over this slice, recorded by
 		 * {@link #wholePersistentSource} from the resolution it performs anyway so the merge resolves the source once
-		 * instead of four times per row; unknown (false) for slices built elsewhere.
+		 * instead of four times per row; direct leaves also retain facts from their resolved cursor.
 		 */
 		final boolean factsKnown;
 		final int singletonLevel;
@@ -157,6 +162,11 @@ final class LmdbAdjacencyRunCodec {
 
 		SourceSlice(LmdbAdjacencyArenaCatalog catalog, long handle, long sourceOrdinal, long count,
 				long firstNeighbor, long firstContext, int kind) {
+			this(catalog, handle, sourceOrdinal, count, firstNeighbor, firstContext, kind, null);
+		}
+
+		private SourceSlice(LmdbAdjacencyArenaCatalog catalog, long handle, long sourceOrdinal, long count,
+				long firstNeighbor, long firstContext, int kind, RunCursor resolved) {
 			this.catalog = catalog;
 			this.handle = handle;
 			this.registry = null;
@@ -167,10 +177,12 @@ final class LmdbAdjacencyRunCodec {
 			this.firstNeighbor = firstNeighbor;
 			this.firstContext = firstContext;
 			this.kind = kind;
-			this.factsKnown = false;
+			// Reopening a CSF row walks its continuation pages. Copy the immutable facts once per
+			// slice without retaining the mutable cursor or deriving the domain from a single value.
+			this.factsKnown = resolved != null;
 			this.singletonLevel = 0;
-			this.contextsPresent = false;
-			this.orderedIntegerDomain = false;
+			this.contextsPresent = resolved != null && resolved.contextsPresent;
+			this.orderedIntegerDomain = resolved != null && (resolved.tag & TAG_ORDERED_INTEGER) != 0;
 		}
 
 		SourceSlice(LmdbAdjacencySourceRegistry registry, int sourceId, long sourceRef, long sourceOrdinal, long count,
@@ -222,7 +234,7 @@ final class LmdbAdjacencyRunCodec {
 			for (long from = 0; from < cursor.edgeCount; from += targetEdges) {
 				long count = Math.min(targetEdges, cursor.edgeCount - from);
 				result.add(new SourceSlice(catalog, handle, from, count, neighborAt(cursor, from),
-						contextAt(contexts, cursor, from), kind));
+						contextAt(contexts, cursor, from), kind, cursor));
 			}
 			return;
 		}
@@ -258,7 +270,7 @@ final class LmdbAdjacencyRunCodec {
 				long take = Math.min(targetEdges, count - from);
 				long ordinal = sourceOrdinal + from;
 				result.add(new SourceSlice(catalog, childHandle, ordinal, take, neighborAt(child, ordinal),
-						contextAt(contexts, child, ordinal), kind));
+						contextAt(contexts, child, ordinal), kind, child));
 			}
 		}
 	}
@@ -314,6 +326,153 @@ final class LmdbAdjacencyRunCodec {
 			this.sourceId = sourceId;
 			this.sourceRef = sourceRef;
 			this.kind = kind;
+		}
+	}
+
+	/**
+	 * Temporary proof of unchanged CSF ranges in one overlay run. Directory leaves are usually much shorter than a CSF
+	 * page. Merge consecutive leaves in both ordinal spaces before probing page coverage. If a row has more disjoint
+	 * slices than fit, fall back to the ordinary exact comparison.
+	 */
+	static final class BaseSlices {
+		private static final int STRIDE = 3;
+		private final Charge workspace;
+		private long[] ranges = new long[0];
+		private long reserved;
+
+		BaseSlices(Charge workspace) {
+			this.workspace = workspace;
+		}
+
+		private boolean grow() {
+			int capacity = (int) Math.min((Integer.MAX_VALUE - 8) / STRIDE, Math.max(1L, 2L * ranges.length / STRIDE));
+			if (capacity <= ranges.length / STRIDE) {
+				return false;
+			}
+			int words = capacity * STRIDE;
+			long bytes = LmdbPredicateLabelSynopsis.arrayBytes(words, Long.BYTES);
+			long before = workspace.bytes();
+			// The old and new arrays coexist during the copy. Reuse this peak capacity across rows.
+			if (!LmdbAdjacencyMemoryAccount.fitsHeap(bytes) || !workspace.adjustTo(Math.addExact(before, bytes))) {
+				return false;
+			}
+			try {
+				ranges = Arrays.copyOf(ranges, words);
+			} catch (RuntimeException | Error failure) {
+				workspace.adjustTo(before);
+				throw failure;
+			}
+			workspace.adjustTo(before - reserved + bytes);
+			reserved = bytes;
+			return true;
+		}
+
+		private int size;
+		private int position;
+		private long sourceCount;
+
+		void capture(RunCursor cursor, ImmutablePagedQuadCsfIndex source, long sourceRef) {
+			size = 0;
+			position = 0;
+			sourceCount = -1;
+			if (cursor.codec != CODEC_COMPOSITE || cursor.boundContext >= 0) {
+				return;
+			}
+			boolean complete = cursor.compositeVersion == PERSISTENT_COMPOSITE_VERSION
+					? collect(cursor, source, sourceRef, 0)
+					: collectFlat(cursor, source, sourceRef);
+			if (!complete) {
+				size = 0;
+			}
+		}
+
+		int rangeCount() {
+			return size / STRIDE;
+		}
+
+		private boolean collectFlat(RunCursor cursor, ImmutablePagedQuadCsfIndex source, long sourceRef) {
+			long leaves = Integer.toUnsignedLong(cursor.segment.get(LmdbAdjacencyArena.U32_LE, cursor.baseOffset + 4));
+			long start = 0;
+			for (long i = 0; i < leaves; i++) {
+				cursor.pollCancellation();
+				long at = cursor.baseOffset + COMPOSITE_HEADER_BYTES + COMPOSITE_ENTRY_BYTES * i;
+				if (cursor.segment.get(LmdbAdjacencyArena.U64_LE, at + 16) != start) {
+					throw new IllegalStateException("inconsistent composite leaf ordinal");
+				}
+				long count = cursor.segment.get(LmdbAdjacencyArena.U64_LE, at + 24);
+				RunCursor child = resolveCompositeChild(cursor, at);
+				if (child.codec == CODEC_PAGED_CSF && child.catalog.csfSource(child.arenaSlot) == source
+						&& child.catalog.unpackLocalRef(child.runHandle) == sourceRef
+						&& !append(cursor.segment.get(LmdbAdjacencyArena.U64_LE, at + 32), start, count)) {
+					return false;
+				}
+				start = Math.addExact(start, count);
+			}
+			if (start != cursor.edgeCount) {
+				throw new IllegalStateException("inconsistent composite edge count");
+			}
+			return true;
+		}
+
+		private boolean collect(RunCursor node, ImmutablePagedQuadCsfIndex source, long sourceRef, long start) {
+			node.pollCancellation();
+			long at = start;
+			int children = node.segment.get(LmdbAdjacencyArena.U32_LE, node.baseOffset + 4);
+			for (int i = 0; i < children; i++) {
+				PersistentChild child = persistentChild(node, i);
+				if (child.kind == PERSISTENT_CHILD_NODE) {
+					if (!collect(resolvePersistentChild(node, child), source, sourceRef, at)) {
+						return false;
+					}
+				} else if (child.kind == LEAF_CSF_SLICE && child.sourceRef == sourceRef
+						&& node.registry.csf(child.sourceId) == source) {
+					// Registries are local to a base generation. The same numeric ID and local row reference
+					// can denote a different row after a prefix fold. Require the pinned CSF object above.
+					if (sourceCount < 0) {
+						sourceCount = resolvePersistentChild(node, child).edgeCount;
+					}
+					if (child.sourceOrdinal < 0 || child.sourceOrdinal > sourceCount - child.count) {
+						throw new IllegalStateException("persistent leaf source slice is out of range");
+					}
+					if (!append(child.sourceOrdinal, at, child.count)) {
+						return false;
+					}
+				}
+				at = Math.addExact(at, child.count);
+			}
+			if (at - start != node.edgeCount) {
+				throw new IllegalStateException("persistent directory has inconsistent edge count");
+			}
+			return true;
+		}
+
+		boolean append(long oldStart, long newStart, long count) {
+			if (size > 0) {
+				long previousEnd = ranges[size - STRIDE + 1];
+				if (oldStart < previousEnd) {
+					return false;
+				}
+				if (oldStart == previousEnd && newStart - oldStart == ranges[size - 1]) {
+					ranges[size - STRIDE + 1] += count;
+					return true;
+				}
+			}
+			if (size == ranges.length && !grow()) {
+				return false;
+			}
+			ranges[size++] = oldStart;
+			ranges[size++] = oldStart + count;
+			ranges[size++] = newStart - oldStart;
+			return true;
+		}
+
+		long sharedOrdinal(long from, int length) {
+			while (position < size && ranges[position + 1] <= from) {
+				position += STRIDE;
+			}
+			return position < size && ranges[position] <= from && ranges[position + 1] - from >= length
+					? from + ranges[position + 2]
+					: -1;
 		}
 	}
 
@@ -401,6 +560,7 @@ final class LmdbAdjacencyRunCodec {
 			node.set(LmdbAdjacencyArena.U16_LE, at + 42, (short) 0);
 			node.set(LmdbAdjacencyArena.U32_LE, at + 44, 0);
 		}
+		registry.recordNodeSources(target, ref, children);
 		return ref;
 	}
 
@@ -640,11 +800,12 @@ final class LmdbAdjacencyRunCodec {
 		private final LmdbAdjacencyArenaSizingPlan sizingTarget;
 		private final PreparedRunBuilder preparedTarget;
 
-		private long[] neighbors = new long[16];
-		private long[] ordinals = new long[16];
+		private long[] neighbors;
+		private long[] ordinals;
 		private int count;
 
 		private long lastNeighbor;
+		private long distinctCount;
 		private long lastRawContext;
 		private boolean any;
 		private boolean anyContext;
@@ -655,11 +816,11 @@ final class LmdbAdjacencyRunCodec {
 		// chunked mode state
 		private boolean chunked;
 		private long chunkEdgeStart;
-		private long[] chunkFirstNeighbor = new long[16];
-		private long[] chunkFirstRawContext = new long[16];
-		private long[] chunkEdgeStarts = new long[16];
-		private long[] chunkEdgeCounts = new long[16];
-		private long[] chunkRefs = new long[16];
+		private long[] chunkFirstNeighbor;
+		private long[] chunkFirstRawContext;
+		private long[] chunkEdgeStarts;
+		private long[] chunkEdgeCounts;
+		private long[] chunkRefs;
 		private int chunkCount;
 
 		Encoder(ContextCatalog contexts, LmdbAdjacencyArena target) {
@@ -669,6 +830,14 @@ final class LmdbAdjacencyRunCodec {
 		private Encoder(ContextCatalog contexts, LmdbAdjacencyArena target,
 				LmdbAdjacencyArena.Partition partitionTarget, LmdbAdjacencyArenaSizingPlan sizingTarget,
 				PreparedRunBuilder preparedTarget) {
+			this(contexts, target, partitionTarget, sizingTarget, preparedTarget, 16);
+		}
+
+		private Encoder(ContextCatalog contexts, LmdbAdjacencyArena target,
+				LmdbAdjacencyArena.Partition partitionTarget, LmdbAdjacencyArenaSizingPlan sizingTarget,
+				PreparedRunBuilder preparedTarget, int expectedPairs) {
+			int capacity = Math.clamp(expectedPairs, 1, (int) BLOCK_FOR_MAX_EDGES);
+			neighbors = new long[capacity];
 			this.contexts = contexts;
 			this.target = target;
 			this.partitionTarget = partitionTarget;
@@ -708,6 +877,10 @@ final class LmdbAdjacencyRunCodec {
 			return result;
 		}
 
+		long distinctNeighborCount() {
+			return distinctCount;
+		}
+
 		void accept(long neighbor, long rawContext) {
 			if (any) {
 				int cmp = comparePairsUnsigned(lastNeighbor, lastRawContext, neighbor, rawContext);
@@ -725,10 +898,17 @@ final class LmdbAdjacencyRunCodec {
 					throw new IllegalArgumentException(
 							"raw context has no catalog ordinal: " + Long.toUnsignedString(rawContext));
 				}
-				anyContext = true;
+				if (!anyContext) {
+					// Earlier pairs all have ordinal zero, including a pending full chunk.
+					ordinals = new long[neighbors.length];
+					anyContext = true;
+				}
 			}
 			if (!ValueIds.isOrderedInteger(neighbor)) {
 				allOrderedInteger = false;
+			}
+			if (!any || lastNeighbor != neighbor) {
+				distinctCount++;
 			}
 			lastNeighbor = neighbor;
 			lastRawContext = rawContext;
@@ -748,27 +928,38 @@ final class LmdbAdjacencyRunCodec {
 			if (count == neighbors.length) {
 				int newLength = Math.multiplyExact(neighbors.length, 2);
 				neighbors = Arrays.copyOf(neighbors, newLength);
-				ordinals = Arrays.copyOf(ordinals, newLength);
+				if (anyContext) {
+					ordinals = Arrays.copyOf(ordinals, newLength);
+				}
 			}
 			neighbors[count] = neighbor;
-			ordinals[count] = ordinal;
+			if (anyContext) {
+				ordinals[count] = ordinal;
+			}
 			count++;
 		}
 
 		private void switchToChunked() {
 			chunked = true;
+			chunkFirstNeighbor = new long[16];
+			chunkFirstRawContext = new long[16];
+			chunkEdgeStarts = new long[16];
+			chunkEdgeCounts = new long[16];
+			chunkRefs = new long[16];
 			long[] bufferedNeighbors = neighbors;
 			long[] bufferedOrdinals = ordinals;
 			int buffered = count;
 			neighbors = new long[(int) CHUNK_TARGET_EDGES];
-			ordinals = new long[(int) CHUNK_TARGET_EDGES];
+			if (anyContext) {
+				ordinals = new long[(int) CHUNK_TARGET_EDGES];
+			}
 			count = 0;
 			chunkEdgeStart = 0;
 			for (int i = 0; i < buffered; i++) {
 				if (count >= CHUNK_TARGET_EDGES) {
 					closeChunk();
 				}
-				appendPair(bufferedNeighbors[i], bufferedOrdinals[i]);
+				appendPair(bufferedNeighbors[i], anyContext ? bufferedOrdinals[i] : 0);
 			}
 		}
 
@@ -780,7 +971,7 @@ final class LmdbAdjacencyRunCodec {
 				throw new IllegalStateException("chunk of " + count + " incidences encoded to " + chunkBytes
 						+ " bytes, above the " + CHUNK_TARGET_BYTES + "-byte target");
 			}
-			recordChunk(neighbors[0], ordinals[0], chunkEdgeStart, count, ref);
+			recordChunk(neighbors[0], anyContext ? ordinals[0] : 0, chunkEdgeStart, count, ref);
 			chunkEdgeStart += count;
 			count = 0;
 		}
@@ -1186,8 +1377,8 @@ final class LmdbAdjacencyRunCodec {
 		private static final int BULK_BUFFER_PAIRS = 1024;
 
 		private final RunCursor run = new RunCursor();
-		private final long[] bufferedNeighbors = new long[BULK_BUFFER_PAIRS];
-		private final long[] bufferedContexts = new long[BULK_BUFFER_PAIRS];
+		private long[] bufferedNeighbors;
+		private long[] bufferedContexts;
 		private ContextCatalog contexts;
 		private long ordinal;
 		private int bufferedIndex;
@@ -1224,9 +1415,14 @@ final class LmdbAdjacencyRunCodec {
 				readBlockPair();
 			} else if (run.codec == CODEC_COMPOSITE || run.codec == CODEC_PAGED_CSF) {
 				if (bufferedIndex == bufferedCount) {
-					bufferedCount = copy(contexts, run, ordinal,
-							(int) Math.min(BULK_BUFFER_PAIRS, run.edgeCount - ordinal), bufferedNeighbors, 0,
-							bufferedContexts, 0);
+					int requested = (int) Math.min(BULK_BUFFER_PAIRS, run.edgeCount - ordinal);
+					// Ordinary and block runs decode directly. Grow only for a bulk read and reuse across resets.
+					if (bufferedNeighbors == null || bufferedNeighbors.length < requested) {
+						int capacity = Math.max(16, Integer.highestOneBit(requested - 1) << 1);
+						bufferedNeighbors = new long[capacity];
+						bufferedContexts = new long[capacity];
+					}
+					bufferedCount = copy(contexts, run, ordinal, requested, bufferedNeighbors, 0, bufferedContexts, 0);
 					bufferedIndex = 0;
 					if (bufferedCount == 0) {
 						throw new IllegalStateException("bulk pair cursor made no progress");
@@ -2320,7 +2516,7 @@ final class LmdbAdjacencyRunCodec {
 		return resolved;
 	}
 
-	private static void resolvePersistentSource(LmdbAdjacencySourceRegistry registry, int sourceId, long sourceRef,
+	static void resolvePersistentSource(LmdbAdjacencySourceRegistry registry, int sourceId, long sourceRef,
 			int kind, RunCursor target) {
 		resolvePersistentSource(registry, sourceId, sourceRef, kind, target, -1L);
 	}
