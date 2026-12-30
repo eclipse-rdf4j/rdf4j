@@ -1137,6 +1137,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private int b = BEFORE_START;
 		private int previous = -1;
 		private int size;
+		private boolean mixed;
 
 		SmallWindows(String needle) {
 			this.needle = needle;
@@ -1147,6 +1148,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				int c = needle.codePointAt(offset);
 				offset += Character.charCount(c);
 				int last = folded(c);
+				mixed |= c >= 128 && last < 0;
 				int position = foldedPosition(a, b, last);
 				size = position < 0 ? -1 : copyList(position, null);
 				if (size < 0 && compatible) {
@@ -1216,6 +1218,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (lists.bound == 0) {
 			return new long[0];
 		}
+		if (windows.mixed && cheaperMixedWindow(needle, lists, null) != null) {
+			return null; // Leave the selected stream to the cancellable batch opener.
+		}
 		long[] result = new long[lists.first];
 		long[] next = lists.scratch == 0 ? null : new long[lists.scratch];
 		int size = -1;
@@ -1273,6 +1278,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		Posting[] large = new Posting[4];
 		var selected = sealedAnchors(needle, large);
 		int anchors = selected.count();
+		if (selected.mixed() && mixedRegions != null && mixedRegions.unicode()) {
+			var small = smallLists(new SmallWindows(needle));
+			if (small != null && digitProbe(needle, small) == null) {
+				var mixed = cheaperMixedWindow(needle, small, checkpoint);
+				if (mixed != null) {
+					return LmdbPostingTelemetry.profileChoice(mixed.selection().open(visible));
+				}
+			}
+		}
 		// Preserve the precedence of a longer anchor when the only previous driver was extended.
 		if (anchors < 2 || large[0].extended()) {
 			// Match profile() before considering an unpriced repair. The caller can
@@ -1491,17 +1505,34 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				: null;
 	}
 
+	private LmdbLexicalAnchors.PricedWindow cheaperMixedWindow(String needle, SmallLists lists, Runnable checkpoint) {
+		// Intersecting several small arrays can already eliminate most candidates. Compete
+		// only with one broad list, never an empty proof or a cheap inline posting.
+		if (lists.scratch != 0 || lists.bound <= LIMIT || mixedRegions == null || !mixedRegions.unicode()) {
+			return null;
+		}
+		var window = mixedRegions.cheaperWindow(needle, checkpoint, lists.bound, Long.MAX_VALUE, Long.MAX_VALUE);
+		if (window == null) {
+			return null;
+		}
+		// A coarse price for avoiding a root lookup and dictionary verification. Allow
+		// at most one 4 KiB page of word operations per avoided ID, including segment reads.
+		var price = window.profile();
+		long saved = lists.bound - price.maximumIds();
+		return price.searchSteps() + price.minimumReads() <= saved * (4096 / Long.BYTES) ? window : null;
+	}
+
 	private LmdbLexicalAnchors.PricedWindow cheaperMixedIntersection(String needle, Posting[] lists, Selected selected,
 			Runnable checkpoint) {
 		if (!selected.mixed() || mixedRegions == null || !mixedRegions.unicode() || selected.optional() != null
 				|| lists[selected.count() - 1].extended() || lists[0].entries() <= POSTING_LIMIT) {
 			return null;
 		}
-		// A folded intersection omits unconfigured letters (e.g. the ø in Tromsø).
-		// Price only complete alternatives, budgeting at most one batch of IDs,
-		// one batch of reads and one binary search per ID even for a full drain.
-		return mixedRegions.cheaperWindow(needle, checkpoint, POSTING_LIMIT + 1L, POSTING_LIMIT,
-				POSTING_LIMIT * (long) searchDepth(POSTING_LIMIT));
+		// Keep the mixed result within one batch. Its directory walk competes with
+		// the full folded intersection, including repeated searches of peer lists.
+		var folded = foldedProfile(lists, selected);
+		return mixedRegions.cheaperWindow(needle, checkpoint, POSTING_LIMIT + 1L, folded.minimumReads(),
+				folded.searchSteps() + folded.sortUnits());
 	}
 
 	private LmdbLexicalAnchors.PricedWindow cheaperWindow(String needle, Posting driver, Runnable checkpoint) {
@@ -1739,6 +1770,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return new LexicalPostingProfile(n, 0, n + other, sortUnits(n) + sortUnits(other), 0);
 		}
 		if (lists != null) {
+			if (windows.mixed) {
+				var mixed = cheaperMixedWindow(needle, lists, null);
+				if (mixed != null) {
+					return mixed.profile();
+				}
+			}
 			int gaps = -1;
 			if (lists.first > LIMIT && lists.scratch == 0 && windows.positions[0] < wildcardBase) {
 				int position = windows.positions[0];
