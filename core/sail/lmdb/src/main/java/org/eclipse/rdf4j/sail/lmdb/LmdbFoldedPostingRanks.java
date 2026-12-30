@@ -38,6 +38,12 @@ final class LmdbFoldedPostingRanks {
 		shifts = new int[count];
 	}
 
+	// Each stored membership change contributes either +1 or -1. A net
+	// displacement of -used proves that no new ID needs representation.
+	boolean onlyRemovalsFrom(LmdbCompactLiteralPostings original, long keys) {
+		return owner == original && shift == -used && owner.rootCount() - used == keys;
+	}
+
 	long rank(long id) {
 		int at = Arrays.binarySearch(edited, 0, used, id ^ Long.MIN_VALUE);
 		if (at >= 0) {

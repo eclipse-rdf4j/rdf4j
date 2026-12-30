@@ -47,20 +47,27 @@ class LmdbHybridSharedOwnerTest {
 	@ValueSource(booleans = { false, true })
 	void untouchedSiblingRetainsCompactPostingsAfterRepresentativeLosesLiteral(boolean replay, @TempDir File directory)
 			throws Exception {
-		verifyFold(replay, directory, false);
+		verifyFold(replay, directory, false, false);
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void borrowerRetainsIndependentRanksAfterLosingLiteral(boolean replay, @TempDir File directory)
 			throws Exception {
-		verifyFold(replay, directory, true);
+		verifyFold(replay, directory, true, false);
 	}
 
-	private static void verifyFold(boolean replay, File directory, boolean editBorrower) throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void divergentTombstonesRetainOnePostingPayload(boolean replay, @TempDir File directory) throws Exception {
+		verifyFold(replay, directory, false, true);
+	}
+
+	private static void verifyFold(boolean replay, File directory, boolean editBorrower, boolean editBoth)
+			throws Exception {
 		seed(directory);
 		var image = directory.toPath().resolve("adjacency.snapshot");
-		IRI representative = RDF.VALUE;
+		IRI editedPredicate = RDF.VALUE;
 		IRI sibling = RDF.FIRST;
 		for (int open = 0; open < 2; open++) {
 			var store = new LmdbStore(directory,
@@ -81,27 +88,32 @@ class LmdbHybridSharedOwnerTest {
 					boolean firstIsOwner = base.bindPredicate(values.getId(RDF.FIRST)) < base
 							.bindPredicate(values.getId(RDF.VALUE));
 					if (firstIsOwner != editBorrower) {
-						representative = RDF.FIRST;
+						editedPredicate = RDF.FIRST;
 						sibling = RDF.VALUE;
 					}
 				}
-				long changed = base.bindPredicate(values.getId(representative));
-				long untouched = base.bindPredicate(values.getId(sibling));
-				var control = LmdbLexicalChanges.postings(base.eager(untouched, PLANE_INCOMING_EXPLICIT));
+				long changed = base.bindPredicate(values.getId(editedPredicate));
+				long siblingOrdinal = base.bindPredicate(values.getId(sibling));
+				var control = LmdbLexicalChanges.postings(base.eager(siblingOrdinal, PLANE_INCOMING_EXPLICIT));
 				if (open == 0) {
 					var source = LmdbLexicalChanges.postings(base.eager(changed, PLANE_INCOMING_EXPLICIT));
 					assertThat(source.hasCompactPostings()).isTrue();
 					assertThat(source).isSameAs(control);
-					assertThat(base.eager(Math.max(changed, untouched), PLANE_INCOMING_EXPLICIT).postingOrigin())
-							.isEqualTo(Math.min(changed, untouched) * 4 + PLANE_INCOMING_EXPLICIT);
+					assertThat(base.eager(Math.max(changed, siblingOrdinal), PLANE_INCOMING_EXPLICIT).postingOrigin())
+							.isEqualTo(Math.min(changed, siblingOrdinal) * 4 + PLANE_INCOMING_EXPLICIT);
 					long removed = values.getId(REMOVED);
 					assertThat(ValueIds.isLiteralReference(removed)).isTrue();
-					checkRows(writer, representative, true, REMOVED, SURVIVOR);
-					checkRows(writer, sibling, true, REMOVED, SURVIVOR);
+					checkRows(writer, editedPredicate, REMOVED, SURVIVOR);
+					checkRows(writer, sibling, REMOVED, SURVIVOR);
 					long revision = base.baseRevision();
 					direct.eagerFoldingForTest(false);
 					// One removal fills half the 66-byte journal, forcing a new image at the fold.
-					writer.remove(RDF.LIST, representative, REMOVED);
+					writer.begin();
+					writer.remove(RDF.LIST, editedPredicate, REMOVED);
+					if (editBoth) {
+						writer.remove(RDF.BAG, sibling, SURVIVOR);
+					}
+					writer.commit();
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					direct.consolidateNowForTest();
 					var folded = direct.publishedStateForTest().base();
@@ -111,10 +123,9 @@ class LmdbHybridSharedOwnerTest {
 					assertThat(plane.changes).isNotNull();
 					assertThat(plane.changes.contains(removed)).isTrue();
 					assertThat(LmdbLexicalChanges.postings(plane)).isSameAs(source);
-					assertThat(LmdbLexicalChanges.postings(folded.eager(untouched, PLANE_INCOMING_EXPLICIT)))
+					assertThat(LmdbLexicalChanges.postings(folded.eager(siblingOrdinal, PLANE_INCOMING_EXPLICIT)))
 							.isSameAs(control);
-					checkRows(writer, representative, false, SURVIVOR);
-					checkRows(writer, sibling, true, REMOVED, SURVIVOR);
+					checkFoldedRows(writer, editedPredicate, sibling, editBoth);
 					assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
 							.isTrue();
 					if (replay) {
@@ -126,11 +137,20 @@ class LmdbHybridSharedOwnerTest {
 					assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
 					assertThat(base.lexicalDiagnostics().contains("+replay")).isEqualTo(replay);
 					assertThat(writer.hasStatement(RDF.ALT, RDF.REST, SURVIVOR, false)).isEqualTo(replay);
-					checkRows(writer, representative, false, SURVIVOR);
-					checkRows(writer, sibling, true, REMOVED, SURVIVOR);
+					checkFoldedRows(writer, editedPredicate, sibling, editBoth);
 					assertThat(control.hasCompactPostings()).isTrue();
+					if (editBoth) {
+						var owner = base.eager(changed, PLANE_INCOMING_EXPLICIT);
+						var borrower = base.eager(siblingOrdinal, PLANE_INCOMING_EXPLICIT);
+						assertThat(borrower.foldedRanks).isNotNull().isNotSameAs(owner.foldedRanks);
+						assertThat(borrower.foldedRanks.rank(values.getId(SURVIVOR))).isNegative();
+						assertThat(borrower.foldedRanks.rank(values.getId(REMOVED))).isNotNegative();
+						assertThat(LmdbLexicalChanges.postings(owner).compactPostings())
+								.as("historical posting payload")
+								.isSameAs(control.compactPostings());
+					}
 					try (var pin = direct.acquire(base.baseRevision());
-							var view = direct.adjacency(pin, values.getId(representative), false, true)) {
+							var view = direct.adjacency(pin, values.getId(editedPredicate), false, true)) {
 						var lookup = LmdbLiteralPostingLookup.borrow(view);
 						assertThat(lookup).as("restored rank lookup for edited predicate").isNotNull();
 						long removed = values.getId(REMOVED);
@@ -149,7 +169,17 @@ class LmdbHybridSharedOwnerTest {
 		}
 	}
 
-	private static void checkRows(RepositoryConnection writer, IRI predicate, boolean requirePosting,
+	private static void checkFoldedRows(RepositoryConnection writer, IRI editedPredicate, IRI sibling,
+			boolean editBoth) {
+		checkRows(writer, editedPredicate, SURVIVOR);
+		if (editBoth) {
+			checkRows(writer, sibling, REMOVED);
+		} else {
+			checkRows(writer, sibling, REMOVED, SURVIVOR);
+		}
+	}
+
+	private static void checkRows(RepositoryConnection writer, IRI predicate,
 			Literal... expected) {
 		var query = (SailTupleQuery) writer.prepareTupleQuery(
 				"SELECT ?o WHERE { ?s <" + predicate + "> ?o FILTER(CONTAINS(STR(?o), 'helmet')) }");
@@ -159,14 +189,12 @@ class LmdbHybridSharedOwnerTest {
 		try (var result = query.evaluate()) {
 			assertThat(result.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(expected);
 		}
-		if (requirePosting) {
-			var execution = query.explain(Explanation.Level.Telemetry);
-			assertThat(execution.toString()).as(predicate.stringValue())
-					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
-			var metrics = execution.toGenericPlanNode();
-			assertThat(metrics.getLongMetricActual("lexicalProbeRootsActual")).isEqualTo(expected.length);
-			assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(expected.length);
-		}
+		var execution = query.explain(Explanation.Level.Telemetry);
+		assertThat(execution.toString()).as(predicate.stringValue())
+				.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+		var metrics = execution.toGenericPlanNode();
+		assertThat(metrics.getLongMetricActual("lexicalProbeRootsActual")).isEqualTo(expected.length);
+		assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(expected.length);
 	}
 
 	private static void seed(File directory) {

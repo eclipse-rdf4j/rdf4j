@@ -220,13 +220,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		var lender = planes[source];
 		boolean shared = lender != null && LmdbLexicalChanges.postings(lender) == owner;
 		if (base == null || base.baseRevision() == 0 || !owner.hasCompactPostings()
-				|| shared && (lender.changes == null || canLendCompact(base, source, lender, owner))) {
+				|| shared && (lender.changes == null || canLendCompact(base, source, lender, owner, planes[slot]))) {
 			return shared ? source : slot;
 		}
 		for (int i = source + 4; i < slot; i += 4) {
 			var sibling = planes[i];
 			if (sibling != null && LmdbLexicalChanges.postings(sibling) == owner
-					&& (sibling.changes == null || canLendCompact(base, i, sibling, owner))) {
+					&& (sibling.changes == null || canLendCompact(base, i, sibling, owner, planes[slot]))) {
 				return i;
 			}
 		}
@@ -399,10 +399,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private static boolean canLendCompact(LmdbInMemoryAdjacencyIndex base, int slot, Plane plane,
-			LmdbCharacterSummary owner) {
+			LmdbCharacterSummary owner, Plane borrower) {
+		if (plane.known != plane.pages) {
+			return false;
+		}
 		var domain = base.keyDomain(slot / 4, slot % 4);
-		return plane.known == plane.pages
-				&& owner.compactPostings().coversDomain(domain.keyCount(), plane.changes.exceptionCount())
+		// Two corrected planes retain the same historical candidate payload. Each
+		// serializes its own exceptions and neither uses the other's live weights.
+		// Prove a subset without rescanning the lender for each borrower. The
+		// companion writer still verifies the complete domain once at emission.
+		var compact = owner.compactPostings();
+		if (borrower.changes != null && !plane.changes.derived() && !borrower.changes.derived()
+				&& plane.foldedRanks != null && plane.foldedRanks.onlyRemovalsFrom(compact, domain.keyCount())
+				&& LmdbCompactLiteralPostings.supportsDomain(domain.keyCount())
+				&& compact.coversDomain(compact.rootCount(), 0)) {
+			return true;
+		}
+		return compact.coversDomain(domain.keyCount(), plane.changes.exceptionCount())
 				&& plane.changes.coversExceptions(domain, base.csfBase().quadCount(slot / 4, slot % 4), true);
 	}
 
