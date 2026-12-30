@@ -729,6 +729,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				case LmdbNativePagePredicate.Endpoint edge -> edge.field() == NativeAdjacency.GroupField.PREFIX
 						? "lexicalGroupPrefixSkippedPagesActual"
 						: "lexicalGroupSuffixSkippedPagesActual";
+				case LmdbNativePagePredicate.Combined both when both.languageUnion() ->
+					"lexicalGroupLanguageSkippedPagesActual";
 				case LmdbNativePagePredicate.Combined both -> both.and()
 						? "lexicalGroupIntersectionSkippedPagesActual"
 						: "lexicalGroupUnionSkippedPagesActual";

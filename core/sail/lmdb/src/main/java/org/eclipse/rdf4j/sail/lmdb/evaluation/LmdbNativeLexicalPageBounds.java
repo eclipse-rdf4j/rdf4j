@@ -784,7 +784,11 @@ final class LmdbNativeLexicalPageBounds {
 		} else {
 			compound = null;
 		}
-		var languages = predicate == null && !bySubject ? LmdbNativePagePredicate.languages(input.filter, slot) : null;
+		// A language union can now reject pages, but a complete histogram still avoids the scan.
+		var languages = !bySubject && (predicate == null
+				|| predicate.test() instanceof LmdbNativePagePredicate.Combined both && both.languageUnion())
+						? LmdbNativePagePredicate.languages(input.filter, slot)
+						: null;
 		var filter = !bySubject && compound == null && languages == null
 				? LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter), slot)
 				: null;
@@ -923,7 +927,7 @@ final class LmdbNativeLexicalPageBounds {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageCountsActual", 1);
 						return BigInteger.valueOf(hits);
 					}
-					if (exact == null) {
+					if (predicate == null) {
 						return null;
 					}
 				}

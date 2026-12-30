@@ -76,6 +76,11 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 	}
 
 	record Combined(Test left, Test right, boolean and) implements Test {
+		boolean languageUnion() {
+			return !and && (left instanceof Language || left instanceof Combined a && a.languageUnion())
+					&& (right instanceof Language || right instanceof Combined b && b.languageUnion());
+		}
+
 		@Override
 		public int evaluate(long[] bounds, AdjacencyPageCursor page) {
 			int x = left.evaluate(bounds, page);

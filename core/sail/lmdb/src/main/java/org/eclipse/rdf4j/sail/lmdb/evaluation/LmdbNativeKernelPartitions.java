@@ -1054,6 +1054,11 @@ final class LmdbNativeKernelPartitions {
 	}
 
 	static boolean integerShardFilter(LmdbNativeKernelLowering.Lowered lowered, boolean requireReduction) {
+		return pageFilter(lowered, requireReduction, null);
+	}
+
+	static boolean pageFilter(LmdbNativeKernelLowering.Lowered lowered, boolean requireReduction,
+			NativeLmdbQuerySource.NativeAdjacency view) {
 		var root = LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline);
 		var schedule = root == null ? null : lowered.kernel.producerSchedules.forNode(root);
 		var site = schedule == null ? null : schedule.pageSite(lowered.kernel);
@@ -1070,7 +1075,8 @@ final class LmdbNativeKernelPartitions {
 			return false;
 		}
 		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
-		return predicate != null && predicate.test() instanceof LmdbNativePagePredicate.IntegerTest;
+		return predicate != null && (predicate.test() instanceof LmdbNativePagePredicate.IntegerTest
+				|| view != null && predicate.test().groupProbe(view) != null);
 	}
 
 	static ConcurrentLinkedQueue<long[]> pageRanges(int index, NativeLmdbQuerySource.NativeAdjacency view,

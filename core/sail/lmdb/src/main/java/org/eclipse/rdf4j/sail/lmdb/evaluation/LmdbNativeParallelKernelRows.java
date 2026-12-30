@@ -542,14 +542,7 @@ final class LmdbNativeParallelKernelRows {
 				}
 				if (rootScan < 0 && composedWork == null) {
 					var view = rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency];
-					if (view != null && hashBytesPerWorker == 0L && unrestrictedRows(row, emit)
-							&& !bindings.adjacencies[rootAdjacency].bySubject
-							&& LmdbNativeKernelPartitions.integerShardFilter(lowered, false)) {
-						ranges = LmdbNativeKernelPartitions.pageRanges(rootAdjacency, view, threads,
-								rangesPerWorker(false));
-						pageWindows = ranges != null;
-					}
-					if (!pageWindows && view != null && shared == null && subquery == null
+					if (view != null && shared == null && subquery == null
 							&& unrestrictedRows(row, emit)
 							&& !bindings.adjacencies[rootAdjacency].bySubject) {
 						shared = LmdbNativeKernelHooks.sharedIncomingKeys(lowered, rootAdjacency, view, row, hashBytes);
@@ -571,6 +564,14 @@ final class LmdbNativeParallelKernelRows {
 							// Physical prefix counts do not describe the selected root sequence.
 							view = null;
 						}
+					}
+					// Preserve page coordinates for group proofs only after offering the shared posting driver.
+					if (view != null && shared == null && subquery == null && hashBytesPerWorker == 0L
+							&& unrestrictedRows(row, emit) && !bindings.adjacencies[rootAdjacency].bySubject
+							&& LmdbNativeKernelPartitions.pageFilter(lowered, false, view)) {
+						ranges = LmdbNativeKernelPartitions.pageRanges(rootAdjacency, view, threads,
+								rangesPerWorker(false));
+						pageWindows = ranges != null;
 					}
 					if (!pageWindows) {
 						// A short posting should not rebuild the same hash table for each tiny window.

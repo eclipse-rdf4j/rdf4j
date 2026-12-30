@@ -44,6 +44,12 @@ class LmdbPageGroupMaskTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void languageMembershipChecksEveryAlternativeInBothTiers(@TempDir File dir) throws Exception {
+		check(dir, "Language", "LANG(?o) IN ('zz', 'fr-ca', 'zz')", "fr-ca", true);
+	}
+
+	@Test
 	void datatypeRejectsMixedGroupButKeepsShortTail(@TempDir File dir) throws Exception {
 		check(dir, "Datatype", "DATATYPE(?o) = <http://www.w3.org/2001/XMLSchema#string>");
 	}
@@ -175,7 +181,8 @@ class LmdbPageGroupMaskTest {
 					var execution = query.explain(Explanation.Level.Telemetry);
 					assertThat(execution.toString()).contains("direction=object-to-subject");
 					var metrics = execution.toGenericPlanNode();
-					assertThat(metrics.getLongMetricActual("lexicalGroup" + field + "SkippedPagesActual"))
+					assertThat(MappedPostingFixture.work(metrics, "lexicalGroup" + field + "SkippedPagesActual"))
+							.as("strategy %s, open %s, %s", strategy, open, execution)
 							.isEqualTo(skipped);
 					if (strategy != null) {
 						assertThat(metrics.getStringMetricActual("nativeExecutionPath")).isEqualTo(strategy);

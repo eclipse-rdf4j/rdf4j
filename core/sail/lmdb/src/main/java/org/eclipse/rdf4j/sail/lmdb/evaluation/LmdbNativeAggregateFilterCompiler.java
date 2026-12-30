@@ -511,6 +511,12 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			// synthetic id against a real store id; the generic path materializes values instead
 			return compileSemanticBoolean(expr);
 		}
+		if (expr instanceof ListMemberOperator list) {
+			var alternatives = languageAlternatives(list);
+			if (alternatives != null) {
+				return compileBoolean(alternatives, assuredMask);
+			}
+		}
 		if (expr instanceof Compare) {
 			NativeBooleanFilter comparison = compileCompare((Compare) expr, assuredMask);
 			if (comparison != null) {
@@ -771,6 +777,29 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		return new NativeValueOutcomeBooleanFilter(descriptor.prepare(
 				() -> compileSemanticValue(strategy, descriptor.pinnedExpr(), slotAwareContext())),
 				reads, constantMembership(expr), membership);
+	}
+
+	// A short, constant LANG list has the same FILTER truth table as the disjunction of its
+	// equalities. Keep dynamic operands, non-strings and long lists on the semantic evaluator.
+	private static ValueExpr languageAlternatives(ListMemberOperator list) {
+		var args = list.getArguments();
+		if (args.size() < 2 || args.size() > 9 || !(args.getFirst() instanceof Lang lang)
+				|| !(lang.getArg() instanceof Var var) || var.hasValue()) {
+			return null;
+		}
+		var seen = new HashSet<String>();
+		ValueExpr result = null;
+		for (int i = 1; i < args.size(); i++) {
+			var label = LmdbNativeScalarExpressionCompiler.simpleStringConstant(args.get(i));
+			if (label == null) {
+				return null;
+			}
+			if (seen.add(label)) {
+				var equal = new Compare(lang.clone(), args.get(i).clone(), Compare.CompareOp.EQ);
+				result = result == null ? equal : new Or(result, equal);
+			}
+		}
+		return result;
 	}
 
 	private NativeValueOutcomeBooleanFilter.ConstantMembership constantMembership(ValueExpr expr) {
