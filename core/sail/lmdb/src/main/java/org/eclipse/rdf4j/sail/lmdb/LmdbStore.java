@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -21,9 +22,11 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -48,6 +51,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolverClient;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategyFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator;
@@ -63,8 +68,11 @@ import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.base.SnapshotSailStore;
 import org.eclipse.rdf4j.sail.helpers.AbstractNotifyingSail;
 import org.eclipse.rdf4j.sail.helpers.DirectoryLockManager;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
+import org.lwjgl.util.lmdb.MDBEnvInfo;
 import org.lwjgl.util.lmdb.MDBStat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -90,6 +98,75 @@ public class LmdbStore extends AbstractNotifyingSail
 	static final int VERSION = LmdbStoreFormat.CURRENT_VERSION;
 	static final String CORE_LITERAL_REFERENCE_MARKER_FILE = "lmdbrdf.ver";
 	static final String CORE_LITERAL_REFERENCE_MARKER = "rdf4j-lmdb-core-literal-reference-v1\n";
+
+	/**
+	 * Active index orders and sizes for one environment. File bytes are the logical length of data.mdb, allocated bytes
+	 * include reusable pages through LMDB's last page, and map bytes are address-space capacity.
+	 */
+	@Experimental
+	public record EnvironmentStatus(List<String> indexes, long dataFileBytes, long allocatedBytes, long mapBytes) {
+		public EnvironmentStatus {
+			indexes = List.copyOf(indexes);
+		}
+
+		static EnvironmentStatus from(List<TripleIndex> indexes, File directory, MDBEnvInfo info, int pageSize)
+				throws IOException {
+			return new EnvironmentStatus(indexes.stream().map(index -> new String(index.getFieldSeq())).toList(),
+					Files.size(directory.toPath().resolve("data.mdb")),
+					Math.multiplyExact(info.me_last_pgno() + 1, pageSize), info.me_mapsize());
+		}
+	}
+
+	/**
+	 * Direct index diagnostics. Memory figures are accounting charges, including reservations, not process RSS. A
+	 * current index may still decline a query because of coverage, mode or transaction visibility.
+	 */
+	@Experimental
+	public record DirectAdjacencyStatus(DirectAdjacencyMode mode, DirectAdjacencyCoverage coverage, String state,
+			boolean current, long baseRevision, long appliedRevision, long currentDataRevision, long overlayGenerations,
+			long totalChargedBytes, long highWaterBytes, long effectiveMaxBytes, long lookupHits, String reason) {
+	}
+
+	/**
+	 * Detached observations sampled independently during the call. An empty directAdjacency means the index is
+	 * disabled.
+	 */
+	@Experimental
+	public record Status(EnvironmentStatus triples, EnvironmentStatus values, long explicitStatements,
+			long inferredStatements, Optional<DirectAdjacencyStatus> directAdjacency) {
+		/** Combined logical lengths of the two data files, excluding locks, auxiliary files and temporary files. */
+		public long dataFileBytes() {
+			return triples.dataFileBytes() + values.dataFileBytes();
+		}
+
+		/** Explicit and inferred records counted once each, independent of secondary indexes. */
+		public long statementCount() {
+			return explicitStatements + inferredStatements;
+		}
+	}
+
+	/**
+	 * Returns storage and adjacency diagnostics for an initialized store using metadata and counters. The work is
+	 * independent of the number of statements, dictionary records and overlay generations.
+	 */
+	@Experimental
+	public Status getStatus() {
+		initializationLock.readLock().lock();
+		try {
+			if (!isInitialized()) {
+				throw new IllegalStateException("LMDB store is not initialized");
+			}
+			LmdbSailStore store = initializedBackingStore();
+			var values = store.valueStore().status();
+			var triples = store.getTripleStore().status();
+			return new Status(triples.environment(), values, triples.explicit(), triples.inferred(),
+					Optional.ofNullable(store.directAdjacencyStore()).map(LmdbDirectAdjacencyStore::status));
+		} catch (IOException failure) {
+			throw new SailException("Unable to read LMDB status", failure);
+		} finally {
+			initializationLock.readLock().unlock();
+		}
+	}
 
 	/**
 	 * A detached snapshot of the native LMDB statistics for the databases in the value and triple environments.
@@ -140,6 +217,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	private SailStore store;
 
 	private LmdbSailStore backingStore;
+	private volatile LmdbQueryWarmup queryWarmup;
 	private boolean offlineMaintenance;
 	private PreparedBulkStore.Snapshot preparedBulkSnapshot;
 	private LmdbBackupServiceImpl backupService;
@@ -300,8 +378,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	public synchronized boolean isNativeQueryEngineEnabled() {
 		boolean nativeFactory = explicitEvalStratFactory == null ? nativeEvaluationEnabled
 				: explicitEvalStratFactory instanceof LmdbNativeEvaluationStrategyFactory;
-		return nativeFactory && Boolean.parseBoolean(
-				System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true"));
+		return nativeFactory && LmdbRuntimeProperties.liveNativeQueryEngineEnabled();
 	}
 
 	/** Returns the configured asyncValueCleanup setting. */
@@ -471,6 +548,10 @@ public class LmdbStore extends AbstractNotifyingSail
 		LmdbSailStore current = backingStore;
 		if (!offlineMaintenance && isInitialized() && current != null) {
 			current.startBackgroundMaintenanceAfterInitialization();
+			LmdbQueryWarmup warmup = queryWarmup;
+			if (warmup != null) {
+				warmup.startOnce();
+			}
 		}
 	}
 
@@ -479,18 +560,34 @@ public class LmdbStore extends AbstractNotifyingSail
 		logger.debug("Initializing LmdbStore...");
 		config.validate();
 
-		// Check initialization parameters
 		File dataDir = getDataDir();
-
-		if (dataDir == null) {
+		if (dataDir != null) {
+			initializeStore(dataDir);
+			return;
+		}
+		try {
+			dataDir = Files.createTempDirectory("rdf4j-lmdb-tmp").toFile();
+		} catch (IOException failure) {
+			throw new SailException("Temp data dir could not be created", failure);
+		}
+		try {
+			setDataDir(dataDir);
+			isTmpDatadir = true;
+			initializeStore(dataDir);
+		} catch (RuntimeException | Error failure) {
+			// AbstractSail skips shutDownInternal when initialization did not complete.
 			try {
-				setDataDir(Files.createTempDirectory("rdf4j-lmdb-tmp").toFile());
-				isTmpDatadir = true;
-			} catch (IOException ioe) {
-				throw new SailException("Temp data dir could not be created");
+				deleteTemporaryDirectory(dataDir);
+			} catch (IOException | RuntimeException cleanupFailure) {
+				failure.addSuppressed(cleanupFailure);
 			}
-			dataDir = getDataDir();
-		} else if (!dataDir.exists()) {
+			setDataDir(null);
+			throw failure;
+		}
+	}
+
+	private void initializeStore(File dataDir) throws SailException {
+		if (!dataDir.exists()) {
 			boolean success = dataDir.mkdirs();
 			if (!success) {
 				throw new SailException("Unable to create data directory: " + dataDir);
@@ -527,7 +624,7 @@ public class LmdbStore extends AbstractNotifyingSail
 					: PreparedBulkStore.read(dataDir.toPath(), properties, config);
 			properties.preparedBulkStore = preparedBulkSnapshot;
 			if (preparedBulkSnapshot == null) {
-				LegacyStoreDiscovery.discover(dataDir, properties);
+				LegacyStoreDiscovery.discover(dataDir, properties, config);
 			}
 			format = loadedFormat != null ? loadedFormat : LmdbStoreFormat.resolve(dataDir, properties, config);
 			if (!properties.isLoaded() && !properties.hasNativeGeneration()) {
@@ -577,6 +674,17 @@ public class LmdbStore extends AbstractNotifyingSail
 					}
 				}
 			};
+
+			if (!offlineMaintenance && isNativeQueryEngineEnabled()) {
+				// Discover providers once during repository startup. Query preparation still pins the
+				// current functions, including registrations made after this store was opened.
+				FunctionRegistry.getInstance();
+				TupleFunctionRegistry.getInstance();
+				if (backingStore.directAdjacencyStore() != null && config.getDirectAdjacencyBuildOnStart()
+						&& explicitEvalStratFactory == null) {
+					queryWarmup = new LmdbQueryWarmup(this::openWarmupConnection);
+				}
+			}
 		} catch (Throwable e) {
 			// LmdbStore initialization failed, release any allocated files
 			try {
@@ -652,23 +760,23 @@ public class LmdbStore extends AbstractNotifyingSail
 			}
 		}
 
-		if (isTmpDatadir) {
-			File dataDir = getDataDir();
-			if (dataDir != null) {
-				try {
-					try (Stream<Path> walk = Files.walk(dataDir.toPath())) {
-						walk
-								.map(Path::toFile)
-								.sorted(Comparator.reverseOrder()) // delete files before directory
-								.forEach(File::delete);
-					}
-
-				} catch (IOException ioe) {
-					logger.error("Could not delete temp file " + dataDir);
-				}
+		File dataDir = getDataDir();
+		if (isTmpDatadir && dataDir != null) {
+			try {
+				deleteTemporaryDirectory(dataDir);
+			} catch (IOException | UncheckedIOException failure) {
+				logger.error("Could not delete temporary data directory " + dataDir, failure);
 			}
 		}
 		logger.debug("LmdbStore shut down");
+	}
+
+	private static void deleteTemporaryDirectory(File directory) throws IOException {
+		try (Stream<Path> paths = Files.walk(directory.toPath())) {
+			for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+				Files.deleteIfExists(path);
+			}
+		}
 	}
 
 	@Override
@@ -680,12 +788,37 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 	}
 
+	// Store-wide view counters include the warm-up's explicit and inferred datasets. Callers that
+	// need a quiescent baseline can wait separately from adjacency readiness.
+	boolean awaitQueryWarmup(Duration timeout) throws InterruptedException {
+		LmdbQueryWarmup warmup = queryWarmup;
+		return warmup == null || warmup.join(timeout);
+	}
+
+	// getConnection() normally auto-initializes a closed store. Admit this worker only in the
+	// generation that created it, without waiting behind a shutdown holding the write lock.
+	private NotifyingSailConnection openWarmupConnection() {
+		if (!initializationLock.readLock().tryLock()) {
+			return null;
+		}
+		try {
+			return isInitialized() && queryWarmup == Thread.currentThread() ? getConnection() : null;
+		} finally {
+			initializationLock.readLock().unlock();
+		}
+	}
+
 	@Override
 	protected void prepareForShutdown() throws SailException {
 		// Failure must precede the AbstractSail lifecycle transition: the worker retains both native
 		// environments and the directory lock until a later shutdown can safely finish.
 		if (backingStore != null) {
 			backingStore.stopAsyncValueCleanupForShutdown();
+		}
+		LmdbQueryWarmup warmup = queryWarmup;
+		queryWarmup = null;
+		if (warmup != null) {
+			warmup.cancel();
 		}
 	}
 
@@ -948,7 +1081,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			if (properties.isLoaded()) {
 				LmdbStoreFormat.resolve(directory, properties, config);
 			}
-			LegacyStoreDiscovery.verify(directory, properties);
+			LegacyStoreDiscovery.verify(directory, properties, config);
 		} finally {
 			lock.release();
 		}
@@ -1036,6 +1169,8 @@ public class LmdbStore extends AbstractNotifyingSail
 		LmdbAdjacencyMetrics.Snapshot snapshot = adjacency.snapshotMetrics();
 		return "state=" + snapshot.state + ", baseRevision=" + snapshot.baseRevision + ", appliedRevision="
 				+ snapshot.appliedRevision + ", currentDataRevision=" + snapshot.currentDataRevision
+				+ ", totalChargedBytes=" + snapshot.totalChargedBytes + ", highWaterBytes=" + snapshot.highWaterBytes
+				+ ", effectiveMaxBytes=" + snapshot.effectiveMaxBytes
 				+ ", synchronousUpdatesActivated=" + adjacency.synchronousUpdatesActivated()
 				+ ", queuedCommits=" + adjacency.queuedCommitCount()
 				+ ", lastCutoverRevisions=" + adjacency.lastCutoverRevisions()

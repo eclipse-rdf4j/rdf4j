@@ -16,8 +16,11 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar.NO
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar.timezoneBits;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.temporal.IsoFields;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Value;
@@ -25,6 +28,13 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitAnd;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitCount;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitNot;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitOr;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitShiftLeft;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitShiftRight;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitXor;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Day;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Hours;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Minutes;
@@ -34,11 +44,72 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Seconds;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Timezone;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Tz;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Year;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.Age;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.AtTimeZone;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DateAdd;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DateBin;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DateDiff;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DateFormat;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DateTrunc;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DayOfWeek;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DayOfYear;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.Epoch;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.EpochMillis;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.FromEpochMillis;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.FromUnixtime;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.MakeDate;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.ParseDate;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.Quarter;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.Week;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.hash.MD5;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.hash.SHA1;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.hash.SHA256;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.hash.SHA384;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.hash.SHA512;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonArray;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonArrayLength;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonExists;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonKeys;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonObject;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonQuery;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonValue;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Acos;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Asin;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Atan;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Atan2;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Cbrt;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Cos;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.DecimalFormat;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Exp;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Greatest;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Hypot;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Least;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Ln;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Log10;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Log2;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Mod;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Pi;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Pow;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Sign;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Sin;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Sqrt;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Tan;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Trunc;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathAcos;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathAsin;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathAtan;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathAtan2;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathCos;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathExp;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathExp10;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathLn;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathLog10;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathPi;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathPow;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathSin;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathSqrt;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.math.xpath.XPathTan;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Abs;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Ceil;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Floor;
@@ -60,6 +131,38 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.string.StrLen;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.StrStarts;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Substring;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.UpperCase;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Ascii;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Chr;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.ConcatWs;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.InitCap;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.LPad;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.LTrim;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.LastIndexOf;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Left;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Normalize;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.NormalizeUnicode;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Position;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.RPad;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.RTrim;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.RegexpExtract;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.RegexpExtractAll;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Repeat;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Reverse;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Right;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Split;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.SplitPart;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Translate;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Trim;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.DamerauLevenshtein;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.ILike;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.JaroSimilarity;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.JaroWinkler;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.Levenshtein;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.Metaphone;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.Ngrams;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.Soundex;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.Tokenize;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.text.TrigramSimilarity;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.BooleanCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.ByteCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.DateCast;
@@ -81,6 +184,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedIntCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedLongCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedShortCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
@@ -174,16 +278,17 @@ final class LmdbNativeFunctionLibrary {
 	static final String NOW_URI = new Now().getURI();
 
 	static final String MASTER_PROPERTY = "rdf4j.lmdb.nativeFunctions.enabled";
-	private static final String STRINGS_PROPERTY = "rdf4j.lmdb.nativeFunctions.strings.enabled";
-	private static final String DATE_PARTS_PROPERTY = "rdf4j.lmdb.nativeFunctions.dateParts.enabled";
-	private static final String CASTS_PROPERTY = "rdf4j.lmdb.nativeFunctions.casts.enabled";
-	private static final String HASHES_PROPERTY = "rdf4j.lmdb.nativeFunctions.hashes.enabled";
-	private static final String RDF_TERM_PROPERTY = "rdf4j.lmdb.nativeFunctions.rdfTerm.enabled";
+	private static final Predicate<LmdbRuntimeProperties> EXTENSIONS_PROPERTY = LmdbRuntimeProperties::nativeFunctionsExtensionsEnabled;
+	private static final Predicate<LmdbRuntimeProperties> STRINGS_PROPERTY = LmdbRuntimeProperties::nativeFunctionsStringsEnabled;
+	private static final Predicate<LmdbRuntimeProperties> DATE_PARTS_PROPERTY = LmdbRuntimeProperties::nativeFunctionsDatePartsEnabled;
+	private static final Predicate<LmdbRuntimeProperties> CASTS_PROPERTY = LmdbRuntimeProperties::nativeFunctionsCastsEnabled;
+	private static final Predicate<LmdbRuntimeProperties> HASHES_PROPERTY = LmdbRuntimeProperties::nativeFunctionsHashesEnabled;
+	private static final Predicate<LmdbRuntimeProperties> RDF_TERM_PROPERTY = LmdbRuntimeProperties::nativeFunctionsRdfTermEnabled;
 	static final String DATE_INLINE_FAST_PATH_PROPERTY = "rdf4j.lmdb.datePart.inlineFastPath.enabled";
-	private static final String TRIPLE_TERMS_PROPERTY = LmdbNativeValueCodec.NATIVE_TRIPLE_TERMS_PROPERTY;
+	private static final Predicate<LmdbRuntimeProperties> TRIPLE_TERMS_PROPERTY = LmdbRuntimeProperties::tripleTermsEnabled;
 
 	/** Family kill switch each entry belongs to; {@code null} = always-on core entries (the pre-plan ten). */
-	private static final Map<String, String> FAMILY = new HashMap<>();
+	private static final Map<String, Predicate<LmdbRuntimeProperties>> FAMILY = new HashMap<>();
 
 	static {
 		// numeric-channel functions: semantics live in LmdbNativeScalarExpressionCompiler's numeric channel
@@ -273,6 +378,65 @@ final class LmdbNativeFunctionLibrary {
 				1, 1, EffectClass.PURE, false, false, TRIPLE_TERMS_PROPERTY, null);
 		registerDelegating(new org.eclipse.rdf4j.query.algebra.evaluation.function.triple.TripleObjectFunction(), 1,
 				1, EffectClass.PURE, false, false, TRIPLE_TERMS_PROPERTY, null);
+
+		registerExtensions();
+	}
+
+	private static void registerExtensions() {
+		extensions(1, 1, true, new Sqrt(), new Cbrt(), new Exp(), new Ln(), new Log10(), new Log2(),
+				new Sin(), new Cos(), new Tan(), new Asin(), new Acos(), new Atan(), new Sign(),
+				new XPathSqrt(), new XPathExp(), new XPathLn(), new XPathLog10(), new XPathSin(), new XPathCos(),
+				new XPathTan(), new XPathAsin(), new XPathAcos(), new XPathAtan(), new XPathExp10());
+		extensions(2, 2, true, new Atan2(), new Hypot(), new Pow(), new Mod(), new XPathAtan2(), new XPathPow());
+		extensions(0, 0, true, new Pi(), new XPathPi());
+		extensions(1, 2, true, new Trunc(), new org.eclipse.rdf4j.query.algebra.evaluation.function.math.Round());
+		extensions(1, Integer.MAX_VALUE, false, new Greatest(), new Least());
+		extensions(2, 3, true, new DecimalFormat());
+
+		extensions(1, 2, true, new Trim(), new LTrim(), new RTrim(), new Normalize(), new NormalizeUnicode());
+		extensions(1, 1, true, new Reverse(), new InitCap(), new Ascii(), new Chr());
+		extensions(2, 2, true, new Repeat(), new Left(), new Right(), new Position(), new LastIndexOf());
+		extensions(2, 3, true, new LPad(), new RPad());
+		extensions(3, 3, true, new SplitPart(), new Translate());
+		extensions(1, Integer.MAX_VALUE, true, new ConcatWs());
+		extensions(2, 4, true, new RegexpExtract());
+		extensions(2, 4, false, new RegexpExtractAll());
+		extensions(2, 2, false, new Split());
+
+		extensions(1, 1, true, new BitNot(), new BitCount());
+		extensions(2, 2, true, new BitAnd(), new BitOr(), new BitXor(), new BitShiftLeft(), new BitShiftRight());
+
+		registerCalendar(new DayOfWeek(), true, true, DATE_PARTS_PROPERTY, datePart(DateField.DAY_OF_WEEK));
+		registerCalendar(new DayOfYear(), true, true, DATE_PARTS_PROPERTY, datePart(DateField.DAY_OF_YEAR));
+		registerCalendar(new Week(), true, true, DATE_PARTS_PROPERTY, datePart(DateField.WEEK));
+		registerCalendar(new Quarter(), true, true, DATE_PARTS_PROPERTY, datePart(DateField.QUARTER));
+		extensions(1, 1, true, new Epoch(), new EpochMillis());
+		extensions(1, 1, false, new FromEpochMillis(), new FromUnixtime());
+		extensions(2, 2, false, new DateTrunc(), new DateAdd(), new Age(), new AtTimeZone());
+		extensions(2, 3, false, new DateBin(), new DateFormat(), new ParseDate());
+		extensions(3, 3, false, new MakeDate(), new DateDiff());
+
+		extensions(1, 1, true, new Soundex());
+		extensions(1, 2, true, new Metaphone());
+		extensions(2, 2, true, new Levenshtein(), new DamerauLevenshtein(), new JaroSimilarity(),
+				new TrigramSimilarity());
+		extensions(2, 3, true, new JaroWinkler());
+		extensions(1, 1, false, new Tokenize());
+		extensions(2, 2, false, new Ngrams());
+		extensions(2, 3, false, new ILike());
+
+		extensions(2, 2, false, new JsonValue(), new JsonQuery(), new JsonExists());
+		extensions(1, 2, false, new JsonKeys(), new JsonArrayLength());
+		extensions(0, Integer.MAX_VALUE, false, new JsonObject(), new JsonArray());
+		extensions(3, 3, false, new JsonSet());
+	}
+
+	private static void extensions(int min, int max, boolean comparable, Function... functions) {
+		for (Function function : functions) {
+			boolean inline = function instanceof ILike || function instanceof JsonExists;
+			register(function, min, max, EffectClass.PURE, inline, comparable, false,
+					LmdbNativeExtensionScalars.evaluator(function), null, EXTENSIONS_PROPERTY);
+		}
 	}
 
 	private static FunctionEvaluator caseFold(boolean lower) {
@@ -321,6 +485,10 @@ final class LmdbNativeFunctionLibrary {
 	}
 
 	private enum DateField {
+		DAY_OF_WEEK,
+		DAY_OF_YEAR,
+		WEEK,
+		QUARTER,
 		YEAR,
 		MONTH,
 		DAY,
@@ -376,6 +544,16 @@ final class LmdbNativeFunctionLibrary {
 		return (type, bits, original) -> {
 			boolean hasTime = type != ValueIds.T_DATE;
 			switch (field) {
+			case QUARTER:
+				return integerResult((((bits >>> 13) & 0x0F) + 2) / 3);
+			case DAY_OF_WEEK:
+			case DAY_OF_YEAR:
+			case WEEK:
+				LocalDate date = LocalDate.of((int) (bits & 0x1FFF), (int) ((bits >>> 13) & 15),
+						(int) ((bits >>> 17) & 31));
+				return integerResult(field == DateField.DAY_OF_WEEK ? date.getDayOfWeek().getValue()
+						: field == DateField.DAY_OF_YEAR ? date.getDayOfYear()
+								: date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR));
 			case YEAR:
 				return integerResult(bits & 0x1FFF);
 			case MONTH:
@@ -470,14 +648,14 @@ final class LmdbNativeFunctionLibrary {
 	}
 
 	private static void registerDelegating(Function function, int minArity, int maxArity, EffectClass effect,
-			boolean guaranteedInlineResult, boolean comparableResult, String familyProperty,
+			boolean guaranteedInlineResult, boolean comparableResult, Predicate<LmdbRuntimeProperties> familyProperty,
 			InlineFastPath inlineFastPath) {
 		register(function, minArity, maxArity, effect, guaranteedInlineResult, comparableResult, false,
 				delegating(function), inlineFastPath, familyProperty);
 	}
 
 	private static void registerCalendar(Function function, boolean guaranteedInlineResult, boolean comparableResult,
-			String familyProperty, PackedCalendarFunction packed) {
+			Predicate<LmdbRuntimeProperties> familyProperty, PackedCalendarFunction packed) {
 		FunctionEvaluator lexical = delegating(function);
 		FunctionEvaluator evaluator = args -> {
 			LmdbNativeValueCodec.DecodedValue original = args[0];
@@ -498,7 +676,8 @@ final class LmdbNativeFunctionLibrary {
 
 	private static void register(Function function, int minArity, int maxArity, EffectClass effect,
 			boolean guaranteedInlineResult, boolean comparableResult, boolean needsEvaluationScope,
-			FunctionEvaluator evaluator, InlineFastPath inlineFastPath, String familyProperty) {
+			FunctionEvaluator evaluator, InlineFastPath inlineFastPath,
+			Predicate<LmdbRuntimeProperties> familyProperty) {
 		String uri = function.getURI();
 		ENTRIES.put(uri,
 				new Entry(uri, function.getClass(), minArity, maxArity, effect, guaranteedInlineResult,
@@ -522,10 +701,10 @@ final class LmdbNativeFunctionLibrary {
 		if (entry == null) {
 			return null;
 		}
-		String family = FAMILY.get(uri);
+		Predicate<LmdbRuntimeProperties> family = FAMILY.get(uri);
 		if (family != null) {
-			if ("false".equalsIgnoreCase(System.getProperty(MASTER_PROPERTY))
-					|| "false".equalsIgnoreCase(System.getProperty(family))) {
+			var settings = LmdbRuntimeProperties.active();
+			if (!settings.nativeFunctionsEnabled() || !family.test(settings)) {
 				return null;
 			}
 		}
@@ -546,7 +725,7 @@ final class LmdbNativeFunctionLibrary {
 
 	/** Whether calendar functions can evaluate packed fields directly (default on). */
 	static boolean inlineFastPathEnabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(DATE_INLINE_FAST_PATH_PROPERTY));
+		return LmdbRuntimeProperties.active().datePartInlineFastPathEnabled();
 	}
 
 	/** True when the literal-typed decoded value is a "simple literal" (xsd:string, no language tag). */

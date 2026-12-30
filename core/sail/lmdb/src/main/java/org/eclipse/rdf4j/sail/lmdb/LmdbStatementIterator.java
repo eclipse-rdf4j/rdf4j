@@ -189,7 +189,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 			this.matchPred = matchPred;
 			this.matchObj = matchObj;
 			this.matchContext = matchContext;
-			this.seekEnabled = Boolean.parseBoolean(System.getProperty(SEEK_ENABLED_PROPERTY, "true"));
+			this.seekEnabled = LmdbRuntimeProperties.active().statementSeekEnabled();
 		}
 
 		private static int orderIndex(StatementOrder order) {

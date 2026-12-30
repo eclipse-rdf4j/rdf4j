@@ -194,6 +194,8 @@ function createScriptHarness(options = {}) {
             enableToolbarKeyboard() {
             },
             showEmptyHint() {
+            },
+            insertExampleOnTwoSpaces() {
             }
         }
     }, options.workbench || {});

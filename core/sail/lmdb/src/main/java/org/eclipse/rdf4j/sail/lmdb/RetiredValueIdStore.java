@@ -81,33 +81,58 @@ final class RetiredValueIdStore {
 	// A lexical checkpoint can precede statement publication. Its range is a hint for maintenance only,
 	// never an ordinary retirement or evidence that an ID is unused.
 	private static final byte CHECKPOINT_RANGE = 0x04;
+	private static final int ALL_FAMILIES = -1;
 	private volatile long firstPendingOrdinal = Long.MAX_VALUE;
 
-	record CheckpointRange(long first, long limit, long seek, boolean core) {
+	record CheckpointRange(long first, long limit, long seek, boolean core, int family) {
+		boolean accepts(long id) {
+			int type = ValueIds.getIdType(id);
+			if (core) {
+				return type == ValueIds.T_CORE_LITERAL;
+			}
+			return family == ALL_FAMILIES ? type >= ValueIds.T_PTR && type < ValueIds.T_TRIPLE : type == family;
+		}
 	}
 
 	boolean hasCheckpointRanges() {
 		return firstPendingOrdinal != Long.MAX_VALUE;
 	}
 
-	void recordCheckpoint(MemoryStack stack, long txn, long first, long limit) throws IOException {
+	void recordCheckpoint(MemoryStack stack, long txn, long first, long limit, ValueAllocationState allocations)
+			throws IOException {
+		if (allocations == null) {
+			recordRange(stack, txn, first, limit, ALL_FAMILIES);
+			return;
+		}
+		// An append can leave the global high-water mark unchanged. Each family owns its own interval.
+		for (int family = ValueIds.T_PTR; family < ValueIds.T_TRIPLE; family++) {
+			recordRange(stack, txn, allocations.first(family), allocations.next(family), family);
+		}
+	}
+
+	private void recordRange(MemoryStack stack, long txn, long first, long limit, int family) throws IOException {
 		if (first < limit) {
-			writeRange(stack, txn, new CheckpointRange(first, limit, ValueIds.createId(ValueIds.T_PTR, first), false),
-					MDB_NOOVERWRITE);
+			long seek = ValueIds.createId(ValueIds.T_PTR, first);
+			writeRange(stack, txn, new CheckpointRange(first, limit, seek, false, family), MDB_NOOVERWRITE);
 			// A failed commit can leave a conservative hint. Only a fresh scan under writer ownership clears it.
 			firstPendingOrdinal = Math.min(firstPendingOrdinal, first);
 		}
 	}
 
-	private static MDBVal rangeKey(MemoryStack stack, long first) {
-		ByteBuffer key = stack.malloc(9).order(ByteOrder.BIG_ENDIAN);
-		return MDBVal.calloc(stack).mv_data(key.put(CHECKPOINT_RANGE).putLong(first).flip());
+	private static MDBVal rangeKey(MemoryStack stack, CheckpointRange range) {
+		// Keep first in sort order for the recycling guard. Only the legacy allocator has one shared counter.
+		ByteBuffer key = stack.malloc(10).order(ByteOrder.BIG_ENDIAN);
+		key.put(CHECKPOINT_RANGE).putLong(range.first);
+		if (range.family != ALL_FAMILIES) {
+			key.put((byte) range.family);
+		}
+		return MDBVal.calloc(stack).mv_data(key.flip());
 	}
 
 	private void writeRange(MemoryStack stack, long txn, CheckpointRange range, int flags) throws IOException {
 		ByteBuffer data = stack.malloc(17).order(ByteOrder.BIG_ENDIAN);
 		data.putLong(range.limit).putLong(range.seek).put((byte) (range.core ? 1 : 0));
-		E(mdb_put(txn, metaDbi, rangeKey(stack, range.first), MDBVal.calloc(stack).mv_data(data.flip()), flags));
+		E(mdb_put(txn, metaDbi, rangeKey(stack, range), MDBVal.calloc(stack).mv_data(data.flip()), flags));
 	}
 
 	CheckpointRange firstRange(MemoryStack stack, long txn) throws IOException {
@@ -125,19 +150,21 @@ final class RetiredValueIdStore {
 			E(rc);
 			ByteBuffer encoded = key.mv_data().order(ByteOrder.BIG_ENDIAN);
 			ByteBuffer data = value.mv_data().order(ByteOrder.BIG_ENDIAN);
-			if (encoded.remaining() != 9 || data.remaining() != 17) {
+			if ((encoded.remaining() != 9 && encoded.remaining() != 10) || data.remaining() != 17) {
 				throw new IOException("Invalid dictionary checkpoint range encoding");
 			}
 			long first = encoded.getLong(1);
+			int family = encoded.remaining() == 9 ? ALL_FAMILIES : Byte.toUnsignedInt(encoded.get(9));
 			long limit = data.getLong();
 			long seek = data.getLong();
 			byte phase = data.get();
 			if (first <= 0 || first >= limit || limit > ReferenceCountProof.MAX_NEXT_ID || seek <= 0
-					|| phase < 0 || phase > 1) {
+					|| family >= ValueIds.T_TRIPLE || phase < 0 || phase > 1
+					|| phase == 1 && family != ALL_FAMILIES && family != ValueIds.T_LITERAL) {
 				throw new IOException("Invalid dictionary checkpoint range");
 			}
 			firstPendingOrdinal = first;
-			return new CheckpointRange(first, limit, seek, phase == 1);
+			return new CheckpointRange(first, limit, seek, phase == 1, family);
 		} finally {
 			mdb_cursor_close(cursor);
 		}
@@ -145,12 +172,13 @@ final class RetiredValueIdStore {
 
 	void advanceRange(MemoryStack stack, long txn, CheckpointRange range, long seek) throws IOException {
 		if (seek > 0) {
-			writeRange(stack, txn, new CheckpointRange(range.first, range.limit, seek, range.core), 0);
-		} else if (!range.core && range.first <= ValueIds.MAX_CORE_LITERAL_REFERENCE_ORDINAL) {
-			long start = ValueIds.createId(ValueIds.T_CORE_LITERAL, range.first << ValueIds.CORE_LITERAL_DATATYPE_BITS);
-			writeRange(stack, txn, new CheckpointRange(range.first, range.limit, start, true), 0);
+			writeRange(stack, txn, new CheckpointRange(range.first, range.limit, seek, range.core, range.family), 0);
+		} else if (!range.core && range.family == ValueIds.T_LITERAL
+				&& range.first <= ValueIds.MAX_CORE_LITERAL_REFERENCE_ORDINAL) {
+			long start = range.first << ValueIds.CORE_LITERAL_ORDINAL_SHIFT;
+			writeRange(stack, txn, new CheckpointRange(range.first, range.limit, start, true, range.family), 0);
 		} else {
-			E(mdb_del(txn, metaDbi, rangeKey(stack, range.first), null));
+			E(mdb_del(txn, metaDbi, rangeKey(stack, range), null));
 		}
 	}
 

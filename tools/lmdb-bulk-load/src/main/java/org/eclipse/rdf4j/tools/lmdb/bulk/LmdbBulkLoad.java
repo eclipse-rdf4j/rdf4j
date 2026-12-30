@@ -351,7 +351,9 @@ public final class LmdbBulkLoad {
 				                                   resume or discard any unfinished load found nearby
 				  --input PATH|-                   RDF file, directory, or stdin; paths may repeat
 				  --format FORMAT                  RDF format name, extension, or MIME type
-				  --parser auto|fast|rio           Parser selection (default: auto)
+				  --parser auto|fast|trusted|rio   Parser selection (default: auto)
+				                                   trusted skips UTF-8, IRI and language-tag checks
+				                                   for prevalidated N-Triples or N-Quads only
 				  --base-uri URI                   Base URI; defaults to the input URI
 				  --statement-indexes SPEC         Comma-separated statement indexes
 				  --triple-term-indexes SPEC       Comma-separated RDF-star term indexes
@@ -361,16 +363,16 @@ public final class LmdbBulkLoad {
 				  --max-open-files COUNT           Maximum staging and merge files; one merge may require 3
 				  --workers COUNT                  Parallel action workers (smart default: CPU-based)
 				  --queue-batches COUNT            Bounded batches queued between actions
-				  --compression fastest|none|1-17  Codec for the loader's intermediate files;
+				  --compression PRESET             throughput (default), fastest, none, or 1-17
 				                                   also a KEY=CODEC,... list (see below)
 				  --compression-runs CODEC         Codec for every non-staged intermediate file
 				  --compression-staged CODEC       Codec for the staged inputs only
 				  --compression-artifact KEY=CODEC Codec for one artifact or group; repeatable
-				                                   CODEC is fast, none, or an LZ4 level 1-17
+				                                   CODEC is fast or none. Levels 1-17 all use fast LZ4.
 				  --progress plain|json|none        Progress on stderr (default: plain)
 				  --temporary-directory PATH       Parent for loader spill files
 				  --inline-literals true|false     Enable LMDB inline literal IDs
-				  --value-hash-cache true|false    Populate hashes.dat
+				  --value-hash-cache true|false    Request hashes.dat (ignored with the default value GC)
 				  --write-transaction-records N    Maximum records per LMDB transaction
 				  --write-transaction-bytes BYTES  Maximum bytes per LMDB transaction
 				  --value-capacity POLICY          Capacity policy for the value store (default: default)
@@ -396,7 +398,7 @@ public final class LmdbBulkLoad {
 	 * below them are what makes every intermediate file individually selectable.
 	 */
 	private static void printCompressionKeys(PrintStream output) {
-		output.println("Compression keys (KEY=CODEC, later entries win, unnamed keys keep the fastest default):");
+		output.println("Compression keys (KEY=CODEC, later entries win, explicit lists start from fastest):");
 		output.println("  all                              every artifact");
 		output.println("  runs                             every artifact outside staged and plan");
 		for (BulkArtifact.Group group : BulkArtifact.Group.values()) {
@@ -406,12 +408,14 @@ public final class LmdbBulkLoad {
 			}
 			output.println("  " + pad(group.key()) + members);
 		}
+		output.println("throughput keeps resolved components and statement indexes raw to reduce CPU work at the "
+				+ "cost of extra temporary space. Other files use fastest.");
 		output.println("Defaults under fastest: staged " + BulkCompression.FASTEST.codecFor(
 				BulkArtifact.STAGED_STATEMENTS).token() + ", plan "
 				+ BulkCompression.FASTEST.codecFor(BulkArtifact.PREDICATE_COUNTS).token() + ", everything else "
 				+ BulkCompression.FASTEST.codecFor(BulkArtifact.ID_QUADS).token() + ".");
-		output.println("Without a compression option the loader uses fastest, except that loads read entirely by the "
-				+ "fast N-Triples/N-Quads parser stage their inputs uncompressed (staged=none).");
+		output.println("Without a compression option the loader uses throughput. Loads read entirely by the "
+				+ "fast N-Triples/N-Quads parser also skip staging compression.");
 	}
 
 	private static String pad(String key) {
@@ -547,7 +551,7 @@ public final class LmdbBulkLoad {
 			promptOptionalValue(values, recorded, "format", "RDF format", "infer from file name", input, output);
 			promptOptionalValue(values, recorded, "base-uri", "Base URI", "input URI", input, output);
 		}
-		promptOptionalValue(values, recorded, "parser", "Parser (auto, fast, or rio)", "auto", input, output);
+		promptOptionalValue(values, recorded, "parser", "Parser (auto, fast, trusted, or rio)", "auto", input, output);
 		if (!recorded.contains("statement-indexes")) {
 			output.println("Index fields: s=subject, p=predicate, o=object, c=context.");
 		}
@@ -567,7 +571,8 @@ public final class LmdbBulkLoad {
 				"system default", input, output);
 		promptOptionalValue(values, recorded, "inline-literals", "Inline literals (true or false)", "true", input,
 				output);
-		promptOptionalValue(values, recorded, "value-hash-cache", "Value hash cache (true or false)", "false", input,
+		promptOptionalValue(values, recorded, "value-hash-cache",
+				"Value hash cache (true or false, ignored with the default value GC)", "false", input,
 				output);
 		promptOptionalValue(values, recorded, "write-transaction-records", "Maximum records per write transaction",
 				"loader default", input, output);
@@ -830,8 +835,7 @@ public final class LmdbBulkLoad {
 	}
 
 	/**
-	 * Lists the intermediate-file codecs and reads the answer as one typed line, so plain Enter keeps the fastest
-	 * codec. An answer the codec parser rejects is re-prompted rather than aborting the whole setup.
+	 * Leave compression unset on Enter so the loader can select staging based on the input formats.
 	 */
 	private static void promptCompression(Map<String, String> values, BufferedReader input, PrintStream output)
 			throws UsageException {
@@ -840,17 +844,19 @@ public final class LmdbBulkLoad {
 		}
 		String levels = BulkCompression.MINIMUM_LEVEL + "-" + BulkCompression.MAXIMUM_LEVEL;
 		output.println("Intermediate-file compression:");
-		output.println("  fastest              LZ4 fast on run files, LZ4 high-9 on staged inputs");
+		output.println("  throughput           raw resolved components and statement indexes");
+		output.println("  fastest              LZ4 fast on run files and staged inputs");
+		output.println("  Press Enter to also skip staging compression for fast-parser inputs.");
 		output.println("  none                 no compression; smallest CPU cost, largest spill");
 		output.println(
-				"  " + levels + "                 LZ4 high-ratio level everywhere; higher is smaller and slower");
+				"  " + levels + "                 fast LZ4 everywhere, identical for all numeric levels");
 		output.println("  runs=X,staged=Y      per group, each fast, none, or a level " + levels);
 		output.println("  custom               choose a codec for each intermediate file in turn");
 		while (true) {
-			String answer = prompt("Compression (fastest, none, a level " + levels + ", custom, or KEY=CODEC,...)",
-					"fastest", input, output);
+			String answer = prompt(
+					"Compression (throughput, fastest, none, a level " + levels + ", custom, or KEY=CODEC,...)",
+					"throughput + automatic staging", input, output);
 			if (answer.isEmpty()) {
-				values.put("compression", BulkCompression.FASTEST.token());
 				return;
 			}
 			if (CUSTOM_COMPRESSION.equalsIgnoreCase(answer.trim())) {
@@ -872,7 +878,7 @@ public final class LmdbBulkLoad {
 	 */
 	private static BulkCompression promptEachArtifact(BufferedReader input, PrintStream output) throws UsageException {
 		output.println("A codec for each intermediate file; Enter keeps the value in brackets.");
-		BulkCompression compression = BulkCompression.FASTEST;
+		BulkCompression compression = BulkCompression.parse("throughput");
 		for (BulkArtifact artifact : BulkArtifact.values()) {
 			BulkCodec current = compression.codecFor(artifact);
 			while (true) {
@@ -1057,12 +1063,12 @@ public final class LmdbBulkLoad {
 
 	private static BulkCompression parseCompression(Map<String, String> values) throws UsageException {
 		String shorthand = values.get("compression");
-		BulkCompression compression = BulkCompression.FASTEST;
+		BulkCompression compression = BulkCompression.parse("throughput");
 		if (shorthand != null) {
 			try {
 				compression = BulkCompression.parse(shorthand);
 			} catch (IllegalArgumentException e) {
-				throw new UsageException("--compression must be fastest, none, a level between "
+				throw new UsageException("--compression must be fastest, throughput, none, a level between "
 						+ BulkCompression.MINIMUM_LEVEL + " and " + BulkCompression.MAXIMUM_LEVEL
 						+ ", or runs=<codec>,staged=<codec>, but was: " + shorthand);
 			}
@@ -1091,7 +1097,7 @@ public final class LmdbBulkLoad {
 		try {
 			return LmdbBulkLoader.ParserMode.valueOf(value.toUpperCase(Locale.ROOT));
 		} catch (IllegalArgumentException e) {
-			throw new UsageException("--parser must be auto, fast, or rio");
+			throw new UsageException("--parser must be auto, fast, trusted, or rio");
 		}
 	}
 

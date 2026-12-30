@@ -37,6 +37,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbStoreFormatCompatibilityTest {
@@ -54,19 +55,20 @@ class LmdbStoreFormatCompatibilityTest {
 	}
 
 	@Test
-	void newStoreAuthorsFormatEight() throws Exception {
+	void newStoreAuthorsFormatTen() throws Exception {
 		openAndClose(true);
 		Properties properties = readProperties();
-		assertThat(properties.getProperty("version")).isEqualTo("8");
-		assertThat(RetiredValueIdStore.readNativeFormatVersion(directory.resolve("values").toFile())).isEqualTo(8);
+		assertThat(properties.getProperty("version")).isEqualTo("10");
+		assertThat(RetiredValueIdStore.readNativeFormatVersion(directory.resolve("values").toFile())).isEqualTo(10);
 		assertThat(properties.getProperty("literal-reference-encoding")).isEqualTo("core-v1");
 		assertThat(Files.readString(directory.resolve("lmdbrdf.ver")))
 				.isEqualTo(LmdbStore.CORE_LITERAL_REFERENCE_MARKER);
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void formatSevenRejectsOrdinaryAndPreparedStoreAdmission(boolean prepared) throws Exception {
+	@CsvSource({ "7,false", "7,true", "9,false", "9,true" })
+	void unsupportedFormatRejectsOrdinaryAndPreparedStoreAdmission(String version, boolean prepared)
+			throws Exception {
 		if (prepared) {
 			LmdbBulkLoader.builder(directory, config(true))
 					.workers(1)
@@ -92,7 +94,7 @@ class LmdbStoreFormatCompatibilityTest {
 			}
 		}
 		Properties properties = readProperties();
-		properties.setProperty("version", "7");
+		properties.setProperty("version", version);
 		writeProperties(properties);
 		Path marker = directory.resolve(LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE);
 		byte[] markerBefore = Files.readAllBytes(marker);
@@ -104,7 +106,7 @@ class LmdbStoreFormatCompatibilityTest {
 		assertThatThrownBy(() -> {
 			reopened.init();
 			reopened.shutDown();
-		}).isInstanceOf(SailException.class).hasMessageContaining("Unsupported LmdbStore version: 7");
+		}).isInstanceOf(SailException.class).hasMessageContaining("Unsupported LmdbStore version: " + version);
 		assertThat(Files.readAllBytes(marker)).isEqualTo(markerBefore);
 		assertThat(Files.readAllBytes(directory.resolve("store.properties"))).isEqualTo(metadata);
 		assertThat(Files.readAllBytes(directory.resolve("values/data.mdb"))).isEqualTo(values);
@@ -116,7 +118,7 @@ class LmdbStoreFormatCompatibilityTest {
 		Path config = directory.resolve("config.ttl");
 		Files.writeString(config, "repository manager configuration");
 		openAndClose(true);
-		assertThat(readProperties().getProperty("version")).isEqualTo("8");
+		assertThat(readProperties().getProperty("version")).isEqualTo("10");
 		assertThat(Files.readString(config)).isEqualTo("repository manager configuration");
 	}
 
@@ -283,7 +285,7 @@ class LmdbStoreFormatCompatibilityTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "1", "3", "4", "5", "6", "7", "9", "-1", "garbage" })
+	@ValueSource(strings = { "1", "3", "4", "5", "6", "7", "8", "9", "11", "-1", "garbage" })
 	void unsupportedVersionRejectsBeforeCreatingEnvironments(String version) throws Exception {
 		Properties properties = legacyProperties();
 		properties.setProperty("version", version);

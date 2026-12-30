@@ -47,13 +47,19 @@ final class LmdbNativeFanOutFacts {
 	private final int prefixLength;
 	private final double prefixRowsAfterPrefix;
 	private final boolean priceable;
+	private final boolean correlatedPrefix;
+
+	boolean correlatedPrefix() {
+		return correlatedPrefix;
+	}
 
 	private LmdbNativeFanOutFacts(Depth[] depths, int prefixLength, double prefixRowsAfterPrefix,
-			boolean priceable) {
+			boolean priceable, boolean correlatedPrefix) {
 		this.depths = depths;
 		this.prefixLength = prefixLength;
 		this.prefixRowsAfterPrefix = prefixRowsAfterPrefix;
 		this.priceable = priceable;
+		this.correlatedPrefix = correlatedPrefix;
 	}
 
 	static LmdbNativeFanOutFacts forOrder(SlotPlan[] order, int length, RowState row, long boundMask,
@@ -67,10 +73,16 @@ final class LmdbNativeFanOutFacts {
 	 */
 	static LmdbNativeFanOutFacts forFactorized(SlotPlan[] order, int length, int prefixLength, RowState row,
 			long boundMask, double depth0RowsOverride) {
+		return forFactorized(order, length, prefixLength, row, boundMask, depth0RowsOverride, true);
+	}
+
+	static LmdbNativeFanOutFacts forFactorized(SlotPlan[] order, int length, int prefixLength, RowState row,
+			long boundMask, double depth0RowsOverride, boolean unfiltered) {
 		Depth[] depths = new Depth[length];
 		double prefixRows = 1D;
 		long mask = boundMask;
 		boolean priceable = true;
+		boolean correlatedPrefix = false;
 		for (int i = 0; i < length; i++) {
 			SlotPlan child = order[i];
 			double rowsPerKey = LmdbNativeCostVectors.rows(child, row, mask);
@@ -100,6 +112,14 @@ final class LmdbNativeFanOutFacts {
 					expectedRowsPerKey *= chainHitProbability(order, prefix, child, row, boundMask, mask);
 				}
 			}
+			// A distinct-key driver or filtered prefix does not sample edges in proportion to degree.
+			if (unfiltered && i == 1 && i < prefixLength && !(depth0RowsOverride >= 0D) && prefixRows > 0D) {
+				double product = LmdbNativeWork.prefixProduct(order, i, row, boundMask);
+				if (Double.isFinite(product)) {
+					correlatedPrefix = true;
+					expectedRowsPerKey = product / prefixRows;
+				}
+			}
 			depths[i] = new Depth(child, mask, prefixRows, keySlots, distinctKeys, hitProbability, rowsPerKey,
 					expectedRowsPerKey);
 			if (Double.isNaN(rowsPerKey)) {
@@ -111,7 +131,7 @@ final class LmdbNativeFanOutFacts {
 				mask |= child.producedMask();
 			}
 		}
-		return new LmdbNativeFanOutFacts(depths, prefixLength, prefixRows, priceable);
+		return new LmdbNativeFanOutFacts(depths, prefixLength, prefixRows, priceable, correlatedPrefix);
 	}
 
 	/** Rows leaving the prefix: what every branch is entered with. */

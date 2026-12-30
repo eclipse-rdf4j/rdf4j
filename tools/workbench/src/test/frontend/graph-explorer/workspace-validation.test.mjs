@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { parseWorkspacePayload, prepareWorkspaceSave } from "../../../main/frontend/graph-explorer/workspace.ts";
+import { MAX_WORKSPACE_BYTES, parseWorkspacePayload, prepareWorkspaceSave } from "../../../main/frontend/graph-explorer/workspace.ts";
 import { sparqlNodeId } from "../../../main/frontend/graph-explorer/rdf-terms.ts";
 
 test("workspace restore rejects malformed graphs instead of returning unsafe data", () => {
@@ -336,9 +336,11 @@ test("a new exploration covers the default graph and all named graphs, and that 
 });
 
 test("workspace restore enforces its size limit in UTF-8 bytes", () => {
-  const oversizedUnicode = `{"graph":{"nodes":[],"edges":[],"revision":0},"query":"${"😀".repeat(3_100_000)}"}`;
-  assert.ok(Buffer.byteLength(oversizedUnicode, "utf8") > 12_000_000);
-  assert.equal(parseWorkspacePayload(oversizedUnicode), null);
+  const withNote = (characters) => `{"graph":{"nodes":[],"edges":[],"revision":0},"note":"${"😀".repeat(characters)}"}`;
+  const oversized = withNote(MAX_WORKSPACE_BYTES / 4);
+  assert.ok(oversized.length < MAX_WORKSPACE_BYTES, "as characters it is within the limit");
+  assert.equal(parseWorkspacePayload(oversized), null);
+  assert.ok(parseWorkspacePayload(withNote(MAX_WORKSPACE_BYTES / 4 - 100)), "just under the limit it opens");
 });
 test('a 50,000-node and 50,000-edge workspace can be restored at its overview scale',async()=>{
  const {createLargeStressGraph}=await import('../../../main/frontend/graph-explorer/graph-fixtures.ts');

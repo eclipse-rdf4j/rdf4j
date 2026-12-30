@@ -21,6 +21,7 @@ const {
     memoryRepositoryConfiguration,
     repositoryPageUrl,
     serverBaseUrl,
+    startAddingQuery,
     uniqueRepositoryId,
     waitForRoute
 } = require('./workbench-test-helpers.js');
@@ -76,7 +77,7 @@ test.afterAll(async ({ request }) => {
 });
 
 test.beforeEach(async ({ page }) => {
-    // Wide enough that the graph panel stays above its 820px narrow layout with the query editor open, also where the
+    // Wide enough that the graph panel stays above its 820px narrow layout with Config open, also where the
     // page shows a classic scrollbar (Linux): at 1440px it was 826px wide, and 811px there. In the narrow layout a
     // side panel covers the canvas and selecting a node closes it, which these scenarios do not test.
     await page.setViewportSize({ width: 1600, height: 900 });
@@ -237,7 +238,8 @@ test('named snapshots support rename, 256-character names and independent deleti
     await expect(libraryRow(maxLibrary, 'Renamed graph')).toHaveCount(0);
 });
 
-test('opening a saved graph restores graph, view controls, filters, query draft, and focused node', async ({ page }) => {
+test('opening a saved graph restores graph, view controls, filters, query draft, and focused node',
+    { tag: '@tomcat-webkit-isolated' }, async ({ page }) => {
     const explorer = await loadGraph(page);
     const values = explorer.getByRole('button', { name: 'Show values and types as nodes' });
     await values.click();
@@ -252,13 +254,16 @@ test('opening a saved graph restores graph, view controls, filters, query draft,
     await expect(filters.locator('.filter-chips button')).toHaveText(['Person']);
     await nodeByLabel(explorer, 'Alice').click();
     await expect(explorer.locator('.node-details h3')).toHaveText('Alice');
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    const queryDraft = 'SELECT ?s WHERE { ?s ?p ?o } # named graph snapshot draft';
-    await explorer.locator('#sparql').fill(queryDraft);
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
+    await explorer.locator('.list-preferences > summary').click();
+    const lists = explorer.getByLabel('Draw lists as');
+    await lists.selectOption('fan');
     await saveGraph(page, 'Complete view');
 
     await explorer.getByRole('button', { name: 'Close details' }).click();
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await lists.selectOption('card');
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
+    await expect(lists).toBeHidden();
     await labels.click();
     await values.click();
     await filters.locator('.filter-chips button', { hasText: 'Person' }).click();
@@ -268,7 +273,8 @@ test('opening a saved graph restores graph, view controls, filters, query draft,
     await expect(explorer.getByRole('button', { name: 'Show values and types as nodes' })).toHaveAttribute('aria-pressed', 'true');
     await expect(explorer.getByRole('button', { name: 'Show all relation labels' })).toHaveAttribute('aria-pressed', 'true');
     await expect(filters.locator('.filter-chips button')).toHaveText(['Person']);
-    await expect(explorer.locator('#sparql')).toHaveValue(queryDraft);
+    await expect(lists, 'Config is open again').toBeVisible();
+    await expect(lists).toHaveValue('fan');
     await expect(explorer.locator('.node-details h3')).toHaveText('Alice');
 });
 
@@ -295,25 +301,30 @@ test('Save and download round-trips a workspace without changing its repository 
     await expect(explorer.locator('.graph-node')).toHaveCount(6);
 });
 
-test('a custom query in an empty graph prompts before a workspace import replaces it', async ({ page }) => {
+test('a graph scope chosen for an empty graph prompts before a workspace import replaces it', async ({ page }) => {
     const explorer = await openGraph(page);
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    const query = explorer.locator('#sparql');
-    await query.fill('SELECT ?s WHERE { ?s ?p ?o } # empty graph source draft');
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
+    await explorer.locator('.label-preferences > summary').click();
+    const scope = explorer.getByLabel('Named graph IRI');
+    const exploreGraph = async (iri) => {
+        await scope.fill(iri);
+        await explorer.getByRole('button', { name: 'Use graph' }).click();
+    };
+    await explorer.getByLabel('Graphs to explore').selectOption('named');
+    await exploreGraph(`${EX}source-graph`);
     const download = await saveGraph(page, 'Empty graph', { download: true });
     await fs.mkdir(EVIDENCE_DIRECTORY, { recursive: true });
     const filePath = path.join(EVIDENCE_DIRECTORY, `${REPOSITORY_ID}-empty-query.rdf4j-graph.json`);
     await download.saveAs(filePath);
 
-    const currentDraft = 'SELECT ?name WHERE { ?s <http://example.org/persistence/name> ?name } # keep this empty graph';
-    await query.fill(currentDraft);
+    await exploreGraph(`${EX}current-graph`);
     const replace = await loadReplacement(page, filePath);
     await expect(replace.getByText(/current view will be replaced/)).toBeVisible();
     await expect(replace.getByRole('button', { name: 'Open without saving', exact: true })).toBeEnabled();
     await expect(explorer.locator('.graph-node')).toHaveCount(0);
     await replace.getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(replace).toBeHidden();
-    await expect(query).toHaveValue(currentDraft);
+    await expect(scope).toHaveValue(`${EX}current-graph`);
     await expect(explorer.locator('.graph-node')).toHaveCount(0);
 });
 
@@ -323,21 +334,19 @@ test('Save current can branch its named view before replacement, and Undo restor
     await explorer.getByRole('button', { name: /Filter graph nodes/ }).click();
     const filters = explorer.locator('#graph-filter-sidebar');
     const activeFilters = filters.locator('.filter-chips button');
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    const query = explorer.locator('#sparql');
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
+    await explorer.locator('.list-preferences > summary').click();
+    const lists = explorer.getByLabel('Draw lists as');
     const focusedNode = explorer.locator('.node-details h3');
-    const startingQuery = 'SELECT ?s WHERE { ?s ?p ?o } # starting named view';
-    await query.fill(startingQuery);
+    await lists.selectOption('linked');
     await saveGraph(page, 'Starting graph');
 
-    const replacementQuery = 'SELECT ?s WHERE { ?s ?p ?o } # replacement named view';
-    await query.fill(replacementQuery);
+    await lists.selectOption('fan');
     await saveGraph(page, 'Replacement graph', { saveAsNew: true });
 
     await filters.locator('.facet-value', { hasText: 'Manager' }).click();
     await nodeByLabel(explorer, 'Alice').click();
-    const currentQuery = 'SELECT ?s WHERE { ?s ?p ?o } # current before replacement';
-    await query.fill(currentQuery);
+    await lists.selectOption('direct');
 
     const library = await openLibrary(page);
     const starting = libraryRow(library, 'Starting graph');
@@ -355,14 +364,14 @@ test('Save current can branch its named view before replacement, and Undo restor
 
     await expect(filters).toBeVisible();
     await expect(activeFilters).toHaveCount(0);
-    await expect(query).toHaveValue(startingQuery);
+    await expect(lists).toHaveValue('linked');
     await expect(focusedNode).toBeHidden();
 
     const undo = explorer.getByRole('button', { name: 'Undo the last graph change' });
     await expect(undo).toBeEnabled();
     await undo.click();
     await expect(activeFilters).toHaveText(['Manager']);
-    await expect(query).toHaveValue(currentQuery);
+    await expect(lists).toHaveValue('direct');
     await expect(focusedNode).toHaveText('Alice');
 
     await openTool(page, 'Save in browser');
@@ -452,10 +461,9 @@ test('a pending query that finishes after opening a workspace cannot replace the
     });
 
     try {
-        await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-        await explorer.locator('#sparql').fill(pendingQuery);
-        await explorer.getByRole('button', { name: 'Run query', exact: true }).click();
+        const adding = await startAddingQuery(explorer, pendingQuery);
         await queryStarted;
+        await adding.getByRole('button', { name: 'Close add to graph' }).click();
 
         const replace = await loadReplacement(page, filePath);
         await replace.getByRole('button', { name: 'Open without saving', exact: true }).click();

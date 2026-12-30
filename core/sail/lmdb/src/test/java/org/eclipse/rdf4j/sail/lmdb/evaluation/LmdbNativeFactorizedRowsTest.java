@@ -25,7 +25,10 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -385,6 +388,37 @@ public class LmdbNativeFactorizedRowsTest {
 		assertThat(LmdbNativeFactorizedRows.ENGAGED.get())
 				.as("OPTIONAL compiles to a LeftJoinPlan and must stay outside the factorized gate")
 				.isEqualTo(before);
+	}
+
+	@Test
+	public void distinctKeepsTheFilterOnAnUnselectedVariable(@TempDir File adjacencyDir) {
+		LmdbStore store = new LmdbStore(adjacencyDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER));
+		SailRepository adjacency = new SailRepository(store);
+		try (SailRepositoryConnection conn = adjacency.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			conn.begin();
+			for (int person = 0; person < 200; person++) {
+				IRI subject = vf.createIRI(EX, "person" + person);
+				conn.add(subject, vf.createIRI(EX, "worksFor"), vf.createIRI(EX, "company" + person / 2));
+				conn.add(subject, vf.createIRI(EX, "knows"), vf.createIRI(EX, "person" + (person * 7 + 1) % 200));
+				conn.add(subject, vf.createIRI(EX, "knows"), vf.createIRI(EX, "person" + (person * 13 + 5) % 200));
+			}
+			conn.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "PREFIX ex: <" + EX + ">\nSELECT DISTINCT ?p WHERE {\n"
+					+ "  ?p ex:worksFor ?c ; ex:knows ?f .\n"
+					+ "  FILTER(?c = ex:company3)\n"
+					+ "}";
+			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_FACTORIZED_ROWS);
+			assertThat(QueryResults.asList(prepared.evaluate()))
+					.extracting(row -> row.getValue("p").stringValue())
+					.containsExactlyInAnyOrder(EX + "person6", EX + "person7");
+		} finally {
+			adjacency.shutDown();
+		}
 	}
 
 	@Test

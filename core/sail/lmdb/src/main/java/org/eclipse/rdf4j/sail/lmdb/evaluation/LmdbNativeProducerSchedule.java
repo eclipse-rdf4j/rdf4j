@@ -40,8 +40,10 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeVariable;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ScanQuad;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Terminal;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 /**
  * Dependency schedules for existing physical producers. A schedule owns a contiguous pure continuation, never a
@@ -72,12 +74,25 @@ final class LmdbNativeProducerSchedule {
 	final boolean weightedNumeric;
 	final boolean contextObserved;
 	final int outputMask;
+	private final boolean projected;
+	private final WildcardScanProgram wildcard;
+
+	/**
+	 * A generated scan owns exactly the same grain programs and continuation boundary as its projection. Bare payload
+	 * scans have an empty program, without making the interpreter open a projection cursor. All state that changes
+	 * during execution (including capabilities and admission decisions) belongs to the bound kernel.
+	 */
+	record WildcardScanProgram(EnumerateWildcard producer, LmdbNativeProducerSchedule schedule) {
+		int nextIndex() {
+			return schedule.nextIndex;
+		}
+	}
 
 	private LmdbNativeProducerSchedule(List<Node> nodes, int pipelineOrdinal, int firstIndex, int nextIndex,
 			int[] instructionGrains,
 			Layout layout, List<List<Node>> programs,
 			int[][] savedColumns, int[][] channels, boolean aggregate, boolean weightedNumeric,
-			boolean contextObserved, int outputMask) {
+			boolean contextObserved, int outputMask, boolean projected, EnumerateWildcard wildcard) {
 		this.producer = nodes.get(firstIndex);
 		this.pipelineOrdinal = pipelineOrdinal;
 		this.firstIndex = firstIndex;
@@ -103,6 +118,8 @@ final class LmdbNativeProducerSchedule {
 		this.weightedNumeric = weightedNumeric;
 		this.contextObserved = contextObserved;
 		this.outputMask = outputMask;
+		this.projected = projected;
+		this.wildcard = wildcard == null ? null : new WildcardScanProgram(wildcard, this);
 	}
 
 	/** Use instruction order, before grouping by grain. The schedule ends before any loop-carried write. */
@@ -137,16 +154,63 @@ final class LmdbNativeProducerSchedule {
 	static final class Index {
 		private final Map<List<Node>, Map<Node, LmdbNativeProducerSchedule>> pipelines = new IdentityHashMap<>();
 		private final List<LmdbNativeProducerSchedule> ordered = new ArrayList<>();
+		private ScanProof[] scans;
 		private int nextPipeline;
 
-		LmdbNativeProducerSchedule get(List<Node> pipeline, Node producer) {
+		/** Keep the original scan instructions intact. Only an actual adjacency reader may use this prefix. */
+		private void indexScan(List<Node> nodes, int position, ScanQuad scan) {
+			if (scans[scan.scan] != null || scan.terms[ScanQuad.SUBJ] != null || scan.terms[ScanQuad.OBJ] != null) {
+				// Shared scan IDs may have different continuations. Bound probes must retain their point lookup.
+				scans[scan.scan] = ScanProof.NONE;
+				return;
+			}
+			int end = position + 1;
+			while (end < nodes.size() && nodes.get(end) instanceof FilterValue filter && filter.reusable) {
+				end++;
+			}
+			List<FilterValue> proofs = proofPrefix(nodes, position + 1, end);
+			scans[scan.scan] = proofs.isEmpty() ? ScanProof.NONE : new ScanProof(scan, proofs);
+		}
+
+		KernelTermKindProof.PageReader[] scanReaders(int site) {
+			if (scans == null || site >= scans.length || scans[site] == null || scans[site] == ScanProof.NONE) {
+				return null;
+			}
+			ScanProof scan = scans[site];
+			int[] columns = scan.producer.outCols;
+			// Unordered full statement scans visit the outgoing plane in predicate-major order.
+			Layout layout = new Layout(columns[ScanQuad.SUBJ], columns[ScanQuad.PRED], columns[ScanQuad.OBJ],
+					columns[ScanQuad.CTX], null, null, null, false);
+			var readers = new KernelTermKindProof.PageReader[scan.filters.size()];
+			for (int i = 0; i < readers.length; i++) {
+				FilterValue filter = scan.filters.get(i);
+				readers[i] = filter.pageProof.pageReader(layout.pageGrains(filter));
+			}
+			return readers;
+		}
+
+		private record ScanProof(ScanQuad producer, List<FilterValue> filters) {
+			static final ScanProof NONE = new ScanProof(null, List.of());
+		}
+
+		private LmdbNativeProducerSchedule lookup(List<Node> pipeline, Node producer) {
 			Map<Node, LmdbNativeProducerSchedule> sites = pipelines.get(pipeline);
 			return sites == null ? null : sites.get(producer);
 		}
 
+		LmdbNativeProducerSchedule get(List<Node> pipeline, Node producer) {
+			LmdbNativeProducerSchedule site = lookup(pipeline, producer);
+			return site != null && site.projected ? site : null;
+		}
+
+		WildcardScanProgram wildcard(List<Node> pipeline, int position) {
+			LmdbNativeProducerSchedule site = lookup(pipeline, pipeline.get(position));
+			return site == null ? null : site.wildcard;
+		}
+
 		LmdbNativeProducerSchedule forNode(Node producer) {
 			for (LmdbNativeProducerSchedule schedule : ordered) {
-				if (schedule.producer == producer) {
+				if (schedule.projected && schedule.producer == producer) {
 					return schedule;
 				}
 			}
@@ -154,7 +218,12 @@ final class LmdbNativeProducerSchedule {
 		}
 
 		boolean isEmpty() {
-			return ordered.isEmpty();
+			for (LmdbNativeProducerSchedule schedule : ordered) {
+				if (schedule.projected) {
+					return false;
+				}
+			}
+			return true;
 		}
 
 		/**
@@ -188,6 +257,9 @@ final class LmdbNativeProducerSchedule {
 		if (kernel.countPlan.requiresRowOrder()) {
 			return result;
 		}
+		if (kernel.requirements.scans > 0) {
+			result.scans = new Index.ScanProof[kernel.requirements.scans];
+		}
 		Aggregate terminal = kernel.terminal instanceof Aggregate aggregate
 				&& kernel.aggregateStateMode == Kernel.AggregateStateMode.HASHED ? aggregate : null;
 		visit(result, kernel.pipeline, terminal, kernel.terminal, kernel.columnCount);
@@ -205,6 +277,9 @@ final class LmdbNativeProducerSchedule {
 		Map<Node, LmdbNativeProducerSchedule> sites = Map.of();
 		for (int position = 0; position < nodes.size(); position++) {
 			Node node = nodes.get(position);
+			if (node instanceof ScanQuad scan) {
+				index.indexScan(nodes, position, scan);
+			}
 			Layout layout = Layout.of(node);
 			// Reused nodes in the same pipeline can also have different suffixes.
 			if (previous == null && layout != null && nodes.indexOf(node) == nodes.lastIndexOf(node)) {
@@ -354,7 +429,9 @@ final class LmdbNativeProducerSchedule {
 				useful |= g < QUAD;
 			}
 		}
-		if (!useful) {
+		EnumerateWildcard wildcard = consumer instanceof Emit && nodes.get(position) instanceof EnumerateWildcard scan
+				&& scan.demand == LmdbWildcardPhysicalDemand.Demand.PAYLOAD ? scan : null;
+		if (!useful && wildcard == null) {
 			return null;
 		}
 		// Inputs can be clobbered by a downstream producer before a suspended continuation resumes.
@@ -408,7 +485,43 @@ final class LmdbNativeProducerSchedule {
 		return new LmdbNativeProducerSchedule(nodes, ordinal, position, end,
 				instructionGrains.stream().mapToInt(Integer::intValue).toArray(), layout, programs, savedColumns,
 				channels,
-				fold, weightedNumeric, contextObserved, outputMask);
+				fold, weightedNumeric, contextObserved, outputMask, useful, wildcard);
+	}
+
+	/**
+	 * Only the first pure root test may eliminate a page. Replacing every root by one weighted witness additionally
+	 * requires an ungrouped, single-channel reduction with no downstream value/graph dependence. The bind and filter
+	 * indexes are structural. Their operation, constants and adjacency identity are resolved by each worker.
+	 */
+	record PageSite(int filter, int bind, boolean reduce) {
+	}
+
+	boolean canBypassRootTest(Kernel kernel) {
+		var site = pageSite(kernel);
+		return site != null && site.filter() >= 0 && programs.get(ROOT).size() == 1;
+	}
+
+	PageSite pageSite(Kernel kernel) {
+		if (!(producer instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.keyCol < 0) {
+			return null;
+		}
+		var terminal = aggregate && kernel.terminal instanceof Aggregate agg && agg.groupCols.length == 0
+				&& agg.outputs.length == 1 && !contextObserved && layout.contextMatch() == null
+				&& !layout.excludeDefault() && outputMask == 1 << ROOT ? agg.outputs[0] : null;
+		if (instructionGrains.length > 0 && instructionGrains[0] == ROOT
+				&& programs.get(ROOT).getFirst() instanceof FilterValue filter && filter.reusable
+				&& filter.args.length == 1 && filter.args[0].kind == Operand.COL
+				&& filter.args[0].index == keys.keyCol) {
+			boolean reduce = terminal != null && instructionGrains.length == 1
+					&& (terminal.kind == LmdbNativeKernelIr.AGG_COUNT_STAR
+							|| terminal.kind == LmdbNativeKernelIr.AGG_COUNT && terminal.col == keys.keyCol);
+			return new PageSite(filter.filterId, -1, reduce);
+		}
+		if (terminal != null && instructionGrains.length == 0 && terminal.kind == LmdbNativeKernelIr.AGG_SUM
+				&& terminal.lexicalInput != null && terminal.col == keys.keyCol) {
+			return new PageSite(-1, terminal.lexicalInput.bindId(), true);
+		}
+		return null;
 	}
 
 	int programMask() {
@@ -735,7 +848,7 @@ final class LmdbNativeProducerSchedule {
 	private void key(StringBuilder key) {
 		// The ordinary pipeline already identifies every instruction. Record only their schedule here, so diagnostic
 		// readers see each producer/BIND once while the compiler key still distinguishes every placement decision.
-		key.append("schedule(")
+		key.append(wildcard == null ? "schedule(" : "wildcardScan(")
 				.append(pipelineOrdinal)
 				.append(':')
 				.append(firstIndex)
@@ -753,6 +866,20 @@ final class LmdbNativeProducerSchedule {
 	record Layout(int rootCol, int predicateCol, int neighborCol, int contextCol,
 			Operand boundRoot, Operand boundPredicate, Operand contextMatch, boolean excludeDefault,
 			int deliveryGrain, boolean additivePageWeights) {
+		int[] pageGrains(FilterValue filter) {
+			int[] grains = new int[filter.args.length];
+			for (int i = 0; i < grains.length; i++) {
+				Operand argument = filter.args[i];
+				if (argument.kind == Operand.COL) {
+					int col = argument.index;
+					grains[i] = col == rootCol ? ROOT
+							: col == neighborCol ? FIBER
+									: col == predicateCol ? PLANE : col == contextCol ? QUAD : INPUT;
+				}
+			}
+			return grains;
+		}
+
 		Layout(int rootCol, int predicateCol, int neighborCol, int contextCol,
 				Operand boundRoot, Operand boundPredicate, Operand contextMatch, boolean excludeDefault) {
 			this(rootCol, predicateCol, neighborCol, contextCol, boundRoot, boundPredicate, contextMatch,

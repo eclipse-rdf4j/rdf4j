@@ -23,6 +23,36 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 public final class KernelRunCounts {
 	private int tick;
 
+	// A generated kernel can share this reducer across optional sites. Retain only two exact tagged keys for the
+	// current bound view. Store covered zero before applying the OPTIONAL floor, and never publish a failed lookup.
+	private NativeAdjacency terminal;
+	private long recent = -1L;
+	private long previousKey = -1L;
+	private long recentDegree;
+	private long previousDegree;
+
+	private long terminalDegree(NativeAdjacency view, long key) {
+		if (key == -1L) {
+			return 0L;
+		}
+		if (terminal != view) {
+			terminal = view;
+			recent = previousKey = -1L;
+		}
+		if (recent == key) {
+			return recentDegree;
+		}
+		if (previousKey == key) {
+			return previousDegree;
+		}
+		long degree = KernelRuntime.completeRunCount(view, key);
+		previousKey = recent;
+		previousDegree = recentDegree;
+		recent = key;
+		recentDegree = degree;
+		return degree;
+	}
+
 	/** Reduce the visible driving slice without repeatedly opening the same consecutive key. */
 	public long domainOptional(BoundRunCursor outer, KernelContext context, int domain, BoundRunCursor inner,
 			NativeAdjacency degree) {
@@ -113,7 +143,7 @@ public final class KernelRunCounts {
 			poll(cancel);
 			long neighbor = first.neighborAt(i);
 			if (neighbor != previous) {
-				degree = KernelRuntime.completeRunCount(second, neighbor);
+				degree = terminalDegree(second, neighbor);
 				previous = neighbor;
 			}
 			// A later guard may discard this arm. Keep checking coverage and defer overflow until acceptance.

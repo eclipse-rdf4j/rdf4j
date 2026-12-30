@@ -24,6 +24,7 @@ final class LmdbDirectWildcardAdjacency implements NativeLmdbQuerySource.Wildcar
 	private final LmdbAdjacencyArenaCatalog[] sources;
 	private final ContextCatalog contexts;
 	private final Executor adaptiveExecutor;
+	private final LmdbStoreFormat format;
 
 	private LmdbDirectNativeAdjacency cursor;
 	private int boundPredicateOrdinal = -1;
@@ -31,8 +32,10 @@ final class LmdbDirectWildcardAdjacency implements NativeLmdbQuerySource.Wildcar
 	private boolean probeOwned;
 	private boolean closed;
 
-	LmdbDirectWildcardAdjacency(LmdbAdjacencyReadView view, int plane, Executor adaptiveExecutor) {
+	LmdbDirectWildcardAdjacency(LmdbAdjacencyReadView view, int plane, Executor adaptiveExecutor,
+			LmdbStoreFormat format) {
 		this.view = view;
+		this.format = format;
 		this.predicates = view.state().planeStatistics().predicateDomain();
 		this.plane = plane;
 		this.sources = sources(view.state());
@@ -75,7 +78,7 @@ final class LmdbDirectWildcardAdjacency implements NativeLmdbQuerySource.Wildcar
 		long basePredicateOrdinal = view.state().base().bindPredicate(predicate);
 		if (cursor == null) {
 			cursor = new LmdbDirectNativeAdjacency(view, predicate, basePredicateOrdinal, plane, sources, contexts,
-					adaptiveExecutor);
+					adaptiveExecutor, format);
 		} else {
 			cursor.rebind(predicate, basePredicateOrdinal);
 		}

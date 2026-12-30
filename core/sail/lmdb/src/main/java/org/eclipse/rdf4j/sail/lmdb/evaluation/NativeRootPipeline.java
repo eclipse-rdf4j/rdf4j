@@ -58,6 +58,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregatePlanner.NativeHavingStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -80,7 +81,7 @@ final class NativeRootPipeline {
 	}
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_FLAG));
+		return LmdbRuntimeProperties.active().rootPipelineEnabled();
 	}
 
 	record Compiled(QueryEvaluationStep step, Set<ExtensionElem> semanticAssignments) {

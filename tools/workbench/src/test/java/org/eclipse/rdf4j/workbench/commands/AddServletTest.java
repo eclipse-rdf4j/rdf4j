@@ -42,17 +42,23 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.platform.PlatformFactory;
+import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.RepositoryException;
+import org.eclipse.rdf4j.repository.http.HTTPRepository;
 import org.eclipse.rdf4j.repository.manager.RepositoryManager;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.rio.ParserConfig;
@@ -839,6 +845,174 @@ class AddServletTest {
 		String output = addFromUrl(url, "http://127.0.0.1:" + closedPort);
 
 		assertThat(output).contains("Could not read " + url + ": Connection refused");
+	}
+
+	@Test
+	void anUploadWithAnIllegalIriIsRefusedUnlessThePageAcceptsThem() throws Exception {
+		String data = "<urn:s> <urn:p> <http://example.org/a{b}> .";
+
+		assertThat(addText("text/turtle", data, Map.of())).isEmpty();
+
+		assertThat(addText("text/turtle", data, Map.of("accept-invalid-iris", "true"))).singleElement()
+				.satisfies(statement -> assertThat(statement.getObject().stringValue())
+						.isEqualTo("http://example.org/a{b}"));
+	}
+
+	@Test
+	void invalidLinesAreSkippedWhenThePageAsksForIt() throws Exception {
+		String data = "<urn:s> <urn:p> <urn:o1> <urn:g> .\nnot a quad\n<urn:s> <urn:p> <urn:o2> <urn:g> .\n";
+
+		assertThat(addText("application/n-quads", data, Map.of())).isEmpty();
+
+		assertThat(addText("application/n-quads", data, Map.of("skip-invalid-lines", "true")))
+				.extracting(statement -> statement.getObject().stringValue())
+				.containsExactlyInAnyOrder("urn:o1", "urn:o2");
+	}
+
+	@Test
+	void rdfXmlWithRepeatedIdsInvalidNamesAndOldAttributesIsAcceptedWhenThePageAsksForIt() throws Exception {
+		String data = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:e='urn:e:'"
+				+ " xml:base='http://example.org/'>"
+				+ "<rdf:Description rdf:ID='1a'><e:p>1</e:p></rdf:Description>"
+				+ "<rdf:Description rdf:ID='1a' rdf:bagID='bag'><e:p>2</e:p><plain>3</plain></rdf:Description>"
+				+ "</rdf:RDF>";
+
+		assertThat(addText("application/rdf+xml", data, Map.of())).isEmpty();
+
+		assertThat(addText("application/rdf+xml", data, Map.of("accept-invalid-rdfxml", "true")))
+				.extracting(statement -> statement.getObject().stringValue())
+				.contains("1", "2", "3");
+	}
+
+	@Test
+	void blankNodeIdsAreKeptOnlyWhenThePageAsksForIt() throws Exception {
+		String data = "_:kept <urn:p> <urn:o> .";
+
+		assertThat(addText("text/turtle", data, Map.of())).singleElement()
+				.satisfies(statement -> assertThat(((BNode) statement.getSubject()).getID()).isNotEqualTo("kept"));
+		assertThat(addText("text/turtle", data, Map.of("keep-blank-node-ids", "true"))).singleElement()
+				.satisfies(statement -> assertThat(((BNode) statement.getSubject()).getID()).isEqualTo("kept"));
+	}
+
+	@Test
+	void theErrorPageKeepsTheChosenParserOptions() throws Exception {
+		SailRepository repository = new SailRepository(new MemoryStore());
+		repository.init();
+		try {
+			MockHttpServletResponse response = postText(repository, "text/turtle", "not turtle",
+					Map.of("accept-invalid-iris", "true", "keep-blank-node-ids", "true"));
+
+			assertThat(response.getContentAsString()).contains("error-message")
+					.containsPattern("<binding name='accept-invalid-iris'>\\s*<literal[^>]*>true<")
+					.containsPattern("<binding name='keep-blank-node-ids'>\\s*<literal[^>]*>true<")
+					.doesNotContain("<binding name='skip-invalid-lines'>");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/** The server parses what is uploaded to it, so it has to be told: only what the page asks for, nothing else. */
+	@Test
+	void anRdf4jServerIsToldTheChosenParserOptions() throws Exception {
+		assertThat(parserSettingsSentToServer("13", Map.of())).isEmpty();
+		assertThat(parserSettingsSentToServer("13", Map.of("accept-invalid-iris", "true")))
+				.containsExactly("parser-setting__org.eclipse.rdf4j.rio.verify_uri_syntax=false");
+		assertThat(
+				parserSettingsSentToServer("13", Map.of("skip-invalid-lines", "true", "keep-blank-node-ids", "true")))
+						.containsExactlyInAnyOrder(
+								"parser-setting__org.eclipse.rdf4j.rio.ntriples.fail_on_invalid_lines=false",
+								"parser-setting__org.eclipse.rdf4j.rio.preserve_bnode_ids=true");
+	}
+
+	@Test
+	void anRdf4jServerThatWouldIgnoreTheParserOptionsGetsNoUpload() {
+		assertThatThrownBy(() -> parserSettingsSentToServer("12", Map.of("keep-blank-node-ids", "true")))
+				.isInstanceOf(RepositoryException.class)
+				.hasMessageContaining("does not support parser settings");
+	}
+
+	/** Uploads to a stub RDF4J Server that speaks the given protocol version; the parser settings of the upload. */
+	private static List<String> parserSettingsSentToServer(String protocolVersion, Map<String, String> options)
+			throws Exception {
+		List<String> settings = new CopyOnWriteArrayList<>();
+		AtomicInteger uploads = new AtomicInteger();
+		HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
+		String root = "http://127.0.0.1:" + server.getAddress().getPort();
+		server.createContext("/", exchange -> {
+			try (exchange) {
+				exchange.getRequestBody().readAllBytes();
+				String path = exchange.getRequestURI().getPath();
+				byte[] body = new byte[0];
+				int status = 200;
+				if (path.equals("/protocol")) {
+					body = protocolVersion.getBytes(StandardCharsets.UTF_8);
+				} else if (path.endsWith("/transactions")) {
+					exchange.getResponseHeaders().set("Location", root + path + "/1");
+					status = 201;
+				} else {
+					String query = exchange.getRequestURI().getQuery();
+					if (query != null && query.contains("action=ADD")) {
+						uploads.incrementAndGet();
+						for (String parameter : query.split("&")) {
+							if (parameter.startsWith("parser-setting__") || parameter.startsWith("preserveNodeId")) {
+								settings.add(parameter);
+							}
+						}
+					}
+				}
+				exchange.getResponseHeaders().set("Content-Type", "text/plain");
+				exchange.sendResponseHeaders(status, body.length == 0 ? -1 : body.length);
+				if (body.length > 0) {
+					exchange.getResponseBody().write(body);
+				}
+			}
+		});
+		server.start();
+		HTTPRepository repository = new HTTPRepository(root + "/repositories/remote");
+		repository.init();
+		try {
+			MockHttpServletResponse response = postText(repository, "text/turtle", "<urn:s> <urn:p> <urn:o> .",
+					options);
+			assertThat(response.getStatus()).isEqualTo(302);
+			assertThat(uploads).hasValue(1);
+			return settings;
+		} finally {
+			repository.shutDown();
+			server.stop(0);
+			assertThat(uploads.get()).isEqualTo("13".equals(protocolVersion) ? 1 : 0);
+		}
+	}
+
+	/** Uploads the text to an empty repository; what the repository holds afterwards. */
+	private static List<Statement> addText(String contentType, String data, Map<String, String> options)
+			throws Exception {
+		SailRepository repository = new SailRepository(new MemoryStore());
+		repository.init();
+		try {
+			postText(repository, contentType, data, options);
+			try (RepositoryConnection connection = repository.getConnection()) {
+				return connection.getStatements(null, null, null).stream().toList();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static MockHttpServletResponse postText(Repository repository, String contentType, String data,
+			Map<String, String> options) throws Exception {
+		AddServlet servlet = new RecordingAddServlet();
+		servlet.setRepository(repository);
+		WorkbenchRequest request = mock(WorkbenchRequest.class);
+		when(request.getParameter("Content-Type")).thenReturn(contentType);
+		when(request.getParameter("baseURI")).thenReturn("http://example.org/");
+		when(request.getContentParameter())
+				.thenReturn(new ByteArrayInputStream(data.getBytes(StandardCharsets.UTF_8)));
+		for (Map.Entry<String, String> option : options.entrySet()) {
+			when(request.getParameter(option.getKey())).thenReturn(option.getValue());
+		}
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		servlet.doPost(request, response);
+		return response;
 	}
 
 	/** Posts an Add of the given URL and answers the Add page that the failure shows. */

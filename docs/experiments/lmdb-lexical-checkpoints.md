@@ -27,12 +27,15 @@ failure can therefore still cause a full statement replay in this candidate.
 
 ## Cleanup and crash boundary
 
-With value eviction enabled, each nonempty early lexical commit writes one
-record in the dictionary environment's `gc_meta` database. Its key is byte
-`0x04` followed by the first allocated ordinal. Its payload holds the exclusive
-upper bound, the next reverse-key seek ID and a one-byte scan phase. Integers
-use eight bytes in big-endian order. The record and dictionary entries share a
-native transaction. A full map while recording it uses certified replay.
+With value eviction enabled, an early lexical commit records each nonempty
+allocation range in the dictionary environment's `gc_meta` database. Format 10
+tracks separate ranges for namespaces, IRIs, literals and blank nodes. The key
+starts with byte `0x04`, followed by the first allocated ordinal and a one-byte
+family code. Format 2 uses one counter and omits the family code. The payload
+holds the exclusive upper bound, the next reverse-key seek ID and a one-byte
+scan phase. Ordinals and IDs use eight bytes in big-endian order. The ranges
+and dictionary entries share a native transaction. A full map while recording
+them uses certified replay.
 
 The range survives rollback, successful publication and restart, including
 reopening with lexical checkpoints disabled. The existing cleanup worker
@@ -42,8 +45,9 @@ the worker starts only after a checkpoint leaves work. Ordinary commits do
 not enqueue these candidates or drain the range inline.
 
 Each batch visits at most the worker's candidate limit of reverse keys. A
-second pass covers core literals whose ordinal includes a datatype tag in the
-encoded key. Only the indicated family and ordinal interval qualify. The
+second pass over the literal range covers packed core literals. Six datatype bits
+below their ordinal give the same ordinal a different physical key range.
+Only the indicated family and ordinal interval qualify. The
 worker checks current statements, active mappings and reference counts,
 including dependencies such as namespaces and datatypes. Uncertain IDs
 and newly unreferenced dependencies enter the durable retirement queue.

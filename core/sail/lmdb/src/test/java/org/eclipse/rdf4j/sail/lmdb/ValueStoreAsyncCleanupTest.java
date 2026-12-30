@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,6 +40,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -48,6 +50,7 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** Low-level identity and dependency contracts used by the single cleanup worker. */
@@ -77,6 +80,179 @@ class ValueStoreAsyncCleanupTest {
 				assertEquals(1, values.reclaimPersistedUnusedIdsBatch(1));
 			}
 			assertNull(values.getValue(id));
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "bnode,true", "iri,true", "literal,true", "triple,true", "bnode,false", "iri,false",
+			"literal,false", "triple,false" })
+	void rawLookupOfRetiredIdKeepsOriginalMeaningAfterReuse(String type, boolean asynchronous,
+			@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory,
+				config(asynchronous).setValueCacheSize(0).setInlineLiterals(false))) {
+			IRI predicate = VF.createIRI("urn:raw-reuse:p");
+			Value original = switch (type) {
+			case "bnode" -> VF.createBNode("old");
+			case "iri" -> VF.createIRI("urn:raw-reuse:old");
+			case "literal" -> VF.createLiteral("old", VF.createIRI("urn:raw-reuse:datatype"));
+			default -> VF.createTripleTerm(VF.createBNode("old-subject"), predicate,
+					VF.createTripleTerm(VF.createBNode("old-child"), predicate, VF.createLiteral("old-leaf")));
+			};
+			Value replacement = switch (type) {
+			case "bnode" -> VF.createBNode("new");
+			case "iri" -> VF.createIRI("urn:raw-reuse:new");
+			case "literal" -> VF.createLiteral("new", ((Literal) original).getDatatype());
+			default -> VF.createTripleTerm(VF.createBNode("new-subject"), predicate, VF.createLiteral("new-leaf"));
+			};
+			long id = store(values, original);
+			LmdbValue late;
+			try (ValueResolutionScope reader = values.openValueResolutionScope()) {
+				try (var ignored = reader.activate()) {
+					assertFalse(values.getLazyValue(id).isInitialized(), "the original reader holds a cold value");
+				}
+				values.startTransaction(true);
+				values.gcIds(Set.of(id), new HashSet<>());
+				values.commit();
+				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(original));
+				late = values.getLazyValue(id);
+				assertNotNull(late, "the held reverse record is still readable by ID");
+			}
+			if (asynchronous) {
+				assertTrue(values.reclaimPersistedUnusedIdsBatch(16) > 0);
+			} else {
+				values.forceEvictionOfValues();
+				values.startTransaction(true);
+				values.commit();
+			}
+			assertNull(values.getLazyValue(id), "a freed ID must not produce a shell for its future owner");
+			assertEquals(id, store(values, replacement), "the numeric ID must actually be assigned again");
+			assertEquals(replacement, values.getValue(id));
+			assertEquals(original, late, "the later lookup must not decode the new occupant");
+			assertEquals(LmdbValue.UNKNOWN_ID, values.getId(late), "the old term does not own that ID");
+		}
+	}
+
+	@Test
+	void retiredTripleAndItsIndependentlyRecycledChildrenKeepTheirPayload(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory,
+				config(true).setValueCacheSize(0).setInlineLiterals(false))) {
+			// An older, unrelated physically reclaimed cohort must not exclude newer complete terms.
+			long previous = store(values, VF.createBNode("earlier-cohort"));
+			values.startTransaction(true);
+			values.gcIds(Set.of(previous), new HashSet<>());
+			values.commit();
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(16) > 0);
+			IRI predicate = VF.createIRI("urn:nested:predicate");
+			Literal leaf = VF.createLiteral("old leaf", VF.createIRI("urn:nested:datatype"));
+			Value original = VF.createTripleTerm(VF.createBNode("parent"), predicate,
+					VF.createTripleTerm(VF.createBNode("child"), predicate, leaf));
+			long rootId = store(values, original);
+			long leafId = values.getId(leaf);
+			LmdbValue eager;
+			LmdbValue deferred;
+			try (ValueResolutionScope reader = values.openValueResolutionScope()) {
+				values.startTransaction(true);
+				Set<Long> candidates = Set.of(rootId);
+				while (!candidates.isEmpty()) {
+					Set<Long> children = new HashSet<>();
+					values.gcIds(candidates, children);
+					candidates = children;
+				}
+				values.commit();
+				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(leaf));
+				eager = values.getValue(rootId, ValuePosition.OBJECT);
+				deferred = values.getLazyValue(rootId, ValuePosition.OBJECT);
+				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(eager), "reverse bytes are not a forward mapping");
+			}
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(128) > 0);
+			assertNull(values.getValue(leafId), "even the nested leaf must have been physically reclaimed");
+			Literal replacement = VF.createLiteral("other leaf", VF.createIRI("urn:nested:new-datatype"));
+			assertEquals(leafId, store(values, replacement));
+			assertEquals(replacement, values.getValue(leafId));
+			assertEquals(original, deferred);
+			assertEquals(original, eager);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void incompleteRetiredTripleCannotEscapeAsFutureLookup(boolean inspectWhileMissing, boolean eagerFirst,
+			@TempDir Path directory)
+			throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true).setValueCacheSize(0))) {
+			Value child = VF.createBNode("removed-child");
+			Value term = VF.createTripleTerm(VF.createBNode("retained-subject"), VF.createIRI("urn:retained:p"), child);
+			long termId = store(values, term);
+			long childId = values.getId(child);
+			values.startTransaction(true);
+			Set<Long> candidates = new HashSet<>();
+			values.gcIds(Set.of(termId), candidates);
+			assertTrue(candidates.contains(childId));
+			values.gcIds(Set.of(childId), new HashSet<>());
+			values.commit();
+			// The conservative checker retains the reverse parent while another eligible numeric ID is freed.
+			values.completeStoreInitialization(ids -> ids.remove(termId));
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(32) > 0);
+			assertNull(values.getValue(childId));
+			if (inspectWhileMissing) {
+				assertNull(values.getLazyValue(termId));
+				assertNull(values.getValue(termId));
+			}
+			assertEquals(childId, store(values, VF.createBNode("replacement-child")));
+			assertNull(eagerFirst ? values.getValue(termId) : values.getLazyValue(termId),
+					"the replacement must not manufacture a hybrid parent");
+			assertNull(eagerFirst ? values.getLazyValue(termId) : values.getValue(termId));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void retiredIriOrTypedLiteralCannotCaptureARecycledDependency(boolean typed, @TempDir Path directory)
+			throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory,
+				config(true).setValueCacheSize(64).setInlineLiterals(false))) {
+			IRI datatype = VF.createIRI("urn:original:", "datatype");
+			Value original = typed ? VF.createLiteral("value", datatype) : VF.createIRI("urn:original:", "local");
+			long owner = store(values, original);
+			long dependency = Varint.readUnsigned(ByteBuffer.wrap(values.getData(owner)), 1);
+			values.startTransaction(true);
+			Set<Long> children = new HashSet<>();
+			values.gcIds(Set.of(owner), children);
+			assertTrue(children.contains(dependency));
+			values.gcIds(Set.of(dependency), new HashSet<>());
+			values.commit();
+			values.completeStoreInitialization(ids -> ids.remove(owner));
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(16) > 0);
+			IRI replacementDatatype = VF.createIRI("urn:replacement:", "type");
+			if (typed) {
+				assertEquals(dependency, store(values, replacementDatatype));
+			} else {
+				long iri = store(values, replacementDatatype);
+				assertEquals(dependency, Varint.readUnsigned(ByteBuffer.wrap(values.getData(iri)), 1),
+						"namespace ID actually reused");
+			}
+			assertNull(values.getValue(owner, ValuePosition.OBJECT));
+			assertNull(values.getLazyValue(owner, ValuePosition.PREDICATE));
+		}
+	}
+
+	@Test
+	void reopenedRetiredSelfContainedLeafCanBeReadWithoutPinningReclamation(@TempDir Path directory) throws Exception {
+		Value leaf = VF.createBNode("self-contained");
+		long id;
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true))) {
+			id = store(values, leaf);
+			values.startTransaction(true);
+			values.gcIds(Set.of(id), new HashSet<>());
+			values.commit();
+		}
+		try (ClosingValueStore reopened = new ClosingValueStore(directory, config(true))) {
+			LmdbValue historical = reopened.getLazyValue(id);
+			assertEquals(leaf, historical);
+			assertEquals(leaf, reopened.getValue(id));
+			assertEquals(1, reopened.reclaimPersistedUnusedIdsBatch(1));
+			assertEquals(id, store(reopened, VF.createBNode("new-leaf")));
+			assertEquals(leaf, historical);
 		}
 	}
 

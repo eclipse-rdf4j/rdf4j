@@ -50,6 +50,7 @@ final class FastNTriplesParser {
 	private static final byte[] RDF_DIRLANGSTRING = RDF.DIRLANGSTRING.stringValue().getBytes(StandardCharsets.UTF_8);
 
 	private final boolean parseQuads;
+	private final boolean trusted;
 	private final BooleanSupplier cancellationSignal;
 	private final IriCache predicates = new IriCache();
 	private final IriCache graphs = new IriCache();
@@ -69,6 +70,11 @@ final class FastNTriplesParser {
 	private byte[] blankNodeScope;
 
 	FastNTriplesParser(RDFFormat format, BooleanSupplier cancellationSignal) {
+		this(format, cancellationSignal, false);
+	}
+
+	FastNTriplesParser(RDFFormat format, BooleanSupplier cancellationSignal, boolean trusted) {
+		this.trusted = trusted;
 		if (!supports(format)) {
 			throw new IllegalArgumentException("Fast parser only supports N-Triples and N-Quads");
 		}
@@ -339,6 +345,10 @@ final class FastNTriplesParser {
 		if (cursor >= lineEnd || activeLine[cursor] != '<') {
 			throw error("Expected '<' to start IRI", cursor);
 		}
+		if (trusted) {
+			// Keep the structural check for a nested '<' without validating prechecked IRI text.
+			return parseIriSlow(cursor, cache);
+		}
 		int start = cursor + 1;
 		int end = FastByteScan.findIriSpecial(activeLine, start, lineEnd);
 		if (end == lineEnd || activeLine[end] == '\\') {
@@ -401,8 +411,8 @@ final class FastNTriplesParser {
 			if (value == '\\') {
 				escaped = true;
 				i = validateUnicodeEscape(i);
-			} else if (value <= 0x20 || value == '<' || value == '"' || value == '{' || value == '}'
-					|| value == '|' || value == '^' || value == '`') {
+			} else if (value == '<' || !trusted && (value <= 0x20 || value == '"' || value == '{' || value == '}'
+					|| value == '|' || value == '^' || value == '`')) {
 				throw error("Invalid character in IRI", i);
 			}
 		}
@@ -410,7 +420,7 @@ final class FastNTriplesParser {
 	}
 
 	private void validateIri(byte[] bytes, int offset, int length, int errorColumn) {
-		if (!FastRdfTermValidation.isAbsoluteIri(bytes, offset, length)) {
+		if (!trusted && !FastRdfTermValidation.isAbsoluteIri(bytes, offset, length)) {
 			throw error("Invalid absolute IRI", errorColumn);
 		}
 	}
@@ -480,9 +490,23 @@ final class FastNTriplesParser {
 			int escaped = activeLine[cursor + 1] & 0xff;
 			if (escaped == 'u' || escaped == 'U') {
 				int digits = escaped == 'u' ? 4 : 8;
-				int codePoint = unicodeCodePoint(cursor, digits);
-				decodedLength = appendUtf8(decodedLiteral, decodedLength, codePoint);
+				int codePoint = unicodeCodePoint(cursor, digits, trusted);
 				cursor += digits + 2;
+				if (trusted && isSurrogate(codePoint)) {
+					// TRUSTED historically decodes escaped UTF-16 pairs and replaces lone literal surrogates.
+					int high = codePoint;
+					codePoint = '?';
+					if (Character.isHighSurrogate((char) high) && cursor + 1 < lineEnd && activeLine[cursor] == '\\'
+							&& (activeLine[cursor + 1] == 'u' || activeLine[cursor + 1] == 'U')) {
+						int lowDigits = activeLine[cursor + 1] == 'u' ? 4 : 8;
+						int low = unicodeCodePoint(cursor, lowDigits, true);
+						if (low >= Character.MIN_LOW_SURROGATE && low <= Character.MAX_LOW_SURROGATE) {
+							codePoint = Character.toCodePoint((char) high, (char) low);
+							cursor += lowDigits + 2;
+						}
+					}
+				}
+				decodedLength = appendUtf8(decodedLiteral, decodedLength, codePoint);
 			} else {
 				int decodedByte = stringEscape(escaped);
 				if (decodedByte < 0) {
@@ -540,7 +564,9 @@ final class FastNTriplesParser {
 			if (languageEnd == languageStart) {
 				throw error("Expected language tag before base direction", lexicalStart);
 			}
-			validateLanguageTag(languageStart, languageEnd);
+			if (!trusted) {
+				validateLanguageTag(languageStart, languageEnd);
+			}
 			language = activeLine;
 			languageOffset = languageStart;
 			languageLength = languageEnd - languageStart;
@@ -595,11 +621,22 @@ final class FastNTriplesParser {
 			throw error("Expected Unicode escape sequence", cursor);
 		}
 		int digits = activeLine[cursor + 1] == 'u' ? 4 : 8;
-		unicodeCodePoint(cursor, digits);
+		// decodeIri checks each scalar while decoding. Always bound the escape before skipping its digits.
+		if (trusted) {
+			if (cursor + digits + 1 >= lineEnd) {
+				throw error("Incomplete Unicode escape sequence", cursor);
+			}
+		} else {
+			unicodeCodePoint(cursor, digits);
+		}
 		return cursor + digits + 1;
 	}
 
 	private int unicodeCodePoint(int cursor, int digits) {
+		return unicodeCodePoint(cursor, digits, false);
+	}
+
+	private int unicodeCodePoint(int cursor, int digits, boolean allowSurrogate) {
 		if (cursor + 1 + digits >= lineEnd) {
 			throw error("Incomplete Unicode escape sequence", cursor);
 		}
@@ -611,7 +648,7 @@ final class FastNTriplesParser {
 			}
 			codePoint = codePoint << 4 | value;
 		}
-		if (codePoint > Character.MAX_CODE_POINT || isSurrogate((int) codePoint)) {
+		if (codePoint > Character.MAX_CODE_POINT || !allowSurrogate && isSurrogate((int) codePoint)) {
 			throw error("Invalid Unicode escape sequence", cursor);
 		}
 		return (int) codePoint;
@@ -785,6 +822,9 @@ final class FastNTriplesParser {
 	}
 
 	private void validateUtf8(byte[] bytes, int offset, int length, int errorColumn) {
+		if (trusted) {
+			return;
+		}
 		int end = offset + length;
 		while ((offset = FastByteScan.skipAscii(bytes, offset, end)) < end) {
 			offset += (int) (utf8CodePoint(bytes, offset, end, errorColumn) & 7);
@@ -856,7 +896,7 @@ final class FastNTriplesParser {
 	}
 
 	/**
-	 * Small, per-role vocabulary cache. Only fully validated IRIs enter it, and every hit compares the entire raw
+	 * Small, per-role vocabulary cache. Each parser has its own fixed validation mode, and every hit compares the raw
 	 * token. Unescaped keys share the immutable canonical array; mutable input and decoding buffers are never retained.
 	 */
 	private static final class IriCache {

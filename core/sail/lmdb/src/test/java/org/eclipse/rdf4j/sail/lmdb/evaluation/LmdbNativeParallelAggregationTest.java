@@ -295,6 +295,13 @@ public class LmdbNativeParallelAggregationTest {
 		assertAllThreeAgree(star("?s ?a (COUNT(?b) AS ?c)", "") + " GROUP BY ?s ?a");
 	}
 
+	/** ?b occurs in no group key, so its matches are folded into the counts of a group with two keys. */
+	@Test
+	public void groupByTwoPrefixSlotsCountsAFactorizedTail() {
+		System.setProperty(FACTORIZED_TAIL_FLAG, "true");
+		assertForcedParallelAndAllThreeAgree(star("?s ?a (COUNT(*) AS ?c)", "") + " GROUP BY ?s ?a");
+	}
+
 	@Test
 	public void singlePatternPlainCountUsesParallelAggregation() {
 		String query = "PREFIX ex: <" + EX + ">\n"

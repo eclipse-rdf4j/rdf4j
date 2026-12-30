@@ -202,6 +202,25 @@ class LmdbNativeChunkHashBuildTest {
 	}
 
 	@Test
+	void enumCursorPublishesEveryBinding() throws Exception {
+		EnumMaterializationFixture fixture = new EnumMaterializationFixture(
+				new EnumMaterializationSource(0, Map.of(100L, 2)), 100L);
+		RowState row = fixture.row;
+		assertThat(row.view.size()).isZero();
+		try (FactorizedRowCursor cursor = fixture.factorized.open(row)) {
+			for (int i = 0; i < 2; i++) {
+				assertThat(cursor.next()).isTrue();
+				assertThat(row.id(1)).isEqualTo(EnumMaterializationSource.enumValue(100L, ENUM_PREDICATE, i));
+				assertThat(row.boundMask()).isEqualTo(3L);
+				assertThat(row.view.size()).isEqualTo(2);
+			}
+		}
+		assertThat(row.boundMask()).isZero();
+		assertThat(row.view.size()).isZero();
+		assertThat(row.view.isEmpty()).isTrue();
+	}
+
+	@Test
 	void enumScanRefusesBeforeOpeningAnUnchargedProbe() throws Exception {
 		EnumMaterializationSource source = new EnumMaterializationSource(0, Map.of(100L, 2));
 		EnumMaterializationFixture fixture = new EnumMaterializationFixture(source, 100L);

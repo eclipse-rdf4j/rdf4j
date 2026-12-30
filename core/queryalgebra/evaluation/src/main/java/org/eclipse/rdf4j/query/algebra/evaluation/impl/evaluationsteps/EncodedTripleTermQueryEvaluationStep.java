@@ -37,6 +37,7 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 	private final Var predVar;
 	private final TripleSource tripleSource;
 	private final QueryEvaluationContext context;
+	private final TripleTermBindings fixedBindings;
 
 	public EncodedTripleTermQueryEvaluationStep(Var subjVar, Var predVar, Var objVar, Var extVar,
 			TripleSource tripleSource, QueryEvaluationContext context) {
@@ -46,17 +47,25 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 		this.predVar = predVar;
 		this.tripleSource = tripleSource;
 		this.context = context;
+		this.fixedBindings = TripleTermBindings.prepare(context, tripleSource, subjVar, predVar, objVar, extVar);
 	}
 
 	@Override
-	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+	public CloseableIteration<BindingSet> evaluate(BindingSet input) {
+		BindingSet bindings = fixedBindings.merge(input, context);
+		if (bindings == null) {
+			return EMPTY_ITERATION;
+		}
 		final Value subjValue = StrictEvaluationStrategy.getVarValue(subjVar, bindings);
 		final Value predValue = StrictEvaluationStrategy.getVarValue(predVar, bindings);
 		final Value objValue = StrictEvaluationStrategy.getVarValue(objVar, bindings);
 		final Value extValue = StrictEvaluationStrategy.getVarValue(extVar, bindings);
-		if (extValue != null && !(extValue instanceof Resource)) {
+		if ((subjValue != null && !(subjValue instanceof Resource))
+				|| (predValue != null && !(predValue instanceof IRI))
+				|| (extValue != null && !(extValue instanceof Resource))) {
 			return EMPTY_ITERATION;
 		}
+
 		// standard reification iteration
 		// 1. walk over resources used as subjects of (x rdf:type rdf:PROPOSITION_FORM)
 		final CloseableIteration<? extends Resource> iter = new ConvertingIteration<Statement, Resource>(
@@ -102,9 +111,9 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 						continue;
 					}
 					// add the extVar binding if we do not have a value bound.
-					if (extValue == null) {
+					if (extVar != null && extValue == null) {
 						result.addBinding(extVar.getName(), theNode);
-					} else if (!extValue.equals(theNode)) {
+					} else if (extValue != null && !extValue.equals(theNode)) {
 						// the extVar value do not match theNode
 						continue;
 					}
@@ -123,10 +132,7 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 					while (valueIter.hasNext()) {
 						Statement valueStatement = valueIter.next();
 						Value candidate = valueStatement.getObject();
-						if (theNode.equals(valueStatement.getSubject()) && (value == null || value.equals(candidate))
-								&& matchesValuedOccurrence(subjVar, var, candidate)
-								&& matchesValuedOccurrence(predVar, var, candidate)
-								&& matchesValuedOccurrence(objVar, var, candidate)) {
+						if (theNode.equals(valueStatement.getSubject()) && (value == null || value.equals(candidate))) {
 							if (value == null) {
 								result.addBinding(var.getName(), candidate);
 							}
@@ -139,9 +145,4 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 		};
 	}
 
-	// A value on a Var does not appear in the result, but still constrains other occurrences of the same name.
-	private static boolean matchesValuedOccurrence(Var other, Var var, Value candidate) {
-		return other == var || !other.hasValue() || other.getName() == null || !other.getName().equals(var.getName())
-				|| other.getValue().equals(candidate);
-	}
 }

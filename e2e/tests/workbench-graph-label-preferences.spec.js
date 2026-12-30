@@ -13,7 +13,7 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
 const { deleteRepository, memoryRepositoryConfiguration, repositoryPageUrl, serverBaseUrl,
-    uniqueRepositoryId, waitForRoute } = require('./workbench-test-helpers.js');
+    uniqueRepositoryId, waitForRoute, addQueryToGraph } = require('./workbench-test-helpers.js');
 
 const REPOSITORIES = [uniqueRepositoryId('graph-labels'), uniqueRepositoryId('graph-labels-other'),
     uniqueRepositoryId('graph-labels-fallback')];
@@ -61,25 +61,31 @@ async function ensureLoaded(explorer) {
     if (await loadButton.isVisible()) await loadButton.click();
     await expect(explorer.locator('.graph-node').first()).toBeAttached({ timeout: 30000 });
 }
-/** Opens the query editor; a graph restored after a reload may show it already, and its toggle would close it. */
-async function openQueryEditor(explorer) {
-    const editor = explorer.locator('#sparql');
-    if (!await editor.isVisible()) await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await expect(editor).toBeVisible();
+/** Opens Config; a graph restored after a reload may show it already, and its toggle would close it. */
+async function openConfig(explorer) {
+    const config = explorer.getByRole('complementary', { name: 'Config' });
+    if (!await config.isVisible()) await explorer.getByRole('button', { name: 'Config', exact: true }).click();
+    await expect(config).toBeVisible();
 }
 async function showAllRelationLabels(explorer) {
     const control = explorer.getByRole('button', { name: 'Show all relation labels', exact: true });
     if (await control.getAttribute('aria-pressed') !== 'true') await control.click();
 }
 
-test('ordered predicates and languages update node, relationship and type labels and survive reload', async ({ page }) => {
+async function loadLabelPreferences(page) {
     await page.setViewportSize({ width: 1440, height: 900 });
     const explorer = await load(page);
     await showAllRelationLabels(explorer);
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
     const panel = explorer.locator('.label-preferences');
     await panel.locator('summary').click();
     await expect(panel.getByRole('list', { name: 'Preferred label predicates' })).toBeVisible();
+    return { explorer, panel };
+}
+
+test('ordered predicates and languages update node, relationship and type labels and survive reload',
+    { tag: '@tomcat-webkit-isolated' }, async ({ page }) => {
+    const { explorer, panel } = await loadLabelPreferences(page);
     const rdfsEarlier = panel.getByRole('button', { name: `Move ${RDFS} earlier`, exact: true });
     while (await rdfsEarlier.isEnabled()) await rdfsEarlier.click();
     await expect(explorer.locator('.graph-node[aria-label^="Alice RDFS."]')).toHaveCount(1);
@@ -94,18 +100,33 @@ test('ordered predicates and languages update node, relationship and type labels
     await waitForRoute(page, 'graph');
     await ensureLoaded(explorer);
     await expect(explorer.locator('.graph-node[aria-label^="Alice norsk."]')).toHaveCount(1, { timeout: 30000 });
-    await openQueryEditor(explorer);
+    await openConfig(explorer);
     await panel.locator('summary').click();
     await expect(panel.getByRole('list', { name: 'Preferred label predicates' }).locator('li').first()).toContainText('rdfs:label');
     await expect(panel.getByRole('list', { name: 'Preferred label languages' }).locator('li').first()).toContainText('nb');
     await panel.getByRole('button', { name: `Remove ${RDFS}`, exact: true }).click();
     await expect(panel.getByRole('button', { name: `Move ${SKOS} earlier`, exact: true })).toBeDisabled();
     await panel.getByRole('button', { name: 'Use browser languages', exact: true }).click();
+    await expect(explorer.locator('.graph-node[aria-label^="Alice SKOS."]')).toHaveCount(1);
+});
+
+test('a custom label predicate wins only after it moves ahead of an existing preference', async ({ page }) => {
+    // Start with a single competing predicate: one real move tests priority without clicking through every default.
+    await page.addInitScript(skos => localStorage.setItem('graph-field-label-policy-v1', JSON.stringify({
+        languages: ['en'], properties: [skos], languagesConfigured: true, propertiesConfigured: true
+    })), SKOS);
+    const { explorer, panel } = await loadLabelPreferences(page);
+    const skosLabel = explorer.locator('.graph-node[aria-label^="Alice SKOS."]');
+    await expect(skosLabel).toHaveCount(1);
+    await expect(panel.getByRole('list', { name: 'Preferred label predicates' }).locator('li')).toHaveCount(1);
     const custom = 'https://example.org/labels/captionCode';
     await panel.getByLabel('Additional label property IRI', { exact: true }).fill(custom);
     await panel.getByRole('button', { name: 'Add predicate', exact: true }).click();
     const customEarlier = panel.getByRole('button', { name: `Move ${custom} earlier`, exact: true });
-    while (await customEarlier.isEnabled()) await customEarlier.click();
+    await expect(customEarlier).toBeEnabled();
+    await expect(skosLabel).toHaveCount(1);
+    await customEarlier.click();
+    await expect(customEarlier).toBeDisabled();
     await expect(explorer.locator('.graph-node[aria-label^="Alice custom."]')).toHaveCount(1);
 });
 
@@ -163,7 +184,7 @@ test('guidance dismisses per repository, opens preferences and remains usable on
     await expect(notice).toContainText('several languages');
     await notice.getByRole('button', { name: 'Configure labels', exact: true }).click();
     await expect(explorer.getByRole('list', { name: 'Preferred label predicates' })).toBeVisible();
-    await explorer.getByRole('button', { name: 'Close query editor', exact: true }).click();
+    await explorer.getByRole('button', { name: 'Close config', exact: true }).click();
     await notice.getByRole('button', { name: 'Dismiss label guidance', exact: true }).click();
     await expect(notice).toHaveCount(0);
     await page.reload();
@@ -227,7 +248,7 @@ test('other tabs update preferences and removals reset defaults while corrupt ev
             languages: ['nb', 'en'], properties: [property], languagesConfigured: true, propertiesConfigured: true
         })), [key, RDFS]);
         await expect(explorer.locator('.graph-node[aria-label^="Alice norsk."]')).toHaveCount(1);
-        await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
+        await explorer.getByRole('button', { name: 'Config', exact: true }).click();
         await explorer.locator('.label-preferences summary').click();
         const languages = explorer.getByRole('list', { name: 'Preferred label languages' });
         await expect(languages.locator('li').first()).toContainText('nb');
@@ -249,7 +270,7 @@ test('browser language changes follow defaults until users configure their langu
         window.dispatchEvent(new Event('languagechange'));
     });
     await expect(explorer.locator('.graph-node[aria-label^="Alice norsk."]')).toHaveCount(1);
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
     const panel = explorer.locator('.label-preferences');
     await panel.locator('summary').click();
     await panel.getByRole('button', { name: 'Move nb later', exact: true }).click();
@@ -281,18 +302,17 @@ test('fast metadata labels are displayed while vocabulary discovery is still pen
         await waitForRoute(page, 'graph');
         const explorer = page.locator('.graph-explorer');
         await expect(explorer.getByRole('button', { name: 'Load 100 statements', exact: true })).toBeVisible();
-        await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-        await explorer.locator('#sparql').fill(`SELECT ?source ?predicate ?target WHERE {
+        const initialSchemaReturned = page.waitForResponse(response => response.request().postData()?.includes(
+            'SELECT DISTINCT ?property WHERE') && response.status() === 200);
+        await addQueryToGraph(explorer, `SELECT ?source ?predicate ?target WHERE {
             VALUES ?predicate { <https://example.org/labels/worksFor> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> }
             ?source ?predicate ?target
         }`);
-        const initialSchemaReturned = page.waitForResponse(response => response.request().postData()?.includes(
-            'SELECT DISTINCT ?property WHERE') && response.status() === 200);
-        await explorer.getByRole('button', { name: 'Run query', exact: true }).click();
         await (await initialSchemaReturned).finished();
         await expect(explorer.locator('.graph-node[aria-label^="Alice SKOS."]')).toHaveCount(1);
         await expect(explorer.locator('.graph-node[aria-label^="Alice SKOS."]')).toHaveAttribute('aria-label', /Person SKOS/);
         await showAllRelationLabels(explorer);
+        await explorer.getByRole('button', { name: 'Config', exact: true }).click();
         await explorer.locator('.label-preferences summary').click();
         gateSchema = true;
         const labelsReturned = page.waitForResponse(response => response.request().postData()?.includes(
@@ -313,7 +333,7 @@ test('default label predicate captions identify the vocabulary and distinguish H
     await page.goto(repositoryPageUrl(REPOSITORIES[0], 'graph'));
     await waitForRoute(page, 'graph');
     const explorer = page.locator('.graph-explorer');
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
     await explorer.locator('.label-preferences summary').click();
     const list = explorer.getByRole('list', { name: 'Preferred label predicates' });
     const captions = await list.locator('li > span').allTextContents();
@@ -334,9 +354,7 @@ test('checked metadata cache reuse preserves guidance when the graph contains no
     await waitForRoute(page, 'graph');
     const explorer = page.locator('.graph-explorer');
     await expect(explorer.getByRole('button', { name: 'Load 100 statements', exact: true })).toBeVisible();
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill(query);
-    await explorer.getByRole('button', { name: 'Run query', exact: true }).click();
+    await addQueryToGraph(explorer, query);
     await expect(explorer.locator('.graph-node[aria-label^="Alice SKOS."]')).toHaveCount(1);
     const notice = explorer.getByRole('region', { name: 'Label preference guidance', exact: true });
     await expect(notice).toContainText('several label predicates');
@@ -353,13 +371,10 @@ test('checked metadata cache reuse preserves guidance when the graph contains no
     await waitForRoute(page, 'graph');
     await expect.poll(async () => await explorer.getByRole('button', { name: 'Load 100 statements', exact: true }).isVisible()
         || await explorer.locator('.graph-node').count() > 0).toBeTruthy();
-    await openQueryEditor(explorer);
-    await explorer.locator('#sparql').fill(query);
     const rowsReturned = page.waitForResponse(response => response.request().postData()?.trim() === query.trim()
         && response.status() === 200);
-    await explorer.getByRole('button', { name: 'Run query', exact: true }).click();
+    await addQueryToGraph(explorer, query);
     await (await rowsReturned).finished();
-    await expect(explorer.getByRole('button', { name: 'Run query', exact: true })).toBeEnabled();
     await expect(explorer.locator('.graph-node[aria-label^="Alice SKOS."]')).toHaveCount(1);
     await expect(notice).toContainText('several label predicates');
     await expect(notice).toContainText('several languages');

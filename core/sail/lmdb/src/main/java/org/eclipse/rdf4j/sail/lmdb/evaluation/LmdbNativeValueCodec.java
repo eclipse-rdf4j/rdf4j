@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
@@ -95,13 +96,17 @@ final class LmdbNativeValueCodec {
 	 */
 	private final AtomicReferenceArray<CacheEntry>[] cache;
 
-	private sealed interface CacheEntry permits CachedDecode, CachedNumber {
+	private sealed interface CacheEntry permits CachedDecode, CachedNumber, CachedIriResult {
 	}
 
 	private record CachedDecode(long id, DecodedValue value) implements CacheEntry {
 	}
 
 	private record CachedNumber(long id, LmdbNativeNumericValue number) implements CacheEntry {
+	}
+
+	// Operation identity distinguishes different predicates and needles over the same store ID.
+	private record CachedIriResult(long id, NativeLexicalOps operation, int result) implements CacheEntry {
 	}
 
 	private static final class CachedText {
@@ -149,10 +154,15 @@ final class LmdbNativeValueCodec {
 	}
 
 	ValueStore storeForSource(NativeLmdbQuerySource source) {
+		return storeForSource(source, this);
+	}
+
+	/** A source without a physical dictionary can supply summaries without consulting a codec. */
+	static ValueStore storeForSource(NativeLmdbQuerySource source, LmdbNativeValueCodec codec) {
 		while (source instanceof SyntheticValueSource synthetic) {
 			source = synthetic.delegate;
 		}
-		return decodesIdSpace(source.idSpace()) ? valueStore : null;
+		return source.idSpace() instanceof ValueStore store && codec.decodesIdSpace(store) ? store : null;
 	}
 
 	DecodedValue decode(long id) {
@@ -179,6 +189,10 @@ final class LmdbNativeValueCodec {
 	}
 
 	private DecodedValue decodeKnown(long id, int positionMask) {
+		// A prepared codec can outlive the evaluation. A disabled triple term must neither use nor poison its cache.
+		if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE && !nativeTripleTermsEnabled()) {
+			return DecodedValue.ERROR;
+		}
 		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
 		if (bank.length() == 0) {
 			return decodeUncached(id, positionMask);
@@ -203,10 +217,6 @@ final class LmdbNativeValueCodec {
 			}
 			if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
 				// SPARQL 1.2 triple terms decode to a lazy store-backed TripleTerm; components resolve on demand.
-				// Kill switch restores the pre-plan ERROR posture (triple-term value operations become type errors).
-				if (!nativeTripleTermsEnabled()) {
-					return DecodedValue.ERROR;
-				}
 				Value term = valueStore.getLazyValue(id, positionMask);
 				return term == null ? DecodedValue.ERROR : DecodedValue.triple(term);
 			}
@@ -258,10 +268,8 @@ final class LmdbNativeValueCodec {
 		return null;
 	}
 
-	static final String NATIVE_TRIPLE_TERMS_PROPERTY = "rdf4j.lmdb.nativeTripleTerms.enabled";
-
 	static boolean nativeTripleTermsEnabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(NATIVE_TRIPLE_TERMS_PROPERTY));
+		return LmdbRuntimeProperties.nativeTripleTermsEnabled();
 	}
 
 	static DecodedValue fromValue(Value value) {
@@ -600,12 +608,297 @@ final class LmdbNativeValueCodec {
 		return (int) ((id * 0x9E3779B97F4A7C15L) >>> 58) & (META_CACHE_SIZE - 1);
 	}
 
+	boolean ownsPackedString(LmdbNativeSlotReader row, int slot, long id) {
+		return valueStore != null && !valueStore.getFormat().isLegacy() && valueStore.inlinesLiterals()
+				&& row.summaryCell(slot) == null && row.termAuthority() instanceof LmdbNativeTermAuthority owned
+				&& owned.ownsStoreIds(valueStore) && owned.kind(id) == NativeIdKind.STORE;
+	}
+
+	private static LmdbNativePageProgram pageProgram(LmdbNativeSlotReader reader) {
+		return reader instanceof RowState state ? state.pageProgram
+				: reader instanceof KernelScalarInput input ? input.pageProgram() : null;
+	}
+
+	/** The generated worker can supply the current ID without copying it into its scratch row. */
+	int lexical(LmdbNativeSlotReader row, int slot, long id, boolean strAccess, NativeLexicalOps op) {
+		if (valueStore == null || row.summaryCell(slot) != null
+				|| !(row.termAuthority() instanceof LmdbNativeTermAuthority owned)
+				|| !owned.ownsStoreIds(valueStore) || owned.kind(id) != NativeIdKind.STORE) {
+			return -1;
+		}
+		boolean decoded = row instanceof RowState scratch ? scratch.hasDecodedValue(slot, id, this)
+				: row.hasDecodedValue(slot, this);
+		if (decoded) {
+			return -1;
+		}
+		var bank = cache[ValuePosition.cacheBank(row.positionMask(slot))];
+		int index = bank.length() == 0 ? -1 : cacheIndex(id, bank.length());
+		CacheEntry entry = index < 0 ? null : bank.get(index);
+		if (entry instanceof CachedDecode cached && cached.id == id) {
+			return -1;
+		}
+		if (strAccess && !ValueIds.isDouble(id) && ValueIds.getIdType(id) == ValueIds.T_URI
+				&& !valueStore.getFormat().isLegacy()) {
+			if (index < 0 || !op.canReuseIriResult()) {
+				return iri(row, id, op, op.startsNeedle(), null);
+			}
+			if (entry instanceof CachedIriResult cached && cached.id == id && cached.operation == op) {
+				NativeCancellationToken.checkpoint();
+				return cached.result;
+			}
+			int result = iri(row, id, op, null, null);
+			if (result >= 0) {
+				bank.set(index, new CachedIriResult(id, op, result));
+			}
+			return result;
+		}
+		return lexical(valueStore, id, strAccess, op, pageProgram(row));
+	}
+
+	// Never retain the owning codec, operation, prepared matcher or borrowed record across invocations.
+	private static final ThreadLocal<IriReader> IRI_READER = ThreadLocal.withInitial(IriReader::new);
+
+	private int iri(LmdbNativeSlotReader row, long id, NativeLexicalOps operation, String prefix, byte[] encoded) {
+		IriReader reader = IRI_READER.get();
+		if (reader.owner != null) {
+			reader = new IriReader();
+		}
+		reader.owner = this;
+		reader.operation = operation;
+		reader.prefix = prefix;
+		reader.encoded = encoded;
+		reader.missing = 0;
+		try {
+			var decision = literalDecision(valueStore, id, reader, reader);
+			if (decision == Decision.DECLINE && reader.missing != 0) {
+				// Resolve a cold namespace outside the borrowed local-name callback and retry once.
+				try {
+					namespace(reader.missing);
+				} catch (IOException e) {
+					throw new SailException(e);
+				}
+				decision = literalDecision(valueStore, id, reader, reader);
+			}
+			if (decision != Decision.TRUE) {
+				return -1;
+			}
+			if (prefix != null) {
+				var program = pageProgram(row);
+				if (program != null) {
+					program.observeIriPrefix(id, prefix, reader.result == 1);
+				}
+			}
+			return reader.result;
+		} finally {
+			reader.owner = null;
+			reader.operation = null;
+			reader.prefix = null;
+			reader.encoded = null;
+		}
+	}
+
+	private static final class IriReader
+			implements ValueStore.ValueDataReader<Decision>, Function<ValueStoreRecordVisitor.Record, Decision> {
+		private LmdbNativeValueCodec owner;
+		private NativeLexicalOps operation;
+		private String prefix;
+		private byte[] encoded;
+		private long missing;
+		private int result;
+
+		@Override
+		public Decision read(long address, int length) {
+			if (length == 0 || rawType(address) != URI_VALUE) {
+				return Decision.DECLINE;
+			}
+			int offset = 1 + checkedWidth(address + 1, length - 1);
+			return scan(Varint.readUnsigned(address + 1), address + offset, length - offset, null);
+		}
+
+		@Override
+		public Decision apply(ValueStoreRecordVisitor.Record record) {
+			return record.kind() == ValueStoreRecordView.Kind.IRI
+					? scan(record.referenceId(), 0, 0, record)
+					: Decision.DECLINE;
+		}
+
+		private Decision scan(long namespaceId, long address, int length, ValueStoreRecordVisitor.Record record) {
+			CachedText namespace = owner.namespaces.get(metaIndex(namespaceId));
+			if (namespace == null || namespace.id != namespaceId) {
+				missing = namespaceId;
+				return Decision.DECLINE;
+			}
+			byte[] scratch = record == null ? null : utf8Scratch(LmdbNativeStringMatcher.CHUNK_BYTES);
+			result = operation == null
+					? NativeLexicalOps.iriPrefix(namespace.text, prefix, encoded, address, length, record, scratch)
+					: operation.scanIri(namespace.text, address, length, record, scratch);
+			return result < 0 ? Decision.DECLINE : Decision.TRUE;
+		}
+	}
+
+	/** A physical prefix cursor has a source instead of a row. Do not construct a decode cache for that scan. */
+	static int lexical(NativeLmdbQuerySource source, long id, boolean strAccess, NativeLexicalOps op) {
+		while (source instanceof SyntheticValueSource scope) {
+			if (scope.synthetic(id) || scope.executionContext() == null || scope.executionContext().isClosed()) {
+				return -1;
+			}
+			source = scope.delegate;
+		}
+		return source.idSpace() instanceof ValueStore store ? lexical(store, id, strAccess, op, null) : -1;
+	}
+
+	private static int lexical(ValueStore store, long id, boolean strAccess, NativeLexicalOps op,
+			LmdbNativePageProgram program) {
+		if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID || store.getFormat().isLegacy()) {
+			return -1;
+		}
+		if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING && store.inlinesLiterals()) {
+			NativeCancellationToken.checkpoint();
+			return op.packed(ValueIds.getValue(id));
+		}
+		CoreDatatype datatype = literalDatatype(store, id, strAccess);
+		if (datatype == null) {
+			return -1;
+		}
+		LiteralReader reader = LITERAL_READER.get();
+		if (reader.datatype != null) {
+			reader = new LiteralReader();
+		}
+		reader.datatype = datatype;
+		reader.strAccess = strAccess;
+		reader.operation = op;
+		reader.program = program;
+		reader.id = id;
+		try {
+			return literalDecision(store, id, reader, reader) == Decision.TRUE ? reader.result : -1;
+		} finally {
+			reader.operation = null;
+			reader.program = null;
+			reader.datatype = null;
+		}
+	}
+
+	/** A query-local reduction over physical incoming roots. No value address survives a callback. */
+	static final class DictionaryBatch implements ValueStore.ValueDataReader<Boolean> {
+		private final long[] ids = new long[32];
+		private final long[] weights = new long[32];
+		private final LiteralReader literal = new LiteralReader();
+		private final ValueStore store;
+		private int next;
+		private long sum;
+
+		DictionaryBatch(ValueStore store, NativeLexicalOps operation) {
+			this.store = store;
+			literal.operation = operation;
+		}
+
+		private boolean[] accepted;
+		private int offset;
+
+		// Preserve the original weights until the whole filter succeeds. On refusal the normal loop
+		// still owns every lane, including continuations and any earlier matches.
+		boolean filter(long[] keys, long[] counts, int rows, RowState row) {
+			if (accepted == null) {
+				accepted = new boolean[keys.length];
+			}
+			for (offset = 0; offset < rows; offset += ids.length) {
+				NativeExpressionDomain.checkReader(row);
+				int count = Math.min(ids.length, rows - offset);
+				System.arraycopy(keys, offset, ids, 0, count);
+				if (!visit(count)) {
+					return false;
+				}
+			}
+			NativeExpressionDomain.checkReader(row);
+			for (int i = 0; i < rows; i++) {
+				if (!accepted[i]) {
+					counts[i] = 0L;
+				}
+			}
+			return true;
+		}
+
+		long reduce(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page, RowState row) {
+			sum = 0;
+			int rows = page.rowCount();
+			for (int start = 0; start < rows;) {
+				NativeExpressionDomain.checkReader(row);
+				int count = page.copyRootCounts(start, Math.min(ids.length, rows - start), ids, 0, weights, 0);
+				if (count <= 0 || count > ids.length || count > rows - start) {
+					return -1;
+				}
+				if (!visit(count)) {
+					return -1;
+				}
+				start += count;
+			}
+			NativeExpressionDomain.checkReader(row);
+			return sum;
+		}
+
+		private boolean visit(int count) {
+			for (int i = 0; i < count; i++) {
+				if (!ValueIds.isLiteralReference(ids[i]) || accepted == null && weights[i] <= 0) {
+					return false;
+				}
+			}
+			next = 0;
+			try {
+				return store.tryReadDictionaryBatch(ids, count, this);
+			} catch (IOException e) {
+				throw new SailException(e);
+			}
+		}
+
+		@Override
+		public Boolean read(long address, int length) {
+			// Keep long records on the scalar path so they cannot monopolize a batched read barrier.
+			if (length > LmdbNativeStringMatcher.CHUNK_BYTES) {
+				return false;
+			}
+			literal.datatype = literalDatatype(store, ids[next], false);
+			if (literal.datatype == null || literal.read(address, length) != Decision.TRUE) {
+				return false;
+			}
+			if (accepted != null) {
+				accepted[offset + next++] = literal.result != 0;
+				return true;
+			}
+			long weight = weights[next++];
+			int value = literal.result;
+			if (value > 0 && weight > (Long.MAX_VALUE - sum) / value) {
+				return false;
+			}
+			sum += weight * value;
+			return true;
+		}
+	}
+
+	private static CoreDatatype literalDatatype(ValueStore store, long id, boolean strAccess) {
+		if (!ValueIds.isLiteralReference(id)) {
+			return null;
+		}
+		if (!ValueIds.isCoreLiteralReference(id)) {
+			return CoreDatatype.NONE;
+		}
+		if (!store.getFormat().usesCoreDatatypeLiteralReferences()) {
+			return null;
+		}
+		CoreDatatype datatype = ValueIds.coreDatatypeOfCoreLiteral(id);
+		return datatype != CoreDatatype.NONE && (strAccess || stringDatatype(datatype)) ? datatype : null;
+	}
+
 	Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, boolean strAccess,
 			LmdbNativeStringMatcher.Recipe recipe) {
 		if (row.summaryCell(slot) != null) {
 			return Decision.DECLINE;
 		}
-		long id = row.id(slot);
+		return matchStoredLiteral(row, slot, row.id(slot), strAccess, recipe, null, 0);
+	}
+
+	/** A generated filter supplies the current argument directly. Its scratch row holds only the binding context. */
+	Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, long id, boolean strAccess,
+			LmdbNativeStringMatcher.Recipe recipe, LmdbNativeStringMatcher[] prepared, int site) {
 		if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID) {
 			return Decision.ERROR;
 		}
@@ -614,19 +907,28 @@ final class LmdbNativeValueCodec {
 		}
 		NativeTermAuthority authority = row.termAuthority();
 		if (!(authority instanceof LmdbNativeTermAuthority owned) || !owned.ownsStoreIds(valueStore)
-				|| owned.kind(id) != NativeIdKind.STORE || !ValueIds.isLiteralReference(id)) {
+				|| owned.kind(id) != NativeIdKind.STORE) {
 			return Decision.DECLINE;
 		}
-		boolean tagged = ValueIds.isCoreLiteralReference(id);
-		if (tagged && !valueStore.getFormat().usesCoreDatatypeLiteralReferences()) {
+		if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING && valueStore.inlinesLiterals()
+				&& recipe.packed() != null) {
+			NativeCancellationToken.checkpoint();
+			return switch (recipe.packed().evaluate(ValueIds.getValue(id))) {
+			case 1 -> Decision.TRUE;
+			case 0 -> Decision.FALSE;
+			default -> Decision.DECLINE;
+			};
+		}
+		boolean iriPrefix = strAccess && ValueIds.getIdType(id) == ValueIds.T_URI
+				&& recipe.kind() == LmdbNativeStringMatcher.Kind.STARTS_WITH
+				&& recipe.mode() == LmdbNativeStringMatcher.CaseMode.NONE;
+		CoreDatatype datatype = literalDatatype(valueStore, id, strAccess);
+		if (!iriPrefix && datatype == null) {
 			return Decision.DECLINE;
 		}
-		CoreDatatype datatype = tagged ? ValueIds.coreDatatypeOfCoreLiteral(id) : CoreDatatype.NONE;
-		if ((tagged && datatype == CoreDatatype.NONE)
-				|| (!strAccess && datatype != CoreDatatype.NONE && !stringDatatype(datatype))) {
-			return Decision.DECLINE;
-		}
-		if (row.hasDecodedValue(slot, this) || cachedDecodeExists(id, row.positionMask(slot))) {
+		boolean decoded = prepared != null && row instanceof RowState scratch ? scratch.hasDecodedValue(slot, id, this)
+				: row.hasDecodedValue(slot, this);
+		if (decoded || cachedDecodeExists(id, row.positionMask(slot))) {
 			return Decision.DECLINE;
 		}
 		// LCASE and UCASE consult the current default even when a prepared plan is reused.
@@ -638,15 +940,29 @@ final class LmdbNativeValueCodec {
 		if (execution == null || execution.isClosed()) {
 			return Decision.DECLINE;
 		}
-		LmdbNativeStringMatcher matcher = execution.stringMatcher(recipe);
+		// No matcher reservation for an entirely ineligible input or a short-circuited operand.
+		LmdbNativeStringMatcher matcher = prepared == null ? null : prepared[site];
+		if (matcher == null) {
+			matcher = execution.stringMatcher(recipe);
+			if (prepared != null) {
+				prepared[site] = matcher;
+			}
+		}
 		if (!matcher.admitted()) {
 			return Decision.DECLINE;
+		}
+		if (iriPrefix) {
+			return switch (iri(row, id, null, recipe.needle(), matcher.directPrefix())) {
+			case 1 -> Decision.TRUE;
+			case 0 -> Decision.FALSE;
+			default -> Decision.DECLINE;
+			};
 		}
 		// A nested store callback must not overwrite an outer invocation's pending arguments.
 		LiteralReader reader = LITERAL_READER.get();
 		Object generation = null;
 		Object matcherKey = matcher.memoKey();
-		if (reader.matcher != null) {
+		if (reader.datatype != null) {
 			reader = new LiteralReader();
 		} else {
 			generation = valueStore.valuePayloadGeneration();
@@ -659,10 +975,12 @@ final class LmdbNativeValueCodec {
 			}
 		}
 		reader.matcher = matcher;
+		reader.program = pageProgram(row);
+		reader.id = id;
 		reader.datatype = datatype;
 		reader.strAccess = strAccess;
 		try {
-			Decision decision = literalDecision(id, reader, reader);
+			Decision decision = literalDecision(valueStore, id, reader, reader);
 			if (generation != null && (decision == Decision.TRUE || decision == Decision.FALSE)
 					&& valueStore.valuePayloadGeneration() == generation) {
 				reader.rememberDecision(matcherKey, generation, strAccess, id, decision);
@@ -670,6 +988,7 @@ final class LmdbNativeValueCodec {
 			return decision;
 		} finally {
 			reader.matcher = null;
+			reader.program = null;
 			reader.datatype = null;
 		}
 	}
@@ -684,6 +1003,10 @@ final class LmdbNativeValueCodec {
 		private LiteralMatchMemo[] recentMatches;
 		private int nextMatch;
 		private LmdbNativeStringMatcher matcher;
+		private NativeLexicalOps operation;
+		private LmdbNativePageProgram program;
+		private long id;
+		private int result;
 		private CoreDatatype datatype;
 		private boolean strAccess;
 
@@ -723,12 +1046,61 @@ final class LmdbNativeValueCodec {
 
 		@Override
 		public Decision read(long address, int length) {
-			return matchRawLiteral(address, length, datatype, strAccess, matcher);
+			if (length == 0) {
+				return Decision.ERROR;
+			}
+			if (rawType(address) != LITERAL_VALUE) {
+				return Decision.DECLINE;
+			}
+			LiteralHeader header;
+			try {
+				header = readLiteralHeader(address, length);
+			} catch (BufferUnderflowException | ArithmeticException | IllegalArgumentException malformed) {
+				// Keep the regular decoder in charge of errors from malformed record headers.
+				return Decision.DECLINE;
+			}
+			if (!canMatchLiteral(datatype, header.referenceId, header.direction, header.languageLength, strAccess)) {
+				return Decision.DECLINE;
+			}
+			int lexical = header.languageOffset + header.languageLength;
+			int size = length - lexical;
+			long bytes = address + lexical;
+			if (program != null && program.observing() && (header.languageLength > 0
+					|| header.referenceId == 0 || datatype == CoreDatatype.XSD.STRING)) {
+				// Reuse prefix validation for the length proof. Even a failed match must validate its suffix.
+				byte[] prefix = operation == null ? matcher.directPrefix() : operation.directPrefix();
+				int points = NativeLexicalOps.LENGTH.scan(bytes, size, null, null);
+				if (points >= 0) {
+					program.observe(id, bytes, size, points, header.languageLength > 0);
+					if (prefix != null) {
+						result = NativeLexicalOps.matchesBytes(bytes, size, prefix) ? 1 : 0;
+						return operation != null || result != 0 ? Decision.TRUE : Decision.FALSE;
+					}
+					if (operation == NativeLexicalOps.LENGTH) {
+						result = points;
+						return Decision.TRUE;
+					}
+				}
+			}
+			return operation == null ? matcher.match(bytes, size) : scan(bytes, size, null, null);
 		}
 
 		@Override
 		public Decision apply(ValueStoreRecordVisitor.Record record) {
-			return matchOverlayLiteral(record, datatype, strAccess, matcher);
+			if (record.kind() != ValueStoreRecordView.Kind.LITERAL
+					|| !canMatchLiteral(datatype, record.referenceId(), record.direction(), record.languageByteLength(),
+							strAccess)) {
+				return Decision.DECLINE;
+			}
+			int length = record.lexicalByteLength();
+			byte[] scratch = utf8Scratch(Math.min(length, LmdbNativeStringMatcher.CHUNK_BYTES));
+			return operation == null ? matcher.match(record, scratch) : scan(0, length, record, scratch);
+		}
+
+		private Decision scan(long address, int length, ValueStoreRecordVisitor.Record record, byte[] scratch) {
+			// Return the primitive via the synchronous carrier to avoid boxing lengths on every callback.
+			result = operation.scan(address, length, record, scratch);
+			return result < 0 ? Decision.DECLINE : Decision.TRUE;
 		}
 	}
 
@@ -865,6 +1237,11 @@ final class LmdbNativeValueCodec {
 				}
 				byte next = MemoryUtil.memGetByte(lexical + i);
 				if (next < 0) {
+					int second = i + 1 < lexicalLength ? MemoryUtil.memGetByte(lexical + i + 1) & 255 : -1;
+					ExtremaOrder prefix = compareNonAsciiPrefix(next & 255, second, i);
+					if (prefix != ExtremaOrder.EQUAL) {
+						return finishRaw(prefix, lexical, lexicalLength);
+					}
 					return plainString(decodeUtf8(lexical, lexicalLength));
 				}
 				ExtremaOrder order = compareAsciiByte(next, i);
@@ -902,10 +1279,15 @@ final class LmdbNativeValueCodec {
 				}
 				try {
 					int next = record.lexicalByteAt(i);
+					ExtremaOrder order;
 					if (next >= 128) {
-						return decodeOverlayString(record);
+						order = compareNonAsciiPrefix(next, record.lexicalByteAt(i + 1), i);
+						if (order == ExtremaOrder.EQUAL) {
+							return decodeOverlayString(record);
+						}
+					} else {
+						order = next < 0 ? order(i - incumbent.length()) : compareAsciiByte(next, i);
 					}
-					ExtremaOrder order = next < 0 ? order(i - incumbent.length()) : compareAsciiByte(next, i);
 					if (next < 0 || order != ExtremaOrder.EQUAL) {
 						if (replaces(order)) {
 							replacement = decodeOverlayString(record);
@@ -924,6 +1306,20 @@ final class LmdbNativeValueCodec {
 			byte[] bytes = utf8Scratch(length);
 			record.copyLexical(0, bytes, 0, length);
 			return plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
+		}
+
+		// All preceding bytes matched ASCII. Even a malformed high byte decodes above ASCII (U+FFFD).
+		// A complete two-byte sequence gives one exact UTF-16 unit. EQUAL here means that the prefix
+		// cannot decide the order, so leave surrogate ordering, malformed tails and ties to the decoder.
+		private ExtremaOrder compareNonAsciiPrefix(int first, int second, int offset) {
+			if (offset == incumbent.length() || incumbent.charAt(offset) < 128) {
+				return ExtremaOrder.AFTER;
+			}
+			if (first >= 0xc2 && first <= 0xdf && second >= 0x80 && second <= 0xbf) {
+				int unit = ((first & 0x1f) << 6) | (second & 0x3f);
+				return order(unit - incumbent.charAt(offset));
+			}
+			return ExtremaOrder.EQUAL;
 		}
 
 		private ExtremaOrder compareAsciiByte(int next, int offset) {
@@ -1180,7 +1576,7 @@ final class LmdbNativeValueCodec {
 		if (row.hasDecodedValue(slot, this) || cachedDecodeExists(id, row.positionMask(slot))) {
 			return Decision.DECLINE;
 		}
-		return literalDecision(id, (address, length) -> {
+		return literalDecision(valueStore, id, (address, length) -> {
 			if (length == 0) {
 				return Decision.ERROR;
 			}
@@ -1196,7 +1592,7 @@ final class LmdbNativeValueCodec {
 		});
 	}
 
-	private Decision literalDecision(long id, ValueStore.ValueDataReader<Decision> raw,
+	private static Decision literalDecision(ValueStore valueStore, long id, ValueStore.ValueDataReader<Decision> raw,
 			Function<ValueStoreRecordVisitor.Record, Decision> overlay) {
 		try {
 			Decision result = valueStore.withData(id, raw, overlay);
@@ -1217,40 +1613,6 @@ final class LmdbNativeValueCodec {
 			return false;
 		}
 		return bank.get(cacheIndex(id, bank.length())) instanceof CachedDecode entry && entry.id == id;
-	}
-
-	private static Decision matchRawLiteral(long address, int length, CoreDatatype datatype, boolean strAccess,
-			LmdbNativeStringMatcher matcher) {
-		if (length == 0) {
-			return Decision.ERROR;
-		}
-		if (rawType(address) != LITERAL_VALUE) {
-			return Decision.DECLINE;
-		}
-		LiteralHeader header;
-		try {
-			header = readLiteralHeader(address, length);
-		} catch (BufferUnderflowException | ArithmeticException | IllegalArgumentException malformed) {
-			// Keep the regular decoder in charge of errors from malformed record headers.
-			return Decision.DECLINE;
-		}
-		if (!canMatchLiteral(datatype, header.referenceId, header.direction, header.languageLength, strAccess)) {
-			return Decision.DECLINE;
-		}
-		int lexical = header.languageOffset + header.languageLength;
-		return matcher.match(address + lexical, length - lexical);
-	}
-
-	private static Decision matchOverlayLiteral(ValueStoreRecordVisitor.Record record, CoreDatatype datatype,
-			boolean strAccess, LmdbNativeStringMatcher matcher) {
-		if (record.kind() != ValueStoreRecordView.Kind.LITERAL
-				|| !canMatchLiteral(datatype, record.referenceId(), record.direction(), record.languageByteLength(),
-						strAccess)) {
-			return Decision.DECLINE;
-		}
-		// The matcher completes synchronously under this callback. Only its decision can escape the record lease.
-		return matcher.match(record,
-				utf8Scratch(Math.min(record.lexicalByteLength(), LmdbNativeStringMatcher.CHUNK_BYTES)));
 	}
 
 	private static boolean canMatchLiteral(CoreDatatype datatype, long datatypeId, int direction,

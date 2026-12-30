@@ -29,6 +29,7 @@ final class LmdbAllocationTestFork {
 
 	enum Probe {
 		ASCII_MATCHER,
+		COMPRESSED_SUFFIX,
 		STORED_FILTER
 	}
 
@@ -65,6 +66,7 @@ final class LmdbAllocationTestFork {
 		try {
 			switch (Probe.valueOf(args[0])) {
 			case ASCII_MATCHER -> LmdbNativeStringMatcherTest.assertAsciiMatcherAllocation(directory);
+			case COMPRESSED_SUFFIX -> NativeLexicalOpsTest.assertCompressedSuffixAllocation();
 			case STORED_FILTER -> LmdbNativeValueAllocationTest.assertStoredFilterAllocation(directory);
 			}
 		} catch (TestAbortedException unsupportedAccounting) {

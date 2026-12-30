@@ -76,9 +76,9 @@ public sealed interface FragmentNode {
 
 	/**
 	 * Predicate: three-way comparison. Numeric-valued operands (from {@link DecodeInline}) compare as longs. Id-valued
-	 * operands compare as terms: an unbound side is ERROR; equal bound ids are the same term; unequal ids decide EQ/NE
-	 * only when both sides are {@link IdCapability#IDENTITY_SAFE} or both are ordered integers (numeric order),
-	 * otherwise the comparison ESCAPEs to the exact tier.
+	 * operands compare as terms: an unbound side is ERROR; equal ids decide EQ/NE unless the term can hold a NaN, which
+	 * is not equal to itself; unequal ids decide EQ/NE only when both sides are {@link IdCapability#IDENTITY_SAFE} or
+	 * both are ordered integers (numeric order). Otherwise the comparison ESCAPEs to the exact tier.
 	 */
 	@Experimental
 	record Compare(FragmentCompareOp op, FragmentNode left, FragmentNode right) implements FragmentNode {

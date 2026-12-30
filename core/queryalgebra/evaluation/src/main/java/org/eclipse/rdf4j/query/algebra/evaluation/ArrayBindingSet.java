@@ -18,6 +18,7 @@ import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -501,6 +502,51 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 
 		public int slot(String name) {
 			return template.getIndex(name);
+		}
+
+		/**
+		 * Align an input before an evaluator extends it and uses the result for lookups. Ordinary rows already share
+		 * this layout. For a foreign layout, retain slots by name, including present-null sentinels that are not
+		 * exported by the public binding iterator.
+		 */
+		@InternalUseOnly
+		public ArrayBindingSet alignInput(ArrayBindingSet input) {
+			String[] names = template.bindingNames;
+			boolean exact = input.getClass() == ArrayBindingSet.class;
+			if (exact && (input.bindingNames == names || Arrays.equals(input.bindingNames, names))) {
+				return input;
+			}
+			var byName = new HashMap<String, Value>();
+			if (exact) {
+				for (int i = 0; i < input.bindingNames.length; i++) {
+					if (input.values[i] != null) {
+						byName.put(input.bindingNames[i], input.values[i]);
+					}
+				}
+			} else {
+				// A subclass may expose values not stored in these slots. Walk its visible bindings, not every
+				// possible target name: individual getters can themselves scan a wide sparse array.
+				for (Binding binding : input) {
+					if (binding != null) {
+						Value value = binding.getValue();
+						byName.put(binding.getName(), value == null ? NULL_VALUE : value);
+					}
+				}
+				// Some rows expose a present-null marker by name but not through their iterator.
+				for (String name : input.getBindingNames()) {
+					if (!byName.containsKey(name) && input.hasBinding(name)) {
+						Value value = input.getValue(name);
+						byName.put(name, value == null ? NULL_VALUE : value);
+					}
+				}
+			}
+			Value[] aligned = new Value[names.length];
+			for (int i = 0; i < names.length; i++) {
+				aligned[i] = byName.get(names[i]);
+			}
+			ArrayBindingSet result = template.copyFromOwnedValues(aligned);
+			result.setGraphFrameBindings(GraphFrameBindings.from(input));
+			return result;
 		}
 
 		private boolean matches(BindingSet row) {

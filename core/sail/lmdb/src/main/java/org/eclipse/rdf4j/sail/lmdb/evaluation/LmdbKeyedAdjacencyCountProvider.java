@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -77,8 +78,7 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 	}
 
 	static boolean enabled() {
-		String configured = System.getProperty(ADJACENCY_ENABLED_PROPERTY);
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().keyedSubqueryJoinAdjacencyEnabled();
 	}
 
 	/**

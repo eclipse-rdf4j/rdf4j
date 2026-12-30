@@ -13,6 +13,24 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
+
+// Some fixtures compile while loading the test module, before any test hooks can run.
+// Keep one cleanup listener per process even when a harness is rebuilt for each test.
+const temporaryDirectories = new Set();
+
+function temporaryScriptDirectory(prefix) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    if (temporaryDirectories.size === 0) {
+        process.once('exit', () => {
+            for (const output of temporaryDirectories) {
+                fs.rmSync(output, { recursive: true, force: true });
+            }
+        });
+    }
+    temporaryDirectories.add(directory);
+    return directory;
+}
 
 /**
  * Where the Workbench's browser scripts live for the unit tests.
@@ -63,4 +81,4 @@ function workbenchScriptPath(name) {
         + 'Run `npm run build` in tools/workbench first, or set WORKBENCH_SCRIPT_DIR.');
 }
 
-module.exports = { workbenchRoot, compiledScriptsDir, sourceScriptsDir, workbenchScriptPath, classicCompilerOptions };
+module.exports = { workbenchRoot, compiledScriptsDir, sourceScriptsDir, workbenchScriptPath, classicCompilerOptions, temporaryScriptDirectory };

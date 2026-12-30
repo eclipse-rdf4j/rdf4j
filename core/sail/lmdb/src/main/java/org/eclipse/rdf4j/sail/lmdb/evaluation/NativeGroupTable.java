@@ -222,6 +222,18 @@ final class NativeGroupTable implements AutoCloseable {
 	}
 
 	/**
+	 * As {@link #createParallel(int[], AggregateSpec[], AggContext, AggregateDistinctChannels, boolean)} for a worker
+	 * that feeds the table through {@link #aggregateFactorized(RowState, FactorizedTail)}: a tail folds its matches
+	 * into the state of the group, which the plain count columns do not have.
+	 */
+	static NativeGroupTable createParallelFactorized(int[] groups, AggregateSpec[] aggregates, AggContext context,
+			AggregateDistinctChannels channels) {
+		NativeGroupTable table = create(groups, aggregates, context, channels, false, true);
+		table.initializeUnbounded();
+		return table;
+	}
+
+	/**
 	 * A table for {@link FactorizedTail#groupsByTail()} mode, where the tail itself keys the map by its branch values
 	 * (single-slot keys by construction) through {@link #longGroups()}.
 	 */

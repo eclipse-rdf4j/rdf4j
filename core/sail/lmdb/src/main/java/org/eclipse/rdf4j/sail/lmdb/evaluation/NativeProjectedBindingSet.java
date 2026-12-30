@@ -18,7 +18,6 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.Serial;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -29,6 +28,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntSupplier;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -36,16 +36,23 @@ import java.util.function.Predicate;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.AbstractBindingSet;
 import org.eclipse.rdf4j.query.Binding;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /** Immutable projected native ids that materialize RDF values only when a caller reads a binding. */
@@ -61,6 +68,9 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	static final String BATCH_CAPTURE_ENABLED_PROPERTY = "rdf4j.lmdb.nativeLazyResults.batchCapture.enabled";
 	static final NativeTelemetryCounter CREATED = new NativeTelemetryCounter();
 	static final NativeTelemetryCounter MATERIALIZED_VALUES = new NativeTelemetryCounter();
+	static final NativeTelemetryCounter COMPILED_PROJECTION_ROWS = new NativeTelemetryCounter();
+	static final NativeTelemetryCounter WRITER_ROWS = new NativeTelemetryCounter();
+	static final NativeTelemetryCounter WRITER_UTF8_ROWS = new NativeTelemetryCounter();
 	private static final Consumer<Value> IGNORE_VALUE = ignored -> {
 	};
 	private static final int[] CAPTURING_WITHOUT_INDEX = new int[0];
@@ -80,6 +90,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	private Term[] utf8;
 	private transient boolean hasCapturedValue;
 	private transient boolean detachedProjection;
+	private transient boolean smallProjection;
 	/**
 	 * The source a repository pull captured this row from ahead of handing it out, or null; see
 	 * {@link #captureRepositoryBatch}. Such a row is never handed out itself, only its snapshot is.
@@ -95,6 +106,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	}
 
 	NativeProjectedBindingSet(NativeLmdbQuerySource source, ProjectionLayout layout, long[] row) {
+		this(source, layout, row, false);
+	}
+
+	NativeProjectedBindingSet(NativeLmdbQuerySource source, ProjectionLayout layout, long[] row,
+			boolean smallProjection) {
+		this.smallProjection = smallProjection;
 		this.source = source;
 		this.names = layout.names;
 		this.positionMasks = layout.positionMasks;
@@ -191,7 +208,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().nativeLazyResultsEnabled();
 	}
 
 	@Override
@@ -477,11 +494,13 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		}
 		DetachedProjection cache = state.detached;
 		if (cache == null || !cache.matches(current, snapshot, scope)) {
-			state.detached = cache = new DetachedProjection(current, snapshot, scope, epoch);
+			state.detached = cache = new DetachedProjection(current, snapshot, scope, epoch, smallProjection);
 		} else if (cache.epoch != epoch) {
 			cache.clear(epoch);
 		}
 		NativeProjectedBindingSet previous = cache.previous;
+		cache.packedOwner = null;
+		cache.packedValues = null;
 		int first = 0;
 		if (previous != null && positionMasks == previous.positionMasks) {
 			first = Arrays.mismatch(ids, previous.ids);
@@ -546,31 +565,50 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		return true;
 	}
 
+	// Size for at most half occupancy even if every projected term is distinct. Avoid multiplying a long LIMIT.
+	static boolean smallProjection(long limit, int columns) {
+		return limit >= 0 && limit <= DetachedProjection.SMALL_CAPACITY / 2 / Math.max(1, columns);
+	}
+
 	/**
 	 * Result-local, paired dictionary cache. Probe collisions only drop a retained term. The table starts small and
 	 * grows with the number of distinct terms a result turns out to have, so that a term which recurs across a large
 	 * result is looked up once instead of once for every row another term displaced it.
 	 */
 	private static final class DetachedProjection {
+		private static final int SMALL_CAPACITY = 256;
 		private static final int INITIAL_CAPACITY = 1024;
 		private static final int MAX_CAPACITY = 1 << 16;
 		private final NativeLmdbQuerySource source;
 		private final Object snapshot;
 		private final ValueResolutionScope scope;
 		private long epoch;
-		private long[] ids = new long[INITIAL_CAPACITY];
-		private int[] masks = new int[INITIAL_CAPACITY];
-		private Value[] values = new Value[INITIAL_CAPACITY];
-		private int shift = Long.SIZE - Integer.numberOfTrailingZeros(INITIAL_CAPACITY);
+		private long[] ids;
+		private int[] masks;
+		private Value[] values;
+		private int shift;
 		/** Terms stored since the table was created, cleared or last grown. */
 		private int stored;
 		private NativeProjectedBindingSet previous;
+		/** The last packed projection is reusable only for this exact layout, read scope, snapshot and epoch. */
+		private PackedResults packedOwner;
+		private long packedBorrow;
+		private Value[] packedValues;
 
-		DetachedProjection(NativeLmdbQuerySource source, Object snapshot, ValueResolutionScope scope, long epoch) {
+		DetachedProjection(NativeLmdbQuerySource source, Object snapshot, ValueResolutionScope scope, long epoch,
+				boolean small) {
 			this.source = source;
 			this.snapshot = snapshot;
 			this.scope = scope;
 			this.epoch = epoch;
+			allocate(small ? SMALL_CAPACITY : INITIAL_CAPACITY);
+		}
+
+		private void allocate(int capacity) {
+			ids = new long[capacity];
+			masks = new int[capacity];
+			values = new Value[capacity];
+			shift = Long.SIZE - Integer.numberOfTrailingZeros(capacity);
 		}
 
 		boolean matches(NativeLmdbQuerySource source, Object snapshot, ValueResolutionScope scope) {
@@ -581,24 +619,39 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			Arrays.fill(values, null);
 			stored = 0;
 			previous = null;
+			packedOwner = null;
+			packedValues = null;
 			this.epoch = epoch;
 		}
 
 		private static int bucket(long id, int mask, int shift) {
 			long hash = (id ^ ((long) mask << Integer.SIZE)) * 0x9E3779B97F4A7C15L;
-			return (int) (hash >>> shift);
+			return (int) (hash >>> shift) & ~1;
 		}
 
 		Value value(long id, int mask) {
 			int bucket = bucket(id, mask, shift);
-			return ids[bucket] == id && masks[bucket] == mask ? values[bucket] : null;
+			if (ids[bucket] == id && masks[bucket] == mask && values[bucket] != null) {
+				return values[bucket];
+			}
+			return ids[bucket + 1] == id && masks[bucket + 1] == mask ? values[bucket + 1] : null;
 		}
 
 		void put(long id, int mask, Value value) {
 			if (++stored > values.length && values.length < MAX_CAPACITY) {
 				grow();
 			}
+			place(id, mask, value);
+		}
+
+		/** Keep the last two distinct insertions in each bucket without writing on a hit. */
+		private void place(long id, int mask, Value value) {
 			int bucket = bucket(id, mask, shift);
+			if (values[bucket] != null && (ids[bucket] != id || masks[bucket] != mask)) {
+				ids[bucket + 1] = ids[bucket];
+				masks[bucket + 1] = masks[bucket];
+				values[bucket + 1] = values[bucket];
+			}
 			ids[bucket] = id;
 			masks[bucket] = mask;
 			values[bucket] = value;
@@ -608,20 +661,680 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			long[] oldIds = ids;
 			int[] oldMasks = masks;
 			Value[] oldValues = values;
-			int capacity = oldValues.length << 2;
-			ids = new long[capacity];
-			masks = new int[capacity];
-			values = new Value[capacity];
-			shift = Long.SIZE - Integer.numberOfTrailingZeros(capacity);
+			allocate(oldValues.length << 2);
 			stored = 1;
-			for (int i = 0; i < oldValues.length; i++) {
+			// Reinsert the older lane first so a conflict after growth keeps the same replacement order.
+			for (int i = oldValues.length - 1; i >= 0; i--) {
 				Value value = oldValues[i];
 				if (value != null) {
-					int bucket = bucket(oldIds[i], oldMasks[i], shift);
-					ids[bucket] = oldIds[i];
-					masks[bucket] = oldMasks[i];
-					values[bucket] = value;
+					place(oldIds[i], oldMasks[i], value);
 				}
+			}
+		}
+	}
+
+	/**
+	 * A root producer's buffered row count and its optional repository transfer. Only the exact consuming iteration may
+	 * request the latter. A pull takes a bounded range of the current page under the producer's monitor and dictionary
+	 * authority. The page stays put until the range drains, including if its terms need recapturing. Ordinary callers
+	 * receive independent snapshots. A synchronous writer can instead read detached terms from reusable storage.
+	 */
+	@InternalUseOnly
+	public static final class PackedResults implements IntSupplier {
+		private final NativeRowsIteration producer;
+		private final ProjectionLayout layout;
+		private final boolean smallProjection;
+		private int[] columns;
+		/** One ID per target for the whole result, never a copy per emitted row. */
+		private long[] previousIds;
+		private JaninoKernel.ProjectionFactory factory;
+		private BoundCapture compiled;
+		private Value[][] rows = new Value[1][];
+		private int[] sizes = new int[1];
+		private boolean[] needsPreparation = new boolean[1];
+		private int first;
+		private int index;
+		private int count;
+		private Value[] preparation;
+		private RuntimeException deferredFailure;
+		private WriterBuffers buffers;
+		private WriterBindingSet writer;
+		private Dictionary dictionary;
+
+		/** Only the value store may open a dictionary transaction for this certified page. */
+		@InternalUseOnly
+		public interface Dictionary {
+			int capture(Object snapshot, PackedResults page, int start, int length);
+		}
+
+		/** Slot zero remains live until the head is written, even while the following rows are captured. */
+		private static final class WriterBuffers {
+			private Value[][] values = new Value[1][];
+			private final WriterBindingSet.Batch batch = new WriterBindingSet.Batch();
+			private Term[] head;
+			private Term[] scratch;
+			private long[] termIds;
+			private Value[] spare;
+			private int base;
+			private boolean encoded;
+			// The writer's view may still hold the head while this batch is being filled.
+			private WriterBindingSet.Run run;
+			private TerminalPackedPage page;
+			private long borrow;
+			private DetachedProjection cache;
+			private long epoch;
+			private int nextRow;
+
+			void endRun() {
+				run = null;
+				page = null;
+				cache = null;
+			}
+
+			void begin(int length, boolean ahead) {
+				batch.clear();
+				if (!ahead && head != null) {
+					Arrays.fill(head, null);
+					Arrays.fill(scratch, null);
+				}
+				base = ahead ? 1 : 0;
+				encoded = false;
+				if (values.length < base + length) {
+					values = Arrays.copyOf(values, base + length);
+				}
+			}
+
+			Value[] target(int offset, int width, Value[] previous) {
+				int slot = base + offset;
+				Value[] result = values[slot];
+				if (result != null && result == previous) {
+					// Two consecutive heads without read-ahead must not overwrite the previous projection.
+					result = spare;
+					spare = previous;
+				}
+				return values[slot] = result == null ? new Value[width] : result;
+			}
+
+			Term[] row(int index) {
+				if (base == 0) {
+					return head;
+				}
+				// Scalar fallback or a partial drain. The writer borrows this array for one pull only.
+				for (int i = 0; i < head.length; i++) {
+					head[i] = batch.term(index, i);
+				}
+				return head;
+			}
+		}
+
+		PackedResults(NativeRowsIteration producer) {
+			this.producer = producer;
+			layout = producer.step.projectionLayout;
+			smallProjection = producer.step.smallProjection;
+		}
+
+		@Override
+		public int getAsInt() {
+			return producer.readyRows();
+		}
+
+		public boolean hasCurrent() {
+			return producer.packedReady;
+		}
+
+		/** Keep the ordinary next() chain, including its ownership, replay and cancellation checks. */
+		public MapBindingSet prepareCurrent(ValueResolutionScope scope, CaptureScratch scratch) {
+			return (MapBindingSet) prepareCurrent(scope, scratch, null, null);
+		}
+
+		/** The exact repository owner supplies a writer view only for a synchronous reporting pull. */
+		public BindingSet prepareCurrent(ValueResolutionScope scope, CaptureScratch scratch, WriterBindingSet view,
+				Dictionary utf8) {
+			synchronized (producer) {
+				if (!producer.packedReady || producer.closed || !scratch.batchCapture
+						|| producer.batch != null && view == null) {
+					endWriterRun();
+					return null;
+				}
+				if (columns == null) {
+					// Native batches expose the complete slot layout. Only a packed page needs a permutation.
+					columns = producer.batch != null ? layout.sourceSlots
+							: producer.packedPage.projectionColumns(layout.sourceSlots);
+					previousIds = new long[columns.length];
+				}
+				if (writer != view) {
+					endWriterRun();
+				}
+				writer = view;
+				dictionary = view == null ? null : utf8;
+				if (view != null && buffers == null) {
+					buffers = new WriterBuffers();
+				}
+				if (!capture(producer.batchIndex - 1, 1, scope, scratch, false)) {
+					return null;
+				}
+				producer.packedReady = false;
+				BindingSet result = take(view);
+				producer.next = result;
+				return result;
+			}
+		}
+
+		/** Transfer only the prefix before any failing lookup. A declined access leaves the producer untouched. */
+		public int captureAhead(int requested, ValueResolutionScope scope, CaptureScratch scratch) {
+			synchronized (producer) {
+				deferredFailure = null;
+				if (producer.closed || producer.packedReady || producer.next != null || columns == null
+						|| requested <= 0 || requested > producer.readyRows()) {
+					endWriterRun();
+					return 0;
+				}
+				scratch.beginReadAhead();
+				if (!capture(producer.batchIndex, requested, scope, scratch, true)) {
+					return 0;
+				}
+				if (!producer.acceptPackedRows(count)) {
+					endWriterRun();
+					scratch.discardPrevious();
+					scratch.beginReadAhead();
+					Arrays.fill(rows, null);
+					return 0;
+				}
+				return count;
+			}
+		}
+
+		/** A later row's lookup failed. Its error belongs after the successfully captured prefix. */
+		public RuntimeException deferredFailure() {
+			return deferredFailure;
+		}
+
+		private boolean capture(int start, int length, ValueResolutionScope scope, CaptureScratch scratch,
+				boolean ahead) {
+			CaptureState state = scratch.acquire();
+			if (state == null) {
+				endWriterRun();
+				return false;
+			}
+			boolean captured = false;
+			try {
+				if (rows.length < length) {
+					rows = new Value[length][];
+					sizes = new int[length];
+					needsPreparation = new boolean[length];
+				}
+				NativeLmdbQuerySource source = producer.source;
+				if (writer != null) {
+					buffers.begin(length, ahead);
+					if (dictionary != null && mayEncode(start)) {
+						Object snapshot = source.projectedValueSnapshot();
+						if (snapshot != null && source.withProjectedValueAccess(scope,
+								access -> access.snapshot() == snapshot && access.detachedProjectionEpoch() >= 0)) {
+							count = dictionary.capture(snapshot, this, start, length);
+							if (count > 0) {
+								// The next value projection may start partway through a different page.
+								if (state.detached != null) {
+									state.detached.packedOwner = null;
+									state.detached.packedValues = null;
+								}
+								buffers.endRun();
+								buffers.encoded = true;
+								first = start;
+								index = 0;
+								captured = true;
+								return true;
+							}
+						}
+					}
+				}
+				captured = source.withProjectedValueAccess(scope, access -> {
+					Object snapshot = access.snapshot();
+					long epoch = access.detachedProjectionEpoch();
+					LongSupplier epochSource = ahead ? access.detachedProjectionEpochSource() : null;
+					if (snapshot == null || epoch < 0 || ahead && epochSource == null) {
+						return false;
+					}
+					DetachedProjection cache = state.detached;
+					if (cache == null || !cache.matches(source, snapshot, scope)) {
+						state.detached = cache = new DetachedProjection(source, snapshot, scope, epoch,
+								smallProjection);
+					} else if (cache.epoch != epoch) {
+						cache.clear(epoch);
+					}
+					cache.previous = null;
+					TerminalPackedPage page = producer.packedPage;
+					if (page != null && factory != page.projectionFactory) {
+						compiled = bindProjection(page.projectionFactory);
+						factory = page.projectionFactory;
+					}
+					if (compiled != null) {
+						compiled.open(cache, access, scope, state);
+					}
+					try {
+						for (count = 0; count < length; count++) {
+							try {
+								if (!project(page, start + count, count, cache, access, scope, state)) {
+									return false;
+								}
+							} catch (RuntimeException failure) {
+								if (!ahead || count == 0) {
+									throw failure;
+								}
+								deferredFailure = failure;
+								break;
+							}
+						}
+					} finally {
+						if (compiled != null) {
+							compiled.clear();
+						}
+					}
+					if (epoch != access.detachedProjectionEpoch()) {
+						return false;
+					}
+					if (ahead) {
+						scratch.recordAhead(source, epochSource, epoch);
+					}
+					return true;
+				});
+				if (captured) {
+					if (writer != null && producer.packedPage != null) {
+						certifyBatch(producer.packedPage, state.detached, start, ahead);
+					}
+					if (compiled != null) {
+						COMPILED_PROJECTION_ROWS.add(count);
+					}
+					first = start;
+					index = 0;
+				}
+				return captured;
+			} finally {
+				// A lookup may have failed after updating just part of the previous ID vector.
+				if (!captured || ahead && deferredFailure != null) {
+					endWriterRun();
+					state.discardDetached();
+				}
+				if (!captured) {
+					Arrays.fill(rows, null);
+				}
+				state.flushLookups();
+				scratch.release(state);
+			}
+		}
+
+		void endWriterRun() {
+			if (buffers != null) {
+				buffers.endRun();
+			}
+		}
+
+		/** Admit only complete scan blocks. A separately captured head has already consumed one limit slot. */
+		private void certifyBatch(TerminalPackedPage page, DetachedProjection cache, int start, boolean ahead) {
+			if (start != 0) {
+				if (buffers.run != null && (buffers.page != page || buffers.borrow != page.borrowSequence
+						|| buffers.nextRow != start || buffers.cache != cache || buffers.epoch != cache.epoch)) {
+					buffers.endRun();
+				}
+			} else {
+				buffers.endRun();
+				if (ahead || compiled == null || page.count != KernelRuntime.SCAN_BATCH_ROWS
+						|| producer.remainingLimit < page.count - 1L || (cache.epoch & 1L) != 0L
+						|| columns.length < 2) {
+					return;
+				}
+				// bindProjection already checked that every output belongs to the page and fits the mask.
+				long seen = 0L;
+				int varying = -1;
+				for (int target = 0; target < columns.length; target++) {
+					long bit = 1L << columns[target];
+					if ((seen & bit) != 0) {
+						return;
+					}
+					seen |= bit;
+					if ((page.constantColumns & bit) == 0) {
+						if (varying >= 0) {
+							return;
+						}
+						varying = target;
+					}
+				}
+				if (varying < 0 || (buffers.run = writer.newRun(varying)) == null) {
+					return;
+				}
+				buffers.page = page;
+				buffers.borrow = page.borrowSequence;
+				buffers.cache = cache;
+				buffers.epoch = cache.epoch;
+			}
+			buffers.nextRow = start + count;
+		}
+
+		/** Selection is applied exactly once, after filters and DISTINCT, using the current fill's stride. */
+		private int physicalRow(int row) {
+			NativeBatch batch = producer.batch;
+			return batch == null ? row : batch.selection[row];
+		}
+
+		private long id(int physicalRow, int target) {
+			NativeBatch batch = producer.batch;
+			return batch == null ? producer.packedPage.id(physicalRow, columns[target], layout.sourceSlots[target])
+					: batch.get(columns[target], physicalRow);
+		}
+
+		/** Avoid opening a second dictionary reader for a projection already known to need model values. */
+		private boolean mayEncode(int row) {
+			int physicalRow = physicalRow(row);
+			for (int i = 0; i < columns.length; i++) {
+				long id = id(physicalRow, i);
+				if (isBound(id) && (!ValueIds.isReference(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE
+						|| ValueIds.isCoreLiteralReference(id)
+								&& ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.XSD.STRING)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/** Called only while the dictionary reader is active. Retain complete, independently owned terms only. */
+		public int captureTerms(int start, int length, LongFunction<Term> resolve) {
+			assert Thread.holdsLock(producer);
+			// Terms belong to this capture. Never carry a hit across pulls or dictionary readers.
+			if (buffers.termIds == null) {
+				buffers.termIds = new long[columns.length];
+				buffers.head = new Term[columns.length];
+				buffers.scratch = new Term[columns.length];
+			}
+			long[] ids = buffers.termIds;
+			boolean ahead = buffers.base != 0;
+			Term[] terms = ahead ? buffers.scratch : buffers.head;
+			// Keep the last two misses across columns, in addition to each column's preceding ID.
+			// Resolve in encounter order so an unsupported term or a failure stops at the exact row.
+			long recentId = 0;
+			long priorId = 0;
+			Term recent = null;
+			Term prior = null;
+			for (int offset = 0; offset < length; offset++) {
+				int physicalRow = physicalRow(start + offset);
+				int bound = 0;
+				try {
+					for (int i = 0; i < columns.length; i++) {
+						long id = id(physicalRow, i);
+						if (!isBound(id)) {
+							terms[i] = null;
+						} else {
+							if (offset == 0 || ids[i] != id) {
+								if (recent != null && recentId == id) {
+									terms[i] = recent;
+								} else if (prior != null && priorId == id) {
+									terms[i] = prior;
+								} else {
+									Term term = resolve.apply(id);
+									if (term == null) {
+										return offset;
+									}
+									priorId = recentId;
+									prior = recent;
+									recentId = id;
+									terms[i] = recent = term;
+								}
+							}
+							bound++;
+						}
+						ids[i] = id;
+					}
+				} catch (RuntimeException failure) {
+					if (offset == 0) {
+						throw failure;
+					}
+					deferredFailure = failure;
+					return offset;
+				}
+				sizes[offset] = bound;
+				if (ahead) {
+					buffers.batch.add(layout.names, terms, bound);
+				}
+			}
+			return length;
+		}
+
+		private BoundCapture bindProjection(JaninoKernel.ProjectionFactory candidate) {
+			if (candidate == null || columns.length > Long.SIZE) {
+				return null;
+			}
+			// Only page-owned columns carry the kernel's boundness proof. With distinct position masks
+			// no two targets can have the same (ID, mask) key, even for a self-loop in the data.
+			for (int target = 0; target < columns.length; target++) {
+				if (columns[target] < 0 || columns[target] >= Long.SIZE) {
+					return null;
+				}
+				for (int prior = 0; prior < target; prior++) {
+					if (layout.positionMasks[target] == layout.positionMasks[prior]) {
+						return null;
+					}
+				}
+			}
+			JaninoKernel.Projection projection = candidate.bind(columns, layout.positionMasks);
+			return projection == null ? null : new BoundCapture(projection);
+		}
+
+		/** A result-local destination. Never let the generated class or a worker retain dictionary access. */
+		private final class BoundCapture implements JaninoKernel.Capture {
+			private final JaninoKernel.Projection projection;
+			private DetachedProjection cache;
+			private ProjectedValueAccess access;
+			private ValueResolutionScope scope;
+			private CaptureState state;
+			private Value[] previous;
+			private Value[] values;
+			private boolean prepare;
+
+			BoundCapture(JaninoKernel.Projection projection) {
+				this.projection = projection;
+			}
+
+			private void open(DetachedProjection cache, ProjectedValueAccess access, ValueResolutionScope scope,
+					CaptureState state) {
+				this.cache = cache;
+				this.access = access;
+				this.scope = scope;
+				this.state = state;
+			}
+
+			private void clear() {
+				cache = null;
+				access = null;
+				scope = null;
+				state = null;
+				previous = null;
+				values = null;
+			}
+
+			@Override
+			public void repeatBound(int target) {
+				values[target] = previous[target];
+			}
+
+			@Override
+			public boolean captureBound(int target, long id, int positionMask) {
+				assert isBound(id);
+				if (previous != null && previousIds[target] == id) {
+					repeatBound(target);
+					return true;
+				}
+				previousIds[target] = id;
+				Value value = cache.value(id, positionMask);
+				if (value == null) {
+					value = access.lookupDetached(id, positionMask, scope);
+					if (value == null) {
+						return false;
+					}
+					state.lookups++;
+					prepare |= requiresPreparation(value);
+					cache.put(id, positionMask, value);
+				}
+				values[target] = value;
+				return true;
+			}
+		}
+
+		private boolean project(TerminalPackedPage page, int row, int offset, DetachedProjection cache,
+				ProjectedValueAccess access, ValueResolutionScope scope, CaptureState state) {
+			Value[] previous = cache.packedOwner == this ? cache.packedValues : null;
+			Value[] values = writer == null ? new Value[columns.length]
+					: buffers.target(offset, columns.length, previous);
+			// Each owner has one terminal page, refilled on every borrow. Ordinary UTF-8 pulls can consume
+			// the start of a new borrow without projecting model values, so row > 0 alone proves nothing.
+			long constants = 0L;
+			if (page != null) {
+				if (previous != null && cache.packedBorrow == page.borrowSequence) {
+					constants = page.constantColumns;
+				} else {
+					cache.packedBorrow = page.borrowSequence;
+				}
+			}
+			if (compiled != null) {
+				compiled.previous = previous;
+				compiled.values = values;
+				compiled.prepare = false;
+				if (!page.projectBound(compiled.projection, compiled, row, constants)) {
+					return false;
+				}
+				publish(offset, cache, values, values.length, compiled.prepare);
+				return true;
+			}
+			int bound = 0;
+			boolean prepare = false;
+			int physicalRow = physicalRow(row);
+			for (int target = 0; target < columns.length; target++) {
+				int column = columns[target];
+				boolean constant = previous != null && (column < 0 || column < Long.SIZE
+						&& (constants & 1L << column) != 0L);
+				long id = constant ? previousIds[target] : id(physicalRow, target);
+				if (previous != null && id == previousIds[target]) {
+					values[target] = previous[target];
+					if (previous[target] != null) {
+						bound++;
+					}
+					continue;
+				}
+				previousIds[target] = id;
+				if (!isBound(id)) {
+					values[target] = null;
+					continue;
+				}
+				int mask = layout.positionMasks[target];
+				Value value = cache.value(id, mask);
+				if (value == null) {
+					// A cache collision must not give two occurrences of a term different handles in the same row.
+					// Earlier targets hold this row, later ones still hold the preceding row. Both belong
+					// to this same dictionary proof and are reusable only with a matching position mask.
+					int end = previous == null ? target : columns.length;
+					for (int other = 0; other < end; other++) {
+						if (other != target && mask == layout.positionMasks[other] && id == previousIds[other]) {
+							value = other < target ? values[other] : previous[other];
+							break;
+						}
+					}
+					if (value == null) {
+						value = access.lookupDetached(id, mask, scope);
+						if (value == null) {
+							return false;
+						}
+						state.lookups++;
+						prepare |= requiresPreparation(value);
+					}
+					cache.put(id, mask, value);
+				}
+				values[target] = value;
+				bound++;
+			}
+			publish(offset, cache, values, bound, prepare);
+			return true;
+		}
+
+		private void publish(int offset, DetachedProjection cache, Value[] values, int bound, boolean prepare) {
+			rows[offset] = values;
+			cache.packedOwner = this;
+			cache.packedValues = values;
+			sizes[offset] = bound;
+			needsPreparation[offset] = prepare;
+		}
+
+		/** The caller takes the snapshot before the next row can be pulled. */
+		public MapBindingSet take() {
+			return (MapBindingSet) take(null);
+		}
+
+		/** The owning reporting cursor can drain only already detached UTF-8 rows from this pull. */
+		@InternalUseOnly
+		public int drain(WriterBindingSet view, WriterBindingSet.Batch destination, int maximumRows) {
+			if (view == null || view != writer || !buffers.encoded || maximumRows <= 0) {
+				return 0;
+			}
+			int drained = Math.min(maximumRows, count - index);
+			if (drained == 0) {
+				return 0;
+			}
+			// Only the private, untouched tail can move. The borrowed head has independent storage.
+			if (index != 0 || drained != buffers.batch.size() || !destination.tryTakeAll(buffers.batch)) {
+				destination.copyFrom(buffers.batch, index, drained);
+			}
+			index += drained;
+			preparation = null;
+			WRITER_ROWS.add(drained);
+			WRITER_UTF8_ROWS.add(drained);
+			return drained;
+		}
+
+		/** A pull from outside the reporting loop always gets independent storage, even within a writer batch. */
+		public BindingSet take(WriterBindingSet view) {
+			int current = index++;
+			boolean encoded = writer != null && buffers.encoded;
+			Value[] values = encoded ? null : rows[current];
+			rows[current] = null;
+			preparation = !encoded && needsPreparation[current] ? values : null;
+			if (writer != null) {
+				if (writer == view) {
+					Term[] terms = encoded ? buffers.row(current) : null;
+					view.bind(layout.names, values, terms, sizes[current], buffers.run);
+					WRITER_ROWS.increment();
+					if (terms != null) {
+						WRITER_UTF8_ROWS.increment();
+					}
+					return view;
+				}
+				buffers.endRun();
+				if (encoded) {
+					// An ordinary pull can occur while the writer is still reading its borrowed head.
+					values = new Value[columns.length];
+					for (int i = 0; i < values.length; i++) {
+						Term term = buffers.batch.term(current, i);
+						values[i] = term == null ? null : term.toValue();
+					}
+				} else {
+					values = values.clone();
+				}
+			}
+			return layout.snapshotLayout.snapshot(values, sizes[current]);
+		}
+
+		/** Roots for the repository's ordinary materialization pass, or null if all terms are already ready. */
+		public Value[] preparation() {
+			return preparation;
+		}
+
+		/** A caller changed a shared term. Reconstruct only the still-pending rows for ordinary recapture. */
+		public NativeProjectedBindingSet restoreNext() {
+			synchronized (producer) {
+				if (producer.closed) {
+					throw new NoSuchElementException();
+				}
+				assert index < count;
+				endWriterRun();
+				producer.materialize(first + index);
+				rows[index++] = null;
+				return new NativeProjectedBindingSet(producer.source, layout, producer.row.slots,
+						smallProjection);
 			}
 		}
 	}
@@ -777,8 +1490,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	public static final class CaptureScratch {
 		private static final CaptureState CLOSED = new CaptureState();
 		private final AtomicReference<CaptureState> available = new AtomicReference<>(new CaptureState());
-		private final boolean batchCapture = Boolean.parseBoolean(System.getProperty(BATCH_CAPTURE_ENABLED_PROPERTY,
-				"true"));
+		private final boolean batchCapture = LmdbRuntimeProperties.active().nativeLazyResultsBatchCaptureEnabled();
 
 		/** Whether any capture has borrowed the state; until one has, there is nothing to discard. */
 		private volatile boolean used;
@@ -1091,15 +1803,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	private synchronized Value utf8Value(int index) {
 		Value value = values[index];
 		if (value == null) {
-			var factory = SimpleValueFactory.getInstance();
-			Term term = utf8[index];
-			String lexical = new String(term.lexical(), StandardCharsets.UTF_8);
-			value = switch (term.type()) {
-			case IRI -> factory.createIRI(lexical);
-			case BNode -> factory.createBNode(lexical);
-			case Literal -> factory.createLiteral(lexical);
-			default -> throw new IllegalStateException("Unexpected UTF-8 projection");
-			};
+			value = utf8[index].toValue();
 			values[index] = value;
 			MATERIALIZED_VALUES.increment();
 		}

@@ -1,0 +1,3 @@
+SELECT DISTINCT ?p (isLiteral(?o) AS ?literal) WHERE {
+ { SELECT ?p ?o WHERE { ?resource <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:ex:Thing> . ?resource ?p ?o . } LIMIT 5000 }
+} LIMIT 1001

@@ -22,7 +22,7 @@ const {
     waitForRoute
 } = require('./workbench-test-helpers.js');
 
-// What the Graph page keeps and takes from the browser's database: the query draft of an empty graph, a newer graph
+// What the Graph page keeps and takes from the browser's database: the graph scope of an empty graph, a newer graph
 // from another tab (taken without being saved back as newer), and the canvas gestures after a data view.
 const REPOSITORY_ID = uniqueRepositoryId('graph-stored-state');
 const EX = 'http://example.org/stored-state/';
@@ -116,20 +116,23 @@ function storedGraph(page) {
 
 const savedAt = (text) => /"savedAt":"([^"]+)"/.exec(text)?.[1] ?? null;
 
-test('an empty graph keeps its query draft through a reload', async ({ page }) => {
+test('an empty graph keeps its graph scope through a reload', async ({ page }) => {
     const explorer = await openGraph(page);
-    const draft = 'SELECT ?s WHERE { ?s ?p ?o } # kept with the empty graph';
-    await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
-    await explorer.locator('#sparql').fill(draft);
-    await expect.poll(() => storedGraph(page), { timeout: 10000 }).toContain('kept with the empty graph');
+    await explorer.getByRole('button', { name: 'Config', exact: true }).click();
+    await explorer.locator('.label-preferences > summary').click();
+    await explorer.getByLabel('Graphs to explore').selectOption('named');
+    await explorer.getByLabel('Named graph IRI').fill(`${EX}kept`);
+    await explorer.getByRole('button', { name: 'Use graph' }).click();
+    await expect.poll(() => storedGraph(page), { timeout: 10000 }).toContain(`${EX}kept`);
 
     await page.reload();
     await waitForRoute(page, 'graph');
     const reloaded = explorerOf(page);
-    if (!(await reloaded.locator('#sparql').isVisible())) {
-        await reloaded.getByRole('button', { name: 'Query editor', exact: true }).click();
-    }
-    await expect(reloaded.locator('#sparql')).toHaveValue(draft);
+    // Config was open when the graph was kept, so it opens by itself once the graph is back.
+    const labels = reloaded.locator('.label-preferences > summary');
+    await expect(labels).toBeVisible();
+    await labels.click();
+    await expect(reloaded.getByLabel('Named graph IRI')).toHaveValue(`${EX}kept`);
 });
 
 test('a Graph tab that takes the newer graph of another tab does not save it back as newer', async ({ page, context }) => {

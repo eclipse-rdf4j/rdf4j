@@ -93,6 +93,21 @@ test('the Graph page of the repository', () => {
     assert.equal(graphAdditions.graphUrl(context), '/wb/repositories/my%20repo/graph');
 });
 
+// A second click on what was added opens the Graph page at it (graph-explorer/graph-additions.ts, focusRequest).
+test('the Graph page can be opened at the node an addition is about', () => {
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'resource', term: '<urn:a?b&c>' }),
+        '/wb/repositories/my%20repo/graph?focus=%3Curn%3Aa%3Fb%26c%3E');
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'node', term: '<urn:Type>' }),
+        '/wb/repositories/my%20repo/graph?focus=%3Curn%3AType%3E');
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'statement', subject: '<urn:s>', predicate: '<urn:p>', object: '"o"' }),
+        '/wb/repositories/my%20repo/graph?focus=%3Curn%3As%3E');
+    // The results of a query are many nodes, and what is no term names none.
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'query', query: 'CONSTRUCT WHERE { ?s ?p ?o }' }),
+        '/wb/repositories/my%20repo/graph');
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'resource', term: 'not a term' }),
+        '/wb/repositories/my%20repo/graph');
+});
+
 
 test('queue producers isolate identical repository IDs by resolved server identity', () => {
     const storage = memoryStorage();
@@ -128,4 +143,34 @@ test('creating or deleting a repository changes the data revision of that reposi
     const document = { getElementById: (id) => (id === 'workbench-app' ? app : null) };
     graphAdditions.repositoryChanged('my repo', document, storage);
     assert.ok(storage.getItem('rdf4j-workbench-data-revision:["repository-v3","/wb","server","my repo"]'));
+});
+
+// Every page that adds to the graph says so in a notice that offers the way to the Graph page.
+test('an addition is announced with what was added and a link to the Graph page', () => {
+    const storage = memoryStorage();
+    const shown = [];
+    const toast = { show(options) { shown.push(options); return () => {}; } };
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'resource', term: '<urn:a>' },
+        'this resource and its neighbours', storage, toast), 1);
+    assert.deepEqual(shown, [{
+        message: 'Added this resource and its neighbours to the graph.',
+        actionLabel: 'Go to graph',
+        actionHref: '/wb/repositories/my%20repo/graph'
+    }]);
+    // What is waiting for the Graph page is counted, so a run of additions is seen to add up.
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'node', term: '<urn:b>' }, 'ex:b', storage, toast), 2);
+    assert.equal(shown[1].message, 'Added ex:b to the graph. 2 additions are waiting there.');
+    assert.equal(graphAdditions.notice('the results of this query', 12),
+        'Added the results of this query to the graph. 12 additions are waiting there.');
+});
+
+test('nothing is announced when nothing was queued, and a page without notices still queues', () => {
+    const shown = [];
+    const toast = { show(options) { shown.push(options); return () => {}; } };
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'resource', term: 'not a term' }, 'x', memoryStorage(), toast), 0);
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'resource', term: '<urn:a>' }, 'x', null, toast), 0);
+    assert.deepEqual(shown, []);
+    const storage = memoryStorage();
+    assert.equal(graphAdditions.addAndTell(context, { kind: 'resource', term: '<urn:a>' }, 'x', storage, null), 1);
+    assert.equal(graphAdditions.pending(context, storage).length, 1);
 });

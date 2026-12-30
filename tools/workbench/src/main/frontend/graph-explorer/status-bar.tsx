@@ -15,8 +15,19 @@ import { termTooltip } from "./graph-terms.ts";
 import type { GraphNode } from "./graph-types.ts";
 import { primaryNodeType, typeVisual } from "./graph-visuals.ts";
 
+/** Something to do about what the status says, offered beside it for as long as it is the status. */
+export type StatusAction = {
+  label: string;
+  run: () => void;
+  /** How the canvas draws what the action is about: "local" is the dash of statements the repository does not have. */
+  mark?: "local";
+};
+
 export type StatusBarProps = {
   status: string;
+  /** The status is an error: it stands out as one. */
+  failed?: boolean;
+  action?: StatusAction | null;
   hasGraph: boolean;
   graphView: boolean;
   /** The drawn nodes: counted, and their types make up the legend. */
@@ -34,6 +45,8 @@ export type StatusBarProps = {
 /** The line under the canvas: the latest status, the size of the drawn graph and the type legend. */
 export function StatusBar({
   status,
+  failed = false,
+  action,
   hasGraph,
   graphView,
   drawnNodes,
@@ -60,10 +73,17 @@ export function StatusBar({
   }, [drawnNodes]);
   return (
     <footer className="graph-footer">
-      <p className="status-line" key={status} title={status}>
+      <p className={`status-line${failed ? " is-error" : ""}`} key={status} title={status}>
         {status ? <span className="status-dot" /> : null}
         <span className="status-text">{status}</span>
       </p>
+      {/* After the sentence, not in it: the sentence is what is read out when the status changes. */}
+      {action?.mark === "local" ? <span className="status-mark status-mark--local" aria-hidden="true" /> : null}
+      {action ? (
+        <button type="button" className="status-action" onClick={action.run}>
+          {action.label}
+        </button>
+      ) : null}
       {hasGraph ? (
         <span className="graph-stats">
           {graphView

@@ -160,7 +160,9 @@ final class NativeAggregateCostQuotes {
 		proposal.observeAggregateOpening(NativeAggregateExecutionEvent.describe(owner, displayTag, actual));
 		// The placeholder's missing proof is supplied by the complete physical quote here. An existing
 		// missing proof such as an unquoted mapped origin still belongs to the recipe.
-		PhysicalQuote quoted = physicalQuote(proposal.tag, legacy, actual, inferred == null);
+		NativePhysicalWorkQuote producer = proposal.producerWork();
+		PhysicalQuote quoted = producer == null ? physicalQuote(proposal.tag, legacy, actual, inferred == null)
+				: new PhysicalQuote(producer, null);
 		NativePhysicalWorkQuote physical = quoted == null ? null : quoted.estimate();
 		NativePhysicalWorkQuote partial = quoted == null ? null : quoted.partial();
 		if (partial != null) {
@@ -176,7 +178,7 @@ final class NativeAggregateCostQuotes {
 		if (representation != null && estimate == null) {
 			estimate = proposal.directTimingQuote();
 		}
-		if (partial == null && (physical != null || representation != null)) {
+		if (producer == null && partial == null && (physical != null || representation != null)) {
 			if (!estimate.workEvidence().isComplete() && proposal.costQuote() != null
 					&& proposal.costQuote().hasExpectedWork()) {
 				// The aggregate extends the executable's profile with reduction and output work. This
@@ -281,6 +283,20 @@ final class NativeAggregateCostQuotes {
 		static PhysicalQuote partial(LmdbNativeCostQuote quote, NativePhysicalWorkEvidence evidence) {
 			return new PhysicalQuote(null, null, new NativePhysicalWorkQuote(quote, evidence));
 		}
+	}
+
+	private boolean scalarNumericInput(PatternPlan pattern) {
+		if (owner.groupSlots.length != 0 || owner.aggregates.length == 0 || row.boundMask() != 0
+				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
+			return false;
+		}
+		for (var aggregate : owner.aggregates) {
+			if (aggregate.distinct || aggregate.slot != pattern.o.slot
+					|| aggregate.kind != AggKind.SUM && aggregate.kind != AggKind.AVG) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private PhysicalQuote physicalQuote(String strategy, NativePhysicalWorkQuote legacy,
@@ -428,6 +444,14 @@ final class NativeAggregateCostQuotes {
 					LmdbNativeCostVector.upperMultiply(1D + passes, maximumComparisons));
 		}
 		reducer.add(GROUP_UPDATE, minimum, rows, description.highRows);
+		if (LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(strategy) && actual != null
+				&& actual.producer() == null && actual.input() instanceof PatternPlan pattern
+				&& scalarNumericInput(pattern)) {
+			// The pattern quote pays for scanning IDs. evaluateSequential also advances a cursor
+			// and binds each input before updating the table, even for inline numbers. Charge
+			// this once per row, just as a kernel charges its producer loop once per entry.
+			reducer.add(INTERPRETED_ROW, description.lowRows, rows, description.highRows);
+		}
 		if (distinctChannels != 0) {
 			reducer.add(DISTINCT_UPDATE, 0D, multiply(rows, distinctChannels),
 					LmdbNativeCostVector.upperMultiply(description.highRows, distinctChannels));
@@ -442,7 +466,10 @@ final class NativeAggregateCostQuotes {
 				}
 			}
 		}
-		reducer.add(DECODED_ROW, 0D, multiply(rows, valueReads),
+		// Only the page quote proves a primitive weighted contribution with no value decode. Keep the
+		// original ceiling for the scalar fallback if page access is unavailable at execution time.
+		boolean weighted = producerWork != null && producerWork.weightedLengthPages();
+		reducer.add(DECODED_ROW, 0D, weighted ? 0D : multiply(rows, valueReads),
 				LmdbNativeCostVector.upperMultiply(description.highRows, valueReads));
 		// Output adapters operate once per group. Reuse the merge estimate's available key domains instead of
 		// charging an adapter for every input row. Sampled domains change expectation only; the all-distinct

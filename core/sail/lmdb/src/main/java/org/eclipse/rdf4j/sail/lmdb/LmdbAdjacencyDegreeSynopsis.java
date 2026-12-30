@@ -16,7 +16,9 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.PriorityQueue;
+import java.util.TreeMap;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
@@ -49,6 +51,93 @@ final class LmdbAdjacencyDegreeSynopsis implements AutoCloseable {
 				: Optional.of(new DegreeSynopsis(scope, evidence.seed(), DegreeSynopsis.HASH_VERSION,
 						evidence.probability(), evidence.keys(), evidence.rows(), evidence.longest(),
 						evidence.sample(), evidence.heavy()));
+	}
+
+	/**
+	 * Repair the same Bernoulli frame, retaining the original inclusion probability. A complete sample or the weakest
+	 * old heavy hitter bounds all omitted keys. If edits hide the maximum, decline rather than guess it.
+	 */
+	static Optional<DegreeSynopsis> repair(DegreeSynopsis base, LmdbAdjacencyOverlaySet overlays, long predicate,
+			int plane, long keys, long rows, LmdbAdjacencyMemoryAccount account) {
+		long frame = (long) base.sample().size() + base.heavy().size();
+		long edits = 0;
+		for (int i = 0; i < overlays.generationCount(); i++) {
+			var generation = overlays.generation(i);
+			if (generation.hasRows(plane, predicate)) {
+				edits += generation.rowCount();
+			}
+		}
+		// Planning work stays proportional to the already admitted frame. Each statement has two directions.
+		if (edits > 2 * frame || keys < 0 || rows < keys) {
+			return Optional.empty();
+		}
+		long scratch = BASE_BYTES + (frame + edits) * (4L * ENTRY_BYTES);
+		try (var charge = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA, scratch)) {
+			if (charge == null || !LmdbAdjacencyMemoryAccount.fitsHeap(scratch)) {
+				return Optional.empty();
+			}
+			var known = new TreeMap<Long, KeyDegree>();
+			for (var entry : base.sample()) {
+				known.put(entry.key(), entry);
+			}
+			long omittedBound = base.largest();
+			for (var entry : base.heavy()) {
+				omittedBound = Math.min(omittedBound, entry.degree());
+				known.put(entry.key(), entry);
+			}
+			var cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+			var cursor = new LmdbAdjacencyRunCodec.RunCursor(cancellation == null ? null : cancellation::poll);
+			for (int i = 0; i < overlays.generationCount(); i++) {
+				var generation = overlays.generation(i);
+				if (!generation.hasRows(plane, predicate)) {
+					continue;
+				}
+				for (int j = 0; j < generation.rowCount(); j++) {
+					if (cancellation != null) {
+						cancellation.poll();
+					}
+					if (generation.rowPlaneAt(j) != plane || generation.rowPredicateAt(j) != predicate) {
+						continue;
+					}
+					long key = generation.rowKeyAt(j);
+					if (key <= 0) {
+						return Optional.empty();
+					}
+					if (generation.tombstoneAt(j)) {
+						known.remove(key);
+					} else {
+						LmdbAdjacencyRunCodec.resolveContextMetadata(generation.catalog(), generation.handleAt(j),
+								cursor);
+						known.put(key, new KeyDegree(key, cursor.edgeCount()));
+					}
+				}
+			}
+			long largest = 0;
+			var sample = new ArrayList<KeyDegree>();
+			var top = new PriorityQueue<KeyDegree>(STRENGTH);
+			int limit = base.heavy().size();
+			for (var entry : known.values()) {
+				if (cancellation != null) {
+					cancellation.poll();
+				}
+				largest = Math.max(largest, entry.degree());
+				if (DegreeSynopsis.inclusion(base.seed(), entry.key()) < base.probability()) {
+					sample.add(entry);
+				}
+				if (limit > 0 && (top.size() < limit || STRENGTH.compare(entry, top.element()) > 0)) {
+					if (top.size() == limit) {
+						top.remove();
+					}
+					top.add(entry);
+				}
+			}
+			if (known.size() > keys || known.size() < keys && (base.probability() == 1D || largest < omittedBound)) {
+				return Optional.empty();
+			}
+			var heavy = top.stream().sorted(Comparator.comparingLong(KeyDegree::key)).toList();
+			return Optional.of(new DegreeSynopsis(base.scope(), base.seed(), base.hashVersion(), base.probability(),
+					keys, rows, largest, sample, heavy));
+		}
 	}
 
 	long countInBucket(int bucket) {
