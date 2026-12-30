@@ -186,6 +186,23 @@ import org.slf4j.LoggerFactory;
 
 /**
  * LMDB-based indexed storage and retrieval of RDF values. ValueStore maps RDF values to integer IDs and vice-versa.
+ * <p>
+ * Dictionary-backed IDs are recyclable storage identifiers, not durable RDF term identities. A caller retaining or
+ * using raw IDs must continuously retain their originating read snapshot or the corresponding value epoch protection
+ * and use a dictionary view that preserves the same ID-to-value association. An unrelated read, even of the same store,
+ * cannot restore ownership of an old ID. Do not attach an ID to a newer revision merely because its number still exists
+ * in the dictionary. Generation-tagged cache entries may retain IDs as hints only if their association is revalidated
+ * by the cache's ownership protocol before use. This restriction does not apply to the payload of self-contained
+ * inlined literals.
+ * <p>
+ * A writer may use IDs obtained in its own active dictionary transaction while their associations remain valid. A retry
+ * or replay must preserve those associations explicitly or look up the values again; in particular, IDs assigned by a
+ * rolled-back writer must not be carried into another transaction as if they were committed.
+ * <p>
+ * Retain RDF {@link Value} objects rather than raw IDs across ownership boundaries. A lazy value may escape its
+ * originating snapshot only through an ownership handoff that protects its unresolved dictionary references (as for
+ * ordinary exported RDF values). A fully materialized RDF value, including its nested terms, can be retained without
+ * retaining its numeric ID association.
  */
 @Experimental
 @InternalUseOnly
@@ -7652,7 +7669,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Gets the value for the specified ID which is lazy initialized at a later point in time.
+	 * Gets the value for the specified ID which is lazy initialized at a later point in time. The caller must already
+	 * have a valid association for the ID in the dictionary view used here; retaining the resulting lazy value is not a
+	 * way to acquire ownership of a historical ID whose protection has been released.
 	 *
 	 * @param id A value ID.
 	 * @return The value for the ID, or <tt>null</tt> no such value could be found.
@@ -7662,6 +7681,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return getLazyValue(id, ValuePosition.NONE);
 	}
 
+	/** As {@link #getLazyValue(long)}, with a position hint. The same ID ownership requirements apply. */
 	public LmdbValue getLazyValue(long id, int positionMask) throws IOException {
 		ValuePosition.validateMask(positionMask);
 		if (ValueIds.isInlined(id)) {
@@ -8073,7 +8093,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Gets the value for the specified ID.
+	 * Gets the value for the specified ID. The caller must have a valid association for the ID in the dictionary view
+	 * used here, just as for {@link #getLazyValue(long)}. Opening a fresh read for decoding does not make an old,
+	 * unprotected ID valid.
 	 *
 	 * @param id A value ID.
 	 * @return The value for the ID, or <tt>null</tt> no such value could be found.
@@ -8083,6 +8105,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return getValue(id, ValuePosition.NONE);
 	}
 
+	/** As {@link #getValue(long)}, with a position hint. The same ID ownership requirements apply. */
 	public LmdbValue getValue(long id, int positionMask) throws IOException {
 		ValuePosition.validateMask(positionMask);
 		if (ValueIds.isInlined(id)) {
@@ -8149,7 +8172,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Initializes the value for the specified ID.
+	 * Initializes the value for the specified ID. The caller must preserve the ID's association in the dictionary view
+	 * used to initialize the value.
 	 *
 	 * @param id    A value ID.
 	 * @param value Existing value that should be resolved.
@@ -8159,6 +8183,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return resolveValue(id, value, currentReadRevision(id));
 	}
 
+	/** Resolves using the value's revision and position hint; the caller must retain the matching ID association. */
 	public boolean resolveValue(long id, LmdbValue value, int positionMask) {
 		return resolveValue(id, value, positionedRevision(value.getValueStoreRevision(), positionMask));
 	}
@@ -12879,7 +12904,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
-	/** A write-commit-stable reader whose lifetime is owned by the caller. */
+	/**
+	 * A write-commit-stable reader whose lifetime is owned by the caller. Use the associated dictionary view for IDs
+	 * obtained from this snapshot. A paired snapshot may retain the original ID epoch even when its native dictionary
+	 * reader is detached for map growth; closing or retiring the snapshot ends the snapshot's own protection.
+	 */
 	final class ReadSnapshot implements AutoCloseable, ProjectedValueAccess {
 		private final PreparedLmdbValue.Owner preparationOwner = new PreparedLmdbValue.Owner();
 		private PreparedLmdbValue.Owner repositoryProjectionOwner;
@@ -13982,7 +14011,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	static Map<Value, AtomicLong> refCountMap = new ConcurrentHashMap<>(256, 0.75f, 4);
 
 	/**
-	 * Gets the ID for the specified value.
+	 * Gets the ID for the specified value. The returned ID alone does not retain its dictionary association; see the ID
+	 * ownership requirements on {@link ValueStore}.
 	 *
 	 * @param value A value.
 	 * @return The ID for the specified value, or {@link LmdbValue#UNKNOWN_ID} if no such ID could be found.
@@ -14288,7 +14318,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Gets the ID for the specified value.
+	 * Gets the ID for the specified value. The returned ID alone does not retain its dictionary association; see the ID
+	 * ownership requirements on {@link ValueStore}.
 	 *
 	 * @param value A value.
 	 * @return The ID for the specified value, or {@link LmdbValue#UNKNOWN_ID} if no such ID could be found.
@@ -17189,7 +17220,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/**
 	 * Stores the supplied value and returns the ID that has been assigned to it. In case the value was already present,
-	 * the value will not be stored again and the ID of the existing value is returned.
+	 * the value will not be stored again and the ID of the existing value is returned. A dictionary-backed ID belongs
+	 * to the active writer's association and does not by itself retain ownership across transactions.
 	 *
 	 * @param value The Value to store.
 	 * @return The ID that has been assigned to the value.
