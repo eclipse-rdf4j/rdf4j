@@ -1119,6 +1119,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					&& roots == keyCount;
 		}
 
+		boolean belongsTo(LmdbCompactLiteralPostings owner) {
+			return owner == LmdbCompactLiteralPostings.this;
+		}
+
 		int rank(int lane) {
 			return matchedRanks == null ? rankAt(batchStart + lane) : matchedRanks[lane];
 		}

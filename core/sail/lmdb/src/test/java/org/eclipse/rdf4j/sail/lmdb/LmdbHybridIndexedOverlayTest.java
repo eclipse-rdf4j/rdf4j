@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -30,6 +31,8 @@ import java.util.ArrayList;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
@@ -38,6 +41,59 @@ class LmdbHybridIndexedOverlayTest {
 	private static final long PREDICATE = 130L;
 	private static final int SEALED = LmdbLexicalChanges.BATCH_SIZE + 1;
 	private static final String NEEDLE = "helmet";
+
+	@ParameterizedTest
+	@ValueSource(strings = { "hel", NEEDLE })
+	void foldedSurvivorsKeepTheirOriginalRanksAfterCompaction(String needle) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var pages = LmdbPageSummaries.create(1, account);
+				var original = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
+				var capture = new LmdbFoldedPostingRanks.Capture(null, account)) {
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(pages.install(INCOMING, 1, 0, header, 0)).isTrue();
+			var plane = pages.plane(INCOMING);
+			var base = LmdbCompactLiteralPostings.create(account, 2 * SEALED);
+			for (int i = 1; i <= 2 * SEALED; i++) {
+				String value = i <= SEALED ? NEEDLE : "decoy";
+				assertThat(base.add(id(i), value.toCharArray(), value.length())).isTrue();
+			}
+			assertThat(base.seal()).isTrue();
+			var owner = spy(base);
+			original.adoptCompact(owner);
+			var bytes = new ByteArrayOutputStream();
+			try (var out = new DataOutputStream(bytes)) {
+				out.writeInt(1);
+				out.writeLong(id(4));
+			}
+			try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+				plane.changes = LmdbLexicalChanges.readSnapshot(in, account, original);
+			}
+			var table = capture.restore(INCOMING, owner, 2 * SEALED - 1, 0);
+			assertThat(table.restoreEdit(id(4), 3, true)).isTrue();
+			var batches = LmdbLexicalChanges.batches(plane, null, PREDICATE, needle, true, null, null);
+			assertThat(batches).isNotNull();
+			var stream = table.resolve(batches, () -> {
+			}, rank -> rank, null);
+			var ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+			var handles = new long[ids.length];
+			int expected = 1;
+			for (int n; (n = stream.readResolved(ids, handles)) > 0;) {
+				for (int lane = 0; lane < n; lane++) {
+					if (ids[lane] == id(4)) {
+						assertThat(handles[lane]).isEqualTo(-1);
+						continue;
+					}
+					assertThat(ids[lane]).isEqualTo(id(expected < 4 ? expected : expected + 1));
+					assertThat(handles[lane]).isEqualTo(expected - 1);
+					expected++;
+				}
+			}
+			assertThat(expected).isEqualTo(SEALED);
+			verify(owner, never()).rootRank(anyLong());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void replacementTranslatesSurvivorsAndPrefersFreshRowsWithoutMutatingPinnedPostings() {

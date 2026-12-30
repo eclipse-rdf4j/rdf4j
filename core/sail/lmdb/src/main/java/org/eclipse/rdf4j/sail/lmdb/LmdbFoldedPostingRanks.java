@@ -57,11 +57,15 @@ final class LmdbFoldedPostingRanks {
 	}
 
 	long rank(long id) {
+		return rank(id, -1);
+	}
+
+	private long rank(long id, int carried) {
 		int at = Arrays.binarySearch(edited, 0, used, id ^ Long.MIN_VALUE);
 		if (at >= 0) {
 			return ranks[at];
 		}
-		int original = owner.rootRank(id);
+		int original = carried >= 0 ? carried : owner.rootRank(id);
 		return original < 0 ? -1 : original + (at == -1 ? 0 : shifts[-at - 2]);
 	}
 
@@ -78,14 +82,17 @@ final class LmdbFoldedPostingRanks {
 
 			@Override
 			public int readResolved(long[] ids, long[] handles) {
-				int count = applyAsInt(ids);
+				checkBinding.run();
+				var corrected = source instanceof LmdbLexicalChanges.CorrectedBatches batches ? batches : null;
+				int count = corrected == null ? source.applyAsInt(ids) : corrected.read(ids, handles, owner);
+				boolean carried = corrected != null && corrected.carried;
 				checkBinding.run();
 				for (int i = 0; i < count; i++) {
 					if (checkpoint != null && i > 0 && (i & 255) == 0) {
 						checkpoint.run();
 						checkBinding.run();
 					}
-					handles[i] = handle.applyAsLong(rank(ids[i]));
+					handles[i] = handle.applyAsLong(rank(ids[i], carried ? (int) handles[i] : -1));
 				}
 				return count;
 			}

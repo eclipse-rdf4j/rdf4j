@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
@@ -1042,6 +1043,19 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return count == BATCH_SIZE ? changed : Arrays.copyOf(changed, count);
 	}
 
+	// Each pull returns only corrections or only base survivors. The latter may carry
+	// their original ranks in the caller's handle buffer, in compacted output order.
+	abstract static class CorrectedBatches implements ToIntFunction<long[]> {
+		boolean carried;
+
+		@Override
+		public final int applyAsInt(long[] ids) {
+			return read(ids, null, null);
+		}
+
+		abstract int read(long[] ids, long[] ranks, LmdbCompactLiteralPostings owner);
+	}
+
 	static ToIntFunction<long[]> batches(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
 			String needle, boolean lower, Runnable checkpoint) {
 		return batches(source, rows, predicate, needle, lower, checkpoint, null);
@@ -1093,14 +1107,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				: merged != null ? merged
 						: rows == null || stream ? NO_EDITS
 								: collectSorted(source, incoming, capacity, checkpoint, previous);
-		return new ToIntFunction<>() {
+		var ranked = batches instanceof LexicalPostingBatches priced ? LmdbPostingTelemetry.ranks(priced) : null;
+		return new CorrectedBatches() {
 			private int sealedOffset = selected == null ? 0 : sealed;
 			private int liveOffset;
 			private int offset;
 			private long[] single = first;
 
 			@Override
-			public int applyAsInt(long[] ids) {
+			int read(long[] ids, long[] ranks, LmdbCompactLiteralPostings owner) {
+				carried = false;
 				while (sealedOffset < sealed || stream && liveOffset < capacity - previous || offset < changed.length
 						|| single != null || batches != null) {
 					if (checkpoint != null) {
@@ -1142,9 +1158,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					if (n <= 0) {
 						return n;
 					}
+					carried = ranks != null && ranked != null && ranked.belongsTo(owner);
 					if (!stream && sealed == 0 && changed.length == 0) {
 						if (input != ids) {
 							System.arraycopy(input, 0, ids, 0, n);
+						}
+						if (carried) {
+							for (int i = 0; i < n; i++) {
+								ranks[i] = ranked.rank(i);
+							}
 						}
 						return n;
 					}
@@ -1155,6 +1177,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						}
 						if (stream ? rows.findLatest(input[i], LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT,
 								predicate) == null : Arrays.binarySearch(changed, input[i]) < 0) {
+							if (carried) {
+								ranks[used] = ranked.rank(i);
+							}
 							ids[used++] = input[i];
 						}
 					}
