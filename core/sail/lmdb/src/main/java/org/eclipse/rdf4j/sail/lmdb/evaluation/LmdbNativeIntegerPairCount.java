@@ -46,7 +46,7 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		boolean sum = group < 0 && aggregates[0].kind == AggKind.SUM && !aggregates[0].distinct
+		boolean sum = aggregates.length == 1 && aggregates[0].kind == AggKind.SUM && !aggregates[0].distinct
 				&& aggregates[0].resultDemand == NativeAggregateResultDemand.FULL_VALUE;
 		if (!sum) {
 			// Both patterns are mandatory. Every surviving pair binds their shared subject and both
@@ -263,7 +263,13 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 					}
 					// A subject whose entire product fails the filter has no group.
 					if (output != null && count != before) {
-						output.accept(cursor.key(), count - before, null);
+						if (sum == null) {
+							output.accept(cursor.key(), count - before, null);
+						} else {
+							// The exact signed value replaces the weight, even for a zero sum.
+							output.accept(cursor.key(), 0, sum.integer());
+							sum = new NativeExactIntegerSum();
+						}
 					}
 				}
 			}
@@ -276,7 +282,8 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairRunsActual", groups);
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairComparisonsActual", comparisons);
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairsAvoidedActual", pairs - comparisons);
-			return sum == null ? BigInteger.valueOf(count) : sum.integer();
+			// Grouped execution emitted each aggregate above and returns the total pair count.
+			return output != null || sum == null ? BigInteger.valueOf(count) : sum.integer();
 		}
 	}
 }

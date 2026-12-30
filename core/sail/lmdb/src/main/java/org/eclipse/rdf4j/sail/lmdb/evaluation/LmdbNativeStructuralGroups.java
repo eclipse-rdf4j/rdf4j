@@ -111,12 +111,14 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 				return null;
 			}
 		}
-		if (requiredRoot < 0 && Arrays.stream(aggregates)
-				.allMatch(a -> a.kind == AggKind.COUNT && (!a.distinct || a.slot == group))) {
+		if (requiredRoot < 0) {
 			var pairs = LmdbNativeIntegerPairCount.prepare(arg, aggregates, row, group);
 			if (pairs != null) {
 				return new LmdbNativeStructuralGroups(null, null, null, pairs, pairs.work(), pairs.quote(true));
 			}
+		}
+		if (requiredRoot < 0 && Arrays.stream(aggregates)
+				.allMatch(a -> a.kind == AggKind.COUNT && (!a.distinct || a.slot == group))) {
 			var roots = LmdbNativeStructuralPlan.tryCreateRoot(arg, group, row);
 			if (roots != null) {
 				return prepare(roots, null, row, aggregates);
