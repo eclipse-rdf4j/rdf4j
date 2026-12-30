@@ -14,12 +14,26 @@ Run Maven tests with repeatable commands and useful failure pointers.
 - Run a unit test class or method (module auto-detected):
   - `python3 .codex/skills/mvnf/scripts/mvnf.py ShaclSailTest`
   - `python3 .codex/skills/mvnf/scripts/mvnf.py ShaclSailTest#testSomething`
+- For independent simple unit selectors in one module, use a single offline batch. Use bare `Class#method` even for injected parameters. Each selector needs a fresh passing case. The check accepts reported signatures such as `method(File)` and `method(int, boolean)[1]`.
+  - `python3 .codex/skills/mvnf/scripts/mvnf.py --workspace model-a core/model --batch SimpleIRITest SimpleBNodeTest`
+- For nested classes, patterns or individual parameterized invocations, use a quoted Surefire selector and check individual reports.
+  - `python3 .codex/skills/mvnf/scripts/mvnf.py core/model -- '-Dtest=SimpleIRITest,SimpleBNodeTest' -DskipITs`
 - Run an integration test (Failsafe):
   - `python3 .codex/skills/mvnf/scripts/mvnf.py --it ShaclSailIT#testSomething`
 - Run a focused test in an isolated named workspace:
   - `python3 .codex/skills/mvnf/scripts/mvnf.py --workspace shacl-a ShaclSailTest#testSomething`
 - Run an isolated lifecycle build:
   - `python3 scripts/mvn-agent.py --workspace shacl-a -- -B -ntp -o -Pquick clean install`
+
+## LMDB iteration
+
+For exact offline unit selectors on Maven 3.10.0 and Java 27, try
+`python3 .codex/skills/mvnf/scripts/mvnf.py --workspace local --focus core/sail/lmdb --batch LmdbGroupFeaturesTest LmdbGroupMasksTest`.
+A single class or method also works. Select affected methods first for expensive posting and needle tests.
+
+- `--focus` uses verified classes when available. Otherwise it compiles selected tests and helpers in `test-classes-focus` without JMH. Uncertain selection or a missing compile dependency falls back to ordinary verification. Rerun without `--focus` before sign-off. Build benchmarks with `-Pbenchmarks`.
+- `--auto-forks` requests one test JVM for small selections and keeps the module default for larger or expensive batches. Included in `--focus`. Reactor threads are independent.
+- Named LMDB reruns can vary `-Drdf4j.test.reportDisplacement=true` or `-Dorg.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages=64` after `--` when independent of the Maven model. The runner tunes only the direct Maven launcher. Leave global JVM flags unchanged.
 
 ## What it does
 
@@ -33,7 +47,7 @@ local artifacts, and compiled output. It enumerates untracked sources too. Reuse
 with reliable file identities and change times and cooperative ownership of the checkout.
 
 - For a recognized reactor model, the first focused run installs the upstream projects, then compiles the
-  target in its verification lifecycle. Java edits and conventional core resource edits trigger a clean
+  target in its verification lifecycle. Validated prerequisite installs omit unused upstream test compilation and retain test JAR producers. Java edits and conventional core resource edits trigger a clean
   rebuild of the affected projects. Changes under the selected module's `src/test` remove test outputs
   while preserving production classes.
 - Switching between core modules with the standard offline command can reuse the last verified dependencies
@@ -48,18 +62,16 @@ with reliable file identities and change times and cooperative ownership of the 
   Ordinary reruns also execute the active Spotless goals. LMDB retains its
   additional property and test directory setup. Direct execution requires an ordinary
   selector such as `LmdbShutdownProgressTest#asynchronousRefundsReportOnlyNewLowsOnTheClosingStore`, with
-  no extra arguments. The equivalent explicit module form also works, for example
+  no extra arguments except the LMDB runtime options above. The equivalent explicit module form also works, for example
   `python3 .codex/skills/mvnf/scripts/mvnf.py core/sail/lmdb -- -DskipITs -Dtest=LmdbShutdownProgressTest`.
   The module form accepts `-DskipITs` or `-DskipITs=true` before or after a single `-Dtest=...`.
-  Use this form for lists and nested classes, for example
-  `python3 .codex/skills/mvnf/scripts/mvnf.py core/model -- '-Dtest=SimpleIRITest,SimpleBNodeTest' -DskipITs`.
   The runner compares the fresh Surefire XML with the Maven summary. A different lifecycle, integration
   test, launcher or unsupported toolchain uses normal verification. The project's Java release target remains 25.
 - An invalid or missing receipt, an unsupported input layout, a failed verification or a detected edit during
   verification cannot authorize a direct rerun. Use `--clean` for a clean integrated root install and normal
   verification. A supported clean focused run also validates its outputs for the next ordinary rerun.
-  If a source edit during a normal named build affects only unrelated projects, the runner can retain
-  the checked prerequisites. It still rebuilds the target on retry and publishes no shared snapshot.
+  During a successful named build, unrelated edits or visible Java changes in the target can leave
+  only the independently checked prerequisites reusable. Rerun for a clean target and fresh evidence.
   Keep the full CI checks for release qualification.
 - A direct rerun that finishes with assertion failures still returns failure. When the exact Surefire
   failure, execution goals and fresh report counts agree, the earlier successful build remains eligible
@@ -100,6 +112,12 @@ the ordinary root installation workflow.
 Workspace mode is opt-in through `--workspace <id>` or `MVNF_WORKSPACE=<id>`; an explicit CLI value takes precedence
 over the environment. It requires Maven 3.9.10 or newer. Different workspace IDs may run concurrently, while the same
 ID remains exclusive. A legacy workspace-less run conflicts with every live cooperative workspace run.
+
+Before launching fresh offline workspaces, run `python3 .codex/skills/mvnf/scripts/mvnf_preflight.py ID`
+once using an idle workspace with a successful offline receipt and the needed Central releases.
+This pins release checksums in `.mvnf/central-releases-v1.json`. Keep the producer available.
+Fresh core builds copy missing releases privately on a shared install miss. Existing workspaces are
+untouched. If a release is missing, fetch it once with `--no-offline`, verify offline and refresh the index.
 
 Workspace Maven reactors default to one thread. Use runner option `--threads <positive-integer>` to override that
 default; do not forward Maven `-T`. The install and test phases share these isolation settings.
