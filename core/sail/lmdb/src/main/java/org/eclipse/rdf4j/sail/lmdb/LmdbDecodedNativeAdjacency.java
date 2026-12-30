@@ -209,7 +209,16 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base == null) {
 			return null;
 		}
-		var ranks = literalRanks(lexicalPlane());
+		var summary = lexicalPlane();
+		if (summary != null && summary.foldedRanks != null) {
+			var folded = summary.foldedRanks;
+			return id -> {
+				checkOpen();
+				long rank = folded.rank(id);
+				return rank < 0 ? NOT_FOUND : rank + 1;
+			};
+		}
+		var ranks = literalRanks(summary);
 		if (ranks == null) {
 			return null;
 		}

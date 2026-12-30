@@ -215,6 +215,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return 32L + events * Integer.BYTES;
 	}
 
+	int rootRank(long id) {
+		return Arrays.binarySearch(ids, 0, roots, id);
+	}
+
 	int rootCount() {
 		return roots;
 	}

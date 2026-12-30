@@ -70,6 +70,11 @@ final class LmdbPagedCsfConsolidator {
 
 	static Result consolidate(LmdbAdjacencyPublishedState state, LmdbAdjacencyMemoryAccount account,
 			long contextArenaRegionBytes) {
+		return consolidate(state, account, contextArenaRegionBytes, null);
+	}
+
+	static Result consolidate(LmdbAdjacencyPublishedState state, LmdbAdjacencyMemoryAccount account,
+			long contextArenaRegionBytes, LmdbFoldedPostingRanks.Capture capture) {
 		LmdbInMemoryAdjacencyIndex oldBase = state.base();
 		LmdbAdjacencyOverlaySet overlays = state.overlays();
 		if (oldBase == null || overlays == null || overlays.generationCount() == 0) {
@@ -93,6 +98,7 @@ final class LmdbPagedCsfConsolidator {
 			long[] foldedExtraSelected = overlays.extraSelectedSnapshot();
 			LmdbAdjacencyCoverage coverage = oldBase.coverage().withAdditionalSelected(foldedExtraSelected);
 			OverlayUpdates updates = latest.toUpdates(predicates, state.contextCatalog(), workspace);
+			updates.capture = capture;
 			LmdbNodePredicateIndex oldNodePredicates = oldBase.nodePredicateIndexOrNull();
 			LmdbNodePredicateUpdates nodePredicateUpdates = oldNodePredicates == null ? null
 					: new LmdbNodePredicateUpdates(latest, oldNodePredicates);
@@ -424,6 +430,15 @@ final class LmdbPagedCsfConsolidator {
 	}
 
 	private static final class OverlayUpdates implements ImmutablePagedQuadCsfIndex.RowUpdateSource {
+		private LmdbFoldedPostingRanks.Capture capture;
+
+		@Override
+		public void sourcePosition(int index, long ordinal, boolean present) {
+			if (capture != null) {
+				capture.record(this, index, ordinal, present);
+			}
+		}
+
 		private final LatestRows rows;
 		private final LmdbAdjacencyContextCatalog contexts;
 		private final int[] records;

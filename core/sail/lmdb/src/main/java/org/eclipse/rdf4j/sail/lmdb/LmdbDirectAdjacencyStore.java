@@ -1952,15 +1952,16 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				prefix = prefixOf(overlays, prefixCount);
 				ownsPrefix = true;
 			}
-			try {
+			try (var capture = new LmdbFoldedPostingRanks.Capture(base, account)) {
 				LmdbAdjacencyPublishedState projection = new LmdbAdjacencyPublishedState(0L, base, prefix, null,
 						prefix.generation(prefixCount - 1).revision(), Long.MAX_VALUE,
 						LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT, base.baseRevision(),
 						prefix.planeStatistics());
 				LmdbPagedCsfConsolidator.Result result = LmdbPagedCsfConsolidator.consolidate(projection, account,
-						workspaceRegionBytes);
+						workspaceRegionBytes, capture);
 				try {
 					rebuildSummaries(base, result.base(), prefix);
+					capture.install(result.base());
 					metrics.recordBaseFold(prefix.retainedBytes(), result);
 					lastFoldNanos = System.nanoTime() - started;
 				} catch (RuntimeException | Error failure) {

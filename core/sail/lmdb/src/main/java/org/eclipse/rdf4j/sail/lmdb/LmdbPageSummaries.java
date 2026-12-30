@@ -2382,6 +2382,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		// Private to this immutable plane. Later folds may retain the correction
 		// IDs without inheriting any assumption about the literals behind them.
 		LmdbCompactLiteralPostings correctionIndex;
+		LmdbFoldedPostingRanks foldedRanks;
 
 		// A fold may share candidate IDs after a weight transfer. Only this plane owns the proof.
 		boolean mixedWeightsProven;
@@ -2745,6 +2746,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (refs.decrementAndGet() == 0) {
 				if (groupMasks != null) {
 					groupMasks.close();
+				}
+				if (foldedRanks != null) {
+					foldedRanks.close();
 				}
 				if (correctionIndex != null) {
 					discardCorrectionIndex();
@@ -3222,6 +3226,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 									: LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
 				}
 				if (target.changes != null) {
+					if (source.foldedRanks != null && target.foldedRanks == null && source.changes == target.changes
+							&& prefix.preservesRowKeys(next.baseRevision(), direction, predicate)) {
+						retainFoldedRanks(target, source.foldedRanks);
+					}
 					// Only the append path proves that the indexed IDs were untouched.
 					if (source.correctionIndex != null && target.changes.appendsTo(source.changes)
 							&& prefix.generationCount() == 1
@@ -3313,6 +3321,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return table;
 	}
 
+	void retainFoldedRanks(Plane target, LmdbFoldedPostingRanks ranks) {
+		long retained = ranks.retain();
+		target.foldedRanks = ranks;
+		target.bytes += retained;
+		bytes += retained;
+	}
+
 	// Repartitioning unchanged weighted roots or filling missing pages changes only physical facts.
 	private void retainPredicateFacts(int slot, Plane source, Plane target) {
 		target.min = source.min;
@@ -3328,6 +3343,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 		if (source.changes != null) {
 			target.changes = source.changes.retain();
+			if (source.foldedRanks != null) {
+				retainFoldedRanks(target, source.foldedRanks);
+			}
 			retained += target.changes.bytes();
 		}
 		target.characterSource = source.postingOrigin();

@@ -134,6 +134,17 @@ class LmdbHybridPostingFoldTest {
 							checkShared(domain, folded);
 							assertThat(LmdbLexicalChanges.postings(head.base().eager(ordinal, PLANE_INCOMING_EXPLICIT)))
 									.isSameAs(owner);
+							try (var current = direct.acquire(revision + 2);
+									var view = direct.adjacency(current, predicate, false, true)) {
+								var lookup = LmdbLiteralPostingLookup.borrow(view);
+								assertThat(lookup).as("folded compact posting coordinates").isNotNull();
+								for (long rank : new long[] { 0, CUT - 3, CUT - 2, CUT - 1, CUT, CUT + 1, CUT + 2,
+										folded.keyCount() - 1 }) {
+									long id = folded.keyAt(rank);
+									assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
+								}
+								assertThat(lookup.applyAsLong(predicate)).isEqualTo(NativeAdjacency.NOT_FOUND);
+							}
 							checkRows(writer, "folded", true);
 							assertThat(overlay.size(overlay.find(left))).isEqualTo(2);
 							assertThat(old.find(left)).isEqualTo(NativeAdjacency.NOT_FOUND);

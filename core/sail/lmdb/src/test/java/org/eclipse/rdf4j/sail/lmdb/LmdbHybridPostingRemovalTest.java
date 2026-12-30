@@ -26,6 +26,8 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -43,6 +45,53 @@ class LmdbHybridPostingRemovalTest {
 	private static final Literal REMOVED = VF.createLiteral("helmet-withdrawn", "fr");
 	private static final Literal SURVIVOR = VF.createLiteral("helmet-kept", "en");
 	private static final Literal CONTROL = VF.createLiteral("helmet-control", "de");
+
+	@Test
+	void refusedSearchAllocationLeavesExactFoldAndPinnedReader(@TempDir File directory) throws Exception {
+		seed(directory, 8192);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long predicate = backing.valueStore().getId(RDF.VALUE);
+			long removed = backing.valueStore().getId(REMOVED);
+			long ordinal = base.bindPredicate(predicate);
+			assertThat(base.eager(ordinal, PLANE_INCOMING_EXPLICIT).characters.hasCompactPostings()).isTrue();
+			direct.eagerFoldingForTest(false);
+			try (var pin = direct.acquire(base.baseRevision());
+					var old = direct.adjacency(pin, predicate, false, true)) {
+				writer.remove(RDF.LIST, RDF.VALUE, REMOVED);
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				var account = direct.memoryAccount();
+				long refused = account.searchBudgetRefusals();
+				account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
+				try {
+					direct.consolidateNowForTest();
+				} finally {
+					account.clearRefusalForTest();
+				}
+				assertThat(account.searchBudgetRefusals()).isGreaterThan(refused);
+				var folded = direct.publishedStateForTest().base();
+				assertThat(folded.baseRevision()).isEqualTo(base.baseRevision() + 1);
+				assertThat(folded.eager(ordinal, PLANE_INCOMING_EXPLICIT).foldedRanks).isNull();
+				try (var current = direct.acquire(folded.baseRevision());
+						var view = direct.adjacency(current, predicate, false, true)) {
+					assertThat(view.find(removed)).isEqualTo(NativeAdjacency.NOT_FOUND);
+					assertThat(old.size(old.find(removed))).isOne();
+				}
+				checkRows(writer, RDF.VALUE, false, SURVIVOR);
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
 
 	@ParameterizedTest
 	@ValueSource(ints = { 8192, 65535 })
@@ -93,6 +142,16 @@ class LmdbHybridPostingRemovalTest {
 							.isSameAs(control);
 					var domain = folded.keyDomain(changed, PLANE_INCOMING_EXPLICIT);
 					assertThat(domain.keyCount()).isEqualTo(decoys + 1);
+					try (var pin = direct.acquire(folded.baseRevision());
+							var view = direct.adjacency(pin, values.getId(RDF.VALUE), false, true)) {
+						var lookup = LmdbLiteralPostingLookup.borrow(view);
+						assertThat(lookup).isNotNull();
+						assertThat(lookup.applyAsLong(removed)).isEqualTo(NativeAdjacency.NOT_FOUND);
+						for (long rank = 0; rank < domain.keyCount(); rank++) {
+							long id = domain.keyAt(rank);
+							assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
+						}
+					}
 					assertThat(source.compactPostings().matchesDomain(domain, plane.changes)).isTrue();
 					assertThat(source.compactPostings().matchesDomain(domain, null)).isFalse();
 					// Same size as the live domain, but unrelated IDs outside the correction.

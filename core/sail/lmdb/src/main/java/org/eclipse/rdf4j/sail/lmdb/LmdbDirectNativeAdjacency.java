@@ -228,6 +228,19 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			return null;
 		}
 		var summary = lexicalPlane();
+		if (summary != null && summary.foldedRanks != null) {
+			var ranks = summary.foldedRanks;
+			var domain = baseKeys;
+			var handles = domain.ordinalReferences();
+			long bound = predicate;
+			return id -> {
+				ensureOpen();
+				if (!baseOnly || baseKeys != domain || predicate != bound) {
+					throw new IllegalStateException("Posting lookup used after predicate rebind");
+				}
+				return postingHandle(handles, ranks.rank(id));
+			};
+		}
 		if (summary == null || summary.changes != null || summary.characters == null) {
 			return null;
 		}
