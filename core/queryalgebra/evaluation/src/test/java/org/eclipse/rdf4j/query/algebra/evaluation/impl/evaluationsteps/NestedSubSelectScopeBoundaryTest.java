@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.AbstractQueryModelNode;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Difference;
@@ -53,6 +54,8 @@ import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.QueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Service;
@@ -619,6 +622,119 @@ class NestedSubSelectScopeBoundaryTest {
 		BindingAssignerOptimizer.substituteInScope(projection(service, "x"), bindings("x", VF.createLiteral(2)));
 
 		assertThat(sent.getBindingSets()).isSameAs(rows);
+	}
+
+	@Test
+	void existsSubstitutionJoinsAServiceWithTheRowAboveItsJoins() {
+		// { SELECT ?t ?x { ?t :z ?v { SERVICE <urn:e> { VALUES ?x { 1 } } } ?t :r ?v } }
+		Value two = VF.createLiteral(2);
+		Service service = service(values(List.of("x"), bindings("x", VF.createLiteral(1))), "VALUES ?x { 1 }");
+		Join serviceJoin = new Join(pattern("t", Z, "v"), service);
+		Join root = new Join(serviceJoin, pattern("t", R, "v"));
+		root.setVariableScopeChange(true);
+		Projection unit = projection(root, "t", "x");
+
+		BindingAssignerOptimizer.substituteInScope(unit, bindings("x", two));
+
+		assertThat(serviceJoin.getRightArg()).as("the operand that a batched SERVICE join needs").isSameAs(service);
+		assertThat(unit.getArg()).isInstanceOf(Join.class);
+		Join joined = (Join) unit.getArg();
+		assertThat(joined.getLeftArg()).isSameAs(root);
+		assertThat(joined.getRightArg()).isInstanceOf(BindingSetAssignment.class);
+		assertThat(((BindingSetAssignment) joined.getRightArg()).getBindingSets()).containsExactly(bindings("x", two));
+		assertThat(joined.isVariableScopeChange()).as("the group ends above the new join").isTrue();
+		assertThat(root.isVariableScopeChange()).isFalse();
+	}
+
+	@Test
+	void existsSubstitutionJoinsAServiceThatIsTheWholeNestedBody() {
+		// { SELECT ?t ?x { ?t :r ?v FILTER EXISTS { SERVICE <urn:e> { VALUES ?x { 1 } } } } }
+		Exists nested = new Exists(
+				service(values(List.of("x"), bindings("x", VF.createLiteral(1))), "VALUES ?x { 1 }"));
+
+		BindingAssignerOptimizer.substituteInScope(projection(new Filter(pattern("t", R, "v"), nested), "t", "x"),
+				bindings("x", VF.createLiteral(2)));
+
+		assertThat(nested.getSubQuery()).isInstanceOf(Join.class);
+		assertThat(((Join) nested.getSubQuery()).getLeftArg()).isInstanceOf(Service.class);
+	}
+
+	@Test
+	void existsSubstitutionLeavesAServiceAloneThatGetsTheRowOrHasNoColumnForIt() {
+		Value two = VF.createLiteral(2);
+		BindingSetAssignment block = values(List.of("x"), bindings("x", VF.createLiteral(1)));
+		// SERVICE <urn:e> { VALUES ?x { 1 } } FILTER(..): the row arrives as input
+		Filter body = new Filter(service(block.clone(), "VALUES ?x { 1 }"), new ValueConstant(VF.createLiteral(true)));
+		// { SELECT ?t { SERVICE <urn:e> { VALUES ?x { 1 } } } }: another ?x
+		Projection hiding = projection(service(block.clone(), "VALUES ?x { 1 }"), "t");
+		// { SELECT ?t ?x { SERVICE <urn:e> { ?t :r ?x } } }: the SERVICE recovers the value from its variable
+		Projection variable = projection(service(pattern("t", R, "x"), "?t <" + R + "> ?x"), "t", "x");
+		// { SELECT ?t ?x { SERVICE <urn:e> { ?t :r ?v OPTIONAL { VALUES ?x { 1 } } } } }
+		Projection optional = projection(service(new LeftJoin(pattern("t", R, "v"), block.clone()),
+				"?t <" + R + "> ?v OPTIONAL { VALUES ?x { 1 } }"), "t", "x");
+
+		for (TupleExpr expression : List.of(body, hiding, variable, optional)) {
+			BindingAssignerOptimizer.substituteInScope(expression, bindings("x", two));
+		}
+
+		assertThat(List.of(body.getArg(), hiding.getArg(), variable.getArg(), optional.getArg()))
+				.allMatch(Service.class::isInstance);
+	}
+
+	@Test
+	void existsSubstitutionLeavesAServiceInAnOperatorOfAnotherEvaluatorInPlace() {
+		Service service = service(values(List.of("x"), bindings("x", VF.createLiteral(1))), "VALUES ?x { 1 }");
+		ServiceHolder holder = new ServiceHolder(service);
+
+		BindingAssignerOptimizer.substituteInScope(projection(holder, "x"), bindings("x", VF.createLiteral(2)));
+
+		assertThat(holder.service).isSameAs(service);
+		assertThat(service.getParentNode()).isSameAs(holder);
+	}
+
+	/** An operator that can hold only a SERVICE, as the one of FedX. */
+	private static final class ServiceHolder extends AbstractQueryModelNode implements TupleExpr {
+
+		private Service service;
+
+		private ServiceHolder(Service service) {
+			this.service = service;
+			service.setParentNode(this);
+		}
+
+		@Override
+		public Set<String> getBindingNames() {
+			return service.getBindingNames();
+		}
+
+		@Override
+		public Set<String> getAssuredBindingNames() {
+			return service.getAssuredBindingNames();
+		}
+
+		@Override
+		public <X extends Exception> void visit(QueryModelVisitor<X> visitor) throws X {
+			visitor.meetOther(this);
+		}
+
+		@Override
+		public <X extends Exception> void visitChildren(QueryModelVisitor<X> visitor) throws X {
+			service.visit(visitor);
+		}
+
+		@Override
+		public void replaceChildNode(QueryModelNode current, QueryModelNode replacement) {
+			service = (Service) replacement;
+		}
+
+		@Override
+		public ServiceHolder clone() {
+			return (ServiceHolder) super.clone();
+		}
+	}
+
+	private static Service service(TupleExpr body, String text) {
+		return new Service(Var.of("endpoint", iri("e")), body, text, Map.of(), null, false);
 	}
 
 	@Test

@@ -221,6 +221,18 @@ class LmdbExistsSubSelectValuesTest {
 				body("SELECT ?y { SERVICE SILENT ex:endpoint { ?a ex:rank ?v OPTIONAL { VALUES ?y { 1 } } } }", 1),
 				body("SELECT ?y { SERVICE ex:endpoint { ?a ex:rank ?y FILTER EXISTS { VALUES ?y { 1 } } } }", 1),
 				body("SELECT ?y { SERVICE ex:endpoint { ?a ex:rank ?y FILTER NOT EXISTS { VALUES ?y { 1 } } } }"),
+				// the rows of the SERVICE are used in the sub-select, before they meet the row
+				body("SELECT ?s ?y { ?s ex:wrank ?r FILTER NOT EXISTS { SERVICE ex:endpoint { VALUES ?y { 1 } } } }",
+						2),
+				body("SELECT ?s ?y { ?s ex:wrank ?r FILTER EXISTS { SERVICE ex:endpoint { VALUES ?y { 1 } } } }", 1),
+				body("SELECT ?s ?y { ?s ex:wrank ?r "
+						+ "FILTER NOT EXISTS { SERVICE ex:endpoint { ?a ex:rank ?v VALUES ?y { 1 } } } }", 2),
+				body("SELECT ?s ?y { ?s ex:wrank ?r "
+						+ "FILTER NOT EXISTS { ?s ex:wrank ?q SERVICE ex:endpoint { VALUES ?y { 1 } } } }", 2),
+				body("SELECT ?s ?y { ?s ex:wrank ?r "
+						+ "FILTER NOT EXISTS { SERVICE ex:endpoint { { ?a ex:rank ?y } UNION { ?a ex:none ?n } } } }",
+						2),
+				body("SELECT ?s ?y { ?s ex:wrank ?r OPTIONAL { SERVICE ex:endpoint { VALUES ?y { 1 } } } }", 1, 2),
 				// the block beside the SERVICE
 				body("SELECT ?y { VALUES ?y { 1 2 } SERVICE ex:endpoint { ?a ex:rank ?y } }", 1));
 	}

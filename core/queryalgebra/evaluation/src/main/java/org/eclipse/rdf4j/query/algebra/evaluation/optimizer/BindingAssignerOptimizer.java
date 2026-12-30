@@ -24,28 +24,39 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.MultiProjection;
+import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 /**
  * Assigns values to variables based on a supplied set of bindings.
@@ -69,9 +80,10 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 	 * body: a variable is replaced wherever it is in scope, but a sub-select only exposes the variables it projects.
 	 * Inside a nested {@link Projection} (or {@link MultiProjection}) only variables that are projected source names of
 	 * that projection, and of every enclosing projection, are replaced; every other variable of the sub-select is fresh
-	 * inside it and is left untouched. A VALUES column is joined with the binding instead, within the same scopes,
-	 * except in a SERVICE, whose endpoint receives the block as it is written. {@link #optimize}, which serves the
-	 * query's external bindings, keeps treating them as constants in the whole query.
+	 * inside it and is left untouched. A VALUES column is joined with the binding instead, within the same scopes. In a
+	 * SERVICE the block stays as it is written, because the endpoint receives it that way; where the binding does not
+	 * reach the SERVICE as input, its rows are joined with the binding. {@link #optimize}, which serves the query's
+	 * external bindings, keeps treating them as constants in the whole query.
 	 *
 	 * @param tupleExpr the expression to substitute into; it is modified in place
 	 * @param bindings  the bindings to substitute
@@ -79,7 +91,9 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 	@InternalUseOnly
 	public static void substituteInScope(TupleExpr tupleExpr, BindingSet bindings) {
 		if (!bindings.isEmpty()) {
-			tupleExpr.visit(new ScopedVarVisitor(bindings));
+			ScopedVarVisitor visitor = new ScopedVarVisitor(bindings);
+			tupleExpr.visit(visitor);
+			visitor.joinServicesWithRow();
 		}
 	}
 
@@ -224,6 +238,14 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 		/** Whether the current position is in the body of a SERVICE. */
 		private boolean insideService;
 
+		/** Whether the current position is in an operand that may be evaluated without the row as input. */
+		private boolean inIndependentOperand;
+
+		/**
+		 * The values to join with the rows of a SERVICE, by the root of the joins that the SERVICE is an operand of.
+		 */
+		private final Map<TupleExpr, Map<String, Value>> serviceRowValues = new IdentityHashMap<>();
+
 		private ScopedVarVisitor(BindingSet bindings) {
 			super(true);
 			this.bindings = bindings;
@@ -251,13 +273,7 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 				// what the endpoint returns. A source that may be read only once belongs to the evaluation.
 				return;
 			}
-			Map<String, Value> substituted = new LinkedHashMap<>();
-			for (String name : node.getDeclaredBindingNames()) {
-				Value value = visible == null || visible.contains(name) ? bindings.getValue(name) : null;
-				if (value != null) {
-					substituted.put(name, value);
-				}
-			}
+			Map<String, Value> substituted = visibleValues(node.getDeclaredBindingNames());
 			if (substituted.isEmpty()) {
 				return;
 			}
@@ -269,6 +285,17 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 				}
 			}
 			node.setBindingSets(BindingSetAssignment.snapshotBindingSets(joined));
+		}
+
+		private Map<String, Value> visibleValues(Set<String> names) {
+			Map<String, Value> values = new LinkedHashMap<>();
+			for (String name : names) {
+				Value value = visible == null || visible.contains(name) ? bindings.getValue(name) : null;
+				if (value != null) {
+					values.put(name, value);
+				}
+			}
+			return values;
 		}
 
 		/** The row extended with the values, or {@code null} if it has another value under one of their names. */
@@ -290,12 +317,169 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 
 		@Override
 		public void meet(Service node) {
-			boolean outer = insideService;
+			if (insideService) {
+				super.meet(node);
+				return;
+			}
+			// Where the row arrives as input, the SERVICE already sends its values to the endpoint.
+			boolean mayMissRow = visible != null || inIndependentOperand;
+			Map<String, Value> values = mayMissRow ? visibleValues(joinedNames(node.getServiceExpr())) : Map.of();
 			insideService = true;
 			try {
 				super.meet(node);
 			} finally {
-				insideService = outer;
+				insideService = false;
+			}
+			if (!values.isEmpty()) {
+				keepUnsentValues(node, values);
+			}
+			if (!values.isEmpty()) {
+				serviceRowValues.computeIfAbsent(joinRoot(node), root -> new LinkedHashMap<>()).putAll(values);
+			}
+		}
+
+		/** Removes the values that the SERVICE recovers from its variables, and those it has no column for. */
+		private static void keepUnsentValues(Service service, Map<String, Value> values) {
+			BindingSet noInput = EmptyBindingSet.getInstance();
+			QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis
+					.withBindingValues(service.getServiceExpr(), noInput);
+			QueryAlgebraBindingAnalysis.OutputFacts outputs = analysis.outputFacts(service.getServiceExpr());
+			if (outputs.possibleOutputsKnown()) {
+				values.keySet().retainAll(outputs.possibleOutputs());
+			}
+			values.keySet()
+					.removeAll(FederatedServiceIdentity
+							.runtimeAssignedInputs(service, noInput, Set.copyOf(values.keySet()), analysis)
+							.getBindingNames());
+		}
+
+		private static TupleExpr joinRoot(Service service) {
+			TupleExpr root = service;
+			while (root.getParentNode() instanceof Join join) {
+				root = join;
+			}
+			return root;
+		}
+
+		/**
+		 * Joins the rows of each SERVICE that does not get the row as input with the values of the row. The request
+		 * keeps its text, so this holds for every kind of endpoint. The values are joined above all joins that the
+		 * SERVICE is an operand of: a SERVICE that is a right operand stays one, and its join keeps sending one request
+		 * for all left rows.
+		 */
+		private void joinServicesWithRow() {
+			serviceRowValues.forEach((root, values) -> {
+				QueryModelNode parent = root.getParentNode();
+				if (!(parent instanceof UnaryTupleOperator || parent instanceof BinaryTupleOperator
+						|| parent instanceof SubQueryValueOperator)) {
+					// An operator of another evaluator, such as FedX, decides itself what it can hold.
+					return;
+				}
+				QueryBindingSet row = new QueryBindingSet();
+				values.forEach(row::setBinding);
+				BindingSetAssignment block = new BindingSetAssignment();
+				block.setDeclaredBindingNames(Set.copyOf(values.keySet()));
+				block.setBindingSets(BindingSetAssignment.snapshotBindingSets(List.of(row)));
+
+				Join join = new Join();
+				root.replaceWith(join);
+				join.setLeftArg(root);
+				join.setRightArg(block);
+				if (root instanceof VariableScopeChange scope) {
+					join.setVariableScopeChange(scope.isVariableScopeChange());
+					scope.setVariableScopeChange(false);
+				}
+			});
+		}
+
+		/**
+		 * The names of a SERVICE body for which a join of its rows with a value gives the same rows as the value inside
+		 * the body: names of its patterns, VALUES blocks and sub-selects. A name that only an OPTIONAL or a MINUS reads
+		 * is none of them, and neither is a target of BIND or of an aggregate, which assigns without comparing.
+		 */
+		private static Set<String> joinedNames(TupleExpr body) {
+			Set<String> names = new HashSet<>();
+			Set<String> assigned = new HashSet<>();
+			body.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(true) {
+				@Override
+				public void meet(Var var) {
+					if (!var.isAnonymous() && !var.isConstant()) {
+						names.add(var.getName());
+					}
+				}
+
+				@Override
+				public void meet(BindingSetAssignment values) {
+					names.addAll(values.getDeclaredBindingNames());
+				}
+
+				@Override
+				public void meet(Projection projection) {
+					Set<String> inner = joinedNames(projection.getArg());
+					for (ProjectionElem element : projection.getProjectionElemList().getElements()) {
+						if (inner.contains(element.getName())) {
+							names.add(element.getProjectionAlias().orElse(element.getName()));
+						}
+					}
+				}
+
+				@Override
+				public void meet(LeftJoin optional) {
+					optional.getLeftArg().visit(this);
+				}
+
+				@Override
+				public void meet(Difference minus) {
+					minus.getLeftArg().visit(this);
+				}
+
+				@Override
+				public void meet(Filter filter) {
+					filter.getArg().visit(this);
+				}
+
+				@Override
+				public void meet(Order order) {
+					order.getArg().visit(this);
+				}
+
+				@Override
+				public void meet(Group group) {
+					assigned.addAll(group.getAggregateBindingNames());
+					group.getArg().visit(this);
+				}
+
+				@Override
+				public void meet(Extension extension) {
+					for (ExtensionElem element : extension.getElements()) {
+						assigned.add(element.getName());
+					}
+					extension.getArg().visit(this);
+				}
+			});
+			names.removeAll(assigned);
+			return names;
+		}
+
+		@Override
+		public void meet(Difference node) {
+			node.getLeftArg().visit(this);
+			meetIndependentOperand(node.getRightArg());
+		}
+
+		@Override
+		public void meet(Lateral node) {
+			node.getLeftArg().visit(this);
+			meetIndependentOperand(node.getRightArg());
+		}
+
+		private void meetIndependentOperand(TupleExpr operand) {
+			boolean outer = inIndependentOperand;
+			inIndependentOperand = true;
+			try {
+				operand.visit(this);
+			} finally {
+				inIndependentOperand = outer;
 			}
 		}
 
