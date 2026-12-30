@@ -94,6 +94,35 @@ class LmdbCrossOwnerPrefixTest {
 		}
 	}
 
+	@Test
+	void sparseDriverAvoidsDisproportionateMixedWalk() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL - 1).fixedFolded(true);
+		try (var index = LmdbTrigramIndex.createWorker(account, sampling, 500_000,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			int ordinal = 0;
+			for (int i = 0; i < 65_536; i++) {
+				add(index, ++ordinal, "x-cat ate ten eni nin 甲乙丙丁戊己庚辛");
+			}
+			var driver = new HashSet<Long>();
+			driver.add(add(index, ++ordinal, "β-catenin"));
+			for (int i = 0; i < 4; i++) {
+				driver.add(add(index, ++ordinal, "x-catenin"));
+			}
+			for (int i = 0; i < 8; i++) {
+				add(index, ++ordinal, "β-chain");
+			}
+			index.sealWorker();
+			index.finishPublication();
+			assertThat(drain(index, "catenin")).isEqualTo(driver);
+			assertThat(drain(index, "β-c")).hasSize(9);
+			// Keep the inexpensive driver and leave five checks to the exact residual.
+			assertThat(drain(index, "β-catenin")).isEqualTo(driver);
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
 	private static long add(LmdbTrigramIndex index, int ordinal, String label) {
 		long id = ValueIds.createCoreLiteralReferenceId(ordinal, CoreDatatype.XSD.STRING);
 		index.add(id, label.toCharArray(), label.length(), 1L);

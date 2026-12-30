@@ -1576,11 +1576,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (window == null) {
 			return null;
 		}
-		// A coarse price for avoiding a root lookup and dictionary verification. Allow
-		// at most one 4 KiB page of word operations per avoided ID, including segment reads.
 		var price = window.profile();
 		long saved = lists.bound - price.maximumIds();
-		return price.searchSteps() + price.minimumReads() <= saved * (4096 / Long.BYTES) ? window : null;
+		return price.searchSteps() + price.minimumReads() <= verificationBudget(saved) ? window : null;
+	}
+
+	// Price a root lookup and residual dictionary check in 4 KiB pages of word operations.
+	static long verificationBudget(long ids) {
+		return ids * (4096 / Long.BYTES);
 	}
 
 	private LmdbLexicalAnchors.PricedWindow cheaperMixedIntersection(String needle, Posting[] lists, Selected selected,

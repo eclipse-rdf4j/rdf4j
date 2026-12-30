@@ -1704,7 +1704,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				return this;
 			}
 			var extra = mixed.groupPeer(Math.min(ids, groups.size()), limit);
-			return extra == null ? this : new Selection(keys, checkpoint, visible, extra);
+			// Even rejecting every driver ID cannot pay for an arbitrarily long segment walk.
+			// Keep the original driver when the peer exceeds that optimistic budget.
+			return extra == null || extra.steps > LmdbTrigramIndex.verificationBudget(ids)
+					? this
+					: new Selection(keys, checkpoint, visible, extra);
 		}
 
 		private GroupPeer groupPeer(long visits, int limit) {
